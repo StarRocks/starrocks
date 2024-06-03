@@ -83,6 +83,7 @@ public:
     void register_retract_functions();
     void register_hypothesis_testing();
     void register_boolean();
+    void register_regression();
 
     const std::vector<LogicalType>& aggregate_types() const {
         const static std::vector<LogicalType> kTypes{TYPE_BOOLEAN,    TYPE_TINYINT,   TYPE_SMALLINT,  TYPE_INT,
