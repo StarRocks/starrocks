@@ -68,6 +68,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -88,6 +89,20 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         this.sessionVariable = sessionVariable;
     }
 
+    // For structs, we only return the encoded fields collected by DecodeCollector.
+    static ColumnRefSet getUsedColumns(ScalarOperator scalarOperator, DecodeContext context) {
+        if (scalarOperator.isColumnRef()) {
+            return new ColumnRefSet(((ColumnRefOperator) scalarOperator).getId());
+        }
+        Map<String, ColumnRefOperator> structFieldsData = context.getFieldUseStringRefMap(scalarOperator);
+        if (structFieldsData != null) {
+            return new ColumnRefSet(structFieldsData.values());
+        }
+        ColumnRefSet result = new ColumnRefSet();
+        scalarOperator.getChildren().forEach(c -> result.union(getUsedColumns(c, context)));
+        return result;
+    }
+
     public OptExpression rewrite(OptExpression optExpression) {
         if (context.allStringColumns.isEmpty()) {
             return optExpression;
@@ -102,7 +117,7 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         optExpression = rewriteImpl(optExpression, new ColumnRefSet());
         if (!decodeInfo.outputStringColumns.isEmpty()) {
             // decode the output dict column
-            return insertDecodeNode(optExpression, decodeInfo.outputStringColumns, decodeInfo.outputStringColumns);
+            return insertStructuredDecodeNode(optExpression, decodeInfo.outputStringColumns, decodeInfo.outputStringColumns);
         }
 
         return optExpression;
@@ -132,7 +147,7 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             child = rewriteImpl(child, childFragmentUsedDictExpr.clone());
             if (decodeInfo.decodeStringColumns.isIntersect(childDecodeInfo.outputStringColumns)) {
                 // if child's output dict column required decode, insert decode node
-                child = insertDecodeNode(child, childDecodeInfo.outputStringColumns, decodeInfo.decodeStringColumns);
+                child = insertStructuredDecodeNode(child, childDecodeInfo.outputStringColumns, decodeInfo.decodeStringColumns);
             }
             optExpression.setChild(i, child);
         }
@@ -144,6 +159,51 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             return optExpression.getOp().accept(this, optExpression, fragmentUsedDictExprs);
         }
         return optExpression;
+    }
+
+    private OptExpression insertStructuredDecodeNode(
+            OptExpression child, ColumnRefSet inputIds, ColumnRefSet decodeIds) {
+        List<ColumnRefOperator> structRefs = decodeIds.getStream()
+                .filter(inputIds::contains)
+                .map(factory::getColumnRef)
+                .filter(c -> c.getType().isStructType())
+                .toList();
+        if (structRefs.isEmpty()) {
+            return insertDecodeNode(child, inputIds, decodeIds);
+        }
+        // Decoding structs by decoding their fields first and then reconstructing them using a PhysicalProjectOperator
+        Map<ColumnRefOperator, ColumnRefOperator> dictRefToStructRefMap = structRefs.stream()
+                .map(k -> {
+                    ColumnRefOperator dictRef = context.stringRefToDictRefMap.get(k);
+                    Preconditions.checkNotNull(dictRef);
+                    return new Pair<>(dictRef, k);
+                })
+                .collect(Collectors.toMap(k -> k.first, k -> k.second));
+        Map<ColumnRefOperator, ScalarOperator> projections = Maps.newHashMap();
+        for (ColumnRefOperator columnRef : child.getLogicalProperty().getOutputColumns().getColumnRefOperators(factory)) {
+            if (!dictRefToStructRefMap.containsKey(columnRef)) {
+                projections.put(columnRef, columnRef);
+            } else {
+                ColumnRefOperator structRef = dictRefToStructRefMap.get(columnRef);
+                projections.put(structRef, context.stringExprToDictExprMap.get(structRef));
+            }
+        }
+        inputIds = inputIds.clone();
+        inputIds.except(dictRefToStructRefMap.values());
+        decodeIds = decodeIds.clone();
+        decodeIds.except(dictRefToStructRefMap.values());
+        PhysicalProjectOperator projectOp = new PhysicalProjectOperator(projections, Maps.newHashMap());
+        LogicalProperty logicalProperty = new LogicalProperty(child.getLogicalProperty());
+        logicalProperty.setOutputColumns(new ColumnRefSet(projections.keySet()));
+        OptExpression projectExpression = OptExpression.builder()
+                .with(child)
+                .setOp(projectOp)
+                .setLogicalProperty(logicalProperty)
+                .setInputs(Lists.newArrayList(child)).build();
+        if (decodeIds.isEmpty()) {
+            return projectExpression;
+        }
+        return insertDecodeNode(projectExpression, inputIds, decodeIds);
     }
 
     private OptExpression insertDecodeNode(OptExpression child, ColumnRefSet inputIds, ColumnRefSet decodeIds) {
@@ -193,7 +253,7 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         }
 
         // replace string predicate to dict predicate
-        JoinOnPredicateReplacer replacer = new JoinOnPredicateReplacer(context.stringRefToDictRefMap, inputs);
+        JoinOnPredicateReplacer replacer = new JoinOnPredicateReplacer(context.stringRefToDictRefMap, inputs, context);
         return predicate.accept(replacer, null);
     }
 
@@ -298,7 +358,8 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             }
 
             // merge stage is different from update stage
-            if (FunctionSet.MAX.equals(aggFn.getFnName()) || FunctionSet.MIN.equals(aggFn.getFnName())) {
+            if (FunctionSet.MAX.equals(aggFn.getFnName()) || FunctionSet.MIN.equals(aggFn.getFnName())
+                    || FunctionSet.ANY_VALUE.equals(aggFn.getFnName())) {
                 ColumnRefOperator newAggRef = context.stringRefToDictRefMap.getOrDefault(aggRef, aggRef);
                 aggregations.put(newAggRef, context.stringExprToDictExprMap.get(aggFn).cast());
                 inputStringRefs.union(aggRef.getId());
@@ -421,7 +482,16 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         DecodeInfo info = context.operatorDecodeInfo.get(exchange);
         // compute the dicts and expressions used by in the fragment
         Map<Integer, ColumnDict> dictMap = Maps.newHashMap();
-        for (int sid : info.inputStringColumns.getColumnIds()) {
+        ColumnRefSet inputColumns = new ColumnRefSet();
+        inputColumns.union(info.inputStringColumns);
+        info.inputStringColumns.getStream()
+                .map(factory::getColumnRef)
+                .filter(c -> c.getType().isStructType())
+                .map(context::getFieldUseStringRefMap)
+                .filter(Objects::nonNull)
+                .map(Map::values)
+                .forEach(inputColumns::union);
+        for (int sid : inputColumns.getColumnIds()) {
             ColumnRefOperator stringRef = factory.getColumnRef(sid);
             if (!context.stringRefToDictRefMap.containsKey(stringRef)) {
                 // count/count distinct
@@ -430,9 +500,20 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             ColumnRefOperator dictRef = context.stringRefToDictRefMap.get(stringRef);
             if (context.stringRefToDicts.containsKey(sid)) {
                 dictMap.put(dictRef.getId(), context.stringRefToDicts.get(sid));
+<<<<<<< HEAD
             } else {
                 // follow the dict-expr chain down to the base dictionaries it ultimately needs
                 collectBaseDictChain(dictRef.getId(), dictMap, new HashSet<>());
+=======
+            } else if (context.globalDictsExpr.containsKey(dictRef.getId())) {
+                // compute expressions depend-on dict
+                for (ColumnRefOperator useRefs : context.globalDictsExpr.get(dictRef.getId()).getColumnRefs()) {
+                    if (context.stringRefToDicts.containsKey(useRefs.getId())) {
+                        dictMap.put(context.stringRefToDictRefMap.get(useRefs).getId(),
+                                context.stringRefToDicts.get(useRefs.getId()));
+                    }
+                }
+>>>>>>> ee99b81 ([Enhancement] Supporting dictification for structs (#66713))
             }
         }
         List<Pair<Integer, ColumnDict>> dicts = Lists.newArrayList();
@@ -667,8 +748,18 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
 
     @NotNull
     private Map<Integer, ScalarOperator> computeDictExpr(ColumnRefSet fragmentUseDictExprs) {
-        Map<Integer, ScalarOperator> dictExprs = Maps.newHashMap();
+        ColumnRefSet useDictExprs = fragmentUseDictExprs.clone();
         for (int sid : fragmentUseDictExprs.getColumnIds()) {
+            ColumnRefOperator strRef = factory.getColumnRef(sid);
+            if (strRef.getType().isStructType()) {
+                Map<String, ColumnRefOperator> subFields = context.getFieldUseStringRefMap(strRef);
+                if (subFields != null) {
+                    useDictExprs.union(subFields.values());
+                }
+            }
+        }
+        Map<Integer, ScalarOperator> dictExprs = Maps.newHashMap();
+        for (int sid : useDictExprs.getColumnIds()) {
             ColumnRefOperator strRef = factory.getColumnRef(sid);
             if (!context.stringRefToDictRefMap.containsKey(strRef)) {
                 // count/count distinct
@@ -737,7 +828,7 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         }
 
         // replace string predicate to dict predicate
-        ExprReplacer replacer = new ExprReplacer(context.stringExprToDictExprMap, inputs);
+        ExprReplacer replacer = new ExprReplacer(context.stringExprToDictExprMap, inputs, context);
         return predicate.accept(replacer, null);
     }
 
@@ -746,7 +837,7 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             return null;
         }
 
-        ExprReplacer replacer = new ExprReplacer(context.stringExprToDictExprMap, inputs);
+        ExprReplacer replacer = new ExprReplacer(context.stringExprToDictExprMap, inputs, context);
         Map<ColumnRefOperator, ScalarOperator> newColumnRefMap = Maps.newHashMap();
         for (ColumnRefOperator key : projection.getColumnRefMap().keySet()) {
             ScalarOperator value = projection.getColumnRefMap().get(key);
@@ -755,7 +846,7 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
                 newColumnRefMap.put(key, value.accept(replacer, null));
                 continue;
             }
-            if (!inputs.containsAll(value.getUsedColumns())) {
+            if (!inputs.containsAll(getUsedColumns(value, context))) {
                 newColumnRefMap.put(key, value);
                 continue;
             }
@@ -793,16 +884,20 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
     private static class ExprReplacer extends BaseScalarOperatorShuttle {
         private final Map<ScalarOperator, ScalarOperator> exprMapping;
         private final ColumnRefSet supportColumns;
+        private final DecodeContext context;
 
-        public ExprReplacer(Map<ScalarOperator, ScalarOperator> exprMapping, ColumnRefSet supportColumns) {
+        public ExprReplacer(Map<ScalarOperator, ScalarOperator> exprMapping,
+                            ColumnRefSet supportColumns,
+                            DecodeContext context) {
             this.exprMapping = exprMapping;
             this.supportColumns = supportColumns;
+            this.context = context;
         }
 
         @Override
         public Optional<ScalarOperator> preprocess(ScalarOperator scalarOperator) {
             if (exprMapping.containsKey(scalarOperator)
-                    && supportColumns.containsAll(scalarOperator.getUsedColumns())) {
+                    && supportColumns.containsAll(getUsedColumns(scalarOperator, context))) {
                 return Optional.of(exprMapping.get(scalarOperator));
             }
             return Optional.empty();
@@ -812,11 +907,14 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
     private static class JoinOnPredicateReplacer extends BaseScalarOperatorShuttle {
         private final Map<ColumnRefOperator, ColumnRefOperator> stringRefToDictRefMap;
         private final ColumnRefSet supportColumns;
+        private final DecodeContext context;
 
         public JoinOnPredicateReplacer(Map<ColumnRefOperator, ColumnRefOperator> stringRefToDictRefMap,
-                                       ColumnRefSet supportColumns) {
+                                       ColumnRefSet supportColumns,
+                                       DecodeContext context) {
             this.stringRefToDictRefMap = stringRefToDictRefMap;
             this.supportColumns = supportColumns;
+            this.context = context;
         }
 
         @Override
@@ -825,7 +923,13 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
                 return Optional.empty();
             }
 
+<<<<<<< HEAD
             if (stringRefToDictRefMap.containsKey(columnRef) && supportColumns.containsAll(columnRef.getUsedColumns())) {
+=======
+            ColumnRefOperator columnRef = (ColumnRefOperator) scalarOperator;
+            if (stringRefToDictRefMap.containsKey(columnRef) && supportColumns.containsAll(
+                    getUsedColumns(columnRef, context))) {
+>>>>>>> ee99b81 ([Enhancement] Supporting dictification for structs (#66713))
                 return Optional.of(stringRefToDictRefMap.get(columnRef));
             }
 
