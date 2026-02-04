@@ -317,11 +317,16 @@ void GlobalDriverExecutor::cancel(DriverRawPtr driver) {
 }
 
 void GlobalDriverExecutor::report_exec_state(QueryContext* query_ctx, FragmentContext* fragment_ctx,
-                                             const Status& status, bool done, bool attach_profile) {
+                                             const Status& status, bool done) {
     auto* profile = fragment_ctx->runtime_state()->runtime_profile();
     ObjectPool obj_pool;
+<<<<<<< HEAD
     if (attach_profile) {
         profile = _build_merged_instance_profile(query_ctx, fragment_ctx, &obj_pool, done);
+=======
+    if (query_ctx->enable_profile()) {
+        profile = _build_merged_instance_profile(query_ctx, fragment_ctx, &obj_pool);
+>>>>>>> 5257602 ([Enhancement] Avoid building query-level counters when profiling is disabled (#68610))
 
         // Add counters for query level memory and cpu usage, these two metrics will be specially handled at the frontend
         auto* query_peak_memory = profile->add_counter(
@@ -499,9 +504,6 @@ RuntimeProfile* GlobalDriverExecutor::_build_merged_instance_profile(QueryContex
                                                                      FragmentContext* fragment_ctx,
                                                                      ObjectPool* obj_pool, bool done) {
     auto* instance_profile = fragment_ctx->runtime_state()->runtime_profile();
-    if (!query_ctx->enable_profile()) {
-        return instance_profile;
-    }
 
     if (query_ctx->profile_level() >= TPipelineProfileLevel::type::DETAIL) {
         return instance_profile;
