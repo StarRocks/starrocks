@@ -5500,6 +5500,11 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
                 ((Identifier) visit(context.name)).getValue(),
                 getColumnNames(context.columnAliases()),
                 new QueryStatement(queryRelation),
+<<<<<<< HEAD
+=======
+                false,
+                true,
+>>>>>>> 9791a17 ([Enhancement] Support materialization hints for CTEs (#70802))
                 queryRelation.getPos(),
                 hint);
     }

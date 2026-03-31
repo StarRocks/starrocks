@@ -31,22 +31,41 @@ public class CTERelation extends Relation {
     private final QueryStatement cteQueryStatement;
     private boolean resolvedInFromClause;
     private int refs = 0; // consume refs
+<<<<<<< HEAD
     private final CTEMaterializationHint materializationHint;
 
     public CTERelation(int cteMouldId, String name, List<String> columnOutputNames,
                        QueryStatement cteQueryStatement) {
         this(cteMouldId, name, columnOutputNames, cteQueryStatement, NodePosition.ZERO,
+=======
+    private boolean isRecursive;
+    private final CTEMaterializationHint materializationHint;
+
+    public CTERelation(int cteMouldId, String name, List<String> columnOutputNames,
+                       QueryStatement cteQueryStatement, boolean isRecursive, boolean isAnchor) {
+        this(cteMouldId, name, columnOutputNames, cteQueryStatement, isRecursive, isAnchor, NodePosition.ZERO,
+>>>>>>> 9791a17 ([Enhancement] Support materialization hints for CTEs (#70802))
                 CTEMaterializationHint.NONE);
     }
 
     public CTERelation(int cteMouldId, String name, List<String> columnOutputNames, QueryStatement cteQueryStatement,
+<<<<<<< HEAD
                        NodePosition pos, CTEMaterializationHint materializationHint) {
+=======
+                       boolean isRecursive, boolean isAnchor, NodePosition pos,
+                       CTEMaterializationHint materializationHint) {
+>>>>>>> 9791a17 ([Enhancement] Support materialization hints for CTEs (#70802))
         super(pos);
         this.cteMouldId = cteMouldId;
         this.name = name;
         this.explicitColumnNames = columnOutputNames;
         this.cteQueryStatement = cteQueryStatement;
         this.refs = 0;
+<<<<<<< HEAD
+=======
+        this.isRecursive = isRecursive;
+        this.isAnchor = isAnchor;
+>>>>>>> 9791a17 ([Enhancement] Support materialization hints for CTEs (#70802))
         this.materializationHint = materializationHint;
     }
 
@@ -76,6 +95,10 @@ public class CTERelation extends Relation {
 
     public boolean isResolvedInFromClause() {
         return resolvedInFromClause;
+    }
+
+    public CTEMaterializationHint getMaterializationHint() {
+        return materializationHint;
     }
 
     public CTEMaterializationHint getMaterializationHint() {

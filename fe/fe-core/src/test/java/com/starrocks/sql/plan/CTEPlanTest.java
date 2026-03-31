@@ -18,6 +18,7 @@ package com.starrocks.sql.plan;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.EmptyStatisticStorage;
 import org.apache.commons.lang3.StringUtils;
@@ -1337,6 +1338,7 @@ public class CTEPlanTest extends PlanTestBase {
     }
 
     @Test
+<<<<<<< HEAD
     public void testCTEConsumeDuplicateColRefNeedsCloneBasic() throws Exception {
         connectContext.getSessionVariable().setCboCTERuseRatio(0);
 
@@ -1364,5 +1366,21 @@ public class CTEPlanTest extends PlanTestBase {
         String plan = getFragmentPlan(sql);
         assertContains(plan, "MultiCastDataSinks");
         assertContains(plan, "clone(");
+=======
+    public void testRecursiveCTERejectsMaterializationHint() {
+        Assertions.assertThrows(SemanticException.class,
+                () -> getFragmentPlan(
+                        "with recursive cte(a) as (" +
+                        "select 1 union all select a + 1 from cte where a < 10) [materialized] " +
+                        "select * from cte"),
+                "[materialized]/[not_materialized] hints are not allowed on recursive CTEs");
+
+        Assertions.assertThrows(SemanticException.class,
+                () -> getFragmentPlan(
+                        "with recursive cte(a) as (" +
+                        "select 1 union all select a + 1 from cte where a < 10) [not_materialized] " +
+                        "select * from cte"),
+                "[materialized]/[not_materialized] hints are not allowed on recursive CTEs");
+>>>>>>> 9791a17 ([Enhancement] Support materialization hints for CTEs (#70802))
     }
 }
