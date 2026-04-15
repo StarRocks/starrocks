@@ -39,6 +39,7 @@ import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.logical.LogicalTopNOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDecodeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDistributionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
@@ -702,6 +703,7 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         return rewriteOptExpression(optExpression, builder.build(), info.outputStringColumns);
     }
 
+<<<<<<< HEAD
     // Recursively collect a dict expr and every intermediate dict expr it references.
     private void collectDictExprChain(int dictId, Map<Integer, ScalarOperator> out) {
         if (out.containsKey(dictId)) {
@@ -734,6 +736,26 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
                 collectBaseDictChain(context.stringRefToDictRefMap.get(ref).getId(), dictMap, visited);
             }
         }
+=======
+    @Override
+    public OptExpression visitPhysicalCTEConsume(OptExpression optExpression, ColumnRefSet fragmentUseDictExprs) {
+        PhysicalCTEConsumeOperator consume = optExpression.getOp().cast();
+        DecodeInfo info = context.operatorDecodeInfo.get(consume);
+        Map<ColumnRefOperator, ColumnRefOperator> newMap = consume.getCteOutputColumnRefMap().entrySet().stream().map(
+                        (e) -> new Pair<>(
+                                context.stringRefToDictRefMap.getOrDefault(e.getKey(), e.getKey()),
+                                context.stringRefToDictRefMap.getOrDefault(e.getValue(), e.getValue())))
+                .collect(Collectors.toMap(p -> p.first, p -> p.second));
+        PhysicalCTEConsumeOperator newOp = new PhysicalCTEConsumeOperator(
+                consume.getCteId(),
+                newMap,
+                consume.getLimit(),
+                rewritePredicate(consume.getPredicate(), info.outputStringColumns),
+                rewriteProjection(consume.getProjection(), info.outputStringColumns),
+                computeDictExpr(fragmentUseDictExprs)
+        );
+        return rewriteOptExpression(optExpression, newOp, info.outputStringColumns);
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
     }
 
     @NotNull

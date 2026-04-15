@@ -192,7 +192,11 @@ public class LowCardinalityArrayTest extends PlanTestBase {
         String sql = "with cte as (select * from supplier_nullable, unnest(S_ADDRESS)) " +
                 "select * from cte union all select * from cte";
         String plan = getVerboseExplain(sql);
+<<<<<<< HEAD
         assertContains(plan, "41: DictDefine(39: S_ADDRESS, [<place-holder>])");
+=======
+        assertContains(plan, "40: DictDefine(37: S_ADDRESS, [<place-holder>])");
+>>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
         connectContext.getSessionVariable().setCboCteReuse(false);
     }
 
