@@ -363,6 +363,51 @@ class DecodeContext {
         public ScalarOperator visitVariableReference(ColumnRefOperator variable, Void ignore) {
             return supportColumns.contains(variable) ?
                     stringRefToDictRefMap.getOrDefault(variable, variable) : variable;
+<<<<<<< HEAD
+=======
+        }
+
+        AggregateFunction buildAggregateFunction(AggregateFunction fn, List<ScalarOperator> newChildren,
+                                                 List<ScalarOperator> originalChildren) {
+            final List<Type> argTypes;
+            final Type intermediateType;
+            final Type returnType;
+            if (FunctionSet.ARRAY_AGG.equals(fn.functionName())) {
+                ScalarOperator child = originalChildren.get(0);
+                if (child.getType().matchesType(fn.getReturnType())
+                        || child.getType().matchesType(fn.getIntermediateTypeOrReturnType())) {
+                    argTypes = Lists.newArrayList();
+                    Map<String, ColumnRefOperator> fieldMapping = getFieldUseStringRefMap(originalChildren.get(0));
+                    Preconditions.checkNotNull(fieldMapping);
+                    for (int i = 0; i < fn.getNumArgs(); ++i) {
+                        argTypes.add(fieldMapping.containsKey("col" + (i + 1)) ? getDictifiedType(fn.getArgs()[i])
+                                : fn.getArgs()[i]);
+                    }
+                } else {
+                    argTypes = newChildren.stream().map(ScalarOperator::getType).toList();
+                }
+                intermediateType = new StructType(argTypes.stream().map(t -> (Type) new ArrayType(t)).toList());
+                returnType = new ArrayType(argTypes.get(0));
+            } else if (FunctionSet.ANY_VALUE.equals(fn.functionName())) {
+                returnType = intermediateType = newChildren.get(0).getType();
+                argTypes = List.of(newChildren.get(0).getType());
+            } else {
+                argTypes = Lists.newArrayListWithCapacity(fn.getNumArgs());
+                for (int i = 0; i < fn.getNumArgs(); ++i) {
+                    argTypes.add(getDictifiedType(fn.getArgs()[i]));
+                }
+                returnType = getDictifiedType(fn.getReturnType());
+                intermediateType = getDictifiedType(fn.getIntermediateType());
+            }
+            AggregateFunction newFn = (AggregateFunction) fn.copy();
+            Preconditions.checkState(argTypes.size() == fn.getNumArgs(),
+                    "argTypes size %s doesn't match numArgs %s for function %s",
+                    argTypes.size(), fn.getNumArgs(), fn.functionName());
+            newFn.setArgsType(argTypes.toArray(Type[]::new));
+            newFn.setIntermediateType(intermediateType);
+            newFn.setRetType(returnType);
+            return newFn;
+>>>>>>> 069ceb1 ([BugFix] Fixing partial dictification in aggregates which accept multiple dictified inputs (#71987))
         }
 
         @Override
