@@ -355,9 +355,19 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                 continue;
             }
             List<CallOperator> aggregateExprs = stringAggregateExpressions.get(aggregateId);
+<<<<<<< HEAD
             if (aggregateExprs.get(0).getColumnRefs().stream().map(ColumnRefOperator::getId)
                     .anyMatch(context.allStringColumns::contains)) {
                 context.stringAggregateExprs.put(aggregateId, aggregateExprs);
+=======
+            for (CallOperator agg : aggregateExprs) {
+                if (agg.getColumnRefs().stream().map(ColumnRefOperator::getId)
+                        .anyMatch(context.allStringColumns::contains)) {
+                    context.stringAggregateExprs.put(aggregateId, aggregateExprs);
+                    context.allStringColumns.add(aggregateId);
+                    break;
+                }
+>>>>>>> 069ceb1 ([BugFix] Fixing partial dictification in aggregates which accept multiple dictified inputs (#71987))
             }
         }
 

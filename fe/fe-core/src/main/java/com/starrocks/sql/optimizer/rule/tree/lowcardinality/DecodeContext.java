@@ -266,10 +266,18 @@ class DecodeContext {
 
     private void rewriteStringAggregations() {
         // rewrite string aggregate expression
+<<<<<<< HEAD
         stringAggregateExprs.forEach((aggId, aggFns) -> {
             ColumnRefSet supportColumns = aggIdToSupportColumns.get(aggId);
             Preconditions.checkNotNull(supportColumns);
             AggregateRewriter rewriter = new AggregateRewriter(aggId, supportColumns);
+=======
+        AggregateRewriter rewriter = new AggregateRewriter();
+        stringAggregateExprs.forEach((aggId, aggFns) -> {
+            ColumnRefSet supportColumns = aggIdToSupportColumns.get(aggId);
+            Preconditions.checkNotNull(supportColumns);
+            rewriter.setSupportColumns(supportColumns);
+>>>>>>> 069ceb1 ([BugFix] Fixing partial dictification in aggregates which accept multiple dictified inputs (#71987))
             for (CallOperator aggFn : aggFns) {
                 CallOperator new1stAggFn = (CallOperator) (aggFn.accept(rewriter, null));
                 stringExprToDictExprMap.put(aggFn, new1stAggFn);
@@ -559,6 +567,7 @@ class DecodeContext {
     }
 
     private class AggregateRewriter extends BaseScalarOperatorShuttle {
+<<<<<<< HEAD
         private final int aggId;
         private final ColumnRefSet supportColumns;
         private AggregateFunction newFn;
@@ -567,6 +576,14 @@ class DecodeContext {
         public AggregateRewriter(int aggId, ColumnRefSet supportColumns) {
             this.aggId = aggId;
             this.supportColumns = supportColumns;
+=======
+        private ColumnRefSet supportColumns;
+
+        @Override
+        public ScalarOperator visitVariableReference(ColumnRefOperator variable, Void ignore) {
+            return supportColumns.contains(variable) ?
+                    stringRefToDictRefMap.getOrDefault(variable, variable) : variable;
+>>>>>>> 069ceb1 ([BugFix] Fixing partial dictification in aggregates which accept multiple dictified inputs (#71987))
         }
 
         @Override
@@ -637,6 +654,10 @@ class DecodeContext {
             Function fn = buildFunction(call.getFnName(), newChildren);
             return new CallOperator(call.getFnName(), fn.getReturnType(), newChildren, fn,
                     call.isDistinct(), call.isRemovedDistinct());
+        }
+
+        void setSupportColumns(ColumnRefSet supportColumns) {
+            this.supportColumns = supportColumns;
         }
     }
 

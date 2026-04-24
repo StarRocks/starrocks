@@ -566,15 +566,24 @@ public class LowCardinalityStructTest extends PlanTestBase {
     @Test
     public void testPartialEncoding() throws Exception {
         String sql = """
+<<<<<<< HEAD
                 select array_agg(VARCHAR_COL order by VARCHAR_COL2), GROUP_CONCAT(VARCHAR_COL2)
                 from T JOIN T2 ON (KEY_COL = KEY_COL2)
                 """;
         String plan = getVerboseExplain(sql);
         Assertions.assertTrue(plan.contains(" 9:Decode\n" +
+=======
+                select array_agg(VARCHAR_COL order by VARCHAR_COL2), array_agg(INTEGER_COL order by VARCHAR_COL2)
+                from T JOIN T2 ON (KEY_COL = KEY_COL2)
+                """;
+        String plan = getVerboseExplain(sql);
+        Assertions.assertTrue(plan.contains("  9:Decode\n" +
+>>>>>>> 069ceb1 ([BugFix] Fixing partial dictification in aggregates which accept multiple dictified inputs (#71987))
                 "  |  <dict id 13> : <string id 9>\n" +
                 "  |  cardinality: 1\n" +
                 "  |  \n" +
                 "  8:AGGREGATE (merge finalize)\n" +
+<<<<<<< HEAD
                 "  |  aggregate: array_agg[([13: array_agg, struct<col1 array<int(11)>, col2 array<varchar(25)>>," +
                 " true]); args: INT,VARCHAR; result: ARRAY<INT>; args nullable: true; result nullable: true], " +
                 "group_concat[([10: group_concat, struct<col1 array<varchar>, col2 array<varchar>>, true], ',');" +
@@ -711,4 +720,13 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 "  |  aggregate: array_agg[('x', [6: VARCHAR_COL, INT, true]); args: VARCHAR,INT; " +
                 "result: ARRAY<VARCHAR>; args nullable: true; result nullable: true]"), plan);
     }
+=======
+                "  |  aggregate: array_agg[([13: array_agg, struct<`col1` array<int(11)>, " +
+                "`col2` array<varchar(25)>>, true]); args: INT,VARCHAR; result: ARRAY<INT>; args nullable: true;" +
+                " result nullable: true], " +
+                "array_agg[([10: array_agg, struct<`col1` array<int(11)>, `col2` array<varchar(25)>>, true]); " +
+                "args: INT,VARCHAR; result: ARRAY<INT>; args nullable: true; result nullable: true]\n" +
+                "  |  cardinality: 1"), plan);
+    }
+>>>>>>> 069ceb1 ([BugFix] Fixing partial dictification in aggregates which accept multiple dictified inputs (#71987))
 }
