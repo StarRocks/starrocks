@@ -1457,7 +1457,11 @@ public class LowCardinalityTest2 extends PlanTestBase {
 
         sql = "select count(t.a) from(select S_ADDRESS <=> 'kks' as a from supplier) as t";
         plan = getVerboseExplain(sql);
+<<<<<<< HEAD
         Assertions.assertTrue(plan.contains("DictDecode(11: S_ADDRESS, [<place-holder> <=> 'kks']"), plan);
+=======
+        Assertions.assertTrue(plan.contains("DictDecode([11: S_ADDRESS, INT, false], [<place-holder> <=> 'kks'])"), plan);
+>>>>>>> 84e2ee5 ([Enhancement] Enabling dictification for eq_for_null (#71625))
 
         sql = "select S_ADDRESS not like '%key%' from supplier";
         plan = getVerboseExplain(sql);
