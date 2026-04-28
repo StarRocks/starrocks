@@ -57,6 +57,7 @@ Status Partitioner::partition_chunk(const ChunkPtr& chunk, int32_t num_partition
 Status Partitioner::send_chunk(const ChunkPtr& chunk,
                                const std::shared_ptr<std::vector<uint32_t>>& partition_row_indexes) {
     size_t num_partitions = _source->get_sources().size();
+<<<<<<< HEAD
     // If every shard is consumed before we return, dropping our `memory_entry` reference below performs the
     // last refund on this sink thread. Notify sinks after that, otherwise parked sink drivers may never be woken.
     // Declared before `memory_entry` so it runs after the entry is released.
@@ -65,6 +66,8 @@ Status Partitioner::send_chunk(const ChunkPtr& chunk,
             exchanger->notify_sink();
         }
     });
+=======
+>>>>>>> 4cefb22 ([BugFix] Fix unexpected memory overuse in local exchange (#72262))
     // Unpack const columns now (instead of inside each per-source add_chunk) so the
     // accounted memory reflects the materialized post-unpack footprint. For const
     // columns the pre-unpack memory is O(1) while the buffered, unpacked memory is

@@ -17,6 +17,10 @@
 #include <memory>
 #include <numeric>
 
+<<<<<<< HEAD
+=======
+#include "base/testutil/assert.h"
+>>>>>>> 4cefb22 ([BugFix] Fix unexpected memory overuse in local exchange (#72262))
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "column/const_column.h"
@@ -26,10 +30,15 @@
 #include "exec/pipeline/query_context.h"
 #include "gutil/casts.h"
 #include "runtime/exec_env.h"
+<<<<<<< HEAD
 #include "testutil/assert.h"
 #include "testutil/sync_point.h"
 #include "types/logical_type.h"
 #include "util/defer_op.h"
+=======
+#include "types/logical_type.h"
+#include "types/type_descriptor.h"
+>>>>>>> 4cefb22 ([BugFix] Fix unexpected memory overuse in local exchange (#72262))
 
 namespace starrocks::pipeline {
 
@@ -39,12 +48,21 @@ public:
         _exec_env = ExecEnv::GetInstance();
 
         _query_context = std::make_shared<QueryContext>();
+<<<<<<< HEAD
+=======
+        _query_context->set_query_execution_services(&_exec_env->query_execution_services());
+>>>>>>> 4cefb22 ([BugFix] Fix unexpected memory overuse in local exchange (#72262))
         _query_context->init_mem_tracker(-1, GlobalEnv::GetInstance()->process_mem_tracker());
 
         TQueryOptions query_options;
         query_options.batch_size = 4096;
         TQueryGlobals query_globals;
+<<<<<<< HEAD
         _runtime_state = std::make_shared<RuntimeState>(_fragment_id, query_options, query_globals, _exec_env);
+=======
+        _runtime_state = std::make_shared<RuntimeState>(_fragment_id, query_options, query_globals,
+                                                        &_exec_env->query_execution_services(), _exec_env);
+>>>>>>> 4cefb22 ([BugFix] Fix unexpected memory overuse in local exchange (#72262))
         _runtime_state->set_query_ctx(_query_context.get());
         _runtime_state->init_instance_mem_tracker();
 
@@ -393,6 +411,7 @@ TEST_F(LocalExchangeMemoryTest, send_after_all_sources_finished_refunds_immediat
     EXPECT_EQ(0, _memory_manager->get_memory_usage());
 }
 
+<<<<<<< HEAD
 // Records sink notifications that are issued while the local-exchange buffer is not full,
 // i.e. the ones that can actually wake an OUTPUT_FULL sink driver.
 // PipelineObserver is bound to a real driver on this branch and cannot be mocked, so hook the point where
@@ -562,4 +581,6 @@ TEST_F(LocalExchangeMemoryTest, sink_woken_when_limit_is_lowered) {
     EXPECT_GT(observer.not_full_sink_count, 0);
 }
 
+=======
+>>>>>>> 4cefb22 ([BugFix] Fix unexpected memory overuse in local exchange (#72262))
 } // namespace starrocks::pipeline

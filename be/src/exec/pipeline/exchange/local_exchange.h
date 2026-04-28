@@ -53,9 +53,13 @@ public:
         return _partition_row_indexes_start_points[partition_id];
     }
 
+<<<<<<< HEAD
     size_t partition_end_offset(size_t partition_id) const {
         return _partition_row_indexes_start_points[partition_id + 1];
     }
+=======
+    size_t partition_end_offset(size_t partition_id) { return _partition_row_indexes_start_points[partition_id + 1]; }
+>>>>>>> 4cefb22 ([BugFix] Fix unexpected memory overuse in local exchange (#72262))
 
 protected:
     LocalExchangeSourceOperatorFactory* _source;
