@@ -16,9 +16,14 @@
 
 #include <fmt/format.h>
 
+<<<<<<< HEAD
 #ifndef __APPLE__
 #include "fs/azure/fs_azblob.h"
 #endif
+=======
+#include "base/format.h"
+#include "common/config_local_io_fwd.h"
+>>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
 #include "fs/bundle_file.h"
 #include "fs/encrypt_file.h"
 #include "fs/fs_posix.h"
@@ -276,3 +281,9 @@ void FileSystem::on_file_write_close(WritableFile* file) {
 }
 
 } // namespace starrocks
+
+auto fmt::formatter<starrocks::FileSystem::OpenMode>::format(const starrocks::FileSystem::OpenMode value,
+                                                             format_context& ctx) const -> format_context::iterator {
+    return formatter<std::underlying_type_t<starrocks::FileSystem::OpenMode>>::format(
+            starrocks::enum_to_underlying_type(value), ctx);
+}

@@ -41,6 +41,11 @@
 #include <type_traits>
 #include <utility>
 
+<<<<<<< HEAD
+=======
+#include "base/format.h"
+#include "base/types/int128.h"
+>>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
 #include "column/column.h"
 #include "column/column_viewer.h"
 #include "column/const_column.h"

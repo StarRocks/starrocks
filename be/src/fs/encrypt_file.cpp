@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <fmt/format.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/pem.h>
@@ -25,7 +26,12 @@
 #include <cpuid.h>
 #endif
 
+<<<<<<< HEAD
 #include "fmt/format.h"
+=======
+#include "base/format.h"
+#include "base/utility/defer_op.h"
+>>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
 #include "fs/encrypt_file.h"
 #include "gutil/endian.h"
 #include "io/input_stream.h"

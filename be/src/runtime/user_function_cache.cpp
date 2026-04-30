@@ -41,7 +41,14 @@
 #include <utility>
 #include <vector>
 
+<<<<<<< HEAD
 #include "common/config.h"
+=======
+#include "base/concurrency/spinlock.h"
+#include "base/format.h"
+#include "base/utility/dynamic_util.h"
+#include "common/config_udf_fwd.h"
+>>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
 #include "common/status.h"
 #include "fmt/compile.h"
 #include "fs/fs.h"

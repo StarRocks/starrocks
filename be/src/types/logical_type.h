@@ -14,7 +14,13 @@
 
 #pragma once
 
+<<<<<<< HEAD
 #include <iostream>
+=======
+#include <fmt/format.h>
+
+#include <ostream>
+>>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144))
 
 #include "common/logging.h"
 #include "gen_cpp/Opcodes_types.h"
@@ -389,3 +395,8 @@ inline std::ostream& operator<<(std::ostream& os, starrocks::LogicalType type) {
     os << starrocks::logical_type_to_string(type);
     return os;
 }
+
+template <>
+struct fmt::formatter<starrocks::LogicalType> : formatter<std::string_view> {
+    auto format(starrocks::LogicalType value, format_context& ctx) const -> format_context::iterator;
+};

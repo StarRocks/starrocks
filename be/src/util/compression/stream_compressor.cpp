@@ -35,6 +35,7 @@
 #include "util/compression/stream_compressor.h"
 
 #include <bzlib.h>
+#include <fmt/compile.h>
 #include <glog/logging.h>
 #include <zlib.h>
 
@@ -42,7 +43,14 @@
 #include <memory>
 #include <optional>
 
+<<<<<<< HEAD:be/src/util/compression/stream_compressor.cpp
 #include "fmt/compile.h"
+=======
+#include "base/coding.h"
+#include "base/compression/compression_context_pool_singletons.h"
+#include "base/compression/compression_headers.h"
+#include "base/format.h"
+>>>>>>> e6401c5 ([Refactor] Introduce custom fmt formatters as preparation for fmt version bump (#72144)):be/src/base/compression/stream_compressor.cpp
 #include "gutil/strings/substitute.h"
 #include "util/coding.h"
 #include "util/compression/compression_context_pool_singletons.h"
@@ -396,7 +404,7 @@ StatusOr<std::unique_ptr<StreamCompressor>> StreamCompressor::create_compressor(
         compressor = std::make_unique<ZstdStreamCompressor>();
         break;
     default:
-        return Status::InternalError(fmt::format("Unknown compress type: {}", static_cast<int>(type)));
+        return Status::InternalError(fmt::format("Unknown compress type: {}", type));
     }
 
     RETURN_IF_ERROR(compressor->init());
