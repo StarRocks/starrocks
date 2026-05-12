@@ -406,7 +406,15 @@ public class QueryTransformer {
                 if (rewriteOperator.isSkewed()) {
                     windowOperator.setSkewed();
                 }
+<<<<<<< HEAD
                 windowOperator.addFunction(analyticExpr, rewriteOperator);
+=======
+                if (rewriteOperator.getSkewColumn() != null) {
+                    windowOperator.setSkewColumn(rewriteOperator.getSkewColumn());
+                    windowOperator.setSkewValues(rewriteOperator.getSkewValues());
+                }
+                windowOperator.addFunction(analyticExpr);
+>>>>>>> d948b8c ([Enhancement] Support explicit skew hint for window functions (backport #68739) (#69601))
             } else {
                 windowOperators.add(rewriteOperator);
             }
