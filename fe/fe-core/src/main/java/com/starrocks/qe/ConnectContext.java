@@ -414,6 +414,10 @@ public class ConnectContext {
         return skipDictionaryStateCheck;
     }
 
+    // When true, EXPLAIN rendering substitutes column references with mock names
+    // (e.g. `mock_col_<id>`). Set transiently around explain output generation.
+    private boolean explainMockColumnNames = false;
+
     public void setTxnId(long txnId) {
         this.txnId = txnId;
     }
@@ -1203,6 +1207,14 @@ public class ConnectContext {
 
     public void setExplainForProfile(boolean explainForProfile) {
         this.explainForProfile = explainForProfile;
+    }
+
+    public boolean isExplainMockColumnNames() {
+        return explainMockColumnNames;
+    }
+
+    public void setExplainMockColumnNames(boolean explainMockColumnNames) {
+        this.explainMockColumnNames = explainMockColumnNames;
     }
 
     public TWorkGroup getResourceGroup() {
