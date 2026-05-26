@@ -174,6 +174,7 @@ public class ThreadPoolManager {
                 new BlockedPolicy(poolName, 60), poolName, needRegisterMetric);
     }
 
+<<<<<<< HEAD
     public static ThreadPoolExecutor newDaemonFixedThreadPoolWithAbortPolicy(
             int numThread, int queueSize, String poolName, boolean needRegisterMetric) {
         return newDaemonThreadPool(numThread, numThread, KEEP_ALIVE_TIME, TimeUnit.SECONDS,
@@ -181,6 +182,8 @@ public class ThreadPoolManager {
                 new FastAbortPolicy(), poolName, needRegisterMetric);
     }
 
+=======
+>>>>>>> 6b9b9d8 ([Enhancement] Use observable thread pool for `statsCacheRefresherExecutor` (#73724))
     public static ThreadPoolExecutor newDaemonFixedThreadPoolWithUnboundedQueue(int numThread, String poolName,
                                                                                 boolean needRegisterMetric) {
         return newDaemonThreadPool(numThread, numThread, KEEP_ALIVE_TIME, TimeUnit.SECONDS,
