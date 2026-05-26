@@ -57,8 +57,11 @@ import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
+<<<<<<< HEAD
 import static com.starrocks.metric.MetricRepo.SYNC_STATS_LOAD_BUDGET_EXHAUSTED_TOTAL;
 
+=======
+>>>>>>> 6b9b9d8 ([Enhancement] Use observable thread pool for `statsCacheRefresherExecutor` (#73724))
 public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable {
     private static final Logger LOG = LogManager.getLogger(CachedStatisticStorage.class);
 
@@ -351,7 +354,13 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
         try {
             CompletableFuture<Optional<ColumnStatistic>> result =
                     columnStatistics.get(new ColumnStatsCacheKey(table.getId(), column));
+<<<<<<< HEAD
             waitForStatsFutureIfWaitEnabled(result, () -> "tableId: %s, column: %s".formatted(table.getId(), column));
+=======
+            if (Config.enable_sync_statistics_load) {
+                result.get();
+            }
+>>>>>>> 6b9b9d8 ([Enhancement] Use observable thread pool for `statsCacheRefresherExecutor` (#73724))
             if (result.isDone()) {
                 Optional<ColumnStatistic> realResult;
                 realResult = result.get();
@@ -787,10 +796,13 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
             cacheBuilder.refreshAfterWrite(Config.statistic_update_interval_sec, TimeUnit.SECONDS);
         }
 
+<<<<<<< HEAD
         if (Config.enable_statistic_cache_metrics) {
             cacheBuilder.recordStats();
         }
 
+=======
+>>>>>>> 6b9b9d8 ([Enhancement] Use observable thread pool for `statsCacheRefresherExecutor` (#73724))
         return cacheBuilder.buildAsync(cacheLoader);
     }
 
