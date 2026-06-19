@@ -93,7 +93,18 @@ public abstract class DeltaLakeMetastore implements IDeltaLakeMetastore {
                 .weigher((key, value) -> weighCheckpointEntry((Pair<DeltaLakeFileStatus, StructType>) key,
                         (List<ColumnarBatch>) value))
                 .maximumWeight(checkpointCacheSize)
+<<<<<<< HEAD
                 .build();
+=======
+                .build(new CacheLoader<>() {
+                    @NotNull
+                    @Override
+                    public List<ColumnarBatch> load(@NotNull Pair<DeltaLakeFileStatus, StructType> pair) {
+                        return DeltaLakeParquetHandler.readParquetFile(pair.first.getPath(), pair.first.getSize(),
+                                pair.first.getModificationTime(), pair.second, hdfsConfiguration);
+                    }
+                });
+>>>>>>> 9476d44 ([Enhancement] Bump delta kernel version to 4.2 (#74384))
 
         this.jsonCache = CacheBuilder.newBuilder()
                 .expireAfterWrite(properties.getDeltaLakeJsonMetaCacheTtlSec(), TimeUnit.SECONDS)
@@ -185,7 +196,7 @@ public abstract class DeltaLakeMetastore implements IDeltaLakeMetastore {
         DeltaLakeEngine deltaEngine = (DeltaLakeEngine) deltaLakeTable.getDeltaEngine();
         List<String> partitionColumnNames = deltaLakeTable.getPartitionColumnNames();
 
-        ScanBuilder scanBuilder = deltaLakeTable.getDeltaSnapshot().getScanBuilder(deltaEngine);
+        ScanBuilder scanBuilder = deltaLakeTable.getDeltaSnapshot().getScanBuilder();
         Scan scan = scanBuilder.build();
         try (FileSystemAccess access = deltaEngine.acquireFileSystemAccess();
                 CloseableIterator<FilteredColumnarBatch> scanFilesAsBatches = scan.getScanFiles(deltaEngine)) {

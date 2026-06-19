@@ -21,6 +21,7 @@ import com.starrocks.connector.hadoop.HadoopExt;
 import com.starrocks.connector.hadoop.HadoopExt.FileSystemAccess;
 import io.delta.kernel.data.ColumnarBatch;
 import io.delta.kernel.defaults.engine.DefaultEngine;
+import io.delta.kernel.defaults.engine.hadoopio.HadoopFileIO;
 import io.delta.kernel.engine.JsonHandler;
 import io.delta.kernel.engine.ParquetHandler;
 import io.delta.kernel.types.StructType;
@@ -41,9 +42,15 @@ public class DeltaLakeEngine extends DefaultEngine {
     private final Cache<DeltaLakeFileStatus, List<JsonNode>> jsonCache;
 
     protected DeltaLakeEngine(Configuration hadoopConf, DeltaLakeCatalogProperties properties,
+<<<<<<< HEAD
                               Cache<Pair<DeltaLakeFileStatus, StructType>, List<ColumnarBatch>> checkpointCache,
                               Cache<DeltaLakeFileStatus, List<JsonNode>> jsonCache) {
         super(hadoopConf);
+=======
+                              LoadingCache<Pair<DeltaLakeFileStatus, StructType>, List<ColumnarBatch>> checkpointCache,
+                              LoadingCache<DeltaLakeFileStatus, List<JsonNode>> jsonCache) {
+        super(new HadoopFileIO(hadoopConf));
+>>>>>>> 9476d44 ([Enhancement] Bump delta kernel version to 4.2 (#74384))
         this.hadoopConf = hadoopConf;
         this.properties = properties;
         this.checkpointCache = checkpointCache;
