@@ -2603,10 +2603,13 @@ public class Config extends ConfigBase {
             "(when `enable_sync_statistics_load` is enabled)")
     public static int sync_statistics_load_timeout_ms = 5000;
 
+<<<<<<< HEAD
     @ConfField(mutable = true, comment = "Total timeout budget per query to synchronously wait for stats " +
             "(when `enable_sync_statistics_load` is enabled). A negative value uses `sync_statistics_load_timeout_ms`.")
     public static int sync_statistics_load_per_query_budget_ms = -1;
 
+=======
+>>>>>>> 3f34b33 ([Enhancement] Add timeout configuration for sync statistics load (#73902))
     /**
      * default bucket size of histogram statistics
      */
