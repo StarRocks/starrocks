@@ -142,7 +142,11 @@ public class HistogramStatisticsTest {
 
     @Test
     public void testColumnToConstantExcludesNullFraction() {
+<<<<<<< HEAD
         ColumnRefOperator columnRefOperator = new ColumnRefOperator(0, Type.BIGINT, "v1", true);
+=======
+        ColumnRefOperator columnRefOperator = new ColumnRefOperator(0, IntegerType.BIGINT, "v1", true);
+>>>>>>> 344230f ([Enhancement] Exclude null fractions in row count estimation for predicates  <, > and != in column to constant comparison cases (#74960))
 
         List<Bucket> bucketList = new ArrayList<>();
         bucketList.add(new Bucket(1D, 10D, 100L, 20L));
@@ -585,7 +589,11 @@ public class HistogramStatisticsTest {
         Map<String, Long> mcv = Maps.newHashMap();
         mcv.put("10", 236L);
         Histogram histogram = new Histogram(new ArrayList<>(), mcv);
+<<<<<<< HEAD
         ColumnRefOperator columnRefOperator = new ColumnRefOperator(0, Type.BIGINT, "v1", true);
+=======
+        ColumnRefOperator columnRefOperator = new ColumnRefOperator(0, IntegerType.BIGINT, "v1", true);
+>>>>>>> 344230f ([Enhancement] Exclude null fractions in row count estimation for predicates  <, > and != in column to constant comparison cases (#74960))
         ColumnStatistic columnStatistic = new ColumnStatistic(1, 1000, 0.2, 8, 62,
                 histogram, ColumnStatistic.StatisticType.ESTIMATE);
 
