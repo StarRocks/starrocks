@@ -86,10 +86,46 @@ public class CustomAccessControlExtension implements StarRocksExtension {
                 connectorContext -> new CustomAccessController(connectorContext));
     }
 }
+
+class CustomAccessController extends ExternalAccessController {
+    CustomAccessController(ConnectorContext context) {
+    }
+}
 ```
 
-Set `catalog.access.control` to `extension` when creating the external catalog. The factory must return a non-null
-`AccessController`; otherwise, catalog initialization fails.
+Install the same static extension on every FE before setting `catalog.access.control` to `extension`.
+When a follower FE replays `ALTER CATALOG` for a catalog it has already initialized, it calls the factory
+to replace the access controller using the updated catalog properties.
+
+Catalog initialization fails if the extension has not registered an `AccessControllerFactory` or if the factory
+returns `null`.
+
+#### Select a controller from catalog properties
+
+A static extension registers one factory capability per FE. To select a controller for each catalog, use a custom
+catalog property. The factory receives the complete property map through `ConnectorContext`.
+
+```sql
+CREATE EXTERNAL CATALOG external_catalog
+PROPERTIES (
+    "type" = "iceberg",
+    "iceberg.catalog.type" = "hive",
+    "hive.metastore.uris" = "thrift://metastore.example.com:9083",
+    "catalog.access.control" = "extension",
+    "extension.access.control.type" = "example-a"
+);
+```
+
+```java
+ctx.register(AccessControllerFactory.class, connectorContext -> {
+    String type = connectorContext.getProperties().get("extension.access.control.type");
+    return switch (type) {
+        case "example-a" -> new ExampleAAccessController(connectorContext);
+        case "example-b" -> new ExampleBAccessController(connectorContext);
+        default -> throw new IllegalArgumentException("Unknown extension access-control type: " + type);
+    };
+});
+```
 
 ### Logs
 

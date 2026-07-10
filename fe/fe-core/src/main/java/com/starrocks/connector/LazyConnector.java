@@ -49,12 +49,20 @@ public class LazyConnector implements Connector {
     public void initIfNeeded() {
         synchronized (this) {
             if (delegate == null) {
+                Connector connector = null;
                 try {
                     // Connector first: if it rejects the properties, ALTER CATALOG fails with the old controller intact.
-                    Connector connector = ConnectorFactory.createRealConnector(context);
+                    connector = ConnectorFactory.createRealConnector(context);
                     installAccessControl();
                     delegate = connector;
                 } catch (Exception e) {
+                    if (connector != null) {
+                        try {
+                            connector.shutdown();
+                        } catch (Exception shutdownFailure) {
+                            e.addSuppressed(shutdownFailure);
+                        }
+                    }
                     LOG.error("Failed to init connector [type: {}, name: {}]",
                             context.getType(), context.getCatalogName(), e);
                     throw new StarRocksConnectorException("Failed to init connector [type: %s, name: %s]. msg: %s",
@@ -77,6 +85,12 @@ public class LazyConnector implements Connector {
                 Authorizer.getInstance()
                         .setAccessControl(context.getCatalogName(), new AllowAllAccessController());
             } else if (accessControl.equals("extension")) {
+                if (!ExtensionManager.hasComponent(AccessControllerFactory.class)) {
+                    throw new StarRocksConnectorException(
+                            "No AccessControllerFactory is registered for catalog %s. "
+                                    + "Load a static FE extension that registers one.",
+                            context.getCatalogName());
+                }
                 AccessControllerFactory factory =
                         ExtensionManager.getComponent(AccessControllerFactory.class);
                 AccessController controller = Objects.requireNonNull(

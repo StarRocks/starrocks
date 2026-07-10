@@ -86,10 +86,45 @@ public class CustomAccessControlExtension implements StarRocksExtension {
                 connectorContext -> new CustomAccessController(connectorContext));
     }
 }
+
+class CustomAccessController extends ExternalAccessController {
+    CustomAccessController(ConnectorContext context) {
+    }
+}
 ```
 
-创建外部 Catalog 时，将 `catalog.access.control` 设置为 `extension`。工厂必须返回非空的
-`AccessController`，否则 Catalog 初始化失败。
+将 `catalog.access.control` 设置为 `extension` 之前，必须在所有 FE 节点上安装相同的静态扩展。
+如果 Follower FE 已初始化该 Catalog，则在回放 `ALTER CATALOG` 时会调用工厂，
+根据更新后的 Catalog 属性重新创建并替换访问控制器。
+
+如果扩展未注册 `AccessControllerFactory` 或工厂返回 `null`，则 Catalog 初始化失败。
+
+#### 根据 Catalog 属性选择控制器
+
+静态扩展会为每个 FE 注册一个工厂能力。要为每个 Catalog 选择控制器，请使用自定义 Catalog 属性。
+工厂通过 `ConnectorContext` 接收完整的属性映射。
+
+```sql
+CREATE EXTERNAL CATALOG external_catalog
+PROPERTIES (
+    "type" = "iceberg",
+    "iceberg.catalog.type" = "hive",
+    "hive.metastore.uris" = "thrift://metastore.example.com:9083",
+    "catalog.access.control" = "extension",
+    "extension.access.control.type" = "example-a"
+);
+```
+
+```java
+ctx.register(AccessControllerFactory.class, connectorContext -> {
+    String type = connectorContext.getProperties().get("extension.access.control.type");
+    return switch (type) {
+        case "example-a" -> new ExampleAAccessController(connectorContext);
+        case "example-b" -> new ExampleBAccessController(connectorContext);
+        default -> throw new IllegalArgumentException("Unknown extension access-control type: " + type);
+    };
+});
+```
 
 ### 日志
 
