@@ -1074,7 +1074,11 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                     "    UNPARTITIONED\n" +
                     "\n" +
                     "  27:Project\n" +
+<<<<<<< HEAD
                     "  |  <slot 603> : array_contains(DictDecode(626: array_agg, [<place-holder>]), 'asdfasdfasdf')\n" +
+=======
+                    "  |  <slot 603> : array_contains(625: array_agg, dict_encode('asdfasdfasdf', 625))\n" +
+>>>>>>> 8b9fc20 ([Enhancement] Dictification for Array Functions with constant parameters (forntend changes) (#76135))
                     "  |  \n" +
                     "  26:AGGREGATE (merge finalize)\n" +
                     "  |  output: array_agg(626: array_agg)\n" +
