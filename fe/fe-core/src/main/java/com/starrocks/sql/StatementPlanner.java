@@ -127,6 +127,12 @@ public class StatementPlanner {
         // 1. For all queries, we need db lock when analyze phase
         try (var guard = session.bindScope();
                 var ignoredBudget = StatisticsLoadBudget.openScope(session)) {
+<<<<<<< HEAD
+=======
+            SPMPlanner spmPlanner = new SPMPlanner(session);
+            stmt = spmPlanner.plan(stmt);
+
+>>>>>>> e480be6 ([Enhancement] Add per query timeout budget for sync statistics (#76611))
             plannerMetaLocker = new PlannerMetaLocker(session, stmt);
             // Analyze
             analyzeStatement(stmt, session, plannerMetaLocker);
