@@ -81,6 +81,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：単一プロセスプロファイル収集の期間 (秒単位)。`proc_profile_cpu_enable` または `proc_profile_mem_enable` が `true` に設定されている場合、AsyncProfiler が起動し、コレクタースレッドはこの期間だけスリープし、その後プロファイラーが停止してプロファイルが書き込まれます。値が大きいほどサンプルカバレッジとファイルサイズは増加しますが、プロファイラーの実行時間が長くなり、その後の収集が遅れます。値が小さいほどオーバーヘッドは減少しますが、不十分なサンプルが生成される可能性があります。`proc_profile_file_retained_days` や `proc_profile_file_retained_size_bytes` などの保持設定とこの値が一致していることを確認してください。
 - 導入時期：v3.2.12
 
+<<<<<<< HEAD:docs/ja/administration/configuration/FE_parameters/stats_storage.md
 
 ### `enable_dict_thrash_guard`
 
@@ -128,6 +129,16 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：min/max 統計を収集できるテーブルの最大 tablet 数です。min/max 統計を収集する `[_META_]` MetaScan は常にテーブル全体を読むため、その計画（tablet の位置取得、スキャン範囲の構築）と実行のコストは tablet 数に応じて増加します。tablet 数がこの値を超えるテーブルでは min/max 統計は収集されず、それに依存する最適化（`min()`/`max()` の定数畳み込み、圧縮 group-by キー）はそのテーブルではスキップされます。テーブルの現在のデータバージョンに対してキャッシュ済みの値は引き続き使用されます。スキップはキャッシュされないため、制限を引き上げるか無効にすると、`min_max_stats_collect_interval_sec` が許可する次回の収集から反映されます。最適化のみに影響し、正しさには影響しません。`0` または負の値に設定すると制限を無効にします。
 - 導入時期：v4.0.17, v4.1.7
 
+=======
+### `low_cardinality_dict_cache_max_bytes`
+
+- デフォルト：1073741824
+- タイプ：Long
+- 単位：バイト
+- 変更可能：Yes
+- 説明：低基数グローバル辞書キャッシュ（`CacheDictManager`）の最大合計サイズ（バイト単位）。このキャッシュはエントリ数ではなくキャッシュされた辞書の合計バイトサイズで上限が設定されるため、メモリ使用量が直接制限されます（各辞書は最大約 1 MB）。上限に達すると、価値の低い辞書が退避され、影響を受ける列は再収集されるまで非辞書クエリプランにフォールバックします。変更は 1 回の設定リフレッシュサイクル内でライブキャッシュに適用されます。現在追跡されているサイズは `low_cardinality_dict_cache_bytes` メトリクスとしてエクスポートされます。
+- 導入時期：v4.1.0
+>>>>>>> 6eb3c77 ([Enhancement] Bound global dict cache by total bytes size, instead of number of elements. (#76070)):docs/ja/administration/management/FE_parameters/stats_storage.md
 ### `enable_external_predicate_columns_collection`
 
 - デフォルト：true

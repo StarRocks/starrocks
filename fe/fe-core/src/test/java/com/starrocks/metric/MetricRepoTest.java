@@ -700,6 +700,7 @@ public class MetricRepoTest extends PlanTestBase {
     }
 
     @Test
+<<<<<<< HEAD
     public void testIcebergCompactionFailReasonNormalization() {
         // normalizeStatus should cap to known values
         Assertions.assertEquals("success", ConnectorMetricsMgr.normalizeStatus("SUCCESS"));
@@ -716,5 +717,23 @@ public class MetricRepoTest extends PlanTestBase {
         Assertions.assertEquals("oom", ConnectorMetricsMgr.classifyFailReason(new OutOfMemoryError()));
         Assertions.assertEquals("access_denied", ConnectorMetricsMgr.classifyFailReason("permission denied by s3"));
         Assertions.assertEquals("unknown", ConnectorMetricsMgr.classifyFailReason("something else"));
+=======
+    public void testDictCacheMemoryMetric() {
+        // The gauge must be registered and expose a non-negative byte value on read.
+        Assertions.assertNotNull(MetricRepo.GAUGE_LOW_CARDINALITY_DICT_CACHE_BYTES);
+        Long value = MetricRepo.GAUGE_LOW_CARDINALITY_DICT_CACHE_BYTES.getValue();
+        Assertions.assertNotNull(value);
+        Assertions.assertTrue(value >= 0L, "dict cache memory must be non-negative, got " + value);
+
+        PrometheusMetricVisitor visitor = new PrometheusMetricVisitor("ut");
+        MetricsAction.RequestParams params = new MetricsAction.RequestParams(true, true, true, true, true);
+        MetricRepo.getMetric(visitor, params);
+        String output = visitor.build();
+
+        Assertions.assertTrue(output.contains("ut_low_cardinality_dict_cache_bytes"),
+                "low_cardinality_dict_cache_bytes should be exposed");
+        Assertions.assertTrue(output.contains("# TYPE ut_low_cardinality_dict_cache_bytes gauge"),
+                "low_cardinality_dict_cache_bytes should be declared as a gauge");
+>>>>>>> 6eb3c77 ([Enhancement] Bound global dict cache by total bytes size, instead of number of elements. (#76070))
     }
 }

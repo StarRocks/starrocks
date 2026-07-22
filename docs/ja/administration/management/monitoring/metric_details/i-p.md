@@ -372,6 +372,12 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 ## `local_column_pool_bytes (Deprecated)`
 
+## `low_cardinality_dict_cache_bytes`
+
+- 単位: バイト
+- タイプ: Gauge
+- 説明: この FE 上の低基数グローバル辞書キャッシュ（`CacheDictManager`）にキャッシュされている辞書データの合計バイト数。キャッシュによって正確に追跡され（サンプリングではありません）、シリアライズされた辞書データを数え、実際のヒープ使用量の下限となります。このキャッシュは `low_cardinality_dict_cache_max_bytes` 設定によってこのサイズで上限が設定されます。
+
 ## `max_disk_io_util_percent`
 
 - 単位: -
