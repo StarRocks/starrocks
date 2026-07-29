@@ -43,9 +43,16 @@ public:
 
 private:
     template <class ContextFactory, class SinkFactory, class SourceFactory>
+<<<<<<< HEAD
     std::vector<std::shared_ptr<pipeline::OperatorFactory>> _decompose_to_pipeline(
             pipeline::PipelineBuilderContext* context, bool is_partition_topn, bool is_partition_skewed,
             bool is_merging, bool enable_parallel_merge, bool is_per_pipeline);
+=======
+    StatusOr<pipeline::OpFactories> _decompose_to_pipeline(pipeline::PipelineBuilderContext* context,
+                                                           bool is_partition_topn, bool analytic_need_merge,
+                                                           bool is_merging, bool enable_parallel_merge,
+                                                           bool is_per_pipeline);
+>>>>>>> 1dd025c ([Refactor] Rename TSortNode.analytic_partition_skewed to analytic_need_merge (#76899))
 
     Status _consume_chunks(RuntimeState* state, ExecNode* child);
     const TPlanNode& _tnode;
