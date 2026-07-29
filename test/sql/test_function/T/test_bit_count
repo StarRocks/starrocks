@@ -1,0 +1,51 @@
+-- name: test_bit_count
+-- description: bit_count(x) returns the number of bits set in the two's complement
+--              representation of an integer. Because the count is taken over the two's
+--              complement, a negative value also counts its sign bits, so the result
+--              depends on the width of the argument type.
+
+select bit_count(0);
+
+select bit_count(3);
+
+select bit_count(255);
+
+-- the count is width-dependent for negative values
+select bit_count(cast(-1 as tinyint));
+
+select bit_count(cast(-1 as smallint));
+
+select bit_count(cast(-1 as int));
+
+select bit_count(cast(-1 as bigint));
+
+select bit_count(cast(-1 as largeint));
+
+select bit_count(cast(127 as tinyint));
+
+select bit_count(cast(-128 as tinyint));
+
+select bit_count(9223372036854775807);
+
+-- BOOLEAN reaches the TINYINT overload through the usual implicit cast
+select bit_count(true);
+
+select bit_count(false);
+
+select bit_count(null);
+
+CREATE DATABASE test_bit_count_${uuid0};
+USE test_bit_count_${uuid0};
+
+CREATE TABLE t_mask (k INT, v BIGINT) DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t_mask VALUES (1, 0), (2, 7), (3, -1), (4, NULL);
+
+select k, bit_count(v) from t_mask order by k;
+
+select sum(bit_count(v)) from t_mask;
+
+-- exercised as a predicate so it also goes through the non-constant column path
+select k from t_mask where bit_count(v) > 2 order by k;
+
+DROP DATABASE test_bit_count_${uuid0};
