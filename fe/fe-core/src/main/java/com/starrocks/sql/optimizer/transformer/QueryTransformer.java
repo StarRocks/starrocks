@@ -410,7 +410,14 @@ public class QueryTransformer {
                     windowOperator.setSkewColumn(rewriteOperator.getSkewColumn());
                     windowOperator.setSkewValues(rewriteOperator.getSkewValues());
                 }
+<<<<<<< HEAD
                 windowOperator.addFunction(analyticExpr, rewriteOperator);
+=======
+                if (rewriteOperator.isForceMergeSort()) {
+                    windowOperator.setForceMergeSort();
+                }
+                windowOperator.addFunction(analyticExpr);
+>>>>>>> 30772bd ([Enhancement] Add [merge_sort] window hint (#76903))
             } else {
                 windowOperators.add(rewriteOperator);
             }
