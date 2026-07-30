@@ -14,7 +14,12 @@
 
 package com.starrocks.sql.plan;
 
+<<<<<<< HEAD
 import com.starrocks.catalog.LocalTablet;
+=======
+import com.google.gson.GsonBuilder;
+import com.starrocks.catalog.ColumnId;
+>>>>>>> 6ad64ce ([Enhancement] Capture and replay column min/max stats in query dump (#77002))
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
@@ -27,12 +32,17 @@ import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
+<<<<<<< HEAD
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.rule.transformation.RewriteSimpleAggToMetaScanRule;
+=======
+import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
+import com.starrocks.sql.optimizer.dump.QueryDumpSerializer;
+>>>>>>> 6ad64ce ([Enhancement] Capture and replay column min/max stats in query dump (#77002))
 import com.starrocks.sql.optimizer.statistics.ColumnMinMaxMgr;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
 import com.starrocks.sql.optimizer.statistics.StatsVersion;
@@ -88,6 +98,33 @@ public class AggregateMetaTest extends PlanTestBase {
                 "  1:AGGREGATE (update finalize)\n" +
                 "  |  output: max(2: v2)\n" +
                 "  |  group by:");
+    }
+
+    @Test
+    public void testCaptureColumnMinMaxIntoQueryDump() throws Exception {
+        OlapTable t0 = (OlapTable) starRocksAssert.getTable("test", "t0");
+        // Seed the real replay path (no BE) so the meta-scan rule accepts the min/max and the capture hook fires;
+        // this also exercises the ColumnMinMaxMgr.getStats replay short-circuit.
+        ColumnMinMaxMgr.replayPut(t0.getId(), ColumnId.create("v2"), new IMinMaxStatsMgr.ColumnMinMax("1", "200"));
+        ColumnMinMaxMgr.replayPut(t0.getId(), ColumnId.create("v3"), new IMinMaxStatsMgr.ColumnMinMax("1", "200"));
+        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
+        connectContext.getSessionVariable().setEnableQueryDump(true);
+        try {
+            getFragmentPlan("SELECT MAX(v2), MIN(v3) FROM t0");
+            QueryDumpInfo dumpInfo = (QueryDumpInfo) connectContext.getDumpInfo();
+            Assertions.assertTrue(dumpInfo.getTableColumnMinMaxMap().values().stream()
+                            .anyMatch(m -> m.containsKey("v2") && m.containsKey("v3")),
+                    "meta-scan rewrite should capture v2/v3 min/max into the dump");
+            String json = new GsonBuilder()
+                    .registerTypeAdapter(QueryDumpInfo.class, new QueryDumpSerializer())
+                    .create().toJson(dumpInfo, QueryDumpInfo.class);
+            Assertions.assertTrue(json.contains("column_min_max") && json.contains("200"),
+                    "serialized dump should carry a column_min_max section, json:\n" + json);
+        } finally {
+            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(false);
+            connectContext.getSessionVariable().setEnableQueryDump(false);
+            ColumnMinMaxMgr.clearReplayMinMax();
+        }
     }
 
     @Test

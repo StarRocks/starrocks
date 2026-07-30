@@ -21,10 +21,12 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Maps;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.OlapTable;
@@ -78,6 +80,12 @@ public class ColumnMinMaxMgr implements IMinMaxStatsMgr, MemoryTrackable {
 
     private static final ColumnMinMaxMgr INSTANCE = new ColumnMinMaxMgr();
 
+    // Dump-seeded min/max for query-dump replay. Empty outside ReplayFromDump, so the isEmpty() guards below make
+    // this a no-op in production. Seeded entries are authoritative and deliberately ignore the version gate (the
+    // recreated replay table has a fresh, larger version that would otherwise be rejected).
+    @VisibleForTesting
+    private static final Map<ColumnIdentifier, ColumnMinMax> REPLAY_MINMAX = Maps.newConcurrentMap();
+
     private final AsyncLoadingCache<ColumnIdentifier, Optional<CacheValue>> cache = Caffeine.newBuilder()
             .maximumSize(Config.statistic_dict_columns)
             .executor(ThreadPoolManager.getStatsCacheThread())
@@ -94,8 +102,19 @@ public class ColumnMinMaxMgr implements IMinMaxStatsMgr, MemoryTrackable {
         return INSTANCE;
     }
 
+    @VisibleForTesting
+    public static void replayPut(long tableId, ColumnId columnName, ColumnMinMax minMax) {
+        REPLAY_MINMAX.put(new ColumnIdentifier(tableId, columnName), minMax);
+    }
+
+    @VisibleForTesting
+    public static void clearReplayMinMax() {
+        REPLAY_MINMAX.clear();
+    }
+
     @Override
     public Optional<ColumnMinMax> getStats(ColumnIdentifier identifier, StatsVersion version) {
+<<<<<<< HEAD
         // Peek without triggering a load, so re-collection is gated by the throttle below. A stale entry
         // (data version moved past it) is dropped and never served -- serving it would fold min()/max()
         // to a value that no longer exists -- so throttling only ever costs the optimization (the caller
@@ -108,6 +127,16 @@ public class ColumnMinMaxMgr implements IMinMaxStatsMgr, MemoryTrackable {
             needCollect = false;
         } else {
             needCollect = false;
+=======
+        if (!REPLAY_MINMAX.isEmpty()) {
+            ColumnMinMax replay = REPLAY_MINMAX.get(identifier);
+            if (replay != null) {
+                return Optional.of(replay);
+            }
+        }
+        CompletableFuture<Optional<CacheValue>> future = cache.get(identifier);
+        if (future.isDone()) {
+>>>>>>> 6ad64ce ([Enhancement] Capture and replay column min/max stats in query dump (#77002))
             try {
                 Optional<CacheValue> cacheValue = future.get();
                 if (cacheValue == null) {
@@ -140,6 +169,7 @@ public class ColumnMinMaxMgr implements IMinMaxStatsMgr, MemoryTrackable {
         return Optional.empty();
     }
 
+<<<<<<< HEAD
     // The number of tablets the [_META_] scan of genMinMaxSql reads: the latest base index of every
     // physical partition (see MetaScanNode#computeRangeLocations). Walks all partitions, so only call it when
     // a collection is about to run.
@@ -173,6 +203,16 @@ public class ColumnMinMaxMgr implements IMinMaxStatsMgr, MemoryTrackable {
     // it lets them observe the result of the load getStats() started.
     @VisibleForTesting
     Optional<ColumnMinMax> getStatsSync(ColumnIdentifier identifier, StatsVersion version) {
+=======
+    @Override
+    public Optional<ColumnMinMax> getStatsSync(ColumnIdentifier identifier, StatsVersion version) {
+        if (!REPLAY_MINMAX.isEmpty()) {
+            ColumnMinMax replay = REPLAY_MINMAX.get(identifier);
+            if (replay != null) {
+                return Optional.of(replay);
+            }
+        }
+>>>>>>> 6ad64ce ([Enhancement] Capture and replay column min/max stats in query dump (#77002))
         try {
             CompletableFuture<Optional<CacheValue>> future = cache.get(identifier);
             Optional<CacheValue> cacheValue = future.get();
