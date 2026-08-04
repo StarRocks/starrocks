@@ -86,7 +86,10 @@ The purpose of `fe.profile.log` is to record detailed query execution informatio
 - `profile_log_roll_num`: Controls the number of retained profile log files to prevent unlimited growth and excessive disk usage. Default is 5
 - `profile_log_roll_interval`: Specifies the rotation frequency. Default is DAY, meaning daily rotation. When rotation conditions are met, the latest 5 files are retained, and older files are deleted
 - `profile_log_delete_age`: Controls how long old files are kept before deletion. Default is 1 day
+<<<<<<< HEAD
 - `profile_log_latency_threshold_ms`: Minimum query latency (in milliseconds) for a profile to be written the log. Default is 0, meaning all profiles are logged.
+=======
+>>>>>>> 8fc3acd ([Enhancement] Add configurable rollover file index and delete count for FE logs (#76760))
 - `profile_log_roll_file_index`: Rollover file index strategy (`min`, `max`, or `nomax`). Default is `min`
 - `profile_log_delete_count`: Hard cap on the number of retained rolled files, enforced by the Delete action. Default is `-1` (disabled).
 
