@@ -19,6 +19,7 @@
 #endif
 
 #include <algorithm>
+#include <cstdint>
 #include <utility>
 
 #include "agent/agent_server.h"
@@ -79,6 +80,14 @@ DECLARE_bool(socket_keepalive);
 DECLARE_int32(max_connection_pool_size);
 
 } // namespace brpc
+
+namespace bthread {
+
+// Defined by bRPC in timer_thread.cpp.
+DECLARE_uint32(brpc_timer_heap_sweep_min_size);
+DECLARE_uint32(brpc_timer_max_wakeup_interval_ms);
+
+} // namespace bthread
 
 namespace starrocks {
 
@@ -163,6 +172,16 @@ extern void shutdown_tracer();
 
 void start_be(const std::vector<StorePath>& paths, bool as_cn) {
     std::string process_name = as_cn ? "CN" : "BE";
+
+    if (config::brpc_timer_heap_sweep_min_size <= 0) {
+        LOG(FATAL) << "brpc_timer_heap_sweep_min_size must be greater than 0";
+    }
+    if (config::brpc_timer_max_wakeup_interval_ms < 0) {
+        LOG(FATAL) << "brpc_timer_max_wakeup_interval_ms must be greater than or equal to 0";
+    }
+    // Set these process-wide gflags before Daemon or PlatformEnv can start a TimerThread.
+    bthread::FLAGS_brpc_timer_heap_sweep_min_size = static_cast<uint32_t>(config::brpc_timer_heap_sweep_min_size);
+    bthread::FLAGS_brpc_timer_max_wakeup_interval_ms = static_cast<uint32_t>(config::brpc_timer_max_wakeup_interval_ms);
 
     // A failed start step leaves through exit_on_start_failure() (or EXIT_START_IF_ERROR), never exit(): once the
     // caches are up, exit() aborts in a static destructor instead of exiting with the error code.

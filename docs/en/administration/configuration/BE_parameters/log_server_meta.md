@@ -353,6 +353,24 @@ This topic introduces the following types of BE configurations:
 - Description: The maximum number of bRPC connections to a remote BE that one exchange channel sends its RPCs on when `brpc_stub_selection_policy` is `least_loaded` and takes effect. A channel sends on an idle connection of its own first, takes another connection to the remote BE only while all of its own are busy, and once it uses this many, sends on the least-loaded one of its own. This keeps a large exchange on a few connections, so that the other connections stay available for small queries. `0` means no limit: each RPC is sent on the least-loaded connection to the remote BE, which spreads a large exchange over all connections. A change applies to queries that start after it.
 - Introduced in: -
 
+### brpc_timer_heap_sweep_min_size
+
+- Default: 4096
+- Type: Int
+- Unit: -
+- Is mutable: No
+- Description: The minimum number of tasks in bRPC `TimerThread`'s internal heap that makes the heap eligible for a sweep of unscheduled tasks. The valid range is `[1, 2147483647]`. To amortize the scan cost, bRPC also waits until the heap reaches roughly twice its current sweep baseline. The baseline is reset after a sweep and follows the heap down as tasks run. A sweep returns task slots to the bRPC pool for reuse, which can limit further memory growth but does not guarantee a reduction in process RSS. Larger values reduce sweep frequency but can retain more transient memory.
+- Introduced in: -
+
+### brpc_timer_max_wakeup_interval_ms
+
+- Default: 1000
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: No
+- Description: The maximum time that bRPC `TimerThread` sleeps while timers are pending in its internal heap before it gets an opportunity to drain timer buckets and evaluate a conditional sweep. The valid range is `[0, 2147483647]`. `0` disables periodic wakeups and restores bRPC's own behavior of sleeping until the nearest task's run time, which leaves tasks unscheduled long before a far-future deadline occupying their slots until that deadline. A positive value provides more frequent reclamation opportunities for timers with far-future deadlines, but it does not guarantee that task slots are reclaimed within the configured interval because the sweep threshold and growth conditions still apply. Because this setting is process-wide, smaller positive values can increase wakeups and CPU usage across all bRPC `TimerThread` instances.
+- Introduced in: -
+
 ### compress_rowbatches
 
 - Default: true
