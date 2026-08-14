@@ -90,7 +90,7 @@ StatusOr<ChunkPtr> HashJoinProbeOperator::pull_chunk(RuntimeState* state) {
     // e.g. a partitioned global filter whose partition_exprs span tables on both sides of this join.
     // Nulls are kept: an outer join records the probe slot of every filter pushed through it in
     // filter_null_value_columns, which would also drop preserved-side NULLs for a TopN filter.
-    eval_runtime_bloom_filters_keep_nulls(chunk.get());
+    RETURN_IF_ERROR(eval_runtime_bloom_filters_keep_nulls(chunk.get()));
     return chunk;
 }
 

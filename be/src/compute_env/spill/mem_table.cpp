@@ -212,7 +212,8 @@ Status OrderedMemTable::check_chunk_before_sort(const Chunk& chunk) {
 
 StatusOr<ChunkPtr> OrderedMemTable::_do_sort(const ChunkPtr& chunk) {
     RETURN_IF_ERROR(check_chunk_before_sort(*chunk));
-    DataSegment segment(_sort_exprs, chunk);
+    DataSegment segment;
+    RETURN_IF_ERROR(segment.init(_sort_exprs, chunk));
     _permutation.resize(0);
 
     auto& order_bys = segment.order_by_columns;
