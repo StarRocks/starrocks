@@ -122,11 +122,19 @@ public class ResourceGroup {
                     (rg, classifier) -> new DecimalFormat("#.##").format(
                             Objects.requireNonNullElse(rg.getSpillMemLimitThreshold(), 1.0) * 100) + "%"),
             new ColumnMeta(
+<<<<<<< HEAD
                     new Column(MEM_USED_PCT_LIMIT, ScalarType.createVarcharType(200)),
                     (rg, classifier) -> !rg.isMemUsedPctLimitEffective() ? "null" :
                             new DecimalFormat("#.##").format(rg.getMemUsedPctLimit() * 100) + "%"),
             new ColumnMeta(
                     new Column(GROUP_TYPE, ScalarType.createVarchar(200)),
+=======
+                    new Column(MEM_USED_PCT_LIMIT, TypeFactory.createVarcharType(200)),
+                    (rg, classifier) -> !rg.isMemUsedPctLimitEffective() ? "null" :
+                            new DecimalFormat("#.##").format(rg.getMemUsedPctLimit() * 100) + "%"),
+            new ColumnMeta(
+                    new Column(GROUP_TYPE, TypeFactory.createVarcharType(200)),
+>>>>>>> c2587cc ([Enhancement] Add a per resource group memory pct limit (#77213))
                     (rg, classifier) -> rg.getResourceGroupType().name().substring("WG_".length()), false),
             new ColumnMeta(
                     new Column("classifiers", ScalarType.createVarchar(1024)),
