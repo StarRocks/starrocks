@@ -346,7 +346,8 @@ TEST_F(SetHashSetTest, except_failpoint_by_rows_matches_batch) {
     MemPool by_rows_pool;
     {
         ForceByRows guard("except_hash_set_force_by_rows");
-        ASSERT_OK(by_rows_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &by_rows_pool, &by_rows_state));
+        ASSERT_OK(by_rows_set.build_set(_runtime_state.get(), make_chunk(values, false), _exprs, &by_rows_pool,
+                                        &by_rows_state));
     }
 
     ASSERT_EQ(keys_of(batch_set), keys_of(by_rows_set));
