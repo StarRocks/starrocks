@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.plan;
 
+<<<<<<< HEAD
 import com.starrocks.analysis.DateLiteral;
 import com.starrocks.analysis.DecimalLiteral;
 import com.starrocks.analysis.Expr;
@@ -28,20 +29,50 @@ import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.qe.PrepareStmtContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
+=======
+import com.starrocks.catalog.OlapTable;
+import com.starrocks.common.Config;
+import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.qe.PrepareStmtContext;
+import com.starrocks.qe.SessionVariable;
+>>>>>>> effa880 ([BugFix] Bind prepared parameters by column instead of AND-tree position (#78979))
 import com.starrocks.sql.OptimisticVersion;
 import com.starrocks.sql.PrepareStmtPlanner;
 import com.starrocks.sql.analyzer.Analyzer;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.StatementBase;
+<<<<<<< HEAD
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
+=======
+import com.starrocks.sql.ast.expression.DateLiteral;
+import com.starrocks.sql.ast.expression.DecimalLiteral;
+import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.FloatLiteral;
+import com.starrocks.sql.ast.expression.IntLiteral;
+import com.starrocks.sql.ast.expression.NullLiteral;
+import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.common.AIModelConfigs;
+import com.starrocks.sql.optimizer.OptExpression;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.Operator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalAIProjectOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+>>>>>>> effa880 ([BugFix] Bind prepared parameters by column instead of AND-tree position (#78979))
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.thrift.TExplainLevel;
+<<<<<<< HEAD
+=======
+import com.starrocks.type.FloatType;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.Type;
+>>>>>>> effa880 ([BugFix] Bind prepared parameters by column instead of AND-tree position (#78979))
 import com.starrocks.utframe.UtFrameUtils;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -49,6 +80,10 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Configurator;
+<<<<<<< HEAD
+=======
+import org.junit.jupiter.api.AfterAll;
+>>>>>>> effa880 ([BugFix] Bind prepared parameters by column instead of AND-tree position (#78979))
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -59,14 +94,29 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+<<<<<<< HEAD
 import java.util.concurrent.Callable;
+=======
+>>>>>>> effa880 ([BugFix] Bind prepared parameters by column instead of AND-tree position (#78979))
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 public class PrepareStmtPlannerTest extends PlanTestBase {
     private static final AtomicInteger NEXT_STMT_ID = new AtomicInteger();
 
     @BeforeAll
+<<<<<<< HEAD
     public static void setUpPreparedQueryTables() throws Exception {
+=======
+    public static void setUpAIConfiguration() throws Exception {
+        oldEndpoint = Config.ai_default_chat_endpoint;
+        oldModel = Config.ai_default_chat_model;
+        oldProvider = Config.ai_default_chat_provider;
+        Config.ai_default_chat_endpoint = "https://unit.test.example/v1/chat/completions";
+        Config.ai_default_chat_model = "unit-test-model";
+        Config.ai_default_chat_provider = AIModelConfigs.OPENAI_COMPATIBLE_PROVIDER;
+
+>>>>>>> effa880 ([BugFix] Bind prepared parameters by column instead of AND-tree position (#78979))
         starRocksAssert.withTable("CREATE TABLE `pq_dup3` (\n" +
                 "  `k1` int NOT NULL,\n" +
                 "  `k2` int NOT NULL,\n" +
@@ -76,6 +126,111 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
                 "DUPLICATE KEY(`k1`, `k2`, `k3`)\n" +
                 "DISTRIBUTED BY HASH(`k1`) BUCKETS 3\n" +
                 "PROPERTIES (\"replication_num\" = \"1\");");
+<<<<<<< HEAD
+=======
+
+        starRocksAssert.withTable("CREATE TABLE `pq_pk3` (\n" +
+                "  `k1` int NOT NULL,\n" +
+                "  `k2` int NOT NULL,\n" +
+                "  `k3` int NOT NULL,\n" +
+                "  `v` string NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY(`k1`, `k2`, `k3`)\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+
+        starRocksAssert.withTable("CREATE TABLE `pq_dup2` (\n" +
+                "  `k1` int NOT NULL,\n" +
+                "  `k2` int NOT NULL,\n" +
+                "  `v` string NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`, `k2`)\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+
+        starRocksAssert.withTable("CREATE TABLE `pq_dup4` (\n" +
+                "  `k1` int NOT NULL,\n" +
+                "  `k2` int NOT NULL,\n" +
+                "  `k3` int NOT NULL,\n" +
+                "  `k4` int NOT NULL,\n" +
+                "  `v` string NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`, `k2`, `k3`, `k4`)\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+
+        starRocksAssert.withTable("CREATE TABLE `pq_varchar` (\n" +
+                "  `k1` varchar(32) NOT NULL,\n" +
+                "  `v` string NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`)\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+
+        starRocksAssert.withTable("CREATE TABLE `pq_str` (\n" +
+                "  `k` varchar(10) NOT NULL,\n" +
+                "  `v` varchar(20) NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY(`k`)\n" +
+                "DISTRIBUTED BY HASH(`k`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+
+        starRocksAssert.withTable("CREATE TABLE `pq_strdt` (\n" +
+                "  `k` varchar(20) NOT NULL,\n" +
+                "  `v` varchar(20) NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "PRIMARY KEY(`k`)\n" +
+                "DISTRIBUTED BY HASH(`k`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+
+        starRocksAssert.withTable("CREATE TABLE `pq_dec` (\n" +
+                "  `k` decimal(10,2) NOT NULL,\n" +
+                "  `v` varchar(20) NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k`)\n" +
+                "DISTRIBUTED BY HASH(`k`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+
+        starRocksAssert.withTable("CREATE TABLE `pq_date` (\n" +
+                "  `k` date NOT NULL,\n" +
+                "  `v` varchar(20) NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k`)\n" +
+                "DISTRIBUTED BY HASH(`k`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+
+        starRocksAssert.withTable("CREATE TABLE `pq_datetime` (\n" +
+                "  `k` datetime NOT NULL,\n" +
+                "  `v` varchar(20) NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k`)\n" +
+                "DISTRIBUTED BY HASH(`k`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+
+        starRocksAssert.withTable("CREATE TABLE `pq_stale` (\n" +
+                "  `k1` int NOT NULL,\n" +
+                "  `k2` int NOT NULL,\n" +
+                "  `k3` int NOT NULL,\n" +
+                "  `v` string NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`, `k2`, `k3`)\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+
+        starRocksAssert.withTable("CREATE TABLE `pq_part` (\n" +
+                "  `k1` int NOT NULL,\n" +
+                "  `k2` int NOT NULL,\n" +
+                "  `v` string NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`, `k2`)\n" +
+                "PARTITION BY RANGE(`k1`) (\n" +
+                "  PARTITION p1 VALUES [(\"1\"), (\"10\")),\n" +
+                "  PARTITION p2 VALUES [(\"10\"), (\"20\"))\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(`k2`) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+    }
+>>>>>>> effa880 ([BugFix] Bind prepared parameters by column instead of AND-tree position (#78979))
 
         starRocksAssert.withTable("CREATE TABLE `pq_pk3` (\n" +
                 "  `k1` int NOT NULL,\n" +
@@ -566,6 +721,345 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
     }
 
     @Test
+<<<<<<< HEAD
+=======
+    public void testComparisonSemanticsHoldAcrossKeyAndParameterTypes() throws Exception {
+        assertCachedPlanMatchesFreshPlan("select v from pq_dec where k = ?",
+                () -> List.of(new DecimalLiteral("1.00")),
+                () -> List.of(new DecimalLiteral("1.005")),
+                () -> List.of(intLit(1)),
+                () -> List.of(new StringLiteral("1.00")),
+                () -> List.of(doubleLit(1.0)));
+        assertCachedPlanMatchesFreshPlan("select v from pq_date where k = ?",
+                () -> List.of(new DateLiteral(2020, 1, 1)),
+                () -> List.of(new DateLiteral(2020, 1, 2, 3, 4, 5, 0)),
+                () -> List.of(new StringLiteral("2020-01-03")),
+                () -> List.of(intLit(20200104)));
+        assertCachedPlanMatchesFreshPlan("select v from pq_datetime where k = ?",
+                () -> List.of(new DateLiteral(2020, 1, 1, 2, 3, 4, 0)),
+                () -> List.of(new DateLiteral(2020, 1, 2)),
+                () -> List.of(new StringLiteral("2020-01-03 01:02:03")));
+    }
+
+    @Test
+    public void testDateParameterOnVarcharKeyDoesNotKeepStringComparison() throws Exception {
+        assertCachedPlanMatchesFreshPlan("select v from pq_strdt where k = ?",
+                () -> List.of(new StringLiteral("2020-01-02")),
+                () -> List.of(new DateLiteral(2020, 1, 2)),
+                () -> List.of(new StringLiteral("2020-01-02")),
+                () -> List.of(new DateLiteral(2020, 1, 2, 3, 4, 5, 0)));
+    }
+
+    @Test
+    public void testFloatingParameterOnVarcharKeyDoesNotKeepStringComparison() throws Exception {
+        assertCachedPlanMatchesFreshPlan("select v from pq_str where k = ?",
+                () -> List.of(new StringLiteral("1")),
+                () -> List.of(doubleLit(1.0)),
+                () -> List.of(new StringLiteral("1")));
+    }
+
+    @Test
+    public void testExactNumericParameterOnVarcharKeyStillRebinds() throws Exception {
+        assertCachedPlanMatchesFreshPlan("select v from pq_str where k = ?",
+                () -> List.of(new StringLiteral("1")),
+                () -> List.of(intLit(1)),
+                () -> List.of(new DecimalLiteral("1")));
+    }
+
+    // the common JDBC shape: numeric key columns, every parameter sent as a string. Planning folds the string into
+    // the column type and casts nothing, so these must keep hitting the cache
+    @Test
+    public void testStringParameterOnIntegerKeyStillRebinds() throws Exception {
+        String sql = "select v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?";
+        PreparedQuery prepared = prepare(sql);
+        ExecPlan first = execute(prepared, List.of(intLit(1), intLit(2), intLit(3)));
+        List<Expr> strings = List.of(new StringLiteral("4"), new StringLiteral("5"), new StringLiteral("6"));
+        ExecPlan second = execute(prepared, strings);
+        Map<String, String> fresh = scanBindings(execute(prepare(sql),
+                List.of(new StringLiteral("4"), new StringLiteral("5"), new StringLiteral("6"))));
+
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(prepared.context().isCached()),
+                () -> Assertions.assertSame(first.getPhysicalPlan(), second.getPhysicalPlan()),
+                () -> Assertions.assertEquals(Map.of("k1", "4", "k2", "5", "k3", "6"), scanBindings(second)),
+                () -> Assertions.assertEquals(fresh, scanBindings(second)));
+    }
+
+    @Test
+    public void testThreeKeyPointQueryRebindsEveryParameter() throws Exception {
+        for (String table : List.of("pq_dup3", "pq_pk3")) {
+            assertCachedPlanMatchesFreshPlan("select v from " + table + " where k1 = ? and k2 = ? and k3 = ?",
+                    () -> List.of(intLit(1), intLit(2), intLit(3)),
+                    () -> List.of(intLit(4), intLit(5), intLit(6)),
+                    () -> List.of(intLit(1), intLit(2), intLit(3)),
+                    () -> List.of(intLit(7), intLit(8), intLit(9)));
+        }
+    }
+
+    @Test
+    public void testFourKeysBoundWhenPredicateOrderDiffersFromKeyOrder() throws Exception {
+        assertCachedPlanMatchesFreshPlan("select v from pq_dup4 where k3 = ? and k1 = ? and k4 = ? and k2 = ?",
+                () -> List.of(intLit(3), intLit(1), intLit(4), intLit(2)),
+                () -> List.of(intLit(30), intLit(10), intLit(40), intLit(20)),
+                () -> List.of(intLit(3), intLit(1), intLit(4), intLit(2)));
+    }
+
+    @Test
+    public void testParameterOnTheLeftOfEqualityStillBindsByColumn() throws Exception {
+        assertCachedPlanMatchesFreshPlan("select v from pq_dup3 where ? = k1 and ? = k2 and ? = k3",
+                () -> List.of(intLit(1), intLit(2), intLit(3)),
+                () -> List.of(intLit(4), intLit(5), intLit(6)));
+    }
+
+    @Test
+    public void testFractionalParameterIsNotTruncatedOntoAnIntKey() throws Exception {
+        PreparedQuery prepared = prepare("select v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
+        execute(prepared, List.of(intLit(1), intLit(2), intLit(3)));
+
+        List<Expr> fractional = List.of(doubleLit(1.9), intLit(2), intLit(3));
+        ExecPlan second = execute(prepared, fractional);
+        ExecPlan fresh = execute(prepare("select v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?"),
+                List.of(doubleLit(1.9), intLit(2), intLit(3)));
+
+        Assertions.assertAll(
+                () -> Assertions.assertNotEquals("1", scanBindings(second).get("k1")),
+                () -> Assertions.assertEquals(scanBindings(fresh), scanBindings(second)));
+    }
+
+    @Test
+    public void testNullParameterDoesNotMatchTheStringNull() throws Exception {
+        PreparedQuery prepared = prepare("select v from pq_varchar where k1 = ?");
+        execute(prepared, new StringLiteral("abc"));
+
+        ExecPlan second = execute(prepared, new NullLiteral());
+        ExecPlan fresh = execute(prepare("select v from pq_varchar where k1 = ?"), List.of(new NullLiteral()));
+
+        Assertions.assertAll(
+                // k1 = NULL matches nothing, so planning folds the query away; the old code bound the string 'NULL'
+                () -> Assertions.assertFalse(second.getPhysicalPlan().getOp() instanceof PhysicalOlapScanOperator,
+                        "expected the NULL parameter to leave no scan"),
+                () -> Assertions.assertEquals(fresh.getExplainString(TExplainLevel.NORMAL),
+                        second.getExplainString(TExplainLevel.NORMAL)));
+    }
+
+    @Test
+    public void testRejectedRebindLeavesTheCachedPredicateUntouched() throws Exception {
+        PreparedQuery prepared = prepare("select v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
+        execute(prepared, List.of(intLit(1), intLit(2), intLit(3)));
+        ExecPlan cachedPlan = prepared.context().getExecPlan();
+
+        execute(prepared, List.of(intLit(4), intLit(5), doubleLit(6.5)));
+
+        Assertions.assertEquals(Map.of("k1", "1", "k2", "2", "k3", "3"), logicalFilterBindings(cachedPlan));
+    }
+
+    @Test
+    public void testSelectLimitSessionVariableKeepsThePlanOutOfTheCache() throws Exception {
+        long oldLimit = connectContext.getSessionVariable().getSqlSelectLimit();
+        connectContext.getSessionVariable().setSqlSelectLimit(100);
+        try {
+            PreparedQuery prepared = prepare("select v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
+            execute(prepared, List.of(intLit(1), intLit(2), intLit(3)));
+            ExecPlan second = execute(prepared, List.of(intLit(4), intLit(5), intLit(6)));
+
+            Assertions.assertAll(
+                    () -> Assertions.assertFalse(prepared.context().isCached()),
+                    () -> Assertions.assertEquals(Map.of("k1", "4", "k2", "5", "k3", "6"), scanBindings(second)));
+        } finally {
+            connectContext.getSessionVariable().setSqlSelectLimit(oldLimit);
+        }
+    }
+
+    @Test
+    public void testSelectLimitSetAfterCachingForcesFullPlanning() throws Exception {
+        String sql = "select v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?";
+        PreparedQuery prepared = prepare(sql);
+        execute(prepared, List.of(intLit(1), intLit(2), intLit(3)));
+        Assertions.assertTrue(prepared.context().isCached());
+
+        long oldLimit = connectContext.getSessionVariable().getSqlSelectLimit();
+        connectContext.getSessionVariable().setSqlSelectLimit(1);
+        try {
+            ExecPlan second = execute(prepared, List.of(intLit(4), intLit(5), intLit(6)));
+            ExecPlan fresh = execute(prepare(sql), List.of(intLit(4), intLit(5), intLit(6)));
+
+            Assertions.assertAll(
+                    () -> Assertions.assertFalse(prepared.context().isCached()),
+                    () -> Assertions.assertEquals(Map.of("k1", "4", "k2", "5", "k3", "6"), scanBindings(second)),
+                    // the behaviour under review: the plan handed back bounds the result to the session limit
+                    () -> Assertions.assertEquals(1L, physicalLimit(second)),
+                    () -> Assertions.assertEquals(physicalLimit(fresh), physicalLimit(second)));
+        } finally {
+            connectContext.getSessionVariable().setSqlSelectLimit(oldLimit);
+        }
+    }
+
+    @Test
+    public void testSelectLimitClearedAfterExecuteLeavesNoStaleLimit() throws Exception {
+        long oldLimit = connectContext.getSessionVariable().getSqlSelectLimit();
+        String sql = "select v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?";
+        try {
+            PreparedQuery limitFirst = prepare(sql);
+            connectContext.getSessionVariable().setSqlSelectLimit(10);
+            ExecPlan underLimit = execute(limitFirst, List.of(intLit(1), intLit(2), intLit(3)));
+
+            PreparedQuery cachedFirst = prepare(sql);
+            connectContext.getSessionVariable().setSqlSelectLimit(SessionVariable.DEFAULT_SELECT_LIMIT);
+            execute(cachedFirst, List.of(intLit(1), intLit(2), intLit(3)));
+            connectContext.getSessionVariable().setSqlSelectLimit(10);
+            ExecPlan afterGate = execute(cachedFirst, List.of(intLit(2), intLit(3), intLit(4)));
+
+            // the limit lands above the filter, so the shape check keeps a limit-bearing plan out of the cache
+            Assertions.assertAll(
+                    () -> Assertions.assertEquals(10L, physicalLimit(underLimit)),
+                    () -> Assertions.assertFalse(limitFirst.context().isCached()),
+                    () -> Assertions.assertNull(limitFirst.context().getExecPlan()),
+                    () -> Assertions.assertEquals(10L, physicalLimit(afterGate)),
+                    () -> Assertions.assertFalse(cachedFirst.context().isCached()),
+                    () -> Assertions.assertNull(cachedFirst.context().getExecPlan()));
+
+            connectContext.getSessionVariable().setSqlSelectLimit(SessionVariable.DEFAULT_SELECT_LIMIT);
+            ExecPlan clearedLimitFirst = execute(limitFirst, List.of(intLit(4), intLit(5), intLit(6)));
+            ExecPlan clearedCachedFirst = execute(cachedFirst, List.of(intLit(4), intLit(5), intLit(6)));
+            ExecPlan fresh = execute(prepare(sql), List.of(intLit(4), intLit(5), intLit(6)));
+
+            Assertions.assertAll(
+                    () -> Assertions.assertEquals(Operator.DEFAULT_LIMIT, physicalLimit(fresh)),
+                    () -> Assertions.assertEquals(Operator.DEFAULT_LIMIT, physicalLimit(clearedLimitFirst)),
+                    () -> Assertions.assertEquals(Operator.DEFAULT_LIMIT, physicalLimit(clearedCachedFirst)),
+                    () -> Assertions.assertEquals(scanBindings(fresh), scanBindings(clearedLimitFirst)),
+                    () -> Assertions.assertEquals(scanBindings(fresh), scanBindings(clearedCachedFirst)),
+                    // the gate only suspends caching: a statement that met it is eligible again once cleared
+                    () -> Assertions.assertTrue(limitFirst.context().isCached()),
+                    () -> Assertions.assertTrue(cachedFirst.context().isCached()));
+        } finally {
+            connectContext.getSessionVariable().setSqlSelectLimit(oldLimit);
+        }
+    }
+
+    @Test
+    public void testWindowFunctionKeepsThePlanOutOfTheCache() throws Exception {
+        PreparedQuery prepared =
+                prepare("select v, row_number() over () from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
+        execute(prepared, List.of(intLit(1), intLit(2), intLit(3)));
+        ExecPlan second = execute(prepared, List.of(intLit(4), intLit(5), intLit(6)));
+
+        Assertions.assertAll(
+                () -> Assertions.assertFalse(prepared.context().isCached()),
+                () -> Assertions.assertEquals(Map.of("k1", "4", "k2", "5", "k3", "6"), scanBindings(second)));
+    }
+
+    @Test
+    public void testAlwaysEmptyResultKeepsThePlanOutOfTheCache() throws Exception {
+        PreparedQuery prepared = prepare("select v from pq_varchar where k1 = ?");
+        ExecPlan first = execute(prepared, new NullLiteral());
+
+        Assertions.assertAll(
+                () -> Assertions.assertFalse(first.getPhysicalPlan().getOp() instanceof PhysicalOlapScanOperator),
+                () -> Assertions.assertFalse(prepared.context().isCached()));
+    }
+
+    @Test
+    public void testRejectedPlanIsReportedInTheDebugLog() throws Exception {
+        ReasonAppender appender = new ReasonAppender();
+        Logger planner = (Logger) LogManager.getLogger(PrepareStmtPlanner.class);
+        Level oldLevel = planner.getLevel();
+        appender.start();
+        planner.addAppender(appender);
+        Configurator.setLevel(PrepareStmtPlanner.class.getName(), Level.DEBUG);
+        try {
+            PreparedQuery prepared = prepare("select ?, v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
+            execute(prepared, List.of(intLit(7), intLit(1), intLit(2), intLit(3)));
+        } finally {
+            Configurator.setLevel(PrepareStmtPlanner.class.getName(), oldLevel);
+            planner.removeAppender(appender);
+            appender.stop();
+        }
+
+        Assertions.assertTrue(appender.messages.stream().anyMatch(m -> m.contains("parameters appear in the predicate")),
+                "expected a debug line naming the reason, got " + appender.messages);
+    }
+
+    @Test
+    public void testParameterInSelectListKeepsThePlanOutOfTheCache() throws Exception {
+        PreparedQuery prepared = prepare("select ?, v from pq_dup3 where k1 = ? and k2 = ? and k3 = ?");
+        execute(prepared, List.of(intLit(7), intLit(1), intLit(2), intLit(3)));
+        ExecPlan second = execute(prepared, List.of(intLit(8), intLit(4), intLit(5), intLit(6)));
+
+        Assertions.assertAll(
+                () -> Assertions.assertFalse(prepared.context().isCached()),
+                () -> Assertions.assertTrue(planConstants(second).contains("8"),
+                        "select list parameter stuck at its first value: " + planConstants(second)),
+                () -> Assertions.assertEquals(Map.of("k1", "4", "k2", "5", "k3", "6"), scanBindings(second)));
+    }
+
+    @Test
+    public void testRepeatedEqualityOnOneColumnIsNotAPointQuery() throws Exception {
+        PreparedQuery prepared = prepare("select v from pq_dup3 where k1 = ? and k1 = ? and k2 = ? and k3 = ?");
+        execute(prepared, List.of(intLit(1), intLit(1), intLit(2), intLit(3)));
+        execute(prepared, List.of(intLit(4), intLit(4), intLit(5), intLit(6)));
+
+        Assertions.assertFalse(prepared.context().isCached());
+    }
+
+    @Test
+    public void testLimitInAndOrPredicatesAreNotPointQueries() throws Exception {
+        List<String> queries = List.of(
+                "select v from pq_dup3 where k1 = ? and k2 = ? and k3 = ? limit 1",
+                "select v from pq_dup3 where k1 in (?) and k2 = ? and k3 = ?",
+                "select v from pq_dup3 where (k1 = ? or k2 = ?) and k3 = ?");
+        for (String query : queries) {
+            PreparedQuery prepared = prepare(query);
+            execute(prepared, List.of(intLit(1), intLit(2), intLit(3)));
+            execute(prepared, List.of(intLit(4), intLit(5), intLit(6)));
+            Assertions.assertFalse(prepared.context().isCached(), query);
+        }
+    }
+
+    @Test
+    public void testSchemaChangeToAnUncacheablePlanClearsTheStaleCache() throws Exception {
+        PreparedQuery prepared = prepare("select v from pq_stale where k1 = ? and k2 = ? and k3 = ?");
+        execute(prepared, List.of(intLit(1), intLit(2), intLit(3)));
+        Assertions.assertTrue(prepared.context().isCached());
+
+        OlapTable table = getOlapTable("pq_stale");
+        // stamp it the way production does: OptimisticVersion compares this field against its own nanoTime clock
+        table.lastSchemaUpdateTime.set(OptimisticVersion.generate());
+        long oldLimit = connectContext.getSessionVariable().getSqlSelectLimit();
+        connectContext.getSessionVariable().setSqlSelectLimit(100);
+        try {
+            execute(prepared, List.of(intLit(4), intLit(5), intLit(6)));
+        } finally {
+            connectContext.getSessionVariable().setSqlSelectLimit(oldLimit);
+        }
+
+        Assertions.assertAll(
+                () -> Assertions.assertFalse(prepared.context().isCached()),
+                () -> Assertions.assertNull(prepared.context().getExecPlan()));
+    }
+
+    @Test
+    public void testOneAndTwoKeyPointQueriesKeepUsingTheCache() throws Exception {
+        assertStaysCached("select v1 from tprimary where pk = ?",
+                List.of(bigint(1)), List.of(bigint(2)));
+        assertStaysCached("select v from pq_dup2 where k1 = ? and k2 = ?",
+                List.of(intLit(1), intLit(2)), List.of(intLit(4), intLit(5)));
+    }
+
+    @Test
+    public void testWiderIntegerParameterStillRebinds() throws Exception {
+        PreparedQuery prepared = prepare("select v1 from tprimary where pk = ?");
+        ExecPlan first = execute(prepared, bigint(1));
+        ExecPlan second = execute(prepared, intLit(2));
+
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(prepared.context().isCached()),
+                () -> Assertions.assertSame(first.getPhysicalPlan(), second.getPhysicalPlan()),
+                () -> Assertions.assertEquals(2, scanPredicateValue(second)));
+    }
+
+    @Test
+>>>>>>> effa880 ([BugFix] Bind prepared parameters by column instead of AND-tree position (#78979))
     public void testPartitionedPointQueryRebindsAcrossPartitions() throws Exception {
         PreparedQuery prepared = prepare("select v from pq_part where k1 = ? and k2 = ?");
         ExecPlan first = execute(prepared, List.of(intLit(5), intLit(1)));
@@ -641,6 +1135,18 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
 
     private static FloatLiteral floatLit(double value) throws Exception {
         return new FloatLiteral(value, Type.FLOAT);
+    }
+
+    private static IntLiteral intLit(long value) {
+        return new IntLiteral(value, IntegerType.INT);
+    }
+
+    private static FloatLiteral doubleLit(double value) {
+        return new FloatLiteral(value, FloatType.DOUBLE);
+    }
+
+    private static FloatLiteral floatLit(double value) {
+        return new FloatLiteral(value, FloatType.FLOAT);
     }
 
     private static long scanPredicateValue(ExecPlan plan) {
@@ -742,6 +1248,7 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
     }
 
     @SafeVarargs
+<<<<<<< HEAD
     private static void assertCachedPlanMatchesFreshPlan(String sql, Callable<List<Expr>>... paramSets) throws Exception {
         PreparedQuery cached = prepare(sql);
         for (Callable<List<Expr>> params : paramSets) {
@@ -752,6 +1259,18 @@ public class PrepareStmtPlannerTest extends PlanTestBase {
                             sql + " bound with " + params.call()),
                     () -> Assertions.assertEquals(scanBindingTypes(fromScratch), scanBindingTypes(fromCache),
                             sql + " bound with " + params.call()));
+=======
+    private static void assertCachedPlanMatchesFreshPlan(String sql, Supplier<List<Expr>>... paramSets) throws Exception {
+        PreparedQuery cached = prepare(sql);
+        for (Supplier<List<Expr>> params : paramSets) {
+            ExecPlan fromCache = execute(cached, params.get());
+            ExecPlan fromScratch = execute(prepare(sql), params.get());
+            Assertions.assertAll(
+                    () -> Assertions.assertEquals(scanBindings(fromScratch), scanBindings(fromCache),
+                            sql + " bound with " + params.get()),
+                    () -> Assertions.assertEquals(scanBindingTypes(fromScratch), scanBindingTypes(fromCache),
+                            sql + " bound with " + params.get()));
+>>>>>>> effa880 ([BugFix] Bind prepared parameters by column instead of AND-tree position (#78979))
         }
     }
 

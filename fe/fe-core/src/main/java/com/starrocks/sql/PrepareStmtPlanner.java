@@ -35,6 +35,17 @@ import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRelation;
+<<<<<<< HEAD
+=======
+import com.starrocks.sql.ast.expression.BinaryPredicate;
+import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.ast.expression.CompoundPredicate;
+import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.expression.NullLiteral;
+import com.starrocks.sql.ast.expression.Parameter;
+import com.starrocks.sql.ast.expression.SlotRef;
+>>>>>>> effa880 ([BugFix] Bind prepared parameters by column instead of AND-tree position (#78979))
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Utils;
@@ -139,6 +150,7 @@ public class PrepareStmtPlanner {
             return execPlan;
         }
 
+<<<<<<< HEAD
         OlapTable plannedTable = (OlapTable) ((PhysicalOlapScanOperator) execPlan.getPhysicalPlan().getOp()).getTable();
         if (prepareStmtContext.isPlannedOnLiveTable(queryStmt, session, plannedTable)) {
             rejectCaching(executeStmt, "the plan scans the live table");
@@ -146,6 +158,8 @@ public class PrepareStmtPlanner {
             return execPlan;
         }
 
+=======
+>>>>>>> effa880 ([BugFix] Bind prepared parameters by column instead of AND-tree position (#78979))
         prepareStmtContext.setExecPlan(execPlan);
         prepareStmtContext.updateLastSchemaUpdateTime(queryStmt, session);
         prepareStmtContext.cachePlan(execPlan);
