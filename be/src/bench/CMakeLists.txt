@@ -64,4 +64,6 @@ ADD_BE_BENCH(${SRC_DIR}/bench/flat_json_vertical_compaction_mem_bench)
 target_sources(flat_json_vertical_compaction_mem_bench PRIVATE ${SRC_DIR}/service/mem_hook.cpp)
 ADD_BE_BENCH(${SRC_DIR}/bench/tdigest_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/spinlock_bench)
-
+ADD_BE_BENCH(${SRC_DIR}/bench/bitshuffle_page_bench)
+# Measure with the same malloc hooks as starrocks_be (jemalloc), not glibc malloc.
+target_sources(bitshuffle_page_bench PRIVATE ${SRC_DIR}/service/mem_hook.cpp)
