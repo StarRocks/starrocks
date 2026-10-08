@@ -37,6 +37,7 @@ package com.starrocks.common;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
+import com.starrocks.common.util.CredentialMask;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.Util;
 import com.starrocks.qe.ConnectContext;
@@ -99,18 +100,15 @@ public class ConfigBase {
 
         /**
          * Whether the value is a credential (password, secret key, token, ...). ADMIN SHOW FRONTEND CONFIG and
-         * the /variable page report a set value as {@link ConfigBase#SENSITIVE_CONFIG_MASK}; the field keeps the real value.
+         * the /variable page report a set value as {@link CredentialMask#LONG}; the field keeps the real value.
          */
         boolean sensitive() default false;
     }
 
-    // What a sensitive config's value is reported as. Matches the BE (/varz, be_configs) and SHOW STORAGE VOLUMES.
-    public static final String SENSITIVE_CONFIG_MASK = "******";
-
     // An empty value stays empty, so the output still tells an unset credential from a set one.
     static String maskIfSensitive(ConfField anno, String value) {
         if (anno.sensitive() && !Strings.isNullOrEmpty(value)) {
-            return SENSITIVE_CONFIG_MASK;
+            return CredentialMask.LONG;
         }
         return value;
     }
@@ -119,7 +117,7 @@ public class ConfigBase {
     // not masked.
     public static String maskIfSensitive(String key, String value) {
         if (sensitiveConfigNames.contains(key) && !Strings.isNullOrEmpty(value)) {
-            return SENSITIVE_CONFIG_MASK;
+            return CredentialMask.LONG;
         }
         return value;
     }
