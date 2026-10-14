@@ -85,7 +85,7 @@ Lance **默认关闭**。请在受支持的 Linux 主机上构建并部署启用
 
 ```bash
 ./thirdparty/build-thirdparty.sh -j2 lance
-WITH_CONNECTOR_LANCE=ON ./build.sh --fe --be
+./build.sh --fe --be --with-connector-lance
 ```
 
-如需使用自定义的 Linux 依赖安装位置，可设置 `StarRocksLance_ROOT`。设置 `WITH_CONNECTOR_LANCE=OFF` 可关闭 Lance。安装详情参见源码中的 `thirdparty/README.md`。
+如需使用自定义的 Linux 依赖安装位置，可设置 `StarRocksLance_ROOT`。设置 `--without-connector-lance` 可关闭 Lance。安装详情参见源码中的 `thirdparty/README.md`。

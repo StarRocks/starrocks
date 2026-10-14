@@ -85,7 +85,7 @@ Lance is **disabled by default**. Build and deploy Lance-enabled FE and BE/CN pa
 
 ```bash
 ./thirdparty/build-thirdparty.sh -j2 lance
-WITH_CONNECTOR_LANCE=ON ./build.sh --fe --be
+./build.sh --fe --be --with-connector-lance
 ```
 
-For a custom Linux dependency installation, set `StarRocksLance_ROOT`. Set `WITH_CONNECTOR_LANCE=OFF` to disable Lance. Installation details are in `thirdparty/README.md` in the source tree.
+For a custom Linux dependency installation, set `StarRocksLance_ROOT`. Set `--without-connector-lance` to disable Lance. Installation details are in `thirdparty/README.md` in the source tree.
