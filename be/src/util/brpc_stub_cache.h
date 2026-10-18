@@ -63,7 +63,14 @@ class ExecEnv;
 // self-replacement frees `this` mid-Run() -> heap-use-after-free. (main fires this task through the
 // equivalent guarded BthreadTimerTask::doRun.)
 template <typename StubCacheT>
+<<<<<<< HEAD:be/src/util/brpc_stub_cache.h
 class EndpointCleanupTask : public starrocks::pipeline::PipelineTimerTask {
+=======
+class FailedChannelResetTask;
+
+template <typename StubCacheT>
+class EndpointCleanupTask : public BthreadTimerTask {
+>>>>>>> 1d374a8 ([Enhancement] Reset failed bRPC channels proactively (#79529)):be/src/common/brpc/brpc_stub_cache.h
 public:
     // ttl_seconds is the cache-wide expire window (config::brpc_stub_expire_s).
     EndpointCleanupTask(StubCacheT* cache, const butil::EndPoint& endpoint, int64_t ttl_seconds)
@@ -130,6 +137,7 @@ public:
 
 private:
     friend class EndpointCleanupTask<BrpcStubCache>;
+    friend class FailedChannelResetTask<BrpcStubCache>;
 
     template <typename CacheT, typename ExtractFn>
     friend void wait_clean_tasks_terminate(CacheT* cache, ExtractFn extract);
@@ -143,6 +151,12 @@ private:
     bool replace_cleanup_task_locked(const butil::EndPoint& endpoint,
                                      std::shared_ptr<EndpointCleanupTask<BrpcStubCache>> task);
 
+<<<<<<< HEAD:be/src/util/brpc_stub_cache.h
+=======
+    void reset_failed_channels();
+
+    struct Metrics;
+>>>>>>> 1d374a8 ([Enhancement] Reset failed bRPC channels proactively (#79529)):be/src/common/brpc/brpc_stub_cache.h
     struct StubPool {
         StubPool();
         ~StubPool();
@@ -157,6 +171,7 @@ private:
     butil::FlatMap<butil::EndPoint, std::shared_ptr<StubPool>> _stub_map;
     pipeline::PipelineTimer* _pipeline_timer;
     bool _stopping{false};
+    std::shared_ptr<FailedChannelResetTask<BrpcStubCache>> _channel_reset_task;
 };
 
 class HttpBrpcStubCache {
@@ -210,6 +225,7 @@ private:
     ~LakeServiceBrpcStubCache();
 
     friend class EndpointCleanupTask<LakeServiceBrpcStubCache>;
+    friend class FailedChannelResetTask<LakeServiceBrpcStubCache>;
 
     template <typename CacheT, typename ExtractFn>
     friend void wait_clean_tasks_terminate(CacheT* cache, ExtractFn extract);
@@ -223,6 +239,8 @@ private:
     bool replace_cleanup_task_locked(const butil::EndPoint& endpoint,
                                      std::shared_ptr<EndpointCleanupTask<LakeServiceBrpcStubCache>> task);
 
+    void reset_failed_channels();
+
     struct StubEntry {
         std::shared_ptr<LakeService_RecoverableStub> stub;
         std::shared_ptr<EndpointCleanupTask<LakeServiceBrpcStubCache>> cleanup_task;
@@ -232,6 +250,7 @@ private:
     butil::FlatMap<butil::EndPoint, StubEntry> _stub_map;
     pipeline::PipelineTimer* _pipeline_timer;
     bool _stopping{false};
+    std::shared_ptr<FailedChannelResetTask<LakeServiceBrpcStubCache>> _channel_reset_task;
 };
 #endif
 
