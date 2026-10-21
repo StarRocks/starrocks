@@ -47,6 +47,7 @@ import com.starrocks.sql.analyzer.SetStmtAnalyzer;
 import com.starrocks.sql.ast.SetStmt;
 import com.starrocks.sql.ast.SetType;
 import com.starrocks.sql.ast.SystemVariable;
+import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.ast.expression.VariableExpr;
@@ -80,6 +81,144 @@ public class VariableMgrTest {
     }
 
     @Test
+<<<<<<< HEAD
+=======
+    public void testBroadcastCostMultiplierSettings() throws Exception {
+        String name = SessionVariable.BROADCAST_MEM_EXCEEDED_PENALTY_FACTOR;
+        double maxMultiplier = SessionVariable.MAX_BROADCAST_MEM_EXCEEDED_PENALTY_FACTOR;
+        for (SetType scope : List.of(SetType.SESSION, SetType.GLOBAL)) {
+            VariableMgr variableMgr = new VariableMgr();
+            SessionVariable session = variableMgr.newSessionVariable();
+            Assertions.assertTrue(variableMgr.dump(scope, session, null).stream()
+                    .anyMatch(row -> row.get(0).equals(name) && row.get(1).equals("1000.0")));
+            for (double value : new double[] {1.0, 2.5, 10.0, 1000.0, Math.nextDown(maxMultiplier), maxMultiplier}) {
+                SystemVariable variable = new SystemVariable(scope, name, new FloatLiteral(value));
+                SetStmtAnalyzer.analyze(new SetStmt(List.of(variable)), null);
+                variableMgr.setSystemVariable(session, variable, false);
+                Assertions.assertEquals(value, session.getBroadcastMemExceededPenaltyFactor());
+                Assertions.assertEquals(scope == SetType.GLOBAL ? value : 1000.0,
+                        variableMgr.newSessionVariable().getBroadcastMemExceededPenaltyFactor());
+                Assertions.assertEquals(SessionVariable.DEFAULT_EXEC_MEM_LIMIT, session.getMaxExecMemByte());
+            }
+
+            variableMgr.applySessionVariable(Map.of(name, "2.5"), session);
+            Assertions.assertEquals(2.5, session.getBroadcastMemExceededPenaltyFactor());
+            double globalValue = variableMgr.newSessionVariable().getBroadcastMemExceededPenaltyFactor();
+            for (String value : List.of("0", "-1", "0.999", Double.toString(Math.nextUp(maxMultiplier)),
+                    Double.toString(maxMultiplier + 1), Double.toString(Double.MAX_VALUE),
+                    "NaN", "Infinity", "-Infinity", "1e309", "invalid")) {
+                SystemVariable variable = new SystemVariable(scope, name, new StringLiteral(value));
+                SemanticException error = Assertions.assertThrows(SemanticException.class,
+                        () -> SetStmtAnalyzer.analyze(new SetStmt(List.of(variable)), null));
+                Assertions.assertTrue(error.getMessage().contains(name));
+                Assertions.assertTrue(error.getMessage().contains("finite number in [1.0, " + maxMultiplier + "]"));
+                Assertions.assertThrows(DdlException.class,
+                        () -> variableMgr.applySessionVariable(Map.of(name, value), session));
+                Assertions.assertEquals(2.5, session.getBroadcastMemExceededPenaltyFactor());
+                Assertions.assertEquals(globalValue,
+                        variableMgr.newSessionVariable().getBroadcastMemExceededPenaltyFactor());
+            }
+
+            SystemVariable reset = new SystemVariable(scope, name, null);
+            SetStmtAnalyzer.analyze(new SetStmt(List.of(reset)), null);
+            variableMgr.setSystemVariable(session, reset, false);
+            Assertions.assertEquals(1000.0, session.getBroadcastMemExceededPenaltyFactor());
+        }
+    }
+
+    @Test
+    public void testAITopNHybridVariablesVisibility() {
+        VariableMgr variableMgr = new VariableMgr();
+        for (SetType scope : List.of(SetType.SESSION, SetType.GLOBAL)) {
+            SessionVariable session = variableMgr.newSessionVariable();
+            Assertions.assertTrue(session.isEnableAiTopnPushdown());
+            List<List<String>> variables = variableMgr.dump(scope, session, null);
+            Assertions.assertFalse(variables.stream().anyMatch(row -> row.get(0).equals("enable_ai_topn_pushdown")),
+                    scope + " dump should hide the AI TopN switch by default");
+            Assertions.assertTrue(variables.stream().anyMatch(row ->
+                    row.get(0).equals("ai_topn_pushdown_max_global_limit") && row.get(1).equals("1000")));
+            Assertions.assertFalse(variables.stream().anyMatch(row -> row.get(0).equals("ai_topn_pushdown_max_limit")));
+
+            session.setEnableShowAllVariables(true);
+            variables = variableMgr.dump(scope, session, null);
+            Assertions.assertTrue(variables.stream().anyMatch(row ->
+                    row.get(0).equals("enable_ai_topn_pushdown") && row.get(1).equals("true")));
+            Assertions.assertTrue(variables.stream().anyMatch(row ->
+                    row.get(0).equals("ai_topn_pushdown_max_global_limit") && row.get(1).equals("1000")));
+            Assertions.assertFalse(variables.stream().anyMatch(row -> row.get(0).equals("ai_topn_pushdown_max_limit")));
+        }
+    }
+
+    @Test
+    public void testAITopNSwitchSessionAndGlobalSettings() throws Exception {
+        VariableMgr variableMgr = new VariableMgr();
+        SessionVariable session = variableMgr.newSessionVariable();
+        String name = SessionVariable.ENABLE_AI_TOPN_PUSHDOWN;
+        for (SetType scope : List.of(SetType.SESSION, SetType.GLOBAL)) {
+            for (boolean value : List.of(false, true)) {
+                SystemVariable variable = new SystemVariable(scope, name, new StringLiteral(Boolean.toString(value)));
+                SetStmtAnalyzer.analyze(new SetStmt(List.of(variable)), null);
+                variableMgr.setSystemVariable(session, variable, false);
+                Assertions.assertEquals(value, session.isEnableAiTopnPushdown());
+                Assertions.assertEquals(scope != SetType.GLOBAL || value,
+                        variableMgr.newSessionVariable().isEnableAiTopnPushdown());
+            }
+        }
+        variableMgr.applySessionVariable(Map.of(name, "false"), session);
+        Assertions.assertFalse(session.isEnableAiTopnPushdown());
+        Assertions.assertThrows(DdlException.class,
+                () -> variableMgr.applySessionVariable(Map.of(name, "invalid"), session));
+        Assertions.assertFalse(session.isEnableAiTopnPushdown());
+    }
+
+    @Test
+    public void testAITopNThresholdSessionAndGlobalSettings() throws Exception {
+        VariableMgr variableMgr = new VariableMgr();
+        SessionVariable session = variableMgr.newSessionVariable();
+        String name = SessionVariable.AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT;
+        Assertions.assertTrue(variableMgr.dump(SetType.SESSION, session, null).stream()
+                .anyMatch(row -> row.get(0).equals(name) && row.get(1).equals("1000")));
+        for (SetType scope : List.of(SetType.SESSION, SetType.GLOBAL)) {
+            for (long value : new long[] {0, 1, 1000, Long.MAX_VALUE}) {
+                SystemVariable variable = new SystemVariable(scope, name, new IntLiteral(value));
+                SetStmtAnalyzer.analyze(new SetStmt(List.of(variable)), null);
+                variableMgr.setSystemVariable(session, variable, false);
+                Assertions.assertEquals(value, session.getAiTopnPushdownMaxGlobalLimit());
+                Assertions.assertEquals(scope == SetType.GLOBAL ? value : 1000,
+                        variableMgr.newSessionVariable().getAiTopnPushdownMaxGlobalLimit());
+            }
+        }
+    }
+
+    @Test
+    public void testInvalidAITopNThresholdRejectedBeforeGlobalPersistence() {
+        for (SetType scope : List.of(SetType.SESSION, SetType.GLOBAL)) {
+            for (String value : List.of("-1", "9223372036854775808", "invalid")) {
+                SystemVariable variable = new SystemVariable(
+                        scope, SessionVariable.AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT, new StringLiteral(value));
+                // Reject invalid SET GLOBAL values before VariableMgr can write a journal entry.
+                Assertions.assertThrows(SemanticException.class,
+                        () -> SetStmtAnalyzer.analyze(new SetStmt(List.of(variable)), null));
+            }
+        }
+    }
+
+    @Test
+    public void testAITopNThresholdHintValidation() throws Exception {
+        VariableMgr variableMgr = new VariableMgr();
+        SessionVariable session = variableMgr.newSessionVariable();
+        String name = SessionVariable.AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT;
+        variableMgr.applySessionVariable(Map.of(name, "0"), session);
+        Assertions.assertEquals(0, session.getAiTopnPushdownMaxGlobalLimit());
+        for (String value : List.of("-1", "9223372036854775808", "invalid")) {
+            Assertions.assertThrows(DdlException.class,
+                    () -> variableMgr.applySessionVariable(Map.of(name, value), session));
+            Assertions.assertEquals(0, session.getAiTopnPushdownMaxGlobalLimit());
+        }
+    }
+
+    @Test
+>>>>>>> 3a27bd7 ([Enhancement] Make BROADCAST_JOIN_MEM_EXCEED_PENALTY factor configurable through session variables (#80941))
     public void testNormal() throws IllegalAccessException, NoSuchFieldException, StarRocksException {
         VariableMgr variableMgr = new VariableMgr();
         SessionVariable var = variableMgr.newSessionVariable();
