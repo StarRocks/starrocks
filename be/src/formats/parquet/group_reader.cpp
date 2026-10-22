@@ -414,12 +414,21 @@ Status GroupReader::_create_column_readers() {
 
     // create for not existed column: it reads its Iceberg initial-default, if any, so predicates on it (e.g. the
     // zone-map row group filter) must see that value rather than NULL.
+<<<<<<< HEAD
     const auto& default_values = _param.scanner_ctx->materialize_slot_default_values;
     for (const auto* slot : _param.scanner_ctx->not_existed_slots) {
         Datum value = kNullDatum;
         if (auto it = default_values.find(slot->id()); it != default_values.end()) {
             ASSIGN_OR_RETURN(auto column,
                              HdfsScannerContext::create_initial_default_column(slot->type(), true, it->second));
+=======
+    const auto& default_values = _param.scan_ctx->materialize_slot_default_values;
+    for (const auto* slot : _param.scan_ctx->not_existed_slots) {
+        Datum value = kNullDatum;
+        if (auto it = default_values.find(slot->id()); it != default_values.end()) {
+            ASSIGN_OR_RETURN(auto column,
+                             FormatScanContext::create_initial_default_column(slot->type(), true, it->second));
+>>>>>>> 209630d ([BugFix] Fix Iceberg read follow-ups: unknown transforms in SHOW CREATE, TIME/TIMESTAMPTZ defaults, missing struct subfields, filters on default columns (#81311))
             value = column->get(0);
             _not_existed_default_columns.emplace_back(std::move(column));
         }

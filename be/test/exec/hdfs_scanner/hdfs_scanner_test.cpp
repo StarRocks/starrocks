@@ -373,6 +373,7 @@ TEST_F(HdfsScannerTest, TestFillNotExistedColumnWithTimeDefault) {
                         {""}};
     auto* tuple_desc = _create_tuple_desc(descs);
     HdfsScannerContext ctx;
+<<<<<<< HEAD:be/test/exec/hdfs_scanner/hdfs_scanner_test.cpp
     ctx.not_existed_slots.push_back(tuple_desc->slots()[0]);
     ctx.not_existed_slots.push_back(tuple_desc->slots()[1]);
     ctx.materialize_slot_default_values.emplace(tuple_desc->slots()[0]->id(), "01:02:03.999999");
@@ -380,6 +381,15 @@ TEST_F(HdfsScannerTest, TestFillNotExistedColumnWithTimeDefault) {
 
     ChunkPtr chunk = ChunkHelper::new_chunk(*tuple_desc, 0);
     ASSERT_OK(ctx.append_or_update_not_existed_columns_to_chunk(&chunk, 2));
+=======
+    ctx.format_scan_context.not_existed_slots.push_back(tuple_desc->slots()[0]);
+    ctx.format_scan_context.not_existed_slots.push_back(tuple_desc->slots()[1]);
+    ctx.format_scan_context.materialize_slot_default_values.emplace(tuple_desc->slots()[0]->id(), "01:02:03.999999");
+    ctx.format_scan_context.materialize_slot_default_values.emplace(tuple_desc->slots()[1]->id(), "10:15");
+
+    ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 0);
+    ASSERT_OK(ctx.format_scan_context.append_or_update_not_existed_columns_to_chunk(&chunk, 2));
+>>>>>>> 209630d ([BugFix] Fix Iceberg read follow-ups: unknown transforms in SHOW CREATE, TIME/TIMESTAMPTZ defaults, missing struct subfields, filters on default columns (#81311)):be/test/connector/hive/scanner/hdfs_scanner_test.cpp
     ASSERT_EQ(2, chunk->num_rows());
     EXPECT_EQ("[3723, 36900]", chunk->debug_row(1));
 }
@@ -392,6 +402,7 @@ TEST_F(HdfsScannerTest, TestFillNotExistedColumnWithDatetimeDefault) {
                         {""}};
     auto* tuple_desc = _create_tuple_desc(descs);
     HdfsScannerContext ctx;
+<<<<<<< HEAD:be/test/exec/hdfs_scanner/hdfs_scanner_test.cpp
     ctx.not_existed_slots.push_back(tuple_desc->slots()[0]);
     ctx.not_existed_slots.push_back(tuple_desc->slots()[1]);
     ctx.materialize_slot_default_values.emplace(tuple_desc->slots()[0]->id(), "2024-06-15 10:30");
@@ -399,6 +410,16 @@ TEST_F(HdfsScannerTest, TestFillNotExistedColumnWithDatetimeDefault) {
 
     ChunkPtr chunk = ChunkHelper::new_chunk(*tuple_desc, 0);
     ASSERT_OK(ctx.append_or_update_not_existed_columns_to_chunk(&chunk, 1));
+=======
+    ctx.format_scan_context.not_existed_slots.push_back(tuple_desc->slots()[0]);
+    ctx.format_scan_context.not_existed_slots.push_back(tuple_desc->slots()[1]);
+    ctx.format_scan_context.materialize_slot_default_values.emplace(tuple_desc->slots()[0]->id(), "2024-06-15 10:30");
+    ctx.format_scan_context.materialize_slot_default_values.emplace(tuple_desc->slots()[1]->id(),
+                                                                    "2023-11-15 06:13:20.000000");
+
+    ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 0);
+    ASSERT_OK(ctx.format_scan_context.append_or_update_not_existed_columns_to_chunk(&chunk, 1));
+>>>>>>> 209630d ([BugFix] Fix Iceberg read follow-ups: unknown transforms in SHOW CREATE, TIME/TIMESTAMPTZ defaults, missing struct subfields, filters on default columns (#81311)):be/test/connector/hive/scanner/hdfs_scanner_test.cpp
     EXPECT_EQ("[2024-06-15 10:30:00, 2023-11-15 06:13:20]", chunk->debug_row(0));
 }
 
@@ -407,11 +428,19 @@ TEST_F(HdfsScannerTest, TestFillNotExistedColumnWithInvalidTimeDefault) {
         SlotDesc descs[] = {{"c1", TypeDescriptor::from_logical_type(LogicalType::TYPE_TIME)}, {""}};
         auto* tuple_desc = _create_tuple_desc(descs);
         HdfsScannerContext ctx;
+<<<<<<< HEAD:be/test/exec/hdfs_scanner/hdfs_scanner_test.cpp
         ctx.not_existed_slots.push_back(tuple_desc->slots()[0]);
         ctx.materialize_slot_default_values.emplace(tuple_desc->slots()[0]->id(), value);
 
         ChunkPtr chunk = ChunkHelper::new_chunk(*tuple_desc, 0);
         EXPECT_FALSE(ctx.append_or_update_not_existed_columns_to_chunk(&chunk, 1).ok()) << value;
+=======
+        ctx.format_scan_context.not_existed_slots.push_back(tuple_desc->slots()[0]);
+        ctx.format_scan_context.materialize_slot_default_values.emplace(tuple_desc->slots()[0]->id(), value);
+
+        ChunkPtr chunk = RuntimeChunkHelper::new_chunk(*tuple_desc, 0);
+        EXPECT_FALSE(ctx.format_scan_context.append_or_update_not_existed_columns_to_chunk(&chunk, 1).ok()) << value;
+>>>>>>> 209630d ([BugFix] Fix Iceberg read follow-ups: unknown transforms in SHOW CREATE, TIME/TIMESTAMPTZ defaults, missing struct subfields, filters on default columns (#81311)):be/test/connector/hive/scanner/hdfs_scanner_test.cpp
     }
 }
 
