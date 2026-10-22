@@ -173,6 +173,17 @@ public class SetStmtAnalyzer {
             checkRangeLongVariable(resolvedExpression, SessionVariable.QUERY_MEM_LIMIT, 0L, null);
         }
 
+<<<<<<< HEAD
+=======
+        if (variable.equalsIgnoreCase(SessionVariable.BROADCAST_MEM_THRESHOLD)) {
+            checkRangeLongVariable(resolvedExpression, SessionVariable.BROADCAST_MEM_THRESHOLD, 0L, null);
+        }
+
+        if (variable.equalsIgnoreCase(SessionVariable.AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT)) {
+            checkRangeLongVariable(resolvedExpression, SessionVariable.AI_TOPN_PUSHDOWN_MAX_GLOBAL_LIMIT, 0L, null);
+        }
+
+>>>>>>> 4256d45 ([Enhancement] Decouple broadcast penalty from `exec_mem_limit` (#80856))
         try {
             // Check variable time_zone value is valid
             if (variable.equalsIgnoreCase(SessionVariable.TIME_ZONE)) {
