@@ -1582,6 +1582,8 @@ static void run_date_or_datetime_case_when_test() {
                 // unpacked in place to kNumRows; non-AVX2 builds and arity > 8 keep size 1.
 #if defined(__AVX2__)
                 const size_t expected_const_when_size = (arity <= 8) ? kNumRows : size_t{1};
+#elif defined(__aarch64__)
+                const size_t expected_const_when_size = (LT == TYPE_DATETIME && arity <= 8) ? kNumRows : size_t{1};
 #else
                 const size_t expected_const_when_size = size_t{1};
 #endif

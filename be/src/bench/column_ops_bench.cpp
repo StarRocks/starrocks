@@ -43,6 +43,7 @@
 
 #include "base/simd/simd.h"
 #include "base/simd/simd_utils.h"
+#include "column/binary_column.h"
 #include "column/simd_mulselector.h"
 
 namespace starrocks {
@@ -369,6 +370,11 @@ BENCHMARK_TEMPLATE(do_FillDefault, int64_t, fill_default_hoist<int64_t>)
         ->Arg(50)
         ->Arg(90);
 
+// =====================================================================
+// binary_column.cpp :: BinaryColumn::filter_range
+// =====================================================================
+// Args: {cluster_len (0 = random, 16 = 16-row clusters, 32 = 32-row clusters), selectivity_pct}
+
 static void fill_clustered_mask(uint8_t* data, size_t n, size_t cluster_len, int one_ratio_percent, uint64_t seed) {
     if (cluster_len <= 1) {
         fill_byte_mask(data, n, one_ratio_percent, seed);
@@ -382,6 +388,60 @@ static void fill_clustered_mask(uint8_t* data, size_t n, size_t cluster_len, int
         std::memset(data + i, val, end - i);
     }
 }
+
+static void BM_BinaryColumn_filter_range(benchmark::State& state) {
+    const size_t cluster_len = static_cast<size_t>(state.range(0));
+    const int sel_pct = static_cast<int>(state.range(1));
+
+    std::mt19937_64 rng(0x12345678ULL);
+    std::uniform_int_distribution<int> len_dist(16, 32);
+    BinaryColumn::MutablePtr template_col = BinaryColumn::create();
+    std::string buf(32, 'x');
+    for (size_t i = 0; i < kChunk; ++i) {
+        int len = len_dist(rng);
+        for (int k = 0; k < len; ++k) {
+            buf[k] = static_cast<char>('a' + ((i + k) % 26));
+        }
+        template_col->append(Slice(buf.data(), len));
+    }
+    const auto& src_bytes = template_col->get_bytes();
+    const auto& src_offsets = template_col->get_offset().small_storage();
+
+    Filter filter(kChunk);
+    fill_clustered_mask(filter.data(), kChunk, cluster_len, sel_pct, 0xABCD0000ULL + sel_pct);
+
+    BinaryColumn::MutablePtr work_col = BinaryColumn::create();
+    work_col->get_bytes().reserve(src_bytes.size());
+    work_col->get_offset().small_storage().reserve(src_offsets.size());
+
+    for (auto _ : state) {
+        state.PauseTiming();
+        auto& wb = work_col->get_bytes();
+        auto& wo = work_col->get_offset().small_storage();
+        wb.resize(src_bytes.size());
+        wo.resize(src_offsets.size());
+        std::memcpy(wb.data(), src_bytes.data(), src_bytes.size());
+        std::memcpy(wo.data(), src_offsets.data(), src_offsets.size() * sizeof(src_offsets[0]));
+        state.ResumeTiming();
+
+        size_t kept = work_col->filter_range(filter, 0, kChunk);
+        benchmark::DoNotOptimize(kept);
+        benchmark::DoNotOptimize(work_col->get_bytes().data());
+    }
+}
+
+static void BinaryFilterRangeArgs(benchmark::Benchmark* b) {
+    for (int pct : {0, 1, 10, 50, 90, 99, 100}) {
+        b->Args({0, pct});
+    }
+    for (int cluster : {16, 32}) {
+        for (int pct : {10, 50, 90}) {
+            b->Args({cluster, pct});
+        }
+    }
+}
+
+BENCHMARK(BM_BinaryColumn_filter_range)->Apply(BinaryFilterRangeArgs);
 
 // =====================================================================
 // simd_mulselector.h :: SIMD_muti_selector::multi_select_if
