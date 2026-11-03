@@ -160,6 +160,10 @@ public class AlterMaterializedViewTest extends MVTestBase  {
             String showCreateStmt = mv.getMaterializedViewDdlStmt(false);
             Assertions.assertTrue(showCreateStmt.contains(refresh),
                     String.format("alter to %s \nbut got \n%s", refresh, showCreateStmt));
+            if (!refresh.contains("EVERY")) {
+                Assertions.assertFalse(showCreateStmt.contains("START(") || showCreateStmt.contains("EVERY("),
+                        String.format("alter to %s \nbut got \n%s", refresh, showCreateStmt));
+            }
             Assertions.assertEquals(taskDefinition, mv.getTaskDefinition());
         }
     }
