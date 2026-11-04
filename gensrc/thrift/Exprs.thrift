@@ -271,6 +271,10 @@ struct TExprNode {
   // answer from the index (e.g. one above a join or in a projection) is evaluated row by row with the
   // same tokenizer. Absent when the matched column could not be traced to an indexed base column.
   62: optional map<string, string> match_gin_properties
+
+  // Set by the FE on an explicit cast that may give NULL: a DECIMAL value with more digits than its precision,
+  // also in an ARRAY, MAP or STRUCT, becomes NULL (or an error). Absent/false keeps it for the sink to check.
+  63: optional bool cast_decimal_check_precision
 }
 
 struct TPartitionLiteral {
