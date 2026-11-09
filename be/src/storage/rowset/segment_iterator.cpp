@@ -448,7 +448,7 @@ private:
                                           uint16_t to);
 
     void _init_column_predicates();
-    ALWAYS_INLINE bool _prune_by_dict_runtime_filter_bounds();
+    inline ALWAYS_INLINE bool _prune_by_dict_runtime_filter_bounds();
 
     StatusOr<size_t> trigger_sample_if_necessary(vector<rowid_t>* rowid);
 
@@ -2585,7 +2585,7 @@ double predicate_column_order_score(double evaluate_ns, double selectivity) {
     return std::max(evaluate_ns, 1.0) / (1.0 - selectivity);
 }
 
-ALWAYS_INLINE bool SegmentIterator::_prune_by_dict_runtime_filter_bounds() {
+inline ALWAYS_INLINE bool SegmentIterator::_prune_by_dict_runtime_filter_bounds() {
     if (LIKELY(!_has_dict_runtime_filters)) {
         return false;
     }
