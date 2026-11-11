@@ -418,6 +418,14 @@ public class AlterJobMgr {
         // Try to parse and analyze the creation sql
         List<StatementBase> statementBaseList = SqlParser.parse(createMvSql, context.getSessionVariable());
         CreateMaterializedViewStatement createStmt = (CreateMaterializedViewStatement) statementBaseList.get(0);
+<<<<<<< HEAD
+=======
+        // RANGE is omission-only SQL, so reconstructed DDL cannot carry its persisted target type.
+        // Preserve it explicitly before re-analysis, independent of the current selection switch.
+        if (materializedView.getDefaultDistributionInfo() instanceof RangeDistributionInfo) {
+            createStmt.setDistributionDesc(new RangeDistributionDesc());
+        }
+>>>>>>> 19b56b3 ([BugFix] Reject reading the current time in incremental materialized view definitions (#81588))
         MaterializedViewAnalyzer.reanalyzeExistingMv(() -> Analyzer.analyze(createStmt, context));
 
         // validate the schema
