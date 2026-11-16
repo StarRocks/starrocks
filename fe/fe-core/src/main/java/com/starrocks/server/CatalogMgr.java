@@ -39,6 +39,7 @@ import com.starrocks.connector.ConnectorMgr;
 import com.starrocks.connector.ConnectorTableId;
 import com.starrocks.connector.ConnectorType;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.credential.CredentialUtil;
 import com.starrocks.persist.AlterCatalogLog;
 import com.starrocks.persist.DropCatalogLog;
 import com.starrocks.persist.ImageWriter;
@@ -158,7 +159,8 @@ public class CatalogMgr {
             newProperties.putAll(catalog.getConfig());
             newProperties.putAll(alterProperties);
 
-            LOG.info("Recreate catalog [{}] with properties [{}]", catalogName, newProperties);
+            LOG.info("Recreate catalog [{}] with properties [{}]", catalogName,
+                    CredentialUtil.maskedCopy(newProperties));
 
             newConnector = connectorMgr.createHiddenConnector(
                     new ConnectorContext(catalogName, type, newProperties), isReplay);
