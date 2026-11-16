@@ -1595,6 +1595,7 @@ build_streamvbyte() {
     check_if_source_exist $STREAMVBYTE_SOURCE
 
     cd $TP_SOURCE_DIR/$STREAMVBYTE_SOURCE/
+    : > cmake/CPM.cmake
 
     mkdir -p $BUILD_DIR
     cd $BUILD_DIR
@@ -1602,10 +1603,17 @@ build_streamvbyte() {
 
     # Pick the generator on the command line: assigning CMAKE_GENERATOR and
     # BUILD_SYSTEM here would leak make to every package built after this one.
-    $CMAKE_CMD .. -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX:PATH=$TP_INSTALL_DIR/
+    $CMAKE_CMD .. -G "Unix Makefiles" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX:PATH=$TP_INSTALL_DIR/ \
+        -DCMAKE_INSTALL_LIBDIR=lib \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DSTREAMVBYTE_ENABLE_TESTS=OFF \
+        -DSTREAMVBYTE_ENABLE_EXAMPLES=OFF
 
     make -j$PARALLEL
     make install
+    ln -sf libstreamvbyte.a $TP_INSTALL_DIR/lib/libstreamvbyte_static.a
 }
 
 # jansson
