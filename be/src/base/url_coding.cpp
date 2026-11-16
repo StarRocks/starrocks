@@ -19,18 +19,48 @@
 
 #include <curl/curl.h>
 
+#include <cstdint>
+#include <string_view>
+#include <utility>
+
 #include "base/utility/defer_op.h"
 #include "simdutf.h"
 
 namespace starrocks {
 
+static bool aliases_string(std::string_view in, const std::string* out) {
+    if (in.empty() || out->empty()) {
+        return false;
+    }
+    const auto in_begin = reinterpret_cast<std::uintptr_t>(in.data());
+    const auto in_end = in_begin + in.size();
+    const auto out_begin = reinterpret_cast<std::uintptr_t>(out->data());
+    const auto out_end = out_begin + out->size();
+    return in_begin < out_end && out_begin < in_end;
+}
+
 void base64_encode(std::string_view in, std::string* out) {
+    if (aliases_string(in, out)) {
+        std::string tmp;
+        base64_encode(in, &tmp);
+        *out = std::move(tmp);
+        return;
+    }
     out->resize(simdutf::base64_length_from_binary(in.size()));
     size_t len = simdutf::binary_to_base64(in.data(), in.size(), out->data());
     out->resize(len);
 }
 
 bool base64_decode(const std::string& in, std::string* out) {
+    if (&in == out) {
+        std::string tmp;
+        if (!base64_decode(in, &tmp)) {
+            out->clear();
+            return false;
+        }
+        *out = std::move(tmp);
+        return true;
+    }
     out->resize(simdutf::maximal_binary_length_from_base64(in.data(), in.size()));
     simdutf::result r = simdutf::base64_to_binary(in.data(), in.size(), out->data());
     if (r.error != simdutf::error_code::SUCCESS) {
