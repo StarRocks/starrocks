@@ -879,6 +879,220 @@ Status SegmentIterator::_init_internal() {
     _init_column_access_paths();
     RETURN_IF_ERROR(_check_low_cardinality_optimization());
     RETURN_IF_ERROR(_init_column_iterators<true>(_schema));
+<<<<<<< HEAD
+=======
+    RETURN_IF_ERROR(_init_scan_range_and_context());
+
+    _one_time_setup_done = true;
+    return Status::OK();
+}
+
+Status SegmentIterator::_init_scan_range_and_context() {
+    // Use indexes and predicates to filter some data page.
+    RETURN_IF_ERROR(_get_row_ranges_by_rowid_range());
+    if (_opts.read_state_cache.scan_range != nullptr) {
+        // The seed already folded every page filter into the prepared range; just apply it.
+        RETURN_IF_ERROR(_apply_precomputed_scan_range());
+    } else {
+        RETURN_IF_ERROR(_get_row_ranges_by_keys());
+        RETURN_IF_ERROR(_apply_tablet_range());
+        RETURN_IF_ERROR(_apply_task_range());
+        bool apply_del_vec_after_all_index_filter = config::apply_del_vec_after_all_index_filter;
+        if (!apply_del_vec_after_all_index_filter) {
+            RETURN_IF_ERROR(_apply_del_vector());
+        }
+        // Support prefilter for now.
+        RETURN_IF_ERROR(_apply_bitmap_index());
+        RETURN_IF_ERROR(_get_row_ranges_by_zone_map());
+        RETURN_IF_ERROR(_get_row_ranges_by_bloom_filter());
+        RETURN_IF_ERROR(_apply_inverted_index());
+        if (apply_del_vec_after_all_index_filter) {
+            RETURN_IF_ERROR(_apply_del_vector());
+        }
+        // After the index filters (smallest candidate) and before _rewrite_predicates (predicates still
+        // original-typed). ANN queries only.
+        if (_del_predicate_preapplied) {
+            RETURN_IF_ERROR(_apply_del_predicate());
+        }
+    }
+
+    // rewrite stage
+    // Rewriting predicates using segment dictionary codes. Runs before the vector stage so the
+    // residual bitmap there evaluates the rewritten (dict-code) predicates and inherits the
+    // ALWAYS_TRUE / ALWAYS_FALSE collapses; must stay after the index filters above (the inverted
+    // index consumes predicates from the tree) and before _init_column_predicates (which splits
+    // the tree into the read-loop copies); the vector stage's pruning must precede that split.
+    RETURN_IF_ERROR(_rewrite_predicates());
+    // Data sampling must NOT re-run on a reused (precomputed) scan range: it is non-idempotent --
+    // re-sampling an already-sampled range shrinks it again -- so it is only run when the range is
+    // computed from scratch. Vector-index narrowing, in contrast, is always run: it is idempotent on a
+    // reused range (the ANN search is filtered by the current scan_range via DelIdFilter and the result
+    // is intersected, not overwritten), and it MUST run so each split child repopulates its per-iterator
+    // id2distance_map -- otherwise the distance lookup during read fails ("not found row id in distance
+    // map"). For non-vector scans it is a cheap no-op early-return.
+    RETURN_IF_ERROR(_get_row_ranges_by_vector_index());
+    if (_opts.read_state_cache.scan_range == nullptr) {
+        RETURN_IF_ERROR(_apply_data_sampling());
+    }
+    _init_column_predicates();
+    RETURN_IF_ERROR(_init_context());
+
+    // Finalize: turn the filtered range into the form the read loop consumes. Not a function of its
+    // own, so the scope is explicit -- it covers the split/reverse, the range iterator construction and
+    // the sparse-to-io-range conversion, and nothing else runs after it in this function.
+    {
+        SCOPED_RAW_TIMER(&_opts.stats->segment_init_finalize_ns);
+        // When desc_hint_split_range is not greater than 0, we don't split and reverse the scan_range.
+        if (!_opts.asc_hint && config::desc_hint_split_range > 0) {
+            _scan_range.split_and_reverse(config::desc_hint_split_range, config::vector_chunk_size);
+        }
+        _range_iter = _scan_range.new_iterator();
+
+        for (auto column_index : _io_coalesce_column_index) {
+            RETURN_IF_ERROR(_column_iterators[column_index]->convert_sparse_range_to_io_range(_scan_range));
+        }
+    }
+    _init_prefetch_window(0);
+    return Status::OK();
+}
+
+bool SegmentIterator::_should_read_ahead() const {
+#ifndef USE_STAROS
+    // Read-ahead goes through the shared-data remote I/O scheduler, which exists only in StarOS builds.
+    return false;
+#else
+    // Only a lake query read that fills the cache, in ascending row order, reads ahead. Loads, background work such as
+    // compaction, and reads nobody attributed read what they need as they go.
+    const auto& remote_read = _opts.lake_io_opts.remote_read;
+    return remote_io_scheduler_enabled() && config::remote_prefetch_window_blocks > 0 && _context != nullptr &&
+           remote_read.is_set && remote_read.workload == RemoteReadContext::Workload::QUERY &&
+           _segment->lake_tablet_manager() != nullptr && _opts.lake_io_opts.fill_data_cache &&
+           !_opts.lake_io_opts.skip_disk_cache && !_opts.lake_io_opts.cache_file_only && !_scan_range.empty() &&
+           (_opts.asc_hint || config::desc_hint_split_range <= 0);
+#endif // USE_STAROS
+}
+
+void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
+    _reset_prefetch_window();
+#ifdef USE_STAROS
+    if (!_should_read_ahead()) {
+        return;
+    }
+    // Scalar columns, read from the segment file or from a delta column group file; the others (complex types,
+    // default values) are read on demand as before.
+    auto column_of = [&](ColumnId cid, SegmentPrefetchWindow::Column* out) {
+        if (cid >= _column_iterators.size() || _column_iterators[cid] == nullptr) {
+            return false;
+        }
+        auto* scalar = dynamic_cast<ScalarColumnIterator*>(_column_iterators[cid].get());
+        auto file = _column_files.find(cid);
+        if (scalar == nullptr || file == _column_files.end() || file->second == nullptr) {
+            return false;
+        }
+        ColumnReader* reader = scalar->get_column_reader();
+        if (reader == nullptr || reader->num_data_pages() == 0) {
+            return false;
+        }
+        out->reader = reader;
+        out->file = file->second.get();
+        // A delta column group overlay reads a file of its own, so each column takes its own stream's offset.
+        out->object_offset = out->file->bundle_offset();
+        return true;
+    };
+    const size_t num_fields = _schema.num_fields();
+    // With late materialization the read loop reads the predicate columns over the scan range and the other columns
+    // only for the surviving rows of each chunk.
+    const size_t early = _context->_late_materialize ? std::min<size_t>(_predicate_columns, num_fields) : num_fields;
+    // With predicate column late materialization only the first predicate column is read over the scan range; the
+    // other predicate columns are read for the rows it keeps, on demand.
+    const auto& predicate_order = _context->_predicate_order;
+    auto staged_predicate = [&](ColumnId cid) {
+        return _context->_enable_predicate_col_late_materialize && !predicate_order.empty() &&
+               cid != predicate_order.front() &&
+               std::find(predicate_order.begin(), predicate_order.end(), cid) != predicate_order.end();
+    };
+    std::vector<SegmentPrefetchWindow::Column> columns;
+    for (size_t i = 0; i < num_fields; ++i) {
+        const FieldPtr& f = _schema.field(i);
+        SegmentPrefetchWindow::Column c;
+        // A column the inverted index already answered is not read at all (see read_columns()).
+        const bool pruned = _context->_prune_column_after_index_filter && _context->_prune_cols.count(f->id()) > 0;
+        if (f->is_virtual() || pruned || (i < early && staged_predicate(f->id())) || !column_of(f->id(), &c)) {
+            continue;
+        }
+        (i < early ? columns : _prefetch_late_columns).push_back(c);
+    }
+    if (columns.empty() && _prefetch_late_columns.empty()) {
+        return;
+    }
+    _prefetch_window = std::make_unique<SegmentPrefetchWindow>(
+            std::move(columns), &_scan_range, start_row, config::remote_prefetch_window_blocks,
+            config::remote_prefetch_late_read_ahead_ratio, config::starlet_star_cache_block_size_bytes, _opts.stats);
+#else
+    (void)start_row;
+#endif // USE_STAROS
+}
+
+Status SegmentIterator::_init_reused_scan() {
+    // The window points into the scan range being replaced; drop it before the range goes.
+    _reset_prefetch_window();
+    _scan_range.clear();
+    _range_iter = SparseRangeIterator<>();
+    _non_expr_pred_tree = PredicateTree{};
+    _expr_pred_tree = PredicateTree{};
+    _runtime_filter_preds = RuntimeFilterPredicates{};
+    _column_to_runtime_filters_map.clear();
+    _context_list[0].reset();
+    _context_list[1].reset();
+    _context = nullptr;
+    _context_switch_count = 0;
+    _cur_rowid = 0;
+    if (_vector_index_ctx) {
+        _vector_index_ctx->id2distance_map.clear();
+    }
+    if (_inverted_index_ctx) {
+        _inverted_index_ctx->cleanup();
+    }
+    // Rebuilt from the reuse-time delete predicates by _get_row_ranges_by_zone_map; that population uses
+    // map::insert (no overwrite), so a stale entry would make _apply_del_predicate's prune use the old
+    // predicate values. Clear it so the reused scan re-groups against the current predicates.
+    _del_predicates.clear();
+    _bitmap_index_evaluator.close();
+    // Release per-scan objects appended via _obj_pool.add() during _init_scan_range_and_context (rewritten
+    // predicate iterators, dict-decode column iterators, ...). They are otherwise only freed by close(),
+    // which reuse skips (the returned NonClosingChunkIterator makes close() a no-op). Clear the pool here,
+    // after the predicate trees / scan contexts that reference these objects have been reset above, so it
+    // does not accumulate unboundedly across reuse cycles (e.g. the lake prepared-split fan-out).
+    _obj_pool.clear();
+
+    _segment->turn_on_batch_update_cache_size();
+    DeferOp op([&] { _segment->turn_off_batch_update_cache_size(); });
+
+    return _init_scan_range_and_context();
+}
+
+StatusOr<SparseRange<>> SegmentIterator::_get_prepared_pruned_row_ranges() {
+    if (_opts.task_range.has_value()) {
+        return Status::NotSupported("grouped range task does not support prepared scan ranges");
+    }
+    if (_opts.is_cancelled != nullptr && _opts.is_cancelled->load(std::memory_order_acquire)) {
+        return Status::Cancelled("Cancelled");
+    }
+    if (!_get_del_vec_st.ok()) {
+        return _get_del_vec_st;
+    }
+    if (!_get_dcg_st.ok()) {
+        return _get_dcg_st;
+    }
+    if (_opts.is_primary_keys && _opts.version > 0 && _del_vec && _segment->num_rows() == _del_vec->cardinality()) {
+        return SparseRange<>();
+    }
+
+    _segment->turn_on_batch_update_cache_size();
+    DeferOp op([&] { _segment->turn_off_batch_update_cache_size(); });
+
+    _init_column_access_paths();
+>>>>>>> 34f426d ([BugFix] Fix BE build without USE_STAROS after lake scan read-ahead (#83698))
     RETURN_IF_ERROR(_init_ann_reader());
     // filter by index stage
     // Use indexes and predicates to filter some data page
