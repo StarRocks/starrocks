@@ -1246,6 +1246,7 @@ Status SegmentIterator::_filter_scan_range_and_init_context() {
     return Status::OK();
 }
 
+<<<<<<< HEAD
 Status SegmentIterator::start_read_ahead(bool* started) {
     if (!_inited) {
         _defer_context_chunks = true;
@@ -1317,6 +1318,21 @@ bool SegmentIterator::_should_prefetch_bitmap_index_pages() const {
            remote_read.workload == RemoteReadContext::Workload::QUERY && _segment->lake_tablet_manager() != nullptr &&
            _opts.lake_io_opts.fill_data_cache && !_opts.lake_io_opts.skip_disk_cache &&
            !_opts.lake_io_opts.cache_file_only;
+=======
+bool SegmentIterator::_should_read_ahead() const {
+#ifndef USE_STAROS
+    // Read-ahead goes through the shared-data remote I/O scheduler, which exists only in StarOS builds.
+    return false;
+#else
+    // Only a lake query read that fills the cache, in ascending row order, reads ahead. Loads, background work such as
+    // compaction, and reads nobody attributed read what they need as they go.
+    const auto& remote_read = _opts.lake_io_opts.remote_read;
+    return remote_io_scheduler_enabled() && config::remote_prefetch_window_blocks > 0 && _context != nullptr &&
+           remote_read.is_set && remote_read.workload == RemoteReadContext::Workload::QUERY &&
+           _segment->lake_tablet_manager() != nullptr && _opts.lake_io_opts.fill_data_cache &&
+           !_opts.lake_io_opts.skip_disk_cache && !_opts.lake_io_opts.cache_file_only && !_scan_range.empty() &&
+           (_opts.asc_hint || config::desc_hint_split_range <= 0);
+>>>>>>> 34f426d ([BugFix] Fix BE build without USE_STAROS after lake scan read-ahead (#83698))
 #endif // USE_STAROS
 }
 
@@ -1333,8 +1349,13 @@ void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
     // runtime filter narrowing the scan range as the read starts) still probes.
     const bool probe = _prefetch_window == nullptr || _prefetch_window->probing();
     _reset_prefetch_window();
+<<<<<<< HEAD
     const int32_t blocks = _read_ahead_blocks();
     if (blocks <= 0) {
+=======
+#ifdef USE_STAROS
+    if (!_should_read_ahead()) {
+>>>>>>> 34f426d ([BugFix] Fix BE build without USE_STAROS after lake scan read-ahead (#83698))
         return;
     }
     // Scalar columns, read from the segment file or from a delta column group file; the others (complex types,
@@ -1395,9 +1416,17 @@ void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
         probe_columns.insert(probe_columns.end(), _prefetch_late_columns.begin(), _prefetch_late_columns.end());
     }
     _prefetch_window = std::make_unique<SegmentPrefetchWindow>(
+<<<<<<< HEAD
             std::move(columns), &_scan_range, start_row, blocks, config::remote_prefetch_late_read_ahead_ratio,
             config::starlet_star_cache_block_size_bytes, _opts.stats, query ? ReadAheadBudget::instance() : nullptr,
             std::move(probe_columns));
+=======
+            std::move(columns), &_scan_range, start_row, config::remote_prefetch_window_blocks,
+            config::remote_prefetch_late_read_ahead_ratio, config::starlet_star_cache_block_size_bytes, _opts.stats);
+#else
+    (void)start_row;
+#endif // USE_STAROS
+>>>>>>> 34f426d ([BugFix] Fix BE build without USE_STAROS after lake scan read-ahead (#83698))
 }
 
 Status SegmentIterator::_init_reused_scan() {
