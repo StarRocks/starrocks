@@ -61,6 +61,7 @@ ADD_BE_BENCH(${SRC_DIR}/bench/arrow_scanner_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/cast_overflow_check_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/date_add_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/agg_simd_bench)
+ADD_BE_BENCH(${SRC_DIR}/bench/binary_predicate_string_bench)
 ADD_BE_BENCH(${SRC_DIR}/bench/flat_json_vertical_compaction_mem_bench)
 # Measure task memory with the same malloc hooks as starrocks_be.
 target_sources(flat_json_vertical_compaction_mem_bench PRIVATE ${SRC_DIR}/service/mem_hook.cpp)
