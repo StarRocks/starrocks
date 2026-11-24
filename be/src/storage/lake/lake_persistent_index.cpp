@@ -105,6 +105,7 @@ void LakePersistentIndex::_reset_index_state() {
     _publish_sst_flush_bytes = 0;
     _publish_version = 0;
     _key_size = 0;
+    _key_layout.reset();
 }
 
 StatusOr<std::vector<PersistentIndexSstableUniquePtr>> LakePersistentIndex::_open_sstables_parallel(
@@ -322,6 +323,7 @@ Status LakePersistentIndex::sync_flush_all_memtables(int64_t wait_timeout_us) {
         RETURN_IF_ERROR(merge_sstable_into_fileset(sstable));
         const uint64_t next_max_rss_rowid = _memtable->max_rss_rowid();
         _memtable = std::make_shared<PersistentIndexMemtable>(_tablet_mgr, _tablet_id, next_max_rss_rowid);
+        _memtable->set_key_layout(_key_layout);
     }
     return Status::OK();
 }
@@ -407,6 +409,7 @@ Status LakePersistentIndex::flush_memtable(bool force) {
         }
         const uint64_t next_max_rss_rowid = _memtable->max_rss_rowid();
         _memtable = std::make_shared<PersistentIndexMemtable>(_tablet_mgr, _tablet_id, next_max_rss_rowid);
+        _memtable->set_key_layout(_key_layout);
     }
     return Status::OK();
 }
@@ -1678,6 +1681,9 @@ Status LakePersistentIndex::load_from_lake_tablet(TabletManager* tablet_mgr, con
 
     // Init PersistentIndex
     _key_size = PrimaryKeyEncoder::get_encoded_fixed_size(pkey_schema, pk_encoding_type);
+    // Before the rebuild below, which may already flush the memtable.
+    _key_layout = std::make_shared<const sstable::KeyLayout>(pk_index_key_layout(pkey_schema));
+    _memtable->set_key_layout(_key_layout);
 
     const auto& sstables = metadata->sstable_meta().sstables();
     // Rebuild persistent index from `rebuild_rss_rowid_point`
