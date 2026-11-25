@@ -1,0 +1,420 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.connector.delta;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.google.common.collect.ImmutableMap;
+import com.starrocks.catalog.Database;
+import com.starrocks.catalog.DeltaLakeTable;
+import com.starrocks.connector.ConnectorContext;
+import com.starrocks.connector.ConnectorFactory;
+import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.DatabaseTableName;
+import com.starrocks.connector.HdfsEnvironment;
+import com.starrocks.connector.MetastoreType;
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.metastore.MetastoreTable;
+import org.apache.hadoop.conf.Configuration;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockito.Mockito;
+
+import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
+
+import static com.starrocks.connector.delta.DeltaLakeCatalogProperties.DELTA_LAKE_CATALOG_WAREHOUSE;
+import static com.starrocks.connector.delta.DeltaLakeCatalogProperties.ENABLE_CACHE_LIST_NAMES;
+import static com.starrocks.connector.delta.DeltaLakeCatalogProperties.ENABLE_DELTA_LAKE_TABLE_CACHE;
+
+public class FileBasedDeltaLakeMetastoreTest {
+    @TempDir
+    public Path root;
+
+    private Path warehouse;
+    private FileBasedDeltaLakeMetastore.FileSystemMetastore metastore;
+
+    /**
+     * Layout:
+     * <pre>
+     *   root/secret/_delta_log/                       a table outside the warehouse
+     *   root/warehouse/sales/orders/_delta_log/0.json table with a first commit
+     *   root/warehouse/sales/customers/_delta_log/    table whose first commit was cleaned up
+     *   root/warehouse/sales/raw_parquet/part-0       not a Delta table
+     *   root/warehouse/sales/nested/inner/_delta_log/ nested table, not discovered
+     *   root/warehouse/sales/_staging/_delta_log/     hidden
+     *   root/warehouse/empty_db/                      empty database
+     *   root/warehouse/root_table/_delta_log/         a table at the root is not a database
+     *   root/warehouse/_temporary/, .hidden/          hidden
+     *   root/warehouse/readme.txt                     file
+     * </pre>
+     */
+    @BeforeEach
+    public void setUp() throws Exception {
+        warehouse = Files.createDirectories(root.resolve("warehouse"));
+        Files.createDirectories(root.resolve("secret/_delta_log"));
+        writeDeltaTable(warehouse.resolve("sales/orders"));
+        Files.createDirectories(warehouse.resolve("sales/customers/_delta_log"));
+        Files.createDirectories(warehouse.resolve("sales/raw_parquet"));
+        Files.writeString(warehouse.resolve("sales/raw_parquet/part-0.parquet"), "");
+        Files.createDirectories(warehouse.resolve("sales/nested/inner/_delta_log"));
+        Files.createDirectories(warehouse.resolve("sales/_staging/_delta_log"));
+        Files.createDirectories(warehouse.resolve("empty_db"));
+        Files.createDirectories(warehouse.resolve("root_table/_delta_log"));
+        Files.createDirectories(warehouse.resolve("_temporary"));
+        Files.createDirectories(warehouse.resolve(".hidden"));
+        Files.writeString(warehouse.resolve("readme.txt"), "");
+        metastore = newMetastore(warehouse);
+    }
+
+    private static FileBasedDeltaLakeMetastore.FileSystemMetastore newMetastore(Path warehouse) {
+        return new FileBasedDeltaLakeMetastore.FileSystemMetastore(
+                FileBasedDeltaLakeMetastore.parseWarehouse(warehouse.toUri().toString()), new Configuration());
+    }
+
+    private static void writeDeltaTable(Path tableDir) throws IOException {
+        Path log = Files.createDirectories(tableDir.resolve("_delta_log"));
+        String schema = "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\","
+                + "\"nullable\":true,\"metadata\":{}}]}";
+        String contents = "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n"
+                + "{\"metaData\":{\"id\":\"test\",\"format\":{\"provider\":\"parquet\",\"options\":{}},"
+                + "\"schemaString\":" + new ObjectMapper().writeValueAsString(schema)
+                + ",\"partitionColumns\":[],\"configuration\":{},\"createdTime\":0}}\n";
+        Files.writeString(log.resolve("00000000000000000000.json"), contents);
+    }
+
+    private static Path toLocalPath(String location) {
+        return Paths.get(URI.create(location));
+    }
+
+    @Test
+    public void testListDatabases() {
+        Assertions.assertEquals(new HashSet<>(Arrays.asList("sales", "empty_db")),
+                new HashSet<>(metastore.getAllDatabaseNames()));
+    }
+
+    @Test
+    public void testListTablesIsNotRecursive() {
+        Assertions.assertEquals(new HashSet<>(Arrays.asList("orders", "customers")),
+                new HashSet<>(metastore.getAllTableNames("sales")));
+        Assertions.assertTrue(metastore.getAllTableNames("empty_db").isEmpty());
+        Assertions.assertTrue(metastore.getAllTableNames("missing").isEmpty());
+        Assertions.assertTrue(metastore.getAllTableNames("root_table").isEmpty());
+        Assertions.assertTrue(metastore.getAllTableNames("_temporary").isEmpty());
+    }
+
+    @Test
+    public void testGetDbMatchesListedDatabases() {
+        Database sales = metastore.getDb("sales");
+        Assertions.assertNotNull(sales);
+        Assertions.assertEquals("sales", sales.getFullName());
+        Assertions.assertEquals(warehouse.resolve("sales"), toLocalPath(sales.getLocation()));
+        Assertions.assertNotNull(metastore.getDb("empty_db"));
+
+        for (String notADatabase : Arrays.asList("root_table", "_temporary", ".hidden", "readme.txt", "missing")) {
+            StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> metastore.getDb(notADatabase), notADatabase);
+            Assertions.assertTrue(e.getMessage().contains("does not exist"), e.getMessage());
+        }
+        for (String db : metastore.getAllDatabaseNames()) {
+            Assertions.assertNotNull(metastore.getDb(db), db);
+        }
+    }
+
+    @Test
+    public void testGetMetastoreTable() throws IOException {
+        MetastoreTable orders = metastore.getMetastoreTable("sales", "orders");
+        Assertions.assertEquals("sales", orders.getDbName());
+        Assertions.assertEquals("orders", orders.getTableName());
+        Assertions.assertEquals(warehouse.resolve("sales/orders"), toLocalPath(orders.getTableLocation()));
+        Assertions.assertEquals(Files.getLastModifiedTime(
+                        warehouse.resolve("sales/orders/_delta_log/00000000000000000000.json")).toMillis() / 1000,
+                orders.getCreateTime());
+
+        MetastoreTable customers = metastore.getMetastoreTable("sales", "customers");
+        Assertions.assertEquals(Files.getLastModifiedTime(
+                        warehouse.resolve("sales/customers/_delta_log")).toMillis() / 1000,
+                customers.getCreateTime());
+
+        Assertions.assertTrue(metastore.tableExists("sales", "orders"));
+        Assertions.assertTrue(metastore.tableExists("sales", "customers"));
+    }
+
+    @Test
+    public void testNonTablesAreReportedAsMissing() {
+        for (String notATable : Arrays.asList("raw_parquet", "nested", "missing", "_staging")) {
+            Assertions.assertFalse(metastore.tableExists("sales", notATable), notATable);
+            Assertions.assertThrows(DeltaLakeTableNotFoundException.class,
+                    () -> metastore.getMetastoreTable("sales", notATable), notATable);
+        }
+    }
+
+    @Test
+    public void testNamesCannotEscapeTheWarehouse() {
+        // root/secret is a real Delta table outside the warehouse, so a successful escape would be visible.
+        List<String> badNames = Arrays.asList("..", ".", "../secret", "../../secret", "sales/orders",
+                "s3://other-bucket/tbl", "file:///", "/tmp", "", "_delta_log", ".hidden", "a\\b", "c:d", null);
+        for (String bad : badNames) {
+            Assertions.assertFalse(metastore.tableExists("sales", bad), "table " + bad);
+            Assertions.assertFalse(metastore.tableExists(bad, "secret"), "db " + bad);
+            Assertions.assertThrows(DeltaLakeTableNotFoundException.class,
+                    () -> metastore.getMetastoreTable("sales", bad), "table " + bad);
+            Assertions.assertThrows(DeltaLakeTableNotFoundException.class,
+                    () -> metastore.getMetastoreTable(bad, "secret"), "db " + bad);
+            Assertions.assertThrows(StarRocksConnectorException.class, () -> metastore.getDb(bad), "db " + bad);
+            Assertions.assertTrue(metastore.getAllTableNames(bad).isEmpty(), "db " + bad);
+        }
+    }
+
+    @Test
+    public void testMissingWarehouse() {
+        FileBasedDeltaLakeMetastore.FileSystemMetastore missing = newMetastore(root.resolve("missing"));
+        StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                missing::getAllDatabaseNames);
+        Assertions.assertTrue(e.getMessage().contains("does not exist"), e.getMessage());
+        Assertions.assertThrows(StarRocksConnectorException.class, () -> missing.getDb("sales"));
+        Assertions.assertTrue(missing.getAllTableNames("sales").isEmpty());
+        Assertions.assertFalse(missing.tableExists("sales", "orders"));
+    }
+
+    @Test
+    public void testParseWarehouse() {
+        Assertions.assertEquals("s3://bucket/warehouse",
+                FileBasedDeltaLakeMetastore.parseWarehouse("s3://bucket/warehouse/").toString());
+        Assertions.assertEquals("s3://bucket/warehouse",
+                FileBasedDeltaLakeMetastore.parseWarehouse("  s3://bucket/warehouse  ").toString());
+        for (String bad : Arrays.asList(null, "", "   ", "relative/path", "/absolute/path")) {
+            StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> FileBasedDeltaLakeMetastore.parseWarehouse(bad), String.valueOf(bad));
+            Assertions.assertTrue(e.getMessage().contains(DELTA_LAKE_CATALOG_WAREHOUSE), e.getMessage());
+        }
+    }
+
+    @Test
+    public void testResolvePathsUnderBucketRoot() {
+        // Path resolution only, no file system access.
+        for (String bucketRoot : Arrays.asList("s3://bucket", "s3://bucket/")) {
+            FileBasedDeltaLakeMetastore.FileSystemMetastore bucketMetastore =
+                    new FileBasedDeltaLakeMetastore.FileSystemMetastore(
+                            FileBasedDeltaLakeMetastore.parseWarehouse(bucketRoot), new Configuration());
+            Assertions.assertEquals("s3://bucket/sales",
+                    bucketMetastore.resolveDatabasePath("sales").toString(), bucketRoot);
+            Assertions.assertEquals("s3://bucket/sales/orders",
+                    bucketMetastore.resolveTablePath("sales", "orders").toString(), bucketRoot);
+            Assertions.assertNull(bucketMetastore.resolveTablePath("..", "orders"), bucketRoot);
+        }
+    }
+
+    @Test
+    public void testReadTableSchema() {
+        FileBasedDeltaLakeMetastore deltaMetastore = new FileBasedDeltaLakeMetastore("delta0",
+                warehouse.toUri().toString(), new Configuration(), new DeltaLakeCatalogProperties(new HashMap<>()));
+        try {
+            DeltaLakeTable table = deltaMetastore.getTable("sales", "orders");
+            Assertions.assertEquals("delta0", table.getCatalogName());
+            Assertions.assertEquals("sales", table.getCatalogDBName());
+            Assertions.assertEquals("orders", table.getCatalogTableName());
+            Assertions.assertNotNull(table.getColumn("id"));
+            Assertions.assertTrue(table.isUnPartitioned());
+        } finally {
+            deltaMetastore.invalidateAll();
+        }
+    }
+
+    @Test
+    public void testCreateMetastoreFromCatalogProperties() {
+        for (boolean enableCache : new boolean[] {false, true}) {
+            Map<String, String> properties = ImmutableMap.of(
+                    "hive.metastore.type", "filesystem",
+                    DELTA_LAKE_CATALOG_WAREHOUSE, warehouse.toUri().toString(),
+                    ENABLE_DELTA_LAKE_TABLE_CACHE, Boolean.toString(enableCache));
+            DeltaLakeInternalMgr manager = new DeltaLakeInternalMgr("delta0", properties, new HdfsEnvironment());
+            try {
+                Assertions.assertEquals(MetastoreType.FILESYSTEM, manager.getMetastoreType());
+                IDeltaLakeMetastore catalogMetastore = manager.createDeltaLakeMetastore();
+                if (enableCache) {
+                    Assertions.assertTrue(catalogMetastore instanceof CachingDeltaLakeMetastore);
+                } else {
+                    Assertions.assertTrue(catalogMetastore instanceof FileBasedDeltaLakeMetastore);
+                }
+                Assertions.assertEquals(new HashSet<>(Arrays.asList("sales", "empty_db")),
+                        new HashSet<>(catalogMetastore.getAllDatabaseNames()));
+                Assertions.assertEquals(new HashSet<>(Arrays.asList("orders", "customers")),
+                        new HashSet<>(catalogMetastore.getAllTableNames("sales")));
+                Assertions.assertTrue(catalogMetastore.tableExists("sales", "orders"));
+            } finally {
+                manager.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void testWarehouseIsRequired() {
+        StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> new DeltaLakeInternalMgr("delta0",
+                        ImmutableMap.of("hive.metastore.type", "filesystem"), new HdfsEnvironment()));
+        Assertions.assertTrue(e.getMessage().contains(DELTA_LAKE_CATALOG_WAREHOUSE), e.getMessage());
+
+        e = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> new DeltaLakeInternalMgr("delta0", ImmutableMap.of("hive.metastore.type", "FileSystem",
+                        DELTA_LAKE_CATALOG_WAREHOUSE, "no/scheme"), new HdfsEnvironment()));
+        Assertions.assertTrue(e.getMessage().contains("scheme"), e.getMessage());
+    }
+
+    @Test
+    public void testDeltaLakeConnectorWithFileSystemMetastore() {
+        Map<String, String> properties = ImmutableMap.of("type", "deltalake",
+                "hive.metastore.type", "filesystem",
+                DELTA_LAKE_CATALOG_WAREHOUSE, warehouse.toUri().toString());
+        DeltaLakeConnector connector = new DeltaLakeConnector(new ConnectorContext("delta_fs", "deltalake",
+                properties));
+        try {
+            ConnectorMetadata metadata = connector.getMetadata();
+            Assertions.assertTrue(metadata instanceof DeltaLakeMetadata);
+            DeltaLakeMetadata deltaLakeMetadata = (DeltaLakeMetadata) metadata;
+            Assertions.assertEquals(MetastoreType.FILESYSTEM, deltaLakeMetadata.getMetastoreType());
+            Assertions.assertEquals(new HashSet<>(Arrays.asList("sales", "empty_db")),
+                    new HashSet<>(deltaLakeMetadata.listDbNames(null)));
+            Assertions.assertEquals(new HashSet<>(Arrays.asList("orders", "customers")),
+                    new HashSet<>(deltaLakeMetadata.listTableNames(null, "sales")));
+            Assertions.assertNotNull(deltaLakeMetadata.getDb(null, "sales"));
+            // Goes through the Guava loading caches, which must see a connector error rather than a null value.
+            StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> deltaLakeMetadata.getDb(null, "missing"));
+            Assertions.assertTrue(e.getMessage().contains("does not exist"), e.getMessage());
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    @Test
+    public void testRefreshDropsDeletedTableFromCache() throws IOException {
+        FileBasedDeltaLakeMetastore fileBasedMetastore = new FileBasedDeltaLakeMetastore("delta0",
+                warehouse.toUri().toString(), new Configuration(), new DeltaLakeCatalogProperties(new HashMap<>()));
+        CachingDeltaLakeMetastore cachingMetastore = CachingDeltaLakeMetastore.createCatalogLevelInstance(
+                fileBasedMetastore, Runnable::run, 3600, 60, 100, true);
+        DatabaseTableName orders = DatabaseTableName.of("sales", "orders");
+        Assertions.assertNotNull(cachingMetastore.getTable("sales", "orders"));
+        Assertions.assertTrue(cachingMetastore.isTablePresent(orders));
+        Assertions.assertTrue(cachingMetastore.getAllTableNames("sales").contains("orders"));
+
+        try (Stream<Path> files = Files.walk(warehouse.resolve("sales/orders"))) {
+            files.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+        }
+        StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> cachingMetastore.refreshTable("sales", "orders", true));
+        Assertions.assertTrue(e.getMessage().contains("invalidated cache"), e.getMessage());
+        Assertions.assertFalse(cachingMetastore.isTablePresent(orders));
+        Assertions.assertFalse(cachingMetastore.getAllTableNames("sales").contains("orders"));
+    }
+
+    @Test
+    public void testDatabaseAndTableNamesAreCached() throws IOException {
+        FileBasedDeltaLakeMetastore storage = Mockito.spy(new FileBasedDeltaLakeMetastore("delta0",
+                warehouse.toUri().toString(), new Configuration(), new DeltaLakeCatalogProperties(new HashMap<>())));
+        CachingDeltaLakeMetastore cachingMetastore = CachingDeltaLakeMetastore.createCatalogLevelInstance(
+                storage, Runnable::run, 3600, 600, 100, true);
+        for (int i = 0; i < 3; i++) {
+            Assertions.assertEquals(new HashSet<>(Arrays.asList("sales", "empty_db")),
+                    new HashSet<>(cachingMetastore.getAllDatabaseNames()));
+            Assertions.assertEquals(new HashSet<>(Arrays.asList("orders", "customers")),
+                    new HashSet<>(cachingMetastore.getAllTableNames("sales")));
+        }
+        Mockito.verify(storage, Mockito.times(1)).getAllDatabaseNames();
+        Mockito.verify(storage, Mockito.times(1)).getAllTableNames("sales");
+
+        // A new table is queryable by name at once, because table lookups do not go through the cached list.
+        writeDeltaTable(warehouse.resolve("sales/returns"));
+        Assertions.assertNotNull(cachingMetastore.getTable("sales", "returns"));
+        Assertions.assertFalse(cachingMetastore.getAllTableNames("sales").contains("returns"));
+
+        cachingMetastore.invalidateAll();
+        Assertions.assertTrue(cachingMetastore.getAllTableNames("sales").contains("returns"));
+        Mockito.verify(storage, Mockito.times(2)).getAllTableNames("sales");
+    }
+
+    @Test
+    public void testNamesAreNotCachedWhenDisabled() {
+        FileBasedDeltaLakeMetastore storage = Mockito.spy(new FileBasedDeltaLakeMetastore("delta0",
+                warehouse.toUri().toString(), new Configuration(), new DeltaLakeCatalogProperties(new HashMap<>())));
+        CachingDeltaLakeMetastore cachingMetastore = CachingDeltaLakeMetastore.createCatalogLevelInstance(
+                storage, Runnable::run, 3600, 600, 100, false);
+        cachingMetastore.getAllDatabaseNames();
+        cachingMetastore.getAllDatabaseNames();
+        cachingMetastore.getAllTableNames("sales");
+        cachingMetastore.getAllTableNames("sales");
+        Mockito.verify(storage, Mockito.times(2)).getAllDatabaseNames();
+        Mockito.verify(storage, Mockito.times(2)).getAllTableNames("sales");
+    }
+
+    @Test
+    public void testListNamesCacheSetting() {
+        Map<String, Boolean> expected = new HashMap<>();
+        expected.put(null, true);
+        expected.put("true", true);
+        expected.put("false", false);
+        for (Map.Entry<String, Boolean> entry : expected.entrySet()) {
+            Map<String, String> properties = new HashMap<>();
+            properties.put("hive.metastore.type", "filesystem");
+            properties.put(DELTA_LAKE_CATALOG_WAREHOUSE, warehouse.toUri().toString());
+            if (entry.getKey() != null) {
+                properties.put(ENABLE_CACHE_LIST_NAMES, entry.getKey());
+            }
+            DeltaLakeInternalMgr manager = new DeltaLakeInternalMgr("delta0", properties, new HdfsEnvironment());
+            try {
+                CachingDeltaLakeMetastore catalogMetastore = (CachingDeltaLakeMetastore) manager.createDeltaLakeMetastore();
+                Assertions.assertEquals(entry.getValue(), catalogMetastore.isListNamesCacheEnabled(),
+                        String.valueOf(entry.getKey()));
+            } finally {
+                manager.shutdown();
+            }
+        }
+
+        // The Hive metastore path keeps listing names on every call, as before.
+        DeltaLakeInternalMgr hmsManager = new DeltaLakeInternalMgr("delta1", ImmutableMap.of(
+                "hive.metastore.type", "hive", "hive.metastore.uris", "thrift://127.0.0.1:9083",
+                ENABLE_CACHE_LIST_NAMES, "true"), new HdfsEnvironment());
+        try {
+            CachingDeltaLakeMetastore catalogMetastore = (CachingDeltaLakeMetastore) hmsManager.createDeltaLakeMetastore();
+            Assertions.assertFalse(catalogMetastore.isListNamesCacheEnabled());
+        } finally {
+            hmsManager.shutdown();
+        }
+    }
+
+    @Test
+    public void testOtherConnectorsRejectFileSystemMetastore() {
+        for (String type : Arrays.asList("hive", "hudi")) {
+            Map<String, String> properties = ImmutableMap.of("type", type,
+                    "hive.metastore.type", "filesystem",
+                    DELTA_LAKE_CATALOG_WAREHOUSE, warehouse.toUri().toString());
+            StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                    () -> ConnectorFactory.createConnector(new ConnectorContext(type + "0", type, properties), false),
+                    type);
+            Assertions.assertTrue(e.getMessage().contains("is not supported"), e.getMessage());
+        }
+    }
+}

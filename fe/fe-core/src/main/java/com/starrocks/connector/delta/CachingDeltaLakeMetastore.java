@@ -49,13 +49,28 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
 
     public final IDeltaLakeMetastore delegate;
     private final Map<DatabaseTableName, Long> lastAccessTimeMap;
+    private final boolean listNamesCacheEnabled;
     protected LoadingCache<DatabaseTableName, DeltaLakeSnapshot> tableSnapshotCache;
 
     public CachingDeltaLakeMetastore(IDeltaLakeMetastore metastore, Executor executor, long expireAfterWriteSec,
                                      long refreshIntervalSec, long maxSize) {
+        this(metastore, executor, expireAfterWriteSec, refreshIntervalSec, maxSize, false);
+    }
+
+    public CachingDeltaLakeMetastore(IDeltaLakeMetastore metastore, Executor executor, long expireAfterWriteSec,
+                                     long refreshIntervalSec, long maxSize, boolean listNamesCacheEnabled) {
         super(executor, expireAfterWriteSec, refreshIntervalSec, maxSize);
         this.delegate = metastore;
         this.lastAccessTimeMap = Maps.newConcurrentMap();
+        this.listNamesCacheEnabled = listNamesCacheEnabled;
+        // The base class never caches database and table names. Listing them is cheap on HMS but means
+        // listing directories on object storage for the filesystem metastore, so cache them like tables.
+        if (listNamesCacheEnabled) {
+            databaseNamesCache = newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize)
+                    .build(asyncReloading(CacheLoader.from(this::loadAllDatabaseNames), executor));
+            tableNamesCache = newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize)
+                    .build(asyncReloading(CacheLoader.from(this::loadAllTableNames), executor));
+        }
         tableSnapshotCache = newCacheBuilder(expireAfterWriteSec, refreshIntervalSec, maxSize)
                 .build(asyncReloading(CacheLoader.from(dbTableName ->
                         getLatestSnapshot(dbTableName.getDatabaseName(), dbTableName.getTableName())), executor));
@@ -73,7 +88,18 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
     public static CachingDeltaLakeMetastore createCatalogLevelInstance(IDeltaLakeMetastore metastore, Executor executor,
                                                                        long expireAfterWrite, long refreshInterval,
                                                                        long maxSize) {
-        return new CachingDeltaLakeMetastore(metastore, executor, expireAfterWrite, refreshInterval, maxSize);
+        return createCatalogLevelInstance(metastore, executor, expireAfterWrite, refreshInterval, maxSize, false);
+    }
+
+    public static CachingDeltaLakeMetastore createCatalogLevelInstance(IDeltaLakeMetastore metastore, Executor executor,
+                                                                       long expireAfterWrite, long refreshInterval,
+                                                                       long maxSize, boolean listNamesCacheEnabled) {
+        return new CachingDeltaLakeMetastore(metastore, executor, expireAfterWrite, refreshInterval, maxSize,
+                listNamesCacheEnabled);
+    }
+
+    public boolean isListNamesCacheEnabled() {
+        return listNamesCacheEnabled;
     }
 
     @Override
@@ -168,10 +194,13 @@ public class CachingDeltaLakeMetastore extends CachingMetastore implements IDelt
                 newSnapshot = getLatestSnapshot(dbName, tblName);
             } catch (StarRocksConnectorException e) {
                 Throwable cause = e.getCause();
-                if (cause instanceof InvocationTargetException &&
-                        ((InvocationTargetException) cause).getTargetException() instanceof NoSuchObjectException) {
+                if (e instanceof DeltaLakeTableNotFoundException || (cause instanceof InvocationTargetException &&
+                        ((InvocationTargetException) cause).getTargetException() instanceof NoSuchObjectException)) {
                     LOG.error("Failed to refresh table {}.{}: table does not exist", dbName, tblName, e);
                     invalidateTable(dbName, tblName);
+                    if (listNamesCacheEnabled) {
+                        tableNamesCache.invalidate(dbName);
+                    }
                     throw new StarRocksConnectorException(e.getMessage() + ", invalidated cache.", e);
                 } else {
                     LOG.error("Failed to refresh table {}.{}", dbName, tblName, e);

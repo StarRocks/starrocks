@@ -16,10 +16,10 @@ To ensure successful SQL workloads on your Delta Lake cluster, your StarRocks cl
 
 - Distributed file system (HDFS) or object storage like AWS S3, Microsoft Azure Storage, Google GCS, or other S3-compatible storage system (for example, MinIO)
 
-- Metastore like Hive metastore or AWS Glue
+- Metastore like Hive metastore or AWS Glue. From v4.2 onwards, you can also use a [filesystem metastore](#filesystem), which reads tables directly from a warehouse directory without a metastore service.
 
 :::note
-If you choose AWS S3 as storage, you can use HMS or AWS Glue as metastore. If you choose any other storage system, you can only use HMS as metastore.
+If you choose AWS S3 as storage, you can use HMS or AWS Glue as metastore. If you choose any other storage system, you can only use HMS as metastore. The filesystem metastore works with all supported storage systems.
 :::
 
 ## Usage notes
@@ -121,6 +121,47 @@ The following table describes the parameter you need to configure in `MetastoreP
 | ------------------- | -------- | ------------------------------------------------------------ |
 | hive.metastore.type | Yes      | The type of metastore that you use for your Delta Lake cluster. Set the value to `hive`. |
 | hive.metastore.uris | Yes      | The URI of your Hive metastore. Format: `thrift://<metastore_IP_address>:<metastore_port>`.<br />If high availability (HA) is enabled for your Hive metastore, you can specify multiple metastore URIs and separate them with commas (`,`), for example, `"thrift://<metastore_IP_address_1>:<metastore_port_1>,thrift://<metastore_IP_address_2>:<metastore_port_2>,thrift://<metastore_IP_address_3>:<metastore_port_3>"`. |
+
+##### Filesystem
+
+If your Delta Lake tables are not registered in any metastore, you can let StarRocks read them directly from a warehouse directory. Configure `MetastoreParams` as follows:
+
+```SQL
+"hive.metastore.type" = "filesystem",
+"deltalake.catalog.warehouse" = "<warehouse_uri>"
+```
+
+The following table describes the parameters you need to configure in `MetastoreParams`.
+
+| Parameter                   | Required | Description                                                  |
+| --------------------------- | -------- | ------------------------------------------------------------ |
+| hive.metastore.type         | Yes      | The type of metastore that you use for your Delta Lake cluster. Set the value to `filesystem`. |
+| deltalake.catalog.warehouse | Yes      | The URI of the warehouse directory, including the scheme. Examples: `s3://bucket/warehouse`, `hdfs://<namenode>:<port>/warehouse`, `abfss://<container>@<account>.dfs.core.windows.net/warehouse`, `gs://bucket/warehouse`. |
+
+StarRocks maps the warehouse directory to databases and tables as follows. This is the same layout as the Iceberg `hadoop` catalog.
+
+- Each directory directly under the warehouse is a database, unless the directory itself is a Delta Lake table.
+- Each directory directly under a database directory that contains a `_delta_log` directory is a table.
+- Directories whose names start with `_` or `.` are ignored.
+- Tables are not discovered recursively. A Delta Lake table that is nested deeper, or that sits directly under the warehouse, is not visible.
+- Database and table names are the directory names, and are case-sensitive.
+
+For example, with `"deltalake.catalog.warehouse" = "s3://bucket/warehouse"`:
+
+| Directory                                   | Visible as                 |
+| ------------------------------------------- | -------------------------- |
+| `s3://bucket/warehouse/sales/`              | Database `sales`           |
+| `s3://bucket/warehouse/sales/orders/_delta_log/` | Table `sales.orders`  |
+| `s3://bucket/warehouse/sales/raw/region/orders/_delta_log/` | Not visible (nested too deep) |
+| `s3://bucket/warehouse/orders/_delta_log/`  | Not visible (no database)  |
+
+Usage notes:
+
+- Configure [StorageCredentialParams](#storagecredentialparams) so that the FEs can list the warehouse directory and read the `_delta_log` directories, and the BEs or CNs can read the data files.
+- Catalogs that use the filesystem metastore are read-only.
+- StarRocks caches the lists of databases and tables, so `SHOW DATABASES` and `SHOW TABLES` do not list the storage directories on every call. Once a cached list is older than `metastore_cache_refresh_interval_sec` seconds (default: `60`), the next call returns it and reloads it in the background. A list that is not read for `metastore_cache_ttl_sec` seconds (default: `86400`) is discarded. If `metastore_cache_refresh_interval_sec` is not positive or not smaller than `metastore_cache_ttl_sec`, lists are reloaded only after they are discarded. A new table can be queried by name right away, but appears in `SHOW TABLES` only after the cached list is reloaded. To list names directly from storage on every call instead, set `"enable_cache_list_names" = "false"`. No metadata is cached when `enable_deltalake_table_cache` is `false`.
+- You can run [REFRESH EXTERNAL TABLE](../../sql-reference/sql-statements/table_bucket_part_index/REFRESH_EXTERNAL_TABLE.md) to update the metadata of a table. If a cached table has been deleted from storage, this also removes it from the cached table list.
+- The filesystem metastore is not supported in unified catalogs.
 
 ##### AWS Glue
 
