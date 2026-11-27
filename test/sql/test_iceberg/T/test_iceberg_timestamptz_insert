@@ -1,0 +1,32 @@
+-- name: test_iceberg_timestamptz_insert
+shell: python3 -c "import json,os,uuid; b='oss://${oss_bucket}/test_iceberg_timestamptz_insert/${uuid0}/warehouse/tz_db'; d='/tmp/tz_${uuid0}'; [os.makedirs(d+'/'+t+'/metadata',exist_ok=True) for t in ('src','dst')]; m=lambda n,pf,lp: json.dumps({'format-version':2,'table-uuid':str(uuid.uuid4()),'location':b+'/'+n,'last-sequence-number':0,'last-updated-ms':1770000000000,'last-column-id':3,'current-schema-id':0,'schemas':[{'type':'struct','schema-id':0,'fields':[{'id':1,'name':'id','required':False,'type':'int'},{'id':2,'name':'ts_tz','required':False,'type':'timestamptz'},{'id':3,'name':'ts_ntz','required':False,'type':'timestamp'}]}],'default-spec-id':0,'partition-specs':[{'spec-id':0,'fields':pf}],'last-partition-id':lp,'default-sort-order-id':0,'sort-orders':[{'order-id':0,'fields':[]}],'properties':{},'current-snapshot-id':-1,'refs':{},'snapshots':[],'snapshot-log':[],'metadata-log':[]}); [(open(d+'/'+t+'/metadata/v1.metadata.json','w').write(m(t,pf,lp)), open(d+'/'+t+'/metadata/version-hint.text','w').write('1')) for t,pf,lp in (('src',[],999),('dst',[{'name':'ts_tz_month','transform':'month','source-id':2,'field-id':1000}],1000))]" && (ossutil64 mkdir oss://${oss_bucket}/test_iceberg_timestamptz_insert/${uuid0}/warehouse/tz_db >/dev/null || true) && ossutil64 cp /tmp/tz_${uuid0}/src/metadata/v1.metadata.json oss://${oss_bucket}/test_iceberg_timestamptz_insert/${uuid0}/warehouse/tz_db/src/metadata/v1.metadata.json >/dev/null && ossutil64 cp /tmp/tz_${uuid0}/src/metadata/version-hint.text oss://${oss_bucket}/test_iceberg_timestamptz_insert/${uuid0}/warehouse/tz_db/src/metadata/version-hint.text >/dev/null && ossutil64 cp /tmp/tz_${uuid0}/dst/metadata/v1.metadata.json oss://${oss_bucket}/test_iceberg_timestamptz_insert/${uuid0}/warehouse/tz_db/dst/metadata/v1.metadata.json >/dev/null && ossutil64 cp /tmp/tz_${uuid0}/dst/metadata/version-hint.text oss://${oss_bucket}/test_iceberg_timestamptz_insert/${uuid0}/warehouse/tz_db/dst/metadata/version-hint.text >/dev/null && rm -rf /tmp/tz_${uuid0}
+
+create external catalog iceberg_tz_${uuid0} PROPERTIES (
+    "type" = "iceberg",
+    "iceberg.catalog.type" = "hadoop",
+    "iceberg.catalog.warehouse" = "oss://${oss_bucket}/test_iceberg_timestamptz_insert/${uuid0}/warehouse",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "aws.s3.endpoint" = "${oss_endpoint}"
+);
+
+set catalog iceberg_tz_${uuid0};
+use tz_db;
+
+set time_zone = 'Asia/Shanghai';
+insert into src values (1, '2026-03-01 02:00:00', '2026-03-01 02:00:00'), (2, '2026-03-01 10:00:00', '2026-03-01 10:00:00');
+insert into dst select id, ts_tz, ts_ntz from src;
+
+select id, ts_tz, ts_ntz from dst order by id;
+
+set time_zone = 'UTC';
+select id, ts_tz, ts_ntz from dst order by id;
+select id, ts_tz, ts_ntz from dst where ts_tz = '2026-02-28 18:00:00' order by id;
+select `partition`.ts_tz_month, regexp_extract(file_path, 'ts_tz_month=[0-9-]+', 0), record_count, lower_bounds[2], upper_bounds[2], lower_bounds[3], upper_bounds[3] from dst$files order by 1;
+
+set time_zone = DEFAULT;
+drop table src force;
+drop table dst force;
+set catalog default_catalog;
+drop catalog iceberg_tz_${uuid0};
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_timestamptz_insert/${uuid0}/ >/dev/null || echo "exit 0" >/dev/null
