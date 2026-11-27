@@ -99,6 +99,7 @@ import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.sql.ast.ListPartitionDesc;
 import com.starrocks.sql.ast.PartitionDesc;
 import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.TableRenameClause;
 import com.starrocks.sql.ast.TruncateTablePartitionStmt;
 import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -117,6 +118,7 @@ import com.starrocks.thrift.TSinkCommitInfo;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseFileScanTask;
 import org.apache.iceberg.BaseTable;
@@ -489,10 +491,24 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
 
         IcebergAlterTableExecutor executor = new IcebergAlterTableExecutor(stmt, table, icebergCatalog, context, hdfsEnvironment);
-        ShowResultSet resultSet = executor.execute();
+        ShowResultSet resultSet;
+        try {
+            resultSet = executor.execute();
+        } catch (Exception e) {
+            // The change may have been applied although the statement fails, as in truncateTable. indexOfType,
+            // unlike Throwables.getCausalChain, does not throw on a cause loop and replace e.
+            if (ExceptionUtils.indexOfType(e, CommitStateUnknownException.class) >= 0) {
+                LOG.warn("Commit state of ALTER TABLE {}.{}.{} is unknown, dropping the cached table",
+                        catalogName, dbName, tableName, e);
+                invalidateCachedTableEverywhere(dbName, tableName);
+            }
+            throw e;
+        }
 
+        Optional<String> newTableName = renamedTo(stmt);
         synchronized (this) {
             tables.remove(TableIdentifier.of(dbName, tableName));
+            newTableName.ifPresent(name -> tables.remove(TableIdentifier.of(dbName, name)));
             try {
                 icebergCatalog.refreshTable(dbName, tableName, context, jobPlanningExecutor);
             } catch (Exception exception) {
@@ -502,11 +518,20 @@ public class IcebergMetadata implements ConnectorMetadata {
             asyncRefreshOthersFeMetadataCache(dbName, tableName);
         }
         // Schema and property changes, branches and tags, and the table procedures (rollback, cherry-pick,
-        // expire snapshots, ...) all commit new table metadata. A rename drops the old name.
+        // expire snapshots, ...) all commit new table metadata. A rename drops the old name, and the new one too:
+        // a peer may still cache a table that had it before, dropped by another engine.
         if (!commitsOnlyThroughSink(stmt)) {
             invalidateOthersFeTable(dbName, tableName);
+            newTableName.ifPresent(name -> invalidateOthersFeTable(dbName, name));
         }
         return resultSet;
+    }
+
+    private static Optional<String> renamedTo(AlterTableStmt stmt) {
+        return stmt.getAlterClauseList().stream()
+                .filter(TableRenameClause.class::isInstance)
+                .map(clause -> ((TableRenameClause) clause).getNewTableName())
+                .findFirst();
     }
 
     // rewrite_data_files commits through finishSink, which has already told the other FEs: do not wait for them twice
@@ -821,14 +846,14 @@ public class IcebergMetadata implements ConnectorMetadata {
                     System.currentTimeMillis() - startMs, deleteType);
             // After the duration is recorded, as on success: the wait for the other FEs is not part of the delete
             if (commitStateUnknown) {
-                invalidateCachesAfterDelete(dbName, tableName);
+                invalidateCachedTableEverywhere(dbName, tableName);
             }
         }
 
-        invalidateCachesAfterDelete(dbName, tableName);
+        invalidateCachedTableEverywhere(dbName, tableName);
     }
 
-    private void invalidateCachesAfterDelete(String dbName, String tableName) {
+    private void invalidateCachedTableEverywhere(String dbName, String tableName) {
         invalidateCacheAfterCommit(dbName, tableName);
         notifyOthersFeTableChanged(dbName, tableName);
     }
