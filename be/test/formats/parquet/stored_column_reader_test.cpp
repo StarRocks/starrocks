@@ -420,6 +420,37 @@ TEST(ParquetSimdParityTest, BlockSplitBloomFilterBitExactParity) {
     }
 }
 
+TEST(ParquetSimdParityTest, BlockSplitBloomFilterFprAndRoundTrip) {
+    constexpr uint64_t kNumKeys = 4096;
+    constexpr uint64_t kNumProbes = 20000;
+    ParquetBlockSplitBloomFilter bf;
+    ASSERT_OK(bf.init(kNumKeys, 0.05, Hasher::HashStrategy::XXHASH64, 0));
+
+    std::vector<uint64_t> inserted;
+    inserted.reserve(kNumKeys);
+    for (uint64_t i = 0; i < kNumKeys; ++i) {
+        const uint64_t h = ((i + 1) * 0x9E3779B97F4A7C15ULL) ^ ((i + 1) << 17);
+        inserted.push_back(h);
+        bf.add_hash(h);
+    }
+
+    ParquetBlockSplitBloomFilter roundtrip;
+    ASSERT_OK(roundtrip.init(bf.data(), bf.size(), Hasher::HashStrategy::XXHASH64, 0));
+    for (uint64_t h : inserted) {
+        ASSERT_TRUE(roundtrip.test_hash(h));
+    }
+
+    uint64_t false_positives = 0;
+    for (uint64_t i = 0; i < kNumProbes; ++i) {
+        const uint64_t h = ((i + 1000000ULL) * 0xBF58476D1CE4E5B9ULL) ^ (i << 23);
+        if (roundtrip.test_hash(h)) {
+            ++false_positives;
+        }
+    }
+    const double observed_fpr = static_cast<double>(false_positives) / static_cast<double>(kNumProbes);
+    EXPECT_LT(observed_fpr, 0.08);
+}
+
 TEST(ParquetSimdParityTest, AssignDataWithNullsSparseAndTrailingNulls) {
     DictDecoder<int32_t> decoder;
     for (size_t count :

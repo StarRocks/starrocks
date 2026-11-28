@@ -342,4 +342,71 @@ TEST_F(BlockBloomFilterTest, SimdKernelRandomized100kParity) {
     }
 }
 
+TEST_F(BlockBloomFilterTest, OnDiskCompatibilityAndFprBounds) {
+    namespace bf_simd = simd::block_split_bloom_filter;
+    constexpr uint64_t kNumKeys = 10000;
+    constexpr uint64_t kNumProbes = 50000;
+    constexpr double kFpp = 0.05;
+
+    std::unique_ptr<BloomFilter> bf;
+    ASSERT_TRUE(BloomFilter::create(BLOCK_BLOOM_FILTER, &bf).ok());
+    ASSERT_TRUE(bf->init(kNumKeys, kFpp, HASH_MURMUR3_X64_64).ok());
+
+    const uint32_t num_bytes = bf->num_bytes();
+    const uint32_t num_blocks = num_bytes / bf_simd::kBytesPerBlock;
+    ASSERT_EQ(0U, num_blocks & (num_blocks - 1));
+    std::vector<uint8_t> expected_bytes(bf->size(), 0);
+
+    std::mt19937_64 rng(0xC0FFEE123456789ULL);
+    std::vector<uint64_t> inserted_hashes;
+    inserted_hashes.reserve(kNumKeys + 4);
+    inserted_hashes.push_back(0ULL);
+    inserted_hashes.push_back(std::numeric_limits<uint64_t>::max());
+    inserted_hashes.push_back(0x8000000000000000ULL);
+    inserted_hashes.push_back(0x0000000080000000ULL);
+    for (uint64_t i = 0; i < kNumKeys; ++i) {
+        inserted_hashes.push_back(rng());
+    }
+
+    for (uint64_t h : inserted_hashes) {
+        bf->add_hash(h);
+        const uint32_t block_index = static_cast<uint32_t>(h >> 32) & (num_blocks - 1);
+        bf_simd::insert_block_scalar(expected_bytes.data() + static_cast<size_t>(block_index) * bf_simd::kBytesPerBlock,
+                                     static_cast<uint32_t>(h));
+    }
+
+    // Exact on-disk byte-for-byte parity with legacy scalar layout.
+    ASSERT_EQ(0, std::memcmp(bf->data(), expected_bytes.data(), bf->size()));
+
+    // Deserialize raw bytes into a second filter and verify zero false negatives.
+    std::unique_ptr<BloomFilter> bf_roundtrip;
+    ASSERT_TRUE(BloomFilter::create(BLOCK_BLOOM_FILTER, &bf_roundtrip).ok());
+    ASSERT_TRUE(bf_roundtrip
+                        ->init(reinterpret_cast<const char*>(expected_bytes.data()), expected_bytes.size(),
+                               HASH_MURMUR3_X64_64)
+                        .ok());
+
+    for (uint64_t h : inserted_hashes) {
+        ASSERT_TRUE(bf->test_hash(h));
+        ASSERT_TRUE(bf_roundtrip->test_hash(h));
+    }
+
+    // Probe non-member hashes: exact parity with scalar oracle and within FPR bounds.
+    uint64_t false_positives = 0;
+    for (uint64_t i = 0; i < kNumProbes; ++i) {
+        const uint64_t h = rng();
+        const uint32_t block_index = static_cast<uint32_t>(h >> 32) & (num_blocks - 1);
+        const bool expected = bf_simd::test_block_scalar(
+                expected_bytes.data() + static_cast<size_t>(block_index) * bf_simd::kBytesPerBlock,
+                static_cast<uint32_t>(h));
+        const bool actual = bf_roundtrip->test_hash(h);
+        ASSERT_EQ(expected, actual) << "probe i=" << i;
+        if (actual) {
+            ++false_positives;
+        }
+    }
+    const double observed_fpr = static_cast<double>(false_positives) / static_cast<double>(kNumProbes);
+    EXPECT_LT(observed_fpr, 0.08);
+}
+
 } // namespace starrocks

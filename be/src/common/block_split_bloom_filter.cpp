@@ -34,46 +34,31 @@
 
 #include "common/block_split_bloom_filter.h"
 
+#include "base/simd/block_split_bloom_filter_simd.h"
 #include "common/util/debug_util.h"
 
 namespace starrocks {
-
-const uint32_t BlockSplitBloomFilter::SALT[8] = {0x47b6137b, 0x44974d91, 0x8824ad5b, 0xa2b7289d,
-                                                 0x705495c7, 0x2df1424b, 0x9efc4947, 0x5c6bfb31};
 
 void BlockSplitBloomFilter::add_hash(uint64_t hash) {
     // most significant 32 bit mod block size as block index(BTW:block size is
     // power of 2)
     DCHECK(_num_bytes >= BYTES_PER_BLOCK);
     uint32_t num_blocks = _num_bytes / BYTES_PER_BLOCK;
-    uint32_t block_index = (uint32_t)(hash >> 32) & (num_blocks - 1);
-    auto key = (uint32_t)hash;
-
-    // Calculate masks for bucket.
-    uint32_t masks[8];
-    _set_masks(key, masks);
-    auto* block_offset = (uint32_t*)(_data + BYTES_PER_BLOCK * block_index);
-    for (int i = 0; i < BITS_SET_PER_BLOCK; ++i) {
-        *(block_offset + i) |= masks[i];
-    }
+    uint32_t block_index = static_cast<uint32_t>(hash >> 32) & (num_blocks - 1);
+    auto key = static_cast<uint32_t>(hash);
+    auto* block = reinterpret_cast<uint8_t*>(_data) + static_cast<size_t>(block_index) * BYTES_PER_BLOCK;
+    simd::block_split_bloom_filter::insert_block(block, key);
 }
 
 bool BlockSplitBloomFilter::test_hash(uint64_t hash) const {
     // most significant 32 bit mod block size as block index(BTW:block size is
     // power of 2)
+    DCHECK(_num_bytes >= BYTES_PER_BLOCK);
     uint32_t num_blocks = _num_bytes / BYTES_PER_BLOCK;
-    uint32_t block_index = (uint32_t)(hash >> 32) & (num_blocks - 1);
-    auto key = (uint32_t)hash;
-    // Calculate masks for bucket.
-    uint32_t masks[BITS_SET_PER_BLOCK];
-    _set_masks(key, masks);
-    auto* block_offset = (uint32_t*)(_data + BYTES_PER_BLOCK * block_index);
-    for (int i = 0; i < BITS_SET_PER_BLOCK; ++i) {
-        if ((*(block_offset + i) & masks[i]) == 0) {
-            return false;
-        }
-    }
-    return true;
+    uint32_t block_index = static_cast<uint32_t>(hash >> 32) & (num_blocks - 1);
+    auto key = static_cast<uint32_t>(hash);
+    const auto* block = reinterpret_cast<const uint8_t*>(_data) + static_cast<size_t>(block_index) * BYTES_PER_BLOCK;
+    return simd::block_split_bloom_filter::test_block(block, key);
 }
 
 } // namespace starrocks
