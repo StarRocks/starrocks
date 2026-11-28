@@ -15,7 +15,12 @@ Fluss catalog 是一种 External Catalog，支持您无需将数据导入 StarRo
 
 ## 使用说明
 
-当前版本中，Fluss catalog 仅支持查询已启用 DataLake 且使用 Apache Paimon 作为湖存储的 Fluss 表。
+当前版本中：
+
+- 对已启用 DataLake 且使用 Apache Paimon 作为湖存储的表，直接查询基表会读取湖快照以及其后的 Fluss 日志（Union read）。如果表尚无湖快照，则与未启用 DataLake 的表一样，仅从 Fluss 读取。
+- 仅从 Fluss 读取时，Log 表读取保留期内的日志，主键表读取当前数据：BE 在 Tablet Server 上扫描每个 Bucket 的实时 KV 状态。每个 Bucket 按其扫描开始的时刻读取。湖存储不是 Paimon 的主键表始终按此方式读取。
+- 对已启用 DataLake 且湖存储不是 Paimon 的 Log 表，在湖存储产生第一个快照之前，直接查询基表仅从 Fluss 读取。此后查询会失败，因为仅从 Fluss 读取会漏掉湖中的数据，请使用 `$rt` 读取湖快照之后的 Fluss 日志。
+- `$lake` 和 `$rt` 仅适用于已启用 DataLake 的 Log 表。`$lake` 和 Union read 要求使用 Paimon 作为湖存储。`$rt` 支持任意湖存储，且不要求存在湖快照。
 
 ## 创建 Fluss catalog
 
@@ -155,12 +160,12 @@ DROP CATALOG fluss_catalog;
 3. 使用 [SELECT](../../sql-reference/sql-statements/table_bucket_part_index/SELECT/SELECT.md) 查询 Fluss 表：
 
    ```SQL
-   -- Union read：湖中的历史数据和 Fluss 中的实时数据。
+   -- 直接查询：湖存储为 Paimon 且存在湖快照时为 Union read（湖中的历史数据和 Fluss 中的实时数据）。其他情况请参见“使用说明”。
    SELECT * FROM <table_name>;
 
    -- Lake read：仅查询湖中的历史数据。
    SELECT * FROM <table_name>$lake;
 
-   -- Real-time read：仅查询 Fluss 中的实时数据。
+   -- Real-time read：湖快照之后 Fluss 中的日志。
    SELECT * FROM <table_name>$rt;
    ```
