@@ -36,8 +36,15 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
+#include <random>
+#include <vector>
 
+#include "base/simd/block_split_bloom_filter_simd.h"
 #include "base/string/slice.h"
 
 namespace starrocks {
@@ -190,6 +197,149 @@ TEST_F(BlockBloomFilterTest, slice) {
     std::string value_not_exist = "char_value_not_exist";
     auto s = Slice(value_not_exist);
     ASSERT_FALSE(bf->test_bytes(s.data, s.size));
+}
+
+namespace {
+uint32_t mod_inverse_u32(uint32_t a) {
+    // Newton's method for modular inverse mod 2^32 (valid for all odd a).
+    uint32_t inv = 1;
+    for (int i = 0; i < 5; ++i) {
+        inv *= 2U - a * inv;
+    }
+    return inv;
+}
+} // namespace
+
+TEST_F(BlockBloomFilterTest, SimdKernelEdgeKeysAndShiftBounds) {
+    namespace bf_simd = simd::block_split_bloom_filter;
+
+    std::vector<uint32_t> edge_keys = {
+            0U, 1U, std::numeric_limits<uint32_t>::max(), 0x80000000U, 0x7FFFFFFFU, 0xAAAAAAAAU, 0x55555555U,
+    };
+
+    // Construct keys that hit shift 0 (non-zero product) and shift 31 in every lane 0..7.
+    for (int lane = 0; lane < bf_simd::kBitsSetPerBlock; ++lane) {
+        const uint32_t inv = mod_inverse_u32(bf_simd::kSalt[lane]);
+        const uint32_t key_shift0 = (1U << 26) * inv;
+        const uint32_t key_shift31 = (31U << 27) * inv;
+        ASSERT_EQ(0U, (key_shift0 * bf_simd::kSalt[lane]) >> 27);
+        ASSERT_EQ(31U, (key_shift31 * bf_simd::kSalt[lane]) >> 27);
+        edge_keys.push_back(key_shift0);
+        edge_keys.push_back(key_shift31);
+    }
+
+    for (uint32_t key : edge_keys) {
+        alignas(32) uint8_t block_simd[bf_simd::kBytesPerBlock] = {0};
+        alignas(32) uint8_t block_scalar[bf_simd::kBytesPerBlock] = {0};
+
+        EXPECT_FALSE(bf_simd::test_block(block_simd, key)) << "key=" << key;
+        EXPECT_FALSE(bf_simd::test_block_scalar(block_scalar, key)) << "key=" << key;
+
+        bf_simd::insert_block(block_simd, key);
+        bf_simd::insert_block_scalar(block_scalar, key);
+
+        ASSERT_EQ(0, std::memcmp(block_simd, block_scalar, bf_simd::kBytesPerBlock)) << "key=" << key;
+        EXPECT_TRUE(bf_simd::test_block(block_simd, key)) << "key=" << key;
+        EXPECT_TRUE(bf_simd::test_block_scalar(block_scalar, key)) << "key=" << key;
+
+        // Clearing any single lane's set bit must make test_block return false.
+        for (int lane = 0; lane < bf_simd::kBitsSetPerBlock; ++lane) {
+            uint8_t mutated[bf_simd::kBytesPerBlock];
+            std::memcpy(mutated, block_simd, sizeof(mutated));
+            uint32_t word = 0;
+            std::memcpy(&word, mutated + lane * sizeof(uint32_t), sizeof(uint32_t));
+            const uint32_t mask = 1U << ((key * bf_simd::kSalt[lane]) >> 27);
+            ASSERT_NE(0U, word & mask);
+            word &= ~mask;
+            std::memcpy(mutated + lane * sizeof(uint32_t), &word, sizeof(uint32_t));
+            EXPECT_FALSE(bf_simd::test_block(mutated, key)) << "key=" << key << " lane=" << lane;
+            EXPECT_FALSE(bf_simd::test_block_scalar(mutated, key)) << "key=" << key << " lane=" << lane;
+        }
+    }
+}
+
+TEST_F(BlockBloomFilterTest, SimdKernelUnalignedOffsets) {
+    namespace bf_simd = simd::block_split_bloom_filter;
+    constexpr uint8_t kCanary = 0xA5;
+    constexpr size_t kBufSize = 64;
+
+    std::mt19937 rng(0x12345678U);
+    std::vector<uint32_t> insert_keys(32);
+    std::vector<uint32_t> probe_keys(64);
+    for (auto& k : insert_keys) {
+        k = rng();
+    }
+    for (auto& k : probe_keys) {
+        k = rng();
+    }
+
+    for (size_t offset = 0; offset < 16; ++offset) {
+        alignas(32) uint8_t buf_simd[kBufSize];
+        alignas(32) uint8_t buf_scalar[kBufSize];
+        std::memset(buf_simd, kCanary, kBufSize);
+        std::memset(buf_scalar, kCanary, kBufSize);
+        std::memset(buf_simd + offset, 0, bf_simd::kBytesPerBlock);
+        std::memset(buf_scalar + offset, 0, bf_simd::kBytesPerBlock);
+
+        for (uint32_t key : insert_keys) {
+            bf_simd::insert_block(buf_simd + offset, key);
+            bf_simd::insert_block_scalar(buf_scalar + offset, key);
+        }
+
+        ASSERT_EQ(0, std::memcmp(buf_simd, buf_scalar, kBufSize)) << "offset=" << offset;
+        for (size_t i = 0; i < offset; ++i) {
+            ASSERT_EQ(kCanary, buf_simd[i]) << "prefix canary corrupted at offset=" << offset << " idx=" << i;
+        }
+        for (size_t i = offset + bf_simd::kBytesPerBlock; i < kBufSize; ++i) {
+            ASSERT_EQ(kCanary, buf_simd[i]) << "suffix canary corrupted at offset=" << offset << " idx=" << i;
+        }
+
+        for (uint32_t key : insert_keys) {
+            EXPECT_TRUE(bf_simd::test_block(buf_simd + offset, key)) << "offset=" << offset;
+            EXPECT_TRUE(bf_simd::test_block_scalar(buf_scalar + offset, key)) << "offset=" << offset;
+        }
+        for (uint32_t key : probe_keys) {
+            EXPECT_EQ(bf_simd::test_block_scalar(buf_scalar + offset, key), bf_simd::test_block(buf_simd + offset, key))
+                    << "offset=" << offset << " key=" << key;
+        }
+    }
+}
+
+TEST_F(BlockBloomFilterTest, SimdKernelRandomized100kParity) {
+    namespace bf_simd = simd::block_split_bloom_filter;
+    constexpr size_t kNumBlocks = 256;
+    constexpr size_t kNumKeys = 100000;
+
+    std::vector<uint8_t> blocks_simd(kNumBlocks * bf_simd::kBytesPerBlock, 0);
+    std::vector<uint8_t> blocks_scalar(kNumBlocks * bf_simd::kBytesPerBlock, 0);
+
+    std::mt19937 rng(0x5A17BEEFU);
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        const size_t block_offset = (rng() & (kNumBlocks - 1)) * bf_simd::kBytesPerBlock;
+        const uint32_t key = rng();
+
+        ASSERT_EQ(bf_simd::test_block_scalar(blocks_scalar.data() + block_offset, key),
+                  bf_simd::test_block(blocks_simd.data() + block_offset, key))
+                << "pre-insert i=" << i << " key=" << key;
+
+        bf_simd::insert_block(blocks_simd.data() + block_offset, key);
+        bf_simd::insert_block_scalar(blocks_scalar.data() + block_offset, key);
+
+        ASSERT_EQ(0, std::memcmp(blocks_simd.data() + block_offset, blocks_scalar.data() + block_offset,
+                                 bf_simd::kBytesPerBlock))
+                << "post-insert i=" << i << " key=" << key;
+        ASSERT_TRUE(bf_simd::test_block(blocks_simd.data() + block_offset, key)) << "i=" << i;
+    }
+
+    ASSERT_EQ(blocks_scalar, blocks_simd);
+
+    for (size_t i = 0; i < kNumKeys; ++i) {
+        const size_t block_offset = (rng() & (kNumBlocks - 1)) * bf_simd::kBytesPerBlock;
+        const uint32_t key = rng();
+        ASSERT_EQ(bf_simd::test_block_scalar(blocks_scalar.data() + block_offset, key),
+                  bf_simd::test_block(blocks_simd.data() + block_offset, key))
+                << "probe i=" << i << " key=" << key;
+    }
 }
 
 } // namespace starrocks
