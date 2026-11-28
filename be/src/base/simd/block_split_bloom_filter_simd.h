@@ -80,15 +80,15 @@ inline void compute_mask_neon(uint32_t key, uint32x4_t* mask_lo, uint32x4_t* mas
 // Set the 8 salt-derived bits for `key` inside a 32-byte Bloom filter block (unaligned-safe).
 inline void insert_block(uint8_t* block, uint32_t key) {
 #if defined(__AVX2__)
-    const __m256i v_mask = detail::compute_mask_avx2(key);
     const __m256i v_block = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block));
+    const __m256i v_mask = detail::compute_mask_avx2(key);
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(block), _mm256_or_si256(v_block, v_mask));
 #elif defined(__ARM_NEON) && defined(__aarch64__)
+    const uint32x4_t block_lo = vreinterpretq_u32_u8(vld1q_u8(block));
+    const uint32x4_t block_hi = vreinterpretq_u32_u8(vld1q_u8(block + 16));
     uint32x4_t mask_lo;
     uint32x4_t mask_hi;
     detail::compute_mask_neon(key, &mask_lo, &mask_hi);
-    const uint32x4_t block_lo = vreinterpretq_u32_u8(vld1q_u8(block));
-    const uint32x4_t block_hi = vreinterpretq_u32_u8(vld1q_u8(block + 16));
     vst1q_u8(block, vreinterpretq_u8_u32(vorrq_u32(block_lo, mask_lo)));
     vst1q_u8(block + 16, vreinterpretq_u8_u32(vorrq_u32(block_hi, mask_hi)));
 #else
@@ -99,15 +99,15 @@ inline void insert_block(uint8_t* block, uint32_t key) {
 // Test whether all 8 salt-derived bits for `key` are set in a 32-byte block (unaligned-safe).
 inline bool test_block(const uint8_t* block, uint32_t key) {
 #if defined(__AVX2__)
-    const __m256i v_mask = detail::compute_mask_avx2(key);
     const __m256i v_block = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block));
+    const __m256i v_mask = detail::compute_mask_avx2(key);
     return _mm256_testc_si256(v_block, v_mask) != 0;
 #elif defined(__ARM_NEON) && defined(__aarch64__)
+    const uint32x4_t block_lo = vreinterpretq_u32_u8(vld1q_u8(block));
+    const uint32x4_t block_hi = vreinterpretq_u32_u8(vld1q_u8(block + 16));
     uint32x4_t mask_lo;
     uint32x4_t mask_hi;
     detail::compute_mask_neon(key, &mask_lo, &mask_hi);
-    const uint32x4_t block_lo = vreinterpretq_u32_u8(vld1q_u8(block));
-    const uint32x4_t block_hi = vreinterpretq_u32_u8(vld1q_u8(block + 16));
     const uint32x4_t diff = vorrq_u32(vbicq_u32(mask_lo, block_lo), vbicq_u32(mask_hi, block_hi));
     return vmaxvq_u32(diff) == 0;
 #else
