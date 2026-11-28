@@ -37,4 +37,60 @@ bool ParquetBlockSplitBloomFilter::test_hash(uint64_t hash) const {
     return simd::block_split_bloom_filter::test_block(block, key);
 }
 
+void ParquetBlockSplitBloomFilter::add_hashes(const uint64_t* hashes, size_t count) {
+    if (count == 0) {
+        return;
+    }
+    DCHECK(_num_bytes >= BYTES_PER_BLOCK);
+    const uint32_t num_blocks = _num_bytes / BYTES_PER_BLOCK;
+    auto* data = reinterpret_cast<uint8_t*>(_data);
+    constexpr size_t kPrefetchDistance = 8;
+    size_t i = 0;
+    for (; i + kPrefetchDistance < count; ++i) {
+        const uint32_t prefetch_block_index =
+                static_cast<uint32_t>(((hashes[i + kPrefetchDistance] >> 32) * num_blocks) >> 32);
+        __builtin_prefetch(data + static_cast<size_t>(prefetch_block_index) * BYTES_PER_BLOCK, 1, 1);
+        const uint64_t hash = hashes[i];
+        const uint32_t block_index = static_cast<uint32_t>(((hash >> 32) * num_blocks) >> 32);
+        simd::block_split_bloom_filter::insert_block(data + static_cast<size_t>(block_index) * BYTES_PER_BLOCK,
+                                                     static_cast<uint32_t>(hash));
+    }
+    for (; i < count; ++i) {
+        const uint64_t hash = hashes[i];
+        const uint32_t block_index = static_cast<uint32_t>(((hash >> 32) * num_blocks) >> 32);
+        simd::block_split_bloom_filter::insert_block(data + static_cast<size_t>(block_index) * BYTES_PER_BLOCK,
+                                                     static_cast<uint32_t>(hash));
+    }
+}
+
+void ParquetBlockSplitBloomFilter::test_hashes(const uint64_t* hashes, size_t count, uint8_t* results) const {
+    if (count == 0) {
+        return;
+    }
+    DCHECK(_num_bytes >= BYTES_PER_BLOCK);
+    const uint32_t num_blocks = _num_bytes / BYTES_PER_BLOCK;
+    const auto* data = reinterpret_cast<const uint8_t*>(_data);
+    constexpr size_t kPrefetchDistance = 8;
+    size_t i = 0;
+    for (; i + kPrefetchDistance < count; ++i) {
+        const uint32_t prefetch_block_index =
+                static_cast<uint32_t>(((hashes[i + kPrefetchDistance] >> 32) * num_blocks) >> 32);
+        __builtin_prefetch(data + static_cast<size_t>(prefetch_block_index) * BYTES_PER_BLOCK, 0, 1);
+        const uint64_t hash = hashes[i];
+        const uint32_t block_index = static_cast<uint32_t>(((hash >> 32) * num_blocks) >> 32);
+        results[i] = simd::block_split_bloom_filter::test_block(
+                             data + static_cast<size_t>(block_index) * BYTES_PER_BLOCK, static_cast<uint32_t>(hash))
+                             ? 1
+                             : 0;
+    }
+    for (; i < count; ++i) {
+        const uint64_t hash = hashes[i];
+        const uint32_t block_index = static_cast<uint32_t>(((hash >> 32) * num_blocks) >> 32);
+        results[i] = simd::block_split_bloom_filter::test_block(
+                             data + static_cast<size_t>(block_index) * BYTES_PER_BLOCK, static_cast<uint32_t>(hash))
+                             ? 1
+                             : 0;
+    }
+}
+
 } // namespace starrocks

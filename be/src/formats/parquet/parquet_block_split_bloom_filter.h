@@ -32,6 +32,10 @@ public:
     void add_hash(uint64_t hash) override;
 
     bool test_hash(uint64_t hash) const override;
+
+    void add_hashes(const uint64_t* hashes, size_t count) override;
+
+    void test_hashes(const uint64_t* hashes, size_t count, uint8_t* results) const override;
 };
 
 } // namespace starrocks

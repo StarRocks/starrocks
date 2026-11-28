@@ -409,4 +409,54 @@ TEST_F(BlockBloomFilterTest, OnDiskCompatibilityAndFprBounds) {
     EXPECT_LT(observed_fpr, 0.08);
 }
 
+TEST_F(BlockBloomFilterTest, BatchedAddAndTestHashesParity) {
+    const std::vector<size_t> sizes = {0, 1, 7, 8, 9, 15, 16, 17, 1024, 100000};
+    std::mt19937_64 rng(0xBADC0FFEE0DDF00DULL);
+
+    // Nullptr with count == 0 must be a safe no-op.
+    {
+        std::unique_ptr<BloomFilter> bf;
+        ASSERT_TRUE(BloomFilter::create(BLOCK_BLOOM_FILTER, &bf).ok());
+        ASSERT_TRUE(bf->init(64, 0.05, HASH_MURMUR3_X64_64).ok());
+        bf->add_hashes(nullptr, 0);
+        bf->test_hashes(nullptr, 0, nullptr);
+    }
+
+    for (size_t n : sizes) {
+        const uint64_t expected_num = std::max<uint64_t>(n, 64);
+        std::unique_ptr<BloomFilter> bf_single;
+        std::unique_ptr<BloomFilter> bf_batch;
+        ASSERT_TRUE(BloomFilter::create(BLOCK_BLOOM_FILTER, &bf_single).ok());
+        ASSERT_TRUE(BloomFilter::create(BLOCK_BLOOM_FILTER, &bf_batch).ok());
+        ASSERT_TRUE(bf_single->init(expected_num, 0.05, HASH_MURMUR3_X64_64).ok());
+        ASSERT_TRUE(bf_batch->init(expected_num, 0.05, HASH_MURMUR3_X64_64).ok());
+
+        std::vector<uint64_t> insert_hashes(n);
+        for (size_t i = 0; i < n; ++i) {
+            insert_hashes[i] = rng();
+        }
+
+        for (uint64_t h : insert_hashes) {
+            bf_single->add_hash(h);
+        }
+        bf_batch->add_hashes(insert_hashes.data(), insert_hashes.size());
+
+        ASSERT_EQ(bf_single->size(), bf_batch->size()) << "n=" << n;
+        ASSERT_EQ(0, std::memcmp(bf_single->data(), bf_batch->data(), bf_single->size())) << "n=" << n;
+
+        // Mix inserted keys and fresh non-member keys for probe parity.
+        std::vector<uint64_t> probe_hashes(n);
+        for (size_t i = 0; i < n; ++i) {
+            probe_hashes[i] = (i % 2 == 0) ? insert_hashes[i] : rng();
+        }
+        std::vector<uint8_t> batch_results(n, 0xFF);
+        bf_batch->test_hashes(probe_hashes.data(), probe_hashes.size(), batch_results.data());
+
+        for (size_t i = 0; i < n; ++i) {
+            const uint8_t expected = bf_single->test_hash(probe_hashes[i]) ? 1 : 0;
+            ASSERT_EQ(expected, batch_results[i]) << "n=" << n << " i=" << i;
+        }
+    }
+}
+
 } // namespace starrocks

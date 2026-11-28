@@ -215,6 +215,18 @@ public:
     virtual void add_hash(uint64_t hash) = 0;
     virtual bool test_hash(uint64_t hash) const = 0;
 
+    virtual void add_hashes(const uint64_t* hashes, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            add_hash(hashes[i]);
+        }
+    }
+
+    virtual void test_hashes(const uint64_t* hashes, size_t count, uint8_t* results) const {
+        for (size_t i = 0; i < count; ++i) {
+            results[i] = test_hash(hashes[i]) ? 1 : 0;
+        }
+    }
+
     static uint32_t estimate_bytes(uint64_t n, double fpp) { return _optimal_bit_num(n, fpp) / 8 + 1; }
 
 private:

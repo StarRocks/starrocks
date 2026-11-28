@@ -54,6 +54,10 @@ public:
 
     bool test_hash(uint64_t hash) const override;
 
+    void add_hashes(const uint64_t* hashes, size_t count) override;
+
+    void test_hashes(const uint64_t* hashes, size_t count, uint8_t* results) const override;
+
 protected:
     // Bytes in a tiny Bloom filter block.
     static constexpr uint32_t BYTES_PER_BLOCK = simd::block_split_bloom_filter::kBytesPerBlock;
