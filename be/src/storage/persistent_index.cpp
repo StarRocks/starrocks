@@ -679,8 +679,15 @@ Status ImmutableIndexWriter::write_shard(size_t key_size, size_t npage_hint, siz
             LOG(WARNING) << "init bloom filter failed, status: " << st;
             return st;
         }
-        for (const auto& kv : kvs) {
-            bf->add_hash(kv.hash);
+        constexpr size_t kBatchSize = 256;
+        uint64_t hashes[kBatchSize];
+        const size_t total = kvs.size();
+        for (size_t offset = 0; offset < total; offset += kBatchSize) {
+            const size_t batch = std::min(kBatchSize, total - offset);
+            for (size_t i = 0; i < batch; ++i) {
+                hashes[i] = kvs[offset + i].hash;
+            }
+            bf->add_hashes(hashes, batch);
         }
         _shard_bf_size.emplace_back(bf->size());
         // update memory usage is too high, flush bloom filter advance to avoid use too much memory
@@ -2650,14 +2657,27 @@ bool ImmutableIndex::_filter(size_t shard_idx, std::vector<KeyInfo>& keys_info, 
         return false;
     }
 
-    if (!_bf_vec.empty() && _bf_vec[shard_idx] != nullptr) {
-        for (size_t i = 0; i < keys_info.size(); i++) {
-            auto key_idx = keys_info[i].first;
-            auto hash = keys_info[i].second;
-            if (_bf_vec[shard_idx]->test_hash(hash)) {
-                res->emplace_back(std::make_pair(key_idx, hash));
+    auto filter_keys = [&keys_info, res](const BloomFilter* bf) {
+        constexpr size_t kBatchSize = 256;
+        uint64_t hashes[kBatchSize];
+        uint8_t hits[kBatchSize];
+        const size_t total = keys_info.size();
+        for (size_t offset = 0; offset < total; offset += kBatchSize) {
+            const size_t batch = std::min(kBatchSize, total - offset);
+            for (size_t i = 0; i < batch; ++i) {
+                hashes[i] = keys_info[offset + i].second;
+            }
+            bf->test_hashes(hashes, batch, hits);
+            for (size_t i = 0; i < batch; ++i) {
+                if (hits[i]) {
+                    res->emplace_back(keys_info[offset + i]);
+                }
             }
         }
+    };
+
+    if (!_bf_vec.empty() && _bf_vec[shard_idx] != nullptr) {
+        filter_keys(_bf_vec[shard_idx].get());
         return true;
     }
 
@@ -2682,13 +2702,7 @@ bool ImmutableIndex::_filter(size_t shard_idx, std::vector<KeyInfo>& keys_info, 
         LOG(WARNING) << "shard_idx: " << shard_idx << "bloom filter init failed, " << st;
         return false;
     }
-    for (size_t i = 0; i < keys_info.size(); i++) {
-        auto key_idx = keys_info[i].first;
-        auto hash = keys_info[i].second;
-        if (bf->test_hash(hash)) {
-            res->emplace_back(std::make_pair(key_idx, hash));
-        }
-    }
+    filter_keys(bf.get());
     return true;
 }
 
