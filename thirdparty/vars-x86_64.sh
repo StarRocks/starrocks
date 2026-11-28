@@ -27,12 +27,6 @@ JDK_NAME="OpenJDK17U-jdk_x64_linux_hotspot_17.0.13_11.tar.gz"
 JDK_SOURCE="jdk-17.0.13+11"
 JDK_MD5SUM="6876bb460fbcf6234778a62e1f3c4ae9"
 
-# HYPERSCAN provided by vectorscan
-HYPERSCAN_DOWNLOAD="https://github.com/VectorCamp/vectorscan/archive/refs/tags/vectorscan/5.4.14.tar.gz"
-HYPERSCAN_NAME="vectorscan-5.4.14.tar.gz"
-HYPERSCAN_SOURCE="vectorscan-vectorscan-5.4.14"
-HYPERSCAN_MD5SUM="f924ffb3c18697f8fba44cdf5e42e455"
-
 # jindosdk for Aliyun OSS
 JINDOSDK_DOWNLOAD="https://cdn-thirdparty.starrocks.com/jindosdk-4.6.8-linux.tar.gz"
 JINDOSDK_NAME="jindosdk-4.6.8-linux.tar.gz"
