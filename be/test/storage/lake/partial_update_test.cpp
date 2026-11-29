@@ -981,6 +981,19 @@ TEST_P(LakePartialUpdateTest, test_column_mode_spills_update_rows) {
         run_update(10);
         EXPECT_GT(fallbacks.load(), 0);
         EXPECT_EQ(0, full_disk->get_current_size());
+        // An estimate that is too low lets the spill start, and the limit still holds: the first
+        // flush would take more than half of the room, so the batch falls back and keeps no space.
+        auto small_disk = std::make_shared<spill::Dir>(spill_dir, spill_fs, 64);
+        spill::DirManager small_dir_mgr(std::vector<spill::DirPtr>{small_disk});
+        SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:estimate",
+                                              [&](void* arg) { *static_cast<double*>(arg) = 0; });
+        StorageEnv::GetInstance()->set_spill_dir_mgr(&small_dir_mgr);
+        fallbacks = 0;
+        run_update(17);
+        EXPECT_EQ(kSourceSegments, upt_reads.load());
+        EXPECT_GT(fallbacks.load(), 0);
+        EXPECT_EQ(0, small_disk->get_current_size());
+        SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:estimate");
         fallbacks = 0;
         StorageEnv::GetInstance()->set_spill_dir_mgr(nullptr);
         run_update(16);

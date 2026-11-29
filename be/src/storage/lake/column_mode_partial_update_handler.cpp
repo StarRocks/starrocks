@@ -501,9 +501,13 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
         return Status::InternalError("column-mode partial update: no local spill directory");
     }
     // The spill is written uncompressed and stays on disk until the column batch is done, and the
-    // query and load spill fail when these directories are full. So spill only what fits in half of
-    // the room that is left; a larger update takes the re-read. The estimate is the matched rows at
-    // the row size of the whole update, which is on the high side for a batch of some of its columns.
+    // query and load spill fail when these directories are full. So a spill may take at most half of
+    // the room that is left now; a larger update takes the re-read. The limit is enforced on the
+    // bytes actually written, at every flush. The estimate below only saves reading the update files
+    // when the spill clearly cannot fit: it is the matched rows at the average row size of the whole
+    // update, which can be far off either way (high for a batch of a few of the update's columns,
+    // low when the matched rows are wider than the inserted rows of a COLUMN_UPSERT_MODE load).
+    double spill_budget = 0;
     {
         double room = 0;
         for (const auto& dir : dir_mgr->dirs()) {
@@ -522,6 +526,7 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
                     "column-mode partial update: about {} bytes to spill, {} bytes left in the local spill directories",
                     static_cast<int64_t>(estimate), static_cast<int64_t>(std::min<double>(room, 9e18))));
         }
+        spill_budget = room / 2;
     }
     spill::AcquireBlockOptions block_opts;
     // One directory per spill under the spill root, so a publish retried on the same tablet and txn
@@ -691,6 +696,12 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
         _tracker->release(buffered_bytes);
         buffered_bytes = 0;
         if (!pending.empty()) {
+            if (static_cast<double>(_spill.size) + static_cast<double>(payload_size) > spill_budget) {
+                return Status::CapacityLimitExceed(fmt::format(
+                        "column-mode partial update: the spill would grow to {} bytes, over the {} bytes it may take "
+                        "of the local spill directories",
+                        _spill.size + payload_size, static_cast<int64_t>(std::min<double>(spill_budget, 9e18))));
+            }
             block_opts.block_size = payload_size;
             ASSIGN_OR_RETURN(auto block, _spill.block_mgr->acquire_block(block_opts));
             auto write_st = block->append({Slice(payload.data(), payload_size)});
@@ -767,8 +778,10 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
                          << " (a lost segment via experimental_lake_ignore_lost_segment, or an unexpected empty slot)";
             continue;
         }
+        // One entry per matched row of the file. Like every allocation here that grows with the
+        // data, it is made where a failure comes back as a status, so the caller can fall back.
         std::vector<Entry> entries;
-        entries.reserve(rows_per_upt[upt_id]);
+        TRY_CATCH_BAD_ALLOC(entries.reserve(rows_per_upt[upt_id]));
         for (const auto& [rssid, upt_map] : rss_upt_id_to_rowid_pairs) {
             auto it = upt_map.find(upt_id);
             if (it == upt_map.end()) {
@@ -842,9 +855,16 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
                         src_rowids.push_back(entries[i].src_rowid);
                     }
                     auto& buffer = buffers[rssid];
+                    // What a buffer costs before it holds a row: the map node, the chunk and one
+                    // column object per field (two more for a nullable one). With a wide batch and
+                    // thousands of source segments this is more than the rows, so it is charged and
+                    // counts toward the buffer limit. The per-column figure is an estimate.
+                    int64_t buffer_overhead = 0;
                     if (buffer.chunk == nullptr) {
-                        buffer.chunk = ChunkFactory::new_chunk(partial_schema, 0);
+                        TRY_CATCH_BAD_ALLOC(buffer.chunk = ChunkFactory::new_chunk(partial_schema, 0));
                         buffer.rowids = UInt32Column::create();
+                        buffer_overhead = static_cast<int64_t>(sizeof(Buffer) + sizeof(Chunk) + 64 +
+                                                               partial_schema.num_fields() * 256);
                     }
                     // Charge what the selection actually appended. An average row width over the whole
                     // chunk undercounts when the routed rows are wider than the rows left out (inserts
@@ -858,9 +878,10 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
                     RETURN_IF_ERROR(ChunkHelper::reject_if_over_capacity(*buffer.chunk,
                                                                          "column mode partial update spill buffer",
                                                                          _rowset_ptr->tablet_id(), _txn_id));
-                    buffer.rowids->append_numbers(src_rowids.data(), src_rowids.size() * sizeof(uint32_t));
+                    TRY_CATCH_BAD_ALLOC(
+                            buffer.rowids->append_numbers(src_rowids.data(), src_rowids.size() * sizeof(uint32_t)));
                     int64_t bytes = static_cast<int64_t>(buffer.chunk->bytes_usage(from, indexes.size())) +
-                                    static_cast<int64_t>(src_rowids.size() * sizeof(uint32_t));
+                                    static_cast<int64_t>(src_rowids.size() * sizeof(uint32_t)) + buffer_overhead;
                     if (buffer.runs.empty() || buffer.runs.back().upt_id != upt_id) {
                         buffer.runs.push_back(SpillRun{.upt_id = upt_id, .num_rows = 0});
                         bytes += static_cast<int64_t>(sizeof(SpillRun));
@@ -964,9 +985,11 @@ Status ColumnModePartialUpdateHandler::_update_source_chunk_from_spill(uint32_t 
         if (sorted_source_rowids.empty()) {
             return Status::OK();
         }
-        auto tmp_chunk = ChunkFactory::new_chunk(partial_schema, unsorted_upt_rowids.size());
-        TRY_CATCH_BAD_ALLOC(
-                tmp_chunk->append_selective(*upt_chunk, unsorted_upt_rowids.data(), 0, unsorted_upt_rowids.size()));
+        ChunkUniquePtr tmp_chunk;
+        TRY_CATCH_BAD_ALLOC({
+            tmp_chunk = ChunkFactory::new_chunk(partial_schema, unsorted_upt_rowids.size());
+            tmp_chunk->append_selective(*upt_chunk, unsorted_upt_rowids.data(), 0, unsorted_upt_rowids.size());
+        });
         const int64_t tmp_bytes = static_cast<int64_t>(tmp_chunk->memory_usage());
         _tracker->consume(tmp_bytes);
         DeferOp release_tmp([&]() { _tracker->release(tmp_bytes); });
@@ -1007,12 +1030,18 @@ Status ColumnModePartialUpdateHandler::_update_source_chunk_from_spill(uint32_t 
         RETURN_IF_ERROR(crypt_spill_record(_spill.key, rec.seq, false, payload.data(), length));
         const auto* cur = reinterpret_cast<const uint8_t*>(payload.data());
         const auto* end = cur + length;
+        TRY_CATCH_ALLOC_SCOPE_START()
         for (auto& column : rec_chunk->columns()) {
             ASSIGN_OR_RETURN(cur, serde::ColumnArraySerde::deserialize(cur, end, column->as_mutable_raw_ptr()));
         }
         ASSIGN_OR_RETURN(cur, serde::ColumnArraySerde::deserialize(cur, end, rowids));
-        RETURN_ERROR_IF_FALSE(rec_chunk->num_rows() == rec.num_rows && rowids->size() == rec.num_rows,
+        TRY_CATCH_ALLOC_SCOPE_END()
+        RETURN_ERROR_IF_FALSE(cur == end && rowids->size() == rec.num_rows,
                               "column-mode partial update spill record is corrupted");
+        for (const auto& column : rec_chunk->columns()) {
+            RETURN_ERROR_IF_FALSE(column->size() == rec.num_rows,
+                                  "column-mode partial update spill record is corrupted");
+        }
         uint64_t run_rows = 0;
         for (const auto& run : rec.runs) {
             run_rows += run.num_rows;
@@ -1021,7 +1050,8 @@ Status ColumnModePartialUpdateHandler::_update_source_chunk_from_spill(uint32_t 
         return Status::OK();
     };
     for (const auto& rec : records) {
-        auto rec_chunk = ChunkFactory::new_chunk(partial_schema, rec.num_rows);
+        ChunkUniquePtr rec_chunk;
+        TRY_CATCH_BAD_ALLOC(rec_chunk = ChunkFactory::new_chunk(partial_schema, rec.num_rows));
         auto rowids = UInt32Column::create();
         if (auto st = read_record(rec, rec_chunk.get(), rowids.get()); !st.ok()) {
             *spill_unreadable = !st.is_mem_limit_exceeded();
@@ -1045,12 +1075,14 @@ Status ColumnModePartialUpdateHandler::_update_source_chunk_from_spill(uint32_t 
             }
             // Keep only the rows of this streamed source range.
             selected.clear();
+            TRY_CATCH_ALLOC_SCOPE_START()
             for (uint32_t i = row; i < row + run.num_rows; i++) {
                 if (src[i] >= container.start_rowid && src[i] < container.end_rowid) {
                     selected.push_back(i);
                     source_rowids.push_back(src[i] - container.start_rowid);
                 }
             }
+            TRY_CATCH_ALLOC_SCOPE_END()
             row += run.num_rows;
             // `selected` is reused across runs and records, so its capacity lives until the end.
             if (const int64_t grown = static_cast<int64_t>(selected.capacity() * sizeof(uint32_t)) - selected_bytes;
@@ -1232,6 +1264,9 @@ Status ColumnModePartialUpdateHandler::execute(const RowsetUpdateStateParams& pa
     // 3. read from raw segment file and update file, and generate `.col` files
     // The inner segment loop is parallelized: each (column_batch, rssid) combination is independent
     // since they read different source segments and write to different .col files (UUID-based names).
+    // Set when a column batch could not be spilled. The later batches of this publish would read
+    // the update files, fail the same way and read them again, so they go straight to the re-read.
+    bool spill_failed = false;
     for (uint32_t col_index = 0; col_index < update_column_ids.size(); col_index += BATCH_HANDLE_COLUMN_CNT) {
         // 3.1 build column id range (shared across all segments in this column batch)
         std::vector<ColumnId> selective_update_column_ids =
@@ -1265,7 +1300,7 @@ Status ColumnModePartialUpdateHandler::execute(const RowsetUpdateStateParams& pa
         // (an insert-only COLUMN_UPSERT_MODE load) has no segment task to feed and never spills.
         const int32_t spill_min_source_segments = config::lake_pk_column_mode_spill_min_source_segments;
         bool spill_update_rows =
-                spill_min_source_segments > 0 && upt_rows_matched > 0 &&
+                !spill_failed && spill_min_source_segments > 0 && upt_rows_matched > 0 &&
                 upt_reads_weighted >= upt_rows_matched * static_cast<double>(spill_min_source_segments);
         if (spill_update_rows) {
             auto st = _spill_update_rows(rss_upt_id_to_rowid_pairs, partial_schema);
@@ -1282,6 +1317,7 @@ Status ColumnModePartialUpdateHandler::execute(const RowsetUpdateStateParams& pa
                 TEST_SYNC_POINT("ColumnModePartialUpdateHandler::execute:spill_fallback");
                 _release_spill();
                 spill_update_rows = false;
+                spill_failed = true;
             } else {
                 RETURN_IF_ERROR(st);
             }
