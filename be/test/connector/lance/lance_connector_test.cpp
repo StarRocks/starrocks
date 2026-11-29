@@ -598,6 +598,67 @@ TEST_F(LanceConnectorTest, PreservesLegacyDecimalMapping) {
     EXPECT_EQ("123.45", chunk->get_column_by_index(0)->get(0).get_decimal().to_string());
 }
 
+TEST_F(LanceConnectorTest, ConvertsAndValidatesDictionaryColumnsIncludingNested) {
+    arrow::Int32Builder index_builder;
+    ASSERT_TRUE(index_builder.AppendValues({1, 0}).ok());
+    ASSERT_TRUE(index_builder.AppendNull().ok());
+    std::shared_ptr<arrow::Array> indices;
+    ASSERT_TRUE(index_builder.Finish(&indices).ok());
+
+    arrow::StringBuilder str_builder;
+    ASSERT_TRUE(str_builder.AppendValues({"alpha", "beta"}).ok());
+    std::shared_ptr<arrow::Array> str_values;
+    ASSERT_TRUE(str_builder.Finish(&str_values).ok());
+    auto str_dict =
+            arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int32(), arrow::utf8()), indices, str_values)
+                    .ValueOrDie();
+    const auto* varchar_tuple = tuple_for_type(TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH));
+    ASSERT_NE(nullptr, varchar_tuple);
+    ChunkPtr chunk;
+    ASSERT_OK(LanceNativeReader::convert_batch(
+            _state.get(), varchar_tuple,
+            arrow::RecordBatch::Make(arrow::schema({arrow::field("id", str_dict->type())}), 3, {str_dict}), &chunk));
+    EXPECT_EQ("beta", chunk->get_column_by_index(0)->get(0).get_slice().to_string());
+    EXPECT_EQ("alpha", chunk->get_column_by_index(0)->get(1).get_slice().to_string());
+    EXPECT_TRUE(chunk->get_column_by_index(0)->is_null(2));
+
+    // Incompatible dictionary value type must still fail closed with DataQualityError.
+    EXPECT_TRUE(LanceNativeReader::convert_batch(
+                        _state.get(), _tuple,
+                        arrow::RecordBatch::Make(arrow::schema({arrow::field("id", str_dict->type())}), 3, {str_dict}),
+                        &chunk)
+                        .is_data_quality_error());
+
+    // Nested Date32 dictionary must run Lance temporal range validation.
+    for (int32_t days : {0, 2932897}) {
+        arrow::Date32Builder date_builder;
+        ASSERT_TRUE(date_builder.AppendValues({days, 1}).ok());
+        std::shared_ptr<arrow::Array> date_values;
+        ASSERT_TRUE(date_builder.Finish(&date_values).ok());
+        auto date_dict = arrow::DictionaryArray::FromArrays(arrow::dictionary(arrow::int32(), arrow::date32()), indices,
+                                                            date_values)
+                                 .ValueOrDie();
+        auto struct_array = arrow::StructArray::Make({date_dict}, std::vector<std::string>{"d"}).ValueOrDie();
+        TypeDescriptor struct_type(TYPE_STRUCT);
+        struct_type.field_names = {"d"};
+        struct_type.children = {TypeDescriptor(TYPE_DATE)};
+        const auto* struct_tuple = tuple_for_type(struct_type);
+        ASSERT_NE(nullptr, struct_tuple);
+        auto status = LanceNativeReader::convert_batch(
+                _state.get(), struct_tuple,
+                arrow::RecordBatch::Make(arrow::schema({arrow::field("id", struct_array->type())}), 3, {struct_array}),
+                &chunk);
+        if (days > 2932896) {
+            EXPECT_TRUE(status.is_data_quality_error());
+        } else {
+            ASSERT_OK(status);
+            EXPECT_EQ("1970-01-02", chunk->get_column_by_index(0)->get(0).get_struct()[0].get_date().to_string());
+            EXPECT_EQ("1970-01-01", chunk->get_column_by_index(0)->get(1).get_struct()[0].get_date().to_string());
+            EXPECT_TRUE(chunk->get_column_by_index(0)->get(2).get_struct()[0].is_null());
+        }
+    }
+}
+
 TEST_F(LanceConnectorTest, PreservesUnsignedIntegerRange) {
     const auto* tuple = tuple_for_type(TypeDescriptor(TYPE_BIGINT));
     ASSERT_NE(nullptr, tuple);
