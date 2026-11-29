@@ -18,6 +18,8 @@ import com.starrocks.common.Config;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.credential.CloudConfiguration;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
 
 import java.util.Map;
 
@@ -25,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+@Execution(ExecutionMode.SAME_THREAD)
 class LanceStorageOptionsTest {
     private static Map<String, String> options(String uri, Map<String, String> properties) {
         CloudConfiguration config = LanceStorageOptions.buildCloudConfiguration(properties);
@@ -85,6 +88,19 @@ class LanceStorageOptionsTest {
         } finally {
             Config.azure_use_native_sdk = original;
         }
+    }
+
+    @Test
+    void azureBlobNativeSasWithoutContainer() {
+        Map<String, String> result = blobOptions(Map.of("azure.blob.storage_account", "account",
+                "azure.blob.sas_token", "??sig=test-token"));
+        assertEquals(Map.of("azure_storage_account_name", "account", "azure_storage_sas_key", "sig=test-token"), result);
+    }
+
+    @Test
+    void azureBlobNativeSharedKeyUsesUriAccount() {
+        Map<String, String> result = blobOptions(Map.of("azure.blob.shared_key", "key"));
+        assertEquals(Map.of("azure_storage_account_name", "account", "azure_storage_account_key", "key"), result);
     }
 
     @Test

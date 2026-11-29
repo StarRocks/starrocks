@@ -17,6 +17,8 @@
 #include <arrow/api.h>
 #include <gtest/gtest.h>
 
+#include <cmath>
+
 #include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
 #include "column/const_column.h"
@@ -441,6 +443,161 @@ TEST_F(LanceConnectorTest, ConvertsFixedSizeVectorAndNull) {
     EXPECT_TRUE(chunk->get_column_by_index(0)->is_null(1));
 }
 
+TEST_F(LanceConnectorTest, DecodesHalfFloatBitsIncludingNestedSlices) {
+    arrow::HalfFloatBuilder builder;
+    // Include a discarded prefix, normal values, subnormal, signed zero, infinity and NaN.
+    ASSERT_TRUE(builder.AppendValues({0x4000, 0x3c00, 0xc000, 0x0001, 0x8000, 0x7c00, 0x7e00}).ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    std::shared_ptr<arrow::Array> halves;
+    ASSERT_TRUE(builder.Finish(&halves).ok());
+    for (auto target : {TYPE_FLOAT, TYPE_DOUBLE}) {
+        for (int shape = 0; shape < 3; ++shape) {
+            TypeDescriptor type(target);
+            auto array = halves;
+            if (shape != 0) {
+                TypeDescriptor list(TYPE_ARRAY);
+                list.children = {type};
+                type = list;
+                array = arrow::FixedSizeListArray::FromArrays(array, 1).ValueOrDie();
+            }
+            if (shape == 2) {
+                TypeDescriptor structure(TYPE_STRUCT);
+                structure.field_names = {"embedding"};
+                structure.children = {type};
+                type = structure;
+                array = arrow::StructArray::Make({array}, std::vector<std::string>{"embedding"}).ValueOrDie();
+            }
+            const auto* tuple = tuple_for_type(type);
+            ASSERT_NE(nullptr, tuple);
+            auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", array->type())}), 8, {array});
+            ChunkPtr chunk;
+            ASSERT_OK(LanceNativeReader::convert_batch(_state.get(), tuple, batch->Slice(1, 7), &chunk));
+            ASSERT_EQ(7, chunk->num_rows());
+            for (size_t i = 0; i < 7; ++i) {
+                const auto row = chunk->get_column_by_index(0)->get(i);
+                const Datum* value = &row;
+                if (shape == 2) value = &value->get_struct()[0];
+                if (shape != 0) value = &value->get_array()[0];
+                if (i == 6) {
+                    EXPECT_TRUE(value->is_null());
+                    continue;
+                }
+                const double number = target == TYPE_FLOAT ? value->get_float() : value->get_double();
+                if (i == 0) {
+                    EXPECT_EQ(1.0, number);
+                }
+                if (i == 1) {
+                    EXPECT_EQ(-2.0, number);
+                }
+                if (i == 2) {
+                    EXPECT_EQ(std::ldexp(1.0, -24), number);
+                }
+                if (i == 3) {
+                    EXPECT_TRUE(number == 0 && std::signbit(number));
+                }
+                if (i == 4) {
+                    EXPECT_EQ(std::numeric_limits<double>::infinity(), number);
+                }
+                if (i == 5) {
+                    EXPECT_TRUE(std::isnan(number));
+                }
+            }
+        }
+    }
+}
+
+TEST_F(LanceConnectorTest, RejectsIncompatibleFallbackCastIncludingNestedColumns) {
+    arrow::StringBuilder builder;
+    ASSERT_TRUE(builder.AppendValues({"not-an-integer", "42"}).ok());
+    std::shared_ptr<arrow::Array> strings;
+    ASSERT_TRUE(builder.Finish(&strings).ok());
+    for (int shape = 0; shape < 3; ++shape) {
+        TypeDescriptor type(TYPE_INT);
+        auto array = strings;
+        if (shape != 0) {
+            TypeDescriptor list(TYPE_ARRAY);
+            list.children = {type};
+            type = list;
+            array = arrow::FixedSizeListArray::FromArrays(array, 1).ValueOrDie();
+        }
+        if (shape == 2) {
+            TypeDescriptor structure(TYPE_STRUCT);
+            structure.field_names = {"value"};
+            structure.children = {type};
+            type = structure;
+            array = arrow::StructArray::Make({array}, std::vector<std::string>{"value"}).ValueOrDie();
+        }
+        const auto* tuple = tuple_for_type(type);
+        ASSERT_NE(nullptr, tuple);
+        auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", array->type())}), 2, {array});
+        ChunkPtr chunk;
+        EXPECT_TRUE(LanceNativeReader::convert_batch(_state.get(), tuple, batch, &chunk).is_data_quality_error());
+        EXPECT_EQ(nullptr, chunk);
+    }
+}
+
+TEST_F(LanceConnectorTest, RejectsNestedDecimalNarrowingAndScaleChanges) {
+    auto source_type = arrow::decimal128(20, 0);
+    arrow::Decimal128Builder values(source_type);
+    ASSERT_TRUE(values.Append(arrow::Decimal128("10000000000000000000")).ok());
+    std::shared_ptr<arrow::Array> decimals;
+    ASSERT_TRUE(values.Finish(&decimals).ok());
+    for (const auto& target : {TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL64, 18, 0),
+                               TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 19, 0),
+                               TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 20, 1),
+                               TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 20, 0)}) {
+        for (int shape = 0; shape < 3; ++shape) {
+            TypeDescriptor type(TYPE_ARRAY);
+            type.children = {target};
+            auto offsets = std::make_shared<arrow::Int32Builder>();
+            ASSERT_TRUE(offsets->AppendValues({0, 1}).ok());
+            auto array = arrow::ListArray::FromArrays(*offsets->Finish().ValueOrDie(), *decimals).ValueOrDie();
+            std::shared_ptr<arrow::Array> source = array;
+            if (shape == 1) {
+                TypeDescriptor structure(TYPE_STRUCT);
+                structure.field_names = {"amounts"};
+                structure.children = {type};
+                type = structure;
+                source = arrow::StructArray::Make({source}, std::vector<std::string>{"amounts"}).ValueOrDie();
+            } else if (shape == 2) {
+                TypeDescriptor list(TYPE_ARRAY);
+                list.children = {type};
+                type = list;
+                source = arrow::FixedSizeListArray::FromArrays(source, 1).ValueOrDie();
+            }
+            const auto* tuple = tuple_for_type(type);
+            ASSERT_NE(nullptr, tuple);
+            auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", source->type())}), 1, {source});
+            ChunkPtr chunk;
+            auto status = LanceNativeReader::convert_batch(_state.get(), tuple, batch, &chunk);
+            if (target.precision == 20 && target.scale == 0) {
+                ASSERT_OK(status);
+                const auto row = chunk->get_column_by_index(0)->get(0);
+                const Datum* value = &row;
+                if (shape == 1) value = &value->get_struct()[0];
+                if (shape == 2) value = &value->get_array()[0];
+                EXPECT_EQ(static_cast<int128_t>(1000000000000000000LL) * 10, value->get_array()[0].get_int128());
+            } else {
+                EXPECT_TRUE(status.is_data_quality_error()) << status;
+                EXPECT_EQ(nullptr, chunk);
+            }
+        }
+    }
+}
+
+TEST_F(LanceConnectorTest, PreservesLegacyDecimalMapping) {
+    arrow::Decimal128Builder builder(arrow::decimal128(18, 2));
+    ASSERT_TRUE(builder.Append(arrow::Decimal128(12345)).ok());
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(builder.Finish(&array).ok());
+    const auto* tuple = tuple_for_type(TypeDescriptor::create_decimalv2_type(18, 2));
+    ASSERT_NE(nullptr, tuple);
+    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", array->type())}), 1, {array});
+    ChunkPtr chunk;
+    ASSERT_OK(LanceNativeReader::convert_batch(_state.get(), tuple, batch, &chunk));
+    EXPECT_EQ("123.45", chunk->get_column_by_index(0)->get(0).get_decimal().to_string());
+}
+
 TEST_F(LanceConnectorTest, PreservesUnsignedIntegerRange) {
     const auto* tuple = tuple_for_type(TypeDescriptor(TYPE_BIGINT));
     ASSERT_NE(nullptr, tuple);
@@ -699,6 +856,86 @@ TEST_F(LanceConnectorTest, NativeUnsigned64PreservesDecimalPrecision) {
     EXPECT_GE(value, static_cast<int128_t>(UINT64_MAX) - 6);
     EXPECT_LE(value, static_cast<int128_t>(UINT64_MAX));
     reader.close();
+}
+
+TEST_F(LanceConnectorTest, PreservesDate32BoundariesNullsAndSliceOffset) {
+    const auto* tuple = tuple_for_type(TypeDescriptor(TYPE_DATE));
+    ASSERT_NE(nullptr, tuple);
+    arrow::Date32Builder builder;
+    // The out-of-range prefix is outside the slice and must not be read.
+    ASSERT_TRUE(builder.Append(INT32_MAX).ok());
+    ASSERT_TRUE(builder.AppendNull().ok());
+    ASSERT_TRUE(builder.AppendValues({-719528, -1, 0, 2932896}).ok());
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(builder.Finish(&array).ok());
+    array = array->Slice(1);
+    auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", array->type())}), 5, {array});
+    ChunkPtr chunk;
+    ASSERT_OK(LanceNativeReader::convert_batch(_state.get(), tuple, batch, &chunk));
+    auto column = chunk->get_column_by_index(0);
+    EXPECT_TRUE(column->get(0).is_null());
+    EXPECT_EQ("0000-01-01", column->get(1).get_date().to_string());
+    EXPECT_EQ("1969-12-31", column->get(2).get_date().to_string());
+    EXPECT_EQ("1970-01-01", column->get(3).get_date().to_string());
+    EXPECT_EQ("9999-12-31", column->get(4).get_date().to_string());
+}
+
+TEST_F(LanceConnectorTest, RejectsOutOfRangeDate32) {
+    const auto* tuple = tuple_for_type(TypeDescriptor(TYPE_DATE));
+    ASSERT_NE(nullptr, tuple);
+    for (int32_t days : {-719529, 2932897, INT32_MIN, INT32_MAX}) {
+        SCOPED_TRACE(days);
+        arrow::Date32Builder builder;
+        ASSERT_TRUE(builder.Append(days).ok());
+        std::shared_ptr<arrow::Array> array;
+        ASSERT_TRUE(builder.Finish(&array).ok());
+        auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", array->type())}), 1, {array});
+        ChunkPtr chunk;
+        EXPECT_TRUE(LanceNativeReader::convert_batch(_state.get(), tuple, batch, &chunk).is_data_quality_error());
+        EXPECT_EQ(nullptr, chunk);
+    }
+}
+
+TEST_F(LanceConnectorTest, ValidatesDate32InsideListsAndStructs) {
+    for (int32_t days : {-719529, -719528, 2932896, 2932897, INT32_MIN, INT32_MAX}) {
+        SCOPED_TRACE(days);
+        arrow::Date32Builder builder;
+        ASSERT_TRUE(builder.Append(days).ok());
+        std::shared_ptr<arrow::Array> date;
+        ASSERT_TRUE(builder.Finish(&date).ok());
+        auto fields = arrow::StructArray::Make({date}, std::vector<std::string>{"date"}).ValueOrDie();
+        TypeDescriptor record(TYPE_STRUCT);
+        record.field_names = {"date"};
+        record.children = {TypeDescriptor(TYPE_DATE)};
+        for (bool fixed_size : {false, true}) {
+            SCOPED_TRACE(fixed_size);
+            TypeDescriptor type(TYPE_ARRAY);
+            type.children = {record};
+            std::shared_ptr<arrow::Array> array;
+            if (fixed_size) {
+                array = arrow::FixedSizeListArray::FromArrays(fields, 1).ValueOrDie();
+            } else {
+                arrow::Int32Builder offsets;
+                ASSERT_TRUE(offsets.AppendValues({0, 1}).ok());
+                std::shared_ptr<arrow::Array> offset_array;
+                ASSERT_TRUE(offsets.Finish(&offset_array).ok());
+                array = arrow::ListArray::FromArrays(*offset_array, *fields).ValueOrDie();
+            }
+            const auto* tuple = tuple_for_type(type);
+            ASSERT_NE(nullptr, tuple);
+            auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("id", array->type())}), 1, {array});
+            ChunkPtr chunk;
+            auto status = LanceNativeReader::convert_batch(_state.get(), tuple, batch, &chunk);
+            if (days < -719528 || days > 2932896) {
+                EXPECT_TRUE(status.is_data_quality_error());
+                EXPECT_EQ(nullptr, chunk);
+            } else {
+                ASSERT_OK(status);
+                auto value = chunk->get_column_by_index(0)->get(0).get_array()[0].get_struct()[0].get_date();
+                EXPECT_EQ(days == -719528 ? "0000-01-01" : "9999-12-31", value.to_string());
+            }
+        }
+    }
 }
 
 TEST_F(LanceConnectorTest, PreservesUtcDateAndNegativeTimestampFractions) {
