@@ -35,6 +35,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -206,6 +207,54 @@ public class DatabaseWildcardCleanupTest {
         collection.removeInvalidObject();
         collection.removeInvalidObject();
         Assertions.assertEquals(beforeCleanup, GsonUtils.GSON.toJson(collection));
+    }
+
+    @Test
+    public void testRemoveErasedWildcardsAndKeepOrder() throws Exception {
+        List<String> dbNames = List.of("mixed_wildcard_db_a", "mixed_wildcard_db_b");
+        List<String> liveDbs = new ArrayList<>();
+        for (String dbName : dbNames) {
+            execute("CREATE DATABASE " + dbName);
+            liveDbs.add(String.valueOf(GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbName).getId()));
+        }
+        // Entries are sorted by database UUID string. These erased IDs sort between the two live databases.
+        String firstLiveDb = liveDbs.get(0).compareTo(liveDbs.get(1)) < 0 ? liveDbs.get(0) : liveDbs.get(1);
+        String allTables = PrivilegeBuiltinConstants.ALL_TABLES_UUID;
+        long internal = InternalCatalog.DEFAULT_INTERNAL_CATALOG_ID;
+        List<PEntryObject> kept = new ArrayList<>();
+        kept.add(new TablePEntryObject(internal, PrivilegeBuiltinConstants.ALL_DATABASES_UUID, allTables));
+        for (String liveDb : liveDbs) {
+            kept.add(new TablePEntryObject(internal, liveDb, allTables));
+        }
+        List<PEntryObject> objects = new ArrayList<>(kept);
+        for (int i = 0; i < 100; i++) {
+            objects.add(new TablePEntryObject(internal, String.format("%s0%02d", firstLiveDb, i), allTables));
+            objects.add(new TablePEntryObject(internal, String.valueOf(Long.MAX_VALUE - i), allTables));
+        }
+
+        PrivilegeCollectionV2 collection = new PrivilegeCollectionV2();
+        collection.grant(ObjectType.TABLE, List.of(PrivilegeType.SELECT), objects, false);
+        List<PrivilegeEntry> entries = collection.typeToPrivilegeEntryList.get(ObjectType.TABLE);
+        Assertions.assertEquals(objects.size(), entries.size());
+        List<PEntryObject> expected = new ArrayList<>();
+        boolean erasedBeforeKept = false;
+        for (PrivilegeEntry entry : entries) {
+            if (kept.contains(entry.object)) {
+                erasedBeforeKept |= expected.size() < entries.indexOf(entry);
+                expected.add(entry.object);
+            }
+        }
+        Assertions.assertTrue(erasedBeforeKept);
+
+        collection.removeInvalidObject();
+        List<PEntryObject> actual = new ArrayList<>();
+        for (PrivilegeEntry entry : collection.typeToPrivilegeEntryList.get(ObjectType.TABLE)) {
+            actual.add(entry.object);
+        }
+        Assertions.assertEquals(expected, actual);
+        for (String dbName : dbNames) {
+            execute("DROP DATABASE " + dbName);
+        }
     }
 
     private static void assertWildcardEntries(PrivilegeCollectionV2 collection, boolean withGrantOption) {
