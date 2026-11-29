@@ -50,6 +50,11 @@ Status lance_error_status(char* error) {
 // by field name, while the generic plan builder pairs the source types positionally.
 StatusOr<std::shared_ptr<arrow::DataType>> project_lance_type(const std::shared_ptr<arrow::DataType>& source,
                                                               const TypeDescriptor& target) {
+    if (source->id() == arrow::Type::DICTIONARY) {
+        const auto& dict_type = static_cast<const arrow::DictionaryType&>(*source);
+        ASSIGN_OR_RETURN(auto value_type, project_lance_type(dict_type.value_type(), target));
+        return arrow::dictionary(dict_type.index_type(), std::move(value_type), dict_type.ordered());
+    }
     if (target.type == TYPE_STRUCT && source->id() == arrow::Type::STRUCT) {
         const auto& struct_type = static_cast<const arrow::StructType&>(*source);
         std::vector<std::shared_ptr<arrow::Field>> fields;
@@ -78,6 +83,9 @@ StatusOr<std::shared_ptr<arrow::DataType>> project_lance_type(const std::shared_
 // Reject incompatible external schemas before the load converter can insert a
 // permissive fallback cast or hide a nested conversion failure in a child filter.
 Status validate_lance_type(const arrow::DataType* source, const TypeDescriptor& target) {
+    if (source->id() == arrow::Type::DICTIONARY) {
+        return validate_lance_type(static_cast<const arrow::DictionaryType*>(source)->value_type().get(), target);
+    }
     if (target.type == TYPE_ARRAY && target.children.size() == 1 &&
         (source->id() == arrow::Type::LIST || source->id() == arrow::Type::LARGE_LIST ||
          source->id() == arrow::Type::FIXED_SIZE_LIST)) {
@@ -215,7 +223,7 @@ Status convert_lance_temporal(const arrow::Array* array, size_t start, size_t co
     auto& values = static_cast<RunTimeColumnType<LT>*>(column)->get_data();
     values.resize(destination + count);
     for (size_t i = 0; i < count; ++i) {
-        if (nulls != nullptr && nulls[i] != 0) {
+        if ((nulls != nullptr && nulls[i] != 0) || array->IsNull(start + i)) {
             values[destination + i] = DefaultValueGenerator<RunTimeCppType<LT>>::next_value();
             continue;
         }
@@ -257,7 +265,7 @@ Status convert_lance_half(const arrow::Array* array, size_t start, size_t count,
     auto& values = static_cast<RunTimeColumnType<LT>*>(column)->get_data();
     values.resize(destination + count);
     for (size_t i = 0; i < count; ++i) {
-        values[destination + i] = nulls != nullptr && nulls[i] != 0
+        values[destination + i] = (nulls != nullptr && nulls[i] != 0) || array->IsNull(start + i)
                                           ? 0
                                           : arrow::util::Float16::FromBits(source->Value(start + i)).ToFloat();
     }
@@ -265,6 +273,10 @@ Status convert_lance_half(const arrow::Array* array, size_t start, size_t count,
 }
 
 void configure_lance_conversion(const arrow::DataType* source, const TypeDescriptor& target, ConvertFuncTree* plan) {
+    if (source->id() == arrow::Type::DICTIONARY) {
+        configure_lance_conversion(static_cast<const arrow::DictionaryType*>(source)->value_type().get(), target, plan);
+        return;
+    }
     if (source->id() == arrow::Type::HALF_FLOAT) {
         if (target.type == TYPE_FLOAT)
             plan->func = convert_lance_half<TYPE_FLOAT>;
@@ -453,6 +465,15 @@ Status LanceNativeReader::convert_batch(RuntimeState* state, const TupleDescript
         const auto* slot_desc = tuple->slots()[i];
         ASSIGN_OR_RETURN(auto column, cast_exprs[i]->evaluate_checked(nullptr, read_chunk.get()));
         column = ColumnHelper::unfold_const_column(slot_desc->type(), batch->num_rows(), column);
+        if (!slot_desc->is_nullable()) {
+            if (column->has_null()) {
+                return Status::DataQualityError("Null in non-nullable Lance column: " +
+                                                std::string(slot_desc->col_name()));
+            }
+            if (column->is_nullable()) {
+                column = down_cast<const NullableColumn*>(column.get())->data_column();
+            }
+        }
         dst->append_column(std::move(column), slot_desc->id());
     }
     *chunk = std::move(dst);
