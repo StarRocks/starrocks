@@ -68,7 +68,7 @@ void BlockSplitBloomFilter::add_hashes(const uint64_t* hashes, size_t count) {
     DCHECK(_num_bytes >= BYTES_PER_BLOCK);
     const uint32_t block_mask = (_num_bytes / BYTES_PER_BLOCK) - 1;
     auto* data = reinterpret_cast<uint8_t*>(_data);
-    constexpr uint32_t kNoPrefetchMaxBytes = 64 * 1024;
+    constexpr uint32_t kNoPrefetchMaxBytes = 32 * 1024;
     constexpr size_t kPrefetchDistance = 24;
     if (_num_bytes <= kNoPrefetchMaxBytes || count <= kPrefetchDistance) {
         for (size_t i = 0; i < count; ++i) {
@@ -103,7 +103,7 @@ void BlockSplitBloomFilter::test_hashes(const uint64_t* hashes, size_t count, ui
     DCHECK(_num_bytes >= BYTES_PER_BLOCK);
     const uint32_t block_mask = (_num_bytes / BYTES_PER_BLOCK) - 1;
     const auto* data = reinterpret_cast<const uint8_t*>(_data);
-    constexpr uint32_t kNoPrefetchMaxBytes = 64 * 1024;
+    constexpr uint32_t kNoPrefetchMaxBytes = 32 * 1024;
     constexpr size_t kPrefetchDistance = 24;
     if (_num_bytes <= kNoPrefetchMaxBytes || count <= kPrefetchDistance) {
         for (size_t i = 0; i < count; ++i) {

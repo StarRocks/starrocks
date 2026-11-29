@@ -44,7 +44,7 @@ void ParquetBlockSplitBloomFilter::add_hashes(const uint64_t* hashes, size_t cou
     DCHECK(_num_bytes >= BYTES_PER_BLOCK);
     const uint32_t num_blocks = _num_bytes / BYTES_PER_BLOCK;
     auto* data = reinterpret_cast<uint8_t*>(_data);
-    constexpr uint32_t kNoPrefetchMaxBytes = 64 * 1024;
+    constexpr uint32_t kNoPrefetchMaxBytes = 32 * 1024;
     constexpr size_t kPrefetchDistance = 24;
     if (_num_bytes <= kNoPrefetchMaxBytes || count <= kPrefetchDistance) {
         for (size_t i = 0; i < count; ++i) {
@@ -80,7 +80,7 @@ void ParquetBlockSplitBloomFilter::test_hashes(const uint64_t* hashes, size_t co
     DCHECK(_num_bytes >= BYTES_PER_BLOCK);
     const uint32_t num_blocks = _num_bytes / BYTES_PER_BLOCK;
     const auto* data = reinterpret_cast<const uint8_t*>(_data);
-    constexpr uint32_t kNoPrefetchMaxBytes = 64 * 1024;
+    constexpr uint32_t kNoPrefetchMaxBytes = 32 * 1024;
     constexpr size_t kPrefetchDistance = 24;
     if (_num_bytes <= kNoPrefetchMaxBytes || count <= kPrefetchDistance) {
         for (size_t i = 0; i < count; ++i) {
