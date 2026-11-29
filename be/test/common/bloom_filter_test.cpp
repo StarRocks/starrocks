@@ -459,4 +459,44 @@ TEST_F(BlockBloomFilterTest, BatchedAddAndTestHashesParity) {
     }
 }
 
+TEST_F(BlockBloomFilterTest, InitValidationAlignmentAndOptimalBitNum) {
+    // 1. _optimal_bit_num / estimate_bytes edge cases (overflow, huge n, invalid fpp, exact max clamp).
+    EXPECT_EQ(BloomFilter::MINIMUM_BYTES + 1, BloomFilter::estimate_bytes(0, 0.05));
+    EXPECT_EQ(BloomFilter::MINIMUM_BYTES + 1, BloomFilter::estimate_bytes(1024, 0.0));
+    EXPECT_EQ(BloomFilter::MINIMUM_BYTES + 1, BloomFilter::estimate_bytes(1024, -0.5));
+    EXPECT_EQ(BloomFilter::MINIMUM_BYTES + 1, BloomFilter::estimate_bytes(1024, 1.0));
+    EXPECT_EQ(BloomFilter::MINIMUM_BYTES + 1, BloomFilter::estimate_bytes(1024, 1.5));
+    EXPECT_EQ(BloomFilter::MINIMUM_BYTES + 1,
+              BloomFilter::estimate_bytes(1024, std::numeric_limits<double>::quiet_NaN()));
+    // Huge n must clamp to MAXIMUM_BYTES (128 MiB), never wrap or double to 256 MiB.
+    EXPECT_EQ(BloomFilter::MAXIMUM_BYTES + 1, BloomFilter::estimate_bytes(10000000000ULL, 0.05));
+    EXPECT_EQ(BloomFilter::MAXIMUM_BYTES + 1, BloomFilter::estimate_bytes(100000000ULL, 0.001));
+
+    // 2. Buffer validation in init(buf, size, ...).
+    std::unique_ptr<BloomFilter> bf;
+    ASSERT_TRUE(BloomFilter::create(BLOCK_BLOOM_FILTER, &bf).ok());
+    // reset() before init must be a safe no-op.
+    bf->reset();
+
+    std::vector<char> buf(128, 0);
+    EXPECT_FALSE(bf->init(nullptr, 33, HASH_MURMUR3_X64_64).ok());
+    EXPECT_FALSE(bf->init(buf.data(), 0, HASH_MURMUR3_X64_64).ok());
+    EXPECT_FALSE(bf->init(buf.data(), 1, HASH_MURMUR3_X64_64).ok());
+    EXPECT_FALSE(bf->init(buf.data(), 32, HASH_MURMUR3_X64_64).ok()); // num_bytes=31 < 32
+    EXPECT_FALSE(bf->init(buf.data(), 34, HASH_MURMUR3_X64_64).ok()); // num_bytes=33 not multiple of 32
+    EXPECT_FALSE(bf->init(buf.data(), 97, HASH_MURMUR3_X64_64).ok()); // num_bytes=96 not power of 2
+    EXPECT_FALSE(bf->init(buf.data(), 33, static_cast<Hasher::HashStrategy>(99), 0).ok());
+
+    // Valid power-of-2 init + 64-byte cache-line alignment.
+    ASSERT_TRUE(bf->init(buf.data(), 65, HASH_MURMUR3_X64_64).ok());
+    EXPECT_EQ(0U, reinterpret_cast<uintptr_t>(bf->data()) % 64U);
+    EXPECT_EQ(64U, bf->num_bytes());
+
+    // Re-init on the same object must succeed cleanly without leaking and preserve 64-byte alignment.
+    ASSERT_TRUE(bf->init(1024, 0.05, HASH_MURMUR3_X64_64).ok());
+    EXPECT_EQ(0U, reinterpret_cast<uintptr_t>(bf->data()) % 64U);
+    bf->add_hash(0x123456789ABCDEF0ULL);
+    EXPECT_TRUE(bf->test_hash(0x123456789ABCDEF0ULL));
+}
+
 } // namespace starrocks

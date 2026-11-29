@@ -38,6 +38,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <new>
 #include <string>
 
 #include "base/hash/hash_std.hpp"
@@ -123,24 +124,35 @@ public:
     // Maximum Bloom filter size, set it to half of max segment file size
     static const uint32_t MAXIMUM_BYTES = 128 * 1024 * 1024;
 
+    // Cache-line alignment so every 32-byte Bloom filter block fits inside a single 64-byte cache line.
+    static constexpr size_t kDataAlignment = 64;
+
     // Factory function for BloomFilter
     static Status create(BloomFilterAlgorithmPB algorithm, std::unique_ptr<BloomFilter>* bf);
 
     BloomFilter() = default;
+    BloomFilter(const BloomFilter&) = delete;
+    BloomFilter& operator=(const BloomFilter&) = delete;
 
-    virtual ~BloomFilter() { delete[] _data; }
+    virtual ~BloomFilter() { _release_data(); }
     Status init(uint64_t n, double fpp, Hasher::HashStrategy strategy, int seed) {
-        _hasher = HasherFactory::create(strategy, seed);
-        DCHECK(_hasher);
-        _num_bytes = _optimal_bit_num(n, fpp) / 8;
-        // make sure _num_bytes is power of 2
-        DCHECK((_num_bytes & (_num_bytes - 1)) == 0);
-        _size = _num_bytes + 1;
+        if (!_is_valid_strategy(strategy)) {
+            return Status::InvalidArgument(strings::Substitute("invalid strategy:$0", strategy));
+        }
+        const uint32_t num_bytes = _optimal_bit_num(n, fpp) / 8;
+        // make sure num_bytes is power of 2
+        DCHECK((num_bytes & (num_bytes - 1)) == 0);
+        const uint32_t size = num_bytes + 1;
         // reserve last byte for null flag
-        _data = new char[_size];
-        memset(_data, 0, _size);
-        _has_null = (bool*)(_data + _num_bytes);
-        *_has_null = false;
+        auto* new_data = static_cast<char*>(::operator new[](size, std::align_val_t{kDataAlignment}));
+        std::memset(new_data, 0, size);
+        _release_data();
+        _hash_strategy = strategy;
+        _seed = static_cast<uint32_t>(seed);
+        _data = new_data;
+        _num_bytes = num_bytes;
+        _size = size;
+        _owns_data = true;
         return Status::OK();
     }
     // for write
@@ -155,17 +167,25 @@ public:
     }
 
     Status init(const char* buf, uint32_t size, Hasher::HashStrategy strategy, int seed) {
-        DCHECK(size > 1);
-        _hasher = HasherFactory::create(strategy, seed);
-        DCHECK(_hasher);
-        if (size == 0) {
+        if (!_is_valid_strategy(strategy)) {
+            return Status::InvalidArgument(strings::Substitute("invalid strategy:$0", strategy));
+        }
+        if (buf == nullptr || size <= MINIMUM_BYTES) {
             return Status::InvalidArgument(strings::Substitute("invalid size:$0", size));
         }
-        _data = new char[size];
-        memcpy(_data, buf, size);
+        const uint32_t num_bytes = size - 1;
+        if (!_validate_num_bytes(num_bytes)) {
+            return Status::InvalidArgument(strings::Substitute("invalid num_bytes:$0", num_bytes));
+        }
+        auto* new_data = static_cast<char*>(::operator new[](size, std::align_val_t{kDataAlignment}));
+        std::memcpy(new_data, buf, size);
+        _release_data();
+        _hash_strategy = strategy;
+        _seed = static_cast<uint32_t>(seed);
+        _data = new_data;
         _size = size;
-        _num_bytes = _size - 1;
-        _has_null = (bool*)(_data + _num_bytes);
+        _num_bytes = num_bytes;
+        _owns_data = true;
         return Status::OK();
     }
 
@@ -181,13 +201,18 @@ public:
         return ret;
     }
 
-    void reset() { memset(_data, 0, _size); }
+    void reset() {
+        if (_data != nullptr) {
+            DCHECK(_owns_data);
+            std::memset(_data, 0, _size);
+        }
+    }
 
-    uint64_t hash(const char* buf, uint32_t size) const { return _hasher->hash(buf, size); }
+    uint64_t hash(const char* buf, uint32_t size) const;
 
     void add_bytes(const char* buf, uint32_t size) {
         if (buf == nullptr) {
-            *_has_null = true;
+            set_has_null(true);
             return;
         }
         uint64_t code = hash(buf, size);
@@ -196,7 +221,7 @@ public:
 
     bool test_bytes(const char* buf, uint32_t size) const {
         if (buf == nullptr) {
-            return *_has_null;
+            return has_null();
         }
         uint64_t code = hash(buf, size);
         return test_hash(code);
@@ -208,9 +233,12 @@ public:
 
     uint32_t size() const { return _size; }
 
-    void set_has_null(bool has_null) { *_has_null = has_null; }
+    void set_has_null(bool has_null) {
+        DCHECK(_data != nullptr && _owns_data);
+        _data[_num_bytes] = has_null ? 1 : 0;
+    }
 
-    bool has_null() const { return *_has_null; }
+    bool has_null() const { return _data != nullptr && static_cast<uint8_t>(_data[_num_bytes]) != 0; }
 
     virtual void add_hash(uint64_t hash) = 0;
     virtual bool test_hash(uint64_t hash) const = 0;
@@ -238,6 +266,24 @@ private:
     static uint32_t _optimal_bit_num(uint64_t n, double fpp);
 
 protected:
+    static bool _is_valid_strategy(Hasher::HashStrategy strategy) {
+        return strategy == Hasher::HashStrategy::HASH_MURMUR3_X64_64 || strategy == Hasher::HashStrategy::XXHASH64;
+    }
+
+    virtual bool _validate_num_bytes(uint32_t num_bytes) const {
+        return num_bytes >= MINIMUM_BYTES && (num_bytes % MINIMUM_BYTES) == 0;
+    }
+
+    void _release_data() {
+        if (_owns_data && _data != nullptr) {
+            ::operator delete[](_data, std::align_val_t{kDataAlignment});
+        }
+        _data = nullptr;
+        _num_bytes = 0;
+        _size = 0;
+        _owns_data = false;
+    }
+
     // bloom filter data
     // specially add one byte for null flag
     char* _data{nullptr};
@@ -247,11 +293,9 @@ protected:
     // equal to _num_bytes + 1
     // last byte is for has_null flag
     uint32_t _size{0};
-    // last byte's pointer in data for null flag
-    bool* _has_null{nullptr};
-
-private:
-    std::unique_ptr<Hasher> _hasher;
+    bool _owns_data{false};
+    Hasher::HashStrategy _hash_strategy{Hasher::HashStrategy::HASH_MURMUR3_X64_64};
+    uint32_t _seed{DEFAULT_SEED};
 };
 
 } // namespace starrocks

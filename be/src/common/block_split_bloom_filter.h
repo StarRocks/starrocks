@@ -59,6 +59,10 @@ public:
     void test_hashes(const uint64_t* hashes, size_t count, uint8_t* results) const override;
 
 protected:
+    bool _validate_num_bytes(uint32_t num_bytes) const override {
+        return num_bytes >= BYTES_PER_BLOCK && (num_bytes & (num_bytes - 1)) == 0;
+    }
+
     // Bytes in a tiny Bloom filter block.
     static constexpr uint32_t BYTES_PER_BLOCK = simd::block_split_bloom_filter::kBytesPerBlock;
 

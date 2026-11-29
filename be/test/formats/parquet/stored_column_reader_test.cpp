@@ -499,6 +499,27 @@ TEST(ParquetSimdParityTest, BlockSplitBloomFilterBatchedAddAndTestParity) {
     }
 }
 
+TEST(ParquetSimdParityTest, BlockSplitBloomFilterSizeValidation) {
+    ParquetBlockSplitBloomFilter bf;
+    std::vector<char> buf(128, 0);
+    EXPECT_FALSE(bf.init(nullptr, 33, Hasher::HashStrategy::XXHASH64, 0).ok());
+    EXPECT_FALSE(bf.init(buf.data(), 0, Hasher::HashStrategy::XXHASH64, 0).ok());
+    EXPECT_FALSE(bf.init(buf.data(), 32, Hasher::HashStrategy::XXHASH64, 0).ok());
+    EXPECT_FALSE(bf.init(buf.data(), 34, Hasher::HashStrategy::XXHASH64, 0).ok());
+
+    // Parquet allows any positive multiple of 32 bytes (e.g., 96 bytes = 3 blocks, non-power-of-2).
+    ASSERT_OK(bf.init(buf.data(), 97, Hasher::HashStrategy::XXHASH64, 0));
+    EXPECT_EQ(0U, reinterpret_cast<uintptr_t>(bf.data()) % 64U);
+    const std::vector<uint64_t> hashes = {0x1111111122222222ULL, 0x99999999AAAAAAAAULL, 0xFFFFFFFF12345678ULL};
+    bf.add_hashes(hashes.data(), hashes.size());
+    std::vector<uint8_t> hits(hashes.size(), 0);
+    bf.test_hashes(hashes.data(), hashes.size(), hits.data());
+    for (size_t i = 0; i < hashes.size(); ++i) {
+        EXPECT_EQ(1, hits[i]);
+        EXPECT_TRUE(bf.test_hash(hashes[i]));
+    }
+}
+
 TEST(ParquetSimdParityTest, AssignDataWithNullsSparseAndTrailingNulls) {
     DictDecoder<int32_t> decoder;
     for (size_t count :
