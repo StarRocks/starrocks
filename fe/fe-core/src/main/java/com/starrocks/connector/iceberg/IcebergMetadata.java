@@ -538,8 +538,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         } finally {
             if (shouldInvalidateCache) {
                 invalidateCacheAfterCommit(dbName, tableName);
-                asyncRefreshOthersFeMetadataCache(dbName, tableName);
-                invalidateOthersFeTable(dbName, tableName);
+                notifyOthersFeTableChanged(dbName, tableName);
             }
         }
     }
@@ -821,8 +820,7 @@ public class IcebergMetadata implements ConnectorMetadata {
 
     private void invalidateCachesAfterDelete(String dbName, String tableName) {
         invalidateCacheAfterCommit(dbName, tableName);
-        asyncRefreshOthersFeMetadataCache(dbName, tableName);
-        invalidateOthersFeTable(dbName, tableName);
+        notifyOthersFeTableChanged(dbName, tableName);
     }
 
     /**
@@ -856,8 +854,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             icebergCatalog.dropTable(context, stmt.getDbName(), stmt.getTableName(), false);
             tables.remove(TableIdentifier.of(stmt.getDbName(), stmt.getTableName()));
             dropNameKeyedStatistics(stmt.getDbName(), stmt.getTableName());
-            asyncRefreshOthersFeMetadataCache(stmt.getDbName(), stmt.getTableName());
-            invalidateOthersFeTable(stmt.getDbName(), stmt.getTableName());
+            notifyOthersFeTableChanged(stmt.getDbName(), stmt.getTableName());
             return;
         }
 
@@ -873,9 +870,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         icebergCatalog.dropTable(context, stmt.getDbName(), stmt.getTableName(), stmt.isForceDrop());
         tables.remove(TableIdentifier.of(stmt.getDbName(), stmt.getTableName()));
         StatisticUtils.dropStatisticsAfterDropTable(icebergTable);
-        asyncRefreshOthersFeMetadataCache(stmt.getDbName(), stmt.getTableName());
         // Otherwise the other FEs keep serving the dropped table, and a table re-created under its name
-        invalidateOthersFeTable(stmt.getDbName(), stmt.getTableName());
+        notifyOthersFeTableChanged(stmt.getDbName(), stmt.getTableName());
     }
 
     /**
@@ -3300,14 +3296,21 @@ public class IcebergMetadata implements ConnectorMetadata {
             if (e instanceof CommitStateUnknownException || e.getCause() instanceof CommitStateUnknownException) {
                 LOG.warn("Commit state of {}.{}.{} is unknown, telling the other FEs to drop the table",
                         catalogName, dbName, tableName);
-                asyncRefreshOthersFeMetadataCache(dbName, tableName);
-                invalidateOthersFeTable(dbName, tableName);
+                notifyOthersFeTableChanged(dbName, tableName);
             }
             throw e;
         }
 
         // Outside the commit queue, so a slow peer does not hold up the next commit to the table.
         invalidateOthersFeTable(dbName, tableName);
+    }
+
+    // Dispatches the asynchronous refresh of the other FEs and waits for them to drop the table: what every path
+    // that changes an Iceberg table calls, so that none of them does only one of the two. Never throws.
+    private void notifyOthersFeTableChanged(String dbName, String tableName) {
+        LOG.info("Tell the other FEs that iceberg table {}.{}.{} changed", catalogName, dbName, tableName);
+        GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(new TableName(catalogName, dbName, tableName),
+                Config.iceberg_commit_invalidate_other_fe_timeout_ms);
     }
 
     // A change to an Iceberg table writes no edit log, so the journal wait of a forwarded statement does nothing
