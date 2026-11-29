@@ -2668,14 +2668,6 @@ bool ImmutableIndex::_filter(size_t shard_idx, std::vector<KeyInfo>& keys_info, 
                 hashes[i] = keys_info[offset + i].second;
             }
             bf->test_hashes(hashes, batch, hits);
-            size_t batch_hits = 0;
-            for (size_t i = 0; i < batch; ++i) {
-                batch_hits += hits[i];
-            }
-            if (batch_hits == 0) {
-                continue;
-            }
-            res->reserve(res->size() + batch_hits);
             for (size_t i = 0; i < batch; ++i) {
                 if (hits[i]) {
                     res->emplace_back(keys_info[offset + i]);
