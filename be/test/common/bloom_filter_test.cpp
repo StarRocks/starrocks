@@ -410,7 +410,7 @@ TEST_F(BlockBloomFilterTest, OnDiskCompatibilityAndFprBounds) {
 }
 
 TEST_F(BlockBloomFilterTest, BatchedAddAndTestHashesParity) {
-    const std::vector<size_t> sizes = {0, 1, 7, 8, 9, 15, 16, 17, 1024, 100000};
+    const std::vector<size_t> sizes = {0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 48, 49, 1024, 100000};
     std::mt19937_64 rng(0xBADC0FFEE0DDF00DULL);
 
     // Nullptr with count == 0 must be a safe no-op.
@@ -497,6 +497,51 @@ TEST_F(BlockBloomFilterTest, InitValidationAlignmentAndOptimalBitNum) {
     EXPECT_EQ(0U, reinterpret_cast<uintptr_t>(bf->data()) % 64U);
     bf->add_hash(0x123456789ABCDEF0ULL);
     EXPECT_TRUE(bf->test_hash(0x123456789ABCDEF0ULL));
+}
+
+TEST_F(BlockBloomFilterTest, ZeroCopyInitViewAndLargePrefetchParity) {
+    // Build a > 64KB filter (so prefetch path is exercised) with both hits and null flag set.
+    constexpr uint64_t kNumKeys = 100000;
+    std::unique_ptr<BloomFilter> bf;
+    ASSERT_TRUE(BloomFilter::create(BLOCK_BLOOM_FILTER, &bf).ok());
+    ASSERT_TRUE(bf->init(kNumKeys, 0.05, HASH_MURMUR3_X64_64).ok());
+    ASSERT_GT(bf->num_bytes(), 64U * 1024U);
+
+    std::mt19937_64 rng(0xFEEDFACE12345678ULL);
+    std::vector<uint64_t> hashes(512);
+    for (auto& h : hashes) {
+        h = rng();
+    }
+    bf->add_hashes(hashes.data(), hashes.size());
+    bf->set_has_null(true);
+
+    // Copy into an unaligned offset inside a caller-owned buffer and bind via zero-copy init_view.
+    std::vector<char> raw(bf->size() + 7, 0x5A);
+    const char* unaligned_ptr = raw.data() + 3;
+    std::memcpy(raw.data() + 3, bf->data(), bf->size());
+
+    std::unique_ptr<BloomFilter> view;
+    ASSERT_TRUE(BloomFilter::create(BLOCK_BLOOM_FILTER, &view).ok());
+    EXPECT_FALSE(view->init_view(nullptr, 33, HASH_MURMUR3_X64_64).ok());
+    EXPECT_FALSE(view->init_view(unaligned_ptr, 32, HASH_MURMUR3_X64_64).ok());
+    EXPECT_FALSE(view->init_view(unaligned_ptr, 97, HASH_MURMUR3_X64_64).ok());
+    ASSERT_TRUE(view->init_view(unaligned_ptr, bf->size(), HASH_MURMUR3_X64_64).ok());
+    // Must point directly at caller buffer (zero copy).
+    EXPECT_EQ(unaligned_ptr, view->data());
+    EXPECT_TRUE(view->has_null());
+
+    std::vector<uint64_t> probes(1024);
+    for (size_t i = 0; i < probes.size(); ++i) {
+        probes[i] = (i < hashes.size()) ? hashes[i] : rng();
+    }
+    std::vector<uint8_t> hits_owned(probes.size(), 0xFF);
+    std::vector<uint8_t> hits_view(probes.size(), 0xFF);
+    bf->test_hashes(probes.data(), probes.size(), hits_owned.data());
+    view->test_hashes(probes.data(), probes.size(), hits_view.data());
+    ASSERT_EQ(hits_owned, hits_view);
+    for (size_t i = 0; i < hashes.size(); ++i) {
+        EXPECT_EQ(1, hits_view[i]);
+    }
 }
 
 } // namespace starrocks

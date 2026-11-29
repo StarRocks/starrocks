@@ -201,6 +201,35 @@ public:
         return ret;
     }
 
+    // Non-owning read-only view over caller-managed `buf` (must outlive this BloomFilter).
+    Status init_view(const char* buf, uint32_t size, Hasher::HashStrategy strategy, int seed) {
+        if (!_is_valid_strategy(strategy)) {
+            return Status::InvalidArgument(strings::Substitute("invalid strategy:$0", strategy));
+        }
+        if (buf == nullptr || size <= MINIMUM_BYTES) {
+            return Status::InvalidArgument(strings::Substitute("invalid size:$0", size));
+        }
+        const uint32_t num_bytes = size - 1;
+        if (!_validate_num_bytes(num_bytes)) {
+            return Status::InvalidArgument(strings::Substitute("invalid num_bytes:$0", num_bytes));
+        }
+        _release_data();
+        _hash_strategy = strategy;
+        _seed = static_cast<uint32_t>(seed);
+        _data = const_cast<char*>(buf);
+        _size = size;
+        _num_bytes = num_bytes;
+        _owns_data = false;
+        return Status::OK();
+    }
+
+    Status init_view(const char* buf, uint32_t size, HashStrategyPB strategy) {
+        if (strategy == HashStrategyPB::HASH_MURMUR3_X64_64) {
+            return init_view(buf, size, Hasher::HashStrategy::HASH_MURMUR3_X64_64, DEFAULT_SEED);
+        }
+        return Status::InvalidArgument(strings::Substitute("invalid strategy:$0", strategy));
+    }
+
     void reset() {
         if (_data != nullptr) {
             DCHECK(_owns_data);

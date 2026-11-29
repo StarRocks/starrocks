@@ -68,7 +68,17 @@ void BlockSplitBloomFilter::add_hashes(const uint64_t* hashes, size_t count) {
     DCHECK(_num_bytes >= BYTES_PER_BLOCK);
     const uint32_t block_mask = (_num_bytes / BYTES_PER_BLOCK) - 1;
     auto* data = reinterpret_cast<uint8_t*>(_data);
-    constexpr size_t kPrefetchDistance = 8;
+    constexpr uint32_t kNoPrefetchMaxBytes = 64 * 1024;
+    constexpr size_t kPrefetchDistance = 24;
+    if (_num_bytes <= kNoPrefetchMaxBytes || count <= kPrefetchDistance) {
+        for (size_t i = 0; i < count; ++i) {
+            const uint64_t hash = hashes[i];
+            const uint32_t block_index = static_cast<uint32_t>(hash >> 32) & block_mask;
+            simd::block_split_bloom_filter::insert_block(data + static_cast<size_t>(block_index) * BYTES_PER_BLOCK,
+                                                         static_cast<uint32_t>(hash));
+        }
+        return;
+    }
     size_t i = 0;
     for (; i + kPrefetchDistance < count; ++i) {
         const uint32_t prefetch_block_index = static_cast<uint32_t>(hashes[i + kPrefetchDistance] >> 32) & block_mask;
@@ -93,7 +103,19 @@ void BlockSplitBloomFilter::test_hashes(const uint64_t* hashes, size_t count, ui
     DCHECK(_num_bytes >= BYTES_PER_BLOCK);
     const uint32_t block_mask = (_num_bytes / BYTES_PER_BLOCK) - 1;
     const auto* data = reinterpret_cast<const uint8_t*>(_data);
-    constexpr size_t kPrefetchDistance = 8;
+    constexpr uint32_t kNoPrefetchMaxBytes = 64 * 1024;
+    constexpr size_t kPrefetchDistance = 24;
+    if (_num_bytes <= kNoPrefetchMaxBytes || count <= kPrefetchDistance) {
+        for (size_t i = 0; i < count; ++i) {
+            const uint64_t hash = hashes[i];
+            const uint32_t block_index = static_cast<uint32_t>(hash >> 32) & block_mask;
+            results[i] = simd::block_split_bloom_filter::test_block(
+                                 data + static_cast<size_t>(block_index) * BYTES_PER_BLOCK, static_cast<uint32_t>(hash))
+                                 ? 1
+                                 : 0;
+        }
+        return;
+    }
     size_t i = 0;
     for (; i + kPrefetchDistance < count; ++i) {
         const uint32_t prefetch_block_index = static_cast<uint32_t>(hashes[i + kPrefetchDistance] >> 32) & block_mask;

@@ -452,7 +452,7 @@ TEST(ParquetSimdParityTest, BlockSplitBloomFilterFprAndRoundTrip) {
 }
 
 TEST(ParquetSimdParityTest, BlockSplitBloomFilterBatchedAddAndTestParity) {
-    const std::vector<size_t> sizes = {0, 1, 7, 8, 9, 15, 16, 17, 1024, 100000};
+    const std::vector<size_t> sizes = {0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 48, 49, 1024, 100000};
 
     // Nullptr with count == 0 must be a safe no-op.
     {
