@@ -138,9 +138,15 @@ final class LanceStorageOptions {
         if (key == null) {
             key = scoped(cloud, "fs.azure.account.key", blob);
         }
+        if (key == null) {
+            key = cloud.get("azure.blob.shared_key");
+        }
         String sas = scoped(cloud, "fs.azure.sas.fixed.token", host);
         if (sas == null) {
             sas = cloud.get("fs.azure.sas." + uri.getUserInfo() + "." + blob);
+        }
+        if (sas == null) {
+            sas = cloud.get("azure.blob.sas_token");
         }
         if (key != null) {
             options.put("azure_storage_account_key", key);
