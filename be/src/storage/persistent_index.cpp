@@ -679,7 +679,7 @@ Status ImmutableIndexWriter::write_shard(size_t key_size, size_t npage_hint, siz
             LOG(WARNING) << "init bloom filter failed, status: " << st;
             return st;
         }
-        constexpr size_t kBatchSize = 256;
+        constexpr size_t kBatchSize = 512;
         uint64_t hashes[kBatchSize];
         const size_t total = kvs.size();
         for (size_t offset = 0; offset < total; offset += kBatchSize) {
@@ -2658,7 +2658,7 @@ bool ImmutableIndex::_filter(size_t shard_idx, std::vector<KeyInfo>& keys_info, 
     }
 
     auto filter_keys = [&keys_info, res](const BloomFilter* bf) {
-        constexpr size_t kBatchSize = 256;
+        constexpr size_t kBatchSize = 512;
         uint64_t hashes[kBatchSize];
         uint8_t hits[kBatchSize];
         const size_t total = keys_info.size();
@@ -2668,6 +2668,14 @@ bool ImmutableIndex::_filter(size_t shard_idx, std::vector<KeyInfo>& keys_info, 
                 hashes[i] = keys_info[offset + i].second;
             }
             bf->test_hashes(hashes, batch, hits);
+            size_t batch_hits = 0;
+            for (size_t i = 0; i < batch; ++i) {
+                batch_hits += hits[i];
+            }
+            if (batch_hits == 0) {
+                continue;
+            }
+            res->reserve(res->size() + batch_hits);
             for (size_t i = 0; i < batch; ++i) {
                 if (hits[i]) {
                     res->emplace_back(keys_info[offset + i]);
@@ -2697,7 +2705,7 @@ bool ImmutableIndex::_filter(size_t shard_idx, std::vector<KeyInfo>& keys_info, 
         LOG(WARNING) << "shard_idx: " << shard_idx << "bloom filter create failed, " << st;
         return false;
     }
-    st = bf->init(bf_buff.data(), len, HASH_MURMUR3_X64_64);
+    st = bf->init_view(bf_buff.data(), len, HASH_MURMUR3_X64_64);
     if (!st.ok()) {
         LOG(WARNING) << "shard_idx: " << shard_idx << "bloom filter init failed, " << st;
         return false;
