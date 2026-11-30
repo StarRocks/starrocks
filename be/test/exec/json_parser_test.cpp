@@ -317,9 +317,13 @@ TEST_F(JsonParserTest, test_json_document_stream_parser_with_dynamic_batch_size_
     ASSERT_FALSE(st.ok());
 }
 
-<<<<<<< HEAD:be/test/exec/json_parser_test.cpp
-TEST_F(JsonParserTest, test_json_document_stream_parser_with_dynamic_batch_size_6) {
-=======
+namespace {
+
+constexpr int32_t kDefaultJsonParseManyBatchSize = 1000000;
+constexpr bool kDefaultEnableDynamicBatchSizeForJsonParseMany = true;
+
+} // namespace
+
 class JsonDocumentStreamParserTest : public ::testing::Test {
 public:
     void SetUp() override;
@@ -330,7 +334,6 @@ protected:
 
     simdjson::ondemand::parser _simdjson_parser;
     std::unique_ptr<JsonDocumentStreamParser> _parser;
-    faststring _buf;
 
 private:
     int32_t _old_json_parse_many_batch_size = 0;
@@ -357,16 +360,6 @@ void JsonDocumentStreamParserTest::_check_row(simdjson::ondemand::object& row, c
     simdjson::ondemand::value simd_value = field.value().value();
     ASSERT_EQ(key, field.key().value());
     ASSERT_EQ(value, simd_value.get_int64().value());
-}
-
-TEST_F(JsonDocumentStreamParserTest, test_truncated_bytes) {
-    std::string input = R"({"key1": 1} {"key2": 2} {"key3": 3} {"key4":)";
-    size_t size = input.size();
-    size_t padded_size = size + simdjson::SIMDJSON_PADDING;
-    input.resize(padded_size);
-
-    ASSERT_OK(_parser->parse(input.data(), size, padded_size));
-    ASSERT_EQ(8, _parser->truncated_bytes());
 }
 
 // simdjson iterate_many stops before an incomplete document at the end of the input and only reports EOF, so
@@ -543,8 +536,7 @@ TEST_F(JsonDocumentStreamParserTest, batch_size_grows_far_from_the_start) {
     }
 }
 
-TEST_F(JsonDocumentStreamParserTest, with_dynamic_batch_size_6) {
->>>>>>> 703314b ([BugFix][RB-544] Report an incomplete last JSON document as an error row instead of dropping it (#82222)):be/test/formats/json/json_parser_test.cpp
+TEST_F(JsonParserTest, test_json_document_stream_parser_with_dynamic_batch_size_6) {
     config::json_parse_many_batch_size = 1;
     // ndjson with ' ', '/t', '\n'
     std::string input = R"(   {"key1": 1} 

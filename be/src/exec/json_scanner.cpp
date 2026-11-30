@@ -874,7 +874,7 @@ Status JsonReader::_parse_payload() {
         // The expanded parsers read the first row in parse(), so EOF means that this buffer has no row. A stream (e.g.
         // one buffer per Kafka message) goes on with its next buffer, and the caller reports what was dropped. A file
         // is read as a single buffer.
-        if (file_type == TFileType::FILE_STREAM) {
+        if (_scanner->_scan_range.ranges[0].file_type == TFileType::FILE_STREAM) {
             _empty_parser = true;
             return Status::OK();
         }
@@ -903,8 +903,7 @@ bool JsonReader::_report_truncated_tail() {
         _append_error_msg(std::string(tail.substr(0, MAX_ERROR_LOG_LENGTH)), st.to_string());
     }
     if (_state->enable_log_rejected_record()) {
-        LoadPathStateHelper::append_rejected_record_to_file(_state, std::string(tail), st.to_string(),
-                                                            _file->filename());
+        _state->append_rejected_record_to_file(std::string(tail), st.to_string(), _file->filename());
     }
     return true;
 }

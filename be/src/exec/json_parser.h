@@ -54,13 +54,8 @@ public:
     Status get_current(simdjson::ondemand::object* row) noexcept override;
     Status advance() noexcept override;
     std::string left_bytes_string(size_t sz) noexcept override;
-<<<<<<< HEAD:be/src/exec/json_parser.h
-=======
-    // truncated_bytes returns simdjson's raw count, which is only valid after the last batch is parsed.
-    size_t truncated_bytes() const noexcept;
     // simdjson iterate_many stops before an incomplete last document and reports a plain EOF.
     std::string_view truncated_tail() const noexcept override;
->>>>>>> 703314b ([BugFix][RB-544] Report an incomplete last JSON document as an error row instead of dropping it (#82222)):be/src/formats/json/json_parser.h
 
 private:
     Status _get_current_impl(simdjson::ondemand::object* row);

@@ -16,37 +16,22 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD:be/test/exec/json_scanner_test.cpp
-=======
 #include <algorithm>
-#include <filesystem>
 #include <fstream>
-#include <random>
 #include <sstream>
->>>>>>> 703314b ([BugFix][RB-544] Report an incomplete last JSON document as an error row instead of dropping it (#82222)):be/test/connector/file/scanner/json_scanner_test.cpp
 #include <utility>
 
 #include "column/chunk.h"
 #include "column/datum_tuple.h"
-<<<<<<< HEAD:be/test/exec/json_scanner_test.cpp
+#include "common/config.h"
 #include "fs/fs_util.h"
 #include "gen_cpp/Descriptors_types.h"
-=======
-#include "common/config_exec_flow_fwd.h"
-#include "common/config_exec_fwd.h"
-#include "compute_env/load/load_stream_mgr.h"
-#include "compute_env/load/stream_load_pipe.h"
-#include "compute_env/load_path/base_load_path_mgr.h"
-#include "fs/fs_util.h"
-#include "gen_cpp/Descriptors_types.h"
-#include "gen_cpp/PlanNodes_types.h"
-#include "rapidjson/document.h"
-#include "runtime/byte_buffer.h"
->>>>>>> 703314b ([BugFix][RB-544] Report an incomplete last JSON document as an error row instead of dropping it (#82222)):be/test/connector/file/scanner/json_scanner_test.cpp
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
+#include "runtime/stream_load/load_stream_mgr.h"
+#include "runtime/stream_load/stream_load_pipe.h"
 #include "testutil/assert.h"
 #include "testutil/parallel_test.h"
 #include "util/defer_op.h"
@@ -190,7 +175,6 @@ protected:
 
     void TearDown() override {}
 
-private:
     RuntimeProfile* _profile = nullptr;
     ScannerCounter* _counter = nullptr;
     std::shared_ptr<RuntimeState> _state = nullptr;
@@ -1589,55 +1573,16 @@ TEST_F(JsonScannerTest, test_duplicate_key) {
     EXPECT_EQ("[2, 2]", chunk->debug_row(1));
 }
 
-TEST_F(JsonScannerTest, cancelled_pipe_does_not_report_bad_row) {
-    _state->_query_options.__set_query_type(TQueryType::LOAD);
-    for (bool read_first_buffer : {false, true}) {
-        TBrokerRangeDesc range;
-        range.__set_file_type(TFileType::FILE_STREAM);
-        range.__set_format_type(TFileFormatType::FORMAT_JSON);
-        auto scanner = create_json_scanner({TypeDescriptor(TYPE_INT)}, {range}, {"k"});
-        ASSERT_OK(scanner->open());
-        SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(_state->instance_mem_tracker());
-        auto pipe = std::make_shared<StreamLoadPipe>();
-        auto file =
-                std::make_shared<SequentialFile>(std::make_shared<StreamLoadPipeInputStream>(pipe), "stream-load-pipe");
-        JsonReader reader(_state.get(), _counter, scanner.get(), file, true, scanner->_src_slot_descriptors,
-                          scanner->_json_types, range);
-        ChunkPtr chunk;
-        ASSERT_OK(scanner->_create_src_chunk(&chunk));
-        if (read_first_buffer) {
-            const std::string data = R"({"k":1})";
-            auto buffer_or = ByteBuffer::allocate_with_tracker(data.size());
-            ASSERT_OK(buffer_or.status());
-            auto buffer = std::move(buffer_or).value();
-            buffer->put_bytes(data.data(), data.size());
-            buffer->flip();
-            ASSERT_OK(pipe->append(std::move(buffer)));
-            ASSERT_OK(reader.open());
-            ASSERT_OK(reader.read_chunk(chunk.get(), 1));
-            ASSERT_EQ(1, chunk->num_rows());
-        }
-
-        const auto error = Status::Cancelled("Fragment cancelled");
-        pipe->cancel(error);
-        auto status = read_first_buffer ? reader.read_chunk(chunk.get(), 1) : reader.open();
-        EXPECT_EQ(error.to_string(false), status.to_string(false));
-        EXPECT_EQ(0, _counter->num_rows_filtered);
-        EXPECT_EQ(nullptr, _state->_error_log_file);
-        EXPECT_EQ(0, _state->_num_print_error_rows.load());
-    }
-}
-
 namespace {
 
 // Routine load appends every Kafka message as its own buffer, see KafkaConsumerPipe::append_json.
-Status append_json_buffer(StreamLoadPipe* pipe, const std::string& data, const StreamMessageMeta* meta) {
+Status append_json_buffer(StreamLoadPipe* pipe, const std::string& data, ByteBufferMeta* meta) {
     ByteBufferMetaType meta_type = meta != nullptr ? meta->type() : ByteBufferMetaType::NONE;
-    ASSIGN_OR_RETURN(auto buf, ByteBuffer::allocate_with_tracker(data.size(), simdjson::SIMDJSON_PADDING, meta_type));
+    ASSIGN_OR_RETURN(auto buf, ByteBuffer::allocate_with_tracker(data.size() + simdjson::SIMDJSON_PADDING, meta_type));
     buf->put_bytes(data.data(), data.size());
-    buf->flip_to_read();
+    buf->flip();
     if (meta != nullptr) {
-        RETURN_IF_ERROR(buf->meta()->copy_from(const_cast<StreamMessageMeta*>(meta)));
+        RETURN_IF_ERROR(buf->meta()->copy_from(meta));
     }
     return pipe->append(std::move(buf));
 }
@@ -1654,27 +1599,6 @@ const std::string kMissingValueDocument =
         R"({"k1":"2020-06-28","k2":"2020-06-25 00:00:09","k3":"beijing","k4":"haidian","k5":0,"k6":-118,)"
         R"("k7":-32758,"k8":-2147483638,"k9":-9223372036854775798,"k10":"-18446744073709551608","k11":-2.1,)"
         R"("k12":-3.04,"k13":})";
-
-// Writes the rejected records of a load to one file.
-class TestLoadPathMgr : public BaseLoadPathMgr {
-public:
-    explicit TestLoadPathMgr(std::string rejected_record_path)
-            : _rejected_record_path(std::move(rejected_record_path)) {}
-    Status init() override { return Status::OK(); }
-    Status allocate_dir(const std::string&, const std::string&, std::string*) override {
-        return Status::NotSupported("");
-    }
-    void get_load_data_path(std::vector<std::string>*) override {}
-    Status get_load_error_file_name(const TUniqueId&, std::string*) override { return Status::NotSupported(""); }
-    std::string get_load_error_absolute_path(const std::string& file_path) override { return file_path; }
-    std::string get_load_rejected_record_absolute_path(const std::string&, const std::string&, const std::string&,
-                                                       const int64_t, const TUniqueId&) override {
-        return _rejected_record_path;
-    }
-
-private:
-    std::string _rejected_record_path;
-};
 
 } // namespace
 
@@ -1713,11 +1637,11 @@ protected:
 
     // Scans a stream load pipe filled with `buffers`, each one appended as a buffer of its own.
     ScanResult scan(TBrokerRangeDesc range, const std::vector<std::string>& names,
-                    const std::vector<std::string>& buffers, const StreamMessageMeta* meta = nullptr) {
+                    const std::vector<std::string>& buffers, ByteBufferMeta* meta = nullptr) {
         auto load_id = UniqueId::gen_uid();
         auto pipe = std::make_shared<StreamLoadPipe>(1024 * 1024, 64 * 1024);
-        DeferOp remove_pipe([&]() { _load_stream_mgr.remove(load_id); });
-        EXPECT_OK(_load_stream_mgr.put(load_id, pipe));
+        DeferOp remove_pipe([&]() { _state->exec_env()->load_stream_mgr()->remove(load_id); });
+        EXPECT_OK(_state->exec_env()->load_stream_mgr()->put(load_id, pipe));
         for (const auto& buffer : buffers) {
             EXPECT_OK(append_json_buffer(pipe.get(), buffer, meta));
         }
@@ -1764,7 +1688,7 @@ private:
 
 // Routine load: the only message of the batch is a truncated document.
 TEST_F(JsonScannerTruncatedDocTest, kafka_message_with_only_truncated_document) {
-    StreamMessageMeta meta(ByteBufferMetaType::KAFKA);
+    KafkaByteBufferMeta meta;
     meta.set_partition(3);
     meta.set_offset(42);
     auto result = scan(TBrokerRangeDesc(), kK13Names, {kTruncatedDocument}, &meta);
@@ -1824,8 +1748,8 @@ TEST_F(JsonScannerTruncatedDocTest, many_truncated_messages) {
 TEST_F(JsonScannerTruncatedDocTest, truncated_messages_count_toward_the_chunk) {
     auto load_id = UniqueId::gen_uid();
     auto pipe = std::make_shared<StreamLoadPipe>(1024 * 1024, 64 * 1024);
-    DeferOp remove_pipe([&]() { _load_stream_mgr.remove(load_id); });
-    ASSERT_OK(_load_stream_mgr.put(load_id, pipe));
+    DeferOp remove_pipe([&]() { _state->exec_env()->load_stream_mgr()->remove(load_id); });
+    ASSERT_OK(_state->exec_env()->load_stream_mgr()->put(load_id, pipe));
     for (int i = 0; i < 10; i++) {
         ASSERT_OK(append_json_buffer(pipe.get(), R"({"k1":"a","k2":)", nullptr));
     }
@@ -1981,17 +1905,6 @@ TEST_F(JsonScannerTruncatedDocTest, file_without_complete_document) {
     EXPECT_NE(std::string::npos, log.find("Incomplete or malformed json document")) << log;
 }
 
-TEST_F(JsonScannerTruncatedDocTest, debezium) {
-    TBrokerRangeDesc range;
-    range.__set_envelope(TEnvelopeType::DEBEZIUM);
-    auto result = scan(range, {"k1", "k2"},
-                       {R"({"payload":{"before":null,"after":{"k1":"a","k2":1},"op":"c"}})",
-                        R"({"payload":{"before":null,"after":{"k1":"b","k2":2},"op":"c"}} {"payload":{"after")"});
-    EXPECT_TRUE(result.status.is_end_of_file()) << result.status;
-    EXPECT_EQ(2, result.rows);
-    EXPECT_EQ(1, result.filtered);
-}
-
 // With strip_outer_array the buffer is parsed as one array, which does not drop anything silently: a malformed
 // element closed by ']' is an error row, and a truncated array fails the scan.
 TEST_F(JsonScannerTruncatedDocTest, strip_outer_array) {
@@ -2009,13 +1922,13 @@ TEST_F(JsonScannerTruncatedDocTest, strip_outer_array) {
 
 // With log_rejected_record_num set, the whole dropped text also goes to the rejected record log.
 TEST_F(JsonScannerTruncatedDocTest, rejected_record) {
-    const std::string dir = "./json_scanner_truncated_doc_test_rejected_record";
-    TestLoadPathMgr load_path_mgr(dir + "/records");
-    _runtime_services.load_path_mgr = &load_path_mgr;
-    DeferOp defer([&] {
-        _runtime_services.load_path_mgr = nullptr;
-        std::filesystem::remove_all(dir);
+    const std::string path = "./json_scanner_truncated_doc_test_rejected_record";
+    _state->_rejected_record_file = std::make_unique<std::ofstream>(path);
+    DeferOp cleanup([&] {
+        _state->_rejected_record_file.reset();
+        std::remove(path.c_str());
     });
+    ASSERT_TRUE(_state->_rejected_record_file->is_open());
     _state->_query_options.log_rejected_record_num = -1;
 
     auto result = scan({R"({"k1":"a","k2":1} {"k1":"b")", kTruncatedDocument});
@@ -2025,17 +1938,58 @@ TEST_F(JsonScannerTruncatedDocTest, rejected_record) {
     EXPECT_EQ(2, _state->_num_log_rejected_rows.load());
 
     std::vector<std::string> raw_records;
-    std::ifstream in(dir + "/records.jsonl");
+    std::ifstream in(path);
+    ASSERT_TRUE(in.is_open());
     for (std::string line; std::getline(in, line);) {
-        rapidjson::Document record;
-        record.Parse(line.data(), line.size());
-        ASSERT_FALSE(record.HasParseError()) << line;
-        raw_records.emplace_back(record["raw_record"]["_raw"].GetString());
-        EXPECT_NE(std::string::npos, std::string(record["error_message"].GetString())
-                                             .find("Incomplete or malformed json document at the end of the input"))
+        const auto first_tab = line.find('\t');
+        ASSERT_NE(std::string::npos, first_tab) << line;
+        const auto second_tab = line.find('\t', first_tab + 1);
+        ASSERT_NE(std::string::npos, second_tab) << line;
+        raw_records.emplace_back(line.substr(0, first_tab));
+        const auto error_msg = line.substr(first_tab + 1, second_tab - first_tab - 1);
+        EXPECT_NE(std::string::npos, error_msg.find("Incomplete or malformed json document at the end of the input"))
                 << line;
     }
     EXPECT_EQ((std::vector<std::string>{R"({"k1":"b")", kTruncatedDocument}), raw_records);
+}
+
+TEST_F(JsonScannerTest, cancelled_pipe_does_not_report_bad_row) {
+    _state->_query_options.__set_query_type(TQueryType::LOAD);
+    for (bool read_first_buffer : {false, true}) {
+        TBrokerRangeDesc range;
+        range.__set_file_type(TFileType::FILE_STREAM);
+        range.__set_format_type(TFileFormatType::FORMAT_JSON);
+        auto scanner = create_json_scanner({TypeDescriptor(TYPE_INT)}, {range}, {"k"});
+        ASSERT_OK(scanner->open());
+        SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(_state->instance_mem_tracker());
+        auto pipe = std::make_shared<StreamLoadPipe>();
+        auto file =
+                std::make_shared<SequentialFile>(std::make_shared<StreamLoadPipeInputStream>(pipe), "stream-load-pipe");
+        JsonReader reader(_state.get(), _counter, scanner.get(), file, true, scanner->_src_slot_descriptors,
+                          scanner->_json_types, range);
+        ChunkPtr chunk;
+        ASSERT_OK(scanner->_create_src_chunk(&chunk));
+        if (read_first_buffer) {
+            const std::string data = R"({"k":1})";
+            auto buffer_or = ByteBuffer::allocate_with_tracker(data.size());
+            ASSERT_OK(buffer_or.status());
+            auto buffer = std::move(buffer_or).value();
+            buffer->put_bytes(data.data(), data.size());
+            buffer->flip();
+            ASSERT_OK(pipe->append(std::move(buffer)));
+            ASSERT_OK(reader.open());
+            ASSERT_OK(reader.read_chunk(chunk.get(), 1));
+            ASSERT_EQ(1, chunk->num_rows());
+        }
+
+        const auto error = Status::Cancelled("Fragment cancelled");
+        pipe->cancel(error);
+        auto status = read_first_buffer ? reader.read_chunk(chunk.get(), 1) : reader.open();
+        EXPECT_EQ(error.to_string(false), status.to_string(false));
+        EXPECT_EQ(0, _counter->num_rows_filtered);
+        EXPECT_EQ(nullptr, _state->_error_log_file);
+        EXPECT_EQ(0, _state->_num_print_error_rows.load());
+    }
 }
 
 } // namespace starrocks
