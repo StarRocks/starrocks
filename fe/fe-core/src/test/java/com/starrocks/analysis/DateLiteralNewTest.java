@@ -38,6 +38,16 @@ public class DateLiteralNewTest {
     }
 
     @Test
+    public void testFromStringWithNanosecondFractions() throws AnalysisException {
+        for (String fraction : new String[] {"1234567", "12345678", "123456789", "123456000"}) {
+            String input = "2019-05-31 10:11:12." + fraction;
+            DateLiteral dateLiteral = createDateLiteral(input, DateType.DATETIME);
+            Assertions.assertEquals("2019-05-31 10:11:12.123456", dateLiteral.getStringValue(), input);
+            Assertions.assertEquals(123456, dateLiteral.getMicrosecond(), input);
+        }
+    }
+
+    @Test
     public void testTimeWithMs() {
         DateLiteral dateLiteral = new DateLiteral(2022, 12, 12, 16, 20, 17, 123456);
         Assertions.assertEquals("2022-12-12 16:20:17.123456", dateLiteral.getStringValue());
@@ -90,7 +100,7 @@ public class DateLiteralNewTest {
                 "2019-05-31 10:61:12.123",
                 "2019-05-31 10:11:61",
                 "2019-05-31 10:11:61.123",
-                "2019-05-31 10:11:12.1234567",
+                "2019-05-31 10:11:12.1234567890",
 
                 // Other invalid formats.
                 "2019-05-31-1 10:11:12",
