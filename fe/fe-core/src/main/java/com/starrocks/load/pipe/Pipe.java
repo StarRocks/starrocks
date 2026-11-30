@@ -168,7 +168,29 @@ public class Pipe implements GsonPostProcessable {
         }
     }
 
+    private enum BatchSizeOnOverflow {
+        // CREATE and ALTER statements. PipeAnalyzer and validateProperties already reject overflow.
+        REJECT,
+        // Image load. The numeric batch size was deserialized with the pipe.
+        KEEP_DESERIALIZED,
+        // OP_ALTER_PIPE replay. The log has only the raw string, so apply the wrapped product
+        // an older FE stored instead of leaving the pre-alter batch size.
+        LEGACY_WRAP
+    }
+
     public void processProperties(Map<String, String> properties) {
+        applyProperties(properties, BatchSizeOnOverflow.REJECT);
+    }
+
+    void restorePersistedProperties(Map<String, String> properties) {
+        applyProperties(properties, BatchSizeOnOverflow.KEEP_DESERIALIZED);
+    }
+
+    void replayAlterProperties(Map<String, String> properties) {
+        applyProperties(properties, BatchSizeOnOverflow.LEGACY_WRAP);
+    }
+
+    private void applyProperties(Map<String, String> properties, BatchSizeOnOverflow batchSizeOnOverflow) {
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey().toLowerCase();
             String value = entry.getValue();
@@ -182,19 +204,7 @@ public class Pipe implements GsonPostProcessable {
                     break;
                 }
                 case PipeAnalyzer.PROPERTY_BATCH_SIZE: {
-                    // Image load and journal replay parse the stored string again. A value an
-                    // older version accepted and wrapped, such as 17179869184G, must not abort
-                    // startup. New statements are still rejected in PipeAnalyzer and validateProperties.
-                    try {
-                        pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
-                    } catch (RuntimeException e) {
-                        if (!isDataVolumeOverflow(e)) {
-                            throw e;
-                        }
-                        LOG.warn("pipe {} keeps batch_size {} because '{}' overflows a long and was "
-                                        + "stored by an older version: {}",
-                                name, pipeSource.getBatchSize(), value, e.getMessage());
-                    }
+                    applyBatchSize(value, batchSizeOnOverflow);
                     break;
                 }
                 case PipeAnalyzer.PROPERTY_BATCH_FILES: {
@@ -219,6 +229,36 @@ public class Pipe implements GsonPostProcessable {
             if (this.properties != properties) {
                 this.properties.put(key, value);
             }
+        }
+    }
+
+    private void applyBatchSize(String value, BatchSizeOnOverflow batchSizeOnOverflow) {
+        if (batchSizeOnOverflow == BatchSizeOnOverflow.LEGACY_WRAP) {
+            long wrapped = ParseUtil.parseDataVolumeStrWithWrap(value);
+            if (overflows(value)) {
+                LOG.warn("pipe {} replays batch_size '{}' as wrapped value {}", name, value, wrapped);
+            }
+            pipeSource.setBatchSize(wrapped);
+            return;
+        }
+        try {
+            pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
+        } catch (RuntimeException e) {
+            if (batchSizeOnOverflow != BatchSizeOnOverflow.KEEP_DESERIALIZED || !isDataVolumeOverflow(e)) {
+                throw e;
+            }
+            LOG.warn("pipe {} keeps deserialized batch_size {} because '{}' overflows a long and was "
+                            + "stored by an older version: {}",
+                    name, pipeSource.getBatchSize(), value, e.getMessage());
+        }
+    }
+
+    private static boolean overflows(String value) {
+        try {
+            ParseUtil.parseDataVolumeStr(value);
+            return false;
+        } catch (RuntimeException e) {
+            return isDataVolumeOverflow(e);
         }
     }
 
@@ -394,7 +434,7 @@ public class Pipe implements GsonPostProcessable {
         this.lock = new ReentrantReadWriteLock();
         this.lastErrorInfo = new ErrorInfo();
         pipeSource.initPipeId(id);
-        processProperties(this.properties);
+        restorePersistedProperties(this.properties);
     }
 
     public String toJson() {

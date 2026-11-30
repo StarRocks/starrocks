@@ -55,7 +55,24 @@ public class ParseUtil {
         }
     }
 
+    /**
+     * Byte size an older FE stored. The unit conversion multiplies with Java long
+     * wraparound, which is what ALTER PIPE replay must reproduce so a follower
+     * matches a leader that accepted the value.
+     */
+    public static long parseDataVolumeStrWithWrap(String dataVolumeStr) {
+        try {
+            return analyzeDataVolume(dataVolumeStr, true);
+        } catch (AnalysisException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
     public static long analyzeDataVolume(String dataVolumeStr) throws AnalysisException {
+        return analyzeDataVolume(dataVolumeStr, false);
+    }
+
+    private static long analyzeDataVolume(String dataVolumeStr, boolean wrapOnOverflow) throws AnalysisException {
         long dataVolumn = 0;
         Matcher m = dataVolumnPattern.matcher(dataVolumeStr);
         if (m.matches()) {
@@ -74,10 +91,15 @@ public class ParseUtil {
                 unit = tmpUnit.toUpperCase();
             }
             if (validDataVolumnUnitMultiplier.containsKey(unit)) {
-                try {
-                    dataVolumn = Math.multiplyExact(dataVolumn, validDataVolumnUnitMultiplier.get(unit));
-                } catch (ArithmeticException e) {
-                    throw new AnalysisException("data volume overflow: " + dataVolumeStr);
+                long multiplier = validDataVolumnUnitMultiplier.get(unit);
+                if (wrapOnOverflow) {
+                    dataVolumn = dataVolumn * multiplier;
+                } else {
+                    try {
+                        dataVolumn = Math.multiplyExact(dataVolumn, multiplier);
+                    } catch (ArithmeticException e) {
+                        throw new AnalysisException("data volume overflow: " + dataVolumeStr);
+                    }
                 }
             } else {
                 throw new AnalysisException("invalid unit:" + tmpUnit);
