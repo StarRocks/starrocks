@@ -1,0 +1,140 @@
+-- name: test_iceberg_min_max_opt_transform_source_predicate
+create external catalog iceberg_sql_test_${uuid0} PROPERTIES ("type"="iceberg", "iceberg.catalog.type"="hive", "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}","enable_iceberg_metadata_cache"="true");
+-- result:
+-- !result
+create database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0} properties ("location" = "oss://${oss_bucket}/test_iceberg_min_max_opt_transform_source_predicate/${uuid0}/iceberg_db_${uuid0}");
+-- result:
+-- !result
+set catalog iceberg_sql_test_${uuid0};
+-- result:
+-- !result
+use iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
+-- result:
+-- !result
+set enable_profile = true;
+-- result:
+-- !result
+set enable_async_profile = false;
+-- result:
+-- !result
+create external table t1_${uuid0} (
+    v int,
+    k int,
+    c string,
+    ts datetime
+) partition by (c, hour(ts), bucket(k, 4));
+-- result:
+-- !result
+insert into t1_${uuid0} values
+(1, 1, 'a', '2025-06-29 10:05:00'),
+(2, 2, 'a', '2025-06-29 10:15:00'),
+(3, 3, 'a', '2025-06-29 10:25:00'),
+(4, 4, 'a', '2025-06-29 10:35:00'),
+(5, 5, 'a', '2025-06-29 10:45:00'),
+(6, 6, 'a', '2025-06-29 10:55:00'),
+(7, 7, 'a', '2025-06-29 10:58:00'),
+(8, 8, 'a', '2025-06-29 10:59:00'),
+(9, 1, 'b', '2025-06-29 10:10:00');
+-- result:
+-- !result
+select v from t1_${uuid0} order by v;
+-- result:
+1
+2
+3
+4
+5
+6
+7
+8
+9
+-- !result
+set enable_min_max_optimization = true;
+-- result:
+-- !result
+select min(v), max(v), min(ts), max(ts) from t1_${uuid0} where k = 1;
+-- result:
+1	9	2025-06-29 10:05:00	2025-06-29 10:10:00
+-- !result
+select min(v), max(v), min(ts), max(ts) from t1_${uuid0} where ts >= '2025-06-29 10:30:00' and ts < '2025-06-29 10:50:00';
+-- result:
+4	5	2025-06-29 10:35:00	2025-06-29 10:45:00
+-- !result
+select min(v), max(v) from t1_${uuid0} where c = 'a';
+-- result:
+1	8
+-- !result
+select * from (select line from table(unnest(split(get_query_profile(last_query_id()),"\n"))) t(line)) v where v.line like '%RowsRead: 0%';
+-- result:
+               - RawRowsRead: 0
+               - RowsRead: 0
+-- !result
+set enable_min_max_optimization = false;
+-- result:
+-- !result
+select min(v), max(v), min(ts), max(ts) from t1_${uuid0} where k = 1;
+-- result:
+1	9	2025-06-29 10:05:00	2025-06-29 10:10:00
+-- !result
+select min(v), max(v), min(ts), max(ts) from t1_${uuid0} where ts >= '2025-06-29 10:30:00' and ts < '2025-06-29 10:50:00';
+-- result:
+4	5	2025-06-29 10:35:00	2025-06-29 10:45:00
+-- !result
+select min(v), max(v) from t1_${uuid0} where c = 'a';
+-- result:
+1	8
+-- !result
+drop table t1_${uuid0} force;
+-- result:
+-- !result
+create external table t2_${uuid0} (
+    v int,
+    ts datetime
+) partition by (month(ts));
+-- result:
+-- !result
+insert into t2_${uuid0} values (1, '2025-06-01 00:00:00'), (2, '2025-06-15 00:00:00'), (3, '2025-06-29 00:00:00');
+-- result:
+-- !result
+alter table t2_${uuid0} drop partition column month(ts);
+-- result:
+-- !result
+alter table t2_${uuid0} add partition column ts;
+-- result:
+-- !result
+insert into t2_${uuid0} values (4, '2025-06-15 00:00:00');
+-- result:
+-- !result
+select v from t2_${uuid0} order by v;
+-- result:
+1
+2
+3
+4
+-- !result
+set enable_min_max_optimization = true;
+-- result:
+-- !result
+select min(v), max(v) from t2_${uuid0} where ts = '2025-06-15 00:00:00';
+-- result:
+2	4
+-- !result
+set enable_min_max_optimization = false;
+-- result:
+-- !result
+select min(v), max(v) from t2_${uuid0} where ts = '2025-06-15 00:00:00';
+-- result:
+2	4
+-- !result
+drop table t2_${uuid0} force;
+-- result:
+-- !result
+drop database iceberg_sql_test_${uuid0}.iceberg_db_${uuid0};
+-- result:
+-- !result
+set catalog default_catalog;
+-- result:
+-- !result
+drop catalog iceberg_sql_test_${uuid0};
+-- result:
+-- !result
