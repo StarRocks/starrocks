@@ -1510,7 +1510,7 @@ Status TabletReader::build_prepared_tablet_read_state(const TabletReaderParams& 
             _stats.lake_prepared_tablet_segments += rowset->num_segments();
         }
         RETURN_IF_ERROR(open_rowset_segments(rowsets, params.lake_io_opts, /*in_parallel=*/true, is_cancelled,
-                                             prepare_stats, &rowset_segments));
+                                             prepare_stats, &rowset_segments, &state->cached_rowsets));
         // The tasks that had started their IO when the query was cancelled may all have succeeded.
         RETURN_IF_ERROR(check_cancelled(params, _tablet_metadata->id()));
     } else {
@@ -1957,12 +1957,20 @@ Status TabletReader::get_segment_iterators(const TabletReaderParams& params, std
     // A primary key segment iterator loads its delete vector and delta column groups when it is constructed, so a
     // primary key tablet is built inline only when that needs no read: the tablet has no delta column group, and
     // the delete vector of every segment is in the metadata cache (or the segment has none).
+    // A CLASSIC split reads the segments its shared state opened, so the same holds for it when all of them were open
+    // in the metadata cache before the state opened them.
+    const PreparedTabletReadState* inline_state = _nosplit_warm_state.get();
+    const std::vector<bool>* inline_cached = &cached_rowsets;
+    if (classic_state != nullptr) {
+        inline_state = classic_state.get();
+        inline_cached = &classic_state->cached_rowsets;
+    }
     auto pk_iterators_read_nothing = [&]() {
         if (_tablet_metadata->has_dcg_meta() && !_tablet_metadata->dcg_meta().dcgs().empty()) {
             return false;
         }
         for (size_t i = 0; i < _rowsets.size(); ++i) {
-            for (const auto& segment : _nosplit_warm_state->rowset_segments[i]) {
+            for (const auto& segment : inline_state->rowset_segments[i]) {
                 if (segment != nullptr &&
                     !del_vec_cached(_tablet_mgr, *_tablet_metadata, _rowsets[i]->metadata().id() + segment->id())) {
                     return false;
@@ -1972,8 +1980,8 @@ Status TabletReader::get_segment_iterators(const TabletReaderParams& params, std
         return true;
     };
     const bool inline_cached_rowsets =
-            !config::enable_load_segment_parallel && _nosplit_warm_state != nullptr && !cached_rowsets.empty() &&
-            std::all_of(cached_rowsets.begin(), cached_rowsets.end(), [](bool cached) { return cached; }) &&
+            !config::enable_load_segment_parallel && inline_state != nullptr && !inline_cached->empty() &&
+            std::all_of(inline_cached->begin(), inline_cached->end(), [](bool cached) { return cached; }) &&
             (!rs_opts.is_primary_keys || pk_iterators_read_nothing());
 
     // One entry per rowset read, in rowset order: its iterators, or the future that builds them. They are appended

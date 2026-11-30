@@ -134,6 +134,9 @@ struct PreparedTabletReadState {
     // state: until the last split that shares it, or the close of a non-split reader. A finished fill holds no data
     // (the warm files are not retainable), so holding its handle costs only the handle.
     std::vector<std::shared_ptr<io::CacheWarmHandle>> index_warm_handles;
+    // Per rowset, whether all its segments were open in the metadata cache before the state opened them. Filled only
+    // when the state opens the segments in parallel (lake_scan_parallel_segment_open), empty otherwise.
+    std::vector<bool> cached_rowsets;
 
     void disable_runtime_filter_dependent_cache() {
         for (const auto& prepared_states : rowset_prepared_states) {

@@ -4816,6 +4816,98 @@ TEST_F(LakeTabletReaderSpit, test_cached_prepare_skips_tasks_and_preserves_rows_
     run(3, 0, 0, 2);
 }
 
+// A CLASSIC split reads the segments its shared state opened. When every one of them was open in the metadata cache
+// before the state opened them, the split builds its rowset iterators inline; a cold or mixed cache and an explicit
+// enable_load_segment_parallel keep the rowset tasks. Every path reads the same rows.
+TEST_F(LakeTabletReaderSpit, test_classic_split_builds_cached_rowsets_inline) {
+    ASSERT_NO_FATAL_FAILURE(write_two_rowsets_with_three_segments());
+    TInternalScanRange internal;
+    internal.__set_tablet_id(_tablet_metadata->id());
+    internal.__set_version(std::to_string(_tablet_metadata->version()));
+    TScanRange scan;
+    scan.__set_internal_scan_range(internal);
+    ConfigResetGuard<bool> parallel_guard(&config::enable_load_segment_parallel, false);
+    ParallelSegmentOpenScope scope(true, true);
+    auto* sync = SyncPoint::GetInstance();
+    sync->EnableProcessing();
+    DeferOp cleanup([&] {
+        sync->ClearAllCallBacks();
+        sync->DisableProcessing();
+    });
+    std::atomic<int> rowset_tasks{0};
+    sync->SetCallBack("TabletReader::get_segment_iterators::submit", [&](void*) { ++rowset_tasks; });
+    using Rows = std::multiset<std::pair<int32_t, int32_t>>;
+    // Plans the CLASSIC splits and reads them all. With |expect_inline| every rowset a split reads is built inline,
+    // otherwise none is.
+    auto run = [&](const std::vector<bool>& expected_cached, bool expect_inline, Rows* rows) {
+        rowset_tasks = 0;
+        auto params = generate_tablet_reader_params(&scan);
+        params.range = TabletReaderParams::RangeStartOperation::GE;
+        params.end_range = TabletReaderParams::RangeEndOperation::LE;
+        params.start_key = {OlapTuple({"1"})};
+        params.end_key = {OlapTuple({"100"})};
+        params.lake_io_opts.fill_metadata_cache = true;
+        auto planner = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                      /*need_split=*/true, /*could_split_physically=*/true);
+        CHECK_OK(planner->prepare());
+        CHECK_OK(planner->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> tasks;
+        planner->get_split_tasks(&tasks);
+        EXPECT_FALSE(tasks.empty());
+        planner->close();
+        int64_t inline_rowsets = 0;
+        int64_t rowsets_read = 0;
+        for (const auto& task : tasks) {
+            const auto* ctx = down_cast<const pipeline::LakeSplitContext*>(task.get());
+            EXPECT_NE(nullptr, ctx->classic_tablet_read_state);
+            if (ctx->classic_tablet_read_state == nullptr) {
+                continue;
+            }
+            EXPECT_EQ(expected_cached, ctx->classic_tablet_read_state->cached_rowsets);
+            auto child_params = params;
+            child_params.rowid_range_option = ctx->rowid_range;
+            child_params.classic_tablet_read_state = ctx->classic_tablet_read_state;
+            auto child = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema);
+            CHECK_OK(child->prepare());
+            CHECK_OK(child->open(child_params));
+            auto chunk = ChunkFactory::new_chunk(*_schema, 1024);
+            while (true) {
+                chunk->reset();
+                auto st = child->get_next(chunk.get());
+                if (st.is_end_of_file()) break;
+                CHECK_OK(st);
+                for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                    rows->emplace(chunk->get(i)[0].get_int32(), chunk->get(i)[1].get_int32());
+                }
+            }
+            inline_rowsets += child->stats().lake_prepared_tablet_inline_rowsets;
+            rowsets_read += child->stats().rowsets_read_count;
+            child->close();
+        }
+        EXPECT_GT(rowsets_read, 0);
+        // A rowset a split reads is built either inline or as a task.
+        EXPECT_EQ(rowsets_read, inline_rowsets + rowset_tasks.load());
+        EXPECT_EQ(expect_inline ? rowsets_read : 0, inline_rowsets);
+        RuntimeEnv::GetInstance()->load_segment_thread_pool()->wait();
+    };
+    Rows cold, hot, mixed, general;
+    _tablet_mgr->metacache()->prune();
+    run({false, false}, false, &cold); // Nothing cached: tasks.
+    run({true, true}, true, &hot);     // Cached by the read above: inline.
+    auto rowsets = Rowset::get_rowsets(_tablet_mgr.get(), _tablet_metadata);
+    auto cached = rowsets[0]->lookup_opened_segment_at(0, {});
+    ASSERT_NE(nullptr, cached);
+    _tablet_mgr->metacache()->erase(MetacacheKey::segment(cached->file_info()));
+    run({false, true}, false, &mixed); // One rowset not all cached: tasks for every rowset.
+    // An explicit general parallel load keeps its tasks even on cache hits.
+    config::enable_load_segment_parallel = true;
+    run({true, true}, false, &general);
+    ASSERT_FALSE(cold.empty());
+    EXPECT_EQ(cold, hot);
+    EXPECT_EQ(cold, mixed);
+    EXPECT_EQ(cold, general);
+}
+
 // Sets the sort key (c0) bounds of a segment, as the writer records them for the segment metadata filter.
 static void set_sort_key_bounds(SegmentMetadataPB* meta, const std::string& min, const std::string& max) {
     TypeDescriptor td(TYPE_INT);
