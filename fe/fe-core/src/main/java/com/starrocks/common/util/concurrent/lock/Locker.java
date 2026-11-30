@@ -208,9 +208,6 @@ public class Locker {
     }
 
     /**
-<<<<<<< HEAD
-     * Before the new version of LockManager is fully enabled, it is used to be compatible with the original db lock logic.
-=======
      * Convert a (timeout, unit) pair into the millisecond timeout {@link LockManager#lock} expects.
      * A positive timeout never rounds down to 0, which {@link LockManager} reads as "wait forever";
      * 0 and negative values are passed through unchanged so their existing meaning is kept.
@@ -223,16 +220,14 @@ public class Locker {
     }
 
     /**
-     * Try to acquire the database lock of the given type through {@link LockManager} within the timeout.
->>>>>>> 895ab77 ([BugFix] Honor the TimeUnit in Locker try-lock methods (#84970))
+     * Before the new version of LockManager is fully enabled, it is used to be compatible with the original db lock logic.
      */
     @Deprecated
     public boolean tryLockDatabase(Long dbId, LockType lockType, long timeout, TimeUnit unit) {
-<<<<<<< HEAD
         if (Config.lock_manager_enabled) {
             Preconditions.checkState(dbId != null);
             try {
-                lock(dbId, lockType, timeout);
+                lock(dbId, lockType, toLockTimeoutMs(timeout, unit));
                 return true;
             } catch (LockTimeoutException e) {
                 return false;
@@ -262,16 +257,6 @@ public class Locker {
                 Thread.currentThread().interrupt();
             }
             return acquired;
-=======
-        Preconditions.checkState(dbId != null);
-        try {
-            lock(dbId, lockType, toLockTimeoutMs(timeout, unit));
-            return true;
-        } catch (LockTimeoutException e) {
-            return false;
-        } catch (LockException e) {
-            throw ErrorReportException.report(ErrorCode.ERR_LOCK_ERROR, e.getMessage());
->>>>>>> 895ab77 ([BugFix] Honor the TimeUnit in Locker try-lock methods (#84970))
         }
     }
 
