@@ -316,6 +316,12 @@ RAGEL_NAME="ragel-6.10.tar.gz"
 RAGEL_SOURCE="ragel-6.10"
 RAGEL_MD5SUM="748cae8b50cffe9efcaa5acebc6abf0d"
 
+# HYPERSCAN provided by vectorscan
+HYPERSCAN_DOWNLOAD="https://github.com/VectorCamp/vectorscan/archive/refs/tags/vectorscan/5.4.14.tar.gz"
+HYPERSCAN_NAME="vectorscan-5.4.14.tar.gz"
+HYPERSCAN_SOURCE="vectorscan-vectorscan-5.4.14"
+HYPERSCAN_MD5SUM="f924ffb3c18697f8fba44cdf5e42e455"
+
 # mariadb-connector-c
 MARIADB_DOWNLOAD="https://github.com/mariadb-corporation/mariadb-connector-c/archive/refs/tags/v3.1.14.tar.gz"
 MARIADB_NAME="mariadb-connector-c-3.1.14.tar.gz"
