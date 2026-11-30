@@ -42,9 +42,12 @@ LakePrimaryIndex::~LakePrimaryIndex() {
 }
 
 Status LakePrimaryIndex::lake_load(TabletManager* tablet_mgr, const TabletMetadataPtr& metadata, int64_t base_version,
-                                   const MetaFileBuilder* builder) {
+                                   const MetaFileBuilder* builder, bool* rebuilt) {
     TRACE_COUNTER_SCOPE_LATENCY_US("primary_index_load_latency_us");
     std::lock_guard<std::mutex> lg(_lock);
+    if (rebuilt != nullptr) {
+        *rebuilt = false;
+    }
     if (_loaded && !need_rebuild()) {
         return _status;
     }
@@ -54,7 +57,7 @@ Status LakePrimaryIndex::lake_load(TabletManager* tablet_mgr, const TabletMetada
     // _do_lake_load may need tablet id to fetch tablet schema/encoding type.
     // Set it before loading to avoid using the default value (0).
     _tablet_id = metadata->id();
-    _status = _do_lake_load(tablet_mgr, metadata, base_version, builder);
+    _status = _do_lake_load(tablet_mgr, metadata, base_version, builder, rebuilt);
     TEST_SYNC_POINT_CALLBACK("lake_index_load.1", &_status);
     if (_status.ok()) {
         // update data version when memory index or persistent index load finish.
@@ -74,7 +77,7 @@ bool LakePrimaryIndex::is_load(int64_t base_version) {
 }
 
 Status LakePrimaryIndex::_do_lake_load(TabletManager* tablet_mgr, const TabletMetadataPtr& metadata,
-                                       int64_t base_version, const MetaFileBuilder* builder) {
+                                       int64_t base_version, const MetaFileBuilder* builder, bool* rebuilt) {
     MonotonicStopWatch watch;
     watch.start();
     // 1. create and set key column schema
@@ -120,7 +123,7 @@ Status LakePrimaryIndex::_do_lake_load(TabletManager* tablet_mgr, const TabletMe
             set_enable_persistent_index(true);
             auto* lake_persistent_index = dynamic_cast<LakePersistentIndex*>(_persistent_index.get());
             RETURN_IF_ERROR(lake_persistent_index->init(metadata));
-            return lake_persistent_index->load_from_lake_tablet(tablet_mgr, metadata, base_version, builder);
+            return lake_persistent_index->load_from_lake_tablet(tablet_mgr, metadata, base_version, builder, rebuilt);
         }
         default:
             return Status::InternalError("Unsupported lake_persistent_index_type " +
@@ -227,8 +230,8 @@ Status LakePrimaryIndex::ingest_sst(const FileMetaPB& sst_meta, const Persistent
     }
 }
 
-Status LakePrimaryIndex::commit(const TabletMetadataPtr& metadata, MetaFileBuilder* builder,
-                                int64_t generation_version) {
+Status LakePrimaryIndex::commit(const TabletMetadataPtr& metadata, MetaFileBuilder* builder, int64_t generation_version,
+                                bool wait_inflight_flushes) {
     TRACE_COUNTER_SCOPE_LATENCY_US("primary_index_commit_latency_us");
     if (!_enable_persistent_index) {
         return Status::OK();
@@ -251,7 +254,7 @@ Status LakePrimaryIndex::commit(const TabletMetadataPtr& metadata, MetaFileBuild
     case PersistentIndexTypePB::CLOUD_NATIVE: {
         auto* lake_persistent_index = dynamic_cast<LakePersistentIndex*>(_persistent_index.get());
         if (lake_persistent_index != nullptr) {
-            return lake_persistent_index->commit(builder, generation_version);
+            return lake_persistent_index->commit(builder, generation_version, wait_inflight_flushes);
         } else {
             return Status::InternalError("Persistent index is not a LakePersistentIndex.");
         }
