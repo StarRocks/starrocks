@@ -472,8 +472,8 @@ TEST_F(JniScannerTest, test_close_from_bthread_runs_jni_on_pthread) {
         GTEST_SKIP() << "JVM is unavailable";
     }
 
-    // do_close() hands the JNI calls to the UDF call pool when it runs on a bthread.
-    ASSERT_NE(ExecEnv::GetInstance()->udf_call_pool(), nullptr);
+    // do_close() hands the JNI calls to the connector scan executor when it runs on a bthread.
+    ASSERT_NE(ExecEnv::GetInstance()->connector_scan_executor(), nullptr);
 
     std::atomic<int> jni_close_calls = 0;
     std::atomic<bool> jni_close_on_bthread = false;

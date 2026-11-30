@@ -14,9 +14,6 @@
 
 #include "exec/jni_scanner.h"
 
-#include <bthread/bthread.h>
-
-#include <future>
 #include <utility>
 
 #include "column/array_column.h"
@@ -24,33 +21,12 @@
 #include "column/struct_column.h"
 #include "column/type_traits.h"
 #include "fmt/core.h"
-#include "runtime/exec_env.h"
 #include "testutil/sync_point.h"
 #include "udf/java/java_udf.h"
+#include "udf/java/utils.h"
 #include "util/defer_op.h"
-#include "util/priority_thread_pool.hpp"
 
 namespace starrocks {
-
-namespace {
-// Runs func inline on a pthread, or on a pthread of the UDF call pool when called on a bthread,
-// which cannot attach to the JVM, and waits for it.
-Status call_jni_function_in_pthread(const std::function<Status()>& func) {
-    if (!bthread_self()) {
-        return func();
-    }
-    PriorityThreadPool* pool = ExecEnv::GetInstance()->udf_call_pool();
-    if (pool == nullptr) {
-        return Status::InternalError("udf_call_pool is not initialized");
-    }
-    std::promise<Status> promise;
-    auto future = promise.get_future();
-    if (!pool->offer([&func, &promise]() { promise.set_value(func()); })) {
-        return Status::InternalError("failed to submit JVM call to udf_call_pool");
-    }
-    return future.get();
-}
-} // namespace
 
 Status JniScanner::_check_jni_exception(JNIEnv* env, const std::string& message) {
     if (jthrowable thr = env->ExceptionOccurred(); thr) {
@@ -88,12 +64,14 @@ void JniScanner::do_close(RuntimeState* runtime_state) noexcept {
     }
     // The last reference to a QueryContext can be dropped inside a brpc completion callback, and then
     // the scanner is closed on a bthread, which cannot attach to the JVM: getting a JNIEnv there fails
-    // a CHECK and takes the whole process down. Run the JNI calls on a pthread of the UDF call pool
-    // instead and wait for them; call_jni_function_in_pthread() runs them inline on a pthread already.
-    Status st = call_jni_function_in_pthread([this]() {
+    // a CHECK and takes the whole process down. Run the JNI calls on a pthread of the connector scan
+    // executor instead and wait for them, the same way JavaGlobalRef and DirectByteBuffer release their
+    // refs; call_hdfs_scan_function_in_pthread() runs them inline on a pthread already.
+    auto promise = call_hdfs_scan_function_in_pthread([this]() {
         _close_jni_scanner();
         return Status::OK();
     });
+    Status st = promise->get_future().get();
     LOG_IF(WARNING, !st.ok()) << "Failed to close the off-heap table scanner: " << st;
 }
 
