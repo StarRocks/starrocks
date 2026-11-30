@@ -895,6 +895,24 @@ TEST_F(SegmentPrefetchWindowTest, window_idles_when_every_column_is_cached) {
     EXPECT_TRUE(warm.warms[0].handle.expired());
 }
 
+// A first fill that takes the window's whole share and needs no fetch gives its blocks back before the late columns are
+// probed, so that their probe gets a block of the budget and the window idles when they are cached too.
+TEST_F(SegmentPrefetchWindowTest, window_idles_when_its_first_fill_takes_its_whole_share) {
+    auto* budget = ReadAheadBudget::instance();
+    const int64_t held = budget->held_blocks();
+    RecordingStream warm;
+    SparseRange<> range(0, kRows);
+    const SegmentPrefetchWindow::Column ahead{_reader, &_stream};
+    const SegmentPrefetchWindow::Column late{_reader, &warm};
+    SegmentPrefetchWindow window({ahead}, &range, 0, 8, 2.0, kBlockSize, &_stats, budget, {ahead, late});
+    window.advance(0);
+    ASSERT_FALSE(_stream.warms.empty());
+    ASSERT_EQ(1u, warm.warms.size());
+    EXPECT_TRUE(window.idle());
+    EXPECT_EQ(1, _stats.remote_prefetch_idle_windows);
+    EXPECT_EQ(held, budget->held_blocks());
+}
+
 // The probe takes a block of the node's budget like any read-ahead: with none left, it asks for nothing and cannot
 // tell, and the window reads ahead once the node has room again.
 TEST_F(SegmentPrefetchWindowTest, probe_without_node_room_does_not_idle) {

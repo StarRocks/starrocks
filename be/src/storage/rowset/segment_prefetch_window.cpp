@@ -74,6 +74,11 @@ void SegmentPrefetchWindow::probe(rowid_t row, std::vector<ProbeWarm>* warms) {
         // The first fill needs a fetch, or could not tell for lack of budget: the window reads ahead.
         return;
     }
+    // None of the first fill needs a fetch: its blocks hold the node's budget for nothing, and would leave the probe of
+    // the late columns none of the window's share.
+    for (auto& e : _inflight) {
+        e.grant.release();
+    }
     bool asked = _fill.asked;
     // Counted as pages in the page cache if the window goes idle; otherwise submit() and warm_rows() count them when
     // they leave them out.
