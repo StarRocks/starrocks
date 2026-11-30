@@ -612,6 +612,11 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
                     res = ConstantOperator.createDatetime(dateTime, desc);
                 } else {
                     String dateStr = StringUtils.strip(childString, "\r\n\t ");
+                    if (type.isNumericType() && !isNumericDateLiteral(dateStr)) {
+                        // The BE casts numbers with its numeric date rules, not the string parser
+                        // (e.g. 11111 -> 2001-11-11); fold only YYYYMMDD and YYYYMMDDHHMMSS, where both agree.
+                        return Optional.empty();
+                    }
                     LocalDateTime dateTime = DateUtils.parseStrictDateTime(dateStr);
                     if (DateType.DATE.equals(desc)) {
                         dateTime = dateTime.truncatedTo(ChronoUnit.DAYS);
@@ -646,6 +651,10 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         }
 
         return Optional.ofNullable(res);
+    }
+
+    private static boolean isNumericDateLiteral(String str) {
+        return (str.length() == 8 || str.length() == 14) && str.chars().allMatch(c -> c >= '0' && c <= '9');
     }
 
     /**

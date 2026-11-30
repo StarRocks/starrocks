@@ -41,12 +41,20 @@ public class DateLiteralNewTest {
 
     @Test
     public void testFromStringWithNanosecondFractions() throws AnalysisException {
-        for (String fraction : new String[] {"1234567", "12345678", "123456789", "123456000"}) {
+        for (String fraction : new String[] {"1234567", "12345678", "123456789", "123456000", "1234567890"}) {
             String input = "2019-05-31 10:11:12." + fraction;
             DateLiteral dateLiteral = createDateLiteral(input, DateType.DATETIME);
             Assertions.assertEquals("2019-05-31 10:11:12.123456", dateLiteral.getStringValue(), input);
             Assertions.assertEquals(123456, dateLiteral.getMicrosecond(), input);
         }
+    }
+
+    @Test
+    public void testFromStringWithShortYear() throws AnalysisException {
+        // The BE casts a one-digit year as is.
+        Assertions.assertEquals("0001-05-31", createDateLiteral("1-05-31", DateType.DATE).getStringValue());
+        Assertions.assertEquals("0001-05-31 10:11:12",
+                createDateLiteral("1-05-31 10:11:12", DateType.DATETIME).getStringValue());
     }
 
     @Test
@@ -62,7 +70,6 @@ public class DateLiteralNewTest {
         String[] testDateCases = {
                 // Invalid year.
                 "20190-05-31",
-                "1-05-31",
                 // Invalid month.
                 "2019-16-31",
                 // Invalid day.
@@ -83,8 +90,6 @@ public class DateLiteralNewTest {
                 // Invalid year.
                 "20190-05-31 10:11:12",
                 "20190-05-31 10:11:12.123",
-                "1-05-31 10:11:12",
-                "1-05-31 10:11:12.123",
                 // Invalid month.
                 "2019-15-31 10:11:12.123",
                 "2019-16-31 10:11:12",
@@ -103,7 +108,6 @@ public class DateLiteralNewTest {
                 "2019-05-31 10:61:12.123",
                 "2019-05-31 10:11:61",
                 "2019-05-31 10:11:61.123",
-                "2019-05-31 10:11:12.1234567890",
 
                 // Other invalid formats.
                 "2019-05-31-1 10:11:12",
