@@ -612,16 +612,12 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
                     res = ConstantOperator.createDatetime(dateTime, desc);
                 } else {
                     String dateStr = StringUtils.strip(childString, "\r\n\t ");
-<<<<<<< HEAD
-                    LocalDateTime dateTime = DateUtils.parseStrictDateTime(dateStr);
-=======
                     if (type.isNumericType() && !isNumericDateLiteral(dateStr)) {
                         // The BE casts numbers with its numeric date rules, not the string parser
                         // (e.g. 11111 -> 2001-11-11); fold only YYYYMMDD and YYYYMMDDHHMMSS, where both agree.
                         return Optional.empty();
                     }
-                    LocalDateTime dateTime = parseDateTimeForCast(dateStr);
->>>>>>> 2aef428bc46... [Enhancement][RB-1828] Parse datetime strings in the FE the way the BE casts them (#71797)
+                    LocalDateTime dateTime = DateUtils.parseStrictDateTime(dateStr);
                     if (DateType.DATE.equals(desc)) {
                         dateTime = dateTime.truncatedTo(ChronoUnit.DAYS);
                     }
@@ -657,43 +653,10 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         return Optional.ofNullable(res);
     }
 
-<<<<<<< HEAD
-=======
-    private static LocalDateTime parseDateTimeForCast(String dateStr) {
-        try {
-            return DateUtils.parseStrictDateTime(dateStr);
-        } catch (DateTimeParseException e) {
-            return parseDateTimeWithOffsetForCast(dateStr);
-        }
-    }
-
-    private static LocalDateTime parseDateTimeWithOffsetForCast(String dateStr) {
-        // The BE string cast preserves wall-clock fields and ignores the numeric offset. Only add
-        // SQL space-separated numeric-offset and UTC forms here; retain the existing ISO/T behavior.
-        // Limit fractions to microseconds so folding cannot introduce precision the BE does not keep.
-        // Date-only UTC is midnight in wall-clock fields, not an instant converted in the JVM zone.
-        // Keep its strict format separate: making the datetime fields optional would accept new forms.
-        LocalDateTime dateTime;
-        if (dateStr.length() == 14 && dateStr.endsWith(" UTC")) {
-            dateTime = LocalDate.parse(dateStr, SQL_DATE_WITH_UTC_FORMATTER).atStartOfDay();
-        } else {
-            // UTC is a fixed zero offset. Validate the entire datetime prefix; do not accept other zones.
-            String value = dateStr.endsWith(" UTC")
-                    ? dateStr.substring(0, dateStr.length() - " UTC".length()) + "+00:00" : dateStr;
-            dateTime = OffsetDateTime.parse(value, SQL_DATETIME_WITH_OFFSET_FORMATTER).toLocalDateTime();
-        }
-        // Java treats year zero as a leap year, while the BE parser does not. Leave it to the BE.
-        if (dateTime.getYear() < 1 || dateTime.getYear() > 9999) {
-            throw new DateTimeParseException("Year outside supported cast range", dateStr, 0);
-        }
-        return dateTime;
-    }
-
     private static boolean isNumericDateLiteral(String str) {
         return (str.length() == 8 || str.length() == 14) && str.chars().allMatch(c -> c >= '0' && c <= '9');
     }
 
->>>>>>> 2aef428bc46... [Enhancement][RB-1828] Parse datetime strings in the FE the way the BE casts them (#71797)
     /**
      * Fold a cast whose source is a BINARY/VARBINARY constant.
      * <p>
