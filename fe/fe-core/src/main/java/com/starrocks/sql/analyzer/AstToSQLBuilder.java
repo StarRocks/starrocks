@@ -16,6 +16,7 @@ package com.starrocks.sql.analyzer;
 
 import com.google.common.base.Joiner;
 import com.starrocks.analysis.Expr;
+import com.starrocks.analysis.OrderByElement;
 import com.starrocks.analysis.Parameter;
 import com.starrocks.analysis.ParseNode;
 import com.starrocks.analysis.SlotRef;
@@ -98,6 +99,29 @@ public class AstToSQLBuilder {
             super(hideCredential);
             this.simple = simple;
             this.withoutTbl = withoutTbl;
+        }
+
+        /**
+         * Whether the text keeps its historical form. SPM baselines persist the text this visitor generates and
+         * depend on it, so SPM keeps it while still serializing SQL that can be parsed again.
+         */
+        protected boolean useLegacyDigestText() {
+            return false;
+        }
+
+        /**
+         * Always writes the NULL ordering. Which ordering a bare ASC / DESC means depends on the sql_mode the text is
+         * parsed under (SORT_NULLS_LAST), and a view definition is parsed again under the sql_mode it was created with,
+         * so leaving out the "default" would change the ordering for a mode where it is not the default. The legacy
+         * text keeps its historical form, which leaves the default out.
+         */
+        @Override
+        public String visitOrderByElement(OrderByElement node, Void context) {
+            if (useLegacyDigestText() || node.getNullsFirstParam() == null) {
+                return super.visitOrderByElement(node, context);
+            }
+            return visit(node.getExpr()) + (node.getIsAsc() ? " ASC" : " DESC") +
+                    (node.getNullsFirstParam() ? " NULLS FIRST" : " NULLS LAST");
         }
 
         private String buildColumnName(TableName tableName, String fieldName, String columnName) {

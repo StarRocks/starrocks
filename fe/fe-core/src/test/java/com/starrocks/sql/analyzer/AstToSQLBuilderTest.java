@@ -15,10 +15,11 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.analysis.OrderByElement;
 import com.starrocks.qe.SqlModeHelper;
-import com.starrocks.sql.ast.OrderByElement;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.common.SqlDigestBuilder;
 import com.starrocks.sql.parser.SqlParser;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -58,7 +59,7 @@ public class AstToSQLBuilderTest {
                 "`v1` DESC NULLS FIRST"), generated);
 
         // the digest text keeps its historical form, which leaves the default ordering out
-        String digest = AstToSQLBuilder.toDigest(SqlParser.parseSingleStatement("select v1 from t0 order by v1",
+        String digest = SqlDigestBuilder.build(SqlParser.parseSingleStatement("select v1 from t0 order by v1",
                 SqlModeHelper.MODE_DEFAULT));
         Assertions.assertFalse(digest.contains("NULLS"), digest);
     }
