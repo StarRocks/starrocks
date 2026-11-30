@@ -338,15 +338,17 @@ public class PaimonMetadata implements ConnectorMetadata {
                     PaimonSinkExtra.PublicationState.COMMITTED);
             invalidateTableAfterDdl(identifier);
         }
-        invalidateOthersFeTable(dbName, tableName);
+        notifyOthersFeTableChanged(dbName, tableName);
     }
 
     // A Paimon commit or DDL writes no edit log, so the journal wait of a forwarded statement does nothing for it,
     // and nothing else tells the other FEs: their catalog keeps the table and its partitions (the partition list and
     // times that materialized view freshness is judged by) until the table is next refreshed, and keeps serving a
-    // dropped table. Make them drop it before the statement returns. Never throws.
-    private void invalidateOthersFeTable(String dbName, String tableName) {
-        GlobalStateMgr.getCurrentState().invalidateOthersFeTable(new TableName(catalogName, dbName, tableName),
+    // dropped table. Dispatch the asynchronous refresh, which also reaches an FE of an earlier version, and make them
+    // drop it before the statement returns. Never throws.
+    private void notifyOthersFeTableChanged(String dbName, String tableName) {
+        LOG.info("Tell the other FEs that paimon table {}.{}.{} changed", catalogName, dbName, tableName);
+        GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(new TableName(catalogName, dbName, tableName),
                 Config.paimon_commit_invalidate_other_fe_timeout_ms);
     }
 
@@ -461,7 +463,7 @@ public class PaimonMetadata implements ConnectorMetadata {
                     String.format("Paimon dropTable error for %s.%s", dbName, tableName), e);
         }
         invalidateTableAfterDdl(identifier);
-        invalidateOthersFeTable(dbName, tableName);
+        notifyOthersFeTableChanged(dbName, tableName);
     }
 
     private void updateAllPartitionInfos(String databaseName, String tableName) {
@@ -1388,7 +1390,7 @@ public class PaimonMetadata implements ConnectorMetadata {
             // This instance belongs to one query and need not hold the table, but the catalog this FE shares does
             invalidateTableAfterDdl(identifier);
         }
-        invalidateOthersFeTable(dbName, tableName);
+        notifyOthersFeTableChanged(dbName, tableName);
     }
 
     private Map<String, String> buildPartitionMap(KeyPartitionRef partitionRef) {
