@@ -534,7 +534,8 @@ CONF_mInt32(pk_vector_chunk_size, "4096");
 // directories (spill_local_storage_dir) once per column batch, so every update file is read from object storage once instead of once per
 // source segment. Applies when the update files feed at least this many source segments each on
 // average (weighted by their matched rows), which is how often the per-segment re-read would read
-// every update file, and the rows fit in half of the room left in the spill directories. Below the
+// every update file, and all such spills together fit in half of what the spill directories have
+// left (quota and free disk space). Below the
 // default the serialize, local write and local read of the spill cost more than the remote reads it
 // saves (measured on a shared-data cluster: slower up to 16, faster from 32 on).
 // The count is of source segments, not of the ranges a segment is applied in: a segment too large
@@ -543,7 +544,7 @@ CONF_mInt32(pk_vector_chunk_size, "4096");
 // re-read.
 CONF_mInt32(lake_pk_column_mode_spill_min_source_segments, "32");
 // Rows the partition pass may buffer before flushing to the spill file. A flush also holds their
-// serialized copy, so the pass peaks at about twice this.
+// serialized copy, so the pass peaks at up to about twice this.
 CONF_mInt64(lake_pk_column_mode_spill_buffer_bytes, "67108864"); // 64MB
 
 CONF_mInt32(repair_compaction_interval_seconds, "600"); // 10 min

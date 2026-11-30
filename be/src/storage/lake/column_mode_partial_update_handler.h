@@ -69,10 +69,13 @@ private:
     // load spill use, so their space counts against the same per-directory limit and a file a dead
     // process left behind is removed with the other spill leftovers at startup. The pass buffers up to lake_pk_column_mode_spill_buffer_bytes of rows,
     // plus the serialized copy of the buffer being flushed and the routing entries of the update file
-    // being read (12 bytes per routed row). None of it depends on the number of source segments or
-    // update files, and all of it is charged to the update memory tracker.
+    // being read (12 bytes per routed row). Apart from a fixed cost per source segment that has
+    // buffered rows and the record index (one entry per source segment and flush), none of it depends
+    // on the number of source segments or update files. It is charged to the update memory tracker.
+    // `num_upt_columns` is the number of columns the update files carry, to size the estimate of
+    // what this batch's columns will take on disk.
     Status _spill_update_rows(const std::map<uint32_t, UptidToRowidPairs>& rss_upt_id_to_rowid_pairs,
-                              const Schema& partial_schema);
+                              const Schema& partial_schema, size_t num_upt_columns);
     // Apply the spilled rows of source segment `rssid` that fall into `container`. Same semantics as
     // _update_source_chunk_by_upt: update files in order, rows of one file sorted by source rowid,
     // the condition column compared inline when condition update is on. The rows of one update file
@@ -83,10 +86,10 @@ private:
     // are at most one update file's columns of this batch, which
     // the per-segment re-read path holds too, and _read_from_source_segment_and_update sizes `container`
     // with this update memory in its budget. All of it is charged to the update memory tracker.
-    // `spill_unreadable` is set when the call fails because a record could not be read back from
-    // local disk or decoded. The caller then applies the range from the update files.
+    // When the call fails, the caller applies the range from the update files instead, unless
+    // `source_chunk_failed` says the failure happened while rows were written into `container`.
     Status _update_source_chunk_from_spill(uint32_t rssid, const Schema& partial_schema, StreamChunkContainer container,
-                                           int32_t condition_idx_in_partial_schema, bool* spill_unreadable);
+                                           int32_t condition_idx_in_partial_schema, bool* source_chunk_failed);
     void _release_spill();
     Status _read_from_source_segment_and_update(const RowsetUpdateStateParams& params, const Schema& schema,
                                                 uint32_t rssid,

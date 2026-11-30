@@ -1012,8 +1012,15 @@ TEST_P(LakePartialUpdateTest, test_column_mode_spills_update_rows) {
         std::atomic<int> fallbacks{0};
         SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::execute:spill_fallback",
                                               [&](void*) { fallbacks++; });
+        // A split that got the runs of a part wrong would be caught on the read side and hidden by
+        // the fallback there, so that one must not happen either.
+        std::atomic<int> read_fallbacks{0};
+        SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::execute:spill_read_fallback",
+                                              [&](void*) { read_fallbacks++; });
         records_written = 0;
         run_update(11);
+        EXPECT_EQ(0, read_fallbacks.load());
+        SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::execute:spill_read_fallback");
         EXPECT_EQ(0, fallbacks.load());
         EXPECT_GT(records_written.load(), baseline_records);
         record_limit = 1;
@@ -7948,6 +7955,43 @@ protected:
 // file's reader for such a segment.
 TEST_F(LakeColumnModeFlatJsonConfigTest, compaction_keeps_json_values_of_delta_column_groups) {
     ASSERT_NO_FATAL_FAILURE(column_update_then_compaction([](int key) { return key % 2 == 0; }, false));
+}
+
+// The same update applied through the spill: a nullable JSON column, written flat in the update file,
+// goes through the spill's serialize and deserialize and must read back the same documents.
+TEST_F(LakeColumnModeFlatJsonConfigTest, column_update_through_spill_keeps_json_values) {
+    const std::string spill_dir = std::string(kTestDirectory) + "/pcu_spill";
+    ASSERT_OK(fs::create_directories(spill_dir));
+    ASSIGN_OR_ABORT(auto spill_fs, FileSystemFactory::CreateSharedFromString(spill_dir));
+    auto spill_disk = std::make_shared<spill::Dir>(spill_dir, spill_fs, std::numeric_limits<int64_t>::max());
+    spill::DirManager spill_dir_mgr(std::vector<spill::DirPtr>{spill_disk});
+    auto* old_spill_dir_mgr = StorageEnv::GetInstance()->spill_dir_mgr();
+    StorageEnv::GetInstance()->set_spill_dir_mgr(&spill_dir_mgr);
+    DeferOp restore_dir([&]() { StorageEnv::GetInstance()->set_spill_dir_mgr(old_spill_dir_mgr); });
+    ConfigResetGuard<int32_t> threshold_guard(&config::lake_pk_column_mode_spill_min_source_segments, 1);
+    // Flush on every chunk of a few rows, so the rows of the update file are spread over many records.
+    ConfigResetGuard<int64_t> buffer_guard(&config::lake_pk_column_mode_spill_buffer_bytes, 1);
+    ConfigResetGuard<int32_t> chunk_size_guard(&config::pk_vector_chunk_size, 16);
+
+    std::atomic<int> upt_reads{0};
+    std::atomic<int> fallbacks{0};
+    SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:upt_read",
+                                          [&](void*) { upt_reads++; });
+    SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::execute:spill_fallback",
+                                          [&](void*) { fallbacks++; });
+    SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::execute:spill_read_fallback",
+                                          [&](void*) { fallbacks++; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp sync_point_guard([]() {
+        SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:upt_read");
+        SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::execute:spill_fallback");
+        SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::execute:spill_read_fallback");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    ASSERT_NO_FATAL_FAILURE(column_update_then_compaction([](int key) { return key % 2 == 0; }, false));
+    EXPECT_GT(upt_reads.load(), 0);
+    EXPECT_EQ(0, fallbacks.load());
+    EXPECT_EQ(0, spill_disk->get_current_size());
 }
 
 // The same through a vertical compaction, which reads the JSON column in a column group of its own.
