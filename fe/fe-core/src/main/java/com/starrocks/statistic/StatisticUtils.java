@@ -521,7 +521,7 @@ public class StatisticUtils {
 
     static String toStoredColumnName(String columnName, int maxBytes) {
         // The size limit only applies to PRIMARY_KEYS tables. column_statistics and histogram_statistics are
-        // PRIMARY_KEYS in shared-nothing and UNIQUE_KEYS in shared-data
+        // PRIMARY_KEYS in shared-nothing and UNIQUE_KEYS in shared-data.
         if (RunMode.isSharedDataMode()) {
             return columnName;
         }

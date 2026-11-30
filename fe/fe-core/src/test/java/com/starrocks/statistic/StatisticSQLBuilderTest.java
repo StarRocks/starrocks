@@ -290,7 +290,7 @@ class StatisticSQLBuilderTest {
 
     // A column whose name equals the stored hash of another column must not pick up that column's row.
     @Test
-    void restoreColumnNamesNoCollision() {
+    void restoreColumnNamesSameHashNoCollision() {
         String longName = "c".repeat(StatisticUtils.COLUMN_NAME_PK_MAX_BYTES + 1);
         String hash = StatisticUtils.toStoredColumnName(longName);
         TStatisticData longRow = row(StatisticUtils.toStoredColumnName(longName));
