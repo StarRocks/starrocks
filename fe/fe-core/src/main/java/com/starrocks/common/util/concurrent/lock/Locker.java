@@ -208,10 +208,27 @@ public class Locker {
     }
 
     /**
+<<<<<<< HEAD
      * Before the new version of LockManager is fully enabled, it is used to be compatible with the original db lock logic.
+=======
+     * Convert a (timeout, unit) pair into the millisecond timeout {@link LockManager#lock} expects.
+     * A positive timeout never rounds down to 0, which {@link LockManager} reads as "wait forever";
+     * 0 and negative values are passed through unchanged so their existing meaning is kept.
+     */
+    private static long toLockTimeoutMs(long timeout, TimeUnit unit) {
+        if (timeout <= 0) {
+            return timeout;
+        }
+        return Math.max(1L, unit.toMillis(timeout));
+    }
+
+    /**
+     * Try to acquire the database lock of the given type through {@link LockManager} within the timeout.
+>>>>>>> 895ab77 ([BugFix] Honor the TimeUnit in Locker try-lock methods (#84970))
      */
     @Deprecated
     public boolean tryLockDatabase(Long dbId, LockType lockType, long timeout, TimeUnit unit) {
+<<<<<<< HEAD
         if (Config.lock_manager_enabled) {
             Preconditions.checkState(dbId != null);
             try {
@@ -245,6 +262,16 @@ public class Locker {
                 Thread.currentThread().interrupt();
             }
             return acquired;
+=======
+        Preconditions.checkState(dbId != null);
+        try {
+            lock(dbId, lockType, toLockTimeoutMs(timeout, unit));
+            return true;
+        } catch (LockTimeoutException e) {
+            return false;
+        } catch (LockException e) {
+            throw ErrorReportException.report(ErrorCode.ERR_LOCK_ERROR, e.getMessage());
+>>>>>>> 895ab77 ([BugFix] Honor the TimeUnit in Locker try-lock methods (#84970))
         }
     }
 
@@ -377,13 +404,14 @@ public class Locker {
         boolean dbLockHeld = false;
         List<Long> ridLockedList = new ArrayList<>();
         boolean success = false;
+        long timeoutMs = toLockTimeoutMs(timeout, unit);
         try {
-            this.lock(dbId, intentionType, timeout);
+            this.lock(dbId, intentionType, timeoutMs);
             dbLockHeld = true;
 
             Collections.sort(tableListClone);
             for (Long rid : tableListClone) {
-                this.lock(rid, lockType, timeout);
+                this.lock(rid, lockType, timeoutMs);
                 ridLockedList.add(rid);
             }
             success = true;
