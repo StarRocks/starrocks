@@ -446,7 +446,7 @@ public class PushDownAggregateRewriter extends OptExpressionVisitor<OptExpressio
         Map<ColumnRefOperator, CallOperator> aggregations = Maps.newHashMap(context.aggregations);
         // reuse a count(*) the query already pushes, or count the rows alongside
         ColumnRefOperator rowCount = context.aggregations.entrySet().stream()
-                .filter(e -> PushDownAggregateUtils.isCountAgg(e.getValue()) && e.getValue().getArguments().isEmpty())
+                .filter(e -> isCountAgg(e.getValue()) && e.getValue().getArguments().isEmpty())
                 .map(Map.Entry::getKey).findFirst().orElse(null);
         if (rowCount == null) {
             CallOperator countRows = SubqueryUtils.createCountRowsOperator();
@@ -460,6 +460,10 @@ public class PushDownAggregateRewriter extends OptExpressionVisitor<OptExpressio
         Map<ColumnRefOperator, ScalarOperator> outputs = Maps.newHashMap();
         context.aggregations.keySet().forEach(c -> outputs.put(c, c));
         return OptExpression.create(new LogicalProjectOperator(outputs), OptExpression.create(aggregate, input));
+    }
+
+    private static boolean isCountAgg(CallOperator call) {
+        return !call.isDistinct() && FunctionSet.COUNT.equalsIgnoreCase(call.getFnName());
     }
 
     @Override
