@@ -104,29 +104,9 @@ public:
             RETURN_IF_ERROR(
                     _opts.file->read_at_fully(offset_index_offset, offset_index_data.data(), offset_index_length));
 
-<<<<<<< HEAD
             RETURN_IF_ERROR(deserialize_thrift_msg(offset_index_data.data(), &offset_index_length,
-                                                   TProtocolType::COMPACT, &_offset_index_ctx->offset_index));
-=======
-            // PME encrypts the offset index as its own module, so on an encrypted file these bytes
-            // are ciphertext and have to be decrypted under that module's AAD before the thrift
-            // parser sees them.
-            if (_opts.file_meta_data != nullptr && _opts.file_meta_data->is_encrypted()) {
-                std::string plaintext;
-                RETURN_IF_ERROR(
-                        decrypt_metadata_module(*_opts.file_meta_data, _opts.parquet_encryption_info,
-                                                kPmeModuleOffsetIndex, _opts.row_group_ordinal,
-                                                static_cast<int16_t>(get_column_parquet_field()->physical_column_index),
-                                                offset_index_data.data(), offset_index_length, &plaintext));
-                auto plaintext_len = static_cast<uint32_t>(plaintext.size());
-                RETURN_IF_ERROR(deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(plaintext.data()),
-                                                       &plaintext_len, TProtocolType::COMPACT, &ctx->offset_index));
-            } else {
-                RETURN_IF_ERROR(deserialize_thrift_msg(offset_index_data.data(), &offset_index_length,
-                                                       TProtocolType::COMPACT, &ctx->offset_index));
-            }
+                                                   TProtocolType::COMPACT, &ctx->offset_index));
             _offset_index_ctx = std::move(ctx);
->>>>>>> fc61cde ([BugFix] Do not cache a Parquet offset index whose read failed (#84830))
         }
         return &_offset_index_ctx->offset_index;
     }
@@ -168,21 +148,14 @@ protected:
 
     const tparquet::ColumnChunk* _chunk_metadata = nullptr;
     std::unique_ptr<ColumnOffsetIndexCtx> _offset_index_ctx;
-<<<<<<< HEAD
-    // Original destination column saved when a temporary column is swapped in during read_range();
-    // restored by _restore_tmp_column()/fill_dst_column() once the temporary column is consumed.
-    ColumnPtr _ori_column = nullptr;
-=======
     // Set when the OffsetIndex disagrees with the ColumnIndex on the page count. Either may be the broken
     // one, so the OffsetIndex is not trusted for indexed reading either: StoredColumnReaderWithIndex stops
     // after the pages it lists, and a truncated index would drop the remaining pages.
     bool _offset_index_unusable = false;
 
-    // LOGICAL column saved when a PHYSICAL column is swapped into the slot
-    // during read_range().  Restored by _restore_physical_column() or at
-    // the end of a successful fill_dst_column().
-    ColumnPtr _logical_dst = nullptr;
->>>>>>> fc61cde ([BugFix] Do not cache a Parquet offset index whose read failed (#84830))
+    // Original destination column saved when a temporary column is swapped in during read_range();
+    // restored by _restore_tmp_column()/fill_dst_column() once the temporary column is consumed.
+    ColumnPtr _ori_column = nullptr;
 };
 
 class ScalarColumnReader final : public RawColumnReader {
