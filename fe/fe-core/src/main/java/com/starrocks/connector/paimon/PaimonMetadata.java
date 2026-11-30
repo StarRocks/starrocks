@@ -1083,10 +1083,13 @@ public class PaimonMetadata implements ConnectorMetadata {
                                                       PaimonScanRangeParams params, long snapshotId,
                                                       ConnectContext caller) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonGlobalIndex.Evaluate")) {
-            PaimonAnnQuery annQuery = params.getPredicate() == null ? params.getAnnQuery() : null;
-            PaimonGlobalIndexRequest request = annQuery == null
-                    ? PaimonGlobalIndexPlanner.request(fileStore, snapshotId, params.getPredicate(), params.getColumnNames())
-                    : PaimonGlobalIndexPlanner.annRequest(fileStore, snapshotId, annQuery);
+            PaimonAnnQuery annQuery = params.getAnnQuery();
+            PaimonGlobalIndexRequest request = annQuery == null ? null
+                    : PaimonGlobalIndexPlanner.annRequest(
+                            fileStore, snapshotId, annQuery, params.getPredicate(), params.getColumnNames());
+            if (request == null) {
+                request = PaimonGlobalIndexPlanner.request(fileStore, snapshotId, params.getPredicate(), params.getColumnNames());
+            }
             if (request == null) {
                 return null;
             }
