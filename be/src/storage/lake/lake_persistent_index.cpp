@@ -180,14 +180,11 @@ bool LakePersistentIndex::is_memtable_full() const {
     return mem_size_exceed || mem_tracker_exceed;
 }
 
-bool LakePersistentIndex::too_many_rebuild_files() const {
-    return config::cloud_native_pk_index_rebuild_files_threshold > 0 &&
-           _need_rebuild_file_cnt >= config::cloud_native_pk_index_rebuild_files_threshold;
-}
-
-bool LakePersistentIndex::too_many_rebuild_rows() const {
-    return config::cloud_native_pk_index_rebuild_rows_threshold > 0 &&
-           _need_rebuild_row_cnt >= config::cloud_native_pk_index_rebuild_rows_threshold;
+bool LakePersistentIndex::too_many_rebuild(size_t file_cnt, int64_t row_cnt) {
+    return (config::cloud_native_pk_index_rebuild_files_threshold > 0 &&
+            file_cnt >= config::cloud_native_pk_index_rebuild_files_threshold) ||
+           (config::cloud_native_pk_index_rebuild_rows_threshold > 0 &&
+            row_cnt >= config::cloud_native_pk_index_rebuild_rows_threshold);
 }
 
 Status LakePersistentIndex::merge_sstable_into_fileset(std::unique_ptr<PersistentIndexSstable>& sstable) {
@@ -272,6 +269,20 @@ Status LakePersistentIndex::ingest_sst(const FileMetaPB& sst_meta, const Persist
 Status LakePersistentIndex::sync_flush_all_memtables(int64_t wait_timeout_us) {
     TRACE_COUNTER_SCOPE_LATENCY_US("sync_flush_all_memtables_us");
     // 1. flush inactive memtables
+    RETURN_IF_ERROR(_wait_inactive_flushes(wait_timeout_us));
+    // 2. flush current memtable
+    if (_memtable && !_memtable->empty()) {
+        RETURN_IF_ERROR(_memtable->flush());
+        auto sstable = _memtable->release_sstable();
+        DCHECK(sstable != nullptr);
+        RETURN_IF_ERROR(merge_sstable_into_fileset(sstable));
+        const uint64_t next_max_rss_rowid = _memtable->max_rss_rowid();
+        _memtable = std::make_shared<PersistentIndexMemtable>(_tablet_mgr, _tablet_id, next_max_rss_rowid);
+    }
+    return Status::OK();
+}
+
+Status LakePersistentIndex::_wait_inactive_flushes(int64_t wait_timeout_us) {
     for (auto& memtable : _inactive_memtables) {
         int64_t start_us = butil::gettimeofday_us();
         bool wait_success = false;
@@ -292,18 +303,25 @@ Status LakePersistentIndex::sync_flush_all_memtables(int64_t wait_timeout_us) {
         }
     }
     _inactive_memtables.clear();
-    // 2. flush current memtable
-    if (_memtable && !_memtable->empty()) {
-        RETURN_IF_ERROR(_memtable->flush());
-        auto sstable = _memtable->release_sstable();
-        DCHECK(sstable != nullptr);
+    return Status::OK();
+}
+
+Status LakePersistentIndex::_merge_finished_flushes() {
+    // Oldest first, and stop at the first one still flushing: filesets must stay ordered by
+    // max_rss_rowid, so a newer sstable may not overtake an older one that is not done yet.
+    int finish_point = -1;
+    for (int i = 0; i < _inactive_memtables.size(); i++) {
+        RETURN_IF_ERROR(_inactive_memtables[i]->flush_status());
+        auto sstable = _inactive_memtables[i]->release_sstable();
+        if (sstable == nullptr) {
+            break;
+        }
         RETURN_IF_ERROR(merge_sstable_into_fileset(sstable));
-        const uint64_t next_max_rss_rowid = _memtable->max_rss_rowid();
-        _memtable = std::make_shared<PersistentIndexMemtable>(_tablet_mgr, _tablet_id, next_max_rss_rowid);
+        finish_point = i;
     }
-    // Reset rebuild file/row count, avoid useless flush.
-    _need_rebuild_file_cnt = 0;
-    _need_rebuild_row_cnt = 0;
+    if (finish_point >= 0) {
+        _inactive_memtables.erase(_inactive_memtables.begin(), _inactive_memtables.begin() + finish_point + 1);
+    }
     return Status::OK();
 }
 
@@ -328,24 +346,9 @@ Status LakePersistentIndex::flush_memtable(bool force) {
     if (!_memtable->empty() && (force || is_memtable_full())) {
         TRACE_COUNTER_INCREMENT("flush_times", 1);
         TRACE_COUNTER_SCOPE_LATENCY_US("flush_memtable_us");
-        // 1. check whether previous flush task finish.
-        int finish_point = -1;
-        for (int i = 0; i < _inactive_memtables.size(); i++) {
-            RETURN_IF_ERROR(_inactive_memtables[i]->flush_status());
-            auto sstable = _inactive_memtables[i]->release_sstable();
-            if (sstable != nullptr) {
-                // try to merge to a existing fileset
-                RETURN_IF_ERROR(merge_sstable_into_fileset(sstable));
-                finish_point = i;
-            } else {
-                break;
-            }
-        }
-        // 2. remove finished memtables
-        if (finish_point >= 0) {
-            _inactive_memtables.erase(_inactive_memtables.begin(), _inactive_memtables.begin() + finish_point + 1);
-        }
-        // 3. flush current memtable
+        // 1. merge the previous flushes that have finished.
+        RETURN_IF_ERROR(_merge_finished_flushes());
+        // 2. flush current memtable
         bool flush_async = false;
         if (_inactive_memtables.size() + 1 < config::pk_index_memtable_max_count) {
             if (ExecEnv::GetInstance()->pk_index_memtable_flush_thread_pool()->submit(_memtable).ok()) {
@@ -366,9 +369,6 @@ Status LakePersistentIndex::flush_memtable(bool force) {
         }
         const uint64_t next_max_rss_rowid = _memtable->max_rss_rowid();
         _memtable = std::make_shared<PersistentIndexMemtable>(_tablet_mgr, _tablet_id, next_max_rss_rowid);
-        // Reset rebuild file/row count, avoid useless flush.
-        _need_rebuild_file_cnt = 0;
-        _need_rebuild_row_cnt = 0;
     }
     return Status::OK();
 }
@@ -1097,13 +1097,7 @@ void LakePersistentIndex::assign_generation_versions(PersistentIndexSstableMetaP
     }
 }
 
-Status LakePersistentIndex::commit(MetaFileBuilder* builder, int64_t generation_version) {
-    if ((too_many_rebuild_files() || too_many_rebuild_rows()) && !_memtable->empty()) {
-        // If we have too many files or rows need to be rebuilt,
-        // we need to do flush to reduce index rebuild cost later.
-        RETURN_IF_ERROR(flush_memtable(true));
-    }
-    PersistentIndexSstableMetaPB sstable_meta;
+Status LakePersistentIndex::_dump_sstable_meta(PersistentIndexSstableMetaPB* sstable_meta) const {
     int64_t last_max_rss_rowid = 0;
     for (auto& sstable_fileset : _sstable_filesets) {
         PersistentIndexSstableMetaPB new_sstable_meta;
@@ -1116,9 +1110,39 @@ Status LakePersistentIndex::commit(MetaFileBuilder* builder, int64_t generation_
                                     last_max_rss_rowid, max_rss_rowid));
             }
             last_max_rss_rowid = max_rss_rowid;
-            auto* new_sstable_pb = sstable_meta.add_sstables();
+            auto* new_sstable_pb = sstable_meta->add_sstables();
             new_sstable_pb->CopyFrom(sstable_pb);
         }
+    }
+    return Status::OK();
+}
+
+Status LakePersistentIndex::commit(MetaFileBuilder* builder, int64_t generation_version, bool wait_inflight_flushes) {
+    // Only the sstables in _sstable_filesets reach the metadata. An async flush parks its sstable on
+    // _inactive_memtables until the next flush_memtable(), which a tablet written a few rows at a time
+    // may never call again: once the index leaves the cache, that sstable is lost and the next load
+    // rebuilds the same rows -- and flushes them asynchronously again. So:
+    //  1. take every flush that has finished, without waiting;
+    //  2. when the caller asks (its load rebuilt rows from segments), wait for the flushes still
+    //     running, so what the rebuild flushed is persisted rather than rebuilt again by the next load;
+    //  3. if what a reload would rebuild is still too much, flush the memtable synchronously.
+    RETURN_IF_ERROR(_merge_finished_flushes());
+    const int64_t wait_timeout_us = config::pk_index_memtable_max_wait_flush_timeout_ms * 1000;
+    if (wait_inflight_flushes && !_inactive_memtables.empty()) {
+        TRACE_COUNTER_INCREMENT("commit_wait_rebuild_flush_times", 1);
+        RETURN_IF_ERROR(_wait_inactive_flushes(wait_timeout_us));
+    }
+    PersistentIndexSstableMetaPB sstable_meta;
+    RETURN_IF_ERROR(_dump_sstable_meta(&sstable_meta));
+    // What a reload right after this commit would rebuild: the rows that no sstable in the metadata
+    // covers, counted afresh rather than carried over from the load, which any flush in between would
+    // have made stale.
+    auto [file_cnt, row_cnt] = need_rebuild_counts(*builder->tablet_meta(), sstable_meta);
+    const bool has_pending_memtable = !_inactive_memtables.empty() || !_memtable->empty();
+    if (has_pending_memtable && too_many_rebuild(file_cnt, row_cnt)) {
+        RETURN_IF_ERROR(sync_flush_all_memtables(wait_timeout_us));
+        sstable_meta.Clear();
+        RETURN_IF_ERROR(_dump_sstable_meta(&sstable_meta));
     }
     // generation_version == 0 means "use this publish's version"; a non-zero override is passed by
     // the reshard flush (see UpdateManager::flush_pk_memtable). The builder still holds the
@@ -1129,9 +1153,6 @@ Status LakePersistentIndex::commit(MetaFileBuilder* builder, int64_t generation_
     }
     assign_generation_versions(&sstable_meta, builder->tablet_meta()->sstable_meta(), generation_version);
     builder->finalize_sstable_meta(sstable_meta);
-    auto [file_cnt, row_cnt] = need_rebuild_counts(*builder->tablet_meta(), sstable_meta);
-    _need_rebuild_file_cnt = file_cnt;
-    _need_rebuild_row_cnt = row_cnt;
     return Status::OK();
 }
 
@@ -1735,7 +1756,7 @@ void scan_one_rebuild_unit(const RebuildScanUnit& unit, const RebuildScanContext
 } // namespace
 
 Status LakePersistentIndex::load_from_lake_tablet(TabletManager* tablet_mgr, const TabletMetadataPtr& metadata,
-                                                  int64_t base_version, const MetaFileBuilder* builder) {
+                                                  int64_t base_version, const MetaFileBuilder* builder, bool* rebuilt) {
     TRACE_COUNTER_SCOPE_LATENCY_US("pindex_load_from_lake_tablet_us");
     // 1. create and set key column schema
     std::shared_ptr<TabletSchema> tablet_schema = std::make_shared<TabletSchema>(metadata->schema());
@@ -1746,8 +1767,9 @@ Status LakePersistentIndex::load_from_lake_tablet(TabletManager* tablet_mgr, con
     auto pkey_schema = ChunkHelper::convert_schema(tablet_schema, pk_columns);
 
     auto [file_cnt, row_cnt] = need_rebuild_counts(*metadata, metadata->sstable_meta());
-    _need_rebuild_file_cnt = file_cnt;
-    _need_rebuild_row_cnt = row_cnt;
+    if (rebuilt != nullptr) {
+        *rebuilt = file_cnt > 0 || row_cnt > 0;
+    }
     ASSIGN_OR_RETURN(auto pk_encoding_type, tablet_schema->primary_key_encoding_type_or_error());
 
     // Init PersistentIndex
