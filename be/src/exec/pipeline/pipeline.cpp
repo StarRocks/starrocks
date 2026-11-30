@@ -48,6 +48,7 @@ void Pipeline::count_down_driver(RuntimeState* state) {
 }
 
 void Pipeline::clear_drivers() {
+    _drivers_prepared.store(false, std::memory_order_release);
     _drivers.clear();
 }
 
@@ -124,7 +125,6 @@ void Pipeline::setup_pipeline_profile(RuntimeState* runtime_state) {
 void Pipeline::setup_drivers_profile(const DriverPtr& driver) {
     runtime_profile()->add_info_string("IsGroupExecution",
                                        _execution_group->is_colocate_exec_group() ? "true" : "false");
-    runtime_profile()->add_child(driver->runtime_profile(), true, nullptr);
     auto* dop_counter =
             ADD_COUNTER_SKIP_MERGE(runtime_profile(), "DegreeOfParallelism", TUnit::UNIT, TCounterMergeType::SKIP_ALL);
     COUNTER_SET(dop_counter, static_cast<int64_t>(source_operator_factory()->degree_of_parallelism()));
@@ -140,6 +140,7 @@ void Pipeline::setup_drivers_profile(const DriverPtr& driver) {
             });
         }
     }
+    runtime_profile()->add_child(driver->runtime_profile(), true, nullptr);
 }
 
 void Pipeline::count_down_epoch_finished_driver(RuntimeState* state) {

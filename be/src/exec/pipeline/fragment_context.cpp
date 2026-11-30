@@ -180,24 +180,7 @@ void FragmentContext::report_exec_state_if_necessary() {
         normalized_report_ns = last_report_ns + interval_ns;
     }
 
-<<<<<<< HEAD:be/src/exec/pipeline/fragment_context.cpp
-    // only report after prepare successfully
-    bool allPrepared = true;
-    iterate_pipeline([&allPrepared](const Pipeline* pipeline) {
-        if (!allPrepared) return;
-        for (const auto& driver : pipeline->drivers()) {
-            if (!driver->local_prepare_is_done()) {
-                allPrepared = false;
-                break;
-            }
-        }
-    });
-
-    if (allPrepared && _last_report_exec_state_ns.compare_exchange_strong(last_report_ns, normalized_report_ns)) {
-=======
-    if (_fragment_runtime_state._last_report_exec_state_ns.compare_exchange_strong(last_report_ns,
-                                                                                   normalized_report_ns)) {
->>>>>>> 6e947cd ([BugFix] Publish pipeline drivers after prepare to fix profile report SIGSEGV (#84680)):be/src/exec/runtime/fragment_context.cpp
+    if (_last_report_exec_state_ns.compare_exchange_strong(last_report_ns, normalized_report_ns)) {
         iterate_pipeline([](const Pipeline* pipeline) {
             if (!pipeline->is_drivers_prepared()) {
                 return;
@@ -473,20 +456,6 @@ Status FragmentContext::iterate_pipeline(const std::function<Status(Pipeline*)>&
     return Status::OK();
 }
 
-<<<<<<< HEAD:be/src/exec/pipeline/fragment_context.cpp
-=======
-void FragmentContext::iterate_drivers(const std::function<void(const DriverPtr&)>& call) {
-    iterate_pipeline([&](const Pipeline* pipeline) {
-        if (!pipeline->is_drivers_prepared()) {
-            return;
-        }
-        for (const auto& driver : pipeline->drivers()) {
-            call(driver);
-        }
-    });
-}
-
->>>>>>> 6e947cd ([BugFix] Publish pipeline drivers after prepare to fix profile report SIGSEGV (#84680)):be/src/exec/runtime/fragment_context.cpp
 Status FragmentContext::prepare_active_drivers() {
     auto* profile = runtime_state()->runtime_profile();
     auto* prepare_driver_timer =
@@ -518,33 +487,6 @@ Status FragmentContext::prepare_active_drivers() {
         for (auto& group : _execution_groups) {
             RETURN_IF_ERROR(group->prepare_active_drivers_sequentially(_runtime_state.get()));
         }
-<<<<<<< HEAD:be/src/exec/pipeline/fragment_context.cpp
-        RETURN_IF_ERROR(submit_all_timer());
-        return Status::OK();
-    }
-
-    // prepare pipeline-driver parallelly
-    // only do prepare operation that is thread safe in prepare_operators_local_state
-    // Use shared_ptr to manage sync context lifecycle to avoid use-after-free
-    auto sync_ctx = std::make_shared<DriverPrepareSyncContext>();
-    sync_ctx->pending_tasks = total_active_driver_size;
-
-    for (auto& group : _execution_groups) {
-        group->prepare_active_drivers_parallel(runtime_state(), sync_ctx);
-    }
-
-    // wait for all the tasks finished
-    {
-        std::unique_lock<std::mutex> lock(sync_ctx->mutex);
-        sync_ctx->cv.wait(lock, [&sync_ctx] { return sync_ctx->pending_tasks.load() == 0; });
-    }
-
-    Status* error = sync_ctx->first_error.load();
-    if (error != nullptr) {
-        Status ret = *error;
-        return ret;
-    }
-=======
     } else {
         // prepare pipeline-driver parallelly
         // only do prepare operation that is thread safe in prepare_operators_local_state
@@ -553,7 +495,7 @@ Status FragmentContext::prepare_active_drivers() {
         sync_ctx->pending_tasks = total_active_driver_size;
 
         for (auto& group : _execution_groups) {
-            group->prepare_active_drivers_parallel(_runtime_state, pipeline_prepare_pool, sync_ctx);
+            group->prepare_active_drivers_parallel(runtime_state(), sync_ctx);
         }
 
         // wait for all the tasks finished
@@ -574,7 +516,6 @@ Status FragmentContext::prepare_active_drivers() {
             pipeline->set_drivers_prepared(true);
         }
     });
->>>>>>> 6e947cd ([BugFix] Publish pipeline drivers after prepare to fix profile report SIGSEGV (#84680)):be/src/exec/runtime/fragment_context.cpp
 
     RETURN_IF_ERROR(submit_all_timer());
     return Status::OK();
