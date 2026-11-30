@@ -44,6 +44,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.DmlType;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ColumnDef;
@@ -499,8 +500,12 @@ public class StatisticUtils {
     // histogram_statistics PK is (table_id BIGINT, column_name VARCHAR): 128 - 8
     static final int HISTOGRAM_COLUMN_NAME_PK_MAX_BYTES = 120;
 
-    // The column_name stored in column_statistics: the raw name, or a deterministic, fixed-length
-    // (32 hex chars) hash if it exceeds the PK size limit
+    // Marks a stored column_name as a hash. Raw names with this prefix are hashed as well, so a stored
+    // name that starts with it is always a hash and can never be the raw name of another column.
+    static final String HASHED_COLUMN_NAME_PREFIX = "hash_";
+
+    // The column_name stored in column_statistics: the raw name, or HASHED_COLUMN_NAME_PREFIX plus a
+    // deterministic, fixed-length (32 hex chars) hash if it exceeds the PK size limit.
     public static String toStoredColumnName(String columnName) {
         return toStoredColumnName(columnName, COLUMN_NAME_PK_MAX_BYTES);
     }
@@ -515,10 +520,16 @@ public class StatisticUtils {
     }
 
     static String toStoredColumnName(String columnName, int maxBytes) {
-        if (columnName.getBytes(StandardCharsets.UTF_8).length <= maxBytes) {
+        // The size limit only applies to PRIMARY_KEYS tables. column_statistics and histogram_statistics are
+        // PRIMARY_KEYS in shared-nothing and UNIQUE_KEYS in shared-data
+        if (RunMode.isSharedDataMode()) {
             return columnName;
         }
-        return Hashing.murmur3_128().hashUnencodedChars(columnName).toString();
+        if (columnName.getBytes(StandardCharsets.UTF_8).length <= maxBytes
+                && !columnName.startsWith(HASHED_COLUMN_NAME_PREFIX)) {
+            return columnName;
+        }
+        return HASHED_COLUMN_NAME_PREFIX + Hashing.murmur3_128().hashUnencodedChars(columnName);
     }
 
     // Statistics rows come back with the stored column_name, which is a hash for long names. The statistics caches
