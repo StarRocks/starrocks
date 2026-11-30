@@ -25,6 +25,8 @@ import java.security.GeneralSecurityException;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
+import java.security.cert.CertificateExpiredException;
+import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.X509Certificate;
 import java.util.Base64;
 import java.util.List;
@@ -69,7 +71,13 @@ public final class ArrowFlightSqlTlsConfig {
             // Also checks that the key matches the certificate
             KeyStore keyStore = PemReader.loadKeyStore(new File(certFile), new File(keyFile), Optional.empty());
             SslUtils.validateCertificates(keyStore);
-            this.certPem = pem("CERTIFICATE", keyStore.getCertificateChain(KEY_ALIAS));
+            // SslUtils checks the certificate of the key. The rest of the chain is sent to the clients too, and they
+            // refuse the handshake if one of those certificates is not valid.
+            Certificate[] chain = keyStore.getCertificateChain(KEY_ALIAS);
+            for (int i = 1; i < chain.length; i++) {
+                checkValidity(chain[i]);
+            }
+            this.certPem = pem("CERTIFICATE", chain);
             this.keyPem = pem("PRIVATE KEY", keyStore.getKey(KEY_ALIAS, new char[0]).getEncoded());
         } catch (IOException | GeneralSecurityException e) {
             throw new IllegalArgumentException("Can't use arrow_flight_ssl_cert_file '" + certFile
@@ -145,6 +153,22 @@ public final class ArrowFlightSqlTlsConfig {
             throw new IllegalArgumentException(config + " '" + path + "' is not a readable file");
         }
         return path;
+    }
+
+    private static void checkValidity(Certificate certificate) throws CertificateException {
+        if (!(certificate instanceof X509Certificate)) {
+            return;
+        }
+        X509Certificate x509 = (X509Certificate) certificate;
+        try {
+            x509.checkValidity();
+        } catch (CertificateExpiredException e) {
+            throw new CertificateExpiredException(
+                    "Certificate " + x509.getSubjectX500Principal() + " of the chain is expired: " + e.getMessage());
+        } catch (CertificateNotYetValidException e) {
+            throw new CertificateNotYetValidException(
+                    "Certificate " + x509.getSubjectX500Principal() + " of the chain is not yet valid: " + e.getMessage());
+        }
     }
 
     private static byte[] pem(String type, Certificate[] certificates) throws CertificateException {

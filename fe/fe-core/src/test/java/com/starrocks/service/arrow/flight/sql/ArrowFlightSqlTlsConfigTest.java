@@ -149,6 +149,15 @@ public class ArrowFlightSqlTlsConfigTest {
                 () -> new ArrowFlightSqlTlsConfig(future.cert.toString(), future.key.toString(), "", false));
         assertTrue(e.getMessage().contains("certificate is not yet valid"), e.getMessage());
 
+        // a certificate that is valid, in a chain with a CA certificate that has expired: clients refuse the chain
+        ArrowFlightTestSupport.PemFiles expiredCa =
+                ArrowFlightTestSupport.generateCertificateWithCa(tempDir, "expired-ca", "-3d");
+        e = assertThrows(IllegalArgumentException.class,
+                () -> new ArrowFlightSqlTlsConfig(expiredCa.cert.toString(), expiredCa.key.toString(), "", false));
+        assertTrue(e.getMessage().contains("Certificate CN=test CA of the chain is expired"), e.getMessage());
+        ArrowFlightTestSupport.PemFiles validCa = ArrowFlightTestSupport.generateCertificateWithCa(tempDir, "ca", "-1d");
+        assertNotNull(new ArrowFlightSqlTlsConfig(validCa.cert.toString(), validCa.key.toString(), "", false));
+
         // a CA file without certificates, also when client certificates are not required: it is used to verify other FEs
         e = assertThrows(IllegalArgumentException.class,
                 () -> new ArrowFlightSqlTlsConfig(cert, key, key, false));

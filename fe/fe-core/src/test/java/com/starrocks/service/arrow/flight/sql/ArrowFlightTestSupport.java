@@ -40,6 +40,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.security.KeyStore;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
@@ -101,6 +103,46 @@ final class ArrowFlightTestSupport {
         Files.writeString(cert, pem("CERTIFICATE", store.getCertificate("flight").getEncoded()));
         Files.writeString(key, pem("PRIVATE KEY", store.getKey("flight", STORE_PASSWORD.toCharArray()).getEncoded()));
         return new PemFiles(cert, key);
+    }
+
+    /**
+     * Creates with keytool a CA whose certificate is valid for two days from caStartDate, a keytool -startdate value, and a
+     * certificate for localhost and 127.0.0.1 that the CA signs and that is valid now. Writes the certificate followed by
+     * the CA's, as the chain a server sends, and the key (PKCS#8) as PEM files.
+     */
+    static PemFiles generateCertificateWithCa(Path dir, String name, String caStartDate) throws Exception {
+        String keystore = dir.resolve(name + ".p12").toString();
+        String csr = dir.resolve(name + ".csr").toString();
+        Path signed = dir.resolve(name + ".signed.crt");
+        keytool("-genkeypair", "-alias", "ca", "-keyalg", "RSA", "-keysize", "2048", "-startdate", caStartDate,
+                "-validity", "2", "-dname", "CN=test CA", "-ext", "bc:c", "-storetype", "PKCS12", "-keystore", keystore,
+                "-storepass", STORE_PASSWORD);
+        keytool("-genkeypair", "-alias", "flight", "-keyalg", "RSA", "-keysize", "2048", "-dname", "CN=localhost",
+                "-storetype", "PKCS12", "-keystore", keystore, "-storepass", STORE_PASSWORD);
+        keytool("-certreq", "-alias", "flight", "-file", csr, "-keystore", keystore, "-storepass", STORE_PASSWORD);
+        keytool("-gencert", "-alias", "ca", "-infile", csr, "-outfile", signed.toString(), "-rfc", "-startdate", "-1d",
+                "-validity", "2", "-ext", "SAN=dns:localhost,ip:127.0.0.1", "-keystore", keystore,
+                "-storepass", STORE_PASSWORD);
+
+        KeyStore store = KeyStore.getInstance("PKCS12");
+        try (InputStream in = Files.newInputStream(Paths.get(keystore))) {
+            store.load(in, STORE_PASSWORD.toCharArray());
+        }
+        Path cert = dir.resolve(name + ".crt");
+        Path key = dir.resolve(name + ".key");
+        Files.writeString(cert, Files.readString(signed, StandardCharsets.US_ASCII).trim() + "\n"
+                + pem("CERTIFICATE", store.getCertificate("ca").getEncoded()));
+        Files.writeString(key, pem("PRIVATE KEY", store.getKey("flight", STORE_PASSWORD.toCharArray()).getEncoded()));
+        return new PemFiles(cert, key);
+    }
+
+    private static void keytool(String... args) throws Exception {
+        List<String> command = new ArrayList<>();
+        command.add(Paths.get(System.getProperty("java.home"), "bin", "keytool").toString());
+        command.addAll(Arrays.asList(args));
+        Process process = new ProcessBuilder(command).redirectErrorStream(true).start();
+        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(0, process.waitFor(), "keytool failed: " + output);
     }
 
     /** Writes the RSA key of pem in PKCS#1 ("BEGIN RSA PRIVATE KEY"), the format of {@code openssl genrsa} before 3.0 */
