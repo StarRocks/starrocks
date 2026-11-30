@@ -271,7 +271,6 @@ absl::StatusOr<std::shared_ptr<fslib::FileSystem>> StarOSWorker::get_shard_files
     }
 
     ShardInfo shard_info;
-    std::shared_ptr<std::string> stale_key;
     // unique lock, the key is changed only under it
     const bool still_owned = _shards.modify_if(id, [&](ShardInfoDetails& details) {
         // could be possibly created by another caller since the lookup above
@@ -279,13 +278,12 @@ absl::StatusOr<std::shared_ptr<fslib::FileSystem>> StarOSWorker::get_shard_files
         if (fs != nullptr) {
             return;
         }
-        // Cache miss: clear the fs_cache_key to ensure a new shared_ptr will be created
-        stale_key = std::move(details.fs_cache_key);
+        // Cache miss: reset the fs_cache_key to ensure a new shared_ptr will be created.
+        // Reset under the lock: releasing the last holder erases the cache entry of its key, which must
+        // happen before another caller can install a new key for the same entry.
+        details.fs_cache_key.reset();
         shard_info = details.shard_info;
     });
-    // Released after the lock: dropping the last holder erases its `_fs_cache` entry, see `insert_fs_cache`,
-    // and lookups in this submap must not wait for it.
-    stale_key.reset();
     if (!still_owned) {
         // removed since the lookup above, try best to build the filesystem with remote rpc call
         return build_filesystem_on_demand(id, conf);
@@ -306,8 +304,8 @@ absl::StatusOr<std::shared_ptr<fslib::FileSystem>> StarOSWorker::get_shard_files
         if (fs != nullptr) {
             return;
         }
-        // A replaced key goes out with `fs_or`, after the lock.
-        std::swap(details.fs_cache_key, fs_or->first);
+        // Replaced under the lock, like the reset above.
+        details.fs_cache_key = std::move(fs_or->first);
     });
     if (installed && fs != nullptr) {
         return fs;
