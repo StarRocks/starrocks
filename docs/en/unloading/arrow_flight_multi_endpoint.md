@@ -412,6 +412,16 @@ Advantages.)
   distribution, so query semantics and results are unchanged.
 - No wire-format or BE changes; the feature is purely in the FE planning and
   coordination layer plus the client's choice to read all endpoints.
+- Rolling upgrades: enable `enable_arrow_flight_multi_endpoint` only after all
+  FEs are upgraded. During a mixed-version window, if a query is forwarded from a
+  follower that lacks this change to an upgraded leader (or vice versa), the
+  older FE ignores the extra per-endpoint fields and the client can silently
+  receive only one of N shards and finish without an error. Keep the flag off
+  until the upgrade completes across all FEs.
+- Proxy mode: with `arrow_flight_proxy_enabled = true` (the default) every
+  endpoint's location is the FE, which proxies all shards - so the result still
+  funnels through one node and the fan-out gives little benefit. Direct per-node
+  fan-out requires the proxy disabled (see Deployment).
 
 ## Testing
 
