@@ -819,7 +819,6 @@ public class PartitionPruneTest extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
     public void testUnpaddedDatetimeLiteralPrunesRange() throws Exception {
         starRocksAssert.withTable("CREATE TABLE `t_unpadded_dt` (\n" +
                 "    `dt` datetime NOT NULL,\n" +
@@ -837,7 +836,9 @@ public class PartitionPruneTest extends PlanTestBase {
                 "select id from t_unpadded_dt where dt >= '2026-9-27 0:0:0' and dt < '2026-9-27 23:59:59'");
         assertContains(plan, "partitions=1/3");
         Assertions.assertFalse(plan.contains("CAST('2026-9-27 0:0:0' AS DATETIME)"), plan);
-=======
+    }
+
+    @Test
     public void testNanosecondDatetimeLiteralPrunesPartitions() throws Exception {
         for (String partitionExpr : new String[] {"RANGE(dt)", "date_trunc('hour', dt)"}) {
             String table = partitionExpr.startsWith("RANGE") ? "t_nano_range" : "t_nano_trunc";
@@ -862,7 +863,6 @@ public class PartitionPruneTest extends PlanTestBase {
             starRocksAssert.query("select id from " + table + " where dt < '2026-11-18 18:00:00.000000999'")
                     .explainContains("partitions=1/3");
         }
->>>>>>> 006aa7d8f6e... [BugFix] [RB-1828] Fold nanosecond DATETIME literals for partition pruning (#70650)
     }
 
     @Test
