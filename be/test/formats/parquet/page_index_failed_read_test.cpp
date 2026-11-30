@@ -19,16 +19,16 @@
 #include <string>
 #include <vector>
 
-#include "base/testutil/assert.h"
 #include "common/object_pool.h"
-#include "common/util/thrift_util.h"
 #include "formats/parquet/metadata.h"
 #include "formats/parquet/scalar_column_reader.h"
 #include "formats/parquet/stored_column_reader_with_index.h"
 #include "fs/fs.h"
 #include "io/string_input_stream.h"
-#include "storage_primitive/column_predicate_factory.h"
-#include "types/type_descriptor.h"
+#include "runtime/types.h"
+#include "storage/column_predicate.h"
+#include "testutil/assert.h"
+#include "util/thrift_util.h"
 
 namespace starrocks::parquet {
 namespace {

@@ -307,6 +307,7 @@ set(EXEC_FILES
         ./formats/parquet/parquet_pos_reader_test.cpp
         ./formats/parquet/iceberg_row_id_reader_test.cpp
         ./formats/parquet/page_index_test.cpp
+        ./formats/parquet/page_index_failed_read_test.cpp
         ./formats/parquet/dict_encoding_test.cpp
         ./formats/disk_range_test.cpp
         ./geo/geo_types_test.cpp

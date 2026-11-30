@@ -102,29 +102,9 @@ public:
             RETURN_IF_ERROR(
                     _opts.file->read_at_fully(offset_index_offset, offset_index_data.data(), offset_index_length));
 
-<<<<<<< HEAD
             RETURN_IF_ERROR(deserialize_thrift_msg(offset_index_data.data(), &offset_index_length,
-                                                   TProtocolType::COMPACT, &_offset_index_ctx->offset_index));
-=======
-            // PME encrypts the offset index as its own module, so on an encrypted file these bytes
-            // are ciphertext and have to be decrypted under that module's AAD before the thrift
-            // parser sees them.
-            if (_opts.file_meta_data != nullptr && _opts.file_meta_data->is_encrypted()) {
-                std::string plaintext;
-                RETURN_IF_ERROR(
-                        decrypt_metadata_module(*_opts.file_meta_data, _opts.parquet_encryption_info,
-                                                kPmeModuleOffsetIndex, _opts.row_group_ordinal,
-                                                static_cast<int16_t>(get_column_parquet_field()->physical_column_index),
-                                                offset_index_data.data(), offset_index_length, &plaintext));
-                auto plaintext_len = static_cast<uint32_t>(plaintext.size());
-                RETURN_IF_ERROR(deserialize_thrift_msg(reinterpret_cast<const uint8_t*>(plaintext.data()),
-                                                       &plaintext_len, TProtocolType::COMPACT, &ctx->offset_index));
-            } else {
-                RETURN_IF_ERROR(deserialize_thrift_msg(offset_index_data.data(), &offset_index_length,
-                                                       TProtocolType::COMPACT, &ctx->offset_index));
-            }
+                                                   TProtocolType::COMPACT, &ctx->offset_index));
             _offset_index_ctx = std::move(ctx);
->>>>>>> fc61cde ([BugFix] Do not cache a Parquet offset index whose read failed (#84830))
         }
         return &_offset_index_ctx->offset_index;
     }
