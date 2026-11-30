@@ -25,6 +25,7 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.util.concurrent.TimeUnit;
 
@@ -78,13 +79,25 @@ public class ArrowFlightSqlService {
                 .setMaxHeaderListSize(Config.arrow_flight_max_header_size);
         if (tls != null) {
             try {
-                tls.configure(serverBuilder);
+                useTls(serverBuilder, tls);
             } catch (IOException e) {
                 throw new IllegalStateException("Failed to set up TLS for the Arrow Flight SQL server [" + tls + "]", e);
             }
             LOG.info("[ARROW] Arrow Flight SQL server uses TLS [{}].", tls);
         }
         this.flightServer = serverBuilder.build();
+    }
+
+    /**
+     * Makes a server use TLS, and verify client certificates against the CA certificates if client authentication is
+     * required. The location of the server has to be a {@link Location#forGrpcTls} one.
+     */
+    static FlightServer.Builder useTls(FlightServer.Builder builder, ArrowFlightSqlTlsConfig tls) throws IOException {
+        builder.useTls(new ByteArrayInputStream(tls.getCertPem()), new ByteArrayInputStream(tls.getKeyPem()));
+        if (tls.isRequireClientAuth()) {
+            builder.useMTlsClientVerification(new ByteArrayInputStream(tls.getCaCertPem()));
+        }
+        return builder;
     }
 
     public void start() {

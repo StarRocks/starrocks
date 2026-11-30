@@ -14,17 +14,21 @@
 
 package com.starrocks.service.arrow.flight.sql;
 
+import com.starrocks.authentication.SslUtils;
 import com.starrocks.common.Config;
-import org.apache.arrow.flight.FlightClient;
-import org.apache.arrow.flight.FlightServer;
-import org.apache.arrow.flight.Location;
-import org.apache.arrow.memory.BufferAllocator;
+import io.airlift.security.pem.PemReader;
 
-import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
+import java.util.Base64;
+import java.util.List;
+import java.util.Optional;
 
 /**
  * TLS settings of the Arrow Flight SQL server of the FE, taken from the {@code arrow_flight_ssl_*} configs.
@@ -32,31 +36,46 @@ import java.nio.file.Files;
  * <p>They secure the FE's own server and the clients the FE opens to other FEs when it forwards requests.
  * The Arrow Flight server of a BE is not covered, so the connections from the FE to a BE stay plaintext.
  *
- * <p>The certificate, key and CA files are read once, when the settings are created. The server and every client to
+ * <p>The certificate, key and CA files are read and checked once, when the settings are created, so that a setting
+ * that can't work stops the FE from starting instead of failing the handshakes later. The server and every client to
  * another FE use what was read then, until the FE restarts, even if the files are replaced or removed in between.
  */
 public final class ArrowFlightSqlTlsConfig {
-    private static final String PKCS8_PEM_HEADER = "-----BEGIN PRIVATE KEY-----";
+    // The alias PemReader.loadKeyStore stores the key and its certificate chain under, with an empty password
+    private static final String KEY_ALIAS = "key";
 
-    // The paths, for messages and the log, and the contents of the files
+    // The paths, for messages and the log
     private final String certFile;
-    private final byte[] certPem;
     private final String keyFile;
-    private final byte[] keyPem;
     // null if arrow_flight_ssl_ca_cert_file is not set
     private final String caCertFile;
+    // What was read, as PEM: the certificate chain, the key in PKCS#8, which is the only format gRPC reads, and the CA
+    // certificates (null if there are none)
+    private final byte[] certPem;
+    private final byte[] keyPem;
     private final byte[] caCertPem;
     private final boolean requireClientAuth;
 
     /**
-     * @throws IllegalArgumentException if a required setting is missing or a file can't be read
+     * Reads the files and checks that they can be used: the key, unencrypted in PKCS#8 or PKCS#1, belongs to the
+     * certificate, the certificate is valid now, and the CA file holds certificates.
+     *
+     * @throws IllegalArgumentException if a required setting is missing, or a file can't be read or can't be used
      */
     public ArrowFlightSqlTlsConfig(String certFile, String keyFile, String caCertFile, boolean requireClientAuth) {
-        this.certFile = certFile;
-        this.certPem = readPem("arrow_flight_ssl_cert_file", certFile);
-        this.keyFile = keyFile;
-        this.keyPem = readPem("arrow_flight_ssl_key_file", keyFile);
-        checkPkcs8(keyFile, keyPem);
+        this.certFile = checkReadable("arrow_flight_ssl_cert_file", certFile);
+        this.keyFile = checkReadable("arrow_flight_ssl_key_file", keyFile);
+        try {
+            // Also checks that the key matches the certificate
+            KeyStore keyStore = PemReader.loadKeyStore(new File(certFile), new File(keyFile), Optional.empty());
+            SslUtils.validateCertificates(keyStore);
+            this.certPem = pem("CERTIFICATE", keyStore.getCertificateChain(KEY_ALIAS));
+            this.keyPem = pem("PRIVATE KEY", keyStore.getKey(KEY_ALIAS, new char[0]).getEncoded());
+        } catch (IOException | GeneralSecurityException e) {
+            throw new IllegalArgumentException("Can't use arrow_flight_ssl_cert_file '" + certFile
+                    + "' with arrow_flight_ssl_key_file '" + keyFile + "': " + e.getMessage(), e);
+        }
+
         if (caCertFile == null || caCertFile.isEmpty()) {
             if (requireClientAuth) {
                 throw new IllegalArgumentException(
@@ -65,15 +84,24 @@ public final class ArrowFlightSqlTlsConfig {
             this.caCertFile = null;
             this.caCertPem = null;
         } else {
-            this.caCertFile = caCertFile;
-            this.caCertPem = readPem("arrow_flight_ssl_ca_cert_file", caCertFile);
+            this.caCertFile = checkReadable("arrow_flight_ssl_ca_cert_file", caCertFile);
+            try {
+                List<X509Certificate> caCerts = PemReader.readCertificateChain(new File(caCertFile));
+                if (caCerts.isEmpty()) {
+                    throw new CertificateException("it holds no PEM certificate");
+                }
+                this.caCertPem = pem("CERTIFICATE", caCerts.toArray(new Certificate[0]));
+            } catch (IOException | GeneralSecurityException e) {
+                throw new IllegalArgumentException(
+                        "Can't use arrow_flight_ssl_ca_cert_file '" + caCertFile + "': " + e.getMessage(), e);
+            }
         }
         this.requireClientAuth = requireClientAuth;
     }
 
     /**
      * @return the settings of the {@code arrow_flight_ssl_*} configs, or null if {@code arrow_flight_ssl_enable} is false
-     * @throws IllegalArgumentException if TLS is enabled but the settings are incomplete or a file can't be read
+     * @throws IllegalArgumentException if TLS is enabled but the settings are incomplete or a file can't be used
      */
     public static ArrowFlightSqlTlsConfig fromConfig() {
         if (!Config.arrow_flight_ssl_enable) {
@@ -83,34 +111,23 @@ public final class ArrowFlightSqlTlsConfig {
                 Config.arrow_flight_ssl_ca_cert_file, Config.arrow_flight_ssl_require_client_auth);
     }
 
-    /**
-     * Makes the server use TLS, and verify client certificates against the CA certificates if client authentication is
-     * required. The location of the server has to be a {@link Location#forGrpcTls} one.
-     */
-    public FlightServer.Builder configure(FlightServer.Builder builder) throws IOException {
-        builder.useTls(new ByteArrayInputStream(certPem), new ByteArrayInputStream(keyPem));
-        if (requireClientAuth) {
-            builder.useMTlsClientVerification(new ByteArrayInputStream(caCertPem));
-        }
-        return builder;
+    /** The certificate chain of the server, PEM */
+    public byte[] getCertPem() {
+        return certPem;
     }
 
-    /**
-     * Opens a connection to the Arrow Flight SQL server of another FE. The server's certificate is verified against the
-     * CA certificates, or the default trust store of the JVM if there are none. If client authentication is required,
-     * this FE presents its own certificate.
-     */
-    public FlightClient newClient(BufferAllocator allocator, String host, int port) {
-        FlightClient.Builder builder = FlightClient.builder()
-                .allocator(allocator)
-                .location(Location.forGrpcTls(host, port));
-        if (caCertPem != null) {
-            builder.trustedCertificates(new ByteArrayInputStream(caCertPem));
-        }
-        if (requireClientAuth) {
-            builder.clientCertificate(new ByteArrayInputStream(certPem), new ByteArrayInputStream(keyPem));
-        }
-        return builder.build();
+    /** The private key of the certificate, PEM in PKCS#8 */
+    public byte[] getKeyPem() {
+        return keyPem;
+    }
+
+    /** The CA certificates to trust, PEM, or null if arrow_flight_ssl_ca_cert_file is not set */
+    public byte[] getCaCertPem() {
+        return caCertPem;
+    }
+
+    public boolean isRequireClientAuth() {
+        return requireClientAuth;
     }
 
     @Override
@@ -119,7 +136,7 @@ public final class ArrowFlightSqlTlsConfig {
                 + ", requireClientAuth=" + requireClientAuth;
     }
 
-    private static byte[] readPem(String config, String path) {
+    private static String checkReadable(String config, String path) {
         if (path == null || path.isEmpty()) {
             throw new IllegalArgumentException(config + " must be set when arrow_flight_ssl_enable is true");
         }
@@ -127,19 +144,20 @@ public final class ArrowFlightSqlTlsConfig {
         if (!file.isFile() || !file.canRead()) {
             throw new IllegalArgumentException(config + " '" + path + "' is not a readable file");
         }
-        try {
-            return Files.readAllBytes(file.toPath());
-        } catch (IOException e) {
-            throw new IllegalArgumentException("Can't read " + config + " '" + path + "': " + e.getMessage(), e);
-        }
+        return path;
     }
 
-    // The gRPC server only reads PKCS#8 keys, and complains about anything else with an error that doesn't say why.
-    private static void checkPkcs8(String keyFile, byte[] keyPem) {
-        if (!new String(keyPem, StandardCharsets.ISO_8859_1).contains(PKCS8_PEM_HEADER)) {
-            throw new IllegalArgumentException("arrow_flight_ssl_key_file '" + keyFile
-                    + "' is not an unencrypted PKCS#8 PEM private key (\"BEGIN PRIVATE KEY\"). Convert it with: "
-                    + "openssl pkcs8 -topk8 -nocrypt -in <key file> -out <pkcs8 key file>");
+    private static byte[] pem(String type, Certificate[] certificates) throws CertificateException {
+        StringBuilder pem = new StringBuilder();
+        for (Certificate certificate : certificates) {
+            pem.append(new String(pem(type, certificate.getEncoded()), StandardCharsets.US_ASCII));
         }
+        return pem.toString().getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static byte[] pem(String type, byte[] der) {
+        return ("-----BEGIN " + type + "-----\n"
+                + Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII)).encodeToString(der)
+                + "\n-----END " + type + "-----\n").getBytes(StandardCharsets.US_ASCII);
     }
 }

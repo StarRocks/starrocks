@@ -191,10 +191,10 @@ SET GLOBAL arrow_flight_proxy = 'your-proxy-hostname:Port';
 
 | 設定項目 | デフォルト | 説明 |
 | --- | --- | --- |
-| `arrow_flight_ssl_enable` | `false` | Arrow Flight SQL を TLS（`grpc+tls://`）で提供するかどうか。`true` の場合、`arrow_flight_ssl_cert_file` または `arrow_flight_ssl_key_file` が存在しない、または読み取れないと、FE は起動しません。 |
+| `arrow_flight_ssl_enable` | `false` | Arrow Flight SQL を TLS（`grpc+tls://`）で提供するかどうか。`true` の場合、`arrow_flight_ssl_cert_file` または `arrow_flight_ssl_key_file` が存在しない、読み取れない、秘密鍵が証明書と一致しない、または証明書の有効期限が切れているかまだ有効でないと、FE は起動しません。 |
 | `arrow_flight_ssl_cert_file` | 空 | サーバーの証明書（チェーン）を含む PEM ファイル。 |
-| `arrow_flight_ssl_key_file` | 空 | 証明書の秘密鍵を含む PEM ファイル。秘密鍵は暗号化されておらず、PKCS#8 形式（`-----BEGIN PRIVATE KEY-----`）である必要があります。`openssl pkcs8 -topk8 -nocrypt -in key.pem -out key.pkcs8.pem` で変換できます。 |
-| `arrow_flight_ssl_ca_cert_file` | 空 | 信頼する CA 証明書を含む PEM ファイル。FE は、リクエストの転送先の FE を検証するためにこれらを使用します。空の場合は、JVM のデフォルトのトラストストアが使用されます。 |
+| `arrow_flight_ssl_key_file` | 空 | 証明書の秘密鍵を含む PEM ファイル。秘密鍵は暗号化されておらず、PKCS#8（`-----BEGIN PRIVATE KEY-----`）または PKCS#1（`-----BEGIN RSA PRIVATE KEY-----`）形式である必要があります。 |
+| `arrow_flight_ssl_ca_cert_file` | 空 | 信頼する CA 証明書を含む PEM ファイル。FE は、リクエストの転送先の FE を検証するためにこれらを使用します。空の場合は、JVM のデフォルトのトラストストアが使用されます。ファイルに PEM 証明書が含まれていない場合、FE は起動しません。 |
 | `arrow_flight_ssl_require_client_auth` | `false` | クライアントに、`arrow_flight_ssl_ca_cert_file` 内のいずれかの CA によって署名された証明書の提示を要求するかどうか（相互 TLS）。`true` の場合は、`arrow_flight_ssl_ca_cert_file` を設定する必要があります。 |
 
 例:
@@ -210,7 +210,8 @@ arrow_flight_ssl_key_file = /path/to/server.key
 :::note
 
 - これらの項目は静的で、FE は起動時に証明書、秘密鍵、CA のファイルを読み込みます。変更を反映するには FE を再起動します。いずれかのファイルを置き換えた場合も同様です。
-- クラスターのすべての FE で同じ設定を使用する必要があります。FE が別の FE にリクエストを転送するときは、その FE が公開しているホスト名または IP アドレスを使用して TLS で接続するため、各 FE の証明書はそれに対して有効でなければなりません。`arrow_flight_ssl_require_client_auth` が `true` の場合、FE は他の FE に自身の証明書を提示するため、その証明書はクライアント認証にも有効である必要があります。
+- クラスターのすべての FE で同じ設定を使用する必要があるため、まとめて切り替えてください。一部の FE だけが TLS を使用していると、FE 間で転送されるリクエストは失敗します。
+- FE が別の FE にリクエストを転送するときは、その FE が公開しているホスト名または IP アドレス（通常は IP アドレス）を使用して TLS で接続するため、各 FE の証明書はそれに対して有効でなければなりません。クライアントもこのアドレスに接続します。プロキシが有効（デフォルト）で `arrow_flight_proxy` が設定されていない場合、FE がクエリに対して返す `FlightInfo` のエンドポイントはこのアドレスを指し、クライアントはそこから結果を取得します。クライアントがログインに使用する名前に対してのみ有効な証明書では、ログインはできますが、結果の取得に失敗します。`arrow_flight_ssl_require_client_auth` が `true` の場合、FE は他の FE に自身の証明書を提示するため、その証明書はクライアント認証にも有効である必要があります。
 - `arrow_flight_proxy` を設定する場合は、クライアントが TLS でプロキシに接続できるように `grpcs://` を前置してください。例: `grpcs://your-proxy-hostname:Port`
 - FE の Arrow Flight サーバーのみが対象です。FE から BE の Arrow Flight サーバーへの接続は平文のままで、プロキシが無効な場合のクライアントから BE への接続も同様です。
 
@@ -920,6 +921,8 @@ Result:
 1	Alice	
 2	Bob
 ```
+
+FE で TLS が有効な場合は、URL から `useEncryption=false` を削除し、`tlsRootCerts` でドライバーに CA 証明書を指定します（例: `jdbc:arrow-flight-sql://<fe_host>:9408?tlsRootCerts=/path/to/ca.crt`）。または、`trustStore`、`trustStorePassword`、`useSystemTrustStore=false` で Java のトラストストアを指定します。
 
 ### Java ADBC ドライバー
 

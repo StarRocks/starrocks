@@ -830,8 +830,8 @@ This topic introduces the following types of FE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: No
-- Description: Whether the Arrow Flight SQL server of the FE serves TLS (`grpc+tls://`). The FE also uses TLS when it forwards Arrow Flight SQL requests to other FEs. Requires `arrow_flight_ssl_cert_file` and `arrow_flight_ssl_key_file`: the FE does not start if they are missing or unreadable. The connection to the Arrow Flight server of a BE is not covered and stays plaintext. All FEs of a cluster must use the same setting. Changes require FE restart.
-- Introduced in: v4.2
+- Description: Whether the Arrow Flight SQL server of the FE serves TLS (`grpc+tls://`). The FE also uses TLS when it forwards Arrow Flight SQL requests to other FEs. Requires `arrow_flight_ssl_cert_file` and `arrow_flight_ssl_key_file`: the FE does not start if they are missing or unreadable, if the key doesn't belong to the certificate, or if the certificate has expired or is not valid yet. The connection to the Arrow Flight server of a BE is not covered and stays plaintext. All FEs of a cluster must use the same setting. Changes require FE restart.
+- Introduced in: -
 
 ### `arrow_flight_ssl_cert_file`
 
@@ -839,8 +839,8 @@ This topic introduces the following types of FE configurations:
 - Type: String
 - Unit: -
 - Is mutable: No
-- Description: PEM file with the certificate (chain) of the Arrow Flight SQL server. FEs reach each other by the host they advertise, so the certificate has to be valid for it. Changes require FE restart.
-- Introduced in: v4.2
+- Description: PEM file with the certificate (chain) of the Arrow Flight SQL server. Other FEs, and clients when they fetch query results, connect to the FE by the host it advertises (usually its IP address), so the certificate has to be valid for it. Changes require FE restart.
+- Introduced in: -
 
 ### `arrow_flight_ssl_key_file`
 
@@ -848,8 +848,8 @@ This topic introduces the following types of FE configurations:
 - Type: String
 - Unit: -
 - Is mutable: No
-- Description: PEM file with the private key of `arrow_flight_ssl_cert_file`, unencrypted and in PKCS#8 format (`-----BEGIN PRIVATE KEY-----`). Changes require FE restart.
-- Introduced in: v4.2
+- Description: PEM file with the private key of `arrow_flight_ssl_cert_file`, unencrypted, in PKCS#8 (`-----BEGIN PRIVATE KEY-----`) or PKCS#1 (`-----BEGIN RSA PRIVATE KEY-----`) format. Changes require FE restart.
+- Introduced in: -
 
 ### `arrow_flight_ssl_ca_cert_file`
 
@@ -857,8 +857,8 @@ This topic introduces the following types of FE configurations:
 - Type: String
 - Unit: -
 - Is mutable: No
-- Description: PEM file with the CA certificates to trust. An FE uses them to verify the FEs it connects to, and the server uses them to verify client certificates when `arrow_flight_ssl_require_client_auth` is `true`. If empty, the default trust store of the JVM is used to verify other FEs. Changes require FE restart.
-- Introduced in: v4.2
+- Description: PEM file with the CA certificates to trust. An FE uses them to verify the FEs it connects to, and the server uses them to verify client certificates when `arrow_flight_ssl_require_client_auth` is `true`. If empty, the default trust store of the JVM is used to verify other FEs. The FE does not start if the file holds no PEM certificate. Changes require FE restart.
+- Introduced in: -
 
 ### `arrow_flight_ssl_require_client_auth`
 
@@ -867,7 +867,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: Whether to require clients to present a certificate signed by one of the CAs in `arrow_flight_ssl_ca_cert_file` (mutual TLS). FEs present `arrow_flight_ssl_cert_file` as their own client certificate when they connect to other FEs, so it has to be valid for client authentication too. Changes require FE restart.
-- Introduced in: v4.2
+- Introduced in: -
 
 ### `brpc_idle_wait_max_time`
 

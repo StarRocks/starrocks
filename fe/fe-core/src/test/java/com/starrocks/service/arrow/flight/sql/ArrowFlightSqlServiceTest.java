@@ -163,7 +163,8 @@ public class ArrowFlightSqlServiceTest {
             assertTrue(service.running);
 
             // Over TLS the call reaches the application, which wants a login
-            try (FlightClient client = ArrowFlightSqlTlsConfig.fromConfig().newClient(allocator, "localhost", port)) {
+            try (FlightClient client = ArrowFlightSqlServiceImpl.newClient(allocator, "localhost", port,
+                    ArrowFlightSqlTlsConfig.fromConfig())) {
                 FlightRuntimeException e = assertThrows(FlightRuntimeException.class,
                         () -> client.listActions().forEach(action -> { }));
                 assertEquals(FlightStatusCode.UNAUTHENTICATED, e.status().code());

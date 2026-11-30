@@ -821,8 +821,8 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Boolean
 - 単位：-
 - 変更可能：No
-- 説明：FE の Arrow Flight SQL サーバーが TLS（`grpc+tls://`）で提供されるかどうか。FE が Arrow Flight SQL のリクエストを他の FE に転送するときも TLS を使用します。`arrow_flight_ssl_cert_file` と `arrow_flight_ssl_key_file` が必要です。これらが存在しない、または読み取れない場合、FE は起動しません。BE の Arrow Flight サーバーへの接続は対象外で、平文のままです。クラスターのすべての FE で同じ設定を使用する必要があります。変更後は FE の再起動が必要です。
-- 導入時期：v4.2
+- 説明：FE の Arrow Flight SQL サーバーが TLS（`grpc+tls://`）で提供されるかどうか。FE が Arrow Flight SQL のリクエストを他の FE に転送するときも TLS を使用します。`arrow_flight_ssl_cert_file` と `arrow_flight_ssl_key_file` が必要です。これらが存在しない、読み取れない、秘密鍵が証明書と一致しない、または証明書の有効期限が切れているかまだ有効でない場合、FE は起動しません。BE の Arrow Flight サーバーへの接続は対象外で、平文のままです。クラスターのすべての FE で同じ設定を使用する必要があります。変更後は FE の再起動が必要です。
+- 導入時期：-
 
 ### `arrow_flight_ssl_cert_file`
 
@@ -830,8 +830,8 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：String
 - 単位：-
 - 変更可能：No
-- 説明：Arrow Flight SQL サーバーの証明書（チェーン）を含む PEM ファイル。FE 同士は各 FE が公開しているホスト名で接続するため、証明書はそのホスト名に対して有効である必要があります。変更後は FE の再起動が必要です。
-- 導入時期：v4.2
+- 説明：Arrow Flight SQL サーバーの証明書（チェーン）を含む PEM ファイル。他の FE、およびクエリ結果を取得するクライアントは、FE が公開しているホスト（通常は IP アドレス）で接続するため、証明書はそのホストに対して有効である必要があります。変更後は FE の再起動が必要です。
+- 導入時期：-
 
 ### `arrow_flight_ssl_key_file`
 
@@ -839,8 +839,8 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：String
 - 単位：-
 - 変更可能：No
-- 説明：`arrow_flight_ssl_cert_file` の秘密鍵を含む PEM ファイル。暗号化されておらず、PKCS#8 形式（`-----BEGIN PRIVATE KEY-----`）である必要があります。変更後は FE の再起動が必要です。
-- 導入時期：v4.2
+- 説明：`arrow_flight_ssl_cert_file` の秘密鍵を含む PEM ファイル。暗号化されておらず、PKCS#8（`-----BEGIN PRIVATE KEY-----`）または PKCS#1（`-----BEGIN RSA PRIVATE KEY-----`）形式である必要があります。変更後は FE の再起動が必要です。
+- 導入時期：-
 
 ### `arrow_flight_ssl_ca_cert_file`
 
@@ -848,8 +848,8 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：String
 - 単位：-
 - 変更可能：No
-- 説明：信頼する CA 証明書を含む PEM ファイル。FE は、接続先の他の FE を検証するためにこれらを使用します。`arrow_flight_ssl_require_client_auth` が `true` の場合、サーバーはクライアント証明書の検証にも使用します。空の場合は、他の FE の検証に JVM のデフォルトのトラストストアが使用されます。変更後は FE の再起動が必要です。
-- 導入時期：v4.2
+- 説明：信頼する CA 証明書を含む PEM ファイル。FE は、接続先の他の FE を検証するためにこれらを使用します。`arrow_flight_ssl_require_client_auth` が `true` の場合、サーバーはクライアント証明書の検証にも使用します。空の場合は、他の FE の検証に JVM のデフォルトのトラストストアが使用されます。ファイルに PEM 証明書が含まれていない場合、FE は起動しません。変更後は FE の再起動が必要です。
+- 導入時期：-
 
 ### `arrow_flight_ssl_require_client_auth`
 
@@ -858,7 +858,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：クライアントに、`arrow_flight_ssl_ca_cert_file` 内のいずれかの CA によって署名された証明書の提示を要求するかどうか（相互 TLS）。FE は他の FE に接続するとき、`arrow_flight_ssl_cert_file` を自身のクライアント証明書として提示するため、その証明書はクライアント認証にも有効である必要があります。変更後は FE の再起動が必要です。
-- 導入時期：v4.2
+- 導入時期：-
 
 ### `brpc_idle_wait_max_time`
 

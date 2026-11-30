@@ -26,10 +26,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import static com.starrocks.service.arrow.flight.sql.ArrowFlightSqlServiceImpl.newClient;
 import static com.starrocks.service.arrow.flight.sql.ArrowFlightTestSupport.ping;
 import static com.starrocks.service.arrow.flight.sql.ArrowFlightTestSupport.startPingServer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -109,15 +109,51 @@ public class ArrowFlightSqlTlsConfigTest {
                 e.getMessage());
     }
 
+    // gRPC reads only PKCS#8 keys, so a PKCS#1 one is converted when it is read
     @Test
-    public void testKeyMustBePkcs8() throws IOException {
-        Path pkcs1 = tempDir.resolve("pkcs1.key");
-        Files.writeString(pkcs1, "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n");
+    public void testPkcs1Key() throws Exception {
+        Path pkcs1 = ArrowFlightTestSupport.writePkcs1Key(pem, tempDir.resolve("pkcs1.key"));
+        ArrowFlightSqlTlsConfig tls = new ArrowFlightSqlTlsConfig(cert, pkcs1.toString(), cert, false);
 
+        try (FlightServer server = startPingServer(allocator, tls);
+                FlightClient client = newClient(allocator, "localhost", server.getPort(), tls)) {
+            assertEquals("pong", ping(client));
+        }
+    }
+
+    // What can't be used must stop the FE from starting, not fail the handshakes later
+    @Test
+    public void testFilesAreCheckedWhenRead() throws Exception {
+        Path garbage = tempDir.resolve("garbage.pem");
+        Files.writeString(garbage, "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n");
         IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
-                () -> new ArrowFlightSqlTlsConfig(cert, pkcs1.toString(), "", false));
-        assertTrue(e.getMessage().contains("PKCS#8"), e.getMessage());
-        assertTrue(e.getMessage().contains("openssl pkcs8 -topk8 -nocrypt"), e.getMessage());
+                () -> new ArrowFlightSqlTlsConfig(cert, garbage.toString(), "", false));
+        assertTrue(e.getMessage().contains("Can't use arrow_flight_ssl_cert_file '" + cert
+                + "' with arrow_flight_ssl_key_file '" + garbage + "'"), e.getMessage());
+
+        // the key of another certificate
+        ArrowFlightTestSupport.PemFiles other = ArrowFlightTestSupport.generateSelfSignedCertificate(tempDir, "other");
+        e = assertThrows(IllegalArgumentException.class,
+                () -> new ArrowFlightSqlTlsConfig(cert, other.key.toString(), "", false));
+        assertTrue(e.getMessage().contains("Private key does not match"), e.getMessage());
+
+        // a certificate that has expired, or is not valid yet
+        ArrowFlightTestSupport.PemFiles expired =
+                ArrowFlightTestSupport.generateSelfSignedCertificate(tempDir, "expired", "-3d");
+        e = assertThrows(IllegalArgumentException.class,
+                () -> new ArrowFlightSqlTlsConfig(expired.cert.toString(), expired.key.toString(), "", false));
+        assertTrue(e.getMessage().contains("certificate is expired"), e.getMessage());
+        ArrowFlightTestSupport.PemFiles future =
+                ArrowFlightTestSupport.generateSelfSignedCertificate(tempDir, "future", "+1d");
+        e = assertThrows(IllegalArgumentException.class,
+                () -> new ArrowFlightSqlTlsConfig(future.cert.toString(), future.key.toString(), "", false));
+        assertTrue(e.getMessage().contains("certificate is not yet valid"), e.getMessage());
+
+        // a CA file without certificates, also when client certificates are not required: it is used to verify other FEs
+        e = assertThrows(IllegalArgumentException.class,
+                () -> new ArrowFlightSqlTlsConfig(cert, key, key, false));
+        assertTrue(e.getMessage().contains("Can't use arrow_flight_ssl_ca_cert_file '" + key + "': it holds no PEM "
+                + "certificate"), e.getMessage());
     }
 
     @Test
@@ -133,7 +169,7 @@ public class ArrowFlightSqlTlsConfigTest {
         ArrowFlightSqlTlsConfig tls = new ArrowFlightSqlTlsConfig(cert, key, cert, false);
 
         try (FlightServer server = startPingServer(allocator, tls);
-                FlightClient client = tls.newClient(allocator, "localhost", server.getPort())) {
+                FlightClient client = newClient(allocator, "localhost", server.getPort(), tls)) {
             assertEquals("pong", ping(client));
 
             // a plaintext client can't talk to a TLS server
@@ -155,13 +191,13 @@ public class ArrowFlightSqlTlsConfigTest {
         ArrowFlightSqlTlsConfig mutual = new ArrowFlightSqlTlsConfig(cert, key, cert, true);
 
         try (FlightServer server = startPingServer(allocator, mutual);
-                FlightClient client = mutual.newClient(allocator, "localhost", server.getPort())) {
+                FlightClient client = newClient(allocator, "localhost", server.getPort(), mutual)) {
             // the client presents the certificate of this FE
             assertEquals("pong", ping(client));
 
             // a client that trusts the server but presents no certificate is refused
             ArrowFlightSqlTlsConfig withoutClientCert = new ArrowFlightSqlTlsConfig(cert, key, cert, false);
-            try (FlightClient anonymous = withoutClientCert.newClient(allocator, "localhost", server.getPort())) {
+            try (FlightClient anonymous = newClient(allocator, "localhost", server.getPort(), withoutClientCert)) {
                 assertThrows(FlightRuntimeException.class, () -> ping(anonymous));
             }
         }
@@ -176,7 +212,7 @@ public class ArrowFlightSqlTlsConfigTest {
         Files.delete(pem.key);
 
         try (FlightServer server = startPingServer(allocator, mutual);
-                FlightClient client = mutual.newClient(allocator, "localhost", server.getPort())) {
+                FlightClient client = newClient(allocator, "localhost", server.getPort(), mutual)) {
             assertEquals("pong", ping(client));
         }
     }

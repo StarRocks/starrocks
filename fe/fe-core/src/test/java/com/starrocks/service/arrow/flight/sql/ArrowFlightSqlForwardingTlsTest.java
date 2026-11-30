@@ -167,6 +167,29 @@ public class ArrowFlightSqlForwardingTlsTest {
         assertEquals(List.of("GET_FLIGHT_INFO " + AUTHORIZATION), fakeFe.calls);
     }
 
+    // A ticket can name an FE where a BE is expected. The plaintext client opened for it, which the stand-in refuses,
+    // must not be the one that the requests forwarded to that FE use afterwards.
+    @Test
+    public void testClientForABeIsNotUsedForAnFe() {
+        // "<query id>|<fragment instance id>|<BE host>|<BE port>": a result on a BE, at the address of the stand-in FE
+        String ticket = "query-1|fragment-1|localhost|" + fakeFe.getPort();
+        FlightSql.TicketStatementQuery ticketStatement = FlightSql.TicketStatementQuery.newBuilder()
+                .setStatementHandle(ByteString.copyFromUtf8(ticket)).build();
+        FlightProducer.ServerStreamListener streamListener = mock(FlightProducer.ServerStreamListener.class);
+        service.getStreamStatement(ticketStatement, callContext, streamListener);
+        // a BE is reached over plaintext, so the request doesn't get to the stand-in
+        verify(streamListener).error(any());
+        assertEquals(List.of(), fakeFe.calls);
+
+        FlightSqlProducer.StreamListener<CloseSessionResult> listener = mock(FlightSqlProducer.StreamListener.class);
+        service.closeSession(new CloseSessionRequest(), callContext, listener);
+
+        ArgumentCaptor<CloseSessionResult> result = ArgumentCaptor.forClass(CloseSessionResult.class);
+        verify(listener).onNext(result.capture());
+        assertEquals(CloseSessionResult.Status.CLOSED, result.getValue().getStatus());
+        assertEquals(List.of("DO_ACTION " + AUTHORIZATION), fakeFe.calls);
+    }
+
     @Test
     public void testResultStreamOfAnotherFe() {
         // "<session id>|<query id>|<FE host>:<FE port>": the result is on the FE that owns the session

@@ -73,10 +73,19 @@ final class ArrowFlightTestSupport {
      * (PKCS#8) as PEM files, so that no private key has to be checked in. Being self-signed, it is its own CA.
      */
     static PemFiles generateSelfSignedCertificate(Path dir, String name) throws Exception {
+        return generateSelfSignedCertificate(dir, name, "-1d");
+    }
+
+    /**
+     * Like {@link #generateSelfSignedCertificate(Path, String)}, with a certificate that is valid for two days from
+     * startDate, a keytool -startdate value such as "-1d" (a day ago)
+     */
+    static PemFiles generateSelfSignedCertificate(Path dir, String name, String startDate) throws Exception {
         Path keystore = dir.resolve(name + ".p12");
         String keytool = Paths.get(System.getProperty("java.home"), "bin", "keytool").toString();
         Process process = new ProcessBuilder(keytool, "-genkeypair", "-alias", "flight", "-keyalg", "RSA",
-                "-keysize", "2048", "-validity", "2", "-dname", "CN=localhost", "-ext", "SAN=dns:localhost,ip:127.0.0.1",
+                "-keysize", "2048", "-startdate", startDate, "-validity", "2", "-dname", "CN=localhost",
+                "-ext", "SAN=dns:localhost,ip:127.0.0.1",
                 "-storetype", "PKCS12", "-keystore", keystore.toString(), "-storepass", STORE_PASSWORD)
                 .redirectErrorStream(true)
                 .start();
@@ -94,6 +103,41 @@ final class ArrowFlightTestSupport {
         return new PemFiles(cert, key);
     }
 
+    /** Writes the RSA key of pem in PKCS#1 ("BEGIN RSA PRIVATE KEY"), the format of {@code openssl genrsa} before 3.0 */
+    static Path writePkcs1Key(PemFiles pem, Path file) throws IOException {
+        String pkcs8Pem = Files.readString(pem.key, StandardCharsets.US_ASCII);
+        byte[] pkcs8 = Base64.getMimeDecoder().decode(pkcs8Pem
+                .replace("-----BEGIN PRIVATE KEY-----", "").replace("-----END PRIVATE KEY-----", ""));
+        // PKCS#8 wraps the PKCS#1 key: SEQUENCE { INTEGER version, SEQUENCE algorithm, OCTET STRING privateKey }
+        ByteBuffer der = ByteBuffer.wrap(pkcs8);
+        derLength(der, 0x30);
+        skipDer(der, 0x02);
+        skipDer(der, 0x30);
+        byte[] pkcs1 = new byte[derLength(der, 0x04)];
+        der.get(pkcs1);
+        Files.writeString(file, pem("RSA PRIVATE KEY", pkcs1));
+        return file;
+    }
+
+    private static void skipDer(ByteBuffer der, int tag) {
+        int length = derLength(der, tag);
+        der.position(der.position() + length);
+    }
+
+    // Reads the tag and the length of a DER element, and returns the length
+    private static int derLength(ByteBuffer der, int tag) {
+        assertEquals(tag, der.get() & 0xff);
+        int length = der.get() & 0xff;
+        if (length >= 0x80) {
+            int bytes = length & 0x7f;
+            length = 0;
+            for (int i = 0; i < bytes; i++) {
+                length = (length << 8) | (der.get() & 0xff);
+            }
+        }
+        return length;
+    }
+
     /** Starts a server on a free port of localhost that answers the action "ping" with "pong". */
     static FlightServer startPingServer(BufferAllocator allocator, ArrowFlightSqlTlsConfig tls) throws IOException {
         NoOpFlightProducer producer = new NoOpFlightProducer() {
@@ -106,8 +150,8 @@ final class ArrowFlightTestSupport {
         if (tls == null) {
             return FlightServer.builder(allocator, Location.forGrpcInsecure("localhost", 0), producer).build().start();
         }
-        return tls.configure(FlightServer.builder(allocator, Location.forGrpcTls("localhost", 0), producer))
-                .build().start();
+        return ArrowFlightSqlService.useTls(FlightServer.builder(allocator, Location.forGrpcTls("localhost", 0), producer),
+                tls).build().start();
     }
 
     /** Sends "ping" and returns the answer. Throws a FlightRuntimeException if the connection can't be made. */
@@ -177,7 +221,7 @@ final class ArrowFlightTestSupport {
                                 calls.add(info.method() + " " + headers.get("authorization"));
                                 return RECORDED;
                             });
-            server = tls.configure(builder).build().start();
+            server = ArrowFlightSqlService.useTls(builder, tls).build().start();
         }
 
         int getPort() {

@@ -191,10 +191,10 @@ SET GLOBAL arrow_flight_proxy = 'your-proxy-hostname:Port';
 
 | 配置项 | 默认值 | 描述 |
 | --- | --- | --- |
-| `arrow_flight_ssl_enable` | `false` | 是否通过 TLS（`grpc+tls://`）提供 Arrow Flight SQL 服务。如果为 `true`，当 `arrow_flight_ssl_cert_file` 或 `arrow_flight_ssl_key_file` 缺失或无法读取时，FE 将无法启动。 |
+| `arrow_flight_ssl_enable` | `false` | 是否通过 TLS（`grpc+tls://`）提供 Arrow Flight SQL 服务。如果为 `true`，当 `arrow_flight_ssl_cert_file` 或 `arrow_flight_ssl_key_file` 缺失或无法读取、私钥与证书不匹配，或者证书已过期或尚未生效时，FE 将无法启动。 |
 | `arrow_flight_ssl_cert_file` | 空 | 服务端证书（链）的 PEM 文件。 |
-| `arrow_flight_ssl_key_file` | 空 | 证书私钥的 PEM 文件。私钥必须未加密，且为 PKCS#8 格式（`-----BEGIN PRIVATE KEY-----`）。可使用 `openssl pkcs8 -topk8 -nocrypt -in key.pem -out key.pkcs8.pem` 转换私钥。 |
-| `arrow_flight_ssl_ca_cert_file` | 空 | 受信任的 CA 证书的 PEM 文件。FE 使用这些证书验证其转发请求的目标 FE。如果为空，则使用 JVM 默认的信任库。 |
+| `arrow_flight_ssl_key_file` | 空 | 证书私钥的 PEM 文件。私钥必须未加密，格式为 PKCS#8（`-----BEGIN PRIVATE KEY-----`）或 PKCS#1（`-----BEGIN RSA PRIVATE KEY-----`）。 |
+| `arrow_flight_ssl_ca_cert_file` | 空 | 受信任的 CA 证书的 PEM 文件。FE 使用这些证书验证其转发请求的目标 FE。如果为空，则使用 JVM 默认的信任库。如果该文件不包含任何 PEM 证书，FE 将无法启动。 |
 | `arrow_flight_ssl_require_client_auth` | `false` | 是否要求客户端提供由 `arrow_flight_ssl_ca_cert_file` 中某个 CA 签发的证书（双向 TLS）。如果为 `true`，必须设置 `arrow_flight_ssl_ca_cert_file`。 |
 
 示例：
@@ -210,7 +210,8 @@ arrow_flight_ssl_key_file = /path/to/server.key
 :::note
 
 - 这些配置项为静态配置，FE 在启动时读取证书、私钥和 CA 文件。修改后需重启 FE 才能生效，替换其中任一文件后也需要重启。
-- 集群中所有 FE 必须使用相同的设置。FE 将请求转发给另一个 FE 时，会使用该 FE 对外公布的主机名或 IP 地址通过 TLS 连接，因此每个 FE 的证书必须对该主机名或 IP 地址有效。如果 `arrow_flight_ssl_require_client_auth` 为 `true`，FE 会向其他 FE 出示自己的证书，因此该证书还必须可用于客户端认证。
+- 集群中所有 FE 必须使用相同的设置，因此需要同时切换：如果只有其中一个 FE 使用 TLS，FE 之间转发的请求会失败。
+- FE 将请求转发给另一个 FE 时，会使用该 FE 对外公布的主机名或 IP 地址（通常是 IP 地址）通过 TLS 连接，因此每个 FE 的证书必须对该主机名或 IP 地址有效。客户端也会连接该地址：在启用代理（默认）且未设置 `arrow_flight_proxy` 时，FE 为查询返回的 `FlightInfo` 中的 endpoint 指向该地址，客户端从那里获取结果。如果证书只对客户端登录时使用的名称有效，客户端可以登录，但获取结果会失败。如果 `arrow_flight_ssl_require_client_auth` 为 `true`，FE 会向其他 FE 出示自己的证书，因此该证书还必须可用于客户端认证。
 - 如果设置了 `arrow_flight_proxy`，请添加 `grpcs://` 前缀，使客户端通过 TLS 连接代理，例如 `grpcs://your-proxy-hostname:Port`。
 - 仅覆盖 FE 的 Arrow Flight 服务。FE 到 BE 的 Arrow Flight 服务的连接保持明文，禁用代理时客户端到 BE 的连接同样是明文。
 
@@ -920,6 +921,8 @@ Result:
 1	Alice	
 2	Bob
 ```
+
+如果 FE 启用了 TLS，请从 URL 中删除 `useEncryption=false`，并通过 `tlsRootCerts` 向驱动提供 CA 证书，例如 `jdbc:arrow-flight-sql://<fe_host>:9408?tlsRootCerts=/path/to/ca.crt`，或者通过 `trustStore`、`trustStorePassword` 和 `useSystemTrustStore=false` 提供 Java 信任库。
 
 ### Java ADBC Driver
 
