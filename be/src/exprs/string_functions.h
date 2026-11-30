@@ -513,6 +513,23 @@ public:
     static StatusOr<ColumnPtr> money_format_double(FunctionContext* context, const starrocks::Columns& columns);
 
     /**
+     * Trino's CAST(<double> AS VARCHAR): the shortest digits that round-trip, in scientific notation with at
+     * least one fractional digit (2.99E2, 1.0E-1, 1.5E0), and NaN, Infinity or -Infinity.
+     * @param: [DOUBLE]
+     * @paramType: [DoubleColumn]
+     * @return: BinaryColumn
+     */
+    static StatusOr<ColumnPtr> trino_double_to_varchar(FunctionContext* context, const starrocks::Columns& columns);
+
+    /**
+     * Trino's CAST(<real> AS VARCHAR), formatted like trino_double_to_varchar from the shortest FLOAT digits.
+     * @param: [FLOAT]
+     * @paramType: [FloatColumn]
+     * @return: BinaryColumn
+     */
+    static StatusOr<ColumnPtr> trino_float_to_varchar(FunctionContext* context, const starrocks::Columns& columns);
+
+    /**
      * @param: [BIGINT]
      * @paramType: [Int64Column]
      * @return: BinaryColumn

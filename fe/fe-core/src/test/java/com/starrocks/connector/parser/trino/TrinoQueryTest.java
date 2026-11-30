@@ -309,6 +309,25 @@ public class TrinoQueryTest extends TrinoTestBase {
     }
 
     @Test
+    public void testCastToVarcharFormatsLikeTrino() throws Exception {
+        // DOUBLE and REAL are written in Trino's scientific notation, BOOLEAN as true / false.
+        String sql = "select cast(cast(v1 as double) as varchar) from t0";
+        assertPlanContains(sql, "trino_double_to_varchar(CAST(1: v1 AS DOUBLE))");
+
+        sql = "select cast(cast(v1 as real) as varchar(10)) from t0";
+        assertPlanContains(sql, "trino_double_to_varchar(CAST(1: v1 AS FLOAT))");
+
+        sql = "select 'v=' || cast(v1 > 1 as varchar) from t0";
+        assertPlanContains(sql, "if(1: v1 > 1, 'true', 'false')");
+
+        // Other source types keep the StarRocks cast.
+        sql = "select cast(v1 as varchar) from t0";
+        String plan = getFragmentPlan(sql);
+        Assertions.assertTrue(plan.contains("CAST(1: v1 AS VARCHAR"), plan);
+        Assertions.assertFalse(plan.contains("trino_double_to_varchar"), plan);
+    }
+
+    @Test
     public void testSelectArray() throws Exception {
         String sql = "select c1[1] from test_array";
         assertPlanContains(sql, "<slot 4> : 2: c1[1]");

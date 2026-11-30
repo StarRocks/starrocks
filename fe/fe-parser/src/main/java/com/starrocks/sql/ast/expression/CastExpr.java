@@ -32,6 +32,10 @@ public class CastExpr extends Expr {
     // True if this cast does not change the type.
     private boolean noOp = false;
 
+    // True for a Trino dialect CAST to a string type. The analyzer formats a DOUBLE, REAL or BOOLEAN source the way
+    // Trino does (2.99E2, true) instead of the StarRocks way (299, 1).
+    private boolean trinoStringFormat = false;
+
     public CastExpr(Type targetType, Expr e) {
         this(targetType, e, NodePosition.ZERO);
     }
@@ -74,6 +78,7 @@ public class CastExpr extends Expr {
         targetTypeDef = other.targetTypeDef;
         isImplicit = other.isImplicit;
         noOp = other.noOp;
+        trinoStringFormat = other.trinoStringFormat;
     }
 
     public TypeDef getTargetTypeDef() {
@@ -99,6 +104,14 @@ public class CastExpr extends Expr {
 
     public void setNoOpForReset(boolean value) {
         noOp = value;
+    }
+
+    public boolean isTrinoStringFormat() {
+        return trinoStringFormat;
+    }
+
+    public void setTrinoStringFormat(boolean trinoStringFormat) {
+        this.trinoStringFormat = trinoStringFormat;
     }
 
     @Override
