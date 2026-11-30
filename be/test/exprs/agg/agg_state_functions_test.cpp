@@ -2136,4 +2136,58 @@ TEST_F(AggStateFunctionsTest, test_nullable_wrapper_single_row_update_keeps_null
                                           ColumnTestHelper::build_nullable_column<int32_t>({1, 0, 0}, {0, 1, 1}));
 }
 
+// AggStateIf must skip the rows its predicate rejects. array_agg keeps NULL elements, so a rejected row must not reach
+// it as a NULL argument, which is how a NULL value of a selected row reaches it.
+TEST_F(AggStateFunctionsTest, test_agg_state_if_skips_rejected_rows) {
+    const TypeDescriptor array_int_type = TypeDescriptor::create_array_type(TYPE_INT_DESC);
+    auto utils = std::make_unique<FunctionUtils>(nullptr, array_int_type, std::vector<TypeDescriptor>{TYPE_INT_DESC});
+    auto ctx = utils->get_fn_ctx();
+    auto func = get_aggregate_function("array_agg", TYPE_INT, TYPE_ARRAY, true);
+    ASSERT_NE(func, nullptr);
+    AggStateDesc agg_state_desc("array_agg", array_int_type, {TYPE_INT_DESC}, true, 1);
+    AggStateIf if_func(agg_state_desc, func);
+
+    // Rows 0 and 2 pass the predicate: the value 1 and a NULL value.
+    ColumnPtr values = ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 0, 4}, {0, 0, 1, 0});
+    auto predicate_data = BooleanColumn::create();
+    for (uint8_t passes : {1, 0, 1, 0}) {
+        predicate_data->append(passes);
+    }
+    ColumnPtr predicate = std::move(predicate_data);
+    const Column* columns[] = {values.get(), predicate.get()};
+
+    auto aggregate = [&](auto&& update) {
+        auto state = ManagedAggrState::create(ctx, func);
+        update(state->state());
+        auto result = ColumnHelper::create_column(array_int_type, true);
+        func->finalize_to_column(ctx, state->state(), result.get());
+        return result->debug_item(0);
+    };
+
+    ASSERT_EQ("[1,NULL]", aggregate([&](AggDataPtr state) {
+                  if_func.update_batch_single_state(ctx, values->size(), columns, state);
+              }));
+    ASSERT_EQ("[1,NULL]", aggregate([&](AggDataPtr state) {
+                  AggDataPtr states[] = {state, state, state, state};
+                  if_func.update_batch(ctx, values->size(), 0, columns, states);
+              }));
+    // The selection also skips row 2.
+    ASSERT_EQ("[1]", aggregate([&](AggDataPtr state) {
+                  AggDataPtr states[] = {state, state, state, state};
+                  Filter selection = {0, 0, 1, 0};
+                  if_func.update_batch_selectively(ctx, values->size(), 0, columns, states, selection);
+              }));
+    // Streaming pre-aggregation of a NOT NULL argument: a rejected row becomes the intermediate of an empty group,
+    // which adds nothing when merged. A nullable intermediate can't express an empty group for array_agg, which keeps
+    // NULLs: a NULL intermediate stands for a NULL value.
+    ColumnPtr not_null_values = ColumnTestHelper::build_column<int32_t>({1, 2, 3, 4});
+    ASSERT_EQ("[1,3]", aggregate([&](AggDataPtr state) {
+                  MutableColumnPtr serialized = ColumnHelper::create_column(array_int_type, false);
+                  if_func.convert_to_serialize_format(ctx, Columns{not_null_values, predicate}, not_null_values->size(),
+                                                      serialized);
+                  ASSERT_EQ(not_null_values->size(), serialized->size());
+                  func->merge_batch_single_state(ctx, state, serialized.get(), 0, serialized->size());
+              }));
+}
+
 } // namespace starrocks
