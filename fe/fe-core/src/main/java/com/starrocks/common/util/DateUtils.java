@@ -241,10 +241,17 @@ public class DateUtils {
     }
 
     private static DateTimeFormatter unixDatetimeStrictFormatter(String pattern, boolean isOutputFormat) {
-        return unixDatetimeFormatBuilder(pattern, isOutputFormat).toFormatter().withResolverStyle(ResolverStyle.STRICT);
+        // DATETIME literals can carry client nanoseconds; MICRO_OF_SECOND truncates them like the BE.
+        return unixDatetimeFormatBuilder(pattern, isOutputFormat, 9).toFormatter().withResolverStyle(ResolverStyle.STRICT);
     }
 
     public static DateTimeFormatterBuilder unixDatetimeFormatBuilder(String pattern, boolean isOutputFormat) {
+        // Keep custom formats at six digits so %f does not consume a following numeric field.
+        return unixDatetimeFormatBuilder(pattern, isOutputFormat, 6);
+    }
+
+    private static DateTimeFormatterBuilder unixDatetimeFormatBuilder(String pattern, boolean isOutputFormat,
+                                                                     int maxFractionDigits) {
         DateTimeFormatterBuilder builder = new DateTimeFormatterBuilder();
         boolean escaped = false;
         for (int i = 0; i < pattern.length(); i++) {
@@ -332,7 +339,7 @@ public class DateUtils {
                         if (isOutputFormat) {
                             builder.appendFraction(ChronoField.MICRO_OF_SECOND, 6, 6, false);
                         } else {
-                            builder.appendFraction(ChronoField.MICRO_OF_SECOND, 1, 6, false);
+                            builder.appendFraction(ChronoField.MICRO_OF_SECOND, 1, maxFractionDigits, false);
                         }
                         break;
                     case 'u': // %u Week (00..53), where Monday is the first day of the week
