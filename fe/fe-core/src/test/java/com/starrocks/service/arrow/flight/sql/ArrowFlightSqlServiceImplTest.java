@@ -19,6 +19,7 @@ import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.Pair;
 import com.starrocks.metric.LongCounterMetric;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.plugin.AuditEvent;
@@ -26,11 +27,13 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.GlobalVariable;
 import com.starrocks.qe.QueryState;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.service.arrow.flight.sql.session.ArrowFlightSqlSessionManager;
 import com.starrocks.sql.ast.OriginStatement;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.common.AuditEncryptionChecker;
+import com.starrocks.system.ComputeNode;
 import com.starrocks.thrift.TUniqueId;
 import mockit.Expectations;
 import mockit.Mocked;
@@ -65,6 +68,7 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 
 import java.io.ByteArrayInputStream;
@@ -91,9 +95,12 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -284,6 +291,48 @@ public class ArrowFlightSqlServiceImplTest {
 
         assertTrue(!desc.isBackendResultDescriptor());
         assertTrue(desc.getBackendResultDescriptors().isEmpty());
+    }
+
+    @Test
+    public void testGetFlightInfoFromQueryFansOutPerBackend() throws Exception {
+        // Multi-endpoint fan-out: three result-producing backend instances => three endpoints.
+        List<ArrowFlightSqlResultDescriptor.BackendResultDescriptor> backends = List.of(
+                new ArrowFlightSqlResultDescriptor.BackendResultDescriptor(1L, new TUniqueId(1, 1)),
+                new ArrowFlightSqlResultDescriptor.BackendResultDescriptor(2L, new TUniqueId(2, 2)),
+                new ArrowFlightSqlResultDescriptor.BackendResultDescriptor(3L, new TUniqueId(3, 3)));
+        assertEquals(3, fanOutEndpointCount(backends));
+    }
+
+    @Test
+    public void testGetFlightInfoFromQuerySingleBackendYieldsOneEndpoint() throws Exception {
+        List<ArrowFlightSqlResultDescriptor.BackendResultDescriptor> backends = List.of(
+                new ArrowFlightSqlResultDescriptor.BackendResultDescriptor(7L, new TUniqueId(7, 7)));
+        assertEquals(1, fanOutEndpointCount(backends));
+    }
+
+    // Drives getFlightInfoFromQuery with a mocked query execution that yields the given result-producing
+    // backends, and returns how many Flight endpoints the fan-out produced (one per backend instance).
+    private int fanOutEndpointCount(List<ArrowFlightSqlResultDescriptor.BackendResultDescriptor> backends)
+            throws Exception {
+        Schema schema = new Schema(Collections.emptyList());
+        ArrowFlightSqlResultDescriptor desc = new ArrowFlightSqlResultDescriptor(backends, schema);
+
+        TestableArrowFlightSqlServiceImpl spyService = spy(
+                new TestableArrowFlightSqlServiceImpl(sessionManager, Location.forGrpcInsecure("fe-host", 9408)));
+        // Stub per-backend endpoint resolution so the test needs no live cluster / ticket manager.
+        doReturn(Pair.create(Location.forGrpcInsecure("be-host", 9419), ByteString.copyFromUtf8("ticket")))
+                .when(spyService).getBEEndpoint(any(), any(), any());
+
+        try (MockedConstruction<ArrowFlightSqlConnectProcessor> mockedProcessor = mockConstruction(
+                     ArrowFlightSqlConnectProcessor.class, (m, c) -> when(m.execute()).thenReturn(desc));
+                MockedStatic<GlobalStateMgr> gsm = mockStatic(GlobalStateMgr.class, RETURNS_DEEP_STUBS)) {
+            gsm.when(() -> GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo()
+                            .getBackendOrComputeNode(anyLong()))
+                    .thenReturn(mock(ComputeNode.class));
+            FlightInfo info = spyService.getFlightInfoFromQuery(
+                    mockContext, FlightDescriptor.command("q".getBytes()), "SELECT id FROM t");
+            return info.getEndpoints().size();
+        }
     }
 
     @Test
