@@ -28,11 +28,15 @@
 #include <shard.pb.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <random>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -280,6 +284,38 @@ TEST_F(StarOSWorkerTest, TableMetricsPreserveTableShardReferenceCounts) {
     EXPECT_EQ(0, sink.count(google::GLOG_WARNING, "tableId"));
 }
 
+// erase_if_locked erases a shard only when it is present and the predicate accepts it, and the predicate
+// sees the entry that is erased.
+TEST_F(StarOSWorkerTest, shard_map_erase_if_locked_erases_the_entry_it_checks) {
+    StarOSWorker::ShardMap shards;
+    StarOSWorker::ShardInfo info;
+    info.id = 7;
+    info.properties.emplace("tableId", "42");
+    shards.try_emplace(info.id, info);
+
+    int calls = 0;
+    EXPECT_FALSE(shards.erase_if_locked(8, [&](const auto&) {
+        calls++;
+        return true;
+    }));
+    EXPECT_EQ(0, calls);
+    EXPECT_FALSE(shards.erase_if_locked(7, [&](const auto&) {
+        calls++;
+        return false;
+    }));
+    EXPECT_EQ(1, calls);
+    EXPECT_TRUE(shards.contains(7));
+
+    std::string table_id;
+    EXPECT_TRUE(shards.erase_if_locked(7, [&](const auto& details) {
+        table_id = details.shard_info.properties.at("tableId");
+        return true;
+    }));
+    EXPECT_EQ("42", table_id);
+    EXPECT_FALSE(shards.contains(7));
+    EXPECT_TRUE(shards.empty());
+}
+
 TEST_F(StarOSWorkerTest, test_fs_cache) {
     staros::starlet::fslib::register_builtin_filesystems();
     staros::starlet::ShardInfo shard_info;
@@ -453,6 +489,229 @@ static StarOSWorker::ShardInfo make_s3_shard_info(StarOSWorker::ShardId id, cons
     info.cache_info.set_enable_cache(false);
     info.properties.emplace("indexId", "42");
     return info;
+}
+
+static std::set<StarOSWorker::ShardId> owned_shard_ids(const StarOSWorker& worker) {
+    auto ids = worker.shard_ids();
+    std::set<StarOSWorker::ShardId> id_set(ids.begin(), ids.end());
+    EXPECT_EQ(ids.size(), id_set.size()) << "a shard id is listed twice";
+    return id_set;
+}
+
+// Every id pattern a worker may own, dense, strided or near the end of the id space, stays reachable
+// through a lookup and through each walk over all the owned shards.
+TEST_F(StarOSWorkerTest, owned_shards_are_reachable_for_every_id_pattern) {
+    using ShardId = StarOSWorker::ShardId;
+    StarOSWorker worker;
+    auto& shard_count_metric = StarOSWorkerMetrics::instance()->staros_shard_count;
+    std::set<ShardId> expected;
+    for (ShardId i = 0; i < 1000; i++) {
+        expected.insert(10000 + i);
+        expected.insert((i + 1) << 7);
+        expected.insert((i + 1) << 20);
+        expected.insert(std::numeric_limits<ShardId>::max() - i);
+    }
+    for (auto id : expected) {
+        StarOSWorker::ShardInfo info;
+        info.id = id;
+        info.hash_code = static_cast<int>(id % 1000);
+        ASSERT_TRUE(worker.add_shard(info).ok());
+    }
+
+    auto expect_owned = [&](const std::set<ShardId>& ids) {
+        EXPECT_EQ(ids.size(), shard_count_metric.value());
+        for (auto id : ids) {
+            auto info = worker.get_shard_info(id);
+            ASSERT_TRUE(info.ok()) << id;
+            EXPECT_EQ(id, info->id);
+            EXPECT_EQ(static_cast<int>(id % 1000), info->hash_code);
+        }
+        EXPECT_EQ(ids, owned_shard_ids(worker));
+        std::set<ShardId> from_infos;
+        for (const auto& info : worker.shards()) {
+            from_infos.insert(info.id);
+        }
+        EXPECT_EQ(ids, from_infos);
+        auto worker_info = worker.worker_info();
+        ASSERT_TRUE(worker_info.ok());
+        EXPECT_EQ(ids, worker_info->shards);
+    };
+    expect_owned(expected);
+
+    std::set<ShardId> removed;
+    bool remove = false;
+    for (auto it = expected.begin(); it != expected.end();) {
+        remove = !remove;
+        if (remove) {
+            ASSERT_TRUE(worker.remove_shard(*it).ok());
+            removed.insert(*it);
+            it = expected.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    expect_owned(expected);
+    for (auto id : removed) {
+        EXPECT_TRUE(absl::IsNotFound(worker.get_shard_info(id).status())) << id;
+    }
+}
+
+// The ids a worker owns can share a stride. Such shards must still spread over all the submaps, or
+// their lookups contend on one lock again and a submap outgrows `kMaxShardsPerSubmap` before the worker
+// reaches `kMaxExpectedShards`.
+TEST_F(StarOSWorkerTest, strided_shard_ids_spread_over_the_submaps) {
+    using ShardId = StarOSWorker::ShardId;
+    constexpr size_t kSubmaps = size_t{1} << StarOSWorker::kShardMapSubmapBits;
+    constexpr size_t kShardsPerSubmap = 64;
+    for (int shift : {0, 7, 20, 32}) {
+        StarOSWorker worker;
+        for (ShardId i = 0; i < kSubmaps * kShardsPerSubmap; i++) {
+            StarOSWorker::ShardInfo info;
+            info.id = 1 + (i << shift);
+            ASSERT_TRUE(worker.add_shard(info).ok());
+        }
+        // No submap is left empty, and none holds more than twice its share.
+        for (size_t submap = 0; submap < kSubmaps; submap++) {
+            size_t size = 0;
+            worker._shards.with_submap(submap, [&](const auto& set) { size = set.size(); });
+            EXPECT_GT(size, 0) << "stride 2^" << shift << ", submap " << submap;
+            EXPECT_LE(size, kShardsPerSubmap * 2) << "stride 2^" << shift << ", submap " << submap;
+        }
+    }
+}
+
+// Adds, re-adds and removes racing on many shards, with lookups and walks over all the shards running
+// alongside, leave exactly the shards added last, and the shard count gauge at their number.
+TEST_F(StarOSWorkerTest, concurrent_shard_updates_keep_contents_and_count) {
+    using ShardId = StarOSWorker::ShardId;
+    constexpr ShardId kWriters = 8;
+    constexpr ShardId kShardsPerWriter = 2000;
+    constexpr int kRounds = 3;
+    StarOSWorker worker;
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> observers;
+    observers.emplace_back([&] {
+        while (!stop.load()) {
+            auto ids = worker.shard_ids();
+            EXPECT_LE(ids.size(), kWriters * kShardsPerWriter);
+            auto worker_info = worker.worker_info();
+            EXPECT_TRUE(worker_info.ok());
+            EXPECT_LE(worker.shards().size(), kWriters * kShardsPerWriter);
+        }
+    });
+    for (int r = 0; r < 4; r++) {
+        observers.emplace_back([&, r] {
+            std::mt19937_64 rng(r);
+            while (!stop.load()) {
+                const ShardId id = 1 + rng() % (kWriters * kShardsPerWriter);
+                auto info = worker.get_shard_info(id);
+                if (info.ok()) {
+                    EXPECT_EQ(id, info->id);
+                } else {
+                    EXPECT_TRUE(absl::IsNotFound(info.status())) << info.status();
+                }
+            }
+        });
+    }
+
+    std::vector<std::thread> writers;
+    for (ShardId w = 0; w < kWriters; w++) {
+        writers.emplace_back([&, w] {
+            const ShardId first = 1 + w * kShardsPerWriter;
+            for (int round = 0; round < kRounds; round++) {
+                for (ShardId id = first; id < first + kShardsPerWriter; id++) {
+                    StarOSWorker::ShardInfo info;
+                    info.id = id;
+                    EXPECT_TRUE(worker.add_shard(info).ok());
+                    // A repeated add replaces the shard info without counting the shard again.
+                    EXPECT_TRUE(worker.add_shard(info).ok());
+                }
+                const bool last_round = round + 1 == kRounds;
+                for (ShardId id = first; id < first + kShardsPerWriter; id++) {
+                    if (!last_round || id % 3 == 0) {
+                        EXPECT_TRUE(worker.remove_shard(id).ok());
+                    }
+                }
+            }
+        });
+    }
+    for (auto& t : writers) {
+        t.join();
+    }
+    stop = true;
+    for (auto& t : observers) {
+        t.join();
+    }
+
+    std::set<ShardId> expected;
+    for (ShardId id = 1; id <= kWriters * kShardsPerWriter; id++) {
+        if (id % 3 != 0) {
+            expected.insert(id);
+        }
+    }
+    EXPECT_EQ(expected, owned_shard_ids(worker));
+    EXPECT_EQ(expected.size(), StarOSWorkerMetrics::instance()->staros_shard_count.value());
+}
+
+// Many threads resolve the filesystems of many owned shards while the filesystem cache is emptied
+// under them, so lookups keep missing and rebuilding. Every call succeeds, and once the cache is left
+// alone, shards on the same storage share one filesystem that later lookups keep returning.
+TEST_F(StarOSWorkerTest, concurrent_owned_shard_filesystems_survive_cache_misses) {
+    using ShardId = StarOSWorker::ShardId;
+    staros::starlet::fslib::register_builtin_filesystems();
+    // A released filesystem key erases its entry through the global worker.
+    auto origin = get_staros_worker();
+    auto worker = std::make_shared<StarOSWorker>();
+    set_staros_worker_for_test(worker);
+    DeferOp restore([&] { set_staros_worker_for_test(origin); });
+    // Room for every filesystem, so only the pruning below makes lookups miss.
+    worker->set_fs_cache_capacity(1 << 20);
+
+    constexpr ShardId kShards = 256;
+    constexpr ShardId kPaths = 4;
+    constexpr ShardId kFirstId = 20001;
+    for (ShardId i = 0; i < kShards; i++) {
+        auto info = make_s3_shard_info(kFirstId + i, absl::StrFormat("s3://test_bucket/db/tbl/p%d", i % kPaths), 1);
+        ASSERT_TRUE(worker->add_shard(info).ok());
+    }
+
+    std::atomic<bool> stop{false};
+    std::thread pruner([&] {
+        while (!stop.load()) {
+            worker->_fs_cache->prune();
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+    });
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; t++) {
+        threads.emplace_back([&, t] {
+            std::mt19937_64 rng(t);
+            for (int i = 0; i < 2000; i++) {
+                const ShardId id = kFirstId + rng() % kShards;
+                auto handle = worker->get_shard_filesystem(id, {});
+                ASSERT_TRUE(handle.ok()) << handle.status();
+                EXPECT_NE(nullptr, handle->file_system);
+            }
+        });
+    }
+    for (auto& t : threads) {
+        t.join();
+    }
+    stop = true;
+    pruner.join();
+
+    std::vector<FileSystemHandle> first(kShards);
+    for (ShardId i = 0; i < kShards; i++) {
+        auto handle = worker->get_shard_filesystem(kFirstId + i, {});
+        ASSERT_TRUE(handle.ok()) << handle.status();
+        first[i] = std::move(handle).value();
+    }
+    for (ShardId i = 0; i < kShards; i++) {
+        auto again = worker->get_shard_filesystem(kFirstId + i, {});
+        ASSERT_TRUE(again.ok()) << again.status();
+        EXPECT_EQ(first[i].file_system.get(), again->file_system.get()) << i;
+        EXPECT_EQ(first[i % kPaths].file_system.get(), first[i].file_system.get()) << i;
+    }
 }
 
 // The load coordinator writes a combined txn log under the directory of a tablet it does not own. With

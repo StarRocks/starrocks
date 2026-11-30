@@ -18,6 +18,7 @@
 
 #include <starlet.h>
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -31,6 +32,8 @@
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "base/hash/hash.h"
+#include "base/phmap/phmap.h"
 #include "base/time/time.h"
 #include "fslib/configuration.h"
 #include "fslib/file_system.h"
@@ -68,6 +71,7 @@ public:
     // get shard info directly from local cache, if the shard is assigned to this worker
     absl::StatusOr<ShardInfo> get_shard_info(ShardId id) const override;
 
+    // Walk one submap at a time: a shard added or removed meanwhile may or may not be in the result.
     std::vector<ShardInfo> shards() const override;
 
     std::vector<ShardId> shard_ids() const;
@@ -112,6 +116,42 @@ private:
 
         ShardInfoDetails(ShardInfo info) : shard_info(std::move(info)) {}
     };
+
+    // The owned shards, sized for 100K to `kMaxExpectedShards` per worker. Each of the 2^kShardMapSubmapBits
+    // submaps has its own lock, so lookups, walks and rehashes contend only within one submap.
+    // - Ids are hashed with `StdHash`: phmap here does not mix hashes, and unmixed ids crowd a few submaps.
+    // - Only the locked API is used. phmap's `erase_if` is not: it steps into the next submap unlocked.
+    // - `fs_cache_key` is read under the shared lock and changed under the unique one.
+    static constexpr size_t kMaxExpectedShards = 10'000'000;
+    static constexpr size_t kShardMapSubmapBits = 10;
+    // A submap of about 10K shards rehashes in a few ms; one of about 80K stalled lookups for over 20 ms.
+    static constexpr size_t kMaxShardsPerSubmap = 16 * 1024;
+    static_assert((kMaxExpectedShards >> kShardMapSubmapBits) <= kMaxShardsPerSubmap,
+                  "too few submaps for the expected number of shards");
+    using ShardMapBase =
+            phmap::parallel_flat_hash_map<ShardId, ShardInfoDetails, StdHash<ShardId>, phmap::EqualTo<ShardId>,
+                                          phmap::Allocator<std::pair<const ShardId, ShardInfoDetails>>,
+                                          kShardMapSubmapBits, std::shared_mutex>;
+    class ShardMap : public ShardMapBase {
+    public:
+        // Erases |id| if |pred| accepts its value; the lookup, |pred| and the erase hold one submap lock.
+        template <class Pred>
+        bool erase_if_locked(ShardId id, Pred&& pred) {
+            bool erased = false;
+            const size_t hashval = this->hash(id);
+            this->with_submap_m(ShardMapBase::subidx(hashval), [&](auto& set) {
+                auto it = set.find(id, hashval);
+                if (it != set.end() && pred(std::as_const(it->second))) {
+                    set._erase(it);
+                    erased = true;
+                }
+            });
+            return erased;
+        }
+    };
+
+    // Adds |delta| to `_shard_count` and publishes the result to `staros_shard_count`.
+    void update_shard_count(int64_t delta);
 
     // A value of `_borrowed_cache`. Never changed once inserted: a change inserts a new value.
     struct BorrowedShardInfo {
@@ -160,7 +200,13 @@ private:
     }
     std::optional<uint64_t> get_table_id(const ShardInfo& shard_info);
 
+<<<<<<< HEAD
     absl::StatusOr<std::shared_ptr<FileSystem>> build_filesystem_on_demand(ShardId id, const Configuration& conf);
+=======
+    // From a borrowed shard info if one is kept, otherwise from starmgr.
+    absl::StatusOr<FileSystemHandle> get_unowned_shard_filesystem(ShardId id, const Configuration& conf);
+    absl::StatusOr<FileSystemHandle> build_filesystem_on_demand(ShardId id, const Configuration& conf);
+>>>>>>> f5637f5dbc3... [BugFix][RB-1946] Fix IO reads stalling on the StarOSWorker shard lock (#71048)
     std::optional<BorrowedShardInfo> get_borrowed_shard_info(ShardId id) const;
     std::optional<std::shared_ptr<FileSystem>> get_borrowed_shard_filesystem(ShardId id, const Configuration& conf);
     // Keeps |value| unless this worker owns the shard or already keeps a newer storage version of it.
@@ -190,13 +236,15 @@ private:
             const std::string& key);
 
 private:
-    mutable std::shared_mutex _mtx;
+    ShardMap _shards;
+    // Owned shard count, as `_shards.size()` reads the submaps unlocked. Increased under the inserting
+    // submap's lock, so it never drops below the real count; `_shard_count_mtx` keeps the gauge in step.
+    std::atomic<int64_t> _shard_count{0};
+    std::mutex _shard_count_mtx;
     std::shared_mutex _cache_mtx;
-    std::mutex _fs_cache_key_reset_mtx; // Protects fs_cache_key reset operations
-    std::unordered_map<ShardId, ShardInfoDetails> _shards;
     // Shards this worker does not own, see `borrow_shard_info` and `retrieve_shard_info`. The cache is
     // thread-safe on its own; `_borrowed_mtx` orders the writes to it against each other and against
-    // `add_shard`. Never taken inside `_mtx`; `keep_borrowed_shard_info` takes `_mtx` inside it.
+    // `add_shard`. Never taken inside a submap lock; `keep_borrowed_shard_info` takes one inside it.
     mutable std::mutex _borrowed_mtx;
     std::unique_ptr<Cache> _borrowed_cache;
     // Filesystems by the hash of their configuration. `starlet_filesystem_instance_cache_capacity` is a number of
