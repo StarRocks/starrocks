@@ -20,6 +20,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.alter.AlterJobV2;
 import com.starrocks.catalog.MaterializedIndex.IndexState;
+import com.starrocks.catalog.mv.MVTimelinessArbiter;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
@@ -1894,6 +1895,69 @@ public class MaterializedViewTest extends StarRocksTestBase {
         mv.setActive();
         Assertions.assertFalse(mv.setInactiveAndReasonIfUnchanged(active, "partition configuration changed"));
         Assertions.assertTrue(mv.isActive());
+    }
+
+    @Test
+    public void testTimelinessArbiterDoesNotReinactivateAnInactiveListPartitionedMv() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE arbiter_list_t1 (id BIGINT, dt VARCHAR(10), province VARCHAR(64) not null)\n" +
+                "DUPLICATE KEY(id)\n" +
+                "PARTITION BY LIST (province) (\n" +
+                "    PARTITION p1 VALUES IN (\"beijing\", \"chongqing\"),\n" +
+                "    PARTITION p2 VALUES IN (\"guangdong\"))\n" +
+                "DISTRIBUTED BY HASH(id) BUCKETS 1\n" +
+                "PROPERTIES('replication_num' = '1');");
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW arbiter_list_mv1 PARTITION BY province\n" +
+                "DISTRIBUTED BY HASH(dt) BUCKETS 1 REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES('replication_num' = '1')\n" +
+                "AS SELECT dt, province, count(id) FROM arbiter_list_t1 GROUP BY dt, province;");
+        try {
+            checkTimelinessArbiterOnEmptyPartitionColumns(
+                    (MaterializedView) starRocksAssert.getTable("test", "arbiter_list_mv1"));
+        } finally {
+            starRocksAssert.dropMaterializedView("arbiter_list_mv1");
+        }
+    }
+
+    @Test
+    public void testTimelinessArbiterDoesNotReinactivateAnInactiveRangePartitionedMv() throws Exception {
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW arbiter_range_mv1 PARTITION BY k1\n" +
+                "DISTRIBUTED BY HASH(k2) BUCKETS 1 REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES('replication_num' = '1')\n" +
+                "AS SELECT k1, k2, sum(v1) FROM base_t1 GROUP BY k1, k2;");
+        try {
+            checkTimelinessArbiterOnEmptyPartitionColumns(
+                    (MaterializedView) starRocksAssert.getTable("test", "arbiter_range_mv1"));
+        } finally {
+            starRocksAssert.dropMaterializedView("arbiter_range_mv1");
+        }
+    }
+
+    /**
+     * The checked timeliness arbiter fails when the mv's ref base table partition columns are empty. It inactivates
+     * an active mv then, but leaves an inactive one -- whose partition info an inactivation clears -- as it is, so
+     * that a concurrent ALTER MATERIALIZED VIEW ... ACTIVE that pre-resolved at its status epoch does not fail.
+     */
+    private void checkTimelinessArbiterOnEmptyPartitionColumns(MaterializedView mv) {
+        Assertions.assertTrue(mv.isActive());
+        Assertions.assertFalse(mv.getRefBaseTablePartitionColumns().isEmpty());
+
+        // Inactive: the partition info is cleared, the arbiter fails but keeps the status and the user's reason.
+        String userReason = "user use alter materialized view set status to inactive";
+        mv.setInactiveAndReason(userReason);
+        Assertions.assertTrue(mv.getRefBaseTablePartitionColumns().isEmpty());
+        MaterializedView.StatusSnapshot inactive = mv.getStatusSnapshot();
+        Assertions.assertThrows(RuntimeException.class, () -> MvRefreshArbiter.getMVTimelinessUpdateInfo(mv,
+                MVTimelinessArbiter.QueryRewriteParams.ofRefresh()));
+        Assertions.assertEquals(inactive, mv.getStatusSnapshot());
+        Assertions.assertEquals(userReason, mv.getInactiveReason());
+
+        // Active with empty partition columns: the arbiter fails and inactivates the mv.
+        mv.setActive();
+        mv.resetMetadataCache();
+        Assertions.assertThrows(RuntimeException.class, () -> MvRefreshArbiter.getMVTimelinessUpdateInfo(mv,
+                MVTimelinessArbiter.QueryRewriteParams.ofRefresh()));
+        Assertions.assertFalse(mv.isActive());
+        Assertions.assertEquals("partition configuration changed", mv.getInactiveReason());
     }
 
     @Test
