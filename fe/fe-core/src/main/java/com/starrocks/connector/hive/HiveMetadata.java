@@ -645,8 +645,14 @@ public class HiveMetadata implements ConnectorMetadata {
         String writeType = isOverwrite ? "overwrite" : "insert";
         long startMs = System.currentTimeMillis();
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.SINK.commit")) {
-            committer.commit(partitionUpdates);
-            notifyOthersFeTableChanged(table, committer.getPartitionNamesToRefresh(partitionUpdates));
+            try {
+                committer.commit(partitionUpdates);
+            } finally {
+                // Also when the cleanup after the commit fails: the change is published by then
+                if (committer.isCommitted()) {
+                    notifyOthersFeTableChanged(table, committer.getPartitionNamesToRefresh(partitionUpdates));
+                }
+            }
             long totalRows = partitionUpdates.stream().mapToLong(PartitionUpdate::getRowCount).sum();
             long totalBytes = partitionUpdates.stream().mapToLong(PartitionUpdate::getTotalSizeInBytes).sum();
             long totalFiles = partitionUpdates.stream().mapToLong(PartitionUpdate::getFileCount).sum();
