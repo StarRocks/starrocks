@@ -77,6 +77,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
 import java.util.function.Consumer;
 
 import static com.starrocks.connector.paimon.PaimonSinkExtra.PublicationState.ABORTED;
@@ -340,6 +342,14 @@ public class PaimonWriteMetadataTest {
         List<String> invalidated = new ArrayList<>();
         List<Long> snapshotWhenAsked = new ArrayList<>();
         new MockUp<GlobalStateMgr>() {
+            // Dispatched before the invalidation: it also reaches an FE of an earlier version
+            @Mock
+            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitions) {
+                invalidated.add("refresh " + tableName.getCatalog() + "." + tableName.getDb() + "." + tableName.getTbl()
+                        + partitions);
+                return CompletableFuture.completedFuture(null);
+            }
+
             @Mock
             public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
                 invalidated.add(tableName.getCatalog() + "." + tableName.getDb() + "." + tableName.getTbl() + "@"
@@ -366,8 +376,8 @@ public class PaimonWriteMetadataTest {
         // nor does a repeated finish of a committed operation
         metadata.finishSink(DB, TABLE, List.of(producer), null, operation, null);
 
-        assertEquals(List.of(CATALOG + "." + DB + "." + TABLE + "@" + Config.paimon_commit_invalidate_other_fe_timeout_ms),
-                invalidated);
+        assertEquals(List.of("refresh " + CATALOG + "." + DB + "." + TABLE + "[]",
+                CATALOG + "." + DB + "." + TABLE + "@" + Config.paimon_commit_invalidate_other_fe_timeout_ms), invalidated);
         assertEquals(1, snapshotWhenAsked.size());
         assertTrue(snapshotWhenAsked.get(0) > before, "asked before the commit was published");
     }
