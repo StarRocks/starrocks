@@ -61,8 +61,12 @@ public final class MVTimelinessRangePartitionArbiter extends MVTimelinessArbiter
         // If non-partition-by table has changed, should refresh all mv partitions
         Map<Table, List<Column>> refBaseTablePartitionColumns = mv.getRefBaseTablePartitionColumns();
         if (refBaseTablePartitionColumns.isEmpty()) {
-            mv.setInactiveAndReasonIfUnchanged(status, "partition configuration changed");
-            LOG.warn("mark mv:{} inactive for get partition info failed", mv.getName());
+            if (mv.setInactiveAndReasonIfUnchanged(status, "partition configuration changed")) {
+                LOG.warn("mark mv:{} inactive for get partition info failed", mv.getName());
+            } else {
+                LOG.warn("get partition info failed for mv:{}, not marking it inactive since it is already "
+                        + "inactive or its status changed meanwhile", mv.getName());
+            }
             throw new RuntimeException(String.format("getting partition info failed for mv: %s", mv.getName()));
         }
 
