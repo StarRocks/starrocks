@@ -395,6 +395,7 @@ TEST(FragmentContextExecRuntimeTest, ReportExecStateSkipsUnpublishedAdaptivePipe
     ASSERT_OK(fragment_ctx.prepare_all_pipelines());
     p0->setup_pipeline_profile(state);
     instantiate_test_drivers(&fragment_ctx, &query_runtime_state, p0.get());
+    ADD_TIMER(state->runtime_profile(), "prepare-pipeline-driver");
     ASSERT_OK(fragment_ctx.prepare_active_drivers());
 
     EXPECT_TRUE(p0->is_drivers_prepared());
@@ -507,6 +508,7 @@ TEST(FragmentContextExecRuntimeTest, ConcurrentAdaptivePublishAndProfileReport) 
         ASSERT_OK(fragment_ctx.prepare_all_pipelines());
         p0->setup_pipeline_profile(state);
         instantiate_test_drivers(&fragment_ctx, &query_runtime_state, p0.get());
+        ADD_TIMER(state->runtime_profile(), "prepare-pipeline-driver");
         ASSERT_OK(fragment_ctx.prepare_active_drivers());
 
         ASSERT_NE(nullptr, recording_executor);
@@ -638,6 +640,7 @@ TEST(FragmentContextExecRuntimeTest, CancelDuringAdaptivePrepareWakesDriverOnBlo
     instantiate_test_drivers(&fragment_ctx, &query_runtime_state, p0.get());
     p0->drivers()[0]->set_observer(fragment_ctx.event_scheduler()->create_driver_observer(p0->drivers()[0].get()));
     p0->drivers()[0]->assign_observer();
+    ADD_TIMER(state->runtime_profile(), "prepare-pipeline-driver");
     ASSERT_OK(fragment_ctx.prepare_active_drivers());
 
     // Instantiate adaptive pipeline p1 with an observer, then cancel before p1 finishes prepare.
