@@ -1389,4 +1389,133 @@ TEST_F(ThreadPoolTest, TestInitFailureDoesNotHangShutdown) {
     _pool->shutdown();
 }
 
+// Once do_submit() has accepted a task, submit() has to return OK and must not throw: the caller would take an
+// exception as "the task was never accepted" and roll back what the task is about to do (see
+// TestThrowingSubmitLeavesNothingBehind), while the pool still runs it. That has to hold when the worker the submit
+// then tries to add fails to start and reporting the failure runs out of memory too, which can happen in two places:
+// create_thread() building the Status that describes the failure, and do_submit() logging it. Either way the slot
+// reserved for the new worker is given back, and the existing worker runs the task.
+TEST_F(ThreadPoolTest, TestAcceptedSubmitDoesNotThrowWhenReportingThreadCreationFailureThrows) {
+    ASSERT_TRUE(
+            rebuild_pool_with_builder(ThreadPoolBuilder(kDefaultPoolName).set_min_threads(1).set_max_threads(4)).ok());
+    ASSERT_EQ(1, _pool->num_threads());
+
+    for (const char* failing_report :
+         {"ThreadPool::create_thread:describe_failure", "ThreadPool::do_submit:log_create_thread_failure"}) {
+        SCOPED_TRACE(failing_report);
+        std::atomic<int> run_count{0};
+        CountDownLatch block_latch(1);
+        // Whatever happens below, never leave the resident thread parked on this latch: it lives on this stack, and
+        // a worker still waiting on it would hang the pool's shutdown forever.
+        DeferOp unblock([&]() {
+            block_latch.count_down();
+            _pool->wait();
+        });
+        ASSERT_TRUE(_pool->submit(SlowTask::new_slow_task(&block_latch)).ok());
+        // Wait until the resident thread runs the slow task, so the submit below sees a busy thread and wants
+        // another one, and so _num_threads_pending_start is back to zero before this test reads it.
+        for (int i = 0; i < 10000 && _pool->active_threads() < 1; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_EQ(1, _pool->active_threads());
+        ASSERT_EQ(0, _pool->_num_threads_pending_start);
+
+        // The new worker fails to start because Thread::create() runs out of memory, and so does reporting that.
+        SyncPoint::GetInstance()->SetCallBack("ThreadPool::create_thread", [](void*) { throw std::bad_alloc(); });
+        SyncPoint::GetInstance()->SetCallBack(failing_report, [](void*) { throw std::bad_alloc(); });
+        SyncPoint::GetInstance()->EnableProcessing();
+        SCOPED_CLEANUP({
+            SyncPoint::GetInstance()->DisableProcessing();
+            SyncPoint::GetInstance()->ClearCallBack("ThreadPool::create_thread");
+            SyncPoint::GetInstance()->ClearCallBack(failing_report);
+        });
+
+        Status s;
+        ASSERT_NO_THROW(s = _pool->submit_func([&]() { run_count++; }));
+        ASSERT_TRUE(s.ok()) << s;
+        ASSERT_EQ(0, _pool->_num_threads_pending_start);
+        ASSERT_EQ(1, _pool->num_threads());
+
+        // The pool owns the task: the resident thread runs it once it is free.
+        block_latch.count_down();
+        _pool->wait();
+        ASSERT_EQ(1, run_count.load());
+    }
+    // Hangs here if the pending-thread count leaked.
+    _pool->shutdown();
+}
+
+// Before a task is accepted, submit() may throw, but it must leave nothing behind. A submit that has to start the
+// pool's first thread does so before accepting its task; when that fails and describing the failure runs out of
+// memory, the exception leaves submit(), and the slot reserved for the thread must not stay behind. It would read
+// as a thread about to start, so the next submit would queue its task without starting one and nothing would ever
+// run it, and shutdown() would wait for that thread forever.
+TEST_F(ThreadPoolTest, TestFirstThreadCreationThrowLeavesNothingBehind) {
+    ASSERT_TRUE(rebuild_pool_with_builder(ThreadPoolBuilder(kDefaultPoolName)
+                                                  .set_min_threads(0)
+                                                  .set_max_threads(4)
+                                                  .set_idle_timeout(MonoDelta::FromMilliseconds(1)))
+                        .ok());
+    ASSERT_EQ(0, _pool->num_threads());
+
+    SyncPoint::GetInstance()->SetCallBack("ThreadPool::create_thread", [](void*) { throw std::bad_alloc(); });
+    SyncPoint::GetInstance()->SetCallBack("ThreadPool::create_thread:describe_failure",
+                                          [](void*) { throw std::bad_alloc(); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    SCOPED_CLEANUP({
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("ThreadPool::create_thread");
+        SyncPoint::GetInstance()->ClearCallBack("ThreadPool::create_thread:describe_failure");
+    });
+
+    std::atomic<int> dropped_runs{0};
+    ASSERT_THROW((void)_pool->submit_func([&]() { dropped_runs++; }), std::bad_alloc);
+    ASSERT_EQ(0, _pool->_total_queued_tasks);
+    ASSERT_EQ(0, _pool->_num_threads_pending_start);
+    ASSERT_EQ(0, _pool->num_threads());
+
+    // With thread creation working again, the next submit starts a thread for its task, and only that task runs.
+    SyncPoint::GetInstance()->DisableProcessing();
+    CountDownLatch latch(1);
+    ASSERT_TRUE(_pool->submit_func([&]() { latch.count_down(); }).ok());
+    latch.wait();
+    _pool->wait();
+    ASSERT_EQ(0, dropped_runs.load());
+    _pool->shutdown();
+}
+
+// TestInitFailureDoesNotHangShutdown, with a failure that create_thread() cannot turn into a Status because describing
+// it runs out of memory too: init() gives up the slots all the same, and lets the exception through.
+TEST_F(ThreadPoolTest, TestInitFailureThatThrowsDoesNotHangShutdown) {
+    std::atomic<int> attempts{0};
+    SyncPoint::GetInstance()->SetCallBack("ThreadPool::create_thread", [&](void*) {
+        // The first thread starts; the second one fails.
+        if (attempts.fetch_add(1) == 0) {
+            return;
+        }
+        throw std::bad_alloc();
+    });
+    SyncPoint::GetInstance()->SetCallBack("ThreadPool::create_thread:describe_failure",
+                                          [](void*) { throw std::bad_alloc(); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    SCOPED_CLEANUP({
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("ThreadPool::create_thread");
+        SyncPoint::GetInstance()->ClearCallBack("ThreadPool::create_thread:describe_failure");
+    });
+
+    ASSERT_THROW(
+            (void)rebuild_pool_with_builder(ThreadPoolBuilder(kDefaultPoolName).set_min_threads(3).set_max_threads(3)),
+            std::bad_alloc);
+    ASSERT_EQ(2, attempts.load());
+    // The one thread that did start has taken its slot and exited; nothing is left pending.
+    ASSERT_EQ(0, _pool->_num_threads_pending_start);
+    ASSERT_EQ(0, _pool->num_threads());
+
+    // Replacing the pool destroys the one whose init() threw, which hangs if its slots leaked.
+    SyncPoint::GetInstance()->DisableProcessing();
+    ASSERT_OK(rebuild_pool_with_min_max(1, 1));
+    _pool->shutdown();
+}
+
 } // namespace starrocks

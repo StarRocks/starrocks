@@ -286,17 +286,26 @@ Status ThreadPool::init() {
     _pool_status = Status::OK();
     _num_threads_pending_start = _min_threads;
     for (int i = 0; i < _min_threads; i++) {
-        Status status = create_thread();
-        if (!status.ok()) {
+        // If this thread does not start, neither will the ones not attempted yet, so nobody is going to take
+        // their pending slots: give them up, or shutdown() waits for them forever. The threads created before
+        // this one take theirs as they start, and exit once they see the pool shut down.
+        auto give_up = [&]() {
             {
-                // This thread and the ones not attempted yet will never start, so nobody is going to take
-                // their pending slots: give them up here, or shutdown() below waits for them forever. The
-                // threads created before this one take theirs as they start, and exit once they see the
-                // pool shut down.
                 std::lock_guard l(_lock);
                 _num_threads_pending_start -= _min_threads - i;
             }
             shutdown();
+        };
+        Status status;
+        try {
+            status = create_thread();
+        } catch (...) {
+            // create_thread() throws only when describing its failure runs out of memory; no thread was started.
+            give_up();
+            throw;
+        }
+        if (!status.ok()) {
+            give_up();
             return status;
         }
     }
@@ -467,7 +476,17 @@ Status ThreadPool::do_submit(std::shared_ptr<Runnable> r, ThreadPoolToken* token
     //   if our create_thread() fails. The pool has zero threads here, so no
     //   worker is blocked waiting for this lock.
     if (sole_thread) {
-        Status status = create_thread();
+        Status status;
+        try {
+            status = create_thread();
+        } catch (...) {
+            // create_thread() throws only when describing its failure runs out of memory; the thread did not
+            // start either. Nothing has been accepted yet, so the exception may leave submit(), but the slot
+            // must not stay behind: it would read as a thread about to start, and the next submit would queue
+            // its task for a thread that never comes.
+            _num_threads_pending_start--;
+            throw;
+        }
         if (!status.ok()) {
             _num_threads_pending_start--;
             return status;
@@ -530,13 +549,32 @@ Status ThreadPool::do_submit(std::shared_ptr<Runnable> r, ThreadPoolToken* token
     unique_lock.unlock();
 
     if (need_a_thread && !sole_thread) {
-        Status status = create_thread();
+        // The task has been accepted, so from here on submit() has to return OK and must not throw (see the
+        // comment above the pushes). A worker that fails to start only costs parallelism, an existing one runs
+        // the task. Reporting the failure needs memory, which may be what ran out: create_thread() throws when
+        // it cannot build the Status describing the failure, and logging that Status can throw too. Either way
+        // the slot is given back, and only the report is lost.
+        Status status;
+        try {
+            status = create_thread();
+        } catch (...) {
+            // No thread was started, and there is nothing to log.
+            unique_lock.lock();
+            _num_threads_pending_start--;
+            return Status::OK();
+        }
         if (!status.ok()) {
             unique_lock.lock();
             _num_threads_pending_start--;
             // If we failed to create a thread, but there are still some other
             // worker threads, log a warning message and continue.
-            LOG(ERROR) << "Thread pool failed to create thread: " << status.to_string() << "\n" << get_stack_trace();
+            try {
+                // Lets a test throw here, which is what running out of memory while logging looks like.
+                TEST_SYNC_POINT("ThreadPool::do_submit:log_create_thread_failure");
+                LOG(ERROR) << "Thread pool failed to create thread: " << status.to_string() << "\n"
+                           << get_stack_trace();
+            } catch (...) {
+            }
         }
     }
 
@@ -814,6 +852,10 @@ Status ThreadPool::create_thread() {
     // submit() must not throw any more: the caller would take the exception as "the task was never
     // accepted" and roll back what the queued task is about to do. Report the failure as a Status, so
     // both call sites settle the pending-thread count the way they do for any other creation failure.
+    //
+    // Building that Status needs memory as well. When that runs out too, the exception does leave here,
+    // and no thread was started then either: init() and do_submit() give the slot back in that case as
+    // well, and do_submit() keeps the exception to itself once it has accepted the task.
     try {
         Status status;
         TEST_SYNC_POINT_CALLBACK("ThreadPool::create_thread", &status);
@@ -822,6 +864,8 @@ Status ThreadPool::create_thread() {
         }
         return Thread::create("thread pool", _name, &ThreadPool::dispatch_thread, this, nullptr);
     } catch (const std::exception& e) {
+        // Lets a test throw here, which is what running out of memory while describing the failure looks like.
+        TEST_SYNC_POINT("ThreadPool::create_thread:describe_failure");
         return Status::RuntimeError(strings::Substitute("Failed to create thread for pool $0: $1", _name, e.what()));
     } catch (...) {
         return Status::RuntimeError(
