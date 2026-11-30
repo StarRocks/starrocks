@@ -19,17 +19,12 @@
 #include <string>
 #include <vector>
 
-<<<<<<< HEAD
-=======
-#include "base/string/slice.h"
-#include "base/testutil/assert.h"
-#include "column/chunk_factory.h"
-#include "exec/exec_env.h"
->>>>>>> 4272262 ([BugFix] Drop NULL rows when an inverted index answers <> or NOT IN (#84686))
 #include "fs/fs_memory.h"
 #include "gen_cpp/segment.pb.h"
 #include "roaring/roaring.hh"
 #include "runtime/exec_env.h"
+#include "storage/chunk_helper.h"
+#include "storage/column_predicate.h"
 #include "storage/index/inverted/builtin/builtin_inverted_index_iterator.h"
 #include "storage/index/inverted/builtin/builtin_inverted_reader.h"
 #include "storage/index/inverted/builtin/builtin_inverted_writer.h"
@@ -39,13 +34,8 @@
 #include "storage/rowset/bitmap_index_reader.h"
 #include "storage/tablet_index.h"
 #include "storage/types.h"
-<<<<<<< HEAD
 #include "testutil/assert.h"
 #include "util/slice.h"
-=======
-#include "storage_primitive/column_predicate.h"
-#include "storage_primitive/column_predicate_factory.h"
->>>>>>> 4272262 ([BugFix] Drop NULL rows when an inverted index answers <> or NOT IN (#84686))
 
 namespace starrocks {
 
@@ -1354,9 +1344,10 @@ static void expect_seek_keeps_evaluated_rows(const ColumnPredicate& pred, const 
 // Answers equal queries and NULL lookups on an INT column straight from its data.
 class Int32ColumnInvertedIndexIterator final : public InvertedIndexIterator {
 public:
-    explicit Int32ColumnInvertedIndexIterator(const Column* column) : _column(column) {}
+    Int32ColumnInvertedIndexIterator(const std::shared_ptr<TabletIndex>& index_meta, const Column* column)
+            : InvertedIndexIterator(index_meta, nullptr, nullptr), _column(column) {}
 
-    Status read_from_inverted_index(std::string_view column_name, const void* query_value,
+    Status read_from_inverted_index(const std::string& column_name, const void* query_value,
                                     InvertedIndexQueryType query_type, roaring::Roaring* bit_map) override {
         if (query_type != InvertedIndexQueryType::EQUAL_QUERY) {
             return Status::NotSupported("only equal queries");
@@ -1370,7 +1361,7 @@ public:
         return Status::OK();
     }
 
-    Status read_null(std::string_view column_name, roaring::Roaring* bit_map) override {
+    Status read_null(const std::string& column_name, roaring::Roaring* bit_map) override {
         for (uint32_t i = 0; i < _column->size(); i++) {
             if (_column->is_null(i)) {
                 bit_map->add(i);
@@ -1395,7 +1386,7 @@ TEST_F(BuiltinInvertedIndexTest, test_ne_and_not_in_seek_drop_null_rows) {
     TypeInfoPtr type_info = get_type_info(TYPE_VARCHAR);
     std::string file_name = kTestDir + "/ne_not_in_nulls";
     ColumnMetaPB meta;
-    auto column = ChunkFactory::column_from_field_type(TYPE_VARCHAR, true);
+    auto column = ChunkHelper::column_from_field_type(TYPE_VARCHAR, true);
     {
         ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
         std::unique_ptr<InvertedWriter> writer;
@@ -1441,7 +1432,7 @@ TEST_F(BuiltinInvertedIndexTest, test_ne_and_not_in_seek_drop_null_rows) {
 // inverted index takes such a column, so the seek reads an iterator backed by the column data.
 TEST_F(BuiltinInvertedIndexTest, test_numeric_ne_and_not_in_seek_drop_null_rows) {
     const std::vector<std::optional<int32_t>> rows = {1, std::nullopt, 2, 3, std::nullopt, 1};
-    auto column = ChunkFactory::column_from_field_type(TYPE_INT, true);
+    auto column = ChunkHelper::column_from_field_type(TYPE_INT, true);
     for (const auto& row : rows) {
         if (row.has_value()) {
             column->append_datum(Datum(*row));
@@ -1449,7 +1440,9 @@ TEST_F(BuiltinInvertedIndexTest, test_numeric_ne_and_not_in_seek_drop_null_rows)
             column->append_nulls(1);
         }
     }
-    Int32ColumnInvertedIndexIterator iter(column.get());
+    auto index_meta = std::make_shared<TabletIndex>();
+    index_meta->add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_NONE);
+    Int32ColumnInvertedIndexIterator iter(index_meta, column.get());
 
     TypeInfoPtr type_info = get_type_info(TYPE_INT);
     std::vector<std::unique_ptr<ColumnPredicate>> preds;
