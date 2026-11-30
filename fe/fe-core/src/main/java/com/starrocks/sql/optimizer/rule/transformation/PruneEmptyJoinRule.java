@@ -100,7 +100,7 @@ public class PruneEmptyJoinRule extends TransformationRule {
              * Empty right anti join A  -> A
              */
             joinIndex = type.isRightAntiJoin() ? 1 : 0;
-            return Lists.newArrayList(input.inputAt(joinIndex));
+            return Lists.newArrayList(applyJoinPredicate(input, input.inputAt(joinIndex)));
         }
 
         return Lists.newArrayList(input);
@@ -116,15 +116,16 @@ public class PruneEmptyJoinRule extends TransformationRule {
                 .forEach(ref -> outputs.put(ref, ConstantOperator.createNull(ref.getType())));
 
         LogicalProjectOperator project = new LogicalProjectOperator(outputs);
-        OptExpression result = OptExpression.create(project, input.inputAt(1 - emptyIndex));
+        return Lists.newArrayList(applyJoinPredicate(input, OptExpression.create(project, input.inputAt(1 - emptyIndex))));
+    }
 
-        // save predicate
-        if (input.getOp().getPredicate() != null) {
-            // don't set predicate to child direct, because some operator doesn't support predicate
-            result = OptExpression.create(new LogicalFilterOperator(input.getOp().getPredicate()), result);
+    private static OptExpression applyJoinPredicate(OptExpression join, OptExpression pruned) {
+        ScalarOperator predicate = join.getOp().getPredicate();
+        if (predicate == null) {
+            return pruned;
         }
-
-        return Lists.newArrayList(result);
+        // don't set predicate to child direct, because some operator doesn't support predicate
+        return OptExpression.create(new LogicalFilterOperator(predicate), pruned);
     }
 
     public List<OptExpression> transToEmpty(OptExpression input, OptimizerContext context) {
