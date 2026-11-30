@@ -2628,9 +2628,8 @@ TEST_P(LakePrimaryKeyPublishTest, test_cold_index_publish_persists_rebuild_flush
     }
     const int64_t tablet_id = _tablet_metadata->id();
     int64_t version = 1;
-    // Upserts keys [shift * n, (shift + 1) * n) and publishes them; |rebuilt_rows|, when given, gets the rows the
-    // publish rebuilt its primary index from.
-    auto write_and_publish = [&](int n, int shift, int64_t* rebuilt_rows = nullptr) -> TabletMetadataPtr {
+    // Upserts keys [shift * n, (shift + 1) * n) and publishes them.
+    auto write_and_publish = [&](int n, int shift) -> TabletMetadataPtr {
         auto [chunk, indexes] = gen_data_and_index(n, shift, true, true);
         const int64_t txn_id = next_id();
         ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
@@ -2646,22 +2645,15 @@ TEST_P(LakePrimaryKeyPublishTest, test_cold_index_publish_persists_rebuild_flush
         CHECK_OK(delta_writer->write(*chunk, indexes.data(), indexes.size()));
         CHECK_OK(delta_writer->finish_with_txnlog());
         delta_writer->close();
-        scoped_refptr<Trace> trace(new Trace);
-        TabletMetadataPtr metadata;
-        {
-            ADOPT_TRACE(trace.get());
-            ASSIGN_OR_ABORT(metadata, publish_single_version(tablet_id, version + 1, txn_id));
-        }
+        ASSIGN_OR_ABORT(auto metadata, publish_single_version(tablet_id, version + 1, txn_id));
         version++;
-        if (rebuilt_rows != nullptr) {
-            *rebuilt_rows = 0;
-            for (const auto& [name, value] : trace->metrics()->Get()) {
-                if (std::string_view(name) == "rebuild_index_num_rows") {
-                    *rebuilt_rows = value;
-                }
-            }
-        }
         return metadata;
+    };
+    // The rows a load of |metadata| would rebuild from segments. Counts the segment the last sstable reaches into
+    // whole, so it is at least that segment's rows. (This branch's publish runs on a pool thread that does not
+    // carry the caller's trace, so the rebuild_index_num_rows trace counter is not visible here.)
+    auto rebuild_rows = [](const TabletMetadataPtr& metadata) {
+        return LakePersistentIndex::need_rebuild_counts(*metadata, metadata->sstable_meta()).second;
     };
     const int64_t old_l0_max_mem_usage = config::l0_max_mem_usage;
     const int32_t old_files_threshold = config::cloud_native_pk_index_rebuild_files_threshold;
@@ -2678,22 +2670,22 @@ TEST_P(LakePrimaryKeyPublishTest, test_cold_index_publish_persists_rebuild_flush
     // 2. Loads that stay in the memtable, so a reload has to rebuild them.
     write_and_publish(kChunkSize, 1);
     metadata = write_and_publish(kChunkSize, 2);
+    ASSERT_GE(rebuild_rows(metadata), 2 * kChunkSize);
     const int sstables_before = metadata->sstable_meta().sstables_size();
 
     // 3. Evict the index. The next publish rebuilds those rows, flushing as it goes, and persists what it flushed.
     _update_mgr->unload_and_remove_primary_index(tablet_id);
     config::l0_max_mem_usage = 10;
-    int64_t rebuilt_rows = 0;
-    metadata = write_and_publish(kChunkSize, 3, &rebuilt_rows);
-    EXPECT_GE(rebuilt_rows, 2 * kChunkSize);
+    metadata = write_and_publish(kChunkSize, 3);
     EXPECT_GT(metadata->sstable_meta().sstables_size(), sstables_before);
+    // Only this publish's own segment is left for a reload. Before the fix the sstables the rebuild and the publish
+    // flushed last were lost, and a reload rebuilt at least the previous publish's rows again.
+    EXPECT_LE(rebuild_rows(metadata), kChunkSize);
 
-    // 4. Evict again: the reload finds every row in the sstables. Before the fix the sstables the rebuild and the
-    // publish flushed last were lost, and it rebuilt at least the previous publish's rows again.
+    // 4. Evict again and reload: the index is still right.
     config::l0_max_mem_usage = old_l0_max_mem_usage;
     _update_mgr->unload_and_remove_primary_index(tablet_id);
-    write_and_publish(kChunkSize, 4, &rebuilt_rows);
-    EXPECT_LT(rebuilt_rows, kChunkSize);
+    write_and_publish(kChunkSize, 4);
     ASSERT_EQ(kChunkSize * 5, read_rows(tablet_id, version));
     // Overwrite every key once more from a cold index: a wrong index would leave duplicates behind.
     _update_mgr->unload_and_remove_primary_index(tablet_id);
