@@ -16,11 +16,7 @@
 #include <gtest/gtest.h>
 
 #include "butil/time.h"
-<<<<<<< HEAD
-=======
 #include "column/chunk.h"
-#include "common/bloom_filter.h"
->>>>>>> 3c4c163 ([BugFix] Give the substring LIKE / REGEXP result its own NULL column (#84694))
 #include "exprs/function_call_expr.h"
 #include "exprs/like_predicate.h"
 #include "exprs/mock_vectorized_expr.h"
