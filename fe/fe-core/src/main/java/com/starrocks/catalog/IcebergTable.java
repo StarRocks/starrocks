@@ -199,14 +199,11 @@ public class IcebergTable extends Table {
     // partitions on it by identity. Checking only the read spec is not enough, since files written under an
     // older spec (for example month(c) before identity(c)) still hold many values of c.
     public boolean isIdentityPartitionColumnInAllSpecs(String columnName) {
-        Types.NestedField field = getReadSchema().caseInsensitiveFindField(columnName);
+        Types.NestedField field = getNativeTable().schema().caseInsensitiveFindField(columnName);
         if (field == null) {
             return false;
         }
-        Map<Integer, PartitionSpec> specsById = readView != null ? readView.specsById : null;
-        if (specsById == null) {
-            specsById = getNativeTable().specs();
-        }
+        Map<Integer, PartitionSpec> specsById = getNativeTable().specs();
         if (specsById.isEmpty()) {
             return false;
         }
