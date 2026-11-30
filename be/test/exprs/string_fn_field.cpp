@@ -82,8 +82,8 @@ PARALLEL_TEST(VecFieldFunctionsTest, fieldNullFirstArgumentMatchesNothing) {
 
     ColumnPtr result = StringFunctions::field<TYPE_INT>(ctx.get(), columns).value();
     auto v = ColumnHelper::as_column<Int32Column>(result);
-    ASSERT_EQ(0, v->immutable_data()[0]);
-    ASSERT_EQ(2, v->immutable_data()[1]);
+    ASSERT_EQ(0, v->get_data()[0]);
+    ASSERT_EQ(2, v->get_data()[1]);
 }
 
 PARALLEL_TEST(VecFieldFunctionsTest, fieldNullFirstArgumentMatchesNoConstant) {
@@ -101,9 +101,9 @@ PARALLEL_TEST(VecFieldFunctionsTest, fieldNullFirstArgumentMatchesNoConstant) {
     ASSERT_TRUE(StringFunctions::field_close<TYPE_INT>(ctx.get(), FunctionContext::FRAGMENT_LOCAL).ok());
 
     auto v = ColumnHelper::as_column<Int32Column>(result);
-    ASSERT_EQ(0, v->immutable_data()[0]);
-    ASSERT_EQ(2, v->immutable_data()[1]);
-    ASSERT_EQ(0, v->immutable_data()[2]);
+    ASSERT_EQ(0, v->get_data()[0]);
+    ASSERT_EQ(2, v->get_data()[1]);
+    ASSERT_EQ(0, v->get_data()[2]);
 }
 
 PARALLEL_TEST(VecFieldFunctionsTest, fieldIntTest) {
