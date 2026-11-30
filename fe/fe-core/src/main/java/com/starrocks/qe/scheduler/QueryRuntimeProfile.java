@@ -557,9 +557,16 @@ public class QueryRuntimeProfile {
                         resultDeliverTimer.setValue(resultDeliverTime);
                     }
 
+<<<<<<< HEAD
                     Counter operatorTotalTime = commonMetrics.getMaxCounter("OperatorTotalTime");
                     Preconditions.checkNotNull(operatorTotalTime);
                     queryCumulativeOperatorTime += operatorTotalTime.getValue();
+=======
+                    Counter operatorTotalTime = commonMetrics.getMaxCounter(ProfileKeyDictionary.OPERATOR_TOTAL_TIME);
+                    if (operatorTotalTime != null) {
+                        queryCumulativeOperatorTime += operatorTotalTime.getValue();
+                    }
+>>>>>>> 6e947cd ([BugFix] Publish pipeline drivers after prepare to fix profile report SIGSEGV (#84680))
 
                     Counter scanTime = uniqueMetrics.getMaxCounter("ScanTime");
                     if (scanTime != null) {
