@@ -266,6 +266,10 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                             "Please drop and re-create the materialized view if a mode change is required.",
                     originalMode, targetMode);
         }
+        if (tableProperty.enableMvMirrorBasePartition() && targetMode != MaterializedView.RefreshMode.PCT) {
+            throw new SemanticException("Property '%s' is only supported when refresh_mode is PCT.",
+                    PropertyAnalyzer.PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION);
+        }
 
         // Trigger applier when either the persisted property or the in-memory current mode
         // would change. Comparing only the persisted string would miss cases where the two
@@ -276,6 +280,30 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
                 tableProperty.modifyTableProperties(PropertyAnalyzer.PROPERTIES_MV_REFRESH_MODE, mvRefreshMode);
                 tableProperty.setMvRefreshMode(mvRefreshMode);
                 materializedView.setCurrentRefreshMode(targetMode);
+            });
+        }
+    }
+
+    private void alterEnableMvMirrorBasePartition(Map<String, String> properties,
+                                                  Map<String, String> propClone,
+                                                  MaterializedView materializedView,
+                                                  TableProperty tableProperty,
+                                                  List<Runnable> appliers) {
+        boolean enableMirror = PropertyAnalyzer.analyzeEnableMvMirrorBasePartition(properties, materializedView);
+        if (tableProperty.enableMvMirrorBasePartition() && !enableMirror) {
+            throw new SemanticException("Disabling '%s' is not supported once enabled; " +
+                    "please recreate the materialized view if unrolled partitions are needed.",
+                    PropertyAnalyzer.PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION);
+        }
+        String normalizedValue = String.valueOf(enableMirror);
+        propClone.put(PropertyAnalyzer.PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION, normalizedValue);
+        if (tableProperty.enableMvMirrorBasePartition() != enableMirror
+                || !normalizedValue.equals(
+                        tableProperty.getProperties().get(PropertyAnalyzer.PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION))) {
+            appliers.add(() -> {
+                tableProperty.modifyTableProperties(
+                        PropertyAnalyzer.PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION, normalizedValue);
+                tableProperty.setEnableMvMirrorBasePartition(enableMirror);
             });
         }
     }
@@ -834,6 +862,9 @@ public class AlterMVJobExecutor extends AlterJobExecutor {
         }
         if (properties.containsKey(PropertyAnalyzer.PROPERTIES_MV_REFRESH_MODE)) {
             alterMVRefreshMode(properties, materializedView, tableProperty, appliers, context);
+        }
+        if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION)) {
+            alterEnableMvMirrorBasePartition(properties, propClone, materializedView, tableProperty, appliers);
         }
         if (properties.containsKey(PropertyAnalyzer.PROPERTIES_RESOURCE_GROUP)) {
             alterResourceGroup(properties, tableProperty, appliers);

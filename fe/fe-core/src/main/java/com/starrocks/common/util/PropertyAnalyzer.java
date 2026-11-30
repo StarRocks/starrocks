@@ -49,6 +49,8 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.DataProperty;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.ExpressionRangePartitionInfo;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.MaterializedViewRefreshType;
@@ -85,8 +87,10 @@ import com.starrocks.sql.ast.SetStmt;
 import com.starrocks.sql.ast.SystemVariable;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.sql.common.TimeUnitUtils;
 import com.starrocks.sql.optimizer.rewrite.TimeDriftConstraint;
 import com.starrocks.sql.optimizer.rule.transformation.partition.PartitionSelector;
 import com.starrocks.sql.parser.SqlParser;
@@ -231,6 +235,7 @@ public class PropertyAnalyzer {
     public static final String PROPERTIES_EXCLUDED_TRIGGER_TABLES = "excluded_trigger_tables";
     public static final String PROPERTIES_EXCLUDED_REFRESH_TABLES = "excluded_refresh_tables";
     public static final String PROPERTIES_MV_REFRESH_MODE = "refresh_mode";
+    public static final String PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION = "enable_mv_mirror_base_partition";
 
     // 1. `force_external_table_query_rewrite` is used to control whether external table can be rewritten or not
     // 2. external table can be rewritten by default if not specific.
@@ -784,6 +789,71 @@ public class PropertyAnalyzer {
             properties.remove(PROPERTIES_MV_REFRESH_MODE);
         }
         return refreshMode;
+    }
+
+    public static boolean analyzeEnableMvMirrorBasePartition(Map<String, String> properties,
+                                                             MaterializedView mv) {
+        if (properties == null || !properties.containsKey(PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION)) {
+            return false;
+        }
+        String rawValue = properties.get(PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION);
+        boolean enabled;
+        if ("true".equalsIgnoreCase(rawValue)) {
+            enabled = true;
+        } else if ("false".equalsIgnoreCase(rawValue)) {
+            enabled = false;
+        } else {
+            throw new SemanticException("Invalid %s: '%s'. Only 'true' or 'false' is supported.",
+                    PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION, rawValue);
+        }
+        if (enabled) {
+            validateEnableMvMirrorBasePartition(mv);
+        }
+        properties.remove(PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION);
+        return enabled;
+    }
+
+    public static void validateEnableMvMirrorBasePartition(MaterializedView mv) {
+        if (mv.getPartitionInfo() == null || !mv.getPartitionInfo().isExprRangePartitioned()) {
+            throw new SemanticException("Property '%s' is only supported for expression range-partitioned " +
+                    "materialized views partitioned by date_trunc(granularity >= day, col).",
+                    PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION);
+        }
+        Expr partitionExpr = mv.getRangePartitionFirstExpr().orElse(null);
+        if (partitionExpr == null) {
+            ExpressionRangePartitionInfo exprRangePartitionInfo =
+                    (ExpressionRangePartitionInfo) mv.getPartitionInfo();
+            List<Expr> partitionExprs = exprRangePartitionInfo.getPartitionExprs(mv.getIdToColumn());
+            if (!CollectionUtils.isEmpty(partitionExprs)) {
+                partitionExpr = partitionExprs.get(0);
+            }
+        }
+        if (!(partitionExpr instanceof FunctionCallExpr)) {
+            throw new SemanticException("Property '%s' requires the materialized view to be partitioned by " +
+                    "date_trunc(granularity >= day, col).",
+                    PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION);
+        }
+        FunctionCallExpr funcExpr = (FunctionCallExpr) partitionExpr;
+        if (!FunctionSet.DATE_TRUNC.equalsIgnoreCase(funcExpr.getFunctionName())
+                || funcExpr.getChildren().isEmpty()
+                || !(funcExpr.getChild(0) instanceof StringLiteral)) {
+            throw new SemanticException("Property '%s' requires the materialized view to be partitioned by " +
+                    "date_trunc(granularity >= day, col).",
+                    PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION);
+        }
+        String granularity = ((StringLiteral) funcExpr.getChild(0)).getValue().toLowerCase(Locale.ROOT);
+        Integer unitOrder = TimeUnitUtils.DATE_TRUNC_SUPPORTED_TIME_MAP.get(granularity);
+        if (unitOrder == null || unitOrder < TimeUnitUtils.DATE_TRUNC_SUPPORTED_TIME_MAP.get(TimeUnitUtils.DAY)) {
+            throw new SemanticException("Property '%s' does not support date_trunc granularity '%s'; " +
+                    "only day or coarser granularities are supported.",
+                    PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION, granularity);
+        }
+        if (mv.getRefreshMode() != MaterializedView.RefreshMode.PCT
+                || mv.getCurrentRefreshMode() != MaterializedView.RefreshMode.PCT) {
+            throw new SemanticException("Property '%s' is only supported when refresh_mode is PCT " +
+                    "(current refresh_mode: %s, current active mode: %s).",
+                    PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION, mv.getRefreshMode(), mv.getCurrentRefreshMode());
+        }
     }
 
     public static List<TableName> analyzeExcludedTables(Map<String, String> properties,
@@ -2164,6 +2234,13 @@ public class PropertyAnalyzer {
                 materializedView.getTableProperty().getProperties()
                         .put(PropertyAnalyzer.PROPERTIES_MV_REFRESH_MODE, mvRefreshMode);
                 materializedView.getTableProperty().setMvRefreshMode(mvRefreshMode);
+            }
+            // enable_mv_mirror_base_partition (must be analyzed after refresh_mode)
+            if (properties.containsKey(PropertyAnalyzer.PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION)) {
+                boolean enableMirror = PropertyAnalyzer.analyzeEnableMvMirrorBasePartition(properties, materializedView);
+                materializedView.getTableProperty().getProperties()
+                        .put(PropertyAnalyzer.PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION, String.valueOf(enableMirror));
+                materializedView.getTableProperty().setEnableMvMirrorBasePartition(enableMirror);
             }
             // exclude trigger tables
             if (properties.containsKey(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES)) {

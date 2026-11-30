@@ -23,6 +23,7 @@ products: [oss, enterprise, cloud, anywhere]
   - `partition_ttl_number`
   - `partition_refresh_number`
   - `partition_refresh_strategy`
+  - `enable_mv_mirror_base_partition`（単方向のみ：`false` から `true` への有効化のみサポート）
   - `resource_group`
   - `auto_refresh_partitions_limit`
   - `excluded_trigger_tables`
@@ -142,4 +143,10 @@ ALTER MATERIALIZED VIEW order_mv ORDER BY (k2, k1);
 
 ```SQL
 ALTER MATERIALIZED VIEW order_mv SET ("file_bundling" = "true");
+```
+
+例13: `date_trunc`（日以上）の PCT Range パーティションマテリアライズドビューでベーステーブルのパーティション境界ミラーリングを有効にします。一度有効にすると、`ALTER MATERIALIZED VIEW` で無効化することはできません。
+
+```SQL
+ALTER MATERIALIZED VIEW mv1 SET ("enable_mv_mirror_base_partition" = "true");
 ```

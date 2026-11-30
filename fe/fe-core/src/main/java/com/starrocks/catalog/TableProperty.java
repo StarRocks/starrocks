@@ -220,6 +220,11 @@ public class TableProperty implements Writable, GsonPostProcessable {
     // It represents the mode selected to determine how to refresh the materialized view
     private String mvRefreshMode = "";
 
+    // This property only applies to materialized views
+    // When enabled, a date_trunc(granularity >= day, col) range MV mirrors the base table's actual
+    // (possibly mixed-granularity) partition boundaries instead of unrolling coarser partitions.
+    private boolean enableMvMirrorBasePartition = false;
+
     // A materialized view created without the refresh_mode property is always PCT (IVMAnalyzer#getRefreshMode),
     // so its declared mode must not follow default_mv_refresh_mode.
     private static final String UNSPECIFIED_MV_REFRESH_MODE = "pct";
@@ -403,6 +408,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
         this.partitionRefreshNumber = other.partitionRefreshNumber;
         this.partitionRefreshStrategy = other.partitionRefreshStrategy;
         this.mvRefreshMode = other.mvRefreshMode;
+        this.enableMvMirrorBasePartition = other.enableMvMirrorBasePartition;
         this.autoRefreshPartitionsLimit = other.autoRefreshPartitionsLimit;
         this.excludedTriggerTables = other.excludedTriggerTables == null ? null : Lists.newArrayList(other.excludedTriggerTables);
         this.excludedRefreshTables = other.excludedRefreshTables == null ? null : Lists.newArrayList(other.excludedRefreshTables);
@@ -569,6 +575,7 @@ public class TableProperty implements Writable, GsonPostProcessable {
         buildPartitionRetentionCondition();
         buildAutoRefreshPartitionsLimit();
         buildMVRefreshMode();
+        buildEnableMvMirrorBasePartition();
         buildExcludedTriggerTables();
         buildResourceGroup();
         buildConstraint();
@@ -738,6 +745,12 @@ public class TableProperty implements Writable, GsonPostProcessable {
     public TableProperty buildMVRefreshMode() {
         mvRefreshMode = properties.getOrDefault(PropertyAnalyzer.PROPERTIES_MV_REFRESH_MODE,
                 UNSPECIFIED_MV_REFRESH_MODE);
+        return this;
+    }
+
+    public TableProperty buildEnableMvMirrorBasePartition() {
+        enableMvMirrorBasePartition = Boolean.parseBoolean(properties.getOrDefault(
+                PropertyAnalyzer.PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION, "false"));
         return this;
     }
 
@@ -1218,6 +1231,14 @@ public class TableProperty implements Writable, GsonPostProcessable {
 
     public String getMvRefreshMode() {
         return Strings.isNullOrEmpty(mvRefreshMode) ? UNSPECIFIED_MV_REFRESH_MODE : mvRefreshMode;
+    }
+
+    public boolean enableMvMirrorBasePartition() {
+        return enableMvMirrorBasePartition;
+    }
+
+    public void setEnableMvMirrorBasePartition(boolean enableMvMirrorBasePartition) {
+        this.enableMvMirrorBasePartition = enableMvMirrorBasePartition;
     }
 
     public void setResourceGroup(String resourceGroup) {
