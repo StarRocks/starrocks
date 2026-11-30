@@ -14,32 +14,43 @@
 
 #include "exec/jni_scanner.h"
 
+#include <bthread/bthread.h>
+
+#include <future>
 #include <utility>
 
-<<<<<<< HEAD:be/src/exec/jni_scanner.cpp
-=======
-#include "base/testutil/sync_point.h"
-#include "base/utility/defer_op.h"
->>>>>>> a5b87e3 ([BugFix] Close the JNI scanner on a pthread when its last owner drops on a bthread (#84805)):be/src/connector/hive/scanner/jni_scanner.cpp
 #include "column/array_column.h"
 #include "column/map_column.h"
 #include "column/struct_column.h"
 #include "column/type_traits.h"
 #include "fmt/core.h"
-<<<<<<< HEAD:be/src/exec/jni_scanner.cpp
+#include "runtime/exec_env.h"
+#include "testutil/sync_point.h"
 #include "udf/java/java_udf.h"
 #include "util/defer_op.h"
-=======
-#include "fs/credential/cloud_configuration_factory.h"
-#include "runtime/descriptors_ext.h"
-#include "runtime/java/java_env.h"
-#include "runtime/java/java_runtime.h"
-#include "runtime/java/jvm_helper.h"
-#include "runtime/java/native_method_helper.h"
-#include "runtime/runtime_state.h"
->>>>>>> a5b87e3 ([BugFix] Close the JNI scanner on a pthread when its last owner drops on a bthread (#84805)):be/src/connector/hive/scanner/jni_scanner.cpp
+#include "util/priority_thread_pool.hpp"
 
 namespace starrocks {
+
+namespace {
+// Runs func inline on a pthread, or on a pthread of the UDF call pool when called on a bthread,
+// which cannot attach to the JVM, and waits for it.
+Status call_jni_function_in_pthread(const std::function<Status()>& func) {
+    if (!bthread_self()) {
+        return func();
+    }
+    PriorityThreadPool* pool = ExecEnv::GetInstance()->udf_call_pool();
+    if (pool == nullptr) {
+        return Status::InternalError("udf_call_pool is not initialized");
+    }
+    std::promise<Status> promise;
+    auto future = promise.get_future();
+    if (!pool->offer([&func, &promise]() { promise.set_value(func()); })) {
+        return Status::InternalError("failed to submit JVM call to udf_call_pool");
+    }
+    return future.get();
+}
+} // namespace
 
 Status JniScanner::_check_jni_exception(JNIEnv* env, const std::string& message) {
     if (jthrowable thr = env->ExceptionOccurred(); thr) {
@@ -72,17 +83,14 @@ Status JniScanner::do_open(RuntimeState* state) {
 }
 
 void JniScanner::do_close(RuntimeState* runtime_state) noexcept {
-<<<<<<< HEAD:be/src/exec/jni_scanner.cpp
-    JNIEnv* env = JVMFunctionHelper::getInstance().getEnv();
-=======
     if (_jni_scanner_obj == nullptr && _jni_scanner_cls == nullptr) {
         return;
     }
     // The last reference to a QueryContext can be dropped inside a brpc completion callback, and then
     // the scanner is closed on a bthread, which cannot attach to the JVM: getting a JNIEnv there fails
-    // a CHECK and takes the whole process down. Run the JNI calls on a pthread of the JVM call pool
-    // instead and wait for them; call_function_in_pthread() runs them inline on a pthread already.
-    Status st = JavaEnv::GetInstance()->call_function_in_pthread([this]() {
+    // a CHECK and takes the whole process down. Run the JNI calls on a pthread of the UDF call pool
+    // instead and wait for them; call_jni_function_in_pthread() runs them inline on a pthread already.
+    Status st = call_jni_function_in_pthread([this]() {
         _close_jni_scanner();
         return Status::OK();
     });
@@ -91,7 +99,7 @@ void JniScanner::do_close(RuntimeState* runtime_state) noexcept {
 
 void JniScanner::_close_jni_scanner() {
     TEST_SYNC_POINT("JniScanner::_close_jni_scanner");
->>>>>>> a5b87e3 ([BugFix] Close the JNI scanner on a pthread when its last owner drops on a bthread (#84805)):be/src/connector/hive/scanner/jni_scanner.cpp
+    JNIEnv* env = JVMFunctionHelper::getInstance().getEnv();
     if (_jni_scanner_obj != nullptr) {
         if (_jni_scanner_close != nullptr) {
             env->CallVoidMethod(_jni_scanner_obj, _jni_scanner_close);

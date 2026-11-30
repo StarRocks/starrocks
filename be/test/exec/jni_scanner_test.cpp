@@ -20,27 +20,14 @@
 #include <atomic>
 #include <cstdlib>
 
-<<<<<<< HEAD:be/test/exec/jni_scanner_test.cpp
 #include "runtime/descriptor_helper.h"
-=======
-#include "base/bthreads/util.h"
-#include "base/testutil/assert.h"
-#include "base/testutil/sync_point.h"
-#include "base/utility/defer_op.h"
-#include "common/config_exec_fwd.h"
-#include "common/system/cpu_info.h"
-#include "common/util/debug_util.h"
-#include "common/util/thrift_util.h"
-#include "runtime/descriptor_helper.h"
-#include "runtime/descriptors_ext.h"
-#include "runtime/java/java_env.h"
-#include "runtime/java/jni_env.h"
-#include "runtime/java/jvm_helper.h"
-#include "runtime/runtime_env.h"
-#include "runtime/runtime_env_test_util.h"
->>>>>>> a5b87e3 ([BugFix] Close the JNI scanner on a pthread when its last owner drops on a bthread (#84805)):be/test/connector/hive/scanner/jni_scanner_test.cpp
+#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
+#include "testutil/assert.h"
+#include "testutil/sync_point.h"
 #include "udf/java/java_udf.h"
+#include "util/bthreads/util.h"
+#include "util/defer_op.h"
 #include "util/thrift_util.h"
 
 namespace starrocks {
@@ -485,16 +472,8 @@ TEST_F(JniScannerTest, test_close_from_bthread_runs_jni_on_pthread) {
         GTEST_SKIP() << "JVM is unavailable";
     }
 
-    CpuInfo::init();
-    runtime_env_test::set_small_thread_pool_configs();
-    auto* java_env = RuntimeEnv::GetInstance()->java_env();
-    java_env->destroy();
-    DeferOp cleanup_java_env([java_env]() {
-        java_env->shutdown();
-        java_env->destroy();
-    });
-    ASSERT_OK(java_env->init());
-    ASSERT_NE(java_env->jvm_call_pool(), nullptr);
+    // do_close() hands the JNI calls to the UDF call pool when it runs on a bthread.
+    ASSERT_NE(ExecEnv::GetInstance()->udf_call_pool(), nullptr);
 
     std::atomic<int> jni_close_calls = 0;
     std::atomic<bool> jni_close_on_bthread = false;
