@@ -131,6 +131,17 @@ public class AnalyzeExprTest {
         analyzeSuccess("with x2 as (select array_map((ss) -> ss * v1, v3) from tarray) select * from x2;");
         analyzeSuccess("select array_map(array_map(x2->x2+1,[1,2,3]),array_map(x1->x1+2,[1,2,3]),(x,y)->(x+y))");
         analyzeSuccess("select array_map((x,y,z) -> x is null and y is not null or z is not null, [[1]], [null],['abc'])");
+        // a string literal body also reads as the JSON arrow `x -> 'path'`
+        analyzeSuccess("select array_map(x -> 'a', [1])");
+        analyzeSuccess("select array_map((x) -> 'mr', ['a', 'b'])");
+        analyzeSuccess("select array_map([1], x -> 'a')");
+        analyzeSuccess("select transform([1], x -> 'a')");
+        analyzeSuccess("select array_sortby(x -> 'k', ['b', 'a'])");
+        analyzeSuccess("select array_map(x -> 'a', v3) from tarray");
+        // a JSON arrow over a column stays one outside the lambda position of a high-order function
+        analyzeSuccess("select json_length(v_json -> '$.a') from tjson");
+        analyzeSuccess("select ifnull(v_json -> '$.a', parse_json('1')) from tjson");
+        analyzeSuccess("select array_map(x -> x, [v_json -> '$.a']) from tjson");
 
 
         analyzeFail("select array_map(x,y -> x + y, [], [])"); // should be (x,y)

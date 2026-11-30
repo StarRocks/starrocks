@@ -423,6 +423,7 @@ public class ExpressionAnalyzer {
     }
 
     private void bottomUpAnalyze(Visitor visitor, Expr expression, Scope scope) {
+        restoreLambdaWithStringBody(expression);
         boolean hasLambdaFunc = false;
         try {
             hasLambdaFunc = ExprUtils.hasLambdaFunction(expression);
@@ -442,6 +443,33 @@ public class ExpressionAnalyzer {
                 bottomUpAnalyze(visitor, expr, scope);
             }
             visitor.visit(expression, scope);
+        }
+    }
+
+    // `x -> 'abc'` and `(x) -> 'abc'` also match the JSON arrow `primaryExpression ARROW string`, which the grammar
+    // tries before the lambda, so a lambda whose body is a string literal arrives as an ArrowExpr over a bare name.
+    // Where a high-order function takes its lambda (its first or last argument) only a lambda is valid: turn such an
+    // ArrowExpr back into one.
+    private void restoreLambdaWithStringBody(Expr expression) {
+        if (!(expression instanceof FunctionCallExpr) || expression.getChildren().size() < 2) {
+            return;
+        }
+        int[] lambdaPositions = {0, expression.getChildren().size() - 1};
+        for (int i : lambdaPositions) {
+            if (expression.getChild(i) instanceof LambdaFunctionExpr) {
+                return;
+            }
+        }
+        for (int i : lambdaPositions) {
+            Expr child = expression.getChild(i);
+            if (child instanceof ArrowExpr && child.getChild(0) instanceof SlotRef slot
+                    && slot.getQualifiedName() != null && slot.getQualifiedName().getParts().size() == 1
+                    && child.getChild(1) instanceof StringLiteral && isHighOrderFunction(expression)) {
+                expression.setChild(i, new LambdaFunctionExpr(
+                        Lists.newArrayList(child.getChild(1), new LambdaArgument(slot.getColumnName())),
+                        child.getPos()));
+                return;
+            }
         }
     }
 
