@@ -108,7 +108,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Int
 - 单位：-
 - 是否动态：否
-- 描述：节点上为所有并发 Compaction 任务执行并行归并预填读取的共享线程池的线程数，即节点上同时在途的预填读取的上限，同时也是 `compaction_parallel_merge_init_threads` 的上限。默认值高于单任务的在途读取上限，以避免并发任务之间相互稀释；空闲线程会在 10 秒后回收，因此空闲节点不会为这部分余量付出任何开销。读取也在该线程池上解码，因此调大该值会同时增加 CPU、内存占用和 IO 并发。
+- 描述：节点上为所有并发 Compaction 任务执行并行归并预填读取的共享线程池的线程数，同时也是 `compaction_parallel_merge_init_threads` 的上限。默认值高于单任务的在途读取上限，以避免并发任务之间相互稀释；空闲线程会在 10 秒后回收，因此空闲节点不会为这部分余量付出任何开销。读取也在该线程池上解码，因此调大该值会同时增加 CPU、内存占用和 IO 并发。
 - 引入版本：v4.2
 
 ### enable_lake_compaction_range_split

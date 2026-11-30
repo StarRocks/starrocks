@@ -2774,9 +2774,9 @@ CONF_mBool(enable_compaction_parallel_merge_init, "false");
 // compaction_parallel_merge_init_pool_threads. Each prefill read also decodes the child's first
 // chunk on the shared pool. Only takes effect when enable_compaction_parallel_merge_init is enabled.
 CONF_Int32(compaction_parallel_merge_init_threads, "16");
-// Maximum threads shared by concurrent compaction prefill reads, which is the node-wide limit on
-// prefill reads in flight. Idle threads are reclaimed after 10s. The reads decode on this pool, so
-// increasing the count can increase CPU and memory contention as well as IO concurrency.
+// Maximum threads shared by concurrent compaction prefill reads on the node. It also caps
+// compaction_parallel_merge_init_threads. Idle threads are reclaimed after 10s. The reads decode on
+// this pool, so increasing the count can increase CPU and memory contention as well as IO concurrency.
 CONF_Int32(compaction_parallel_merge_init_pool_threads, "64");
 
 // Enable tablet write log tracking for write amplification analysis

@@ -169,8 +169,8 @@ private:
 
 namespace {
 
-// Threads of the prefill pool, which every concurrent merge on this node shares. This is the
-// node-wide limit on prefill reads, so a merge's own in-flight limit never exceeds it either.
+// Threads of the prefill pool, which every concurrent merge on this node shares. A merge's own
+// in-flight limit never exceeds it either.
 int merge_prefill_pool_threads() {
     return std::max(1, config::compaction_parallel_merge_init_pool_threads);
 }
@@ -377,7 +377,7 @@ inline Status MergeIterator::parallel_prefill(ThreadPool* pool) {
 
     MemTracker* mem_tracker = tls_thread_status.mem_tracker();
     // Per-merge in-flight limit: the pool is shared by concurrent merges, so without it one merge
-    // with many children would occupy the whole pool. The pool size is the node-wide limit.
+    // with many children would occupy the whole pool. It never exceeds the pool size.
     const int inflight_cap =
             std::clamp(config::compaction_parallel_merge_init_threads, 1, merge_prefill_pool_threads());
     auto gate = std::make_shared<std::pair<std::mutex, std::condition_variable>>();
