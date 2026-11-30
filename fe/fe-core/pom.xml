@@ -34,6 +34,7 @@ under the License.
     <packaging>jar</packaging>
 
     <properties>
+        <starrocks.thrift>thrift</starrocks.thrift>
         <maven.compiler.source>17</maven.compiler.source>
         <maven.compiler.target>17</maven.compiler.target>
         <maven.compiler.release>17</maven.compiler.release>
@@ -67,15 +68,6 @@ under the License.
     </properties>
 
     <profiles>
-        <profile>
-            <id>default</id>
-            <activation>
-                <activeByDefault>true</activeByDefault>
-            </activation>
-            <properties>
-                <starrocks.thrift>thrift</starrocks.thrift>
-            </properties>
-        </profile>
         <profile>
             <id>thrift</id>
             <activation>
@@ -142,6 +134,61 @@ under the License.
             <properties>
                 <security.manager.arg>-Djava.security.manager=allow</security.manager.arg>
             </properties>
+        </profile>
+        <!-- The checker needs a recent ASM. Keep FE's normal build dependency resolution intact. -->
+        <profile>
+            <id>image-v3-field-coverage</id>
+            <properties>
+                <image.coverage.asm.version>9.10.1</image.coverage.asm.version>
+            </properties>
+            <dependencyManagement>
+                <dependencies>
+                    <dependency>
+                        <groupId>org.ow2.asm</groupId>
+                        <artifactId>asm</artifactId>
+                        <version>${image.coverage.asm.version}</version>
+                    </dependency>
+                    <dependency>
+                        <groupId>org.ow2.asm</groupId>
+                        <artifactId>asm-tree</artifactId>
+                        <version>${image.coverage.asm.version}</version>
+                    </dependency>
+                    <dependency>
+                        <groupId>org.ow2.asm</groupId>
+                        <artifactId>asm-analysis</artifactId>
+                        <version>${image.coverage.asm.version}</version>
+                    </dependency>
+                    <dependency>
+                        <groupId>org.ow2.asm</groupId>
+                        <artifactId>asm-commons</artifactId>
+                        <version>${image.coverage.asm.version}</version>
+                    </dependency>
+                    <dependency>
+                        <groupId>org.ow2.asm</groupId>
+                        <artifactId>asm-util</artifactId>
+                        <version>${image.coverage.asm.version}</version>
+                    </dependency>
+                </dependencies>
+            </dependencyManagement>
+            <dependencies>
+                <dependency>
+                    <groupId>org.ow2.asm</groupId>
+                    <artifactId>asm-analysis</artifactId>
+                    <scope>test</scope>
+                </dependency>
+            </dependencies>
+            <build>
+                <plugins>
+                    <plugin>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <configuration>
+                            <systemPropertyVariables>
+                                <starrocks.imageCoverage.enabled>true</starrocks.imageCoverage.enabled>
+                            </systemPropertyVariables>
+                        </configuration>
+                    </plugin>
+                </plugins>
+            </build>
         </profile>
     </profiles>
 

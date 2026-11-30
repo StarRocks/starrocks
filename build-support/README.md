@@ -28,3 +28,28 @@ Brief notes on helper scripts in this directory.
 - `build-support/run_clang_format.py`: Run clang-format in check or fix mode for given dirs. Usage: `python3 build-support/run_clang_format.py --help`
 - `build-support/schema_compatibility_waivers.json`: Reviewed compatibility exceptions for deliberate thrift or protobuf removals or other schema waivers. Keep entries narrow and delete them once no longer needed.
 - `build-support/sync_pom_to_gradle.py`: Sync Maven POM settings into Gradle config. Usage: `python3 build-support/sync_pom_to_gradle.py --help`
+
+## Image V3 field coverage
+
+Run the checker in the FE build environment with JDK 21.
+
+```bash
+./build-support/check-fe-image-v3-fields.sh --strict \
+    --report-json fe/fe-core/target/image-v3-field-coverage.json
+```
+
+The checker discovers manager saves from the compiled V2 dispatcher and checks their
+protobuf writers and readers. It includes annotated payload fields, concrete Gson
+subtypes, and direct string writes. The V2/V3 recovery tests verify restored values and
+compatibility.
+
+Before checkpoint integration, the checker resolves the manager codec methods directly.
+The global image header is part of checkpoint integration. Once the runtime registry is
+present, the checker also verifies that registration, its consumers, and the header.
+The report marks this distinction with `runtimeRegistry`. A passing codec-only check has
+`fullImage=false`.
+
+The runner builds fresh FE classes and binds its report to the source snapshot, classpath,
+and required tests. The regular FE unit test runner enables the same Maven profile.
+Use `--report-only` to collect diagnostics. Exit code 1 indicates a failed check or test,
+and exit code 2 indicates a build or report failure.

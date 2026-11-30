@@ -48,6 +48,7 @@ java {
 }
 
 dependencies {
+    testImplementation("org.ow2.asm:asm-analysis:9.10.1")
     // Internal project dependencies
     implementation(project(":fe-grammar"))
     implementation(project(":fe-type"))
