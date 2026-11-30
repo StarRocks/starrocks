@@ -1580,6 +1580,9 @@ public class IcebergMetadata implements ConnectorMetadata {
                 scalarOperators, identityStringPartitionColumns(icebergTable));
         boolean existPartitionTransformedEvolution = icebergTable.hasPartitionTransformedEvolution();
         Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
+        // Files whose bounds of a variant path exclude the comparison of a rewritten variant path are skipped.
+        List<VariantBoundsPruner.PathPredicate> variantPredicates =
+                VariantBoundsPruner.extract(scalarOperators, nativeTbl.schema());
 
         List<FileScanTask> icebergScanTasks = Lists.newArrayList();
         try (CloseableIterator<FileScanTask> iterator =
@@ -1590,6 +1593,9 @@ public class IcebergMetadata implements ConnectorMetadata {
                 FileScanTask scanTask = iterator.next();
                 if (residual.hasResidual() && !PartitionCastPredicatePruner.partitionMayMatch(residual.residual,
                         icebergPartitionValues(scanTask, icebergTable, existPartitionTransformedEvolution))) {
+                    continue;
+                }
+                if (!VariantBoundsPruner.mayMatch(scanTask.file(), variantPredicates)) {
                     continue;
                 }
 
@@ -1740,6 +1746,11 @@ public class IcebergMetadata implements ConnectorMetadata {
                 baseSource = filterByPartitionResidual(baseSource, residual.residual, icebergTable,
                         icebergTable.hasPartitionTransformedEvolution());
             }
+            List<VariantBoundsPruner.PathPredicate> variantPredicates =
+                    VariantBoundsPruner.extract(scalarOperators, icebergTable.getNativeTable().schema());
+            if (!variantPredicates.isEmpty()) {
+                baseSource = filterByVariantBounds(baseSource, variantPredicates);
+            }
         }
 
         IcebergTableMORParams tableFullMORParams = param.getTableFullMORParams();
@@ -1802,6 +1813,45 @@ public class IcebergMetadata implements ConnectorMetadata {
                     iterator.close();
                 } catch (Exception ignore) {
                 }
+            }
+        };
+    }
+
+    // Wraps a streaming source, dropping files whose bounds of a variant path exclude a comparison of that path.
+    private RemoteFileInfoSource filterByVariantBounds(RemoteFileInfoSource base,
+                                                       List<VariantBoundsPruner.PathPredicate> predicates) {
+        return new RemoteFileInfoSource() {
+            private RemoteFileInfo next;
+
+            private void advance() {
+                while (next == null && base.hasMoreOutput()) {
+                    RemoteFileInfo candidate = base.getOutput();
+                    if (candidate instanceof IcebergRemoteFileInfo &&
+                            !VariantBoundsPruner.mayMatch(
+                                    ((IcebergRemoteFileInfo) candidate).getFileScanTask().file(), predicates)) {
+                        continue;
+                    }
+                    next = candidate;
+                }
+            }
+
+            @Override
+            public RemoteFileInfo getOutput() {
+                advance();
+                RemoteFileInfo result = next;
+                next = null;
+                return result;
+            }
+
+            @Override
+            public boolean hasMoreOutput() {
+                advance();
+                return next != null;
+            }
+
+            @Override
+            public void close() throws Exception {
+                base.close();
             }
         };
     }
@@ -2090,6 +2140,16 @@ public class IcebergMetadata implements ConnectorMetadata {
                 scan = (Scan) scan.includeColumnStats(statsColumnNames);
             } else {
                 scan = (Scan) scan.includeColumnStats();
+            }
+        }
+
+        if (!enableCollectColumnStats) {
+            // The bounds of a variant column are needed to skip files by the comparisons of its paths.
+            List<VariantBoundsPruner.PathPredicate> variantPredicates = VariantBoundsPruner.extract(
+                    Utils.extractConjuncts(params.getPredicate()), nativeTbl.schema());
+            List<String> variantColumns = VariantBoundsPruner.variantColumnNames(variantPredicates, nativeTbl.schema());
+            if (!variantColumns.isEmpty()) {
+                scan = (Scan) scan.includeColumnStats(variantColumns);
             }
         }
 
