@@ -55,7 +55,7 @@ public class FoldConstantsRuleTest {
     public void testFoldDatetimeCastWithNanosecondFractions() {
         for (boolean implicit : new boolean[] {false, true}) {
             for (String fraction : new String[] {"2638326", "26383261", "263832618", "263832000"}) {
-                CastOperator cast = new CastOperator(DateType.DATETIME,
+                CastOperator cast = new CastOperator(Type.DATETIME,
                         ConstantOperator.createVarchar("2026-11-18 18:17:00." + fraction), implicit);
                 ScalarOperator result = rule.apply(cast, new ScalarOperatorRewriteContext());
                 assertEquals(ConstantOperator.createDatetime(LocalDateTime.of(2026, 11, 18, 18, 17, 0, 263832000)),

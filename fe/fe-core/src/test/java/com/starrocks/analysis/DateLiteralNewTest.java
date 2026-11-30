@@ -41,7 +41,7 @@ public class DateLiteralNewTest {
     public void testFromStringWithNanosecondFractions() throws AnalysisException {
         for (String fraction : new String[] {"1234567", "12345678", "123456789", "123456000"}) {
             String input = "2019-05-31 10:11:12." + fraction;
-            DateLiteral dateLiteral = createDateLiteral(input, DateType.DATETIME);
+            DateLiteral dateLiteral = new DateLiteral(input, Type.DATETIME);
             Assertions.assertEquals("2019-05-31 10:11:12.123456", dateLiteral.getStringValue(), input);
             Assertions.assertEquals(123456, dateLiteral.getMicrosecond(), input);
         }
