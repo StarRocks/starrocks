@@ -18,7 +18,6 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.connector.paimon.PaimonAnnQuery;
 import com.starrocks.connector.paimon.PaimonGlobalIndexMode;
-import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.OperatorType;
@@ -27,8 +26,10 @@ import com.starrocks.sql.optimizer.operator.TopNType;
 import com.starrocks.sql.optimizer.operator.logical.LogicalPaimonScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.pattern.Pattern;
+import com.starrocks.sql.optimizer.operator.scalar.ArrayOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.type.ArrayType;
@@ -82,20 +83,22 @@ public class PaimonAnnTopNRule extends TransformationRule {
         }
         if (!(column instanceof ColumnRefOperator reference)
                 || !(reference.getType() instanceof ArrayType array) || !FloatType.FLOAT.equals(array.getItemType())
-                || !RewriteToVectorPlanRule.isConstantArrayFloat(literal)) {
+                || !(literal instanceof ArrayOperator values)
+                || !reference.getType().equals(values.getType())) {
             return List.of();
         }
         Column tableColumn = scan.getColRefToColumnMetaMap().get(reference);
         if (tableColumn == null) {
             return List.of();
         }
-        List<Float> vector;
-        try {
-            List<String> elements = new ArrayList<>();
-            RewriteToVectorPlanRule.extractValuesFromConstantArray(literal, elements);
-            vector = elements.stream().map(Float::parseFloat).toList();
-        } catch (SemanticException | NumberFormatException unsupportedLiteral) {
-            return List.of();
+        // Constant expressions may still contain unevaluated calls or casts. Only read finalized elements.
+        List<Float> vector = new ArrayList<>();
+        for (ScalarOperator element : values.getChildren()) {
+            if (!(element instanceof ConstantOperator constant) || constant.isNull()
+                    || !FloatType.FLOAT.equals(constant.getType())) {
+                return List.of();
+            }
+            vector.add((float) constant.getFloat());
         }
         if (vector.isEmpty() || vector.size() > 4096 || vector.stream().anyMatch(value -> !Float.isFinite(value))
                 || "cosine".equals(metric) && vector.stream().allMatch(value -> value == 0)) {

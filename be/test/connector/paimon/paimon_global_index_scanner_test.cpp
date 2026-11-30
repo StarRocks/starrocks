@@ -714,6 +714,12 @@ protected:
             request().index_files.emplace_back(std::move(file));
         }
     }
+    void prepare_filtered_segments() {
+        request() = valid_filtered_ann_range();
+        request().index_files.resize(1);
+        ASSERT_NO_FATAL_FAILURE(add_segment(17, "k", 98, {10, 20, 10, 20}));
+        ASSERT_NO_FATAL_FAILURE(add_segment(17, "k", 102, {10, 20, 10, 20}));
+    }
     TPaimonGlobalIndexScanRange& request() { return _range.paimon_global_index_scan_range; }
     Status next(ChunkPtr* chunk) { return _scanner.do_get_next(&_state, chunk); }
     void expect_chunk_rows(const ChunkPtr& chunk, const std::vector<int64_t>& rows) {
@@ -820,6 +826,54 @@ TEST_F(PaimonGlobalIndexScannerTest, ObservesCancellationAfterAnnReaderReturns) 
     PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 17, reader);
     ChunkPtr chunk = std::make_shared<Chunk>();
     EXPECT_TRUE(next(&chunk).is_cancelled());
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, FiltersNonemptyCandidatesAcrossDifferentSegmentBoundaries) {
+    ASSERT_NO_FATAL_FAILURE(prepare_filtered_segments());
+    ASSERT_OK(_scanner.do_open(&_state));
+    auto result = std::make_shared<FakeScoredResult>(std::vector<std::pair<int64_t, float>>{{0, 2}, {2, 1}});
+    auto reader = std::make_shared<RecordingAnnReader>(result);
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 18, reader);
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    ASSERT_OK(next(&chunk));
+    ASSERT_NE(nullptr, reader->last_search);
+    const auto& search = *reader->last_search;
+    ASSERT_TRUE(search.pre_filter);
+    EXPECT_EQ(4, search.limit);
+    EXPECT_FALSE(search.pre_filter(-1));
+    EXPECT_TRUE(search.pre_filter(0));
+    EXPECT_FALSE(search.pre_filter(1));
+    EXPECT_TRUE(search.pre_filter(2));
+    EXPECT_FALSE(search.pre_filter(3));
+    EXPECT_FALSE(search.pre_filter(4));
+    ASSERT_EQ(1, chunk->num_rows());
+    EXPECT_EQ(3, chunk->get_column_by_slot_id(1)->get(0).get_int64());
+    const auto bytes = chunk->get_column_by_slot_id(2)->get(0).get_slice();
+    auto expected =
+            paimon_global_index::serialize_ann_result(result, 5, 100, 103, false, 64, [] { return Status::OK(); });
+    ASSERT_TRUE(expected.ok());
+    EXPECT_EQ(*expected, std::string(bytes.data, bytes.size));
+    ASSERT_EQ(28, bytes.size);
+    EXPECT_EQ(102, static_cast<unsigned char>(bytes.data[4]));
+    EXPECT_EQ(100, static_cast<unsigned char>(bytes.data[16]));
+    EXPECT_TRUE(next(&chunk).is_end_of_file());
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, RejectsProviderRowsOutsideNonemptyScalarCandidates) {
+    ASSERT_NO_FATAL_FAILURE(prepare_filtered_segments());
+    ASSERT_OK(_scanner.do_open(&_state));
+    auto reader = std::make_shared<RecordingAnnReader>(
+            std::make_shared<FakeScoredResult>(std::vector<std::pair<int64_t, float>>{{0, 1}, {1, 2}}));
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 18, reader);
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    const auto status = next(&chunk);
+    EXPECT_TRUE(status.is_internal_error());
+    EXPECT_NE(std::string::npos, status.message().find("outside the scalar candidates"));
+    ASSERT_NE(nullptr, reader->last_search);
+    ASSERT_TRUE(reader->last_search->pre_filter);
+    EXPECT_TRUE(reader->last_search->pre_filter(0));
+    EXPECT_FALSE(reader->last_search->pre_filter(1));
+    EXPECT_EQ(0, chunk->num_rows());
 }
 
 TEST_F(PaimonGlobalIndexScannerTest, EmptyFilteredCandidatesSkipOpeningLuminaAndEmitCompletion) {

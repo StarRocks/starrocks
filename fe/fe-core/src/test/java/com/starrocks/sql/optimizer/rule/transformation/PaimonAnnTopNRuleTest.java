@@ -27,8 +27,10 @@ import com.starrocks.sql.optimizer.operator.logical.LogicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalPaimonScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ArrayOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.FloatType;
 import org.junit.jupiter.api.Test;
@@ -38,6 +40,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -59,6 +62,26 @@ class PaimonAnnTopNRuleTest {
                 new CallOperator(function, FloatType.FLOAT, List.of(vectorColumn, vector)))));
         var topN = new LogicalTopNOperator(List.of(new Ordering(outputScore, ascending, ascending)), limit, offset);
         return OptExpression.create(topN, OptExpression.create(scan));
+    }
+
+    @Test
+    void rejectsUnevaluatedArrayElementsAndCasts() {
+        var cosine = new CallOperator("cos", FloatType.DOUBLE, List.of(ConstantOperator.createDouble(0)));
+        for (ScalarOperator literal : List.of(
+                new ArrayOperator(vectorType, false, List.of(cosine, cosine)),
+                new CastOperator(vectorType, new ArrayOperator(new ArrayType(FloatType.DOUBLE), false,
+                        List.of(cosine, cosine))),
+                new ArrayOperator(vectorType, true, List.of(ConstantOperator.createNull(FloatType.FLOAT))),
+                new CastOperator(vectorType, ConstantOperator.createVarchar("[1,2]")),
+                new ArrayOperator(vectorType, false, List.of(new CastOperator(FloatType.FLOAT,
+                        ConstantOperator.createInt(1)))))) {
+            var original = input(FunctionSet.APPROX_L2_DISTANCE, true, 1, 0, false);
+            LogicalPaimonScanOperator scan = original.inputAt(0).getOp().cast();
+            scan.setProjection(new Projection(Map.of(outputScore,
+                    new CallOperator(FunctionSet.APPROX_L2_DISTANCE, FloatType.FLOAT, List.of(vectorColumn, literal)))));
+            assertTrue(rule.transform(original, context("auto")).isEmpty(), literal.toString());
+            assertNull(scan.getAnnQuery());
+        }
     }
 
     private static OptimizerContext context(String mode) {

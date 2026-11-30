@@ -43,6 +43,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class PaimonAnnPlanTest extends PlanTestBase {
@@ -107,6 +108,14 @@ class PaimonAnnPlanTest extends PlanTestBase {
             assertNotNull(scan.getAnnQuery());
             assertNotNull(scan.getPredicate());
             assertEquals(3, scan.getAnnQuery().k());
+            assertTrue(plan.contains("approx_l2_distance") && plan.contains("top-n"), plan);
+            scanParams.set(null);
+            String constantExpression = "SELECT id, approx_l2_distance(embedding, "
+                    + "CAST([cos(0.0),cos(0.0),cos(0.0),cos(0.0)] AS ARRAY<FLOAT>)) AS score FROM "
+                    + catalogName + ".db.documents ORDER BY score LIMIT 1";
+            plan = getFragmentPlan(constantExpression).toLowerCase(Locale.ROOT);
+            assertNotNull(scanParams.get());
+            assertNull(scanParams.get().getAnnQuery());
             assertTrue(plan.contains("approx_l2_distance") && plan.contains("top-n"), plan);
         } finally {
             connectContext.getSessionVariable().setPaimonGlobalIndexMode(previousMode);
