@@ -839,6 +839,33 @@ public class PartitionPruneTest extends PlanTestBase {
     }
 
     @Test
+    public void testNanosecondDatetimeLiteralPrunesPartitions() throws Exception {
+        for (String partitionExpr : new String[] {"RANGE(dt)", "date_trunc('hour', dt)"}) {
+            String table = partitionExpr.startsWith("RANGE") ? "t_nano_range" : "t_nano_trunc";
+            starRocksAssert.withTable("CREATE TABLE " + table + " (dt DATETIME NOT NULL, id INT) " +
+                    "DUPLICATE KEY(dt, id) PARTITION BY " + partitionExpr + " (" +
+                    "START ('2026-11-18 17:00:00') END ('2026-11-18 20:00:00') EVERY (INTERVAL 1 HOUR)) " +
+                    "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+            for (String fraction : new String[] {"2638326", "26383261", "263832618", "263832000"}) {
+                String literal = "'2026-11-18 18:17:00." + fraction + "'";
+                String plan = getFragmentPlan("select max(dt) from " + table + " where dt >= " + literal);
+                assertContains(plan, "partitions=2/3", "dt >= '2026-11-18 18:17:00.263832'");
+                Assertions.assertFalse(plan.contains("CAST("), plan);
+                starRocksAssert.query("select id from " + table + " where dt = " + literal)
+                        .explainContains("partitions=1/3");
+            }
+            starRocksAssert.query("select id from " + table +
+                            " where dt >= CAST('2026-11-18 18:17:00.263832618' AS DATETIME)")
+                    .explainContains("partitions=2/3");
+            starRocksAssert.query("select id from " + table +
+                            " where dt between '2026-11-18 18:17:00.263832618' and '2026-11-18 18:50:00.999999999'")
+                    .explainContains("partitions=1/3");
+            starRocksAssert.query("select id from " + table + " where dt < '2026-11-18 18:00:00.000000999'")
+                    .explainContains("partitions=1/3");
+        }
+    }
+
+    @Test
     public void testDbgDstGuard() throws Exception {
         starRocksAssert.withTable("CREATE TABLE `dst_t` (\n" +
                 "    `dt` bigint NOT NULL,\n" +

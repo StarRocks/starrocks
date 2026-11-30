@@ -46,6 +46,41 @@ import java.time.format.DateTimeParseException;
 public class DateUtilsTest {
 
     @Test
+    public void testParseNanosecondFractionsTruncatesToMicroseconds() {
+        String[][] cases = {
+                {"1", "100000"}, {"123456", "123456"},
+                {"2638326", "263832"}, {"26383261", "263832"},
+                {"263832618", "263832"}, {"263832000", "263832"},
+                {"999999999", "999999"}, {"000000999", "000000"}
+        };
+        for (String date : new String[] {"2026-11-18", "26-11-18"}) {
+            for (String separator : new String[] {" ", "T"}) {
+                for (String[] testCase : cases) {
+                    String input = date + separator + "23:59:59." + testCase[0];
+                    LocalDateTime expected = LocalDateTime.of(2026, 11, 18, 23, 59, 59,
+                            Integer.parseInt(testCase[1]) * 1000);
+                    Assertions.assertEquals(expected, DateUtils.parseStrictDateTime(input), input);
+                    Assertions.assertEquals("2026-11-18 23:59:59." + testCase[1],
+                            expected.format(DateUtils.DATE_TIME_MS_FORMATTER_UNIX));
+                }
+            }
+        }
+        Assertions.assertThrows(DateTimeParseException.class,
+                () -> DateUtils.parseStrictDateTime("2026-11-18 23:59:59.1234567890"));
+        Assertions.assertThrows(DateTimeParseException.class,
+                () -> DateUtils.parseStrictDateTime("2026-11-18 23:59:59.123456xyz"));
+        Assertions.assertThrows(DateTimeParseException.class,
+                () -> DateUtils.parseStrictDateTime("2026-11-18 24:00:00.123456789"));
+    }
+
+    @Test
+    public void testCustomFractionFormatKeepsFollowingField() {
+        DateTimeFormatter formatter = DateUtils.unixDatetimeFormatter("%Y-%m-%d %H:%i%f%s", false);
+        Assertions.assertEquals(LocalDateTime.of(2026, 11, 18, 18, 17, 0, 263832000),
+                DateUtils.parseStringWithDefaultHSM("2026-11-18 18:1726383200", formatter));
+    }
+
+    @Test
     public void testParseDatTimeString() {
         try {
             {
