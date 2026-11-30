@@ -531,7 +531,11 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
         uint32_t rssid;
         uint32_t src_rowid;
     };
-    std::vector<size_t> rows_per_upt(num_upt, 0);
+    std::vector<size_t> rows_per_upt;
+    TRY_CATCH_BAD_ALLOC(rows_per_upt.resize(num_upt, 0));
+    const int64_t rows_per_upt_bytes = static_cast<int64_t>(rows_per_upt.capacity() * sizeof(size_t));
+    _tracker->consume(rows_per_upt_bytes);
+    DeferOp release_rows_per_upt([&]() { _tracker->release(rows_per_upt_bytes); });
     for (const auto& [rssid, upt_map] : rss_upt_id_to_rowid_pairs) {
         for (const auto& [upt_id, pairs] : upt_map) {
             if (upt_id >= num_upt) {
@@ -664,6 +668,10 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
         TRY_CATCH_BAD_ALLOC(payload.reserve(payload_reserved));
         int64_t payload_size = 0;
         std::vector<PendingRecord> pending;
+        // The pending descriptors and their copies of the runs outlive the buffers they came from,
+        // until the block is written and they move into the record index, so they are charged here.
+        int64_t pending_bytes = 0;
+        DeferOp release_pending([&]() { _tracker->release(pending_bytes); });
         std::function<Status(uint32_t, const Chunk&, const UInt32Column&, const std::vector<SpillRun>&)>
                 serialize_record = [&](uint32_t rssid, const Chunk& chunk, const UInt32Column& rowids,
                                        const std::vector<SpillRun>& runs) -> Status {
@@ -693,7 +701,12 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
                     const int64_t part_bytes = static_cast<int64_t>(part->memory_usage() + part_rowids->memory_usage());
                     _tracker->consume(part_bytes);
                     DeferOp release_part([&]() { _tracker->release(part_bytes); });
-                    RETURN_IF_ERROR(serialize_record(rssid, *part, *part_rowids, slice_runs(runs, from, count)));
+                    std::vector<SpillRun> part_runs;
+                    TRY_CATCH_BAD_ALLOC(part_runs = slice_runs(runs, from, count));
+                    const int64_t part_runs_bytes = static_cast<int64_t>(part_runs.capacity() * sizeof(SpillRun));
+                    _tracker->consume(part_runs_bytes);
+                    DeferOp release_part_runs([&]() { _tracker->release(part_runs_bytes); });
+                    RETURN_IF_ERROR(serialize_record(rssid, *part, *part_rowids, part_runs));
                 }
                 return Status::OK();
             }
@@ -721,6 +734,7 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
             // so bytes that come back different, whoever changed them, are noticed before they are
             // decoded: a flipped bit in a fixed-length value would otherwise decode fine and end
             // up in the table.
+            const size_t pending_capacity = pending.capacity();
             TRY_CATCH_BAD_ALLOC(pending.push_back(PendingRecord{.rssid = rssid,
                                                                 .num_rows = static_cast<uint32_t>(chunk.num_rows()),
                                                                 .seq = seq,
@@ -728,6 +742,11 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
                                                                 .length = length,
                                                                 .checksum = crc32c::Value(begin, length),
                                                                 .runs = runs}));
+            const int64_t pending_grown =
+                    static_cast<int64_t>((pending.capacity() - pending_capacity) * sizeof(PendingRecord) +
+                                         pending.back().runs.capacity() * sizeof(SpillRun));
+            _tracker->consume(pending_grown);
+            pending_bytes += pending_grown;
             payload_size += length;
             TEST_SYNC_POINT_CALLBACK("ColumnModePartialUpdateHandler::_spill_update_rows:record", &length);
             return Status::OK();
@@ -778,6 +797,7 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
                 auto [index_it, inserted] = _spill.records.try_emplace(rec.rssid);
                 auto& index = index_it->second;
                 const size_t old_capacity = index.capacity();
+                const int64_t moved_runs_bytes = static_cast<int64_t>(rec.runs.capacity() * sizeof(SpillRun));
                 index.push_back(SpillRecord{.num_rows = rec.num_rows,
                                             .seq = rec.seq,
                                             .block = block,
@@ -795,6 +815,9 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
                     _tracker->consume(index_grown);
                     _spill.index_bytes += index_grown;
                 }
+                // The runs are charged to the index now; drop their share of the pending charge.
+                _tracker->release(moved_runs_bytes);
+                pending_bytes -= moved_runs_bytes;
                 TRACE_COUNTER_INCREMENT("pcu_spill_records", 1);
             }
             TRY_CATCH_ALLOC_SCOPE_END()
@@ -902,9 +925,10 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
             if (start < pos) {
                 RETURN_IF_ERROR(ChunkHelper::reject_if_over_capacity(*chunk, "column mode partial update upt chunk",
                                                                      _rowset_ptr->tablet_id(), _txn_id));
-                // Group this chunk's rows by segment; the stable sort keeps upt rowid order inside a group.
-                std::stable_sort(entries.begin() + start, entries.begin() + pos,
-                                 [](const Entry& a, const Entry& b) { return a.rssid < b.rssid; });
+                // Group this chunk's rows by segment, in upt rowid order inside a group.
+                std::sort(entries.begin() + start, entries.begin() + pos, [](const Entry& a, const Entry& b) {
+                    return a.rssid != b.rssid ? a.rssid < b.rssid : a.upt_rowid < b.upt_rowid;
+                });
                 size_t i = start;
                 while (i < pos) {
                     const uint32_t rssid = entries[i].rssid;
@@ -1042,8 +1066,11 @@ Status ColumnModePartialUpdateHandler::_update_source_chunk_from_spill(uint32_t 
         TRY_CATCH_BAD_ALLOC(unsorted_upt_rowids.resize(source_rowids.size()));
         TRY_CATCH_BAD_ALLOC(sorted_source_rowids.reserve(source_rowids.size()));
         std::iota(unsorted_upt_rowids.begin(), unsorted_upt_rowids.end(), 0);
-        std::stable_sort(unsorted_upt_rowids.begin(), unsorted_upt_rowids.end(),
-                         [&](uint32_t a, uint32_t b) { return source_rowids[a] < source_rowids[b]; });
+        // Ties keep collection order, which is update order. std::sort with the index as the tie
+        // breaker gives that order without the scratch buffer std::stable_sort allocates.
+        std::sort(unsorted_upt_rowids.begin(), unsorted_upt_rowids.end(), [&](uint32_t a, uint32_t b) {
+            return source_rowids[a] != source_rowids[b] ? source_rowids[a] < source_rowids[b] : a < b;
+        });
         for (const uint32_t upt_rowid : unsorted_upt_rowids) {
             sorted_source_rowids.push_back(source_rowids[upt_rowid]);
         }
