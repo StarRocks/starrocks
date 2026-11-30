@@ -334,13 +334,8 @@ StatusOr<ColumnPtr> LikePredicate::constant_substring_fn(FunctionContext* contex
         return ConstColumn::create(std::move(res), columns[0]->size());
     }
 
-<<<<<<< HEAD
-    BinaryColumn* haystack = nullptr;
-    NullColumnPtr res_null = nullptr;
-=======
     const BinaryColumn* haystack = nullptr;
     const NullableColumn* haystack_nullable = nullptr;
->>>>>>> 3c4c163 ([BugFix] Give the substring LIKE / REGEXP result its own NULL column (#84694))
     if (columns[0]->is_nullable()) {
         haystack_nullable = ColumnHelper::as_raw_column<NullableColumn>(columns[0]);
         haystack = ColumnHelper::as_raw_column<BinaryColumn>(haystack_nullable->data_column());
