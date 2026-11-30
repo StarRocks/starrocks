@@ -348,6 +348,13 @@ TEST_F(JsonDocumentStreamParserTest, test_truncated_bytes) {
     input.resize(padded_size);
 
     ASSERT_OK(_parser->parse(input.data(), size, padded_size));
+    simdjson::ondemand::object row;
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_OK(_parser->get_current(&row));
+        ASSERT_OK(_parser->advance());
+    }
+    ASSERT_OK(_parser->get_current(&row));
+    EXPECT_STATUS(Status::EndOfFile(""), _parser->advance());
     ASSERT_EQ(8, _parser->truncated_bytes());
 }
 
