@@ -46,6 +46,7 @@
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
 #include "fs/remote_read_context.h"
+#include "gen_cpp/InternalService_types.h"
 #include "platform/key_cache.h"
 #include "storage/chunk_helper.h"
 #include "storage/datum_variant.h"
@@ -67,6 +68,7 @@
 #include "storage/lake/tablet_reader.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
+#include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_iterator.h"
 #include "storage/rowset/segment_options.h"
@@ -5629,6 +5631,74 @@ TEST_P(LakePrimaryKeyPublishTest, test_cached_pk_rowsets_build_iterators_inline)
         return inline_rowsets;
     };
     const int rowsets = metadata->rowsets_size();
+    // The same through CLASSIC splits, which read the segments their shared state opened: returns the rowsets the
+    // splits built inline, expecting the other rowsets the splits read to have been submitted as tasks.
+    auto read_classic = [&](const TabletMetadataPtr& meta) -> int64_t {
+        rowset_tasks = 0;
+        TInternalScanRange internal;
+        internal.__set_tablet_id(meta->id());
+        internal.__set_version(std::to_string(meta->version()));
+        TScanRange scan;
+        scan.__set_internal_scan_range(internal);
+        TabletReaderParams params;
+        params.splitted_scan_rows = 16;
+        params.scan_dop = 4;
+        params.plan_node_id = 1;
+        params.scan_range = &scan;
+        auto planner = std::make_shared<TabletReader>(_tablet_mgr.get(), meta, *_schema, /*need_split=*/true,
+                                                      /*could_split_physically=*/true);
+        CHECK_OK(planner->prepare());
+        CHECK_OK(planner->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> tasks;
+        planner->get_split_tasks(&tasks);
+        EXPECT_FALSE(tasks.empty());
+        planner->close();
+        std::vector<std::pair<int32_t, int32_t>> rows;
+        int64_t inline_rowsets = 0;
+        int64_t rowsets_read = 0;
+        for (const auto& task : tasks) {
+            const auto* ctx = down_cast<const pipeline::LakeSplitContext*>(task.get());
+            EXPECT_NE(nullptr, ctx->classic_tablet_read_state);
+            auto child_params = params;
+            child_params.rowid_range_option = ctx->rowid_range;
+            child_params.classic_tablet_read_state = ctx->classic_tablet_read_state;
+            auto child = std::make_shared<TabletReader>(_tablet_mgr.get(), meta, *_schema);
+            CHECK_OK(child->prepare());
+            CHECK_OK(child->open(child_params));
+            auto chunk = ChunkFactory::new_chunk(*_schema, 128);
+            while (true) {
+                chunk->reset();
+                auto st = child->get_next(chunk.get());
+                if (st.is_end_of_file()) break;
+                CHECK_OK(st);
+                for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                    rows.emplace_back(chunk->get_column_by_index(0)->get(i).get_int32(),
+                                      chunk->get_column_by_index(1)->get(i).get_int32());
+                }
+            }
+            inline_rowsets += child->stats().lake_prepared_tablet_inline_rowsets;
+            rowsets_read += child->stats().rowsets_read_count;
+            child->close();
+        }
+        std::sort(rows.begin(), rows.end());
+        EXPECT_EQ(expected, rows);
+        EXPECT_GT(rowsets_read, 0);
+        EXPECT_EQ(rowsets_read, inline_rowsets + rowset_tasks.load());
+        // All or none: the splits share one state, which tells whether every rowset was cached.
+        EXPECT_TRUE(inline_rowsets == 0 || inline_rowsets == rowsets_read) << inline_rowsets << "/" << rowsets_read;
+        return inline_rowsets;
+    };
+
+    // CLASSIC splits: nothing cached, parallel; then segments and delete vectors cached, inline; a tablet with delta
+    // column groups stays parallel.
+    _tablet_mgr->prune_metacache();
+    EXPECT_EQ(0, read_classic(metadata));
+    EXPECT_GT(read_classic(metadata), 0);
+    {
+        auto with_dcg = std::make_shared<TabletMetadata>(*metadata);
+        (*with_dcg->mutable_dcg_meta()->mutable_dcgs())[1U << 30] = DeltaColumnGroupVerPB();
+        EXPECT_EQ(0, read_classic(with_dcg));
+    }
 
     // Nothing cached: parallel.
     _tablet_mgr->prune_metacache();
