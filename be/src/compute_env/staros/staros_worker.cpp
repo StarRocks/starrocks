@@ -430,54 +430,8 @@ absl::Status StarOSWorker::update_worker_info(const staros::starlet::WorkerInfo&
     return absl::OkStatus();
 }
 
-<<<<<<< HEAD
-absl::StatusOr<std::shared_ptr<fslib::FileSystem>> StarOSWorker::get_shard_filesystem(ShardId id,
-                                                                                      const Configuration& conf) {
-    ShardInfo shard_info;
-    { // shared_lock, check if the filesystem already created
-        std::shared_lock l(_mtx);
-        auto it = _shards.find(id);
-        if (it == _shards.end()) {
-            // unlock the lock and try best to build the filesystem with remote rpc call
-            l.unlock();
-            if (auto handle = get_borrowed_shard_filesystem(id, conf); handle.has_value()) {
-                return std::move(handle).value();
-            }
-            return build_filesystem_on_demand(id, conf);
-=======
-staros::starlet::fslib::ReplicationOptions StarOSWorker::get_replication_options(
-        int64_t shard_id, const std::vector<staros::ReplicaInfoLite>& replicas) {
-    staros::starlet::fslib::ReplicationOptions replication_options;
-    if (!replicas.empty()) {
-        // `shutdown_staros_worker()` releases the starlet runtime while in-flight work may still
-        // be running, so a caller that already holds the worker can reach here after that. The
-        // strong reference keeps the runtime alive across the lookups below; a null means it is
-        // already gone, so fall back to options without replicas.
-        auto starlet = get_starlet();
-        if (starlet == nullptr) {
-            LOG_EVERY_N(INFO, 1000) << "skip replication options of shard " << shard_id << ", starlet is not available";
-            return replication_options;
-        }
-        replication_options.service_id = service_id();
-        replication_options.shard_id = shard_id;
-        for (auto& replica : replicas) {
-            if (replica.worker_id() == worker_id()) {
-                continue;
-            }
-            auto replication_info = starlet->get_worker_replication_info(replica.worker_id());
-            if (replication_info.ok()) {
-                replication_options.replication_type = (*replication_info).replication_type;
-                replication_options.replicas.push_back((*replication_info).ip_port);
-            } else {
-                LOG_EVERY_N(INFO, 1000) << "get shard " << shard_id << " replica info failed, "
-                                        << replication_info.status();
-            }
-        }
-    }
-    return replication_options;
-}
-
-absl::StatusOr<FileSystemHandle> StarOSWorker::get_unowned_shard_filesystem(ShardId id, const Configuration& conf) {
+absl::StatusOr<std::shared_ptr<fslib::FileSystem>> StarOSWorker::get_unowned_shard_filesystem(
+        ShardId id, const Configuration& conf) {
     if (auto handle = get_borrowed_shard_filesystem(id, conf); handle.has_value()) {
         return std::move(handle).value();
     }
@@ -485,44 +439,26 @@ absl::StatusOr<FileSystemHandle> StarOSWorker::get_unowned_shard_filesystem(Shar
     return build_filesystem_on_demand(id, conf);
 }
 
-absl::StatusOr<FileSystemHandle> StarOSWorker::get_shard_filesystem(ShardId id, const Configuration& conf) {
-    FileSystemHandle handle;
+absl::StatusOr<std::shared_ptr<fslib::FileSystem>> StarOSWorker::get_shard_filesystem(ShardId id,
+                                                                                      const Configuration& conf) {
+    std::shared_ptr<fslib::FileSystem> fs;
     // shared lock, check if the filesystem already created
-    const bool owned = _shards.if_contains(id, [&](const ShardInfoDetails& details) {
-        handle.file_system = lookup_fs_cache(details.fs_cache_key);
-        if (handle.file_system != nullptr) {
-            handle.replicas = details.shard_info.replicas;
->>>>>>> f5637f5dbc3... [BugFix][RB-1946] Fix IO reads stalling on the StarOSWorker shard lock (#71048)
-        }
-    });
+    const bool owned = _shards.if_contains(
+            id, [&](const ShardInfoDetails& details) { fs = lookup_fs_cache(details.fs_cache_key); });
     if (!owned) {
         return get_unowned_shard_filesystem(id, conf);
     }
-    if (handle.file_system != nullptr) {
-        return handle;
+    if (fs != nullptr) {
+        return fs;
     }
 
-<<<<<<< HEAD
-        // Cache miss: reset the fs_cache_key to ensure a new shared_ptr will be created
-        {
-            std::lock_guard<std::mutex> reset_lock(_fs_cache_key_reset_mtx);
-            auto fs = lookup_fs_cache(it->second.fs_cache_key);
-            if (fs != nullptr) {
-                return fs;
-            }
-
-            it->second.fs_cache_key.reset();
-        }
-        shard_info = it->second.shard_info;
-=======
     ShardInfo shard_info;
     std::shared_ptr<std::string> stale_key;
     // unique lock, the key is changed only under it
     const bool still_owned = _shards.modify_if(id, [&](ShardInfoDetails& details) {
         // could be possibly created by another caller since the lookup above
-        handle.file_system = lookup_fs_cache(details.fs_cache_key);
-        if (handle.file_system != nullptr) {
-            handle.replicas = details.shard_info.replicas;
+        fs = lookup_fs_cache(details.fs_cache_key);
+        if (fs != nullptr) {
             return;
         }
         // Cache miss: clear the fs_cache_key to ensure a new shared_ptr will be created
@@ -536,9 +472,8 @@ absl::StatusOr<FileSystemHandle> StarOSWorker::get_shard_filesystem(ShardId id, 
         // removed since the lookup above
         return get_unowned_shard_filesystem(id, conf);
     }
-    if (handle.file_system != nullptr) {
-        return handle;
->>>>>>> f5637f5dbc3... [BugFix][RB-1946] Fix IO reads stalling on the StarOSWorker shard lock (#71048)
+    if (fs != nullptr) {
+        return fs;
     }
 
     // Build the filesystem under no lock, so the op won't hold the lock for a long time.
@@ -547,32 +482,17 @@ absl::StatusOr<FileSystemHandle> StarOSWorker::get_shard_filesystem(ShardId id, 
     if (!fs_or.ok()) {
         return fs_or.status();
     }
-<<<<<<< HEAD
-    {
-        std::unique_lock l(_mtx);
-        auto shard_iter = _shards.find(id);
-        // could be possibly shards removed or fs get created during unlock-lock
-        if (shard_iter == _shards.end()) {
-            return fs_or->second;
-        }
-
-        auto fs = lookup_fs_cache(shard_iter->second.fs_cache_key);
-        if (fs != nullptr) {
-            return fs;
-=======
     // could be possibly shards removed or fs get created during unlock-lock
     const bool installed = _shards.modify_if(id, [&](ShardInfoDetails& details) {
-        handle.file_system = lookup_fs_cache(details.fs_cache_key);
-        if (handle.file_system != nullptr) {
-            handle.replicas = details.shard_info.replicas;
+        fs = lookup_fs_cache(details.fs_cache_key);
+        if (fs != nullptr) {
             return;
->>>>>>> f5637f5dbc3... [BugFix][RB-1946] Fix IO reads stalling on the StarOSWorker shard lock (#71048)
         }
         // A replaced key goes out with `fs_or`, after the lock.
         std::swap(details.fs_cache_key, fs_or->first);
     });
-    if (installed && handle.file_system != nullptr) {
-        return handle;
+    if (installed && fs != nullptr) {
+        return fs;
     }
     return fs_or->second;
 }

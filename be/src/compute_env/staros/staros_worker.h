@@ -200,13 +200,9 @@ private:
     }
     std::optional<uint64_t> get_table_id(const ShardInfo& shard_info);
 
-<<<<<<< HEAD
-    absl::StatusOr<std::shared_ptr<FileSystem>> build_filesystem_on_demand(ShardId id, const Configuration& conf);
-=======
     // From a borrowed shard info if one is kept, otherwise from starmgr.
-    absl::StatusOr<FileSystemHandle> get_unowned_shard_filesystem(ShardId id, const Configuration& conf);
-    absl::StatusOr<FileSystemHandle> build_filesystem_on_demand(ShardId id, const Configuration& conf);
->>>>>>> f5637f5dbc3... [BugFix][RB-1946] Fix IO reads stalling on the StarOSWorker shard lock (#71048)
+    absl::StatusOr<std::shared_ptr<FileSystem>> get_unowned_shard_filesystem(ShardId id, const Configuration& conf);
+    absl::StatusOr<std::shared_ptr<FileSystem>> build_filesystem_on_demand(ShardId id, const Configuration& conf);
     std::optional<BorrowedShardInfo> get_borrowed_shard_info(ShardId id) const;
     std::optional<std::shared_ptr<FileSystem>> get_borrowed_shard_filesystem(ShardId id, const Configuration& conf);
     // Keeps |value| unless this worker owns the shard or already keeps a newer storage version of it.

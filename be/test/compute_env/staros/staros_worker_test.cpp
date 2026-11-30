@@ -690,7 +690,7 @@ TEST_F(StarOSWorkerTest, concurrent_owned_shard_filesystems_survive_cache_misses
                 const ShardId id = kFirstId + rng() % kShards;
                 auto handle = worker->get_shard_filesystem(id, {});
                 ASSERT_TRUE(handle.ok()) << handle.status();
-                EXPECT_NE(nullptr, handle->file_system);
+                EXPECT_NE(nullptr, *handle);
             }
         });
     }
@@ -700,7 +700,7 @@ TEST_F(StarOSWorkerTest, concurrent_owned_shard_filesystems_survive_cache_misses
     stop = true;
     pruner.join();
 
-    std::vector<FileSystemHandle> first(kShards);
+    std::vector<std::shared_ptr<staros::starlet::fslib::FileSystem>> first(kShards);
     for (ShardId i = 0; i < kShards; i++) {
         auto handle = worker->get_shard_filesystem(kFirstId + i, {});
         ASSERT_TRUE(handle.ok()) << handle.status();
@@ -709,8 +709,8 @@ TEST_F(StarOSWorkerTest, concurrent_owned_shard_filesystems_survive_cache_misses
     for (ShardId i = 0; i < kShards; i++) {
         auto again = worker->get_shard_filesystem(kFirstId + i, {});
         ASSERT_TRUE(again.ok()) << again.status();
-        EXPECT_EQ(first[i].file_system.get(), again->file_system.get()) << i;
-        EXPECT_EQ(first[i % kPaths].file_system.get(), first[i].file_system.get()) << i;
+        EXPECT_EQ(first[i].get(), again->get()) << i;
+        EXPECT_EQ(first[i % kPaths].get(), first[i].get()) << i;
     }
 }
 
