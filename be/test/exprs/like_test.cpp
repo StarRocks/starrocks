@@ -285,7 +285,7 @@ TEST_F(LikeTest, substringLikeOwnsItsNullColumn) {
     columns.emplace_back(haystack_column);
     columns.emplace_back(ColumnHelper::create_const_column<TYPE_VARCHAR>("%es%", 1));
     context->set_constant_columns(columns);
-    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
 
     ColumnPtr result = LikePredicate::like(context, columns).value();
     ASSERT_TRUE(result->is_nullable());
@@ -331,7 +331,7 @@ TEST_F(LikeTest, substringLikeOwnsItsNullColumn) {
     ASSERT_FALSE(no_null_result->is_nullable());
     ASSERT_EQ(num_rows, no_null_result->size());
 
-    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+    ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::THREAD_LOCAL)
                         .ok());
 }
 
