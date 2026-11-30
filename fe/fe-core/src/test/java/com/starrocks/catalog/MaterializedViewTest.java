@@ -1865,6 +1865,38 @@ public class MaterializedViewTest extends StarRocksTestBase {
     }
 
     @Test
+    public void testSetInactiveAndReasonIfUnchanged() {
+        MaterializedView mv = new MaterializedView(1001, 100, "mv_inactive_if_unchanged", columns, KeysType.AGG_KEYS,
+                null, null, null);
+
+        // Active and unchanged since the snapshot: inactivated.
+        MaterializedView.StatusSnapshot seen = mv.getStatusSnapshot();
+        Assertions.assertTrue(mv.setInactiveAndReasonIfUnchanged(seen, "partition configuration changed"));
+        Assertions.assertFalse(mv.isActive());
+        Assertions.assertEquals("partition configuration changed", mv.getInactiveReason());
+
+        // Already inactive: neither the reason nor the status epoch changes, so a concurrent
+        // ALTER MATERIALIZED VIEW ... ACTIVE that pre-resolved at this epoch is not failed.
+        mv.setInactiveAndReason("user use alter materialized view set status to inactive");
+        MaterializedView.StatusSnapshot inactive = mv.getStatusSnapshot();
+        Assertions.assertFalse(mv.setInactiveAndReasonIfUnchanged(inactive, "partition configuration changed"));
+        Assertions.assertEquals(inactive, mv.getStatusSnapshot());
+        Assertions.assertEquals("user use alter materialized view set status to inactive", mv.getInactiveReason());
+
+        // Re-activated after the snapshot was taken (while it was inactive): stays active.
+        mv.setActive();
+        Assertions.assertFalse(mv.setInactiveAndReasonIfUnchanged(inactive, "partition configuration changed"));
+        Assertions.assertTrue(mv.isActive());
+
+        // Status changed after an active snapshot was taken: the stale verdict is dropped.
+        MaterializedView.StatusSnapshot active = mv.getStatusSnapshot();
+        mv.setInactiveAndReason("inactive for test");
+        mv.setActive();
+        Assertions.assertFalse(mv.setInactiveAndReasonIfUnchanged(active, "partition configuration changed"));
+        Assertions.assertTrue(mv.isActive());
+    }
+
+    @Test
     public void testActivateOnStartupKeepsAnInactiveMvInactive() throws Exception {
         MaterializedView mv = createStartupActivationChain("startup_inactive")[1];
 

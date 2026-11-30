@@ -50,9 +50,11 @@ public final class MVTimelinessListPartitionArbiter extends MVTimelinessArbiter 
     public MvUpdateInfo getMVTimelinessUpdateInfoInChecked() throws AnalysisException {
         PartitionInfo partitionInfo = mv.getPartitionInfo();
         Preconditions.checkState(partitionInfo instanceof ListPartitionInfo);
+        // Read before the partition columns, so the mv is only inactivated below for the status they were read at.
+        MaterializedView.StatusSnapshot status = mv.getStatusSnapshot();
         Map<Table, List<Column>> refBaseTablePartitionColumns = mv.getRefBaseTablePartitionColumns();
         if (refBaseTablePartitionColumns.isEmpty()) {
-            mv.setInactiveAndReason("partition configuration changed");
+            mv.setInactiveAndReasonIfUnchanged(status, "partition configuration changed");
             LOG.warn("mark mv:{} inactive for get partition info failed", mv.getName());
             throw new RuntimeException(String.format("getting partition info failed for mv: %s", mv.getName()));
         }

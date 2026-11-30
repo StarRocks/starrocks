@@ -928,6 +928,24 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
     }
 
     /**
+     * Marks this mv inactive only if it is still active at the status epoch {@code seen} was read at, i.e. no
+     * active/inactive transition happened since. A check that observed the mv's metadata at {@code seen} may then
+     * act on it without bumping the status epoch of an mv that is already inactive -- which would fail a concurrent
+     * ALTER MATERIALIZED VIEW ... ACTIVE that pre-resolved against that epoch -- and without inactivating an mv
+     * that has been re-activated meanwhile.
+     *
+     * @return whether this call marked the mv inactive
+     */
+    public synchronized boolean setInactiveAndReasonIfUnchanged(StatusSnapshot seen, String reason) {
+        if (!seen.active() || !active || statusEpoch != seen.epoch()) {
+            LOG.info("skip setting {} to inactive because of {}: status changed or already inactive", name, reason);
+            return false;
+        }
+        setInactiveAndReason(reason);
+        return true;
+    }
+
+    /**
      * Reset cached metadata when mv's meta has changed.
      */
     public synchronized void resetMetadataCache() {
