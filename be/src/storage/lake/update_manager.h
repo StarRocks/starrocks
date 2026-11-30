@@ -219,9 +219,12 @@ public:
     MemTracker* mem_tracker() const { return _update_mem_tracker; }
 
     // get or create primary index, and prepare primary index state
+    // |index_rebuilt|, when given, is set to whether this call loaded the index and rebuilt rows from segments;
+    // pass it on to LakePrimaryIndex::commit() as wait_inflight_flushes.
     StatusOr<IndexEntry*> prepare_primary_index(const TabletMetadataPtr& metadata, MetaFileBuilder* builder,
                                                 int64_t base_version, int64_t new_version,
-                                                std::unique_ptr<std::lock_guard<std::shared_timed_mutex>>& lock);
+                                                std::unique_ptr<std::lock_guard<std::shared_timed_mutex>>& lock,
+                                                bool* index_rebuilt = nullptr);
 
     // release index entry if it isn't nullptr
     void release_primary_index_cache(IndexEntry* index_entry);
@@ -247,9 +250,11 @@ public:
     // during this call.
     StatusOr<TabletMetadataPtr> flush_pk_memtable(const TabletMetadataPtr& metadata, int64_t generation_version);
 
+    // |index_rebuilt|: as for prepare_primary_index().
     StatusOr<IndexEntry*> rebuild_primary_index(const TabletMetadataPtr& metadata, MetaFileBuilder* builder,
                                                 int64_t base_version, int64_t new_version,
-                                                std::unique_ptr<std::lock_guard<std::shared_timed_mutex>>& lock);
+                                                std::unique_ptr<std::lock_guard<std::shared_timed_mutex>>& lock,
+                                                bool* index_rebuilt = nullptr);
 
     DynamicCache<uint64_t, LakePrimaryIndex>& index_cache() { return _index_cache; }
 

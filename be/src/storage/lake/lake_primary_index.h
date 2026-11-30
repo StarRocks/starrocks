@@ -43,8 +43,11 @@ public:
     // to build a hash index.
     //
     // [thread-safe]
+    //
+    // |rebuilt|, when given, is set to whether this call loaded a cloud-native index and rebuilt rows
+    // from segments; false when the index was already loaded.
     Status lake_load(TabletManager* tablet_mgr, const TabletMetadataPtr& metadata, int64_t base_version,
-                     const MetaFileBuilder* builder);
+                     const MetaFileBuilder* builder, bool* rebuilt = nullptr);
 
     bool is_load(int64_t base_version);
 
@@ -70,7 +73,9 @@ public:
 
     Status apply_opcompaction(const TabletMetadataPtr& metadata, const TxnLogPB_OpCompaction& op_compaction);
 
-    Status commit(const TabletMetadataPtr& metadata, MetaFileBuilder* builder, int64_t generation_version = 0);
+    // |wait_inflight_flushes|: see LakePersistentIndex::commit().
+    Status commit(const TabletMetadataPtr& metadata, MetaFileBuilder* builder, int64_t generation_version = 0,
+                  bool wait_inflight_flushes = false);
 
     // Force any in-memory memtables of the cloud-native persistent index to
     // be flushed into sstables on shared storage. A no-op for LOCAL /
@@ -144,7 +149,7 @@ public:
 
 private:
     Status _do_lake_load(TabletManager* tablet_mgr, const TabletMetadataPtr& metadata, int64_t base_version,
-                         const MetaFileBuilder* builder);
+                         const MetaFileBuilder* builder, bool* rebuilt);
 
 private:
     // We don't support multi version in PrimaryIndex yet, but we will record latest data version for some checking
