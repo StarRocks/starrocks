@@ -339,8 +339,9 @@ absl::StatusOr<std::shared_ptr<fslib::FileSystem>> StarOSWorker::get_shard_files
             return;
         }
         // Cache miss: reset the fs_cache_key to ensure a new shared_ptr will be created.
-        // Reset under the lock: releasing the last holder erases the cache entry of its key, which must
-        // happen before another caller can install a new key for the same entry.
+        // Reset under the lock: releasing the last holder erases the cache entry by its key string
+        // (`erase_fs_cache`), so the erase is done before another caller on this shard installs a new key.
+        // Shards in other submaps on the same storage share the key string and are not ordered by it.
         details.fs_cache_key.reset();
         shard_info = details.shard_info;
     });
