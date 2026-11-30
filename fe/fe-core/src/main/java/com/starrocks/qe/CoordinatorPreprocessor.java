@@ -306,10 +306,17 @@ public class CoordinatorPreprocessor {
     }
 
     private void validateExecutionDAG() throws StarRocksPlannerException {
+        // A multi-instance ResultSink is only legal for Arrow Flight when the client actually opted
+        // into multi-endpoint retrieval; otherwise the extra sinks would be silently unread, so keep
+        // the guard on for every other case (including an Arrow Flight sink with the flag off).
+        boolean arrowFlightMultiEndpoint = connectContext != null
+                && connectContext.getSessionVariable().isEnableArrowFlightMultiEndpoint();
         for (ExecutionFragment execFragment : executionDAG.getFragmentsInPreorder()) {
             DataSink sink = execFragment.getPlanFragment().getSink();
+            boolean isArrowFlightResultSink = sink instanceof ResultSink
+                    && ((ResultSink) sink).getSinkType() == TResultSinkType.ARROW_FLIGHT_PROTOCAL;
             if (sink instanceof ResultSink && execFragment.getInstances().size() > 1
-                    && ((ResultSink) sink).getSinkType() != TResultSinkType.ARROW_FLIGHT_PROTOCAL) {
+                    && !(isArrowFlightResultSink && arrowFlightMultiEndpoint)) {
                 throw new StarRocksPlannerException("This sql plan has multi result sinks", ErrorType.INTERNAL_ERROR);
             }
 
