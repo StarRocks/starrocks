@@ -3535,7 +3535,15 @@ public class GlobalStateMgr {
      * two calls, so that no path does only one of them. Never throws.
      */
     public void notifyOthersFeTableChanged(TableName tableName, int timeoutMs) {
-        refreshOthersFeTableAsync(tableName, new ArrayList<>());
+        notifyOthersFeTableChanged(tableName, new ArrayList<>(), timeoutMs);
+    }
+
+    /**
+     * Same as {@link #notifyOthersFeTableChanged(TableName, int)}, but the asynchronous refresh only reloads the
+     * given partitions; an empty list refreshes the whole table. The invalidation always drops the whole table.
+     */
+    public void notifyOthersFeTableChanged(TableName tableName, List<String> partitions, int timeoutMs) {
+        refreshOthersFeTableAsync(tableName, partitions);
         invalidateOthersFeTable(tableName, timeoutMs);
     }
 
