@@ -349,7 +349,7 @@ public class PaimonMetadata implements ConnectorMetadata {
     private void notifyOthersFeTableChanged(String dbName, String tableName) {
         LOG.info("Tell the other FEs that paimon table {}.{}.{} changed", catalogName, dbName, tableName);
         GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(new TableName(catalogName, dbName, tableName),
-                Config.paimon_commit_invalidate_other_fe_timeout_ms);
+                Config.external_table_commit_invalidate_other_fe_timeout_ms);
     }
 
     // Sent by the FE that changed the table. The catalog-level caches are keyed by name and dropping them does no
