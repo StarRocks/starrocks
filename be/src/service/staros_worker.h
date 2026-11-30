@@ -18,6 +18,7 @@
 
 #include <starlet.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -31,6 +32,8 @@
 #include "fslib/configuration.h"
 #include "fslib/file_system.h"
 #include "starcache/star_cache.h"
+#include "util/hash.h"
+#include "util/phmap/phmap.h"
 #include "util/time.h"
 
 namespace starrocks {
@@ -70,6 +73,7 @@ public:
     // get shard info directly from local cache, if the shard is assigned to this worker
     absl::StatusOr<ShardInfo> get_shard_info(ShardId id) const override;
 
+    // Walk one submap at a time: a shard added or removed meanwhile may or may not be in the result.
     std::vector<ShardInfo> shards() const override;
 
     std::vector<ShardId> shard_ids() const;
@@ -93,6 +97,42 @@ private:
 
         ShardInfoDetails(const ShardInfo& info) : shard_info(info) {}
     };
+
+    // The owned shards, sized for 100K to `kMaxExpectedShards` per worker. Each of the 2^kShardMapSubmapBits
+    // submaps has its own lock, so lookups, walks and rehashes contend only within one submap.
+    // - Ids are hashed with `StdHash`: phmap here does not mix hashes, and unmixed ids crowd a few submaps.
+    // - Only the locked API is used. phmap's `erase_if` is not: it steps into the next submap unlocked.
+    // - `fs_cache_key` is read under the shared lock and changed under the unique one.
+    static constexpr size_t kMaxExpectedShards = 10'000'000;
+    static constexpr size_t kShardMapSubmapBits = 10;
+    // A submap of about 10K shards rehashes in a few ms; one of about 80K stalled lookups for over 20 ms.
+    static constexpr size_t kMaxShardsPerSubmap = 16 * 1024;
+    static_assert((kMaxExpectedShards >> kShardMapSubmapBits) <= kMaxShardsPerSubmap,
+                  "too few submaps for the expected number of shards");
+    using ShardMapBase =
+            phmap::parallel_flat_hash_map<ShardId, ShardInfoDetails, StdHash<ShardId>, phmap::EqualTo<ShardId>,
+                                          phmap::Allocator<std::pair<const ShardId, ShardInfoDetails>>,
+                                          kShardMapSubmapBits, std::shared_mutex>;
+    class ShardMap : public ShardMapBase {
+    public:
+        // Erases |id| if |pred| accepts its value; the lookup, |pred| and the erase hold one submap lock.
+        template <class Pred>
+        bool erase_if_locked(ShardId id, Pred&& pred) {
+            bool erased = false;
+            const size_t hashval = this->hash(id);
+            this->with_submap_m(ShardMapBase::subidx(hashval), [&](auto& set) {
+                auto it = set.find(id, hashval);
+                if (it != set.end() && pred(std::as_const(it->second))) {
+                    set._erase(it);
+                    erased = true;
+                }
+            });
+            return erased;
+        }
+    };
+
+    // Adds |delta| to `_shard_count` and publishes the result to `staros_shard_count`.
+    void update_shard_count(int64_t delta);
 
     struct CacheValue {
         std::weak_ptr<std::string> key;
@@ -141,10 +181,12 @@ private:
             const std::string& key);
 
 private:
-    mutable std::shared_mutex _mtx;
+    ShardMap _shards;
+    // Owned shard count, as `_shards.size()` reads the submaps unlocked. Increased under the inserting
+    // submap's lock, so it never drops below the real count; `_shard_count_mtx` keeps the gauge in step.
+    std::atomic<int64_t> _shard_count{0};
+    std::mutex _shard_count_mtx;
     std::shared_mutex _cache_mtx;
-    std::mutex _fs_cache_key_reset_mtx; // Protects fs_cache_key reset operations
-    std::unordered_map<ShardId, ShardInfoDetails> _shards;
     // Filesystems by the hash of their configuration. `starlet_filesystem_instance_cache_capacity` is a number of
     // filesystems; the cache charges each its handle and key as well, so its capacity is converted, see
     // `fs_cache_capacity`.
