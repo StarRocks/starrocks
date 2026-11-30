@@ -52,6 +52,12 @@ public:
     void append_wkb(Slice wkb);
     // Batch ingestion from external buffers (must not alias this column).
     void append_wkb_batch(const Slice* values, size_t count);
+    // Byte-level batch appends, same as append_wkb_batch(). They let readers that hand over raw values as
+    // slices (e.g. the binary plain page decoder) fill a GeoColumn, or a NullableColumn over one, through
+    // the generic interface. The bytes are taken as WKB without parsing; this is not a SQL string-to-GEO
+    // conversion, which stays in the FE.
+    [[nodiscard]] bool append_strings(const Slice* data, size_t size) override;
+    [[nodiscard]] bool append_continuous_strings(const Slice* data, size_t size) override;
     // Copies source bytes; source and this column must not alias.
     void append_wkb_column(const BinaryColumn& source);
     // Whole-column transport. WKB remains opaque.
