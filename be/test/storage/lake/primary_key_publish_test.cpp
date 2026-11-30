@@ -295,7 +295,6 @@ public:
 
         Tablet tablet(_tablet_mgr.get(), metadata->id());
         MetaFileBuilder builder(tablet, metadata);
-        _primary_key_mgr->lock_shard_pk_index_shard(metadata->id());
         std::unique_ptr<std::lock_guard<std::shared_timed_mutex>> write_guard;
         ASSIGN_OR_ABORT(auto* entry, _primary_key_mgr->prepare_primary_index(metadata, &builder, 2, 2, write_guard));
         CHECK_EQ(2, entry->get_ref());
@@ -303,7 +302,6 @@ public:
         CHECK_OK(entry->value().commit(&builder));
         write_guard.reset();
         _primary_key_mgr->release_primary_index_cache(entry);
-        _primary_key_mgr->unlock_shard_pk_index_shard(metadata->id());
         CHECK(_primary_key_mgr->TEST_check_primary_index_cache_ref(metadata->id(), 1));
         CHECK_GT(metadata->sstable_meta().sstables_size(), 0);
         CHECK_OK(_tablet_mgr->put_tablet_metadata(*metadata));
@@ -372,7 +370,6 @@ public:
         Tablet tablet(_tablet_mgr.get(), metadata->id());
         auto mutable_metadata = std::make_shared<TabletMetadata>(*metadata);
         MetaFileBuilder builder(tablet, mutable_metadata);
-        _primary_key_mgr->lock_shard_pk_index_shard(metadata->id());
         std::unique_ptr<std::lock_guard<std::shared_timed_mutex>> write_guard;
         ASSIGN_OR_ABORT(auto* entry,
                         _primary_key_mgr->prepare_primary_index(metadata, &builder, version, version, write_guard));
@@ -385,7 +382,6 @@ public:
         const IndexValue result(values.empty() ? NullIndexValue : values[0]);
         write_guard.reset();
         _primary_key_mgr->release_primary_index_cache(entry);
-        _primary_key_mgr->unlock_shard_pk_index_shard(metadata->id());
         EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(metadata->id(), 1));
         return result;
     }
@@ -2774,12 +2770,8 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_rebuild_persistent_index) {
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
         EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
-        // clear persistent index path
+        // Reload the cloud-native index on the next publish.
         EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
-        std::string path = strings::Substitute(
-                "$0/$1/", StorageEngine::instance()->get_persistent_index_store(tablet_id)->get_persistent_index_path(),
-                tablet_id);
-        ASSERT_OK(fs::remove_all(path));
     }
     ASSERT_EQ(kChunkSize, read_rows(tablet_id, version));
     ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));

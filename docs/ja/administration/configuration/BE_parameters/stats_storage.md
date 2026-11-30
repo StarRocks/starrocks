@@ -755,15 +755,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: 共有データモードでのプライマリキーインデックス early sst コンパクションの閾値。
 - 導入バージョン: -
 
-### pk_index_map_shard_size
-
-- デフォルト: 4096
-- タイプ: Int
-- 単位: Count
-- 変更可能: No
-- 説明: lake の UpdateManager におけるプライマリキーインデックスシャードマップで使用されるシャード数。UpdateManager はこのサイズの `PkIndexShard` ベクトルを割り当て、ビットマスク (tablet_id & (`pk_index_map_shard_size` - 1)) を使って tablet id をシャードにマップします。`pk_index_map_shard_size` を増やすと、本来同じシャードを共有しているタブレット間のロック競合を低減できますが、ミューテックスオブジェクトの数が増えメモリ使用量がやや増加します。コードはビットマスクによるインデックス化に依存しているため、値は 2 の累乗でなければなりません。サイズ決定の参考は `tablet_map_shard_size` のヒューリスティックを参照してください: total_num_of_tablets_in_BE / 512.
-- 導入バージョン: v3.2.0
-
 ### pk_index_memtable_flush_threadpool_max_threads
 
 - デフォルト: 0

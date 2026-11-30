@@ -273,13 +273,11 @@ set(STORAGE_FILES
     lake/txn_log_applier.cpp
     persistent_index_compaction_manager.cpp
     persistent_index_load_executor.cpp
-    lake/local_pk_index_manager.cpp
     persistent_index_tablet_loader.cpp
     lake/lake_persistent_index.cpp
     lake/parallel_task_runner.cpp
     parallel_upsert_context.cpp
     lake/persistent_index_memtable.cpp
-    lake/local_pk_index_manager.cpp
     lake/persistent_index_sstable.cpp
     lake/lake_primary_key_compaction_conflict_resolver.cpp
     lake/column_mode_partial_update_handler.cpp

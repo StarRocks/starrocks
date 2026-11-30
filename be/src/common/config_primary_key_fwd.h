@@ -143,9 +143,6 @@ CONF_mInt32(retry_apply_interval_second, "30");
 
 CONF_mInt32(retry_apply_timeout_second, "7200");
 
-// The value must be power of two.
-CONF_Int32(pk_index_map_shard_size, "4096");
-
 // The chunk size for vector query engine
 CONF_Int32(vector_chunk_size, "4096");
 
@@ -253,9 +250,6 @@ CONF_mInt32(pindex_major_compaction_limit_per_disk, "1");
 
 // control the persistent index schedule compaction interval
 CONF_mInt64(pindex_major_compaction_schedule_interval_seconds, "15");
-
-// control the local persistent index in shared_data gc/evict interval
-CONF_mInt64(pindex_shared_data_gc_evict_interval_seconds, "18000"); // 5 hour
 
 // enable use bloom filter for pindex or not
 CONF_mBool(enable_pindex_filter, "true");

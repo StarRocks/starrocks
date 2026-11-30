@@ -52,14 +52,12 @@
 #include "common/status.h"
 #include "common/storage_define.h"
 #include "common/thread/thread.h"
-#include "fs/fs_util.h"
 #include "runtime/current_thread.h"
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_env.h"
 #include "storage/compaction.h"
 #include "storage/compaction_manager.h"
 #include "storage/index/vector/vector_index_cache.h"
-#include "storage/lake/local_pk_index_manager.h"
 #include "storage/lake/metacache_adjuster.h"
 #include "storage/lake/primary_key_manager.h"
 #include "storage/lake/tablet_manager.h"
@@ -117,12 +115,6 @@ Status StorageEngine::start_bg_threads() {
 
     _pk_dump_thread = std::thread([this] { _pk_dump_thread_callback(nullptr); });
     Thread::set_thread_name(_pk_dump_thread, "pk_dump");
-
-#ifdef USE_STAROS
-    _local_pk_index_shared_data_gc_evict_thread =
-            std::thread([this] { _local_pk_index_shared_data_gc_evict_thread_callback(nullptr); });
-    Thread::set_thread_name(_local_pk_index_shared_data_gc_evict_thread, "pindex_gc_evict");
-#endif
 
     // convert store map to vector
     std::vector<DataDir*> data_dirs;
@@ -348,32 +340,6 @@ void* StorageEngine::_pk_dump_thread_callback(void* arg) {
 
     return nullptr;
 }
-
-#ifdef USE_STAROS
-void* StorageEngine::_local_pk_index_shared_data_gc_evict_thread_callback(void* arg) {
-#ifdef GOOGLE_PROFILER
-    ProfilerRegisterThread();
-#endif
-    auto lake_primary_key_manager = StorageEnv::GetInstance()->lake_primary_key_manager();
-
-    while (!_bg_worker_stopped.load(std::memory_order_consume)) {
-        SLEEP_IN_BG_WORKER(config::pindex_shared_data_gc_evict_interval_seconds);
-        for (DataDir* data_dir : get_stores()) {
-            auto pk_path = data_dir->get_persistent_index_path();
-            std::set<std::string> tablet_ids;
-            Status ret = fs::list_dirs_files(pk_path, &tablet_ids, nullptr);
-            if (!ret.ok()) {
-                LOG(WARNING) << "fail to walk dir. path=[" + pk_path << "] error[" << ret.to_string() << "]";
-                continue;
-            }
-            lake::LocalPkIndexManager::gc(lake_primary_key_manager, data_dir, tablet_ids);
-            lake::LocalPkIndexManager::evict(lake_primary_key_manager, data_dir, tablet_ids);
-        }
-    }
-
-    return nullptr;
-}
-#endif
 
 void* StorageEngine::_update_compaction_thread_callback(void* arg, DataDir* data_dir) {
 #ifdef GOOGLE_PROFILER

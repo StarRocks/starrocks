@@ -116,8 +116,7 @@ static Status apply_opcompaction_to_metadata(const TabletMetadata& metadata, con
 PrimaryKeyManager::PrimaryKeyManager(std::shared_ptr<LocationProvider> location_provider, MemTracker* mem_tracker)
         : _index_cache(std::numeric_limits<size_t>::max()),
           _update_state_cache(std::numeric_limits<size_t>::max()),
-          _location_provider(std::move(location_provider)),
-          _pk_index_shards(config::pk_index_map_shard_size) {
+          _location_provider(std::move(location_provider)) {
     _primary_key_mem_tracker = mem_tracker;
     const int64_t preload_mem_limit = _calc_preload_mem_limit();
     _update_state_mem_tracker =
@@ -134,10 +133,6 @@ PrimaryKeyManager::PrimaryKeyManager(std::shared_ptr<LocationProvider> location_
 PrimaryKeyManager::~PrimaryKeyManager() {
     _index_cache.clear();
     _update_state_cache.clear();
-}
-
-PrimaryKeyManager::PkIndexShard& PrimaryKeyManager::_get_pk_index_shard(int64_t tabletId) {
-    return _pk_index_shards[tabletId & (config::pk_index_map_shard_size - 1)];
 }
 
 inline std::string cache_key(uint32_t tablet_id, int64_t txn_id) {
@@ -312,9 +307,6 @@ StatusOr<TabletMetadataPtr> PrimaryKeyManager::flush_pk_memtable(const TabletMet
     }
     const int64_t tablet_id = metadata->id();
     const int64_t base_version = metadata->version();
-
-    lock_shard_pk_index_shard(tablet_id);
-    DeferOp unlock_shard([&] { unlock_shard_pk_index_shard(tablet_id); });
 
     // Single mutable deep-copy of metadata. The MetaFileBuilder requires a
     // MutableTabletMetadataPtr, and LakePersistentIndex::commit writes the
