@@ -68,7 +68,7 @@ public:
         if (!supported) {
             return Status::NotSupported("warm_cache_async");
         }
-        auto handle = std::make_shared<Handle>(submitted);
+        auto handle = std::make_shared<Handle>(offset < cached_below ? 0 : submitted);
         warms.push_back(Warm{offset, length, urgent, handle});
         return handle;
     }
@@ -76,6 +76,8 @@ public:
     bool supported = true;
     // Blocks each warm-up reports it queued for a fetch: 0 when they are all cached.
     size_t submitted = 0;
+    // Warm-ups starting before this offset report every block cached, whatever `submitted` says.
+    int64_t cached_below = 0;
     std::vector<Warm> warms;
 
 private:
@@ -748,9 +750,9 @@ TEST_F(SegmentPrefetchWindowTest, warm_rows_skips_pages_in_the_page_cache) {
     EXPECT_EQ(1, _stats.remote_prefetch_cached_pages);
 }
 
-// A window given the columns to probe asks for their first page; when that page needs no fetch, it asks for nothing
-// more, neither ahead nor for the late-materialized rows, holds nothing, and leaves the node's budget.
-TEST_F(SegmentPrefetchWindowTest, window_idles_when_its_first_page_is_cached) {
+// A window given the columns to probe fills itself once; when none of that needs a fetch, it asks for nothing more,
+// neither ahead nor for the late-materialized rows, holds nothing, and leaves the node's budget.
+TEST_F(SegmentPrefetchWindowTest, window_idles_when_its_first_fill_is_cached) {
     auto* budget = ReadAheadBudget::instance();
     const int64_t members = budget->members();
     const int64_t held = budget->held_blocks();
@@ -762,19 +764,22 @@ TEST_F(SegmentPrefetchWindowTest, window_idles_when_its_first_page_is_cached) {
     EXPECT_FALSE(window->probing());
     EXPECT_EQ(members, budget->members());
     EXPECT_EQ(held, budget->held_blocks());
-    ASSERT_EQ(1u, _stream.warms.size());
-    EXPECT_FALSE(_stream.warms[0].urgent);
+    ASSERT_GT(_stream.warms.size(), 1u);
     EXPECT_EQ(static_cast<int64_t>(_pages[0].pointer.offset), _stream.warms[0].offset);
-    EXPECT_TRUE(_stream.warms[0].handle.expired());
+    for (const auto& w : _stream.warms) {
+        EXPECT_FALSE(w.urgent);
+        EXPECT_TRUE(w.handle.expired());
+    }
     EXPECT_TRUE(window->idle());
     EXPECT_TRUE(window->exhausted());
     EXPECT_EQ(0u, window->ahead_blocks());
     EXPECT_EQ(1, _stats.remote_prefetch_idle_windows);
 
+    const size_t warms = _stream.warms.size();
     window->advance(_pages[3].first);
     std::vector<rowid_t> rows{_pages[4].first};
     window->warm_rows({{_reader, &_stream}}, rows.data(), rows.size());
-    EXPECT_EQ(1u, _stream.warms.size());
+    EXPECT_EQ(warms, _stream.warms.size());
 }
 
 // When the first page needs a fetch, the window reads ahead as one that does not idle.
@@ -790,11 +795,9 @@ TEST_F(SegmentPrefetchWindowTest, window_reads_ahead_when_its_first_page_needs_a
     _stream.warms.clear();
     auto window = make_window(&range, 0, 8, 2.0, 0, kBlockSize, false, true);
     window->advance(0);
-    // The probe's warm-up of the first page's first block, then the window's.
-    ASSERT_EQ(warms + 1, _stream.warms.size());
+    // The probe is the window's own first fill: nothing more is asked for.
+    ASSERT_EQ(warms, _stream.warms.size());
     ASSERT_GT(warms, 1u);
-    EXPECT_EQ(_stream.warms[0].offset, _stream.warms[1].offset);
-    EXPECT_LE(_stream.warms[0].length, kBlockSize);
     EXPECT_FALSE(window->probing());
     for (const auto& w : _stream.warms) {
         EXPECT_FALSE(w.urgent);
@@ -810,13 +813,33 @@ TEST_F(SegmentPrefetchWindowTest, window_reads_ahead_when_its_first_page_needs_a
     EXPECT_FALSE(window->idle());
 }
 
-// A first page the reads take from the memory page cache makes the window idle without asking for anything.
+// On a cold cache the block a reader starts in is often filled already, by the reader of the rows before it. That
+// block needing no fetch does not make the window idle when the blocks after it do.
+TEST_F(SegmentPrefetchWindowTest, window_reads_ahead_when_only_its_first_block_is_cached) {
+    _stream.submitted = 1;
+    _stream.cached_below = static_cast<int64_t>(_pages[0].pointer.offset) + 1;
+    SparseRange<> range(0, kRows);
+    auto window = make_window(&range, 0, 8, 2.0, 0, kBlockSize, false, true);
+    window->advance(0);
+    ASSERT_GT(_stream.warms.size(), 1u);
+    EXPECT_FALSE(window->probing());
+    EXPECT_FALSE(window->idle());
+    EXPECT_EQ(8u, window->ahead_blocks());
+    EXPECT_EQ(0, _stats.remote_prefetch_idle_windows);
+    for (const auto& w : _stream.warms) {
+        EXPECT_FALSE(w.handle.expired());
+    }
+}
+
+// A first page the reads take from the memory page cache is not asked for; the window idles when the rest of its
+// first fill needs no fetch either.
 TEST_F(SegmentPrefetchWindowTest, window_idles_when_its_first_page_is_in_the_page_cache) {
     ASSERT_NO_FATAL_FAILURE(cache_pages({0}));
     SparseRange<> range(0, kRows);
     auto window = make_window(&range, 0, 1024, 2.0, 0, kBlockSize, true, true);
     window->advance(0);
-    EXPECT_TRUE(_stream.warms.empty());
+    ASSERT_FALSE(_stream.warms.empty());
+    EXPECT_GE(_stream.warms[0].offset, static_cast<int64_t>(_pages[1].pointer.offset));
     EXPECT_TRUE(window->idle());
     EXPECT_EQ(1, _stats.remote_prefetch_cached_pages);
 }
@@ -863,7 +886,11 @@ TEST_F(SegmentPrefetchWindowTest, window_idles_when_every_column_is_cached) {
     EXPECT_TRUE(window.idle());
     EXPECT_EQ(1, _stats.remote_prefetch_idle_windows);
     EXPECT_EQ(1, _stats.remote_prefetch_cached_pages);
-    EXPECT_TRUE(_stream.warms.empty());
+    // The first fill of the column read ahead, from its second page on, then the late column's first page.
+    ASSERT_FALSE(_stream.warms.empty());
+    for (const auto& w : _stream.warms) {
+        EXPECT_TRUE(w.handle.expired());
+    }
     ASSERT_EQ(1u, warm.warms.size());
     EXPECT_TRUE(warm.warms[0].handle.expired());
 }
