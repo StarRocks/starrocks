@@ -16,9 +16,12 @@ package com.starrocks.sql.plan;
 
 import com.starrocks.common.FeConstants;
 import com.starrocks.utframe.UtFrameUtils;
+import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 public class AggregatePushDownTest extends PlanTestBase {
     @BeforeAll
@@ -54,6 +57,51 @@ public class AggregatePushDownTest extends PlanTestBase {
         connectContext.getSessionVariable().setCboPushDownAggregateMode(1);
         connectContext.getSessionVariable().setEnableRewriteSumByAssociativeRule(false);
         connectContext.getSessionVariable().setEnableEliminateAgg(false);
+    }
+
+    @Test
+    public void testConstantKeyUnionBranchKeepsOnlyNonEmptyInput() throws Exception {
+        // A group-by key can be erased without ever crossing a join: a UNION branch projecting a constant
+        // (`select 1 as k ... group by k`) leaves the pushed aggregate with no grouping key, so it lands as a
+        // scalar aggregate in every branch, which emits a row for an empty branch. It is pushed, but keeps its
+        // row only for a non-empty branch, as the GROUP BY on the constant would.
+        String constKeySumUnion = getFragmentPlan(
+                "select k, sum(v) from (select 1 as k, t0.v2 as v from t0, t1 union all select 2, v5 from t1) u " +
+                        "group by k");
+        Assertions.assertEquals(3, StringUtils.countMatches(constKeySumUnion, ":AGGREGATE "), constKeySumUnion);
+        Assertions.assertEquals(2, StringUtils.countMatches(constKeySumUnion, "having: "), constKeySumUnion);
+    }
+
+    @Test
+    public void testAggregatePushedBelowKeylessJoinKeepsOnlyNonEmptyInput() throws Exception {
+        // An aggregate pushed with no grouping key is a scalar aggregate, which emits one row even when its
+        // side is empty (sum / min / max NULL). Through a keyless join (CROSS JOIN, or an INNER JOIN whose
+        // condition contributes no columns of that side) the row pairs with every row of the other side, so
+        // `select t1.v4, max(t0.v2) from t0, t1 where <false on t0> group by t1.v4` returned one (v4, NULL)
+        // group per t1.v4 instead of no rows (RB-1395). The aggregate is still pushed, but counts its input
+        // rows and keeps its row only when the count is positive.
+        for (String sql : List.of("select t1.v4, max(t0.v2), sum(t0.v3) from t0, t1 group by t1.v4",
+                "select t1.v4, min(t0.v2) from t0 inner join t1 on 1 = 1 group by t1.v4",
+                "select t1.v4, max(t0.v2) from t0 join t1 on t0.v1 = 4 where t0.v3 < 0 group by t1.v4")) {
+            String plan = getFragmentPlan(sql);
+            Assertions.assertTrue(StringUtils.countMatches(plan, ":AGGREGATE ") >= 2, sql + "\n" + plan);
+            Assertions.assertTrue(plan.matches("(?s).*\\|  having: \\d+: count > 0\n.*"), sql + "\n" + plan);
+            // the row count is added alongside the pushed aggregations
+            Assertions.assertEquals(1, StringUtils.countMatches(plan, "count(1)"), sql + "\n" + plan);
+        }
+
+        // A constant key groups nothing on the pushed side either; the rewriter drops it and builds the same
+        // row-count-guarded aggregate.
+        String constGroupByPlan = getFragmentPlan("select 1 + 1, max(t0.v2) from t0, t1 group by 1 + 1");
+        Assertions.assertEquals(2, StringUtils.countMatches(constGroupByPlan, ":AGGREGATE "), constGroupByPlan);
+        Assertions.assertTrue(constGroupByPlan.matches("(?s).*\\|  having: \\d+: count > 0\n.*"),
+                constGroupByPlan);
+
+        // A grouped push down needs no row count.
+        String realJoinPlan =
+                getFragmentPlan("select t1.v4, max(t0.v2) from t0 join t1 on t0.v1 = t1.v4 group by t1.v4");
+        Assertions.assertEquals(2, StringUtils.countMatches(realJoinPlan, ":AGGREGATE "), realJoinPlan);
+        assertNotContains(realJoinPlan, "having:");
     }
 
     @Test
