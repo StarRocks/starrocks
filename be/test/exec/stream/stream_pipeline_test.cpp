@@ -108,9 +108,12 @@ Status StreamPipelineTest::prepare() {
 
 Status StreamPipelineTest::execute() {
     VLOG_ROW << "ExecutePipeline";
-    _fragment_ctx->iterate_drivers([state = _fragment_ctx->runtime_state()](const DriverPtr& driver) {
-        CHECK_OK(driver->prepare(state));
-        CHECK_OK(driver->prepare_local_state(state));
+    _fragment_ctx->iterate_pipeline([state = _fragment_ctx->runtime_state()](pipeline::Pipeline* pipeline) {
+        for (const auto& driver : pipeline->drivers()) {
+            CHECK_OK(driver->prepare(state));
+            CHECK_OK(driver->prepare_local_state(state));
+        }
+        pipeline->set_drivers_prepared(true);
     });
 
     // CHECK_OK(_fragment_ctx->submit_active_drivers(_exec_env->wg_driver_executor()));
