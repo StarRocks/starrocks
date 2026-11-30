@@ -129,11 +129,8 @@ import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.StarRocksTestBase;
 import com.starrocks.utframe.UtFrameUtils;
-<<<<<<< HEAD
-=======
 import com.starrocks.warehouse.DefaultWarehouse;
 import com.starrocks.warehouse.Warehouse;
->>>>>>> 643a0232212... [BugFix][RB-1916] Check USAGE on a pipe's warehouse at CREATE PIPE and ALTER PIPE (#71276)
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import mockit.Expectations;
 import mockit.Invocation;
