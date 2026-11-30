@@ -104,7 +104,9 @@ INSERT INTO literals VALUES
 (23, '2026-11-18abc'),
 (24, '2026-11-18X12:00:00'),
 (25, '2026-11-18 12:00:00abc'),
-(26, '202611181200001');
+(26, '202611181200001'),
+(27, '2026年11月18'),
+(28, '2026－11－18 12:00:00');
 -- result:
 -- !result
 SELECT id, value, CAST(value AS DATETIME) FROM literals ORDER BY id;
@@ -135,6 +137,8 @@ SELECT id, value, CAST(value AS DATETIME) FROM literals ORDER BY id;
 24	2026-11-18X12:00:00	2026-11-18 00:00:00
 25	2026-11-18 12:00:00abc	2026-11-18 12:00:00
 26	202611181200001	2026-11-18 12:00:00
+27	2026年11月18	None
+28	2026－11－18 12:00:00	None
 -- !result
 SELECT l.id, l.value, CAST(l.value AS DATETIME) AS be_cast, f.fe_cast
 FROM literals l JOIN (
@@ -164,9 +168,36 @@ FROM literals l JOIN (
     UNION ALL SELECT 24 AS id, CAST('2026-11-18X12:00:00' AS DATETIME) AS fe_cast
     UNION ALL SELECT 25 AS id, CAST('2026-11-18 12:00:00abc' AS DATETIME) AS fe_cast
     UNION ALL SELECT 26 AS id, CAST('202611181200001' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 27 AS id, CAST('2026年11月18' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 28 AS id, CAST('2026－11－18 12:00:00' AS DATETIME) AS fe_cast
 ) f ON l.id = f.id
 WHERE NOT (CAST(l.value AS DATETIME) <=> f.fe_cast)
 ORDER BY l.id;
+-- result:
+-- !result
+CREATE TABLE numbers (id INT, value BIGINT)
+DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO numbers VALUES (1, 11111), (2, 261118), (3, 20261118), (4, 20261118120000);
+-- result:
+-- !result
+SELECT id, value, CAST(value AS DATETIME) FROM numbers ORDER BY id;
+-- result:
+1	11111	2001-11-11 00:00:00
+2	261118	2026-11-18 00:00:00
+3	20261118	2026-11-18 00:00:00
+4	20261118120000	2026-11-18 12:00:00
+-- !result
+SELECT n.id, n.value, CAST(n.value AS DATETIME) AS be_cast, f.fe_cast
+FROM numbers n JOIN (
+    SELECT 1 AS id, CAST(11111 AS DATETIME) AS fe_cast
+    UNION ALL SELECT 2 AS id, CAST(261118 AS DATETIME) AS fe_cast
+    UNION ALL SELECT 3 AS id, CAST(20261118 AS DATETIME) AS fe_cast
+    UNION ALL SELECT 4 AS id, CAST(20261118120000 AS DATETIME) AS fe_cast
+) f ON n.id = f.id
+WHERE NOT (CAST(n.value AS DATETIME) <=> f.fe_cast)
+ORDER BY n.id;
 -- result:
 -- !result
 DROP DATABASE db_datetime_parse_${uuid0};

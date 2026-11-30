@@ -165,6 +165,22 @@ public class ConstantOperatorTest {
     }
 
     @Test
+    public void testCastNumberToDate() {
+        // YYYYMMDD and YYYYMMDDHHMMSS numbers mean the same as the strings and are folded.
+        Assertions.assertEquals("2026-11-18T00:00",
+                ConstantOperator.createInt(20261118).castTo(DateType.DATE).get().getDate().toString());
+        Assertions.assertEquals("2026-11-18T12:00",
+                ConstantOperator.createBigint(20261118120000L).castTo(DateType.DATETIME).get().getDate().toString());
+        // Other numbers follow the BE numeric rules (11111 -> 2001-11-11), so they are left to the BE.
+        Assertions.assertFalse(ConstantOperator.createInt(11111).castTo(DateType.DATETIME).isPresent());
+        Assertions.assertFalse(ConstantOperator.createInt(261118).castTo(DateType.DATE).isPresent());
+        Assertions.assertFalse(ConstantOperator.createDouble(20261118.5).castTo(DateType.DATETIME).isPresent());
+        // The same text as a string uses the string rules.
+        Assertions.assertEquals("2011-11-01T00:00",
+                ConstantOperator.createVarchar("11111").castTo(DateType.DATETIME).get().getDate().toString());
+    }
+
+    @Test
     public void testCastDateToNumber() throws Exception {
         ConstantOperator date = ConstantOperator.createDate(LocalDateTime.of(2023, 01, 01, 0, 0));
         ConstantOperator datetime = ConstantOperator.createDatetime(LocalDateTime.of(2023, 01, 01, 0, 0, 0));

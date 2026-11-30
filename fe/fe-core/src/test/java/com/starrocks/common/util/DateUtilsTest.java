@@ -199,6 +199,9 @@ public class DateUtilsTest {
                 {"2026-11-18 12:00:00 .123", null},
                 {"2026-11-18 12:00:00-08:00", null},
                 {"202611181200001", null},
+                // the BE reads UTF-8 bytes, so a non-ASCII separator is never a field separator
+                {"2026年11月18", null},
+                {"2026－11－18 12:00:00", null},
         };
         for (String[] testCase : cases) {
             if (testCase[1] == null) {

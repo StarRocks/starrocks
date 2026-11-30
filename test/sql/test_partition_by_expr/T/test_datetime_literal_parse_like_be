@@ -59,7 +59,9 @@ INSERT INTO literals VALUES
 (23, '2026-11-18abc'),
 (24, '2026-11-18X12:00:00'),
 (25, '2026-11-18 12:00:00abc'),
-(26, '202611181200001');
+(26, '202611181200001'),
+(27, '2026年11月18'),
+(28, '2026－11－18 12:00:00');
 SELECT id, value, CAST(value AS DATETIME) FROM literals ORDER BY id;
 SELECT l.id, l.value, CAST(l.value AS DATETIME) AS be_cast, f.fe_cast
 FROM literals l JOIN (
@@ -89,7 +91,23 @@ FROM literals l JOIN (
     UNION ALL SELECT 24 AS id, CAST('2026-11-18X12:00:00' AS DATETIME) AS fe_cast
     UNION ALL SELECT 25 AS id, CAST('2026-11-18 12:00:00abc' AS DATETIME) AS fe_cast
     UNION ALL SELECT 26 AS id, CAST('202611181200001' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 27 AS id, CAST('2026年11月18' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 28 AS id, CAST('2026－11－18 12:00:00' AS DATETIME) AS fe_cast
 ) f ON l.id = f.id
 WHERE NOT (CAST(l.value AS DATETIME) <=> f.fe_cast)
 ORDER BY l.id;
+-- Numbers use the BE numeric date rules, not the string parser.
+CREATE TABLE numbers (id INT, value BIGINT)
+DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1');
+INSERT INTO numbers VALUES (1, 11111), (2, 261118), (3, 20261118), (4, 20261118120000);
+SELECT id, value, CAST(value AS DATETIME) FROM numbers ORDER BY id;
+SELECT n.id, n.value, CAST(n.value AS DATETIME) AS be_cast, f.fe_cast
+FROM numbers n JOIN (
+    SELECT 1 AS id, CAST(11111 AS DATETIME) AS fe_cast
+    UNION ALL SELECT 2 AS id, CAST(261118 AS DATETIME) AS fe_cast
+    UNION ALL SELECT 3 AS id, CAST(20261118 AS DATETIME) AS fe_cast
+    UNION ALL SELECT 4 AS id, CAST(20261118120000 AS DATETIME) AS fe_cast
+) f ON n.id = f.id
+WHERE NOT (CAST(n.value AS DATETIME) <=> f.fe_cast)
+ORDER BY n.id;
 DROP DATABASE db_datetime_parse_${uuid0};

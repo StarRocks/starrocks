@@ -139,6 +139,13 @@ public class DateUtils {
     public static LocalDateTime parseDateTimeLikeBE(String str) {
         int begin = 0;
         int end = str.length();
+        for (int i = 0; i < end; i++) {
+            // The BE parses UTF-8 bytes: a non-ASCII character is several bytes, never a digit, separator or
+            // space, so the BE never reads such a string fully (e.g. it returns NULL for '2026年11月18').
+            if (str.charAt(i) >= 128) {
+                throw parseError(str, i);
+            }
+        }
         while (begin < end && isSpaceLikeBE(str.charAt(begin))) {
             begin++;
         }
