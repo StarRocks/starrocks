@@ -59,11 +59,17 @@ public final class MVTimelinessRangePartitionArbiter extends MVTimelinessArbiter
     protected MvUpdateInfo getMVTimelinessUpdateInfoInChecked() throws AnalysisException {
         PartitionInfo partitionInfo = mv.getPartitionInfo();
         Preconditions.checkState(partitionInfo.isExprRangePartitioned());
+        // Read before the partition columns, so the mv is only inactivated below for the status they were read at.
+        MaterializedView.StatusSnapshot status = mv.getStatusSnapshot();
         // If non-partition-by table has changed, should refresh all mv partitions
         Map<Table, List<Column>> refBaseTablePartitionColumns = mv.getRefBaseTablePartitionColumns();
         if (refBaseTablePartitionColumns.isEmpty()) {
-            mv.setInactiveAndReason("partition configuration changed");
-            LOG.warn("mark mv:{} inactive for get partition info failed", mv.getName());
+            if (mv.setInactiveAndReasonIfUnchanged(status, "partition configuration changed")) {
+                LOG.warn("mark mv:{} inactive for get partition info failed", mv.getName());
+            } else {
+                LOG.warn("get partition info failed for mv:{}, not marking it inactive since it is already "
+                        + "inactive or its status changed meanwhile", mv.getName());
+            }
             throw new RuntimeException(String.format("getting partition info failed for mv: %s", mv.getName()));
         }
 
