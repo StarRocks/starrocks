@@ -1430,7 +1430,7 @@ public class PaimonMetadataTest {
         GlobalIndexResult result = empty ? GlobalIndexResult.create(new RoaringNavigableMap64())
                 : GlobalIndexResult.fromRange(new org.apache.paimon.utils.Range(0, 0));
         var details = new PaimonGlobalIndexPlanInfo.Details("btree", List.of("id"), 2, 1, empty ? 0 : 1);
-        return new CollectedIndex(result, details);
+        return new CollectedIndex(result, details, false);
     }
 
     @Test
