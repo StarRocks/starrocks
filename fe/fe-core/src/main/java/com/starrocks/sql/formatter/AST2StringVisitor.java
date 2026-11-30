@@ -1648,8 +1648,13 @@ public class AST2StringVisitor implements AstVisitorExtendInterface<String, Void
 
     @Override
     public String visitOrderByElement(OrderByElement node, Void context) {
+        return renderOrderByElement(node, visit(node.getExpr()));
+    }
+
+    /** Same rendering, but with the sort expression already turned into text by the caller. */
+    protected String renderOrderByElement(OrderByElement node, String renderedExpr) {
         StringBuilder strBuilder = new StringBuilder();
-        strBuilder.append(visit(node.getExpr()));
+        strBuilder.append(renderedExpr);
         strBuilder.append(node.getIsAsc() ? " ASC" : " DESC");
 
         // When ASC and NULLS FIRST or DESC and NULLS LAST, we do not print NULLS FIRST/LAST
