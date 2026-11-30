@@ -237,18 +237,25 @@ public class HiveMetadata implements ConnectorMetadata {
             refreshTable(dbName, hiveTable, null, true);
         } finally {
             // Deleted files are not restored on failure: the other FEs must drop the table either way
-            invalidateOthersFeTable(hiveTable);
+            notifyOthersFeTableChanged(hiveTable);
         }
     }
 
     // A Hive write or DDL (DROP TABLE, ADD PARTITION) logs no edit log entry, so the journal wait of a forwarded
-    // statement does nothing for it, and the refresh dispatched to the other FEs, if any, is not waited for: make them
-    // drop the pre-change table before the statement returns, so that a read on any FE sees the change. Never throws.
-    private void invalidateOthersFeTable(HiveTable table) {
+    // statement does nothing for it: dispatch the asynchronous refresh of the other FEs, which also reaches an FE of
+    // an earlier version, and make them drop the pre-change table before the statement returns, so that a read on
+    // any FE sees the change. An empty partition list refreshes the whole table. Never throws.
+    private void notifyOthersFeTableChanged(HiveTable table, List<String> partitionNames) {
         // The metastore names, which the other FEs' cache keys use
         TableName tableName = new TableName(catalogName, table.getCatalogDBName(), table.getCatalogTableName());
-        GlobalStateMgr.getCurrentState().invalidateOthersFeTable(tableName,
+        LOG.info("Tell the other FEs that hive table {}.{}.{} changed, partitions {}", tableName.getCatalog(),
+                tableName.getDb(), tableName.getTbl(), partitionNames);
+        GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(tableName, partitionNames,
                 Config.external_table_commit_invalidate_other_fe_timeout_ms);
+    }
+
+    private void notifyOthersFeTableChanged(HiveTable table) {
+        notifyOthersFeTableChanged(table, new ArrayList<>());
     }
 
     private List<String> filterTruncatePartitions(TruncateTablePartitionStmt stmt, HiveTable table,
@@ -327,7 +334,7 @@ public class HiveMetadata implements ConnectorMetadata {
                 StatisticUtils.dropStatisticsAfterDropTable(hiveTable);
             } finally {
                 // Otherwise the other FEs keep serving the dropped table, and a table re-created under its name
-                invalidateOthersFeTable(hiveTable);
+                notifyOthersFeTableChanged(hiveTable);
             }
         }
     }
@@ -638,8 +645,14 @@ public class HiveMetadata implements ConnectorMetadata {
         String writeType = isOverwrite ? "overwrite" : "insert";
         long startMs = System.currentTimeMillis();
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.SINK.commit")) {
-            committer.commit(partitionUpdates);
-            invalidateOthersFeTable(table);
+            try {
+                committer.commit(partitionUpdates);
+            } finally {
+                // Also when the cleanup after the commit fails: the change is published by then
+                if (committer.isCommitted()) {
+                    notifyOthersFeTableChanged(table, committer.getPartitionNamesToRefresh(partitionUpdates));
+                }
+            }
             long totalRows = partitionUpdates.stream().mapToLong(PartitionUpdate::getRowCount).sum();
             long totalBytes = partitionUpdates.stream().mapToLong(PartitionUpdate::getTotalSizeInBytes).sum();
             long totalFiles = partitionUpdates.stream().mapToLong(PartitionUpdate::getFileCount).sum();
@@ -734,7 +747,7 @@ public class HiveMetadata implements ConnectorMetadata {
                 new HivePartitionWithStats(partitionString, hivePartition, HivePartitionStats.empty());
         hmsOps.addPartitions(table.getCatalogDBName(), table.getCatalogTableName(), Lists.newArrayList(partitionWithStats));
         // Otherwise the other FEs keep the cached partition list without the new partition
-        invalidateOthersFeTable(table);
+        notifyOthersFeTableChanged(table);
     }
 
     public static boolean useMetadataCache() {

@@ -3531,6 +3531,25 @@ public class GlobalStateMgr {
     }
 
     /**
+     * Tell every other FE that a table of an external catalog changed: dispatch the asynchronous refresh, which
+     * also reaches an FE of an earlier version, then wait up to {@code timeoutMs} for the other FEs to drop their
+     * cached copy ({@link #invalidateOthersFeTable}). A connector calls this after a write or DDL instead of the
+     * two calls, so that no path does only one of them. Never throws.
+     */
+    public void notifyOthersFeTableChanged(TableName tableName, int timeoutMs) {
+        notifyOthersFeTableChanged(tableName, new ArrayList<>(), timeoutMs);
+    }
+
+    /**
+     * Same as {@link #notifyOthersFeTableChanged(TableName, int)}, but the asynchronous refresh only reloads the
+     * given partitions; an empty list refreshes the whole table. The invalidation always drops the whole table.
+     */
+    public void notifyOthersFeTableChanged(TableName tableName, List<String> partitions, int timeoutMs) {
+        refreshOthersFeTableAsync(tableName, partitions);
+        invalidateOthersFeTable(tableName, timeoutMs);
+    }
+
+    /**
      * Make every other alive FE drop its cached copy of the table, waiting up to {@code timeoutMs} for them.
      * A connector commit writes no edit log, so this is how the other FEs stop serving the pre-commit table
      * before the statement returns. Best effort: a peer that fails or does not answer in time is only logged

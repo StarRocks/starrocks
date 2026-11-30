@@ -101,6 +101,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -448,7 +449,14 @@ public class HiveMetadataTest {
         List<TableName> invalidated = new ArrayList<>();
         List<Boolean> droppedWhenInvalidated = new ArrayList<>();
         List<Boolean> statisticsDroppedWhenInvalidated = new ArrayList<>();
+        List<String> refreshed = new ArrayList<>();
         new MockUp<GlobalStateMgr>() {
+            @Mock
+            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitions) {
+                refreshed.add(tableName + " " + partitions + " invalidated=" + !invalidated.isEmpty());
+                return CompletableFuture.completedFuture(null);
+            }
+
             @Mock
             public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
                 invalidated.add(tableName);
@@ -469,6 +477,9 @@ public class HiveMetadataTest {
         Assertions.assertEquals(List.of(true), droppedWhenInvalidated);
         // the name-keyed statistics go before the wait, so that a table re-created meanwhile keeps its own
         Assertions.assertEquals(List.of(true), statisticsDroppedWhenInvalidated);
+        // also reaches an FE of an earlier version, which does not know the invalidation
+        Assertions.assertEquals(List.of(new TableName("hive_catalog", "hive_db", "hive_table") + " [] invalidated=false"),
+                refreshed);
     }
 
     @Test
@@ -553,16 +564,29 @@ public class HiveMetadataTest {
             public void commit(List<PartitionUpdate> partitionUpdates) {
                 committed.set(true);
             }
+
+            @Mock
+            public boolean isCommitted() {
+                return committed.get();
+            }
         };
         List<TableName> invalidated = new ArrayList<>();
         List<Integer> timeouts = new ArrayList<>();
         List<Boolean> committedWhenInvalidated = new ArrayList<>();
+        List<String> events = new ArrayList<>();
         new MockUp<GlobalStateMgr>() {
+            @Mock
+            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitions) {
+                events.add("refresh " + tableName + " " + partitions + " committed=" + committed.get());
+                return CompletableFuture.completedFuture(null);
+            }
+
             @Mock
             public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
                 invalidated.add(tableName);
                 timeouts.add(timeoutMs);
                 committedWhenInvalidated.add(committed.get());
+                events.add("invalidate");
             }
         };
 
@@ -571,6 +595,9 @@ public class HiveMetadataTest {
         Assertions.assertEquals(List.of(new TableName("hive_catalog", "hive_db", "hive_table")), invalidated);
         Assertions.assertEquals(List.of(Config.external_table_commit_invalidate_other_fe_timeout_ms), timeouts);
         Assertions.assertEquals(List.of(true), committedWhenInvalidated);
+        // the other FEs, including one of an earlier version, reload only the written partitions, before the wait
+        Assertions.assertEquals(List.of("refresh " + new TableName("hive_catalog", "hive_db", "hive_table")
+                + " [col1=2] committed=true", "invalidate"), events);
     }
 
     @Test
@@ -588,7 +615,14 @@ public class HiveMetadataTest {
             }
         };
         AtomicInteger invalidations = new AtomicInteger();
+        AtomicInteger refreshes = new AtomicInteger();
         new MockUp<GlobalStateMgr>() {
+            @Mock
+            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitions) {
+                refreshes.incrementAndGet();
+                return CompletableFuture.completedFuture(null);
+            }
+
             @Mock
             public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
                 invalidations.incrementAndGet();
@@ -598,6 +632,51 @@ public class HiveMetadataTest {
         assertThrows(StarRocksConnectorException.class, () ->
                 hiveMetadata.finishSink("hive_db", "hive_table", Lists.newArrayList(appendCommitInfo()), null));
         Assertions.assertEquals(0, invalidations.get());
+        Assertions.assertEquals(0, refreshes.get());
+    }
+
+    @Test
+    public void testFinishSinkTellsOtherFesWhenCleanupAfterCommitFails() {
+        // The files and the metastore change are published once doCommit returns: a failure of the cleanup after
+        // it fails the statement, but the other FEs must still learn about the change
+        new MockUp<HiveMetastoreOperations>() {
+            @Mock
+            public boolean partitionExists(Table table, List<String> partitionValues) {
+                return true;
+            }
+        };
+        new MockUp<HiveCommitter>() {
+            @Mock
+            public void prepare(List<PartitionUpdate> partitionUpdates) {
+            }
+
+            @Mock
+            public void doCommit() {
+            }
+        };
+        new MockUp<RemoteFileOperations>() {
+            @Mock
+            public boolean deleteIfExists(Path path, boolean recursive) {
+                throw new StarRocksConnectorException("staging dir cleanup failed");
+            }
+        };
+        List<String> events = new ArrayList<>();
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitions) {
+                events.add("refresh " + partitions);
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Mock
+            public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
+                events.add("invalidate");
+            }
+        };
+
+        assertThrows(StarRocksConnectorException.class, () ->
+                hiveMetadata.finishSink("hive_db", "hive_table", Lists.newArrayList(appendCommitInfo()), null));
+        Assertions.assertEquals(List.of("refresh [col1=2]", "invalidate"), events);
     }
 
     @Test

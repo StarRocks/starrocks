@@ -16,20 +16,30 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <memory>
+#include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
+#include "cache/datacache.h"
+#include "cache/mem_cache/lrucache_engine.h"
+#include "cache/mem_cache/page_cache.h"
 #include "column/chunk_factory.h"
+#include "common/config_lake_fwd.h"
 #include "fs/fs_memory.h"
 #include "gen_cpp/tablet_schema.pb.h"
 #include "storage/chunk_helper.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/column_reader.h"
+#include "storage/rowset/read_ahead_budget.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_writer.h"
+#include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
 #include "storage_primitive/storage_stats.h"
 #include "types/datum.h"
@@ -58,19 +68,25 @@ public:
         if (!supported) {
             return Status::NotSupported("warm_cache_async");
         }
-        auto handle = std::make_shared<Handle>();
+        auto handle = std::make_shared<Handle>(submitted);
         warms.push_back(Warm{offset, length, urgent, handle});
         return handle;
     }
 
     bool supported = true;
+    // Blocks each warm-up reports it queued for a fetch: 0 when they are all cached.
+    size_t submitted = 0;
     std::vector<Warm> warms;
 
 private:
     class Handle final : public io::CacheWarmHandle {
     public:
-        size_t submitted_blocks() const override { return 0; }
-        size_t pending_blocks() const override { return 0; }
+        explicit Handle(size_t submitted) : _submitted(submitted) {}
+        size_t submitted_blocks() const override { return _submitted; }
+        size_t pending_blocks() const override { return _submitted; }
+
+    private:
+        const size_t _submitted;
     };
 };
 
@@ -149,12 +165,48 @@ protected:
         ASSERT_EQ(_reader->num_data_pages(), _pages.size());
     }
 
+    void TearDown() override {
+        if (_page_cache != nullptr) {
+            DataCache::GetInstance()->set_page_cache(_previous_page_cache);
+        }
+    }
+
     std::unique_ptr<SegmentPrefetchWindow> make_window(const SparseRange<>* range, rowid_t start_row,
                                                        size_t ahead_blocks, double late_ratio = 2.0,
-                                                       int64_t object_offset = 0, size_t block_size = kBlockSize) {
-        return std::make_unique<SegmentPrefetchWindow>(
-                std::vector<SegmentPrefetchWindow::Column>{{_reader, &_stream, object_offset}}, range, start_row,
-                ahead_blocks, late_ratio, block_size, &_stats);
+                                                       int64_t object_offset = 0, size_t block_size = kBlockSize,
+                                                       bool use_page_cache = false, bool idle_when_cached = false) {
+        const SegmentPrefetchWindow::Column column{_reader, &_stream, object_offset, use_page_cache};
+        // As a query reader's window: the column it reads ahead is the one it reads.
+        std::vector<SegmentPrefetchWindow::Column> probe_columns;
+        if (idle_when_cached) {
+            probe_columns.push_back(column);
+        }
+        return std::make_unique<SegmentPrefetchWindow>(std::vector<SegmentPrefetchWindow::Column>{column}, range,
+                                                       start_row, ahead_blocks, late_ratio, block_size, &_stats,
+                                                       ReadAheadBudget::instance(), std::move(probe_columns));
+    }
+
+    // Puts the given pages of the column in a page cache of the test's own (standard UT initialization leaves the
+    // global one unavailable), under the keys the reads, and the window, look them up with.
+    void cache_pages(const std::vector<size_t>& pages) {
+        _previous_page_cache = DataCache::GetInstance()->page_cache_ptr();
+        _cache_engine = std::make_shared<LRUCacheEngine>();
+        ASSERT_OK(_cache_engine->init(MemCacheOptions{.mem_space_size = 64 * 1024 * 1024}));
+        _page_cache = std::make_shared<StoragePageCache>(_cache_engine.get());
+        DataCache::GetInstance()->set_page_cache(_page_cache);
+        for (size_t i : pages) {
+            auto data = std::make_unique<std::vector<uint8_t>>(16);
+            PageCacheHandle handle;
+            ASSERT_OK(_page_cache->insert(_stream.page_cache_key(static_cast<int64_t>(_pages[i].pointer.offset)),
+                                          data.get(), MemCacheWriteOptions{}, &handle));
+            data.release();
+        }
+    }
+
+    std::vector<size_t> all_pages() const {
+        std::vector<size_t> pages(_pages.size());
+        std::iota(pages.begin(), pages.end(), 0);
+        return pages;
     }
 
     std::shared_ptr<MemoryFileSystem> _fs;
@@ -167,6 +219,9 @@ protected:
     std::vector<Page> _pages;
     RecordingStream _stream;
     OlapReaderStatistics _stats;
+    std::shared_ptr<LRUCacheEngine> _cache_engine;
+    std::shared_ptr<StoragePageCache> _page_cache;
+    std::shared_ptr<StoragePageCache> _previous_page_cache;
 };
 
 // The window asks for the pages in row order and stops once the reader has enough blocks ahead of it.
@@ -197,6 +252,194 @@ TEST_F(SegmentPrefetchWindowTest, advance_bounds_read_ahead) {
     const size_t asked = _stream.warms.size();
     window->advance(0);
     EXPECT_EQ(asked, _stream.warms.size());
+}
+
+// The windows of a node together hold no more blocks ahead than lake_scan_read_ahead_max_blocks; a window held back
+// asks for the rest once another one has released its blocks.
+TEST_F(SegmentPrefetchWindowTest, node_limit_bounds_all_windows) {
+    auto& node = StorageMetrics::instance()->lake_scan_read_ahead_blocks;
+    auto& capped = StorageMetrics::instance()->lake_scan_read_ahead_capped_total;
+    const int64_t base = node.value();
+    const int64_t old_limit = config::lake_scan_read_ahead_max_blocks;
+    DeferOp restore([&] { config::lake_scan_read_ahead_max_blocks = old_limit; });
+    config::lake_scan_read_ahead_max_blocks = base + 6;
+
+    SparseRange<> range(0, kRows);
+    auto first = make_window(&range, 0, 4);
+    first->advance(0);
+    EXPECT_EQ(4u, first->ahead_blocks());
+    EXPECT_EQ(base + 4, node.value());
+    EXPECT_TRUE(ReadAheadBudget::instance()->has_room());
+
+    // The second window gets only what is left of the node's blocks.
+    const int64_t capped_before = capped.value();
+    auto second = make_window(&range, 0, 4);
+    second->advance(0);
+    EXPECT_EQ(2u, second->ahead_blocks());
+    EXPECT_EQ(base + 6, node.value());
+    EXPECT_GT(capped.value(), capped_before);
+    EXPECT_FALSE(ReadAheadBudget::instance()->has_room());
+
+    first.reset();
+    EXPECT_EQ(base + 2, node.value());
+    second->advance(0);
+    EXPECT_EQ(4u, second->ahead_blocks());
+    EXPECT_EQ(base + 4, node.value());
+    second.reset();
+    EXPECT_EQ(base, node.value());
+}
+
+// A window that stops warming gives its blocks back to the node.
+TEST_F(SegmentPrefetchWindowTest, disabled_window_releases_node_blocks) {
+    auto& node = StorageMetrics::instance()->lake_scan_read_ahead_blocks;
+    const int64_t base = node.value();
+    SparseRange<> range(0, kRows);
+    auto window = make_window(&range, 0, 64);
+    window->advance(0);
+    // Several pages ahead, so that passing the first one leaves blocks held.
+    ASSERT_GT(_stream.warms.size(), 2u);
+    EXPECT_EQ(base + 64, node.value());
+    auto& windows = StorageMetrics::instance()->lake_scan_read_ahead_windows;
+    const int64_t reading = windows.value();
+    _stream.supported = false;
+    window->advance(_pages[1].first);
+    EXPECT_TRUE(window->disabled());
+    EXPECT_EQ(0u, window->ahead_blocks());
+    EXPECT_EQ(base, node.value());
+    // It no longer takes a share of the node limit, and is not counted twice when it goes away.
+    EXPECT_EQ(reading - 1, windows.value());
+    window.reset();
+    EXPECT_EQ(reading - 1, windows.value());
+}
+
+// The segment readers that read ahead share lake_scan_read_ahead_max_blocks equally, whichever asks first; one that reads
+// ahead alone keeps its own window again.
+TEST_F(SegmentPrefetchWindowTest, node_limit_is_shared_equally) {
+    auto& node = StorageMetrics::instance()->lake_scan_read_ahead_blocks;
+    auto& windows = StorageMetrics::instance()->lake_scan_read_ahead_windows;
+    auto& capped = StorageMetrics::instance()->lake_scan_read_ahead_capped_total;
+    ASSERT_EQ(0, node.value());
+    ASSERT_EQ(0, windows.value());
+    const int64_t old_limit = config::lake_scan_read_ahead_max_blocks;
+    DeferOp restore([&] { config::lake_scan_read_ahead_max_blocks = old_limit; });
+    config::lake_scan_read_ahead_max_blocks = 8;
+
+    SparseRange<> range(0, kRows);
+    auto first = make_window(&range, 0, 8);
+    auto second = make_window(&range, 0, 8);
+    EXPECT_EQ(2, windows.value());
+    // The first to ask takes its share, not all the node has left.
+    const int64_t capped_before = capped.value();
+    first->advance(0);
+    EXPECT_EQ(4u, first->ahead_blocks());
+    EXPECT_GT(capped.value(), capped_before);
+    second->advance(0);
+    EXPECT_EQ(4u, second->ahead_blocks());
+    EXPECT_EQ(8, node.value());
+
+    second.reset();
+    EXPECT_EQ(1, windows.value());
+    EXPECT_EQ(4, node.value());
+    first->advance(0);
+    EXPECT_EQ(8u, first->ahead_blocks());
+    first.reset();
+    EXPECT_EQ(0, windows.value());
+    EXPECT_EQ(0, node.value());
+}
+
+// A window without a budget (compaction) keeps only its own bound: it neither joins the node budget nor takes blocks
+// from it, even while the node is full.
+TEST_F(SegmentPrefetchWindowTest, window_without_budget_stays_out_of_node_limit) {
+    auto& node = StorageMetrics::instance()->lake_scan_read_ahead_blocks;
+    auto& windows = StorageMetrics::instance()->lake_scan_read_ahead_windows;
+    ASSERT_EQ(0, node.value());
+    ASSERT_EQ(0, windows.value());
+    const int64_t old_limit = config::lake_scan_read_ahead_max_blocks;
+    DeferOp restore([&] { config::lake_scan_read_ahead_max_blocks = old_limit; });
+    config::lake_scan_read_ahead_max_blocks = 4;
+
+    SparseRange<> range(0, kRows);
+    auto query = make_window(&range, 0, 8);
+    query->advance(0);
+    EXPECT_EQ(4u, query->ahead_blocks());
+    EXPECT_FALSE(ReadAheadBudget::instance()->has_room());
+
+    SegmentPrefetchWindow compaction({{_reader, &_stream, 0}}, &range, 0, 8, 2.0, kBlockSize, &_stats, nullptr);
+    compaction.advance(0);
+    EXPECT_EQ(8u, compaction.ahead_blocks());
+    EXPECT_EQ(4, node.value());
+    EXPECT_EQ(1, windows.value());
+    query.reset();
+    EXPECT_EQ(0, node.value());
+    EXPECT_EQ(0, windows.value());
+}
+
+// A grant gives its blocks back when released, moved over, or destroyed.
+TEST(ReadAheadBudgetTest, grant_gives_back_its_blocks) {
+    const int64_t old_limit = config::lake_scan_read_ahead_max_blocks;
+    DeferOp restore([&] { config::lake_scan_read_ahead_max_blocks = old_limit; });
+    config::lake_scan_read_ahead_max_blocks = 10;
+    ReadAheadBudget budget;
+    {
+        auto member = budget.join();
+        auto grant = budget.acquire(6, 0, 100);
+        EXPECT_EQ(6u, grant.blocks());
+        // No more than the node has left.
+        auto rest = budget.acquire(6, 6, 100);
+        EXPECT_EQ(4u, rest.blocks());
+        EXPECT_EQ(0u, budget.acquire(1, 10, 100).blocks());
+        EXPECT_FALSE(budget.has_room());
+        // Moving a grant over another gives the overwritten blocks back.
+        rest = std::move(grant);
+        EXPECT_EQ(0u, grant.blocks());
+        EXPECT_EQ(6, budget.held_blocks());
+        rest.release();
+        EXPECT_EQ(0, budget.held_blocks());
+        EXPECT_EQ(1, budget.members());
+    }
+    EXPECT_EQ(0, budget.held_blocks());
+    EXPECT_EQ(0, budget.members());
+}
+
+// Concurrent members never hold more than the limit together, nor more than their share each.
+TEST(ReadAheadBudgetTest, concurrent_grants_stay_within_limit) {
+    const int64_t old_limit = config::lake_scan_read_ahead_max_blocks;
+    DeferOp restore([&] { config::lake_scan_read_ahead_max_blocks = old_limit; });
+    constexpr int kThreads = 8;
+    constexpr int64_t kLimit = 64;
+    config::lake_scan_read_ahead_max_blocks = kLimit;
+    ReadAheadBudget budget;
+    std::vector<ReadAheadBudget::Member> members;
+    for (int i = 0; i < kThreads; ++i) {
+        members.push_back(budget.join());
+    }
+    std::atomic<bool> over{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            std::vector<ReadAheadBudget::Grant> held;
+            size_t blocks = 0;
+            for (int i = 0; i < 20000; ++i) {
+                auto grant = budget.acquire(3, blocks, 1000);
+                blocks += grant.blocks();
+                if (grant.blocks() > 0) {
+                    held.push_back(std::move(grant));
+                }
+                if (budget.held_blocks() > kLimit || blocks > static_cast<size_t>(kLimit / kThreads)) {
+                    over = true;
+                }
+                if ((i + t) % 3 == 0 && !held.empty()) {
+                    blocks -= held.back().blocks();
+                    held.pop_back();
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    EXPECT_FALSE(over.load());
+    EXPECT_EQ(0, budget.held_blocks());
 }
 
 // Once the reader is past a page, its warm-up is withdrawn and the window moves on.
@@ -334,7 +577,7 @@ TEST_F(SegmentPrefetchWindowTest, columns_keep_their_own_object_offsets) {
     // Page 3 of the second column crosses into the next block; the first column's pages all fit in block 0.
     const int64_t crossing = kBigBlock - static_cast<int64_t>(_pages[3].pointer.offset) - 1;
     SegmentPrefetchWindow window({{_reader, &_stream, 0}, {_reader, &_stream, crossing}}, &range, 0, 1024, 2.0,
-                                 kBigBlock, &_stats);
+                                 kBigBlock, &_stats, ReadAheadBudget::instance());
     window.advance(0);
     ASSERT_EQ(3u, _stream.warms.size());
     size_t from_next_block = 0;
@@ -444,6 +687,266 @@ TEST_F(SegmentPrefetchWindowTest, sparse_late_rows_stay_on_demand) {
     EXPECT_FALSE(repeated->reads_ahead_late_columns());
     EXPECT_FALSE(never->reads_ahead_late_columns());
     EXPECT_EQ(0, _stats.remote_prefetch_late_read_ahead);
+}
+
+// A page the reads take from the memory page cache is not warmed. It still takes its blocks in the window, so the
+// window looks no further ahead than when it warms them.
+TEST_F(SegmentPrefetchWindowTest, pages_in_the_page_cache_are_not_warmed) {
+    ASSERT_NO_FATAL_FAILURE(cache_pages(all_pages()));
+    SparseRange<> range(0, kRows);
+    auto window = make_window(&range, 0, 4, 2.0, 0, kBlockSize, true);
+    window->advance(0);
+    EXPECT_TRUE(_stream.warms.empty());
+    EXPECT_EQ(0, _stats.remote_prefetch_ranges);
+    EXPECT_GT(_stats.remote_prefetch_cached_pages, 0);
+    EXPECT_GE(window->ahead_blocks(), 4u);
+    EXPECT_FALSE(window->exhausted());
+    EXPECT_LT(_stats.remote_prefetch_cached_pages, static_cast<int64_t>(_pages.size()));
+}
+
+// Only the pages in the page cache are left out; the others are warmed as before.
+TEST_F(SegmentPrefetchWindowTest, pages_out_of_the_page_cache_are_still_warmed) {
+    SparseRange<> range(0, kRows);
+    size_t uncached_warms = 0;
+    {
+        // The window holds the whole column; pages 0 and 2 are larger than a block, so each is asked for on its own.
+        ASSERT_GT(_pages[0].pointer.size, kBlockSize);
+        ASSERT_GT(_pages[2].pointer.size, kBlockSize);
+        auto window = make_window(&range, 0, 1024);
+        window->advance(0);
+        uncached_warms = _stream.warms.size();
+    }
+    _stream.warms.clear();
+    ASSERT_NO_FATAL_FAILURE(cache_pages({0, 2}));
+    auto window = make_window(&range, 0, 1024, 2.0, 0, kBlockSize, true);
+    window->advance(0);
+    EXPECT_EQ(2, _stats.remote_prefetch_cached_pages);
+    EXPECT_EQ(uncached_warms - 2, _stream.warms.size());
+}
+
+// A column whose reads do not use the page cache warms its pages even when they are cached.
+TEST_F(SegmentPrefetchWindowTest, page_cache_is_ignored_when_the_reads_do_not_use_it) {
+    ASSERT_NO_FATAL_FAILURE(cache_pages(all_pages()));
+    SparseRange<> range(0, kRows);
+    auto window = make_window(&range, 0, 4);
+    window->advance(0);
+    EXPECT_FALSE(_stream.warms.empty());
+    EXPECT_EQ(0, _stats.remote_prefetch_cached_pages);
+}
+
+// The late-materialized rows of a chunk leave out the pages in the page cache too.
+TEST_F(SegmentPrefetchWindowTest, warm_rows_skips_pages_in_the_page_cache) {
+    ASSERT_NO_FATAL_FAILURE(cache_pages({1}));
+    SparseRange<> range(0, kRows);
+    auto window = make_window(&range, 0, 0, 2.0, 0, kBlockSize, true);
+    std::vector<rowid_t> rows{_pages[0].first, _pages[1].first, _pages[2].first};
+    window->warm_rows({{_reader, &_stream, 0, true}}, rows.data(), rows.size());
+    ASSERT_EQ(2u, _stream.warms.size());
+    EXPECT_EQ(static_cast<int64_t>(_pages[0].pointer.offset), _stream.warms[0].offset);
+    EXPECT_EQ(_pages[0].pointer.size, _stream.warms[0].length);
+    EXPECT_EQ(static_cast<int64_t>(_pages[2].pointer.offset), _stream.warms[1].offset);
+    EXPECT_EQ(1, _stats.remote_prefetch_cached_pages);
+}
+
+// A window given the columns to probe asks for their first page; when that page needs no fetch, it asks for nothing
+// more, neither ahead nor for the late-materialized rows, holds nothing, and leaves the node's budget.
+TEST_F(SegmentPrefetchWindowTest, window_idles_when_its_first_page_is_cached) {
+    auto* budget = ReadAheadBudget::instance();
+    const int64_t members = budget->members();
+    const int64_t held = budget->held_blocks();
+    SparseRange<> range(0, kRows);
+    auto window = make_window(&range, 0, 1024, 2.0, 0, kBlockSize, false, true);
+    EXPECT_EQ(members + 1, budget->members());
+    EXPECT_TRUE(window->probing());
+    window->advance(0);
+    EXPECT_FALSE(window->probing());
+    EXPECT_EQ(members, budget->members());
+    EXPECT_EQ(held, budget->held_blocks());
+    ASSERT_EQ(1u, _stream.warms.size());
+    EXPECT_FALSE(_stream.warms[0].urgent);
+    EXPECT_EQ(static_cast<int64_t>(_pages[0].pointer.offset), _stream.warms[0].offset);
+    EXPECT_TRUE(_stream.warms[0].handle.expired());
+    EXPECT_TRUE(window->idle());
+    EXPECT_TRUE(window->exhausted());
+    EXPECT_EQ(0u, window->ahead_blocks());
+    EXPECT_EQ(1, _stats.remote_prefetch_idle_windows);
+
+    window->advance(_pages[3].first);
+    std::vector<rowid_t> rows{_pages[4].first};
+    window->warm_rows({{_reader, &_stream}}, rows.data(), rows.size());
+    EXPECT_EQ(1u, _stream.warms.size());
+}
+
+// When the first page needs a fetch, the window reads ahead as one that does not idle.
+TEST_F(SegmentPrefetchWindowTest, window_reads_ahead_when_its_first_page_needs_a_fetch) {
+    _stream.submitted = 1;
+    SparseRange<> range(0, kRows);
+    size_t warms = 0;
+    {
+        auto window = make_window(&range, 0, 8);
+        window->advance(0);
+        warms = _stream.warms.size();
+    }
+    _stream.warms.clear();
+    auto window = make_window(&range, 0, 8, 2.0, 0, kBlockSize, false, true);
+    window->advance(0);
+    // The probe's warm-up of the first page's first block, then the window's.
+    ASSERT_EQ(warms + 1, _stream.warms.size());
+    ASSERT_GT(warms, 1u);
+    EXPECT_EQ(_stream.warms[0].offset, _stream.warms[1].offset);
+    EXPECT_LE(_stream.warms[0].length, kBlockSize);
+    EXPECT_FALSE(window->probing());
+    for (const auto& w : _stream.warms) {
+        EXPECT_FALSE(w.urgent);
+    }
+    EXPECT_FALSE(window->idle());
+    EXPECT_EQ(8u, window->ahead_blocks());
+    EXPECT_EQ(0, _stats.remote_prefetch_idle_windows);
+
+    // Later pages that turn out cached do not make it idle.
+    _stream.submitted = 0;
+    window->advance(_pages[_pages.size() / 2].first);
+    EXPECT_GT(_stream.warms.size(), warms);
+    EXPECT_FALSE(window->idle());
+}
+
+// A first page the reads take from the memory page cache makes the window idle without asking for anything.
+TEST_F(SegmentPrefetchWindowTest, window_idles_when_its_first_page_is_in_the_page_cache) {
+    ASSERT_NO_FATAL_FAILURE(cache_pages({0}));
+    SparseRange<> range(0, kRows);
+    auto window = make_window(&range, 0, 1024, 2.0, 0, kBlockSize, true, true);
+    window->advance(0);
+    EXPECT_TRUE(_stream.warms.empty());
+    EXPECT_TRUE(window->idle());
+    EXPECT_EQ(1, _stats.remote_prefetch_cached_pages);
+}
+
+// The window idles only when the first page of every column the reader reads needs no fetch. A column read ahead whose
+// first page is in the page cache -- one that holds the rows of many readers, or a key column the reader's short key
+// lookup has just read -- does not make the window idle when the next column needs a fetch.
+TEST_F(SegmentPrefetchWindowTest, window_reads_ahead_when_any_column_needs_a_fetch) {
+    ASSERT_NO_FATAL_FAILURE(cache_pages({0}));
+    RecordingStream cold;
+    cold.submitted = 1;
+    SparseRange<> range(0, kRows);
+    const SegmentPrefetchWindow::Column hot{_reader, &_stream, 0, true};
+    // Read late: the window probes it but does not read it ahead.
+    const SegmentPrefetchWindow::Column late{_reader, &cold};
+    SegmentPrefetchWindow window({hot}, &range, 0, 8, 2.0, kBlockSize, &_stats, ReadAheadBudget::instance(),
+                                 {hot, late});
+    window.advance(0);
+    EXPECT_FALSE(window.idle());
+    EXPECT_EQ(0, _stats.remote_prefetch_idle_windows);
+    // The late column's first page was asked for only to probe: nothing holds it.
+    ASSERT_EQ(1u, cold.warms.size());
+    EXPECT_EQ(static_cast<int64_t>(_pages[0].pointer.offset), cold.warms[0].offset);
+    EXPECT_TRUE(cold.warms[0].handle.expired());
+    // The column read ahead is: from its second page on, the first being in the page cache, which is counted once. The
+    // first page still takes its blocks in the window, so the second page is asked for from the block after them.
+    ASSERT_FALSE(_stream.warms.empty());
+    EXPECT_GE(_stream.warms[0].offset, static_cast<int64_t>(_pages[1].pointer.offset));
+    EXPECT_LT(_stream.warms[0].offset, static_cast<int64_t>(_pages[1].pointer.offset + _pages[1].pointer.size));
+    EXPECT_FALSE(_stream.warms[0].handle.expired());
+    EXPECT_EQ(1, _stats.remote_prefetch_cached_pages);
+}
+
+// When the first page of every column needs no fetch, the window idles.
+TEST_F(SegmentPrefetchWindowTest, window_idles_when_every_column_is_cached) {
+    ASSERT_NO_FATAL_FAILURE(cache_pages({0}));
+    RecordingStream warm;
+    SparseRange<> range(0, kRows);
+    const SegmentPrefetchWindow::Column hot{_reader, &_stream, 0, true};
+    const SegmentPrefetchWindow::Column late{_reader, &warm};
+    SegmentPrefetchWindow window({hot}, &range, 0, 8, 2.0, kBlockSize, &_stats, ReadAheadBudget::instance(),
+                                 {hot, late});
+    window.advance(0);
+    EXPECT_TRUE(window.idle());
+    EXPECT_EQ(1, _stats.remote_prefetch_idle_windows);
+    EXPECT_EQ(1, _stats.remote_prefetch_cached_pages);
+    EXPECT_TRUE(_stream.warms.empty());
+    ASSERT_EQ(1u, warm.warms.size());
+    EXPECT_TRUE(warm.warms[0].handle.expired());
+}
+
+// The probe takes a block of the node's budget like any read-ahead: with none left, it asks for nothing and cannot
+// tell, and the window reads ahead once the node has room again.
+TEST_F(SegmentPrefetchWindowTest, probe_without_node_room_does_not_idle) {
+    auto& node = StorageMetrics::instance()->lake_scan_read_ahead_blocks;
+    const int64_t base = node.value();
+    const int64_t old_limit = config::lake_scan_read_ahead_max_blocks;
+    DeferOp restore([&] { config::lake_scan_read_ahead_max_blocks = old_limit; });
+    config::lake_scan_read_ahead_max_blocks = base + 4;
+    SparseRange<> range(0, kRows);
+    // Another window holds all of the node's blocks.
+    auto other = make_window(&range, 0, 4);
+    other->advance(0);
+    ASSERT_EQ(base + 4, node.value());
+    const size_t warms = _stream.warms.size();
+
+    auto window = make_window(&range, 0, 8, 2.0, 0, kBlockSize, false, true);
+    window->advance(0);
+    EXPECT_EQ(warms, _stream.warms.size());
+    EXPECT_FALSE(window->idle());
+    EXPECT_FALSE(window->probing());
+    EXPECT_EQ(base + 4, node.value());
+
+    other.reset();
+    window->advance(0);
+    EXPECT_GT(_stream.warms.size(), warms);
+    EXPECT_FALSE(window->idle());
+    EXPECT_GT(window->ahead_blocks(), 0u);
+}
+
+// A window with no column to read ahead probes the columns it reads late the same way: when their first page needs no
+// fetch, it goes idle and asks for nothing more.
+TEST_F(SegmentPrefetchWindowTest, late_only_window_idles_when_its_first_late_pages_are_cached) {
+    SparseRange<> range(0, kRows);
+    SegmentPrefetchWindow window({}, &range, 0, 1024, 2.0, kBlockSize, &_stats, ReadAheadBudget::instance(),
+                                 {{_reader, &_stream}});
+    EXPECT_TRUE(window.exhausted());
+    window.advance(0);
+    ASSERT_EQ(1u, _stream.warms.size());
+    EXPECT_TRUE(window.idle());
+    EXPECT_EQ(1, _stats.remote_prefetch_idle_windows);
+
+    std::vector<rowid_t> next{_pages[4].first};
+    window.warm_rows({{_reader, &_stream}}, next.data(), next.size());
+    EXPECT_EQ(1u, _stream.warms.size());
+}
+
+// When it needs a fetch, the window goes on warming the late-materialized rows of each chunk.
+TEST_F(SegmentPrefetchWindowTest, late_only_window_reads_on_when_its_first_late_pages_need_a_fetch) {
+    _stream.submitted = 1;
+    SparseRange<> range(0, kRows);
+    SegmentPrefetchWindow window({}, &range, 0, 1024, 2.0, kBlockSize, &_stats, ReadAheadBudget::instance(),
+                                 {{_reader, &_stream}});
+    window.advance(0);
+    std::vector<rowid_t> rows{_pages[0].first, _pages[1].first};
+    window.warm_rows({{_reader, &_stream}}, rows.data(), rows.size());
+    EXPECT_FALSE(window.idle());
+
+    // Later batches that turn out cached do not make it idle.
+    _stream.submitted = 0;
+    const size_t warms = _stream.warms.size();
+    std::vector<rowid_t> next{_pages[4].first};
+    window.warm_rows({{_reader, &_stream}}, next.data(), next.size());
+    EXPECT_GT(_stream.warms.size(), warms);
+    EXPECT_FALSE(window.idle());
+    EXPECT_EQ(0, _stats.remote_prefetch_idle_windows);
+}
+
+// A window given no column to probe (compaction) reads ahead even when its first page needs no fetch.
+TEST_F(SegmentPrefetchWindowTest, window_without_idle_when_cached_reads_ahead_cached_pages) {
+    SparseRange<> range(0, kRows);
+    // The window holds the whole column: the pages after the first are asked for as well.
+    auto window = make_window(&range, 0, 1024);
+    window->advance(0);
+    EXPECT_GT(_stream.warms.size(), 1u);
+    for (const auto& w : _stream.warms) {
+        EXPECT_FALSE(w.urgent);
+    }
+    EXPECT_FALSE(window->idle());
+    EXPECT_EQ(0, _stats.remote_prefetch_idle_windows);
 }
 
 } // namespace

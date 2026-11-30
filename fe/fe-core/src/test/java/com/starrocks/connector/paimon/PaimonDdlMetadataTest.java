@@ -66,6 +66,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Future;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -326,14 +328,14 @@ public class PaimonDdlMetadataTest {
             List<String> invalidated = recordOtherFeInvalidations(otherFeCatalog, droppedWhenAsked);
 
             metadata.dropTable(null, drop(false, false));
-            assertEquals(List.of(invalidation()), invalidated);
+            assertEquals(List.of(refresh(), invalidation()), invalidated);
             assertEquals(List.of(true), droppedWhenAsked);
             assertNull(newMetadata(otherFeCatalog).getTable(null, DB, TABLE));
 
             // nothing dropped, nothing to tell
             metadata.dropTable(null, drop(true, false));
             assertThrows(StarRocksConnectorException.class, () -> metadata.dropTable(null, drop(false, false)));
-            assertEquals(List.of(invalidation()), invalidated);
+            assertEquals(List.of(refresh(), invalidation()), invalidated);
         }
     }
 
@@ -349,7 +351,7 @@ public class PaimonDdlMetadataTest {
 
             metadata.truncateTable(new TruncateTableStmt(new TableRef(QualifiedName.of(List.of(CATALOG, DB, TABLE)),
                     null, NodePosition.ZERO)), new ConnectContext());
-            assertEquals(List.of(invalidation()), invalidated);
+            assertEquals(List.of(refresh(), invalidation()), invalidated);
             assertEquals(List.of(true), truncatedWhenAsked);
             // the partitions, and their times, the other FE judges materialized view freshness by
             assertTrue(newMetadata(otherFeCatalog).listPartitionNames(DB, TABLE, null).isEmpty());
@@ -371,11 +373,19 @@ public class PaimonDdlMetadataTest {
         }
     }
 
-    // Answers the invalidation as the receiving FE does, recording what a statement asked for, as
-    // catalog.db.table@timeoutMs, and whether its change was already in the lake when it asked
+    // Answers the invalidation as the receiving FE does, recording what a statement asked for, the asynchronous
+    // refresh as refresh catalog.db.table[partitions] and the invalidation as catalog.db.table@timeoutMs, and
+    // whether its change was already in the lake when it asked
     private List<String> recordOtherFeInvalidations(Catalog otherFeCatalog, List<Boolean> changedWhenAsked) {
         List<String> invalidated = new ArrayList<>();
         new MockUp<GlobalStateMgr>() {
+            @Mock
+            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitions) {
+                invalidated.add("refresh " + tableName.getCatalog() + "." + tableName.getDb() + "." + tableName.getTbl()
+                        + partitions);
+                return CompletableFuture.completedFuture(null);
+            }
+
             @Mock
             public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
                 invalidated.add(tableName.getCatalog() + "." + tableName.getDb() + "." + tableName.getTbl() + "@"
@@ -392,6 +402,11 @@ public class PaimonDdlMetadataTest {
             }
         };
         return invalidated;
+    }
+
+    // The asynchronous refresh dispatched before the invalidation: it also reaches an FE of an earlier version
+    private static String refresh() {
+        return "refresh " + CATALOG + "." + DB + "." + TABLE + "[]";
     }
 
     private static String invalidation() {
