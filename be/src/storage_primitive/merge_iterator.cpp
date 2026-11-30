@@ -169,6 +169,12 @@ private:
 
 namespace {
 
+// Threads of the prefill pool, which every concurrent merge on this node shares. This is the
+// node-wide limit on prefill reads, so a merge's own in-flight limit never exceeds it either.
+int merge_prefill_pool_threads() {
+    return std::max(1, config::compaction_parallel_merge_init_pool_threads);
+}
+
 // The prefill borrows no existing pool on purpose: the compaction workers are the callers here,
 // and the ingestion pools serve latency-sensitive writes, so either choice would make this
 // contend with unrelated work. Built once, lazily, so a BE that never enables the config never
@@ -176,13 +182,9 @@ namespace {
 ThreadPool* merge_prefill_pool() {
     static std::unique_ptr<ThreadPool> pool = []() -> std::unique_ptr<ThreadPool> {
         std::unique_ptr<ThreadPool> p;
-        // The pool is shared by every concurrent merge; size it above the per-merge in-flight
-        // limit so merges do not dilute each other, and never below that limit.
-        int max_threads = std::max({1, config::compaction_parallel_merge_init_threads,
-                                    config::compaction_parallel_merge_init_pool_threads});
         Status st = ThreadPoolBuilder("merge_prefill")
                             .set_min_threads(0)
-                            .set_max_threads(max_threads)
+                            .set_max_threads(merge_prefill_pool_threads())
                             .set_max_queue_size(INT_MAX)
                             .set_idle_timeout(MonoDelta::FromMilliseconds(10000))
                             .build(&p);
@@ -349,18 +351,35 @@ inline Status MergeIterator::parallel_prefill(ThreadPool* pool) {
 
     std::vector<std::future<void>> futures;
     futures.reserve(n);
-    // The tasks capture `this`, so every submitted task must finish before returning, even when a
-    // submission throws -- a task still running after the iterator is destroyed would touch freed memory.
+    // The tasks capture `this`, so every submitted task must finish before returning, even when
+    // something below throws -- a task still running after the iterator is destroyed would touch
+    // freed memory.
     DeferOp wait_all([&futures]() {
         for (auto& f : futures) {
             if (f.valid()) f.wait();
         }
     });
 
+    // Reads child `i` and leaves a failure, an allocation or runtime failure included, in its status,
+    // where fill_commit() reports it in child order like any other read error. The pool tasks and the
+    // inline fallback below both read through here, so a child fails the same way wherever it is read.
+    const auto read_child = [this](size_t i) {
+        const auto read = [&]() -> Status {
+            TRY_CATCH_BAD_ALLOC({
+                fill_read(i);
+                return Status::OK();
+            });
+        };
+        if (auto st = read(); !st.ok()) {
+            _fill_status[i] = std::move(st);
+        }
+    };
+
     MemTracker* mem_tracker = tls_thread_status.mem_tracker();
     // Per-merge in-flight limit: the pool is shared by concurrent merges, so without it one merge
-    // with many children would occupy the whole pool.
-    const int inflight_cap = std::max(1, config::compaction_parallel_merge_init_threads);
+    // with many children would occupy the whole pool. The pool size is the node-wide limit.
+    const int inflight_cap =
+            std::clamp(config::compaction_parallel_merge_init_threads, 1, merge_prefill_pool_threads());
     auto gate = std::make_shared<std::pair<std::mutex, std::condition_variable>>();
     auto inflight = std::make_shared<int>(0);
     for (size_t i = 0; i < n; i++) {
@@ -374,34 +393,36 @@ inline Status MergeIterator::parallel_prefill(ThreadPool* pool) {
             --*inflight;
             gate->second.notify_one();
         };
-        auto task = std::make_shared<std::packaged_task<void()>>([this, i, mem_tracker, done]() {
-            // Memory tracking is thread local: without re-installing the caller's tracker the
-            // bytes read here would vanish from the task's account and escape its memory limit.
-            SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
-            tls_in_merge_prefill = true;
-            DeferOp reset_flag([done]() {
-                tls_in_merge_prefill = false;
-                done();
-            });
-            // An allocation or runtime failure of the read lands in the child's status, where
-            // fill_commit() reports it in child order like any other read error.
-            const auto read = [&]() -> Status {
-                TRY_CATCH_BAD_ALLOC({
-                    fill_read(i);
-                    return Status::OK();
+        // Creating or submitting the task can throw, e.g. std::bad_alloc. submit_func() gives the
+        // strong exception guarantee, so a submission that throws accepted nothing, like one the
+        // pool refused: either way the task never runs.
+        bool submitted = false;
+        try {
+            auto task = std::make_shared<std::packaged_task<void()>>([read_child, i, mem_tracker, done]() {
+                // Memory tracking is thread local: without re-installing the caller's tracker the
+                // bytes read here would vanish from the task's account and escape its memory limit.
+                SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+                tls_in_merge_prefill = true;
+                DeferOp reset_flag([done]() {
+                    tls_in_merge_prefill = false;
+                    done();
                 });
-            };
-            if (auto st = read(); !st.ok()) {
-                _fill_status[i] = std::move(st);
+                read_child(i);
+            });
+            auto future = task->get_future();
+            if (pool->submit_func([task]() { (*task)(); }).ok()) {
+                futures.push_back(std::move(future));
+                submitted = true;
             }
-        });
-        if (auto st = pool->submit_func([task]() { (*task)(); }); !st.ok()) {
-            // The pool refused the task: read this child inline. Still correct, just not overlapped.
-            done();
-            fill_read(i);
-            continue;
+        } catch (const std::exception& e) {
+            LOG(WARNING) << "Failed to submit a merge prefill task, reading the child inline: " << e.what();
         }
-        futures.push_back(task->get_future());
+        if (!submitted) {
+            // The task never reached the pool: release its slot and read this child inline. Still
+            // correct, just not overlapped.
+            done();
+            read_child(i);
+        }
     }
     for (auto& f : futures) {
         f.get();
@@ -446,8 +467,7 @@ inline void MergeIterator::close() {
 
 class HeapMergeIterator final : public MergeIterator {
 public:
-    explicit HeapMergeIterator(std::vector<ChunkIteratorPtr> children)
-            : MergeIterator(std::move(children)), _rssid_rowids(_children.size()) {}
+    explicit HeapMergeIterator(std::vector<ChunkIteratorPtr> children) : MergeIterator(std::move(children)) {}
 
     std::string merge_condition;
 
@@ -484,8 +504,9 @@ private:
     // Whether column `column` is cheap enough to copy twice for the two gathers of flush_runs().
     bool gather_column(size_t column) const;
 
-    // rssid & rowid of each child's current chunk, from fill_read() to fill_commit(). Sized once
-    // here, so children read concurrently never reallocate it.
+    // rssid & rowid of each child's current chunk, from fill_read() to fill_commit(). Only used when
+    // need_rssid_rowids is set, and then sized once before the first fill, so children read
+    // concurrently never reallocate it.
     std::vector<std::shared_ptr<vector<uint64_t>>> _rssid_rowids;
     ChunkHeap _heap;
     // Set up from the schema on the first fill, once the schema and merge_condition are final.
@@ -500,6 +521,9 @@ private:
 inline Status HeapMergeIterator::do_get_next(Chunk* chunk, std::vector<RowSourceMask>* source_masks,
                                              std::vector<uint64_t>* rssid_rowids) {
     if (!_inited) {
+        if (need_rssid_rowids) {
+            _rssid_rowids.resize(_children.size());
+        }
         RETURN_IF_ERROR(init());
     }
     size_t rows = 0;
@@ -689,9 +713,9 @@ inline void HeapMergeIterator::fill_read(size_t child) {
     Chunk* chunk = _chunk_pool[child].get();
 
     chunk->reset();
-    _rssid_rowids[child] = std::make_shared<vector<uint64_t>>();
 
     if (need_rssid_rowids) {
+        _rssid_rowids[child] = std::make_shared<vector<uint64_t>>();
         _fill_status[child] = _children[child]->get_next(chunk, _rssid_rowids[child].get());
     } else {
         _fill_status[child] = _children[child]->get_next(chunk);

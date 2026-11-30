@@ -2770,13 +2770,13 @@ CONF_mBool(lake_compaction_hold_input_segments, "true");
 // the serial path. Only the reads are parallel; heap/state updates stay serial. Every read is a
 // demand read of the merge; nothing is read ahead.
 CONF_mBool(enable_compaction_parallel_merge_init, "false");
-// Per-merge-iterator in-flight prefill read limit. Each prefill read also decodes the child's
-// first chunk on the shared pool. Only takes effect when enable_compaction_parallel_merge_init
-// is enabled.
+// Per-merge-iterator in-flight prefill read limit, capped by
+// compaction_parallel_merge_init_pool_threads. Each prefill read also decodes the child's first
+// chunk on the shared pool. Only takes effect when enable_compaction_parallel_merge_init is enabled.
 CONF_Int32(compaction_parallel_merge_init_threads, "16");
-// Maximum threads shared by concurrent compaction prefill reads. Idle threads are reclaimed
-// after 10s. The reads decode on this pool, so increasing the count can increase CPU and memory
-// contention as well as IO concurrency.
+// Maximum threads shared by concurrent compaction prefill reads, which is the node-wide limit on
+// prefill reads in flight. Idle threads are reclaimed after 10s. The reads decode on this pool, so
+// increasing the count can increase CPU and memory contention as well as IO concurrency.
 CONF_Int32(compaction_parallel_merge_init_pool_threads, "64");
 
 // Enable tablet write log tracking for write amplification analysis

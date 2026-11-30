@@ -14,9 +14,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <numeric>
 #include <random>
+#include <tuple>
+#include <vector>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
@@ -474,8 +477,7 @@ TEST_P(LakeDuplicateKeyCompactionTest, test_zero_num_rows_no_crash) {
 }
 
 // Exercise the parallel prefill with three INT columns and an ARRAY column, in single-column
-// vertical passes and in one horizontal pass. Rows, sums and array contents must match what was
-// loaded.
+// vertical passes and in one horizontal pass. The rows read back must be exactly the rows loaded.
 class LakeWideDuplicateKeyCompactionTest : public LakeCompactionTest {
 public:
     LakeWideDuplicateKeyCompactionTest() : LakeCompactionTest(kTestDirectory) {
@@ -513,8 +515,15 @@ protected:
         CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
     }
 
-    // c0 = a permutation of [0, n), c1 = 3 * c0, c2 = 5 * c0, c3 = [c0, c0 + 1].
-    Chunk generate_data(int n) {
+    // c0, c1, c2 and the elements of c3 in order.
+    using Row = std::tuple<int32_t, int32_t, int32_t, std::vector<int32_t>>;
+
+    // c0 = a permutation of [0, n), the same keys in every rowset, so equal keys from different
+    // rowsets meet in the merge. The values carry the rowset: c1 = 3 * c0 + 1000 * rowset,
+    // c2 = 5 * c0 + 1000 * rowset, c3 = [c0, c0 + 1, rowset]. A value paired with another key, or
+    // with the same key from another rowset, or array elements out of order, make a row that was
+    // never loaded. The rows are also appended to `loaded`.
+    Chunk generate_data(int n, int rowset, std::vector<Row>* loaded) {
         std::vector<int> v0(n);
         for (int i = 0; i < n; i++) {
             v0[i] = i;
@@ -529,15 +538,20 @@ protected:
         auto array_nulls = NullColumn::create();
         offsets->append(0);
         for (int i = 0; i < n; i++) {
-            c0->append(v0[i]);
-            c1->append(v0[i] * 3);
-            c2->append(v0[i] * 5);
-            elements->append(v0[i]);
-            elements->append(v0[i] + 1);
-            element_nulls->append(0);
-            element_nulls->append(0);
-            offsets->append((i + 1) * 2);
+            const int32_t key = v0[i];
+            const int32_t v1 = key * 3 + 1000 * rowset;
+            const int32_t v2 = key * 5 + 1000 * rowset;
+            const std::vector<int32_t> v3{key, key + 1, rowset};
+            c0->append(key);
+            c1->append(v1);
+            c2->append(v2);
+            for (int32_t e : v3) {
+                elements->append(e);
+                element_nulls->append(0);
+            }
+            offsets->append(static_cast<uint32_t>(elements->size()));
             array_nulls->append(0);
+            loaded->emplace_back(key, v1, v2, v3);
         }
         auto array = ArrayColumn::create(NullableColumn::create(std::move(elements), std::move(element_nulls)),
                                          std::move(offsets));
@@ -545,21 +559,14 @@ protected:
         return Chunk({std::move(c0), std::move(c1), std::move(c2), std::move(c3)}, _schema);
     }
 
-    struct Totals {
-        int64_t rows = 0;
-        int64_t c1 = 0;
-        int64_t c2 = 0;
-        int64_t elements = 0;
-        int64_t element_sum = 0;
-    };
-
-    Totals read(int64_t version) {
+    // Every row of `version`, sorted.
+    std::vector<Row> read(int64_t version) {
         ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_metadata->id(), version));
         auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), metadata, *_schema);
         CHECK_OK(reader->prepare());
         CHECK_OK(reader->open(TabletReaderParams()));
         auto chunk = ChunkFactory::new_chunk(*_schema, 128);
-        Totals t;
+        std::vector<Row> rows;
         while (true) {
             auto st = reader->get_next(chunk.get());
             if (st.is_end_of_file()) {
@@ -567,28 +574,19 @@ protected:
             }
             CHECK_OK(st);
             for (size_t i = 0; i < chunk->num_rows(); i++) {
-                t.rows++;
-                t.c1 += chunk->get_column_by_index(1)->get(i).get_int32();
-                t.c2 += chunk->get_column_by_index(2)->get(i).get_int32();
+                std::vector<int32_t> v3;
                 const auto array_datum = chunk->get_column_by_index(3)->get(i);
                 for (const auto& e : array_datum.get_array()) {
-                    t.elements++;
-                    t.element_sum += e.get_int32();
+                    v3.push_back(e.get_int32());
                 }
+                rows.emplace_back(chunk->get_column_by_index(0)->get(i).get_int32(),
+                                  chunk->get_column_by_index(1)->get(i).get_int32(),
+                                  chunk->get_column_by_index(2)->get(i).get_int32(), std::move(v3));
             }
             chunk->reset();
         }
-        return t;
-    }
-
-    // Three identical rowsets of kChunkSize rows: c0 sums to s per rowset.
-    void expect_totals(const Totals& t) {
-        const int64_t s = static_cast<int64_t>(kChunkSize) * (kChunkSize - 1) / 2;
-        EXPECT_EQ(3 * kChunkSize, t.rows);
-        EXPECT_EQ(3 * 3 * s, t.c1);
-        EXPECT_EQ(3 * 5 * s, t.c2);
-        EXPECT_EQ(3 * 2 * kChunkSize, t.elements);
-        EXPECT_EQ(3 * (2 * s + kChunkSize), t.element_sum);
+        std::sort(rows.begin(), rows.end());
+        return rows;
     }
 
     std::shared_ptr<TabletMetadata> _tablet_metadata;
@@ -602,15 +600,16 @@ TEST_P(LakeWideDuplicateKeyCompactionTest, test_parallel_prefill) {
     config::enable_compaction_parallel_merge_init = true;
     DeferOp restore_config([&]() { config::enable_compaction_parallel_merge_init = saved_prefill; });
 
-    auto chunk0 = generate_data(kChunkSize);
     auto indexes = std::vector<uint32_t>(kChunkSize);
     for (int i = 0; i < kChunkSize; i++) {
         indexes[i] = i;
     }
 
+    std::vector<Row> loaded;
     auto version = 1;
     auto tablet_id = _tablet_metadata->id();
     for (int i = 0; i < 3; i++) {
+        auto chunk = generate_data(kChunkSize, i, &loaded);
         auto txn_id = next_id();
         ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
                                                    .set_tablet_manager(_tablet_mgr.get())
@@ -622,13 +621,14 @@ TEST_P(LakeWideDuplicateKeyCompactionTest, test_parallel_prefill) {
                                                    .set_profile(&_dummy_runtime_profile)
                                                    .build());
         ASSERT_OK(delta_writer->open());
-        ASSERT_OK(delta_writer->write(chunk0, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
         ASSERT_OK(delta_writer->finish_with_txnlog());
         delta_writer->close();
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
         version++;
     }
-    expect_totals(read(version));
+    std::sort(loaded.begin(), loaded.end());
+    EXPECT_EQ(loaded, read(version));
 
     auto txn_id = next_id();
     auto task_context = std::make_unique<CompactionTaskContext>(txn_id, tablet_id, version, false, false, nullptr);
@@ -638,7 +638,7 @@ TEST_P(LakeWideDuplicateKeyCompactionTest, test_parallel_prefill) {
     EXPECT_EQ(100, task_context->progress.value());
     ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
     version++;
-    expect_totals(read(version));
+    EXPECT_EQ(loaded, read(version));
 
     ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
     ASSERT_EQ(1, new_tablet_metadata->rowsets_size());

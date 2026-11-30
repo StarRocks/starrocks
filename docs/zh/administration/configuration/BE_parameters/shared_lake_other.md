@@ -99,7 +99,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Int
 - 单位：-
 - 是否动态：否
-- 描述：单个 Compaction 归并同一时刻允许在途的预填读取的最大数量。读取由共享的预填线程池执行（参见 `compaction_parallel_merge_init_pool_threads`），每次读取也在该线程池上解码对应输入的第一个 Chunk。仅在开启 `enable_compaction_parallel_merge_init` 时生效。
+- 描述：单个 Compaction 归并同一时刻允许在途的预填读取的最大数量，不超过 `compaction_parallel_merge_init_pool_threads`。读取由共享的预填线程池执行（参见 `compaction_parallel_merge_init_pool_threads`），每次读取也在该线程池上解码对应输入的第一个 Chunk。仅在开启 `enable_compaction_parallel_merge_init` 时生效。
 - 引入版本：v4.2
 
 ### compaction_parallel_merge_init_pool_threads
@@ -108,7 +108,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Int
 - 单位：-
 - 是否动态：否
-- 描述：节点上为所有并发 Compaction 任务执行并行归并预填读取的共享线程池的线程数。该值高于单任务的在途读取上限，以避免并发任务之间相互稀释；空闲线程会在 10 秒后回收，因此空闲节点不会为这部分余量付出任何开销。读取也在该线程池上解码，因此调大该值会同时增加 CPU、内存占用和 IO 并发。
+- 描述：节点上为所有并发 Compaction 任务执行并行归并预填读取的共享线程池的线程数，即节点上同时在途的预填读取的上限，同时也是 `compaction_parallel_merge_init_threads` 的上限。默认值高于单任务的在途读取上限，以避免并发任务之间相互稀释；空闲线程会在 10 秒后回收，因此空闲节点不会为这部分余量付出任何开销。读取也在该线程池上解码，因此调大该值会同时增加 CPU、内存占用和 IO 并发。
 - 引入版本：v4.2
 
 ### enable_lake_compaction_range_split

@@ -102,7 +102,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Int
 - 単位: -
 - 変更可能: いいえ
-- 説明: 単一のコンパクションマージが同時に発行できるプリフィル読み取りの最大数。読み取りは共有のプリフィルスレッドプール（compaction_parallel_merge_init_pool_threads を参照）で実行され、各読み取りは同じプール上で入力の最初のチャンクのデコードも行います。enable_compaction_parallel_merge_init が有効な場合にのみ効果があります。
+- 説明: 単一のコンパクションマージが同時に発行できるプリフィル読み取りの最大数で、compaction_parallel_merge_init_pool_threads を上限とします。読み取りは共有のプリフィルスレッドプール（compaction_parallel_merge_init_pool_threads を参照）で実行され、各読み取りは同じプール上で入力の最初のチャンクのデコードも行います。enable_compaction_parallel_merge_init が有効な場合にのみ効果があります。
 - 導入バージョン: v4.2
 
 ### compaction_parallel_merge_init_pool_threads
@@ -111,7 +111,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Int
 - 単位: -
 - 変更可能: いいえ
-- 説明: ノード上で同時実行されるすべてのコンパクションタスクの並列マージプリフィル読み取りを実行する共有プールのスレッド数。タスクごとの同時発行上限より大きく設定されており、同時実行するタスクが互いの性能を薄め合わないようになっています。アイドルスレッドは 10 秒後に回収されるため、アイドル状態のノードにこの余裕分のコストは発生しません。読み取りのデコードもこのプールで行われるため、値を大きくすると IO の同時実行数だけでなく CPU とメモリの使用量も増加します。
+- 説明: ノード上で同時実行されるすべてのコンパクションタスクの並列マージプリフィル読み取りを実行する共有プールのスレッド数で、ノード上で同時に発行されるプリフィル読み取りの上限です。compaction_parallel_merge_init_threads の上限にもなります。デフォルト値はタスクごとの同時発行上限より大きく、同時実行するタスクが互いの性能を薄め合わないようになっています。アイドルスレッドは 10 秒後に回収されるため、アイドル状態のノードにこの余裕分のコストは発生しません。読み取りのデコードもこのプールで行われるため、値を大きくすると IO の同時実行数だけでなく CPU とメモリの使用量も増加します。
 - 導入バージョン: v4.2
 
 ### enable_lake_compaction_range_split

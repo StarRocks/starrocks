@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -670,6 +671,36 @@ TEST_F(MergeParallelPrefillTest, refused_submission_reads_inline) {
     }
 }
 
+// NOLINTNEXTLINE
+TEST_F(MergeParallelPrefillTest, throwing_submission_reads_inline) {
+    const Output baseline = run_heap(false);
+    config::enable_compaction_parallel_merge_init = true;
+    auto* sync = SyncPoint::GetInstance();
+    // What a std::bad_alloc from the pool's queue looks like: the submission throws and accepts nothing.
+    sync->SetCallBack("ThreadPool::do_submit:before_push_entry", [](void*) { throw std::bad_alloc(); });
+    sync->EnableProcessing();
+    DeferOp disable([&]() {
+        sync->DisableProcessing();
+        sync->ClearAllCallBacks();
+    });
+
+    std::vector<std::shared_ptr<ReadThreadIterator>> leaves;
+    std::vector<ChunkIteratorPtr> subs;
+    for (const auto& v : inputs()) {
+        leaves.push_back(std::make_shared<ReadThreadIterator>(_schema, v));
+        subs.push_back(leaves.back());
+    }
+    auto iter = new_heap_merge_iterator(subs, kCompactionMerge);
+    ASSERT_TRUE(iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS).ok());
+    const Output got = drain(iter);
+    sync->DisableProcessing();
+    EXPECT_EQ(baseline.rows, got.rows);
+    EXPECT_EQ(baseline.sources, got.sources);
+    for (const auto& leaf : leaves) {
+        EXPECT_EQ(std::this_thread::get_id(), leaf->first_read_thread);
+    }
+}
+
 class StatisticsIterator final : public ChunkIterator {
 public:
     StatisticsIterator(Schema schema, const std::vector<int32_t>& rows, OlapReaderStatistics* stats)
@@ -806,6 +837,40 @@ TEST_F(MergeParallelPrefillTest, parallel_read_exception_is_an_error) {
     }
 }
 
+// NOLINTNEXTLINE
+TEST_F(MergeParallelPrefillTest, inline_read_exception_is_an_error) {
+    config::enable_compaction_parallel_merge_init = true;
+    auto* sync = SyncPoint::GetInstance();
+    // The pool refuses every task, so every child is read inline on the merge thread.
+    sync->SetCallBack("ThreadPool::do_submit:1", [](void* arg) { *static_cast<int64_t*>(arg) = 0; });
+    sync->EnableProcessing();
+    DeferOp disable([&]() {
+        sync->DisableProcessing();
+        sync->ClearAllCallBacks();
+    });
+    for (bool bad_alloc : {true, false}) {
+        OlapReaderStatistics stats;
+        const auto vs = inputs();
+        auto left = std::make_shared<StatisticsIterator>(_schema, vs[0], &stats);
+        auto right = std::make_shared<StatisticsIterator>(_schema, vs[1], &stats);
+        left->throw_on_read = 1;
+        left->throw_bad_alloc = bad_alloc;
+        auto iter = new_heap_merge_iterator({left, right}, kCompactionMerge);
+        ASSERT_TRUE(iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS).ok());
+        auto chunk = ChunkFactory::new_chunk(_schema, 0);
+        const auto status = iter->get_next(chunk.get());
+        if (bad_alloc) {
+            EXPECT_TRUE(status.is_mem_limit_exceeded()) << status;
+        } else {
+            EXPECT_EQ(TStatusCode::RUNTIME_ERROR, status.code()) << status;
+            EXPECT_NE(std::string::npos, status.to_string().find("injected read failure"));
+        }
+        iter->close();
+        EXPECT_EQ(1, left->closed.load());
+        EXPECT_EQ(1, right->closed.load());
+    }
+}
+
 class ErrorIterator final : public ChunkIterator {
 public:
     ErrorIterator(Schema schema, Status error) : ChunkIterator(std::move(schema), 4), _error(std::move(error)) {}
@@ -836,6 +901,70 @@ TEST_F(MergeParallelPrefillTest, read_errors_surface_in_child_order) {
         EXPECT_TRUE(status.is_io_error()) << "parallel=" << parallel << " " << status;
         EXPECT_NE(std::string::npos, status.to_string().find("first error")) << status;
     }
+}
+
+// Counts the first reads running at once. Each holds its slot for a while, so reads that are
+// allowed to overlap do.
+class ConcurrentReadIterator final : public ChunkIterator {
+public:
+    ConcurrentReadIterator(Schema schema, const std::vector<int32_t>& rows, std::atomic<int>* running,
+                           std::atomic<int>* peak)
+            : ChunkIterator(schema, 7),
+              _inner(std::make_shared<VectorChunkIterator>(schema, COL_INT(rows))),
+              _running(running),
+              _peak(peak) {
+        _inner->chunk_size(7);
+    }
+
+    void close() override { _inner->close(); }
+
+protected:
+    Status do_get_next(Chunk* chunk) override {
+        if (_reads++ == 0) {
+            const int now = ++*_running;
+            int peak = _peak->load();
+            while (peak < now && !_peak->compare_exchange_weak(peak, now)) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            --*_running;
+        }
+        return _inner->get_next(chunk);
+    }
+
+private:
+    std::shared_ptr<VectorChunkIterator> _inner;
+    std::atomic<int>* _running;
+    std::atomic<int>* _peak;
+    int _reads = 0;
+};
+
+// NOLINTNEXTLINE
+TEST_F(MergeParallelPrefillTest, inflight_reads_stay_within_pool_threads) {
+    const Output baseline = run_heap(false);
+    const int32_t saved_threads = config::compaction_parallel_merge_init_threads;
+    const int32_t saved_pool_threads = config::compaction_parallel_merge_init_pool_threads;
+    DeferOp restore([&]() {
+        config::compaction_parallel_merge_init_threads = saved_threads;
+        config::compaction_parallel_merge_init_pool_threads = saved_pool_threads;
+    });
+    // The node-wide limit set below the per-merge one still bounds the reads of a single merge.
+    config::enable_compaction_parallel_merge_init = true;
+    config::compaction_parallel_merge_init_threads = 16;
+    config::compaction_parallel_merge_init_pool_threads = 2;
+
+    std::atomic<int> running{0};
+    std::atomic<int> peak{0};
+    std::vector<ChunkIteratorPtr> subs;
+    for (const auto& v : inputs()) {
+        subs.push_back(std::make_shared<ConcurrentReadIterator>(_schema, v, &running, &peak));
+    }
+    auto iter = new_heap_merge_iterator(subs, kCompactionMerge);
+    ASSERT_TRUE(iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS).ok());
+    const Output got = drain(iter);
+    EXPECT_EQ(baseline.rows, got.rows);
+    EXPECT_EQ(baseline.sources, got.sources);
+    EXPECT_GE(peak.load(), 1);
+    EXPECT_LE(peak.load(), 2);
 }
 
 // NOLINTNEXTLINE

@@ -102,7 +102,7 @@ This topic introduces the following types of BE configurations:
 - Type: Int
 - Unit: -
 - Is mutable: No
-- Description: The maximum number of in-flight prefill reads a single compaction merge may issue at a time. Reads are executed by the shared prefill thread pool (see compaction_parallel_merge_init_pool_threads), and each read also decodes the first chunk of its input there. Takes effect only when enable_compaction_parallel_merge_init is enabled.
+- Description: The maximum number of in-flight prefill reads a single compaction merge may issue at a time, capped by compaction_parallel_merge_init_pool_threads. Reads are executed by the shared prefill thread pool (see compaction_parallel_merge_init_pool_threads), and each read also decodes the first chunk of its input there. Takes effect only when enable_compaction_parallel_merge_init is enabled.
 - Introduced in: v4.2
 
 ### compaction_parallel_merge_init_pool_threads
@@ -111,7 +111,7 @@ This topic introduces the following types of BE configurations:
 - Type: Int
 - Unit: -
 - Is mutable: No
-- Description: The thread count of the shared pool that runs parallel merge prefill reads for all concurrent compaction tasks on the node. It is sized above the per-task in-flight limit so that concurrent tasks do not dilute each other; idle threads are reclaimed after 10 seconds, so an idle node pays nothing for the headroom. The reads also decode on this pool, so a larger value increases CPU and memory use as well as IO concurrency.
+- Description: The thread count of the shared pool that runs parallel merge prefill reads for all concurrent compaction tasks on the node, and therefore the maximum number of prefill reads in flight on the node. It also caps compaction_parallel_merge_init_threads. The default is larger than the per-task in-flight limit so that concurrent tasks do not dilute each other; idle threads are reclaimed after 10 seconds, so an idle node pays nothing for the headroom. The reads also decode on this pool, so a larger value increases CPU and memory use as well as IO concurrency.
 - Introduced in: v4.2
 
 ### enable_lake_compaction_range_split
