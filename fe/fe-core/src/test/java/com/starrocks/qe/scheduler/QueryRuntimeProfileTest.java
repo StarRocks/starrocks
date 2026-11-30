@@ -213,7 +213,7 @@ public class QueryRuntimeProfileTest {
 
         RuntimeProfile preparedOp = new RuntimeProfile("OLAP_SCAN_OPERATOR (plan_node_id=0)");
         RuntimeProfile preparedCommon = new RuntimeProfile("CommonMetrics");
-        preparedCommon.addCounter(ProfileKeyDictionary.OPERATOR_TOTAL_TIME, TUnit.TIME_NS, null).setValue(1234L);
+        preparedCommon.addCounter("OperatorTotalTime", TUnit.TIME_NS, null).setValue(1234L);
         preparedOp.addChild(preparedCommon);
         preparedOp.addChild(new RuntimeProfile("UniqueMetrics"));
         pipeline.addChild(preparedOp);
@@ -227,7 +227,7 @@ public class QueryRuntimeProfileTest {
 
         RuntimeProfile queryProfile = profile.buildQueryProfile(true);
         Assertions.assertEquals(1234L,
-                queryProfile.getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_OPERATOR_TIME).getValue());
+                queryProfile.getCounter("QueryCumulativeOperatorTime").getValue());
         RuntimeProfile mergedFragment = queryProfile.getChildList().get(0).first;
         RuntimeProfile mergedPipeline = mergedFragment.getChild("Pipeline (driver_id=0)");
         Assertions.assertNotNull(mergedPipeline);
