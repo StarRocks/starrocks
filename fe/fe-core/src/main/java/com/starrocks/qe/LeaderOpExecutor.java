@@ -179,11 +179,18 @@ public class LeaderOpExecutor {
 
             // Put the result of leader execution into the connectContext of the current follower
             // to mark the transaction being executed in the current connection
-            if (parsedStmt instanceof BeginStmt || parsedStmt instanceof CommitStmt || parsedStmt instanceof RollbackStmt) {
-                if (ctx.getSessionVariable().isEnableSqlTransaction()) {
-                    if (result.isSetTxn_id()) {
-                        ctx.setTxnId(result.getTxn_id());
-                    }
+            if (parsedStmt instanceof BeginStmt) {
+                // With enable_sql_transaction off, BEGIN starts no transaction in this session. A session that never
+                // set the variable is not sending it, and the leader may have another global default.
+                if (ctx.getSessionVariable().isEnableSqlTransaction() && result.isSetTxn_id()) {
+                    ctx.setTxnId(result.getTxn_id());
+                }
+            } else if (parsedStmt instanceof CommitStmt || parsedStmt instanceof RollbackStmt) {
+                // Whatever enable_sql_transaction is now: the leader still ends a transaction that the session opened
+                // before it turned the variable off, and clears the id. Keeping the old id would leave the session in
+                // a transaction that has already ended, rejecting every statement an explicit transaction does not allow.
+                if (result.isSetTxn_id()) {
+                    ctx.setTxnId(result.getTxn_id());
                 }
             }
         } finally {
