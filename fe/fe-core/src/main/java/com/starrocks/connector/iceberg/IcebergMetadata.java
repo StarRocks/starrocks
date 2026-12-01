@@ -2745,14 +2745,15 @@ public class IcebergMetadata implements ConnectorMetadata {
         return spec;
     }
 
-    // Finds, in the base snapshot, the referenced data files written under a spec other than the write spec.
-    // A referenced file not found there is under the write spec, whose tuple the BE path already carries.
-    // Only manifests of other specs are consulted, so a table whose spec never evolved reads nothing; those the
-    // DML scan left complete in the manifest cache are looked up there, the rest are read in parallel.
-    private Map<String, DataFile> findOtherSpecDataFiles(org.apache.iceberg.Table nativeTbl,
-                                                         List<TIcebergDataFile> dataFiles,
-                                                         PartitionSpec writeSpec, Long baseSnapshotId) {
-        if (nativeTbl.specs().size() <= 1 || baseSnapshotId == null) {
+    // Finds, in the base snapshot, the referenced data files for position deletes so each delete file inherits
+    // the exact spec and partition tuple of its target data file instead of relying on BE-recomputed paths
+    // (which diverge under partition evolution, timestamptz transforms, partition-column updates, or legacy files).
+    // Manifests that the DML scan left complete in the manifest cache are looked up there first; the rest are
+    // read in parallel.
+    private Map<String, DataFile> findReferencedDataFiles(org.apache.iceberg.Table nativeTbl,
+                                                          List<TIcebergDataFile> dataFiles,
+                                                          Long baseSnapshotId) {
+        if (baseSnapshotId == null || nativeTbl.specs().values().stream().allMatch(PartitionSpec::isUnpartitioned)) {
             return Map.of();
         }
         Set<String> referenced = dataFiles.stream()
@@ -2769,9 +2770,6 @@ public class IcebergMetadata implements ConnectorMetadata {
         Map<String, DataFile> found = new ConcurrentHashMap<>();
         List<ManifestFile> uncached = new ArrayList<>();
         for (ManifestFile manifest : snapshot.dataManifests(nativeTbl.io())) {
-            if (manifest.partitionSpecId() == writeSpec.specId()) {
-                continue;
-            }
             Map<String, DataFile> cached = icebergCatalog instanceof CachingIcebergCatalog
                     ? ((CachingIcebergCatalog) icebergCatalog).findCachedDataFiles(manifest, referenced) : null;
             if (cached == null) {
@@ -2795,7 +2793,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                 group.add(uncached.get(i));
             }
             reads.add(CompletableFuture.runAsync(
-                    () -> readOtherSpecDataFiles(nativeTbl, group, referenced, found), jobPlanningExecutor));
+                    () -> readReferencedDataFiles(nativeTbl, group, referenced, found), jobPlanningExecutor));
         }
         try {
             CompletableFuture.allOf(reads.toArray(new CompletableFuture[0])).get();
@@ -2811,8 +2809,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         return found;
     }
 
-    private static void readOtherSpecDataFiles(org.apache.iceberg.Table nativeTbl, List<ManifestFile> manifests,
-                                               Set<String> referenced, Map<String, DataFile> found) {
+    private static void readReferencedDataFiles(org.apache.iceberg.Table nativeTbl, List<ManifestFile> manifests,
+                                                Set<String> referenced, Map<String, DataFile> found) {
         for (ManifestFile manifest : manifests) {
             if (found.size() == referenced.size()) {
                 return;
@@ -2836,11 +2834,12 @@ public class IcebergMetadata implements ConnectorMetadata {
 
     private org.apache.iceberg.DeleteFile buildPositionDeleteFile(
             TIcebergDataFile dataFile, PartitionSpec partitionSpec, org.apache.iceberg.Table nativeTbl,
-            Map<String, DataFile> otherSpecDataFiles) {
-        // A delete of a data file written under another spec must carry that file's spec and partition, not the
-        // tuple the BE derived from the write spec, or a ReplacePartitions of that tuple drops it.
+            Map<String, DataFile> referencedDataFiles) {
+        // Position delete files must carry the referenced data file's own spec and partition tuple, not a tuple
+        // recomputed from row values on BE (which can diverge under partition evolution, timestamptz transforms,
+        // partition-column updates, or legacy files).
         DataFile referenced = dataFile.isSetReferenced_data_file()
-                ? otherSpecDataFiles.get(dataFile.getReferenced_data_file()) : null;
+                ? referencedDataFiles.get(dataFile.getReferenced_data_file()) : null;
         PartitionSpec deleteSpec = partitionSpec;
         StructLike partition = null;
         if (referenced != null) {
@@ -2934,13 +2933,17 @@ public class IcebergMetadata implements ConnectorMetadata {
         try {
             // Build the files inside commitWithCleanup so a rejected entry deletes the BE-written files.
             commitWithCleanup(() -> {
+<<<<<<< HEAD
                 // The BE wrote the deletes under the plan-time spec.
+=======
+                // Validate the plan-time spec and resolve each delete file's target data file partition.
+>>>>>>> ce06bea ([BugFix] Inherit referenced data file partition for Iceberg position deletes (#84699))
                 PartitionSpec partitionSpec = writeSpec(nativeTbl, extra);
-                Map<String, DataFile> otherSpecDataFiles =
-                        findOtherSpecDataFiles(nativeTbl, dataFiles, partitionSpec, lookupSnapshotId);
+                Map<String, DataFile> referencedDataFileMap =
+                        findReferencedDataFiles(nativeTbl, dataFiles, lookupSnapshotId);
                 for (TIcebergDataFile dataFile : dataFiles) {
                     rowDelta.addDeletes(buildPositionDeleteFile(dataFile, partitionSpec, nativeTbl,
-                            otherSpecDataFiles));
+                            referencedDataFileMap));
                 }
                 rowDelta.commit();
                 transaction.commitTransaction();
@@ -2972,6 +2975,175 @@ public class IcebergMetadata implements ConnectorMetadata {
         asyncRefreshOthersFeMetadataCache(dbName, tableName);
     }
 
+<<<<<<< HEAD
+=======
+    // The head of the branch a row delta commits to: validation must start from an ancestor of it
+    private static Snapshot headSnapshot(org.apache.iceberg.Table nativeTbl, String branch) {
+        return branch == null ? nativeTbl.currentSnapshot() : nativeTbl.snapshot(branch);
+    }
+
+    private void commitRowDeltaOperation(Transaction transaction, org.apache.iceberg.Table nativeTbl,
+                                          List<TIcebergDataFile> dataFiles, String branch,
+                                          String dbName, String tableName, Object extra,
+                                          ConnectContext context) {
+        long startMs = System.currentTimeMillis();
+
+        // UPDATE operations - use RowDelta with both delete and data files
+        RowDelta rowDelta = transaction.newRowDelta();
+        if (branch != null) {
+            rowDelta.toBranch(branch);
+        }
+
+        ImmutableSet.Builder<String> referencedDataFiles = ImmutableSet.builder();
+        long deleteFileCount = 0;
+        long dataFileCount = 0;
+        long deleteBytes = 0;
+        long dataBytes = 0;
+        for (TIcebergDataFile dataFile : dataFiles) {
+            if (isPositionDelete(dataFile)) {
+                if (dataFile.isSetReferenced_data_file()) {
+                    referencedDataFiles.add(dataFile.getReferenced_data_file());
+                }
+                deleteFileCount++;
+                deleteBytes += dataFile.file_size_in_bytes;
+            } else {
+                dataFileCount++;
+                dataBytes += dataFile.file_size_in_bytes;
+            }
+        }
+
+        boolean isMerge = extra instanceof IcebergSinkExtra
+                && ((IcebergSinkExtra) extra).getOperationType() == IcebergSinkExtra.OperationType.MERGE;
+
+        // Use the base snapshot id frozen at plan time so conflict detection covers every
+        // commit landed between scan and commit. The MERGE/UPDATE planners freeze it from the
+        // target scan whenever existing rows are modified; the fallback to the head of the target
+        // branch below covers paths that do not (plain appends, target-less MERGE).
+        Long baseSnapshotId = extra instanceof IcebergSinkExtra
+                ? ((IcebergSinkExtra) extra).getBaseSnapshotId() : null;
+        if (baseSnapshotId == null) {
+            Snapshot head = headSnapshot(nativeTbl, branch);
+            if (head != null) {
+                baseSnapshotId = head.snapshotId();
+            }
+        }
+        if (baseSnapshotId != null) {
+            rowDelta.validateFromSnapshot(baseSnapshotId);
+        }
+        final Long lookupSnapshotId = baseSnapshotId;
+
+        // Validate that referenced data files exist and haven't been deleted
+        rowDelta.validateDataFilesExist(referencedDataFiles.build());
+        rowDelta.validateDeletedFiles();
+
+        // Set conflict detection filter if available
+        // This filter defines which data files should be checked for conflicts during validation
+        if (extra instanceof IcebergSinkExtra) {
+            Expression conflictDetectionFilterObj = ((IcebergSinkExtra) extra).getConflictDetectionFilter();
+            if (conflictDetectionFilterObj != null) {
+                rowDelta.conflictDetectionFilter(conflictDetectionFilterObj);
+            }
+        }
+
+        // MERGE and UPDATE have separate Iceberg isolation-level properties; pick by op type
+        // so a table that relaxes one but not the other validates at the right level.
+        IsolationLevel isolationLevel = IsolationLevel.fromName(nativeTbl.properties().getOrDefault(
+                isMerge ? MERGE_ISOLATION_LEVEL : UPDATE_ISOLATION_LEVEL,
+                isMerge ? MERGE_ISOLATION_LEVEL_DEFAULT : UPDATE_ISOLATION_LEVEL_DEFAULT));
+        if (isolationLevel == IsolationLevel.SERIALIZABLE) {
+            rowDelta.validateNoConflictingDataFiles();
+        }
+        // Per Iceberg's RowDelta contract, validateNoConflictingDeleteFiles must be
+        // called for UPDATE/MERGE "independently of the isolation level" — a concurrent
+        // writer adding position-delete files that overlap rows being updated would
+        // otherwise commit silently and resurrect rows that were concurrently deleted.
+        // Not required for pure DELETE (deleting an already-deleted record is
+        // idempotent), which is why the sibling DELETE-commit path above does not call
+        // this method.
+        // Reference: https://github.com/apache/iceberg/blob/main/api/src/main/java/org/apache/iceberg/RowDelta.java#L149-L163
+        rowDelta.validateNoConflictingDeleteFiles();
+
+        if (context != null) {
+            updateCommitInfo(rowDelta, context);
+        }
+
+        try {
+            // Build the files inside commitWithCleanup so a rejected entry deletes the BE-written files.
+            commitWithCleanup(() -> {
+                // New data rows use the plan-time write spec; position deletes inherit their target data file's
+                // spec and partition tuple from the base snapshot.
+                PartitionSpec partitionSpec = writeSpec(nativeTbl, extra);
+                Map<String, DataFile> referencedDataFileMap =
+                        findReferencedDataFiles(nativeTbl, dataFiles, lookupSnapshotId);
+                for (TIcebergDataFile dataFile : dataFiles) {
+                    if (isPositionDelete(dataFile)) {
+                        rowDelta.addDeletes(buildPositionDeleteFile(dataFile, partitionSpec, nativeTbl,
+                                referencedDataFileMap));
+                    } else {
+                        rowDelta.addRows(buildDataFile(dataFile, partitionSpec, nativeTbl));
+                    }
+                }
+                rowDelta.commit();
+                transaction.commitTransaction();
+            }, () -> invalidateCacheAfterCommit(dbName, tableName), dataFiles, dbName, tableName);
+
+            if (isMerge) {
+                ConnectorMetricsMgr.increaseIcebergMergeTotalSuccess();
+
+                Snapshot newSnapshot = headSnapshot(nativeTbl, branch);
+                if (newSnapshot != null && newSnapshot.summary() != null) {
+                    // position_delete = target rows hit by UPDATE/DELETE (added position deletes);
+                    // data = data rows written (UPDATE rewrites + INSERTs).
+                    long positionDeleteRows = Long.parseLong(newSnapshot.summary()
+                            .getOrDefault(SnapshotSummary.ADDED_POS_DELETES_PROP, "0"));
+                    long dataRows = Long.parseLong(newSnapshot.summary()
+                            .getOrDefault(SnapshotSummary.ADDED_RECORDS_PROP, "0"));
+                    ConnectorMetricsMgr.increaseIcebergMergeRows(positionDeleteRows,
+                            ConnectorMetricsMgr.FILE_TYPE_POSITION_DELETE);
+                    ConnectorMetricsMgr.increaseIcebergMergeRows(dataRows,
+                            ConnectorMetricsMgr.FILE_TYPE_DATA);
+                }
+
+                ConnectorMetricsMgr.increaseIcebergMergeBytes(deleteBytes,
+                        ConnectorMetricsMgr.FILE_TYPE_POSITION_DELETE);
+                ConnectorMetricsMgr.increaseIcebergMergeBytes(dataBytes,
+                        ConnectorMetricsMgr.FILE_TYPE_DATA);
+                ConnectorMetricsMgr.increaseIcebergMergeFiles(deleteFileCount,
+                        ConnectorMetricsMgr.FILE_TYPE_POSITION_DELETE);
+                ConnectorMetricsMgr.increaseIcebergMergeFiles(dataFileCount,
+                        ConnectorMetricsMgr.FILE_TYPE_DATA);
+            } else {
+                ConnectorMetricsMgr.increaseUpdateTotalSuccess(ConnectorMetricsMgr.CONNECTOR_ICEBERG);
+
+                Snapshot updateSnapshot = headSnapshot(nativeTbl, branch);
+                if (updateSnapshot != null && updateSnapshot.summary() != null) {
+                    long affectedRows = Long.parseLong(updateSnapshot.summary()
+                            .getOrDefault(SnapshotSummary.ADDED_POS_DELETES_PROP, "0"));
+                    ConnectorMetricsMgr.increaseUpdateRows(ConnectorMetricsMgr.CONNECTOR_ICEBERG, affectedRows);
+                }
+
+                ConnectorMetricsMgr.increaseUpdateBytes(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                        deleteBytes, ConnectorMetricsMgr.FILE_TYPE_POSITION_DELETE);
+                ConnectorMetricsMgr.increaseUpdateBytes(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                        dataBytes, ConnectorMetricsMgr.FILE_TYPE_DATA);
+                ConnectorMetricsMgr.increaseUpdateFiles(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                        deleteFileCount, ConnectorMetricsMgr.FILE_TYPE_POSITION_DELETE);
+                ConnectorMetricsMgr.increaseUpdateFiles(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                        dataFileCount, ConnectorMetricsMgr.FILE_TYPE_DATA);
+            }
+        } finally {
+            if (isMerge) {
+                ConnectorMetricsMgr.increaseIcebergMergeDurationMs(System.currentTimeMillis() - startMs);
+            } else {
+                ConnectorMetricsMgr.increaseUpdateDurationMs(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
+                        System.currentTimeMillis() - startMs);
+            }
+        }
+
+        asyncRefreshOthersFeMetadataCache(dbName, tableName);
+    }
+
+>>>>>>> ce06bea ([BugFix] Inherit referenced data file partition for Iceberg position deletes (#84699))
     private void commitDataOperation(Transaction transaction, org.apache.iceberg.Table nativeTbl,
                                      List<TIcebergDataFile> dataFiles, String branch,
                                      boolean isOverwrite, boolean isRewrite, Object extra,

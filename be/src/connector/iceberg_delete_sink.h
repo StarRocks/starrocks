@@ -15,6 +15,8 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <unordered_map>
 
 #include "column/chunk.h"
 #include "common/status.h"
@@ -101,8 +103,17 @@ private:
     // Column name to slot reference mapping (stores slot_ref and type)
     std::unordered_map<std::string, TExprNode> _column_slot_map;
 
+<<<<<<< HEAD:be/src/connector/iceberg_delete_sink.h
     // Map: (partition, file_path) -> writer for file-level delete files
     std::map<std::pair<std::string, std::string>, PartitionChunkWriterPtr> _file_writers;
+=======
+    bool _count_loaded_rows;
+
+    // Map: file_path -> writer for file-level delete files.
+    // Keying strictly by file_path ensures a single referenced data file is never split across multiple
+    // delete files within a sink driver even when recomputed row partitions differ.
+    std::unordered_map<std::string, PartitionChunkWriterPtr> _file_writers;
+>>>>>>> ce06bea ([BugFix] Inherit referenced data file partition for Iceberg position deletes (#84699)):be/src/connector/iceberg/iceberg_delete_sink.h
 
     Status write_file_level_chunk(const std::string& partition, const std::vector<int8_t>& partition_field_null_list,
                                   const ChunkPtr& chunk, const std::string& file_path);
