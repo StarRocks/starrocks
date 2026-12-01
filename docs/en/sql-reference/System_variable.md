@@ -1737,6 +1737,13 @@ Used for compatibility with MySQL JDBC versions 8.0.16 and above. No practical u
 * **Default**: 0
 * **Data type**: Int
 
+### plan_fragment_num_limit
+
+* **Description**: The maximum number of plan fragments of a query. The limit is checked after the query is planned and before its scan ranges are listed and its fragments are deployed; when exceeded, the query returns an error. A very large plan, typically produced by a view that is referenced many times and inlined once per reference, can exhaust the FE memory while it is deployed. When set to `0`, no limit is applied.
+* **Scope**: Session
+* **Default**: `2000`
+* **Data type**: Int
+
 ### plan_mode
 
 * **Description**: The metadata retrieval strategy of Iceberg Catalog. For more information, see [Iceberg Catalog metadata retrieval strategy](../data_source/catalog/iceberg/iceberg.md#appendix-a-periodic-metadata-refresh-strategy). Valid values:

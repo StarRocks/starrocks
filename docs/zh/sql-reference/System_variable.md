@@ -1502,6 +1502,13 @@ FROM test;
 * 默认值：0
 * 类型：Int
 
+### plan_fragment_num_limit
+
+* 描述：一个查询的执行计划中 fragment 的最大数量。在查询完成规划之后、列出 scan range 和部署 fragment 之前检查，超出限制时查询报错。过大的执行计划（通常由被多次引用、每次引用都被内联展开的视图产生）在部署时可能耗尽 FE 内存。设置为 `0` 表示无限制。
+* 作用域：Session
+* 默认值：`2000`
+* 数据类型：Int
+
 ### plan_mode
 
 * 描述：Iceberg Catalog 元数据获取方案模式。详细信息，参考 [Iceberg Catalog 元数据获取方案](../data_source/catalog/iceberg/iceberg.md#附录-a周期性元数据刷新策略)。有效值：
