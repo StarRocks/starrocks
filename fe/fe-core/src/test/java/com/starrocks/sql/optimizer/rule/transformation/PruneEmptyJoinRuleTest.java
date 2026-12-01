@@ -14,8 +14,9 @@
 
 package com.starrocks.sql.optimizer.rule.transformation;
 
-import com.starrocks.sql.ast.JoinOperator;
-import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.analysis.BinaryType;
+import com.starrocks.analysis.JoinOperator;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
@@ -27,7 +28,6 @@ import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -40,8 +40,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class PruneEmptyJoinRuleTest {
     private final ColumnRefFactory factory = new ColumnRefFactory();
     private final OptimizerContext context = OptimizerFactory.mockContext(factory);
-    private final ColumnRefOperator left = factory.create("l", IntegerType.INT, true);
-    private final ColumnRefOperator right = factory.create("r", IntegerType.INT, true);
+    private final ColumnRefOperator left = factory.create("l", Type.INT, true);
+    private final ColumnRefOperator right = factory.create("r", Type.INT, true);
 
     @Test
     public void testAntiJoinOverEmptyInputKeepsItsPredicate() {
