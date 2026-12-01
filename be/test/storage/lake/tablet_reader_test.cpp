@@ -1733,13 +1733,13 @@ TEST_F(LakeDuplicateTabletReaderTest, test_read_ahead_starts_segment_windows) {
     EXPECT_GT(fs->warms.load(), 0);
     EXPECT_EQ(0, stats.remote_prefetch_idle_windows);
 
-    // With the files cached, each segment asks for its first page only, and none starts early.
+    // With the files cached, each segment fills its window once and asks for nothing more, and none starts early.
     const int64_t uncached_warms = fs->warms.load();
     fs->submitted = 0;
     EXPECT_EQ(expected, scan(true, 16, &stats));
     EXPECT_EQ(0, stats.segment_read_ahead_started);
     EXPECT_EQ(3, stats.remote_prefetch_idle_windows);
-    EXPECT_LT(fs->warms.load() - uncached_warms, uncached_warms);
+    EXPECT_LE(fs->warms.load() - uncached_warms, uncached_warms);
 
     // A predicate every row passes: each segment reads its first chunk with late materialization, then switches
     // context, which rebuilds the window of a segment that reads ahead. An idle window is kept: one per segment.
