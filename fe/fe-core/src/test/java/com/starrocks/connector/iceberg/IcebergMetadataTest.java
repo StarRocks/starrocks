@@ -218,12 +218,10 @@ import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
-import org.apache.iceberg.util.TableScanUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.File;
@@ -6813,7 +6811,7 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     @Test
-    public void testSplitFileScanTaskUsesTableScanUtilForNonPositionDeleteTasks() throws Exception {
+    public void testSplitFileScanTaskMergesSmallSplitsWithoutPositionDeletes() throws Exception {
         IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
         IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
                 Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
@@ -6822,23 +6820,95 @@ public class IcebergMetadataTest extends TableTestBase {
         DeleteFile deleteFile = Mockito.mock(DeleteFile.class);
         Mockito.when(deleteFile.content()).thenReturn(FileContent.EQUALITY_DELETES);
         Mockito.when(task.deletes()).thenReturn(List.of(deleteFile));
+        Mockito.when(task.start()).thenReturn(0L);
+        Mockito.when(task.length()).thenReturn(180L);
 
-        CloseableIterable<FileScanTask> expectedIterable = CloseableIterable.withNoopClose(List.of(task));
+        FileScanTask splitTask1 = Mockito.mock(FileScanTask.class);
+        Mockito.when(splitTask1.start()).thenReturn(4L);
+        Mockito.when(splitTask1.length()).thenReturn(60L);
+        FileScanTask splitTask2 = Mockito.mock(FileScanTask.class);
+        Mockito.when(splitTask2.start()).thenReturn(64L);
+        Mockito.when(splitTask2.length()).thenReturn(60L);
+        FileScanTask splitTask3 = Mockito.mock(FileScanTask.class);
+        Mockito.when(splitTask3.start()).thenReturn(124L);
+        Mockito.when(splitTask3.length()).thenReturn(56L);
+        Mockito.when(task.split(128L)).thenReturn(List.of(splitTask1, splitTask2, splitTask3));
+
+        List<FileScanTask> actualTasks = invokeSplitFileScanTask(metadata, task, 128L);
+
+        // 60 + 60 fits in 128; adding 56 would not
+        Assertions.assertEquals(2, actualTasks.size());
+        Assertions.assertEquals(4L, actualTasks.get(0).start());
+        Assertions.assertEquals(120L, actualTasks.get(0).length());
+        Assertions.assertEquals(124L, actualTasks.get(1).start());
+        Assertions.assertEquals(56L, actualTasks.get(1).length());
+        Assertions.assertSame(task.deletes(), actualTasks.get(0).deletes());
+    }
+
+    // Iceberg splits a Parquet file into one task per split offset (row group) whatever the target size; a small file
+    // with several row groups must become one scan range.
+    @Test
+    public void testSplitFileScanTaskMergesRowGroupsOfSmallFile() throws Exception {
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
+        FileScanTask task = planRowGroupFile(mockedNativeTableA, 1000L, List.of(4L, 300L, 600L));
+        long targetSplitSize = 64L * 1024 * 1024;
+        Assertions.assertEquals(3, Lists.newArrayList(task.split(targetSplitSize)).size());
+
+        List<FileScanTask> actualTasks = invokeSplitFileScanTask(metadata, task, targetSplitSize);
+
+        Assertions.assertEquals(1, actualTasks.size());
+        Assertions.assertEquals(4L, actualTasks.get(0).start());
+        Assertions.assertEquals(996L, actualTasks.get(0).length());
+        Assertions.assertSame(task.file(), actualTasks.get(0).file());
+    }
+
+    // Only small row groups are merged, up to 4 MB: bigger ones keep a scan range each so that they are scanned in
+    // parallel, even when the file is far below the target split size.
+    @Test
+    public void testSplitFileScanTaskKeepsBigRowGroupsApart() throws Exception {
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
+        long mb = 1024L * 1024;
+        // row groups: three of 1 MB, one of 5 MB, one of 4 MB
+        FileScanTask task = planRowGroupFile(mockedNativeTableA, 12 * mb, List.of(4L, mb, 2 * mb, 3 * mb, 8 * mb));
+
+        List<FileScanTask> actualTasks = invokeSplitFileScanTask(metadata, task, 64 * mb);
+
+        Assertions.assertEquals(3, actualTasks.size());
+        Assertions.assertEquals(4L, actualTasks.get(0).start());
+        Assertions.assertEquals(3 * mb - 4, actualTasks.get(0).length());
+        Assertions.assertEquals(3 * mb, actualTasks.get(1).start());
+        Assertions.assertEquals(5 * mb, actualTasks.get(1).length());
+        Assertions.assertEquals(8 * mb, actualTasks.get(2).start());
+        Assertions.assertEquals(4 * mb, actualTasks.get(2).length());
+    }
+
+    private static FileScanTask planRowGroupFile(org.apache.iceberg.Table table, long fileSize, List<Long> splitOffsets) {
+        DataFile file = DataFiles.builder(table.spec())
+                .withPath("/path/to/row-groups.parquet")
+                .withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(fileSize)
+                .withPartitionPath("data_bucket=0")
+                .withRecordCount(3000)
+                .withSplitOffsets(splitOffsets)
+                .build();
+        table.newAppend().appendFile(file).commit();
+        List<FileScanTask> tasks = Lists.newArrayList(table.newScan().planFiles());
+        Assertions.assertEquals(1, tasks.size());
+        return tasks.get(0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<FileScanTask> invokeSplitFileScanTask(IcebergMetadata metadata, FileScanTask task,
+                                                              long targetSplitSize) throws Exception {
         Method splitMethod = IcebergMetadata.class.getDeclaredMethod("splitFileScanTask",
                 FileScanTask.class, long.class);
         splitMethod.setAccessible(true);
-
-        try (MockedStatic<TableScanUtil> tableScanUtilMock = Mockito.mockStatic(TableScanUtil.class)) {
-            tableScanUtilMock.when(() -> TableScanUtil.splitFiles(Mockito.any(), Mockito.eq(128L)))
-                    .thenReturn(expectedIterable);
-
-            CloseableIterable<FileScanTask> actualIterable =
-                    (CloseableIterable<FileScanTask>) splitMethod.invoke(metadata, task, 128L);
-
-            Assertions.assertSame(expectedIterable, actualIterable);
-            tableScanUtilMock.verify(() -> TableScanUtil.splitFiles(Mockito.any(), Mockito.eq(128L)),
-                    Mockito.times(1));
-        }
+        return Lists.newArrayList(
+                (CloseableIterable<FileScanTask>) splitMethod.invoke(metadata, task, targetSplitSize));
     }
 
     private CreateTableStmt buildIcebergCreateTableStmt(String dbName, String tableName,

@@ -186,7 +186,6 @@ import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.util.SerializationUtil;
 import org.apache.iceberg.util.SnapshotUtil;
-import org.apache.iceberg.util.TableScanUtil;
 import org.apache.iceberg.view.View;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -245,6 +244,8 @@ import static org.apache.iceberg.TableProperties.UPDATE_ISOLATION_LEVEL;
 import static org.apache.iceberg.TableProperties.UPDATE_ISOLATION_LEVEL_DEFAULT;
 
 public class IcebergMetadata implements ConnectorMetadata {
+    // Adjacent row-group splits of a data file are merged into one scan range only up to this size.
+    private static final long SMALL_SPLIT_MERGE_SIZE = 4L * 1024 * 1024;
 
     private static final Logger LOG = LogManager.getLogger(IcebergMetadata.class);
     // Bounds the commit-time manifest reads that share the planning executor with scans.
@@ -2204,16 +2205,39 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     private CloseableIterable<FileScanTask> splitFileScanTask(FileScanTask task, long targetSplitSize) {
-        if (!hasPositionDeletes(task)) {
-            return TableScanUtil.splitFiles(CloseableIterable.withNoopClose(task), targetSplitSize);
-        }
-
         List<FileScanTask> splitTasks = Lists.newArrayList(task.split(targetSplitSize));
         if (splitTasks.size() <= 1) {
             return CloseableIterable.withNoopClose(task);
         }
+        if (!hasPositionDeletes(task)) {
+            return CloseableIterable.withNoopClose(
+                    mergeSmallSplitTasks(task, splitTasks, Math.min(targetSplitSize, SMALL_SPLIT_MERGE_SIZE)));
+        }
 
         return CloseableIterable.withNoopClose(coalesceSplitTasks(task, splitTasks, targetSplitSize));
+    }
+
+    // Iceberg splits a file with split offsets (Parquet row groups) into one task per offset and ignores the target
+    // split size, so a 200 KB file written with 1,000-row row groups becomes several scan ranges, each costing the FE
+    // listing, assignment, serialization and deploy time for almost no data. Merge adjacent splits only while the
+    // merged range stays within maxMergedSize: bigger row groups keep a range each, as they are worth scanning in
+    // parallel (the BE splits a range again only above connector_max_split_size).
+    private List<FileScanTask> mergeSmallSplitTasks(FileScanTask task, List<FileScanTask> splitTasks, long maxMergedSize) {
+        List<FileScanTask> mergedTasks = new ArrayList<>();
+        long currentOffset = splitTasks.get(0).start();
+        long currentLength = splitTasks.get(0).length();
+        for (FileScanTask splitTask : splitTasks.subList(1, splitTasks.size())) {
+            if (currentOffset + currentLength == splitTask.start() &&
+                    currentLength + splitTask.length() <= maxMergedSize) {
+                currentLength += splitTask.length();
+                continue;
+            }
+            mergedTasks.add(buildCoalescedSplitTask(task, currentOffset, currentLength));
+            currentOffset = splitTask.start();
+            currentLength = splitTask.length();
+        }
+        mergedTasks.add(buildCoalescedSplitTask(task, currentOffset, currentLength));
+        return mergedTasks;
     }
 
     private List<FileScanTask> coalesceSplitTasks(FileScanTask task, List<FileScanTask> splitTasks, long targetSplitSize) {
