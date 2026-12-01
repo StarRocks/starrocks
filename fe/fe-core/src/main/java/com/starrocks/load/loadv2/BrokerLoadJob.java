@@ -774,6 +774,19 @@ public class BrokerLoadJob extends BulkLoadJob {
                 return;
             }
 
+            // A retry clears idToTasks, but cancelling the previous attempt's coordinators does not
+            // stop a loading task that is about to finish, so it can still report here. Its commit
+            // infos belong to the aborted transaction. Counting it would commit the current
+            // transaction before the current attempt's own loading tasks finish, and publish would
+            // then fail with "rowset not found" on every replica.
+            if (!idToTasks.containsKey(attachment.getTaskId())) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", attachment.getTaskId())
+                        .add("txn_id", transactionId)
+                        .add("error_msg", "ignore the loading task of a previous attempt").build());
+                return;
+            }
+
             // update loading status
             finishedTaskIds.add(attachment.getTaskId());
             updateLoadingStatus(attachment);

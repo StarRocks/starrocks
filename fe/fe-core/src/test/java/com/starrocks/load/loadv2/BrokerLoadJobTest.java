@@ -974,6 +974,54 @@ public class BrokerLoadJobTest {
     }
 
     @Test
+    public void testLoadingTaskOnFinishedIgnoresTaskOfPreviousAttempt(
+            @Injectable BrokerLoadingTaskAttachment staleAttachment,
+            @Injectable LoadTask pendingTask,
+            @Injectable LoadTask loadingTask,
+            @Mocked GlobalTransactionMgr globalTransactionMgr) throws StarRocksException {
+        // The retried attempt has finished its pending task (1) and still waits for its loading task (2).
+        // A loading task of the aborted attempt (99) reports afterwards with the old transaction's commit
+        // infos. It must not count toward the retried attempt, or the job commits before task 2 writes.
+        BrokerLoadJob brokerLoadJob = new BrokerLoadJob();
+        Deencapsulation.setField(brokerLoadJob, "state", JobState.LOADING);
+        Map<Long, LoadTask> idToTasks = Maps.newHashMap();
+        idToTasks.put(1L, pendingTask);
+        idToTasks.put(2L, loadingTask);
+        Deencapsulation.setField(brokerLoadJob, "idToTasks", idToTasks);
+        Set<Long> finishedTaskIds = Sets.newHashSet(1L);
+        Deencapsulation.setField(brokerLoadJob, "finishedTaskIds", finishedTaskIds);
+        new Expectations() {
+            {
+                staleAttachment.getTaskId();
+                minTimes = 0;
+                result = 99L;
+                staleAttachment.getCounter(BrokerLoadJob.DPP_NORMAL_ALL);
+                minTimes = 0;
+                result = 10;
+                staleAttachment.getCommitInfoList();
+                minTimes = 0;
+                result = Lists.newArrayList(new TabletCommitInfo(10L, 20L));
+            }
+        };
+
+        brokerLoadJob.onTaskFinished(staleAttachment);
+
+        Assertions.assertEquals(Sets.newHashSet(1L), finishedTaskIds);
+        List<TabletCommitInfo> commitInfos = Deencapsulation.getField(brokerLoadJob, "commitInfos");
+        Assertions.assertTrue(commitInfos.isEmpty());
+        EtlStatus loadingStatus = Deencapsulation.getField(brokerLoadJob, "loadingStatus");
+        Assertions.assertNull(loadingStatus.getCounters().get(BrokerLoadJob.DPP_NORMAL_ALL));
+        Assertions.assertEquals(JobState.LOADING, Deencapsulation.getField(brokerLoadJob, "state"));
+        new Verifications() {
+            {
+                globalTransactionMgr.commitTransaction(anyLong, anyLong, (List<TabletCommitInfo>) any,
+                        (List<TabletFailInfo>) any, (TxnCommitAttachment) any);
+                times = 0;
+            }
+        };
+    }
+
+    @Test
     public void testLoadingTaskOnFinishedWithErrorNum(@Injectable BrokerLoadingTaskAttachment attachment1,
                                                       @Injectable BrokerLoadingTaskAttachment attachment2,
                                                       @Injectable LoadTask loadTask1,
