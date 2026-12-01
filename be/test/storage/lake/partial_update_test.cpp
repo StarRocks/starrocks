@@ -893,7 +893,15 @@ TEST_P(LakePartialUpdateTest, test_column_mode_spills_update_rows) {
         flushes = 0;
         pieces = 0;
         applies = 0;
+        // Every flush after the first writes its block into the container file the first one
+        // opened, at an offset past the earlier blocks, and every record is still read back from
+        // the spill: no segment task falls back to the update files.
+        std::atomic<int> read_fallbacks{0};
+        SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::execute:spill_read_fallback",
+                                              [&](void*) { read_fallbacks++; });
         run_update(9);
+        SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::execute:spill_read_fallback");
+        EXPECT_EQ(0, read_fallbacks.load());
         EXPECT_EQ(kChunkSize * kSourceSegments + 1, flushes.load());
         EXPECT_EQ(kChunkSize * kSourceSegments, pieces.load());
         EXPECT_EQ(kSourceSegments * kSourceSegments, applies.load());

@@ -518,7 +518,7 @@ static bool admit_spill_bytes(spill::DirManager* dir_mgr, int64_t bytes, bool re
     const auto written = static_cast<double>(g_pcu_spill_budget.written);
     const auto reserved = static_cast<double>(g_pcu_spill_budget.reserved);
     *budget = (room + written) / 2 - written - reserved;
-    if (static_cast<double>(bytes) > *budget) {
+    if (*budget <= 0 || static_cast<double>(bytes) > *budget) {
         return false;
     }
     if (reserve) {
@@ -570,6 +570,7 @@ void ColumnModePartialUpdateHandler::_release_spill() {
     _spill.index_bytes = 0;
     _spill.num_records = 0;
     _spill.ready = false;
+    _spill.refused_by_estimate = false;
     _spill.key.clear();
 }
 
@@ -634,6 +635,7 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
         TEST_SYNC_POINT_CALLBACK("ColumnModePartialUpdateHandler::_spill_update_rows:estimate", &estimate);
         double budget = 0;
         if (!admit_spill_bytes(dir_mgr, static_cast<int64_t>(std::min(estimate, 9e18)), false, &budget)) {
+            _spill.refused_by_estimate = true;
             return Status::CapacityLimitExceed(
                     fmt::format("column-mode partial update: about {} bytes to spill, {} bytes of the local spill "
                                 "directories left for it",
@@ -670,15 +672,15 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
         int64_t bytes = 0;
         // The part of `bytes` that stands for the rows (chunk and rowids).
         int64_t row_bytes = 0;
-        // The chunk's share of `row_bytes`, and the row count at which it is measured again in
-        // full (see where the rows are appended).
+        // The chunk's share of `row_bytes`, and the part of it that stands for what the values point
+        // to where the chunk is not asked for all of its memory (see where the rows are appended).
         int64_t chunk_bytes = 0;
         int64_t ref_bytes = 0;
     };
     std::map<uint32_t, Buffer> buffers;
-    // The rows are charged for the memory the columns hold, capacity included, where that is cheap
-    // to ask. Otherwise for the bytes appended: asking a JSON, BITMAP or HLL column walks every
-    // buffered value, quadratic over a flush interval.
+    // The rows are charged for the memory the columns hold, capacity included. Where asking for all
+    // of it walks every buffered value (a JSON, BITMAP, HLL or nested column), quadratic over a
+    // flush interval, the capacity of the containers is asked and only the appended rows are walked.
     const bool cheap_memory_usage = has_cheap_memory_usage(partial_schema);
     int64_t buffered_bytes = 0;
     DeferOp release_buffered([&]() { _tracker->release(buffered_bytes); });
@@ -729,8 +731,8 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
     };
     auto flush = [&]() -> Status {
         // The payload grows while the buffers it is made from are dropped one by one, but its
-        // reservation is made up front, so buffers and payload together are charged for up to two
-        // buffer limits. The reservation adds room for the length headers the serde writes per
+        // reservation is made up front, so buffers and payload together are charged for about twice
+        // what is buffered. The reservation adds room for the length headers the serde writes per
         // column and record. The payload is charged at its capacity, also when it outgrows the
         // reservation (object columns serialize to a size unrelated to their memory usage).
         std::string payload;
@@ -1031,11 +1033,18 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
         DeferOp release_chunk([&]() { _tracker->release(chunk_bytes); });
         uint32_t base = 0;
         size_t pos = 0;
+        // One segment's rows of one batch, reused for every segment and batch of the file: at most
+        // a batch of rows each, charged at capacity while they live.
         std::vector<uint32_t> indexes;
         std::vector<uint32_t> src_rowids;
+        int64_t group_bytes = 0;
+        DeferOp release_group([&]() { _tracker->release(group_bytes); });
         while (pos < entries.size()) {
             chunk->reset();
-            auto st = iter->get_next(chunk.get());
+            Status st;
+            TRY_CATCH_ALLOC_SCOPE_START()
+            st = iter->get_next(chunk.get());
+            TRY_CATCH_ALLOC_SCOPE_END()
             if (st.is_end_of_file()) {
                 break;
             } else if (!st.ok()) {
@@ -1079,6 +1088,13 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
                         src_rowids.push_back(entries[i].src_rowid);
                     }
                     TRY_CATCH_ALLOC_SCOPE_END()
+                    if (const int64_t grown =
+                                static_cast<int64_t>((indexes.capacity() + src_rowids.capacity()) * sizeof(uint32_t)) -
+                                group_bytes;
+                        grown > 0) {
+                        _tracker->consume(grown);
+                        group_bytes += grown;
+                    }
                     for (size_t done = 0; done < indexes.size();) {
                         size_t count = indexes.size() - done;
                         if (may_pass_limit) {
@@ -1158,7 +1174,7 @@ Status ColumnModePartialUpdateHandler::_spill_update_rows(
                             bytes += static_cast<int64_t>((buffer.runs.capacity() - old_capacity) * sizeof(SpillRun));
                         }
                         buffer.runs.back().num_rows += static_cast<uint32_t>(count);
-                        // A full measurement can come out below the running estimate.
+                        // The charge follows what the columns report, down as well as up.
                         if (bytes >= 0) {
                             _tracker->consume(bytes);
                         } else {
@@ -1225,6 +1241,9 @@ Status ColumnModePartialUpdateHandler::_update_source_chunk_from_spill(uint32_t 
     int64_t source_rowids_bytes = 0;
     DeferOp release_source_rowids([&]() { _tracker->release(source_rowids_bytes); });
     int64_t upt_bytes = 0;
+    // The part of `upt_bytes` that stands for what the collected values point to, where the chunk
+    // is not asked for all of its memory at every append (see where the rows are collected).
+    int64_t upt_ref_bytes = 0;
     DeferOp release_upt([&]() { _tracker->release(upt_bytes); });
     const bool cheap_memory_usage = has_cheap_memory_usage(partial_schema);
     uint32_t pending_upt_id = 0;
@@ -1237,6 +1256,7 @@ Status ColumnModePartialUpdateHandler::_update_source_chunk_from_spill(uint32_t 
             source_rowids.clear();
             _tracker->release(upt_bytes);
             upt_bytes = 0;
+            upt_ref_bytes = 0;
         });
         if (source_rowids.empty()) {
             return Status::OK();
@@ -1271,14 +1291,6 @@ Status ColumnModePartialUpdateHandler::_update_source_chunk_from_spill(uint32_t 
         if (sorted_source_rowids.empty()) {
             return Status::OK();
         }
-        if (!cheap_memory_usage) {
-            // Collected by appended bytes (see below); settle at the capacity once per update file.
-            const int64_t now = static_cast<int64_t>(upt_chunk->memory_usage());
-            if (now > upt_bytes) {
-                _tracker->consume(now - upt_bytes);
-                upt_bytes = now;
-            }
-        }
         ChunkUniquePtr tmp_chunk;
         TRY_CATCH_BAD_ALLOC({
             tmp_chunk = ChunkFactory::new_chunk(partial_schema, unsorted_upt_rowids.size());
@@ -1292,6 +1304,7 @@ Status ColumnModePartialUpdateHandler::_update_source_chunk_from_spill(uint32_t 
         upt_chunk.reset();
         _tracker->release(upt_bytes);
         upt_bytes = 0;
+        upt_ref_bytes = 0;
         TRACE_COUNTER_INCREMENT("pcu_spill_apply_cnt", 1);
         TEST_SYNC_POINT_CALLBACK("ColumnModePartialUpdateHandler::_update_source_chunk_from_spill:apply",
                                  &pending_upt_id);
@@ -1427,12 +1440,17 @@ Status ColumnModePartialUpdateHandler::_update_source_chunk_from_spill(uint32_t 
             TRY_CATCH_BAD_ALLOC(upt_chunk->append_selective(*rec_chunk, selected.data(), 0, selected.size()));
             RETURN_IF_ERROR(ChunkHelper::reject_if_over_capacity(*upt_chunk, "column mode partial update spill rows",
                                                                  _rowset_ptr->tablet_id(), _txn_id));
-            // Capacity included where that is cheap to ask, as for the buffers of the write side.
-            const int64_t grown =
-                    (cheap_memory_usage
-                             ? static_cast<int64_t>(upt_chunk->memory_usage())
-                             : upt_bytes + static_cast<int64_t>(upt_chunk->bytes_usage(from, selected.size()))) -
-                    upt_bytes;
+            // Charged by capacity, as the buffers of the write side are: where asking for all of
+            // it walks every value (object and nested columns), only the rows just appended are
+            // walked for what their values point to, on top of the capacity of the containers.
+            int64_t collected = 0;
+            if (cheap_memory_usage) {
+                collected = static_cast<int64_t>(upt_chunk->memory_usage());
+            } else {
+                upt_ref_bytes += static_cast<int64_t>(upt_chunk->reference_memory_usage(from, selected.size()));
+                collected = static_cast<int64_t>(upt_chunk->container_memory_usage()) + upt_ref_bytes;
+            }
+            const int64_t grown = collected - upt_bytes;
             _tracker->consume(grown);
             upt_bytes += grown;
         }
@@ -1608,9 +1626,10 @@ Status ColumnModePartialUpdateHandler::execute(const RowsetUpdateStateParams& pa
     // The inner segment loop is parallelized: each (column_batch, rssid) combination is independent
     // since they read different source segments and write to different .col files (UUID-based names).
     // Set when a column batch could not be spilled or a segment task could not apply from the spill.
-    // Most causes (no room, a disk that cannot be written or read, memory) hold for the later column
-    // batches of this publish too, which would read the update files, fail and read them again. So
-    // the later batches go straight to the re-read. A cause that belongs to one batch only (a column
+    // Most causes (no room found while writing, a disk that cannot be written or read, memory) hold
+    // for the later column batches of this publish too, which would read the update files, fail and
+    // read them again. So the later batches go straight to the re-read. A batch turned away on its
+    // size estimate is not such a cause: it read nothing. A cause that belongs to one batch only (a column
     // type the spill cannot serialize) costs the later batches the spill as well: slower, not wrong.
     std::atomic<bool> spill_failed{false};
     for (uint32_t col_index = 0; col_index < update_column_ids.size(); col_index += BATCH_HANDLE_COLUMN_CNT) {
@@ -1664,9 +1683,14 @@ Status ColumnModePartialUpdateHandler::execute(const RowsetUpdateStateParams& pa
                              << "segment, tablet: " << params.tablet->id() << ", txn: " << _txn_id << ": " << st;
                 TRACE_COUNTER_INCREMENT("pcu_spill_fallback_cnt", 1);
                 TEST_SYNC_POINT("ColumnModePartialUpdateHandler::execute:spill_fallback");
+                // A batch turned away on its size estimate read nothing, and the estimate is per
+                // batch (its share of the columns), so the next batch asks again.
+                const bool keep_trying = _spill.refused_by_estimate;
                 _release_spill();
                 spill_update_rows = false;
-                spill_failed.store(true);
+                if (!keep_trying) {
+                    spill_failed.store(true);
+                }
             } else if (!st.ok()) {
                 _release_spill();
                 return st;

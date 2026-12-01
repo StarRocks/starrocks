@@ -71,7 +71,8 @@ private:
     // The pass buffers rows up to lake_pk_column_mode_spill_buffer_bytes (kept between 1 MB and
     // 1 GB) and flushes them as soon as they pass it, in the middle of a batch read from an update
     // file too, and before a row that does not fit is added, so the buffers pass the limit by a
-    // single row larger than it and by the capacity their columns add when they grow. It
+    // single row larger than it, by the fixed cost of a new buffer and by the capacity their columns
+    // add when they grow. It
     // also holds the batch being read from the update file (all its rows, the ones not routed too),
     // the serialized copy of the buffer being flushed, which for object columns can be larger than
     // the buffer, and the routing entries of the update file being read (12 bytes per routed row).
@@ -162,6 +163,8 @@ private:
         // What `records` is charged to the update memory tracker for.
         int64_t index_bytes = 0;
         bool ready = false;
+        // Set when the last partition pass gave up on its size estimate, before reading anything.
+        bool refused_by_estimate = false;
         // Set when transparent data encryption is on, since the blocks would hold plain table data.
         std::string key;
     };
