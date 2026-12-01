@@ -712,32 +712,12 @@ public class IcebergApiConverter {
         tIcebergSchemaField.setField_id(nestedField.fieldId());
         tIcebergSchemaField.setName(nestedField.name());
         tIcebergSchemaField.setIs_optional(nestedField.isOptional());
-<<<<<<< HEAD
-=======
-        String initialDefault = toReadInitialDefaultValueString(nestedField);
-        if (initialDefault != null) {
-            tIcebergSchemaField.setInitial_default(initialDefault);
-        }
         if (nestedField.type().typeId() == org.apache.iceberg.types.Type.TypeID.TIMESTAMP) {
             Types.TimestampType timestampType = (Types.TimestampType) nestedField.type();
             if (timestampType.shouldAdjustToUTC()) {
                 tIcebergSchemaField.setIs_adjusted_to_utc(true);
             }
         }
-        // Preserve external semantics independently of SQL type conversion.
-        // Do not infer these parameters from WKB or map these fields to VARBINARY.
-        if (nestedField.type().typeId() == org.apache.iceberg.types.Type.TypeID.GEOGRAPHY) {
-            Types.GeographyType geography = (Types.GeographyType) nestedField.type();
-            tIcebergSchemaField.setGeo_metadata(new TIcebergGeoMetadata()
-                    .setKind(TIcebergGeoKind.GEOGRAPHY).setCrs(geography.crs() == null ? "OGC:CRS84" : geography.crs())
-                    .setEdge_algorithm(geography.algorithm() == null ? "SPHERICAL" : geography.algorithm().name()));
-        } else if (nestedField.type().typeId() == org.apache.iceberg.types.Type.TypeID.GEOMETRY) {
-            Types.GeometryType geometry = (Types.GeometryType) nestedField.type();
-            tIcebergSchemaField.setGeo_metadata(new TIcebergGeoMetadata()
-                    .setKind(TIcebergGeoKind.GEOMETRY).setCrs(geometry.crs() == null ? "OGC:CRS84" : geometry.crs())
-                    .setEdge_algorithm("PLANAR"));
-        }
->>>>>>> 46a2a92 ([BugFix] Encode Iceberg timestamptz columns and partition transforms in UTC on write (#84700))
         if (nestedField.type().isNestedType()) {
             List<TIcebergSchemaField> children = new ArrayList<>(nestedField.type().asNestedType().fields().size());
             for (Types.NestedField child : nestedField.type().asNestedType().fields()) {
