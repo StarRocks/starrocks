@@ -32,6 +32,7 @@
 #include "gutil/casts.h"
 #include "types/date_value.h"
 #include "util/defer_op.h"
+#include "util/tz_offset_cache.h"
 #include "utils.h"
 
 namespace starrocks::parquet {
@@ -358,23 +359,43 @@ Status LevelBuilder::_write_datetime_column_chunk(const LevelBuilderContext& ctx
     auto values = new cpp_type[col->size()];
     DeferOp defer([&] { delete[] values; });
 
-    for (size_t i = 0; i < col->size(); i++) {
-        auto offset = timestamp::get_timezone_offset_by_timestamp(data_col[i]._timestamp, _ctz);
-
-        auto timestamp = use_int96_timestamp_encoding ? timestamp::sub<TimeUnit::SECOND>(data_col[i]._timestamp, offset)
-                                                      : data_col[i]._timestamp;
-
-        if constexpr (use_int96_timestamp_encoding) {
+    if constexpr (use_int96_timestamp_encoding) {
+        for (size_t i = 0; i < col->size(); i++) {
+            auto offset = timestamp::get_timezone_offset_by_timestamp(data_col[i]._timestamp, _ctz);
+            auto timestamp = timestamp::sub<TimeUnit::SECOND>(data_col[i]._timestamp, offset);
             auto date = reinterpret_cast<int32_t*>(values[i].value + 2);
             auto nanosecond = reinterpret_cast<int64_t*>(values[i].value);
             *date = timestamp::to_julian(timestamp);
             *nanosecond = timestamp::to_time(timestamp) * 1000;
+        }
+    } else {
+        const auto& logical_type = node->logical_type();
+        const bool convert_int64_to_utc =
+                logical_type != nullptr && logical_type->is_timestamp() &&
+                std::static_pointer_cast<const ::parquet::TimestampLogicalType>(logical_type)->is_adjusted_to_utc() &&
+                (_ctz != cctz::utc_time_zone());
+        if (convert_int64_to_utc) {
+            TzOffsetCache offset_cache;
+            for (size_t i = 0; i < col->size(); i++) {
+                if (null_col != nullptr && null_col[i]) {
+                    values[i] = 0;
+                    continue;
+                }
+                int year, month, day, hour, minute, second, usec;
+                data_col[i].to_timestamp(&year, &month, &day, &hour, &minute, &second, &usec);
+                int64_t unix_second = offset_cache.unix_for_civil(data_col[i].to_unix_second(), year, month, day, hour,
+                                                                  minute, second, _ctz);
+                values[i] = unix_second * USECS_PER_SEC + usec;
+            }
         } else {
-            int64_t value = timestamp::to_julian(timestamp);
-            value *= USECS_PER_DAY;
-            value += timestamp::to_time(timestamp);
-            value -= timestamp::UNIX_EPOCH_SECONDS * USECS_PER_SEC;
-            values[i] = value;
+            for (size_t i = 0; i < col->size(); i++) {
+                Timestamp timestamp = data_col[i]._timestamp;
+                int64_t value = timestamp::to_julian(timestamp);
+                value *= USECS_PER_DAY;
+                value += timestamp::to_time(timestamp);
+                value -= timestamp::UNIX_EPOCH_SECONDS * USECS_PER_SEC;
+                values[i] = value;
+            }
         }
     }
 
