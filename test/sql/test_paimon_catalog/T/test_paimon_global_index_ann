@@ -7,139 +7,40 @@ create external catalog paimon_ann_${uuid0}
 properties (
 "type" = "paimon",
 "paimon.catalog.type" = "filesystem",
-"paimon.catalog.warehouse" = "${paimon_ann_warehouse}",
+"paimon.catalog.warehouse" = "oss://${oss_bucket}/ci_catalog_test_data/paimon/",
 "aws.s3.access_key" = "${oss_ak}",
 "aws.s3.secret_key" = "${oss_sk}",
 "aws.s3.endpoint" = "${oss_endpoint}"
 );
--- result:
--- !result
 set paimon_force_jni_reader = false;
--- result:
--- !result
 set paimon_reader_mode = 'auto';
--- result:
--- !result
 set paimon_global_index_mode = 'off';
--- result:
--- !result
 [ORDER]select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5;
--- result:
-300	0
-299	0
-298	0
-297	0
-302	0
--- !result
 set paimon_global_index_mode = 'distributed';
--- result:
--- !result
 [ORDER]select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5;
--- result:
-300	0
-299	0
-298	0
-297	0
-302	0
--- !result
 function: assert_paimon_global_index_trace("select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5", ["PaimonGlobalIndex.Mode: distributed", "PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback", "PLAN NOT AVAILABLE"])
--- result:
-None
--- !result
 function: assert_paimon_readers("select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5", "ann_bruteforce_v1", "native", "INDEXED_SPLIT")
--- result:
-None
--- !result
 [ORDER]select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 3 offset 2;
--- result:
-298	0
-297	0
-302	0
--- !result
 function: assert_paimon_global_index_trace("select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 3 offset 2", ["PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
--- result:
-None
--- !result
 [ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([255.8,3.9,2.9,1] AS ARRAY<FLOAT>)) limit 3;
--- result:
-256
-255
-257
--- !result
 function: assert_paimon_global_index_trace("select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([255.8,3.9,2.9,1] AS ARRAY<FLOAT>)) limit 3", ["PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
--- result:
-None
--- !result
 [ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_diskann_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 1;
--- result:
-300
--- !result
 function: assert_paimon_global_index_trace("select id from paimon_ann_${uuid0}.paimon_test.ann_diskann_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 1", ["PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
--- result:
-None
--- !result
 set paimon_global_index_mode = 'auto';
--- result:
--- !result
 [ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 1;
--- result:
-300
--- !result
 function: assert_paimon_global_index_trace("select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 1", ["PaimonGlobalIndex.Mode: auto", "PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
--- result:
-None
--- !result
 set paimon_global_index_mode = 'off';
--- result:
--- !result
 [ORDER]select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 where filter_key = 1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5;
--- result:
-284	1
-316	1
-320	1
-280	1
-276	1
--- !result
 set paimon_global_index_mode = 'distributed';
--- result:
--- !result
 [ORDER]select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 where filter_key = 1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5;
--- result:
-284	1
-316	1
-320	1
-280	1
-276	1
--- !result
 function: assert_paimon_global_index_trace("select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 where filter_key = 1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5", ["PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
--- result:
-None
--- !result
 [ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 where filter_key = 99 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5;
--- result:
--- !result
 function: assert_paimon_global_index_trace("select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 where filter_key = 99 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5", ["PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
--- result:
-None
--- !result
 set paimon_global_index_mode = 'off';
--- result:
--- !result
 [ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([cos(0.0),cos(0.0),cos(0.0),cos(0.0)] AS ARRAY<FLOAT>)) limit 1;
--- result:
-1
--- !result
 set paimon_global_index_mode = 'distributed';
--- result:
--- !result
 [ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([cos(0.0),cos(0.0),cos(0.0),cos(0.0)] AS ARRAY<FLOAT>)) limit 1;
--- result:
-1
--- !result
 function: assert_paimon_global_index_trace("select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([cos(0.0),cos(0.0),cos(0.0),cos(0.0)] AS ARRAY<FLOAT>)) limit 1", ["PaimonGlobalIndex.Mode: distributed"], ["PaimonGlobalIndex.ANN: applied", "PaimonGlobalIndex.Fallback", "PLAN NOT AVAILABLE"])
--- result:
-None
--- !result
 CLEANUP {
   set paimon_force_jni_reader = '${saved_paimon_force_jni_reader}';
   set paimon_reader_mode = '${saved_paimon_reader_mode}';
