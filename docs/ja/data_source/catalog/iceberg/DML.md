@@ -21,19 +21,12 @@ Icebergテーブルにデータを挿入します。この機能はv3.1以降で
 
 StarRocksの内部テーブルと同様に、Icebergテーブルに対して [INSERT](../../../administration/user_privs/authorization/privilege_item.md#table) 権限を持っている場合、 [INSERT](../../../sql-reference/sql-statements/loading_unloading/INSERT.md) ステートメントを使用して、StarRocksテーブルのデータをそのIcebergテーブルにシンクできます（現在、Parquet形式のIcebergテーブルのみがサポートされています）。
 
-<<<<<<< HEAD
-=======
-Parquet データファイルでは、StarRocks は Iceberg テーブルプロパティ `write.parquet.page-size-bytes`、`write.parquet.dict-size-bytes`、`write.parquet.row-group-size-bytes` を適用します。各値は 0 より大きく 2,147,483,647 バイト以下の整数である必要があり、無効な値の場合は書き込みが失敗します。プロパティを設定しない場合、ライターのデフォルト値（データページと辞書ページはそれぞれ 1 MiB、行グループは 128 MiB）が使用されます。これらのプロパティは位置削除ファイルには適用されません。
-
-Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.compression-level` に整数を指定して、選択した圧縮コーデックのレベルを制御できます。指定できる範囲は ZSTD が -131072～22、GZIP が -1～9、Brotli が 0～11 です。その他のコーデックではレベルを明示的に指定できません。無効な値の場合は書き込みが失敗します。このプロパティを設定しない場合、Parquet ライターは選択したコーデックのデフォルトレベルを使用します。このレベルは位置削除ファイルには適用されません。
-
 :::caution
 
 StarRocks はセッションタイムゾーンに基づいて、Iceberg の `timestamptz`（`TIMESTAMP WITH TIME ZONE`）列およびパーティション変換を UTC にエンコードして書き込みます。StarRocks は `timestamptz` をオフセットなしの `DATETIME` として表現するため、夏時間（DST）終了の重複時間帯で同じローカル時刻に対応する異なる UTC インスタント（例: `America/New_York` の `2026-11-01 05:30Z` と `06:30Z`）は `INSERT ... SELECT` 時に同一のローカル `DATETIME` として実体化され、早い方の時刻として書き込まれます。DST 終了をまたいで厳密に元の時刻を保持する必要がある場合は `time_zone = 'UTC'` を設定してください。この動作を含むバージョンへローリングアップグレードする際は、FE ノードより先に BE ノードをアップグレードしてください。そうでない場合、アップグレード後の FE が古い BE に `__iceberg_transform_timestamptz_identity` を送信し、`timestamptz` でパーティション分割された Iceberg テーブルへの書き込みが失敗します。以前のバージョン向けの回避策として書き込みクエリで `CONVERT_TZ(..., 'UTC')` を手動で適用している場合は、二重のタイムゾーン変換を防ぐためアップグレード後にその回避策を削除してください。
 
 :::
 
->>>>>>> 46a2a92 ([BugFix] Encode Iceberg timestamptz columns and partition transforms in UTC on write (#84700))
 ### 構文
 
 ```SQL

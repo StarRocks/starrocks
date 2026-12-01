@@ -18,18 +18,10 @@
 #include <gtest/gtest.h>
 
 #include <future>
+#include <optional>
 #include <thread>
 
-<<<<<<< HEAD
-=======
-#include "base/testutil/assert.h"
 #include "column/column_viewer.h"
-#include "common/config_exec_fwd.h"
-#include "connector/iceberg/iceberg_row_delta_sink.h"
-#include "connector_primitive/sink_memory_manager.h"
-#include "exec/data_sinks/iceberg_table_sink_pipeline_builder.h"
-#include "exec/exec_env.h"
->>>>>>> 46a2a92 ([BugFix] Encode Iceberg timestamptz columns and partition transforms in UTC on write (#84700))
 #include "exec/pipeline/empty_set_operator.h"
 #include "exec/pipeline/fragment_context.h"
 #include "runtime/descriptor_helper.h"
@@ -735,8 +727,6 @@ TEST_F(IcebergTableSinkTest, row_lineage_field_ids_ignore_non_written_hidden_col
     EXPECT_EQ(sink_ctx->parquet_field_ids[2].field_id, 2147483539);
 }
 
-<<<<<<< HEAD
-=======
 namespace {
 // Build a SLOT_REF TExpr referring to slot_id in tuple 0. Most row-delta context
 // tests only inspect node_type and slot_ref, but tests that initialize the
@@ -755,545 +745,6 @@ TExpr make_slot_ref_expr(int slot_id, std::optional<TypeDescriptor> type = std::
     return expr;
 }
 } // namespace
-
-TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update) {
-    // Tuple layout for a pure UPDATE row-delta write: [_file, _pos, c1].
-    TDescriptorTableBuilder table_desc_builder;
-    TSlotDescriptorBuilder slot_desc_builder;
-    auto file_slot = slot_desc_builder.type(LogicalType::TYPE_VARCHAR)
-                             .column_name("_file")
-                             .column_pos(0)
-                             .nullable(false)
-                             .build();
-    auto pos_slot =
-            slot_desc_builder.type(LogicalType::TYPE_BIGINT).column_name("_pos").column_pos(1).nullable(false).build();
-    auto c1_slot = slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c1").column_pos(2).nullable(true).build();
-    TTupleDescriptorBuilder tuple_desc_builder;
-    tuple_desc_builder.add_slot(file_slot);
-    tuple_desc_builder.add_slot(pos_slot);
-    tuple_desc_builder.add_slot(c1_slot);
-    tuple_desc_builder.build(&table_desc_builder);
-    DescriptorTbl* tbl = nullptr;
-    EXPECT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
-                                    config::vector_chunk_size));
-    _runtime_state->set_desc_tbl(tbl);
-
-    TIcebergTable t_iceberg_table;
-    TColumn t_column;
-    t_column.__set_column_name("c1");
-    t_iceberg_table.__set_columns({t_column});
-
-    TIcebergSchemaField c1_field;
-    c1_field.__set_field_id(1);
-    c1_field.__set_name("c1");
-    TIcebergSchema iceberg_schema;
-    iceberg_schema.__set_fields({c1_field});
-    t_iceberg_table.__set_iceberg_schema(iceberg_schema);
-
-    TTableDescriptor tdesc;
-    tdesc.__set_icebergTable(t_iceberg_table);
-    IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
-    tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
-    tbl->_tbl_desc_map[0] = ice_table_desc;
-
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
-
-    TDataSink data_sink;
-    data_sink.__set_type(TDataSinkType::ICEBERG_ROW_DELTA_SINK);
-    TIcebergTableSink iceberg_table_sink;
-    iceberg_table_sink.__set_location("/path/to/table");
-    iceberg_table_sink.__set_data_location("/path/to/table/data");
-    iceberg_table_sink.__set_tuple_id(0);
-    iceberg_table_sink.__set_write_mode(TIcebergWriteMode::ROW_DELTA_UPDATE);
-    iceberg_table_sink.__set_parquet_page_size_bytes(65536);
-    iceberg_table_sink.__set_parquet_dict_size_bytes(131072);
-    iceberg_table_sink.__set_parquet_row_group_size_bytes(1048576);
-    iceberg_table_sink.__set_parquet_compression_level(9);
-    iceberg_table_sink.__set_parquet_data_page_version("v2");
-    data_sink.__set_iceberg_table_sink(iceberg_table_sink);
-
-    std::vector<TExpr> exprs = {make_slot_ref_expr(0), make_slot_ref_expr(1), make_slot_ref_expr(2)};
-
-    IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(10, 10)};
-
-    EXPECT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
-
-    pipeline::Pipeline* pl = const_cast<pipeline::Pipeline*>(context->last_pipeline());
-    pipeline::OperatorFactory* op_factory = pl->sink_operator_factory();
-    auto connector_sink_factory = dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(op_factory);
-    ASSERT_NE(connector_sink_factory, nullptr);
-
-    auto* row_delta_provider = get_iceberg_row_delta_sink_provider(connector_sink_factory);
-    ASSERT_NE(row_delta_provider, nullptr);
-    auto* row_delta_ctx = row_delta_provider->_ctx.get();
-    ASSERT_NE(row_delta_ctx, nullptr);
-    EXPECT_EQ(row_delta_ctx->op_code_index, -1);
-
-    EXPECT_EQ(row_delta_ctx->delete_sink_ctx->output_exprs.size(), 3);
-    EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.size(), 3);
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->column_evaluators.size(), 1);
-    ASSERT_NE(row_delta_ctx->data_sink_ctx->override_tuple_desc, nullptr);
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->override_tuple_desc->slots().size(), 1);
-    ASSERT_EQ(row_delta_ctx->data_sink_ctx->column_names.size(), 1);
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->column_names[0], "c1");
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->parquet_field_ids[0].field_id, 1);
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.page-size-bytes"), "65536");
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.dict-size-bytes"), "131072");
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.row-group-size-bytes"), "1048576");
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.compression-level"), "9");
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->options.at("write.parquet.page-version"), "v2");
-}
-
-// UpdatePlanner derives row-delta data slot nullability from the feeding output expression,
-// so it can be the exact opposite of the target column's Iceberg nullability. Slots are set
-// to that inverted state here to pin that the sink follows the schema, not the slot.
-TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update_nullable_follows_schema_not_slot) {
-    // Tuple layout for a pure UPDATE row-delta write: [_file, _pos, a, b].
-    TDescriptorTableBuilder table_desc_builder;
-    TSlotDescriptorBuilder slot_desc_builder;
-    auto file_slot = slot_desc_builder.type(LogicalType::TYPE_VARCHAR)
-                             .column_name("_file")
-                             .column_pos(0)
-                             .nullable(false)
-                             .build();
-    auto pos_slot =
-            slot_desc_builder.type(LogicalType::TYPE_BIGINT).column_name("_pos").column_pos(1).nullable(false).build();
-    // Inverted on purpose: schema says a is nullable and b is NOT NULL, the opposite of these.
-    auto a_slot = slot_desc_builder.type(LogicalType::TYPE_INT).column_name("a").column_pos(2).nullable(false).build();
-    auto b_slot =
-            slot_desc_builder.type(LogicalType::TYPE_VARCHAR).column_name("b").column_pos(3).nullable(true).build();
-    TTupleDescriptorBuilder tuple_desc_builder;
-    tuple_desc_builder.add_slot(file_slot);
-    tuple_desc_builder.add_slot(pos_slot);
-    tuple_desc_builder.add_slot(a_slot);
-    tuple_desc_builder.add_slot(b_slot);
-    tuple_desc_builder.build(&table_desc_builder);
-    DescriptorTbl* tbl = nullptr;
-    EXPECT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
-                                    config::vector_chunk_size));
-    _runtime_state->set_desc_tbl(tbl);
-
-    TIcebergTable t_iceberg_table;
-    TColumn col_a, col_b;
-    col_a.__set_column_name("a");
-    col_b.__set_column_name("b");
-    t_iceberg_table.__set_columns({col_a, col_b});
-
-    TIcebergSchemaField a_field, b_field;
-    a_field.__set_field_id(1);
-    a_field.__set_name("a");
-    a_field.__set_is_optional(true); // schema: a is nullable
-    b_field.__set_field_id(2);
-    b_field.__set_name("b");
-    b_field.__set_is_optional(false); // schema: b is NOT NULL
-    TIcebergSchema iceberg_schema;
-    iceberg_schema.__set_fields({a_field, b_field});
-    t_iceberg_table.__set_iceberg_schema(iceberg_schema);
-
-    TTableDescriptor tdesc;
-    tdesc.__set_icebergTable(t_iceberg_table);
-    IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
-    tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
-    tbl->_tbl_desc_map[0] = ice_table_desc;
-
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
-
-    TDataSink data_sink;
-    data_sink.__set_type(TDataSinkType::ICEBERG_ROW_DELTA_SINK);
-    TIcebergTableSink iceberg_table_sink;
-    iceberg_table_sink.__set_location("/path/to/table");
-    iceberg_table_sink.__set_data_location("/path/to/table/data");
-    iceberg_table_sink.__set_tuple_id(0);
-    iceberg_table_sink.__set_write_mode(TIcebergWriteMode::ROW_DELTA_UPDATE);
-    data_sink.__set_iceberg_table_sink(iceberg_table_sink);
-
-    std::vector<TExpr> exprs = {make_slot_ref_expr(0), make_slot_ref_expr(1), make_slot_ref_expr(2),
-                                make_slot_ref_expr(3)};
-    IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(10, 10)};
-
-    EXPECT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
-
-    pipeline::Pipeline* pl = const_cast<pipeline::Pipeline*>(context->last_pipeline());
-    auto connector_sink_factory = dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(pl->sink_operator_factory());
-    ASSERT_NE(connector_sink_factory, nullptr);
-    auto* row_delta_provider = get_iceberg_row_delta_sink_provider(connector_sink_factory);
-    ASSERT_NE(row_delta_provider, nullptr);
-    auto* row_delta_ctx = row_delta_provider->_ctx.get();
-    ASSERT_NE(row_delta_ctx, nullptr);
-
-    ASSERT_EQ(row_delta_ctx->data_sink_ctx->nullable.size(), 2);
-    EXPECT_TRUE(row_delta_ctx->data_sink_ctx->nullable[0]) << "a is nullable per schema despite its non-nullable slot";
-    EXPECT_FALSE(row_delta_ctx->data_sink_ctx->nullable[1]) << "b is NOT NULL per schema despite its nullable slot";
-}
-
-// Regression for BE crash on UPDATE of an Iceberg table with complex-typed columns
-// (StarRocksTest #11370). The data sub-sink builds an override_tuple_desc from the
-// data-column slots. Previously it copied only slot->type().type (the LogicalType
-// enum), producing a childless ARRAY/MAP TypeDescriptor whose to_thrift() dereferenced
-// children[0] on an empty vector -> SIGSEGV in TypeDescriptor::to_thrift(). The fix
-// passes the full slot->type(), so children are preserved here.
-TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta_update_complex_type) {
-    // Tuple layout for a pure UPDATE row-delta write: [_file, _pos, c1 ARRAY<INT>].
-    TDescriptorTableBuilder table_desc_builder;
-    TSlotDescriptorBuilder slot_desc_builder;
-    auto file_slot = slot_desc_builder.type(LogicalType::TYPE_VARCHAR)
-                             .column_name("_file")
-                             .column_pos(0)
-                             .nullable(false)
-                             .build();
-    auto pos_slot =
-            slot_desc_builder.type(LogicalType::TYPE_BIGINT).column_name("_pos").column_pos(1).nullable(false).build();
-    auto array_type = TypeDescriptor::create_array_type(TYPE_INT_DESC);
-    auto c1_slot = slot_desc_builder.type(array_type).column_name("c1").column_pos(2).nullable(true).build();
-    TTupleDescriptorBuilder tuple_desc_builder;
-    tuple_desc_builder.add_slot(file_slot);
-    tuple_desc_builder.add_slot(pos_slot);
-    tuple_desc_builder.add_slot(c1_slot);
-    tuple_desc_builder.build(&table_desc_builder);
-    DescriptorTbl* tbl = nullptr;
-    EXPECT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
-                                    config::vector_chunk_size));
-    _runtime_state->set_desc_tbl(tbl);
-
-    TIcebergTable t_iceberg_table;
-    TColumn t_column;
-    t_column.__set_column_name("c1");
-    t_iceberg_table.__set_columns({t_column});
-
-    TIcebergSchemaField c1_field;
-    c1_field.__set_field_id(1);
-    c1_field.__set_name("c1");
-    TIcebergSchema iceberg_schema;
-    iceberg_schema.__set_fields({c1_field});
-    t_iceberg_table.__set_iceberg_schema(iceberg_schema);
-
-    TTableDescriptor tdesc;
-    tdesc.__set_icebergTable(t_iceberg_table);
-    IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
-    tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
-    tbl->_tbl_desc_map[0] = ice_table_desc;
-
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
-
-    TDataSink data_sink;
-    data_sink.__set_type(TDataSinkType::ICEBERG_ROW_DELTA_SINK);
-    TIcebergTableSink iceberg_table_sink;
-    iceberg_table_sink.__set_location("/path/to/table");
-    iceberg_table_sink.__set_data_location("/path/to/table/data");
-    iceberg_table_sink.__set_tuple_id(0);
-    iceberg_table_sink.__set_write_mode(TIcebergWriteMode::ROW_DELTA_UPDATE);
-    data_sink.__set_iceberg_table_sink(iceberg_table_sink);
-
-    std::vector<TExpr> exprs = {make_slot_ref_expr(0), make_slot_ref_expr(1), make_slot_ref_expr(2)};
-
-    IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(10, 10)};
-
-    // Without the fix this call crashes (SIGSEGV) while building override_tuple_desc.
-    EXPECT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
-
-    pipeline::Pipeline* pl = const_cast<pipeline::Pipeline*>(context->last_pipeline());
-    pipeline::OperatorFactory* op_factory = pl->sink_operator_factory();
-    auto connector_sink_factory = dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(op_factory);
-    ASSERT_NE(connector_sink_factory, nullptr);
-
-    auto* row_delta_provider = get_iceberg_row_delta_sink_provider(connector_sink_factory);
-    ASSERT_NE(row_delta_provider, nullptr);
-    auto* row_delta_ctx = row_delta_provider->_ctx.get();
-    ASSERT_NE(row_delta_ctx, nullptr);
-
-    // The data-only tuple descriptor must preserve the full ARRAY<INT> type, children included.
-    ASSERT_NE(row_delta_ctx->data_sink_ctx->override_tuple_desc, nullptr);
-    ASSERT_EQ(row_delta_ctx->data_sink_ctx->override_tuple_desc->slots().size(), 1);
-    const auto& data_type = row_delta_ctx->data_sink_ctx->override_tuple_desc->slots()[0]->type();
-    EXPECT_EQ(data_type.type, TYPE_ARRAY);
-    ASSERT_EQ(data_type.children.size(), 1);
-    EXPECT_EQ(data_type.children[0].type, TYPE_INT);
-}
-
-// Drives mixed row-delta create_row_delta_sink_context() end-to-end via decompose_to_pipeline,
-// then exercises IcebergRowDeltaSinkProvider::create_sink() on the
-// resulting context. Covers:
-//   - the row-delta dispatch branch in decompose_to_pipeline
-//   - IcebergConnector::create_sink_provider()
-//   - the bulk of create_row_delta_sink_context() (delete sub-context, data
-//     sub-context, override_tuple_desc, op_code_index, and the unpartitioned
-//     branch)
-//   - IcebergRowDeltaSinkProvider::create_sink() success path, which in
-//     turn drives IcebergDeleteSinkProvider and IcebergChunkSinkProvider
-TEST_F(IcebergTableSinkTest, decompose_to_pipeline_row_delta) {
-    // Tuple layout for a MERGE-style row-delta write: [_file, _pos, c1, op_code]
-    TDescriptorTableBuilder table_desc_builder;
-    TSlotDescriptorBuilder slot_desc_builder;
-    auto file_slot = slot_desc_builder.type(LogicalType::TYPE_VARCHAR)
-                             .column_name("_file")
-                             .column_pos(0)
-                             .nullable(false)
-                             .build();
-    auto pos_slot =
-            slot_desc_builder.type(LogicalType::TYPE_BIGINT).column_name("_pos").column_pos(1).nullable(false).build();
-    auto c1_slot = slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c1").column_pos(2).nullable(true).build();
-    auto op_slot = slot_desc_builder.type(LogicalType::TYPE_TINYINT)
-                           .column_name("op_code")
-                           .column_pos(3)
-                           .nullable(false)
-                           .build();
-    TTupleDescriptorBuilder tuple_desc_builder;
-    tuple_desc_builder.add_slot(file_slot);
-    tuple_desc_builder.add_slot(pos_slot);
-    tuple_desc_builder.add_slot(c1_slot);
-    tuple_desc_builder.add_slot(op_slot);
-    tuple_desc_builder.build(&table_desc_builder);
-    DescriptorTbl* tbl = nullptr;
-    EXPECT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
-                                    config::vector_chunk_size));
-    _runtime_state->set_desc_tbl(tbl);
-
-    // Iceberg schema must include the data column ("c1") so
-    // build_top_level_field_id_map() can resolve its parquet_field_id.
-    TIcebergTable t_iceberg_table;
-    TColumn t_column;
-    t_column.__set_column_name("c1");
-    t_iceberg_table.__set_columns({t_column});
-
-    TIcebergSchemaField c1_field;
-    c1_field.__set_field_id(1);
-    c1_field.__set_name("c1");
-    TIcebergSchema iceberg_schema;
-    iceberg_schema.__set_fields({c1_field});
-    t_iceberg_table.__set_iceberg_schema(iceberg_schema);
-
-    TTableDescriptor tdesc;
-    tdesc.__set_icebergTable(t_iceberg_table);
-    IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
-    tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
-    tbl->_tbl_desc_map[0] = ice_table_desc;
-
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
-
-    TDataSink data_sink;
-    data_sink.__set_type(TDataSinkType::ICEBERG_ROW_DELTA_SINK);
-    TIcebergTableSink iceberg_table_sink;
-    iceberg_table_sink.__set_location("/path/to/table");
-    iceberg_table_sink.__set_data_location("/path/to/table/data");
-    iceberg_table_sink.__set_tuple_id(0);
-    iceberg_table_sink.__set_file_format(formats::PARQUET);
-    iceberg_table_sink.__set_write_mode(TIcebergWriteMode::ROW_DELTA_MIXED);
-    iceberg_table_sink.__set_target_max_file_size(128LL * 1024 * 1024);
-    data_sink.__set_iceberg_table_sink(iceberg_table_sink);
-
-    std::vector<TExpr> exprs = {make_slot_ref_expr(0, TYPE_VARCHAR_DESC), make_slot_ref_expr(1, TYPE_BIGINT_DESC),
-                                make_slot_ref_expr(2, TYPE_INT_DESC), make_slot_ref_expr(3, TYPE_TINYINT_DESC)};
-
-    IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(11, 11)};
-
-    EXPECT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
-
-    pipeline::Pipeline* pl = const_cast<pipeline::Pipeline*>(context->last_pipeline());
-    pipeline::OperatorFactory* op_factory = pl->sink_operator_factory();
-    auto connector_sink_factory = dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(op_factory);
-    ASSERT_NE(connector_sink_factory, nullptr);
-
-    auto* row_delta_provider = get_iceberg_row_delta_sink_provider(connector_sink_factory);
-    ASSERT_NE(row_delta_provider, nullptr);
-    auto* row_delta_ctx = row_delta_provider->_ctx.get();
-    ASSERT_NE(row_delta_ctx, nullptr);
-    ASSERT_NE(row_delta_ctx->delete_sink_ctx, nullptr);
-    ASSERT_NE(row_delta_ctx->data_sink_ctx, nullptr);
-    EXPECT_EQ(row_delta_ctx->op_code_index, 3);
-
-    // delete sub-context: tagged "delete", carries the full output_exprs (one
-    // per slot) so IcebergDeleteSinkProvider's strict 1:1 DCHECK holds, and
-    // its column_slot_map covers every non-op_code slot (here _file, _pos, c1).
-    EXPECT_EQ(row_delta_ctx->delete_sink_ctx->writer_tag, "delete");
-    // The composite sink counts loaded rows, so neither sub-sink does.
-    EXPECT_FALSE(row_delta_ctx->delete_sink_ctx->count_loaded_rows);
-    EXPECT_FALSE(row_delta_ctx->data_sink_ctx->count_loaded_rows);
-    EXPECT_EQ(row_delta_ctx->delete_sink_ctx->output_exprs.size(), 4);
-    EXPECT_EQ(row_delta_ctx->delete_sink_ctx->column_slot_map.size(), 3);
-    EXPECT_TRUE(row_delta_ctx->delete_sink_ctx->column_slot_map.count("_file") == 1);
-    EXPECT_TRUE(row_delta_ctx->delete_sink_ctx->column_slot_map.count("_pos") == 1);
-
-    // data sub-context: tagged "data", path resolves to data_location when set,
-    // and override_tuple_desc has only data columns (op_code excluded).
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->writer_tag, "data");
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->path, "/path/to/table/data");
-    ASSERT_NE(row_delta_ctx->data_sink_ctx->override_tuple_desc, nullptr);
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->override_tuple_desc->slots().size(), 1);
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->column_names.size(), 1);
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->column_names[0], "c1");
-    EXPECT_EQ(row_delta_ctx->data_sink_ctx->parquet_field_ids[0].field_id, 1);
-
-    // Now drive IcebergRowDeltaSinkProvider::create_sink() success path.
-    formats::AsyncFlushStreamPoller poller;
-    connector::SinkMemoryManager mgr(nullptr, nullptr);
-    auto sink_or = row_delta_provider->create_sink(/*driver_id=*/0);
-    ASSERT_OK(sink_or.status());
-    auto created_sink = std::move(sink_or).value();
-    ASSERT_NE(created_sink, nullptr);
-    EXPECT_NE(dynamic_cast<connector::IcebergRowDeltaSink*>(created_sink.get()), nullptr);
-    EXPECT_EQ(created_sink->op_mem_mgr(), nullptr);
-    ASSERT_OK(created_sink->init(&poller, nullptr, &mgr));
-    EXPECT_NE(created_sink->op_mem_mgr(), nullptr);
-}
-
-// Tuple too short to be a row-delta layout. With only [_file, _pos]
-// the layout invariant `data_column_count >= 0` fails and the function
-// returns InternalError without touching downstream sub-context setup.
-TEST_F(IcebergTableSinkTest, row_delta_invalid_column_layout) {
-    TDescriptorTableBuilder table_desc_builder;
-    TSlotDescriptorBuilder slot_desc_builder;
-    auto file_slot = slot_desc_builder.type(LogicalType::TYPE_VARCHAR)
-                             .column_name("_file")
-                             .column_pos(0)
-                             .nullable(false)
-                             .build();
-    auto pos_slot =
-            slot_desc_builder.type(LogicalType::TYPE_BIGINT).column_name("_pos").column_pos(1).nullable(false).build();
-    TTupleDescriptorBuilder tuple_desc_builder;
-    tuple_desc_builder.add_slot(file_slot);
-    tuple_desc_builder.add_slot(pos_slot);
-    tuple_desc_builder.build(&table_desc_builder);
-    DescriptorTbl* tbl = nullptr;
-    EXPECT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
-                                    config::vector_chunk_size));
-    _runtime_state->set_desc_tbl(tbl);
-
-    TIcebergTable t_iceberg_table;
-    TIcebergSchema iceberg_schema;
-    t_iceberg_table.__set_iceberg_schema(iceberg_schema);
-    TTableDescriptor tdesc;
-    tdesc.__set_icebergTable(t_iceberg_table);
-    IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
-    tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
-    tbl->_tbl_desc_map[0] = ice_table_desc;
-
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
-
-    TDataSink data_sink;
-    data_sink.__set_type(TDataSinkType::ICEBERG_ROW_DELTA_SINK);
-    TIcebergTableSink iceberg_table_sink;
-    iceberg_table_sink.__set_location("/path/to/table");
-    iceberg_table_sink.__set_tuple_id(0);
-    iceberg_table_sink.__set_write_mode(TIcebergWriteMode::ROW_DELTA_UPDATE);
-    data_sink.__set_iceberg_table_sink(iceberg_table_sink);
-
-    std::vector<TExpr> exprs = {make_slot_ref_expr(0), make_slot_ref_expr(1)};
-
-    IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(12, 12)};
-
-    auto status = decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get());
-    EXPECT_FALSE(status.ok());
-    EXPECT_THAT(std::string(status.message()), testing::HasSubstr("row delta layout has no data columns"));
-}
-
-TEST_F(IcebergTableSinkTest, row_delta_mixed_requires_data_column_before_op_column) {
-    TDescriptorTableBuilder table_desc_builder;
-    TSlotDescriptorBuilder slot_desc_builder;
-    auto file_slot = slot_desc_builder.type(LogicalType::TYPE_VARCHAR)
-                             .column_name("_file")
-                             .column_pos(0)
-                             .nullable(false)
-                             .build();
-    auto pos_slot =
-            slot_desc_builder.type(LogicalType::TYPE_BIGINT).column_name("_pos").column_pos(1).nullable(false).build();
-    auto c1_slot = slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c1").column_pos(2).nullable(true).build();
-    TTupleDescriptorBuilder tuple_desc_builder;
-    tuple_desc_builder.add_slot(file_slot);
-    tuple_desc_builder.add_slot(pos_slot);
-    tuple_desc_builder.add_slot(c1_slot);
-    tuple_desc_builder.build(&table_desc_builder);
-    DescriptorTbl* tbl = nullptr;
-    EXPECT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
-                                    config::vector_chunk_size));
-    _runtime_state->set_desc_tbl(tbl);
-
-    TIcebergTable t_iceberg_table;
-    TIcebergSchema iceberg_schema;
-    t_iceberg_table.__set_iceberg_schema(iceberg_schema);
-    TTableDescriptor tdesc;
-    tdesc.__set_icebergTable(t_iceberg_table);
-    IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
-    tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
-    tbl->_tbl_desc_map[0] = ice_table_desc;
-
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
-
-    TDataSink data_sink;
-    data_sink.__set_type(TDataSinkType::ICEBERG_ROW_DELTA_SINK);
-    TIcebergTableSink iceberg_table_sink;
-    iceberg_table_sink.__set_location("/path/to/table");
-    iceberg_table_sink.__set_tuple_id(0);
-    iceberg_table_sink.__set_write_mode(TIcebergWriteMode::ROW_DELTA_MIXED);
-    data_sink.__set_iceberg_table_sink(iceberg_table_sink);
-
-    std::vector<TExpr> exprs = {make_slot_ref_expr(0), make_slot_ref_expr(1), make_slot_ref_expr(2)};
-
-    IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(13, 13)};
-
-    auto status = decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get());
-    EXPECT_FALSE(status.ok());
-    EXPECT_THAT(std::string(status.message()), testing::HasSubstr("row delta layout has no data columns"));
-}
-
-TEST_F(IcebergTableSinkTest, row_delta_routing_column_must_be_tinyint) {
-    TDescriptorTableBuilder table_desc_builder;
-    TSlotDescriptorBuilder slot_desc_builder;
-    auto file_slot = slot_desc_builder.type(LogicalType::TYPE_VARCHAR)
-                             .column_name("_file")
-                             .column_pos(0)
-                             .nullable(false)
-                             .build();
-    auto pos_slot =
-            slot_desc_builder.type(LogicalType::TYPE_BIGINT).column_name("_pos").column_pos(1).nullable(false).build();
-    auto c1_slot = slot_desc_builder.type(LogicalType::TYPE_INT).column_name("c1").column_pos(2).nullable(true).build();
-    auto op_slot =
-            slot_desc_builder.type(LogicalType::TYPE_INT).column_name("op_code").column_pos(3).nullable(false).build();
-    TTupleDescriptorBuilder tuple_desc_builder;
-    tuple_desc_builder.add_slot(file_slot);
-    tuple_desc_builder.add_slot(pos_slot);
-    tuple_desc_builder.add_slot(c1_slot);
-    tuple_desc_builder.add_slot(op_slot);
-    tuple_desc_builder.build(&table_desc_builder);
-    DescriptorTbl* tbl = nullptr;
-    EXPECT_OK(DescriptorTbl::create(_runtime_state, &_pool, table_desc_builder.desc_tbl(), &tbl,
-                                    config::vector_chunk_size));
-    _runtime_state->set_desc_tbl(tbl);
-
-    TIcebergTable t_iceberg_table;
-    TIcebergSchema iceberg_schema;
-    t_iceberg_table.__set_iceberg_schema(iceberg_schema);
-    TTableDescriptor tdesc;
-    tdesc.__set_icebergTable(t_iceberg_table);
-    IcebergTableDescriptor* ice_table_desc = _pool.add(new IcebergTableDescriptor(tdesc, &_pool));
-    tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
-    tbl->_tbl_desc_map[0] = ice_table_desc;
-
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
-
-    TDataSink data_sink;
-    data_sink.__set_type(TDataSinkType::ICEBERG_ROW_DELTA_SINK);
-    TIcebergTableSink iceberg_table_sink;
-    iceberg_table_sink.__set_location("/path/to/table");
-    iceberg_table_sink.__set_tuple_id(0);
-    iceberg_table_sink.__set_write_mode(TIcebergWriteMode::ROW_DELTA_MIXED);
-    data_sink.__set_iceberg_table_sink(iceberg_table_sink);
-
-    std::vector<TExpr> exprs = {make_slot_ref_expr(0), make_slot_ref_expr(1), make_slot_ref_expr(2),
-                                make_slot_ref_expr(3)};
-
-    IcebergTableSink sink(&_pool, exprs);
-    pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(14, 14)};
-
-    auto status = decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get());
-    EXPECT_FALSE(status.ok());
-    EXPECT_THAT(std::string(status.message()), testing::HasSubstr("row delta op column must be TINYINT"));
-}
 
 TEST_F(IcebergTableSinkTest, static_partition_sink_uses_partition_exprs) {
     TDescriptorTableBuilder table_desc_builder;
@@ -1360,7 +811,7 @@ TEST_F(IcebergTableSinkTest, static_partition_sink_uses_partition_exprs) {
     tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
     tbl->_tbl_desc_map[0] = ice_table_desc;
 
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
+    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1, false);
 
     TDataSink data_sink;
     data_sink.__set_type(TDataSinkType::ICEBERG_TABLE_SINK);
@@ -1375,11 +826,11 @@ TEST_F(IcebergTableSinkTest, static_partition_sink_uses_partition_exprs) {
     IcebergTableSink sink(&_pool, output_exprs);
     pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(15, 15)};
 
-    ASSERT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
+    ASSERT_OK(sink.decompose_to_pipeline(prev_operators, data_sink, context.get()));
 
     pipeline::Pipeline* pl = const_cast<pipeline::Pipeline*>(context->last_pipeline());
     auto* connector_sink_factory = dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(pl->sink_operator_factory());
-    auto* sink_ctx = get_iceberg_chunk_sink_context(connector_sink_factory);
+    auto* sink_ctx = dynamic_cast<connector::IcebergChunkSinkContext*>(connector_sink_factory->_sink_context.get());
     ASSERT_NE(sink_ctx, nullptr);
     ASSERT_EQ(sink_ctx->partition_evaluators.size(), 1);
     ASSERT_OK(sink_ctx->partition_evaluators[0]->init());
@@ -1453,7 +904,7 @@ TEST_F(IcebergTableSinkTest, static_partition_sink_plain_identity_and_cast_const
     tbl->get_tuple_descriptor(0)->set_table_desc(ice_table_desc);
     tbl->_tbl_desc_map[0] = ice_table_desc;
 
-    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1);
+    auto context = std::make_shared<pipeline::PipelineBuilderContext>(_fragment_context.get(), 1, 1, false);
 
     TDataSink data_sink;
     data_sink.__set_type(TDataSinkType::ICEBERG_TABLE_SINK);
@@ -1494,11 +945,11 @@ TEST_F(IcebergTableSinkTest, static_partition_sink_plain_identity_and_cast_const
     IcebergTableSink sink(&_pool, output_exprs);
     pipeline::OpFactories prev_operators{std::make_shared<pipeline::EmptySetOperatorFactory>(16, 16)};
 
-    ASSERT_OK(decompose_iceberg_table_sink_to_pipeline(sink, prev_operators, data_sink, context.get()));
+    ASSERT_OK(sink.decompose_to_pipeline(prev_operators, data_sink, context.get()));
 
     pipeline::Pipeline* pl = const_cast<pipeline::Pipeline*>(context->last_pipeline());
     auto* connector_sink_factory = dynamic_cast<pipeline::ConnectorSinkOperatorFactory*>(pl->sink_operator_factory());
-    auto* sink_ctx = get_iceberg_chunk_sink_context(connector_sink_factory);
+    auto* sink_ctx = dynamic_cast<connector::IcebergChunkSinkContext*>(connector_sink_factory->_sink_context.get());
     ASSERT_NE(sink_ctx, nullptr);
     ASSERT_EQ(sink_ctx->partition_evaluators.size(), 4);
     for (const auto& evaluator : sink_ctx->partition_evaluators) {
@@ -1543,5 +994,4 @@ TEST_F(IcebergTableSinkTest, static_partition_sink_plain_identity_and_cast_const
     EXPECT_EQ(42, cast_int_viewer.value(0));
 }
 
->>>>>>> 46a2a92 ([BugFix] Encode Iceberg timestamptz columns and partition transforms in UTC on write (#84700))
 } // namespace starrocks
