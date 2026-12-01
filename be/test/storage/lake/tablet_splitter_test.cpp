@@ -2326,6 +2326,99 @@ protected:
         return write_tablet(/*varchar_key=*/true, num_segments, rows_per_segment, rows_per_block);
     }
 
+    // A CHAR(4) key, or (CHAR(4), INT) when |composite|, written as the load sink writes it: every
+    // CHAR value padded with NULs to the declared length. A CHAR key cannot be sampled from the
+    // short key index, so splitting this tablet reads data pages. The segment bounds are unpadded,
+    // the form they are decoded to.
+    static TuplePB char_key_tuple_pb(const std::string& c, std::optional<int32_t> k2) {
+        VariantTuple tuple;
+        tuple.append(DatumVariant(get_type_info(LogicalType::TYPE_CHAR), Datum(Slice(c))));
+        if (k2.has_value()) {
+            tuple.append(DatumVariant(get_type_info(LogicalType::TYPE_INT), Datum(*k2)));
+        }
+        TuplePB tuple_pb;
+        tuple.to_proto(&tuple_pb);
+        return tuple_pb;
+    }
+
+    std::shared_ptr<TabletMetadataPB> write_char_key_tablet(const std::vector<std::pair<std::string, int32_t>>& rows,
+                                                            bool composite) {
+        TabletSchemaPB pb;
+        pb.set_keys_type(DUP_KEYS);
+        pb.set_id(composite ? 7707 : 7706);
+        pb.set_num_short_key_columns(composite ? 2 : 1);
+        pb.set_num_rows_per_row_block(65535);
+        auto add_column = [&](int32_t unique_id, const std::string& name, const std::string& type, int32_t length,
+                              bool is_key) {
+            auto* c = pb.add_column();
+            c->set_unique_id(unique_id);
+            c->set_name(name);
+            c->set_type(type);
+            c->set_length(length);
+            c->set_index_length(length);
+            c->set_is_key(is_key);
+            c->set_is_nullable(false);
+            if (!is_key) c->set_aggregation("REPLACE");
+        };
+        add_column(1, "k1", "CHAR", 4, true);
+        add_column(2, "k2", "INT", 4, composite);
+        pb.add_sort_key_idxes(0);
+        if (composite) pb.add_sort_key_idxes(1);
+        auto tablet_schema = TabletSchema::create(pb);
+
+        const int64_t tablet_id = next_id();
+        prepare_tablet_dirs(tablet_id);
+        const std::string name = "seg_char.dat";
+        WritableFileOptions fopts{.sync_on_close = true, .mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
+        auto wfile_or = fs::new_writable_file(fopts, _tablet_manager->segment_location(tablet_id, name));
+        CHECK_OK(wfile_or.status());
+        SegmentWriter writer(std::move(wfile_or.value()), /*segment_id=*/0, tablet_schema, SegmentWriterOptions{});
+        CHECK_OK(writer.init());
+        auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), rows.size());
+        auto cols = chunk->columns();
+        std::vector<std::string> padded;
+        padded.reserve(rows.size());
+        for (const auto& [c, k2] : rows) {
+            padded.push_back(c);
+            padded.back().resize(4, '\0');
+        }
+        for (size_t i = 0; i < rows.size(); ++i) {
+            cols[0]->as_mutable_ptr()->append_datum(Datum(Slice(padded[i])));
+            cols[1]->as_mutable_ptr()->append_datum(Datum(rows[i].second));
+        }
+        CHECK_OK(writer.append_chunk(*chunk));
+        uint64_t file_size = 0, index_size = 0, footer_position = 0;
+        CHECK_OK(writer.finalize(&file_size, &index_size, &footer_position));
+
+        auto metadata = std::make_shared<TabletMetadataPB>();
+        metadata->set_id(tablet_id);
+        metadata->set_version(1);
+        *metadata->mutable_schema() = pb;
+        auto* rowset = metadata->add_rowsets();
+        rowset->set_id(1);
+        rowset->set_overlapped(false);
+        rowset->set_num_rows(static_cast<int64_t>(rows.size()));
+        rowset->set_data_size(static_cast<int64_t>(file_size));
+        rowset->set_num_dels(0);
+        auto* sm = rowset->add_segment_metas();
+        sm->set_filename(name);
+        sm->set_size(static_cast<int64_t>(file_size));
+        sm->set_num_rows(static_cast<int64_t>(rows.size()));
+        const auto k2_of = [&](size_t i) { return composite ? std::optional<int32_t>(rows[i].second) : std::nullopt; };
+        *sm->mutable_deprecated_sort_key_min() = char_key_tuple_pb(rows.front().first, k2_of(0));
+        *sm->mutable_deprecated_sort_key_max() = char_key_tuple_pb(rows.back().first, k2_of(rows.size() - 1));
+        return metadata;
+    }
+
+    // 999 rows "b" then one row "c"; the INT column counts the "b" rows, so the composite key is
+    // ("b", 0..998), ("c", 0).
+    static std::vector<std::pair<std::string, int32_t>> mostly_b_then_c() {
+        std::vector<std::pair<std::string, int32_t>> rows;
+        for (int32_t i = 0; i < 999; ++i) rows.emplace_back("b", i);
+        rows.emplace_back("c", 0);
+        return rows;
+    }
+
     // Writes ONE rowset carrying several segments at ascending, disjoint key runs -- the shape a
     // compacted rowset has, and the ONLY shape in which the per-segment budget index
     // (rowset_flat_index + meta_pos) is ever evaluated at a non-zero meta_pos. Every other helper
@@ -3256,6 +3349,72 @@ TEST_F(SortKeySamplingSplitterTest, SplitRangesIdenticalAcrossRepresentations) {
                 EXPECT_EQ(stats.num_dels, actual.num_dels) << i;
             }
         }
+    }
+}
+
+// Most rows hold the CHAR value "b" and the tablet's lower bound is "b". Data pages store those
+// rows padded with NULs, but a sample must read back as "b", the form the bound is read in: a
+// padded sample sorts after the bound, so it could be chosen as the first boundary and the first
+// range would become empty ("b", "b") once read back. Unpadded, the only candidates are "b" and
+// "c", which is one range, so there is nothing to split.
+TEST_F(SortKeySamplingSplitterTest, char_key_split_from_lower_bound_does_not_collapse_on_padded_rows) {
+    // An older build may have persisted the bound padded; it reads back as "b" either way.
+    for (const std::string& lower : {std::string("b"), std::string("b\0\0\0", 4)}) {
+        SCOPED_TRACE(fmt::format("lower bound of {} bytes", lower.size()));
+        auto metadata = write_char_key_tablet(mostly_b_then_c(), /*composite=*/false);
+        *metadata->mutable_range()->mutable_lower_bound() = char_key_tuple_pb(lower, std::nullopt);
+        metadata->mutable_range()->set_lower_bound_included(true);
+        const int64_t samples_before = sort_key_sampling_samples_count();
+        std::vector<TabletRangeInfo> ranges;
+        auto st = get_tablet_split_ranges(_tablet_manager.get(), metadata, /*split_count=*/2, &ranges);
+        EXPECT_GT(sort_key_sampling_samples_count(), samples_before) << "data pages were not sampled";
+        EXPECT_TRUE(st.is_not_supported()) << st;
+        EXPECT_TRUE(ranges.empty());
+    }
+}
+
+// The same data without a tablet range: a padded sample would be published as the boundary, and
+// the first range (-inf, "b") would hold no row.
+TEST_F(SortKeySamplingSplitterTest, char_key_split_without_range_publishes_no_padded_boundary) {
+    auto metadata = write_char_key_tablet(mostly_b_then_c(), /*composite=*/false);
+    const int64_t samples_before = sort_key_sampling_samples_count();
+    std::vector<TabletRangeInfo> ranges;
+    auto st = get_tablet_split_ranges(_tablet_manager.get(), metadata, /*split_count=*/2, &ranges);
+    EXPECT_GT(sort_key_sampling_samples_count(), samples_before) << "data pages were not sampled";
+    EXPECT_TRUE(st.is_not_supported()) << st;
+    EXPECT_TRUE(ranges.empty());
+}
+
+// (CHAR, INT) with the lower bound ("b", 500): the boundaries fall inside the run of "b" rows. A
+// padded sample ("b\0\0\0", 256) sorts after ("b", 500) although it reads back below it, which
+// would invert the first range. The boundaries must be unpadded and keep the INT order.
+TEST_F(SortKeySamplingSplitterTest, composite_char_key_split_keeps_boundaries_unpadded) {
+    auto metadata = write_char_key_tablet(mostly_b_then_c(), /*composite=*/true);
+    *metadata->mutable_range()->mutable_lower_bound() = char_key_tuple_pb("b", 500);
+    metadata->mutable_range()->set_lower_bound_included(true);
+    // The boundaries below follow from this sample budget.
+    const auto saved_budget = config::sort_key_max_samples_per_tablet;
+    DeferOp restore_budget([&] { config::sort_key_max_samples_per_tablet = saved_budget; });
+    config::sort_key_max_samples_per_tablet = 1024;
+    const int64_t samples_before = sort_key_sampling_samples_count();
+    std::vector<TabletRangeInfo> ranges;
+    ASSERT_OK(get_tablet_split_ranges(_tablet_manager.get(), metadata, /*split_count=*/4, &ranges));
+    EXPECT_GT(sort_key_sampling_samples_count(), samples_before) << "data pages were not sampled";
+    ASSERT_EQ(4u, ranges.size());
+    EXPECT_EQ(metadata->range().lower_bound().ShortDebugString(), ranges[0].range.lower_bound().ShortDebugString());
+    EXPECT_TRUE(ranges[0].range.lower_bound_included());
+    EXPECT_FALSE(ranges[3].range.has_upper_bound());
+    // The samples of the "b" run above 500, spread by row count.
+    const std::vector<std::string> expected_k2{"632", "760", "888"};
+    for (size_t i = 0; i + 1 < ranges.size(); ++i) {
+        SCOPED_TRACE(fmt::format("boundary {}", i));
+        const auto& cut = ranges[i].range.upper_bound();
+        EXPECT_FALSE(ranges[i].range.upper_bound_included());
+        EXPECT_EQ(cut.ShortDebugString(), ranges[i + 1].range.lower_bound().ShortDebugString());
+        EXPECT_TRUE(ranges[i + 1].range.lower_bound_included());
+        ASSERT_EQ(2, cut.values_size());
+        EXPECT_EQ("b", cut.values(0).value());
+        EXPECT_EQ(expected_k2[i], cut.values(1).value());
     }
 }
 
