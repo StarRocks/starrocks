@@ -221,13 +221,11 @@ public:
     }
 
 private:
-<<<<<<< HEAD
     void _copy_value_at(size_t idx, faststring* value) const {
         Slice s = get_value(idx);
         value->assign_copy((const uint8_t*)s.data, s.size);
     }
 
-=======
     // Makes room, in one allocation, for the values of |slices| that fit in the page and for the trailer finish()
     // appends. Appending them one by one lets faststring grow the buffer by half each time, which copies the first
     // page of every column writer several times over before it is full.
@@ -257,7 +255,6 @@ private:
     // the capacity.
     void _reserve_for_value(size_t page_end, size_t value_size);
 
->>>>>>> eea75996528... [BugFix][RB-1906] Grow page builder buffers with the page instead of reserving a full page up front (#68904)
     uint8_t _reserved_head_size{0};
     size_t _size_estimate{0};
     size_t _next_offset{0};

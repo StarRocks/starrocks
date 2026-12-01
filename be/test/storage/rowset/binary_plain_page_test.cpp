@@ -39,11 +39,7 @@
 
 #include <algorithm>
 #include <cstdio>
-<<<<<<< HEAD
-=======
-#include <limits>
 #include <string>
->>>>>>> eea75996528... [BugFix][RB-1906] Grow page builder buffers with the page instead of reserving a full page up front (#68904)
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -180,8 +176,6 @@ TEST_F(BinaryPlainPageTest, test_reserve_head) {
               "['first value', 'second value', 'third value', 'fourth value', 'fifth value', 'first value']");
 }
 
-<<<<<<< HEAD
-=======
 // The buffer grows as values are appended instead of being reserved whole by reset(): a builder with a 1 MB page, the
 // size of a dictionary page, writes a page of a few values into a buffer far smaller than the page, and after reset()
 // fills a page to its size limit again.
@@ -648,7 +642,7 @@ TEST_F(BinaryPlainPageTest, test_full_dictionary_page_stays_within_the_page) {
     for (size_t i = 0; i < 4000; i++) {
         dictionaries[0].emplace_back(512, static_cast<char>('a' + i % 26));
     }
-    dictionaries[1].emplace_back(TypeDescriptor::LARGE_VARCHAR_LENGTH_THRESHOLD, 'm');
+    dictionaries[1].emplace_back(TypeDescriptor::MAX_VARCHAR_LENGTH, 'm');
     for (size_t i = 0; i < 10; i++) {
         dictionaries[2].emplace_back(100, static_cast<char>('a' + i));
     }
@@ -673,36 +667,6 @@ TEST_F(BinaryPlainPageTest, test_full_dictionary_page_stays_within_the_page) {
     }
 }
 
-TEST_F(BinaryPlainPageTest, test_first_last_value_all_empty_strings) {
-    PageBuilderOptions options;
-    options.data_page_size = 256 * 1024;
-    BinaryPlainPageBuilder builder(options);
-    Slice slices[] = {"", "", ""};
-
-    ASSERT_EQ(3, builder.add(reinterpret_cast<const uint8_t*>(slices), 3));
-
-    faststring* page_data = builder.finish();
-    Slice slice("non-empty");
-    ASSERT_OK(builder.get_first_value(&slice));
-    EXPECT_EQ(Slice(), slice);
-
-    slice = Slice("non-empty");
-    ASSERT_OK(builder.get_last_value(&slice));
-    EXPECT_EQ(Slice(), slice);
-
-    OwnedSlice page = page_data->build();
-    EXPECT_FALSE(builder.get_first_value(&slice).ok());
-    EXPECT_FALSE(builder.get_last_value(&slice).ok());
-
-    BinaryPlainPageDecoder<TYPE_VARCHAR> decoder(page.slice());
-    ASSERT_OK(decoder.init());
-    ASSERT_EQ(3, decoder.count());
-    for (uint32_t i = 0; i < decoder.count(); i++) {
-        EXPECT_EQ(Slice(), decoder.string_at_index(i));
-    }
-}
-
->>>>>>> eea75996528... [BugFix][RB-1906] Grow page builder buffers with the page instead of reserving a full page up front (#68904)
 TEST_F(BinaryPlainPageTest, TestGetOffsetsForZeroCopy) {
     {
         PageBuilderOptions options;

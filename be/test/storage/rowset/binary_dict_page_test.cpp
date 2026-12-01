@@ -675,13 +675,16 @@ TEST_F(BinaryDictPageTest, TestShrinkingSavesASizeClass) {
         ASSERT_FALSE(builder.shrinking_saves_a_size_class(*encoded));
     }
     {
-        // Longer than TypeDescriptor::LARGE_VARCHAR_LENGTH_THRESHOLD, so the page is plain. With the 4-byte header of
-        // the page, its offset and the count, the page is 1.25 MB.
+        // The value fills the dictionary page, so the builder gives way to plain encoding at the next page. With the
+        // 4-byte header of the page, its offset and the count, the plain page is 1.25 MB.
         const size_t page_bytes = 1280 * 1024;
         std::string large(page_bytes - BINARY_DICT_PAGE_HEADER_SIZE - 2 * sizeof(uint32_t), 'l');
-        ASSERT_GT(large.size(), static_cast<size_t>(TypeDescriptor::LARGE_VARCHAR_LENGTH_THRESHOLD));
         Slice s(large);
         BinaryDictPageBuilder builder(options);
+        ASSERT_EQ(1, builder.add(reinterpret_cast<const uint8_t*>(&s), 1));
+        ASSERT_TRUE(builder.all_dict_encoded());
+        builder.finish();
+        builder.reset();
         ASSERT_EQ(1, builder.add(reinterpret_cast<const uint8_t*>(&s), 1));
         ASSERT_FALSE(builder.all_dict_encoded());
         faststring* encoded = builder.finish();
