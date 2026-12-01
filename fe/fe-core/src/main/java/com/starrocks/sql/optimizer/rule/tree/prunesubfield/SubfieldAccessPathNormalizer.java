@@ -46,8 +46,11 @@ import java.util.stream.Collectors;
  * normalize expression to ColumnAccessPath
  */
 public class SubfieldAccessPathNormalizer {
-    // simple json patten, same as BE's JsonPathPiece, match: abc[1][2], group: (abc)([1][2])
-    private static final Pattern JSON_ARRAY_PATTEN = Pattern.compile("^([\\w#.]+)((?:\\[[\\d:*]+])*)");
+    // simple json patten, match: abc[1][2], group: (abc)([1][2]). BE's JsonPathPiece takes any key character but
+    // quotes and brackets; '-' is common in key names (counter names such as pmEbsnMacDrbThpUlDistr_Qos6-129) and
+    // is accepted here too, as JsonPathRewriteRule does: a key that fails the pattern turns its path into the whole
+    // column, which drops the pruning of every other path read from that column.
+    private static final Pattern JSON_ARRAY_PATTEN = Pattern.compile("^([\\w#.-]+)((?:\\[[\\d:*]+])*)");
 
     private final Deque<AccessPath> allAccessPaths = Lists.newLinkedList();
 
