@@ -173,6 +173,77 @@ public class DateUtils {
         return localDateTimeWithZone.toLocalDateTime();
     }
 
+    // Mirrors BE DAYS_IN_MONTH, indexed by [leap][month].
+    private static final int[][] DAYS_IN_MONTH = {
+            {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31},
+            {0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}};
+
+    /**
+     * Whether the BE casts {@code str} to NULL because a valid {@code YYYY-MM-DD} prefix is followed by
+     * something other than {@code 'T'} or spaces, e.g. {@code '2026-11-18X12:00:00'} or {@code '2026-11-18abc'}
+     * ({@code date::from_string_to_datetime} in be/src/runtime/time_types.cpp).
+     */
+    public static boolean isDateWithBadTimeSeparatorLikeBE(String str) {
+        int begin = 0;
+        int end = str.length();
+        while (begin < end && isSpaceLikeBE(str.charAt(begin))) {
+            begin++;
+        }
+        while (begin < end && isSpaceLikeBE(str.charAt(end - 1))) {
+            end--;
+        }
+        if (end - begin <= 10) {
+            return false;
+        }
+        // The BE reads UTF-8 bytes: positions only match when the prefix up to the separator is ASCII.
+        for (int i = begin; i <= begin + 10; i++) {
+            if (str.charAt(i) >= 128) {
+                return false;
+            }
+        }
+        if (!isDateFastPath(str, begin)) {
+            return false;
+        }
+        if (!isValidDate(digitsValue(str, begin, 4), digitsValue(str, begin + 5, 2), digitsValue(str, begin + 8, 2))) {
+            return false;
+        }
+        char sep = str.charAt(begin + 10);
+        return sep != 'T' && !isSpaceLikeBE(sep);
+    }
+
+    // YYYY?MM?DD where '?' is any non-digit.
+    private static boolean isDateFastPath(String str, int p) {
+        for (int i = 0; i < 10; i++) {
+            if (isDigit(str.charAt(p + i)) == (i == 4 || i == 7)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static int digitsValue(String str, int p, int n) {
+        int v = 0;
+        for (int i = 0; i < n; i++) {
+            v = v * 10 + (str.charAt(p + i) - '0');
+        }
+        return v;
+    }
+
+    // Like BE date::is_leap: year 0 is not a leap year.
+    private static boolean isValidDate(int year, int month, int day) {
+        boolean leap = year % 4 == 0 && (year % 100 != 0 || (year % 400 == 0 && year != 0));
+        return month >= 1 && month <= 12 && day >= 1 && day <= DAYS_IN_MONTH[leap ? 1 : 0][month];
+    }
+
+    private static boolean isDigit(char c) {
+        return c >= '0' && c <= '9';
+    }
+
+    // C isspace: ' ', \t, \n, \v, \f, \r.
+    private static boolean isSpaceLikeBE(char c) {
+        return c == ' ' || (c >= 9 && c <= 13);
+    }
+
     public static DateTimeFormatter probeFormat(String dateTimeStr) {
         if (dateTimeStr.length() == 8) {
             return DATEKEY_FORMATTER;
