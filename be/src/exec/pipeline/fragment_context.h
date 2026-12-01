@@ -106,6 +106,9 @@ public:
     template <class Func>
     void iterate_drivers(Func&& call) {
         iterate_pipeline([&](const Pipeline* pipeline) {
+            if (!pipeline->is_drivers_prepared()) {
+                return;
+            }
             for (auto& driver : pipeline->drivers()) {
                 call(driver);
             }
