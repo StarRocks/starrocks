@@ -555,6 +555,20 @@ static void copy_result_from_thrift_to_protobuf(const TExecPlanFragmentResult& t
             p_response->add_closed_scan_nodes(v);
         }
     }
+    if (t_response.__isset.runtime_filter_summaries) {
+        for (const auto& t : t_response.runtime_filter_summaries) {
+            auto* p = p_response->add_runtime_filter_summaries();
+            p->set_node_id(t.node_id);
+            p->set_filter_id(t.filter_id);
+            p->set_slot_id(t.slot_id);
+            p->set_has_null(t.has_null);
+            p->set_empty(t.empty);
+            if (t.__isset.min_value) p->set_min_value(t.min_value);
+            if (t.__isset.max_value) p->set_max_value(t.max_value);
+            if (t.__isset.min_string_value) p->set_min_string_value(t.min_string_value);
+            if (t.__isset.max_string_value) p->set_max_string_value(t.max_string_value);
+        }
+    }
 }
 
 static Status reject_legacy_stream_pipeline(const TExecPlanFragmentParams& params) {

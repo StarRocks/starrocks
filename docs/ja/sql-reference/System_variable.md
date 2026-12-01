@@ -982,6 +982,14 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **データ型**: boolean
 * **導入バージョン**: v3.2.0
 
+### enable_runtime_filter_scan_range_pruning
+
+* **スコープ**: Session
+* **説明**: 外部テーブルスキャンのデータファイルの scan range を BE に送る前に、join の runtime filter によって除外されるファイルを FE がスキップするかどうか。外部テーブルの scan range はバッチで送られます。broadcast join の runtime filter がスキャンに到着すると、BE はあるバッチへの応答でそのフィルターの最小値と最大値を FE に報告し、FE は以降のバッチのうち、その列の値（identity パーティションの値またはファイルの列の上下限）がそれと重ならないファイルをスキップします。フィルターを通過できる値を持たないファイルだけがスキップされるため、クエリ結果は変わりません。Iceberg テーブルの整数、DATE、DATETIME、文字列（VARCHAR）の列に適用されます。`enable_dynamic_prune_scan_range` を `false` に設定しても無効になります。
+* **デフォルト**: `true`
+* **データ型**: boolean
+* **導入バージョン**: -
+
 ### enable_scan_datacache
 
 * **説明**: Data Cache 機能を有効にするかどうかを指定します。この機能が有効になると、StarRocks は外部ストレージシステムから読み取ったホットデータをブロックにキャッシュし、クエリと分析を加速します。詳細については、[Data Cache](../data_source/data_cache/data_cache.md) を参照してください。バージョン 3.2 より前では、この変数は `enable_scan_block_cache` として名前が付けられていました。
