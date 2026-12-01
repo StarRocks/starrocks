@@ -27,6 +27,7 @@
 #include "cache/mem_space_monitor.h"
 #include "common/config_cache_fwd.h"
 #include "common/config_starlet_fwd.h"
+#include "common/config_staros_worker_fwd.h"
 #include "common/config_storage_fwd.h"
 #include "common/status.h"
 #include "fs/fs.h"
@@ -355,6 +356,14 @@ StatusOr<DiskCacheOptions> DataCache::_init_disk_cache_options() {
     cache_options.skip_read_factor = config::datacache_skip_read_factor;
     cache_options.scheduler_threads_per_cpu = config::datacache_scheduler_threads_per_cpu;
     cache_options.enable_datacache_persistence = config::datacache_persistence_enable;
+#ifdef USE_STAROS
+    // A unified instance is the cache starlet reads through, and starlet only applies this setting to an
+    // instance it creates itself, so pass it here.
+    if (config::datacache_unified_instance_enable) {
+        cache_options.skip_fresh_block_checksum_verification =
+                config::starlet_star_cache_skip_fresh_block_checksum_verification;
+    }
+#endif
     cache_options.inline_item_count_limit = config::datacache_inline_item_count_limit;
     cache_options.eviction_policy = config::datacache_eviction_policy;
     cache_options.lru_shard_evict_fallback_enable = config::datacache_lru_shard_evict_fallback_enable;

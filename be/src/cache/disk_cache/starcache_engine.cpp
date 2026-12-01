@@ -37,6 +37,7 @@ Status StarCacheEngine::init(const DiskCacheOptions& options) {
     }
     opt.block_size = options.block_size;
     opt.enable_disk_checksum = options.enable_checksum;
+    opt.skip_fresh_block_checksum_verification = options.skip_fresh_block_checksum_verification;
     opt.max_concurrent_writes = options.max_concurrent_inserts;
     opt.enable_os_page_cache = !options.enable_direct_io;
     opt.scheduler_thread_ratio_per_cpu = options.scheduler_threads_per_cpu;

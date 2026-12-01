@@ -36,6 +36,8 @@ struct DiskCacheOptions {
     bool enable_checksum = false;
     bool enable_direct_io = false;
     bool enable_datacache_persistence = false;
+    // Whether a disk block written by this process skips its first full-block checksum verification.
+    bool skip_fresh_block_checksum_verification = true;
     size_t max_concurrent_inserts = 0;
     size_t max_flying_memory_mb = 0;
     double scheduler_threads_per_cpu = 0;
