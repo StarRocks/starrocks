@@ -569,7 +569,7 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         }
         if (!probeRuntimeFilters.isEmpty()) {
             msg.setProbe_runtime_filters(
-                    RuntimeFilterDescription.toThriftRuntimeFilterDescriptions(probeRuntimeFilters));
+                    RuntimeFilterDescription.toThriftProbeRuntimeFilterDescriptions(probeRuntimeFilters, id.asInt()));
         }
         msg.setLocal_rf_waiting_set(getLocalRfWaitingSet());
         msg.setNeed_create_tuple_columns(false);
