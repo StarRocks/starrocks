@@ -37,7 +37,7 @@
 #include <sstream>
 #include <string>
 
-#include "common/config_http_fwd.h"
+#include "common/config.h"
 #include "common/tracer.h"
 #include "http/http_channel.h"
 #include "http/http_headers.h"

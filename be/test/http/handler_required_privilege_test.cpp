@@ -21,12 +21,7 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
-=======
-#include "base/utility/defer_op.h"
-#include "common/config_http_fwd.h"
-#include "exec/exec_env.h"
->>>>>>> af18b37 ([BugFix] Add allow_anonymous_health_probe for /api/health (#85142))
+#include "common/config.h"
 #include "http/action/checksum_action.h"
 #include "http/action/compact_rocksdb_meta_action.h"
 #include "http/action/compaction_action.h"
@@ -54,6 +49,7 @@
 #include "http/ev_http_server.h"
 #include "http/http_handler.h"
 #include "http/web_page_handler.h"
+#include "util/defer_op.h"
 
 #ifdef STARROCKS_JIT_ENABLE
 #include "http/action/jit_cache_action.h"
@@ -215,7 +211,7 @@ TEST(BeHandlerNeedAuthTest, allow_anonymous_health_probe_exempts_only_health) {
     EXPECT_FALSE(HealthAction(nullptr).need_auth());
     EXPECT_EQ(Priv::NONE, HealthAction(nullptr).required_privilege());
     EXPECT_TRUE(MetricsAction(nullptr).need_auth());
-    EXPECT_TRUE(MemoryMetricsAction(fake_runtime_env()).need_auth());
+    EXPECT_TRUE(MemoryMetricsAction().need_auth());
 }
 
 TEST(BeHandlerNeedAuthTest, stream_load_uses_builtin_fe_auth_flow) {
