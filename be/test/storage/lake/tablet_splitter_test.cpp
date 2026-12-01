@@ -3368,7 +3368,7 @@ TEST_F(SortKeySamplingSplitterTest, char_key_split_from_lower_bound_does_not_col
         std::vector<TabletRangeInfo> ranges;
         auto st = get_tablet_split_ranges(_tablet_manager.get(), metadata, /*split_count=*/2, &ranges);
         EXPECT_GT(sort_key_sampling_samples_count(), samples_before) << "data pages were not sampled";
-        EXPECT_TRUE(st.is_not_supported()) << st;
+        EXPECT_TRUE(st.is_invalid_argument()) << st;
         EXPECT_TRUE(ranges.empty());
     }
 }
@@ -3381,7 +3381,7 @@ TEST_F(SortKeySamplingSplitterTest, char_key_split_without_range_publishes_no_pa
     std::vector<TabletRangeInfo> ranges;
     auto st = get_tablet_split_ranges(_tablet_manager.get(), metadata, /*split_count=*/2, &ranges);
     EXPECT_GT(sort_key_sampling_samples_count(), samples_before) << "data pages were not sampled";
-    EXPECT_TRUE(st.is_not_supported()) << st;
+    EXPECT_TRUE(st.is_invalid_argument()) << st;
     EXPECT_TRUE(ranges.empty());
 }
 
