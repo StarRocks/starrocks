@@ -912,9 +912,6 @@ public class MergeCommitTaskTest extends BatchWriteTestBase {
         assertEquals(4096, task.toThrift().get(0).getNum_scan_bytes());
     }
 
-<<<<<<< HEAD
-    private MergeCommitTask createTaskWithState(MergeCommitTask.TaskState targetState) {
-=======
     @Test
     public void testTimezoneReachesQueryGlobals() throws Exception {
         // The compute nodes evaluate from_unixtime(), now() and DEFAULT CURRENT_TIMESTAMP in the time zone of the
@@ -1068,8 +1065,7 @@ public class MergeCommitTaskTest extends BatchWriteTestBase {
         return null;
     }
 
-    private MergeCommitTask createTaskWithState(MergeCommitTask.TaskState targetState) throws Exception {
->>>>>>> ad0e8922f48... [BugFix][RB-1824] Honor the timezone header in merge commit and parallel transaction stream loads (#70659)
+    private MergeCommitTask createTaskWithState(MergeCommitTask.TaskState targetState) {
         String taskLabel = "test_pending_" + DebugUtil.printId(UUIDUtil.genTUniqueId());
         TUniqueId taskLoadId = UUIDUtil.genTUniqueId();
         MergeCommitTask task = new MergeCommitTask(
