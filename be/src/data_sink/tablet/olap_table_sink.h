@@ -113,6 +113,10 @@ public:
 
     const PLoadChannelProfileConfig& load_channel_profile_config() const { return _load_channel_profile_config; }
 
+    // The rows of the last chunk this sink sent: those that passed the validation and found a partition, as indexes
+    // into the chunk. Valid once send_chunk() or send_chunk_nonblocking() returned OK, until the next send.
+    const std::vector<uint16_t>& sent_rows() const { return _validate_select_idx; }
+
 private:
     void _prepare_profile(RuntimeState* state);
 
