@@ -1,0 +1,216 @@
+-- name: test_datetime_literal_parse_like_be
+CREATE DATABASE db_datetime_parse_${uuid0};
+-- result:
+-- !result
+USE db_datetime_parse_${uuid0};
+-- result:
+-- !result
+CREATE TABLE events (dt DATETIME NOT NULL, id INT NOT NULL)
+DUPLICATE KEY(dt, id)
+PARTITION BY date_trunc('day', dt)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO events VALUES
+('2026-11-17 12:00:00', 1),
+('2026-11-18 00:00:00', 2),
+('2026-11-18 12:00:00', 3),
+('2026-11-18 12:00:00.123456', 4),
+('2026-11-19 12:00:00', 5);
+-- result:
+-- !result
+SELECT id FROM events WHERE dt = '2026/11/18 12:00:00';
+-- result:
+3
+-- !result
+SELECT id FROM events WHERE dt = '20261118T120000';
+-- result:
+3
+-- !result
+SELECT id FROM events WHERE dt >= '261118' AND dt < '2026.11.19' ORDER BY id;
+-- result:
+2
+3
+4
+-- !result
+SELECT id FROM events WHERE dt = '2026-11-18 12:00:00.1234567890123';
+-- result:
+4
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt = '2026/11/18 12:00:00'", "partitions=1/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt = '20261118120000'", "partitions=1/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt = '20261118T120000'", "partitions=1/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt = '  2026-11-18 12:00:00  '", "partitions=1/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt = '2026-11-18 12:00:00.1234567890123'", "partitions=1/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt >= '261118' AND dt < '2026.11.19'", "partitions=1/3")
+-- result:
+None
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt >= CAST('2026--11--18' AS DATETIME) AND dt < '20261119'", "partitions=1/3")
+-- result:
+None
+-- !result
+SELECT id FROM events WHERE dt = '2026-11-18 12:00:00abc';
+-- result:
+3
+-- !result
+function: assert_explain_contains("SELECT id FROM events WHERE dt = '2026-11-18 12:00:00abc'", "partitions=3/3")
+-- result:
+None
+-- !result
+
+-- Only 'T' or spaces may follow the date; anything else casts to NULL instead of dropping the time part.
+SELECT id FROM events WHERE dt = CAST('2026-11-18X12:00:00' AS DATETIME);
+-- result:
+-- !result
+SELECT id FROM events WHERE dt = CAST('2026-11-18--12::00::00' AS DATE);
+-- result:
+-- !result
+SELECT id FROM events WHERE dt = '2026-11-18t00:00:00Z';
+-- result:
+-- !result
+CREATE TABLE literals (id INT, value VARCHAR(64))
+DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO literals VALUES
+(1, '2026-11-18 12:00:00'),
+(2, '2026-11-18T12:00:00.123'),
+(3, '2026-9-7 1:2:3'),
+(4, '2026-11-18 12:00'),
+(5, '2026/11/18 12:00:00'),
+(6, '2026.11.18'),
+(7, '2026--11--18'),
+(8, '  2026-11-18 12:00:00  '),
+(9, '26-11-18 12:00:00'),
+(10, '70-01-01'),
+(11, '1-1-1'),
+(12, '20261118'),
+(13, '20261118120000'),
+(14, '20261118T120000'),
+(15, '20261118120000.5'),
+(16, '261118'),
+(17, '11111'),
+(18, '2026-11-18 12:00:00.1234567890123'),
+(19, '0000-02-29'),
+(20, '20261118240000'),
+(21, '2026-11-31'),
+(22, '2026111812'),
+(23, '2026-11-18abc'),
+(24, '2026-11-18X12:00:00'),
+(25, '2026-11-18 12:00:00abc'),
+(26, '202611181200001'),
+(27, '2026年11月18'),
+(28, '2026－11－18 12:00:00');
+-- result:
+-- !result
+SELECT id, value, CAST(value AS DATETIME) FROM literals ORDER BY id;
+-- result:
+1	2026-11-18 12:00:00	2026-11-18 12:00:00
+2	2026-11-18T12:00:00.123	2026-11-18 12:00:00.123000
+3	2026-9-7 1:2:3	2026-09-07 01:02:03
+4	2026-11-18 12:00	2026-11-18 12:00:00
+5	2026/11/18 12:00:00	2026-11-18 12:00:00
+6	2026.11.18	2026-11-18 00:00:00
+7	2026--11--18	2026-11-18 00:00:00
+8	  2026-11-18 12:00:00  	2026-11-18 12:00:00
+9	26-11-18 12:00:00	2026-11-18 12:00:00
+10	70-01-01	1970-01-01 00:00:00
+11	1-1-1	0001-01-01 00:00:00
+12	20261118	2026-11-18 00:00:00
+13	20261118120000	2026-11-18 12:00:00
+14	20261118T120000	2026-11-18 12:00:00
+15	20261118120000.5	2026-11-18 12:00:00.500000
+16	261118	2026-11-18 00:00:00
+17	11111	2011-11-01 00:00:00
+18	2026-11-18 12:00:00.1234567890123	2026-11-18 12:00:00.123456
+19	0000-02-29	None
+20	20261118240000	None
+21	2026-11-31	None
+22	2026111812	None
+23	2026-11-18abc	None
+24	2026-11-18X12:00:00	None
+25	2026-11-18 12:00:00abc	2026-11-18 12:00:00
+26	202611181200001	2026-11-18 12:00:00
+27	2026年11月18	None
+28	2026－11－18 12:00:00	None
+-- !result
+SELECT l.id, l.value, CAST(l.value AS DATETIME) AS be_cast, f.fe_cast
+FROM literals l JOIN (
+    SELECT 1 AS id, CAST('2026-11-18 12:00:00' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 2 AS id, CAST('2026-11-18T12:00:00.123' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 3 AS id, CAST('2026-9-7 1:2:3' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 4 AS id, CAST('2026-11-18 12:00' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 5 AS id, CAST('2026/11/18 12:00:00' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 6 AS id, CAST('2026.11.18' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 7 AS id, CAST('2026--11--18' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 8 AS id, CAST('  2026-11-18 12:00:00  ' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 9 AS id, CAST('26-11-18 12:00:00' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 10 AS id, CAST('70-01-01' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 11 AS id, CAST('1-1-1' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 12 AS id, CAST('20261118' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 13 AS id, CAST('20261118120000' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 14 AS id, CAST('20261118T120000' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 15 AS id, CAST('20261118120000.5' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 16 AS id, CAST('261118' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 17 AS id, CAST('11111' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 18 AS id, CAST('2026-11-18 12:00:00.1234567890123' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 19 AS id, CAST('0000-02-29' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 20 AS id, CAST('20261118240000' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 21 AS id, CAST('2026-11-31' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 22 AS id, CAST('2026111812' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 23 AS id, CAST('2026-11-18abc' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 24 AS id, CAST('2026-11-18X12:00:00' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 25 AS id, CAST('2026-11-18 12:00:00abc' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 26 AS id, CAST('202611181200001' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 27 AS id, CAST('2026年11月18' AS DATETIME) AS fe_cast
+    UNION ALL SELECT 28 AS id, CAST('2026－11－18 12:00:00' AS DATETIME) AS fe_cast
+) f ON l.id = f.id
+WHERE NOT (CAST(l.value AS DATETIME) <=> f.fe_cast)
+ORDER BY l.id;
+-- result:
+-- !result
+CREATE TABLE numbers (id INT, value BIGINT)
+DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1');
+-- result:
+-- !result
+INSERT INTO numbers VALUES (1, 11111), (2, 261118), (3, 20261118), (4, 20261118120000);
+-- result:
+-- !result
+SELECT id, value, CAST(value AS DATETIME) FROM numbers ORDER BY id;
+-- result:
+1	11111	2001-11-11 00:00:00
+2	261118	2026-11-18 00:00:00
+3	20261118	2026-11-18 00:00:00
+4	20261118120000	2026-11-18 12:00:00
+-- !result
+SELECT n.id, n.value, CAST(n.value AS DATETIME) AS be_cast, f.fe_cast
+FROM numbers n JOIN (
+    SELECT 1 AS id, CAST(11111 AS DATETIME) AS fe_cast
+    UNION ALL SELECT 2 AS id, CAST(261118 AS DATETIME) AS fe_cast
+    UNION ALL SELECT 3 AS id, CAST(20261118 AS DATETIME) AS fe_cast
+    UNION ALL SELECT 4 AS id, CAST(20261118120000 AS DATETIME) AS fe_cast
+) f ON n.id = f.id
+WHERE NOT (CAST(n.value AS DATETIME) <=> f.fe_cast)
+ORDER BY n.id;
+-- result:
+-- !result
+DROP DATABASE db_datetime_parse_${uuid0};
+-- result:
+-- !result
