@@ -2374,7 +2374,7 @@ protected:
         CHECK_OK(wfile_or.status());
         SegmentWriter writer(std::move(wfile_or.value()), /*segment_id=*/0, tablet_schema, SegmentWriterOptions{});
         CHECK_OK(writer.init());
-        auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), rows.size());
+        auto chunk = ChunkHelper::new_chunk(ChunkHelper::convert_schema(tablet_schema), rows.size());
         auto cols = chunk->columns();
         std::vector<std::string> padded;
         padded.reserve(rows.size());
