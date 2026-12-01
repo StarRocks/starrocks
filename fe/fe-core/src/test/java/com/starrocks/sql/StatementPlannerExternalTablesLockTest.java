@@ -385,6 +385,24 @@ public class StatementPlannerExternalTablesLockTest extends ConnectorPlanTestBas
     }
 
     /**
+     * In WITH x AS (...) (SELECT ...) the with clause belongs to the parenthesized query, a subquery, and the
+     * analyzer reads it there. The JDBC table its CTE reads has to be fetched before the lock is taken, and the
+     * query's w is that CTE, not a table to look up in the current catalog.
+     */
+    @Test
+    public void testWithClauseOfAParenthesizedQueryFromExternalTableNotUnderLock() throws Exception {
+        assertInJdbcDatabase(() -> assertExternalMetadataFetchedBeforeLock(
+                "with w as (select * from tbl0) (select * from default_catalog.test.t0 join w on true)"));
+    }
+
+    /** As above, with a CTE the query does not use: the analyzer still reads its body. */
+    @Test
+    public void testUnusedCteOfAParenthesizedQueryFromExternalTableNotUnderLock() throws Exception {
+        assertInJdbcDatabase(() -> assertExternalMetadataFetchedBeforeLock(
+                "with x as (select * from tbl0) (select * from default_catalog.test.t0)"));
+    }
+
+    /**
      * In WITH RECURSIVE a CTE is in scope after its anchor, so the self-reference in its recursive member is the
      * CTE. With a JDBC current database, taking it for a table would send a lookup through the connector for a table
      * that is not there, although every table the statement reads is internal.
