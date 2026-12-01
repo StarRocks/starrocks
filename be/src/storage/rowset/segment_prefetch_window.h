@@ -41,7 +41,7 @@ struct OlapReaderStatistics;
 // scan range) are warmed, and a page leaves the window once the reader has passed its last row. The page
 // list is produced incrementally, so the window's memory does not grow with the segment. A page the reader will take
 // from the memory page cache is not warmed: its read does not touch the file. A window given `probe_columns` asks for
-// nothing more once the reader's first pages turn out cached (see idle()).
+// nothing more once its first fill and the reader's first late pages turn out cached (see idle()).
 //
 // The blocks of the query windows of a node are bounded by ReadAheadBudget (lake_scan_read_ahead_max_blocks): a window
 // asks for a grant before it warms blocks, and a window that holds its share, or finds the node full, asks for no
@@ -62,8 +62,8 @@ public:
 
     // `scan_range` (ascending) must outlive the window; the pages before `start_row` are skipped. `budget` bounds the
     // blocks of all windows that share it; nullptr leaves the window to its own `ahead_blocks` only.
-    // `probe_columns`: the columns the reader reads ahead and those it reads late (see warm_rows()), whose first pages
-    // tell whether the segment is cached (see idle()); empty for a window that does not go idle.
+    // `probe_columns`: the columns the reader reads ahead and those it reads late (see warm_rows()), which tell whether
+    // the segment is cached (see idle()); empty for a window that does not go idle.
     SegmentPrefetchWindow(std::vector<Column> columns, const SparseRange<>* scan_range, rowid_t start_row,
                           size_t ahead_blocks, double late_read_ahead_ratio, size_t block_size,
                           OlapReaderStatistics* stats, ReadAheadBudget* budget, std::vector<Column> probe_columns = {});
@@ -85,15 +85,18 @@ public:
     bool reads_ahead_late_columns() const { return _late_read_ahead; }
 
     bool disabled() const { return _disabled; }
-    // Set when, at the first advance(), the page holding the reader's next row needed no fetch in any of the
-    // `probe_columns`. The segment was most likely read as a whole recently, and looking each of its pages up would
-    // cost more than the reads it could speed up, so the window asks for nothing more. One column's page says little:
-    // a page that covers the rows of many readers (a key or low-cardinality column) is cached as soon as any of them
-    // reads it, and the reader's own short key lookup reads the key columns' pages. A page whose read-ahead the
-    // scheduler refused, its queue being full, counts as needing no fetch too: no more read-ahead would get in either.
+    // Set when, at the first advance(), nothing needed a fetch: neither the blocks of the first fill of the columns read
+    // ahead, up to `ahead_blocks`, nor the page holding the reader's next row in each of the other `probe_columns`, the
+    // columns read late. The segment was most likely read as a whole recently, and looking each of its pages up would
+    // cost more than the reads it could speed up, so the window asks for nothing more. A few blocks say little: a page
+    // that covers the rows of many readers (a key or low-cardinality column) is cached as soon as any of them reads
+    // it, the reader's own short key lookup reads the key columns' pages, and on a cold cache the block a reader
+    // starts in is often filled already by the reader of the rows before it. A block whose read-ahead the scheduler
+    // refused, its queue being full, counts as needing no fetch: no more read-ahead would get in either. A first fill
+    // cut short by the node's budget tells nothing, and the window reads ahead.
     bool idle() const { return _idle; }
     // Whether the window has yet to probe (see idle()): it does at its first advance().
-    bool probing() const { return !_probe_columns.empty(); }
+    bool probing() const { return _probing; }
 
     // Cache blocks asked for and not consumed yet.
     size_t ahead_blocks() const { return _ahead_blocks; }
@@ -142,8 +145,8 @@ private:
         std::shared_ptr<io::CacheWarmHandle> handle;
         ReadAheadBudget::Grant grant;
     };
-    // Looks at the page holding `row` in each of the `probe_columns`, and goes idle if none needs a fetch (see idle()).
-    // The warm-ups it asked for go to `warms`.
+    // After the first fill: unless that fill needs a fetch, looks at the page holding `row` in each of the
+    // `_probe_columns`, and goes idle if none needs a fetch either (see idle()). The warm-ups it asked for go to `warms`.
     void probe(rowid_t row, std::vector<ProbeWarm>* warms);
     // Goes idle (see idle()): drops every warm-up and leaves the budget.
     void set_idle();
@@ -168,8 +171,17 @@ private:
     // Set when the stream cannot warm the cache at all (e.g. a non-starlet file); the window then
     // stays out of the way.
     bool _disabled = false;
-    // Left until the first advance() has probed them (see idle()).
+    // The `probe_columns` not read ahead, left until the first advance() has probed them (see idle()).
     std::vector<Column> _probe_columns;
+    // Until the first advance() has decided whether to go idle.
+    bool _probing = false;
+    // What the first fill found: whether it asked for any page, whether any of its blocks needed a fetch, and whether
+    // the node's budget cut it short.
+    struct {
+        bool asked = false;
+        bool fetching = false;
+        bool refused = false;
+    } _fill;
     bool _idle = false;
     // Distinct pages of the late columns the batches of warm_rows() touched, the first and the last page each column touched
     // (-1 before its first), the number of batches, and whether those columns are read ahead now.
