@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include "common/config.h"
 #include "http/action/checksum_action.h"
 #include "http/action/compact_rocksdb_meta_action.h"
 #include "http/action/compaction_action.h"
@@ -48,6 +49,7 @@
 #include "http/ev_http_server.h"
 #include "http/http_handler.h"
 #include "http/web_page_handler.h"
+#include "util/defer_op.h"
 
 #ifdef STARROCKS_JIT_ENABLE
 #include "http/action/jit_cache_action.h"
@@ -189,12 +191,27 @@ TEST(BeHandlerNeedAuthTest, download_action_error_log_requires_framework_auth) {
 // historically anonymous, now gated by `config::enable_http_auth` -- need_auth() == true
 // (the injected verifier short-circuits when the flag is off) with no extra privilege.
 TEST(BeHandlerNeedAuthTest, probe_and_prometheus_endpoints_are_authn_only) {
+    const bool saved = config::allow_anonymous_health_probe;
+    DeferOp restore([&] { config::allow_anonymous_health_probe = saved; });
+    config::allow_anonymous_health_probe = false;
     EXPECT_TRUE(HealthAction(nullptr).need_auth());
     EXPECT_EQ(Priv::NONE, HealthAction(nullptr).required_privilege());
     EXPECT_TRUE(MetricsAction(nullptr).need_auth());
     EXPECT_EQ(Priv::NONE, MetricsAction(nullptr).required_privilege());
     EXPECT_TRUE(MemoryMetricsAction().need_auth());
     EXPECT_EQ(Priv::NONE, MemoryMetricsAction().required_privilege());
+}
+
+// `config::allow_anonymous_health_probe` lets orchestrators such as the kubelet probe
+// /api/health without credentials; the Prometheus endpoints keep requiring a login.
+TEST(BeHandlerNeedAuthTest, allow_anonymous_health_probe_exempts_only_health) {
+    const bool saved = config::allow_anonymous_health_probe;
+    DeferOp restore([&] { config::allow_anonymous_health_probe = saved; });
+    config::allow_anonymous_health_probe = true;
+    EXPECT_FALSE(HealthAction(nullptr).need_auth());
+    EXPECT_EQ(Priv::NONE, HealthAction(nullptr).required_privilege());
+    EXPECT_TRUE(MetricsAction(nullptr).need_auth());
+    EXPECT_TRUE(MemoryMetricsAction().need_auth());
 }
 
 TEST(BeHandlerNeedAuthTest, stream_load_uses_builtin_fe_auth_flow) {
