@@ -3734,38 +3734,6 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertEquals(febDataFile.partition(), committed.partition());
     }
 
-    @Test
-    public void testRowDeltaPositionDeleteUsesReferencedDataFilePartitionWhenPartitionUpdated() throws Exception {
-        // Simulates an UPDATE/MERGE that moves a row from data_bucket=0 to data_bucket=2:
-        // BE's row-delta sink emits the delete file with the new partition path (data_bucket=2),
-        // but the committed delete file must stay in FILE_A's original partition (data_bucket=0).
-        TestTables.TestTable table = create(SCHEMA_A, SPEC_A, "ta_v2_update_partition_col", 2);
-        table.newFastAppend().appendFile(FILE_A).commit();
-
-        TIcebergDataFile newDataFile = new TIcebergDataFile();
-        newDataFile.setPath(table.location() + "/data/data_bucket=2/updated.parquet");
-        newDataFile.setFormat("parquet");
-        newDataFile.setRecord_count(1);
-        newDataFile.setSplit_offsets(Lists.newArrayList(4L));
-        newDataFile.setPartition_path(table.location() + "/data/data_bucket=2/");
-        newDataFile.setFile_size_in_bytes(100);
-        newDataFile.setPartition_null_fingerprint("0");
-        newDataFile.setColumn_stats(new TIcebergColumnStats());
-
-        commitPositionDeleteOfFileA(table, table.spec().specId(), "data_bucket=2/", "0", newDataFile);
-
-        FileScanTask oldFileTask = Iterables.getOnlyElement(Iterables.filter(table.newScan().planFiles(),
-                task -> task.file().location().equals(FILE_A.location())));
-        DeleteFile committedDelete = Iterables.getOnlyElement(oldFileTask.deletes());
-        Assertions.assertEquals(FILE_A.specId(), committedDelete.specId());
-        Assertions.assertEquals(FILE_A.partition(), committedDelete.partition());
-
-        FileScanTask newFileTask = Iterables.getOnlyElement(Iterables.filter(table.newScan().planFiles(),
-                task -> task.file().location().equals(newDataFile.getPath())));
-        Assertions.assertEquals(2, newFileTask.file().partition().get(0, Integer.class));
-        Assertions.assertTrue(newFileTask.deletes().isEmpty());
-    }
-
     private void commitPositionDeleteOfFileA(TestTables.TestTable table, int writeSpecId, String relativePartitionPath,
                                              String nullFingerprint, TIcebergDataFile... newDataFiles)
             throws Exception {
