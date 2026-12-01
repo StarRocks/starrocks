@@ -556,6 +556,55 @@ TEST_F(ColumnReaderWriterTest, test_int) {
     test_numeric_types<TYPE_INT>();
 }
 
+TEST_F(ColumnReaderWriterTest, bitshuffle_null_padding_does_not_affect_next_page_format) {
+    const auto saved_null_encoding = config::null_encoding;
+    DeferOp restore([&] { config::null_encoding = saved_null_encoding; });
+    config::null_encoding = 0;
+
+    ColumnMetaPB meta;
+    auto opts = make_writer_opts<TYPE_INT, BIT_SHUFFLE, 2>(&meta, true, false);
+    auto column = create_int_value(0, STORAGE_AGGREGATE_NONE, true);
+    const auto fname = TEST_DIR + "/" + generate_uuid_string() + ".data";
+    ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+    ASSIGN_OR_ABORT(auto writer, ColumnWriter::create(opts, &column, wfile.get()));
+    ASSERT_OK(writer->init());
+
+    auto src = NullableColumn::create(Int32Column::create(), NullColumn::create());
+    ASSERT_TRUE(src->append_nulls(9));
+    src->append_datum(Datum(1));
+    ASSERT_OK(writer->append(*src));
+    ASSERT_OK(writer->finish_current_page());
+    src->reset_column();
+    src->append_datum(Datum(2));
+    ASSERT_OK(writer->append(*src));
+    flush_column_writer(writer.get());
+    ASSERT_OK(wfile->close());
+
+    auto segment = create_dummy_segment(fname);
+    auto iter = create_and_init_iterator(meta, segment.get(), fname);
+    ColumnIteratorOptions page_opts;
+    page_opts.stats = &_stats;
+    page_opts.read_file = _read_file.get();
+    page_opts.use_page_cache = false;
+    for (rowid_t ordinal : {0u, 10u}) {
+        ASSERT_OK(iter->seek_to_ordinal(ordinal));
+        const auto* page = down_cast<ScalarColumnIterator*>(iter.get())->get_current_page();
+        PageHandle handle;
+        Slice body;
+        PageFooterPB footer;
+        ASSERT_OK(_reader->read_page(page_opts, page->page_pointer(), &handle, &body, &footer));
+        const auto& data_footer = footer.data_page_footer();
+        ASSERT_EQ(ordinal, data_footer.first_ordinal());
+        if (ordinal == 0) {
+            ASSERT_EQ(2, data_footer.format_version());
+            ASSERT_EQ(BITSHUFFLE_NULL, data_footer.null_encoding());
+            ASSERT_GT(data_footer.nullmap_size(), 0);
+        } else {
+            EXPECT_EQ(1, data_footer.format_version()) << "second page after nine NULLs out of ten rows";
+        }
+    }
+}
+
 // NOLINTNEXTLINE
 TEST_F(ColumnReaderWriterTest, test_double) {
     test_numeric_types<TYPE_DOUBLE>();
