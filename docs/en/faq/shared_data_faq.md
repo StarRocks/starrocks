@@ -15,7 +15,7 @@ Check the BE log (`be.INFO`) to identify the exact cause. Common causes include:
 
 - Misconfigured object storage settings (for example, `aws_s3_path`, `endpoint`, `authentication`).
 - Object storage service instability or exceptions.
-- For `CREATE STORAGE VOLUME` or `ALTER STORAGE VOLUME`, StarRocks validates storage accessibility in shared-data mode when the FE configuration `enable_storage_volume_access_check` is enabled (enabled by default). If this check is disabled, validation is skipped. If validation fails, fix credentials, endpoint, or network access first, and then retry.
+- For `CREATE STORAGE VOLUME` or `ALTER STORAGE VOLUME`, StarRocks validates storage accessibility in shared-data mode when the FE configuration `enable_storage_volume_access_check` is enabled (enabled by default). If this check is disabled, validation is skipped. The check writes a temporary file to each location and then deletes it, so the credential needs permission to delete objects as well as to write them. If validation fails, fix credentials, endpoint, or network access first, and then retry.
 
 Other errors:
 
