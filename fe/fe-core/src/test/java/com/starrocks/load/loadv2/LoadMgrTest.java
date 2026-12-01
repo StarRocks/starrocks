@@ -638,7 +638,9 @@ public class LoadMgrTest {
         if (dbHasAnotherLabel) {
             assertListed(loadMgr, 100L, "loading_label", loading);
         } else {
-            Assertions.assertFalse(loadMgr.dbIdToLabelToLoadJobs.containsKey(100L));
+            Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToLoadJobs =
+                    Deencapsulation.getField(loadMgr, "dbIdToLabelToLoadJobs");
+            Assertions.assertFalse(dbIdToLabelToLoadJobs.containsKey(100L));
         }
     }
 
@@ -665,7 +667,9 @@ public class LoadMgrTest {
         // A query can list the jobs of a label and then look one up by its id, as information_schema.loads does for a
         // JOB_ID. The label's list looks up every job it has each time jobs go into it, which is when a scan can see them.
         IdCheckingList list = new IdCheckingList(loadMgr, first);
-        loadMgr.dbIdToLabelToLoadJobs.get(100L).put("same_label", list);
+        Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToLoadJobs =
+                Deencapsulation.getField(loadMgr, "dbIdToLabelToLoadJobs");
+        dbIdToLabelToLoadJobs.get(100L).put("same_label", list);
 
         LoadJob second = newInsertLoadJob(2L, 100L, "same_label");
         loadMgr.addLoadJob(second);
@@ -694,7 +698,8 @@ public class LoadMgrTest {
         assertListedInOrder(loaded, 100L, "txn_label", 3L, 1L, 2L);
         assertListedInOrder(loaded, 100L, "other_label", 4L);
         assertListedInOrder(loaded, 200L, "txn_label", 5L);
-        Assertions.assertEquals(5, loaded.idToLoadJob.size());
+        Map<Long, LoadJob> loadedIdToLoadJob = Deencapsulation.getField(loaded, "idToLoadJob");
+        Assertions.assertEquals(5, loadedIdToLoadJob.size());
     }
 
     // an unfinished job, which the image keeps whatever label_keep_max_second is
@@ -805,11 +810,11 @@ public class LoadMgrTest {
     }
 
     private static void removeLoadJob(LoadMgr loadMgr, LoadJob job) {
-        loadMgr.writeLock();
+        Deencapsulation.invoke(loadMgr, "writeLock");
         try {
             Deencapsulation.invoke(loadMgr, "unprotectedRemoveJobReleatedMeta", job);
         } finally {
-            loadMgr.writeUnlock();
+            Deencapsulation.invoke(loadMgr, "writeUnlock");
         }
     }
 
