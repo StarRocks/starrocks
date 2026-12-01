@@ -30,6 +30,7 @@ class TabletSchemaMap {
 public:
     using SchemaId = TabletSchema::SchemaId;
     using TabletSchemaPtr = std::shared_ptr<const TabletSchema>;
+    using GeoColumnPresence = TabletSchema::GeoColumnPresence;
 
     struct Stats {
         // The total number of items stored in the map.
@@ -44,15 +45,16 @@ public:
     // Inserts a new TabletSchema into the container constructed with the given arg if there is no TabletSchema with
     // the id of schema_pb in the container.
     //
-    // Only `id()` of the schema_pb will be compared to determine whether the schema already exist, it's the caller's
-    // duty to ensure that no two different TabletSchemaPB`s have the same `id()`.
+    // A cached schema must also pass the UID and GEO identity comparisons.
+    // Pass a known geo_presence only from successful validation of this exact PB.
     //
     // REQUIRE: schema_pb.id() != TabletSchema::invalid_id()
     //
     // Returns a pair consisting of a pointer to the inserted element, or the already-existing element if no insertion
     // happened, and a bool denoting whether the insertion took place (true if insertion happened, false if it did not).
     // [thread-safe]
-    std::pair<TabletSchemaPtr, bool> emplace(const TabletSchemaPB& schema_pb);
+    std::pair<TabletSchemaPtr, bool> emplace(const TabletSchemaPB& schema_pb,
+                                             GeoColumnPresence geo_presence = GeoColumnPresence::Unknown);
 
     std::pair<TabletSchemaPtr, bool> emplace(const TabletSchemaPtr& tablet_schema);
 
@@ -74,7 +76,8 @@ public:
 private:
     constexpr static int kShardSize = 16;
 
-    bool check_schema_unique_id(const TabletSchemaPB& schema_pb, const TabletSchemaCSPtr& schema_ptr);
+    bool check_schema_unique_id(const TabletSchemaPB& schema_pb, GeoColumnPresence geo_presence,
+                                const TabletSchemaCSPtr& schema_ptr);
     bool check_schema_unique_id(const TabletSchemaCSPtr& in_schema, const TabletSchemaCSPtr& ori_schema);
 
     struct Item {

@@ -32,6 +32,7 @@ namespace starrocks::lake {
 
 class Rowset;
 class TabletManager;
+class TabletMetadataCacheEntry;
 class TabletWriter;
 class TabletReader;
 enum WriterType : int;
@@ -64,6 +65,7 @@ public:
     const TabletMetadataPtr& metadata() const { return _metadata; }
 
     TabletSchemaPtr get_schema() const;
+    StatusOr<TabletSchemaPtr> get_schema_for_scan() const;
 
     // Prerequisite: valid() == true
     RowsetList get_rowsets() const;
@@ -91,8 +93,14 @@ public:
     TabletBasicInfo get_basic_info() const;
 
 private:
+    friend class TabletManager;
+    VersionedTablet(TabletManager* tablet_mgr, TabletMetadataPtr metadata,
+                    std::shared_ptr<const TabletMetadataCacheEntry> metadata_entry)
+            : _tablet_mgr(tablet_mgr), _metadata(std::move(metadata)), _metadata_entry(std::move(metadata_entry)) {}
+
     TabletManager* _tablet_mgr;
     TabletMetadataPtr _metadata;
+    std::shared_ptr<const TabletMetadataCacheEntry> _metadata_entry;
 };
 
 } // namespace starrocks::lake

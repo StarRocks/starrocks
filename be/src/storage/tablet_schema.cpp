@@ -37,6 +37,7 @@
 #include <gen_cpp/descriptors.pb.h>
 
 #include <algorithm>
+#include <boost/algorithm/string/predicate.hpp>
 #include <cmath>
 #include <map>
 #include <sstream>
@@ -47,14 +48,185 @@
 #include "storage/tablet_schema_map.h"
 #include "storage_primitive/primary_key_encoder.h"
 #include "storage_primitive/schema_helper.h"
+#include "types/geo_srid.h"
 
 namespace starrocks {
+
+namespace {
+
+bool is_geo_type(LogicalType type) {
+    return type == TYPE_GEOGRAPHY || type == TYPE_GEOMETRY;
+}
+
+LogicalType geo_type(const ColumnPB& column) {
+    constexpr std::string_view geography = "GEOGRAPHY";
+    constexpr std::string_view geometry = "GEOMETRY";
+    const auto& type = column.type();
+    if (type.size() == geography.size() && boost::iequals(type, geography)) return TYPE_GEOGRAPHY;
+    if (type.size() == geometry.size() && boost::iequals(type, geometry)) return TYPE_GEOMETRY;
+    return TYPE_UNKNOWN;
+}
+
+Status validate_geo_column(const ColumnPB& column, bool& has_geo_columns) {
+    for (int i = 0; i < column.unknown_fields().field_count(); ++i) {
+        if (column.unknown_fields().field(i).number() == ColumnPB::kGeoFieldNumber) {
+            return Status::Corruption(
+                    strings::Substitute("Invalid GEO descriptor wire type for column $0", column.name()));
+        }
+    }
+    const auto type = geo_type(column);
+    if (is_geo_type(type) != column.has_geo()) {
+        return Status::Corruption(
+                strings::Substitute("Unexpected GEO descriptor presence for column $0", column.name()));
+    }
+    if (column.has_geo()) {
+        const auto& geo = column.geo();
+        if (!geo.unknown_fields().empty()) {
+            return Status::NotSupported(
+                    strings::Substitute("Unknown GEO descriptor fields for column $0", column.name()));
+        }
+        const bool geography = type == TYPE_GEOGRAPHY;
+        const auto kind = geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY;
+        const auto edge = geo.edge_algorithm();
+        const auto srid = geo.has_srid() ? derive_geo_srid(geo.crs()) : std::nullopt;
+        if (geo.logical_type() != kind || edge == GEO_EDGE_ALGORITHM_UNKNOWN ||
+            (geography ? edge == GEO_EDGE_ALGORITHM_PLANAR : edge != GEO_EDGE_ALGORITHM_PLANAR) || geo.crs().empty() ||
+            (srid && *srid != geo.srid()) || column.children_columns_size() != 0) {
+            return Status::Corruption(strings::Substitute("Invalid GEO descriptor for column $0", column.name()));
+        }
+        has_geo_columns = true;
+    }
+    for (const auto& child : column.children_columns()) {
+        RETURN_IF_ERROR(validate_geo_column(child, has_geo_columns));
+    }
+    return Status::OK();
+}
+
+bool has_geo(const ColumnPB& column) {
+    return column.has_geo() || is_geo_type(geo_type(column));
+}
+
+bool has_geo(const TabletColumn& column) {
+    return column.geo_descriptor() != nullptr || is_geo_type(column.type());
+}
+
+LogicalType column_type(const ColumnPB& column) {
+    return string_to_logical_type(column.type());
+}
+
+LogicalType column_type(const TabletColumn& column) {
+    return column.type();
+}
+
+size_t child_count(const ColumnPB& column) {
+    return column.children_columns_size();
+}
+
+size_t child_count(const TabletColumn& column) {
+    return column.subcolumn_count();
+}
+
+const ColumnPB* child_at(const ColumnPB& column, size_t index) {
+    return index < child_count(column) ? &column.children_columns(index) : nullptr;
+}
+
+const TabletColumn* child_at(const TabletColumn& column, size_t index) {
+    return column.subcolumn_ptr(index);
+}
+
+template <typename Column>
+bool contains_geo_column(const Column& column) {
+    if (has_geo(column)) return true;
+    for (size_t i = 0, count = child_count(column); i < count; ++i) {
+        if (contains_geo_column(*child_at(column, i))) return true;
+    }
+    return false;
+}
+
+bool same_geo_descriptor(const ColumnPB& column, const GeoTypeDescriptor& descriptor) {
+    if (!column.has_geo()) return false;
+    const auto& geo = column.geo();
+    return geo.logical_type() == descriptor.logical_type && geo.edge_algorithm() == descriptor.edge_algorithm &&
+           geo.crs() == descriptor.crs && geo.has_srid() == descriptor.srid.has_value() &&
+           (!geo.has_srid() || geo.srid() == *descriptor.srid);
+}
+
+bool same_geo_descriptor(const TabletColumn& column, const GeoTypeDescriptor& descriptor) {
+    const auto* geo = column.geo_descriptor();
+    return geo != nullptr && *geo == descriptor;
+}
+
+struct GeoIdentity {
+    bool contains_geo;
+    bool matches;
+};
+
+template <typename Column>
+GeoIdentity compare_geo_identity(const Column* lhs, const TabletColumn* rhs) {
+    const bool geo_at_node = (lhs != nullptr && has_geo(*lhs)) || (rhs != nullptr && has_geo(*rhs));
+    bool contains_geo = geo_at_node;
+    const auto count = std::max(lhs != nullptr ? child_count(*lhs) : 0, rhs != nullptr ? child_count(*rhs) : 0);
+    for (size_t i = 0; i < count; ++i) {
+        const auto child = compare_geo_identity(lhs != nullptr ? child_at(*lhs, i) : nullptr,
+                                                rhs != nullptr ? child_at(*rhs, i) : nullptr);
+        if (!child.matches) return {true, false};
+        contains_geo |= child.contains_geo;
+    }
+    if (!contains_geo) return {false, true};
+    // Container type and child ordinal determine the role of each path to a GEO leaf.
+    if (lhs == nullptr || rhs == nullptr || lhs->unique_id() != rhs->unique_id() || column_type(*lhs) != rhs->type()) {
+        return {true, false};
+    }
+    if (!geo_at_node) return {true, true};
+    const auto* geo = rhs->geo_descriptor();
+    return {true, is_geo_type(rhs->type()) && geo != nullptr && same_geo_descriptor(*lhs, *geo)};
+}
+
+} // namespace
+
+Status TabletSchema::validate_geo_columns(const TabletSchemaPB& schema, GeoColumnPresence* geo_presence) {
+    bool has_geo_columns = false;
+    for (const auto& column : schema.column()) {
+        RETURN_IF_ERROR(validate_geo_column(column, has_geo_columns));
+    }
+    if (geo_presence != nullptr) {
+        *geo_presence = has_geo_columns ? GeoColumnPresence::Present : GeoColumnPresence::Absent;
+    }
+    return Status::OK();
+}
+
+bool TabletSchema::has_same_geo_identity(const TabletSchema& other) const {
+    if (_has_geo_columns != other._has_geo_columns) return false;
+    if (!_has_geo_columns || this == &other) return true;
+    for (size_t i = 0; i < std::max(num_columns(), other.num_columns()); ++i) {
+        const auto identity = compare_geo_identity(i < other.num_columns() ? &other.column(i) : nullptr,
+                                                   i < num_columns() ? &column(i) : nullptr);
+        if (!identity.matches) return false;
+    }
+    return true;
+}
+
+bool TabletSchema::has_same_geo_identity(const TabletSchemaPB& other, GeoColumnPresence other_geo) const {
+    if (other_geo == GeoColumnPresence::Absent) return !_has_geo_columns;
+    if (!_has_geo_columns) {
+        return other_geo == GeoColumnPresence::Unknown &&
+               std::none_of(other.column().begin(), other.column().end(), contains_geo_column<ColumnPB>);
+    }
+    const size_t other_count = other.column_size();
+    for (size_t i = 0; i < std::max(num_columns(), other_count); ++i) {
+        const auto identity = compare_geo_identity(i < other_count ? &other.column(i) : nullptr,
+                                                   i < num_columns() ? &column(i) : nullptr);
+        if (!identity.matches) return false;
+    }
+    return true;
+}
 
 void TabletSchema::append_column(TabletColumn column) {
     if (column.is_key()) {
         _num_key_columns++;
     }
     _unique_id_to_index[column.unique_id()] = _num_columns;
+    _has_geo_columns = _has_geo_columns || contains_geo_column(column);
     _cols.push_back(std::move(column));
     if (_sort_key_uids_set.count(column.unique_id()) > 0) {
         _cols[_num_columns].set_is_sort_key(true);
@@ -66,6 +238,7 @@ void TabletSchema::_clear_columns() {
     _unique_id_to_index.clear();
     _num_columns = 0;
     _num_key_columns = 0;
+    _has_geo_columns = false;
     _cols.clear();
     _sort_key_idxes.clear();
 }
@@ -227,11 +400,13 @@ void TabletSchema::_init_from_pb(const TabletSchemaPB& schema) {
     _indexes.clear();
     _index_map_col_unique_id.clear();
     _cols.clear();
+    _has_geo_columns = false;
     _compression_type = schema.compression_type();
     _compression_level = schema.compression_level();
     for (auto& column_pb : schema.column()) {
         TabletColumn column;
         column.init_from_pb(column_pb);
+        _has_geo_columns = _has_geo_columns || contains_geo_column(column);
         _cols.push_back(column);
         if (column.is_key()) {
             _num_key_columns++;
@@ -333,6 +508,7 @@ Status TabletSchema::_build_current_tablet_schema(int64_t schema_id, int32_t ver
     bool has_bf_columns = false;
 
     _cols.clear();
+    _has_geo_columns = false;
     _unique_id_to_index.clear();
     _sort_key_uids.clear();
 
@@ -348,11 +524,13 @@ Status TabletSchema::_build_current_tablet_schema(int64_t schema_id, int32_t ver
             has_bf_columns = true;
         }
         _unique_id_to_index[column.unique_id()] = _num_columns;
+        _has_geo_columns = _has_geo_columns || contains_geo_column(column);
         _cols.emplace_back(std::move(column));
         _num_columns++;
     }
     if (ori_tablet_schema.columns().back().name() == Schema::FULL_ROW_COLUMN) {
         _cols.emplace_back(ori_tablet_schema.columns().back());
+        _has_geo_columns = _has_geo_columns || contains_geo_column(_cols.back());
     }
 
     if (!column_param.sort_key_uid().empty()) {

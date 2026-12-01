@@ -52,6 +52,31 @@
 
 namespace starrocks {
 
+StatusOr<bool> TabletMeta::validate_geo_metadata(const TabletMetaPB& meta) {
+    bool without_geo = true;
+    const auto validate_schema = [&](const TabletSchemaPB& schema) -> Status {
+        TabletSchema::GeoColumnPresence geo_presence;
+        RETURN_IF_ERROR(TabletSchema::validate_geo_columns(schema, &geo_presence));
+        without_geo &= geo_presence == TabletSchema::GeoColumnPresence::Absent;
+        return Status::OK();
+    };
+    RETURN_IF_ERROR(validate_schema(meta.schema()));
+    if (meta.has_source_schema()) {
+        RETURN_IF_ERROR(validate_schema(meta.source_schema()));
+    }
+    for (const auto& rowset : meta.rs_metas()) {
+        if (rowset.has_tablet_schema()) {
+            RETURN_IF_ERROR(validate_schema(rowset.tablet_schema()));
+        }
+    }
+    for (const auto& rowset : meta.inc_rs_metas()) {
+        if (rowset.has_tablet_schema()) {
+            RETURN_IF_ERROR(validate_schema(rowset.tablet_schema()));
+        }
+    }
+    return without_geo;
+}
+
 Status TabletMeta::create(const TCreateTabletReq& request, const TabletUid& tablet_uid, uint64_t shard_id,
                           uint32_t next_unique_id,
                           const std::unordered_map<uint32_t, uint32_t>& col_ordinal_to_unique_id,
@@ -155,7 +180,8 @@ Status TabletMeta::create_from_file(const string& file_path) {
         LOG(WARNING) << "Fail to load tablet meta file: " << st;
         return st;
     }
-    init_from_pb(&tablet_meta_pb, true); // use tablet schema map to share the tablet schemas with same schema id
+    ASSIGN_OR_RETURN(bool without_geo, validate_geo_metadata(tablet_meta_pb));
+    init_from_pb(&tablet_meta_pb, /*use_tablet_schema_map=*/true, without_geo);
     return Status::OK();
 }
 
@@ -166,7 +192,8 @@ Status TabletMeta::create_from_memory(std::string_view data) {
         LOG(WARNING) << "Fail to load tablet meta from memory: " << st;
         return st;
     }
-    init_from_pb(&tablet_meta_pb, false); // not use tablet schema map to share the tablet schemas with same schema id
+    ASSIGN_OR_RETURN(bool without_geo, validate_geo_metadata(tablet_meta_pb));
+    init_from_pb(&tablet_meta_pb, /*use_tablet_schema_map=*/false, without_geo);
     return Status::OK();
 }
 
@@ -267,12 +294,15 @@ Status TabletMeta::deserialize(std::string_view data) {
         LOG(WARNING) << "parse tablet meta failed";
         return Status::InternalError("parse TabletMetaPB from string failed");
     }
-    init_from_pb(&tablet_meta_pb);
+    ASSIGN_OR_RETURN(bool without_geo, validate_geo_metadata(tablet_meta_pb));
+    init_from_pb(&tablet_meta_pb, /*use_tablet_schema_map=*/true, without_geo);
     return Status::OK();
 }
 
-void TabletMeta::init_from_pb(TabletMetaPB* ptablet_meta_pb, bool use_tablet_schema_map) {
+void TabletMeta::init_from_pb(TabletMetaPB* ptablet_meta_pb, bool use_tablet_schema_map, bool validated_without_geo) {
     auto& tablet_meta_pb = *ptablet_meta_pb;
+    const auto geo_presence =
+            validated_without_geo ? TabletSchema::GeoColumnPresence::Absent : TabletSchema::GeoColumnPresence::Unknown;
     _table_id = tablet_meta_pb.table_id();
     _partition_id = tablet_meta_pb.partition_id();
     _tablet_id = tablet_meta_pb.tablet_id();
@@ -325,14 +355,14 @@ void TabletMeta::init_from_pb(TabletMetaPB* ptablet_meta_pb, bool use_tablet_sch
     if (use_tablet_schema_map && tablet_meta_pb.schema().has_id() &&
         tablet_meta_pb.schema().id() != TabletSchema::invalid_id()) {
         // Does not collect the memory usage of |_schema|.
-        _schema = GlobalTabletSchemaMap::Instance()->emplace(tablet_meta_pb.schema()).first;
+        _schema = GlobalTabletSchemaMap::Instance()->emplace(tablet_meta_pb.schema(), geo_presence).first;
     } else {
         _schema = std::make_shared<const TabletSchema>(tablet_meta_pb.schema());
     }
 
     // init _rs_metas
     for (auto& it : tablet_meta_pb.rs_metas()) {
-        auto rs_meta = std::make_shared<RowsetMeta>(it);
+        auto rs_meta = std::make_shared<RowsetMeta>(it, geo_presence);
         if (rs_meta->has_delete_predicate()) {
             add_delete_predicate(rs_meta->delete_predicate(), rs_meta->version().first);
         }
@@ -343,7 +373,7 @@ void TabletMeta::init_from_pb(TabletMetaPB* ptablet_meta_pb, bool use_tablet_sch
         _rs_metas.push_back(std::move(rs_meta));
     }
     for (auto& it : tablet_meta_pb.inc_rs_metas()) {
-        auto rs_meta = std::make_shared<RowsetMeta>(it);
+        auto rs_meta = std::make_shared<RowsetMeta>(it, geo_presence);
         if (!rs_meta->tablet_schema()) {
             rs_meta->set_tablet_schema(_schema);
             rs_meta->set_skip_tablet_schema(true);
@@ -416,17 +446,11 @@ void TabletMeta::to_meta_pb(TabletMetaPB* tablet_meta_pb, bool skip_tablet_schem
         break;
     }
     for (auto& rs : _rs_metas) {
-        bool skip_schema = false;
-        if (skip_tablet_schema && _schema != nullptr && rs->tablet_schema() != nullptr) {
-            skip_schema = (_schema->id() != TabletSchema::invalid_id()) && (_schema->id() == rs->tablet_schema()->id());
-        }
+        bool skip_schema = skip_tablet_schema && _schema != nullptr && rs->can_skip_tablet_schema(*_schema);
         rs->get_full_meta_pb(tablet_meta_pb->add_rs_metas(), skip_schema);
     }
     for (const auto& rs : _inc_rs_metas) {
-        bool skip_schema = false;
-        if (skip_tablet_schema && _schema != nullptr && rs->tablet_schema() != nullptr) {
-            skip_schema = (_schema->id() != TabletSchema::invalid_id()) && (_schema->id() == rs->tablet_schema()->id());
-        }
+        bool skip_schema = skip_tablet_schema && _schema != nullptr && rs->can_skip_tablet_schema(*_schema);
         rs->get_full_meta_pb(tablet_meta_pb->add_inc_rs_metas(), skip_schema);
     }
     if (_schema != nullptr) {

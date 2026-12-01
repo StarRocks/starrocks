@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include "base/testutil/assert.h"
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 
@@ -60,6 +61,124 @@ TabletSchemaPB TabletSchemaMapTest::_gen_schema_pb(TabletSchemaMap::SchemaId sch
     }
 
     return schema_pb;
+}
+
+TEST_F(TabletSchemaMapTest, preserves_geo_identity_in_both_emplace_overloads) {
+    auto pb = _gen_schema_pb(50231, 2);
+    auto* array = pb.mutable_column(1);
+    array->set_type("ARRAY");
+    array->set_is_key(false);
+    auto* leaf = array->add_children_columns();
+    leaf->set_unique_id(20);
+    leaf->set_type("GEOMETRY");
+    const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857};
+    *leaf->mutable_geo() = descriptor.to_protobuf();
+    auto different = pb;
+    different.mutable_column(1)->mutable_children_columns(0)->mutable_geo()->clear_srid();
+    const auto changed = GeoTypeDescriptor::from_protobuf(different.column(1).children_columns(0).geo());
+
+    for (bool use_pb : {false, true}) {
+        SCOPED_TRACE(use_pb);
+        TabletSchemaMap map;
+        auto typed = [&](const TabletSchemaPB& schema) { return TabletSchema::create(schema, &map); };
+        auto original = use_pb ? map.emplace(pb).first : map.emplace(typed(pb)).first;
+        auto lookup = [&](const TabletSchemaPB& schema) {
+            return use_pb ? map.emplace(schema).first : map.emplace(TabletSchema::create(schema)).first;
+        };
+        EXPECT_EQ(original, lookup(pb));
+        auto result = lookup(different);
+        ASSERT_NE(original, result);
+        ASSERT_NE(nullptr, result->column(1).subcolumn(0).geo_descriptor());
+        EXPECT_EQ(changed, *result->column(1).subcolumn(0).geo_descriptor());
+        EXPECT_EQ(original, lookup(pb));
+
+        auto other_parent = pb;
+        other_parent.mutable_column(1)->set_type("STRUCT");
+        EXPECT_NE(original, lookup(other_parent));
+        auto other_uid = pb;
+        other_uid.mutable_column(1)->mutable_children_columns(0)->set_unique_id(21);
+        EXPECT_NE(original, lookup(other_uid));
+        auto ordinary = pb;
+        ordinary.mutable_column(1)->mutable_children_columns(0)->clear_geo();
+        ordinary.mutable_column(1)->mutable_children_columns(0)->set_type("INT");
+        EXPECT_NE(original, lookup(ordinary));
+    }
+
+    for (const auto& schema : {pb, different}) {
+        auto source = TabletSchema::create(schema);
+        auto copy = TabletSchema::copy(*source);
+        ASSERT_NE(nullptr, copy->column(1).subcolumn(0).geo_descriptor());
+        EXPECT_EQ(GeoTypeDescriptor::from_protobuf(schema.column(1).children_columns(0).geo()),
+                  *copy->column(1).subcolumn(0).geo_descriptor());
+    }
+}
+
+TEST_F(TabletSchemaMapTest, checked_and_direct_hits_keep_distinct_nested_geo_schemas) {
+    using Presence = TabletSchema::GeoColumnPresence;
+    auto geo = _gen_schema_pb(50232, 2);
+    auto* array = geo.mutable_column(1);
+    array->set_type("ARRAY");
+    array->set_is_key(false);
+    auto* leaf = array->add_children_columns();
+    leaf->set_unique_id(20);
+    leaf->set_type("geOmetRy");
+    *leaf->mutable_geo() =
+            GeoTypeDescriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857}.to_protobuf();
+    auto ordinary = geo;
+    ordinary.mutable_column(1)->mutable_children_columns(0)->set_type("INT");
+    ordinary.mutable_column(1)->mutable_children_columns(0)->clear_geo();
+    auto different_crs = geo;
+    different_crs.mutable_column(1)->mutable_children_columns(0)->mutable_geo()->set_crs("EPSG:03857");
+    auto without_srid = geo;
+    without_srid.mutable_column(1)->mutable_children_columns(0)->mutable_geo()->clear_srid();
+
+    const TabletSchemaPB* geo_pb = &geo;
+    for (bool validate : {false, true}) {
+        for (const auto* other : {&ordinary, &different_crs, &without_srid}) {
+            for (const auto* first : {geo_pb, other}) {
+                const auto* second = first == geo_pb ? other : geo_pb;
+                TabletSchemaMap map;
+                auto lookup = [&](const TabletSchemaPB& pb) {
+                    Presence presence = Presence::Unknown;
+                    if (validate) {
+                        EXPECT_OK(TabletSchema::validate_geo_columns(pb, &presence));
+                        EXPECT_EQ(&pb == &ordinary ? Presence::Absent : Presence::Present, presence);
+                    }
+                    return map.emplace(pb, presence);
+                };
+                const auto [cached, inserted] = lookup(*first);
+                ASSERT_TRUE(inserted);
+                const auto [distinct, reused_id] = lookup(*second);
+                EXPECT_FALSE(reused_id);
+                ASSERT_NE(cached, distinct);
+                const auto& requested = second->column(1).children_columns(0);
+                const auto& actual = distinct->column(1).subcolumn(0);
+                if (requested.has_geo()) {
+                    ASSERT_NE(nullptr, actual.geo_descriptor());
+                    EXPECT_EQ(GeoTypeDescriptor::from_protobuf(requested.geo()), *actual.geo_descriptor());
+                } else {
+                    EXPECT_EQ(TYPE_INT, actual.type());
+                    EXPECT_EQ(nullptr, actual.geo_descriptor());
+                }
+                EXPECT_EQ(cached, lookup(*first).first);
+            }
+        }
+    }
+
+    auto missing = geo;
+    missing.mutable_column(1)->mutable_children_columns(0)->clear_geo();
+    Presence presence = Presence::Unknown;
+    EXPECT_TRUE(TabletSchema::validate_geo_columns(missing, &presence).is_corruption());
+    EXPECT_EQ(Presence::Unknown, presence);
+    for (const auto* first : {&ordinary, &missing}) {
+        TabletSchemaMap map;
+        const auto cached = map.emplace(*first).first;
+        const auto distinct = map.emplace(first == &ordinary ? missing : ordinary).first;
+        EXPECT_NE(cached, distinct);
+        const auto& unresolved_geo = (first == &ordinary ? distinct : cached)->column(1).subcolumn(0);
+        EXPECT_EQ(TYPE_GEOMETRY, unresolved_geo.type());
+        EXPECT_EQ(nullptr, unresolved_geo.geo_descriptor());
+    }
 }
 
 // NOLINTNEXTLINE

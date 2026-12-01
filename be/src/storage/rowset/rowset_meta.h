@@ -57,7 +57,8 @@ class RowsetMeta {
 public:
     RowsetMeta() = delete;
 
-    explicit RowsetMeta(const RowsetMetaPB& rowset_meta_pb);
+    explicit RowsetMeta(const RowsetMetaPB& rowset_meta_pb,
+                        TabletSchema::GeoColumnPresence geo_presence = TabletSchema::GeoColumnPresence::Unknown);
     explicit RowsetMeta(std::unique_ptr<RowsetMetaPB>& rowset_meta_pb);
     RowsetMeta(std::string_view pb_rowset_meta, bool* parse_ok);
 
@@ -284,12 +285,9 @@ public:
 
     void set_skip_tablet_schema(bool skip_tablet_schema) { _skip_tablet_schema = skip_tablet_schema; }
     bool skip_tablet_schema() { return _skip_tablet_schema; }
-    bool check_schema_id(int64_t latest_tablet_schema_id) {
-        if (_schema != nullptr && _schema->id() != TabletSchema::invalid_id() &&
-            _schema->id() == latest_tablet_schema_id) {
-            return true;
-        }
-        return false;
+    bool can_skip_tablet_schema(const TabletSchema& fallback) const {
+        return _schema != nullptr && _schema->id() != TabletSchema::invalid_id() && _schema->id() == fallback.id() &&
+               _schema->has_same_geo_identity(fallback);
     }
 
     const std::string& get_segment_encryption_meta(int segment_id) const;
@@ -301,7 +299,7 @@ private:
         return _rowset_meta_pb->ParseFromArray(value.data(), value.size());
     }
 
-    void _init() {
+    void _init(TabletSchema::GeoColumnPresence geo_presence = TabletSchema::GeoColumnPresence::Unknown) {
         if (_rowset_meta_pb->deprecated_rowset_id() > 0) {
             _rowset_id.init(_rowset_meta_pb->deprecated_rowset_id());
         } else {
@@ -311,7 +309,9 @@ private:
         if (_rowset_meta_pb->has_tablet_schema()) {
             if (_rowset_meta_pb->tablet_schema().has_id() &&
                 _rowset_meta_pb->tablet_schema().id() != TabletSchema::invalid_id()) {
-                _schema = GlobalTabletSchemaMap::Instance()->emplace(_rowset_meta_pb->tablet_schema()).first;
+                _schema = GlobalTabletSchemaMap::Instance()
+                                  ->emplace(_rowset_meta_pb->tablet_schema(), geo_presence)
+                                  .first;
             } else {
                 _schema = TabletSchema::create(_rowset_meta_pb->tablet_schema());
             }

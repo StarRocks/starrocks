@@ -28,8 +28,20 @@
 #include "storage/lake/tablet_manager.h"
 #include "storage/rowset/segment.h"
 #include "storage/storage_env.h"
+#include "storage/tablet_schema.h"
 
 namespace starrocks::lake {
+
+StatusOr<bool> TabletMetadataCacheEntry::validate_geo_columns() const {
+    RETURN_IF_ERROR(success_once(_geo_validated, [&] {
+        TEST_SYNC_POINT_CALLBACK("TabletMetadataCacheEntry::validate_geo_columns", nullptr);
+        TabletSchema::GeoColumnPresence presence;
+        RETURN_IF_ERROR(TabletSchema::validate_geo_columns(_metadata->schema(), &presence));
+        _has_geo_columns = presence == TabletSchema::GeoColumnPresence::Present;
+        return Status::OK();
+    }));
+    return _has_geo_columns;
+}
 
 StatusOr<MetacacheKey> MetacacheKey::combined_txn_log(const LocationProvider& provider, const std::string& path) {
     ASSIGN_OR_RETURN(auto real_path, provider.real_location(path));
@@ -191,6 +203,11 @@ void Metacache::insert(Cache* cache, std::string_view key, CacheValue* ptr, size
 }
 
 std::shared_ptr<const TabletMetadataPB> Metacache::lookup_tablet_metadata(const MetacacheKey& key) {
+    return lookup_tablet_metadata_and_entry(key, nullptr);
+}
+
+std::shared_ptr<const TabletMetadataPB> Metacache::lookup_tablet_metadata_and_entry(
+        const MetacacheKey& key, TabletMetadataCacheEntryPtr* entry) {
     auto handle = _tablet_metadata_cache->lookup(CacheKey(key.view()));
     if (handle == nullptr) {
         g_metadata_cache_miss << 1;
@@ -198,14 +215,12 @@ std::shared_ptr<const TabletMetadataPB> Metacache::lookup_tablet_metadata(const 
     }
     DeferOp defer([this, handle]() { _tablet_metadata_cache->release(handle); });
 
-    try {
-        auto value = static_cast<CacheValue*>(_tablet_metadata_cache->value(handle));
-        auto metadata = std::get<std::shared_ptr<const TabletMetadataPB>>(*value);
-        g_metadata_cache_hit << 1;
-        return metadata;
-    } catch (const std::bad_variant_access& e) {
-        return nullptr;
-    }
+    const auto* value = static_cast<CacheValue*>(_tablet_metadata_cache->value(handle));
+    const auto* cached = std::get_if<TabletMetadataCacheEntryPtr>(value);
+    if (cached == nullptr) return nullptr;
+    if (entry != nullptr) *entry = *cached;
+    g_metadata_cache_hit << 1;
+    return (*cached)->metadata();
 }
 
 std::shared_ptr<const TxnLogPB> Metacache::lookup_txn_log(const MetacacheKey& key) {
@@ -386,9 +401,13 @@ void Metacache::cache_delvec(const MetacacheKey& key, std::shared_ptr<const DelV
     insert(_segment_metadata_cache.get(), key.view(), value.release(), mem_cost);
 }
 
-void Metacache::cache_tablet_metadata(const MetacacheKey& key, std::shared_ptr<const TabletMetadataPB> metadata) {
-    auto value_ptr = std::make_unique<CacheValue>(metadata);
-    insert(_tablet_metadata_cache.get(), key.view(), value_ptr.release(), metadata->SpaceUsedLong());
+TabletMetadataCacheEntryPtr Metacache::cache_tablet_metadata(const MetacacheKey& key,
+                                                             std::shared_ptr<const TabletMetadataPB> metadata) {
+    const auto charge = metadata->SpaceUsedLong() + sizeof(TabletMetadataCacheEntry);
+    auto entry = std::make_shared<const TabletMetadataCacheEntry>(std::move(metadata));
+    auto value = std::make_unique<CacheValue>(entry);
+    insert(_tablet_metadata_cache.get(), key.view(), value.release(), charge);
+    return entry;
 }
 
 void Metacache::cache_txn_log(const MetacacheKey& key, std::shared_ptr<const TxnLogPB> log) {

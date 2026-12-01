@@ -129,6 +129,9 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     _unique_id = column.unique_id();
     _col_name.assign(column.name());
     _type = string_to_logical_type(column.type());
+    if (column.has_geo()) {
+        set_geo_descriptor(GeoTypeDescriptor::from_protobuf(column.geo()));
+    }
 
     // NOTE(alvin): Change _type to format v2 type to have TableColumn has only storage V2 format.
     bool is_format_v1 = TypeUtils::specific_type_of_format_v1(_type);
@@ -203,6 +206,11 @@ void TabletColumn::to_schema_pb(ColumnPB* column) const {
     column->mutable_name()->assign(_col_name.data(), _col_name.size());
     column->set_unique_id(_unique_id);
     column->set_type(logical_type_to_string(_type));
+    if (const auto* geo = geo_descriptor(); geo != nullptr) {
+        *column->mutable_geo() = geo->to_protobuf();
+    } else {
+        column->clear_geo();
+    }
     column->set_is_key(is_key());
     column->set_is_nullable(is_nullable());
     column->set_is_auto_increment(is_auto_increment());

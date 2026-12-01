@@ -17,10 +17,20 @@
 #include <gtest/gtest.h>
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <thread>
 
+#include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
+#include "common/config_storage_fwd.h"
 #include "common/system/cpu_info.h"
 #include "storage/del_vector.h"
+#include "storage/protobuf_file.h"
+#include "storage/rowset/rowset.h"
+#include "storage/rowset/rowset_meta_manager.h"
+#include "storage/tablet.h"
+#include "storage/txn_manager.h"
 
 namespace starrocks {
 
@@ -47,6 +57,230 @@ protected:
 
     std::unique_ptr<DataDir> _data_dir;
 };
+
+namespace {
+
+TabletMetaPB geo_tablet_meta() {
+    TabletMetaPB meta;
+    meta.set_table_id(10);
+    meta.set_tablet_id(20);
+    meta.set_partition_id(30);
+    meta.set_schema_hash(40);
+    meta.set_shard_id(0);
+    meta.set_tablet_state(PB_RUNNING);
+    meta.mutable_tablet_uid()->set_hi(123);
+    meta.mutable_tablet_uid()->set_lo(456);
+    auto* schema = meta.mutable_schema();
+    schema->set_id(50731);
+    schema->set_keys_type(DUP_KEYS);
+    schema->set_num_short_key_columns(1);
+    schema->set_next_column_unique_id(3);
+    auto* key = schema->add_column();
+    key->set_unique_id(1);
+    key->set_name("key");
+    key->set_type("INT");
+    key->set_is_key(true);
+    auto* value = schema->add_column();
+    value->set_unique_id(2);
+    value->set_name("shape");
+    value->set_type("GEOMETRY");
+    *value->mutable_geo() =
+            GeoTypeDescriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857}.to_protobuf();
+    return meta;
+}
+
+} // namespace
+
+TEST_F(TabletMetaManagerTest, checkpoint_preserves_distinct_geo_rowset_schemas) {
+    const auto old_skip_schema = config::skip_schema_in_rowset_meta;
+    const auto old_interval = config::tablet_meta_checkpoint_min_interval_secs;
+    DeferOp restore_config([&] {
+        config::skip_schema_in_rowset_meta = old_skip_schema;
+        config::tablet_meta_checkpoint_min_interval_secs = old_interval;
+    });
+    config::skip_schema_in_rowset_meta = true;
+    config::tablet_meta_checkpoint_min_interval_secs = 0;
+
+    auto pb = geo_tablet_meta();
+    const auto parent_descriptor = GeoTypeDescriptor::from_protobuf(pb.schema().column(1).geo());
+    auto tablet_meta = TabletMeta::create();
+    tablet_meta->init_from_pb(&pb);
+    auto tablet = Tablet::create_tablet_from_meta(tablet_meta, _data_dir.get());
+    TxnManager txn_manager(4, 4, 1);
+    const GeoTypeDescriptor descriptors[] = {
+            {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857},
+            {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", std::nullopt},
+            parent_descriptor,
+    };
+    for (int i = 0; i < std::size(descriptors); ++i) {
+        SCOPED_TRACE(i);
+        RowsetId rowset_id;
+        rowset_id.init(2, 20 + i, 0, 0);
+        RowsetMetaPB rowset_pb;
+        rowset_pb.set_deprecated_rowset_id(0);
+        rowset_pb.set_rowset_id(rowset_id.to_string());
+        rowset_pb.set_tablet_id(tablet->tablet_id());
+        rowset_pb.set_rowset_state(COMMITTED);
+        rowset_pb.set_start_version(i + 1);
+        rowset_pb.set_end_version(i + 1);
+        *rowset_pb.mutable_tablet_schema() = pb.schema();
+        *rowset_pb.mutable_tablet_schema()->mutable_column(1)->mutable_geo() = descriptors[i].to_protobuf();
+        auto rowset_meta = std::make_shared<RowsetMeta>(rowset_pb);
+        auto rowset = Rowset::create(rowset_meta->tablet_schema(), "", rowset_meta, _data_dir->get_meta());
+        ASSERT_OK(txn_manager.commit_txn(tablet, tablet->partition_id(), 100 + i, PUniqueId{}, rowset, false, false));
+
+        std::string bytes;
+        ASSERT_OK(RowsetMetaManager::get_rowset_meta_value(_data_dir->get_meta(), tablet->tablet_uid(), rowset_id,
+                                                           &bytes));
+        RowsetMetaPB committed;
+        ASSERT_TRUE(committed.ParseFromString(bytes));
+        const bool embeds_schema = descriptors[i] != parent_descriptor;
+        ASSERT_EQ(embeds_schema, committed.has_tablet_schema());
+        if (embeds_schema) {
+            ASSERT_TRUE(committed.tablet_schema().column(1).has_geo());
+            EXPECT_EQ(descriptors[i], GeoTypeDescriptor::from_protobuf(committed.tablet_schema().column(1).geo()));
+        }
+
+        rowset_meta->set_rowset_state(VISIBLE);
+        ASSERT_OK(tablet->add_rowset(rowset, false));
+        tablet_meta->add_inc_rs_meta(rowset_meta);
+    }
+
+    tablet->do_tablet_meta_checkpoint();
+    TabletMetaPB checkpoint;
+    ASSERT_OK(TabletMetaManager::walk(_data_dir->get_meta(), [&](long id, long, std::string_view bytes) {
+        if (id == tablet->tablet_id()) {
+            EXPECT_TRUE(checkpoint.ParseFromArray(bytes.data(), bytes.size()));
+            return false;
+        }
+        return true;
+    }));
+    ASSERT_EQ(std::size(descriptors), checkpoint.rs_metas_size());
+    ASSERT_EQ(std::size(descriptors), checkpoint.inc_rs_metas_size());
+    TabletMeta reloaded;
+    ASSERT_OK(
+            TabletMetaManager::get_tablet_meta(_data_dir.get(), tablet->tablet_id(), tablet->schema_hash(), &reloaded));
+    ASSERT_NE(nullptr, reloaded.tablet_schema().column(1).geo_descriptor());
+    EXPECT_EQ(parent_descriptor, *reloaded.tablet_schema().column(1).geo_descriptor());
+    for (int i = 0; i < std::size(descriptors); ++i) {
+        SCOPED_TRACE(i);
+        const bool embeds_schema = descriptors[i] != parent_descriptor;
+        EXPECT_EQ(embeds_schema, checkpoint.rs_metas(i).has_tablet_schema());
+        EXPECT_EQ(embeds_schema, checkpoint.inc_rs_metas(i).has_tablet_schema());
+        for (const auto* rowsets : {&reloaded.all_rs_metas(), &reloaded.all_inc_rs_metas()}) {
+            ASSERT_EQ(std::size(descriptors), rowsets->size());
+            const auto* geo = (*rowsets)[i]->tablet_schema()->column(1).geo_descriptor();
+            ASSERT_NE(nullptr, geo);
+            EXPECT_EQ(descriptors[i], *geo);
+        }
+    }
+}
+
+TEST_F(TabletMetaManagerTest, checked_geo_metadata_loads_from_file_memory_and_bytes) {
+    auto pb = geo_tablet_meta();
+    auto tablet_meta = TabletMeta::create();
+    auto schema = TabletSchema::create(pb.schema());
+    const GeoTypeDescriptor geography{GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84",
+                                      std::nullopt};
+    TabletColumn column(STORAGE_AGGREGATE_NONE, TYPE_GEOGRAPHY, true, 3, 0);
+    column.set_name("location");
+    column.set_geo_descriptor(geography);
+    schema->append_column(std::move(column));
+    tablet_meta->set_tablet_schema(schema);
+    auto path = _data_dir->path() + "/test.hdr";
+    ASSERT_OK(tablet_meta->save(path));
+    std::ifstream file(path, std::ios::binary);
+    ASSERT_TRUE(file);
+    std::string framed(std::istreambuf_iterator<char>{file}, {});
+    std::string raw;
+    ASSERT_OK(tablet_meta->serialize(&raw));
+    TabletMeta from_file, from_memory, from_bytes;
+    ASSERT_OK(from_file.create_from_file(path));
+    ASSERT_OK(from_memory.create_from_memory(framed));
+    ASSERT_OK(from_bytes.deserialize(raw));
+    for (const auto* loaded : {&from_file, &from_memory, &from_bytes}) {
+        const auto& schema = loaded->tablet_schema();
+        ASSERT_EQ(3, schema.num_columns());
+        ASSERT_EQ(TYPE_GEOGRAPHY, schema.column(2).type());
+        ASSERT_EQ(TYPE_GEOMETRY, schema.column(1).type());
+        ASSERT_NE(nullptr, schema.column(2).geo_descriptor());
+        ASSERT_NE(nullptr, schema.column(1).geo_descriptor());
+        EXPECT_EQ(geography, *schema.column(2).geo_descriptor());
+        EXPECT_EQ(GeoTypeDescriptor::from_protobuf(pb.schema().column(1).geo()), *schema.column(1).geo_descriptor());
+    }
+}
+
+TEST_F(TabletMetaManagerTest, reads_legacy_non_geo_schema_without_geo_field) {
+    // Serialized by the pre-GEO tablet metadata writer on f2a01dd621.
+    std::ifstream file("./be/test/storage/test_data/geo_metadata/non-geo-nested.schema.pb", std::ios::binary);
+    ASSERT_TRUE(file);
+    TabletSchemaPB legacy;
+    ASSERT_TRUE(legacy.ParseFromIstream(&file));
+    TabletMetaPB raw = geo_tablet_meta();
+    *raw.mutable_schema() = legacy;
+    TabletMeta meta;
+    ASSERT_OK(meta.deserialize(raw.SerializeAsString()));
+    ASSERT_EQ(legacy.column_size(), meta.tablet_schema().num_columns());
+    TabletSchemaPB rewritten;
+    meta.tablet_schema().to_schema_pb(&rewritten);
+    for (int i = 0; i < legacy.column_size(); ++i) {
+        EXPECT_EQ(legacy.column(i).type(), rewritten.column(i).type());
+        EXPECT_EQ(legacy.column(i).unique_id(), rewritten.column(i).unique_id());
+        EXPECT_EQ(legacy.column(i).default_value(), rewritten.column(i).default_value());
+        EXPECT_EQ(legacy.column(i).children_columns_size(), rewritten.column(i).children_columns_size());
+        EXPECT_FALSE(rewritten.column(i).has_geo());
+        EXPECT_EQ(nullptr, meta.tablet_schema().column(i).geo_descriptor());
+    }
+}
+
+TEST_F(TabletMetaManagerTest, invalid_geo_metadata_is_rejected_before_installing_schemas) {
+    const auto path = _data_dir->path() + "/bad.hdr";
+    const auto good = geo_tablet_meta();
+    const auto check_rejection = [&](const TabletMetaPB& bad, bool unknown_descriptor = false) {
+        ASSERT_OK(ProtobufFileWithHeader(path).save(bad));
+        std::ifstream file(path, std::ios::binary);
+        ASSERT_TRUE(file);
+        const std::string framed(std::istreambuf_iterator<char>{file}, {});
+        TabletMeta meta;
+        meta.set_tablet_id(777);
+        for (const auto& status : {meta.create_from_file(path), meta.create_from_memory(framed),
+                                   meta.deserialize(bad.SerializeAsString())}) {
+            EXPECT_TRUE(unknown_descriptor ? status.is_not_supported() : status.is_corruption()) << status;
+        }
+        EXPECT_EQ(777, meta.tablet_id());
+        EXPECT_FALSE(GlobalTabletSchemaMap::Instance()->contains(good.schema().id()));
+    };
+    auto bad = good;
+    bad.mutable_schema()->mutable_column(1)->clear_geo();
+    check_rejection(bad);
+    bad = good;
+    *bad.mutable_source_schema() = good.schema();
+    bad.mutable_source_schema()->mutable_column(1)->mutable_geo()->set_edge_algorithm(GEO_EDGE_ALGORITHM_SPHERICAL);
+    check_rejection(bad);
+    bad = good;
+    auto* rs = bad.add_rs_metas();
+    rs->set_deprecated_rowset_id(0);
+    *rs->mutable_tablet_schema() = good.schema();
+    rs->mutable_tablet_schema()->mutable_column(1)->mutable_geo()->set_srid(4326);
+    check_rejection(bad);
+    bad = good;
+    rs = bad.add_inc_rs_metas();
+    rs->set_deprecated_rowset_id(0);
+    *rs->mutable_tablet_schema() = good.schema();
+    auto* nested = rs->mutable_tablet_schema()->mutable_column(1);
+    nested->clear_geo();
+    nested->set_type("ARRAY");
+    auto* child = nested->add_children_columns();
+    child->set_unique_id(3);
+    child->set_type("Geometry");
+    check_rejection(bad);
+    bad = good;
+    bad.mutable_schema()->mutable_column(1)->mutable_unknown_fields()->AddVarint(ColumnPB::kGeoFieldNumber, 1);
+    check_rejection(bad);
+    bad = good;
+    bad.mutable_schema()->mutable_column(1)->mutable_geo()->mutable_unknown_fields()->AddVarint(2, 99);
+    check_rejection(bad, true);
+}
 
 // NOLINTNEXTLINE
 TEST_F(TabletMetaManagerTest, test_save_load_tablet_meta) {

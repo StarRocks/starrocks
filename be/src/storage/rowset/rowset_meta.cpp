@@ -35,9 +35,9 @@ RowsetMeta::RowsetMeta(std::unique_ptr<RowsetMetaPB>& rowset_meta_pb) {
     MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->rowset_metadata_mem_tracker(), _mem_usage);
 }
 
-RowsetMeta::RowsetMeta(const RowsetMetaPB& rowset_meta_pb) {
+RowsetMeta::RowsetMeta(const RowsetMetaPB& rowset_meta_pb, TabletSchema::GeoColumnPresence geo_presence) {
     _rowset_meta_pb = std::make_unique<RowsetMetaPB>(rowset_meta_pb);
-    _init();
+    _init(geo_presence);
     _mem_usage = _calc_mem_usage();
     MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->rowset_metadata_mem_tracker(), _mem_usage);
 }

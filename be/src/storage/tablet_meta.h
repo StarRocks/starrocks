@@ -130,7 +130,10 @@ public:
 
     Status serialize(std::string* meta_binary);
     Status deserialize(std::string_view data);
-    void init_from_pb(TabletMetaPB* ptablet_meta_pb, bool use_tablet_schema_map = true);
+    // On success, returns whether every schema in this metadata is free of GEO.
+    static StatusOr<bool> validate_geo_metadata(const TabletMetaPB& meta);
+    void init_from_pb(TabletMetaPB* ptablet_meta_pb, bool use_tablet_schema_map = true,
+                      bool validated_without_geo = false);
 
     void to_meta_pb(TabletMetaPB* tablet_meta_pb, bool skip_tablet_schema = false);
     void to_json(std::string* json_string, json2pb::Pb2JsonOptions& options);

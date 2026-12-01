@@ -155,9 +155,9 @@ private:
      * 
      * @param schema_id The ID of the schema to retrieve.
      * @param tablet_meta Optional pointer to tablet metadata.
-     * @return The TabletSchema if found locally, otherwise nullptr.
+     * @return The TabletSchema if found locally, nullptr on a miss, or an error for invalid metadata.
      */
-    TabletSchemaPtr _get_local_schema(int64_t schema_id, const TabletMetadataPtr& tablet_meta = nullptr);
+    StatusOr<TabletSchemaPtr> _get_local_schema(int64_t schema_id, const TabletMetadataPtr& tablet_meta = nullptr);
 
     /**
      * @brief Retrieves the schema from a remote Frontend via RPC.
