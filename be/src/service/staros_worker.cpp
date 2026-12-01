@@ -16,6 +16,7 @@
 #include "service/staros_worker.h"
 
 #include <fslib/fslib_all_initializer.h>
+#include <google/protobuf/util/message_differencer.h>
 #include <starlet.h>
 #include <worker.h>
 
@@ -32,6 +33,7 @@
 #include "fslib/star_cache_handler.h"
 #include "gflags/gflags.h"
 #include "gutil/strings/numbers.h"
+#include "testutil/sync_point.h"
 #include "util/await.h"
 #include "util/debug_util.h"
 #include "util/defer_op.h"
@@ -212,8 +214,6 @@ absl::Status StarOSWorker::add_shard(const ShardInfo& shard) {
     if (!st.ok()) {
         return st;
     }
-<<<<<<< HEAD:be/src/service/staros_worker.cpp
-=======
     if (newer_kept_version.has_value()) {
         LOG_EVERY_N(INFO, 100) << "Ignore shard info of shard " << shard.id << " with storage version "
                                << shard.path_info.fs_info().version() << ", older than the kept version "
@@ -222,12 +222,6 @@ absl::Status StarOSWorker::add_shard(const ShardInfo& shard) {
         on_add_shard_event(shard.id);
         return absl::OkStatus();
     }
-    {
-        // The owner's copy supersedes any borrowed one.
-        std::lock_guard bl(_borrowed_mtx);
-        _borrowed_cache->erase(CacheKey(borrowed_cache_key(shard.id)));
-    }
->>>>>>> 3d6d9b8 ([BugFix] Keep the newer shard info and its own filesystem on racing deliveries (#85094)):be/src/compute_env/staros/staros_worker.cpp
     if (inserted) {
         auto* table_metrics_mgr = _table_metrics_mgr;
 #ifndef BE_TEST
@@ -342,6 +336,13 @@ absl::Status StarOSWorker::update_worker_info(const staros::starlet::WorkerInfo&
     return absl::OkStatus();
 }
 
+// The parts of a shard info a filesystem is built from, see `build_filesystem_from_shard_info`.
+static bool same_storage(const staros::starlet::ShardInfo& a, const staros::starlet::ShardInfo& b) {
+    using google::protobuf::util::MessageDifferencer;
+    return MessageDifferencer::Equals(a.path_info, b.path_info) &&
+           MessageDifferencer::Equals(a.cache_info, b.cache_info);
+}
+
 absl::StatusOr<std::shared_ptr<fslib::FileSystem>> StarOSWorker::get_shard_filesystem(ShardId id,
                                                                                       const Configuration& conf) {
     std::shared_ptr<fslib::FileSystem> fs;
@@ -393,28 +394,23 @@ absl::StatusOr<std::shared_ptr<fslib::FileSystem>> StarOSWorker::get_shard_files
         if (fs != nullptr) {
             return;
         }
-<<<<<<< HEAD:be/src/service/staros_worker.cpp
-        // Replaced under the lock, like the reset above.
-        details.fs_cache_key = std::move(fs_or->first);
-=======
         // Attach it only if the shard info still has the storage it was built for. `add_shard` may have replaced the
         // shard info meanwhile, and a filesystem of the old storage would then be served to every later lookup under
         // a hash code starmgr finds correct, so nothing would repair it.
         if (!same_storage(details.shard_info, shard_info)) {
             storage_changed = true;
+            // The rejected one's key is released under the lock, like the reset above.
+            fs_or->first.reset();
             return;
         }
-        // A replaced key goes out with `fs_or`, after the lock.
-        std::swap(details.fs_cache_key, fs_or->first);
->>>>>>> 3d6d9b8 ([BugFix] Keep the newer shard info and its own filesystem on racing deliveries (#85094)):be/src/compute_env/staros/staros_worker.cpp
+        // Replaced under the lock, like the reset above.
+        details.fs_cache_key = std::move(fs_or->first);
     });
     if (installed && fs != nullptr) {
         return fs;
     }
     if (storage_changed) {
-        // Build one for the current storage instead, with the lock released. Let go of the rejected one's cache key
-        // first: unless something else holds it, its cache entry goes with it.
-        fs_or->first.reset();
+        // Build one for the current storage instead, with the lock released.
         LOG(INFO) << "Storage of shard " << id << " changed while its filesystem was built, rebuild it";
         return get_shard_filesystem(id, conf);
     }
