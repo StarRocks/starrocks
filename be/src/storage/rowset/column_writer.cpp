@@ -185,6 +185,8 @@ public:
             _encode_buf.resize(bitshuffle::compress_lz4_bound(_null_map.size(), sizeof(uint8_t), 0));
             int64_t r = bitshuffle::compress_lz4(_null_map.data(), _encode_buf.data(), _null_map.size(),
                                                  sizeof(uint8_t), 0);
+            // Page format selection counts the original flags, without the codec's padding.
+            _null_map.resize(old_size);
             if (r < 0) {
                 LOG(ERROR) << "bitshuffle compress failed: " << bitshuffle_error_msg(r);
                 return {};
