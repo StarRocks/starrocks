@@ -1148,6 +1148,14 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Data type**: boolean
 * **Introduced in**: v3.2.0
 
+### enable_runtime_filter_scan_range_pruning
+
+* **Scope**: Session
+* **Description**: Whether the FE skips the data files of an external table scan that a join runtime filter rules out, before it sends their scan ranges to the BEs. Scan ranges of an external table are sent in batches. When the runtime filter of a broadcast join arrives at the scan, the BE reports the minimum and maximum value of the filter to the FE with the reply to a batch, and the FE skips the files of the later batches whose values of the column, given by an identity partition value or by the column bounds of the file, do not overlap them. A file with no value that can pass the filter is the only kind skipped, so query results do not change. It applies to integer, DATE, DATETIME, and string (VARCHAR) columns of Iceberg tables. Setting `enable_dynamic_prune_scan_range` to `false` also turns it off.
+* **Default**: `true`
+* **Data Type**: boolean
+* **Introduced in**: -
+
 ### enable_scan_datacache
 
 * **Description**: Specifies whether to enable the Data Cache feature. After this feature is enabled, StarRocks caches hot data read from external storage systems into blocks, which accelerates queries and analysis. For more information, see [Data Cache](../data_source/data_cache/data_cache.md). In versions prior to 3.2, this variable was named as `enable_scan_block_cache`.

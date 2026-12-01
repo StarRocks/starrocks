@@ -866,6 +866,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String PAIMON_READER_MODE = "paimon_reader_mode";
     public static final String AVRO_USE_JNI_READER = "avro_use_jni_reader";
     public static final String ENABLE_DYNAMIC_PRUNE_SCAN_RANGE = "enable_dynamic_prune_scan_range";
+    public static final String ENABLE_RUNTIME_FILTER_SCAN_RANGE_PRUNING = "enable_runtime_filter_scan_range_pruning";
     public static final String IO_TASKS_PER_SCAN_OPERATOR = "io_tasks_per_scan_operator";
     public static final String CONNECTOR_IO_TASKS_PER_SCAN_OPERATOR = "connector_io_tasks_per_scan_operator";
     public static final String ENABLE_CONNECTOR_ADAPTIVE_IO_TASKS = "enable_connector_adaptive_io_tasks";
@@ -3063,6 +3064,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VariableMgr.VarAttr(name = ENABLE_DYNAMIC_PRUNE_SCAN_RANGE)
     private boolean enableDynamicPruneScanRange = true;
+
+    // The FE skips the files of an external table scan that a join runtime filter rules out before it ships their
+    // scan ranges: the BEs report the filters that arrived at the scan with the replies to its incremental scan range
+    // deployments. Only files the BE would skip itself are skipped (enable_dynamic_prune_scan_range turns both off).
+    @VariableMgr.VarAttr(name = ENABLE_RUNTIME_FILTER_SCAN_RANGE_PRUNING)
+    private boolean enableRuntimeFilterScanRangePruning = true;
 
     @VariableMgr.VarAttr(name = IO_TASKS_PER_SCAN_OPERATOR)
     private int ioTasksPerScanOperator = 4;
@@ -7485,5 +7492,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public boolean isEnableDynamicPruneScanRange() {
         return enableDynamicPruneScanRange;
+    }
+
+    public boolean isEnableRuntimeFilterScanRangePruning() {
+        return enableRuntimeFilterScanRangePruning;
+    }
+
+    public void setEnableRuntimeFilterScanRangePruning(boolean enableRuntimeFilterScanRangePruning) {
+        this.enableRuntimeFilterScanRangePruning = enableRuntimeFilterScanRangePruning;
     }
 }

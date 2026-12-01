@@ -15,6 +15,7 @@
 #include "orchestration/fragment_executor.h"
 
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -73,6 +74,8 @@
 #include "exec_primitive/pipeline/pipeline_fwd.h"
 #include "exec_primitive/pipeline/primitives/driver_executor.h"
 #include "exec_primitive/pipeline/scan/scan_morsel.h"
+#include "exec_primitive/runtime_filter/runtime_filter_helper.h"
+#include "exec_primitive/runtime_filter/runtime_filter_probe.h"
 #include "gutil/casts.h"
 #include "gutil/map_util.h"
 #include "orchestration/routine_load_task_executor.h"
@@ -1317,12 +1320,34 @@ Status FragmentExecutor::append_incremental_scan_ranges(ExecEnv* exec_env, const
         }
     }
 
-    // notify all source
+    // notify all source, and report the complete runtime filters that have arrived at these scans
+    std::vector<TScanRuntimeFilterSummary> rf_summaries;
+    std::set<std::pair<int32_t, int32_t>> summarized;
     fragment_ctx->iterate_pipeline([&](Pipeline* pipeline) {
-        if (notify_ids.contains(pipeline->source_operator_factory()->plan_node_id())) {
-            pipeline->source_operator_factory()->observes().notify_source_observers();
+        auto* source = pipeline->source_operator_factory();
+        int32_t node_id = source->plan_node_id();
+        if (!notify_ids.contains(node_id)) {
+            return;
+        }
+        source->observes().notify_source_observers();
+        const RuntimeFilterProbeCollector* collector = source->get_runtime_bloom_filters();
+        if (collector == nullptr) {
+            return;
+        }
+        for (const auto& [filter_id, desc] : collector->descriptors()) {
+            if (!summarized.emplace(node_id, filter_id).second) {
+                continue;
+            }
+            TScanRuntimeFilterSummary summary;
+            if (RuntimeFilterHelper::summarize_scan_runtime_filter(*desc, &summary)) {
+                summary.__set_node_id(node_id);
+                rf_summaries.emplace_back(std::move(summary));
+            }
         }
     });
+    if (!rf_summaries.empty()) {
+        response->__set_runtime_filter_summaries(std::move(rf_summaries));
+    }
 
     return Status::OK();
 }
