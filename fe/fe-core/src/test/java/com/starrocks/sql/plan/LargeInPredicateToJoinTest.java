@@ -25,6 +25,8 @@ import com.starrocks.sql.common.LargeInPredicateException;
 import com.starrocks.sql.optimizer.operator.logical.LogicalRawValuesOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalRawValuesOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LargeInPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.type.IntegerType;
@@ -38,6 +40,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 
 public class LargeInPredicateToJoinTest extends PlanTestBase {
@@ -504,5 +507,32 @@ public class LargeInPredicateToJoinTest extends PlanTestBase {
         assertEquals(4, largeInOp1.getConstantCount());
         assertEquals(intType, largeInOp1.getConstantType());
         assertFalse(largeInOp1.isNotIn());
+    }
+
+    @Test
+    public void testRewritesThatRebuildALargeInKeepItLarge() throws Exception {
+        // A LargeInPredicateOperator carries only the first value of its list among its children. A rewrite that
+        // negates it (NOT (...)) or rebuilds it (common sub-expression reuse) has to keep it a
+        // LargeInPredicateOperator: outside a filter it then still makes the query retry without the
+        // optimization, instead of reaching BE as `v1 != 1` or `v1 IN (1)` (RB-1137).
+        for (String sql : List.of(
+                "select v1, not (v1 in (1, 2, 3, 4)) from t0",
+                "select not (v1 in (1, 2, 3, 4)), count(*) from t0 group by not (v1 in (1, 2, 3, 4))",
+                "select v1, sum(v2) over (partition by not (v1 in (1, 2, 3, 4))) from t0",
+                "select v1, if(not (v1 in (1, 2, 3, 4)), 1, 0) from t0",
+                "select (v1 in (1, 2, 3, 4)) + (v1 in (1, 2, 3, 4)) from t0")) {
+            assertLargeInException(sql, "LargeInPredicate was not transformed to join");
+        }
+        // in a filter the negated list still becomes an anti join over all of its values
+        assertLargeNotInTransformation("select * from t0 where not (v1 in (1, 2, 3, 4))");
+
+        LargeInPredicateOperator in = new LargeInPredicateOperator("1, 2, 3, 4", List.of(1L, 2L, 3L, 4L), 4, false,
+                IntegerType.BIGINT, List.of(new ColumnRefOperator(1, IntegerType.BIGINT, "v1", true),
+                        ConstantOperator.createBigint(1)));
+        InPredicateOperator negated = in.withArguments(true, in.getChildren());
+        assertInstanceOf(LargeInPredicateOperator.class, negated);
+        assertEquals(true, negated.isNotIn());
+        assertEquals(List.of(1L, 2L, 3L, 4L), ((LargeInPredicateOperator) negated).getRawConstantList());
+        assertEquals(4, ((LargeInPredicateOperator) negated).getConstantCount());
     }
 }
