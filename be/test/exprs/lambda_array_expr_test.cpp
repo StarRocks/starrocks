@@ -751,8 +751,11 @@ TEST_F(VectorizedLambdaFunctionExprTest, nested_array_map_captures_outer_arg_con
 // array_map(x -> array_map(y -> 7, [10, 20]), arr): the inner array_map does not depend on x, so ArrayMapExpr extracts
 // it as an outer common expression. It reads no column of the chunk, and it was evaluated on the empty chunk of the
 // slots the lambda needs, whose result has no rows: "The size of the captured column ... is less than array's size".
+// The inner input is a constant, a one-row column (a call over constants need not return a constant) or a one-row NULL;
+// an inner lambda that reads the column k keeps the extracted expression on the chunk of the slots the lambda needs.
 TEST_F(VectorizedLambdaFunctionExprTest, array_map_extracted_expr_reads_no_column) {
     const SlotId kArr = 1;
+    const SlotId kK = 2;
     const SlotId kOuterArg = 100000;
     const SlotId kInnerArg = 100001;
     TypeDescriptor type_arr_arr_int = array_type(TYPE_ARRAY_INT_DESC);
@@ -783,58 +786,86 @@ TEST_F(VectorizedLambdaFunctionExprTest, array_map_extracted_expr_reads_no_colum
         return lambda;
     };
 
-    for (bool const_input : {true, false}) {
-        // inner: array_map(y -> 7, [10, 20])
-        auto inner_array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
-        inner_array->append_datum(DatumArray{Datum((int32_t)10), Datum((int32_t)20)});
-        auto* inner_input = new_fake_const_expr(ConstColumn::create(std::move(inner_array), 1), TYPE_ARRAY_INT_DESC);
-        auto* seven = _objpool.add(new VectorizedLiteral(create_int_literal_node(7)));
-        auto* inner_map = _objpool.add(new ArrayMapExpr(TYPE_ARRAY_INT_DESC));
-        inner_map->clear_children();
-        inner_map->add_child(make_lambda(seven, kInnerArg, TYPE_INT_DESC));
-        inner_map->add_child(inner_input);
-
-        ArrayMapExpr outer_map(type_arr_arr_int);
-        outer_map.clear_children();
-        outer_map.add_child(make_lambda(inner_map, kOuterArg, TYPE_ARRAY_INT_DESC));
-
-        auto chunk = std::make_shared<Chunk>();
-        std::vector<size_t> lengths;
-        if (const_input) {
-            // SELECT array_map(x -> ..., [1, 2, 3]): one row of a constant array
-            auto array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
-            array->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)2), Datum((int32_t)3)});
-            outer_map.add_child(new_fake_const_expr(ConstColumn::create(std::move(array), 1), TYPE_ARRAY_INT_DESC));
-            chunk->append_column(build_int_column({0}), 999);
-            lengths = {3};
-        } else {
-            // a column of three rows: [1], [2, 3], []
-            chunk->append_column(
-                    ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{1}, {2, 3}, {}}), kArr);
-            outer_map.add_child(make_slot_ref(kArr, TYPE_ARRAY_INT_DESC));
-            lengths = {1, 2, 0};
-        }
-
-        ExprContext context(&outer_map);
-        std::vector<ExprContext*> contexts = {&context};
-        ASSERT_OK(ExprExecutor::prepare(contexts, &_runtime_state));
-        ASSERT_OK(ExprExecutor::open(contexts, &_runtime_state));
-
-        auto result = outer_map.evaluate_checked(&context, chunk.get());
-        ASSERT_TRUE(result.ok()) << result.status();
-        ColumnPtr column = result.value();
-        ASSERT_EQ(lengths.size(), column->size());
-        for (size_t row = 0; row < lengths.size(); ++row) {
-            auto outer = column->get(row).get_array();
-            ASSERT_EQ(lengths[row], outer.size()) << "row " << row;
-            for (const auto& element : outer) {
-                auto inner = element.get_array();
-                ASSERT_EQ(2, inner.size());
-                ASSERT_EQ(7, inner[0].get_int32());
-                ASSERT_EQ(7, inner[1].get_int32());
+    enum class Inner { CONST_ARRAY, ONE_ROW_ARRAY, NULL_ARRAY, READS_K };
+    for (Inner inner_kind : {Inner::CONST_ARRAY, Inner::ONE_ROW_ARRAY, Inner::NULL_ARRAY, Inner::READS_K}) {
+        for (bool const_input : {true, false}) {
+            // inner: array_map(y -> 7, [10, 20]), array_map(y -> 7, NULL) or array_map(y -> k, [10, 20])
+            Expr* inner_input = nullptr;
+            if (inner_kind == Inner::NULL_ARRAY) {
+                auto null_array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+                null_array->append_nulls(1);
+                inner_input = new_fake_const_expr(std::move(null_array), TYPE_ARRAY_INT_DESC);
+            } else {
+                auto inner_array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
+                inner_array->append_datum(DatumArray{Datum((int32_t)10), Datum((int32_t)20)});
+                if (inner_kind == Inner::ONE_ROW_ARRAY) {
+                    inner_input = new_fake_const_expr(std::move(inner_array), TYPE_ARRAY_INT_DESC);
+                } else {
+                    inner_input =
+                            new_fake_const_expr(ConstColumn::create(std::move(inner_array), 1), TYPE_ARRAY_INT_DESC);
+                }
             }
+            Expr* inner_body = inner_kind == Inner::READS_K
+                                       ? static_cast<Expr*>(make_slot_ref(kK, TYPE_INT_DESC))
+                                       : _objpool.add(new VectorizedLiteral(create_int_literal_node(7)));
+            auto* inner_map = _objpool.add(new ArrayMapExpr(TYPE_ARRAY_INT_DESC));
+            inner_map->clear_children();
+            inner_map->add_child(make_lambda(inner_body, kInnerArg, TYPE_INT_DESC));
+            inner_map->add_child(inner_input);
+
+            ArrayMapExpr outer_map(type_arr_arr_int);
+            outer_map.clear_children();
+            outer_map.add_child(make_lambda(inner_map, kOuterArg, TYPE_ARRAY_INT_DESC));
+
+            auto chunk = std::make_shared<Chunk>();
+            std::vector<size_t> lengths;
+            std::vector<int> k_values;
+            if (const_input) {
+                // SELECT array_map(x -> ..., [1, 2, 3]): one row of a constant array
+                auto array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
+                array->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)2), Datum((int32_t)3)});
+                outer_map.add_child(new_fake_const_expr(ConstColumn::create(std::move(array), 1), TYPE_ARRAY_INT_DESC));
+                lengths = {3};
+                k_values = {5};
+            } else {
+                // a column of three rows: [1], [2, 3], []
+                chunk->append_column(
+                        ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{1}, {2, 3}, {}}),
+                        kArr);
+                outer_map.add_child(make_slot_ref(kArr, TYPE_ARRAY_INT_DESC));
+                lengths = {1, 2, 0};
+                k_values = {5, 6, 7};
+            }
+            chunk->append_column(build_int_column(k_values), kK);
+
+            ExprContext context(&outer_map);
+            std::vector<ExprContext*> contexts = {&context};
+            ASSERT_OK(ExprExecutor::prepare(contexts, &_runtime_state));
+            ASSERT_OK(ExprExecutor::open(contexts, &_runtime_state));
+
+            auto result = outer_map.evaluate_checked(&context, chunk.get());
+            std::string name = "inner " + std::to_string(static_cast<int>(inner_kind)) +
+                               (const_input ? ", constant input" : ", column input");
+            ASSERT_TRUE(result.ok()) << name << ": " << result.status();
+            ColumnPtr column = result.value();
+            ASSERT_EQ(lengths.size(), column->size()) << name;
+            for (size_t row = 0; row < lengths.size(); ++row) {
+                auto outer = column->get(row).get_array();
+                ASSERT_EQ(lengths[row], outer.size()) << name << " row " << row;
+                int expected = inner_kind == Inner::READS_K ? k_values[row] : 7;
+                for (const auto& element : outer) {
+                    if (inner_kind == Inner::NULL_ARRAY) {
+                        ASSERT_TRUE(element.is_null()) << name << " row " << row;
+                        continue;
+                    }
+                    auto inner = element.get_array();
+                    ASSERT_EQ(2, inner.size()) << name << " row " << row;
+                    ASSERT_EQ(expected, inner[0].get_int32()) << name << " row " << row;
+                    ASSERT_EQ(expected, inner[1].get_int32()) << name << " row " << row;
+                }
+            }
+            ExprExecutor::close(contexts, &_runtime_state);
         }
-        ExprExecutor::close(contexts, &_runtime_state);
     }
 }
 
