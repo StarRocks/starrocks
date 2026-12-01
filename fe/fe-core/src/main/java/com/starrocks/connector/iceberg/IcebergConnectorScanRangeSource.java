@@ -33,12 +33,14 @@ import com.starrocks.connector.ConnectorScanRangeSource;
 import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
+import com.starrocks.connector.ScanRuntimeFilterSummaries;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.planner.PartitionIdGenerator;
 import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.SlotId;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.planner.expression.ExprToThrift;
+import com.starrocks.proto.PScanRuntimeFilterSummary;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
@@ -56,6 +58,7 @@ import com.starrocks.thrift.TScanRange;
 import com.starrocks.thrift.TScanRangeLocation;
 import com.starrocks.thrift.TScanRangeLocations;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.StringType;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
@@ -81,8 +84,12 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.nio.ByteBuffer;
+<<<<<<< HEAD
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+=======
+import java.nio.charset.StandardCharsets;
+>>>>>>> 381e967747f... [Enhancement][RB-225] Skip external scan files that a broadcast join runtime filter rules out before shipping their scan ranges (#71929)
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -152,6 +159,11 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     // Slots probed by a join runtime filter. Each data file carries its bounds of these slots, so the BE
     // can skip the whole file once the filter has arrived, before opening it.
     private Set<Integer> runtimeFilterProbeSlotIds = Set.of();
+    // the runtime filters the BEs report to have arrived at this scan, which skip the files no row of which passes
+    // files a call of getSourceOutputs(maxSize) may skip by runtime filters, per scan range it may return
+    @VisibleForTesting
+    static final int RUNTIME_FILTER_SKIPS_PER_OUTPUT = 16;
+    private final ScanRuntimeFilterSummaries runtimeFilterSummaries = new ScanRuntimeFilterSummaries();
 
     public IcebergConnectorScanRangeSource(IcebergTable table,
                                            RemoteFileInfoSource remoteFileInfoSource,
@@ -231,11 +243,39 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     public List<TScanRangeLocations> getSourceOutputs(int maxSize) {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.getScanFiles")) {
             List<TScanRangeLocations> res = new ArrayList<>();
-            while (hasMoreOutput() && res.size() < maxSize) {
+            // Files skipped by runtime filters build no scan range, so they do not count against `maxSize`; cap them
+            // too, or one call could list most of the table while the shared deployer waits for it. An empty result
+            // with more output left is a normal round (the BE gets an empty range with has_more).
+            long skipBudget = (long) maxSize * RUNTIME_FILTER_SKIPS_PER_OUTPUT;
+            long skipped = 0;
+            while (hasMoreOutput() && res.size() < maxSize && skipped < skipBudget) {
                 RemoteFileInfo remoteFileInfo = remoteFileInfoSource.getOutput();
                 IcebergRemoteFileInfo icebergRemoteFileInfo = remoteFileInfo.cast();
                 FileScanTask fileScanTask = icebergRemoteFileInfo.getFileScanTask();
+<<<<<<< HEAD
                 checkFileFormatSupportedDelete(fileScanTask, usedForDelete, usedForDelete && readsRowLineage());
+=======
+                checkFileFormatSupportedDelete(fileScanTask, usedForDelete);
+                // A plain read of a data file whose deletion vector deletes every row returns nothing; DELETE,
+                // UPDATE and MERGE (usedForDelete), rewrites (recordScanFiles) and the equality-delete scan, which
+                // reads the task's delete files rather than its data file, keep it.
+                if (!usedForDelete && !recordScanFiles &&
+                        morParams.getScanTaskType() != IcebergMORParams.ScanTaskType.EQ_DELETE &&
+                        isFullyDeletedByDeletionVector(fileScanTask)) {
+                    Tracers.count(EXTERNAL, "ICEBERG.skippedFullyDeletedDataFiles", 1);
+                    continue;
+                }
+                // A data file no row of which passes a reported runtime filter would be skipped by the BE before it is
+                // opened (ScanRangesPrunedByFileStats); skip it here, before its scan ranges are built and shipped.
+                if (!usedForDelete && !recordScanFiles &&
+                        morParams.getScanTaskType() != IcebergMORParams.ScanTaskType.EQ_DELETE &&
+                        isSkippedByRuntimeFilter(fileScanTask)) {
+                    runtimeFilterSummaries.onFileSkipped();
+                    skipped++;
+                    continue;
+                }
+                runtimeFilterSummaries.onFileListed();
+>>>>>>> 381e967747f... [Enhancement][RB-225] Skip external scan files that a broadcast join runtime filter rules out before shipping their scan ranges (#71929)
                 res.addAll(toScanRanges(fileScanTask));
                 if (recordScanFiles) {
                     scannedDataFiles.add(fileScanTask.file());
@@ -406,6 +446,119 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
 
     public void setRuntimeFilterProbeSlotIds(Set<Integer> runtimeFilterProbeSlotIds) {
         this.runtimeFilterProbeSlotIds = runtimeFilterProbeSlotIds;
+    }
+
+    public void setRuntimeFilterFileSkipEnabled(boolean enabled) {
+        runtimeFilterSummaries.setEnabled(enabled);
+    }
+
+    public void addRuntimeFilterSummary(PScanRuntimeFilterSummary summary) {
+        runtimeFilterSummaries.add(summary, desc, runtimeFilterProbeSlotIds);
+    }
+
+    // Whether no row of the data file can pass a reported runtime filter. A slot that is an identity partition column
+    // of the file's spec takes the partition value, exact; any other the file bounds of the column, the ones sent to
+    // the BE for its own pruning (a timestamp with time zone widened to surely cover the file in the session time
+    // zone) or, for a string, the Iceberg bounds, which contain every value even when truncated.
+    @VisibleForTesting
+    boolean isSkippedByRuntimeFilter(FileScanTask task) {
+        if (!runtimeFilterSummaries.isActive()) {
+            return false;
+        }
+        DataFile file = task.file();
+        Schema schema = table.getReadSchema();
+        PartitionSpec spec = specCache.computeIfAbsent(file.specId(), ignore -> task.spec());
+        Map<Integer, ScanRuntimeFilterSummaries.ValueBounds> bounds = new HashMap<>();
+        List<SlotDescriptor> columnBoundSlots = new ArrayList<>();
+        for (SlotDescriptor slot : runtimeFilterSummaries.getSlots()) {
+            Types.NestedField field = schema.findField(slot.getColumn().getName());
+            if (field == null) {
+                continue;
+            }
+            ScanRuntimeFilterSummaries.ValueBounds partitionBounds = identityPartitionBounds(spec, file.partition(), field);
+            if (partitionBounds != null) {
+                bounds.put(slot.getId().asInt(), partitionBounds);
+            } else {
+                columnBoundSlots.add(slot);
+            }
+        }
+        if (!columnBoundSlots.isEmpty() && file.lowerBounds() != null && file.upperBounds() != null &&
+                file.nullValueCounts() != null && file.valueCounts() != null) {
+            Map<Integer, TExprMinMaxValue> numeric = IcebergUtil.toThriftMinMaxValueBySlots(schema, file.lowerBounds(),
+                    file.upperBounds(), file.nullValueCounts(), file.valueCounts(), columnBoundSlots, true);
+            for (SlotDescriptor slot : columnBoundSlots) {
+                int slotId = slot.getId().asInt();
+                ScanRuntimeFilterSummaries.ValueBounds value = slot.getType().getPrimitiveType() == PrimitiveType.VARCHAR
+                        ? stringColumnBounds(file, schema.findField(slot.getColumn().getName()))
+                        : ScanRuntimeFilterSummaries.ValueBounds.fromThrift(numeric.get(slotId));
+                if (value != null) {
+                    bounds.put(slotId, value);
+                }
+            }
+        }
+        return runtimeFilterSummaries.skips(bounds);
+    }
+
+    // The value of an identity partition column: every row of the file has it (a scan reads it from the partition
+    // metadata). Null for a column that is not one, or of a type without a filter encoding here.
+    @VisibleForTesting
+    static ScanRuntimeFilterSummaries.ValueBounds identityPartitionBounds(PartitionSpec spec, StructLike partition,
+                                                                         Types.NestedField field) {
+        List<PartitionField> fields = spec.fields();
+        for (int i = 0; i < fields.size(); i++) {
+            PartitionField partitionField = fields.get(i);
+            if (partitionField.sourceId() != field.fieldId() || !partitionField.transform().isIdentity()) {
+                continue;
+            }
+            Object value = partition.get(i, Object.class);
+            if (value == null) {
+                return ScanRuntimeFilterSummaries.ValueBounds.onlyNulls();
+            }
+            switch (field.type().typeId()) {
+                case INTEGER:
+                case DATE:
+                    return ScanRuntimeFilterSummaries.ValueBounds.ofLongs((Integer) value, (Integer) value, false);
+                case LONG:
+                    return ScanRuntimeFilterSummaries.ValueBounds.ofLongs((Long) value, (Long) value, false);
+                case TIMESTAMP:
+                    // a timestamp with time zone is read in the session time zone
+                    if (((Types.TimestampType) field.type()).shouldAdjustToUTC()) {
+                        return null;
+                    }
+                    return ScanRuntimeFilterSummaries.ValueBounds.ofLongs((Long) value, (Long) value, false);
+                case STRING:
+                    byte[] bytes = value.toString().getBytes(StandardCharsets.UTF_8);
+                    return ScanRuntimeFilterSummaries.ValueBounds.ofBytes(bytes, bytes, false);
+                default:
+                    return null;
+            }
+        }
+        return null;
+    }
+
+    // The Iceberg bounds of a string column: UTF-8, a truncated lower bound a prefix and a truncated upper bound
+    // incremented, so both contain every value in the order of UTF-8 bytes. A file of only nulls is kept, as the BE
+    // keeps it.
+    private static ScanRuntimeFilterSummaries.ValueBounds stringColumnBounds(DataFile file, Types.NestedField field) {
+        if (field == null || field.type().typeId() != Type.TypeID.STRING) {
+            return null;
+        }
+        int id = field.fieldId();
+        Long nulls = file.nullValueCounts().get(id);
+        Long values = file.valueCounts().get(id);
+        ByteBuffer lower = file.lowerBounds().get(id);
+        ByteBuffer upper = file.upperBounds().get(id);
+        if (nulls == null || values == null) {
+            return null;
+        }
+        if (values.equals(nulls)) {
+            return ScanRuntimeFilterSummaries.ValueBounds.onlyNulls();
+        }
+        if (lower == null || upper == null) {
+            return null;
+        }
+        return ScanRuntimeFilterSummaries.ValueBounds.ofBytes(ByteBuffers.toByteArray(lower),
+                ByteBuffers.toByteArray(upper), nulls > 0);
     }
 
     // A runtime-filter pruning column of the delete scan takes the delete file's identity partition value, which

@@ -480,6 +480,21 @@ message PExecPlanFragmentResult {
     // short circuit optimization on `select limit`
     // scan nodes that don't need any scan ranges.
     repeated int32 closed_scan_nodes = 2;
+    // complete runtime filters that have arrived at the scan nodes of this request
+    repeated PScanRuntimeFilterSummary runtime_filter_summaries = 3;
+};
+
+// See TScanRuntimeFilterSummary.
+message PScanRuntimeFilterSummary {
+    optional int32 node_id = 1;
+    optional int32 filter_id = 2;
+    optional int32 slot_id = 3;
+    optional bool has_null = 4;
+    optional bool empty = 5;
+    optional int64 min_value = 6;
+    optional int64 max_value = 7;
+    optional bytes min_string_value = 8;
+    optional bytes max_string_value = 9;
 };
 
 message PExecBatchPlanFragmentsRequest {

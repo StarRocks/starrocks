@@ -25,6 +25,7 @@ import com.starrocks.planner.PlanNodeId;
 import com.starrocks.planner.ScanNode;
 import com.starrocks.proto.PExecPlanFragmentResult;
 import com.starrocks.proto.PPlanFragmentCancelReason;
+import com.starrocks.proto.PScanRuntimeFilterSummary;
 import com.starrocks.proto.StatusPB;
 import com.starrocks.qe.QueryStatisticsItem;
 import com.starrocks.qe.SimpleScheduler;
@@ -295,9 +296,11 @@ public class FragmentInstanceExecState {
         String errMsg = null;
         Throwable failure = null;
         List<Integer> closedScanNodes = null;
+        List<PScanRuntimeFilterSummary> runtimeFilterSummaries = null;
         try {
             PExecPlanFragmentResult result = deployFuture.get(deployTimeoutMs, TimeUnit.MILLISECONDS);
             closedScanNodes = result.getClosedScanNodes();
+            runtimeFilterSummaries = result.getRuntimeFilterSummaries();
             code = TStatusCode.findByValue(result.status.statusCode);
             if (!CollectionUtils.isEmpty(result.status.errorMsgs)) {
                 errMsg = result.status.errorMsgs.get(0);
@@ -339,6 +342,17 @@ public class FragmentInstanceExecState {
                 ScanNode scanNode = fragmentInstance.getExecFragment().getScanNode(new PlanNodeId(id));
                 if (scanNode != null) {
                     scanNode.setReachLimit();
+                }
+            }
+        }
+        if (runtimeFilterSummaries != null && code == TStatusCode.OK) {
+            for (PScanRuntimeFilterSummary summary : runtimeFilterSummaries) {
+                if (summary.nodeId == null) {
+                    continue;
+                }
+                ScanNode scanNode = fragmentInstance.getExecFragment().getScanNode(new PlanNodeId(summary.nodeId));
+                if (scanNode != null) {
+                    scanNode.addRuntimeFilterSummary(summary);
                 }
             }
         }

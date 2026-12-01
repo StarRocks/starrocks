@@ -43,6 +43,11 @@ import com.starrocks.connector.iceberg.QueueIcebergRemoteFileInfoSource;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.credential.CredentialRefreshPolicy;
+<<<<<<< HEAD
+=======
+import com.starrocks.epack.connector.iceberg.IcebergDeletionVectorSupport;
+import com.starrocks.proto.PScanRuntimeFilterSummary;
+>>>>>>> 381e967747f... [Enhancement][RB-225] Skip external scan files that a broadcast join runtime filter rules out before shipping their scan ranges (#71929)
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
@@ -139,6 +144,14 @@ public class IcebergScanNode extends ScanNode {
     }
 
     @Override
+    public void addRuntimeFilterSummary(PScanRuntimeFilterSummary summary) {
+        IcebergConnectorScanRangeSource source = scanRangeSource;
+        if (source != null) {
+            source.addRuntimeFilterSummary(summary);
+        }
+    }
+
+    @Override
     public void clear() {
         try {
             if (icebergTable != null) {
@@ -161,6 +174,10 @@ public class IcebergScanNode extends ScanNode {
 
         // Runtime filters are assigned after the source is set up, so read them when the ranges are built.
         scanRangeSource.setRuntimeFilterProbeSlotIds(runtimeFilterProbeSlotIds());
+        ConnectContext context = ConnectContext.get();
+        scanRangeSource.setRuntimeFilterFileSkipEnabled(context == null ||
+                (context.getSessionVariable().isEnableRuntimeFilterScanRangePruning() &&
+                        context.getSessionVariable().isEnableDynamicPruneScanRange()));
         if (maxScanRangeLength == 0) {
             return scanRangeSource.getAllOutputs();
         }
@@ -307,6 +324,14 @@ public class IcebergScanNode extends ScanNode {
     // widened to the session time zone conservatively), not a nanosecond one, which has no file bounds here.
     private boolean fileStatsPruningType(SlotDescriptor slot) {
         PrimitiveType type = slot.getType().getPrimitiveType();
+        if (type == PrimitiveType.VARCHAR) {
+            // the BE has no string zone map, but the FE skips files by string bounds (runtime filter scan range
+            // pruning) when the filter arrives during the scan range deployment
+            ConnectContext context = ConnectContext.get();
+            Types.NestedField field = icebergTable.getReadSchema().findField(slot.getColumn().getName());
+            return context != null && context.getSessionVariable().isEnableRuntimeFilterScanRangePruning() &&
+                    field != null && field.type().typeId() == org.apache.iceberg.types.Type.TypeID.STRING;
+        }
         if (!FILE_STATS_PRUNING_TYPES.contains(type)) {
             return false;
         }
@@ -317,7 +342,8 @@ public class IcebergScanNode extends ScanNode {
         return field != null && field.type() instanceof Types.TimestampType;
     }
 
-    // The runtime filter probe columns outside `requested` of the types the BE builds a file zone map for. None for a
+    // The runtime filter probe columns outside `requested` of the types the BE builds a file zone map for, and the
+    // string columns the FE skips files by (enable_runtime_filter_scan_range_pruning). None for a
     // table with equality deletes: its scans share one planning per table, keyed by the requested statistics, and the
     // equality-delete scan requests none, so asking for them would plan the table twice.
     @VisibleForTesting
