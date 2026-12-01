@@ -242,10 +242,6 @@ CONF_Int32(lake_service_max_concurrency, "0");
 
 CONF_mInt64(lake_vacuum_min_batch_delete_size, "200");
 
-// If the local pk index file is older than this threshold
-// it may be evicted if the disk is full
-CONF_mInt64(lake_local_pk_index_unused_threshold_seconds, "86400"); // 1 day
-
 CONF_mBool(lake_enable_vertical_compaction_fill_data_cache, "true");
 
 // Whether horizontal compaction fills the local data cache with the input segments it reads.

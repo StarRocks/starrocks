@@ -1871,11 +1871,6 @@ bool TabletManager::is_tablet_in_worker(int64_t tablet_id) {
             in_worker = false;
         }
     }
-    TEST_SYNC_POINT_CALLBACK("is_tablet_in_worker:1", &in_worker);
-    // A second sync point that also carries the tablet_id, for tests that need to
-    // return different locality results for different tablet ids (e.g. exercising
-    // pick_local_anchor_tablet_id). The callback receives a std::pair<int64_t, bool*>
-    // so it can read the tablet_id and mutate `in_worker` in place.
     std::pair<int64_t, bool*> cb_arg{tablet_id, &in_worker};
     TEST_SYNC_POINT_CALLBACK("is_tablet_in_worker:2", &cb_arg);
     // think the tablet is assigned to this worker by default,
