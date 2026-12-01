@@ -28,6 +28,7 @@ import com.starrocks.planner.SlotDescriptor;
 import com.starrocks.planner.SlotId;
 import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.planner.TupleId;
+import com.starrocks.proto.PScanRuntimeFilterSummary;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.thrift.TExpr;
 import com.starrocks.thrift.TExprNodeType;
@@ -57,6 +58,7 @@ import org.mockito.Mockito;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -536,6 +538,298 @@ public class IcebergConnectorScanRangeSourceTest extends TableTestBase {
         Assertions.assertEquals(Set.of(k1Slot.getId().asInt()), range.getMin_max_values().keySet());
         Assertions.assertEquals(1, range.getMin_max_values().get(k1Slot.getId().asInt()).getMin_int_value());
         Assertions.assertEquals(2, range.getMin_max_values().get(k1Slot.getId().asInt()).getMax_int_value());
+    }
+
+    private static PScanRuntimeFilterSummary rfSummary(int filterId, int slotId, Long min, Long max, boolean hasNull,
+                                                       boolean empty) {
+        PScanRuntimeFilterSummary summary = new PScanRuntimeFilterSummary();
+        summary.nodeId = 0;
+        summary.filterId = filterId;
+        summary.slotId = slotId;
+        summary.minValue = min;
+        summary.maxValue = max;
+        summary.hasNull = hasNull;
+        summary.empty = empty;
+        return summary;
+    }
+
+    // data-b3 has k1 in [1, 2] and no null; data-b3-null has k1 in [1, 2] and one null
+    private List<String> pathsAfterRuntimeFilter(boolean enabled, boolean usedForDelete, Set<Integer> probeSlotIds,
+                                                 PScanRuntimeFilterSummary... summaries) {
+        TupleDescriptor localTupleDescriptor = new TupleDescriptor(new TupleId(22));
+        SlotDescriptor k1Slot = new SlotDescriptor(new SlotId(1), localTupleDescriptor);
+        k1Slot.setType(INT);
+        k1Slot.setColumn(new Column("k1", INT));
+        localTupleDescriptor.addSlot(k1Slot);
+        SlotDescriptor k2Slot = new SlotDescriptor(new SlotId(2), localTupleDescriptor);
+        k2Slot.setType(INT);
+        k2Slot.setColumn(new Column("k2", INT));
+        localTupleDescriptor.addSlot(k2Slot);
+
+        List<Column> schema = Lists.newArrayList(new Column("k1", INT), new Column("k2", INT));
+        IcebergTable icebergTable = new IcebergTable(1, "iceberg_table", "iceberg_catalog",
+                "resource", "db", "table", "", schema, mockedNativeTableB, Maps.newHashMap());
+        List<RemoteFileInfo> infos = new ArrayList<>();
+        mockedNativeTableB.newScan().includeColumnStats().planFiles()
+                .forEach(task -> infos.add(new IcebergRemoteFileInfo(task)));
+        IcebergConnectorScanRangeSource source = new IcebergConnectorScanRangeSource(icebergTable,
+                new RemoteFileInfoDefaultSource(infos), IcebergMORParams.EMPTY, localTupleDescriptor, Optional.empty(),
+                PartitionIdGenerator.of(), false, false, usedForDelete);
+        source.setRuntimeFilterProbeSlotIds(probeSlotIds);
+        source.setRuntimeFilterFileSkipEnabled(enabled);
+        for (PScanRuntimeFilterSummary summary : summaries) {
+            source.addRuntimeFilterSummary(summary);
+        }
+        List<String> paths = new ArrayList<>();
+        for (TScanRangeLocations locations : source.getSourceOutputs(100)) {
+            paths.add(locations.getScan_range().getHdfs_scan_range().getFull_path());
+        }
+        paths.sort(String::compareTo);
+        return paths;
+    }
+
+    // A runtime filter reported by the BE skips a file only when no row of it can pass the filter, the rule the BE
+    // itself skips the file by: a value in [min, max], or a null when the filter has null.
+    @Test
+    public void testSkipDataFileByReportedRuntimeFilter() {
+        DataFile withNull = DataFiles.builder(SPEC_B)
+                .withPath("/path/to/data-b3-null.parquet")
+                .withFileSizeInBytes(20)
+                .withPartitionPath("k2=3")
+                .withRecordCount(3)
+                .withMetrics(new Metrics(3L, ImmutableMap.of(1, 50L, 2, 50L), ImmutableMap.of(1, 3L, 2, 3L),
+                        ImmutableMap.of(1, 1L, 2, 0L), ImmutableMap.of(1, 0L, 2, 0L),
+                        ImmutableMap.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 1),
+                                2, Conversions.toByteBuffer(Types.IntegerType.get(), 3)),
+                        ImmutableMap.of(1, Conversions.toByteBuffer(Types.IntegerType.get(), 2),
+                                2, Conversions.toByteBuffer(Types.IntegerType.get(), 3))))
+                .build();
+        mockedNativeTableB.newFastAppend().appendFile(FILE_B_3).appendFile(withNull).commit();
+        String b3 = FILE_B_3.location();
+        String b3Null = withNull.location();
+        Set<Integer> k1 = Set.of(1);
+
+        // nothing reported
+        Assertions.assertEquals(List.of(b3Null, b3), pathsAfterRuntimeFilter(true, false, k1));
+        // [5, 10] meets neither file; a filter without null drops the null rows too
+        Assertions.assertEquals(List.of(), pathsAfterRuntimeFilter(true, false, k1,
+                rfSummary(7, 1, 5L, 10L, false, false)));
+        // the bounds are inclusive at both ends
+        Assertions.assertEquals(List.of(b3Null, b3), pathsAfterRuntimeFilter(true, false, k1,
+                rfSummary(7, 1, 2L, 10L, false, false)));
+        Assertions.assertEquals(List.of(b3Null, b3), pathsAfterRuntimeFilter(true, false, k1,
+                rfSummary(7, 1, -3L, 1L, false, false)));
+        // a filter with null (`<=>`) keeps the file with nulls
+        Assertions.assertEquals(List.of(b3Null), pathsAfterRuntimeFilter(true, false, k1,
+                rfSummary(7, 1, 5L, 10L, true, false)));
+        // an empty filter passes no value: only nulls, if it has null
+        Assertions.assertEquals(List.of(), pathsAfterRuntimeFilter(true, false, k1,
+                rfSummary(7, 1, null, null, false, true)));
+        Assertions.assertEquals(List.of(b3Null), pathsAfterRuntimeFilter(true, false, k1,
+                rfSummary(7, 1, null, null, true, true)));
+        // every reported filter must pass
+        Assertions.assertEquals(List.of(), pathsAfterRuntimeFilter(true, false, k1,
+                rfSummary(7, 1, 0L, 10L, false, false), rfSummary(8, 1, 5L, 10L, false, false)));
+
+        // kept: a slot this scan does not probe, the session switches off, a scan for DELETE / UPDATE / MERGE
+        Assertions.assertEquals(List.of(b3Null, b3), pathsAfterRuntimeFilter(true, false, Set.of(2),
+                rfSummary(7, 1, 5L, 10L, false, false)));
+        Assertions.assertEquals(List.of(b3Null, b3), pathsAfterRuntimeFilter(false, false, k1,
+                rfSummary(7, 1, 5L, 10L, false, false)));
+        Assertions.assertEquals(List.of(b3Null, b3), pathsAfterRuntimeFilter(true, true, k1,
+                rfSummary(7, 1, 5L, 10L, false, false)));
+    }
+
+    // Files skipped by runtime filters do not count against maxSize, so a call skips at most
+    // RUNTIME_FILTER_SKIPS_PER_OUTPUT * maxSize of them and may return nothing while output is left; draining the
+    // source still yields every kept file, and a call for all outputs is not capped.
+    @Test
+    public void testRuntimeFilterSkipsPerCallAreBounded() {
+        int fileCount = 40;
+        AppendFiles append = mockedNativeTableB.newFastAppend();
+        for (int i = 0; i < fileCount; i++) {
+            ByteBuffer bound = Conversions.toByteBuffer(Types.IntegerType.get(), i);
+            append.appendFile(DataFiles.builder(SPEC_B)
+                    .withPath(String.format("/path/to/data-k%02d.parquet", i))
+                    .withFileSizeInBytes(20)
+                    .withPartitionPath("k2=3")
+                    .withRecordCount(1)
+                    .withMetrics(new Metrics(1L, ImmutableMap.of(1, 10L), ImmutableMap.of(1, 1L),
+                            ImmutableMap.of(1, 0L), ImmutableMap.of(), ImmutableMap.of(1, bound),
+                            ImmutableMap.of(1, bound)))
+                    .build());
+        }
+        append.commit();
+        String last = String.format("/path/to/data-k%02d.parquet", fileCount - 1);
+
+        IcebergConnectorScanRangeSource source = sourceOrderedByPath();
+        source.addRuntimeFilterSummary(rfSummary(7, 1, (long) fileCount - 1, (long) fileCount - 1, false, false));
+        Assertions.assertEquals(List.of(), source.getSourceOutputs(1));
+        Assertions.assertTrue(source.hasMoreOutput());
+        List<String> paths = new ArrayList<>();
+        int calls = 0;
+        while (source.hasMoreOutput()) {
+            calls++;
+            source.getSourceOutputs(1)
+                    .forEach(l -> paths.add(l.getScan_range().getHdfs_scan_range().getFull_path()));
+        }
+        Assertions.assertEquals(List.of(last), paths);
+        // the first call above skips 16 files; in the loop, one call skips 16 more, the next skips the last 7
+        // and returns the kept file
+        Assertions.assertEquals(2, calls);
+
+        source = sourceOrderedByPath();
+        source.addRuntimeFilterSummary(rfSummary(7, 1, (long) fileCount - 1, (long) fileCount - 1, false, false));
+        Assertions.assertEquals(1, source.getSourceOutputs(Integer.MAX_VALUE).size());
+        Assertions.assertFalse(source.hasMoreOutput());
+    }
+
+    // the files of mockedNativeTableB in the order of their paths, probing k1
+    private IcebergConnectorScanRangeSource sourceOrderedByPath() {
+        TupleDescriptor localTupleDescriptor = new TupleDescriptor(new TupleId(24));
+        SlotDescriptor k1Slot = new SlotDescriptor(new SlotId(1), localTupleDescriptor);
+        k1Slot.setType(INT);
+        k1Slot.setColumn(new Column("k1", INT));
+        localTupleDescriptor.addSlot(k1Slot);
+        List<Column> schema = Lists.newArrayList(new Column("k1", INT), new Column("k2", INT));
+        IcebergTable icebergTable = new IcebergTable(1, "iceberg_table", "iceberg_catalog",
+                "resource", "db", "table", "", schema, mockedNativeTableB, Maps.newHashMap());
+        List<FileScanTask> tasks = new ArrayList<>();
+        mockedNativeTableB.newScan().includeColumnStats().planFiles().forEach(tasks::add);
+        tasks.sort(Comparator.comparing(task -> task.file().location()));
+        List<RemoteFileInfo> infos = new ArrayList<>();
+        tasks.forEach(task -> infos.add(new IcebergRemoteFileInfo(task)));
+        IcebergConnectorScanRangeSource source = new IcebergConnectorScanRangeSource(icebergTable,
+                new RemoteFileInfoDefaultSource(infos), IcebergMORParams.EMPTY, localTupleDescriptor, Optional.empty(),
+                PartitionIdGenerator.of(), false, false, false);
+        source.setRuntimeFilterProbeSlotIds(Set.of(1));
+        source.setRuntimeFilterFileSkipEnabled(true);
+        return source;
+    }
+
+    // A file whose column statistics hold only nulls on the probed column passes only a filter with null.
+    @Test
+    public void testSkipAllNullDataFileByReportedRuntimeFilter() {
+        DataFile allNull = DataFiles.builder(SPEC_B)
+                .withPath("/path/to/data-b3-all-null.parquet")
+                .withFileSizeInBytes(20)
+                .withPartitionPath("k2=3")
+                .withRecordCount(2)
+                .withMetrics(new Metrics(2L, ImmutableMap.of(1, 10L, 2, 10L), ImmutableMap.of(1, 2L, 2, 2L),
+                        ImmutableMap.of(1, 2L, 2, 0L), ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of()))
+                .build();
+        mockedNativeTableB.newFastAppend().appendFile(allNull).commit();
+        Set<Integer> k1 = Set.of(1);
+        Assertions.assertEquals(List.of(), pathsAfterRuntimeFilter(true, false, k1,
+                rfSummary(7, 1, 0L, 10L, false, false)));
+        Assertions.assertEquals(List.of(allNull.location()), pathsAfterRuntimeFilter(true, false, k1,
+                rfSummary(7, 1, 0L, 10L, true, false)));
+    }
+
+    // A reported filter on an identity partition column is judged by the partition value, exact: a file of k2 = 3
+    // has no other value, whatever its column bounds.
+    @Test
+    public void testSkipDataFileByReportedRuntimeFilterOnIdentityPartition() {
+        mockedNativeTableB.newFastAppend().appendFile(FILE_B_3).commit();
+        String b3 = FILE_B_3.location();
+        Set<Integer> k2 = Set.of(2);
+        Assertions.assertEquals(List.of(), pathsAfterRuntimeFilter(true, false, k2,
+                rfSummary(7, 2, 4L, 10L, false, false)));
+        Assertions.assertEquals(List.of(b3), pathsAfterRuntimeFilter(true, false, k2,
+                rfSummary(7, 2, 3L, 3L, false, false)));
+        Assertions.assertEquals(List.of(b3), pathsAfterRuntimeFilter(true, false, k2,
+                rfSummary(7, 2, 1L, 3L, false, false)));
+    }
+
+    private static final Schema STRING_SCHEMA = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "tenant", Types.StringType.get()));
+
+    private static Metrics stringMetrics(String lower, String upper, long nulls) {
+        return new Metrics(3L, ImmutableMap.of(1, 10L, 2, 10L), ImmutableMap.of(1, 3L, 2, 3L),
+                ImmutableMap.of(1, 0L, 2, nulls), ImmutableMap.of(),
+                lower == null ? ImmutableMap.of() : ImmutableMap.of(2, Conversions.toByteBuffer(Types.StringType.get(), lower)),
+                upper == null ? ImmutableMap.of() : ImmutableMap.of(2, Conversions.toByteBuffer(Types.StringType.get(), upper)));
+    }
+
+    private List<String> stringPathsAfterRuntimeFilter(TestTables.TestTable table, PScanRuntimeFilterSummary summary) {
+        TupleDescriptor localTupleDescriptor = new TupleDescriptor(new TupleId(23));
+        SlotDescriptor idSlot = new SlotDescriptor(new SlotId(1), localTupleDescriptor);
+        idSlot.setType(INT);
+        idSlot.setColumn(new Column("id", INT));
+        localTupleDescriptor.addSlot(idSlot);
+        SlotDescriptor tenantSlot = new SlotDescriptor(new SlotId(2), localTupleDescriptor);
+        tenantSlot.setType(VARCHAR);
+        tenantSlot.setColumn(new Column("tenant", VARCHAR));
+        localTupleDescriptor.addSlot(tenantSlot);
+
+        List<Column> schema = Lists.newArrayList(new Column("id", INT), new Column("tenant", VARCHAR));
+        IcebergTable icebergTable = new IcebergTable(1, "iceberg_table", "iceberg_catalog",
+                "resource", "db", "table", "", schema, table, Maps.newHashMap());
+        List<RemoteFileInfo> infos = new ArrayList<>();
+        table.newScan().includeColumnStats().planFiles().forEach(task -> infos.add(new IcebergRemoteFileInfo(task)));
+        IcebergConnectorScanRangeSource source = new IcebergConnectorScanRangeSource(icebergTable,
+                new RemoteFileInfoDefaultSource(infos), IcebergMORParams.EMPTY, localTupleDescriptor, Optional.empty(),
+                PartitionIdGenerator.of(), false, false, false);
+        source.setRuntimeFilterProbeSlotIds(Set.of(2));
+        source.setRuntimeFilterFileSkipEnabled(true);
+        source.addRuntimeFilterSummary(summary);
+        List<String> paths = new ArrayList<>();
+        for (TScanRangeLocations locations : source.getSourceOutputs(100)) {
+            paths.add(locations.getScan_range().getHdfs_scan_range().getFull_path());
+        }
+        paths.sort(String::compareTo);
+        return paths;
+    }
+
+    private static PScanRuntimeFilterSummary rfStringSummary(String min, String max, boolean hasNull) {
+        PScanRuntimeFilterSummary summary = rfSummary(9, 2, null, null, hasNull, false);
+        summary.minStringValue = min.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        summary.maxStringValue = max.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        return summary;
+    }
+
+    // A string filter skips by the column bounds, which Iceberg truncates to still contain every value, and by an
+    // identity partition value, a null one included.
+    @Test
+    public void testSkipDataFileByReportedStringRuntimeFilter() {
+        TestTables.TestTable unpartitioned = create(STRING_SCHEMA, PartitionSpec.unpartitioned(), "t_rf_string", 2);
+        DataFile bd = DataFiles.builder(PartitionSpec.unpartitioned()).withPath("/path/to/s-bd.parquet")
+                .withFileSizeInBytes(20).withRecordCount(3).withMetrics(stringMetrics("b", "d", 0)).build();
+        DataFile accented = DataFiles.builder(PartitionSpec.unpartitioned()).withPath("/path/to/s-e.parquet")
+                .withFileSizeInBytes(20).withRecordCount(3).withMetrics(stringMetrics("é", "é", 1)).build();
+        DataFile noBounds = DataFiles.builder(PartitionSpec.unpartitioned()).withPath("/path/to/s-none.parquet")
+                .withFileSizeInBytes(20).withRecordCount(3).withMetrics(stringMetrics(null, null, 0)).build();
+        unpartitioned.newFastAppend().appendFile(bd).appendFile(accented).appendFile(noBounds).commit();
+
+        // ["e", "f"]: bd ends before, 'é' sorts after 'f' as UTF-8 bytes; a file without bounds is kept
+        Assertions.assertEquals(List.of("/path/to/s-none.parquet"),
+                stringPathsAfterRuntimeFilter(unpartitioned, rfStringSummary("e", "f", false)));
+        // ["c", "c"] is in [b, d]
+        Assertions.assertEquals(List.of("/path/to/s-bd.parquet", "/path/to/s-none.parquet"),
+                stringPathsAfterRuntimeFilter(unpartitioned, rfStringSummary("c", "c", false)));
+        // with null: the file with nulls is kept
+        Assertions.assertEquals(List.of("/path/to/s-e.parquet", "/path/to/s-none.parquet"),
+                stringPathsAfterRuntimeFilter(unpartitioned, rfStringSummary("x", "y", true)));
+
+        PartitionSpec byTenant = PartitionSpec.builderFor(STRING_SCHEMA).identity("tenant").build();
+        TestTables.TestTable partitioned = create(STRING_SCHEMA, byTenant, "t_rf_string_part", 2);
+        PartitionData acme = new PartitionData(byTenant.partitionType());
+        acme.set(0, "acme");
+        PartitionData nullTenant = new PartitionData(byTenant.partitionType());
+        nullTenant.set(0, null);
+        // the column bounds say nothing, the partition value decides
+        DataFile acmeFile = DataFiles.builder(byTenant).withPath("/path/to/p-acme.parquet").withFileSizeInBytes(20)
+                .withRecordCount(3).withPartition(acme).withMetrics(stringMetrics(null, null, 0)).build();
+        DataFile nullFile = DataFiles.builder(byTenant).withPath("/path/to/p-null.parquet").withFileSizeInBytes(20)
+                .withRecordCount(3).withPartition(nullTenant).withMetrics(stringMetrics(null, null, 3)).build();
+        partitioned.newFastAppend().appendFile(acmeFile).appendFile(nullFile).commit();
+
+        Assertions.assertEquals(List.of(), stringPathsAfterRuntimeFilter(partitioned, rfStringSummary("b", "z", false)));
+        Assertions.assertEquals(List.of("/path/to/p-acme.parquet"),
+                stringPathsAfterRuntimeFilter(partitioned, rfStringSummary("acme", "acme", false)));
+        // the null partition passes a filter with null only
+        Assertions.assertEquals(List.of("/path/to/p-null.parquet"),
+                stringPathsAfterRuntimeFilter(partitioned, rfStringSummary("b", "z", true)));
     }
 
     // A time-travel read binds the slots to the snapshot schema: the bounds are looked up by the name there, not in
