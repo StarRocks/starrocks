@@ -159,6 +159,23 @@ public class CopyUnsafeTablesCollectorTest extends ConnectorPlanTestBase {
     }
 
     /**
+     * In WITH x AS (...) (SELECT ...) the with clause belongs to the parenthesized query, a subquery, and the
+     * analyzer reads it there. The tables its CTEs read are locked, used or not, and a name the query reads that a
+     * CTE defines is that CTE: w is no table, and the t0 CTE leaves the table t0 unlocked.
+     */
+    @Test
+    public void testWithClauseOfAParenthesizedQueryIsLocked() throws Exception {
+        Assertions.assertEquals(Set.of(tableId("test", "t1")),
+                lockedTableIds("with w as (select v4 from test.t1) (select * from w)"));
+        Assertions.assertEquals(Set.of(tableId("test", "t0"), tableId("test", "t1")),
+                lockedTableIds("with x as (select v4 from test.t1) (select v1 from test.t0)"));
+        Assertions.assertEquals(Set.of(tableId("test", "t1")),
+                lockedTableIds("with t0 as (select v4 as v1 from test.t1) (select v1 from t0)"));
+        Assertions.assertEquals(Set.of(tableId("test", "t1")),
+                lockedTableIds("select * from (with w as (select v4 from test.t1) (select * from w)) s"));
+    }
+
+    /**
      * In WITH RECURSIVE a CTE defined by a union is in scope after its anchor, as the analyzer has it: a
      * self-reference in a recursive member is the CTE, not a table of that name, and stays out of the lock set.
      * The anchor is still before the CTE, so a same-named table read there is locked. Without RECURSIVE the CTE

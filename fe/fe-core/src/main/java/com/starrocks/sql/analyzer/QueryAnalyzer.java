@@ -2262,6 +2262,21 @@ public class QueryAnalyzer {
             return null;
         }
 
+        /**
+         * In {@code WITH x AS (...) (SELECT ...)} the parser puts the with clause on the parenthesized query, a
+         * subquery, and the analyzer reads it there as on any query. {@link AstTraverser} walks only the subquery's
+         * query, so walk its CTEs here: an external table they read is fetched whether or not the query uses them,
+         * and a name the query reads that they define is a CTE, not a table to look up in the current catalog.
+         */
+        @Override
+        public Void visitSubqueryRelation(SubqueryRelation node, Void context) {
+            inWithClauseOf(node, () -> {
+                node.getCteRelations().forEach(cte -> visit(cte, context));
+                super.visitSubqueryRelation(node, context);
+            });
+            return null;
+        }
+
         /** Run {@code body} in the scope of the with clause of {@code node}, which {@link #visitCTE} fills. */
         private void inWithClauseOf(QueryRelation node, Runnable body) {
             boolean scoped = node.hasWithClause();
