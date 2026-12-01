@@ -36,4 +36,11 @@ SELECT k, array_map(x -> array_map(y -> 7, [10, 20]), arr) AS r FROM nlc ORDER B
 SELECT array_map(x -> array_map(y -> 1, ['a', 'b']), [1, 2, 3]);
 SELECT array_map(x -> any_match(y -> true, [1, 2]), [1, 2, 3]);
 
+-- A lambda that calls rand() is evaluated for every element: nothing is extracted from it, and neither a lambda
+-- expression that reads no argument nor constant input is evaluated once. Each count is the number of elements.
+SELECT array_length(array_distinct(array_map(x -> rand(), array_generate(1, 100))));
+SELECT array_length(array_distinct(array_map(x -> array_map(y -> y + rand(), [1, 2]), [1, 2, 3])));
+SELECT array_length(array_distinct(array_map(x -> array_map(y -> y + rand(), [1, 2])[1], array_generate(1, 100))));
+SELECT k, array_length(array_distinct(array_map(x -> rand(), arr))) AS n FROM nlc ORDER BY k;
+
 drop database db_${uuid0};

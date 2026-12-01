@@ -112,7 +112,8 @@ StatusOr<ColumnPtr> ArrayMapExpr::evaluate_lambda_expr(ExprContext* context, Chu
         } else {
             // The expression reads no column of the chunk (e.g. a nested array_map over constants whose lambda does
             // not use the outer argument): an empty chunk has no rows to give its result, so evaluate it once and
-            // spread that row over the input's rows, like a constant.
+            // spread that row over the input's rows, like a constant. It is deterministic: nothing is extracted from
+            // a lambda that calls a nondeterministic function.
             ASSIGN_OR_RETURN(col, context->evaluate(expr, nullptr));
             if (col->is_constant()) {
                 col->as_mutable_raw_ptr()->resize(num_rows);
@@ -464,7 +465,11 @@ StatusOr<ColumnPtr> ArrayMapExpr::evaluate_checked(ExprContext* context, Chunk* 
     }
 
     auto lambda_func = dynamic_cast<LambdaFunction*>(_children[0]);
-    bool is_lambda_expr_independent = lambda_func->is_lambda_expr_independent();
+    // A lambda that calls a nondeterministic function (rand()) is evaluated for every element of every row: neither
+    // once for a lambda expression that reads no argument nor once for constant input.
+    const bool nondeterministic = lambda_func->is_nondeterministic();
+    bool is_lambda_expr_independent = lambda_func->is_lambda_expr_independent() && !nondeterministic;
+    all_input_is_constant &= !nondeterministic;
     if (all_input_is_constant && is_lambda_expr_independent) {
         return evaluate_lambda_expr<true, true>(context, chunk, input_elements, result_null_column);
     } else if (all_input_is_constant && !is_lambda_expr_independent) {

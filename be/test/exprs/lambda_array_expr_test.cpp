@@ -869,6 +869,139 @@ TEST_F(VectorizedLambdaFunctionExprTest, array_map_extracted_expr_reads_no_colum
     }
 }
 
+// Gives each row of the chunk its index: the result tells how many rows an expression was evaluated over. It stands for
+// rand() in array_map_nondeterministic_lambda_runs_per_element.
+class RowIndexExpr final : public Expr {
+public:
+    explicit RowIndexExpr(const TExprNode& node) : Expr(node) {}
+
+    StatusOr<ColumnPtr> evaluate_checked(ExprContext*, Chunk* chunk) override {
+        auto column = Int32Column::create();
+        for (size_t i = 0; i < chunk->num_rows(); ++i) {
+            column->append(static_cast<int32_t>(i));
+        }
+        return column;
+    }
+
+    Expr* clone(ObjectPool*) const override { return nullptr; }
+};
+
+// A lambda that calls a nondeterministic function (rand()) is evaluated for every element of every row. A deterministic
+// lambda that reads no argument is evaluated once: array_map(x -> <row index>, [10, 20, 30]) gives [0, 0, 0]; nested,
+// the inner array_map is extracted and evaluated once for all rows. Marked nondeterministic, as the FE marks a lambda
+// that calls rand(), nothing is extracted and the row index counts the elements.
+TEST_F(VectorizedLambdaFunctionExprTest, array_map_nondeterministic_lambda_runs_per_element) {
+    const SlotId kArr = 1;
+    const SlotId kOuterArg = 100000;
+    const SlotId kInnerArg = 100001;
+    TypeDescriptor type_arr_arr_int = array_type(TYPE_ARRAY_INT_DESC);
+
+    auto make_slot_ref = [&](SlotId slot_id, const TypeDescriptor& type) {
+        TExprNode n;
+        n.node_type = TExprNodeType::SLOT_REF;
+        n.type = type.to_thrift();
+        n.num_children = 0;
+        n.__isset.slot_ref = true;
+        n.slot_ref.slot_id = slot_id;
+        n.slot_ref.tuple_id = 0;
+        n.__set_is_nullable(true);
+        return _objpool.add(new ColumnRef(n));
+    };
+    auto make_lambda = [&](Expr* body, SlotId argument, const TypeDescriptor& type, bool nondeterministic) {
+        TExprNode t;
+        t.opcode = TExprOpcode::ADD;
+        t.child_type = TPrimitiveType::INT;
+        t.node_type = TExprNodeType::LAMBDA_FUNCTION_EXPR;
+        t.num_children = 2;
+        t.__isset.opcode = true;
+        t.__isset.child_type = true;
+        t.type = type.to_thrift();
+        t.__set_is_nondeterministic(nondeterministic);
+        auto* lambda = _objpool.add(new LambdaFunction(t));
+        lambda->add_child(body);
+        lambda->add_child(make_slot_ref(argument, TYPE_INT_DESC));
+        return lambda;
+    };
+    auto row_index = [&]() {
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::INT_LITERAL);
+        node.__set_num_children(0);
+        node.__set_type(TYPE_INT_DESC.to_thrift());
+        return _objpool.add(new RowIndexExpr(node));
+    };
+    auto const_array = [&](const std::vector<int32_t>& values) {
+        auto array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
+        DatumArray datums;
+        for (int32_t v : values) {
+            datums.emplace_back(v);
+        }
+        array->append_datum(datums);
+        return new_fake_const_expr(ConstColumn::create(std::move(array), 1), TYPE_ARRAY_INT_DESC);
+    };
+    auto evaluate = [&](ArrayMapExpr* map, Chunk* chunk) -> StatusOr<ColumnPtr> {
+        ExprContext context(map);
+        std::vector<ExprContext*> contexts = {&context};
+        RETURN_IF_ERROR(ExprExecutor::prepare(contexts, &_runtime_state));
+        RETURN_IF_ERROR(ExprExecutor::open(contexts, &_runtime_state));
+        auto result = map->evaluate_checked(&context, chunk);
+        ExprExecutor::close(contexts, &_runtime_state);
+        return result;
+    };
+
+    for (bool nondeterministic : {false, true}) {
+        std::string name = nondeterministic ? "nondeterministic" : "deterministic";
+
+        // array_map(x -> <row index>, [10, 20, 30])
+        ArrayMapExpr map(TYPE_ARRAY_INT_DESC);
+        map.clear_children();
+        map.add_child(make_lambda(row_index(), kOuterArg, TYPE_INT_DESC, nondeterministic));
+        map.add_child(const_array({10, 20, 30}));
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(build_int_column({0}), 999);
+        auto result = evaluate(&map, chunk.get());
+        ASSERT_TRUE(result.ok()) << name << ": " << result.status();
+        auto values = result.value()->get(0).get_array();
+        ASSERT_EQ(3, values.size()) << name;
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_EQ(nondeterministic ? i : 0, values[i].get_int32()) << name << " element " << i;
+        }
+
+        // array_map(x -> array_map(y -> <row index>, [10, 20]), arr) over [1], [2, 3]
+        auto* inner_map = _objpool.add(new ArrayMapExpr(TYPE_ARRAY_INT_DESC));
+        inner_map->clear_children();
+        inner_map->add_child(make_lambda(row_index(), kInnerArg, TYPE_INT_DESC, nondeterministic));
+        inner_map->add_child(const_array({10, 20}));
+        auto* outer_lambda = make_lambda(inner_map, kOuterArg, TYPE_ARRAY_INT_DESC, nondeterministic);
+        ArrayMapExpr outer_map(type_arr_arr_int);
+        outer_map.clear_children();
+        outer_map.add_child(outer_lambda);
+        outer_map.add_child(make_slot_ref(kArr, TYPE_ARRAY_INT_DESC));
+        auto array_chunk = std::make_shared<Chunk>();
+        array_chunk->append_column(
+                ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{1}, {2, 3}}), kArr);
+        result = evaluate(&outer_map, array_chunk.get());
+        ASSERT_TRUE(result.ok()) << name << ": " << result.status();
+        // the inner array_map stays in the nondeterministic lambda, and is extracted from the other
+        ASSERT_EQ(nondeterministic, outer_lambda->get_child(0) == inner_map) << name;
+        std::vector<std::vector<std::vector<int32_t>>> expected =
+                nondeterministic ? std::vector<std::vector<std::vector<int32_t>>>{{{0, 1}}, {{2, 3}, {4, 5}}}
+                                 : std::vector<std::vector<std::vector<int32_t>>>{{{0, 0}}, {{0, 0}, {0, 0}}};
+        ColumnPtr column = result.value();
+        ASSERT_EQ(expected.size(), column->size()) << name;
+        for (size_t row = 0; row < expected.size(); ++row) {
+            auto outer = column->get(row).get_array();
+            ASSERT_EQ(expected[row].size(), outer.size()) << name << " row " << row;
+            for (size_t i = 0; i < outer.size(); ++i) {
+                auto inner = outer[i].get_array();
+                ASSERT_EQ(expected[row][i].size(), inner.size()) << name << " row " << row;
+                for (size_t j = 0; j < inner.size(); ++j) {
+                    ASSERT_EQ(expected[row][i][j], inner[j].get_int32()) << name << " row " << row << " element " << i;
+                }
+            }
+        }
+    }
+}
+
 // array_map(x -> x + length(z), arr): length(z) does not depend on x, so ArrayMapExpr normally extracts it and
 // evaluates it for every row of the chunk, also for rows whose array is empty. With ALLOW_THROW_EXCEPTION such a row
 // could fail the query although it never runs the lambda, so the expression must stay inside the lambda.
