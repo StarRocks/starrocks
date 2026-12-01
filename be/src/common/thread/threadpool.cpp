@@ -37,7 +37,10 @@
 #include <bvar/bvar.h>
 
 #include <limits>
+#include <optional>
 #include <ostream>
+#include <string_view>
+#include <vector>
 
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
@@ -56,6 +59,29 @@ namespace starrocks {
 
 namespace {
 bvar::Adder<int64_t> g_threadpool_task_exception_total("threadpool_task_exception_total");
+
+// Logs a thread that failed to start after do_submit() accepted the task it was for, so it must not throw. The usual
+// line needs memory (the Status as text, a stack trace), and memory may be what ran out: then a line made only of
+// what is already in memory goes out instead, and only if that fails too is the failure left unlogged. 'status' is
+// null when not even the Status describing the failure could be built.
+void log_create_thread_failure(const std::string& pool_name, const Status* status) noexcept {
+    if (status != nullptr) {
+        try {
+            // Lets a test throw here, which is what running out of memory while logging looks like.
+            TEST_SYNC_POINT("ThreadPool::do_submit:log_create_thread_failure");
+            const std::string reason = status->to_string();
+            const std::string stack = get_stack_trace();
+            LOG(ERROR) << "Thread pool failed to create thread: " << reason << "\n" << stack;
+            return;
+        } catch (...) {
+        }
+    }
+    try {
+        const std::string_view reason = status != nullptr ? status->message() : std::string_view("out of memory");
+        LOG(ERROR) << "Thread pool failed to create thread: " << reason << ", pool=" << pool_name;
+    } catch (...) {
+    }
+}
 } // namespace
 
 using std::string;
@@ -135,18 +161,25 @@ void ThreadPoolToken::shutdown() {
     // Define the to_release queue before acquiring the lock, so that tasks in the queue
     // are destructed after the lock is released. This is important because the task's
     // destructors may acquire locks, etc., so this also prevents lock inversions.
-    PriorityQueue<ThreadPool::NUM_PRIORITY, ThreadPool::Task> to_release;
+    //
+    // It is only made when there are tasks to release: even an empty PriorityQueue allocates (std::deque does), and
+    // a token with nothing queued, such as one being destroyed, has to shut down when memory has run out.
+    std::optional<PriorityQueue<ThreadPool::NUM_PRIORITY, ThreadPool::Task>> to_release;
     DeferOp defer([&]() {
         // PriorityQueue is not iterateable unless we pop the front element.
         // But it is safe to do that because to_release will be destroyed just
         // after the defer.
-        ThreadPool::_pop_and_cancel_tasks_in_queue(to_release);
+        if (to_release.has_value()) {
+            ThreadPool::_pop_and_cancel_tasks_in_queue(*to_release);
+        }
     });
     std::unique_lock l(_pool->_lock);
     _pool->check_not_pool_thread_unlocked();
 
-    to_release = std::move(_entries);
-    _pool->_total_queued_tasks -= to_release.size();
+    if (!_entries.empty()) {
+        to_release.emplace(std::move(_entries));
+        _pool->_total_queued_tasks -= to_release->size();
+    }
 
     switch (state()) {
     case State::IDLE:
@@ -267,6 +300,7 @@ ThreadPool::ThreadPool(const ThreadPoolBuilder& builder)
           _max_queue_size(builder._max_queue_size),
           _idle_timeout(builder._idle_timeout),
           _pool_status(Status::Uninitialized("The pool was not initialized.")),
+          _shutdown_status(Status::ServiceUnavailable("The pool has been shut down.")),
 
           _tokenless(new_token(ExecutionMode::CONCURRENT)),
           _cpuids(builder._cpuids),
@@ -292,7 +326,7 @@ Status ThreadPool::init() {
         auto give_up = [&]() {
             {
                 std::lock_guard l(_lock);
-                _num_threads_pending_start -= _min_threads - i;
+                release_pending_threads_unlocked(_min_threads - i);
             }
             shutdown();
         };
@@ -321,7 +355,10 @@ void ThreadPool::shutdown() {
     // Define the to_release queue before acquiring the lock, so that tasks in the queue
     // are destructed after the lock is released. This is important because the task's
     // destructors may acquire locks, etc., so this also prevents lock inversions.
-    std::deque<PriorityQueue<NUM_PRIORITY, Task>> to_release;
+    //
+    // A std::vector, which allocates nothing while empty, unlike a std::deque: a pool with no queued tasks (one
+    // whose init() failed, one being destroyed after its clients stopped) has to shut down when memory has run out.
+    std::vector<PriorityQueue<NUM_PRIORITY, Task>> to_release;
     DeferOp defer([&]() {
         // PriorityQueue is not iterateable unless we pop the front element.
         // But it is safe to do that because to_release will be destroyed just
@@ -337,7 +374,12 @@ void ThreadPool::shutdown() {
     // capacity, so clients can't tell them apart. This isn't really a practical
     // concern though because shutting down a pool typically requires clients to
     // be quiesced first, so there's no danger of a client getting confused.
-    _pool_status = Status::ServiceUnavailable("The pool has been shut down.");
+    //
+    // Moved in from _shutdown_status, as building it here would allocate. Only once: a second shutdown(), such as
+    // the destructor's after an explicit one, keeps it.
+    if (!_pool_status.is_service_unavailable()) {
+        _pool_status = std::move(_shutdown_status);
+    }
     _queue.clear();
     for (auto* t : _tokens) {
         if (!t->_entries.empty()) {
@@ -484,11 +526,11 @@ Status ThreadPool::do_submit(std::shared_ptr<Runnable> r, ThreadPoolToken* token
             // start either. Nothing has been accepted yet, so the exception may leave submit(), but the slot
             // must not stay behind: it would read as a thread about to start, and the next submit would queue
             // its task for a thread that never comes.
-            _num_threads_pending_start--;
+            release_pending_threads_unlocked(1);
             throw;
         }
         if (!status.ok()) {
-            _num_threads_pending_start--;
+            release_pending_threads_unlocked(1);
             return status;
         }
     }
@@ -527,7 +569,7 @@ Status ThreadPool::do_submit(std::shared_ptr<Runnable> r, ThreadPoolToken* token
         }
         if (need_a_thread && !sole_thread) {
             // The thread this submit was about to create below is not going to be created.
-            _num_threads_pending_start--;
+            release_pending_threads_unlocked(1);
         }
         throw;
     }
@@ -550,31 +592,24 @@ Status ThreadPool::do_submit(std::shared_ptr<Runnable> r, ThreadPoolToken* token
 
     if (need_a_thread && !sole_thread) {
         // The task has been accepted, so from here on submit() has to return OK and must not throw (see the
-        // comment above the pushes). A worker that fails to start only costs parallelism, an existing one runs
-        // the task. Reporting the failure needs memory, which may be what ran out: create_thread() throws when
-        // it cannot build the Status describing the failure, and logging that Status can throw too. Either way
-        // the slot is given back, and only the report is lost.
+        // comment above the pushes). A thread that fails to start only costs parallelism: another one runs the
+        // task, as the last running thread does not exit while a thread is being created (dispatch_thread()).
+        // Reporting the failure needs memory, which may be what ran out: create_thread() throws when it cannot
+        // build the Status describing the failure, and logging that Status can throw too. Either way the slot is
+        // given back, and the failure is logged as far as memory allows.
         Status status;
+        bool have_status = true;
         try {
             status = create_thread();
         } catch (...) {
-            // No thread was started, and there is nothing to log.
-            unique_lock.lock();
-            _num_threads_pending_start--;
-            return Status::OK();
+            // No thread was started, and the Status that would say why could not be built.
+            have_status = false;
         }
-        if (!status.ok()) {
+        if (!have_status || !status.ok()) {
             unique_lock.lock();
-            _num_threads_pending_start--;
-            // If we failed to create a thread, but there are still some other
-            // worker threads, log a warning message and continue.
-            try {
-                // Lets a test throw here, which is what running out of memory while logging looks like.
-                TEST_SYNC_POINT("ThreadPool::do_submit:log_create_thread_failure");
-                LOG(ERROR) << "Thread pool failed to create thread: " << status.to_string() << "\n"
-                           << get_stack_trace();
-            } catch (...) {
-            }
+            release_pending_threads_unlocked(1);
+            unique_lock.unlock();
+            log_create_thread_failure(_name, have_status ? &status : nullptr);
         }
     }
 
@@ -716,7 +751,11 @@ void ThreadPool::dispatch_thread() {
                     // brief period during which another thread may actually grab the internal mutex
                     // protecting the state, signal, and release again before we get the mutex. So,
                     // we'll recheck the empty queue case regardless.
-                    if (_queue.empty()) {
+                    //
+                    // The last running thread also stays while another thread is being created. A submit
+                    // counts that one as a thread that will run its task (do_submit()), so if the creation
+                    // fails, a task queued in the meantime would be left with no thread to run it.
+                    if (_queue.empty() && (_num_threads > 1 || _num_threads_pending_start == 0)) {
                         VLOG(3) << "Releasing worker thread from pool " << _name << " after "
                                 << _idle_timeout.ToMilliseconds() << "ms of idle time.";
                         break;
@@ -854,8 +893,9 @@ Status ThreadPool::create_thread() {
     // both call sites settle the pending-thread count the way they do for any other creation failure.
     //
     // Building that Status needs memory as well. When that runs out too, the exception does leave here,
-    // and no thread was started then either: init() and do_submit() give the slot back in that case as
-    // well, and do_submit() keeps the exception to itself once it has accepted the task.
+    // and no thread was started then either (Thread::create() reports success once the thread runs):
+    // init() and do_submit() give the slot back in that case as well, and do_submit() keeps the
+    // exception to itself once it has accepted the task.
     try {
         Status status;
         TEST_SYNC_POINT_CALLBACK("ThreadPool::create_thread", &status);
@@ -870,6 +910,14 @@ Status ThreadPool::create_thread() {
     } catch (...) {
         return Status::RuntimeError(
                 strings::Substitute("Failed to create thread for pool $0: unknown exception", _name));
+    }
+}
+
+void ThreadPool::release_pending_threads_unlocked(int count) {
+    DCHECK_GE(_num_threads_pending_start, count);
+    _num_threads_pending_start -= count;
+    if (_num_threads + _num_threads_pending_start == 0) {
+        _no_threads_cond.notify_all();
     }
 }
 
@@ -900,20 +948,25 @@ Status ConcurrencyLimitedThreadPoolToken::submit(std::shared_ptr<Runnable> task,
         auto t = MilliSecondsSinceEpochFromTimePoint(deadline);
         return Status::TimedOut(fmt::format("acquire semaphore reached deadline={}", t));
     }
+    // The permit goes back unless the pool accepts the task, which then releases it when the task runs or is
+    // cancelled. That includes a throw from building or submitting the task; otherwise the token would lose the
+    // permit for good.
+    auto release_permit = MakeScopedCleanup([this]() { _sem->release(); });
     auto runnable_task = std::move(task); // Disable compilation warnings
+    // Once accepted, the task gives the permit back however it ends, also when run() or cancel() throws and the
+    // pool is set to carry on after a task exception (enable_threadpool_catch_task_exception).
     auto token_task = std::make_shared<CancellableRunnable>(
             [t = runnable_task, sem = _sem] {
+                SCOPED_CLEANUP({ sem->release(); });
                 t->run();
-                sem->release();
             },
             [t = runnable_task, sem = _sem] {
+                SCOPED_CLEANUP({ sem->release(); });
                 t->cancel();
-                sem->release();
             });
     auto st = _pool->submit(std::move(token_task));
-    if (!st.ok()) {
-        // handle submit failure manually
-        _sem->release();
+    if (st.ok()) {
+        release_permit.cancel();
     }
     return st;
 }
