@@ -43,6 +43,7 @@
 #include "common/logging.h"
 #include "common/shutdown_hook.h"
 #include "testutil/scoped_updater.h"
+#include "testutil/sync_point.h"
 #include "util/defer_op.h"
 #include "util/lru_cache.h"
 #include "util/starrocks_metrics.h"
@@ -460,6 +461,186 @@ static StarOSWorker::ShardInfo make_s3_shard_info(StarOSWorker::ShardId id, cons
     info.path_info.set_full_path(full_path);
     info.cache_info.set_enable_cache(false);
     return info;
+}
+
+static StarOSWorker::ShardInfo make_s3_shard_info(StarOSWorker::ShardId id, const std::string& full_path,
+                                                  int64_t fs_version) {
+    auto info = make_s3_shard_info(id, full_path);
+    info.path_info.mutable_fs_info()->set_version(fs_version);
+    return info;
+}
+
+// A delivery built before a storage update can reach the worker after the one built after it: in another AddShard
+// request, or added back after a starmgr fetch. It must not bring the old storage back; any other delivery replaces
+// what the worker keeps, and every delivery notifies the listener.
+TEST_F(StarOSWorkerTest, add_shard_ignores_an_older_storage_version) {
+    StarOSWorker worker;
+    std::vector<std::string> notified_paths;
+    worker.register_add_shard_listener([&](StarOSWorker::ShardId id) {
+        // Called with the worker unlocked, so it can look the shard up.
+        auto info = worker.get_shard_info(id);
+        notified_paths.push_back(info.ok() ? info->path_info.full_path() : info.status().ToString());
+    });
+    ASSERT_TRUE(worker.add_shard(make_s3_shard_info(11001, "s3://test_bucket/v2", 2)).ok());
+    ASSERT_TRUE(worker.add_shard(make_s3_shard_info(11001, "s3://test_bucket/v1", 1)).ok());
+    auto kept = worker.get_shard_info(11001);
+    ASSERT_TRUE(kept.ok()) << kept.status();
+    EXPECT_EQ("s3://test_bucket/v2", kept->path_info.full_path());
+    EXPECT_EQ((std::vector<std::string>{"s3://test_bucket/v2", "s3://test_bucket/v2"}), notified_paths);
+
+    auto same_version = make_s3_shard_info(11001, "s3://test_bucket/v2", 2);
+    same_version.hash_code = 7;
+    ASSERT_TRUE(worker.add_shard(same_version).ok());
+    kept = worker.get_shard_info(11001);
+    ASSERT_TRUE(kept.ok()) << kept.status();
+    EXPECT_EQ(7, kept->hash_code);
+
+    ASSERT_TRUE(worker.add_shard(make_s3_shard_info(11001, "s3://test_bucket/v3", 3)).ok());
+    kept = worker.get_shard_info(11001);
+    ASSERT_TRUE(kept.ok()) << kept.status();
+    EXPECT_EQ("s3://test_bucket/v3", kept->path_info.full_path());
+}
+
+// Counts the filesystems `get_shard_filesystem` builds for an owned shard, and runs |on_first_build| once, after
+// the first one is built and before it is attached to the shard.
+class ShardFilesystemBuilds {
+public:
+    explicit ShardFilesystemBuilds(std::function<void()> on_first_build = nullptr)
+            : _on_first_build(std::move(on_first_build)) {
+        SyncPoint::GetInstance()->SetCallBack(kBuilt, [this](void*) {
+            if (++_count == 1 && _on_first_build) {
+                _on_first_build();
+            }
+        });
+        SyncPoint::GetInstance()->EnableProcessing();
+    }
+
+    ~ShardFilesystemBuilds() {
+        SyncPoint::GetInstance()->ClearCallBack(kBuilt);
+        SyncPoint::GetInstance()->DisableProcessing();
+    }
+
+    int count() const { return _count; }
+
+private:
+    static constexpr const char* kBuilt = "StarOSWorker::get_shard_filesystem:built";
+    std::function<void()> _on_first_build;
+    int _count = 0;
+};
+
+// A worker installed as the global one, which a released filesystem cache key goes back to. Its shards are removed
+// before the previous global worker is restored, so that their keys are released into this one.
+class GlobalTestWorker {
+public:
+    GlobalTestWorker() : _origin(get_staros_worker()), _worker(std::make_shared<StarOSWorker>()) {
+        staros::starlet::fslib::register_builtin_filesystems();
+        set_staros_worker_for_test(_worker);
+    }
+
+    ~GlobalTestWorker() {
+        for (auto id : _worker->shard_ids()) {
+            (void)_worker->remove_shard(id);
+        }
+        set_staros_worker_for_test(_origin);
+    }
+
+    StarOSWorker* operator->() const { return _worker.get(); }
+
+private:
+    std::shared_ptr<StarOSWorker> _origin;
+    std::shared_ptr<StarOSWorker> _worker;
+};
+
+// While `get_shard_filesystem` builds the filesystem of |info|, its credentials are rotated under storage version
+// |update_version|. That lookup and the ones after it must get the filesystem of the rotated storage.
+static void expect_filesystem_of_update(const StarOSWorker::ShardInfo& info, int64_t update_version) {
+    auto update = info;
+    auto* fs_info = update.path_info.mutable_fs_info();
+    fs_info->set_version(update_version);
+    fs_info->mutable_s3_fs_info()->mutable_credential()->mutable_simple_credential()->set_access_key("rotated_ak");
+
+    GlobalTestWorker worker;
+    ASSERT_TRUE(worker->add_shard(info).ok());
+    ShardFilesystemBuilds builds([&] { ASSERT_TRUE(worker->add_shard(update).ok()); });
+    auto first = worker->get_shard_filesystem(info.id, {});
+    ASSERT_TRUE(first.ok()) << first.status();
+    // Served from the filesystem cache while the shard holds the key of the filesystem of |update|.
+    auto expected = worker->build_filesystem_from_shard_info(update, {});
+    ASSERT_TRUE(expected.ok()) << expected.status();
+    EXPECT_EQ(expected->second.get(), first->get());
+    EXPECT_EQ(2, builds.count());
+
+    auto second = worker->get_shard_filesystem(info.id, {});
+    ASSERT_TRUE(second.ok()) << second.status();
+    EXPECT_EQ(expected->second.get(), second->get());
+    EXPECT_EQ(2, builds.count());
+}
+
+// A storage update that keeps the version, as one of an overlay's base store does: nothing invalidates the
+// filesystem of the old storage, so attaching it would serve it to every later lookup.
+TEST_F(StarOSWorkerTest, shard_filesystem_is_rebuilt_after_a_storage_update_during_its_build) {
+    expect_filesystem_of_update(make_s3_shard_info(11002, "s3://test_bucket/db/tbl/p11002", 1), 1);
+}
+
+TEST_F(StarOSWorkerTest, shard_filesystem_is_rebuilt_after_a_new_storage_version_during_its_build) {
+    expect_filesystem_of_update(make_s3_shard_info(11003, "s3://test_bucket/db/tbl/p11003", 1), 2);
+}
+
+// An update that only bumps the storage version leaves the configuration as it is, so the rebuild hashes to the
+// cache entry of the filesystem it rejected; with extra configuration, the update's invalidation (of the default
+// configuration) does not remove that entry either. The rejected filesystem goes with its key rather than being
+// attached by the rebuild.
+TEST_F(StarOSWorkerTest, rejected_shard_filesystem_is_not_reused_by_its_rebuild) {
+    auto info = make_s3_shard_info(11006, "s3://test_bucket/db/tbl/p11006", 1);
+    auto update = make_s3_shard_info(11006, "s3://test_bucket/db/tbl/p11006", 2);
+    StarOSWorker::Configuration raw_path;
+    raw_path[staros::starlet::fslib::kS3UseRawPathWithScheme] = "true";
+
+    GlobalTestWorker worker;
+    ASSERT_TRUE(worker->add_shard(info).ok());
+    std::weak_ptr<StarOSWorker::FileSystem> rejected;
+    ShardFilesystemBuilds builds([&] {
+        // Served from the filesystem cache: the one just built for |info|.
+        auto built = worker->build_filesystem_from_shard_info(info, raw_path);
+        ASSERT_TRUE(built.ok()) << built.status();
+        rejected = built->second;
+        ASSERT_TRUE(worker->add_shard(update).ok());
+    });
+    auto fs = worker->get_shard_filesystem(info.id, raw_path);
+    ASSERT_TRUE(fs.ok()) << fs.status();
+    EXPECT_EQ(2, builds.count());
+    EXPECT_TRUE(rejected.expired());
+}
+
+TEST_F(StarOSWorkerTest, shard_filesystem_built_without_a_storage_change_is_kept) {
+    GlobalTestWorker worker;
+    {
+        ASSERT_TRUE(worker->add_shard(make_s3_shard_info(11004, "s3://test_bucket/db/tbl/p11004", 1)).ok());
+        ShardFilesystemBuilds builds;
+        auto first = worker->get_shard_filesystem(11004, {});
+        ASSERT_TRUE(first.ok()) << first.status();
+        auto second = worker->get_shard_filesystem(11004, {});
+        ASSERT_TRUE(second.ok()) << second.status();
+        EXPECT_EQ(first->get(), second->get());
+        EXPECT_EQ(1, builds.count());
+    }
+    {
+        // Re-delivered with the same storage while the filesystem is built, as after a replica change.
+        auto info = make_s3_shard_info(11005, "s3://test_bucket/db/tbl/p11005", 1);
+        auto redelivery = info;
+        redelivery.hash_code = 7;
+        ASSERT_TRUE(worker->add_shard(info).ok());
+        ShardFilesystemBuilds builds([&] { ASSERT_TRUE(worker->add_shard(redelivery).ok()); });
+        auto first = worker->get_shard_filesystem(11005, {});
+        ASSERT_TRUE(first.ok()) << first.status();
+        auto kept = worker->get_shard_info(11005);
+        ASSERT_TRUE(kept.ok()) << kept.status();
+        EXPECT_EQ(7, kept->hash_code);
+        auto second = worker->get_shard_filesystem(11005, {});
+        ASSERT_TRUE(second.ok()) << second.status();
+        EXPECT_EQ(first->get(), second->get());
+        EXPECT_EQ(1, builds.count());
+    }
 }
 
 static std::set<StarOSWorker::ShardId> owned_shard_ids(const StarOSWorker& worker) {
