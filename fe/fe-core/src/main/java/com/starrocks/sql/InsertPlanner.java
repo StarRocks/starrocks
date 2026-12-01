@@ -41,9 +41,14 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+<<<<<<< HEAD
 import com.starrocks.connector.ConnectorSinkShuffleMode;
 import com.starrocks.connector.ConnectorSinkSortScope;
 import com.starrocks.connector.iceberg.IcebergPartitionTransform;
+=======
+import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.iceberg.IcebergApiConverter;
+>>>>>>> 46a2a92 ([BugFix] Encode Iceberg timestamptz columns and partition transforms in UTC on write (#84700))
 import com.starrocks.connector.iceberg.IcebergRowLineageUtils;
 import com.starrocks.load.Load;
 import com.starrocks.planner.BlackHoleTableSink;
@@ -438,7 +443,7 @@ public class InsertPlanner {
 
         //1. Process the literal value of the insert values type and cast it into the type of the target table
         if (queryRelation instanceof ValuesRelation) {
-            castLiteralToTargetColumnsType(insertStmt);
+            castLiteralToTargetColumnsType(insertStmt, session);
         }
 
         //2. Build Logical plan
@@ -449,7 +454,8 @@ public class InsertPlanner {
         }
 
         //3. Fill in the default value and NULL
-        OptExprBuilder optExprBuilder = fillDefaultValue(logicalPlan, columnRefFactory, insertStmt, outputColumns);
+        OptExprBuilder optExprBuilder =
+                fillDefaultValue(logicalPlan, columnRefFactory, insertStmt, outputColumns, session);
 
         //4. Fill key partition columns constant value for data lake format table (hive/iceberg/hudi/delta_lake)
         if (insertStmt.isSpecifyKeyPartition()) {
@@ -783,7 +789,7 @@ public class InsertPlanner {
                         shouldEnableAdaptiveGlobalShuffle(insertStmt, icebergTable, sessionVariable));
     }
 
-    private void castLiteralToTargetColumnsType(InsertStmt insertStatement) {
+    private void castLiteralToTargetColumnsType(InsertStmt insertStatement, ConnectContext session) {
         Preconditions.checkState(insertStatement.getQueryStatement().getQueryRelation() instanceof ValuesRelation,
                 "must values");
         ValuesRelation values = (ValuesRelation) insertStatement.getQueryStatement().getQueryRelation();
@@ -815,7 +821,9 @@ public class InsertPlanner {
                         if (isAutoIncrement) {
                             row.set(valueIdx, new NullLiteral());
                         } else {
-                            row.set(valueIdx, new StringLiteral(targetColumn.calculatedDefaultValue()));
+                            row.set(valueIdx, new StringLiteral(
+                                    IcebergApiConverter.resolveInsertDefaultValue(
+                                            insertStatement.getTargetTable(), targetColumn, session)));
                         }
                     }
                     row.set(valueIdx, TypeManager.addCastExpr(row.get(valueIdx), targetColumn.getType()));
@@ -835,7 +843,9 @@ public class InsertPlanner {
                             if (isAutoIncrement) {
                                 row.set(idx, new NullLiteral());
                             } else {
-                                row.set(idx, new StringLiteral(targetColumn.calculatedDefaultValue()));
+                                row.set(idx, new StringLiteral(
+                                        IcebergApiConverter.resolveInsertDefaultValue(
+                                            insertStatement.getTargetTable(), targetColumn, session)));
                             }
                         }
                         row.set(idx, TypeManager.addCastExpr(row.get(idx), targetColumn.getType()));
@@ -847,7 +857,8 @@ public class InsertPlanner {
     }
 
     private OptExprBuilder fillDefaultValue(LogicalPlan logicalPlan, ColumnRefFactory columnRefFactory,
-                                            InsertStmt insertStatement, List<ColumnRefOperator> outputColumns) {
+                                            InsertStmt insertStatement, List<ColumnRefOperator> outputColumns,
+                                            ConnectContext session) {
         Map<ColumnRefOperator, ScalarOperator> columnRefMap = new HashMap<>();
 
         // Same as castLiteralToTargetColumnsType(): the query output does not contain skipped
@@ -882,7 +893,9 @@ public class InsertPlanner {
                             }
                             scalarOperator = SqlToScalarOperatorTranslator.translate(expr);
                         } else {
-                            scalarOperator = ConstantOperator.createVarchar(targetColumn.calculatedDefaultValue());
+                            scalarOperator = ConstantOperator.createVarchar(
+                                    IcebergApiConverter.resolveInsertDefaultValue(
+                                            insertStatement.getTargetTable(), targetColumn, session));
                         }
                     } else if (defaultValueType == Column.DefaultValueType.VARY) {
                         if (isValidDefaultFunction(targetColumn.getDefaultExpr().getExpr())) {

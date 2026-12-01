@@ -358,6 +358,7 @@ Status LevelBuilder::_write_datetime_column_chunk(const LevelBuilderContext& ctx
     auto values = new cpp_type[col->size()];
     DeferOp defer([&] { delete[] values; });
 
+<<<<<<< HEAD
     for (size_t i = 0; i < col->size(); i++) {
         auto offset = timestamp::get_timezone_offset_by_timestamp(data_col[i]._timestamp, _ctz);
 
@@ -367,14 +368,67 @@ Status LevelBuilder::_write_datetime_column_chunk(const LevelBuilderContext& ctx
         if constexpr (use_int96_timestamp_encoding) {
             auto date = reinterpret_cast<int32_t*>(values[i].value + 2);
             auto nanosecond = reinterpret_cast<int64_t*>(values[i].value);
+=======
+    // INT96 stores UTC: a value is shifted by the offset in force at 00:00 of its day read as UTC.
+    // INT64 with isAdjustedToUTC=true stores UTC epoch microseconds converted from session local time;
+    // INT64 with isAdjustedToUTC=false stores the wall clock as-is.
+    if constexpr (use_int96_timestamp_encoding) {
+        int64_t fixed_offset = 0;
+        std::vector<int64_t> offsets;
+        std::vector<int64_t> day_seconds(col->size());
+        int64_t lo = std::numeric_limits<int64_t>::max();
+        int64_t hi = std::numeric_limits<int64_t>::min();
+        for (size_t i = 0; i < col->size(); i++) {
+            if (null_col == nullptr || !null_col[i]) {
+                day_seconds[i] =
+                        (static_cast<int64_t>(timestamp::to_julian(data_col[i]._timestamp)) - date::UNIX_EPOCH_JULIAN) *
+                        SECS_PER_DAY;
+                lo = std::min(lo, day_seconds[i]);
+                hi = std::max(hi, day_seconds[i]);
+            }
+        }
+        TzOffsetCache offset_cache;
+        if (lo <= hi && !offset_cache.uniform_offset_for_unix(lo, hi, _ctz, &fixed_offset)) {
+            offsets.resize(col->size());
+            offset_cache.offsets_for_unix(day_seconds.data(), null_col, col->size(), _ctz, offsets.data());
+        }
+        for (size_t i = 0; i < col->size(); i++) {
+            Timestamp timestamp = data_col[i]._timestamp;
+            timestamp = timestamp::sub<TimeUnit::SECOND>(timestamp, offsets.empty() ? fixed_offset : offsets[i]);
+            auto date = reinterpret_cast<int32_t*>(&values[i].value[2]);
+            auto nanosecond = reinterpret_cast<int64_t*>(&values[i].value[0]);
+>>>>>>> 46a2a92 ([BugFix] Encode Iceberg timestamptz columns and partition transforms in UTC on write (#84700))
             *date = timestamp::to_julian(timestamp);
             *nanosecond = timestamp::to_time(timestamp) * 1000;
+        }
+    } else {
+        const auto& logical_type = node->logical_type();
+        const bool convert_int64_to_utc =
+                logical_type != nullptr && logical_type->is_timestamp() &&
+                std::static_pointer_cast<const ::parquet::TimestampLogicalType>(logical_type)->is_adjusted_to_utc() &&
+                (_ctz != cctz::utc_time_zone());
+        if (convert_int64_to_utc) {
+            TzOffsetCache offset_cache;
+            for (size_t i = 0; i < col->size(); i++) {
+                if (null_col != nullptr && null_col[i]) {
+                    values[i] = 0;
+                    continue;
+                }
+                int year, month, day, hour, minute, second, usec;
+                data_col[i].to_timestamp(&year, &month, &day, &hour, &minute, &second, &usec);
+                int64_t unix_second = offset_cache.unix_for_civil(data_col[i].to_unix_second(), year, month, day, hour,
+                                                                  minute, second, _ctz);
+                values[i] = unix_second * USECS_PER_SEC + usec;
+            }
         } else {
-            int64_t value = timestamp::to_julian(timestamp);
-            value *= USECS_PER_DAY;
-            value += timestamp::to_time(timestamp);
-            value -= timestamp::UNIX_EPOCH_SECONDS * USECS_PER_SEC;
-            values[i] = value;
+            for (size_t i = 0; i < col->size(); i++) {
+                Timestamp timestamp = data_col[i]._timestamp;
+                int64_t value = timestamp::to_julian(timestamp);
+                value *= USECS_PER_DAY;
+                value += timestamp::to_time(timestamp);
+                value -= timestamp::UNIX_EPOCH_SECONDS * USECS_PER_SEC;
+                values[i] = value;
+            }
         }
     }
 

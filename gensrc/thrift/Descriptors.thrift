@@ -575,6 +575,23 @@ struct TIcebergSchemaField {
     // You can fill other field properties here if you needed
     // .......
 
+<<<<<<< HEAD
+=======
+    4: optional TIcebergGeoMetadata geo_metadata
+
+    // Iceberg initial-default of the field as a string BE parses with the field's type. Readers use it for a
+    // struct subfield missing from a data file; top-level columns use TColumn.default_value instead.
+    5: optional string initial_default
+
+    // Names the field may have in data files without field ids, from the table's schema.name-mapping.default
+    // (all names kept across renames). Readers resolve such files by these names instead of the current name.
+    6: optional list<string> mapped_names
+
+    // True for Iceberg timestamptz (TimestampType.withZone()) fields so writers encode values in UTC
+    // and set Parquet TimestampLogicalType.isAdjustedToUTC=true. Unset/false preserves wall-clock encoding.
+    7: optional bool is_adjusted_to_utc
+
+>>>>>>> 46a2a92 ([BugFix] Encode Iceberg timestamptz columns and partition transforms in UTC on write (#84700))
     // Children fields for struct, map and list(array)
     100: optional list<TIcebergSchemaField> children
 }
