@@ -159,10 +159,55 @@ products: [oss, enterprise, cloud, anywhere]
 - 単位: カウント
 - 説明: 結果バッファ内のブロック数。
 
+<<<<<<< StarRocks
+=======
+## `routine_load_planned_tasks`
+
+- 単位: カウント
+- 説明: 各ウェアハウスで、`NEED_SCHEDULE` および `RUNNING` 状態のルーチンロードジョブが実行を計画しているタスクの数。各ジョブが最後に算出した値を使用します。ルーチンロードジョブの作成時には、すべてのアクティブなジョブについてこの値を再計算し、すべてのウェアハウスの値を合計して、新しいジョブのウェアハウスのスロット容量と比較します。Leader FE がラベル `warehouse_name` 付きで報告します。
+
+## `routine_load_round_backoffs`
+
+- 単位: カウント
+- タイプ: Counter
+- 説明: `coordinated` 実行モードのルーチンロードジョブで、失敗後にバックオフを待ってから再試行したラウンドの累計数。FE メトリクス。
+
+## `routine_load_rounds`
+
+- 単位: カウント
+- タイプ: Counter
+- 説明: 開始したルーチンロードジョブのラウンド（タスク）の累計数。実際の実行方法ごとに集計されます。ラベル `execution_path`: `coordinated` または `classic`。増加率はクラスターのラウンド頻度です。FE メトリクス。
+
+## `routine_load_slot_alloc_failed`
+
+- 単位: カウント
+- 説明: ルーチンロードタスクがスケジュール時に空きスロットを見つけられず、待機することになった総回数。
+
+## `routine_load_slot_capacity`
+
+- 単位: カウント
+- 説明: 各ウェアハウスで同時に実行できるルーチンロードタスクの最大数。生存ノード数に FE設定 `max_routine_load_task_num_per_be` を掛けた値です。Leader FE がラベル `warehouse_name` 付きで報告します。
+
+## `routine_load_slot_full_rounds`
+
+- 単位: カウント
+- 説明: クラスターに空きスロットがないために、ルーチンロードのスケジューラーが待機した総回数。待機中、スケジューラーはキューからタスクを取り出しません。
+
+## `routine_load_slot_in_use`
+
+- 単位: カウント
+- 説明: 各ウェアハウスで、実行中のルーチンロードタスクが使用しているスロットの数。Leader FE がラベル `warehouse_name` 付きで報告します。
+
+## `routine_load_slot_wait_max_ms`
+
+- 単位: ミリ秒
+- 説明: 各ウェアハウスで、空きスロットを最も長く待っているルーチンロードタスクの待機時間。待機中のタスクがない場合は `0` です。Leader FE がラベル `warehouse_name` 付きで報告します。
+
+>>>>>>> celerdata-enterprise
 ## `routine_load_task_count`
 
 - 単位: カウント
-- 説明: 現在実行中のルーチンロードタスクの数。
+- 説明: BE 上でキュー待ちまたは実行中のルーチンロードタスクの数。`coordinated` 実行モードでは、BE 上のラウンドの各インスタンスが、Kafka からの消費を終えるまで 1 つのタスクとして数えられます。
 
 ## `rowset_count_generated_and_in_use`
 

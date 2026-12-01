@@ -33,6 +33,7 @@ import com.starrocks.rpc.RpcException;
 import com.starrocks.sql.LoadPlanner;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TDescriptorTable;
+import com.starrocks.thrift.TKafkaScanRangeReport;
 import com.starrocks.thrift.TLoadJobType;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TReportAuditStatisticsParams;
@@ -219,6 +220,11 @@ public abstract class Coordinator {
     public abstract String getTrackingUrl();
 
     public abstract List<String> getRejectedRecordPaths();
+
+    // what the Kafka scan ranges of a routine load round consumed; null when the job has none
+    public TKafkaScanRangeReport getKafkaScanRangeReport() {
+        return null;
+    }
 
     public abstract List<QueryStatisticsItem.FragmentInstanceInfo> getFragmentInstanceInfos();
 
