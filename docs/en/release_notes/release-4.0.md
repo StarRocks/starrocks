@@ -25,8 +25,6 @@ products: [oss]
 
 :::
 
-<<<<<<< HEAD
-=======
 ## 4.0.18
 
 Release Date: November 13, 2026
@@ -171,7 +169,6 @@ The following issues have been fixed:
 - Fixed a ZooKeeper version conflict. [#79718](https://github.com/StarRocks/starrocks/pull/79718)
 - Security vulnerabilities fixed by bumping dependencies: ZooKeeper to 3.8.7 and 3.9.6, the broker Tomcat to 9.0.121, BouncyCastle to 1.86, jackson to 2.21.7, zstd-jni to 1.5.7-15, parquet to 1.18.1, and lz4-java to 1.11.4. [#79707](https://github.com/StarRocks/starrocks/pull/79707) [#79719](https://github.com/StarRocks/starrocks/pull/79719) [#80248](https://github.com/StarRocks/starrocks/pull/80248) [#80319](https://github.com/StarRocks/starrocks/pull/80319)
 
->>>>>>> 2d9d412 ([Doc] Add release notes for StarRocks v4.0.18 (#82266))
 ## 4.0.16
 
 Release Date: September 30, 2026
