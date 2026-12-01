@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "BE 設定パラメーター：クエリ実行とデータロードに関連する設定項目。"
 sidebar_label: "Query and Loading"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import BEConfigMethod from '../../../_assets/commonMarkdown/BE_config_method.mdx'
@@ -41,47 +42,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 
 ## クエリ
 
-### H3 リソース制限
-
-以下の変更可能な正の BE 設定は H3 関数の 1 行を制限します。超過時は部分結果ではなくエラーになります。関数と中心フィルについては [H3 関数](../../../sql-reference/sql-functions/spatial-functions/h3-functions.md) を参照してください。
-
-#### h3_max_cells_per_row
-
-- Default: 100000
-- Is mutable: Yes
-- Limit: cells / pre-deduplication expansion slots.
-
-#### h3_max_grid_disk_k
-
-- Default: 128
-- Is mutable: Yes
-- Limit: grid steps.
-
-#### h3_max_polygon_vertices
-
-- Default: 10000
-- Is mutable: Yes
-- Limit: coordinate positions including ring closure.
-
-#### h3_max_polygon_components
-
-- Default: 256
-- Is mutable: Yes
-- Limit: polygon components including empty components.
-
-#### h3_max_working_bytes
-
-- Default: 67108864
-- Is mutable: Yes
-- Limit: bytes of per-worker preparation and temporary buffers.
-
-#### h3_max_estimated_work_per_row
-
-- Default: 10000000
-- Is mutable: Yes
-- Limit: sum of estimated slots times (component positions + 1).
-
-
 ### ai_function_request_timeout_ms
 
 - デフォルト: 600000
@@ -110,6 +70,16 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 正の整数
 - 変更可能: はい
 - 説明: 1 回の AI HTTP attempt から受け付ける response body の最大サイズです。この上限を超えたレスポンスは Provider による解析前に拒否され、BE のメモリ消費を制限します。モデルが正当に大きなレスポンスを返す場合にのみ値を増やしてください。新しく開かれた AI fragment/operator は、この値を完全な immutable runtime snapshot の一部として取得し、すでに開かれている fragment は既存の snapshot を使い続けます。変更に BE の再起動は不要です。
+- 導入バージョン: -
+
+### ai_function_max_input_file_bytes
+
+- デフォルト: 10485760
+- タイプ: Int
+- 単位: バイト
+- 有効な値: 正の整数
+- 変更可能: はい
+- 説明: `ai_complete` または `ai_embed` に渡す各 inline FILE の生バイト数の上限です。AI が保持するペイロードのコピーと Base64 エンコードの前に検査します。デフォルトは 10 MiB です。選択したプロバイダーとモデルが大きな入力に対応する場合にのみ増やしてください。この上限はスキャンや Chunk の実体化を制御しません。これらのメモリ割り当てと AI ペイロードには、引き続きクエリのメモリ追跡が適用されます。不正または上限超過の inline 入力は `ai_function_on_error` に従います。新しく開かれた AI fragment/operator は不可変のランタイムスナップショットにこの値を取り込み、すでに開かれた fragment は既存のスナップショットを保持します。変更に BE の再起動は不要です。
 - 導入バージョン: -
 
 ### ai_function_worker_thread_num
@@ -179,7 +149,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: リクエスト/秒
 - 有効な値: 正の整数
 - 変更可能: はい
-- 説明: 各 BE でエンドポイント、認証情報、capability ごとに分けるテキスト埋め込み HTTP attempt bucket の admission rate です。SYSTEM と AI provider 指定の埋め込み呼び出しに適用され、リトライも含みます。`ai_function_rate_limit_qps_chat` とは独立していますが、プロセス全体の `ai_function_max_inflight` 制限も適用されます。プロバイダーのクォータや送信負荷に合わせて値を下げ、プロバイダーと BE の両方に容量がある場合のみ上げてください。実行時の変更は即時反映され、BE の再起動は不要です。
+- 説明: 各 BE でエンドポイント、認証情報、capability ごとに分けるテキスト埋め込み HTTP attempt bucket の admission rate です。`ai_function_rate_limit_qps_chat` とは独立していますが、プロセス全体の `ai_function_max_inflight` 制限も適用されます。プロバイダーのクォータや送信負荷に合わせて値を下げ、プロバイダーと BE の両方に容量がある場合のみ上げてください。実行時の変更は即時反映され、BE の再起動は不要です。
 - 導入バージョン: -
 
 ### ai_function_max_inflight
@@ -208,6 +178,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: L2 レジデンシーに基づいて、集約ハッシュテーブルのソフトウェアプリフェッチを制御します。プリフェッチは、バケット配列が L2 から溢れ出した場合、つまり `bucket_count * slot_bytes >= L2_size * agg_prefetch_l2_ratio` となった場合にのみ有効になります。ここで、L2 サイズは実行時に検出されます（検出に失敗した場合は 1 MiB にフォールバックします）。この閾値未満の場合、テーブルは L2 に常駐しており、プリフェッチは実質的な損失となります。コアあたり多数のドライバを実行する競合の激しい環境では、テーブルあたりのL2占有率が名目上のコアあたりサイズよりも小さくなるため、この比率を下げてください。1.0 以上に設定すると、テーブルが L2 を大幅に超えるまでプリフェッチが遅延します。`agg_hash_map_prefetch_dist` も参照してください。
+- 導入バージョン: -
+
+### arrow_io_thread_pool_size
+
+- デフォルト: 0
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: Apache Arrow のプロセス全体で共有される I/O スレッドプールのスレッド数。Arrow の非同期 I/O タスクはこのプールで実行されます。`0` の場合、Arrow が起動時に決定したサイズを使用します。環境変数 `ARROW_IO_THREADS` が正の整数であればその値、そうでなければ 8 です。`0` より大きい値を設定すると、`ARROW_IO_THREADS` より優先されます。有効範囲: [0, 32768]。変更は再起動なしで即座に反映されます。増やすと待機中のタスク用のスレッドがすぐに起動し、減らすと余分なスレッドは実行中のタスクを終えた後に終了します。`0` に戻すと、Arrow が起動時に決定したサイズに戻ります。設定ファイルの値が範囲外の場合、BE は警告ログを出力し、Arrow が決定したサイズを維持します。
 - 導入バージョン: -
 
 ### clear_udf_cache_when_start
@@ -314,6 +293,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: ゾーンマップインデックスのメモリキャッシュを有効にするかどうか。スキャンを高速化するためにゾーンマップインデックスを使用したい場合は、メモリキャッシュを推奨します。
 - 導入バージョン: -
 
+### exchange_sink_buffer_flush_threshold_bytes
+
+- デフォルト: 67108864
+- タイプ: Int
+- 単位: バイト
+- 変更可能: はい
+- 説明: シャッフル時に各 Exchange Sink ドライバーが送信前の行をバッファリングするために使用できる最大メモリ。シャッフル中、Exchange Sink は宛先のパイプラインドライバーごとに未満のチャンクを 1 つ保持し、チャンクが満杯になった時点でのみ送信します。これらのチャンクの合計サイズがこの上限を超えると、すべて直ちに送信されてクリアされます。クリア後もなお上限の半分を超えるメモリを保持している場合は、上限の半分以下になるまでチャンクが順に解放されます。`0` 以下の値を設定すると上限は無効になります。
+- 導入バージョン: -
+
 ### exchg_node_buffer_size_bytes
 
 - デフォルト: 10485760
@@ -404,6 +392,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: ヘッジドリードを開始する前に待機するミリ秒数を指定します。たとえば、このパラメーターを `30` に設定したとします。この状況で、ブロックからの読み取りが30ミリ秒以内に返されない場合、HDFS クライアントはすぐに別のブロックレプリカに対して新しい読み取りを開始します。これは、`dfs.client.hedged.read.threshold.millis` パラメーターに相当します。**hdfs-site.xml**HDFS クラスターのファイル。
 - 導入バージョン: v3.0
 
+### iceberg_metadata_table_cache_capacity
+
+- デフォルト: 128
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: Iceberg メタデータテーブル（`t$files`、`t$partitions` など）の JNI スキャナーが BE または CN ノード上で保持する、未使用のデシリアライズ済み Iceberg テーブルの最大数。1 つのクエリのすべてのスキャンタスクは、タスクごとに個別にデシリアライズする代わりに、1 つのデシリアライズ済みテーブルを共有します。そのため、JVM ヒープの使用量は同時実行のスキャンタスク数に依存しません。60 秒間使用されなかったテーブルは解放されます。`0` 以下の値を指定すると、それ以降に開始するスキャンでは共有が無効になります。
+- 導入バージョン: -
+
 ### io_coalesce_adaptive_lazy_active
 
 - デフォルト: true
@@ -457,6 +454,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 変更可能: はい
 - 説明: Flat JSONで同じ名前を持つカラムの割合。同じ名前を持つカラムの割合がこの値より低い場合、抽出は実行されません。このパラメータは、`enable_json_flat`が`true`に設定されている場合にのみ有効です。
 - 導入バージョン: v3.3.0
+
+### json_max_parse_nesting_depth
+
+- デフォルト: 1024
+- 型: Int
+- 単位:
+- 変更可能: はい
+- 説明: JSON（例: `parse_json`、`CAST AS JSON`、JSON カラムへのインポート）を解析する際に許容されるオブジェクト/配列の最大ネスト深度。パーサーはネストのレベルごとに 1 回再帰するため、上限がないと、深くネストしたドキュメントがスレッドスタックをオーバーフローさせ、BE をクラッシュさせる可能性があります。この値より深くネストした入力は、代わりにデータ品質エラーで失敗します。正の値は上限を設定します。`0` 以下の場合は組み込みのデフォルト値（1024）を維持し、チェックを無効化しません。
+- 導入バージョン: v4.2.0
 
 ### lake_tablet_ignore_invalid_delete_predicate
 
@@ -574,6 +580,96 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 変更可能: はい
 - 説明: オブジェクトストレージへのリクエストが停滞してから、クライアントが中断して再試行するまでの時間。リクエスト全体の期限ではありません。curl クライアントでは低速時間 (転送速度が 1 バイト/秒を下回ったまま経過できる時間)、Poco クライアントではソケットの送受信タイムアウトを指します。転送が進行し続けている限り、どれだけ長くても中断されません。`0` はこのチェックを無効にします。負の値はクライアント自身のデフォルト (Poco の場合は 60 秒) を使用します。
 - 導入バージョン: v3.0.9
+
+### enable_object_storage_fast_retry
+
+- デフォルト: false
+- タイプ: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: 共有データクラスタのオブジェクトストレージへの、遅い小さなリクエストをすぐに再送するかどうか。`true` の場合、starlet が送信する PutObject（body が `object_storage_fast_retry_put_max_bytes` 以下）と HeadObject について、SDK の最初の試行にリクエスト全体に対する短いタイムアウト（`object_storage_fast_retry_put_timeout_ms`、`object_storage_fast_retry_head_timeout_ms`）を設定します。範囲が `object_storage_fast_retry_get_max_bytes` 以下の範囲指定の GetObject には、代わりにデータを受信しないまま待てる時間の上限（`object_storage_fast_retry_get_idle_ms`）を設定するため、遅くてもデータを受信し続けている転送は中断されません。タイムアウトするとそのリクエストを中断し、SDK のリトライの back-off を経ずに、同じ署名済みリクエストを新しい接続ですぐに再送します。1 つのリクエストで短いタイムアウトを設定する送信は最大で `object_storage_fast_retry_put_short_attempts` または `object_storage_fast_retry_head_short_attempts` 回で、送信のたびに予算（`object_storage_fast_retry_budget_percent`）からトークンを取得する必要があります。回数を使い切るか、トークンを取得できない場合、次の送信は通常のタイムアウトを使用します。タイムアウトするたびに、リクエストの所要時間は最大で短いタイムアウト 1 回分増えます。次の送信自体の所要時間と空き接続を待つ時間は別です。SDK 自身のリトライ、マルチパートアップロード、および BE が外部テーブル、アンロード、バックアップ用に作成するオブジェクトストレージクライアントには影響しません。中断された PutObject が、再送の後にオブジェクトストレージで実行される可能性があります。バージョニングが有効なバケットでは、中断されたもののオブジェクトストレージで実行された PutObject により、同じ内容のバージョンが 1 つ余分に残るため、ライフサイクルルールで非最新バージョンを削除してください。`enable_poco_client_for_aws_sdk` が `true` の場合は効果がありません。変更は再起動なしで、変更後に送信されるリクエストに適用されます。有効になっているかどうかはメトリクス `object_storage_fast_retry_total` で確認できます。
+- 導入バージョン: -
+
+### object_storage_fast_retry_put_timeout_ms
+
+- デフォルト: 300
+- タイプ: Int
+- 単位: ミリ秒
+- 変更可能: はい
+- 説明: 高速再送（`enable_object_storage_fast_retry` を参照）が PutObject に使用する短いタイムアウト。接続の確立、TLS ハンドシェイク、`100 Continue` の待機、body の送信、応答の待機を含むリクエスト全体に適用されます。`0` は PutObject の高速再送を無効にします。
+- 導入バージョン: -
+
+### object_storage_fast_retry_put_short_attempts
+
+- デフォルト: 1
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: 1 つの PutObject で短いタイムアウトを設定する送信の最大回数。有効な値: 1 ～ 3。回数を使い切るか、予算（`object_storage_fast_retry_budget_percent`）からトークンを取得できない場合、次の送信は通常のタイムアウトを使用します。タイムアウトするたびに、リクエストの所要時間は最大で短いタイムアウト 1 回分増えます。次の送信自体の所要時間と空き接続を待つ時間は別です。
+- 導入バージョン: -
+
+### object_storage_fast_retry_put_max_bytes
+
+- デフォルト: 1048576
+- タイプ: Int
+- 単位: バイト
+- 変更可能: はい
+- 説明: 高速再送の対象となる PutObject の body の最大サイズ。これより大きいアップロードはそのまま送信されます。
+- 導入バージョン: -
+
+### object_storage_fast_retry_head_timeout_ms
+
+- デフォルト: 300
+- タイプ: Int
+- 単位: ミリ秒
+- 変更可能: はい
+- 説明: 高速再送（`enable_object_storage_fast_retry` を参照）が HeadObject に使用する短いタイムアウト。`0` は HeadObject の高速再送を無効にします。
+- 導入バージョン: -
+
+### object_storage_fast_retry_head_short_attempts
+
+- デフォルト: 1
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: 1 つの HeadObject で短いタイムアウトを設定する送信の最大回数。有効な値: 1 ～ 3。回数を使い切るか、予算（`object_storage_fast_retry_budget_percent`）からトークンを取得できない場合、次の送信は通常のタイムアウトを使用します。
+- 導入バージョン: -
+
+### object_storage_fast_retry_get_idle_ms
+
+- デフォルト: 2000
+- タイプ: Int
+- 単位: ミリ秒
+- 変更可能: はい
+- 説明: 高速再送の対象となる範囲指定の GetObject（`enable_object_storage_fast_retry` を参照）が、送信開始からデータを 1 バイトも受信しないまま待てる最長時間。これを超えるとその送信を中断し、同じ署名済みリクエストを新しい接続ですぐに再送します。データを受信し続けている転送は、どれだけ時間がかかっても中断されません。データが届かない間はおよそ 1 秒ごとに確認するため、中断は最大 1 秒遅れることがあります。`0` は GetObject の高速再送を無効にします。
+- 導入バージョン: -
+
+### object_storage_fast_retry_get_short_attempts
+
+- デフォルト: 1
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: 1 つの GetObject で無受信時間の上限（`object_storage_fast_retry_get_idle_ms`）を設定する送信の最大回数。有効な値: 1 ～ 3。回数を使い切るか、予算（`object_storage_fast_retry_budget_percent`）からトークンを取得できない場合、次の送信は通常のタイムアウトを使用します。
+- 導入バージョン: -
+
+### object_storage_fast_retry_get_max_bytes
+
+- デフォルト: 1048576
+- タイプ: Int
+- 単位: Bytes
+- 変更可能: はい
+- 説明: 高速再送の対象となる GetObject の最大読み取り範囲。再送では範囲の先頭バイトから範囲全体を読み直すため、範囲が大きいほど再送のコストが高くなります。閉じた範囲（`bytes=first-last`）を指定しない GetObject は対象外です。
+- 導入バージョン: -
+
+### object_storage_fast_retry_budget_percent
+
+- デフォルト: 2
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: 高速再送が送信する追加リクエストの上限で、各オブジェクトストレージクライアントにおける種類ごと（PutObject、HeadObject、GetObject）のリクエスト数に対する割合です。タイムアウトした送信がこの予算を使い切ると、十分な数のリクエストが正常に完了するまで、リクエストは短いタイムアウトなしで送信されます。そのため、オブジェクトストレージ全体が遅い場合、高速再送は自動的に停止します。各クライアントは種類ごとに 100 個のトークンで開始し、残高は最大 100 個です。リクエストは短いタイムアウトを設定して送信する前にトークンを 1 個取得し、その送信がタイムアウトしなければ返却するため、同時に送信されるリクエストが予算を超えることはありません。トークンが残っていないリクエストは短いタイムアウトなしで送信されます。GetObject は無受信時間の上限を超えて送信を中断するときにだけトークンを取得するため、送信中はトークンを保持しません。トークンを取得できない場合は中断しません。有効な値: 0 ～ 100。`0` は高速再送を無効にします。
+- 導入バージョン: -
 
 ### parquet_late_materialization_enable
 
@@ -773,6 +869,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: BufferControlBlockがデータを解放するまでの待機時間。
 - 導入バージョン: -
 
+### runtime_filter_worker_thread_num
+
+- デフォルト: 4
+- タイプ: Int
+- 単位: -
+- 変更可能: いいえ
+- 説明: 各 BE でグローバル Runtime Filter のマージと配信を行うスレッドの数。1 つの Runtime Filter のすべてのイベントは同じスレッドで処理され、異なる Runtime Filter は複数のスレッドに分散されます。`1` 以下の値を指定すると、単一のスレッドを使用します。
+- 導入バージョン: -
+
 ### scan_context_gc_interval_min
 
 - デフォルト: 5
@@ -780,6 +885,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 分
 - 変更可能: はい
 - 説明: スキャンコンテキストをクリーンアップする時間間隔。
+- 導入バージョン: -
+
+### scan_credential_refresh_rpc_timeout_ms
+
+- デフォルト: 10000
+- タイプ: Int
+- 単位: ミリ秒
+- 変更可能: はい
+- 説明: スキャンに払い出された認証情報（Iceberg REST カタログの vended credentials）の有効期限が近づいたときに、スキャンがコーディネーター FE に更新済みの認証情報を要求する RPC のタイムアウト。この RPC はリトライされません。失敗またはタイムアウトした場合、スキャンは現在の認証情報を使い続け、1 分後に再度要求します。`0` 以下の値を指定すると、それ以降に開始するスキャンでは更新が無効になり、デプロイ時の認証情報を使い続けます。
 - 導入バージョン: -
 
 ### scanner_row_num
@@ -808,6 +922,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 変更可能: はい
 - 説明: ストレージエンジンが並行ストレージボリュームスキャンに使用するスレッドの数。すべてのスレッドはスレッドプールで管理されます。
 - 導入バージョン: -
+
+### spill_max_dir_bytes_ratio
+
+- デフォルト: 0.5
+- タイプ: Double
+- 単位: -
+- 変更可能: はい
+- 説明: スピルディレクトリ（`spill_local_storage_dir`）がストレージパス（`storage_root_path`）と同じディスク上にある場合に、中間結果のスピルが使用できるディスク容量の最大割合。デフォルト値 `0.5` は、スピルがそのディスク容量の最大 50% まで使用できることを意味します。別のディスク上にあるスピルディレクトリには、この制限は適用されません。この値は BE の起動時に読み込まれるため、変更は再起動後に有効になります。
+- 導入バージョン: v3.2.0
 
 ### string_prefix_zonemap_prefix_len
 
@@ -841,8 +964,8 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: 60
 - タイプ: Int
 - 単位: パーセント
-- 変更可能: いいえ
-- 説明: BEプロセスメモリのうち、更新関連のメモリとキャッシュに予約される割合。起動時に `RuntimeEnv` は、更新用の `MemTracker` を process_mem_limit * clamp(update_memory_limit_percent, 0, 100) / 100 として計算します。`UpdateManager` もこの割合を使用して、プライマリインデックス/インデックスキャッシュの容量を決定します（インデックスキャッシュ容量 = RuntimeEnv::process_mem_limit * update_memory_limit_percent / 100）。HTTP設定更新ロジックは、更新マネージャーで `update_primary_index_memory_limit` を呼び出すコールバックを登録するため、設定が変更された場合、更新サブシステムに変更が適用されます。この値を増やすと、更新/プライマリインデックスパスにより多くのメモリが割り当てられ（他のプールで利用可能なメモリが減少します）、減らすと更新メモリとキャッシュ容量が減少します。値は0〜100の範囲にクランプされます。
+- 変更可能: はい
+- 説明: BEプロセスメモリのうち、更新関連のメモリとキャッシュに予約される割合。起動時に `RuntimeEnv` は、更新用の `MemTracker` を process_mem_limit * clamp(update_memory_limit_percent, 0, 100) / 100 として計算します。`UpdateManager` もこの割合を使用して、プライマリインデックス/インデックスキャッシュの容量を決定します（インデックスキャッシュ容量 = RuntimeEnv::process_mem_limit * update_memory_limit_percent / 100）。実行時にこの値を変更すると、更新用 `MemTracker` の上限、プライマリインデックスキャッシュの容量、およびそこから派生する update state、compaction state、プライマリインデックスブロックキャッシュの上限が再計算されます。この値を小さくすると、使用されていないプライマリインデックスキャッシュのエントリは即座に削除されますが、使用中のメモリは実行中のロードとコンパクションが完了した後に解放されます。この値を増やすと、更新/プライマリインデックスパスにより多くのメモリが割り当てられ（他のプールで利用可能なメモリが減少します）、減らすと更新メモリとキャッシュ容量が減少します。値は0〜100の範囲にクランプされます。
 - 導入バージョン: v3.2.0
 
 ### enable_vector_index_block_cache
@@ -1117,6 +1240,33 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 時間
 - 変更可能: はい
 - 説明: データロードログが予約される時間。
+- 導入バージョン: -
+
+### load_sink_close_thread_pool_num_max
+
+- デフォルト: 64
+- 型: Int
+- 単位: -
+- 変更可能: はい
+- 説明: ロード Sink の最終クローズ処理を実行するスレッドの最大数。共有データクラスタでは、このクローズ処理で結合トランザクションログをオブジェクトストレージに書き込みます。このスレッドプールで実行することで、遅い書き込みがパイプラインのポーラースレッドや実行スレッドをブロックしないようにします。すべてのスレッドが使用中の場合、後続のクローズ処理はスレッドプールのキューで待機します。キューの長さに上限はなく、クローズ処理が破棄されることはありません。値は 0 より大きい必要があります。BE または CN を再起動せずに実行時に変更できます。上限を下げても、実行中のクローズ処理は中断されません。初期化時に 1 つのワーカーを起動し、アイドル時も保持します。追加のワーカーは 500 ms アイドル状態が続くと終了できます。
+- 導入バージョン: -
+
+### enable_put_combinded_txn_log_parallel
+
+- デフォルト: true
+- 型: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: 共有データクラスタで、ロードの結合トランザクションログを並列に書き込むかどうか。ロード Sink のクローズ時には、ロードが対象とした各パーティションについて 1 つの結合トランザクションログをオブジェクトストレージに書き込みます。`true` に設定すると、これらの書き込みは専用のスレッドプールで並行して実行され（スレッド数の上限は `put_combined_txn_log_thread_pool_num_max` で制御され、デフォルトは `64`）。`false` に設定すると、パーティションごとに順番に書き込みます。どちらの場合も、ロードはすべての書き込みの完了を待ち、いずれかの書き込みが失敗するとロードは失敗します。
+- 導入バージョン: -
+
+### put_combined_txn_log_thread_pool_num_max
+
+- デフォルト: 64
+- 型: Int
+- 単位: -
+- 変更可能: はい
+- 説明: 共有データクラスタで、結合トランザクションログをオブジェクトストレージに書き込むスレッドプールのスレッド数の上限。`enable_put_combinded_txn_log_parallel` が `true` の場合、ロードが対象とした各パーティションの結合トランザクションログは、このスレッドプールで並行して書き込まれます。すべてのスレッドが使用中の場合、後続の書き込みはスレッドプールのキューで待機します。キューの長さに上限はありません。BE または CN を再起動せずに実行時に変更できます。`0` 以下の値は `1` として扱われます。上限を下げても、実行中の書き込みは中断されません。アイドル状態のスレッドは 500 ms 後に終了します。
 - 導入バージョン: -
 
 ### load_process_max_memory_limit_bytes
@@ -1442,6 +1592,24 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 変更可能: いいえ
 - Description: BEが「プルロード」タスク（ダウンロードされたソースファイル、タスク状態、一時出力など）のデータと作業ファイルを保存するファイルシステムパス。このディレクトリはBEプロセスによって書き込み可能であり、受信するロードのために十分なディスクスペースが必要です。デフォルトはSTARROCKS_HOMEからの相対パスです。テストはこのディレクトリが作成され、存在することを期待します（テスト設定を参照）。
 - 導入バージョン: v3.2.0
+
+### routine_load_kafka_consumer_pool_size
+
+- デフォルト: 64
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- Description: BE がルーチンロード用に保持するアイドル状態のコンシューマーの最大数。ジョブの次のタスクやラウンドは、新しく作成する代わりにそれらの接続を再利用します。Kafka と Pulsar のコンシューマーは、このプールとこの上限を共有します。プールがいっぱいになると、最も長くアイドル状態のコンシューマーが閉じられます。10 分以上アイドル状態のコンシューマーも閉じられます。デフォルト値は、BE あたり 16 個のルーチンロードタスク（`max_routine_load_task_num_per_be`）と、タスクあたり最大 3 個のコンシューマー（`max_consumer_num_per_group`）に対応します。
+- 導入バージョン: -
+
+### routine_load_kafka_fetch_queue_backoff_ms
+
+- デフォルト: 10
+- タイプ: Int
+- 単位: ミリ秒
+- 変更可能: はい
+- 説明: ルーチンロードの Kafka コンシューマーのローカルメッセージキューが librdkafka のキューのしきい値（`queued.min.messages` または `queued.max.messages.kbytes`）を超えた後、そのパーティションを再びフェッチするまでの待機時間。この値は `fetch.queue.backoff.ms` として librdkafka に渡されます。librdkafka 自体のデフォルトは 1000 ms です。キューが空になっても librdkafka は早めにフェッチしないため、待機時間が長いと、キューを速く読むコンシューマーは残りの時間を待つことになり、ルーチンロードのスループットが低下します。ルーチンロードジョブの `property.fetch.queue.backoff.ms` プロパティはこの項目より優先されます。負の値を指定すると librdkafka のデフォルトを使用し、300000 より大きい値は 300000 として扱われます。`0` に設定しないでください。`0` の場合、キューがしきい値を超えている間、librdkafka のブローカースレッドがビジーループでポーリングし、CPU を消費します。変更後、ルーチンロードのタスクは新しい値で作成されたコンシューマーを使用します。
+- 導入バージョン: -
 
 ### routine_load_kafka_timeout_second
 

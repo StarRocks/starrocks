@@ -307,11 +307,9 @@ Status Analytor::prepare(RuntimeState* state, ObjectPool* pool, RuntimeProfile* 
                 // "in" means "ignore nulls", we use first_value_in/last_value_in instead of first_value/last_value
                 // to find right AggregateFunction to support ignore nulls.
                 real_fn_name += "_in";
-                // `lag`/`lead ... IGNORE NULLS` can stream: lag only looks backward; lead waits for
-                // enough future non-nulls (see `is_window_result_ready`) then evicts finished prefixes.
-                // `first_value`/`last_value` IGNORE NULLS still materialize the whole partition.
-                const bool is_streamable_ignore_nulls = (fname == "lag" || fname == "lead");
-                if (!(is_streamable_ignore_nulls && config::pipeline_analytic_enable_ignore_nulls_streaming)) {
+                // All supported IGNORE NULLS functions can stream, subject to frame-level requirements.
+                // Keep the config-controlled materializing fallback.
+                if (!config::pipeline_analytic_enable_ignore_nulls_streaming) {
                     _need_partition_materializing = true;
                 }
             }
@@ -744,14 +742,24 @@ int64_t Analytor::_seek_range_frame_boundary_with_offset(const RangeBoundarySpec
 
     // Constant offsets make boundary keys monotonic in physical order, so cursors only move forward.
     cursor = std::clamp(cursor, _range_nonnull_start, _range_nonnull_end);
+    // Compare the data columns: the order keys in the cursor range and the boundary of the current row are all
+    // non-NULL here, but the order column and the boundary column can differ in nullability (e.g. a NOT NULL
+    // DECIMAL order key and a nullable `key - offset` boundary), and compare_at of a plain column down_casts its
+    // argument to its own column type.
+    DCHECK(!_order_columns[0]->is_constant());
+    const Column* order_data = ColumnHelper::get_data_column(_order_columns[0].get());
+    const Column* boundary_data = ColumnHelper::get_data_column(boundary.column.get());
+    const size_t boundary_row = boundary.column->is_constant() ? 0 : _current_row_position;
+    DCHECK(!boundary.column->is_null(_current_row_position));
     while (cursor < _range_nonnull_end) {
+        DCHECK(!_order_columns[0]->is_null(cursor));
         // cmp compares order_key[cursor] with boundary_value[current_row].
         // For the start boundary, keep skipping rows before the inclusive lower bound:
         //   ASC:  key < bound; DESC: key > bound.
         // For the end boundary, keep skipping rows still inside the inclusive upper bound:
         //   ASC:  key <= bound; DESC: key >= bound.
         // The returned cursor is therefore a half-open frame boundary [start, end).
-        const int cmp = _order_columns[0]->compare_at(cursor, _current_row_position, *boundary.column, 1);
+        const int cmp = order_data->compare_at(cursor, boundary_row, *boundary_data, 1);
         bool should_advance;
         if (is_start) {
             should_advance = _range_order_is_asc ? cmp < 0 : cmp > 0;
@@ -1462,6 +1470,9 @@ void Analytor::_update_window_batch_removable_cumulatively() {
 }
 
 Status Analytor::_output_result_chunk(ChunkPtr* chunk) {
+    // A window function that reported an error may have left its result column short, padded, or computed from
+    // incomplete state. Never assemble such a chunk or hand it to the source side.
+    RETURN_IF_ERROR(_check_has_error());
     ChunkPtr output_chunk = std::move(_input_chunks[_output_chunk_index]);
     for (size_t i = 0; i < _result_window_columns.size(); i++) {
         output_chunk->append_column(_result_window_columns[i], _result_tuple_desc->slots()[i]->id());
@@ -1533,7 +1544,9 @@ void Analytor::_init_window_result_columns() {
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_JSON ||
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_ARRAY ||
                    _agg_fn_types[i].result_type.type == LogicalType::TYPE_MAP ||
-                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_STRUCT) {
+                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_STRUCT ||
+                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_GEOMETRY ||
+                   _agg_fn_types[i].result_type.type == LogicalType::TYPE_GEOGRAPHY) {
             _result_window_columns[i]->reserve(chunk_size);
         } else {
             _result_window_columns[i]->resize(chunk_size);

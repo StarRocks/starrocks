@@ -35,6 +35,7 @@ import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AggregateType;
+import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
@@ -99,6 +100,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.LongPredicate;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -765,6 +767,15 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
     @Override
     public DecodeInfo visitPhysicalJoin(OptExpression optExpression, DecodeInfo context) {
         PhysicalJoinOperator join = optExpression.getOp().cast();
+        // An outer join outputs NULL for the columns of its null-supplying side on unmatched rows, so a column a
+        // projection below the join set to a string constant is no longer that constant above the join.
+        JoinOperator joinType = join.getJoinType();
+        if (joinType.isRightOuterJoin() || joinType.isFullOuterJoin()) {
+            unionDictionaryManager.removeConstants(optExpression.getChildOutputColumns(0));
+        }
+        if (joinType.isAnyLeftOuterJoin() || joinType.isFullOuterJoin()) {
+            unionDictionaryManager.removeConstants(optExpression.getChildOutputColumns(1));
+        }
         DecodeInfo result = context.createOutputInfo();
         if (join.getOnPredicate() == null) {
             return result;
@@ -1030,6 +1041,11 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         return info;
     }
 
+    private boolean isFirstStageAggregation(CallOperator agg, ColumnRefOperator key) {
+        return !agg.getArguments().isEmpty()
+                && (!(agg.getArguments().get(0) instanceof ColumnRefOperator ref) || ref.getId() != key.getId());
+    }
+
     private boolean shouldProcessAggFunction(CallOperator agg, DecodeInfo info, boolean isFirstStage) {
         ColumnRefSet supportColumns = new ColumnRefSet();
         supportColumns.union(info.getInputStringColumns());
@@ -1069,8 +1085,7 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         ColumnRefSet disableColumns = new ColumnRefSet();
         for (ColumnRefOperator key : aggregate.getAggregations().keySet()) {
             CallOperator agg = aggregate.getAggregations().get(key);
-            final boolean isFirstStage = !agg.getArguments().isEmpty() &&
-                    (!(agg.getArguments().get(0) instanceof ColumnRefOperator ref) || ref.getId() != key.getId());
+            final boolean isFirstStage = isFirstStageAggregation(agg, key);
             if (!shouldProcessAggFunction(agg, info, isFirstStage)) {
                 disableColumns.union(agg.getUsedColumns());
                 disableColumns.union(key);
@@ -1080,10 +1095,45 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
             }
         }
 
-        if (!disableColumns.isEmpty()) {
-            info.decodeStringColumns.union(info.inputStringColumns);
-            info.decodeStringColumns.intersect(disableColumns);
-            info.inputStringColumns.except(info.decodeStringColumns);
+        // Judge every function again once the decode set is known, and keep going until nothing
+        // changes. The loop above asks shouldProcessAggFunction about each function in isolation,
+        // against the input columns as they stood BEFORE any disable was known, so a function can be
+        // accepted and then have the column it reads decoded on behalf of a sibling in the same
+        // operator:
+        //
+        //   select g, min(s), group_concat(s, ' ') from t where s is null or s != 'x' group by g
+        //
+        // group_concat is not in LOW_CARD_AGGREGATE_FUNCTIONS, so it decodes `s`; min(s) was already
+        // accepted and stayed registered as producing a dictionary value although its input is now
+        // materialised as strings. The plan then carried min typed INT under a VARCHAR column ref:
+        //
+        //   Invalid plan: the type of arg N: min is defined as VARCHAR, but the actual type is INT
+        //
+        // Re-asking the same question is what makes this safe rather than a second, hand-written
+        // rule: an accepted array_agg disables its own non-string first argument just above, and a
+        // rule phrased as "a function that reads a disabled column is disabled" would switch that
+        // array_agg off, which is the sort-only encoding it is supposed to keep.
+        while (true) {
+            if (!disableColumns.isEmpty()) {
+                info.decodeStringColumns.union(info.inputStringColumns);
+                info.decodeStringColumns.intersect(disableColumns);
+                info.inputStringColumns.except(info.decodeStringColumns);
+            }
+            boolean disableGrew = false;
+            for (ColumnRefOperator key : aggregate.getAggregations().keySet()) {
+                if (disableColumns.contains(key)) {
+                    continue;
+                }
+                CallOperator agg = aggregate.getAggregations().get(key);
+                if (!shouldProcessAggFunction(agg, info, isFirstStageAggregation(agg, key))) {
+                    disableColumns.union(agg.getUsedColumns());
+                    disableColumns.union(key);
+                    disableGrew = true;
+                }
+            }
+            if (!disableGrew) {
+                break;
+            }
         }
 
         info.outputStringColumns.clear();
@@ -1200,6 +1250,7 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
 
         // check dict column
         DecodeInfo info = DecodeInfo.create();
+        List<Pair<ColumnRefOperator, ColumnDict>> dictColumns = Lists.newArrayList();
         for (ColumnRefOperator column : scan.getColRefToColumnMetaMap().keySet()) {
             // Condition 1:
             if (!supportAndEnabledLowCardinalityForScanOperator(column.getType())) {
@@ -1245,7 +1296,7 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
             if (columnObj == null) {
                 continue;
             }
-            if (!IDictManager.getInstance().hasGlobalDict(table.getId(), columnObj.getColumnId(), version)) {
+            if (!IDictManager.getInstance().hasGlobalDict(table, columnObj.getColumnId(), version)) {
                 LOG.debug("{} doesn't have global dict", column.getName());
                 continue;
             }
@@ -1257,10 +1308,22 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
             if (dict.isEmpty()) {
                 continue;
             }
+            dictColumns.add(Pair.create(column, dict.get()));
+        }
 
-            markedAsGlobalDictOpt(info, column, dict.get());
+        // The scan reads the versions the plan's table copy recorded, and BE encodes a value the dict lacks as 0. A dict
+        // collected from a newer state may lack a value those versions hold: one updated or deleted since, whose old
+        // rows a compaction dropped before the dict was collected again. Tested once every dict is fetched.
+        LongPredicate copyOlderThan = table.planningCopyOlderThan(scan.getSelectedPartitionId());
+        for (Pair<ColumnRefOperator, ColumnDict> dictColumn : dictColumns) {
+            ColumnRefOperator column = dictColumn.first;
+            if (copyOlderThan.test(dictColumn.second.getCollectedVersion())) {
+                LOG.debug("{} has a global dict collected after the planning copy", column.getName());
+                continue;
+            }
+            markedAsGlobalDictOpt(info, column, dictColumn.second);
             if (captureGlobalDictForDump) {
-                capturedGlobalDicts.add(new CapturedGlobalDict(table, column.getName(), dict.get()));
+                capturedGlobalDicts.add(new CapturedGlobalDict(table, column.getName(), dictColumn.second));
             }
         }
 

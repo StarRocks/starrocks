@@ -68,6 +68,9 @@ CONF_Int32(brpc_max_connections_per_server, "1");
 // BRPC stub cache expire configurations
 // The expire time of BRPC stub cache, default 60 minutes.
 CONF_mInt32(brpc_stub_expire_s, "3600"); // 60 minutes
+// The interval of the background check that resets BRPC stubs whose connection has failed, default 10 seconds.
+// A value <= 0 disables the check.
+CONF_mInt32(brpc_failed_channel_reset_interval_s, "10");
 
 // Whether to resolve backend hostnames to IP addresses in generated error URLs.
 // - true: StarRocks will attempt to resolve hostnames to IPs.
@@ -85,13 +88,18 @@ CONF_mBool(enable_resolve_hostname_to_ip_in_load_error_url, "false");
 // If no ip match this rule, will choose one randomly.
 CONF_String(priority_networks, "");
 CONF_Bool(net_use_ipv6_when_priority_networks_empty, "false");
+// How long BE/CN startup waits for a non-loopback address to appear when the host only has
+// loopback addresses, e.g. the process was started before DHCP assigned an address. Without
+// the wait, the process picks a loopback address and keeps it until it is restarted.
+// Once the wait times out, the address is chosen as before. 0 disables the wait.
+CONF_Int32(net_wait_for_local_ip_timeout_s, "300");
 
 // Memory urged water level, if the memory usage exceeds this level,
 // be will free up some memory immediately to ensure the system runs smoothly.
-// Currently, only support to release memory of data cache and lake memtable.
+// Currently, only support to release memory of data cache, shared-data metadata cache and lake memtable.
 CONF_mInt64(memory_urgent_level, "85");
 // Memory high water level, if the memory usage exceeds this level, be will free up some memory slowly
-// Currently, only support release memory of data cache.
+// Currently, only support release memory of data cache and shared-data metadata cache.
 CONF_mInt64(memory_high_level, "75");
 
 // The high disk usage level, which trigger to release of disk space immediately to disk_safe_level,
@@ -269,6 +277,8 @@ CONF_mInt32(lake_replication_max_parallel_files_per_tablet, "4");
 // Minimum number of files required to enable parallel copy in lake-to-lake replication.
 // Set to 0 to force disable parallel copy.
 CONF_mInt32(lake_replication_parallel_copy_min_file_count, "2");
+// Allow compatible scalar add/drop histories in shared-data replication snapshots.
+CONF_mBool(lake_replication_enable_light_schema_change, "false");
 // Number of threads in the dedicated thread pool used by lake replication for per-file copy.
 // The fixed default bounds per-copy read buffers independently of CPU count. 0 means
 // cpu_cores * 4. Negative means -value * cpu_cores. The pool is built once at startup;
@@ -358,6 +368,14 @@ CONF_mInt32(scanner_row_num, "16384");
 CONF_mInt32(shared_scan_output_chunk_batch_size, "8");
 // Number of max hdfs scanners.
 CONF_Int32(max_hdfs_scanner_num, "50");
+// Timeout of the RPC with which a scan asks its coordinator for renewed vended credentials (Iceberg REST)
+// once they are due. Not retried: on failure the scan keeps its current credentials and asks
+// again a minute later. A value <= 0 turns the refresh off for scans that start afterwards.
+CONF_mInt32(scan_credential_refresh_rpc_timeout_ms, "10000");
+// Max number of idle deserialized Iceberg tables the JNI metadata scanner keeps on one BE/CN. The scan tasks
+// of one Iceberg metadata table query share one deserialized table instead of each deserializing its own copy.
+// A value <= 0 turns the sharing off for scans that start afterwards.
+CONF_mInt32(iceberg_metadata_table_cache_capacity, "128");
 // Number of max scan keys.
 CONF_mInt32(max_scan_key_num, "1024");
 // The max number of push down values of a single column.
@@ -501,6 +519,8 @@ CONF_mInt32(update_compaction_per_tablet_min_interval_seconds, "120"); // 2min
 // set this value to none zero if auto algorithm isn't working well
 CONF_mInt32(update_compaction_chunk_size_for_row_store, "0");
 CONF_mInt64(max_update_compaction_num_singleton_deltas, "500");
+// Maximum number of level -1 rowsets selected per size-tiered primary key compaction. Values below 2 are treated as 2.
+CONF_mInt64(max_update_compaction_num_level_minus_one_rowsets, "10000");
 CONF_mInt64(update_compaction_size_threshold, "268435456");
 CONF_mInt64(update_compaction_result_bytes, "1073741824");
 // This config controls the io amp ratio of delvec files.
@@ -509,6 +529,12 @@ CONF_mInt32(update_compaction_delvec_file_io_amp_ratio, "2");
 CONF_mDouble(update_compaction_ratio_threshold, "0.5");
 // This config controls max memory that we can use for partial update.
 CONF_mInt64(partial_update_memory_limit_per_worker, "2147483648"); // 2GB
+// Rows per chunk when a primary key table reads segments to apply a load or a compaction, in both shared-data
+// and shared-nothing mode: the primary keys of the loaded rowset, the columns that partial updates read, and the
+// primary keys of a compaction output. Kept apart from vector_chunk_size so the apply batch can be tuned without
+// touching query execution. A value <= 0 falls back to 4096 and a value above 65535 is capped at 65535. Rebuilding
+// the primary key index from segments does not use it.
+CONF_mInt32(pk_vector_chunk_size, "4096");
 
 CONF_mInt32(repair_compaction_interval_seconds, "600"); // 10 min
 CONF_Int32(manual_compaction_threads, "4");
@@ -545,6 +571,10 @@ CONF_mBool(enable_pk_size_tiered_compaction_strategy, "true");
 // The minimum threshold of data size for enabling pk index eager build.
 // Default is 100MB.
 CONF_mInt64(pk_index_eager_build_threshold_bytes, "104857600");
+// A delete file holding at least this many rows also gets its tombstone sstable built at import time, in addition
+// to the pk_index_eager_build_threshold_bytes trigger, so publish ingests the sstable instead of writing every
+// deleted key into the primary key index memtable. Not positive disables the row trigger.
+CONF_mInt64(pk_index_del_sst_min_rows, "1000000");
 // Compaction threadpool max thread num for cloud native pk index compact in shared-data mode.
 CONF_mInt32(pk_index_parallel_compaction_threadpool_max_threads, "0");
 // The queue size for pk index parallel compaction threadpool in shared-data mode.
@@ -811,6 +841,10 @@ CONF_Int32(streaming_load_rpc_max_alive_time_sec, "1200");
 // The timeout of a rpc to open the tablet writer in remote BE.
 // actual timeout is min(tablet_writer_open_rpc_timeout_sec, load_timeout_sec / 2)
 CONF_mInt32(tablet_writer_open_rpc_timeout_sec, "300");
+// Combined lock-wait budget for receiving a replicated segment, in milliseconds.
+// The deadline is computed at the BRPC handler entry and shared by both channel locks.
+// Nonpositive values use be_exit_after_disk_write_hang_second converted to milliseconds; a positive value overrides it.
+CONF_mInt32(tablet_writer_add_segment_lock_timeout_ms, "0");
 // make_snapshot rpc timeout
 CONF_Int32(make_snapshot_rpc_timeout_ms, "20000");
 // Deprecated, use query_timeout instread
@@ -857,6 +891,16 @@ CONF_Int32(load_segment_thread_pool_queue_size, "10240");
 // When enabled, segments whose sort key range does not intersect with query predicates will be skipped.
 CONF_mBool(enable_lake_segment_metadata_filter, "true");
 
+// Once a query scan of a lake tablet has opened its segments, split or not, start filling the local cache with the
+// index pages its reads need next -- the short key index of every segment, the zone map, bloom filter and bitmap
+// index roots of the predicate columns and the ordinal index roots of the read columns -- asynchronously, without
+// waiting for them. The reads then join those fills instead of fetching one page after another. The bitmap index
+// lookups of EQ and IN predicates likewise ask for the dictionary pages of all their values at once, and then for the
+// pages of all the bitmaps they selected, before reading them. Takes effect only for queries and only while the remote
+// I/O scheduler is enabled and initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed,
+// the scan reads its index pages as before. Independent of lake_scan_parallel_segment_open.
+CONF_mBool(lake_scan_warm_index, "true");
+
 // When a prepared-split scan's main morsel queue is momentarily empty (its seed page-pruning is still
 // running), it issues an extra PRE_REFINEMENT_COARSE morsel over an un-pruned segment range to keep
 // otherwise-idle drivers busy until the refined ranges land. Set to false to disable that pre-refinement
@@ -864,6 +908,28 @@ CONF_mBool(enable_lake_segment_metadata_filter, "true");
 // range is always a superset that the refined ranges subtract from) -- it only trades early parallelism
 // for less redundant coarse scanning. Only affects the enable_lake_prepared_physical_split_scan path.
 CONF_mBool(enable_lake_prepared_split_pre_refinement, "true");
+
+// While the remote I/O scheduler is enabled (remote_io_scheduler_enable), a lake query scan opens the segments of all
+// rowsets of a tablet at once on the load segment thread pool, one task per segment, instead of one rowset after
+// another, and builds the rowsets' iterators in parallel. Has no effect while the scheduler is off. Loads, compaction
+// and the other readers keep following enable_load_segment_parallel.
+CONF_mBool(lake_scan_parallel_segment_open, "true");
+
+// When a query scan reads a tablet's segments one after another (a tablet not split across scan tasks), the next
+// segments start fetching the first blocks they will read while the current one is still read, once it has asked for
+// all of its own: up to this many segments ahead. A next segment starts only while they all hold fewer than
+// remote_prefetch_window_blocks blocks not read yet, so the segment started last can take that to about twice the
+// window. 0 starts each segment's read-ahead only when its turn comes.
+CONF_mInt32(lake_scan_read_ahead_segments, "16");
+
+// The cache blocks the query scans of a node may have asked for ahead of their reads and not read yet, all scans
+// together: the blocks remote_prefetch_window_blocks lets each segment reader keep ahead, and those of the segments
+// lake_scan_read_ahead_segments starts early. The windows reading ahead share it equally: each keeps at most the limit
+// divided by their number (at least one block), so a scan that starts later still gets its share. While the node holds
+// this many, a window asks for no more blocks and a tablet scan starts no next segment early; their reads fetch what
+// they need as they reach it. The blocks a read is about to consume are always fetched. Blocks are reserved atomically,
+// so concurrent scans never take the total past the limit. 0 means no limit.
+CONF_mInt64(lake_scan_read_ahead_max_blocks, "2048");
 
 // Fragment thread pool
 CONF_Int32(fragment_pool_thread_num_min, "64");
@@ -896,9 +962,14 @@ CONF_String(flamegraph_tool_dir, "${STARROCKS_HOME}/bin/flamegraph");
 // to forward compatibility, will be removed later
 CONF_mBool(enable_token_check, "true");
 
-// Whether to require Basic Auth for external BE HTTP endpoints. Internal endpoints
-// (BE-to-BE clone, internal load download, health probe, Prometheus metrics) are always
-// exempt. Default false for backward compatibility. Immutable; requires a BE restart to change.
+// Whether to require Basic Auth for the BE HTTP endpoints. Default false for backward
+// compatibility. Immutable; requires a BE restart to change. When true:
+// - Exempt are the token-gated internal transport (BE-to-BE tablet clone and internal load
+//   download: /api/_tablet/_download, /api/_download_load), and the Stream Load and transaction
+//   endpoints, which authenticate inside the handler.
+// - Every other endpoint requires a user the FE leader authenticates, including the health probe
+//   and the Prometheus metrics (/api/health, /metrics, /metrics/memory), which need no privilege.
+//   Most admin endpoints also require a SYSTEM privilege, such as OPERATE.
 CONF_Bool(enable_http_auth, "false");
 
 // Whether to enable the BE `/api/_stop_be` HTTP endpoint. When `false`, requests
@@ -909,7 +980,14 @@ CONF_Bool(enable_stop_be_action, "true");
 // to open/close system metrics
 CONF_Bool(enable_system_metrics, "true");
 
-CONF_Bool(enable_jvm_metrics, "false");
+// Collect JVM memory metrics. No JVM is created for this: collection starts once a JVM exists
+// in the process, for example after HDFS access, a JNI scanner, or a Java UDF.
+CONF_Bool(enable_jvm_metrics, "true");
+
+// Count the committed JVM heap and non-heap memory in the "jvm" memory tracker under the process
+// tracker, so the BE memory limit includes it. Updated by the JVM metrics hook, so it needs
+// enable_jvm_metrics. When turned off, the next round releases the tracked memory.
+CONF_mBool(enable_jvm_memory_tracker, "true");
 
 CONF_mBool(enable_prefetch, "true");
 
@@ -974,7 +1052,8 @@ CONF_Int64(compaction_memory_limit_per_worker, "2147483648"); // 2GB
 CONF_mInt32(compaction_chunk_reset_memory_tracker_threshold_percent, "-1");
 CONF_String(consistency_max_memory_limit, "10G");
 CONF_Int32(consistency_max_memory_limit_percent, "20");
-CONF_Int32(update_memory_limit_percent, "60");
+// Percentage of the process memory limit used by the update (primary key) mem tracker and index cache.
+CONF_mInt32(update_memory_limit_percent, "60");
 // Metadata cache limit for shared-nothing mode. Not working for PK table now.
 // Disable metadata cache when metadata_cache_memory_limit_percent <= 0.
 CONF_mInt32(metadata_cache_memory_limit_percent, "30"); // 30%
@@ -1050,6 +1129,19 @@ CONF_mInt32(max_consumer_num_per_group, "3");
 
 // Max pulsar consumer num in one data consumer group, for routine load.
 CONF_mInt32(max_pulsar_consumer_num_per_group, "10");
+
+// Max number of idle routine load data consumers kept for reuse. The default covers the consumer groups of at
+// least 16 concurrent tasks per node (3 consumers each, see max_consumer_num_per_group); when the pool is full,
+// returning a consumer evicts the one idle for the longest.
+CONF_mInt32(routine_load_kafka_consumer_pool_size, "64");
+
+// How long a routine load Kafka consumer holds off the next fetch of a partition once its local queue is over
+// queued.min.messages or queued.max.messages.kbytes: librdkafka's fetch.queue.backoff.ms, 1000 ms by default.
+// librdkafka does not fetch earlier when the queue drains, so a consumer that reads its queue in less time waits for
+// the rest of it. A job's property.fetch.queue.backoff.ms overrides it, a negative value keeps librdkafka's default,
+// and values above 300000 count as 300000. 0 makes librdkafka's broker thread poll in a busy loop while the queue
+// stays over those thresholds. After a change, the pool no longer reuses consumers created before it.
+CONF_mInt32(routine_load_kafka_fetch_queue_backoff_ms, "10");
 
 // kafka request timeout
 CONF_Int32(routine_load_kafka_timeout_second, "10");
@@ -1150,8 +1242,6 @@ CONF_mInt64(max_runnings_transactions_per_txn_map, "100");
 // Recommended setting:
 //   tablet_map_shard_size = total_num_of_tablets_in_BE / 512
 CONF_Int32(tablet_map_shard_size, "1024");
-// The value must be power of two.
-CONF_Int32(pk_index_map_shard_size, "4096");
 
 CONF_String(plugin_path, "${STARROCKS_HOME}/plugin");
 
@@ -1263,6 +1353,15 @@ CONF_mBool(pipeline_enable_large_column_checker, "true");
 // The number of scan threads pipeline engine.
 CONF_Int64(pipeline_scan_thread_pool_thread_num, "0");
 CONF_mDouble(pipeline_connector_scan_thread_num_per_cpu, "8");
+// Threads in Arrow's process-wide IO pool, which runs Arrow async IO (for example Parquet pre-buffer
+// reads through a file without its own ReadAsync). No BE read path uses this pool today: Parquet
+// pre-buffer reads run on the scan thread (ParquetChunkFile::ReadAsync). The setting stays as a
+// safety valve in case some IO falls into the pool by accident again, such as a new Arrow reader
+// over a file without a ReadAsync override. Applied at startup and on every update, so it can be
+// changed without a restart. 0 keeps the size Arrow chose for itself: the ARROW_IO_THREADS
+// environment variable when it holds a positive integer, 8 otherwise. A value > 0 overrides that.
+// Accepted range: [0, 32768].
+CONF_mInt32(arrow_io_thread_pool_size, "0");
 // Queue size of scan thread pool for pipeline engine.
 CONF_Int64(pipeline_scan_thread_pool_queue_size, "102400");
 // The number of execution threads for pipeline engine.
@@ -1398,6 +1497,19 @@ CONF_mInt64(object_storage_client_cache_size, "8");
 CONF_Strings(fallback_to_hadoop_fs_list, "");
 CONF_Strings(s3_compatible_fs_list, "s3n://, s3a://, s3://, oss://, cos://, cosn://, obs://, ks3://, tos://");
 CONF_mBool(s3_use_list_objects_v1, "false");
+// Some S3-compatible stores (e.g. Cloudflare R2) reject a multipart upload whose non-trailing parts
+// differ in length. When enabled, every part of an S3 multipart upload except the last one is
+// exactly the configured part size, and only the last part may be shorter. The default, false,
+// keeps the current behavior, which cuts a part whenever the buffer reaches the part size.
+//
+// One switch for both S3 writers: starlet in a shared-data cluster, forwarded to the starlet gflag
+// `fslib_s3_multipart_equal_part_size` and cutting parts of `starlet_fslib_s3_min_upload_part_size`,
+// and the BE S3 filesystem, cutting parts of `experimental_s3_min_upload_part_size`.
+//
+// Mutable. The value is snapshotted once per output stream, so a change applies to the uploads
+// started afterwards. S3 allows at most 10,000 parts per upload, so an object is limited to
+// 10,000 times the part size; raise the part size for larger objects.
+CONF_mBool(s3_multipart_equal_part_size, "false");
 
 // Lake
 CONF_mBool(io_coalesce_lake_read_enable, "false");
@@ -1426,6 +1538,8 @@ CONF_mBool(parquet_late_materialization_enable, "true");
 CONF_Bool(parquet_page_index_enable, "true");
 CONF_mBool(parquet_reader_bloom_filter_enable, "true");
 CONF_mBool(parquet_statistics_process_more_filter_enable, "true");
+// Deprecated and ignored: the exact time zone conversion of parquet timestamps is as fast now (one offset per
+// batch that does not cross an offset change), so the fixed-offset shortcut that could be wrong is gone.
 CONF_mBool(parquet_fast_timezone_conversion, "false");
 CONF_mBool(parquet_push_down_filter_to_decoder_enable, "true");
 CONF_mBool(parquet_cache_aware_dict_decoder_enable, "true");
@@ -1479,6 +1593,53 @@ CONF_Bool(aws_sdk_enable_compliant_rfc3986_encoding, "false");
 // use poco client to replace default curl client
 CONF_Bool(enable_poco_client_for_aws_sdk, "false");
 
+// Fast retry for small requests to shared-data storage.
+// Object storage now and then answers a small request one or two seconds late, while the same request sent
+// again is answered at once. With fast retry, the SDK's first attempt of a small PutObject or a HeadObject that
+// starlet sends carries a short whole-request timeout, and that of a GetObject of a small byte range carries a limit
+// on the time it may go without receiving a byte (object_storage_fast_retry_get_idle_ms). When such a send times
+// out, it is aborted and the same signed request is sent again at once, without the SDK's retry back-off. Once the sends that may
+// carry the short timeout are used up or the budget has no token, the next send uses the usual timeouts. The SDK's
+// own retries and the object storage clients that BE creates for external tables, unload and backup are not
+// affected.
+// Can be changed at runtime and applies to the requests sent after the change. The BE process installs the HTTP
+// client that does it at startup whenever the AWS SDK uses its curl client; while this is false, that client sends
+// every request as the SDK's own client does. It has no effect when enable_poco_client_for_aws_sdk is true.
+CONF_mBool(enable_object_storage_fast_retry, "false");
+// Short timeout of a PutObject whose body is at most object_storage_fast_retry_put_max_bytes. It covers the
+// whole request: connection setup, TLS, waiting for 100 Continue, sending the body and waiting for the response.
+// 0 turns fast retry off for PutObject.
+CONF_mInt64(object_storage_fast_retry_put_timeout_ms, "300");
+// Largest number of sends of such a PutObject that carry the short timeout, 1 to 3. Once these sends are used up or
+// the budget has no token, the next send uses the usual timeouts. Each timeout adds at most one short timeout to
+// the time of the request; the time of the next send and any wait for a free connection come on top.
+CONF_mInt32(object_storage_fast_retry_put_short_attempts, "1");
+// Largest PutObject body that fast retry covers.
+CONF_mInt64(object_storage_fast_retry_put_max_bytes, "1048576");
+// Short timeout of a HeadObject. 0 turns fast retry off for HeadObject.
+CONF_mInt64(object_storage_fast_retry_head_timeout_ms, "300");
+// Largest number of sends of a HeadObject that carry the short timeout, 1 to 3. They work as for PutObject.
+CONF_mInt32(object_storage_fast_retry_head_short_attempts, "1");
+// Longest time a ranged GetObject of at most object_storage_fast_retry_get_max_bytes may go without receiving a
+// byte, from the start of the send. A send that goes longer is aborted on the spot and the same signed request is
+// sent again at once. A transfer that keeps receiving bytes is never aborted, however long it takes. libcurl checks
+// an idle transfer about once per second, so the abort comes up to a second later. 0 turns fast retry off for
+// GetObject.
+CONF_mInt64(object_storage_fast_retry_get_idle_ms, "2000");
+// Largest number of sends of such a GetObject that carry the idle limit, 1 to 3. They work as for PutObject.
+CONF_mInt32(object_storage_fast_retry_get_short_attempts, "1");
+// Largest byte range of a GetObject that fast retry covers. A resend reads the whole range again, so a larger range
+// costs more to resend. A GetObject without a closed byte range (bytes=first-last) is never covered.
+CONF_mInt64(object_storage_fast_retry_get_max_bytes, "1048576");
+// Upper bound of the extra requests that fast retry sends, in percent of the requests of each class on each
+// client. When sends that time out use up this budget, requests go without the short timeout until enough
+// requests complete normally. Each client starts with 100 tokens per class and holds at most 100. A request takes a
+// token before it is sent with the short timeout and gives it back unless that send times out, so concurrent
+// requests cannot exceed the budget; a request that finds no token goes without the short timeout. A GetObject takes
+// its token only when its idle limit runs out, to abort the send, and without one it is not aborted. 0 turns fast
+// retry off.
+CONF_mInt32(object_storage_fast_retry_budget_percent, "2");
+
 // default: 16MB
 CONF_mInt64(experimental_s3_max_single_part_size, "16777216");
 // default: 16MB
@@ -1510,6 +1671,9 @@ CONF_Int64(send_runtime_filter_via_http_rpc_min_size, "67108864");
 
 // -1: unlimited, 0: limit by memory use, >0: limit by queue_size
 CONF_mInt64(runtime_filter_queue_limit, "-1");
+// number of threads that merge and deliver global runtime filters on a BE. All events of one runtime filter are
+// handled by the same thread. <= 1 means a single thread.
+CONF_Int32(runtime_filter_worker_thread_num, "4");
 
 CONF_Int64(rpc_connect_timeout_ms, "30000");
 
@@ -1558,6 +1722,12 @@ CONF_Bool(starlet_star_cache_async_init, "true");
 // is set to, because nothing in this process witnessed their write. Read once when StarCache
 // initializes.
 CONF_Bool(starlet_star_cache_skip_fresh_block_checksum_verification, "true");
+// Whether a StarCache write replaces an object that is already cached under the same key. Off, the
+// existing object is kept and the write is reported as success, which suits the read-through fill
+// path where the bytes being written are the ones already cached. Turn it on to let a re-read
+// refresh a block that is suspected to be stale or damaged. StarCache reads it on every write, so a
+// change takes effect on the next write without re-initializing the cache.
+CONF_mBool(starlet_star_cache_write_overwrite, "false");
 CONF_mInt32(starlet_star_cache_mem_size_percent, "0");
 CONF_mInt64(starlet_star_cache_mem_size_bytes, "134217728");
 CONF_Int32(starlet_star_cache_disk_size_percent, "80");
@@ -1573,6 +1743,72 @@ CONF_Int32(starlet_s3_client_num_instances_per_cache, "1");
 CONF_mBool(starlet_fs_read_prefetch_enable, "false");
 // prefetch threadpool size
 CONF_mInt32(starlet_fs_read_prefetch_threadpool_size, "128");
+// Remote I/O scheduler for shared-data reads (off by default). When enabled, every GET that a lake read issues to the
+// object store after a local cache miss is queued in one process-wide scheduler, which hands out the IOs -- one IO is a
+// GET of a cache block -- by weight: queries, loads, compaction and other background work share by
+// remote_read_*_weight, the resource groups of the queries share by their cpu_weight, and the queries of a group share
+// by a weight that decays with the blocks they have read, so that a big scan yields to newer, smaller ones. Inside a query the reads it waits for go
+// before its read-ahead. Query scans also read ahead the cache blocks of the pages they will read
+// (remote_prefetch_window_blocks). Needs datacache_enable=true and starlet_use_star_cache=true; without them the node
+// logs a warning and the remote reads keep their old paths. While enabled, io_coalesce_lake_read_enable is set to false
+// at startup and starlet_fs_read_prefetch_enable is forced off without changing its value; be.conf is not changed, so
+// a restart with the scheduler disabled restores both. Read once at startup.
+CONF_Bool(remote_io_scheduler_enable, "false");
+// Threads that run the scheduled remote GETs. The pool size caps how many GETs are in flight on the node. 0 (the
+// default) means as many as the lake scan threads (pipeline_connector_scan_thread_num_per_cpu x cores). Read once at
+// startup; only used when remote_io_scheduler_enable is true.
+CONF_Int32(remote_read_io_threads, "0");
+// Whether the scheduler holds the GETs in flight, below the pool size, to what the path to the object store delivers:
+// what does not fit waits in the scheduler, where the weights decide who goes next, instead of in the network. Off
+// means up to remote_read_io_threads GETs in flight. Read once at startup; only used when remote_io_scheduler_enable
+// is true.
+CONF_Bool(remote_read_adaptive_limit, "true");
+// The fewest GETs in flight the adaptive limit holds, and the limit it uses to measure the unloaded latency of a GET.
+// Must be positive. Read once at startup; only used when remote_io_scheduler_enable and remote_read_adaptive_limit
+// are true.
+CONF_Int32(remote_read_adaptive_min_inflight, "16");
+// The n-th cache block a query (or a background task) reads weighs max(remote_read_weight_decay_min,
+// 2^(-n / remote_read_weight_decay_ios)) of it, so that a big scan yields more and more to newer queries of its
+// resource group. remote_read_weight_decay_ios = 0 turns the decay off; remote_read_weight_decay_min must be in
+// (0, 1]. Read once at startup; only used when remote_io_scheduler_enable is true.
+CONF_Int64(remote_read_weight_decay_ios, "1024");
+CONF_Double(remote_read_weight_decay_min, "0.03125");
+// Shares of the remote reads of queries, of loads (publish, primary key indexes, delete files and the spill of a
+// load), of compaction and of the other background work while all of them wait: 9:5:1:1 by default. Each must be
+// positive. Read once at startup; only used when remote_io_scheduler_enable is true.
+CONF_Int32(remote_read_query_weight, "9");
+CONF_Int32(remote_read_load_weight, "5");
+CONF_Int32(remote_read_compaction_weight, "1");
+CONF_Int32(remote_read_background_weight, "1");
+// Cache blocks a query's segment reader keeps asked for ahead of what it is consuming -- queued, in flight, or filled
+// and not read yet -- while the remote I/O scheduler is enabled. It bounds how far a reader runs ahead of itself;
+// when the blocks are fetched is the scheduler's decision. Loads and other background reads do not read ahead;
+// compaction reads ahead under lake_compaction_prefetch_window_blocks. 0 turns the read-ahead off. Applies to the
+// segment readers opened afterwards.
+CONF_mInt32(remote_prefetch_window_blocks, "128");
+// Target cache blocks a lake compaction task requests ahead across its input segments; zero disables it.
+// Every input segment keeps at least one block ahead, so an input with more segments than this exceeds it.
+CONF_mInt32(lake_compaction_prefetch_window_blocks, "32");
+// With late materialization, the columns read only for the rows that pass the predicates are fetched per chunk once
+// those rows are known. From the fourth chunk of a segment reader on, once those rows have touched at least this
+// share of the pages they span, these columns are read ahead like the predicate columns. Above 1, never. Applies to
+// the segment readers opened afterwards; only used while the remote I/O scheduler is enabled.
+CONF_mDouble(remote_prefetch_late_read_ahead_ratio, "0.5");
+// Whether starlet's remote I/O scheduler may skip the local-cache write of a block fill while the cache disk is
+// contended: 90% busy or more with reads taking at least 20% of its service time, for two 250 ms samples in a row. Only
+// a fill of the body of a big query scan qualifies, and only once its block is retained in memory (see
+// remote_read_retain_prefetched_bytes), which then serves its readers; a later reader fetches the block again. Helps when
+// the cache disk is slower than the network and a later scan reads back what an earlier one just cached. Has no effect
+// while the remote I/O scheduler is disabled or retains nothing. Forwarded to the starlet gflag of the same name.
+CONF_mBool(remote_read_skip_contended_cache_writes, "false");
+// Bytes of finished read-ahead blocks of segment data files kept in memory while the reader that warmed them still
+// covers them, when the remote I/O scheduler is enabled: a reader of such a block copies it from memory instead of
+// reading it back from the local cache, which is still written. Once this many bytes are held, later blocks are not
+// kept. 0 turns it off. Has no effect while the remote I/O scheduler is disabled. A raise applies to the blocks
+// finished afterwards; a lowered value keeps new blocks out at once, and a block already held is released when it is
+// next read while the total is still over the budget, or when no reader covers it any more. The buffers are charged
+// to the process, not to a query. Must not be negative.
+CONF_mInt64(remote_read_retain_prefetched_bytes, "2147483648");
 CONF_mInt32(starlet_fslib_s3client_nonread_max_retries, "5");
 CONF_mInt32(starlet_fslib_s3client_nonread_retry_scale_factor, "200");
 CONF_mInt32(starlet_fslib_s3client_connect_timeout_ms, "1000");
@@ -1615,10 +1851,39 @@ CONF_mInt32(starlet_filesystem_instance_cache_ttl_sec, "86400");
 // the compute nodes. An unrecognized value is reported and falls back to "none" rather than
 // keeping the node from starting.
 CONF_mString_enum_or_default(starlet_starmgr_client_compression_type, "none", "none,zstd");
+// Whether the gRPC channels that starlet opens from this node to StarMgr (GetShard, the worker
+// heartbeat, the shard replica info update) and to peer nodes (cache replication) go through the
+// HTTP proxy that the process environment names. starlet's gRPC library reads only the lowercase
+// grpc_proxy, https_proxy and http_proxy variables, and exempts only the hosts listed in the
+// lowercase no_grpc_proxy or no_proxy. false, the default, ignores them and connects directly:
+// these channels only connect cluster nodes, and a proxy inherited for other outbound traffic that
+// does not exempt the cluster addresses breaks shard lookups and heartbeats. Other outbound traffic
+// of the process, such as object storage access, is not affected either way.
+//
+// Immutable: starlet reads it whenever it creates a channel, and it creates channels at unrelated
+// times (a channel to StarMgr is rebuilt after repeated transport failures or an address change, a
+// channel to a peer is kept for the life of the process), so a runtime change would reach some
+// channels and never others.
+CONF_Bool(starlet_grpc_client_enable_http_proxy, "false");
 CONF_mBool(starlet_write_file_with_tag, "false");
 #endif
 
-CONF_mInt64(lake_metadata_cache_limit, /*2GB=*/"2147483648");
+// Capacity of the shared-data tablet metadata cache, as a percentage of the process memory limit, clamped to
+// [0, 100]. The cache holds tablet metadata and txn logs, apart from the segment metadata cache, so that segments
+// loaded by queries and compactions cannot evict them. Set to 0 to disable the cache.
+CONF_mInt32(lake_tablet_metadata_cache_limit_percent, "5");
+// Capacity of the shared-data segment metadata cache, as a percentage of the process memory limit, clamped to
+// [0, 100]. The cache holds opened segments, delete vectors and tablet schemas. Set to 0 to disable the cache.
+CONF_mInt32(lake_segment_metadata_cache_limit_percent, "10");
+// The capacity, in bytes, that the shared-data tablet metadata cache never shrinks below. While the process memory
+// usage is above memory_high_level, the tablet and segment metadata caches give memory back, and they grow back to the
+// capacities set by lake_tablet_metadata_cache_limit_percent and lake_segment_metadata_cache_limit_percent once it
+// drops below. A value above the configured capacity keeps the cache at the configured capacity.
+CONF_mInt64(lake_tablet_metadata_cache_min_limit, /*1GB=*/"1073741824");
+// The capacity, in bytes, that the shared-data segment metadata cache never shrinks below. See
+// lake_tablet_metadata_cache_min_limit. A value above the configured capacity keeps the cache at the configured
+// capacity.
+CONF_mInt64(lake_segment_metadata_cache_min_limit, /*1GB=*/"1073741824");
 // Tracked memory budget for synchronously processing one dump_tablet_metadata request. It uses the standard
 // MemTracker accounting granularity. New requests fail closed when the value is non-positive.
 CONF_mInt64(lake_dump_tablet_metadata_per_request_memory_limit_bytes, "268435456");
@@ -1655,16 +1920,38 @@ CONF_mInt64(experimental_lake_wait_per_get_ms, "0");
 CONF_mInt64(experimental_lake_wait_per_delete_ms, "0");
 CONF_mBool(experimental_lake_ignore_pk_consistency_check, "false");
 // Persist the in-transaction upsert/delete order (op_offset) for shared-data PK del files.
-// DISABLED by default for downgrade safety: when on, a correctly-interleaved load can persist a
-// del file that references a key still live in the same rowset (the re-upsert wins). A pre-fix BE
-// (rollback, or a not-yet-upgraded node / cross-version OpReplication target) treats deletes as
-// "after all segments" and would erase that key on index rebuild while the delvec keeps it live,
-// turning a benign "missing row" into a duplicate primary key. Leaving op_offset unset keeps the
-// whole apply/persist/rebuild chain on the legacy "delete after all segments" path. Enabled by
-// default; set it to false before rolling back to (or running a mixed cluster with) a pre-fix BE so
-// the legacy path is used and no incompatible on-disk state is written.
+// When off, deletes apply after all segments of the load, so a key the load deletes and then
+// upserts again is deleted if the delete and the upsert are flushed separately. A table with a
+// separate sort key keeps the order either way (pk_preserve_txn_delete_order_enabled).
+// Downgrade safety: when on, a correctly-interleaved load can persist a del file that references a
+// key still live in the same rowset (the re-upsert wins). A pre-fix BE (rollback, or a
+// not-yet-upgraded node / cross-version OpReplication target) treats deletes as "after all
+// segments" and would erase that key on index rebuild while the delvec keeps it live, turning a
+// benign "missing row" into a duplicate primary key. Leaving op_offset unset keeps the whole
+// apply/persist/rebuild chain on the legacy "delete after all segments" path. Enabled by default;
+// set it to false before rolling back to (or running a mixed cluster with) a pre-fix BE so the
+// legacy path is used and no incompatible on-disk state is written.
 CONF_mBool(lake_enable_pk_preserve_txn_delete_order, "true");
+// Whether a Primary Key publish reads the base segments it needs through the segment metacache
+// (TabletManager::load_segment) instead of a static Segment::open. This covers every base-segment
+// read in UpdateManager::get_column_values -- row-mode partial update and condition update alike,
+// since both re-read old values from the same segments and pay the same cost. The static open
+// neither looks up nor fills the cache, so every publish re-parses the footer and rebuilds a column
+// reader for every column of the tablet schema, a cost paid again on each publish for base segments
+// that a high frequency update stream keeps touching. The cache is used only while the tablet's base
+// segments fit in the segment metadata cache and each segment's estimate fits in a cache shard;
+// otherwise, publish falls back to the static open rather than thrash. The auto-increment branch
+// always uses the static open: it reads this transaction's own segment through a schema restricted
+// to the partial-update columns, which must never be published into the cache. Set to false to
+// restore the static open everywhere.
+CONF_mBool(lake_pk_partial_update_use_segment_cache, "true");
 CONF_mInt64(lake_publish_version_slow_log_ms, "1000");
+// Under file bundling, keep a tablet's publish result (partial_meta) in this node's local disk cache when the
+// aggregator cannot have received it (the publish ran past the RPC timeout plus 3 seconds) or when the publish
+// is a retry, and let a retry on this node read it back before applying. Never written to object storage; the
+// cache evicts it like any other entry. Keeps tablets that already finished from being re-applied on every retry
+// of a slow partition. Needs the datacache. Read on every BE; set it to the same value on all.
+CONF_mBool(lake_enable_publish_partial_meta, "true");
 // Timeout guard in milliseconds for writing txn log (put_txn_log / put_combined_txn_log).
 // When writing a txn log takes longer than this threshold, the stack trace of the slow thread
 // is dumped to the log to help diagnose slow object-storage writes.
@@ -1682,6 +1969,21 @@ CONF_mBool(enable_primary_key_recover, "false");
 CONF_mBool(lake_enable_compaction_async_write, "false");
 CONF_mInt64(lake_pk_compaction_max_input_rowsets, "500");
 CONF_mInt64(lake_pk_compaction_min_input_segments, "5");
+// Lake primary-key size-tiered compaction picks the size level with the highest score, and the level of the
+// newest, smallest rowsets wins every round while loads keep arriving. A level of larger rowsets (outputs of
+// earlier rounds, medium-sized loads) then keeps growing, adding one segment to open per rowset for readers and
+// showing up as a compaction-score spike whenever a compaction leaves the small level empty. Once a level that
+// is not picked holds this many rowsets that still need compaction, and they fit in the compaction next to the
+// rowsets already picked (update_compaction_result_bytes, lake_pk_compaction_max_input_rowsets), it is merged into
+// the compaction as well. Set to 0 to disable.
+CONF_mInt64(lake_pk_compaction_max_rowsets_per_level, "20");
+// Whether a scheduled lake primary-key compaction switches to base compaction on its own once the
+// tablet's deletes reach one of the two thresholds below. Off by default: the rows threshold is an
+// absolute count, so on a large tablet whose existing keys keep being updated or deleted it is
+// reached again soon after each base compaction, and every such round rewrites up to
+// update_compaction_ratio_threshold of the tablet's data. A manual ALTER TABLE ... COMPACT runs
+// base compaction whether or not this is on.
+CONF_mBool(lake_pk_compaction_base_enable_delete_trigger, "false");
 // Lake primary-key base compaction (delete reclamation) triggers -- either condition switches a
 // tablet from cumulative selection (the size-tiered small-file merge, which favors small
 // freshly-written rowsets) to base compaction, which rewrites the delete-bearing rowsets (most
@@ -1694,6 +1996,7 @@ CONF_mInt64(lake_pk_compaction_min_input_segments, "5");
 //      long before the aggregate ratio -- diluted by many mostly-live rowsets -- crosses (1).
 // Without these, delete-heavy base rowsets keep losing size-tiered level selection and their
 // deletes / delete-vectors grow without bound even though the tablet keeps getting compacted.
+// Both thresholds are checked only while lake_pk_compaction_base_enable_delete_trigger is on.
 CONF_mDouble(lake_pk_compaction_base_delete_ratio_threshold, "0.5");
 CONF_mInt64(lake_pk_compaction_base_delete_rows_threshold, "10000000");
 // Master switch for the lake PK size-tiered compaction "score gate" (the block of knobs
@@ -1750,8 +2053,18 @@ CONF_mDouble(lake_pk_compaction_size_overflow_ratio, "2.0");
 // non-existent segments and prevent delvec file garbage collection.
 // Turn this on after upgrade to clean up existing orphans, then turn it off once done.
 CONF_mBool(lake_enable_orphan_delvec_cleanup_on_compaction, "false");
-// Used for control memory usage of update state cache and compaction state cache
+// Used for control memory usage of update state cache and compaction state cache in shared-data mode
 CONF_mInt32(lake_pk_preload_memory_limit_percent, "30");
+// Upper bound of the shared-data primary key index cache, as a percentage of its capacity, checked after every
+// publish that does not fail on the update memory limit. A backstop for when the background evict thread has
+// not yet brought the cache down to primary_key_index_memory_high_percent.
+CONF_mInt32(primary_key_index_memory_urgent_percent, "85");
+// The background update cache evict thread shrinks the shared-data primary key index cache to this percentage
+// of its capacity whenever it holds more.
+CONF_mInt32(primary_key_index_memory_high_percent, "75");
+// When a shared-data primary key publish fails because it exceeds the update memory limit, the primary key
+// index cache is shrunk to this percentage of its capacity, so that the retry has memory to work with.
+CONF_mInt32(primary_key_index_memory_middle_percent, "50");
 CONF_mInt32(lake_pk_index_sst_min_compaction_versions, "2");
 CONF_mInt32(lake_pk_index_sst_max_compaction_versions, "100");
 // Verify sstable block checksums on cloud-native PK index reads (open, point lookup,
@@ -1768,7 +2081,8 @@ CONF_mBool(enable_strict_delvec_crc_check, "true");
 // existed (or by the replication path, which cannot compute it) carry none and are always accepted.
 // Writing the checksum is unconditional; this only controls verification, as an escape hatch.
 CONF_mBool(lake_enable_del_file_crc_check, "true");
-CONF_Int32(lake_pk_index_block_cache_limit_percent, "10");
+// Capacity of the shared-data primary key index sstable block cache, as a percentage of the update mem limit.
+CONF_mInt32(lake_pk_index_block_cache_limit_percent, "10");
 // When true, shared-data (lake) tablet metadata and txn log files are written with an
 // Adler-32 checksum (a FixedFileHeader for single files, a footer crc for bundle files), so
 // corruption can be detected on read. Readers always auto-detect and verify the checksum when
@@ -1777,10 +2091,25 @@ CONF_Int32(lake_pk_index_block_cache_limit_percent, "10");
 // the checksummed format, because during a rolling upgrade or a downgrade an older BE/CN uses the
 // legacy reader and cannot parse files written in the new format.
 CONF_mBool(lake_enable_protobuf_file_checksum, "true");
+// Write multi-statement version logs as ordered groups instead of the legacy merged TxnLogPB, so that
+// replay applies each statement with its own schema, segments, rewrite metadata and delete positions.
+// Readers accept both formats regardless of this flag. A CN without the group reader cannot read
+// groups, and its retry can write an incomplete legacy log that replay prefers: while such a CN can
+// still publish, replay or clean up these logs (a rolling upgrade from a pre-reader version), set this
+// to false on the upgraded CNs and enable it only after every CN has the reader. Before either
+// enabling or disabling, pause affected schema-change/multi-statement publishers and drain in-flight
+// requests; switching concurrently with publish is not supported. Disabling restores the legacy
+// merged writer and its DELETE-then-INSERT limitation, and does not make existing groups
+// downgrade-readable: drain and verify them before rolling back to a pre-reader CN.
+CONF_mBool(lake_enable_txn_vlog_group, "true");
 // clear *.meta cache for lake table
 CONF_mBool(lake_clear_corrupted_cache_meta, "true");
-// clear *.data cache for lake table
-CONF_mBool(lake_clear_corrupted_cache_data, "false");
+// clear *.data cache for lake table, so that a read which finds the local copy of a data file corrupted
+// recovers from remote storage. Test environments that need the corrupted copy to keep failing reads and
+// stay in the cache for root-causing set it to false.
+CONF_mBool(lake_clear_corrupted_cache_data, "true");
+// clear corrupted datacache for external tables, as lake_clear_corrupted_cache_data does for lake tables
+CONF_mBool(external_table_clear_corrupted_cache_data, "true");
 // The maximum number of files which need to rebuilt in cloud native pk index.
 // If files which need to rebuilt larger than this, we will flush memtable immediately.
 CONF_mInt32(cloud_native_pk_index_rebuild_files_threshold, "50");
@@ -1856,7 +2185,7 @@ CONF_Int64(spill_max_log_block_container_bytes, "10737418240"); // 10GB
 // The maximum size of a single spill directory, for some case the spill directory may
 // be the same with storage path. Spill will return with error when used size has exceeded
 // the limit.
-CONF_mDouble(spill_max_dir_bytes_ratio, "0.8"); // 80%
+CONF_mDouble(spill_max_dir_bytes_ratio, "0.5"); // 50%
 // min bytes size of spill read buffer. if the buffer size is less than this value, we will disable buffer read
 CONF_Int64(spill_read_buffer_min_bytes, "1048576");
 CONF_mInt64(mem_limited_chunk_queue_block_size, "8388608");
@@ -1939,7 +2268,7 @@ CONF_mBool(enable_datacache_disk_auto_adjust, "true");
 CONF_mInt64(datacache_disk_adjust_interval_seconds, "10");
 // The silent period, only when the disk usage falls bellow the low level for a time longer than this period,
 // the disk expansion can be triggered
-CONF_mInt64(datacache_disk_idle_seconds_for_expansion, "7200");
+CONF_mInt64(datacache_disk_idle_seconds_for_expansion, "180");
 // The minimum total disk quota bytes to adjust, once the quota to adjust is less than this value,
 // cache quota will be reset to zero to avoid overly frequent population and eviction.
 // Default: 10G
@@ -1962,6 +2291,16 @@ CONF_Bool(datacache_unified_instance_enable, "true");
 // * lru: the typical `Least Recently Used` eviction policy.
 // * slru: segment lru eviction policies, which can better reduce cache pollution problem.
 CONF_String(datacache_eviction_policy, "slru");
+// Whether an lru shard of datacache can evict entries from the other shards when it is being refilled
+// or cannot supply the whole charge by itself. Setting it to `false` restores the old behavior that a
+// shard only ever evicts its own entries, and the refill watermarks below are ignored.
+CONF_mBool(datacache_lru_shard_evict_fallback_enable, "true");
+// An lru shard of datacache is refilled from the largest shards instead of evicting its own entries
+// once its usage drops below `datacache_lru_shard_refill_low_watermark_percent` of its capacity, until
+// it reaches `datacache_lru_shard_refill_high_watermark_percent`. They should satisfy
+// `low <= high <= 100`, and setting both to `0` disables the refill.
+CONF_mInt32(datacache_lru_shard_refill_low_watermark_percent, "50");
+CONF_mInt32(datacache_lru_shard_refill_high_watermark_percent, "70");
 
 // The BlockCache stores the raw data blocks of external tables and shared-data internal tables.
 // It shares the same limit (datacache_disk_size, datacache_mem_size) with the PageCache.
@@ -1988,6 +2327,9 @@ CONF_mInt64(l0_max_mem_usage, "104857600");
 CONF_mInt64(l0_snapshot_size, "16777216");
 CONF_mInt64(max_tmp_l1_num, "10");
 CONF_mBool(enable_parallel_get_and_bf, "false");
+// Skip duplicate-key checks in immutable L1/L2 files during local persistent-index inserts.
+// L0 (memtable) duplicate-key checks are always performed.
+CONF_mBool(skip_pindex_l1_l2_check_in_insert, "true");
 // Control if using the minor compaction strategy
 CONF_Bool(enable_pindex_minor_compaction, "true");
 // if l2 num is larger than this, stop doing async compaction,
@@ -1999,8 +2341,6 @@ CONF_mInt32(pindex_major_compaction_num_threads, "0");
 CONF_mInt32(pindex_major_compaction_limit_per_disk, "1");
 // control the persistent index schedule compaction interval
 CONF_mInt64(pindex_major_compaction_schedule_interval_seconds, "15");
-// control the local persistent index in shared_data gc/evict interval
-CONF_mInt64(pindex_shared_data_gc_evict_interval_seconds, "18000"); // 5 hour
 // enable use bloom filter for pindex or not
 CONF_mBool(enable_pindex_filter, "true");
 // enable persistent index compression
@@ -2111,6 +2451,12 @@ CONF_mInt32(agg_hash_map_prefetch_dist, "16");
 CONF_mDouble(agg_prefetch_l2_ratio, "1.0");
 // sink buffer memory limit per driver
 CONF_mInt64(sink_buffer_mem_limit_per_driver, "134217728");
+// Memory limit of the rows an exchange sink driver buffers per (destination, driver_sequence) while shuffling.
+// A shuffle keeps one partial chunk per destination pipeline driver and only sends it once it holds
+// vector_chunk_size rows; with many destinations x dop and wide rows those partial chunks can retain the whole
+// input. When their total size exceeds this limit they are all sent and cleared; if the capacity they keep is
+// still above half of the limit, partial chunks are released until it is not. A value <= 0 disables the limit.
+CONF_mInt64(exchange_sink_buffer_flush_threshold_bytes, "67108864");
 
 CONF_mInt64(wait_apply_time, "6000"); // 6s
 
@@ -2183,10 +2529,6 @@ CONF_mInt64(lake_vacuum_min_batch_delete_size, "200");
 // TOPN RuntimeFilter parameters
 CONF_mInt32(desc_hint_split_range, "10");
 
-// If the local pk index file is older than this threshold
-// it may be evicted if the disk is full
-CONF_mInt64(lake_local_pk_index_unused_threshold_seconds, "86400"); // 1 day
-
 CONF_mBool(lake_enable_vertical_compaction_fill_data_cache, "true");
 
 // Whether horizontal compaction fills the local data cache with the input segments it reads.
@@ -2210,6 +2552,16 @@ CONF_mBool(enable_json_flat, "true");
 
 // enable compaction is base on flat json, not whole json
 CONF_mBool(enable_compaction_flat_json, "true");
+
+// When some inputs of a compaction have a flat JSON column and others store it as whole JSON, read the whole-JSON
+// inputs into the flat inputs' layout with every path typed JSON, so the output is written as it is read instead
+// of being buffered whole to derive a layout.
+CONF_mBool(enable_compaction_flat_json_mixed_inputs, "true");
+
+// When the inputs of a flat JSON compaction do not all flatten a path, keep the path if enough rows hold it as a
+// sub-column (json_flat_sparsity_factor), reading the other inputs' values from their remain, rather than only the
+// paths every input flattens.
+CONF_mBool(enable_compaction_flat_json_partial_paths, "true");
 
 // direct read flat json
 CONF_mBool(enable_lazy_dynamic_flat_json, "true");
@@ -2238,6 +2590,13 @@ CONF_mDouble(json_flat_sparsity_factor, "0.3");
 // the maximum number of extracted JSON sub-field
 CONF_mInt32(json_flat_column_max, "100");
 
+// Maximum object/array nesting depth accepted when parsing JSON (parse_json, CAST AS JSON, JSON
+// column ingest, ...). The velocypack parser recurses once per level, so an unbounded depth lets a
+// crafted document overflow the thread stack and abort the BE. A positive value sets the cap; 0 or
+// below keeps the parser's built-in default (1024) rather than disabling the check, so the guard
+// cannot be silently turned off by leaving it unset. Mutable so it can be tuned without a restart.
+CONF_mInt32(json_max_parse_nesting_depth, "1024");
+
 // for whitelist on flat json remain data, max set 1kb
 CONF_mInt32(json_flat_remain_filter_max_bytes, "1024");
 // ======================= FLAT JSON end ==============================================
@@ -2255,7 +2614,8 @@ CONF_mBool(enable_profile_for_external_plan, "false");
 // the max length supported for varchar type
 CONF_mInt32(olap_string_max_length, "1048576");
 
-// Skip get from pk index when light pk compaction publish is enabled
+// Skip get from pk index when light pk compaction publish is enabled.
+// Only for shared-nothing primary key tables: shared-data primary key tables always use light compaction publish.
 CONF_mBool(enable_light_pk_compaction_publish, "true");
 
 // jit LRU object cache size for total 32 shards, it will be an auto value if it < 0
@@ -2302,6 +2662,10 @@ CONF_Strings(python_envs, "");
 CONF_Bool(report_python_worker_error, "true");
 CONF_Bool(python_worker_reuse, "true");
 CONF_Int32(python_worker_expire_time_sec, "300");
+// The most local Python worker processes one pipeline driver uses. A driver's call stubs (one per
+// concurrent UDF call, e.g. per scan IO task) are spread over these workers, and since each worker
+// runs Python under its own GIL, this bounds how many Python UDF calls of a driver run in parallel.
+CONF_mInt32(python_worker_max_per_driver, "3");
 // Timeout (ms) for the Arrow Flight call to a Python UDF worker (local or external service_url).
 // Applied as the gRPC deadline on the DoExchange stream, so a dead/unreachable/hung worker fails
 // the query instead of hanging forever. Note it bounds the whole stream's lifetime, so set it above
@@ -2442,7 +2806,7 @@ CONF_mInt32(thrift_max_recursion_depth, "64");
 CONF_mBool(enable_lake_compaction_use_partial_segments, "false");
 // If turned on, parallel compaction will split by sort key range instead of segment index.
 // This produces non-overlapping output rowsets, improving subsequent query performance.
-CONF_mBool(enable_lake_compaction_range_split, "false");
+CONF_mBool(enable_lake_compaction_range_split, "true");
 // chunk size used by lake compaction
 CONF_mInt32(lake_compaction_chunk_size, "4096");
 // Hold the input segments of a compaction task on its Rowset objects for the whole task, so the
@@ -2522,7 +2886,22 @@ CONF_mInt32(avro_reader_buffer_size_bytes, "8388608");
 CONF_mInt32(json_parse_many_batch_size, "1000000");
 CONF_mBool(enable_dynamic_batch_size_for_json_parse_many, "true");
 CONF_mInt32(put_combined_txn_log_thread_pool_num_max, "64");
-CONF_mBool(enable_put_combinded_txn_log_parallel, "false");
+// Maximum number of threads that run the final close of load sinks, which writes the combined txn log to object
+// storage in shared-data. Running it here keeps a slow PUT off the pipeline poller and the pipeline executor threads.
+// When all threads are busy, further closes wait in the pool's queue, which is unbounded: no close is dropped.
+// Must be positive. Runtime changes resize the existing pool without interrupting running closes.
+CONF_mInt32(load_sink_close_thread_pool_num_max, "64");
+// Shared-data only. Write the combined txn logs of a load's partitions to object storage in parallel, on
+// put_combined_txn_log_thread_pool, instead of one partition after another.
+CONF_mBool(enable_put_combinded_txn_log_parallel, "true");
+// Shared-data only. Seconds a node keeps the shard info of a tablet it does not own, so that touching
+// the tablet again within this time does not ask starmgr for it (GetShard RPC). It keeps what it had
+// to ask starmgr for, and what the tablet's owners hand over to the load coordinator along with the
+// txn logs, which then writes each partition's combined txn log without asking. An owner gets storage
+// updates pushed by starmgr; a kept copy only picks them up when it expires, so this also bounds how
+// long such a node may use outdated storage settings. 0 disables both: nothing is handed over or kept,
+// and every such touch asks starmgr.
+CONF_mInt64(lake_shard_info_cache_ttl_sec, "60");
 // used to control whether the metrics/ interface collects table metrics
 CONF_mBool(enable_collect_table_metrics, "true");
 // use to decide whether to enable the collection of table metrics
@@ -2554,6 +2933,8 @@ CONF_mInt64(ai_function_request_timeout_ms, "600000");
 // A zero connect timeout disables the independent connection cap.
 CONF_mInt64(ai_function_connect_timeout_ms, "10000");
 CONF_mInt64(ai_function_max_response_bytes, "8388608");
+// Maximum raw inline FILE bytes before copying into the AI payload or encoding. Must be positive.
+CONF_mInt64(ai_function_max_input_file_bytes, "10485760");
 CONF_mInt32(ai_function_worker_thread_num, "16");
 CONF_mInt32(ai_function_sub_chunk_size, "64");
 CONF_mInt32(ai_function_max_retries, "3");
@@ -2562,13 +2943,6 @@ CONF_mString(ai_function_on_error, "ignore");
 CONF_mInt32(ai_function_rate_limit_qps_chat, "128");
 CONF_mInt32(ai_function_rate_limit_qps_embedding, "128");
 CONF_mInt32(ai_function_max_inflight, "512");
-
-// Legacy ai_query runtime configuration. It is intentionally independent from the AI function runtime.
-CONF_Int32(llm_max_queue_size, "4096");
-
-CONF_Int32(llm_max_concurrent_queries, "8");
-
-CONF_Int32(llm_cache_size, "131072");
 
 CONF_mBool(enable_pipeline_driver_parallel_prepare, "true");
 // When enabled, ScanExecutor uses LockFreeWorkGroupScanTaskQueue for OLAP and connector scan task scheduling.
@@ -2598,12 +2972,5 @@ CONF_mDouble(predicate_sampling_trigger_selectivity_threshold, "0.2");
 // behavior - including the behavior change this carries, namely that a THEN or ELSE which would raise
 // an error is no longer evaluated when no row selects it.
 CONF_mInt32(case_when_selective_eval_ratio, "2");
-// Limits for one H3 function row/worker; all values must be positive.
-CONF_mInt64(h3_max_cells_per_row, "100000");
-CONF_mInt32(h3_max_grid_disk_k, "128");
-CONF_mInt64(h3_max_polygon_vertices, "10000");
-CONF_mInt32(h3_max_polygon_components, "256");
-CONF_mInt64(h3_max_working_bytes, "67108864");
-CONF_mInt64(h3_max_estimated_work_per_row, "10000000");
 
 } // namespace starrocks::config

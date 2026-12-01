@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 keywords: ['CTAS']
 description: "CREATE TABLE AS SELECT (CTAS) creates a new table and populates it with query results, supporting synchronous and asynchronous modes."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # CREATE TABLE AS SELECT
@@ -49,7 +50,7 @@ You can submit an asynchronous CTAS task using [SUBMIT TASK](../loading_unloadin
 | **Parameter**     | **Required** | **Description**                                              |
 | ----------------- | ------------ | ------------------------------------------------------------ |
 | TEMPORARY         | No           | Creates a temporary table. From v3.3.1, StarRocks supports creating temporary tables in the Default Catalog. For more information, see [Temporary Table](../../../table_design/StarRocks_table_design.md#temporary-table). Currently, StarRocks does not support creating temporary tables with asynchronous tasks by using SUBMIT TASK. |
-| column_name       | No          | The name of a column in the new table. You do not need to specify the data type for the column. StarRocks automatically specifies an appropriate data type for the column. StarRocks converts FLOAT and DOUBLE data into DECIMAL(38,9) data. StarRocks also converts CHAR, VARCHAR, and STRING data into VARCHAR(65533) data. |
+| column_name       | No          | The name of a column in the new table. You do not need to specify the data type for the column. StarRocks automatically specifies an appropriate data type for the column. StarRocks converts FLOAT and DOUBLE data into DECIMAL(38,9) data. StarRocks also converts CHAR, VARCHAR, and STRING data into VARCHAR data that keeps the declared length (STRING is equivalent to VARCHAR(65533)). String expressions without a declared length, such as the result of `concat()`, are converted into VARCHAR(1048576). |
 | index_definition| No          | Since v3.1.8, a bitmap index can be created for the new table. The syntax is `INDEX index_name (col_name[, col_name, ...]) [USING BITMAP] COMMENT 'xxxxxx'`. For more information about parameter descriptions and usage notes, see [Bitmap indexes](../../../table_design/indexes/Bitmap_index.md). |
 | key_desc          | No           | The syntax is `key_type ( <col_name1> [, <col_name2> , ...])`.<br />**Parameters**:<ul><li>`key_type`: [the key type of the new table](../../../table_design/table_types/table_types.md). Valid values: `DUPLICATE KEY` and `PRIMARY KEY`. Default value: `DUPLICATE KEY`.</li><li> `col_name`: the column to form the key.</li></ul> |
 | COMMENT           | No           | The comment of the new table.                                |
@@ -61,9 +62,9 @@ You can submit an asynchronous CTAS task using [SUBMIT TASK](../loading_unloadin
 
 ## Usage notes
 
-- The CTAS statement can only create a new table that meets the following requirements:
-  - `ENGINE` is `OLAP`.
+- For Paimon CTAS, use a Paimon catalog for the target table. StarRocks rejects a Unified Catalog target before creating the table. If you omit the catalog or database from the target name, StarRocks uses the session's current catalog or database. See [Paimon CTAS](../../../data_source/catalog/paimon_catalog.md#create-table-as-select) for supported options and failure behavior.
 
+- The following defaults apply to OLAP targets.
   - The table is a Duplicate Key table by default. You can also specify it as a Primary Key table in `key_desc`.
 
   - The sort keys are the first three columns, and the storage space of the data types of these three columns does not exceed 36 bytes.

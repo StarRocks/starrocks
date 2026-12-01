@@ -33,6 +33,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "base/string/utf8.h"
 #include "base/time/date_func.h"
 #include "base/types/int128.h"
 #include "base/types/numeric_types.h"
@@ -162,8 +163,15 @@ DEFINE_UNARY_FN_WITH_IMPL(TimeToNumber, value) {
     return timestamp::time_to_literal(value);
 }
 
+// The session time zone of the query evaluating `context`, or the process zone outside a query.
+static inline cctz::time_zone session_zone(const ExprContext* context) {
+    return (context != nullptr && context->runtime_state() != nullptr) ? context->runtime_state()->timezone_obj()
+                                                                       : cctz::local_time_zone();
+}
+
+// `zone` renders VARIANT timestamps with time zone; callers that have a query pass its session time zone.
 template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
-static ColumnPtr cast_to_json_fn(ColumnPtr& column) {
+static ColumnPtr cast_to_json_fn(ColumnPtr& column, const cctz::time_zone& zone) {
     ColumnViewer<FromType> viewer(column);
     ColumnBuilder<TYPE_JSON> builder(viewer.size());
 
@@ -204,8 +212,9 @@ static ColumnPtr cast_to_json_fn(ColumnPtr& column) {
                     down_cast<const VariantColumn*>(ColumnHelper::get_data_column(column.get()));
             const size_t variant_row = column->is_constant() ? 0 : row;
             VariantRowRef row_ref;
+            // row_ref may point into variant_buffer, so the buffer must outlive every use of row_ref.
+            VariantRowValue variant_buffer;
             if (!variant_data_column->try_get_row_ref(variant_row, &row_ref)) {
-                VariantRowValue variant_buffer;
                 const VariantRowValue* variant = variant_data_column->get_row_value(variant_row, &variant_buffer);
                 if (variant == nullptr) {
                     overflow = true;
@@ -216,18 +225,25 @@ static ColumnPtr cast_to_json_fn(ColumnPtr& column) {
 
             if (!overflow) {
                 std::stringstream ss;
-                auto st = VariantUtil::variant_to_json(row_ref.get_metadata(), row_ref.get_value(), ss,
-                                                       cctz::local_time_zone());
+                auto st = VariantUtil::variant_to_json(row_ref.get_metadata(), row_ref.get_value(), ss, zone);
                 if (!st.ok()) {
                     overflow = true;
                 } else {
-                    auto parsed = JsonValue::parse_json_or_string(ss.str());
+                    // variant_to_json writes JSON text, so a number, a boolean or a null must stay one instead of
+                    // becoming a JSON string, which is what parse_json_or_string makes of a bare scalar.
+                    auto parsed = JsonValue::parse_json_text(ss.str());
                     if (parsed.ok()) {
                         value = parsed.value();
                     } else {
                         overflow = true;
                     }
                 }
+            }
+            if (!overflow && value.is_null() && row_ref.get_value().type() == VariantType::NULL_TYPE) {
+                // A variant null converts to SQL NULL, as it does for every other cast target. A NaN or infinite
+                // FLOAT/DOUBLE also prints as null, but it takes the path below like CAST(DOUBLE AS JSON) does.
+                builder.append_null();
+                continue;
             }
         } else {
             if constexpr (AllowThrowException) {
@@ -249,6 +265,11 @@ static ColumnPtr cast_to_json_fn(ColumnPtr& column) {
         }
     }
     return builder.build(column->is_constant());
+}
+
+template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
+static ColumnPtr cast_to_json_fn(ColumnPtr& column) {
+    return cast_to_json_fn<FromType, ToType, AllowThrowException>(column, cctz::local_time_zone());
 }
 
 template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
@@ -275,8 +296,9 @@ static ColumnPtr cast_from_json_fn(ColumnPtr& column) {
     return builder.build(column->is_constant());
 }
 
+// `zone` renders and converts VARIANT timestamps with time zone; callers that have a query pass its session time zone.
 template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
-static ColumnPtr cast_from_variant_fn(ColumnPtr& column) {
+static ColumnPtr cast_from_variant_fn(ColumnPtr& column, const cctz::time_zone& zone) {
     ColumnViewer<TYPE_VARIANT> viewer(column);
     ColumnBuilder<ToType> builder(viewer.size());
     const auto* variant_data_column = down_cast<const VariantColumn*>(ColumnHelper::get_data_column(column.get()));
@@ -289,8 +311,9 @@ static ColumnPtr cast_from_variant_fn(ColumnPtr& column) {
 
         const size_t variant_row = column->is_constant() ? 0 : row;
         VariantRowRef row_ref;
+        // row_ref may point into variant_buffer, so the buffer must outlive every use of row_ref.
+        VariantRowValue variant_buffer;
         if (!variant_data_column->try_get_row_ref(variant_row, &row_ref)) {
-            VariantRowValue variant_buffer;
             const VariantRowValue* variant = variant_data_column->get_row_value(variant_row, &variant_buffer);
             if (variant == nullptr) {
                 builder.append_null();
@@ -299,8 +322,7 @@ static ColumnPtr cast_from_variant_fn(ColumnPtr& column) {
             row_ref = variant->as_ref();
         }
 
-        auto status =
-                VariantRowConverter::cast_to<ToType, AllowThrowException>(row_ref, cctz::local_time_zone(), builder);
+        auto status = VariantRowConverter::cast_to<ToType, AllowThrowException>(row_ref, zone, builder);
         if (!status.ok()) {
             if constexpr (AllowThrowException) {
                 THROW_RUNTIME_ERROR_WITH_TYPES_AND_VALUE(FromType, ToType, row_ref.to_owned().to_string());
@@ -310,6 +332,11 @@ static ColumnPtr cast_from_variant_fn(ColumnPtr& column) {
     }
 
     return builder.build(column->is_constant());
+}
+
+template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
+static ColumnPtr cast_from_variant_fn(ColumnPtr& column) {
+    return cast_from_variant_fn<FromType, ToType, AllowThrowException>(column, cctz::local_time_zone());
 }
 
 template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
@@ -1087,6 +1114,7 @@ UNARY_FN_CAST(TYPE_DATE, TYPE_TIME, DateToTime);
 UNARY_FN_CAST(TYPE_DATETIME, TYPE_TIME, DatetimeToTime);
 
 SELF_CAST(TYPE_JSON);
+SELF_CAST(TYPE_VARBINARY);
 
 template <LogicalType FromType, LogicalType ToType, bool AllowThrowException>
 static ColumnPtr cast_from_string_to_time_fn(ColumnPtr& column) {
@@ -1219,6 +1247,8 @@ public:
                             FromType, TYPE_DOUBLE>(column);
                 }
                 result_column = CastFn<TYPE_DOUBLE, TYPE_JSON, AllowThrowException>::cast_fn(std::move(double_column));
+            } else if constexpr (FromType == TYPE_VARIANT) {
+                result_column = cast_to_json_fn<FromType, ToType, AllowThrowException>(column, session_zone(context));
             } else {
                 result_column = CastFn<FromType, ToType, AllowThrowException>::cast_fn(std::move(column));
             }
@@ -1231,14 +1261,18 @@ public:
                     return VectorizedUnaryFunction<DecimalFrom<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
                             column, to_type.precision, to_type.scale);
                 }
+            } else if constexpr (FromType == TYPE_VARIANT) {
+                result_column =
+                        cast_from_variant_fn<FromType, ToType, AllowThrowException>(column, session_zone(context))
+                                ->as_mutable_ptr();
             } else {
                 result_column =
                         CastFn<FromType, ToType, AllowThrowException>::cast_fn(std::move(column))->as_mutable_ptr();
             }
         } else if constexpr (lt_is_decimal<FromType> && lt_is_decimal<ToType>) {
             if (context != nullptr && context->error_if_overflow()) {
-                return VectorizedUnaryFunction<DecimalToDecimal<OverflowMode::REPORT_ERROR>>::evaluate<FromType,
-                                                                                                       ToType>(
+                return VectorizedDecimalCastFunction<DecimalToDecimal, OverflowMode::REPORT_ERROR>::evaluate<FromType,
+                                                                                                             ToType>(
                         column, to_type.precision, to_type.scale);
             } else {
                 return VectorizedUnaryFunction<DecimalToDecimal<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
@@ -1246,7 +1280,7 @@ public:
             }
         } else if constexpr (lt_is_decimal<FromType>) {
             if (context != nullptr && context->error_if_overflow()) {
-                return VectorizedUnaryFunction<DecimalTo<OverflowMode::REPORT_ERROR>>::evaluate<FromType, ToType>(
+                return VectorizedDecimalCastFunction<DecimalTo, OverflowMode::REPORT_ERROR>::evaluate<FromType, ToType>(
                         column);
             } else {
                 return VectorizedUnaryFunction<DecimalTo<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
@@ -1254,7 +1288,8 @@ public:
             }
         } else if constexpr (lt_is_decimal<ToType>) {
             if (context != nullptr && context->error_if_overflow()) {
-                return VectorizedUnaryFunction<DecimalFrom<OverflowMode::REPORT_ERROR>>::evaluate<FromType, ToType>(
+                return VectorizedDecimalCastFunction<DecimalFrom, OverflowMode::REPORT_ERROR>::evaluate<FromType,
+                                                                                                        ToType>(
                         column, to_type.precision, to_type.scale);
             } else {
                 return VectorizedUnaryFunction<DecimalFrom<OverflowMode::OUTPUT_NULL>>::evaluate<FromType, ToType>(
@@ -1519,8 +1554,21 @@ SELF_CAST(TYPE_VARIANT);
 template <LogicalType Type, bool AllowThrowException>
 class VectorizedCastToStringExpr final : public Expr {
 public:
-    DEFINE_CAST_CONSTRUCT(VectorizedCastToStringExpr);
+    explicit VectorizedCastToStringExpr(const TExprNode& node)
+            : Expr(node), _truncate_char(node.__isset.cast_char_truncate && node.cast_char_truncate) {}
+    Expr* clone(ObjectPool* pool) const override { return pool->add(new VectorizedCastToStringExpr(*this)); }
+
     StatusOr<ColumnPtr> evaluate_checked(ExprContext* context, Chunk* ptr) override {
+        ASSIGN_OR_RETURN(ColumnPtr result, _evaluate_to_string(context, ptr));
+        // Only explicit bounded CHAR casts truncate. Assignment casts preserve the full value
+        // so the sink can validate lengths and report/filter oversized values as before.
+        if (_truncate_char && type().type == TYPE_CHAR && type().len >= 0) {
+            return _truncate_to_char_len(std::move(result), type().len);
+        }
+        return result;
+    }
+
+    StatusOr<ColumnPtr> _evaluate_to_string(ExprContext* context, Chunk* ptr) {
         ASSIGN_OR_RETURN(ColumnPtr column, _children[0]->evaluate_checked(context, ptr));
         if (ColumnHelper::count_nulls(column) == column->size() && column->size() != 0) {
             return ColumnHelper::create_const_null_column(column->size());
@@ -1564,13 +1612,15 @@ public:
         }
 
         if constexpr (Type == TYPE_VARIANT) {
-            return cast_from_variant_fn<TYPE_VARIANT, TYPE_VARCHAR, AllowThrowException>(column);
+            return cast_from_variant_fn<TYPE_VARIANT, TYPE_VARCHAR, AllowThrowException>(column, session_zone(context));
         }
 
         return _evaluate_string(context, std::move(column));
     };
 
 private:
+    const bool _truncate_char;
+
     template <LogicalType FloatType>
     ColumnPtr _evaluate_float(ExprContext* context, const ColumnPtr& column) {
         if (type().len == -1) {
@@ -1615,15 +1665,41 @@ private:
         return builder.build(column->is_constant());
     }
 
-    // cast(string as string) is trivial operation, just return the input column.
-    // This behavior is not compatible with MySQL
-    // 1. cast(string as varchar(n)) supported in SR, but not supported in MySQL
-    // 2. cast(string as char(n)) supported in both SR and MySQL, but in SR, in some queries, length
-    //    of char is neglected. in MySQL, the input string shall be truncated if its length is larger than
-    //    length of char.
-    // In SR, behaviors of both cast(string as varchar(n)) and cast(string as char(n)) keep the same: neglect
-    // of the length of char/varchar and return input column directly.
+    // String conversion preserves the input; explicit CHAR(N) truncation is applied afterwards.
     ColumnPtr _evaluate_string(ExprContext* context, ColumnPtr&& column) { return Column::mutate(std::move(column)); }
+
+    // Truncate each non-null value to its first `len` UTF-8 characters (MySQL CHAR(N) semantics).
+    // Nulls stay null; const-ness is preserved.
+    static ColumnPtr _truncate_to_char_len(ColumnPtr column, int len) {
+        if (column->only_null()) {
+            return column;
+        }
+        ColumnViewer<TYPE_VARCHAR> viewer(column);
+        ColumnBuilder<TYPE_VARCHAR> builder(viewer.size());
+        for (int row = 0; row < viewer.size(); ++row) {
+            if (viewer.is_null(row)) {
+                builder.append_null();
+                continue;
+            }
+            Slice s = viewer.value(row);
+            // Byte length is an upper bound on the character count: <= len bytes already fits.
+            if (s.size <= static_cast<size_t>(len)) {
+                builder.append(s);
+                continue;
+            }
+            const char* begin = s.data;
+            const char* end = s.data + s.size;
+            const char* truncated_end = skip_leading_utf8(begin, end, static_cast<size_t>(len));
+            // skip_leading_utf8 advances by the UTF-8 lead-byte width, which can step past `end`
+            // for a truncated multi-byte char, invalid UTF-8, or raw VARBINARY bytes. Clamp so we
+            // never read beyond the slice.
+            if (truncated_end > end) {
+                truncated_end = end;
+            }
+            builder.append(Slice(begin, truncated_end - begin));
+        }
+        return builder.build(column->is_constant());
+    }
 
     ColumnPtr _evaluate_time(ExprContext* context, const ColumnPtr& column) {
         ColumnViewer<TYPE_TIME> viewer(column);

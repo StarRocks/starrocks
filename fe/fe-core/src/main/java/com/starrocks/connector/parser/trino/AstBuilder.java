@@ -34,6 +34,7 @@ import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.IntersectRelation;
 import com.starrocks.sql.ast.JoinOperator;
 import com.starrocks.sql.ast.JoinRelation;
+import com.starrocks.sql.ast.NormalizedTableFunctionRelation;
 import com.starrocks.sql.ast.OrderByElement;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QualifiedName;
@@ -102,6 +103,7 @@ import com.starrocks.type.FunctionType;
 import com.starrocks.type.HLLType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.JsonType;
+import com.starrocks.type.MapType;
 import com.starrocks.type.NullType;
 import com.starrocks.type.PercentileType;
 import com.starrocks.type.ScalarType;
@@ -212,8 +214,10 @@ import io.trino.sql.tree.WithQuery;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.time.DateTimeException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -226,7 +230,7 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 import static com.starrocks.catalog.FunctionSet.ARRAY_AGG_DISTINCT;
-import static com.starrocks.common.util.TimeUtils.parseDateTimeFromString;
+import static com.starrocks.common.util.TimeUtils.parseLocalDateTimeFromString;
 import static com.starrocks.common.util.TimeUtils.parseTimeZoneFromString;
 import static com.starrocks.connector.parser.trino.TrinoParserUtils.alignWithInputDatetimeType;
 import static com.starrocks.connector.trino.TrinoParserUnsupportedException.trinoParserUnsupportedException;
@@ -416,7 +420,7 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
                 collect(Collectors.toList());
         boolean isDistinct = node.getSelect().isDistinct();
         SelectList selectList = new SelectList(selectListItems, isDistinct);
-        Relation from = (Relation) processOptional(node.getFrom(), context);
+        Relation from = normalizeStandaloneUnnest((Relation) processOptional(node.getFrom(), context));
 
         // from == null means a statement without from or from dual, add a single row of null values here
         if (from == null) {
@@ -500,6 +504,9 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
 
     @Override
     protected ParseNode visitUnnest(Unnest node, ParseTreeContext context) {
+        if (node.isWithOrdinality()) {
+            throw unsupportedException("Trino Parser on StarRocks does not support UNNEST WITH ORDINALITY now");
+        }
         List<Expr> arguments = visit(node.getExpressions(), context, Expr.class);
         List<Expr> expressions = new ArrayList<>();
 
@@ -538,6 +545,22 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
         FunctionCallExpr functionCallExpr = new FunctionCallExpr("unnest", expressions);
         TableFunctionRelation tableFunctionRelation = new TableFunctionRelation(functionCallExpr);
         return tableFunctionRelation;
+    }
+
+    // Trino accepts UNNEST anywhere a relation can appear, but StarRocks only accepts a bare table function on
+    // the right side of a lateral join. A standalone UNNEST, or one on the left side of a join, has no left input
+    // to correlate with, so normalize it the same way as TABLE(unnest(...)): a lateral join with a one-row
+    // relation that exposes only the UNNEST columns. An UNNEST on the right side of a join stays attached to its
+    // left input and can still reference that input's columns.
+    private static Relation normalizeStandaloneUnnest(Relation relation) {
+        if (relation instanceof TableFunctionRelation) {
+            NormalizedTableFunctionRelation normalized =
+                    new NormalizedTableFunctionRelation((TableFunctionRelation) relation);
+            // Expose the UNNEST alias on the wrapper too, so a subquery in a JOIN ON clause can resolve it.
+            normalized.setAlias(relation.getResolveTableName());
+            return normalized;
+        }
+        return relation;
     }
 
     @Override
@@ -675,7 +698,7 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
 
     @Override
     protected ParseNode visitJoin(Join node, ParseTreeContext context) {
-        Relation left = (Relation) visit(node.getLeft(), context);
+        Relation left = normalizeStandaloneUnnest((Relation) visit(node.getLeft(), context));
         Relation right = (Relation) visit(node.getRight(), context);
         JoinOperator joinType = JOIN_TYPE_MAP.get(node.getType());
         if (joinType == null) {
@@ -1077,8 +1100,24 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
 
     @Override
     protected ParseNode visitIntervalLiteral(IntervalLiteral node, ParseTreeContext context) {
+        // StarRocks intervals have a single unit, so translating DAY TO SECOND as DAY would change the value.
+        // A same-unit qualifier such as DAY TO DAY is a plain DAY interval.
+        if (node.getEndField().isPresent() && node.getEndField().get() != node.getStartField()) {
+            throw unsupportedException(String.format("Trino parser on StarRocks does not support the interval " +
+                    "qualifier %s TO %s now", node.getStartField(), node.getEndField().get()));
+        }
+        // Trino keeps the sign of INTERVAL -'1' DAY apart from its value. Apply it to the value, so that -'1' is
+        // -1 day and -'-1' is 1 day.
+        String value = node.getValue().trim();
+        if (node.getSign() == IntervalLiteral.Sign.NEGATIVE) {
+            if (value.startsWith("-")) {
+                value = value.substring(1);
+            } else {
+                value = "-" + (value.startsWith("+") ? value.substring(1) : value);
+            }
+        }
         return new com.starrocks.sql.ast.expression.IntervalLiteral(
-                new com.starrocks.sql.ast.expression.StringLiteral(node.getValue()),
+                new com.starrocks.sql.ast.expression.StringLiteral(value),
                 new UnitIdentifier(node.getStartField().toString()));
     }
 
@@ -1086,23 +1125,42 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
     protected ParseNode visitTimestampLiteral(TimestampLiteral node, ParseTreeContext context) {
         try {
             String value = node.getValue();
-            String formattedValue = value.length() <= 10 ? value + " 00:00:00" : value;
-            ZoneId zoneId = parseTimeZoneFromString(formattedValue);
-            String literalValue = parseDateTimeFromString(formattedValue);
+            ZoneId zoneId = parseTimeZoneFromString(value);
+            LocalDateTime dateTime = parseLocalDateTimeFromString(value);
             if (zoneId == null) {
-                LocalDateTime dateTime = DateUtils.parseStrictDateTime(literalValue);
                 return new DateLiteral(dateTime, DateType.DATETIME);
             } else {
-                LocalDateTime dateTime = DateUtils.parseStrictDateTime(literalValue);
+                // The literal is an instant given as a wall clock in `zoneId`. StarRocks has no
+                // TIMESTAMP WITH TIME ZONE, so represent it as the session-time-zone wall clock of
+                // that instant, the same way timestamptz columns are read.
+                // Resolve the offset here like Trino does: a wall clock skipped by a DST transition is
+                // invalid, and an ambiguous one takes the earlier offset. convert_tz then only converts from
+                // a fixed offset, which FE folding and BE evaluate the same way.
+                List<ZoneOffset> offsets = zoneId.getRules().getValidOffsets(dateTime);
+                if (offsets.isEmpty()) {
+                    throw new IllegalArgumentException("Invalid TIMESTAMP due to daylight savings transition");
+                }
                 return new FunctionCallExpr("convert_tz", List.of(
                         new DateLiteral(dateTime, DateType.DATETIME),
-                        new VariableExpr("time_zone"),
-                        new com.starrocks.sql.ast.expression.StringLiteral(zoneId.toString())
+                        new com.starrocks.sql.ast.expression.StringLiteral(toConvertTzZone(zoneId, offsets.get(0))),
+                        new VariableExpr("time_zone")
                 ));
             }
-        } catch (ParsingException e) {
+        } catch (IllegalArgumentException | DateTimeException e) {
             throw unsupportedException(PARSER_ERROR_MSG.invalidDateFormat(node.getValue()));
         }
+    }
+
+    // BE convert_tz takes `UTC` and `+hh:mm` from -12:59 to +14:59, but not ids such as `Z` or `UT`. Offsets it
+    // cannot parse (local mean time before ~1900, e.g. -14:21 or +05:41:16) keep the zone id, which has no DST
+    // ambiguity at those dates.
+    private static String toConvertTzZone(ZoneId zoneId, ZoneOffset offset) {
+        int seconds = offset.getTotalSeconds();
+        int hours = Math.abs(seconds) / 3600;
+        if (seconds % 60 != 0 || (seconds < 0 && hours > 12) || hours > 14) {
+            return zoneId.getId();
+        }
+        return offset.equals(ZoneOffset.UTC) ? "UTC" : offset.getId();
     }
 
     @Override
@@ -1509,6 +1567,17 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
         } else if (typeName.equals("array")) {
             TypeParameter typeParam = (TypeParameter) dataType.getArguments().get(0);
             return new ArrayType(getType(typeParam.getValue()));
+        } else if (typeName.equals("map")) {
+            if (dataType.getArguments().size() != 2
+                    || !(dataType.getArguments().get(0) instanceof TypeParameter)
+                    || !(dataType.getArguments().get(1) instanceof TypeParameter)) {
+                // unsupportedException skips SqlParser's StarRocks-dialect fallback, which can't parse map(...) either
+                throw unsupportedException(String.format("Trino parser on StarRocks does not support the type %s now",
+                        dataType));
+            }
+            TypeParameter keyParam = (TypeParameter) dataType.getArguments().get(0);
+            TypeParameter valueParam = (TypeParameter) dataType.getArguments().get(1);
+            return new MapType(getType(keyParam.getValue()), getType(valueParam.getValue()));
         } else {
             // this contains datetime/date/numeric type
             return getTypeByName(typeName);

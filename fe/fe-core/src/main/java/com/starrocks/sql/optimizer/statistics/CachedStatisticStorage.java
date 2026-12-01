@@ -38,6 +38,7 @@ import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.statistic.ExternalBasicStatsMeta;
 import com.starrocks.statistic.StatisticUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.logging.log4j.LogManager;
@@ -62,6 +63,10 @@ import static com.starrocks.metric.MetricRepo.SYNC_STATS_LOAD_BUDGET_EXHAUSTED_T
 
 public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable {
     private static final Logger LOG = LogManager.getLogger(CachedStatisticStorage.class);
+
+    // Target partition/column rows per explicit refresh query. A single column can exceed this target.
+    private static final int PARTITION_STATS_REFRESH_BATCH_ROWS = 100_000;
+    private static final int PARTITION_STATS_REFRESH_BATCH_COLUMNS = 32;
 
     private final Executor statsCacheRefresherExecutor =
             ThreadPoolManager.newDaemonFixedThreadPoolWithUnboundedQueue(Config.statistic_cache_thread_pool_size,
@@ -106,6 +111,8 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
                 return keys.stream().collect(Collectors.toMap(TableStatsCacheKey::getPartitionId,
                         k -> data.getOrDefault(k, Optional.empty())));
             }
+            // Some partitions are still loading. Keep the ones already loaded instead of discarding them all.
+            return getLoadedTableStatistics(keys);
         } catch (InterruptedException e) {
             LOG.warn("Failed to execute tableStatsCache.getAll", e);
             Thread.currentThread().interrupt();
@@ -113,6 +120,48 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
             LOG.warn("Faied to execute tableStatsCache.getAll", e);
         }
         return partitions.stream().collect(Collectors.toMap(Partition::getId, p -> Optional.empty()));
+    }
+
+    /**
+     * The row counts of the partitions whose load has completed. A partition that is still loading, is not cached,
+     * or failed to load is left out: absent means not loaded yet, while Optional.empty() means loaded but without
+     * statistics. Reads through asMap() so that it neither counts as a cache hit or miss nor loads again.
+     */
+    private Map<Long, Optional<Long>> getLoadedTableStatistics(List<TableStatsCacheKey> keys) {
+        Map<TableStatsCacheKey, CompletableFuture<Optional<Long>>> cached = tableStatsCache.asMap();
+        Map<Long, Optional<Long>> loaded = new HashMap<>();
+        for (TableStatsCacheKey key : keys) {
+            CompletableFuture<Optional<Long>> future = cached.get(key);
+            if (future == null || !future.isDone() || future.isCompletedExceptionally()) {
+                continue;
+            }
+            Optional<Long> rowCount = future.getNow(null);
+            if (rowCount != null) {
+                loaded.put(key.getPartitionId(), rowCount);
+            }
+        }
+        return loaded;
+    }
+
+    /**
+     * Applies an explicit refresh to {@code cache}. The loaded values replace the old ones; a requested key that is
+     * missing from the result (the loader could not load it, e.g. before the FE is ready) or a failed load invalidates
+     * the old value instead of leaving it in place as if it were current, so the next access loads it again.
+     */
+    private static <K, V> CompletableFuture<Void> applyRefresh(AsyncLoadingCache<K, V> cache, List<K> keys,
+                                                               CompletableFuture<Map<K, V>> future) {
+        return future.handle((result, e) -> {
+            if (e != null || result == null) {
+                cache.synchronous().invalidateAll(keys);
+                return null;
+            }
+            cache.synchronous().putAll(result);
+            if (result.size() < keys.size()) {
+                cache.synchronous().invalidateAll(
+                        keys.stream().filter(key -> !result.containsKey(key)).collect(Collectors.toList()));
+            }
+            return null;
+        });
     }
 
     @Override
@@ -126,11 +175,9 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
             TableStatsCacheLoader loader = new TableStatsCacheLoader();
             CompletableFuture<Map<TableStatsCacheKey, Optional<Long>>> future = loader.asyncLoadAll(statsCacheKeyList,
                     statsCacheRefresherExecutor);
+            CompletableFuture<Void> applied = applyRefresh(tableStatsCache, statsCacheKeyList, future);
             if (isSync) {
-                Map<TableStatsCacheKey, Optional<Long>> result = future.get();
-                tableStatsCache.synchronous().putAll(result);
-            } else {
-                future.whenComplete((result, e) -> tableStatsCache.synchronous().putAll(result));
+                applied.get();
             }
         } catch (InterruptedException e) {
             LOG.warn("Failed to execute refreshTableStatistic", e);
@@ -160,15 +207,65 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
             ColumnBasicStatsCacheLoader loader = new ColumnBasicStatsCacheLoader();
             CompletableFuture<Map<ColumnStatsCacheKey, Optional<ColumnStatistic>>> future =
                     loader.asyncLoadAll(cacheKeys, statsCacheRefresherExecutor);
+            CompletableFuture<Void> applied = applyRefresh(columnStatistics, cacheKeys, future);
             if (isSync) {
-                Map<ColumnStatsCacheKey, Optional<ColumnStatistic>> result = future.get();
-                columnStatistics.synchronous().putAll(result);
-            } else {
-                future.whenComplete((res, e) -> columnStatistics.synchronous().putAll(res));
+                applied.get();
             }
         } catch (Exception e) {
             LOG.warn("Failed to refresh getColumnStatistics", e);
         }
+        refreshCachedPartitionStatistics(table, cacheKeys, isSync);
+    }
+
+    private void refreshCachedPartitionStatistics(Table table, List<ColumnStatsCacheKey> cacheKeys, boolean isSync) {
+        // Recollecting a column also changes its partition NDV and null fraction. Include in-flight loads,
+        // which the synchronous view hides, so they cannot later cache pre-collection statistics.
+        // Inspect the async map without recording hits/misses or loading cold, analyzed columns.
+        List<ColumnStatsCacheKey> cachedKeys = cacheKeys.stream().filter(partitionStatistics.asMap()::containsKey)
+                .collect(Collectors.toList());
+        if (cachedKeys.isEmpty()) {
+            return;
+        }
+        try {
+            PartitionStatsCacheLoader loader = new PartitionStatsCacheLoader();
+            long partitionCount = Math.max(1L, table.getPartitions().size());
+            int batchSize = (int) Math.max(1L, Math.min(PARTITION_STATS_REFRESH_BATCH_COLUMNS,
+                    PARTITION_STATS_REFRESH_BATCH_ROWS / partitionCount));
+            LOG.debug("Refresh cached partition statistics, tableId: {}, cachedColumns: {}, partitions: {}, batchColumns: {}",
+                    table.getId(), cachedKeys.size(), partitionCount, batchSize);
+            CompletableFuture<Void> applied = CompletableFuture.completedFuture(null);
+            for (List<ColumnStatsCacheKey> batch : Lists.partition(cachedKeys, batchSize)) {
+                // Publish each batch before loading the next. Carry only completion, not all replacement maps.
+                applied = applied.thenCompose(ignored -> refreshPartitionStatisticsBatch(loader, batch));
+            }
+            if (isSync) {
+                applied.get();
+            }
+        } catch (InterruptedException e) {
+            LOG.warn("Failed to refresh partition statistics", e);
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            LOG.warn("Failed to refresh partition statistics", e);
+        }
+    }
+
+    private CompletableFuture<Void> refreshPartitionStatisticsBatch(PartitionStatsCacheLoader loader,
+                                                                     List<ColumnStatsCacheKey> batch) {
+        // A queued batch may have been invalidated or evicted while the preceding batch was loading.
+        List<ColumnStatsCacheKey> cachedKeys = batch.stream().filter(partitionStatistics.asMap()::containsKey)
+                .collect(Collectors.toList());
+        if (cachedKeys.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        CompletableFuture<Map<ColumnStatsCacheKey, Optional<PartitionStats>>> future;
+        try {
+            future = loader.asyncLoadAll(cachedKeys, statsCacheRefresherExecutor);
+        } catch (Exception e) {
+            LOG.warn("Failed to refresh partition statistics, tableId: {}, columns: {}",
+                    cachedKeys.get(0).tableId, cachedKeys.size(), e);
+            future = CompletableFuture.failedFuture(e);
+        }
+        return applyRefresh(partitionStatistics, cachedKeys, future);
     }
 
     @Override
@@ -190,11 +287,9 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
             ColumnHistogramStatsCacheLoader loader = new ColumnHistogramStatsCacheLoader();
             CompletableFuture<Map<ColumnStatsCacheKey, Optional<Histogram>>> future =
                     loader.asyncLoadAll(cacheKeys, statsCacheRefresherExecutor);
+            CompletableFuture<Void> applied = applyRefresh(histogramCache, cacheKeys, future);
             if (isSync) {
-                Map<ColumnStatsCacheKey, Optional<Histogram>> result = future.get();
-                histogramCache.synchronous().putAll(result);
-            } else {
-                future.whenComplete((res, e) -> histogramCache.synchronous().putAll(res));
+                applied.get();
             }
         } catch (Exception e) {
             LOG.warn("Failed to refresh histogram", e);
@@ -203,6 +298,12 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
 
     @Override
     public List<ConnectorTableColumnStats> getConnectorTableStatistics(Table table, List<String> columns) {
+        return getConnectorTableStatistics(table, columns, true);
+    }
+
+    @Override
+    public List<ConnectorTableColumnStats> getConnectorTableStatistics(Table table, List<String> columns,
+                                                                       boolean queryTriggerAnalyzeEnabled) {
         Preconditions.checkState(table != null);
 
         // get Statistics Table column info, just return default column statistics
@@ -226,12 +327,16 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
             SessionVariable sessionVariable = ConnectContext.get() == null ?
                     GlobalStateMgr.getCurrentState().getVariableMgr().newSessionVariable() :
                     ConnectContext.get().getSessionVariable();
+            // Decided here, on the query's thread: the callback runs on the refresher's, which has no
+            // ConnectContext, and possibly after the statement has moved on to its next optimization.
+            boolean triggerAnalyze = queryTriggerAnalyzeEnabled && sessionVariable.isEnableQueryTriggerAnalyze();
             result.whenCompleteAsync((res, e) -> {
                 if (e != null) {
                     LOG.warn("Get connector table column statistics filed, exception: ", e);
                     return;
                 }
-                if (sessionVariable.isEnableQueryTriggerAnalyze() && GlobalStateMgr.getCurrentState().isLeader()) {
+                // Followers too: the manager forwards their requests to the leader, which runs the analyze.
+                if (triggerAnalyze) {
                     GlobalStateMgr.getCurrentState().getConnectorTableTriggerAnalyzeMgr().checkAndUpdateTableStats(res);
                 }
             }, statsCacheRefresherExecutor);
@@ -239,13 +344,21 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
                 List<ConnectorTableColumnStats> columnStatistics = new ArrayList<>();
                 Map<ConnectorTableColumnKey, Optional<ConnectorTableColumnStats>> realResult;
                 realResult = result.get();
+                // Looked up on the first column that has statistics and shared by the rest: it rebuilds the
+                // table, so doing it per column made planning quadratic in the column count.
+                ExternalBasicStatsMeta basicStatsMeta = null;
+                boolean basicStatsMetaResolved = false;
                 for (String column : columns) {
                     Optional<ConnectorTableColumnStats> columnStatistic =
                             realResult.getOrDefault(new ConnectorTableColumnKey(table.getUUID(), column),
                                     Optional.empty());
                     if (columnStatistic.isPresent()) {
-                        columnStatistics.add(
-                                StatisticsUtils.estimateColumnStatistics(table, column, columnStatistic.get()));
+                        if (!basicStatsMetaResolved) {
+                            basicStatsMeta = StatisticsUtils.getExternalBasicStatsMeta(table);
+                            basicStatsMetaResolved = true;
+                        }
+                        columnStatistics.add(StatisticsUtils.estimateColumnStatistics(table, column,
+                                columnStatistic.get(), basicStatsMeta));
                     } else {
                         columnStatistics.add(ConnectorTableColumnStats.unknown());
                     }
@@ -324,24 +437,29 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
     @Override
     public void refreshConnectorTableColumnStatistics(Table table, List<String> columns, boolean isSync) {
         Preconditions.checkState(table != null);
-        if (!StatisticUtils.checkStatisticTableStateNormal()) {
-            return;
-        }
-
         List<ConnectorTableColumnKey> cacheKeys = new ArrayList<>();
         for (String column : columns) {
             cacheKeys.add(new ConnectorTableColumnKey(table.getUUID(), column));
+        }
+
+        if (!GlobalStateMgr.getCurrentState().isReady()) {
+            // The loader cannot query before ready (e.g. journal replay at startup, or a lagging follower).
+            // Drop the old values so they are not served as current, and let the next access reload them.
+            connectorTableCachedStatistics.synchronous().invalidateAll(cacheKeys);
+            return;
+        }
+
+        if (!StatisticUtils.checkStatisticTableStateNormal()) {
+            return;
         }
 
         try {
             ConnectorColumnStatsCacheLoader loader = new ConnectorColumnStatsCacheLoader();
             CompletableFuture<Map<ConnectorTableColumnKey, Optional<ConnectorTableColumnStats>>> future =
                     loader.asyncLoadAll(cacheKeys, statsCacheRefresherExecutor);
+            CompletableFuture<Void> applied = applyRefresh(connectorTableCachedStatistics, cacheKeys, future);
             if (isSync) {
-                Map<ConnectorTableColumnKey, Optional<ConnectorTableColumnStats>> result = future.get();
-                connectorTableCachedStatistics.synchronous().putAll(result);
-            } else {
-                future.whenComplete((res, e) -> connectorTableCachedStatistics.synchronous().putAll(res));
+                applied.get();
             }
         } catch (Exception e) {
             LOG.warn("Failed to refresh getConnectorTableStatistics", e);
@@ -533,6 +651,7 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
             allKeys.add(key);
         }
         columnStatistics.synchronous().invalidateAll(allKeys);
+        partitionStatistics.synchronous().invalidateAll(allKeys);
     }
 
     @Override
@@ -724,12 +843,17 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
             MultiColumnCombinedStatsCacheLoader loader = new MultiColumnCombinedStatsCacheLoader();
             CompletableFuture<Optional<MultiColumnCombinedStatistics>> future =
                     loader.asyncLoad(tableId, statsCacheRefresherExecutor);
+            CompletableFuture<Void> applied = future.handle((res, e) -> {
+                // A failed refresh must not leave the old value in place as if it were current.
+                if (e != null || res == null) {
+                    multiColumnStats.synchronous().invalidate(tableId);
+                } else {
+                    multiColumnStats.synchronous().put(tableId, res);
+                }
+                return null;
+            });
             if (isSync) {
-                Optional<MultiColumnCombinedStatistics> result = future.get();
-                multiColumnStats.synchronous().put(tableId, result);
-            } else {
-                future.whenComplete((res, e) ->
-                        multiColumnStats.synchronous().put(tableId, res));
+                applied.get();
             }
         } catch (InterruptedException e) {
             LOG.warn("Failed to execute refresh multi-column combined statistics", e);

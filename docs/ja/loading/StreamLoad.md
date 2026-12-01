@@ -3,6 +3,7 @@ sidebar_position: 30
 displayed_sidebar: docs
 description: "curl コマンドを使用してローカルファイルシステムから CSV、JSON、Parquet、ORC 形式でデータをロードする Stream Load の方法。"
 keywords: ['Stream Load']
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # ローカルファイルシステムからデータをロードする
@@ -16,7 +17,7 @@ StarRocks はローカルファイルシステムからデータをロードす�
 
 それぞれのオプションには独自の利点があります。
 
-- Stream Load は CSV および JSON ファイル形式をサポートします。この方法は、個々のサイズが 10 GB を超えない少数のファイルからデータをロードしたい場合に推奨されます。
+- Stream Load は CSV、JSON、および Arrow（IPC ストリーミング形式）ファイル形式をサポートします。この方法は、個々のサイズが 10 GB を超えない少数のファイルからデータをロードしたい場合に推奨されます。
 - Broker Load は Parquet、ORC、CSV、および JSON ファイル形式をサポートします（JSON ファイル形式は v3.2.3 以降でサポートされています）。この方法は、個々のサイズが 10 GB を超える多数のファイルからデータをロードしたい場合、またはファイルがネットワーク接続ストレージ（NAS）デバイスに保存されている場合に推奨されます。**ローカルファイルシステムからデータをロードするために Broker Load を使用することは v2.5 以降でサポートされています。**
 
 CSV データについては、以下の点に注意してください。
@@ -27,6 +28,11 @@ CSV データについては、以下の点に注意してください。
 Stream Load と Broker Load はどちらもデータロード時にデータ変換をサポートし、データロード時に UPSERT および DELETE 操作によるデータ変更をサポートします。詳細については、[Transform data at loading](./Etl_in_loading.md) および [Change data through loading](./Load_to_Primary_Key_tables.md) を参照してください。
 
 ## 始める前に
+
+:::tip
+JWT または OAuth 2.0 の[セキュリティインテグレーション](../administration/user_privs/authentication/security_integration.md)を設定している場合、Stream Load はユーザー名とパスワードのほかに Bearer トークンも受け付けます: `-u <username>:<password>` の代わりに `-H "Authorization: Bearer <token>"` を送ります。ロードの commit 時点でもトークンが有効である必要があるため、長時間のロードには十分な有効期間のトークンを使ってください。[各認証方式が使えるエントリポイント](../administration/user_privs/authentication/authentication.mdx#各認証方式が使えるエントリポイント) を参照してください。
+:::
+
 
 ### 権限の確認
 
@@ -314,6 +320,7 @@ Merge Commit は同期モードと非同期モードの両方をサポートし�
 
 - Merge Commit は、**同質の** ロードリクエストを単一のデータベースとテーブルにマージすることのみをサポートしています。「同質」とは、Stream Load パラメータが共通パラメータ、JSON 形式のパラメータ、CSV 形式のパラメータ、`opt_properties`、および Merge Commit パラメータを含めて同一であることを意味します。
 - CSV 形式のデータをロードする場合、各行が行区切り文字で終わることを確認する必要があります。`skip_header` はサポートされていません。
+- Arrow 形式はサポートされていません。Merge Commit を有効にした Arrow 形式のリクエストは拒否されます。
 - サーバーはトランザクションのラベルを自動的に生成します。指定された場合は無視されます。
 - Merge Commit は、複数のロードリクエストを単一のトランザクションにマージします。1 つのリクエストにデータ品質の問題が含まれている場合、そのトランザクション内のすべてのリクエストが失敗します。
 

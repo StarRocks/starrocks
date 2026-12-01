@@ -46,7 +46,7 @@ class TabletWriter;
 template <typename T>
 class MetadataIterator;
 using TabletMetadataIter = MetadataIterator<TabletMetadataPtr>;
-class UpdateManager;
+class PrimaryKeyManager;
 enum WriterType : int;
 
 class Tablet : public BaseTablet {
@@ -100,8 +100,6 @@ public:
     StatusOr<TxnLogPtr> get_txn_log(int64_t txn_id);
 
     StatusOr<TxnLogPtr> get_txn_slog(int64_t txn_id);
-
-    StatusOr<TxnLogPtr> get_txn_vlog(int64_t version);
 
     // `segment_max_rows` is used in vertical writer
     // NOTE: This method may update the version hint
@@ -164,7 +162,7 @@ public:
         return false;
     }
 
-    UpdateManager* update_mgr() const { return _mgr->update_mgr(); }
+    PrimaryKeyManager* primary_key_mgr() const { return _mgr->primary_key_mgr(); }
 
     TabletManager* tablet_mgr() const { return _mgr; }
 

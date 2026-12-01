@@ -63,7 +63,6 @@ import com.starrocks.sql.optimizer.skew.DataSkew;
 import com.starrocks.sql.optimizer.skew.DataSkewInfo;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.StatisticsEstimateCoefficient;
 import com.starrocks.statistic.StatisticUtils;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
@@ -424,17 +423,27 @@ public class CostModel {
                     result = CostEstimate.ofCpu(outputSize);
                     break;
                 case BROADCAST:
-                    // beNum is the number of right table should broadcast, now use alive backends
-                    int aliveBackendNumber = ctx.getAliveBackendNumber();
-                    int beNum = Math.max(1, aliveBackendNumber);
+                    // execNodeNumber is the number of nodes the right table is copied to. In shared-data mode these
+                    // are the alive execution nodes of the query's warehouse; otherwise (or with
+                    // enable_cbo_warehouse_exec_nodes off) the alive backends, which is 0 in a shared-data cluster
+                    // without backends.
+                    int execNodeNumber = ctx.isUseWarehouseExecNodes() ?
+                            ctx.getQueryExecNodeNumber() : ctx.getAliveBackendNumber();
+                    int beNum = Math.max(1, execNodeNumber);
 
-                    result = CostEstimate.of(outputSize * aliveBackendNumber,
+                    result = CostEstimate.of(outputSize * execNodeNumber,
                             outputSize * beNum,
                             Math.max(outputSize * beNum, 1));
-                    if (outputSize > sessionVariable.getMaxExecMemByte()) {
-                        result = result.multiplyBy(StatisticsEstimateCoefficient.BROADCAST_JOIN_MEM_EXCEED_PENALTY);
+                    long broadcastMemThreshold = sessionVariable.getBroadcastMemThreshold();
+                    double broadcastMemExceededPenaltyFactor =
+                            sessionVariable.getBroadcastMemExceededPenaltyFactor();
+                    if (outputSize > broadcastMemThreshold) {
+                        result = result.multiplyBy(broadcastMemExceededPenaltyFactor);
                     }
-                    LOG.debug("beNum: {}, aliveBeNum: {}, outputSize: {}.", aliveBackendNumber, beNum, outputSize);
+                    LOG.debug("beNum: {}, execNodeNumber: {}, outputSize: {}, broadcastMemThreshold: {}, " +
+                                    "broadcastMemExceededPenaltyFactor: {}.",
+                            beNum, execNodeNumber, outputSize, broadcastMemThreshold,
+                            broadcastMemExceededPenaltyFactor);
                     break;
                 case SHUFFLE:
                     // This is used to generate "ScanNode->LocalShuffle->OnePhaseLocalAgg" for the single backend,

@@ -20,6 +20,7 @@
 #include "cache/datacache.h"
 #include "cache/disk_cache/starcache_engine.h"
 #include "cache/disk_cache/test_cache_utils.h"
+#include "cache/peer_cache_engine.h"
 #include "common/config_cache_fwd.h"
 #include "exec/exec_env.h"
 #include "fs/fs_util.h"
@@ -553,6 +554,100 @@ TEST_F(CacheInputStreamTest, test_peek) {
     }
 }
 
+class BufferedPeerCacheEngine : public PeerCacheEngine {
+public:
+    explicit BufferedPeerCacheEngine(const std::string& data) : _data(data) {}
+
+    Status read(const std::string& key, size_t offset, size_t size, IOBuffer* buffer,
+                DiskCacheReadOptions* options) override {
+        if (offset > _data.size() || size > _data.size() - offset) {
+            return Status::InvalidArgument("peer read exceeds file size");
+        }
+        buffer->raw_buf().append(_data.data() + offset, size);
+        return Status::OK();
+    }
+
+private:
+    const std::string _data;
+};
+
+TEST_F(CacheInputStreamTest, test_peer_cache_read_without_block_buffer) {
+    std::string data(2 * block_size + 31, '\0');
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<char>('a' + i % 23);
+    }
+    // Different source bytes make an unintended fallback observable.
+    std::string source(data.size(), 'x');
+    auto peer_cache = std::make_shared<BufferedPeerCacheEngine>(data);
+    ASSERT_OK(peer_cache->init(RemoteCacheOptions{}));
+    BlockCache::instance()->_remote_cache = peer_cache;
+
+    for (bool enable_block_buffer : {false, true}) {
+        for (bool populate_cache : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "block_buffer=" << enable_block_buffer << ", populate=" << populate_cache);
+            const std::string file_name =
+                    "peer_read_" + std::to_string(enable_block_buffer) + "_" + std::to_string(populate_cache);
+            auto stream = std::make_shared<MockSeekableInputStream>(source.data(), source.size());
+            auto sb_stream = std::make_shared<SharedBufferedInputStream>(stream, file_name, data.size());
+            CacheInputStream cache_stream(sb_stream, file_name, data.size(), 1000000);
+            cache_stream.set_enable_block_buffer(enable_block_buffer);
+            cache_stream.set_enable_populate_cache(populate_cache);
+            cache_stream.set_enable_async_populate_mode(false);
+            cache_stream.set_enable_cache_io_adaptor(false);
+            cache_stream.set_peer_cache_node("peer:1234");
+
+            auto check_read = [&](int64_t offset, int64_t size) {
+                std::string result(size, '?');
+                ASSERT_OK(cache_stream.read_at_fully(offset, result.data(), size));
+                ASSERT_EQ(result, data.substr(offset, size));
+            };
+            check_read(37, 71);
+            check_read(block_size - 11, 40);
+            check_read(2 * block_size + 7, 24);
+            check_read(0, block_size);
+            ASSERT_GT(cache_stream.stats().read_peer_cache_count, 0);
+            if (!enable_block_buffer) {
+                ASSERT_TRUE(cache_stream._block_map.empty());
+                ASSERT_EQ(cache_stream.stats().read_block_buffer_count, 0);
+            }
+        }
+    }
+}
+
+class FailingPeerCacheEngine : public PeerCacheEngine {
+public:
+    Status read(const std::string& key, size_t offset, size_t size, IOBuffer* buffer,
+                DiskCacheReadOptions* options) override {
+        return Status::IOError("injected peer cache error");
+    }
+};
+
+TEST_F(CacheInputStreamTest, test_read_cache_error_falls_back_to_remote) {
+    const int64_t block_count = 3;
+    const int64_t data_size = block_size * block_count;
+    std::vector<char> data(data_size);
+    gen_test_data(data.data(), data_size, block_size);
+    auto peer_cache = std::make_shared<FailingPeerCacheEngine>();
+    ASSERT_OK(peer_cache->init(RemoteCacheOptions{}));
+    BlockCache::instance()->_remote_cache = peer_cache;
+
+    const std::string file_name = "test_read_cache_error";
+    auto stream = std::make_shared<MockSeekableInputStream>(data.data(), data_size);
+    auto sb_stream = std::make_shared<SharedBufferedInputStream>(stream, file_name, data_size);
+    CacheInputStream cache_stream(sb_stream, file_name, data_size, 1000000);
+    cache_stream.set_peer_cache_node("peer:1234");
+
+    std::vector<char> buffer(data_size);
+    ASSERT_OK(cache_stream.read_at_fully(0, buffer.data(), data_size));
+    ASSERT_EQ(0, memcmp(buffer.data(), data.data(), data_size));
+    const auto& stats = cache_stream.stats();
+    // Every block misses locally, and the peer read error is counted rather than returned.
+    ASSERT_EQ(block_count, stats.read_cache_error_count);
+    ASSERT_EQ(0, stats.read_peer_cache_count);
+    ASSERT_EQ(0, stats.skip_read_peer_cache_count);
+}
+
 TEST_F(CacheInputStreamTest, test_try_peer_cache) {
     const int64_t block_count = 3;
 
@@ -589,6 +684,43 @@ TEST_F(CacheInputStreamTest, test_try_peer_cache) {
         ASSERT_TRUE(check_data_content(buffer, block_size, 'a' + i));
     }
     ASSERT_EQ(stats.read_block_cache_count, block_count);
+}
+
+TEST_F(CacheInputStreamTest, test_remove_cached_blocks) {
+    const int64_t block_count = 4;
+    const int64_t data_size = block_size * block_count;
+    std::vector<char> data(data_size + 1);
+    gen_test_data(data.data(), data_size, block_size);
+    const std::string file_name = "test_remove_cached_blocks";
+    const int64_t modification_time = 1000000;
+
+    // Populate all the blocks. Nothing is read from the datacache, so nothing is removed.
+    {
+        std::shared_ptr<io::SeekableInputStream> stream(new MockSeekableInputStream(data.data(), data_size));
+        auto sb_stream = std::make_shared<SharedBufferedInputStream>(stream, file_name, data_size);
+        CacheInputStream cache_stream(sb_stream, file_name, data_size, modification_time);
+        cache_stream.set_enable_populate_cache(true);
+        std::vector<char> buffer(data_size);
+        ASSERT_OK(cache_stream.read_at_fully(0, buffer.data(), data_size));
+        ASSERT_EQ(block_count, cache_stream.stats().write_block_cache_count);
+        ASSERT_EQ(0, cache_stream.remove_cached_blocks());
+    }
+
+    // Only the blocks read from the datacache are removed.
+    std::shared_ptr<io::SeekableInputStream> stream(new MockSeekableInputStream(data.data(), data_size));
+    auto sb_stream = std::make_shared<SharedBufferedInputStream>(stream, file_name, data_size);
+    CacheInputStream cache_stream(sb_stream, file_name, data_size, modification_time);
+    std::vector<char> buffer(2 * block_size);
+    ASSERT_OK(cache_stream.read_at_fully(block_size, buffer.data(), 2 * block_size));
+    ASSERT_EQ(2, cache_stream.stats().read_block_cache_count);
+    ASSERT_EQ(2, cache_stream.remove_cached_blocks());
+
+    auto* cache = BlockCache::instance();
+    const std::string cache_key = CacheInputStream::calc_cache_key(file_name, data_size, modification_time);
+    ASSERT_TRUE(cache->exist(cache_key, 0, block_size));
+    ASSERT_FALSE(cache->exist(cache_key, block_size, block_size));
+    ASSERT_FALSE(cache->exist(cache_key, 2 * block_size, block_size));
+    ASSERT_TRUE(cache->exist(cache_key, 3 * block_size, block_size));
 }
 
 } // namespace starrocks

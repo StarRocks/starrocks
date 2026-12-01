@@ -18,11 +18,13 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
+import com.starrocks.sql.ast.expression.AnalyticExpr;
 import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
@@ -38,13 +40,11 @@ import java.util.List;
 
 import static com.starrocks.sql.analyzer.AnalyzeTestUtil.analyzeFail;
 import static com.starrocks.sql.analyzer.AnalyzeTestUtil.analyzeSuccess;
+import static com.starrocks.sql.analyzer.AnalyzeTestUtil.analyzeWithoutTestView;
 import static com.starrocks.sql.analyzer.AnalyzeTestUtil.getConnectContext;
 
 public class AnalyzeFunctionTest {
-    private static final ScalarType CRS84_GEOGRAPHY = ScalarType.createGeoType(PrimitiveType.GEOGRAPHY,
-            new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOGRAPHY,
-                    GeoTypeDescriptor.CoordinateSystem.SPHERICAL, GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL,
-                    "OGC:CRS84", 4326));
+    private static final ScalarType CRS84_GEOGRAPHY = GeoType.createGeographyType("OGC:CRS84");
 
     @BeforeAll
     public static void beforeClass() throws Exception {
@@ -112,6 +112,50 @@ public class AnalyzeFunctionTest {
     }
 
     @Test
+    public void testScalarGeoOperations() {
+        for (String constructor : List.of("ST_GeogFromText(%s)", "ST_GeomFromText(%s, 'EPSG:3857')")) {
+            String type = constructor.contains("Geog") ? "GEOGRAPHY" : "GEOMETRY";
+            for (String wkt : List.of("'POINT (1 2)'", "'POINT EMPTY'", "NULL", "if(v1 IS NULL, NULL, 'POINT (1 2)')")) {
+                String source = " from (select " + String.format(constructor, wkt) + " g, v1 id from t0) t";
+                for (String operator : List.of("=", "<=>", "<", "!=", ">", "<=", ">=")) {
+                    analyzeFail("select g " + operator + " g" + source,
+                            "Column type " + type + " does not support binary predicate operation with type " + type);
+                }
+                analyzeFail("select g between g and g" + source,
+                        "between predicate type " + type + " with type INVALID_TYPE is invalid");
+                analyzeFail("select g in (g)" + source,
+                        "The input types (" + type + "," + type + ") of in predict are not compatible");
+                analyzeFail("select case when g then 1 else 0 end" + source,
+                        "Invalid when type cast " + type + " to boolean");
+                analyzeFail("select case g when g then 1 else 0 end" + source,
+                        "Invalid when type cast " + type + " to INVALID_TYPE");
+                analyzeFail("select id" + source + " where g in (select " +
+                        String.format(constructor, "'POINT (1 2)'") + ")",
+                        "The input types (" + type + "," + type + ") of in predict are not compatible");
+                for (String setOp : List.of("union distinct", "intersect", "except")) {
+                    analyzeFail("select g" + source + " " + setOp + " select g" + source,
+                            type + " not support set operation");
+                    analyzeFail("select NULL " + setOp + " select g" + source, type + " not support set operation");
+                    analyzeFail("select g" + source + " " + setOp + " select NULL", type + " not support set operation");
+                }
+                for (String expr : List.of("case when id=1 then g end", "case when id=1 then NULL else g end",
+                        "case when true then g else g end")) {
+                    analyzeFail("select ST_AsText(" + expr + ")" + source,
+                            "Invalid then type cast " + type + " to INVALID_TYPE");
+                }
+                for (String format : List.of("CSV", "PARQUET")) {
+                    analyzeFail("select g" + source + " into outfile 'file:///tmp/scalar_geo_' format as " + format,
+                            "Type " + type + " is not supported for " + format + " outfile");
+                }
+                analyzeSuccess("select case when id=1 then ST_AsText(g) else NULL end" + source);
+                analyzeSuccess("select ST_AsText(g), ST_AsBinary(g), g IS NULL" + source);
+                analyzeSuccess("select ST_AsText(g) from (select g" + source + " union all select g" + source + ") u");
+            }
+        }
+        analyzeSuccess("select ST_GeomFromText('POINT (1 2)') = ST_GeomFromText('POINT (1 2)')");
+    }
+
+    @Test
     public void testNativeGeometryInitialFunctions() {
         analyzeSuccess("select ST_X(ST_GeomFromText('POINT (1 2)', 'EPSG:3857'))");
         analyzeSuccess("select ST_Y(ST_GeomFromText('POINT (1 2)', 'EPSG:3857'))");
@@ -125,6 +169,90 @@ public class AnalyzeFunctionTest {
                         "ST_GeomFromText('POINT (0 0)', 'EPSG:3857'), " +
                         "ST_GeogFromText('POINT (3 4)'))",
                 "No matching function with signature: st_distance");
+    }
+
+    @Test
+    public void testNativeGeoStructAdmission() {
+        for (String geo : List.of("ST_GeogFromText('POINT (1 2)')",
+                "ST_GeomFromText('POINT (1 2)', 'EPSG:3857')")) {
+            analyzeSuccess("select row(" + geo + ")");
+            analyzeSuccess("select ST_AsText(row(" + geo + ").col1)");
+            analyzeSuccess("select named_struct('g', " + geo + ")");
+            analyzeSuccess("select row(named_struct('g', " + geo + "))");
+            analyzeSuccess("select named_struct('g', row(" + geo + "))");
+            analyzeSuccess("select row(ST_AsText(" + geo + "))");
+        }
+        analyzeSuccess("select row(1, NULL, 'a')");
+        analyzeSuccess("select named_struct('i', 1, 'n', NULL)");
+        // Legacy geometry is VARCHAR and is not affected by native-GEO admission.
+        analyzeSuccess("select row(ST_GeomFromText('POINT (1 2)'))");
+    }
+
+    @Test
+    public void testNestedGeoAdmission() throws Exception {
+        // Nested geo is allowed in queries. Saved definitions have a separate rejection test.
+        for (String constructor : List.of("ST_GeogFromText(%s)", "ST_GeomFromText(%s, 'EPSG:3857')")) {
+            analyzeWithoutTestView("select [" + String.format(constructor, "'POINT (1 2)'") + "]");
+            analyzeWithoutTestView("select [" + String.format(constructor, "NULL") + "]");
+            String source = " from (select " + String.format(constructor, "if(v1 IS NULL, NULL, 'POINT (1 2)')")
+                    + " g, v1 id from t0) t";
+            for (String expr : List.of("[[g]]", "map{'a': g}", "row([g])", "named_struct('a', [g])",
+                    "array_agg(g)", "map_agg(id, g)",
+                    "ST_AsText([g][1])", "cardinality([g])")) {
+                analyzeWithoutTestView("select " + expr + source);
+            }
+            analyzeFail("select map{g: 'a'}" + source, "Map key doesn't support type: ");
+            analyzeFail("select [g] = [g]" + source, "does not support binary predicate operation");
+            for (String query : List.of("select [g]" + source + " union all select [g]" + source,
+                    "with c as (select [g] a" + source + ") select cardinality(a) from c",
+                    "select cardinality(a) from (select [g] a" + source + ") s",
+                    "select ST_AsText(x)" + source + ", unnest([g]) u(x)",
+                    "select id" + source + " where cardinality([g]) = 1",
+                    "select row(array_filter(x -> false, [g]))" + source + " order by id",
+                    "insert into t0 select cardinality([g]), id, id" + source,
+                    "create table nested_geo_ctas as select cardinality([g]) n" + source)) {
+                analyzeWithoutTestView(query);
+            }
+            analyzeWithoutTestView("select ST_AsText(g), ST_AsBinary(g), g IS NULL" + source);
+            analyzeWithoutTestView("select array_contains([ST_AsText(g)], ST_AsText(g))" + source);
+            for (String expr : List.of("array_contains([], g)", "array_position([], g)", "array_contains(NULL, g)")) {
+                analyzeFail("select " + expr + source, "does not support geo arguments");
+            }
+            StarRocksAssert sr = AnalyzeTestUtil.getStarRocksAssert();
+            sr.withView("create view nested_geo_view as select " + String.format(constructor, "'POINT (1 2)'") + " g");
+            try {
+                analyzeWithoutTestView("select cardinality([g]) from nested_geo_view");
+                analyzeWithoutTestView("select ST_AsText(g) from nested_geo_view");
+            } finally {
+                sr.dropView("nested_geo_view");
+            }
+        }
+        analyzeWithoutTestView("select array_length([ST_AsText(ST_GeogFromText('POINT (1 2)'))])");
+    }
+
+    @Test
+    public void testNestedGeoLambdaAdmission() {
+        for (String geo : List.of("ST_GeogFromText('POINT (1 2)')", "ST_GeomFromText('POINT (1 2)', 'EPSG:3857')")) {
+            for (String expr : List.of("array_map(x -> g, [1])", "array_filter(x -> true, [g])",
+                    "map_apply((k,v) -> (k,g), map{1:2})",
+                    "transform_values((k,v) -> g, map{1:2})")) {
+                analyzeWithoutTestView("select cardinality(" + expr + ") from (select " + geo + " g) t");
+            }
+            analyzeFail("select cardinality(array_sortby(x -> g, [1])) from (select " + geo + " g) t",
+                    "No matching function with signature: array_sortby");
+            analyzeFail("select cardinality(transform_keys((k,v) -> g, map{1:2})) from (select " + geo + " g) t",
+                    "Map key doesn't support type: ");
+        }
+    }
+
+    @Test
+    public void testGeometryOpaqueCrsDescriptor() {
+        QueryRelation relation = ((QueryStatement) analyzeSuccess(
+                "select ST_GeomFromText('POINT (1 2)', 'EPSG:+4326')")).getQueryRelation();
+        ScalarType type = (ScalarType) ((SelectRelation) relation).getOutputExpression().get(0).getType();
+        Assertions.assertEquals("EPSG:+4326", type.getGeoDescriptor().crs());
+        Assertions.assertNull(type.getGeoDescriptor().srid());
+        analyzeSuccess("select ST_AsText(ST_GeomFromText('POINT (1 2)', 'EPSG:+4326'))");
     }
 
     @Test
@@ -266,7 +394,7 @@ public class AnalyzeFunctionTest {
                 "No matching function with signature");
         for (String function : new String[] {"ST_CoverageSimplify"}) {
             analyzeFail("select " + function + "(ST_GeomFromText('POINT (0 0)', 'EPSG:3857'), 1)",
-                    "No matching function with signature");
+                    "only used in analytic function");
         }
     }
 
@@ -294,6 +422,52 @@ public class AnalyzeFunctionTest {
                 "No matching function with signature");
         analyzeFail("select ST_SimplifyPreserveTopology(ST_GeomFromText('POINT (0 0)', 'EPSG:3857'), 1, 2)",
                 "No matching function with signature");
+    }
+
+    @Test
+    public void testNativeGeoCoverageWindowSignaturesAndDescriptors() {
+        for (String crs : new String[] {"EPSG:4326", "EPSG:3857"}) {
+            String geometry = "ST_GeomFromText('POLYGON EMPTY', '" + crs + "')";
+            for (String tail : new String[] {"0", "1 + 2", "NULL", "1, TRUE", "1, FALSE", "1, NULL"}) {
+                QueryRelation relation = ((QueryStatement) analyzeSuccess(
+                        "select ST_CoverageSimplify(" + geometry + ", " + tail + ") over ()")).getQueryRelation();
+                AnalyticExpr call = (AnalyticExpr) ((SelectRelation) relation).getOutputExpression().get(0);
+                Assertions.assertEquals(GeoTypeDescriptor.geometry(crs),
+                        ((ScalarType) call.getType()).getGeoDescriptor());
+            }
+        }
+        analyzeSuccess("select ST_CoverageSimplify(g, cast(1+2 as double), 1=1) over (partition by v1) " +
+                "from (select v1, ST_GeomFromText('POLYGON EMPTY', 'EPSG:3857') g from t0) q");
+        // A NULL optional parameter suppresses the kernel after constness/type checks.
+        analyzeSuccess("select ST_CoverageSimplify(ST_GeomFromText('POLYGON EMPTY', 'EPSG:3857'), -1, NULL) over ()");
+    }
+
+    @Test
+    public void testNativeGeoCoverageWindowRejectsUnsupportedForms() {
+        String geometry = "ST_GeomFromText('POLYGON EMPTY', 'EPSG:3857')";
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ", 1)", "only used in analytic function");
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ", v1) over () from t0", "plan-constant");
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ", v1, NULL) over () from t0", "plan-constant");
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ", 1, v1=1) over () from t0", "plan-constant");
+        for (String parameter : new String[] {"-1", "1e200"}) {
+            analyzeFail("select ST_CoverageSimplify(" + geometry + ", " + parameter + ") over ()",
+                    "finite nonnegative tolerance");
+        }
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ", 'x') over ()", "tolerance must be numeric");
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ", 1, 1) over ()", "boundary must be BOOLEAN");
+        analyzeFail("select ST_CoverageSimplify(ST_GeogFromText('POLYGON EMPTY'), 1) over ()",
+                    "native GEOMETRY CRS descriptor");
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ", 1) over (order by v1) from t0", "full partition");
+        analyzeFail("select ST_CoverageSimplify(" + geometry +
+                ", 1) over (order by v1 rows between unbounded preceding and unbounded following) from t0",
+                "full partition");
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ", 1) over ([skew] partition by v1) from t0");
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ", 1) ignore nulls over ()");
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ", 1) respect nulls over ()");
+        analyzeFail("select ST_CoverageSimplify(distinct " + geometry + ", 1) over ()");
+        analyzeFail("select ST_CoverageSimplify_state(" + geometry + ", 1)");
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ") over ()", "two or three arguments");
+        analyzeFail("select ST_CoverageSimplify(" + geometry + ", 1, TRUE, TRUE) over ()", "two or three arguments");
     }
 
     @Test
@@ -411,7 +585,7 @@ public class AnalyzeFunctionTest {
         ScalarType type = (ScalarType) call.getType();
         Assertions.assertEquals(PrimitiveType.GEOGRAPHY, type.getPrimitiveType());
         Assertions.assertEquals(new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOGRAPHY,
-                GeoTypeDescriptor.CoordinateSystem.SPHERICAL, GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL,
+                GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL,
                 "OGC:CRS84", 4326), type.getGeoDescriptor());
         analyzeFail("select H3_FromGeo(ST_GeomFromText('POINT (0 0)', 'EPSG:4326'), 3)",
                 "No matching function with signature: h3_fromgeo");

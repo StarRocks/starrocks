@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <set>
@@ -38,11 +39,14 @@
 #include "common/config_lake_fwd.h"
 #include "common/config_primary_key_fwd.h"
 #include "common/config_rowset_fwd.h"
+#include "common/config_storage_fwd.h"
 #include "common/logging.h"
 #include "fs/bundle_file.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
+#include "fs/remote_read_context.h"
+#include "gen_cpp/InternalService_types.h"
 #include "platform/key_cache.h"
 #include "storage/chunk_helper.h"
 #include "storage/datum_variant.h"
@@ -58,20 +62,25 @@
 #include "storage/lake/metacache.h"
 #include "storage/lake/persistent_index_memtable.h"
 #include "storage/lake/persistent_index_sstable.h"
+#include "storage/lake/rowset.h"
+#include "storage/lake/scoped_local_disk_cache.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
+#include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_iterator.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
 #include "storage/storage_env.h"
+#include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
 #include "storage/types.h"
 #include "storage/variant_tuple.h"
 #include "storage_primitive/primary_key_encoder.h"
 #include "testutil/chunk_assert.h"
+#include "testutil/column_test_helper.h"
 
 namespace starrocks::lake {
 
@@ -82,9 +91,9 @@ public:
         _tablet_metadata->set_enable_persistent_index(GetParam().enable_persistent_index);
         _tablet_metadata->set_persistent_index_type(GetParam().persistent_index_type);
 
-        _slots.emplace_back(0, "c0", TypeDescriptor{LogicalType::TYPE_INT});
-        _slots.emplace_back(1, "c1", TypeDescriptor{LogicalType::TYPE_INT});
-        _slots.emplace_back(2, "__op", TypeDescriptor{LogicalType::TYPE_INT});
+        _slots.emplace_back(0, "c0", TYPE_INT_DESC);
+        _slots.emplace_back(1, "c1", TYPE_INT_DESC);
+        _slots.emplace_back(2, "__op", TYPE_INT_DESC);
         _slot_pointers.emplace_back(&_slots[0]);
         _slot_pointers.emplace_back(&_slots[1]);
         _slot_pointers.emplace_back(&_slots[2]);
@@ -123,7 +132,7 @@ public:
 
     void TearDown() override {
         // check primary index cache's ref
-        EXPECT_TRUE(_update_mgr->TEST_check_primary_index_cache_ref(_tablet_metadata->id(), 1));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(_tablet_metadata->id(), 1));
         (void)fs::remove_all(kTestGroupPath);
         config::enable_transparent_data_encryption = false;
     }
@@ -257,8 +266,7 @@ public:
 
     std::string encoded_primary_key(int32_t key) {
         auto chunk = std::make_unique<Chunk>();
-        auto column = ColumnHelper::create_column(TypeDescriptor(TYPE_INT), false);
-        column->append_datum(Datum(key));
+        auto column = ColumnTestHelper::build_column<int32_t>({key});
         chunk->append_column(std::move(column), 0);
 
         std::vector<ColumnId> pk_columns = {0};
@@ -289,16 +297,14 @@ public:
 
         Tablet tablet(_tablet_mgr.get(), metadata->id());
         MetaFileBuilder builder(tablet, metadata);
-        _update_mgr->lock_shard_pk_index_shard(metadata->id());
         std::unique_ptr<std::lock_guard<std::shared_timed_mutex>> write_guard;
-        ASSIGN_OR_ABORT(auto* entry, _update_mgr->prepare_primary_index(metadata, &builder, 2, 2, write_guard));
+        ASSIGN_OR_ABORT(auto* entry, _primary_key_mgr->prepare_primary_index(metadata, &builder, 2, 2, write_guard));
         CHECK_EQ(2, entry->get_ref());
         CHECK_OK(entry->value().sync_flush_all_memtables(10'000'000));
         CHECK_OK(entry->value().commit(&builder));
         write_guard.reset();
-        _update_mgr->release_primary_index_cache(entry);
-        _update_mgr->unlock_shard_pk_index_shard(metadata->id());
-        CHECK(_update_mgr->TEST_check_primary_index_cache_ref(metadata->id(), 1));
+        _primary_key_mgr->release_primary_index_cache(entry);
+        CHECK(_primary_key_mgr->TEST_check_primary_index_cache_ref(metadata->id(), 1));
         CHECK_GT(metadata->sstable_meta().sstables_size(), 0);
         CHECK_OK(_tablet_mgr->put_tablet_metadata(*metadata));
 
@@ -366,10 +372,9 @@ public:
         Tablet tablet(_tablet_mgr.get(), metadata->id());
         auto mutable_metadata = std::make_shared<TabletMetadata>(*metadata);
         MetaFileBuilder builder(tablet, mutable_metadata);
-        _update_mgr->lock_shard_pk_index_shard(metadata->id());
         std::unique_ptr<std::lock_guard<std::shared_timed_mutex>> write_guard;
         ASSIGN_OR_ABORT(auto* entry,
-                        _update_mgr->prepare_primary_index(metadata, &builder, version, version, write_guard));
+                        _primary_key_mgr->prepare_primary_index(metadata, &builder, version, version, write_guard));
         EXPECT_EQ(2, entry->get_ref());
         auto keys = Int32Column::create();
         keys->append(key);
@@ -378,14 +383,24 @@ public:
         EXPECT_EQ(1, values.size());
         const IndexValue result(values.empty() ? NullIndexValue : values[0]);
         write_guard.reset();
-        _update_mgr->release_primary_index_cache(entry);
-        _update_mgr->unlock_shard_pk_index_shard(metadata->id());
-        EXPECT_TRUE(_update_mgr->TEST_check_primary_index_cache_ref(metadata->id(), 1));
+        _primary_key_mgr->release_primary_index_cache(entry);
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(metadata->id(), 1));
         return result;
     }
 
+    // Put |num| unused indexes of |entry_size| bytes each into the primary index cache, keyed after the tablet
+    // under test, oldest first.
+    void fill_index_cache(int num, size_t entry_size) {
+        auto& index_cache = _primary_key_mgr->index_cache();
+        for (int i = 0; i < num; i++) {
+            auto* entry = index_cache.get_or_create(_tablet_metadata->id() + 1 + i);
+            index_cache.update_object_size(entry, entry_size);
+            index_cache.release(entry);
+        }
+    }
+
     IndexValue cached_point_get(int64_t tablet_id, int32_t key) {
-        auto* entry = _update_mgr->index_cache().get(tablet_id);
+        auto* entry = _primary_key_mgr->index_cache().get(tablet_id);
         CHECK(entry != nullptr);
         CHECK_EQ(2, entry->get_ref());
         auto guard = entry->value().fetch_guard();
@@ -396,8 +411,8 @@ public:
         CHECK_EQ(1, values.size());
         const IndexValue result(values[0]);
         guard.reset();
-        _update_mgr->release_primary_index_cache(entry);
-        CHECK(_update_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
+        _primary_key_mgr->release_primary_index_cache(entry);
+        CHECK(_primary_key_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
         return result;
     }
 
@@ -522,8 +537,8 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_read_success) {
 
     ASSERT_OK(publish_single_version(_tablet_metadata->id(), 2, txn_id).status());
     // update memory usage, should large than zero
-    EXPECT_TRUE(_update_mgr->mem_tracker()->consumption() > 0);
-    EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(_tablet_metadata->id(), txn_id));
+    EXPECT_TRUE(_primary_key_mgr->mem_tracker()->consumption() > 0);
+    EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(_tablet_metadata->id(), txn_id));
 
     // read at version 2
     ASSIGN_OR_ABORT(auto metadata_v2, _tablet_mgr->get_tablet_metadata(_tablet_metadata->id(), 2));
@@ -540,7 +555,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_read_success) {
         EXPECT_EQ(k0[i], read_chunk_ptr->get(i)[0].get_int32());
         EXPECT_EQ(v0[i], read_chunk_ptr->get(i)[1].get_int32());
     }
-    EXPECT_TRUE(_update_mgr->update_state_mem_tracker()->consumption() == 0);
+    EXPECT_TRUE(_primary_key_mgr->update_state_mem_tracker()->consumption() == 0);
 }
 
 // A separate-sort-key spill load leaves duplicate-primary-key loser rows physically in a segment (the
@@ -665,22 +680,22 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_multitime_check_result) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
     // update memory usage, should large than zero
-    EXPECT_TRUE(_update_mgr->mem_tracker()->consumption() > 0);
+    EXPECT_TRUE(_primary_key_mgr->mem_tracker()->consumption() > 0);
     ASSERT_EQ(kChunkSize, read_rows(tablet_id, version));
     _tablet_mgr->prune_metacache();
     // fill delvec cache again
     ASSERT_EQ(kChunkSize, read_rows(tablet_id, version));
-    EXPECT_TRUE(_tablet_mgr->metacache()->memory_usage() > 0);
+    EXPECT_TRUE(_tablet_mgr->metacache()->segment_metadata_memory_usage() > 0);
     ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
     EXPECT_EQ(new_tablet_metadata->rowsets_size(), 3);
     EXPECT_EQ(new_tablet_metadata->rowsets(0).num_dels(), kChunkSize);
     EXPECT_EQ(new_tablet_metadata->rowsets(1).num_dels(), kChunkSize);
     EXPECT_EQ(new_tablet_metadata->rowsets(2).num_dels(), 0);
-    EXPECT_TRUE(_update_mgr->update_state_mem_tracker()->consumption() == 0);
+    EXPECT_TRUE(_primary_key_mgr->update_state_mem_tracker()->consumption() == 0);
 }
 
 TEST_P(LakePrimaryKeyPublishTest, test_write_fail_retry) {
@@ -713,7 +728,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_fail_retry) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
     // write failed
@@ -743,7 +758,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_fail_retry) {
         delta_writer->close();
         // Publish version
         ASSERT_ERROR(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
     }
     // write success
     for (int i = 3; i < 5; i++) {
@@ -763,7 +778,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_fail_retry) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
     ASSERT_EQ(kChunkSize * 5, read_rows(tablet_id, version));
@@ -803,14 +818,14 @@ TEST_P(LakePrimaryKeyPublishTest, test_publish_multi_segments) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
     // update memory usage, should large than zero
-    EXPECT_TRUE(_update_mgr->mem_tracker()->consumption() > 0);
+    EXPECT_TRUE(_primary_key_mgr->mem_tracker()->consumption() > 0);
     config::write_buffer_size = old_size;
     ASSERT_EQ(kChunkSize * 3, read_rows(tablet_id, version));
-    EXPECT_TRUE(_update_mgr->update_state_mem_tracker()->consumption() == 0);
+    EXPECT_TRUE(_primary_key_mgr->update_state_mem_tracker()->consumption() == 0);
 }
 
 // Within a single transaction, a key may be deleted and then re-upserted across different memtable
@@ -1086,6 +1101,90 @@ TEST_P(LakePrimaryKeyPublishTest, test_del_file_crc32c_persisted) {
         }
     }
     EXPECT_EQ(written_crc32c, persisted_crc32c);
+}
+
+// A DELETE statement writes only the key columns, so its del files stay far below
+// pk_index_eager_build_threshold_bytes however many rows they hold. pk_index_del_sst_min_rows must then build the
+// tombstone sstable on its own, for exactly the del files holding at least that many rows; with the trigger off,
+// or for a smaller del file, the delete keeps the memtable erase path. A cloud-native index ingests the sstable
+// through bulk_erase; any other index applies the delete through the memtable and hands the sstable to vacuum
+// (this fixture runs only cloud-native indexes; MetaFileTest.test_apply_opwrite_records_tombstone_sstable_orphan
+// covers the vacuum hand-off). Every path has to remove exactly the deleted keys.
+TEST_P(LakePrimaryKeyPublishTest, test_del_sst_min_rows_builds_tombstone_sstable) {
+    ConfigResetGuard<int64_t> g_eager_threshold(&config::pk_index_eager_build_threshold_bytes, 1024L * 1024 * 1024);
+    const bool cloud_native_index = GetParam().enable_persistent_index &&
+                                    GetParam().persistent_index_type == PersistentIndexTypePB::CLOUD_NATIVE;
+    const int n = kChunkSize;
+    auto tablet_id = _tablet_metadata->id();
+    std::vector<uint32_t> indexes(n);
+    for (uint32_t i = 0; i < static_cast<uint32_t>(n); i++) {
+        indexes[i] = i;
+    }
+    auto write_one_txn = [&](const ChunkPtr& chunk) {
+        int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_slot_descriptors(&_slot_pointers)
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        CHECK_OK(delta_writer->open());
+        CHECK_OK(delta_writer->write(*chunk, indexes.data(), indexes.size()));
+        CHECK_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        return txn_id;
+    };
+
+    int64_t version = 1;
+    // 1 lets every non-empty del file qualify, however the writer splits the deletes; n and n + 1 sit on either side
+    // of a del file that holds all n deletes; 0 turns the trigger off.
+    for (const int64_t min_rows : {int64_t{1}, int64_t{n}, int64_t{n + 1}, int64_t{0}}) {
+        ConfigResetGuard<int64_t> g_min_rows(&config::pk_index_del_sst_min_rows, min_rows);
+        ASSERT_OK(
+                publish_single_version(tablet_id, version + 1, write_one_txn(make_op_chunk(n, 0, true, _slot_cid_map)))
+                        .status());
+        version++;
+        ASSERT_EQ(n, read_rows(tablet_id, version));
+
+        auto delete_txn = write_one_txn(make_op_chunk(n, 0, /*upsert=*/false, _slot_cid_map));
+        ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, delete_txn));
+        const auto& op_write = txn_log->op_write();
+        ASSERT_GE(op_write.dels_meta_size(), 1);
+        ASSERT_EQ(op_write.dels_meta_size(), op_write.del_ssts_size());
+        ASSERT_EQ(op_write.dels_meta_size(), op_write.del_num_rows_size());
+        for (int i = 0; i < op_write.del_ssts_size(); i++) {
+            // The byte threshold is out of reach, so the row trigger alone decides.
+            const bool expect_sst = min_rows > 0 && op_write.del_num_rows(i) >= min_rows;
+            EXPECT_EQ(expect_sst, !op_write.del_ssts(i).name().empty())
+                    << "min_rows=" << min_rows << " i=" << i << " rows=" << op_write.del_num_rows(i);
+        }
+
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, delete_txn).status());
+        version++;
+        ASSERT_EQ(0, read_rows(tablet_id, version)) << "min_rows=" << min_rows;
+
+        // Every tombstone sstable joined the index (cloud-native) or went to vacuum (any other index); none is left
+        // unreferenced, and none takes the other route.
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        std::set<std::string> ingested;
+        for (const auto& sstable : metadata->sstable_meta().sstables()) {
+            ingested.insert(sstable.filename());
+        }
+        std::set<std::string> orphaned;
+        for (const auto& file : metadata->orphan_files()) {
+            orphaned.insert(file.name());
+        }
+        for (const auto& del_sst : op_write.del_ssts()) {
+            if (!del_sst.name().empty()) {
+                EXPECT_EQ(cloud_native_index, ingested.count(del_sst.name()) > 0) << del_sst.name();
+                EXPECT_EQ(!cloud_native_index, orphaned.count(del_sst.name()) > 0) << del_sst.name();
+            }
+        }
+    }
 }
 
 // A corrupted del file must fail publish rather than erase the wrong primary keys. (The skip rules --
@@ -1859,7 +1958,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_publish_multi_times) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
         txns.push_back(txn_id);
     }
@@ -1876,7 +1975,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_publish_multi_times) {
     EXPECT_EQ(new_tablet_metadata->rowsets(0).num_dels(), kChunkSize);
     EXPECT_EQ(new_tablet_metadata->rowsets(1).num_dels(), kChunkSize);
     EXPECT_EQ(new_tablet_metadata->rowsets(2).num_dels(), 0);
-    EXPECT_TRUE(_update_mgr->update_state_mem_tracker()->consumption() == 0);
+    EXPECT_TRUE(_primary_key_mgr->update_state_mem_tracker()->consumption() == 0);
 }
 
 TEST_P(LakePrimaryKeyPublishTest, test_publish_with_oom) {
@@ -1884,9 +1983,9 @@ TEST_P(LakePrimaryKeyPublishTest, test_publish_with_oom) {
     auto txns = std::vector<int64_t>();
     auto version = 1;
     auto tablet_id = _tablet_metadata->id();
-    const int64_t old_limit = _update_mgr->mem_tracker()->limit();
-    _update_mgr->mem_tracker()->set_limit(1);
-    ASSERT_TRUE(_update_mgr->mem_tracker()->any_limit_exceeded_precheck(2));
+    const int64_t old_limit = _primary_key_mgr->mem_tracker()->limit();
+    _primary_key_mgr->mem_tracker()->set_limit(1);
+    ASSERT_TRUE(_primary_key_mgr->mem_tracker()->any_limit_exceeded_precheck(2));
     for (int i = 0; i < 3; i++) {
         int64_t txn_id = next_id();
         ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
@@ -1904,9 +2003,170 @@ TEST_P(LakePrimaryKeyPublishTest, test_publish_with_oom) {
         delta_writer->close();
         // Publish version fail because of oom
         ASSERT_ERROR(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
     }
-    _update_mgr->mem_tracker()->set_limit(old_limit);
+    _primary_key_mgr->mem_tracker()->set_limit(old_limit);
+}
+
+TEST_P(LakePrimaryKeyPublishTest, test_evict_cache_to_percent) {
+    constexpr size_t kEntrySize = 100 * 1024;
+    auto& index_cache = _primary_key_mgr->index_cache();
+    index_cache.set_capacity(10 * kEntrySize);
+    fill_index_cache(10, kEntrySize);
+    ASSERT_EQ(10 * kEntrySize, index_cache.size());
+
+    // At or below the target there is nothing to evict.
+    _primary_key_mgr->evict_cache(100);
+    EXPECT_EQ(10 * kEntrySize, index_cache.size());
+
+    // The least recently used indexes go first.
+    _primary_key_mgr->evict_cache(85);
+    EXPECT_EQ(8 * kEntrySize, index_cache.size());
+    EXPECT_EQ(nullptr, index_cache.get(_tablet_metadata->id() + 1));
+    EXPECT_EQ(nullptr, index_cache.get(_tablet_metadata->id() + 2));
+
+    _primary_key_mgr->evict_cache(50);
+    EXPECT_EQ(5 * kEntrySize, index_cache.size());
+
+    // An index in use stays, even when that leaves the cache above the target.
+    auto* pinned = index_cache.get(_tablet_metadata->id() + 10);
+    ASSERT_NE(nullptr, pinned);
+    _primary_key_mgr->evict_cache(0);
+    EXPECT_EQ(kEntrySize, index_cache.size());
+    index_cache.release(pinned);
+    _primary_key_mgr->evict_cache(0);
+    EXPECT_EQ(0, index_cache.size());
+}
+
+// A publish that fails on the update memory limit shrinks the primary index cache to
+// primary_key_index_memory_middle_percent of its capacity, so that the retry has room. A publish that fails
+// for any other reason leaves the cache alone.
+TEST_P(LakePrimaryKeyPublishTest, test_publish_mem_limit_exceeded_evicts_index_cache) {
+    constexpr size_t kEntrySize = 100 * 1024;
+    auto& index_cache = _primary_key_mgr->index_cache();
+    index_cache.set_capacity(20 * kEntrySize);
+    ASSERT_EQ(50, config::primary_key_index_memory_middle_percent);
+    const size_t middle_size = 10 * kEntrySize;
+
+    auto [chunk0, indexes] = gen_data_and_index(kChunkSize, 0, true, true);
+    auto tablet_id = _tablet_metadata->id();
+    int64_t txn_id = next_id();
+    ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                               .set_tablet_manager(_tablet_mgr.get())
+                                               .set_tablet_id(tablet_id)
+                                               .set_txn_id(txn_id)
+                                               .set_partition_id(_partition_id)
+                                               .set_mem_tracker(_mem_tracker.get())
+                                               .set_schema_id(_tablet_schema->id())
+                                               .set_profile(&_dummy_runtime_profile)
+                                               .build());
+    ASSERT_OK(delta_writer->open());
+    ASSERT_OK(delta_writer->write(*chunk0, indexes.data(), indexes.size()));
+    ASSERT_OK(delta_writer->finish_with_txnlog());
+    delta_writer->close();
+
+    // Call publish_version itself: publish_single_version turns every error into InternalError.
+    auto publish = [&]() {
+        auto txns = std::vector<TxnInfoPB>{TEST_txn_info(txn_id, time(nullptr))};
+        return publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), 1, 2, txns, false).status();
+    };
+    // Publish with the primary index load failing with |error|.
+    auto publish_with_index_load_error = [&](const Status& error) {
+        SyncPoint::GetInstance()->SetCallBack("lake_index_load.1", [&](void* arg) { *(Status*)arg = error; });
+        SyncPoint::GetInstance()->EnableProcessing();
+        DeferOp defer([]() {
+            SyncPoint::GetInstance()->ClearCallBack("lake_index_load.1");
+            SyncPoint::GetInstance()->DisableProcessing();
+        });
+        return publish();
+    };
+
+    fill_index_cache(16, kEntrySize);
+    ASSERT_EQ(16 * kEntrySize, index_cache.size());
+
+    {
+        auto st = publish_with_index_load_error(Status::InternalError("ut_test"));
+        ASSERT_FALSE(st.ok());
+        ASSERT_FALSE(st.is_mem_limit_exceeded()) << st;
+    }
+    EXPECT_EQ(16 * kEntrySize, index_cache.size());
+
+    // The publish runs past the update memory limit.
+    {
+        const int64_t old_limit = _primary_key_mgr->mem_tracker()->limit();
+        _primary_key_mgr->mem_tracker()->set_limit(1);
+        auto st = publish();
+        _primary_key_mgr->mem_tracker()->set_limit(old_limit);
+        ASSERT_TRUE(st.is_mem_limit_exceeded()) << st;
+    }
+    EXPECT_EQ(middle_size, index_cache.size());
+
+    // Loading the primary index runs out of memory.
+    fill_index_cache(16, kEntrySize);
+    ASSERT_EQ(16 * kEntrySize, index_cache.size());
+    {
+        auto st = publish_with_index_load_error(Status::MemoryLimitExceeded("ut_test"));
+        ASSERT_TRUE(st.is_mem_limit_exceeded()) << st;
+    }
+    EXPECT_EQ(middle_size, index_cache.size());
+
+    ASSERT_OK(publish_single_version(tablet_id, 2, txn_id).status());
+    ASSERT_EQ(kChunkSize, read_rows(tablet_id, 2));
+}
+
+// A publish that succeeds trims the primary index cache back to primary_key_index_memory_urgent_percent right
+// away, instead of leaving it above that level until the background evict thread runs. Like that thread, it
+// does nothing while enable_auto_evict_update_cache is off.
+TEST_P(LakePrimaryKeyPublishTest, test_publish_trims_index_cache_to_urgent_percent) {
+    constexpr size_t kEntrySize = 100 * 1024;
+    auto& index_cache = _primary_key_mgr->index_cache();
+    index_cache.set_capacity(20 * kEntrySize);
+    const int32_t old_urgent = config::primary_key_index_memory_urgent_percent;
+    const bool old_auto_evict = config::enable_auto_evict_update_cache;
+    config::primary_key_index_memory_urgent_percent = 50;
+    DeferOp restore([&]() {
+        config::primary_key_index_memory_urgent_percent = old_urgent;
+        config::enable_auto_evict_update_cache = old_auto_evict;
+    });
+
+    auto tablet_id = _tablet_metadata->id();
+    auto write_txn = [&](int shift) {
+        auto [chunk, indexes] = gen_data_and_index(kChunkSize, shift, true, true);
+        int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        CHECK_OK(delta_writer->open());
+        CHECK_OK(delta_writer->write(*chunk, indexes.data(), indexes.size()));
+        CHECK_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        return txn_id;
+    };
+    const int64_t txn1 = write_txn(0);
+    const int64_t txn2 = write_txn(1);
+
+    fill_index_cache(16, kEntrySize);
+    ASSERT_EQ(16 * kEntrySize, index_cache.size());
+
+    config::enable_auto_evict_update_cache = false;
+    ASSERT_OK(publish_single_version(tablet_id, 2, txn1).status());
+    EXPECT_GE(index_cache.size(), 16 * kEntrySize);
+
+    config::enable_auto_evict_update_cache = true;
+    ASSERT_OK(publish_single_version(tablet_id, 3, txn2).status());
+    EXPECT_LE(index_cache.size(), 10 * kEntrySize);
+    // The least recently used indexes go first; the one this publish just used stays.
+    EXPECT_EQ(nullptr, index_cache.get(_tablet_metadata->id() + 1));
+    auto* entry = index_cache.get(tablet_id);
+    ASSERT_NE(nullptr, entry);
+    index_cache.release(entry);
+    ASSERT_EQ(2 * kChunkSize, read_rows(tablet_id, 3));
 }
 
 TEST_P(LakePrimaryKeyPublishTest, test_publish_concurrent) {
@@ -1996,7 +2256,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_resolve_conflict) {
     // publish in order
     for (int64_t txn_id : txn_ids) {
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
     // check result
@@ -2009,7 +2269,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_resolve_conflict) {
     EXPECT_EQ(new_tablet_metadata->rowsets(3).num_dels(), kChunkSize);
     EXPECT_EQ(new_tablet_metadata->rowsets(4).num_dels(), kChunkSize);
     EXPECT_EQ(new_tablet_metadata->rowsets(5).num_dels(), 0);
-    EXPECT_TRUE(_update_mgr->update_state_mem_tracker()->consumption() == 0);
+    EXPECT_TRUE(_primary_key_mgr->update_state_mem_tracker()->consumption() == 0);
 }
 
 TEST_P(LakePrimaryKeyPublishTest, test_write_read_success_multiple_tablet) {
@@ -2045,7 +2305,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_read_success_multiple_tablet) {
             w->close();
             // Publish version
             ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-            EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+            EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         }
         version++;
     }
@@ -2081,7 +2341,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_largedata) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
     ASSERT_EQ(kChunkSize * N, read_rows(tablet_id, version));
@@ -2126,9 +2386,9 @@ TEST_P(LakePrimaryKeyPublishTest, test_recover) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
-        EXPECT_TRUE(_update_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
-        EXPECT_TRUE(_update_mgr->try_remove_primary_index_cache(tablet_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
+        EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
         version++;
     }
     SyncPoint::GetInstance()->ClearCallBack(sync_point);
@@ -2176,9 +2436,9 @@ TEST_P(LakePrimaryKeyPublishTest, test_recover_with_multi_reason) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
-        EXPECT_TRUE(_update_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
-        EXPECT_TRUE(_update_mgr->try_remove_primary_index_cache(tablet_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
+        EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
         version++;
         SyncPoint::GetInstance()->ClearCallBack(sync_point);
         SyncPoint::GetInstance()->DisableProcessing();
@@ -2232,9 +2492,9 @@ TEST_P(LakePrimaryKeyPublishTest, test_recover_with_dels) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
-        EXPECT_TRUE(_update_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
-        EXPECT_TRUE(_update_mgr->try_remove_primary_index_cache(tablet_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
+        EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
         version++;
     }
     SyncPoint::GetInstance()->ClearCallBack(sync_point);
@@ -2300,9 +2560,9 @@ TEST_P(LakePrimaryKeyPublishTest, test_recover_with_dels2) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
-        EXPECT_TRUE(_update_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
-        EXPECT_TRUE(_update_mgr->try_remove_primary_index_cache(tablet_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
+        EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
         version++;
     }
     SyncPoint::GetInstance()->ClearCallBack(sync_point);
@@ -2315,6 +2575,123 @@ TEST_P(LakePrimaryKeyPublishTest, test_recover_with_dels2) {
     }
     ASSERT_EQ(0, read_rows(tablet_id, version));
     config::enable_primary_key_recover = false;
+}
+
+// Recover rebuilds the delvecs through a temporary in-memory primary index. The fixture's key is a single INT
+// column, which V1 keeps as a native integer column but V2 encodes into a binary string, so that index must be
+// built for the tablet's encoding. Every publish below fails its index load once and recovers, which replays the
+// earlier rowsets: their segments as upserts and their del files as deletes.
+TEST_P(LakePrimaryKeyPublishTest, test_recover_with_dels_v2_encoding) {
+    ConfigResetGuard<bool> recover_guard(&config::enable_primary_key_recover, true);
+    _tablet_metadata->mutable_schema()->set_primary_key_encoding_type(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2);
+    CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+    _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+
+    auto [chunk0, indexes] = gen_data_and_index(kChunkSize, 0, true, true);
+    auto [chunk1, indexes1] = gen_data_and_index(kChunkSize, 0, true, false);
+    auto version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    std::string sync_point = "lake_index_load.1";
+    bool ingest_failure = true;
+    SyncPoint::GetInstance()->SetCallBack(sync_point, [&](void* arg) {
+        if (ingest_failure) {
+            *(Status*)arg = Status::AlreadyExist("ut_test");
+            ingest_failure = false;
+        } else {
+            ingest_failure = true;
+        }
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_sync_point([&]() {
+        SyncPoint::GetInstance()->ClearCallBack(sync_point);
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    for (int i = 0; i < 6; i++) {
+        int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_slot_descriptors(&_slot_pointers)
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        if (i % 2 == 0) {
+            // upsert
+            ASSERT_OK(delta_writer->write(*chunk0, indexes.data(), indexes.size()));
+        } else {
+            // delete
+            ASSERT_OK(delta_writer->write(*chunk1, indexes1.data(), indexes1.size()));
+        }
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
+        EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
+        version++;
+    }
+    ASSERT_EQ(0, read_rows(tablet_id, version));
+    ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    EXPECT_EQ(PrimaryKeyEncodingTypePB::PK_ENCODING_TYPE_V2, new_tablet_metadata->schema().primary_key_encoding_type());
+    EXPECT_EQ(new_tablet_metadata->rowsets_size(), 6);
+    for (int i = 0; i < 6; i++) {
+        EXPECT_EQ(new_tablet_metadata->rowsets(i).del_files_size(), i % 2);
+    }
+}
+
+// A publish that asks for recovery has already written to the cached index: the delete vector check fails
+// after the upsert of kKey. Recovery cannot remove the index from the cache while another holder still
+// references the entry, so it fails. Neither that holder nor the retry may then see the failed attempt's upsert.
+// On top of it, kKey already points at the row this same publish writes, so the retry would delete that row and
+// keep the old one.
+TEST_P(LakePrimaryKeyPublishTest, test_retry_reloads_index_when_recover_cannot_remove_it) {
+    constexpr int32_t kKey = 5;
+    constexpr int32_t kOldValue = 50;
+    constexpr int32_t kNewValue = 500;
+    ConfigResetGuard<bool> recover_guard(&config::enable_primary_key_recover, true);
+    const auto tablet_id = _tablet_metadata->id();
+    ASSERT_OK(publish_single_version(tablet_id, 2, write_single_upsert_txn(tablet_id, kKey, kOldValue)).status());
+    const int64_t txn_id = write_single_upsert_txn(tablet_id, kKey, kNewValue);
+
+    bool injected = false;
+    SyncPoint::GetInstance()->SetCallBack("delvec_inconsistent", [&](void* arg) {
+        if (!injected) {
+            *(Status*)arg = Status::InternalError("ut_test");
+            injected = true;
+        }
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_sync_point([]() {
+        SyncPoint::GetInstance()->ClearCallBack("delvec_inconsistent");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    {
+        auto* other_holder = _primary_key_mgr->index_cache().get(tablet_id);
+        ASSERT_NE(nullptr, other_holder);
+        DeferOp release_other_holder([&]() { _primary_key_mgr->release_primary_index_cache(other_holder); });
+        ASSERT_FALSE(publish_single_version(tablet_id, 3, txn_id).ok());
+        ASSERT_TRUE(injected);
+        // What a reader that probes the index before the retry checks, e.g. the auto-increment probe of a load.
+        EXPECT_FALSE(other_holder->value().is_load(2));
+        // Nor may the cache keep charging for the memory the unload freed.
+        EXPECT_EQ(other_holder->value().memory_usage(), other_holder->size());
+    }
+
+    ASSERT_OK(publish_single_version(tablet_id, 3, txn_id).status());
+    ASSIGN_OR_ABORT(auto published, _tablet_mgr->get_tablet_metadata(tablet_id, 3));
+    ASSERT_EQ(2, published->rowsets_size());
+    const IndexValue new_row(uint64_t{published->rowsets(1).id()} << 32);
+    auto visible = visible_oracle(tablet_id, 3, kKey);
+    EXPECT_EQ(1, visible.row_count);
+    EXPECT_EQ(std::optional<int32_t>(kNewValue), visible.target_value);
+    EXPECT_EQ(new_row, cached_point_get(tablet_id, kKey));
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+    EXPECT_EQ(new_row, prepare_and_point_get(published, 3, kKey));
 }
 
 TEST_P(LakePrimaryKeyPublishTest, test_index_load_failure) {
@@ -2352,9 +2729,9 @@ TEST_P(LakePrimaryKeyPublishTest, test_index_load_failure) {
         // Publish version
         ASSERT_FALSE(publish_single_version(tablet_id, version + 1, txn_id).ok());
         ASSERT_TRUE(publish_single_version(tablet_id, version + 1, txn_id).ok());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
-        EXPECT_TRUE(_update_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
-        EXPECT_TRUE(_update_mgr->try_remove_primary_index_cache(tablet_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_primary_index_cache_ref(tablet_id, 1));
+        EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
         version++;
     }
     SyncPoint::GetInstance()->ClearCallBack(sync_point);
@@ -2393,14 +2770,10 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_rebuild_persistent_index) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
-        // clear persistent index path
-        EXPECT_TRUE(_update_mgr->try_remove_primary_index_cache(tablet_id));
-        std::string path = strings::Substitute(
-                "$0/$1/", StorageEngine::instance()->get_persistent_index_store(tablet_id)->get_persistent_index_path(),
-                tablet_id);
-        ASSERT_OK(fs::remove_all(path));
+        // Reload the cloud-native index on the next publish.
+        EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
     }
     ASSERT_EQ(kChunkSize, read_rows(tablet_id, version));
     ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
@@ -2409,6 +2782,84 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_rebuild_persistent_index) {
     EXPECT_EQ(new_tablet_metadata->rowsets(1).num_dels(), kChunkSize);
     EXPECT_EQ(new_tablet_metadata->rowsets(2).num_dels(), 0);
     config::l0_max_mem_usage = l0_max_mem_usage;
+}
+
+// A publish that finds the tablet's index in the cache counts a hit; one that has to build it counts a load. The
+// memory gauges follow the cache entry: they rise by exactly what the entry is charged, follow it through a reshard
+// flush and an unload, and fall back once the entry leaves the cache.
+TEST_P(LakePrimaryKeyPublishTest, test_index_cache_metrics) {
+    auto* metrics = StorageMetrics::instance();
+    auto charged_gauges = [&]() {
+        return metrics->lake_pk_index_cache_memtable_bytes.value() +
+               metrics->lake_pk_index_cache_index_block_bytes.value() +
+               metrics->lake_pk_index_cache_filter_bytes.value();
+    };
+    const int64_t hits_before = metrics->lake_pk_index_cache_hit_total.value();
+    const int64_t loads_before = metrics->lake_pk_index_load_total.value();
+    const int64_t load_us_before = metrics->lake_pk_index_load_duration_us.value();
+    const int64_t charged_before = charged_gauges();
+
+    auto [chunk0, indexes] = gen_data_and_index(kChunkSize, 0, true, true);
+    auto version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    auto write_and_publish = [&, &chunk0 = chunk0, &indexes = indexes]() {
+        int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(*chunk0, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        version++;
+    };
+
+    // The first publish builds the index, the second finds it.
+    ASSERT_NO_FATAL_FAILURE(write_and_publish());
+    EXPECT_EQ(loads_before + 1, metrics->lake_pk_index_load_total.value());
+    EXPECT_EQ(hits_before, metrics->lake_pk_index_cache_hit_total.value());
+    EXPECT_GT(metrics->lake_pk_index_load_duration_us.value(), load_us_before);
+    ASSERT_NO_FATAL_FAILURE(write_and_publish());
+    EXPECT_EQ(loads_before + 1, metrics->lake_pk_index_load_total.value());
+    EXPECT_EQ(hits_before + 1, metrics->lake_pk_index_cache_hit_total.value());
+
+    const int64_t charged = _primary_key_mgr->get_index_memory_size(tablet_id);
+    EXPECT_GT(charged, 0);
+    EXPECT_EQ(charged_before + charged, charged_gauges());
+
+    // A reshard flush moves the memtable into sstables; the entry is recharged at what the index holds now.
+    // Preparing the already loaded index for the flush counts as a hit.
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    ASSERT_OK(_primary_key_mgr->flush_pk_memtable(metadata, version).status());
+    EXPECT_EQ(hits_before + 2, metrics->lake_pk_index_cache_hit_total.value());
+    auto* entry = _primary_key_mgr->index_cache().get(tablet_id);
+    ASSERT_NE(nullptr, entry);
+    const int64_t flushed_usage = entry->value().memory_usage();
+    _primary_key_mgr->index_cache().release(entry);
+    EXPECT_EQ(flushed_usage, _primary_key_mgr->get_index_memory_size(tablet_id));
+    EXPECT_EQ(charged_before + flushed_usage, charged_gauges());
+
+    // Unloading keeps the entry but frees the index, so neither the entry nor the gauges charge for it.
+    _primary_key_mgr->unload_primary_index(tablet_id);
+    EXPECT_EQ(0, _primary_key_mgr->get_index_memory_size(tablet_id));
+    EXPECT_EQ(charged_before, charged_gauges());
+    ASSERT_NO_FATAL_FAILURE(write_and_publish());
+    EXPECT_EQ(loads_before + 2, metrics->lake_pk_index_load_total.value());
+
+    // Evicting the entry takes its bytes back out, and the next publish has to load the index again.
+    EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
+    EXPECT_EQ(0, _primary_key_mgr->get_index_memory_size(tablet_id));
+    EXPECT_EQ(charged_before, charged_gauges());
+    ASSERT_NO_FATAL_FAILURE(write_and_publish());
+    EXPECT_EQ(loads_before + 3, metrics->lake_pk_index_load_total.value());
+    EXPECT_EQ(hits_before + 2, metrics->lake_pk_index_cache_hit_total.value());
 }
 
 TEST_P(LakePrimaryKeyPublishTest, test_batch_publish) {
@@ -2461,7 +2912,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_batch_publish) {
     EXPECT_EQ(new_tablet_metadata->rowsets(1).num_dels(), 0);
     EXPECT_EQ(0, read_rows(tablet_id, new_version));
     _tablet_mgr->prune_metacache();
-    _update_mgr->try_remove_primary_index_cache(tablet_id);
+    _primary_key_mgr->try_remove_primary_index_cache(tablet_id);
 
     // publish again
     ASSERT_OK(batch_publish(tablet_id, base_version, new_version, txn_ids).status());
@@ -2472,6 +2923,162 @@ TEST_P(LakePrimaryKeyPublishTest, test_batch_publish) {
     EXPECT_EQ(new_tablet_metadata->rowsets(1).num_dels(), 0);
     EXPECT_EQ(0, read_rows(tablet_id, new_version));
 }
+
+// A retry whose metadata and primary index were both evicted reads the already written new version instead of
+// re-applying the batch. Without is_retry_publish it re-applies, which reloads the index.
+TEST_P(LakePrimaryKeyPublishTest, test_retry_publish_reads_written_new_version) {
+    auto [chunk0, indexes0] = gen_data_and_index(kChunkSize, 0, true, true);
+    auto [chunk1, indexes1] = gen_data_and_index(kChunkSize, 1, true, true);
+    auto base_version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    std::vector<int64_t> txn_ids;
+    auto write_txn = [&](const Chunk& chunk, const std::vector<uint32_t>& indexes) {
+        auto txn_id = next_id();
+        txn_ids.emplace_back(txn_id);
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_slot_descriptors(&_slot_pointers)
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+    };
+    write_txn(*chunk0, indexes0);
+    write_txn(*chunk1, indexes1);
+
+    auto new_version = base_version + 2;
+    ASSERT_OK(batch_publish(tablet_id, base_version, new_version, txn_ids).status());
+
+    auto evict_caches = [&]() {
+        _tablet_mgr->prune_metacache();
+        _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+        ASSERT_EQ(0, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+    };
+
+    // A retry answers from the written new version: the index stays unloaded.
+    evict_caches();
+    ASSERT_OK(batch_publish(tablet_id, base_version, new_version, txn_ids, /*is_retry_publish=*/true).status());
+    EXPECT_EQ(0, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+
+    // A first attempt does not look: it re-applies the batch and loads the index on the way.
+    evict_caches();
+    ASSERT_OK(batch_publish(tablet_id, base_version, new_version, txn_ids).status());
+    EXPECT_GT(_primary_key_mgr->get_primary_index_data_version(tablet_id), 0);
+
+    // A newer vector index watermark from FE is not covered by the written metadata, so the retry re-applies
+    // to persist it.
+    evict_caches();
+    auto txns = std::vector<TxnInfoPB>();
+    auto commit_time = time(nullptr);
+    for (auto id : txn_ids) {
+        txns.emplace_back(TEST_txn_info(id, commit_time));
+    }
+    constexpr int64_t kBuiltVersion = 7;
+    auto new_metadata_path = _tablet_mgr->tablet_metadata_location(tablet_id, new_version);
+    // If that re-apply fails, the rejected metadata must not be left in the metacache for the next retry to take.
+    {
+        TEST_ENABLE_ERROR_POINT("TabletManager::put_tablet_metadata",
+                                Status::IOError("injected put tablet metadata error"));
+        SyncPoint::GetInstance()->EnableProcessing();
+        DeferOp defer([]() {
+            TEST_DISABLE_ERROR_POINT("TabletManager::put_tablet_metadata");
+            SyncPoint::GetInstance()->DisableProcessing();
+        });
+        ASSERT_ERROR(publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), base_version, new_version, txns,
+                                     /*skip_write_tablet_metadata=*/false, kBuiltVersion,
+                                     InitialMetadataOrder::kPerTabletFirst, /*is_retry_publish=*/true));
+    }
+    EXPECT_EQ(nullptr,
+              _tablet_mgr->metacache()->lookup_tablet_metadata(MetacacheKey::tablet_metadata(new_metadata_path)));
+    evict_caches();
+    ASSIGN_OR_ABORT(auto republished,
+                    publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), base_version, new_version, txns,
+                                    /*skip_write_tablet_metadata=*/false, kBuiltVersion,
+                                    InitialMetadataOrder::kPerTabletFirst, /*is_retry_publish=*/true));
+    EXPECT_EQ(kBuiltVersion, republished->vector_index_built_version());
+
+    EXPECT_EQ(2 * kChunkSize, read_rows(tablet_id, new_version));
+}
+
+#ifdef WITH_STARCACHE
+// Under file bundling a version's metadata is written only inside its bundle, so a tablet that finished in an
+// earlier attempt keeps its result in a partial_meta in the local disk cache. A retry reads it back instead of
+// applying again; with lake_enable_publish_partial_meta off it applies.
+TEST_P(LakePrimaryKeyPublishTest, test_retry_publish_reads_partial_meta) {
+    ScopedLocalDiskCache local_disk_cache(lake::join_path(kTestGroupPath, "partial_meta_cache"));
+    auto [chunk0, indexes0] = gen_data_and_index(kChunkSize, 0, true, true);
+    auto [chunk1, indexes1] = gen_data_and_index(kChunkSize, 1, true, true);
+    auto base_version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    std::vector<int64_t> txn_ids;
+    auto write_txn = [&](const Chunk& chunk, const std::vector<uint32_t>& indexes) {
+        auto txn_id = next_id();
+        txn_ids.emplace_back(txn_id);
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_slot_descriptors(&_slot_pointers)
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+    };
+    write_txn(*chunk0, indexes0);
+    write_txn(*chunk1, indexes1);
+    auto txns = std::vector<TxnInfoPB>();
+    auto commit_time = time(nullptr);
+    for (auto id : txn_ids) {
+        txns.emplace_back(TEST_txn_info(id, commit_time));
+    }
+    auto new_version = base_version + 2;
+    auto publish = [&](bool is_retry_publish) {
+        return publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), base_version, new_version, txns,
+                               /*skip_write_tablet_metadata=*/true, /*fe_built_version=*/0,
+                               InitialMetadataOrder::kPerTabletFirst, is_retry_publish);
+    };
+    auto evict_caches = [&]() {
+        _tablet_mgr->prune_metacache();
+        _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+        ASSERT_EQ(0, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+    };
+
+    ASSIGN_OR_ABORT(auto metadata, publish(/*is_retry_publish=*/false));
+    ASSERT_OK(_tablet_mgr->put_partial_tablet_metadata(metadata));
+
+    auto old_enable = config::lake_enable_publish_partial_meta;
+    DeferOp restore([&]() { config::lake_enable_publish_partial_meta = old_enable; });
+    config::lake_enable_publish_partial_meta = true;
+    evict_caches();
+    // Answered from the partial_meta: the index stays unloaded.
+    ASSIGN_OR_ABORT(auto from_partial, publish(/*is_retry_publish=*/true));
+    EXPECT_EQ(new_version, from_partial->version());
+    EXPECT_EQ(metadata->rowsets_size(), from_partial->rowsets_size());
+    EXPECT_EQ(0, _primary_key_mgr->get_primary_index_data_version(tablet_id));
+
+    // A first attempt never reads it: it applies again and loads the index on the way.
+    evict_caches();
+    ASSERT_OK(publish(/*is_retry_publish=*/false).status());
+    EXPECT_GT(_primary_key_mgr->get_primary_index_data_version(tablet_id), 0);
+
+    config::lake_enable_publish_partial_meta = false;
+    evict_caches();
+    ASSERT_OK(publish(/*is_retry_publish=*/true).status());
+    EXPECT_GT(_primary_key_mgr->get_primary_index_data_version(tablet_id), 0);
+}
+#endif
 
 TEST_P(LakePrimaryKeyPublishTest, test_batch_publish_1) {
     auto [chunk0, indexes0] = gen_data_and_index(kChunkSize, 0, false, true);
@@ -2617,9 +3224,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_transform_batch_to_single) {
 TEST_P(LakePrimaryKeyPublishTest, test_mem_tracker) {
     EXPECT_EQ(10 * 1024 * 1024, _mem_tracker->limit());
     EXPECT_EQ(10 * 1024 * 1024 * config::lake_pk_preload_memory_limit_percent / 100,
-              _update_mgr->compaction_state_mem_tracker()->limit());
-    EXPECT_EQ(10 * 1024 * 1024 * config::lake_pk_preload_memory_limit_percent / 100,
-              _update_mgr->update_state_mem_tracker()->limit());
+              _primary_key_mgr->update_state_mem_tracker()->limit());
 }
 
 TEST_P(LakePrimaryKeyPublishTest, test_write_with_clear_txnlog) {
@@ -2646,7 +3251,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_with_clear_txnlog) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
     ASSERT_EQ(kChunkSize, read_rows(tablet_id, version));
@@ -2702,10 +3307,455 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_with_cloud_native_index_rebuild) {
     config::l0_max_mem_usage = old_val;
     ASSERT_EQ(kChunkSize * 3 * 4, read_rows(tablet_id, version));
     // 2. release persistent index and rebuild index
-    _update_mgr->unload_and_remove_primary_index(tablet_id);
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
     // 3. second time
     do_load_func();
     ASSERT_EQ(kChunkSize * 3 * 4, read_rows(tablet_id, version));
+}
+
+// A publish that finds the primary index cold rebuilds it, and every rebuilt segment reads its delete
+// vector at the publish's base version. The publish has already read that version for itself, so the
+// rebuild takes it from the publish instead of reading it back from storage -- before RB-792 it did so
+// once per rebuilt segment, and on a tablet with tens of thousands of segments every retry of such a
+// publish timed out. With a metacache that keeps nothing, a publish that rebuilds the index reads its
+// base version exactly as often as one whose index is already loaded.
+TEST_P(LakePrimaryKeyPublishTest, test_cold_index_publish_reuses_base_metadata) {
+    if (!GetParam().enable_persistent_index ||
+        GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE) {
+        return;
+    }
+    const int64_t tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    // Upserts keys [shift * n, (shift + 1) * n) and returns the txn id.
+    auto write = [&](int n, int shift) {
+        auto [chunk, indexes] = gen_data_and_index(n, shift, true, true);
+        const int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        CHECK_OK(delta_writer->open());
+        CHECK_OK(delta_writer->write(*chunk, indexes.data(), indexes.size()));
+        CHECK_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        return txn_id;
+    };
+    auto write_and_publish = [&](int n, int shift) {
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, write(n, shift)).status());
+        version++;
+    };
+    write_and_publish(kChunkSize, 0);
+    // Overwrites half of the first load, so the base version carries a delete vector.
+    write_and_publish(kChunkSize / 2, 0);
+    write_and_publish(kChunkSize, 1);
+
+    // A metacache that keeps nothing once it is released, like a shard the base metadata outgrew: every
+    // read of the base version goes to storage.
+    const size_t metacache_capacity = _tablet_mgr->metacache()->tablet_metadata_capacity();
+    _tablet_mgr->metacache()->update_tablet_metadata_capacity(1);
+    DeferOp restore_metacache([&]() { _tablet_mgr->metacache()->update_tablet_metadata_capacity(metacache_capacity); });
+    ASSERT_EQ(1, _tablet_mgr->metacache()->tablet_metadata_capacity());
+    _tablet_mgr->metacache()->prune();
+
+    // While one publish runs, count its reads of the version it publishes on, and its index rebuilds. The
+    // callbacks fire for the whole process, so this relies on nothing else reading this tablet's metadata
+    // or loading a primary index meanwhile, which holds here: the test runs nothing in the background.
+    const std::string warm_base_file = tablet_metadata_filename(tablet_id, version);
+    const std::string cold_base_file = tablet_metadata_filename(tablet_id, version + 1);
+    std::atomic<const std::string*> counted_file = nullptr;
+    std::atomic<int> base_metadata_reads = 0;
+    std::atomic<int> rebuilds = 0;
+    SyncPoint::GetInstance()->SetCallBack("TabletManager::load_tablet_metadata:path", [&](void* arg) {
+        const std::string* file = counted_file.load();
+        if (file != nullptr && std::string_view(*static_cast<std::string*>(arg)).ends_with(*file)) {
+            ++base_metadata_reads;
+        }
+    });
+    auto count_rebuild = [&](void*) {
+        if (counted_file.load() != nullptr) {
+            ++rebuilds;
+        }
+    };
+    SyncPoint::GetInstance()->SetCallBack("LakePersistentIndex::load_from_lake_tablet:parallel", count_rebuild);
+    SyncPoint::GetInstance()->SetCallBack("LakePersistentIndex::load_from_lake_tablet:serial", count_rebuild);
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_callbacks([]() {
+        SyncPoint::GetInstance()->ClearCallBack("TabletManager::load_tablet_metadata:path");
+        SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:parallel");
+        SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:serial");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    auto publish_counting = [&](const std::string* base_file, int64_t txn_id) {
+        base_metadata_reads = 0;
+        rebuilds = 0;
+        counted_file = base_file;
+        auto metadata_or = publish_single_version(tablet_id, version + 1, txn_id);
+        counted_file = nullptr;
+        version++;
+        return metadata_or;
+    };
+
+    // The index is loaded: the publish reads its base version for itself only.
+    ASSIGN_OR_ABORT(auto warm_published, publish_counting(&warm_base_file, write(kChunkSize, 2)));
+    EXPECT_EQ(0, rebuilds.load());
+    const int warm_reads = base_metadata_reads.load();
+    ASSERT_GE(warm_reads, 1) << "the publish should have read its base version from storage";
+    // Nothing is in the index's sstables yet, so a rebuild covers all four rowsets, and one of them has
+    // rows deleted.
+    ASSERT_EQ(0, warm_published->sstable_meta().sstables_size());
+    ASSERT_EQ(4, warm_published->rowsets_size());
+    ASSERT_GT(warm_published->delvec_meta().delvecs_size(), 0);
+
+    // Evict the index: the next publish rebuilds it, reading every rebuilt segment's delete vector at its
+    // base version.
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+    ASSERT_OK(publish_counting(&cold_base_file, write(kChunkSize, 3)).status());
+    EXPECT_EQ(1, rebuilds.load());
+    // Nothing beyond the publish's own reads. Before the rebuild took the publish's copy it read the
+    // base version once more, and before RB-792 once more for each rebuilt segment.
+    EXPECT_EQ(warm_reads, base_metadata_reads.load());
+
+    // Keys [0, 4 * kChunkSize), each once.
+    ASSERT_EQ(kChunkSize * 4, read_rows(tablet_id, version));
+}
+
+// RB-2077. A publish that finds the primary index cold rebuilds the rows no sstable in the metadata covers, and
+// the rebuild flushes the memtable once it is full. Those flushes run asynchronously, and their sstables used to
+// reach the metadata only when a later flush merged them: on a tablet written a few rows at a time no later
+// flush came, the index left the cache, and every following publish rebuilt -- and flushed -- the same rows
+// again. The publish that rebuilt the index now waits for those flushes, so a reload after it rebuilds nothing.
+TEST_P(LakePrimaryKeyPublishTest, test_cold_index_publish_persists_rebuild_flush) {
+    if (!GetParam().enable_persistent_index ||
+        GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE) {
+        return;
+    }
+    const int64_t tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    // Upserts keys [shift * n, (shift + 1) * n) and publishes them; |rebuilt_rows|, when given, gets the rows the
+    // publish rebuilt its primary index from.
+    auto write_and_publish = [&](int n, int shift, int64_t* rebuilt_rows = nullptr) -> TabletMetadataPtr {
+        auto [chunk, indexes] = gen_data_and_index(n, shift, true, true);
+        const int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        CHECK_OK(delta_writer->open());
+        CHECK_OK(delta_writer->write(*chunk, indexes.data(), indexes.size()));
+        CHECK_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        scoped_refptr<Trace> trace(new Trace);
+        TabletMetadataPtr metadata;
+        {
+            ADOPT_TRACE(trace.get());
+            ASSIGN_OR_ABORT(metadata, publish_single_version(tablet_id, version + 1, txn_id));
+        }
+        version++;
+        if (rebuilt_rows != nullptr) {
+            *rebuilt_rows = 0;
+            for (const auto& [name, value] : trace->metrics()->Get()) {
+                if (std::string_view(name) == "rebuild_index_num_rows") {
+                    *rebuilt_rows = value;
+                }
+            }
+        }
+        return metadata;
+    };
+    const int64_t old_l0_max_mem_usage = config::l0_max_mem_usage;
+    const int32_t old_files_threshold = config::cloud_native_pk_index_rebuild_files_threshold;
+    DeferOp restore_config([&]() {
+        config::l0_max_mem_usage = old_l0_max_mem_usage;
+        config::cloud_native_pk_index_rebuild_files_threshold = old_files_threshold;
+    });
+
+    // 1. A first load whose commit flushes everything: the metadata gets its first sstables.
+    config::cloud_native_pk_index_rebuild_files_threshold = 1;
+    auto metadata = write_and_publish(kChunkSize, 0);
+    ASSERT_GT(metadata->sstable_meta().sstables_size(), 0);
+    config::cloud_native_pk_index_rebuild_files_threshold = old_files_threshold;
+    // 2. Loads that stay in the memtable, so a reload has to rebuild them.
+    write_and_publish(kChunkSize, 1);
+    metadata = write_and_publish(kChunkSize, 2);
+    const int sstables_before = metadata->sstable_meta().sstables_size();
+
+    // 3. Evict the index. The next publish rebuilds those rows, flushing as it goes, and persists what it flushed.
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+    config::l0_max_mem_usage = 10;
+    int64_t rebuilt_rows = 0;
+    metadata = write_and_publish(kChunkSize, 3, &rebuilt_rows);
+    EXPECT_GE(rebuilt_rows, 2 * kChunkSize);
+    EXPECT_GT(metadata->sstable_meta().sstables_size(), sstables_before);
+
+    // 4. Evict again: the reload finds every row in the sstables. Before the fix the sstables the rebuild and the
+    // publish flushed last were lost, and it rebuilt at least the previous publish's rows again.
+    config::l0_max_mem_usage = old_l0_max_mem_usage;
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+    write_and_publish(kChunkSize, 4, &rebuilt_rows);
+    EXPECT_LT(rebuilt_rows, kChunkSize);
+    ASSERT_EQ(kChunkSize * 5, read_rows(tablet_id, version));
+    // Overwrite every key once more from a cold index: a wrong index would leave duplicates behind.
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+    for (int shift = 0; shift < 5; shift++) {
+        write_and_publish(kChunkSize, shift);
+    }
+    ASSERT_EQ(kChunkSize * 5, read_rows(tablet_id, version));
+}
+
+// Once a reload would rebuild too many files, commit flushes the memtable, and that flush reaches the metadata of
+// the same publish. It used to be asynchronous, so its sstable waited for the next flush to be merged, and the
+// rebuild count it was meant to cut stayed where it was.
+TEST_P(LakePrimaryKeyPublishTest, test_too_many_rebuild_files_flush_reaches_metadata) {
+    if (!GetParam().enable_persistent_index ||
+        GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE) {
+        return;
+    }
+    const int64_t tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    const int32_t old_files_threshold = config::cloud_native_pk_index_rebuild_files_threshold;
+    DeferOp restore_config([&]() { config::cloud_native_pk_index_rebuild_files_threshold = old_files_threshold; });
+    config::cloud_native_pk_index_rebuild_files_threshold = 2;
+    TabletMetadataPtr metadata;
+    for (int i = 0; i < 4; i++) {
+        auto [chunk, indexes] = gen_data_and_index(kChunkSize, i, true, true);
+        const int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(*chunk, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSIGN_OR_ABORT(metadata, publish_single_version(tablet_id, version + 1, txn_id));
+        version++;
+        // Never more than threshold - 1 files left to rebuild after a publish.
+        auto [file_cnt, row_cnt] = LakePersistentIndex::need_rebuild_counts(*metadata, metadata->sstable_meta());
+        EXPECT_LT(file_cnt, 2) << "publish " << i;
+    }
+    EXPECT_GT(metadata->sstable_meta().sstables_size(), 0);
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+    ASSERT_EQ(kChunkSize * 4, read_rows(tablet_id, version));
+}
+
+// A publish that overwrites rows of old segments adds its deletes to each of those segments' delete vector
+// at the publish's base version. The publish has already read that version for itself, so the lookups take
+// it from the publish instead of reading it back from storage -- before RB-792 each old segment read it once
+// more, a full metadata read whenever the metacache did not keep it. With a metacache that keeps nothing, a
+// publish that deletes rows from many old segments reads its base version exactly as often as one that
+// deletes from none.
+TEST_P(LakePrimaryKeyPublishTest, test_publish_deleting_from_old_segments_reuses_base_metadata) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    int64_t version = 1;
+    // Upserts keys [shift * n, (shift + 1) * n) and returns the txn id.
+    auto write = [&](int n, int shift) {
+        auto [chunk, indexes] = gen_data_and_index(n, shift, true, true);
+        const int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        CHECK_OK(delta_writer->open());
+        CHECK_OK(delta_writer->write(*chunk, indexes.data(), indexes.size()));
+        CHECK_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        return txn_id;
+    };
+    // kOldLoads loads of kChunkSize keys each, one segment per load: keys [0, kOldLoads * kChunkSize).
+    constexpr int kOldLoads = 4;
+    for (int i = 0; i < kOldLoads; i++) {
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, write(kChunkSize, i)).status());
+        version++;
+    }
+    // Overwrites half of the first load, so one old segment already carries a delete vector at the base
+    // version, which the publish below has to extend rather than replace.
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, write(kChunkSize / 2, 0)).status());
+    version++;
+
+    // A metacache that keeps nothing once it is released, like a shard the base metadata outgrew: every
+    // read of the base version goes to storage.
+    const size_t metacache_capacity = _tablet_mgr->metacache()->tablet_metadata_capacity();
+    _tablet_mgr->metacache()->update_tablet_metadata_capacity(1);
+    DeferOp restore_metacache([&]() { _tablet_mgr->metacache()->update_tablet_metadata_capacity(metacache_capacity); });
+    ASSERT_EQ(1, _tablet_mgr->metacache()->tablet_metadata_capacity());
+    _tablet_mgr->metacache()->prune();
+
+    // While one publish runs, count its reads of the version it publishes on. The callback fires for the
+    // whole process, so this relies on nothing else reading this tablet's metadata meanwhile, which holds
+    // here: the test runs nothing in the background.
+    std::atomic<const std::string*> counted_file = nullptr;
+    std::atomic<int> base_metadata_reads = 0;
+    SyncPoint::GetInstance()->SetCallBack("TabletManager::load_tablet_metadata:path", [&](void* arg) {
+        const std::string* file = counted_file.load();
+        if (file != nullptr && std::string_view(*static_cast<std::string*>(arg)).ends_with(*file)) {
+            ++base_metadata_reads;
+        }
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_callbacks([]() {
+        SyncPoint::GetInstance()->ClearCallBack("TabletManager::load_tablet_metadata:path");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    auto publish_counting = [&](int64_t txn_id) {
+        const std::string base_file = tablet_metadata_filename(tablet_id, version);
+        base_metadata_reads = 0;
+        counted_file = &base_file;
+        auto metadata_or = publish_single_version(tablet_id, version + 1, txn_id);
+        counted_file = nullptr;
+        version++;
+        return metadata_or;
+    };
+
+    // New keys only: the publish deletes rows from no old segment and reads its base version for itself.
+    ASSIGN_OR_ABORT(auto inserted, publish_counting(write(kChunkSize, kOldLoads)));
+    const int own_reads = base_metadata_reads.load();
+    ASSERT_GE(own_reads, 1) << "the publish should have read its base version from storage";
+    ASSERT_GT(inserted->delvec_meta().delvecs_size(), 0);
+
+    // Every key of the old loads: the publish deletes rows from all kOldLoads + 1 old segments.
+    ASSERT_OK(publish_counting(write(kChunkSize * kOldLoads, 0)).status());
+    // Nothing beyond the publish's own reads. Before RB-792 it read the base version once more for each of
+    // the old segments.
+    EXPECT_EQ(own_reads, base_metadata_reads.load());
+
+    // Keys [0, (kOldLoads + 1) * kChunkSize), each once: a delete vector read wrong would have brought back
+    // a row it deleted.
+    ASSERT_EQ(kChunkSize * (kOldLoads + 1), read_rows(tablet_id, version));
+}
+
+// The shadow tablet of a schema change publishes the conversion and the loads that ran during it in one go:
+// its schema change log saves the converted rowsets as the alter version, and the loads, replayed from their
+// version logs, apply on that version. That makes it their base version, so the index rebuild and every
+// converted segment a replayed load deletes rows from read their delete vectors at it -- from the metadata the
+// schema change log has just saved, not by reading that version back from storage, which they did before
+// the publish moved its base metadata along with its base version: once for the rebuild, and once for each of
+// those segments. With a metacache that keeps nothing, the publish does not read the alter version at all.
+TEST_P(LakePrimaryKeyPublishTest, test_schema_change_replay_reuses_saved_base_metadata) {
+    if (!GetParam().enable_persistent_index ||
+        GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE) {
+        return;
+    }
+    const int64_t tablet_id = _tablet_metadata->id();
+    // Writes keys [shift * n, (shift + 1) * n) as a load that is never published, and returns its txn log.
+    auto write = [&](int n, int shift) {
+        auto [chunk, indexes] = gen_data_and_index(n, shift, true, true);
+        const int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        CHECK_OK(delta_writer->open());
+        CHECK_OK(delta_writer->write(*chunk, indexes.data(), indexes.size()));
+        CHECK_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSIGN_OR_ABORT(auto txn_log, _tablet_mgr->get_txn_log(tablet_id, txn_id));
+        return txn_log;
+    };
+
+    // The conversion's output: kConvertedRowsets rowsets of kChunkSize keys each, keys
+    // [0, kConvertedRowsets * kChunkSize), numbered the way the conversion numbers them.
+    constexpr int kConvertedRowsets = 4;
+    constexpr int64_t kAlterVersion = 2;
+    auto schema_change_log = std::make_shared<TxnLog>();
+    schema_change_log->set_tablet_id(tablet_id);
+    schema_change_log->set_txn_id(next_id());
+    auto* op_schema_change = schema_change_log->mutable_op_schema_change();
+    op_schema_change->set_alter_version(kAlterVersion);
+    uint32_t next_rowset_id = 1;
+    for (int i = 0; i < kConvertedRowsets; i++) {
+        auto* rowset = op_schema_change->add_rowsets();
+        rowset->CopyFrom(write(kChunkSize, i)->op_write().rowset());
+        rowset->set_id(next_rowset_id);
+        next_rowset_id += get_rowset_id_step(*rowset);
+    }
+    ASSERT_OK(_tablet_mgr->put_txn_log(schema_change_log));
+    // The loads that ran during the conversion, one version log for each version after the alter version: each
+    // overwrites two of the converted rowsets, so between them they delete rows from every converted segment.
+    constexpr int64_t kNewVersion = kAlterVersion + 3;
+    for (int64_t v = kAlterVersion + 1; v < kNewVersion; v++) {
+        ASSERT_OK(_tablet_mgr->put_txn_vlog(write(2 * kChunkSize, static_cast<int>(v - kAlterVersion - 1)), v));
+    }
+    // The shadow tablet has no index loaded: the first replayed load rebuilds it over the converted rowsets.
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
+
+    // A metacache that keeps nothing once it is released, like a shard the metadata outgrew: every read of the
+    // alter version goes to storage.
+    const size_t metacache_capacity = _tablet_mgr->metacache()->tablet_metadata_capacity();
+    _tablet_mgr->metacache()->update_tablet_metadata_capacity(1);
+    DeferOp restore_metacache([&]() { _tablet_mgr->metacache()->update_tablet_metadata_capacity(metacache_capacity); });
+    ASSERT_EQ(1, _tablet_mgr->metacache()->tablet_metadata_capacity());
+    _tablet_mgr->metacache()->prune();
+
+    // While the publish runs, count its reads of the alter version and its index rebuilds. The callbacks fire for
+    // the whole process, so this relies on nothing else reading this tablet's metadata or loading a primary index
+    // meanwhile, which holds here: the test runs nothing in the background.
+    const std::string alter_version_file = tablet_metadata_filename(tablet_id, kAlterVersion);
+    std::atomic<bool> counting = false;
+    std::atomic<int> alter_version_reads = 0;
+    std::atomic<int> rebuilds = 0;
+    SyncPoint::GetInstance()->SetCallBack("TabletManager::load_tablet_metadata:path", [&](void* arg) {
+        if (counting.load() && std::string_view(*static_cast<std::string*>(arg)).ends_with(alter_version_file)) {
+            ++alter_version_reads;
+        }
+    });
+    auto count_rebuild = [&](void*) {
+        if (counting.load()) {
+            ++rebuilds;
+        }
+    };
+    SyncPoint::GetInstance()->SetCallBack("LakePersistentIndex::load_from_lake_tablet:parallel", count_rebuild);
+    SyncPoint::GetInstance()->SetCallBack("LakePersistentIndex::load_from_lake_tablet:serial", count_rebuild);
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp clear_callbacks([]() {
+        SyncPoint::GetInstance()->ClearCallBack("TabletManager::load_tablet_metadata:path");
+        SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:parallel");
+        SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:serial");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    // One publish from the shadow tablet's first version: the schema change log, then the version logs.
+    const auto txns = std::vector<TxnInfoPB>{TEST_txn_info(schema_change_log->txn_id(), time(nullptr))};
+    counting = true;
+    auto published = publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), /*base_version=*/1, kNewVersion,
+                                     txns, false);
+    counting = false;
+    ASSERT_OK(published.status());
+    EXPECT_EQ(kNewVersion, published.value()->version());
+    EXPECT_EQ(1, rebuilds.load());
+    // Neither the rebuild nor the deletes from the converted segments read the alter version back. Before, the
+    // rebuild read it once and each of the kConvertedRowsets segments once more.
+    EXPECT_EQ(0, alter_version_reads.load());
+
+    // The schema change log saved the converted rowsets as the alter version.
+    ASSIGN_OR_ABORT(auto saved, _tablet_mgr->get_tablet_metadata(tablet_id, kAlterVersion));
+    EXPECT_EQ(kConvertedRowsets, saved->rowsets_size());
+    // Keys [0, kConvertedRowsets * kChunkSize), each once: a delete vector read wrong would have brought back a
+    // row a replayed load deleted.
+    ASSERT_EQ(kChunkSize * kConvertedRowsets, read_rows(tablet_id, kNewVersion));
 }
 
 TEST_P(LakePrimaryKeyPublishTest, test_index_rebuild_with_dels) {
@@ -2794,7 +3844,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_index_rebuild_with_dels) {
     EXPECT_EQ(new_tablet_metadata->rowsets(2).del_files_size(), 1);
     EXPECT_EQ(kChunkSize, read_rows(tablet_id, version));
     // clear index, and then rebuild
-    EXPECT_TRUE(_update_mgr->try_remove_primary_index_cache(tablet_id));
+    EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
     {
         // re write chunk0
         int64_t txn_id = next_id();
@@ -2839,7 +3889,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_index_rebuild_with_dels) {
     EXPECT_EQ(new_tablet_metadata->rowsets_size(), 1);
     EXPECT_EQ(kChunkSize + kChunkSize / 2, read_rows(tablet_id, version));
     // clear index, and then rebuild
-    EXPECT_TRUE(_update_mgr->try_remove_primary_index_cache(tablet_id));
+    EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
     {
         // re write chunk0
         int64_t txn_id = next_id();
@@ -2913,7 +3963,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_index_rebuild_with_dels2) {
     EXPECT_EQ(new_tablet_metadata->rowsets(0).del_files_size(), 1);
     EXPECT_EQ(0, read_rows(tablet_id, version));
     // clear index, and then rebuild
-    EXPECT_TRUE(_update_mgr->try_remove_primary_index_cache(tablet_id));
+    EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
     {
         // re write chunk0
         int64_t txn_id = next_id();
@@ -3080,7 +4130,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_index_rebuild_with_dels4) {
         config::lake_pk_compaction_min_input_segments = old_val;
     }
     // clear index, and then rebuild
-    EXPECT_TRUE(_update_mgr->try_remove_primary_index_cache(tablet_id));
+    EXPECT_TRUE(_primary_key_mgr->try_remove_primary_index_cache(tablet_id));
     {
         // re write chunk0
         int64_t txn_id = next_id();
@@ -3174,11 +4224,18 @@ TEST_P(LakePrimaryKeyPublishTest, test_cloud_native_index_minor_compact_because_
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
         version++;
-        if (i == config::cloud_native_pk_index_rebuild_files_threshold / 2 - 1) {
-            // last one, check need rebuilt file cnt
+        // Each publish adds a segment and a del file. The one that would leave threshold files to rebuild flushes.
+        if (i == config::cloud_native_pk_index_rebuild_files_threshold / 2 - 2) {
             ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
             EXPECT_EQ(new_tablet_metadata->sstable_meta().sstables_size(), 0);
             EXPECT_EQ(
+                    LakePersistentIndex::need_rebuild_counts(*new_tablet_metadata, new_tablet_metadata->sstable_meta())
+                            .first,
+                    config::cloud_native_pk_index_rebuild_files_threshold - 2);
+        } else if (i == config::cloud_native_pk_index_rebuild_files_threshold / 2 - 1) {
+            ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+            EXPECT_GT(new_tablet_metadata->sstable_meta().sstables_size(), 0);
+            EXPECT_LT(
                     LakePersistentIndex::need_rebuild_counts(*new_tablet_metadata, new_tablet_metadata->sstable_meta())
                             .first,
                     config::cloud_native_pk_index_rebuild_files_threshold);
@@ -3195,8 +4252,8 @@ TEST_P(LakePrimaryKeyPublishTest, test_cloud_native_index_minor_compact_because_
         GetParam().persistent_index_type != PersistentIndexTypePB::CLOUD_NATIVE) {
         GTEST_SKIP() << "this case only for cloud native index";
     }
-    // Set row threshold to kChunkSize * 2 rows: after 2 writes the pending row count equals
-    // the threshold, so the 3rd commit triggers an early flush.
+    // Set row threshold to kChunkSize * 2 rows: the 2nd write would leave that many rows to rebuild,
+    // so its commit flushes.
     ConfigResetGuard row_guard(&config::cloud_native_pk_index_rebuild_rows_threshold, (int64_t)kChunkSize * 2);
     ConfigResetGuard memtable_guard(&config::pk_index_memtable_max_count, 1);
 
@@ -3221,11 +4278,18 @@ TEST_P(LakePrimaryKeyPublishTest, test_cloud_native_index_minor_compact_because_
         delta_writer->close();
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
         version++;
-        if (i == 1) {
-            // After 2 writes, verify row count has reached the threshold and no SST yet.
-            ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+        if (i == 0) {
+            // One write is below the threshold: no sstable yet.
             EXPECT_EQ(new_tablet_metadata->sstable_meta().sstables_size(), 0);
             EXPECT_EQ(
+                    LakePersistentIndex::need_rebuild_counts(*new_tablet_metadata, new_tablet_metadata->sstable_meta())
+                            .second,
+                    kChunkSize);
+        } else if (i == 1) {
+            // The 2nd write reaches it, and its own commit flushes.
+            EXPECT_GT(new_tablet_metadata->sstable_meta().sstables_size(), 0);
+            EXPECT_LT(
                     LakePersistentIndex::need_rebuild_counts(*new_tablet_metadata, new_tablet_metadata->sstable_meta())
                             .second,
                     kChunkSize * 2);
@@ -3233,7 +4297,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_cloud_native_index_minor_compact_because_
     }
     ASSERT_EQ(kChunkSize, read_rows(tablet_id, version));
     ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
-    // The 3rd commit must have triggered an early flush due to the row threshold.
+    // The row threshold must have triggered an early flush.
     EXPECT_TRUE(new_tablet_metadata->sstable_meta().sstables_size() > 0);
 }
 
@@ -3507,11 +4571,11 @@ TEST_P(LakePrimaryKeyPublishTest, test_write_with_delvec_corrupt) {
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
     // update memory usage, should large than zero
-    EXPECT_TRUE(_update_mgr->mem_tracker()->consumption() > 0);
+    EXPECT_TRUE(_primary_key_mgr->mem_tracker()->consumption() > 0);
     ASSERT_EQ(kChunkSize, read_rows(tablet_id, version));
     _tablet_mgr->prune_metacache();
     // read with delvec corrupt
@@ -3546,11 +4610,11 @@ TEST_P(LakePrimaryKeyPublishTest, test_parallel_upsert_with_multiple_memtables) 
         delta_writer->close();
         // Publish version
         ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
-        EXPECT_TRUE(_update_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
+        EXPECT_TRUE(_primary_key_mgr->TEST_check_update_state_cache_absent(tablet_id, txn_id));
         version++;
     }
     // update memory usage, should large than zero
-    EXPECT_TRUE(_update_mgr->mem_tracker()->consumption() > 0);
+    EXPECT_TRUE(_primary_key_mgr->mem_tracker()->consumption() > 0);
     ASSERT_EQ(chunk_size, read_rows(tablet_id, version));
     ExecEnv::GetInstance()->lake_services().pk_index_memtable_flush_thread_pool->wait();
     // reset configs
@@ -3608,11 +4672,10 @@ TEST_P(LakePrimaryKeyPublishTest, test_multi_chunk_upsert) {
 }
 
 // experimental_lake_ignore_lost_segment: a PK compaction whose output segment file is lost before the
-// compaction txn is published must not crash and must not fail the publish. This covers all three
+// compaction txn is published must not crash and must not fail the publish. This covers both
 // publish shapes with an error-injected (physically deleted) lost output segment:
-//   1. light publish, NO loss    -> normal SST ingest + conflict resolver
-//   2. light publish, lost seg   -> conflict-resolver lost branch + SST-ingest skip
-//   3. non-light publish, lost   -> CompactionState empty PK column
+//   1. NO loss    -> normal SST ingest + conflict resolver
+//   2. lost seg   -> conflict-resolver lost branch + SST-ingest skip
 // and runs under both LOCAL (resolver execute()) and CLOUD_NATIVE (resolver execute_without_update_index
 // + SST ingest) persistent index via the param list.
 TEST_P(LakePrimaryKeyPublishTest, test_compaction_publish_tolerates_lost_output_segment) {
@@ -3666,19 +4729,13 @@ TEST_P(LakePrimaryKeyPublishTest, test_compaction_publish_tolerates_lost_output_
         return st;
     };
 
-    // 1. Light publish (default enable_light_pk_compaction_publish=true), no loss: normal ingest path.
+    // 1. No loss: normal ingest path.
     write_rowsets(3);
     ASSERT_OK(compact_and_publish(/*lose_output_segment=*/false));
 
-    // 2. Light publish, lost output segment: resolver lost branch + SST-ingest skip.
+    // 2. Lost output segment: resolver lost branch + SST-ingest skip.
     config::experimental_lake_ignore_lost_segment = true;
     DeferOp reset_flag([] { config::experimental_lake_ignore_lost_segment = false; });
-    write_rowsets(3);
-    ASSERT_OK(compact_and_publish(/*lose_output_segment=*/true));
-
-    // 3. Non-light publish, lost output segment: CompactionState empty PK column path.
-    config::enable_light_pk_compaction_publish = false;
-    DeferOp reset_light([] { config::enable_light_pk_compaction_publish = true; });
     write_rowsets(3);
     ASSERT_OK(compact_and_publish(/*lose_output_segment=*/true));
 
@@ -3753,7 +4810,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_light_compaction_publish_row_count_from_m
 
     // Build index SSTs during load (write_buffer_size forces multi-segment rowsets; the 1-byte eager
     // threshold builds an index SST for each) so the compaction carries op_compaction.ssts and
-    // light_publish_primary_compaction dispatches to execute_without_update_index (the path under test)
+    // publish_primary_compaction dispatches to execute_without_update_index (the path under test)
     // rather than resolver->execute(). This is the recipe proven deterministic by pk_tablet_sst_writer_test.
     ConfigResetGuard<int64_t> g_write_buffer(&config::write_buffer_size, 512);
     ConfigResetGuard<int64_t> g_eager_threshold(&config::pk_index_eager_build_threshold_bytes, 1);
@@ -3805,7 +4862,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_light_compaction_publish_row_count_from_m
     EXPECT_EQ(240, read_rows(tablet_id, version));
 
     // Compact the rowsets into one; the eager-built index ssts drive
-    // light_publish_primary_compaction -> execute_without_update_index.
+    // publish_primary_compaction -> execute_without_update_index.
     int64_t txn_id = next_id();
     auto ctx = std::make_unique<CompactionTaskContext>(txn_id, tablet_id, version, false, false, nullptr);
     ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(ctx.get()));
@@ -3820,7 +4877,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_light_compaction_publish_row_count_from_m
     version++;
 
     // The compaction preserves every live row. The publish goes through
-    // light_publish_primary_compaction -> execute_without_update_index (the path under test), where a
+    // publish_primary_compaction -> execute_without_update_index (the path under test), where a
     // wrong per-segment row count (from output_segment_num_rows()) would mis-advance the rows-mapper and
     // drop or duplicate rows.
     EXPECT_EQ(240, read_rows(tablet_id, version));
@@ -3927,7 +4984,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_non_monotonic_partial_checkpoint_publish_
         const auto tablet_id = metadata->id();
         ASSERT_EQ(kBaseVersion, metadata->version());
         ASSERT_GT(metadata->next_rowset_id(), 102);
-        _update_mgr->unload_and_remove_primary_index(tablet_id);
+        _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
 
         std::atomic<int> parallel_callbacks = 0;
         std::atomic<int> serial_callbacks = 0;
@@ -3940,7 +4997,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_non_monotonic_partial_checkpoint_publish_
             SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:parallel");
             SyncPoint::GetInstance()->ClearCallBack("LakePersistentIndex::load_from_lake_tablet:serial");
             SyncPoint::GetInstance()->DisableProcessing();
-            _update_mgr->unload_and_remove_primary_index(tablet_id);
+            _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
         });
 
         const auto old_value = prepare_and_point_get(metadata, kBaseVersion, kLowKey);
@@ -3955,7 +5012,8 @@ TEST_P(LakePrimaryKeyPublishTest, test_non_monotonic_partial_checkpoint_publish_
         ASSERT_EQ(kNewRssid, published->rowsets(published->rowsets_size() - 1).id());
 
         DelVector dv;
-        ASSERT_OK(_update_mgr->get_del_vec_in_meta(TabletSegmentId{tablet_id, kOldRssid}, kPublishVersion, true, &dv));
+        ASSERT_OK(_primary_key_mgr->get_del_vec_in_meta(TabletSegmentId{tablet_id, kOldRssid}, kPublishVersion, true,
+                                                        &dv));
         EXPECT_EQ(1, dv.cardinality());
         EXPECT_NE(nullptr, dv.roaring());
         EXPECT_TRUE(dv.roaring() != nullptr && dv.roaring()->contains(kOldRowid));
@@ -3968,7 +5026,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_non_monotonic_partial_checkpoint_publish_
         EXPECT_EQ(std::optional<int32_t>(kNewLowValue), visible.target_value);
         EXPECT_EQ(expected_new_rss_rowid, cached_point_get(tablet_id, kLowKey));
 
-        _update_mgr->unload_and_remove_primary_index(tablet_id);
+        _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
         ASSIGN_OR_ABORT(auto latest, _tablet_mgr->get_tablet_metadata(tablet_id, kPublishVersion));
         const auto cold_point_value = prepare_and_point_get(latest, kPublishVersion, kLowKey);
         EXPECT_EQ(expected_new_rss_rowid, cold_point_value);
@@ -3995,7 +5053,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_same_cache_second_upsert_preserves_old_ro
     ConfigResetGuard<int64_t> l0_guard(&config::l0_max_mem_usage, std::numeric_limits<int64_t>::max());
     auto metadata = build_non_monotonic_cache_only_history();
     const auto tablet_id = metadata->id();
-    DeferOp cleanup([&]() { _update_mgr->unload_and_remove_primary_index(tablet_id); });
+    DeferOp cleanup([&]() { _primary_key_mgr->unload_and_remove_primary_index(tablet_id); });
     ASSERT_EQ(expected_old_value, prepare_and_point_get(metadata, kBaseVersion, kLowKey));
 
     ASSERT_OK(publish_single_version(tablet_id, kPublishVersion,
@@ -4004,7 +5062,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_same_cache_second_upsert_preserves_old_ro
     ASSIGN_OR_ABORT(auto published, _tablet_mgr->get_tablet_metadata(tablet_id, kPublishVersion));
     ASSERT_EQ(kNewRssid, published->rowsets(published->rowsets_size() - 1).id());
     DelVector dv;
-    ASSERT_OK(_update_mgr->get_del_vec_in_meta(TabletSegmentId{tablet_id, kOldRssid}, kPublishVersion, true, &dv));
+    ASSERT_OK(_primary_key_mgr->get_del_vec_in_meta(TabletSegmentId{tablet_id, kOldRssid}, kPublishVersion, true, &dv));
     EXPECT_EQ(1, dv.cardinality());
     ASSERT_NE(nullptr, dv.roaring());
     EXPECT_TRUE(dv.roaring()->contains(kOldRowid));
@@ -4334,7 +5392,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_rebuild_persistent_index_skip_covered_row
     }
     ASSERT_EQ(kChunkSize * 3, read_rows(tablet_id, version));
 
-    _update_mgr->unload_and_remove_primary_index(tablet_id);
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
 
     auto [chunk_new, indexes_new] = gen_data_and_index(kChunkSize, 3, true, true);
     {
@@ -4393,7 +5451,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_rebuild_persistent_index_skip_covered_row
     }
     ASSERT_EQ(kChunkSize, read_rows(tablet_id, version));
 
-    _update_mgr->unload_and_remove_primary_index(tablet_id);
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
 
     auto [chunk_new, indexes_new] = gen_data_and_index(kChunkSize, 0, true, true);
     {
@@ -4451,7 +5509,7 @@ TEST_P(LakePrimaryKeyPublishTest, test_parallel_sstable_open_on_index_init) {
     }
     ASSERT_EQ(kChunkSize * 5, read_rows(tablet_id, version));
 
-    _update_mgr->unload_and_remove_primary_index(tablet_id);
+    _primary_key_mgr->unload_and_remove_primary_index(tablet_id);
 
     auto [chunk_new, indexes_new] = gen_data_and_index(kChunkSize, 5, true, true);
     {
@@ -4475,6 +5533,191 @@ TEST_P(LakePrimaryKeyPublishTest, test_parallel_sstable_open_on_index_init) {
     ASSERT_EQ(kChunkSize * 6, read_rows(tablet_id, version));
 
     config::l0_max_mem_usage = old_l0_max_mem_usage;
+}
+
+// Under the remote I/O scheduler a non-split query scan whose segments are all opened in the cache builds its
+// iterators inline. A primary-key iterator loads its delete vector and delta column groups when it is constructed,
+// so a primary-key tablet does so only when that needs no read: no delta column group, every delete vector cached.
+// Every path returns the same rows, including those an upsert or a delete has masked through the delete vectors.
+TEST_P(LakePrimaryKeyPublishTest, test_cached_pk_rowsets_build_iterators_inline) {
+    constexpr int32_t kRows = 64;
+    const int64_t tablet_id = _tablet_metadata->id();
+    auto write = [&](int32_t begin, int32_t end, int32_t multiplier, bool upsert, int64_t version) {
+        auto keys = Int32Column::create();
+        auto values = Int32Column::create();
+        auto ops = Int8Column::create();
+        for (int32_t k = begin; k < end; ++k) {
+            keys->append(k);
+            values->append(k * multiplier);
+            ops->append(upsert ? TOpType::UPSERT : TOpType::DELETE);
+        }
+        auto chunk =
+                std::make_shared<Chunk>(Columns{std::move(keys), std::move(values), std::move(ops)}, _slot_cid_map);
+        std::vector<uint32_t> indexes(chunk->num_rows());
+        std::iota(indexes.begin(), indexes.end(), 0);
+        const int64_t txn_id = next_id();
+        ASSIGN_OR_ABORT(auto writer, DeltaWriterBuilder()
+                                             .set_tablet_manager(_tablet_mgr.get())
+                                             .set_tablet_id(tablet_id)
+                                             .set_txn_id(txn_id)
+                                             .set_partition_id(_partition_id)
+                                             .set_mem_tracker(_mem_tracker.get())
+                                             .set_schema_id(_tablet_schema->id())
+                                             .set_slot_descriptors(&_slot_pointers)
+                                             .set_profile(&_dummy_runtime_profile)
+                                             .build());
+        ASSERT_OK(writer->open());
+        ASSERT_OK(writer->write(*chunk, indexes.data(), indexes.size()));
+        ASSERT_OK(writer->finish_with_txnlog());
+        writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version, txn_id).status());
+    };
+    // v2 writes [0, 64); v3 overwrites [32, 96) with new values; v4 deletes [0, 16).
+    ASSERT_NO_FATAL_FAILURE(write(0, kRows, 3, true, 2));
+    ASSERT_NO_FATAL_FAILURE(write(kRows / 2, kRows / 2 + kRows, 7, true, 3));
+    ASSERT_NO_FATAL_FAILURE(write(0, kRows / 4, 3, false, 4));
+    std::vector<std::pair<int32_t, int32_t>> expected;
+    for (int32_t k = kRows / 4; k < kRows / 2 + kRows; ++k) {
+        expected.emplace_back(k, k < kRows / 2 ? k * 3 : k * 7);
+    }
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, 4));
+    ASSERT_GE(metadata->rowsets_size(), 2);
+    ASSERT_GT(metadata->delvec_meta().delvecs_size(), 0);
+
+    ConfigResetGuard<bool> parallel_guard(&config::enable_load_segment_parallel, false);
+    ConfigResetGuard<bool> open_guard(&config::lake_scan_parallel_segment_open, true);
+    ConfigResetGuard<bool> warm_guard(&config::lake_scan_warm_index, true);
+    const bool old_scheduler = g_remote_io_scheduler_enabled.exchange(true);
+    auto* sync = SyncPoint::GetInstance();
+    sync->EnableProcessing();
+    DeferOp cleanup([&] {
+        sync->ClearAllCallBacks();
+        sync->DisableProcessing();
+        g_remote_io_scheduler_enabled.store(old_scheduler);
+    });
+    std::atomic<int> rowset_tasks{0};
+    sync->SetCallBack("TabletReader::get_segment_iterators::submit", [&](void*) { ++rowset_tasks; });
+    // Returns the number of rowsets built inline; expects the others to have been submitted as tasks.
+    auto read = [&](const TabletMetadataPtr& meta) -> int64_t {
+        rowset_tasks = 0;
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), meta, *_schema);
+        CHECK_OK(reader->prepare());
+        CHECK_OK(reader->open(TabletReaderParams()));
+        std::vector<std::pair<int32_t, int32_t>> rows;
+        auto chunk = ChunkFactory::new_chunk(*_schema, 128);
+        while (true) {
+            chunk->reset();
+            auto st = reader->get_next(chunk.get());
+            if (st.is_end_of_file()) break;
+            CHECK_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                rows.emplace_back(chunk->get_column_by_index(0)->get(i).get_int32(),
+                                  chunk->get_column_by_index(1)->get(i).get_int32());
+            }
+        }
+        std::sort(rows.begin(), rows.end());
+        EXPECT_EQ(expected, rows);
+        const int64_t inline_rowsets = reader->stats().lake_prepared_tablet_inline_rowsets;
+        EXPECT_EQ(meta->rowsets_size(), inline_rowsets + rowset_tasks.load());
+        reader->close();
+        return inline_rowsets;
+    };
+    const int rowsets = metadata->rowsets_size();
+    // The same through CLASSIC splits, which read the segments their shared state opened: returns the rowsets the
+    // splits built inline, expecting the other rowsets the splits read to have been submitted as tasks.
+    auto read_classic = [&](const TabletMetadataPtr& meta) -> int64_t {
+        rowset_tasks = 0;
+        TInternalScanRange internal;
+        internal.__set_tablet_id(meta->id());
+        internal.__set_version(std::to_string(meta->version()));
+        TScanRange scan;
+        scan.__set_internal_scan_range(internal);
+        TabletReaderParams params;
+        params.splitted_scan_rows = 16;
+        params.scan_dop = 4;
+        params.plan_node_id = 1;
+        params.scan_range = &scan;
+        auto planner = std::make_shared<TabletReader>(_tablet_mgr.get(), meta, *_schema, /*need_split=*/true,
+                                                      /*could_split_physically=*/true);
+        CHECK_OK(planner->prepare());
+        CHECK_OK(planner->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> tasks;
+        planner->get_split_tasks(&tasks);
+        EXPECT_FALSE(tasks.empty());
+        planner->close();
+        std::vector<std::pair<int32_t, int32_t>> rows;
+        int64_t inline_rowsets = 0;
+        int64_t rowsets_read = 0;
+        for (const auto& task : tasks) {
+            const auto* ctx = down_cast<const pipeline::LakeSplitContext*>(task.get());
+            EXPECT_NE(nullptr, ctx->classic_tablet_read_state);
+            auto child_params = params;
+            child_params.rowid_range_option = ctx->rowid_range;
+            child_params.classic_tablet_read_state = ctx->classic_tablet_read_state;
+            auto child = std::make_shared<TabletReader>(_tablet_mgr.get(), meta, *_schema);
+            CHECK_OK(child->prepare());
+            CHECK_OK(child->open(child_params));
+            auto chunk = ChunkFactory::new_chunk(*_schema, 128);
+            while (true) {
+                chunk->reset();
+                auto st = child->get_next(chunk.get());
+                if (st.is_end_of_file()) break;
+                CHECK_OK(st);
+                for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                    rows.emplace_back(chunk->get_column_by_index(0)->get(i).get_int32(),
+                                      chunk->get_column_by_index(1)->get(i).get_int32());
+                }
+            }
+            inline_rowsets += child->stats().lake_prepared_tablet_inline_rowsets;
+            rowsets_read += child->stats().rowsets_read_count;
+            child->close();
+        }
+        std::sort(rows.begin(), rows.end());
+        EXPECT_EQ(expected, rows);
+        EXPECT_GT(rowsets_read, 0);
+        EXPECT_EQ(rowsets_read, inline_rowsets + rowset_tasks.load());
+        // All or none: the splits share one state, which tells whether every rowset was cached.
+        EXPECT_TRUE(inline_rowsets == 0 || inline_rowsets == rowsets_read) << inline_rowsets << "/" << rowsets_read;
+        return inline_rowsets;
+    };
+
+    // CLASSIC splits: nothing cached, parallel; then segments and delete vectors cached, inline; a tablet with delta
+    // column groups stays parallel.
+    _tablet_mgr->prune_metacache();
+    EXPECT_EQ(0, read_classic(metadata));
+    EXPECT_GT(read_classic(metadata), 0);
+    {
+        auto with_dcg = std::make_shared<TabletMetadata>(*metadata);
+        (*with_dcg->mutable_dcg_meta()->mutable_dcgs())[1U << 30] = DeltaColumnGroupVerPB();
+        EXPECT_EQ(0, read_classic(with_dcg));
+    }
+
+    // Nothing cached: parallel.
+    _tablet_mgr->prune_metacache();
+    EXPECT_EQ(0, read(metadata));
+    // Segments and delete vectors cached by the read above, no delta column group: inline.
+    EXPECT_EQ(rowsets, read(metadata));
+
+    // Segments cached but the delete vectors not: parallel.
+    _tablet_mgr->prune_metacache();
+    for (const auto& rowset : Rowset::get_rowsets(_tablet_mgr.get(), metadata)) {
+        ASSERT_OK(rowset->segments(true).status());
+    }
+    EXPECT_EQ(0, read(metadata));
+    EXPECT_EQ(rowsets, read(metadata));
+
+    // One segment not cached: parallel.
+    auto cached = Rowset::get_rowsets(_tablet_mgr.get(), metadata)[0]->lookup_opened_segment_at(0, {});
+    ASSERT_NE(nullptr, cached);
+    _tablet_mgr->metacache()->erase(MetacacheKey::segment(cached->file_info()));
+    EXPECT_EQ(0, read(metadata));
+
+    // A tablet with delta column groups stays parallel even when everything is cached. The entry names no segment
+    // of this tablet, so the rows read are unchanged.
+    EXPECT_EQ(rowsets, read(metadata));
+    auto with_dcg = std::make_shared<TabletMetadata>(*metadata);
+    (*with_dcg->mutable_dcg_meta()->mutable_dcgs())[1U << 30] = DeltaColumnGroupVerPB();
+    EXPECT_EQ(0, read(with_dcg));
 }
 
 } // namespace starrocks::lake

@@ -19,6 +19,8 @@ include "Status.thrift"
 include "Types.thrift"
 
 const i64 IS_SET_DEFAULT_ROWSET_TO_BETA_BIT = 0x01;
+// Set by an FE that ignores the finish report of an ALTER task whose alter_job_id is not the job of the queued task.
+const i64 IS_ALTER_FINISH_MATCHED_BY_JOB_ID_BIT = 0x02;
 
 struct TMasterInfo {
     1: required Types.TNetworkAddress network_address
@@ -52,6 +54,16 @@ struct TBackendInfo {
     10: optional i64 mem_limit_bytes
 
     11: optional Types.TPort arrow_flight_port
+
+    // Enterprise-only fields start at 50, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // The node handles the lake ADD/DROP INDEX fast path (TAlterTabletReqV2.only_add_index /
+    // only_drop_index). FE sends that request only to nodes that report this: a node that predates
+    // the fast path ignores the flags and rewrites the tablet into itself, duplicating its rows.
+    50: optional bool support_lake_index_fast_path
+
+    // whether the node can consume Kafka scan ranges (PlanNodes.TKafkaScanRange) of routine load rounds
+    300: optional bool kafka_scan_range_supported
 }
 
 struct THeartbeatResult {

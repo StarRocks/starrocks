@@ -21,12 +21,18 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.PaimonTable;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.common.util.DebugUtil;
 import com.starrocks.connector.CatalogConnector;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.connector.paimon.PaimonGlobalIndexPlanInfo;
+import com.starrocks.connector.paimon.PaimonReaderSelector;
+import com.starrocks.connector.paimon.PaimonReaderSelector.Reader;
 import com.starrocks.connector.paimon.PaimonRemoteFileDesc;
+import com.starrocks.connector.paimon.PaimonScanRangeParams;
+import com.starrocks.connector.paimon.PaimonSplitUtils;
 import com.starrocks.connector.paimon.PaimonSplitsInfo;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
@@ -50,6 +56,7 @@ import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
 import org.apache.paimon.table.source.DataSplit;
@@ -63,6 +70,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
@@ -76,10 +84,17 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 public class PaimonScanNode extends ScanNode {
     private static final Logger LOG = LogManager.getLogger(PaimonScanNode.class);
     private final AtomicLong partitionIdGen = new AtomicLong(0L);
-    private final PaimonTable paimonTable;
+    private PaimonTable paimonTable;
     private final HDFSScanNodePredicates scanNodePredicates = new HDFSScanNodePredicates();
     private final List<TScanRangeLocations> scanRangeLocationsList = new ArrayList<>();
     private CloudConfiguration cloudConfiguration = null;
+    private PaimonGlobalIndexPlanInfo globalIndexPlanInfo;
+    // Candidate file metadata, before residual filtering, row merging and reader-range splitting.
+    // -1 means unavailable (including system-table splits without DataFileMeta).
+    private long scanSplitCount = -1;
+    private long scanDataFileCount = -1;
+    private long scanDataFileBytes = -1;
+    private long scanDataFileRows = -1;
 
     public PaimonScanNode(PlanNodeId id, TupleDescriptor desc, String planNodeName) {
         super(id, desc, planNodeName);
@@ -132,12 +147,13 @@ public class PaimonScanNode extends ScanNode {
     public void setupScanRangeLocations(TupleDescriptor tupleDescriptor, ScalarOperator predicate, long limit) {
         List<String> fieldNames =
                 tupleDescriptor.getSlots().stream().map(s -> s.getColumn().getName()).collect(Collectors.toList());
-        GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
+        Map<Integer, String> columnNames = tupleDescriptor.getSlots().stream()
+                .collect(Collectors.toMap(slot -> slot.getId().asInt(), slot -> slot.getColumn().getName()));
+        GetRemoteFilesParams params = new PaimonScanRangeParams(GetRemoteFilesParams.newBuilder()
                 .setPredicate(predicate)
                 .setFieldNames(fieldNames)
                 .setTableVersionRange(tvrVersionRange)
-                .setLimit(limit)
-                .build();
+                .setLimit(limit), columnNames);
         List<RemoteFileInfo> fileInfos;
         try (Timer ignored = Tracers.watchScope(EXTERNAL, paimonTable.getCatalogTableName() + ".getPaimonRemoteFileInfos")) {
             fileInfos = GlobalStateMgr.getCurrentState().getMetadataMgr().getRemoteFiles(paimonTable, params);
@@ -145,8 +161,17 @@ public class PaimonScanNode extends ScanNode {
 
         PaimonRemoteFileDesc remoteFileDesc = (PaimonRemoteFileDesc) fileInfos.get(0).getFiles().get(0);
         PaimonSplitsInfo splitsInfo = remoteFileDesc.getPaimonSplitsInfo();
-        String predicateInfo = encodeObjectToString(splitsInfo.getPredicate());
+        globalIndexPlanInfo = splitsInfo.getGlobalIndexPlanInfo();
+        if (splitsInfo.getNativeTable() != null) {
+            // Use the same branch/schema/options for reader selection and BE serialization.
+            // Each scan needs its own table id: descriptor tables deduplicate by id, while
+            // aliases of one catalog table may read different branches or snapshots.
+            paimonTable = new PaimonTable(paimonTable.getCatalogName(), paimonTable.getCatalogDBName(),
+                    paimonTable.getCatalogTableName(), paimonTable.getFullSchema(), splitsInfo.getNativeTable());
+            tupleDescriptor.setTable(paimonTable);
+        }
         List<Split> splits = splitsInfo.getPaimonSplits();
+        computeScanMetrics(splits);
 
         if (splits.isEmpty()) {
             LOG.warn("There is no paimon splits on {}.{} and predicate: [{}]",
@@ -154,48 +179,76 @@ public class PaimonScanNode extends ScanNode {
             return;
         }
 
-        SessionVariable sessionVariable = ConnectContext.get().getSessionVariable();
+        ConnectContext context = ConnectContext.get();
+        SessionVariable sessionVariable = context.getSessionVariable();
+        // Check the final splits, which may have been pruned by the distributed Global Index.
+        Map<BinaryRow, Long> selectedPartitions = Maps.newHashMap();
+        for (Split split : splits) {
+            PaimonSplitUtils.getDataSplit(split).ifPresent(dataSplit ->
+                    selectedPartitions.computeIfAbsent(dataSplit.partition(), k -> nextPartitionId()));
+        }
+        int maxPartitions = sessionVariable.getScanLakePartitionNumLimit();
+        if (maxPartitions > 0 && selectedPartitions.size() > maxPartitions) {
+            String msg = "Exceeded the limit of number of paimon table partitions to be scanned. " +
+                    "Number of partitions allowed: " + maxPartitions +
+                    ", number of partitions to be scanned: " + selectedPartitions.size() +
+                    ". Please adjust the SQL or change the limit by set variable scan_lake_partition_num_limit.";
+            LOG.warn("{} queryId: {}", msg, DebugUtil.printId(context.getQueryId()));
+            throw new StarRocksConnectorException(msg);
+        }
+
+        String predicateInfo = encodeObjectToString(splitsInfo.getPredicate());
         PaimonReaderMode paimonReaderMode = sessionVariable.getPaimonReaderMode();
         if (sessionVariable.getPaimonForceJNIReader()) {
             paimonReaderMode = PaimonReaderMode.JNI;
         }
-        paimonReaderMode = resolveAutoReaderModeForFileColumns(tupleDescriptor, paimonReaderMode);
-        Map<BinaryRow, Long> selectedPartitions = Maps.newHashMap();
+        PaimonReaderSelector selector = new PaimonReaderSelector(paimonTable.getNativeTable(), fieldNames);
         for (Split split : splits) {
-            if (split instanceof DataSplit dataSplit) {
-                Optional<List<RawFile>> optionalRawFiles = dataSplit.convertToRawFiles();
-                if (paimonReaderMode == PaimonReaderMode.AUTO && optionalRawFiles.isPresent()) {
-                    List<RawFile> rawFiles = optionalRawFiles.get();
-                    boolean supportedDataFileFormat =
-                            rawFiles.stream().allMatch(p -> fromType(p.format()) != THdfsFileFormat.UNKNOWN);
-                    if (supportedDataFileFormat) {
-                        Optional<List<DeletionFile>> deletionFiles = dataSplit.deletionFiles();
-                        for (int i = 0; i < rawFiles.size(); i++) {
-                            if (deletionFiles.isPresent()) {
-                                splitRawFileScanRangeLocations(rawFiles.get(i), deletionFiles.get().get(i));
-                            } else {
-                                splitRawFileScanRangeLocations(rawFiles.get(i), null);
-                            }
-                        }
-                    } else {
-                        long totalFileLength = getTotalFileLength(dataSplit);
-                        addSDKSplitScanRangeLocations(paimonReaderMode, dataSplit, predicateInfo, totalFileLength);
-                    }
-                } else {
-                    long totalFileLength = getTotalFileLength(dataSplit);
-                    addSDKSplitScanRangeLocations(paimonReaderMode, dataSplit, predicateInfo, totalFileLength);
-                }
-                selectedPartitions.computeIfAbsent(dataSplit.partition(), k -> nextPartitionId());
-            } else {
-                // paimon system table
-                long length = getEstimatedLength(split.rowCount(), tupleDescriptor);
-                addSDKSplitScanRangeLocations(paimonReaderMode, split, predicateInfo, length);
+            PaimonReaderSelector.Decision decision;
+            try (Timer ignored = Tracers.watchScope(EXTERNAL, paimonTable.getCatalogTableName() + ".selectPaimonReader")) {
+                decision = selector.select(split, paimonReaderMode);
             }
-
+            Tracers.count(EXTERNAL, "Paimon.metadata.reader." + paimonTable.getCatalogTableName() +
+                    ".selectionReason." + decision.reason(), 1);
+            addScanRangeLocations(split, decision.reader(), predicateInfo, tupleDescriptor);
         }
+
         scanNodePredicates.setSelectedPartitionIds(selectedPartitions.values());
         traceReaderMetrics();
         traceDeletionVectorMetrics();
+    }
+
+    private void computeScanMetrics(List<Split> splits) {
+        scanSplitCount = splits.size();
+        scanDataFileCount = 0;
+        scanDataFileBytes = 0;
+        scanDataFileRows = 0;
+        for (Split split : splits) {
+            Optional<DataSplit> dataSplit = PaimonSplitUtils.getDataSplit(split);
+            if (dataSplit.isEmpty()) {
+                // Do not report a partial total as the size of the whole scan.
+                scanDataFileCount = -1;
+                scanDataFileBytes = -1;
+                scanDataFileRows = -1;
+                return;
+            }
+            for (DataFileMeta file : dataSplit.get().dataFiles()) {
+                scanDataFileCount++;
+                scanDataFileBytes += file.fileSize();
+                scanDataFileRows += file.rowCount();
+            }
+        }
+    }
+
+    private void addScanRangeLocations(Split split, Reader reader, String predicateInfo, TupleDescriptor tupleDescriptor) {
+        switch (reader) {
+            case STARROCKS -> addRawSplitScanRangeLocations(PaimonSplitUtils.getDataSplit(split).orElseThrow());
+            case NATIVE, JNI -> {
+                long length = PaimonSplitUtils.getDataSplit(split).map(this::getTotalFileLength)
+                        .orElseGet(() -> getEstimatedLength(split.rowCount(), tupleDescriptor));
+                addSDKSplitScanRangeLocations(reader, split, predicateInfo, length);
+            }
+        }
     }
 
     private void traceReaderMetrics() {
@@ -324,67 +377,49 @@ public class PaimonScanNode extends ScanNode {
         scanRangeLocationsList.add(scanRangeLocations);
     }
 
-    // Under AUTO, a scan that touches a FILE (Paimon BLOB) column goes to paimon-cpp: it is the only
-    // reader that decodes BLOB, and the split may still be raw-convertible when the column is stored
-    // as inline descriptors. Paimon also allows ARRAY<BLOB> and MAP<K, BLOB>, so look inside complex
-    // types too. An explicit JNI/NATIVE choice is left alone and the BE reports errors.
-    static PaimonReaderMode resolveAutoReaderModeForFileColumns(TupleDescriptor tupleDescriptor,
-                                                            PaimonReaderMode paimonReaderMode) {
-        if (paimonReaderMode != PaimonReaderMode.AUTO) {
-            return paimonReaderMode;
-        }
-        boolean hasFileColumn = tupleDescriptor.getSlots().stream().anyMatch(slot -> slot.getType().containsFile());
-        return hasFileColumn ? PaimonReaderMode.NATIVE : paimonReaderMode;
-    }
-
-    static void checkJniReaderVariantSupport(TupleDescriptor tupleDescriptor) {
-        for (SlotDescriptor slot : tupleDescriptor.getSlots()) {
-            if (slot.getType().containsVariant()) {
-                throw new StarRocksConnectorException(
-                        "Paimon VARIANT column '%s' requires the native reader, but this split must use the JNI " +
-                        "reader (merge-on-read data, system table, or paimon_force_jni_reader=true). Reading " +
-                        "VARIANT through the Paimon JNI reader is not yet supported. Compact the table or " +
-                        "exclude the VARIANT column from the query.",
-                        slot.getColumn() != null ? slot.getColumn().getName() : slot.getLabel());
-            }
+    private void addRawSplitScanRangeLocations(DataSplit split) {
+        List<RawFile> rawFiles = split.convertToRawFiles().orElseThrow();
+        Optional<List<DeletionFile>> deletionFiles = split.deletionFiles();
+        for (int i = 0; i < rawFiles.size(); i++) {
+            splitRawFileScanRangeLocations(rawFiles.get(i),
+                    deletionFiles.isPresent() ? deletionFiles.get().get(i) : null);
         }
     }
 
-    // Split in the function will read by paimon-java or paimon-cpp
-    public void addSDKSplitScanRangeLocations(PaimonReaderMode paimonReaderMode, Split split, String predicateInfo,
-                                              long totalFileLength) {
+    // The selector has already resolved compatibility and special split rules.
+    void addSDKSplitScanRangeLocations(Reader reader, Split split, String predicateInfo, long totalFileLength) {
         TScanRangeLocations scanRangeLocations = new TScanRangeLocations();
 
         THdfsScanRange hdfsScanRange = new THdfsScanRange();
-        hdfsScanRange.setPaimon_split_info(encodeObjectToString(split));
-        hdfsScanRange.setJni_predicate_info(predicateInfo);
         hdfsScanRange.setFile_length(totalFileLength);
         hdfsScanRange.setLength(totalFileLength);
         hdfsScanRange.setFile_format(THdfsFileFormat.UNKNOWN);
         // Only uses for hasher in HDFSBackendSelector to select BE
-        if (split instanceof DataSplit dataSplit) {
-            hdfsScanRange.setRelative_path(String.valueOf(dataSplit.hashCode()));
-        } else {
-            // For splits that are not DataSplit, we have to fall back to JNI
-            paimonReaderMode = PaimonReaderMode.JNI;
-        }
-
-        // TODO We will change later
-        // Only an explicit NATIVE choice routes SDK splits to paimon-cpp; under AUTO they keep
-        // the legacy JNI reader.
-        if (paimonReaderMode == PaimonReaderMode.NATIVE) {
-            hdfsScanRange.setUse_paimon_jni_reader(false);
-            hdfsScanRange.setUse_paimon_native_reader(true);
-            try (ByteArrayOutputStream outputStream = new ByteArrayOutputStream()) {
-                ((DataSplit) split).serialize(new DataOutputViewStreamWrapper(outputStream));
-                hdfsScanRange.setPaimon_split_info_binary(outputStream.toByteArray());
-            } catch (IOException e) {
-                throw new RuntimeException("Failed to serialize Paimon data split", e);
+        Optional<DataSplit> optionalDataSplit = PaimonSplitUtils.getDataSplit(split);
+        optionalDataSplit.ifPresent(dataSplit -> hdfsScanRange.setRelative_path(String.valueOf(dataSplit.hashCode())));
+        switch (reader) {
+            case NATIVE -> {
+                hdfsScanRange.setUse_paimon_jni_reader(false);
+                hdfsScanRange.setUse_paimon_native_reader(true);
+                try (ByteArrayOutputStream outputStream = new ByteArrayOutputStream()) {
+                    DataOutputViewStreamWrapper output = new DataOutputViewStreamWrapper(outputStream);
+                    if (split instanceof IndexedSplit) {
+                        ((IndexedSplit) split).serialize(output);
+                    } else {
+                        ((DataSplit) split).serialize(output);
+                    }
+                    hdfsScanRange.setPaimon_split_info_binary(outputStream.toByteArray());
+                } catch (IOException e) {
+                    throw new RuntimeException("Failed to serialize Paimon split", e);
+                }
             }
-        } else {
-            checkJniReaderVariantSupport(desc);
-            hdfsScanRange.setUse_paimon_jni_reader(true);
-            hdfsScanRange.setUse_paimon_native_reader(false);
+            case JNI -> {
+                hdfsScanRange.setUse_paimon_jni_reader(true);
+                hdfsScanRange.setUse_paimon_native_reader(false);
+                hdfsScanRange.setPaimon_split_info(encodeObjectToString(split));
+                hdfsScanRange.setJni_predicate_info(predicateInfo);
+            }
+            case STARROCKS -> throw new IllegalArgumentException("SR raw-file reader cannot use an SDK scan range");
         }
         TScanRange scanRange = new TScanRange();
         scanRange.setHdfs_scan_range(hdfsScanRange);
@@ -439,6 +474,8 @@ public class PaimonScanNode extends ScanNode {
                         partitionNames.size() == 0 ? 1 : partitionNames.size()));
         output.append("\n");
 
+        appendGlobalIndexExplain(output, prefix, detailLevel);
+
         // TODO: support it in verbose
         if (detailLevel != VERBOSE) {
             output.append(prefix).append(String.format("cardinality=%s", cardinality));
@@ -448,6 +485,14 @@ public class PaimonScanNode extends ScanNode {
         output.append(prefix).append(String.format("avgRowSize=%s\n", avgRowSize));
 
         if (detailLevel == TExplainLevel.VERBOSE) {
+            if (scanSplitCount >= 0) {
+                output.append(prefix).append("Paimon Scan Metrics:\n");
+                output.append(prefix).append("  splits=").append(scanSplitCount).append("\n");
+                output.append(prefix).append("  data_files=").append(scanDataFileCount).append("\n");
+                output.append(prefix).append("  data_file_bytes=").append(scanDataFileBytes).append("\n");
+                output.append(prefix).append("  data_file_rows=").append(scanDataFileRows).append("\n");
+            }
+
             HdfsScanNode.appendDataCacheOptionsInExplain(output, prefix, dataCacheOptions);
 
             for (SlotDescriptor slotDescriptor : desc.getSlots()) {
@@ -460,6 +505,31 @@ public class PaimonScanNode extends ScanNode {
         }
 
         return output.toString();
+    }
+
+    private void appendGlobalIndexExplain(StringBuilder output, String prefix, TExplainLevel detailLevel) {
+        if (globalIndexPlanInfo == null) {
+            return;
+        }
+        output.append(prefix).append("Paimon Global Index: mode=").append(globalIndexPlanInfo.mode().modeName())
+                .append(", path=").append(globalIndexPlanInfo.result().path())
+                .append(", result=").append(globalIndexPlanInfo.result().name().toLowerCase(Locale.ROOT)).append("\n");
+        // COSTS uses the verbose node detail path.
+        if (detailLevel != VERBOSE) {
+            return;
+        }
+        if (globalIndexPlanInfo.reason() != null) {
+            output.append(prefix).append("  reason=")
+                    .append(globalIndexPlanInfo.reason().name().toLowerCase(Locale.ROOT)).append("\n");
+        }
+        PaimonGlobalIndexPlanInfo.Details details = globalIndexPlanInfo.details();
+        if (details != null) {
+            output.append(prefix).append("  index_type=").append(details.indexType())
+                    .append(", indexed_columns=").append(details.indexedColumns())
+                    .append(", snapshot_id=").append(details.snapshotId()).append("\n");
+            output.append(prefix).append("  shards=").append(details.shardCount()).append('/').append(details.shardCount())
+                    .append(", candidate_row_ids=").append(details.candidateRowIds()).append("\n");
+        }
     }
 
     @Override

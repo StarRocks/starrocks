@@ -824,7 +824,7 @@ public class JoinTest extends PlanTestBase {
                 "limit \n" +
                 "  45;";
         String plan = getFragmentPlan(sql);
-        assertContains(plan, " 6:Project\n" +
+        assertContains(plan, " 5:Project\n" +
                 "  |  <slot 3> : 3: t1c\n" +
                 "  |  <slot 21> : 37");
     }
@@ -3677,7 +3677,7 @@ public class JoinTest extends PlanTestBase {
                 "  |  colocate: false, reason: \n" +
                 "  |  equal join conjunct: 1: v1 = 4: v4\n" +
                 "  |  asof join conjunct: 2: v2 <= 5: v5\n" +
-                "  |  other join predicates: 2: v2 = 3: v3 + 4: v4");
+                "  |  other predicates: 2: v2 = 3: v3 + 4: v4");
 
         // `t0.v3 + t1.v4` reads both sides of the join, so the ON clause carries no temporal condition
         // between the two tables. The analyzer rejects it before planning.
@@ -3703,7 +3703,7 @@ public class JoinTest extends PlanTestBase {
                 "  |  colocate: false, reason: \n" +
                 "  |  equal join conjunct: 1: v1 = 4: v4\n" +
                 "  |  asof join conjunct: 2: v2 <= 5: v5\n" +
-                "  |  other join predicates: (3: v3 = 6: v6) OR (3: v3 = 4: v4)");
+                "  |  other predicates: (3: v3 = 6: v6) OR (3: v3 = 4: v4)");
     }
     
     @Test
@@ -3743,5 +3743,17 @@ public class JoinTest extends PlanTestBase {
 
         String plan = getFragmentPlan(sql1);
         assertNotContains(plan, "CAST(29: id_date AS VARCHAR) >= '2025-06-15 00:00:00'");
+    }
+
+    @Test
+    public void testPruneEmptyAntiJoinKeepsPostJoinPredicate() throws Exception {
+        String sql = "select * from t0 left anti join (select * from t1 where 1 = 0) t on t0.v1 = t.v4 " +
+                "where t0.v2 + rand() > 1";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "  1:SELECT\n" +
+                "  |  predicates: CAST(2: v2 AS DOUBLE) + rand() > 1.0\n" +
+                "  |  \n" +
+                "  0:OlapScanNode\n" +
+                "     TABLE: t0");
     }
 }

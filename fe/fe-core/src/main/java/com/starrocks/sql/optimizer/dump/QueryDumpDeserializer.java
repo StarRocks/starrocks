@@ -84,6 +84,20 @@ public class QueryDumpDeserializer implements JsonDeserializer<QueryDumpInfo> {
                 dumpInfo.addExternalTableRowCount(entry.getKey(), entry.getValue().getAsLong());
             }
         }
+        if (dumpJsonObject.has("external_table_format_version")) {
+            JsonObject formatVersion = dumpJsonObject.getAsJsonObject("external_table_format_version");
+            for (Map.Entry<String, JsonElement> entry : formatVersion.entrySet()) {
+                dumpInfo.addExternalTableFormatVersion(entry.getKey(), entry.getValue().getAsInt());
+            }
+        }
+        if (dumpJsonObject.has("external_column_row_count")) {
+            JsonObject externalColumnRowCount = dumpJsonObject.getAsJsonObject("external_column_row_count");
+            for (Map.Entry<String, JsonElement> entry : externalColumnRowCount.entrySet()) {
+                for (Map.Entry<String, JsonElement> column : entry.getValue().getAsJsonObject().entrySet()) {
+                    dumpInfo.addExternalColumnRowCount(entry.getKey(), column.getKey(), column.getValue().getAsLong());
+                }
+            }
+        }
         if (dumpJsonObject.has("external_table_partition_names")) {
             JsonObject specObj = dumpJsonObject.has("external_table_partition_spec")
                     ? dumpJsonObject.getAsJsonObject("external_table_partition_spec") : new JsonObject();
@@ -237,6 +251,10 @@ public class QueryDumpDeserializer implements JsonDeserializer<QueryDumpInfo> {
         // BE number
         int beNum = dumpJsonObject.get("be_number").getAsInt();
         dumpInfo.setBeNum(beNum);
+        // Execution node number, recorded by shared-data clusters only
+        if (dumpJsonObject.has("exec_node_number")) {
+            dumpInfo.setExecNodeNumber(dumpJsonObject.get("exec_node_number").getAsInt());
+        }
         // Be core stat
         if (dumpJsonObject.has("be_core_stat")) {
             JsonObject beCoreStat = dumpJsonObject.getAsJsonObject("be_core_stat");

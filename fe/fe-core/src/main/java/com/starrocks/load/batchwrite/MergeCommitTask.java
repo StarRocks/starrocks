@@ -36,6 +36,7 @@ import com.starrocks.common.TimeoutWatcher;
 import com.starrocks.common.Version;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.common.util.CompressionUtils;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.LoadPriority;
 import com.starrocks.common.util.ProfileKeyDictionary;
@@ -236,6 +237,8 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
     private volatile TaskStateCancelHandler taskStateCancelHandler = null;
     // Transaction id; set in {@link #run()} after transaction begins.
     private volatile long txnId = -1;
+    // The id of the target table, set once run() resolves it. -1 until then.
+    private volatile long tableId = -1;
     // Load statistics; set when entering COMMITTING in {@link #run()}.
     private volatile LoadStats loadStats = null;
     // Observes state transitions for unit tests.
@@ -311,6 +314,7 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
             transitionToState(TaskState.BEGINNING_TXN, "", null, () -> {});
             final Database database = getDatabase();
             final OlapTable table = getOlapTable(database);
+            tableId = table.getId();
             GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().addCallback(this);
             localTxnId = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().beginTransaction(
                     dbId, Lists.newArrayList(table.getId()), label, null,
@@ -382,7 +386,10 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
                 if (localTxnId != -1) {
                     // remove callback before abortTransaction(), so that the afterAborted() callback will not be called again
                     GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().removeCallback(taskId);
-                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTransaction(dbId, localTxnId, abortReason);
+                    // Pass the tablets the load has written. A shared-data abort without them tells the compute nodes
+                    // to skip the cleanup, and the segments of this transaction are left on the object storage.
+                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTransaction(dbId, localTxnId, abortReason,
+                            Coordinator.getCommitInfos(coordinator), Coordinator.getFailInfos(coordinator), null);
                 }
             } catch (Exception ie) {
                 LOG.warn("Failed to abort transaction. db={}, table={}, label={}, txnId={}, reason={}",
@@ -460,6 +467,13 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
         context.setCurrentRoleIds(Sets.newHashSet(PrivilegeBuiltinConstants.ROOT_ROLE_ID));
         context.setQualifiedUser(UserIdentity.ROOT.getUser());
         context.setCurrentComputeResource(streamLoadInfo.getComputeResource());
+        // The compute nodes record rejected rows only when the plan's query options carry log_rejected_record_num,
+        // and the coordinator builds those options from this session (SessionVariable#toThrift), not from the request.
+        // A request that sets it, 0 included, wins; one that does not keeps the session's value, which a new session
+        // takes from the global one.
+        if (streamLoadInfo.isLogRejectedRecordNumSet()) {
+            context.getSessionVariable().setLogRejectedRecordNum(streamLoadInfo.getLogRejectedRecordNum());
+        }
 
         if (table.enableLoadProfile()) {
             long sampleIntervalMs = Config.load_profile_collect_interval_second * 1000;
@@ -473,6 +487,13 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
             // do not enable runtime profile report currently
             context.getSessionVariable().setRuntimeProfileReportInterval(-1);
         }
+        // The coordinator takes the transmission compression of the plan from this session (SessionVariable#toThrift),
+        // not from the request. A request that does not set it, or names a compression the load cannot send its data
+        // with, keeps the session's value, which a new session takes from the global one.
+        loadKvParams.getTransmissionCompressionType()
+                .filter(CompressionUtils::isSupportedLoadTransmissionCompression)
+                .ifPresent(compressionType ->
+                        context.getSessionVariable().setLoadTransmissionCompressionType(compressionType));
         return context;
     }
 
@@ -577,7 +598,8 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
         long normalBytes = Long.parseLong(loadCounters.getOrDefault(LoadJob.LOADED_BYTES, "0"));
         long abnormalRows = Long.parseLong(loadCounters.getOrDefault(LoadEtlTask.DPP_ABNORMAL_ALL, "0"));
         long unselectedRows = Long.parseLong(loadCounters.getOrDefault(LoadJob.UNSELECTED_ROWS, "0"));
-        return new LoadStats(normalRows, normalBytes, abnormalRows, unselectedRows,
+        long receivedBytes = Long.parseLong(loadCounters.getOrDefault(LoadJob.RECEIVED_BYTES, "-1"));
+        return new LoadStats(normalRows, normalBytes, abnormalRows, unselectedRows, receivedBytes,
                 coordinator.getTrackingUrl(), coordinator.getRejectedRecordPaths());
     }
 
@@ -825,6 +847,10 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
         return tableRef.getTableName();
     }
 
+    public long getTableId() {
+        return tableId;
+    }
+
     @Override
     public String getLabel() {
         return label;
@@ -914,8 +940,9 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
                     info.setRejected_record_path(Joiner.on(", ").join(rejectedPaths));
                 }
                 info.setNum_scan_rows(stats.normalRows + stats.abnormalRows + stats.unselectedRows);
-                // not have stat for scan bytes, and use normal bytes an approximation
-                info.setNum_scan_bytes(stats.normalBytes);
+                // the bytes the backends received for the merged requests; an older backend does not report them,
+                // and the bytes the sink wrote stand in
+                info.setNum_scan_bytes(stats.receivedBytes >= 0 ? stats.receivedBytes : stats.normalBytes);
                 info.setNum_sink_rows(stats.normalRows);
                 info.setNum_filtered_rows(stats.abnormalRows);
                 info.setNum_unselected_rows(stats.unselectedRows);
@@ -1256,15 +1283,18 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
         final long normalBytes;
         final long abnormalRows;
         final long unselectedRows;
+        // -1 when the backends did not report it
+        final long receivedBytes;
         final Optional<String> errorTrackingUrl;
         final Optional<List<String>> rejectedRecordPaths;
 
-        public LoadStats(long normalRows, long normalBytes, long abnormalRows, long unselectedRows,
+        public LoadStats(long normalRows, long normalBytes, long abnormalRows, long unselectedRows, long receivedBytes,
                          String errorTrackingUrl, List<String> rejectedRecordPaths) {
             this.normalRows = normalRows;
             this.normalBytes = normalBytes;
             this.abnormalRows = abnormalRows;
             this.unselectedRows = unselectedRows;
+            this.receivedBytes = receivedBytes;
             this.errorTrackingUrl = Optional.ofNullable(errorTrackingUrl);
             this.rejectedRecordPaths = Optional.ofNullable(rejectedRecordPaths);
         }

@@ -76,13 +76,13 @@ static Status get_parquet_type_from_primitive(const ::parquet::schema::NodePtr& 
 
     switch (physical_type) {
     case parquet::Type::BOOLEAN:
-        *type_desc = TypeDescriptor(TYPE_BOOLEAN);
+        *type_desc = TYPE_BOOLEAN_DESC;
         break;
     case parquet::Type::FLOAT:
-        *type_desc = TypeDescriptor(TYPE_FLOAT);
+        *type_desc = TYPE_FLOAT_DESC;
         break;
     case parquet::Type::DOUBLE:
-        *type_desc = TypeDescriptor(TYPE_DOUBLE);
+        *type_desc = TYPE_DOUBLE_DESC;
         break;
     case parquet::Type::INT32:
         if (logical_type->is_int()) {
@@ -94,51 +94,51 @@ static Status get_parquet_type_from_primitive(const ::parquet::schema::NodePtr& 
                 // inferred type matches the loaded value.
                 switch (int_logical_type->bit_width()) {
                 case 8:
-                    *type_desc = TypeDescriptor(TYPE_SMALLINT);
+                    *type_desc = TYPE_SMALLINT_DESC;
                     break;
                 case 16:
-                    *type_desc = TypeDescriptor(TYPE_INT);
+                    *type_desc = TYPE_INT_DESC;
                     break;
                 default:
-                    *type_desc = TypeDescriptor(TYPE_BIGINT);
+                    *type_desc = TYPE_BIGINT_DESC;
                     break;
                 }
             } else {
-                *type_desc = TypeDescriptor(TYPE_INT);
+                *type_desc = TYPE_INT_DESC;
             }
         } else if (logical_type->is_date()) {
-            *type_desc = TypeDescriptor(TYPE_DATE);
+            *type_desc = TYPE_DATE_DESC;
         } else if (logical_type->is_time()) {
-            *type_desc = TypeDescriptor(TYPE_TIME);
+            *type_desc = TYPE_TIME_DESC;
         } else if (logical_type->is_decimal()) {
             auto decimal_logical_type = std::dynamic_pointer_cast<const parquet::DecimalLogicalType>(logical_type);
             *type_desc = TypeDescriptor::promote_decimal_type(decimal_logical_type->precision(),
                                                               decimal_logical_type->scale());
         } else {
-            *type_desc = TypeDescriptor(TYPE_INT);
+            *type_desc = TYPE_INT_DESC;
         }
         break;
     case parquet::Type::INT64:
         if (logical_type->is_int()) {
-            *type_desc = TypeDescriptor(TYPE_BIGINT);
+            *type_desc = TYPE_BIGINT_DESC;
         } else if (logical_type->is_time()) {
-            *type_desc = TypeDescriptor(TYPE_TIME);
+            *type_desc = TYPE_TIME_DESC;
         } else if (logical_type->is_timestamp()) {
-            *type_desc = TypeDescriptor(TYPE_DATETIME);
+            *type_desc = TYPE_DATETIME_DESC;
         } else if (logical_type->is_decimal()) {
             auto decimal_logical_type = std::dynamic_pointer_cast<const parquet::DecimalLogicalType>(logical_type);
             *type_desc = TypeDescriptor::promote_decimal_type(decimal_logical_type->precision(),
                                                               decimal_logical_type->scale());
         } else {
-            *type_desc = TypeDescriptor(TYPE_BIGINT);
+            *type_desc = TYPE_BIGINT_DESC;
         }
         break;
     case parquet::Type::INT96:
-        *type_desc = TypeDescriptor(TYPE_DATETIME);
+        *type_desc = TYPE_DATETIME_DESC;
         break;
     case parquet::Type::BYTE_ARRAY:
         if (logical_type->is_string()) {
-            *type_desc = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
+            *type_desc = TYPE_VARCHAR_DESC;
         } else if (logical_type->is_decimal()) {
             auto decimal_logical_type = std::dynamic_pointer_cast<const parquet::DecimalLogicalType>(logical_type);
             *type_desc = TypeDescriptor::promote_decimal_type(decimal_logical_type->precision(),
@@ -146,7 +146,7 @@ static Status get_parquet_type_from_primitive(const ::parquet::schema::NodePtr& 
         } else if (logical_type->is_JSON()) {
             *type_desc = TypeDescriptor::create_json_type();
         } else {
-            *type_desc = TypeDescriptor::create_varbinary_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
+            *type_desc = TYPE_VARBINARY_DESC;
         }
         break;
     case parquet::Type::FIXED_LEN_BYTE_ARRAY: {
@@ -163,13 +163,13 @@ static Status get_parquet_type_from_primitive(const ::parquet::schema::NodePtr& 
         } else {
             // INTERVAL (12B), BSON, and unannotated FLBA all carry raw binary data.
             // VARBINARY is the correct SR type for all of these.
-            *type_desc = TypeDescriptor::create_varbinary_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
+            *type_desc = TYPE_VARBINARY_DESC;
         }
         break;
     }
     default:
         // Treat unsupported types as varbinary type.
-        *type_desc = TypeDescriptor::create_varbinary_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
+        *type_desc = TYPE_VARBINARY_DESC;
     }
 
     return Status::OK();
@@ -182,7 +182,11 @@ static Status get_parquet_type_from_group(const ::parquet::schema::NodePtr& node
         return get_parquet_type_from_list(node, type_desc);
     } else if (logical_type->is_map()) {
         return get_parquet_type_from_map(node, type_desc);
-    } else if (is_variant_type(node)) { // TODO: replace with parquet variant logical type when it is supported
+    } else if (logical_type->is_variant()) {
+        // Same rule as the native resolver (SchemaDescriptor): an annotated group is a variant whatever its shape.
+        *type_desc = TypeDescriptor::create_variant_type();
+        return Status::OK();
+    } else if (is_variant_type(node)) { // unannotated groups: the metadata / value binary shape
         return get_parquet_variant_type(node, type_desc);
     }
 
@@ -192,7 +196,7 @@ static Status get_parquet_type_from_group(const ::parquet::schema::NodePtr& node
     }
 
     // Treat unsupported types as VARCHAR.
-    *type_desc = TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH);
+    *type_desc = TYPE_VARCHAR_DESC;
     return Status::OK();
 }
 
@@ -408,10 +412,8 @@ static Status get_parquet_type_from_map(const ::parquet::schema::NodePtr& node, 
     }
 
     // 3rd level.
+    // A group key is resolved like any other node, as the native reader does (SchemaDescriptor::map_to_field).
     const auto& key_node = kv_group_node->field(0);
-    if (key_node->is_group()) {
-        return Status::NotSupported(fmt::format("map key {} must be a primitive type", key_node->name()));
-    }
     TypeDescriptor key_type_desc;
     RETURN_IF_ERROR(get_parquet_type(key_node, &key_type_desc));
 

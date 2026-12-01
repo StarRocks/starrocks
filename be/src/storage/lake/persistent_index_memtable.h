@@ -15,10 +15,13 @@
 #pragma once
 
 #include <condition_variable>
+#include <memory>
 #include <mutex>
+#include <string>
 
 #include "base/phmap/btree.h"
 #include "common/thread/threadpool.h"
+#include "fs/remote_read_context.h"
 #include "storage/lake/types_fwd.h"
 #include "storage/persistent_index.h"
 
@@ -26,6 +29,46 @@ namespace starrocks::lake {
 
 class TabletManager;
 class PersistentIndexSstable;
+
+// Allocator that adds the bytes of every allocation to a counter. PersistentIndexMemtable gives it to its btree,
+// so it knows the btree's node memory without btree_map::bytes_used(), which walks every node.
+template <typename T>
+class ByteCountingAllocator {
+public:
+    using value_type = T;
+
+    explicit ByteCountingAllocator(int64_t* bytes) : _bytes(bytes) {}
+    template <typename U>
+    ByteCountingAllocator(const ByteCountingAllocator<U>& other) : _bytes(other._bytes) {}
+
+    T* allocate(size_t n) {
+        T* p = std::allocator<T>().allocate(n);
+        *_bytes += n * sizeof(T);
+        return p;
+    }
+    void deallocate(T* p, size_t n) {
+        std::allocator<T>().deallocate(p, n);
+        *_bytes -= n * sizeof(T);
+    }
+
+    template <typename U>
+    bool operator==(const ByteCountingAllocator<U>& other) const {
+        return _bytes == other._bytes;
+    }
+    template <typename U>
+    bool operator!=(const ByteCountingAllocator<U>& other) const {
+        return _bytes != other._bytes;
+    }
+
+private:
+    template <typename U>
+    friend class ByteCountingAllocator;
+    int64_t* _bytes;
+};
+
+using PersistentIndexMemtableMap =
+        phmap::btree_map<std::string, IndexValueWithVer, std::less<>,
+                         ByteCountingAllocator<phmap::priv::Pair<const std::string, IndexValueWithVer>>>;
 
 // PersistentIndexMemtable is an in-memory index for persistent index.
 // It supports upsert/insert/erase/replace/get operations.
@@ -92,6 +135,9 @@ public:
 
     std::unique_ptr<PersistentIndexSstable> release_sstable();
 
+    // Remote read context of an async flush (run()), which runs on a thread of its own. Set before submitting.
+    void set_flush_remote_read(const RemoteReadContext& ctx) { _flush_remote_read = ctx; }
+
     void run() override;
 
     void cancel() override;
@@ -108,8 +154,11 @@ private:
     static void update_index_value(IndexValueWithVer* index_value_info, int64_t version, const IndexValue& value);
 
 private:
+    // Bytes of the btree nodes of _map, kept by its allocator. Declared before _map, which frees its nodes into
+    // it on destruction.
+    int64_t _node_bytes{0};
     // The size can be up to 230K. The performance of std::map may be poor.
-    phmap::btree_map<std::string, IndexValueWithVer, std::less<>> _map;
+    PersistentIndexMemtableMap _map{std::less<>(), PersistentIndexMemtableMap::allocator_type(&_node_bytes)};
     int64_t _keys_heap_size{0};
     TabletManager* _tablet_mgr{nullptr};
     int64_t _tablet_id{0};
@@ -121,6 +170,7 @@ private:
     // flush state mutex
     mutable std::mutex _flush_mutex;
     std::condition_variable _flush_cv;
+    RemoteReadContext _flush_remote_read;
 };
 
 } // namespace starrocks::lake

@@ -22,11 +22,11 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace starrocks {
 namespace {
 
-constexpr std::string_view kSystemPrompt = "You are a helpful assistant.";
 using RequestWriter = rapidjson::Writer<rapidjson::StringBuffer, rapidjson::UTF8<>, rapidjson::UTF8<>,
                                         rapidjson::CrtAllocator, rapidjson::kWriteValidateEncodingFlag>;
 
@@ -69,52 +69,76 @@ rapidjson::Type json_type(AIProviderOptionKind kind) {
     return rapidjson::kNullType;
 }
 
-bool has_invalid_api_key_byte(std::string_view api_key) {
-    for (unsigned char byte : api_key) {
-        if (byte <= 0x1f || byte == 0x7f) {
-            return true;
+Status write_chat_messages(const AIChatRequest& request, RequestWriter& writer) {
+    std::string encoded_media;
+    rapidjson::Document messages(rapidjson::kArrayType);
+    auto& allocator = messages.GetAllocator();
+    rapidjson::Value system(rapidjson::kObjectType);
+    system.AddMember("role", "system", allocator);
+    system.AddMember("content", "You are a helpful assistant.", allocator);
+    messages.PushBack(system, allocator);
+
+    const auto prompt =
+            rapidjson::StringRef(request.prompt.empty() ? "" : request.prompt.data(), request.prompt.size());
+    rapidjson::Value user(rapidjson::kObjectType);
+    user.AddMember("role", "user", allocator);
+    if (!request.media) {
+        user.AddMember("content", prompt, allocator);
+    } else {
+        const auto& media = *request.media;
+        if (!media.is_image()) {
+            return Status::NotSupported("OpenAI-compatible chat only supports images as FILE input");
+        }
+        std::string_view uri;
+        if (media.referenced_url) {
+            if (media.inline_bytes || media.referenced_url->empty()) return invalid_request();
+            uri = *media.referenced_url;
+        } else {
+            ASSIGN_OR_RETURN(encoded_media, encode_ai_media_data_uri(media));
+            uri = encoded_media;
+        }
+
+        rapidjson::Value content(rapidjson::kArrayType);
+        rapidjson::Value text(rapidjson::kObjectType);
+        text.AddMember("type", "text", allocator);
+        text.AddMember("text", prompt, allocator);
+        content.PushBack(text, allocator);
+
+        rapidjson::Value url(rapidjson::kObjectType);
+        url.AddMember("url", rapidjson::StringRef(uri.data(), uri.size()), allocator);
+        rapidjson::Value part(rapidjson::kObjectType);
+        part.AddMember("type", "image_url", allocator);
+        part.AddMember("image_url", url, allocator);
+        content.PushBack(part, allocator);
+        user.AddMember("content", content, allocator);
+    }
+    messages.PushBack(user, allocator);
+    if (!writer.Key("messages") || !messages.Accept(writer)) return invalid_request();
+    return Status::OK();
+}
+
+Status write_options(const AIChatRequest& request, std::optional<int32_t> default_embedding_dimensions,
+                     RequestWriter& writer) {
+    if (request.options) {
+        for (const auto& option : request.options->members()) {
+            const bool reserved = option.key == "model" ||
+                                  (request.capability == AICapability::CHAT &&
+                                   (option.key == "messages" || option.key == "stream")) ||
+                                  (request.capability == AICapability::EMBEDDING &&
+                                   (option.key == "input" || option.key == "encoding_format"));
+            if (reserved || !writer.Key(option.key.data(), option.key.size()) ||
+                !writer.RawValue(option.serialized_json.data(), option.serialized_json.size(),
+                                 json_type(option.kind))) {
+                return invalid_request();
+            }
+            if (option.key == "dimensions") default_embedding_dimensions.reset();
         }
     }
-    return false;
-}
-
-bool is_safe_identifier(std::string_view identifier) {
-    if (identifier.empty() || identifier.size() > 128) {
-        return false;
+    if (request.capability == AICapability::EMBEDDING && default_embedding_dimensions &&
+        (!writer.Key("dimensions") || !writer.Int(*default_embedding_dimensions))) {
+        return invalid_request();
     }
-    for (unsigned char byte : identifier) {
-        const bool safe = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z') ||
-                          (byte >= '0' && byte <= '9') || byte == '.' || byte == '_' || byte == '-';
-        if (!safe) {
-            return false;
-        }
-    }
-    return true;
-}
-
-std::string ascii_lower(std::string_view value) {
-    std::string result;
-    result.reserve(value.size());
-    for (unsigned char byte : value) {
-        result.push_back(byte >= 'A' && byte <= 'Z' ? static_cast<char>(byte - 'A' + 'a') : static_cast<char>(byte));
-    }
-    return result;
-}
-
-AIProviderErrorCode classify_identifier(std::string_view identifier) {
-    const std::string value = ascii_lower(identifier);
-    if (value == "rate_limit_exceeded") return AIProviderErrorCode::RATE_LIMIT_EXCEEDED;
-    if (value == "too_many_requests") return AIProviderErrorCode::TOO_MANY_REQUESTS;
-    if (value == "server_error") return AIProviderErrorCode::SERVER_ERROR;
-    if (value == "internal_error") return AIProviderErrorCode::INTERNAL_ERROR;
-    if (value == "service_unavailable") return AIProviderErrorCode::SERVICE_UNAVAILABLE;
-    if (value == "timeout") return AIProviderErrorCode::TIMEOUT;
-    if (value == "api_connection_error") return AIProviderErrorCode::API_CONNECTION_ERROR;
-    if (value.starts_with("throttling.")) return AIProviderErrorCode::THROTTLING;
-    if (value.starts_with("ratelimit.")) return AIProviderErrorCode::RATE_LIMIT;
-    if (value.starts_with("internalerror.")) return AIProviderErrorCode::INTERNAL_ERROR;
-    if (value.starts_with("serviceunavailable.")) return AIProviderErrorCode::SERVICE_UNAVAILABLE;
-    return AIProviderErrorCode::UNKNOWN;
+    return Status::OK();
 }
 
 std::optional<AIProviderErrorCode> classify_member(const rapidjson::Value& envelope, const char* name) {
@@ -123,10 +147,7 @@ std::optional<AIProviderErrorCode> classify_member(const rapidjson::Value& envel
         return std::nullopt;
     }
     const std::string_view value(member->value.GetString(), member->value.GetStringLength());
-    if (!is_safe_identifier(value)) {
-        return std::nullopt;
-    }
-    return classify_identifier(value);
+    return parse_ai_provider_error_code(value);
 }
 
 AIProviderErrorCode classify_error(const rapidjson::Value& envelope) {
@@ -141,12 +162,13 @@ AIProviderErrorCode classify_error(const rapidjson::Value& envelope) {
 
 } // namespace
 
+StatusOr<std::unique_ptr<AIProvider>> OpenAICompatibleProvider::create(const AIProviderConfig& config) {
+    return std::unique_ptr<AIProvider>(std::make_unique<OpenAICompatibleProvider>(config.dimensions));
+}
+
 StatusOr<AIProviderHttpRequest> OpenAICompatibleProvider::build_request(const AIChatRequest& request) const {
     if (request.model.empty()) {
         return Status::InvalidArgument("AI provider model is empty");
-    }
-    if (has_invalid_api_key_byte(request.api_key)) {
-        return Status::InvalidArgument("AI provider API key is invalid");
     }
 
     rapidjson::StringBuffer buffer;
@@ -156,16 +178,11 @@ StatusOr<AIProviderHttpRequest> OpenAICompatibleProvider::build_request(const AI
     }
     switch (request.capability) {
     case AICapability::CHAT:
-        if (!writer.Key("messages") || !writer.StartArray() || !writer.StartObject() || !writer.Key("role") ||
-            !writer.String("system") || !writer.Key("content") ||
-            !writer.String(kSystemPrompt.data(), kSystemPrompt.size()) || !writer.EndObject() ||
-            !writer.StartObject() || !writer.Key("role") || !writer.String("user") || !writer.Key("content") ||
-            !writer.String(request.prompt.data(), request.prompt.size()) || !writer.EndObject() || !writer.EndArray() ||
-            !writer.Key("stream") || !writer.Bool(false)) {
-            return invalid_request();
-        }
+        RETURN_IF_ERROR(write_chat_messages(request, writer));
+        if (!writer.Key("stream") || !writer.Bool(false)) return invalid_request();
         break;
-    case AICapability::TEXT_EMBEDDING:
+    case AICapability::EMBEDDING:
+        if (request.media) return Status::NotSupported("OpenAI-compatible embedding does not support FILE input");
         if (!writer.Key("input") || !writer.String(request.prompt.data(), request.prompt.size()) ||
             !writer.Key("encoding_format") || !writer.String("float")) {
             return invalid_request();
@@ -175,30 +192,15 @@ StatusOr<AIProviderHttpRequest> OpenAICompatibleProvider::build_request(const AI
         return invalid_request();
     }
 
-    if (request.options != nullptr) {
-        for (const auto& option : request.options->members()) {
-            const bool reserved = option.key == "model" ||
-                                  (request.capability == AICapability::CHAT &&
-                                   (option.key == "messages" || option.key == "stream")) ||
-                                  (request.capability == AICapability::TEXT_EMBEDDING &&
-                                   (option.key == "input" || option.key == "encoding_format"));
-            if (reserved || !writer.Key(option.key.data(), option.key.size()) ||
-                !writer.RawValue(option.serialized_json.data(), option.serialized_json.size(),
-                                 json_type(option.kind))) {
-                return invalid_request();
-            }
-        }
-    }
+    RETURN_IF_ERROR(write_options(request, _default_embedding_dimensions, writer));
     if (!writer.EndObject() || !writer.IsComplete()) {
         return invalid_request();
     }
 
     AIProviderHttpRequest result;
-    result.url.assign(request.endpoint.data(), request.endpoint.size());
-    result.headers = {
-            AIHttpHeader{.name = "Content-Type", .value = "application/json"},
-            AIHttpHeader{.name = "Accept", .value = "application/json"},
-    };
+    result.url = request.endpoint;
+    result.headers = {{.name = "Content-Type", .value = "application/json"},
+                      {.name = "Accept", .value = "application/json"}};
     if (!request.api_key.empty()) {
         result.headers.emplace_back(
                 AIHttpHeader{.name = "Authorization", .value = "Bearer " + std::string(request.api_key)});
@@ -228,7 +230,7 @@ AIProviderParseResult OpenAICompatibleProvider::parse_response(std::string_view 
         return AIProviderStructuredError{.code = classify_error(document), .usage = usage};
     }
 
-    if (capability == AICapability::TEXT_EMBEDDING) {
+    if (capability == AICapability::EMBEDDING) {
         const auto data = document.FindMember("data");
         if (data == document.MemberEnd() || !data->value.IsArray() || data->value.Size() != 1 ||
             !data->value[0].IsObject()) {

@@ -82,6 +82,20 @@ CONF_Strings(s3_compatible_fs_list, "s3n://, s3a://, s3://, oss://, cos://, cosn
 
 CONF_mBool(s3_use_list_objects_v1, "false");
 
+// Some S3-compatible stores (e.g. Cloudflare R2) reject a multipart upload whose non-trailing parts
+// differ in length. When enabled, every part of an S3 multipart upload except the last one is
+// exactly the configured part size, and only the last part may be shorter. The default, false,
+// keeps the current behavior, which cuts a part whenever the buffer reaches the part size.
+//
+// One switch for both S3 writers: starlet in a shared-data cluster, forwarded to the starlet gflag
+// `fslib_s3_multipart_equal_part_size` and cutting parts of `starlet_fslib_s3_min_upload_part_size`,
+// and the BE S3 filesystem, cutting parts of `experimental_s3_min_upload_part_size`.
+//
+// Mutable. The value is snapshotted once per output stream, so a change applies to the uploads
+// started afterwards. S3 allows at most 10,000 parts per upload, so an object is limited to
+// 10,000 times the part size; raise the part size for larger objects.
+CONF_mBool(s3_multipart_equal_part_size, "false");
+
 // Enable output trace logs in aws-sdk-cpp for diagnosis purpose.
 // Once logging is enabled in your application, the SDK will generate log files in your current working directory
 // following the default naming pattern of aws_sdk_<date>.log.
@@ -100,6 +114,62 @@ CONF_Bool(aws_sdk_enable_compliant_rfc3986_encoding, "false");
 
 // use poco client to replace default curl client
 CONF_Bool(enable_poco_client_for_aws_sdk, "false");
+
+// Fast retry for small requests to shared-data storage.
+// Object storage now and then answers a small request one or two seconds late, while the same request sent
+// again is answered at once. With fast retry, the SDK's first attempt of a small PutObject or a HeadObject that
+// starlet sends carries a short whole-request timeout, and that of a GetObject of a small byte range carries a limit
+// on the time it may go without receiving a byte (object_storage_fast_retry_get_idle_ms). When such a send times
+// out, it is aborted and the same signed request is sent again at once, without the SDK's retry back-off. Once the sends that may
+// carry the short timeout are used up or the budget has no token, the next send uses the usual timeouts. The SDK's
+// own retries and the object storage clients that BE creates for external tables, unload and backup are not
+// affected.
+// Can be changed at runtime and applies to the requests sent after the change. The BE process installs the HTTP
+// client that does it at startup whenever the AWS SDK uses its curl client; while this is false, that client sends
+// every request as the SDK's own client does. It has no effect when enable_poco_client_for_aws_sdk is true.
+CONF_mBool(enable_object_storage_fast_retry, "false");
+
+// Short timeout of a PutObject whose body is at most object_storage_fast_retry_put_max_bytes. It covers the
+// whole request: connection setup, TLS, waiting for 100 Continue, sending the body and waiting for the response.
+// 0 turns fast retry off for PutObject.
+CONF_mInt64(object_storage_fast_retry_put_timeout_ms, "300");
+
+// Largest number of sends of such a PutObject that carry the short timeout, 1 to 3. Once these sends are used up or
+// the budget has no token, the next send uses the usual timeouts. Each timeout adds at most one short timeout to
+// the time of the request; the time of the next send and any wait for a free connection come on top.
+CONF_mInt32(object_storage_fast_retry_put_short_attempts, "1");
+
+// Largest PutObject body that fast retry covers.
+CONF_mInt64(object_storage_fast_retry_put_max_bytes, "1048576");
+
+// Short timeout of a HeadObject. 0 turns fast retry off for HeadObject.
+CONF_mInt64(object_storage_fast_retry_head_timeout_ms, "300");
+
+// Largest number of sends of a HeadObject that carry the short timeout, 1 to 3. They work as for PutObject.
+CONF_mInt32(object_storage_fast_retry_head_short_attempts, "1");
+
+// Longest time a ranged GetObject of at most object_storage_fast_retry_get_max_bytes may go without receiving a
+// byte, from the start of the send. A send that goes longer is aborted on the spot and the same signed request is
+// sent again at once. A transfer that keeps receiving bytes is never aborted, however long it takes. libcurl checks
+// an idle transfer about once per second, so the abort comes up to a second later. 0 turns fast retry off for
+// GetObject.
+CONF_mInt64(object_storage_fast_retry_get_idle_ms, "2000");
+
+// Largest number of sends of such a GetObject that carry the idle limit, 1 to 3. They work as for PutObject.
+CONF_mInt32(object_storage_fast_retry_get_short_attempts, "1");
+
+// Largest byte range of a GetObject that fast retry covers. A resend reads the whole range again, so a larger range
+// costs more to resend. A GetObject without a closed byte range (bytes=first-last) is never covered.
+CONF_mInt64(object_storage_fast_retry_get_max_bytes, "1048576");
+
+// Upper bound of the extra requests that fast retry sends, in percent of the requests of each class on each
+// client. When sends that time out use up this budget, requests go without the short timeout until enough
+// requests complete normally. Each client starts with 100 tokens per class and holds at most 100. A request takes a
+// token before it is sent with the short timeout and gives it back unless that send times out, so concurrent
+// requests cannot exceed the budget; a request that finds no token goes without the short timeout. A GetObject takes
+// its token only when its idle limit runs out, to abort the send, and without one it is not aborted. 0 turns fast
+// retry off.
+CONF_mInt32(object_storage_fast_retry_budget_percent, "2");
 
 // default: 16MB
 CONF_mInt64(experimental_s3_max_single_part_size, "16777216");

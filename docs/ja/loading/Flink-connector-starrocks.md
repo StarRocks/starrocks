@@ -2,6 +2,7 @@
 sidebar_position: 110
 displayed_sidebar: docs
 description: "StarRocks Flink コネクタは DataStream API・Table API & SQL・Python API に対応し、Flink から StarRocks への継続的なデータロードを実現します。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Apache Flink® からデータを継続的にロードする
@@ -20,10 +21,9 @@ Flink コネクタは DataStream API、Table API & SQL、Python API をサポー
 
 | コネクタ | Flink                         | StarRocks     | Java | Scala     |
 |-----------|-------------------------------|---------------| ---- |-----------|
+| 1.2.17    | 1.16,1.17,1.18,1.19,1.20      | 2.1 以降      | 8    | 2.11,2.12 |
+| 1.2.16    | 1.16,1.17,1.18,1.19,1.20      | 2.1 以降      | 8    | 2.11,2.12 |
 | 1.2.15    | 1.16,1.17,1.18,1.19,1.20      | 2.1 以降      | 8    | 2.11,2.12 |
-| 1.2.14    | 1.16,1.17,1.18,1.19,1.20      | 2.1 以降      | 8    | 2.11,2.12 |
-| 1.2.12    | 1.16,1.17,1.18,1.19,1.20      | 2.1 以降      | 8    | 2.11,2.12 |
-| 1.2.11    | 1.15,1.16,1.17,1.18,1.19,1.20 | 2.1 以降      | 8    | 2.11,2.12 |
 
 ## Flink コネクタの取得
 
@@ -186,8 +186,14 @@ Maven プロジェクトの `pom.xml` ファイルに、以下の形式で Flink
 #### sink.max-retries
 
 - **必須**: いいえ
-- **デフォルト値**: 3
-- **説明**: システムが Stream Load ジョブの実行をリトライする回数。このパラメータは、`sink.version` を `V1` に設定した場合にのみ使用できます。有効な値: 0～10。
+- **デフォルト値**: 3 (Merge Commit が有効な場合は `0`)
+- **説明**: システムが Stream Load ジョブの実行をリトライする回数。このパラメータは、`sink.version` を `V1` に設定した場合、または Merge Commit が有効な場合に有効です。有効な値: 0～10。Merge Commit が有効な場合、このパラメータを明示的に設定しない限り (例: `'sink.max-retries' = '3'`)、コネクタは失敗したロードリクエストをリトライしません。リトライを有効にすると、コネクタは各ロードリクエストのデータをリクエストが成功するまでメモリに保持するため、メモリ使用量が増加します。Merge Commit は少なくとも 1 回のセマンティクスのみを保証するため、元のリクエストが実際には成功していた場合 (レスポンスが失われた場合など)、リトライされたリクエストによってデータが 2 回ロードされる可能性があります。
+
+#### sink.retry.interval-ms
+
+- **必須**: いいえ
+- **デフォルト値**: 10000
+- **説明**: Merge Commit が有効な場合に、失敗したロードリクエストをリトライする間隔。単位: ms。このパラメータは、`sink.max-retries` が `0` より大きい場合にのみ有効です。`sink.version` を `V1` に設定した場合は有効になりません。
 
 #### sink.connect.timeout-ms
 
@@ -212,6 +218,18 @@ Maven プロジェクトの `pom.xml` ファイルに、以下の形式で Flink
 - **必須**: いいえ
 - **デフォルト値**: 10000
 - **説明**: 1.2.7 以降でサポートされています。 FE からの HTTP 100-continue の応答を待機するタイムアウト。有効な値: `3000` ～ `60000`。単位: ミリ秒
+
+#### sink.http.keep-alive.enabled
+
+- **必須**: いいえ
+- **デフォルト値**: false
+- **説明**: 1.2.17 以降でサポートされています。Stream Load リクエストおよびトランザクションリクエスト（begin、prepare、commit、rollback）で、リクエストごとに新しい接続を開く代わりに HTTP 接続を再利用（keep-alive）するかどうかを指定します。各シンクサブタスクは、各ホストに対して最大 `sink.io.thread-count` + 2 個の接続を保持します。`sink.version` が `V2` の場合に有効です。デフォルトでは無効です。この項目を `true` に設定しない限り、以前のバージョンと同様に、リクエストごとに新しい接続が開かれます。
+
+#### sink.http.keep-alive.idle-timeout-ms
+
+- **必須**: いいえ
+- **デフォルト値**: 60000
+- **説明**: 1.2.17 以降でサポートされています。keep-alive で保持されている接続のうち、この時間を超えてアイドル状態が続いた接続は再利用されなくなり、タイムアウト後 10 秒以内にクローズされます。単位: ミリ秒。Flink と StarRocks の間にあるすべてのプロキシまたはロードバランサーのアイドルタイムアウトよりも短くする必要があります。たとえば、AWS Network Load Balancer は、デフォルトで 350 秒間アイドル状態が続いた TCP 接続を切断します。
 
 #### sink.ignore.update-before
 
@@ -387,7 +405,7 @@ v1.2.14 以降でサポートされています。Merge Commit を使用する�
 
     タイムアウトは Flink ジョブのダウンタイムよりも長く設定する必要があります。そうしないと、正常なチェックポイントに含まれる未処理トランザクションが、Flink ジョブを再起動する前にタイムアウトにより中止され、データ損失が発生する可能性があります。
 
-  - `label_keep_max_second` および `label_keep_max_num`: StarRocks FE の設定で、デフォルト値はそれぞれ `259200` および `1000` です。詳細については、[FE 設定](./loading_introduction/loading_considerations.md#fe-configurations) を参照してください。`label_keep_max_second` の値は Flink ジョブのダウンタイムよりも大きくする必要があります。そうしないと、Flink コネクタは Flink のセーブポイントまたはチェックポイントに保存されたトランザクションラベルを使用して StarRocks のトランザクションの状態を確認し、これらのトランザクションがコミットされているかどうかを判断できず、最終的にデータ損失につながる可能性があります。
+  - `label_keep_max_second` および `label_keep_max_num`: StarRocks FE の設定で、デフォルト値はそれぞれ `259200` および `1000` です。詳細については、[FE 設定](../administration/configuration/FE_parameters/user_query_loading.md#label_keep_max_second) を参照してください。`label_keep_max_second` の値は Flink ジョブのダウンタイムよりも大きくする必要があります。そうしないと、Flink コネクタは Flink のセーブポイントまたはチェックポイントに保存されたトランザクションラベルを使用して StarRocks のトランザクションの状態を確認し、これらのトランザクションがコミットされているかどうかを判断できず、最終的にデータ損失につながる可能性があります。
 
 - PREPARED トランザクションのタイムアウト設定方法
 
@@ -422,6 +440,10 @@ Merge Commit を使用する際の重要な注意事項を以下に示します�
 
   Merge Commit は、少なくとも 1 回のセマンティクスのみを保証します。正確に 1 回のセマンティクスはサポートしていません。Merge Commit が有効になっている場合は、`sink.semantic` を `exactly-once` に設定しないでください。
 
+- **デフォルトではリトライしない**
+
+  Merge Commit が有効な場合、`sink.max-retries` のデフォルトは `0` です。そのため、一時的なエラー (StarRocks ノードのスケールインなど) で失敗したロードリクエストはリトライされず、シンクが失敗します。失敗したロードリクエストをリトライするには、`sink.max-retries` を明示的に設定します (例: `'sink.max-retries' = '3'`)。リトライの間隔は `sink.retry.interval-ms` で制御できます。
+
 - **主キーテーブルの順序付け**
 
   デフォルトでは、`sink.merge-commit.max-concurrent-requests` は `Integer.MAX_VALUE` です。これは、単一のシンクサブタスクが複数の Stream Load リクエストを同時に送信できることを意味します。これにより、順序が狂ったロードが発生する可能性があり、主キーテーブルでは問題になる可能性があります。順序どおりのロードを保証するには、`sink.merge-commit.max-concurrent-requests` を `0` に設定します。ただし、これによりスループットが低下します。または、条件付き更新を使用して、古いデータが新しいデータで上書きされるのを防ぐことができます。設定例については、[主キーテーブルの順序どおりのロード](#in-order-loading-for-primary-key-tables) を参照してください。
@@ -437,7 +459,7 @@ Merge Commit を使用する際の重要な注意事項を以下に示します�
 
   これら 2 つのパラメータは、異なるレイヤーで並行処理を制御するため、個別に調整する必要があります。
   - `sink.parallelism` は、Flink シンクサブタスクの数を制御します。各サブタスクは、データをバッファリングして StarRocks に送信します。Flink シンク operator が CPU またはメモリにバインドされている場合は、この値を増やします。Flink の operator ごとの CPU とメモリの使用量を監視して、より多くのサブタスクが必要かどうかを判断できます。
-  - `sink.properties.merge_commit_parallel` は、StarRocks が各 Merge Commit トランザクション用に作成するロードプランの並行処理の度合いを制御します。StarRocks がボトルネックになる場合は、この値を増やします。StarRocks のメトリクス [merge_commit_pending_total](../administration/management/monitoring/metrics.md#merge_commit_pending_total) (保留中の Merge Commit タスクの数) と [merge_commit_pending_bytes](../administration/management/monitoring/metrics.md#merge_commit_pending_bytes) (保留中のタスクが保持するバイト数) を監視して、StarRocks 側でより多くの並行処理が必要かどうかを判断できます。高い値が持続する場合は、ロードプランが受信データに追いついていないことを示します。
+  - `sink.properties.merge_commit_parallel` は、StarRocks が各 Merge Commit トランザクション用に作成するロードプランの並行処理の度合いを制御します。StarRocks がボトルネックになる場合は、この値を増やします。StarRocks のメトリクス [merge_commit_pending_total](../administration/management/monitoring/metric_details/i-p.md#merge_commit_pending_total) (保留中の Merge Commit タスクの数) と [merge_commit_pending_bytes](../administration/management/monitoring/metric_details/i-p.md#merge_commit_pending_bytes) (保留中のタスクが保持するバイト数) を監視して、StarRocks 側でより多くの並行処理が必要かどうかを判断できます。高い値が持続する場合は、ロードプランが受信データに追いついていないことを示します。
 
 - **`sink.merge-commit.chunk.size` と `sink.buffer-flush.max-bytes` の関係**:
   - `sink.merge-commit.chunk.size` は、個々の Stream Load リクエスト (チャンクごと) あたりの最大データサイズを制御します。チャンク内のデータがこのサイズに達すると、すぐにフラッシュされます。
@@ -471,6 +493,7 @@ Flink コネクタは、データロードをモニタリングするために�
 | totalFlushSucceededTimes | counter | データが正常にフラッシュされた回数。                                  |
 | totalFlushFailedTimes    | counter | データのフラッシュに失敗した回数。                                    |
 | totalFilteredRows        | counter | フィルタリングされた行数。totalFlushRows にも含まれます。              |
+| sharedTxnLatencyMs       | histogram | マルチテーブルトランザクションモードのみ: 共有トランザクションの最も早い行がシンクバッファに入ってから、そのトランザクションがコミットされるまでの時間（ms）。 |
 
 ## 例
 

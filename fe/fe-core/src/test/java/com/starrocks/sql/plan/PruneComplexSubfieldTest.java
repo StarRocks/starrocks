@@ -966,6 +966,22 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
     }
 
     @Test
+    public void testJsonPruneKeyReadWithPathsBelowIt() throws Exception {
+        // A key read whole at a scalar type, with paths below it read in the same query: the key serves those reads
+        // too, so it is read as JSON. It used to keep the BIGINT of its own read while the paths below it were
+        // dropped, and get_json_int(j1, '$.q.6') then extracted from a BIGINT and read NULL.
+        String sql = "select get_json_int(j1, '$.q'), get_json_int(j1, '$.q.6'), " +
+                "get_json_int(j1, '$.q.\"7\"') from js0;";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/q(json)]");
+
+        // read alone, the key keeps the type of its read
+        sql = "select get_json_int(j1, '$.q') from js0;";
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/q(bigint(20))]");
+    }
+
+    @Test
     public void testJsonArrayPat() throws Exception {
         String sql = "select " +
                 "get_json_int(j1, '$.a[2].b[1].c1'), " +
@@ -1191,6 +1207,16 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         sql = "select cast(j1->'a' as bigint) from js0";
         plan = getFragmentPlan(sql);
         assertContains(plan, "get_json_int(2: j1, 'a')");
+
+        sql = "select cast(j1->'a' as char(5)) from js0";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "CAST(get_json_string(2: j1, 'a') AS CHAR(5))");
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/a(varchar)]");
+
+        sql = "select v1 from js0 where cast(j1->'a' as char(5)) = 'hello'";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "CAST(get_json_string(2: j1, 'a') AS CHAR(5))");
 
         sql = "select 1 from js0 where CAST(PARSE_JSON('')  AS STRING) = 'asdf'";
         plan = getFragmentPlan(sql);

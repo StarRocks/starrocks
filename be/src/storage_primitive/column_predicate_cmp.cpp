@@ -518,6 +518,11 @@ public:
         return Status::OK();
     }
 
+    bool visit_bitmap_seek_values(const std::function<void(const void*)>& visit) const override {
+        visit(&this->_value);
+        return true;
+    }
+
     Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
                                roaring::Roaring* row_bitmap) const override {
 #ifndef __APPLE__
@@ -580,6 +585,10 @@ public:
         roaring::Roaring roaring;
         RETURN_IF_ERROR(iterator->read_from_inverted_index(column_name, &this->_value, query_type, &roaring));
         *row_bitmap -= roaring;
+        // NULL <> v is NULL: drop NULL rows too, as nothing re-evaluates the predicate once the index answers it.
+        roaring::Roaring null_roaring;
+        RETURN_IF_ERROR(iterator->read_null(column_name, &null_roaring));
+        *row_bitmap -= null_roaring;
         return Status::OK();
 #else
         return Status::OK();
@@ -753,6 +762,12 @@ public:
             return s;
         }
         return Status::OK();
+    }
+
+    bool visit_bitmap_seek_values(const std::function<void(const void*)>& visit) const override {
+        Slice padded_value(Base::_zero_padded_str);
+        visit(&padded_value);
+        return true;
     }
 
     Status seek_inverted_index(const std::string& column_name, InvertedIndexIterator* iterator,
@@ -985,6 +1000,10 @@ public:
         roaring::Roaring roaring;
         RETURN_IF_ERROR(iterator->read_from_inverted_index(column_name, &padded_value, query_type, &roaring));
         *row_bitmap -= roaring;
+        // NULL <> v is NULL: drop NULL rows too, as nothing re-evaluates the predicate once the index answers it.
+        roaring::Roaring null_roaring;
+        RETURN_IF_ERROR(iterator->read_null(column_name, &null_roaring));
+        *row_bitmap -= null_roaring;
         return Status::OK();
 #else
         return Status::OK();

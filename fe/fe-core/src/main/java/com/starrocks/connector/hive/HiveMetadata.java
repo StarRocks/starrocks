@@ -232,8 +232,30 @@ public class HiveMetadata implements ConnectorMetadata {
             });
         }
 
-        fileOps.truncateLocations(locations);
-        refreshTable(dbName, hiveTable, null, true);
+        try {
+            fileOps.truncateLocations(locations);
+            refreshTable(dbName, hiveTable, null, true);
+        } finally {
+            // Deleted files are not restored on failure: the other FEs must drop the table either way
+            notifyOthersFeTableChanged(hiveTable);
+        }
+    }
+
+    // A Hive write or DDL (DROP TABLE, ADD PARTITION) logs no edit log entry, so the journal wait of a forwarded
+    // statement does nothing for it: dispatch the asynchronous refresh of the other FEs, which also reaches an FE of
+    // an earlier version, and make them drop the pre-change table before the statement returns, so that a read on
+    // any FE sees the change. An empty partition list refreshes the whole table. Never throws.
+    private void notifyOthersFeTableChanged(HiveTable table, List<String> partitionNames) {
+        // The metastore names, which the other FEs' cache keys use
+        TableName tableName = new TableName(catalogName, table.getCatalogDBName(), table.getCatalogTableName());
+        LOG.info("Tell the other FEs that hive table {}.{}.{} changed, partitions {}", tableName.getCatalog(),
+                tableName.getDb(), tableName.getTbl(), partitionNames);
+        GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(tableName, partitionNames,
+                Config.external_table_commit_invalidate_other_fe_timeout_ms);
+    }
+
+    private void notifyOthersFeTableChanged(HiveTable table) {
+        notifyOthersFeTableChanged(table, new ArrayList<>());
     }
 
     private List<String> filterTruncatePartitions(TruncateTablePartitionStmt stmt, HiveTable table,
@@ -303,7 +325,17 @@ public class HiveMetadata implements ConnectorMetadata {
             }
 
             hmsOps.dropTable(dbName, tableName);
-            StatisticUtils.dropStatisticsAfterDropTable(hiveTable);
+            try {
+                // The metastore drop only clears this FE's metastore cache: a table re-created at the same location
+                // would otherwise be planned with the dropped table's file lists
+                invalidateTableForRead(dbName, hiveTable);
+                // Before the wait below: the statistics are keyed by name, and a table re-created meanwhile must keep
+                // its own
+                StatisticUtils.dropStatisticsAfterDropTable(hiveTable);
+            } finally {
+                // Otherwise the other FEs keep serving the dropped table, and a table re-created under its name
+                notifyOthersFeTableChanged(hiveTable);
+            }
         }
     }
 
@@ -550,6 +582,27 @@ public class HiveMetadata implements ConnectorMetadata {
         }
     }
 
+    /**
+     * Drops this table from both cache levels instead of reloading it: the table, its partition names, partitions,
+     * statistics and file lists. What planning then reads -- the partition names, the partitions left after
+     * pruning, the files of the partitions it scans -- is loaded from the source on demand, which is as fresh as a
+     * full refresh but costs only what the query reads.
+     */
+    @Override
+    public void invalidateTableForRead(String srDbName, Table table) {
+        if (!table.isHMSTable()) {
+            refreshTable(srDbName, table, new ArrayList<>(), false);
+            return;
+        }
+        hmsOps.invalidateTable(table.getCatalogDBName(), table.getCatalogTableName());
+        cacheUpdateProcessor.ifPresent(processor -> processor.invalidateTableForRead(table));
+    }
+
+    @Override
+    public void invalidateCachedTable(String dbName, String tableName) {
+        cacheUpdateProcessor.ifPresent(processor -> processor.invalidateCachedTable(dbName, tableName));
+    }
+
     @Override
     public void finishSink(String dbName, String tableName, List<TSinkCommitInfo> commitInfos, String branch) {
         if (commitInfos.isEmpty()) {
@@ -592,7 +645,14 @@ public class HiveMetadata implements ConnectorMetadata {
         String writeType = isOverwrite ? "overwrite" : "insert";
         long startMs = System.currentTimeMillis();
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HIVE.SINK.commit")) {
-            committer.commit(partitionUpdates);
+            try {
+                committer.commit(partitionUpdates);
+            } finally {
+                // Also when the cleanup after the commit fails: the change is published by then
+                if (committer.isCommitted()) {
+                    notifyOthersFeTableChanged(table, committer.getPartitionNamesToRefresh(partitionUpdates));
+                }
+            }
             long totalRows = partitionUpdates.stream().mapToLong(PartitionUpdate::getRowCount).sum();
             long totalBytes = partitionUpdates.stream().mapToLong(PartitionUpdate::getTotalSizeInBytes).sum();
             long totalFiles = partitionUpdates.stream().mapToLong(PartitionUpdate::getFileCount).sum();
@@ -686,6 +746,8 @@ public class HiveMetadata implements ConnectorMetadata {
         HivePartitionWithStats partitionWithStats =
                 new HivePartitionWithStats(partitionString, hivePartition, HivePartitionStats.empty());
         hmsOps.addPartitions(table.getCatalogDBName(), table.getCatalogTableName(), Lists.newArrayList(partitionWithStats));
+        // Otherwise the other FEs keep the cached partition list without the new partition
+        notifyOthersFeTableChanged(table);
     }
 
     public static boolean useMetadataCache() {

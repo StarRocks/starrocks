@@ -99,7 +99,8 @@ enum TPlanNodeType {
   BENCHMARK_SCAN_NODE = 42,
   LAKE_CACHE_STATS_SCAN_NODE = 43,
   ENFORCE_UNIQUE_ROW_LOCATOR_NODE = 44,
-  AI_PROJECT_NODE = 45
+  AI_PROJECT_NODE = 45,
+  LAKE_GROUPED_SCAN_NODE = 46
 }
 
 // phases of an execution node
@@ -340,6 +341,27 @@ struct TBrokerScanRangeParams {
     35: optional list<TRoutineLoadMetaColumn> stream_source_meta_columns
 }
 
+// The Kafka partitions that one instance of a routine load round consumes in the coordinated execution mode. The BE
+// consumes them from their begin offsets into the stream load pipe identified by TBrokerRangeDesc.load_id, and
+// reports the offsets it consumed in TReportExecStatusParams.kafka_scan_range_report.
+struct TKafkaScanRange {
+    1: optional i64 job_id
+    2: optional string brokers
+    3: optional string topic
+    // partition -> the first offset to consume
+    4: optional map<i32, i64> partition_begin_offset
+    5: optional map<string, string> properties
+    // The consumption stops at whichever comes first: this duration, this many bytes, or every partition at its end
+    // for idle_end_ms. Until then it consumes every partition, including one that has caught up.
+    6: optional i64 max_consume_ms
+    7: optional i64 max_consume_bytes
+    8: optional bool need_source_metadata
+    9: optional bool need_message_key
+    10: optional bool need_message_headers
+    // how long every partition must have been at its end, with no new message, for the consumption to stop
+    11: optional i64 idle_end_ms
+}
+
 // Broker scan range
 struct TBrokerScanRange {
     1: required list<TBrokerRangeDesc> ranges
@@ -351,6 +373,10 @@ struct TBrokerScanRange {
     5: optional bool enable_batch_write
     6: optional i32 batch_write_interval_ms
     7: optional map<string, string> batch_write_parameters;
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // available when this is a routine load round in the coordinated execution mode
+    300: optional TKafkaScanRange kafka_scan_range
 }
 
 // Es scan range
@@ -363,17 +389,79 @@ struct TEsScanRange {
   4: required i32 shard_id
 }
 
+// NOTE: must be declared BEFORE any struct that holds it by value. Thrift emits C++ structs in
+// declaration order, so TIcebergDeleteFile below would otherwise reference an incomplete type.
+// Encryption metadata for Parquet Modular Encryption (PME).
+// Iceberg Standard/PME key management: the per-file DEK lives in the data file's
+// Iceberg key_metadata (StandardKeyMetadata). Its confidentiality rests on Iceberg
+// encrypting the manifest that carries it, so no KMS call happens per file.
+// On write: FE signals algorithm + key length only; BE generates a fresh per-file DEK.
+// On read: FE reads the DEK out of key_metadata and passes it to BE.
+struct TParquetEncryptionInfo {
+    // Raw Data Encryption Key (DEK) bytes, used as the Parquet footer/file key.
+    // Read path only; FE never sends key material on the write path.
+    1: optional binary file_dek
+    // Parquet cipher wire name: "AES_GCM_V1" or "AES_GCM_CTR_V1". FE maps the
+    // Iceberg EncryptionAlgorithm (AES_GCM / AES_GCM_CTR) to these; AES_CTR has no
+    // PME equivalent and is rejected at planning.
+    2: optional string encryption_algorithm
+    // Serialized Iceberg key metadata. Unused by BE on both paths; reserved so the
+    // ordinal is not recycled.
+    3: optional binary key_metadata
+    // AAD prefix bound to the file (per Parquet Modular Encryption). Required to
+    // construct matching FileEncryptionProperties (write) / FileDecryptionProperties (read).
+    4: optional binary aad_prefix
+    // DEK length in bytes for the write path: 16, 24 or 32. Comes from the Iceberg
+    // table property encryption.data-key-length, resolved by FE because it is the only side that can
+    // see the table. BE validates it and never defaults it: choosing a length here could write a key
+    // weaker than the table's policy, so encryption enabled with this field unset is an error.
+    5: optional i32 dek_length
+}
+
 struct TIcebergDeleteFile {
     1: optional string full_path
     2: optional Descriptors.THdfsFileFormat file_format
     3: optional Types.TIcebergFileContent file_content
     4: optional i64 length
+    // Parquet Modular Encryption material for this delete file. A position-delete file in an
+    // encrypted table is itself encrypted and carries its OWN per-file key, so it cannot reuse
+    // the data file's key in THdfsScanRange.parquet_encryption_info (field 46).
+    5: optional TParquetEncryptionInfo parquet_encryption_info
+    // Set for a position delete file whose every row references the data file of this scan
+    // range, so the BE reads only its pos column.
+    6: optional bool references_only_data_file
 }
 
 struct TPaimonDeletionFile {
     1: optional string path
     2: optional i64 offset
     3: optional i64 length
+}
+
+// Exact snapshot-bound index artifact selected by FE. row_range_from is the
+// original index segment's offset, which may differ from the task's lower bound.
+struct TPaimonGlobalIndexFile {
+    1: optional i32 field_id
+    2: optional string field_type
+    3: optional string path
+    4: optional i64 file_size
+    5: optional i64 row_range_from
+    6: optional i64 row_range_to
+    7: optional binary metadata
+}
+
+// Versioned request for one Paimon Global Index shard. Keep this typed instead
+// of adding loosely related fields directly to THdfsScanRange so FE/BE skew is
+// detected before an index reader is opened.
+struct TPaimonGlobalIndexScanRange {
+    1: optional i32 protocol_version
+    2: optional i32 shard_id
+    3: optional i64 range_from
+    4: optional i64 range_to
+    5: optional string query_json
+    6: optional string table_path
+    7: optional i64 snapshot_id
+    8: optional list<TPaimonGlobalIndexFile> index_files
 }
 
 // refer to https://github.com/delta-io/delta/blob/master/PROTOCOL.md#deletion-vector-descriptor-schema
@@ -505,8 +593,8 @@ struct THdfsScanRange {
     // whether to use JNI scanner to read Avro data (default: false = use native C++ scanner)
     38: optional bool use_avro_jni_reader
 
-    // whether to use JNI scanner to read data of lance table
-    39: optional bool use_lance_jni_reader
+    // Deprecated: native Lance plans identify the reader with file_format=LANCE. Keep ordinal 39 reserved.
+    39: optional bool deprecated_use_lance_jni_reader
     // lance split info (serialized fragment metadata)
     40: optional binary lance_split_info
 
@@ -522,6 +610,13 @@ struct THdfsScanRange {
 
     // split info serialized by org.apache.paimon.table.source.DataSplit.serialize
     45: optional binary paimon_split_info_binary
+
+    // Parquet encryption info for encrypted Iceberg files. 44 and 45 are taken above, so this
+    // uses 46. Never reuse an ordinal: it corrupts the wire format between mixed-version FE/BE.
+    46: optional TParquetEncryptionInfo parquet_encryption_info
+
+    // Paimon Global Index shard evaluation request.
+    47: optional TPaimonGlobalIndexScanRange paimon_global_index_scan_range
 }
 
 struct TBinlogScanRange {
@@ -547,6 +642,13 @@ struct TBenchmarkScanRange {
 struct TScanRangeExt {
 }
 
+// Query-local clip; never persisted in tablet metadata.
+struct TGroupedRangeTask {
+  1: optional i32 group_id
+  2: optional Types.TTabletRange key_range
+  3: optional list<i32> sort_key_unique_ids
+}
+
 // Specification of an individual data range which is held in its entirety
 // by a storage server
 struct TScanRange {
@@ -563,6 +665,8 @@ struct TScanRange {
 
   40: optional TBenchmarkScanRange benchmark_scan_range
   41: optional TScanRangeExt ext
+
+  52: optional TGroupedRangeTask grouped_range_task
 }
 
 struct TMySQLScanNode {
@@ -676,7 +780,7 @@ struct TSchemaScanNode {
 enum TAccessPathType {
     ROOT,       // ROOT
     KEY,        // MAP KEY
-    OFFSET,     // ARRAY/MAP OFFSET
+    OFFSET,     // ARRAY/MAP OFFSET; on a VARIANT column: only the outer null mask (`v IS [NOT] NULL`)
     FIELD,      // STRUCT FIELD
     INDEX,      // ARRAY/MAP INDEX-AT POSITION DATA
     ALL,        // ARRAY/MAP ALL DATA
@@ -1473,6 +1577,13 @@ struct THdfsScanNode {
 
     // database name it scans, used to disambiguate same-named tables across databases
     29: optional string database_name
+
+    // The table of serialized_table in a JSON form that FE and BE of different versions can both read, stamped
+    // with the build of the FE (IcebergTablePayload), and the predicate of serialized_predicate as Iceberg
+    // ExpressionParser JSON. A BE of another build reads them instead of the Java-serialized ones. Sent only
+    // while some BE/CN runs another build.
+    30: optional string iceberg_metadata_payload
+    31: optional string iceberg_predicate_json
 }
 
 struct TProjectNode {
@@ -1617,26 +1728,31 @@ struct TLookUpNode {
   1: optional map<Types.TTupleId, Descriptors.TRowPositionDescriptor> row_pos_descs;
 }
 
-struct TAIEndpointConfig {
-  1: optional string endpoint
-  2: optional string model
-  3: optional string provider
-  4: optional string api_key
-  5: optional i64 timeout_ms
-  6: optional i32 dimensions
+enum TAIProviderType {
+  EMBEDDING = 0,
+  CHAT = 1,
+  RERANK = 2
 }
 
-struct TAIModelConfiguration {
-  1: optional TAIEndpointConfig chat
-  2: optional TAIEndpointConfig embedding
-  // Missing source is accepted only for legacy SYSTEM configurations.
-  3: optional Types.TAIModelSource source
+enum TAIProviderProtocol {
+  OPENAI = 0,
+  ANTHROPIC = 1,
+  COHERE = 2,
+  DASHSCOPE = 3
+}
+
+struct TAIProvider {
+  1: optional string id
+  2: optional string name
+  3: optional TAIProviderType type
+  4: optional TAIProviderProtocol protocol
+  5: optional map<string, string> params
 }
 
 struct TAIProjectNode {
   1: optional map<Types.TSlotId, Exprs.TExpr> slot_map
   2: optional map<Types.TSlotId, Exprs.TExpr> common_slot_map
-  3: optional map<string, TAIModelConfiguration> ai_model_configs
+  3: optional map<string, TAIProvider> ai_provider_mapping
 }
 
 // Extension point for TPlanNode. DO NOT MODIFY: do not add fields here, and do
@@ -1724,7 +1840,7 @@ struct TPlanNode {
   71: optional TStreamJoinNode stream_join_node;
   72: optional TStreamAggregationNode stream_agg_node;
 
-  81: optional TSelectNode select_node; 
+  81: optional TSelectNode select_node;
   82: optional TFetchNode fetch_node;
   83: optional TLookUpNode look_up_node;
   // Scan node for benchmark

@@ -52,8 +52,10 @@ import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.base.PhysicalPropertySet;
-import com.starrocks.sql.optimizer.operator.logical.LogicalApplyOperator;
+import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalFilterOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.transformer.LogicalPlan;
@@ -99,14 +101,38 @@ public class DeletePlanner {
         if (table instanceof IcebergTable icebergTable) {
             Optional<ConnectorMetadata> connectorMetadata = GlobalStateMgr.getCurrentState()
                     .getMetadataMgr().getOptionalMetadata(table.getCatalogName());
-            // Extract predicate from logical plan
-            ScalarOperator predicate = extractPredicateFromOptExpression(logicalPlan.getRoot());
+            // Extract predicate from logical plan. A metadata delete commits to the main branch. The first filter is
+            // the predicate on the target only when the target is the only relation: with USING or WITH it can be a
+            // join condition or a filter inside a CTE.
+            boolean singleRelation = deleteStatement.getUsingRelations() == null
+                    && deleteStatement.getCommonTableExpressions() == null;
+            ScalarOperator predicate = singleRelation && deleteStatement.getTargetBranch() == null
+                    ? extractPredicateFromOptExpression(logicalPlan.getRoot()) : null;
             if (predicate != null && connectorMetadata.isPresent()) {
                 ConnectorMetadata metadata = connectorMetadata.get();
                 if (metadata.canDeleteUsingMetadata(icebergTable, predicate)) {
                     // Return a plan with IcebergMetadataDeleteNode
                     return createMetadataDeletePlan(icebergTable, predicate);
                 }
+            }
+
+            // Format version 1 has no delete files. Metadata deletes above write no files and remain supported.
+            if (icebergTable.getFormatVersion() < 2) {
+                throw new SemanticException(
+                        "DELETE on Iceberg format version 1 table %s can only remove whole partitions or data files. " +
+                                "Row-level deletes require format version 2 or later.",
+                        icebergTable.getName());
+            }
+
+            // Anything that is not a metadata delete writes Parquet position delete files, which Iceberg
+            // rejects at commit on format version 3+ (it requires deletion vectors there). Refuse now, before
+            // the BE writes files the commit would throw away. Encrypted tables are always v3.
+            if (icebergTable.getFormatVersion() >= 3) {
+                throw new SemanticException(
+                        "DELETE on Iceberg format version %d table %s can only remove whole partitions or data " +
+                                "files. Deleting individual rows needs deletion vectors, which StarRocks does not " +
+                                "write yet.",
+                        icebergTable.getFormatVersion(), icebergTable.getName());
             }
 
             // For Iceberg, create shuffled property based on partitioning
@@ -130,30 +156,28 @@ public class DeletePlanner {
     }
 
     /**
-     * Extract predicate from OptExpression tree
+     * Extract the delete predicate for a metadata delete, or null when the plan does not prove it is the whole
+     * delete condition. A metadata delete drops the target rows that satisfy the predicate, so the filter must be
+     * the only operator between the target scan and the sink that can change rows. A project without predicate or
+     * limit keeps every row; any other operator (e.g. the apply of a subquery in WHERE) may drop or add rows, so the
+     * delete falls back to row-level.
      */
     private ScalarOperator extractPredicateFromOptExpression(OptExpression expr) {
-        if (expr == null || expr.getOp() == null) {
-            return null;
-        }
-        if (expr.getOp() instanceof LogicalApplyOperator) {
-            return null;
-        }
-
-        // Try to get predicate from the operator
-        if (expr.getOp() instanceof LogicalFilterOperator filterOp) {
-            return filterOp.getPredicate();
-        }
-
-        // Recursively check children for filter operators
-        for (OptExpression child : expr.getInputs()) {
-            ScalarOperator pred = extractPredicateFromOptExpression(child);
-            if (pred != null) {
-                return pred;
+        ScalarOperator predicate = null;
+        while (!(expr.getOp() instanceof LogicalIcebergScanOperator)) {
+            Operator op = expr.getOp();
+            if (expr.getInputs().size() != 1 || op.hasLimit()) {
+                return null;
             }
+            if (op instanceof LogicalFilterOperator && predicate == null) {
+                predicate = op.getPredicate();
+            } else if (!(op instanceof LogicalProjectOperator) || op.getPredicate() != null) {
+                return null;
+            }
+            expr = expr.inputAt(0);
         }
-
-        return null;
+        Operator scan = expr.getOp();
+        return scan.getPredicate() == null && !scan.hasLimit() ? predicate : null;
     }
 
     /**
@@ -172,6 +196,10 @@ public class DeletePlanner {
         boolean isEnablePipeline = session.getSessionVariable().isEnablePipelineEngine();
         boolean canUsePipeline = isEnablePipeline && DataSink.canTableSinkUsePipeline(table);
         boolean forceDisablePipeline = isEnablePipeline && !canUsePipeline;
+        if (table instanceof IcebergTable && canUsePipeline) {
+            // Before planning, so the optimizer and the fragments see spill on.
+            IcebergPlannerUtils.enableConnectorSinkSpill(session);
+        }
         boolean prevIsEnableLocalShuffleAgg = session.getSessionVariable().isEnableLocalShuffleAgg();
         try {
             if (forceDisablePipeline) {
@@ -191,7 +219,8 @@ public class DeletePlanner {
 
             // Create sink based on table type
             if (table instanceof IcebergTable) {
-                setupIcebergDeleteSink(execPlan, colNames, (IcebergTable) table, session);
+                setupIcebergDeleteSink(execPlan, colNames, (IcebergTable) table, deleteStatement.getTargetBranch(),
+                        session);
                 configureIcebergTableSinkPipeline(execPlan, session, canUsePipeline);
             } else if (table instanceof OlapTable) {
                 setupOlapTableSink(execPlan, deleteStatement, session);
@@ -277,6 +306,7 @@ public class DeletePlanner {
                 .getDb(session, catalogDbTable.getCatalog(), catalogDbTable.getDb());
         try {
             olapTableSink.init(session.getExecutionId(), deleteStatement.getTxnId(), db.getId(), session.getExecTimeout());
+            olapTableSink.setEstimatedWriteBytes(DmlWriteEstimates.fromExecPlan(execPlan));
             olapTableSink.complete();
         } catch (StarRocksException e) {
             throw new SemanticException(e.getMessage());
@@ -287,7 +317,7 @@ public class DeletePlanner {
      * Sets up Iceberg delete sink for delete operations
      */
     private void setupIcebergDeleteSink(ExecPlan execPlan, List<String> colNames,
-                                        IcebergTable icebergTable, ConnectContext session) {
+                                        IcebergTable icebergTable, String targetBranch, ConnectContext session) {
         DescriptorTable descriptorTable = execPlan.getDescTbl();
         TupleDescriptor deleteTuple = descriptorTable.createTupleDescriptor();
 
@@ -311,8 +341,11 @@ public class DeletePlanner {
                 session.getSessionVariable()
         );
         dataSink.init();
+        dataSink.setTargetBranch(targetBranch);
         // Create IcebergSinkExtra for DELETE operations
         IcebergMetadata.IcebergSinkExtra icebergSinkExtra = new IcebergMetadata.IcebergSinkExtra();
+        // The BE partitions the output by the spec of the table descriptor built now.
+        icebergSinkExtra.setWriteSpecId(icebergTable.getReadSpec().specId());
         // Build Iceberg filter expression from scan node for conflict detection.
         // Both helpers filter by the target table so subqueries over other Iceberg tables
         // don't leak their scan's predicate / snapshot id into the target's commit.
@@ -350,15 +383,6 @@ public class DeletePlanner {
         if (!canUsePipeline) {
             execPlan.getFragments().get(0).setPipelineDop(1);
             return;
-        }
-
-        // enable spill for connector sink
-        SessionVariable sv = session.getSessionVariable();
-        if (sv.isEnableConnectorSinkSpill()) {
-            sv.setEnableSpill(true);
-            if (sv.getConnectorSinkSpillMemLimitThreshold() < sv.getSpillMemLimitThreshold()) {
-                sv.setSpillMemLimitThreshold(sv.getConnectorSinkSpillMemLimitThreshold());
-            }
         }
 
         PlanFragment sinkFragment = execPlan.getFragments().get(0);

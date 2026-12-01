@@ -20,6 +20,7 @@ import com.starrocks.catalog.FunctionName;
 import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.operator.OperatorType;
+import com.starrocks.sql.optimizer.operator.scalar.ArrayOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
@@ -30,7 +31,9 @@ import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriteContext;
+import com.starrocks.type.ArrayType;
 import com.starrocks.type.BooleanType;
+import com.starrocks.type.CharType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.NullType;
@@ -43,6 +46,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -52,6 +56,37 @@ public class FoldConstantsRuleTest {
     private static final ConstantOperator OB_TRUE = ConstantOperator.createBoolean(true);
     private static final ConstantOperator OB_FALSE = ConstantOperator.createBoolean(false);
     private static final ConstantOperator OB_NULL = ConstantOperator.createNull(BooleanType.BOOLEAN);
+
+    @Test
+    public void testFoldDatetimeCastWithNanosecondFractions() {
+        for (boolean implicit : new boolean[] {false, true}) {
+            for (String fraction : new String[] {"2638326", "26383261", "263832618", "263832000"}) {
+                CastOperator cast = new CastOperator(DateType.DATETIME,
+                        ConstantOperator.createVarchar("2026-11-18 18:17:00." + fraction), implicit);
+                ScalarOperator result = rule.apply(cast, new ScalarOperatorRewriteContext());
+                assertEquals(ConstantOperator.createDatetime(LocalDateTime.of(2026, 11, 18, 18, 17, 0, 263832000)),
+                        result);
+            }
+        }
+    }
+
+    @Test
+    public void arrayElementAdaptationPreservesFullCharValues() {
+        ArrayOperator input = new ArrayOperator(new ArrayType(VarcharType.VARCHAR), false,
+                Lists.newArrayList(ConstantOperator.createVarchar("hello world")));
+        for (boolean implicit : new boolean[] {false, true}) {
+            ScalarOperator result = rule.apply(new CastOperator(new ArrayType(new CharType(5)), input, implicit), null);
+            assertEquals("hello world", ((ConstantOperator) result.getChild(0)).getVarchar());
+        }
+    }
+
+    @Test
+    public void arrayFunctionResultAdaptationPreservesFullCharValue() {
+        ArrayOperator input = new ArrayOperator(new ArrayType(new CharType(5)), false,
+                Lists.newArrayList(ConstantOperator.createChar("hello world", new CharType(5))));
+        ScalarOperator result = rule.apply(new CallOperator("array_min", new CharType(5), List.of(input)), null);
+        assertEquals("hello world", ((ConstantOperator) result).getVarchar());
+    }
 
     @Test
     public void applyCall() {
@@ -168,6 +203,20 @@ public class FoldConstantsRuleTest {
     }
 
     @Test
+    public void explicitCharCastTruncatesButAssignmentCastPreservesValue() {
+        ConstantOperator value = ConstantOperator.createBigint(1775580223839L);
+        CharType target = new CharType(10);
+        assertEquals("1775580223", ((ConstantOperator) rule.apply(new CastOperator(target, value), null)).getVarchar());
+        assertEquals("1775580223839",
+                ((ConstantOperator) rule.apply(new CastOperator(target, value, true), null)).getVarchar());
+        assertEquals(ConstantOperator.createNull(target),
+                rule.apply(new CastOperator(target, ConstantOperator.createNull(VarcharType.VARCHAR)), null));
+        CastOperator numeric = new CastOperator(IntegerType.BIGINT,
+                rule.apply(new CastOperator(target, value), null));
+        assertEquals(ConstantOperator.createBigint(1775580223L), rule.apply(numeric, null));
+    }
+
+    @Test
     public void applyBinary() {
         BinaryPredicateOperator bpo1 = new BinaryPredicateOperator(BinaryType.EQ,
                 ConstantOperator.createNull(IntegerType.INT), ConstantOperator.createInt(1));
@@ -210,6 +259,43 @@ public class FoldConstantsRuleTest {
                 ConstantOperator.createInt(1), ConstantOperator.createInt(1));
         assertEquals(OB_FALSE, rule.apply(bpo10, null));
 
+    }
+
+    @Test
+    public void applyBinaryNegativeZeroDouble() {
+        // Regression for #80066: folding a DOUBLE comparison against a negative zero must follow
+        // IEEE-754, i.e. match what the BE computes for the same value read from a column. Before the
+        // fix Double.compare ordered -0.0 below +0.0, so "-0.0 = 0.0" folded to false and "-0.0 < 0"
+        // to true -- the opposite of runtime evaluation.
+        ConstantOperator negZero = ConstantOperator.createDouble(-0.0);
+        ConstantOperator posZero = ConstantOperator.createDouble(0.0);
+
+        assertEquals(OB_TRUE, rule.apply(new BinaryPredicateOperator(BinaryType.EQ, negZero, posZero), null));
+        assertEquals(OB_FALSE, rule.apply(new BinaryPredicateOperator(BinaryType.NE, negZero, posZero), null));
+        assertEquals(OB_FALSE, rule.apply(new BinaryPredicateOperator(BinaryType.LT, negZero, posZero), null));
+        assertEquals(OB_TRUE, rule.apply(new BinaryPredicateOperator(BinaryType.LE, negZero, posZero), null));
+        assertEquals(OB_FALSE, rule.apply(new BinaryPredicateOperator(BinaryType.GT, negZero, posZero), null));
+        assertEquals(OB_TRUE, rule.apply(new BinaryPredicateOperator(BinaryType.GE, negZero, posZero), null));
+        assertEquals(OB_TRUE, rule.apply(new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL, negZero, posZero), null));
+        // -0.0 IN (0.0) must fold to true.
+        assertEquals(OB_TRUE, rule.apply(new InPredicateOperator(negZero, posZero), null));
+
+        // Non-zero values keep their normal ordering after the fix.
+        assertEquals(OB_TRUE, rule.apply(new BinaryPredicateOperator(BinaryType.LT,
+                ConstantOperator.createDouble(-1.0), posZero), null));
+        assertEquals(OB_TRUE, rule.apply(new BinaryPredicateOperator(BinaryType.GT,
+                ConstantOperator.createDouble(2.0), ConstantOperator.createDouble(1.0)), null));
+    }
+
+    @Test
+    public void applyBinaryNegativeZeroFloat() {
+        // Same as above but for FLOAT, which shares the double comparison path.
+        ConstantOperator negZero = ConstantOperator.createFloat(-0.0);
+        ConstantOperator posZero = ConstantOperator.createFloat(0.0);
+
+        assertEquals(OB_TRUE, rule.apply(new BinaryPredicateOperator(BinaryType.EQ, negZero, posZero), null));
+        assertEquals(OB_FALSE, rule.apply(new BinaryPredicateOperator(BinaryType.LT, negZero, posZero), null));
+        assertEquals(OB_TRUE, rule.apply(new BinaryPredicateOperator(BinaryType.GE, negZero, posZero), null));
     }
 
     @Test

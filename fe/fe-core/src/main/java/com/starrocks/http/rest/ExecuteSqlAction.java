@@ -47,6 +47,7 @@ import com.starrocks.http.BaseResponse;
 import com.starrocks.http.HttpConnectContext;
 import com.starrocks.http.HttpConnectProcessor;
 import com.starrocks.http.IllegalArgException;
+import com.starrocks.http.WebUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectScheduler;
 import com.starrocks.qe.QueryState;
@@ -111,6 +112,8 @@ public class ExecuteSqlAction extends RestBaseAction {
         response.setContentType("application/x-ndjson; charset=utf-8");
 
         HttpConnectContext context = request.getConnectContext();
+        // The context outlives a request, but this flag describes only the current response.
+        context.setSendDate(false);
 
         String catalogName = request.getSingleParameter(CATALOG_KEY);
         String databaseName = request.getSingleParameter(DB_KEY);
@@ -161,9 +164,10 @@ public class ExecuteSqlAction extends RestBaseAction {
                 context.getNettyChannel().close();
             }
         } catch (StarRocksHttpException e) {
-            LOG.warn("fail to process url: {}", request.getRequest().uri(), e);
+            LOG.warn("fail to process url: {}", WebUtils.sanitizeHttpReqUriForLog(request.getRequest().uri()), e);
             RestBaseResult failResult = new RestBaseResult(e.getMessage());
             response.getContent().append(failResult.toJson());
+            response.updateHeader(BaseResponse.HEADER_QUERY_ID, context.getQueryId().toString());
             writeResponse(request, response, HttpResponseStatus.valueOf(e.getCode().code()));
         }
     }

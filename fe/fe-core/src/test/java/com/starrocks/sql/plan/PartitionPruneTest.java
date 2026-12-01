@@ -20,11 +20,9 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
-import com.starrocks.sql.optimizer.OptimizerContext;
-import com.starrocks.sql.optimizer.OptimizerFactory;
-import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.logical.LogicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.StatisticsCalculator;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.utframe.UtFrameUtils;
@@ -254,6 +252,54 @@ public class PartitionPruneTest extends PlanTestBase {
     }
 
     @Test
+    public void testPrunePrefixOnlyKeepsTrailingNullPartition() throws Exception {
+        // Nothing constrains b, so (5, NULL) qualifies for `a = 5`. It sorts below (5, MIN) and lives
+        // in p0, which ends on that key; the lookup started at (5, MIN) and only kept p1 and p2.
+        starRocksAssert.withTable("CREATE TABLE `t_prefix_null_range` (\n" +
+                "  `a` tinyint NOT NULL,\n" +
+                "  `b` tinyint NULL,\n" +
+                "  `v` int NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`a`)\n" +
+                "PARTITION BY RANGE(`a`, `b`) (\n" +
+                "  PARTITION p0 VALUES LESS THAN ('5', '-128'),\n" +
+                "  PARTITION p1 VALUES LESS THAN ('5', '10'),\n" +
+                "  PARTITION p2 VALUES LESS THAN ('50', '0'),\n" +
+                "  PARTITION p3 VALUES LESS THAN ('60', '0'))\n" +
+                "DISTRIBUTED BY HASH(`v`) BUCKETS 2\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        starRocksAssert.query("select * from t_prefix_null_range where a = 5")
+                .explainContains("partitions=3/4");
+        starRocksAssert.query("select * from t_prefix_null_range where a in (5, 55)")
+                .explainContains("partitions=4/4");
+        // An inclusive lower bound fills b with MIN the same way.
+        starRocksAssert.query("select * from t_prefix_null_range where a between 5 and 40")
+                .explainContains("partitions=3/4");
+        // A predicate on b already rules its NULLs out, so p0 stays pruned.
+        starRocksAssert.query("select * from t_prefix_null_range where a = 5 and b < 3")
+                .explainContains("partitions=1/4");
+        starRocksAssert.dropTable("t_prefix_null_range");
+
+        // With b NOT NULL there is nothing below (5, MIN) to keep.
+        starRocksAssert.withTable("CREATE TABLE `t_prefix_not_null_range` (\n" +
+                "  `a` tinyint NOT NULL,\n" +
+                "  `b` tinyint NOT NULL,\n" +
+                "  `v` int NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`a`)\n" +
+                "PARTITION BY RANGE(`a`, `b`) (\n" +
+                "  PARTITION p0 VALUES LESS THAN ('5', '-128'),\n" +
+                "  PARTITION p1 VALUES LESS THAN ('5', '10'),\n" +
+                "  PARTITION p2 VALUES LESS THAN ('50', '0'),\n" +
+                "  PARTITION p3 VALUES LESS THAN ('60', '0'))\n" +
+                "DISTRIBUTED BY HASH(`v`) BUCKETS 2\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        starRocksAssert.query("select * from t_prefix_not_null_range where a = 5")
+                .explainContains("partitions=2/4");
+        starRocksAssert.dropTable("t_prefix_not_null_range");
+    }
+
+    @Test
     public void testInClauseCombineOr_1() throws Exception {
         String plan = getFragmentPlan("select * from ptest where (d2 > '1000-01-01') or (d2 in (null, '2020-01-01'));");
         assertTrue(plan.contains("  0:OlapScanNode\n" +
@@ -324,9 +370,12 @@ public class PartitionPruneTest extends PlanTestBase {
     private void testRemovePredicate(String sql, String expected) throws Exception {
         Pair<ScalarOperator, LogicalScanOperator> pair = buildConjunctAndScan(sql);
         StatisticsCalculator calculator = new StatisticsCalculator();
-        OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
-        ScalarOperator newPredicate = calculator.removePartitionPredicate(pair.first, pair.second, context);
+        ScalarOperator newPredicate = calculator.removePartitionPredicate(pair.first, pair.second, null);
         Assertions.assertEquals(expected, newPredicate.toString());
+        // an OLAP list partition scan only reads the selected partitions, whatever the source of its statistics
+        Statistics analyzed = Statistics.builder().setStatsSource(Statistics.StatsSource.ANALYZE).build();
+        Assertions.assertEquals(expected,
+                calculator.removePartitionPredicate(pair.first, pair.second, analyzed).toString());
     }
 
     private void testAssertContains(String sql, String expected) throws Exception {
@@ -492,6 +541,38 @@ public class PartitionPruneTest extends PlanTestBase {
         // not cost the equality deduction its pruning.
         starRocksAssert.query("select count(*) from t_gen_cast where c1 = '99845' ")
                 .explainContains("partitions=1/3");
+    }
+
+    /**
+     * Comparing a string LIST partition column with a number casts every partition value to the
+     * number's type. A value that does not convert ('hello' to double) used to fail the query; its
+     * partition must instead be kept for the rows to decide, while the values that do convert still
+     * prune.
+     */
+    @Test
+    public void testListPruneKeepsPartitionValueThatDoesNotCast() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_list_uncastable (id int, s varchar(20)) DUPLICATE KEY(id)"
+                + " PARTITION BY LIST(s) (PARTITION p1 VALUES IN ('hello'), PARTITION p2 VALUES IN ('1'),"
+                + " PARTITION p3 VALUES IN ('3'))"
+                + " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        try {
+            // p2 ('1') is pruned, p1 ('hello') is kept, p3 ('3') matches.
+            starRocksAssert.query("select id from t_list_uncastable where s > 1.5")
+                    .explainContains("partitions=2/3");
+            starRocksAssert.query("select id from t_list_uncastable where cast(s as int) = 1")
+                    .explainContains("partitions=2/3");
+            starRocksAssert.query("select id from t_list_uncastable where cast(s as int) in (3, 4)")
+                    .explainContains("partitions=2/3");
+            // A predicate that needs no cast prunes as before.
+            starRocksAssert.query("select id from t_list_uncastable where s = 'hello'")
+                    .explainContains("partitions=1/3");
+            // CAST('hello' AS INT) is NULL at run time, so IS NULL over the CAST can hold in p1 even
+            // though s itself is never NULL there.
+            starRocksAssert.query("select id from t_list_uncastable where cast(s as int) is null")
+                    .explainContains("partitions=3/3");
+        } finally {
+            starRocksAssert.dropTable("t_list_uncastable");
+        }
     }
 
     @Test
@@ -735,6 +816,53 @@ public class PartitionPruneTest extends PlanTestBase {
         assertContains(plan, "partitions=3/4");
         Assertions.assertFalse(plan.contains("PREDICATES"),
                 "date_trunc partitions do not map the constant, so the elimination still applies:\n" + plan);
+    }
+
+    @Test
+    public void testUnpaddedDatetimeLiteralPrunesRange() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE `t_unpadded_dt` (\n" +
+                "    `dt` datetime NOT NULL,\n" +
+                "    `id` int(11) NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`dt`, `id`)\n" +
+                "PARTITION BY RANGE(`dt`)(\n" +
+                "    PARTITION p1 VALUES [('2026-09-26 00:00:00'), ('2026-09-27 00:00:00')),\n" +
+                "    PARTITION p2 VALUES [('2026-09-27 00:00:00'), ('2026-09-28 00:00:00')),\n" +
+                "    PARTITION p3 VALUES [('2026-09-28 00:00:00'), ('2026-09-29 00:00:00'))\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(`id`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        String plan = getFragmentPlan(
+                "select id from t_unpadded_dt where dt >= '2026-9-27 0:0:0' and dt < '2026-9-27 23:59:59'");
+        assertContains(plan, "partitions=1/3");
+        Assertions.assertFalse(plan.contains("CAST('2026-9-27 0:0:0' AS DATETIME)"), plan);
+    }
+
+    @Test
+    public void testNanosecondDatetimeLiteralPrunesPartitions() throws Exception {
+        for (String partitionExpr : new String[] {"RANGE(dt)", "date_trunc('hour', dt)"}) {
+            String table = partitionExpr.startsWith("RANGE") ? "t_nano_range" : "t_nano_trunc";
+            starRocksAssert.withTable("CREATE TABLE " + table + " (dt DATETIME NOT NULL, id INT) " +
+                    "DUPLICATE KEY(dt, id) PARTITION BY " + partitionExpr + " (" +
+                    "START ('2026-11-18 17:00:00') END ('2026-11-18 20:00:00') EVERY (INTERVAL 1 HOUR)) " +
+                    "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+            for (String fraction : new String[] {"2638326", "26383261", "263832618", "263832000"}) {
+                String literal = "'2026-11-18 18:17:00." + fraction + "'";
+                String plan = getFragmentPlan("select max(dt) from " + table + " where dt >= " + literal);
+                assertContains(plan, "partitions=2/3", "dt >= '2026-11-18 18:17:00.263832'");
+                Assertions.assertFalse(plan.contains("CAST("), plan);
+                starRocksAssert.query("select id from " + table + " where dt = " + literal)
+                        .explainContains("partitions=1/3");
+            }
+            starRocksAssert.query("select id from " + table +
+                            " where dt >= CAST('2026-11-18 18:17:00.263832618' AS DATETIME)")
+                    .explainContains("partitions=2/3");
+            starRocksAssert.query("select id from " + table +
+                            " where dt between '2026-11-18 18:17:00.263832618' and '2026-11-18 18:50:00.999999999'")
+                    .explainContains("partitions=1/3");
+            starRocksAssert.query("select id from " + table + " where dt < '2026-11-18 18:00:00.000000999'")
+                    .explainContains("partitions=1/3");
+        }
     }
 
     @Test
@@ -1060,14 +1188,14 @@ public class PartitionPruneTest extends PlanTestBase {
                 " partition p4 values in ('4', '5')" +
                 ")" +
                 "properties('replication_num'='1')");
+        // A partition's values say what its rows may hold, not what they do: p1 may hold only 10, so MIN cannot be
+        // read off the definitions. The value ranges interleave, so no partition can be skipped either.
         starRocksAssert.query("select min(c1) from t1_list_multi_values")
-                .explainContains("     constant exprs: \n         1\n");
+                .explainContains("partitions=4/4");
         starRocksAssert.query("select max(c1) from t1_list_multi_values")
-                .explainContains("     constant exprs: \n         10\n");
+                .explainContains("partitions=4/4");
         starRocksAssert.query("select min(c1), max(c1) from t1_list_multi_values")
-                .explainContains("     constant exprs: \n         1 | 10\n");
-        starRocksAssert.query("select min(c1)+1, max(c1)-1 from t1_list_multi_values")
-                .explainContains("     constant exprs: \n         1 | 10\n");
+                .explainContains("partitions=4/4");
         starRocksAssert.query("select min(c1-1)+1, max(c1-1)-1 from t1_list_multi_values")
                 .explainContains("OlapScanNode");
 
@@ -1090,6 +1218,70 @@ public class PartitionPruneTest extends PlanTestBase {
         starRocksAssert.ddl("alter table t2_list add partition p1 values in (('1', '2'))");
         starRocksAssert.query("select min(c1)+1, max(c1)-1 from t2_list")
                 .explainContains("OlapScanNode");
+    }
+
+    @Test
+    public void testMinMaxPrune_ListValuesNotAllPresent() throws Exception {
+        UtFrameUtils.mockDML();
+        // Each partition holds several values and its rows only one of them, so MAX is 5, not p3's 6. The ranges do
+        // not interleave, so the extreme partition alone still decides it.
+        starRocksAssert.withTable("create table t_list_partial " +
+                "(c1 int, c2 int) " +
+                "partition by list(c1) (" +
+                " partition p1 values in ('1', '2'), " +
+                " partition p2 values in ('3', '4'), " +
+                " partition p3 values in ('5', '6')" +
+                ")" +
+                "properties('replication_num'='1')");
+        starRocksAssert.getCtx().executeSql("insert into t_list_partial values(1, 1), (3, 3), (5, 5)");
+        starRocksAssert.query("select max(c1) from t_list_partial").explainContains("partitions=1/3");
+        starRocksAssert.query("select max(c1) from t_list_partial").explainWithout("constant exprs");
+        starRocksAssert.query("select min(c1) from t_list_partial").explainContains("partitions=1/3");
+        starRocksAssert.query("select min(c1) from t_list_partial").explainWithout("constant exprs");
+        starRocksAssert.query("select min(c1), max(c1) from t_list_partial")
+                .explainContains("partitions=2/3");
+
+        // p1 reaches the highest value but may hold only 1; p2 can still hold the maximum.
+        starRocksAssert.withTable("create table t_list_interleaved " +
+                "(c1 int, c2 int) " +
+                "partition by list(c1) (" +
+                " partition p1 values in ('1', '10'), " +
+                " partition p2 values in ('5', '6')" +
+                ")" +
+                "properties('replication_num'='1')");
+        starRocksAssert.getCtx().executeSql("insert into t_list_interleaved values(1, 1), (5, 5)");
+        starRocksAssert.query("select max(c1) from t_list_interleaved").explainContains("partitions=2/2");
+
+        // A partition of NULL only never decides MIN or MAX; single-value partitions still fold to constants.
+        starRocksAssert.withTable("create table t_list_null_only " +
+                "(c1 int, c2 int) " +
+                "partition by list(c1) (" +
+                " partition pn values in (NULL), " +
+                " partition p1 values in ('1'), " +
+                " partition p2 values in ('2')" +
+                ")" +
+                "properties('replication_num'='1')");
+        starRocksAssert.getCtx().executeSql("insert into t_list_null_only values(NULL, 0), (1, 1), (2, 2)");
+        starRocksAssert.query("select min(c1), max(c1) from t_list_null_only")
+                .explainContains("     constant exprs: \n         1 | 2\n");
+
+        // p0 reaches 7 but may hold only NULL, so MAX cannot be 7 by definition and p1 must be read too.
+        starRocksAssert.withTable("create table t_list_null_mixed " +
+                "(c1 int, c2 int) " +
+                "partition by list(c1) (" +
+                " partition p0 values in (NULL, '7'), " +
+                " partition p1 values in ('1')" +
+                ")" +
+                "properties('replication_num'='1')");
+        starRocksAssert.getCtx().executeSql("insert into t_list_null_mixed values(NULL, 0), (1, 1)");
+        starRocksAssert.query("select max(c1) from t_list_null_mixed").explainContains("partitions=2/2");
+        starRocksAssert.query("select min(c1) from t_list_null_mixed")
+                .explainContains("     constant exprs: \n         1\n");
+
+        starRocksAssert.dropTable("t_list_partial");
+        starRocksAssert.dropTable("t_list_interleaved");
+        starRocksAssert.dropTable("t_list_null_only");
+        starRocksAssert.dropTable("t_list_null_mixed");
     }
 
     @Test

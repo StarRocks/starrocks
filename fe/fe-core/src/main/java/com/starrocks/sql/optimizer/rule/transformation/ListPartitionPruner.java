@@ -233,6 +233,9 @@ public class ListPartitionPruner implements PartitionPruner {
      * Only some simple conjuncts can be pruned
      */
     public static boolean canPruneWithConjunct(ScalarOperator conjunct) {
+        if (!(conjunct instanceof CompoundPredicateOperator) && containsTruncatingCharCast(conjunct)) {
+            return false;
+        }
         if (conjunct instanceof BinaryPredicateOperator) {
             BinaryPredicateOperator bop = conjunct.cast();
             return bop.getBinaryType().isEqualOrRange() && evaluateConstant(bop.getChild(1)) != null;
@@ -240,7 +243,9 @@ public class ListPartitionPruner implements PartitionPruner {
             InPredicateOperator inOp = conjunct.cast();
             return !inOp.isNotIn() && inOp.getChildren().stream().skip(1).allMatch(ScalarOperator::isConstant);
         } else if (conjunct instanceof IsNullPredicateOperator) {
-            return true;
+            // CAST(col AS t) IS NULL does not prune (see evalIsNullPredicate), so it must stay in the estimate
+            IsNullPredicateOperator isNull = conjunct.cast();
+            return isNull.isNotNull() || isNull.getChild(0).isColumnRef();
         } else if (conjunct instanceof CompoundPredicateOperator) {
             CompoundPredicateOperator cop = conjunct.cast();
             // all children should be pruneable
@@ -499,12 +504,22 @@ public class ListPartitionPruner implements PartitionPruner {
 
 
     private Pair<Set<Long>, Boolean> evalPartitionPruneFilter(ScalarOperator operator) {
+        // LiteralExprFactory does not implement explicit CHAR(N) truncation. Keep these predicates
+        // for execution instead of pruning with different values. Compound predicates recurse so
+        // an independent AND branch can still prune; an unevaluable OR branch retains all partitions.
+        if (!(operator instanceof CompoundPredicateOperator) && containsTruncatingCharCast(operator)) {
+            return Pair.create(null, true);
+        }
         Set<Long> matches = null;
         Boolean existNoEval = false;
+        // Partitions whose value cannot be converted for a CAST'ed column are kept, not pruned. Their rows have
+        // not been checked against the predicate, so it must also stay for execution (external scans only
+        // evaluate noEvalConjuncts at runtime).
+        Set<Long> unconverted = Sets.newHashSet();
         if (operator instanceof BinaryPredicateOperator) {
-            matches = evalBinaryPredicate((BinaryPredicateOperator) operator);
+            matches = evalBinaryPredicate((BinaryPredicateOperator) operator, unconverted);
         } else if (operator instanceof InPredicateOperator) {
-            matches = evalInPredicate((InPredicateOperator) operator);
+            matches = evalInPredicate((InPredicateOperator) operator, unconverted);
         } else if (operator instanceof IsNullPredicateOperator) {
             matches = evalIsNullPredicate((IsNullPredicateOperator) operator);
         } else if (operator instanceof CompoundPredicateOperator) {
@@ -512,7 +527,19 @@ public class ListPartitionPruner implements PartitionPruner {
             matches = matchesPair.first;
             existNoEval = matchesPair.second;
         }
+        if (matches != null && !unconverted.isEmpty()) {
+            matches = Sets.newHashSet(matches);
+            matches.addAll(unconverted);
+            existNoEval = true;
+        }
         return matches == null ? Pair.create(null, true) : Pair.create(matches, existNoEval);
+    }
+
+    private static boolean containsTruncatingCharCast(ScalarOperator operator) {
+        if (operator instanceof CastOperator && ((CastOperator) operator).isTruncatingCharCast()) {
+            return true;
+        }
+        return operator.getChildren().stream().anyMatch(ListPartitionPruner::containsTruncatingCharCast);
     }
 
     private boolean isSinglePartitionColumn(ScalarOperator predicate) {
@@ -542,7 +569,8 @@ public class ListPartitionPruner implements PartitionPruner {
         try {
             result = LiteralExprFactory.create(value, type);
         } catch (Exception e) {
-            LOG.warn("Failed to execute LiteralExprFactory.create", e);
+            // Expected for values that do not convert; callers keep such partitions or skip pruning.
+            LOG.debug("Failed to execute LiteralExprFactory.create", e);
             throw new StarRocksConnectorException("can not cast literal value " + literalExpr.getStringValue() +
                     " to target type " + type.prettyPrint());
         }
@@ -574,13 +602,26 @@ public class ListPartitionPruner implements PartitionPruner {
     // string_col = '001' 3
     // will generate new partition value map
     // int_col = 1  [1, 2, 3]
+    //
+    // A partition value that does not convert ('hello' to double, '1.3' to bigint) is left out of the
+    // map and its partitions are added to {@code unconverted}; the caller must keep them. The
+    // conversion here parses the value's text as a literal of the target type, which is not what the
+    // CAST does at run time (CAST(1.3 AS BIGINT) is 1), so a failure says nothing about the row and
+    // only the rows can decide.
     private ConcurrentNavigableMap<LiteralExpr, Set<Long>> getCastPartitionValueMap(CastOperator castOperator,
-                                            ConcurrentNavigableMap<LiteralExpr, Set<Long>> partitionValueMap) {
+                                            ConcurrentNavigableMap<LiteralExpr, Set<Long>> partitionValueMap,
+                                            Set<Long> unconverted) {
         ConcurrentNavigableMap<LiteralExpr, Set<Long>> newPartitionValueMap = new ConcurrentSkipListMap<>();
 
         for (Map.Entry<LiteralExpr, Set<Long>> entry : partitionValueMap.entrySet()) {
             LiteralExpr key = entry.getKey();
-            LiteralExpr literalExpr = castLiteralExpr(key, castOperator.getType());
+            LiteralExpr literalExpr;
+            try {
+                literalExpr = castLiteralExpr(key, castOperator.getType());
+            } catch (StarRocksConnectorException e) {
+                unconverted.addAll(entry.getValue());
+                continue;
+            }
             Set<Long> partitions = newPartitionValueMap.computeIfAbsent(literalExpr, k -> Sets.newHashSet());
             partitions.addAll(entry.getValue());
         }
@@ -608,7 +649,7 @@ public class ListPartitionPruner implements PartitionPruner {
         return null;
     }
 
-    private Set<Long> evalBinaryPredicate(BinaryPredicateOperator binaryPredicate) {
+    private Set<Long> evalBinaryPredicate(BinaryPredicateOperator binaryPredicate, Set<Long> unconverted) {
         Preconditions.checkNotNull(binaryPredicate);
         ScalarOperator right = binaryPredicate.getChild(1);
         // eval the right child only if it is a constant or cast(constant)
@@ -632,7 +673,7 @@ public class ListPartitionPruner implements PartitionPruner {
         if (binaryPredicate.getChild(0) instanceof CastOperator && partitionValueMap != null) {
             // partitionValueMap need cast to target type
             partitionValueMap = getCastPartitionValueMap((CastOperator) binaryPredicate.getChild(0),
-                    partitionValueMap);
+                    partitionValueMap, unconverted);
         }
 
         if (partitionValueMap == null || nullPartitions == null || partitionValueMap.isEmpty()) {
@@ -743,7 +784,7 @@ public class ListPartitionPruner implements PartitionPruner {
         return null;
     }
 
-    private Set<Long> evalInPredicate(InPredicateOperator inPredicate) {
+    private Set<Long> evalInPredicate(InPredicateOperator inPredicate, Set<Long> unconverted) {
         Preconditions.checkNotNull(inPredicate);
         if (!inPredicate.allValuesMatch(ScalarOperator::isConstantRef)) {
             return null;
@@ -771,7 +812,7 @@ public class ListPartitionPruner implements PartitionPruner {
         if (inPredicate.getChild(0) instanceof CastOperator && partitionValueMap != null) {
             // partitionValueMap need cast to target type
             partitionValueMap = getCastPartitionValueMap((CastOperator) inPredicate.getChild(0),
-                    partitionValueMap);
+                    partitionValueMap, unconverted);
         }
 
         if (partitionValueMap == null || nullPartitions == null || partitionValueMap.isEmpty()) {
@@ -823,6 +864,11 @@ public class ListPartitionPruner implements PartitionPruner {
     private Set<Long> evalIsNullPredicate(IsNullPredicateOperator isNullPredicate) {
         Preconditions.checkNotNull(isNullPredicate);
         if (!isSinglePartitionColumn(isNullPredicate)) {
+            return null;
+        }
+        // CAST(col AS t) IS NULL also holds for the values the cast turns into NULL, as CAST(bj AS INT), so
+        // the NULL partitions are only enough for the bare column. IS NOT NULL keeps a superset either way.
+        if (!isNullPredicate.isNotNull() && !isNullPredicate.getChild(0).isColumnRef()) {
             return null;
         }
         ColumnRefOperator child = Utils.extractColumnRef(isNullPredicate).get(0);

@@ -89,7 +89,6 @@ TEST(HashJoinBuildChunkSlicerTest, SliceBuildChunksWithLargeOffsets) {
             ASSERT_LE(slice->num_rows(), 2u);
             const Column* data = ColumnHelper::get_data_column(slice->get_column_by_slot_id(0).get());
             ASSERT_TRUE(data->is_binary());
-            ASSERT_FALSE(data->is_large_binary());
             for (size_t i = 0; i < slice->num_rows(); i++) {
                 strings.push_back(slice->get_column_by_slot_id(0)->get(i).get_slice().to_string());
                 ints.push_back(slice->get_column_by_slot_id(1)->get(i).get_int32());
@@ -115,8 +114,7 @@ TEST(HashJoinBuildChunkSlicerTest, NoBuildChunks) {
 // limits. A ConstColumn reports more rows than the limit without allocating them.
 TEST(HashJoinBuildChunkSlicerTest, RejectBuildChunkOverCapacity) {
     const uint64_t capacity_limit = Column::MAX_CAPACITY_LIMIT;
-    auto value = BinaryColumn::create();
-    value->append("x");
+    auto value = ColumnTestHelper::build_column<Slice>({"x"});
     Chunk::SlotHashMap slot_map{{0, 0}};
     auto build_chunk =
             std::make_shared<Chunk>(Columns{ConstColumn::create(std::move(value), capacity_limit + 1)}, slot_map);
@@ -129,9 +127,7 @@ TEST(HashJoinBuildChunkSlicerTest, RejectBuildChunkOverCapacity) {
 // A hash join with column_view_concat_* enabled keeps its non-key VARCHAR build columns as ColumnView, whose
 // capacity_limit_reached() used to throw.
 TEST(HashJoinBuildChunkSlicerTest, AcceptColumnViewBuildChunk) {
-    auto src = BinaryColumn::create();
-    src->append("a");
-    src->append("b");
+    auto src = ColumnTestHelper::build_column<Slice>({"a", "b"});
     auto view = ColumnView::create(BinaryColumn::create(), 0, -1);
     view->append_default();
     view->append(*src, 0, src->size());

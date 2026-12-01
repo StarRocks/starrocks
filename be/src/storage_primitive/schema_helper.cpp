@@ -20,13 +20,20 @@
 
 #include "column/schema.h"
 #include "storage_primitive/tablet_column.h"
+#include "types/geo_type_info.h"
+#include "types/type_descriptor.h"
 #include "types/type_info.h"
 
 namespace starrocks {
 
-namespace {
-
 TypeInfoPtr get_tablet_column_type_info(const TabletColumn& col) {
+    if (col.type() == TYPE_GEOGRAPHY || col.type() == TYPE_GEOMETRY) {
+        // GEO has no scalar type info: it is materialized from the column's descriptor and refuses
+        // row operations such as comparison, so it can never be keyed, sorted or indexed by bytes.
+        const auto* descriptor = col.geo_descriptor();
+        CHECK(descriptor != nullptr) << "GEO column " << col.name() << " has no descriptor";
+        return get_geo_type_info(TypeDescriptor::create_geo_type(col.type(), *descriptor)).value();
+    }
     if (col.type() == TYPE_ARRAY) {
         return get_array_type_info(get_tablet_column_type_info(col.subcolumn(0)));
     }
@@ -45,10 +52,8 @@ TypeInfoPtr get_tablet_column_type_info(const TabletColumn& col) {
     return get_type_info(col.type(), col.precision(), col.scale());
 }
 
-} // namespace
-
 Field StorageSchemaHelper::convert_field(ColumnId id, const TabletColumn& c) {
-    starrocks::Field f(id, std::string(c.name()), get_tablet_column_type_info(c), c.is_nullable());
+    Field f(id, c.name(), get_tablet_column_type_info(c), c.is_nullable());
     f.set_is_key(c.is_key());
     f.set_length(c.length());
     f.set_uid(c.unique_id());

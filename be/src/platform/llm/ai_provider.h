@@ -15,6 +15,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -23,18 +26,43 @@
 
 #include "base/statusor.h"
 #include "platform/llm/ai_http_client.h"
+#include "platform/llm/ai_media_input.h"
 #include "platform/llm/ai_provider_options.h"
 #include "platform/llm/ai_rate_limiter.h"
 
 namespace starrocks {
+
+class TAIProvider;
+
+enum class AIProviderProtocol {
+    OPENAI,
+    DASHSCOPE,
+};
+
+// Query-plan snapshot. Provider credentials belong to this query. Never print this object.
+struct AIProviderConfig {
+    std::string endpoint;
+    std::string model;
+    std::string api_key;
+    AICapability capability = AICapability::CHAT;
+    std::optional<int64_t> timeout_ms;
+    std::optional<int32_t> dimensions;
+    AIProviderProtocol protocol = AIProviderProtocol::OPENAI;
+
+    static StatusOr<AIProviderConfig> parse(std::string_view id, const TAIProvider& provider);
+};
+
+// Map keys are Provider registry IDs carried by the AI expressions.
+using AIProviderConfigs = std::map<std::string, AIProviderConfig, std::less<>>;
 
 struct AIChatRequest {
     std::string_view endpoint;
     std::string_view model;
     std::string_view api_key;
     std::string_view prompt;
-    const AIProviderOptions* options = nullptr;
+    std::shared_ptr<const AIProviderOptions> options;
     AICapability capability = AICapability::CHAT;
+    std::shared_ptr<const AIMediaInput> media;
 };
 
 struct AIProviderHttpRequest {
@@ -63,6 +91,9 @@ enum class AIProviderErrorAction : uint8_t {
 };
 
 AIProviderErrorAction ai_provider_error_action(AIProviderErrorCode code);
+
+// Unrecognized safe identifiers are UNKNOWN; unsafe identifiers are absent. Never retains provider text.
+std::optional<AIProviderErrorCode> parse_ai_provider_error_code(std::string_view identifier);
 
 struct AIProviderUsage {
     std::optional<int64_t> prompt_tokens;
@@ -96,5 +127,8 @@ public:
     virtual AIProviderParseResult parse_response(std::string_view body,
                                                  AICapability capability = AICapability::CHAT) const = 0;
 };
+
+Status validate_ai_protocol(AIProviderProtocol protocol, AICapability capability);
+StatusOr<std::unique_ptr<AIProvider>> create_ai_provider(const AIProviderConfig& config);
 
 } // namespace starrocks
