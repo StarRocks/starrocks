@@ -71,6 +71,10 @@ private:
     MutableColumns _upper_boundaries; // size = range column count
     // row-wise view of the upper boundaries
     std::vector<ChunkRow> _upper_boundaries_slice; // size = range count
+    // Per range column: whether its declared boundary type is CHAR. A CHAR bound is parsed with its
+    // value cut at the first NUL, so a row's CHAR value is compared in that form too.
+    std::vector<bool> _char_columns;
+    bool _has_char_column = false;
 };
 
 } // namespace starrocks
