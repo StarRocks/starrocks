@@ -41,6 +41,7 @@
 #include "base/simd/simd.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
+#include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "column/raw_data_visitor.h"
 #include "common/config_compression_fwd.h"
@@ -74,6 +75,7 @@
 #include "storage/rowset/struct_column_writer.h"
 #include "storage/rowset/zone_map_index.h"
 #include "storage/storage_metrics.h"
+#include "types/geo_type_info.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
@@ -885,10 +887,21 @@ Status ScalarColumnWriter::finish_current_page() {
 }
 
 Status ScalarColumnWriter::append(const Column& column) {
+    const Column* data_column = ColumnHelper::get_data_column(&column);
+    if (const auto* descriptor = get_geo_type_descriptor(_type_info.get()); descriptor != nullptr) {
+        if (column.is_constant() || !column.is_nullable() || !data_column->is_geo()) {
+            return Status::InvalidArgument("GEO writer column does not match the storage schema");
+        }
+        const auto* geo = down_cast<const GeoColumn*>(data_column);
+        if (geo->descriptor().type != *descriptor) {
+            return Status::InvalidArgument("GEO writer column does not match the storage schema");
+        }
+        geo->build_slices(_slice_buf);
+        return append(column, _slice_buf);
+    }
     _total_mem_footprint += column.byte_size();
     // Currently, ColumnWriter does not support null-only columns
     const uint8_t* null = ColumnHelper::get_null_data_ptr(&column);
-    const Column* data_column = ColumnHelper::get_data_column(&column);
     const uint8_t* ptr;
     // TODO: Remove slice cache from column writer
     if (data_column->is_binary()) {
@@ -976,13 +989,17 @@ Status ScalarColumnWriter::_append(const uint8_t* data, const uint8_t* null_flag
             }
         } else {
             const uint8_t* ptr = data;
-            ByteIterator iter(null_flags, std::min(remaining, _opts.data_page_size / field_size));
+            const size_t batch_size =
+                    _opts.data_page_size == 0
+                            ? remaining
+                            : std::min(remaining, std::max<size_t>(1, _opts.data_page_size / field_size));
+            ByteIterator iter(null_flags, batch_size);
             for (auto pair = iter.next(); pair.first > 0 && !page_full; pair = iter.next()) {
                 auto [run, is_null] = pair;
                 size_t num_add = run;
                 if (!is_null) {
                     num_add = _page_builder->add(ptr, run);
-                    _null_map_builder_v1->add_run(false, run);
+                    _null_map_builder_v1->add_run(false, num_add);
                 } else {
                     _null_map_builder_v1->add_run(true, run);
                     has_null_in_page = true;
