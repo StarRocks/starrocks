@@ -110,7 +110,8 @@ namespace starrocks {
     M(TYPE_UNSIGNED_BIGINT)               \
     M(TYPE_HLL)                           \
     M(TYPE_OBJECT)                        \
-    M(TYPE_PERCENTILE)
+    M(TYPE_PERCENTILE)                    \
+    M(TYPE_VARIANT)
 
 inline uint32_t type_info_string_max_length() {
     return config::olap_string_max_length;
@@ -943,6 +944,12 @@ template <>
 struct ScalarTypeInfoImpl<TYPE_VARBINARY> : ScalarTypeInfoImpl<TYPE_VARCHAR> {
     static constexpr LogicalType type = TYPE_VARBINARY;
     static constexpr int32_t size = StorageCppTypeSize<TYPE_VARBINARY>;
+};
+
+template <>
+struct ScalarTypeInfoImpl<TYPE_VARIANT> : ScalarTypeInfoImpl<TYPE_VARCHAR> {
+    static constexpr LogicalType type = TYPE_VARIANT;
+    static constexpr int32_t size = StorageCppTypeSize<TYPE_VARIANT>;
 };
 
 void (*ScalarTypeInfoImpl<TYPE_CHAR>::set_to_max)(void*) = nullptr;
