@@ -543,6 +543,38 @@ public class PartitionPruneTest extends PlanTestBase {
                 .explainContains("partitions=1/3");
     }
 
+    /**
+     * Comparing a string LIST partition column with a number casts every partition value to the
+     * number's type. A value that does not convert ('hello' to double) used to fail the query; its
+     * partition must instead be kept for the rows to decide, while the values that do convert still
+     * prune.
+     */
+    @Test
+    public void testListPruneKeepsPartitionValueThatDoesNotCast() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_list_uncastable (id int, s varchar(20)) DUPLICATE KEY(id)"
+                + " PARTITION BY LIST(s) (PARTITION p1 VALUES IN ('hello'), PARTITION p2 VALUES IN ('1'),"
+                + " PARTITION p3 VALUES IN ('3'))"
+                + " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        try {
+            // p2 ('1') is pruned, p1 ('hello') is kept, p3 ('3') matches.
+            starRocksAssert.query("select id from t_list_uncastable where s > 1.5")
+                    .explainContains("partitions=2/3");
+            starRocksAssert.query("select id from t_list_uncastable where cast(s as int) = 1")
+                    .explainContains("partitions=2/3");
+            starRocksAssert.query("select id from t_list_uncastable where cast(s as int) in (3, 4)")
+                    .explainContains("partitions=2/3");
+            // A predicate that needs no cast prunes as before.
+            starRocksAssert.query("select id from t_list_uncastable where s = 'hello'")
+                    .explainContains("partitions=1/3");
+            // CAST('hello' AS INT) is NULL at run time, so IS NULL over the CAST can hold in p1 even
+            // though s itself is never NULL there.
+            starRocksAssert.query("select id from t_list_uncastable where cast(s as int) is null")
+                    .explainContains("partitions=3/3");
+        } finally {
+            starRocksAssert.dropTable("t_list_uncastable");
+        }
+    }
+
     @Test
     public void testGeneratedColumnPruneSkipsNotIn() throws Exception {
         // date_trunc() maps many source values onto one partition value, so NOT IN on the source column
@@ -784,6 +816,53 @@ public class PartitionPruneTest extends PlanTestBase {
         assertContains(plan, "partitions=3/4");
         Assertions.assertFalse(plan.contains("PREDICATES"),
                 "date_trunc partitions do not map the constant, so the elimination still applies:\n" + plan);
+    }
+
+    @Test
+    public void testUnpaddedDatetimeLiteralPrunesRange() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE `t_unpadded_dt` (\n" +
+                "    `dt` datetime NOT NULL,\n" +
+                "    `id` int(11) NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`dt`, `id`)\n" +
+                "PARTITION BY RANGE(`dt`)(\n" +
+                "    PARTITION p1 VALUES [('2026-09-26 00:00:00'), ('2026-09-27 00:00:00')),\n" +
+                "    PARTITION p2 VALUES [('2026-09-27 00:00:00'), ('2026-09-28 00:00:00')),\n" +
+                "    PARTITION p3 VALUES [('2026-09-28 00:00:00'), ('2026-09-29 00:00:00'))\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(`id`) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        String plan = getFragmentPlan(
+                "select id from t_unpadded_dt where dt >= '2026-9-27 0:0:0' and dt < '2026-9-27 23:59:59'");
+        assertContains(plan, "partitions=1/3");
+        Assertions.assertFalse(plan.contains("CAST('2026-9-27 0:0:0' AS DATETIME)"), plan);
+    }
+
+    @Test
+    public void testNanosecondDatetimeLiteralPrunesPartitions() throws Exception {
+        for (String partitionExpr : new String[] {"RANGE(dt)", "date_trunc('hour', dt)"}) {
+            String table = partitionExpr.startsWith("RANGE") ? "t_nano_range" : "t_nano_trunc";
+            starRocksAssert.withTable("CREATE TABLE " + table + " (dt DATETIME NOT NULL, id INT) " +
+                    "DUPLICATE KEY(dt, id) PARTITION BY " + partitionExpr + " (" +
+                    "START ('2026-11-18 17:00:00') END ('2026-11-18 20:00:00') EVERY (INTERVAL 1 HOUR)) " +
+                    "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+            for (String fraction : new String[] {"2638326", "26383261", "263832618", "263832000"}) {
+                String literal = "'2026-11-18 18:17:00." + fraction + "'";
+                String plan = getFragmentPlan("select max(dt) from " + table + " where dt >= " + literal);
+                assertContains(plan, "partitions=2/3", "dt >= '2026-11-18 18:17:00.263832'");
+                Assertions.assertFalse(plan.contains("CAST("), plan);
+                starRocksAssert.query("select id from " + table + " where dt = " + literal)
+                        .explainContains("partitions=1/3");
+            }
+            starRocksAssert.query("select id from " + table +
+                            " where dt >= CAST('2026-11-18 18:17:00.263832618' AS DATETIME)")
+                    .explainContains("partitions=2/3");
+            starRocksAssert.query("select id from " + table +
+                            " where dt between '2026-11-18 18:17:00.263832618' and '2026-11-18 18:50:00.999999999'")
+                    .explainContains("partitions=1/3");
+            starRocksAssert.query("select id from " + table + " where dt < '2026-11-18 18:00:00.000000999'")
+                    .explainContains("partitions=1/3");
+        }
     }
 
     @Test

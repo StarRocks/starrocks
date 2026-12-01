@@ -27,6 +27,7 @@
 #include "base/failpoint/fail_point.h"
 #include "base/format.h"
 #include "base/simd/simd.h"
+#include "base/testutil/sync_point.h"
 #include "base/time/time.h"
 #include "base/utility/defer_op.h"
 #include "cache/scan/shared_buffered_input_stream.h"
@@ -37,6 +38,7 @@
 #include "column/column_helper.h"
 #include "column/datum_tuple.h"
 #include "common/config_exec_fwd.h"
+#include "common/config_lake_fwd.h"
 #include "common/config_rowset_fwd.h"
 #include "common/config_scan_io_fwd.h"
 #include "common/config_starlet_fwd.h"
@@ -157,6 +159,7 @@ public:
         return _prefetch_window != nullptr ? _prefetch_window->ahead_blocks() : 0;
     }
     bool read_ahead_done() const override { return _prefetch_window == nullptr || _prefetch_window->exhausted(); }
+    bool read_ahead_cached() const override { return _prefetch_window != nullptr && _prefetch_window->idle(); }
 
     // Public entry point used by the segment_seek_range_to_rowid_range() /
     // segment_seek_ranges_to_rowid_ranges() free functions. The caller
@@ -468,6 +471,8 @@ private:
     FieldPtr _make_field(size_t i);
 
     Status _switch_context(ScanContext* to);
+    // The chunks `ctx` reads into, built for `_reserve_chunk_size` rows.
+    Status _alloc_context_chunks(ScanContext* ctx);
 
     // `_check_low_cardinality_optimization` and `_init_column_iterators` must have been called
     // before you calling this method, otherwise the result is incorrect.
@@ -526,8 +531,10 @@ private:
     // Remote I/O scheduler only: (re)creates the cache read-ahead window of the current scan context, starting at
     // `start_row`.
     void _init_prefetch_window(rowid_t start_row);
-    // Whether this reader reads ahead through SegmentPrefetchWindow at all.
-    bool _should_read_ahead() const;
+    // How many cache blocks this reader reads ahead through SegmentPrefetchWindow; zero for none.
+    int32_t _read_ahead_blocks() const;
+    // lake_scan_warm_index: whether the bitmap index lookups ask for the pages they read ahead of the reads.
+    bool _should_prefetch_bitmap_index_pages() const;
     void _reset_prefetch_window() {
         _prefetch_window.reset();
         _prefetch_late_columns.clear();
@@ -657,6 +664,9 @@ private:
     // Set when start_read_ahead() failed to initialize the reader, which may have left it partly initialized: _init()
     // returns it instead of initializing again.
     Status _read_ahead_init_status;
+    // Set while start_read_ahead() initializes the reader: the context gets its chunks at the first read instead
+    // (see _switch_context()).
+    bool _defer_context_chunks = false;
     // Until the first get_next after the iterator was opened or reused returns.
     bool _first_chunk_pending = true;
     bool _one_time_setup_done = false;
@@ -1194,7 +1204,13 @@ Status SegmentIterator::_init_scan_range_and_context() {
 
 Status SegmentIterator::start_read_ahead(bool* started) {
     if (!_inited) {
+        _defer_context_chunks = true;
         Status st = _init();
+        _defer_context_chunks = false;
+#ifdef BE_TEST
+        bool holds_chunks = st.ok() && _context != nullptr && _context->_read_chunk != nullptr;
+        TEST_SYNC_POINT_CALLBACK("SegmentIterator::start_read_ahead::initialized", &holds_chunks);
+#endif
         if (!st.ok()) {
             // The read returns this status when the reader's turn comes. An end of file (e.g. every row deleted) only
             // means there is nothing to read, so the readers after it may still start.
@@ -1228,26 +1244,56 @@ Status SegmentIterator::start_read_ahead(bool* started) {
     return Status::OK();
 }
 
-bool SegmentIterator::_should_read_ahead() const {
+int32_t SegmentIterator::_read_ahead_blocks() const {
+#ifdef USE_STAROS
+    const auto& opts = _opts.lake_io_opts;
+    if (!remote_io_scheduler_enabled() || _context == nullptr || !opts.remote_read.is_set ||
+        _segment->lake_tablet_manager() == nullptr || !opts.fill_data_cache || opts.skip_disk_cache ||
+        opts.cache_file_only || _scan_range.empty() || (!_opts.asc_hint && config::desc_hint_split_range > 0)) {
+        return 0;
+    }
+    if (opts.remote_read.workload == RemoteReadContext::Workload::QUERY) {
+        return config::remote_prefetch_window_blocks;
+    }
+    // Late-materialized row batches can submit urgent warms outside the normal window.
+    // Compaction uses only the bounded page window, with the file's original transaction context.
+    if (opts.remote_read.workload == RemoteReadContext::Workload::COMPACTION && !_context->_late_materialize) {
+        return opts.compaction_prefetch_blocks;
+    }
+#endif
+    return 0;
+}
+
+bool SegmentIterator::_should_prefetch_bitmap_index_pages() const {
 #ifndef USE_STAROS
-    // Read-ahead goes through the shared-data remote I/O scheduler, which exists only in StarOS builds.
     return false;
 #else
-    // Only a lake query read that fills the cache, in ascending row order, reads ahead. Loads, background work such as
-    // compaction, and reads nobody attributed read what they need as they go.
+    // The pages a bitmap index lookup reads depend on the predicate's values, so the tablet reader cannot warm them
+    // when it opens the segments; the lookups of a lake query read that fills the cache ask for them instead.
     const auto& remote_read = _opts.lake_io_opts.remote_read;
-    return remote_io_scheduler_enabled() && config::remote_prefetch_window_blocks > 0 && _context != nullptr &&
-           remote_read.is_set && remote_read.workload == RemoteReadContext::Workload::QUERY &&
-           _segment->lake_tablet_manager() != nullptr && _opts.lake_io_opts.fill_data_cache &&
-           !_opts.lake_io_opts.skip_disk_cache && !_opts.lake_io_opts.cache_file_only && !_scan_range.empty() &&
-           (_opts.asc_hint || config::desc_hint_split_range <= 0);
+    return config::lake_scan_warm_index && remote_io_scheduler_enabled() && remote_read.is_set &&
+           remote_read.workload == RemoteReadContext::Workload::QUERY && _segment->lake_tablet_manager() != nullptr &&
+           _opts.lake_io_opts.fill_data_cache && !_opts.lake_io_opts.skip_disk_cache &&
+           !_opts.lake_io_opts.cache_file_only;
 #endif // USE_STAROS
 }
 
 void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
+    if (_prefetch_window != nullptr && _prefetch_window->idle()) {
+        // The segment is cached (see SegmentPrefetchWindow::idle()): on a context switch or a narrowed scan range, keep
+        // the idle window rather than build one that would ask for its first page again.
+        _prefetch_late_columns.clear();
+        return;
+    }
+    // Only the reader's first window tells whether the segment is cached, probing at its first advance(). A window
+    // rebuilt after that, on a context switch or a narrowed scan range, does not: the switch has just read the pages at
+    // the reader's position, which, now in the page cache, would pass for a cached segment. One rebuilt before (a
+    // runtime filter narrowing the scan range as the read starts) still probes.
+    const bool probe = _prefetch_window == nullptr || _prefetch_window->probing();
     _reset_prefetch_window();
 #ifdef USE_STAROS
-    if (!_should_read_ahead()) {
+    const int32_t blocks = _read_ahead_blocks();
+    if (blocks <= 0) {
         return;
     }
     // Scalar columns, read from the segment file or from a delta column group file; the others (complex types,
@@ -1269,6 +1315,8 @@ void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
         out->file = file->second.get();
         // A delta column group overlay reads a file of its own, so each column takes its own stream's offset.
         out->object_offset = out->file->bundle_offset();
+        // As the column's data page reads do (ColumnReader::read_page()).
+        out->use_page_cache = _opts.use_page_cache;
         return true;
     };
     const size_t num_fields = _schema.num_fields();
@@ -1297,9 +1345,18 @@ void SegmentIterator::_init_prefetch_window(rowid_t start_row) {
     if (columns.empty() && _prefetch_late_columns.empty()) {
         return;
     }
+    // Only query scans share the node read-ahead budget and stop reading ahead on a cached segment; compaction keeps
+    // its own window bound.
+    const bool query = _opts.lake_io_opts.remote_read.workload == RemoteReadContext::Workload::QUERY;
+    std::vector<SegmentPrefetchWindow::Column> probe_columns;
+    if (query && probe) {
+        probe_columns = columns;
+        probe_columns.insert(probe_columns.end(), _prefetch_late_columns.begin(), _prefetch_late_columns.end());
+    }
     _prefetch_window = std::make_unique<SegmentPrefetchWindow>(
-            std::move(columns), &_scan_range, start_row, config::remote_prefetch_window_blocks,
-            config::remote_prefetch_late_read_ahead_ratio, config::starlet_star_cache_block_size_bytes, _opts.stats);
+            std::move(columns), &_scan_range, start_row, blocks, config::remote_prefetch_late_read_ahead_ratio,
+            config::starlet_star_cache_block_size_bytes, _opts.stats, query ? ReadAheadBudget::instance() : nullptr,
+            std::move(probe_columns));
 #else
     (void)start_row;
 #endif // USE_STAROS
@@ -1717,6 +1774,17 @@ struct IndexOnlyPredicateChecker {
     }
 };
 
+// Expression predicates and the OR subtrees holding one.
+struct ExprPredicateChecker {
+    bool operator()(const PredicateColumnNode& node) const { return node.col_pred()->is_expr_predicate(); }
+
+    template <CompoundNodeType Type>
+    bool operator()(const PredicateCompoundNode<Type>& node) const {
+        return std::any_of(node.children().begin(), node.children().end(),
+                           [&](const auto& child) { return child.visit(*this); });
+    }
+};
+
 StatusOr<roaring::Roaring> evaluate_pred_tree_to_bitmap(
         const PredicateTree& pred_tree, const Schema& schema,
         const std::vector<std::unique_ptr<ColumnIterator>>& column_iterators_by_cid,
@@ -1741,6 +1809,11 @@ StatusOr<roaring::Roaring> evaluate_pred_tree_to_bitmap(
     if (used_tree.empty()) {
         return candidate;
     }
+
+    // A contiguous batch may read across short gaps between the runs of `candidate` only when the tree has no
+    // expression predicates: those are cheap and safe to evaluate on the rows outside `candidate`, while an
+    // expression is never computed for a row outside it.
+    const bool bridge_gaps = !used_tree.visit(ExprPredicateChecker());
 
     // cid -> field index in `schema`.
     std::unordered_map<ColumnId, size_t> cid_2_fid;
@@ -1786,8 +1859,32 @@ StatusOr<roaring::Roaring> evaluate_pred_tree_to_bitmap(
     SparseRange<> rows = roaring2range(candidate);
     roaring::Roaring result;
     std::vector<uint8_t> selection;
-    for (auto iter = rows.new_iterator(); iter.has_more();) {
-        Range<> r = iter.next(kEvalBatch);
+    // A delete vector scattered over the segment splits `candidate` into many short runs. A batch per run costs about
+    // 1us (column, seek, chunk, tree evaluation) while reading a row costs a few ns, so a contiguous batch reads
+    // across gaps of up to kMaxBridgedGap rows, and the rows it picks up from the gaps are dropped at the end.
+    constexpr rowid_t kMaxBridgedGap = 128;
+    size_t run = 0;
+    rowid_t next_row = rows.empty() ? 0 : rows[0].begin();
+    bool bridged = false;
+    const auto next_span = [&]() {
+        const rowid_t begin = std::max(next_row, rows[run].begin());
+        const rowid_t limit = begin + kEvalBatch;
+        rowid_t end = std::min(rows[run].end(), limit);
+        while (bridge_gaps && end == rows[run].end() && run + 1 < rows.size() &&
+               rows[run + 1].begin() - end <= kMaxBridgedGap && rows[run + 1].begin() < limit) {
+            ++run;
+            bridged = true;
+            end = std::min(rows[run].end(), limit);
+        }
+        if (end == rows[run].end()) {
+            ++run;
+        }
+        next_row = end;
+        return Range<>(begin, end);
+    };
+    while (run < rows.size()) {
+        // A batch is one contiguous span of at most kEvalBatch rows.
+        Range<> r = next_span();
         const uint32_t bn = r.end() - r.begin();
 
         // Build a chunk keyed by column id so PredicateTree::evaluate (chunk->get_column_by_id(cid))
@@ -1825,6 +1922,9 @@ StatusOr<roaring::Roaring> evaluate_pred_tree_to_bitmap(
                 result.add(r.begin() + i);
             }
         }
+    }
+    if (bridged) {
+        result &= candidate;
     }
     return result;
 }
@@ -2339,16 +2439,6 @@ bool SegmentIterator::need_early_materialize_subfield(const FieldPtr& field) {
     }
     return false;
 }
-
-struct ExprPredicateChecker {
-    bool operator()(const PredicateColumnNode& node) const { return node.col_pred()->is_expr_predicate(); }
-
-    template <CompoundNodeType Type>
-    bool operator()(const PredicateCompoundNode<Type>& node) const {
-        return std::any_of(node.children().begin(), node.children().end(),
-                           [&](const auto& child) { return child.visit(*this); });
-    }
-};
 
 void SegmentIterator::_init_column_predicates() {
     SCOPED_RAW_TIMER(&_opts.stats->init_context_ns);
@@ -3195,6 +3285,11 @@ Status SegmentIterator::_do_get_next(Chunk* result, vector<rowid_t>* rowid) {
     MonotonicStopWatch sw;
     sw.start();
 
+    if (_context->_read_chunk == nullptr) {
+        // Initialized by start_read_ahead(), which leaves the chunks to the first read.
+        RETURN_IF_ERROR(_alloc_context_chunks(_context));
+    }
+
 #ifdef USE_STAROS
     // only used for CACHE SELECT, do not form any chunk to save CPU time,
     // just read file content in `_scan_range`
@@ -3865,6 +3960,22 @@ Status SegmentIterator::_switch_context(ScanContext* to) {
         _context->close();
     }
 
+    // A reader started ahead of its turn (start_read_ahead()) builds its chunks when it first reads: the readers a
+    // scan starts ahead would otherwise all hold chunks at once, instead of each reusing the memory the reader before
+    // it released.
+    if (!_defer_context_chunks) {
+        RETURN_IF_ERROR(_alloc_context_chunks(to));
+    }
+
+    _context = to;
+    if (rebuild_prefetch_window) {
+        // Early and late columns differ between the contexts.
+        _init_prefetch_window(_cur_rowid);
+    }
+    return Status::OK();
+}
+
+Status SegmentIterator::_alloc_context_chunks(ScanContext* to) {
     if (to->_read_chunk == nullptr) {
         ASSIGN_OR_RETURN(to->_read_chunk, RuntimeChunkHelper::new_chunk_checked(to->_read_schema, _reserve_chunk_size));
     }
@@ -3925,12 +4036,6 @@ Status SegmentIterator::_switch_context(ScanContext* to) {
                          RuntimeChunkHelper::new_chunk_checked(this->output_schema(), _reserve_chunk_size));
     } else {
         to->_adapt_global_dict_chunk = to->_final_chunk;
-    }
-
-    _context = to;
-    if (rebuild_prefetch_window) {
-        // Early and late columns differ between the contexts.
-        _init_prefetch_window(_cur_rowid);
     }
     return Status::OK();
 }
@@ -4774,6 +4879,7 @@ Status SegmentIterator::_apply_bitmap_index() {
     RETURN_IF(!config::enable_index_bitmap_filter, Status::OK());
     RETURN_IF(_scan_range.empty(), Status::OK());
     DCHECK_EQ(_predicate_columns, _opts.pred_tree.num_columns());
+    const bool prefetch = _should_prefetch_bitmap_index_pages();
 
     {
         SCOPED_RAW_TIMER(&_opts.stats->bitmap_index_iterator_init_ns);
@@ -4786,7 +4892,7 @@ Status SegmentIterator::_apply_bitmap_index() {
             cid_2_ucid[field->id()] = field->uid();
         }
 
-        RETURN_IF_ERROR(_bitmap_index_evaluator.init([&cid_2_ucid,
+        RETURN_IF_ERROR(_bitmap_index_evaluator.init([&cid_2_ucid, prefetch,
                                                       this](ColumnId cid) -> StatusOr<BitmapIndexIterator*> {
             // NOTE: deliberately the column's OWN unique id, not storage_column_uid(). An extended
             // column (JSON subfield) owns no bitmap index, so this misses every delta column group and
@@ -4810,6 +4916,7 @@ Status SegmentIterator::_apply_bitmap_index() {
             opts.lake_io_opts = _opts.lake_io_opts;
             opts.read_file = _column_files[cid].get();
             opts.stats = _opts.stats;
+            opts.prefetch_bitmap_index_pages = prefetch;
             // IDG context — without this, the IDG branch in
             // ColumnReader::new_bitmap_index_iterator is unreachable and
             // fast-path built bitmap indexes stored in .idx sidecar files
@@ -4844,7 +4951,7 @@ Status SegmentIterator::_apply_bitmap_index() {
     {
         SCOPED_RAW_TIMER(&_opts.stats->bitmap_index_filter_timer);
         const auto input_rows = _scan_range.span_size();
-        RETURN_IF_ERROR(_bitmap_index_evaluator.evaluate(_scan_range, _opts.pred_tree));
+        RETURN_IF_ERROR(_bitmap_index_evaluator.evaluate(_scan_range, _opts.pred_tree, prefetch));
         _opts.stats->rows_bitmap_index_filtered += input_rows - _scan_range.span_size();
     }
 

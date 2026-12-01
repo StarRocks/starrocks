@@ -171,7 +171,16 @@ public class QueryAnalyzer {
      * while deferring normal table analysis to the locked phase.
      */
     public void analyzeFilesOnly(StatementBase node) {
-        new FilesOnlyVisitor().process(node, new Scope(RelationId.anonymous(), new RelationFields()));
+        // The planner calls this when AnalyzerUtils#collectFileTableFunctionRelation finds a files() call; resolving
+        // what that same walk finds leaves none of them to the analyzer, which runs under the planner lock.
+        AnalyzerUtils.collectFileTableFunctionRelation(node).forEach(this::initializeFileTableIfAbsent);
+    }
+
+    private void initializeFileTableIfAbsent(FileTableFunctionRelation relation) {
+        if (relation.getTable() instanceof TableFunctionTable) {
+            return;
+        }
+        relation.setTable(resolveTableFunctionTable(relation.getProperties(), relation.getPushDownSchemaFunc()));
     }
 
     /**
@@ -444,12 +453,14 @@ public class QueryAnalyzer {
     }
 
     private class Visitor implements AstVisitorExtendInterface<Scope, Scope> {
-        // Names of the recursive CTEs whose recursive members are currently being analyzed, innermost
-        // on top. A stack, not a single value: a recursive CTE nested inside another one must not
-        // overwrite the outer name and then clear it, or a reference back to the outer CTE stops being
-        // recognized as recursive and its definition gets expanded without end (StackOverflowError /
-        // hang in the table collectors).
-        private final Deque<String> recursiveCteStack = new ArrayDeque<>();
+        // The recursive CTEs whose recursive members are currently being analyzed, innermost on top. A
+        // stack, not a single value: a recursive CTE nested inside another one must not overwrite the
+        // outer one and then clear it, or a reference back to the outer CTE stops being recognized as
+        // recursive and its definition gets expanded without end (StackOverflowError / hang in the table
+        // collectors). It holds the CTE definitions, not their names, and is matched by identity: a
+        // reference is recursive only if it resolves to the CTE being defined, not to a same-named CTE
+        // that shadows it (e.g. one defined in a subquery of a member). CTERelation does not override equals.
+        private final Deque<CTERelation> recursiveCteStack = new ArrayDeque<>();
         // Fallback for cyclic view detection when there is no session; the shared path lives on the
         // session (see viewExpansionStack()) so it survives the fresh QueryAnalyzer that each
         // scalar/IN/EXISTS subquery spawns.
@@ -458,7 +469,7 @@ public class QueryAnalyzer {
         // recursiveCteAnalysisPath(). recursiveCteStack above is per-Visitor and cannot see a
         // recursive reference that a subquery resolves in its own fresh Visitor, so the shared path
         // on the session is what catches those.
-        private final Set<String> localRecursiveCtePath = new HashSet<>();
+        private final Set<CTERelation> localRecursiveCtePath = Sets.newIdentityHashSet();
         private final Deque<AnalyzeState> queryBlockAnalyzeStates = new ArrayDeque<>();
 
         public Visitor() {
@@ -475,7 +486,7 @@ public class QueryAnalyzer {
         // reference routed through a scalar/IN/EXISTS subquery (which gets its own QueryAnalyzer/Visitor,
         // hence an empty recursiveCteStack) is still observed; only when session is null do we fall back
         // to the per-Visitor set.
-        private Set<String> recursiveCteAnalysisPath() {
+        private Set<CTERelation> recursiveCteAnalysisPath() {
             return session != null ? session.getRecursiveCteAnalysisPath() : localRecursiveCtePath;
         }
 
@@ -567,11 +578,11 @@ public class QueryAnalyzer {
             withQuery.setScope(new Scope(RelationId.of(withQuery), new RelationFields(cteOutputs)));
             cteScope.addCteQueries(cteName, withQuery);
             int outputSize = anchorScope.getRelationFields().size();
-            this.recursiveCteStack.push(cteName);
+            this.recursiveCteStack.push(withQuery);
             // Also mark it on the session-shared path so a reference resolved inside a subquery's own
-            // Visitor can still tell this CTE is mid-analysis. addedToPath guards a same-named CTE
-            // nested inside another so only the outermost occurrence clears the entry.
-            boolean addedToPath = recursiveCteAnalysisPath().add(cteName);
+            // Visitor can still tell this CTE is mid-analysis. addedToPath guards the same definition
+            // being analyzed again inside itself so only the outermost occurrence clears the entry.
+            boolean addedToPath = recursiveCteAnalysisPath().add(withQuery);
             try {
                 for (int i = 1; i < unionRelation.getRelations().size(); ++i) {
                     Scope relation = process(unionRelation.getRelations().get(i), cteScope);
@@ -596,7 +607,7 @@ public class QueryAnalyzer {
             } finally {
                 this.recursiveCteStack.pop();
                 if (addedToPath) {
-                    recursiveCteAnalysisPath().remove(cteName);
+                    recursiveCteAnalysisPath().remove(withQuery);
                 }
             }
             if (!withQuery.isRecursive()) {
@@ -857,8 +868,10 @@ public class QueryAnalyzer {
                         newCteRelation.setResolvedInFromClause(true);
                         newCteRelation.setScope(
                                 new Scope(RelationId.of(newCteRelation), new RelationFields(outputFields.build())));
-                        if (!recursiveCteStack.isEmpty() && recursiveCteStack.contains(tableName.getTbl())) {
-                            if (tableName.getTbl().equals(recursiveCteStack.peek())) {
+                        // Match the CTE the name resolved to, not the name: a same-named CTE that shadows the
+                        // recursive one (e.g. defined in a subquery of a member) is an ordinary reference.
+                        if (!recursiveCteStack.isEmpty() && recursiveCteStack.contains(withRelation)) {
+                            if (withRelation == recursiveCteStack.peek()) {
                                 // Direct self-reference in the recursive member of the CTE being analyzed.
                                 newCteRelation.setRecursive(true);
                                 withRelation.setRecursive(true);
@@ -871,7 +884,7 @@ public class QueryAnalyzer {
                                 throw new SemanticException("Doesn't support multi-level recursive CTE",
                                         tableRelation.getPos());
                             }
-                        } else if (recursiveCteAnalysisPath().contains(tableName.getTbl())) {
+                        } else if (recursiveCteAnalysisPath().contains(withRelation)) {
                             // The name is a recursive CTE whose recursive member is still being analyzed in
                             // an enclosing scope, yet this reference is resolved by a nested QueryAnalyzer
                             // whose own recursiveCteStack does not contain it -- i.e. the reference sits
@@ -2224,6 +2237,8 @@ public class QueryAnalyzer {
      */
     private class ExternalTablesOnlyVisitor extends AstTraverser<Void, Void> {
         private final Deque<Set<String>> cteNameStack = new ArrayDeque<>();
+        // Whether the with clause whose CTEs are being walked is WITH RECURSIVE; see visitCTE.
+        private boolean inRecursiveWithClause = false;
         private final boolean refreshFilesystemExternalTables;
         private int viewExpansionDepth;
 
@@ -2250,12 +2265,15 @@ public class QueryAnalyzer {
         /** Run {@code body} in the scope of the with clause of {@code node}, which {@link #visitCTE} fills. */
         private void inWithClauseOf(QueryRelation node, Runnable body) {
             boolean scoped = node.hasWithClause();
+            boolean enclosingRecursive = inRecursiveWithClause;
             if (scoped) {
                 cteNameStack.push(new HashSet<>());
             }
+            inRecursiveWithClause = node.isHasRecursiveCTE();
             try {
                 body.run();
             } finally {
+                inRecursiveWithClause = enclosingRecursive;
                 if (scoped) {
                     cteNameStack.pop();
                 }
@@ -2263,17 +2281,45 @@ public class QueryAnalyzer {
         }
 
         /**
-         * A CTE's name is in scope only after its own definition, as the analyzer has it: in
-         * {@code WITH t0 AS (SELECT * FROM t0)} the inner {@code t0} is the table. Taking it for the CTE would leave
-         * an external table of that name to the locked analyzer.
+         * A CTE's name comes into scope where the analyzer brings it in: after its own definition, so in
+         * {@code WITH t0 AS (SELECT * FROM t0)} the inner {@code t0} is the table, but before the recursive members
+         * of a recursive one, where a self-reference is the CTE. Taking the first for the CTE would leave an
+         * external table of that name to the locked analyzer; taking the second for a table would look it up in the
+         * current catalog, a connector round trip for a table that is not there.
          */
         @Override
         public Void visitCTE(CTERelation node, Void context) {
-            super.visitCTE(node, context);
-            if (!cteNameStack.isEmpty() && node.getName() != null) {
-                cteNameStack.peek().add(node.getName());
+            if (node.isRecursive() && !node.isAnchor()) {
+                // A reference to a recursive CTE, in an analyzed statement: it shares the definition's query, which
+                // contains it. AstTraverser#visitCTE stops here too; walking on would go round the cycle for good.
+                return null;
+            }
+            UnionRelation union = AnalyzerUtils.recursiveCteUnion(node, inRecursiveWithClause);
+            if (union == null) {
+                super.visitCTE(node, context);
+                declareCte(node);
+                return null;
+            }
+            if (union.hasWithClause()) {
+                // The union's own with clause is not in scope for its operands here, but the analyzer reads its
+                // CTEs when it falls back to a CTE that is not recursive. Walk them in a scope of their own.
+                inWithClauseOf(union, () -> union.getCteRelations().forEach(cte -> visit(cte, context)));
+            }
+            // The anchor, the first operand, comes before the name; the recursive members after it.
+            List<QueryRelation> operands = union.getRelations();
+            visit(operands.get(0), context);
+            declareCte(node);
+            for (QueryRelation member : operands.subList(1, operands.size())) {
+                visit(member, context);
             }
             return null;
+        }
+
+        /** Bring the name of {@code cte} into scope in the with clause being walked. */
+        private void declareCte(CTERelation cte) {
+            if (!cteNameStack.isEmpty() && cte.getName() != null) {
+                cteNameStack.peek().add(cte.getName());
+            }
         }
 
         /**
@@ -2452,15 +2498,19 @@ public class QueryAnalyzer {
          */
         private void withCteScope(List<CTERelation> cteRelations, Runnable body) {
             boolean scoped = cteRelations != null && !cteRelations.isEmpty();
+            boolean enclosingRecursive = inRecursiveWithClause;
             if (scoped) {
                 cteNameStack.push(new HashSet<>());
             }
+            // A DML's with clause is not WITH RECURSIVE.
+            inRecursiveWithClause = false;
             try {
                 if (scoped) {
                     cteRelations.forEach(this::visit);
                 }
                 body.run();
             } finally {
+                inRecursiveWithClause = enclosingRecursive;
                 if (scoped) {
                     cteNameStack.pop();
                 }
@@ -2739,113 +2789,6 @@ public class QueryAnalyzer {
     }
 
     /**
-     * A lightweight visitor that only resolves FileTableFunctionRelation so that
-     * files() schema can be inferred without acquiring DB/table locks. Normal tables/views are skipped.
-     */
-    private class FilesOnlyVisitor implements AstVisitorExtendInterface<Scope, Scope> {
-        public FilesOnlyVisitor() {}
-
-        public Scope process(ParseNode node, Scope scope) {
-            return node.accept(this, scope);
-        }
-
-        @Override
-        public Scope visitQueryStatement(QueryStatement node, Scope parent) {
-            QueryRelation queryRelation = node.getQueryRelation();
-            if (queryRelation != null && !queryRelation.getCteRelations().isEmpty()) {
-                for (CTERelation cteRelation : queryRelation.getCteRelations()) {
-                    process(cteRelation.getCteQueryStatement(), parent);
-                }
-            }
-            return process(queryRelation, parent);
-        }
-
-        @Override
-        public Scope visitQueryRelation(QueryRelation node, Scope parent) {
-            return process(node, parent);
-        }
-
-        @Override
-        public Scope visitSelect(SelectRelation selectRelation, Scope scope) {
-            Relation r = selectRelation.getRelation();
-            // Only touch files(); keep others intact
-            if (r instanceof FileTableFunctionRelation) {
-                FileTableFunctionRelation f = (FileTableFunctionRelation) r;
-                initializeFileTableIfAbsent(f);
-            } else if (r instanceof JoinRelation) {
-                visitJoin((JoinRelation) r, scope);
-            } else if (r instanceof SubqueryRelation) {
-                visitSubqueryRelation((SubqueryRelation) r, scope);
-            } else if (r instanceof SetOperationRelation) {
-                visitSetOp((SetOperationRelation) r, scope);
-            } else if (r instanceof PivotRelation) {
-                PivotRelation p = (PivotRelation) r;
-                process(p.getQuery(), scope);
-            }
-            return scope;
-        }
-
-        public Scope visitJoin(JoinRelation join, Scope scope) {
-            Relation l = join.getLeft();
-            Relation r = join.getRight();
-            // SubqueryRelation/SetOperationRelation/PivotRelation are intentionally skipped here, because
-            // pre-analyzing them would still require table metadata and locks; the full analyzer pass will
-            // revisit them after files() has been resolved where necessary.
-            if (l instanceof FileTableFunctionRelation) {
-                FileTableFunctionRelation f = (FileTableFunctionRelation) l;
-                initializeFileTableIfAbsent(f);
-            } else if (l instanceof JoinRelation) {
-                visitJoin((JoinRelation) l, scope);
-            } else if (l instanceof SelectRelation) {
-                visitSelect((SelectRelation) l, scope);
-            } else if (l instanceof SubqueryRelation) {
-                visitSubqueryRelation((SubqueryRelation) l, scope);
-            } else if (l instanceof SetOperationRelation) {
-                visitSetOp((SetOperationRelation) l, scope);
-            }
-
-            // Same as the left side. We continue to recurse into joins, subqueries and set operations to locate
-            // nested files() invocations, while still avoiding any metadata access for normal table relations.
-            if (r instanceof FileTableFunctionRelation) {
-                FileTableFunctionRelation f = (FileTableFunctionRelation) r;
-                initializeFileTableIfAbsent(f);
-                // Do NOT mark lateral here: the relation remains a FileTableFunctionRelation, and the main analyzer
-                // will decide whether lateral semantics are required once it has the final relation type.
-            } else if (r instanceof JoinRelation) {
-                visitJoin((JoinRelation) r, scope);
-            } else if (r instanceof SelectRelation) {
-                visitSelect((SelectRelation) r, scope);
-            } else if (r instanceof SubqueryRelation) {
-                visitSubqueryRelation((SubqueryRelation) r, scope);
-            } else if (r instanceof SetOperationRelation) {
-                visitSetOp((SetOperationRelation) r, scope);
-            }
-            return scope;
-        }
-
-        private void initializeFileTableIfAbsent(FileTableFunctionRelation relation) {
-            if (relation.getTable() instanceof TableFunctionTable) {
-                return;
-            }
-
-            Table table = resolveTableFunctionTable(relation.getProperties(), relation.getPushDownSchemaFunc());
-            relation.setTable(table);
-        }
-
-        public Scope visitSubqueryRelation(SubqueryRelation subquery, Scope scope) {
-            process(subquery.getQueryStatement(), scope);
-            return scope;
-        }
-
-        public Scope visitSetOp(SetOperationRelation set, Scope scope) {
-            for (QueryRelation qr : set.getRelations()) {
-                process(qr, scope);
-            }
-            return scope;
-        }
-    }
-
-    /**
      * The body the unlocked pre-pass already parsed and resolved the external tables of, when it got to this
      * view and the view has not been redefined since. Null means expand it here, as before.
      */
@@ -2897,11 +2840,10 @@ public class QueryAnalyzer {
                         Preconditions.checkState(mvTable instanceof OlapTable);
                         OlapTable mvOlapTable = new OlapTable(mvTable.getType());
                         // Known: when a statement is planned, PlannerMetaLocker collects the base table of a
-                        // [_SYNC_MV_] relation by its index name, so this copy is taken under its READ lock -- but not
-                        // yet for a read in GROUP BY, which that collection does not walk before analysis. Nor does
-                        // every analysis run under the planner lock: CREATE VIEW analyzes its query
-                        // holding none, and the copy is taken all the same. Tracked as 2-g in the FE lock todo: the
-                        // analyzer is to stop copying, leaving the copy to the planner.
+                        // [_SYNC_MV_] relation by its index name, so this copy is taken under its READ lock. But not
+                        // every analysis runs under the planner lock -- CREATE VIEW analyzes its query holding none --
+                        // and the copy is taken all the same. Tracked as 2-g in the FE lock todo: the analyzer is to
+                        // stop copying, leaving the copy to the planner.
                         try (SnapshotCopyValidator.KnownViolation known = SnapshotCopyValidator.exemptKnownViolation(
                                 "[_SYNC_MV_] base table copied by analysis outside the planner lock (2-g)")) {
                             ((OlapTable) mvTable).copyOnlyForQuery(mvOlapTable);

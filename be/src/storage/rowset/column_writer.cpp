@@ -41,6 +41,7 @@
 #include "base/simd/simd.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
+#include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "column/raw_data_visitor.h"
 #include "common/config_compression_fwd.h"
@@ -74,6 +75,7 @@
 #include "storage/rowset/struct_column_writer.h"
 #include "storage/rowset/zone_map_index.h"
 #include "storage/storage_metrics.h"
+#include "types/geo_type_info.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
@@ -185,6 +187,8 @@ public:
             _encode_buf.resize(bitshuffle::compress_lz4_bound(_null_map.size(), sizeof(uint8_t), 0));
             int64_t r = bitshuffle::compress_lz4(_null_map.data(), _encode_buf.data(), _null_map.size(),
                                                  sizeof(uint8_t), 0);
+            // Page format selection counts the original flags, without the codec's padding.
+            _null_map.resize(old_size);
             if (r < 0) {
                 LOG(ERROR) << "bitshuffle compress failed: " << bitshuffle_error_msg(r);
                 return {};
@@ -892,6 +896,11 @@ Status ScalarColumnWriter::append(const Column& column) {
     if (data_column->is_binary()) {
         down_cast<const BinaryColumn*>(data_column)->build_slices(_slice_buf);
         ptr = reinterpret_cast<const uint8_t*>(_slice_buf.data());
+    } else if (data_column->is_geo()) {
+        const auto* geo = down_cast<const GeoColumn*>(data_column);
+        DCHECK(geo->descriptor().type == *get_geo_type_descriptor(_type_info.get()));
+        geo->build_slices(_slice_buf);
+        ptr = reinterpret_cast<const uint8_t*>(_slice_buf.data());
     } else {
         RawDataVisitor visitor;
         RETURN_IF_ERROR(data_column->accept(&visitor));
@@ -980,7 +989,7 @@ Status ScalarColumnWriter::_append(const uint8_t* data, const uint8_t* null_flag
                 size_t num_add = run;
                 if (!is_null) {
                     num_add = _page_builder->add(ptr, run);
-                    _null_map_builder_v1->add_run(false, run);
+                    _null_map_builder_v1->add_run(false, num_add);
                 } else {
                     _null_map_builder_v1->add_run(true, run);
                     has_null_in_page = true;

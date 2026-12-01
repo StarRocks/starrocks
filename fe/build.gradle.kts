@@ -52,6 +52,7 @@ subprojects {
         set("dlf-metastore-client.version", "0.2.14")
         set("dnsjava.version", "3.6.3")
         set("fastutil.version", "8.5.15")
+        set("fluss.version", "1.0.0")
         set("gcs.connector.version", "hadoop3-2.2.26")
         set("grpc.version", "1.76.0")
         set("hadoop.version", "3.4.3")
@@ -85,6 +86,7 @@ subprojects {
         set("staros.version", "4.3-rc2")
         set("thrift.version", "0.24.0")
         set("tomcat.version", "8.5.70")
+        set("unboundid.ldapsdk.version", "7.0.5")
         set("lz4-java.version", "1.11.4")
         // var sync end
     }
@@ -146,6 +148,7 @@ subprojects {
             // tencentcloud-sdk below 3.1.1471 drags in EOL okhttp 2.7.5 (via hadoop-cos)
             implementation("com.tencentcloudapi:tencentcloud-sdk-java-common:3.1.1471")
             implementation("com.tencentcloudapi:tencentcloud-sdk-java-kms:3.1.1471")
+            implementation("com.unboundid:unboundid-ldapsdk:${project.ext["unboundid.ldapsdk.version"]}")
             implementation("com.starrocks:fe-testing:${project.version}")
             implementation("com.starrocks:hive-udf:${project.version}")
             implementation("com.starrocks:jprotobuf-rpc-core:1.0.0")
@@ -190,6 +193,12 @@ subprojects {
             // 3.18.0 fixes CVE-2025-48924
             implementation("org.apache.commons:commons-lang3:3.18.0")
             implementation("org.apache.commons:commons-pool2:2.3")
+            // Required by fluss-flink-common, which declares flink-core with provided scope.
+            implementation("org.apache.flink:flink-core:1.20.1")
+            implementation("org.apache.fluss:fluss-client:${project.ext["fluss.version"]}")
+            implementation("org.apache.fluss:fluss-common:${project.ext["fluss.version"]}")
+            implementation("org.apache.fluss:fluss-flink-common:${project.ext["fluss.version"]}")
+            implementation("org.apache.fluss:fluss-lake-paimon:${project.ext["fluss.version"]}")
             implementation("org.apache.groovy:groovy-groovysh:4.0.9")
             implementation("org.apache.hadoop:hadoop-aliyun:${project.ext["hadoop.version"]}")
             implementation("org.apache.hadoop:hadoop-aws:${project.ext["hadoop.version"]}")
@@ -215,6 +224,7 @@ subprojects {
             implementation("org.apache.iceberg:iceberg-common:${project.ext["iceberg.version"]}")
             implementation("org.apache.iceberg:iceberg-core:${project.ext["iceberg.version"]}")
             implementation("org.apache.iceberg:iceberg-hive-metastore:${project.ext["iceberg.version"]}")
+            implementation("org.apache.iceberg:iceberg-parquet:${project.ext["iceberg.version"]}")
             implementation("org.apache.ivy:ivy:2.5.2")
             implementation("org.apache.kafka:kafka-clients:${project.ext["kafka-clients.version"]}")
             implementation("org.apache.kudu:kudu-client:${project.ext["kudu.version"]}")
@@ -317,6 +327,15 @@ subprojects {
             substitute(module("org.lz4:lz4-pure-java")).using(module("at.yawk.lz4:lz4-java:${project.ext["lz4-java.version"]}"))
                 .because("Replace org.lz4:lz4-pure-java with at.yawk.lz4:lz4-java")
         }
+
+        // Maven's <dependencyManagement> pins a version for every transitive; Gradle's
+        // constraints only state a preference and lose to any higher transitive request. The
+        // log4j coordinates the root pom manages must therefore be forced, or delta-storage ->
+        // unitycatalog-client (log4j-api 2.25.3) and spark (log4j-core 2.20.0) drag api and core
+        // apart and every test dies inside LogManager.getLogger with
+        // "NoSuchMethodError: ServiceLoaderUtil.loadServices".
+        listOf("log4j-api", "log4j-core", "log4j-slf4j-impl", "log4j-layout-template-json", "log4j-1.2-api")
+            .forEach { resolutionStrategy.force("org.apache.logging.log4j:$it:${project.ext["log4j.version"]}") }
     }
 
     tasks.withType<JavaCompile> {

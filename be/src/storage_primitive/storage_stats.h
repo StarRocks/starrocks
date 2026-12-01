@@ -140,6 +140,10 @@ struct OlapReaderStatistics {
 
     int64_t rows_bitmap_index_filtered = 0;
     int64_t bitmap_index_filter_timer = 0;
+    // lake_scan_warm_index: the bitmap index pages the lookups asked for all at once ahead of reading them, and the
+    // cache blocks those requests newly queued or joined.
+    int64_t bitmap_index_prefetch_pages = 0;
+    int64_t bitmap_index_prefetch_blocks = 0;
     int64_t vector_index_load_ns = 0;
     int64_t get_row_ranges_by_vector_index_timer = 0;
     int64_t vector_index_cache_lookup_ns = 0;
@@ -215,6 +219,11 @@ struct OlapReaderStatistics {
     int64_t remote_prefetch_blocks = 0;
     int64_t remote_prefetch_rejected_blocks = 0;
     int64_t remote_prefetch_ranges = 0;
+    // Pages the read-ahead did not warm because their reads take them from the memory page cache.
+    int64_t remote_prefetch_cached_pages = 0;
+    // Segment readers whose read-ahead stopped at its first page because that page needed no fetch: it was cached, or
+    // the scheduler, its queue full, refused to fetch it.
+    int64_t remote_prefetch_idle_windows = 0;
     // Segment readers that started to read their late-materialized columns ahead.
     int64_t remote_prefetch_late_read_ahead = 0;
     // The first chunk of each segment reader, from its first get_next after it was opened or reused: how many, and
@@ -381,6 +390,8 @@ struct OlapReaderStatistics {
         cached_pages_num += other.cached_pages_num;
         rows_bitmap_index_filtered += other.rows_bitmap_index_filtered;
         bitmap_index_filter_timer += other.bitmap_index_filter_timer;
+        bitmap_index_prefetch_pages += other.bitmap_index_prefetch_pages;
+        bitmap_index_prefetch_blocks += other.bitmap_index_prefetch_blocks;
         vector_index_load_ns += other.vector_index_load_ns;
         get_row_ranges_by_vector_index_timer += other.get_row_ranges_by_vector_index_timer;
         vector_index_cache_lookup_ns += other.vector_index_cache_lookup_ns;
@@ -430,6 +441,8 @@ struct OlapReaderStatistics {
         remote_prefetch_blocks += other.remote_prefetch_blocks;
         remote_prefetch_rejected_blocks += other.remote_prefetch_rejected_blocks;
         remote_prefetch_ranges += other.remote_prefetch_ranges;
+        remote_prefetch_cached_pages += other.remote_prefetch_cached_pages;
+        remote_prefetch_idle_windows += other.remote_prefetch_idle_windows;
         remote_prefetch_late_read_ahead += other.remote_prefetch_late_read_ahead;
         segment_first_chunks += other.segment_first_chunks;
         segment_first_chunk_ns += other.segment_first_chunk_ns;

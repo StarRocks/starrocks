@@ -880,15 +880,6 @@ This parameter predates v4.1; its existence does not imply support for shared-da
 - Description: early sst compaction threshold for primary key index in a shared-data cluster.
 - Introduced in: -
 
-### pk_index_map_shard_size
-
-- Default: 4096
-- Type: Int
-- Unit: -
-- Is mutable: No
-- Description: Number of shards used by the Primary Key index shard map in the lake UpdateManager. UpdateManager allocates a vector of `PkIndexShard` of this size and maps a tablet ID to a shard via a bitmask. Increasing this value reduces lock contention among tablets that would otherwise share the same shard, at the cost of more mutex objects and slightly higher memory usage. The value must be a power of two because the code relies on bitmask indexing. For sizing guidance see `tablet_map_shard_size` heuristic: `total_num_of_tablets_in_BE / 512`.
-- Introduced in: v3.2.0
-
 ### pk_index_memtable_flush_threadpool_max_threads
 
 - Default: 0

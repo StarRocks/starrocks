@@ -25,6 +25,12 @@ Parquet データファイルでは、StarRocks は Iceberg テーブルプロ�
 
 Parquet データファイルでは、Iceberg テーブルプロパティ `write.parquet.compression-level` に整数を指定して、選択した圧縮コーデックのレベルを制御できます。指定できる範囲は ZSTD が -131072～22、GZIP が -1～9、Brotli が 0～11 です。その他のコーデックではレベルを明示的に指定できません。無効な値の場合は書き込みが失敗します。このプロパティを設定しない場合、Parquet ライターは選択したコーデックのデフォルトレベルを使用します。このレベルは位置削除ファイルには適用されません。
 
+:::caution
+
+StarRocks はセッションタイムゾーンに基づいて、Iceberg の `timestamptz`（`TIMESTAMP WITH TIME ZONE`）列およびパーティション変換を UTC にエンコードして書き込みます。StarRocks は `timestamptz` をオフセットなしの `DATETIME` として表現するため、夏時間（DST）終了の重複時間帯で同じローカル時刻に対応する異なる UTC インスタント（例: `America/New_York` の `2026-11-01 05:30Z` と `06:30Z`）は `INSERT ... SELECT` 時に同一のローカル `DATETIME` として実体化され、早い方の時刻として書き込まれます。DST 終了をまたいで厳密に元の時刻を保持する必要がある場合は `time_zone = 'UTC'` を設定してください。この動作を含むバージョンへローリングアップグレードする際は、FE ノードより先に BE ノードをアップグレードしてください。そうでない場合、アップグレード後の FE が古い BE に `__iceberg_transform_timestamptz_identity` を送信し、`timestamptz` でパーティション分割された Iceberg テーブルへの書き込みが失敗します。以前のバージョン向けの回避策として書き込みクエリで `CONVERT_TZ(..., 'UTC')` を手動で適用している場合は、二重のタイムゾーン変換を防ぐためアップグレード後にその回避策を削除してください。
+
+:::
+
 ### 構文
 
 ```SQL

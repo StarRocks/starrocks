@@ -462,10 +462,6 @@ SET(DW_TEST_FILES
     ./storage/lake/fast_schema_evolution_v2_test.cpp
 )
 
-if ("${USE_STAROS}" STREQUAL "ON")
-    list(APPEND DW_TEST_FILES ./storage/lake/local_pk_index_manager_test.cpp)
-endif ()
-
 add_library(starrocks_dw_objs OBJECT ${DW_TEST_FILES})
 SET_TARGET_PROPERTIES(starrocks_dw_objs PROPERTIES COMPILE_FLAGS "-fno-access-control")
 target_link_libraries(starrocks_dw_objs PRIVATE StarRocksPCH)

@@ -77,6 +77,7 @@ import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
 import com.starrocks.connector.iceberg.io.IcebergCachingFileIO;
 import com.starrocks.connector.iceberg.io.IcebergPlanningIoStats;
 import com.starrocks.connector.iceberg.procedure.IcebergProcedureRegistry;
+import com.starrocks.connector.iceberg.procedure.RewriteDataFilesProcedure;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.share.iceberg.IcebergTablePayload;
 import com.starrocks.connector.share.iceberg.SerializableTable;
@@ -87,6 +88,8 @@ import com.starrocks.metric.MetricRepo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.ast.AlterClause;
+import com.starrocks.sql.ast.AlterTableOperationClause;
 import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.sql.ast.AlterViewStmt;
 import com.starrocks.sql.ast.CreateTableStmt;
@@ -491,7 +494,19 @@ public class IcebergMetadata implements ConnectorMetadata {
             }
             asyncRefreshOthersFeMetadataCache(dbName, tableName);
         }
+        // Schema and property changes, branches and tags, and the table procedures (rollback, cherry-pick,
+        // expire snapshots, ...) all commit new table metadata. A rename drops the old name.
+        if (!commitsOnlyThroughSink(stmt)) {
+            invalidateOthersFeTable(dbName, tableName);
+        }
         return resultSet;
+    }
+
+    // rewrite_data_files commits through finishSink, which has already told the other FEs: do not wait for them twice
+    private static boolean commitsOnlyThroughSink(AlterTableStmt stmt) {
+        List<AlterClause> clauses = stmt.getAlterClauseList();
+        return !clauses.isEmpty() && clauses.stream().allMatch(clause -> clause instanceof AlterTableOperationClause op
+                && op.getTableProcedure() instanceof RewriteDataFilesProcedure);
     }
 
     @Override
@@ -523,7 +538,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         } finally {
             if (shouldInvalidateCache) {
                 invalidateCacheAfterCommit(dbName, tableName);
-                asyncRefreshOthersFeMetadataCache(dbName, tableName);
+                notifyOthersFeTableChanged(dbName, tableName);
             }
         }
     }
@@ -767,6 +782,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         // Set engine info and user for audit
         updateCommitInfo(deleteFiles, context);
 
+        boolean commitStateUnknown = false;
         try {
             deleteFiles.commit();
             LOG.info("Successfully executed metadata delete on {}.{}, delete: {}",
@@ -789,16 +805,25 @@ public class IcebergMetadata implements ConnectorMetadata {
         } catch (UncheckedIOException | ValidationException | CommitFailedException | CommitStateUnknownException e) {
             LOG.error("Failed to execute metadata delete on {}.{}", dbName, tableName, e);
             ConnectorMetricsMgr.increaseDeleteTotalFail(ConnectorMetricsMgr.CONNECTOR_ICEBERG, e, deleteType);
+            // The delete may have been applied: drop the cached table everywhere, as truncateTable does
+            commitStateUnknown = e instanceof CommitStateUnknownException;
             throw new StarRocksConnectorException(
                     String.format("Failed to execute metadata delete on %s.%s", dbName, tableName), e);
         } finally {
             ConnectorMetricsMgr.increaseDeleteDurationMs(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
                     System.currentTimeMillis() - startMs, deleteType);
+            // After the duration is recorded, as on success: the wait for the other FEs is not part of the delete
+            if (commitStateUnknown) {
+                invalidateCachesAfterDelete(dbName, tableName);
+            }
         }
 
-        // Invalidate cache after commit
+        invalidateCachesAfterDelete(dbName, tableName);
+    }
+
+    private void invalidateCachesAfterDelete(String dbName, String tableName) {
         invalidateCacheAfterCommit(dbName, tableName);
-        asyncRefreshOthersFeMetadataCache(dbName, tableName);
+        notifyOthersFeTableChanged(dbName, tableName);
     }
 
     /**
@@ -832,7 +857,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             icebergCatalog.dropTable(context, stmt.getDbName(), stmt.getTableName(), false);
             tables.remove(TableIdentifier.of(stmt.getDbName(), stmt.getTableName()));
             dropNameKeyedStatistics(stmt.getDbName(), stmt.getTableName());
-            asyncRefreshOthersFeMetadataCache(stmt.getDbName(), stmt.getTableName());
+            notifyOthersFeTableChanged(stmt.getDbName(), stmt.getTableName());
             return;
         }
 
@@ -848,7 +873,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         icebergCatalog.dropTable(context, stmt.getDbName(), stmt.getTableName(), stmt.isForceDrop());
         tables.remove(TableIdentifier.of(stmt.getDbName(), stmt.getTableName()));
         StatisticUtils.dropStatisticsAfterDropTable(icebergTable);
-        asyncRefreshOthersFeMetadataCache(stmt.getDbName(), stmt.getTableName());
+        // Otherwise the other FEs keep serving the dropped table, and a table re-created under its name
+        notifyOthersFeTableChanged(stmt.getDbName(), stmt.getTableName());
     }
 
     /**
@@ -3246,30 +3272,56 @@ public class IcebergMetadata implements ConnectorMetadata {
             }
         };
 
-        // Use commit queue if available and enabled, otherwise execute directly (original logic)
-        if (commitQueueManager != null && commitQueueManager.isEnabled()) {
-            // Use commit queue to serialize commits to the same table and avoid optimistic locking conflicts
-            commitQueueManager.submitCommitAndRethrow(catalogName, queueDbName, queueTableName, commitTask);
-        } else {
-            // Direct execution without queueing (original logic)
-            // The commit task internally uses commitWithCleanup which already handles exceptions
-            // and converts them to RuntimeException. We need to catch Exception due to the
-            // CommitTask.execute() signature, but RuntimeException and Error will propagate as-is.
-            try {
-                commitTask.execute();
-            } catch (RuntimeException | Error e) {
-                throw e;
-            } catch (Exception e) {
-                // Should not reach here as commitWithCleanup already handles all exceptions
-                throw new RuntimeException(e);
+        try {
+            // Use commit queue if available and enabled, otherwise execute directly (original logic)
+            if (commitQueueManager != null && commitQueueManager.isEnabled()) {
+                // Use commit queue to serialize commits to the same table and avoid optimistic locking conflicts
+                commitQueueManager.submitCommitAndRethrow(catalogName, queueDbName, queueTableName, commitTask);
+            } else {
+                // Direct execution without queueing (original logic)
+                // The commit task internally uses commitWithCleanup which already handles exceptions
+                // and converts them to RuntimeException. We need to catch Exception due to the
+                // CommitTask.execute() signature, but RuntimeException and Error will propagate as-is.
+                try {
+                    commitTask.execute();
+                } catch (RuntimeException | Error e) {
+                    throw e;
+                } catch (Exception e) {
+                    // Should not reach here as commitWithCleanup already handles all exceptions
+                    throw new RuntimeException(e);
+                }
             }
+        } catch (RuntimeException e) {
+            // The commit may have landed although its state is unknown, so tell the other FEs as on success (this
+            // FE's copy is dropped by the cleanup of commitWithCleanup, on the commit thread once the commit ends).
+            // The commit queue throws the unknown state itself when it stops waiting; commitWithCleanup wraps
+            // Iceberg's one, so one cause level is enough.
+            if (e instanceof CommitStateUnknownException || e.getCause() instanceof CommitStateUnknownException) {
+                LOG.warn("Commit state of {}.{}.{} is unknown, telling the other FEs to drop the table",
+                        catalogName, dbName, tableName);
+                notifyOthersFeTableChanged(dbName, tableName);
+            }
+            throw e;
         }
 
-        // The commit writes no edit log, and the refresh the commit dispatched to the other FEs is not waited
-        // for: make them drop the pre-commit table before the statement returns. Outside the commit queue, so
-        // a slow peer does not hold up the next commit to the table.
+        // Outside the commit queue, so a slow peer does not hold up the next commit to the table.
+        invalidateOthersFeTable(dbName, tableName);
+    }
+
+    // Dispatches the asynchronous refresh of the other FEs and waits for them to drop the table: what every path
+    // that changes an Iceberg table calls, so that none of them does only one of the two. Never throws.
+    private void notifyOthersFeTableChanged(String dbName, String tableName) {
+        LOG.info("Tell the other FEs that iceberg table {}.{}.{} changed", catalogName, dbName, tableName);
+        GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(new TableName(catalogName, dbName, tableName),
+                Config.external_table_commit_invalidate_other_fe_timeout_ms);
+    }
+
+    // A change to an Iceberg table writes no edit log, so the journal wait of a forwarded statement does nothing
+    // for it, and the refresh dispatched to the other FEs is not waited for: make them drop the pre-change table
+    // before the statement returns, so that a read on any FE sees the change. Never throws.
+    private void invalidateOthersFeTable(String dbName, String tableName) {
         GlobalStateMgr.getCurrentState().invalidateOthersFeTable(new TableName(catalogName, dbName, tableName),
-                Config.iceberg_commit_invalidate_other_fe_timeout_ms);
+                Config.external_table_commit_invalidate_other_fe_timeout_ms);
     }
 
     private void commitWithCleanup(Runnable commitAction, Runnable cleanupAction,
@@ -3296,7 +3348,10 @@ public class IcebergMetadata implements ConnectorMetadata {
                         catalogName, dbName, tableName);
             }
             LOG.error("Failed to commit iceberg transaction on {}.{}", dbName, tableName, e);
-            throw new StarRocksConnectorException(commitFailureMessage(e, catalogName, dbName, tableName));
+            String message = commitFailureMessage(e, catalogName, dbName, tableName);
+            // finishSink must still see an unknown state, to tell the other FEs
+            throw isCommitStateUnknown ? new StarRocksConnectorException(message, e)
+                    : new StarRocksConnectorException(message);
         } finally {
             cleanupAction.run();
         }
@@ -3347,14 +3402,15 @@ public class IcebergMetadata implements ConnectorMetadata {
         return spec;
     }
 
-    // Finds, in the base snapshot, the referenced data files written under a spec other than the write spec.
-    // A referenced file not found there is under the write spec, whose tuple the BE path already carries.
-    // Only manifests of other specs are consulted, so a table whose spec never evolved reads nothing; those the
-    // DML scan left complete in the manifest cache are looked up there, the rest are read in parallel.
-    private Map<String, DataFile> findOtherSpecDataFiles(org.apache.iceberg.Table nativeTbl,
-                                                         List<TIcebergDataFile> dataFiles,
-                                                         PartitionSpec writeSpec, Long baseSnapshotId) {
-        if (nativeTbl.specs().size() <= 1 || baseSnapshotId == null) {
+    // Finds, in the base snapshot, the referenced data files for position deletes so each delete file inherits
+    // the exact spec and partition tuple of its target data file instead of relying on BE-recomputed paths
+    // (which diverge under partition evolution, timestamptz transforms, partition-column updates, or legacy files).
+    // Manifests that the DML scan left complete in the manifest cache are looked up there first; the rest are
+    // read in parallel.
+    private Map<String, DataFile> findReferencedDataFiles(org.apache.iceberg.Table nativeTbl,
+                                                          List<TIcebergDataFile> dataFiles,
+                                                          Long baseSnapshotId) {
+        if (baseSnapshotId == null || nativeTbl.specs().values().stream().allMatch(PartitionSpec::isUnpartitioned)) {
             return Map.of();
         }
         Set<String> referenced = dataFiles.stream()
@@ -3371,9 +3427,6 @@ public class IcebergMetadata implements ConnectorMetadata {
         Map<String, DataFile> found = new ConcurrentHashMap<>();
         List<ManifestFile> uncached = new ArrayList<>();
         for (ManifestFile manifest : snapshot.dataManifests(nativeTbl.io())) {
-            if (manifest.partitionSpecId() == writeSpec.specId()) {
-                continue;
-            }
             Map<String, DataFile> cached = icebergCatalog instanceof CachingIcebergCatalog
                     ? ((CachingIcebergCatalog) icebergCatalog).findCachedDataFiles(manifest, referenced) : null;
             if (cached == null) {
@@ -3397,7 +3450,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                 group.add(uncached.get(i));
             }
             reads.add(CompletableFuture.runAsync(
-                    () -> readOtherSpecDataFiles(nativeTbl, group, referenced, found), jobPlanningExecutor));
+                    () -> readReferencedDataFiles(nativeTbl, group, referenced, found), jobPlanningExecutor));
         }
         try {
             CompletableFuture.allOf(reads.toArray(new CompletableFuture[0])).get();
@@ -3413,8 +3466,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         return found;
     }
 
-    private static void readOtherSpecDataFiles(org.apache.iceberg.Table nativeTbl, List<ManifestFile> manifests,
-                                               Set<String> referenced, Map<String, DataFile> found) {
+    private static void readReferencedDataFiles(org.apache.iceberg.Table nativeTbl, List<ManifestFile> manifests,
+                                                Set<String> referenced, Map<String, DataFile> found) {
         for (ManifestFile manifest : manifests) {
             if (found.size() == referenced.size()) {
                 return;
@@ -3552,11 +3605,12 @@ public class IcebergMetadata implements ConnectorMetadata {
 
     private org.apache.iceberg.DeleteFile buildPositionDeleteFile(
             TIcebergDataFile dataFile, PartitionSpec partitionSpec, org.apache.iceberg.Table nativeTbl,
-            Map<String, DataFile> otherSpecDataFiles) {
-        // A delete of a data file written under another spec must carry that file's spec and partition, not the
-        // tuple the BE derived from the write spec, or a ReplacePartitions of that tuple drops it.
+            Map<String, DataFile> referencedDataFiles) {
+        // Position delete files must carry the referenced data file's own spec and partition tuple, not a tuple
+        // recomputed from row values on BE (which can diverge under partition evolution, timestamptz transforms,
+        // partition-column updates, or legacy files).
         DataFile referenced = dataFile.isSetReferenced_data_file()
-                ? otherSpecDataFiles.get(dataFile.getReferenced_data_file()) : null;
+                ? referencedDataFiles.get(dataFile.getReferenced_data_file()) : null;
         PartitionSpec deleteSpec = partitionSpec;
         StructLike partition = null;
         if (referenced != null) {
@@ -3679,13 +3733,13 @@ public class IcebergMetadata implements ConnectorMetadata {
         try {
             // Build the delete files inside commitWithCleanup so a failed lookup deletes the BE-written files.
             commitWithCleanup(() -> {
-                // The BE partitioned the deletes by the plan-time spec.
+                // Validate the plan-time spec and resolve each delete file's target data file partition.
                 PartitionSpec partitionSpec = writeSpec(nativeTbl, extra);
-                Map<String, DataFile> otherSpecDataFiles =
-                        findOtherSpecDataFiles(nativeTbl, dataFiles, partitionSpec, lookupSnapshotId);
+                Map<String, DataFile> referencedDataFileMap =
+                        findReferencedDataFiles(nativeTbl, dataFiles, lookupSnapshotId);
                 for (TIcebergDataFile dataFile : dataFiles) {
                     rowDelta.addDeletes(buildPositionDeleteFile(dataFile, partitionSpec, nativeTbl,
-                            otherSpecDataFiles));
+                            referencedDataFileMap));
                 }
                 rowDelta.commit();
                 transaction.commitTransaction();
@@ -3810,14 +3864,15 @@ public class IcebergMetadata implements ConnectorMetadata {
         try {
             // Build the files inside commitWithCleanup so a rejected entry deletes the BE-written files.
             commitWithCleanup(() -> {
-                // The BE wrote both the deletes and the new rows under the plan-time spec.
+                // New data rows use the plan-time write spec; position deletes inherit their target data file's
+                // spec and partition tuple from the base snapshot.
                 PartitionSpec partitionSpec = writeSpec(nativeTbl, extra);
-                Map<String, DataFile> otherSpecDataFiles =
-                        findOtherSpecDataFiles(nativeTbl, dataFiles, partitionSpec, lookupSnapshotId);
+                Map<String, DataFile> referencedDataFileMap =
+                        findReferencedDataFiles(nativeTbl, dataFiles, lookupSnapshotId);
                 for (TIcebergDataFile dataFile : dataFiles) {
                     if (isPositionDelete(dataFile)) {
                         rowDelta.addDeletes(buildPositionDeleteFile(dataFile, partitionSpec, nativeTbl,
-                                otherSpecDataFiles));
+                                referencedDataFileMap));
                     } else {
                         rowDelta.addRows(buildDataFile(dataFile, partitionSpec, nativeTbl));
                     }

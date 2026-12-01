@@ -237,10 +237,13 @@ public:
     // |base_metadata| is the tablet's metadata at |base_version| when the caller already holds it, else null.
     // A cold index rebuilds with the delete vectors in it instead of reading the base version back from
     // storage; see LakePersistentIndex::load_from_lake_tablet().
+    // |index_rebuilt|, when given, is set to whether this call loaded the index and rebuilt rows from segments;
+    // pass it on to LakePersistentIndex::commit() as wait_inflight_flushes.
     StatusOr<IndexEntry*> prepare_primary_index(const TabletMetadataPtr& metadata, MetaFileBuilder* builder,
                                                 int64_t base_version, int64_t new_version,
                                                 std::unique_ptr<std::lock_guard<std::shared_timed_mutex>>& lock,
-                                                const TabletMetadataPtr& base_metadata = nullptr);
+                                                const TabletMetadataPtr& base_metadata = nullptr,
+                                                bool* index_rebuilt = nullptr);
 
     // Charge |index_entry| at its index's current memory_usage() and refresh the lake_pk_index_cache_* gauges.
     // Caller holds the index lock.
@@ -270,21 +273,14 @@ public:
     // during this call.
     StatusOr<TabletMetadataPtr> flush_pk_memtable(const TabletMetadataPtr& metadata, int64_t generation_version);
 
-    // |base_metadata|: as for prepare_primary_index().
+    // |base_metadata|, |index_rebuilt|: as for prepare_primary_index().
     StatusOr<IndexEntry*> rebuild_primary_index(const TabletMetadataPtr& metadata, MetaFileBuilder* builder,
                                                 int64_t base_version, int64_t new_version,
                                                 std::unique_ptr<std::lock_guard<std::shared_timed_mutex>>& lock,
-                                                const TabletMetadataPtr& base_metadata = nullptr);
+                                                const TabletMetadataPtr& base_metadata = nullptr,
+                                                bool* index_rebuilt = nullptr);
 
     DynamicCache<uint64_t, LakePersistentIndex>& index_cache() { return _index_cache; }
-
-    void lock_shard_pk_index_shard(int64_t tablet_id) { _get_pk_index_shard_lock(tablet_id).lock_shared(); }
-
-    void unlock_shard_pk_index_shard(int64_t tablet_id) { _get_pk_index_shard_lock(tablet_id).unlock_shared(); }
-
-    bool try_lock_pk_index_shard(int64_t tablet_id) { return _get_pk_index_shard_lock(tablet_id).try_lock(); }
-
-    void unlock_pk_index_shard(int64_t tablet_id) { _get_pk_index_shard_lock(tablet_id).unlock(); }
 
     void try_remove_cache(uint32_t tablet_id, int64_t txn_id);
 
@@ -327,8 +323,6 @@ private:
     Status _handle_index_op(int64_t tablet_id, int64_t base_version, bool need_lock,
                             const std::function<void(LakePersistentIndex&)>& op);
 
-    std::shared_mutex& _get_pk_index_shard_lock(int64_t tabletId) { return _get_pk_index_shard(tabletId).lock; }
-
     // Processes a single chunk during parallel condition merge.
     // Compares condition column values between old and new rows to decide which rows to delete.
     // This is called concurrently by multiple worker threads, with mutex protecting shared state.
@@ -348,12 +342,6 @@ private:
                                               const SegmentPKIteratorPtr& upsert, LakePersistentIndex& index,
                                               DeletesMap* new_deletes);
 
-    struct PkIndexShard {
-        mutable std::shared_mutex lock;
-    };
-
-    PkIndexShard& _get_pk_index_shard(int64_t tabletId);
-
     static const size_t kPrintMemoryStatsInterval = 300; // 5min
 private:
     // default 6min
@@ -372,8 +360,6 @@ private:
     MemTracker* _primary_key_mem_tracker = nullptr;
     std::unique_ptr<MemTracker> _index_cache_mem_tracker;
     std::unique_ptr<MemTracker> _update_state_mem_tracker;
-
-    std::vector<PkIndexShard> _pk_index_shards;
 
     std::unique_ptr<PersistentIndexBlockCache> _block_cache;
 };

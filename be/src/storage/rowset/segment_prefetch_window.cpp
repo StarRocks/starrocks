@@ -16,6 +16,7 @@
 
 #include <algorithm>
 
+#include "cache/mem_cache/page_cache.h"
 #include "common/logging.h"
 #include "storage/rowset/column_reader.h"
 #include "storage_primitive/storage_stats.h"
@@ -27,13 +28,106 @@ static constexpr int kLateReadAheadMinBatches = 4;
 
 SegmentPrefetchWindow::SegmentPrefetchWindow(std::vector<Column> columns, const SparseRange<>* scan_range,
                                              rowid_t start_row, size_t ahead_blocks, double late_read_ahead_ratio,
-                                             size_t block_size, OlapReaderStatistics* stats)
+                                             size_t block_size, OlapReaderStatistics* stats, ReadAheadBudget* budget,
+                                             std::vector<Column> probe_columns)
         : _scan_range(scan_range),
           _ahead_limit(ahead_blocks),
           _late_read_ahead_ratio(late_read_ahead_ratio),
           _block_size(std::max<int64_t>(1, static_cast<int64_t>(block_size))),
-          _stats(stats) {
+          _stats(stats),
+          _budget(budget),
+          _member(budget != nullptr ? budget->join() : ReadAheadBudget::Member()),
+          _probing(!probe_columns.empty()) {
+    // The columns read ahead are judged by the first fill of the window; the others, read late, by their first page.
+    for (auto& column : probe_columns) {
+        const bool read_ahead = std::any_of(columns.begin(), columns.end(), [&](const Column& c) {
+            return c.reader == column.reader && c.file == column.file;
+        });
+        if (!read_ahead) {
+            _probe_columns.push_back(std::move(column));
+        }
+    }
     add_cursors(columns, start_row);
+}
+
+size_t SegmentPrefetchWindow::granted_blocks() const {
+    size_t blocks = 0;
+    for (const auto& e : _inflight) {
+        blocks += e.grant.blocks();
+    }
+    return blocks;
+}
+
+void SegmentPrefetchWindow::disable() {
+    _disabled = true;
+    _inflight.clear();
+    _ahead_blocks = 0;
+    _row_batch.clear();
+    _member.leave();
+}
+
+void SegmentPrefetchWindow::probe(rowid_t row, std::vector<ProbeWarm>* warms) {
+    const std::vector<Column> columns = std::move(_probe_columns);
+    _probe_columns.clear();
+    _probing = false;
+    if (_fill.fetching || _fill.refused) {
+        // The first fill needs a fetch, or could not tell for lack of budget: the window reads ahead.
+        return;
+    }
+    // None of the first fill needs a fetch: its blocks hold the node's budget for nothing, and would leave the probe of
+    // the late columns none of the window's share.
+    for (auto& e : _inflight) {
+        e.grant.release();
+    }
+    bool asked = _fill.asked;
+    // Counted as pages in the page cache if the window goes idle; otherwise submit() and warm_rows() count them when
+    // they leave them out.
+    int64_t cached_pages = 0;
+    for (const Column& column : columns) {
+        OrdinalPageIndexIterator it;
+        if (!column.reader->seek_at_or_before(row, &it).ok() || it.page().size == 0) {
+            continue;
+        }
+        const PagePointer pp = it.page();
+        asked = true;
+        if (in_page_cache(column, pp)) {
+            cached_pages++;
+            continue;
+        }
+        // The page's first block tells whether it needs a fetch. Asking for it takes a block of the node's budget, as
+        // any read-ahead does: with none left, the probe cannot tell, and the window reads ahead.
+        ReadAheadBudget::Grant grant;
+        if (_budget != nullptr) {
+            grant = _budget->acquire(1, granted_blocks(), _ahead_limit);
+            if (grant.blocks() == 0) {
+                return;
+            }
+        }
+        const int64_t begin = column.object_offset + static_cast<int64_t>(pp.offset);
+        const int64_t size = std::min<int64_t>(pp.size, (begin / _block_size + 1) * _block_size - begin);
+        std::shared_ptr<io::CacheWarmHandle> handle;
+        if (!warm(column.file, pp.offset, size, false /* urgent */, &handle)) {
+            return;
+        }
+        const bool fetching = handle->submitted_blocks() > 0;
+        warms->push_back(ProbeWarm{std::move(handle), std::move(grant)});
+        if (fetching) {
+            return;
+        }
+    }
+    if (asked) {
+        set_idle();
+        _stats->remote_prefetch_idle_windows++;
+        _stats->remote_prefetch_cached_pages += cached_pages;
+    }
+}
+
+void SegmentPrefetchWindow::set_idle() {
+    _idle = true;
+    _inflight.clear();
+    _ahead_blocks = 0;
+    _row_batch.clear();
+    _member.leave();
 }
 
 void SegmentPrefetchWindow::add_cursors(const std::vector<Column>& columns, rowid_t start_row) {
@@ -85,6 +179,18 @@ void SegmentPrefetchWindow::settle(Cursor* c) {
     }
 }
 
+bool SegmentPrefetchWindow::in_page_cache(const Column& column, const PagePointer& page) {
+    if (!column.use_page_cache) {
+        return false;
+    }
+    auto* cache = StoragePageCache::instance();
+    if (cache == nullptr || !cache->available()) {
+        return false;
+    }
+    PageCacheHandle handle;
+    return cache->lookup(column.file->page_cache_key(static_cast<int64_t>(page.offset)), &handle);
+}
+
 bool SegmentPrefetchWindow::warm(io::SeekableInputStream* file, int64_t offset, int64_t size, bool urgent,
                                  std::shared_ptr<io::CacheWarmHandle>* handle) {
     auto res = file->warm_cache_async(offset, size, urgent);
@@ -92,10 +198,7 @@ bool SegmentPrefetchWindow::warm(io::SeekableInputStream* file, int64_t offset, 
         // Nothing here is required for correctness: the reads fetch whatever was not warmed. A stream
         // that cannot warm at all will not start to, so stop asking.
         VLOG(2) << "stop warming " << file->filename() << ": " << res.status();
-        _disabled = true;
-        _inflight.clear();
-        _ahead_blocks = 0;
-        _row_batch.clear();
+        disable();
         return false;
     }
     _stats->remote_prefetch_ranges++;
@@ -103,7 +206,7 @@ bool SegmentPrefetchWindow::warm(io::SeekableInputStream* file, int64_t offset, 
     return true;
 }
 
-void SegmentPrefetchWindow::submit(size_t cursor_idx, rowid_t row) {
+bool SegmentPrefetchWindow::submit(size_t cursor_idx, rowid_t row) {
     Cursor& c = _cursors[cursor_idx];
     const PagePointer pp = c.page.page();
     const rowid_t begin_row = static_cast<rowid_t>(c.page.first_ordinal());
@@ -120,7 +223,7 @@ void SegmentPrefetchWindow::submit(size_t cursor_idx, rowid_t row) {
     if (end_row <= row || pp.size == 0) {
         // The reader is past this page already.
         next_page();
-        return;
+        return true;
     }
     if (last_block <= c.last_block) {
         // Pages smaller than a cache block: an earlier page of this column asked for this block already,
@@ -132,30 +235,55 @@ void SegmentPrefetchWindow::submit(size_t cursor_idx, rowid_t row) {
             }
         }
         next_page();
-        return;
+        return true;
     }
-    // A page larger than what is left of the window is asked for a window at a time: the cursor stays on it,
-    // and the rest follows once the reader has released enough blocks.
     const int64_t from_block = std::max(first_block, c.last_block + 1);
-    const int64_t budget = static_cast<int64_t>(_ahead_limit) - static_cast<int64_t>(_ahead_blocks);
-    const int64_t to_block = std::min(last_block, from_block + std::max<int64_t>(budget, 1) - 1);
-    const int64_t warm_begin = std::max(begin, from_block * _block_size);
-    const int64_t warm_end = std::min(end, (to_block + 1) * _block_size);
+    int64_t to_block = last_block;
+    size_t blocks = static_cast<size_t>(to_block - from_block + 1);
     std::shared_ptr<io::CacheWarmHandle> handle;
-    if (!warm(c.column.file, warm_begin - c.column.object_offset, warm_end - warm_begin, false /* urgent */, &handle)) {
-        return;
+    ReadAheadBudget::Grant grant;
+    if (in_page_cache(c.column, pp)) {
+        // The read takes this page from the memory page cache, not from the file: nothing to warm, which on a warm
+        // cache spares the scan a cache lookup per block. The page still takes its blocks in the window, so that the
+        // window looks no further ahead than when it warms them, but none of the node's budget, which bounds what is
+        // fetched. Its first block was filled when the page was read, so the other pages of that block, which this
+        // one stands for, are in the cache too.
+        _stats->remote_prefetch_cached_pages++;
+        _fill.asked = true;
+    } else {
+        // A page larger than what is left of the window is asked for a window at a time: the cursor stays on it,
+        // and the rest follows once the reader has released enough blocks.
+        const size_t want = std::min(blocks, _ahead_limit - _ahead_blocks);
+        blocks = want;
+        if (_budget != nullptr) {
+            grant = _budget->acquire(want, granted_blocks(), _ahead_limit);
+            if (grant.blocks() == 0) {
+                _fill.refused = true;
+                return false;
+            }
+            blocks = grant.blocks();
+        }
+        to_block = from_block + static_cast<int64_t>(blocks) - 1;
+        const int64_t warm_begin = std::max(begin, from_block * _block_size);
+        const int64_t warm_end = std::min(end, (to_block + 1) * _block_size);
+        if (!warm(c.column.file, warm_begin - c.column.object_offset, warm_end - warm_begin, false /* urgent */,
+                  &handle)) {
+            return false;
+        }
+        _fill.asked = true;
+        _fill.fetching = _fill.fetching || handle->submitted_blocks() > 0;
     }
-    const size_t blocks = static_cast<size_t>(to_block - from_block + 1);
     c.last_block = to_block;
-    _inflight.push_back(InFlight{cursor_idx, begin_row, end_row, blocks, std::move(handle)});
+    _inflight.push_back(InFlight{cursor_idx, begin_row, end_row, blocks, std::move(handle), std::move(grant)});
     _ahead_blocks += blocks;
     if (to_block == last_block) {
         next_page();
     }
+    return true;
 }
 
 void SegmentPrefetchWindow::advance(rowid_t row) {
-    if (_disabled) {
+    if (_disabled || _idle) {
         return;
     }
     // Forget the pages the reader is done with; a block of them still queued is withdrawn unless some
@@ -169,7 +297,7 @@ void SegmentPrefetchWindow::advance(rowid_t row) {
     });
     _inflight.erase(consumed, _inflight.end());
 
-    while (_ahead_blocks < _ahead_limit && !_disabled) {
+    while (!_disabled && !_idle && _ahead_blocks < _ahead_limit) {
         size_t next = _cursors.size();
         for (size_t i = 0; i < _cursors.size(); ++i) {
             if (!_cursors[i].done &&
@@ -180,13 +308,20 @@ void SegmentPrefetchWindow::advance(rowid_t row) {
         if (next == _cursors.size()) {
             break;
         }
-        submit(next, row);
+        if (!submit(next, row)) {
+            break;
+        }
+    }
+    if (_probing && !_disabled) {
+        // A page asked for only to probe is withdrawn when no read waits for it.
+        std::vector<ProbeWarm> probed;
+        probe(row, &probed);
     }
 }
 
 void SegmentPrefetchWindow::warm_rows(const std::vector<Column>& columns, const rowid_t* rowids, size_t n) {
     _row_batch.clear();
-    if (_disabled || n == 0) {
+    if (_disabled || _idle || n == 0) {
         return;
     }
     if (_late_first_page.size() < columns.size()) {
@@ -215,7 +350,10 @@ void SegmentPrefetchWindow::warm_rows(const std::vector<Column>& columns, const 
                 _late_pages_touched++;
             }
             const PagePointer pp = it.page();
-            if (run_end == static_cast<int64_t>(pp.offset)) {
+            if (in_page_cache(column, pp)) {
+                // Read from the memory page cache: nothing to warm (see submit()).
+                _stats->remote_prefetch_cached_pages++;
+            } else if (run_end == static_cast<int64_t>(pp.offset)) {
                 run_end += pp.size;
             } else {
                 if (run_begin >= 0) {

@@ -130,6 +130,24 @@ public class QueryRuntimeProfileTest {
     }
 
     @Test
+    public void testReceivedBytesAggregateOnlyWhenReported() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        // An instance that reads no stream load pipe, or runs on an older backend, does not report them.
+        profile.buildLoadInformationUpdates(null, new TReportExecStatusParams()
+                .setLoad_counters(Map.of(LoadEtlTask.DPP_NORMAL_ALL, "7", LoadJob.LOADED_BYTES, "100")))
+                .forEach(Runnable::run);
+        Assertions.assertFalse(profile.getLoadCounters().containsKey(LoadJob.RECEIVED_BYTES));
+
+        for (int i = 0; i < 2; i++) {
+            profile.buildLoadInformationUpdates(null, new TReportExecStatusParams()
+                    .setLoad_counters(Map.of(LoadEtlTask.DPP_NORMAL_ALL, "0", LoadJob.RECEIVED_BYTES, "64")))
+                    .forEach(Runnable::run);
+        }
+        Assertions.assertEquals("128", profile.getLoadCounters().get(LoadJob.RECEIVED_BYTES));
+        Assertions.assertEquals("7", profile.getLoadCounters().get(LoadEtlTask.DPP_NORMAL_ALL));
+    }
+
+    @Test
     public void testLoadCountersAndCacheMetricsAggregateAcrossReports() {
         QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
         TReportExecStatusParams params = new TReportExecStatusParams()
@@ -400,6 +418,36 @@ public class QueryRuntimeProfileTest {
         Assertions.assertEquals(3000,
                 queryProfile.getCounter(ProfileKeyDictionary.QUERY_PEAK_MEMORY_USAGE_PER_NODE).getValue());
         Assertions.assertEquals(3500, queryProfile.getCounter(ProfileKeyDictionary.QUERY_SUM_MEMORY_USAGE).getValue());
+    }
+
+    @Test
+    public void testBuildQueryProfileSkipsMissingOperatorTotalTime() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        profile.initFragmentProfiles(1);
+        RuntimeProfile instance = withQueryCounters(buildInstanceProfile("inst-1", "10.0.0.1:9060"), 10, 100, 1000);
+        RuntimeProfile pipeline = instance.getChild("Pipeline (driver_id=0)");
+
+        RuntimeProfile preparedOp = new RuntimeProfile("OLAP_SCAN_OPERATOR (plan_node_id=0)");
+        RuntimeProfile preparedCommon = new RuntimeProfile("CommonMetrics");
+        preparedCommon.addCounter(ProfileKeyDictionary.OPERATOR_TOTAL_TIME, TUnit.TIME_NS, null).setValue(1234L);
+        preparedOp.addChild(preparedCommon);
+        preparedOp.addChild(new RuntimeProfile("UniqueMetrics"));
+        pipeline.addChild(preparedOp);
+
+        RuntimeProfile unpreparedOp = new RuntimeProfile("HASH_JOIN_PROBE (plan_node_id=1)");
+        unpreparedOp.addChild(new RuntimeProfile("CommonMetrics"));
+        unpreparedOp.addChild(new RuntimeProfile("UniqueMetrics"));
+        pipeline.addChild(unpreparedOp);
+
+        profile.getFragmentProfiles().get(0).addChild(instance);
+
+        RuntimeProfile queryProfile = profile.buildQueryProfile(true);
+        Assertions.assertEquals(1234L,
+                queryProfile.getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_OPERATOR_TIME).getValue());
+        RuntimeProfile mergedFragment = queryProfile.getChildList().get(0).first;
+        RuntimeProfile mergedPipeline = mergedFragment.getChild("Pipeline (driver_id=0)");
+        Assertions.assertNotNull(mergedPipeline);
+        Assertions.assertNotNull(mergedPipeline.getChild("HASH_JOIN_PROBE (plan_node_id=1)"));
     }
 
     private static RuntimeProfile withQueryCounters(RuntimeProfile instance, long cpuTime, long spillBytes,
