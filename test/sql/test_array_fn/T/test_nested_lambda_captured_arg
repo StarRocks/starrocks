@@ -29,4 +29,11 @@ SELECT k, array_map(x -> array_map(y -> abs(x) * 2 + y, arr), arr) AS r FROM nlc
 -- constant-array form, taking the all-const evaluation branch (see header)
 SELECT array_map(x -> array_map(y -> abs(x) + y + abs(x), [1,2]), [1,2]);
 
+-- An inner lambda that reads neither argument: the inner call does not depend on x, so it is hoisted out of the outer
+-- lambda, and it reads no column of the chunk. It was evaluated on an empty chunk and kept fewer rows than the outer
+-- array: "The size of the captured column ... is less than array's size".
+SELECT k, array_map(x -> array_map(y -> 7, [10, 20]), arr) AS r FROM nlc ORDER BY k;
+SELECT array_map(x -> array_map(y -> 1, ['a', 'b']), [1, 2, 3]);
+SELECT array_map(x -> any_match(y -> true, [1, 2]), [1, 2, 3]);
+
 drop database db_${uuid0};

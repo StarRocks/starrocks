@@ -104,8 +104,27 @@ StatusOr<ColumnPtr> ArrayMapExpr::evaluate_lambda_expr(ExprContext* context, Chu
     }
 
     // 1. evaluate outer common expressions
+    const size_t num_rows = input_elements[0]->size();
     for (const auto& [slot_id, expr] : _outer_common_exprs) {
-        ASSIGN_OR_RETURN(auto col, context->evaluate(expr, tmp_chunk.get()));
+        ColumnPtr col;
+        if (tmp_chunk->has_columns()) {
+            ASSIGN_OR_RETURN(col, context->evaluate(expr, tmp_chunk.get()));
+        } else {
+            // The expression reads no column of the chunk (e.g. a nested array_map over constants whose lambda does
+            // not use the outer argument): an empty chunk has no rows to give its result, so evaluate it once and
+            // spread that row over the input's rows, like a constant.
+            ASSIGN_OR_RETURN(col, context->evaluate(expr, nullptr));
+            if (col->is_constant()) {
+                col->as_mutable_raw_ptr()->resize(num_rows);
+            } else if (col->size() != num_rows) {
+                DCHECK_EQ(col->size(), 1);
+                if (col->has_null()) {
+                    col = ColumnHelper::create_const_null_column(num_rows);
+                } else {
+                    col = ConstColumn::create(ColumnHelper::get_data_column(col.get()), num_rows);
+                }
+            }
+        }
         tmp_chunk->append_column(std::move(col), slot_id);
     }
     auto lambda_func = dynamic_cast<LambdaFunction*>(_children[0]);

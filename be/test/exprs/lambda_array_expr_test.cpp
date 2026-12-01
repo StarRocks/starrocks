@@ -748,6 +748,96 @@ TEST_F(VectorizedLambdaFunctionExprTest, nested_array_map_captures_outer_arg_con
     ExprExecutor::close(expr_ctxs, &_runtime_state);
 }
 
+// array_map(x -> array_map(y -> 7, [10, 20]), arr): the inner array_map does not depend on x, so ArrayMapExpr extracts
+// it as an outer common expression. It reads no column of the chunk, and it was evaluated on the empty chunk of the
+// slots the lambda needs, whose result has no rows: "The size of the captured column ... is less than array's size".
+TEST_F(VectorizedLambdaFunctionExprTest, array_map_extracted_expr_reads_no_column) {
+    const SlotId kArr = 1;
+    const SlotId kOuterArg = 100000;
+    const SlotId kInnerArg = 100001;
+    TypeDescriptor type_arr_arr_int = array_type(TYPE_ARRAY_INT_DESC);
+
+    auto make_slot_ref = [&](SlotId slot_id, const TypeDescriptor& type) {
+        TExprNode n;
+        n.node_type = TExprNodeType::SLOT_REF;
+        n.type = type.to_thrift();
+        n.num_children = 0;
+        n.__isset.slot_ref = true;
+        n.slot_ref.slot_id = slot_id;
+        n.slot_ref.tuple_id = 0;
+        n.__set_is_nullable(true);
+        return _objpool.add(new ColumnRef(n));
+    };
+    auto make_lambda = [&](Expr* body, SlotId argument, const TypeDescriptor& type) {
+        TExprNode t;
+        t.opcode = TExprOpcode::ADD;
+        t.child_type = TPrimitiveType::INT;
+        t.node_type = TExprNodeType::LAMBDA_FUNCTION_EXPR;
+        t.num_children = 2;
+        t.__isset.opcode = true;
+        t.__isset.child_type = true;
+        t.type = type.to_thrift();
+        auto* lambda = _objpool.add(new LambdaFunction(t));
+        lambda->add_child(body);
+        lambda->add_child(make_slot_ref(argument, TYPE_INT_DESC));
+        return lambda;
+    };
+
+    for (bool const_input : {true, false}) {
+        // inner: array_map(y -> 7, [10, 20])
+        auto inner_array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
+        inner_array->append_datum(DatumArray{Datum((int32_t)10), Datum((int32_t)20)});
+        auto* inner_input = new_fake_const_expr(ConstColumn::create(std::move(inner_array), 1), TYPE_ARRAY_INT_DESC);
+        auto* seven = _objpool.add(new VectorizedLiteral(create_int_literal_node(7)));
+        auto* inner_map = _objpool.add(new ArrayMapExpr(TYPE_ARRAY_INT_DESC));
+        inner_map->clear_children();
+        inner_map->add_child(make_lambda(seven, kInnerArg, TYPE_INT_DESC));
+        inner_map->add_child(inner_input);
+
+        ArrayMapExpr outer_map(type_arr_arr_int);
+        outer_map.clear_children();
+        outer_map.add_child(make_lambda(inner_map, kOuterArg, TYPE_ARRAY_INT_DESC));
+
+        auto chunk = std::make_shared<Chunk>();
+        std::vector<size_t> lengths;
+        if (const_input) {
+            // SELECT array_map(x -> ..., [1, 2, 3]): one row of a constant array
+            auto array = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, false);
+            array->append_datum(DatumArray{Datum((int32_t)1), Datum((int32_t)2), Datum((int32_t)3)});
+            outer_map.add_child(new_fake_const_expr(ConstColumn::create(std::move(array), 1), TYPE_ARRAY_INT_DESC));
+            chunk->append_column(build_int_column({0}), 999);
+            lengths = {3};
+        } else {
+            // a column of three rows: [1], [2, 3], []
+            chunk->append_column(
+                    ColumnTestHelper::build_array_column<int32_t>(TYPE_ARRAY_INT_DESC, false, {{1}, {2, 3}, {}}), kArr);
+            outer_map.add_child(make_slot_ref(kArr, TYPE_ARRAY_INT_DESC));
+            lengths = {1, 2, 0};
+        }
+
+        ExprContext context(&outer_map);
+        std::vector<ExprContext*> contexts = {&context};
+        ASSERT_OK(ExprExecutor::prepare(contexts, &_runtime_state));
+        ASSERT_OK(ExprExecutor::open(contexts, &_runtime_state));
+
+        auto result = outer_map.evaluate_checked(&context, chunk.get());
+        ASSERT_TRUE(result.ok()) << result.status();
+        ColumnPtr column = result.value();
+        ASSERT_EQ(lengths.size(), column->size());
+        for (size_t row = 0; row < lengths.size(); ++row) {
+            auto outer = column->get(row).get_array();
+            ASSERT_EQ(lengths[row], outer.size()) << "row " << row;
+            for (const auto& element : outer) {
+                auto inner = element.get_array();
+                ASSERT_EQ(2, inner.size());
+                ASSERT_EQ(7, inner[0].get_int32());
+                ASSERT_EQ(7, inner[1].get_int32());
+            }
+        }
+        ExprExecutor::close(contexts, &_runtime_state);
+    }
+}
+
 // array_map(x -> x + length(z), arr): length(z) does not depend on x, so ArrayMapExpr normally extracts it and
 // evaluates it for every row of the chunk, also for rows whose array is empty. With ALLOW_THROW_EXCEPTION such a row
 // could fail the query although it never runs the lambda, so the expression must stay inside the lambda.
