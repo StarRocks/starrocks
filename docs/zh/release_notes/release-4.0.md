@@ -9,23 +9,13 @@ products: [oss]
 :::warning
 **降级说明**
 
-<<<<<<< HEAD
-- 升级至 v4.0 后，请勿直接将集群降级至 v3.5.0 和 v3.5.1，否则会导致元数据不兼容和 FE Crash。您必须降级到 v3.5.2 或更高版本以避免出现此问题。
-- 在将集群从 v4.0.3 降级到 v3.5.2~v3.5.10 之前，请先执行以下语句：
-=======
 - 将 StarRocks 升级到 v4.0 后，请 NOT 直接降级到 v3.5.0 和 v3.5.1，否则会导致元数据不兼容和 FE 崩溃。您必须将集群降级到 v3.5.2 或更高版本以避免这些问题。
 - 在将集群从 v4.0.2 降级到 v4.0.1、v4.0.0 以及 v3.5.2~v3.5.10 之前，请执行以下语句：
->>>>>>> 2d9d412 ([Doc] Add release notes for StarRocks v4.0.18 (#82266))
 
   ```SQL
   SET GLOBAL enable_rewrite_simple_agg_to_meta_scan=false;
   ```
 
-<<<<<<< HEAD
-:::
-
-## 4.0.10
-=======
   将集群升级回 v4.0.2 及更高版本后，请执行以下语句：
 
   ```SQL
@@ -700,7 +690,6 @@ products: [oss]
 - 构造 JDBC URL 时，如果 URI 已经以斜杠结尾，会产生多余的双斜杠，导致如 ClickHouse 等严格驱动程序出错。[#70992](https://github.com/StarRocks/starrocks/pull/70992)
 
 ## 4.0.10 {/* #4010 */}
->>>>>>> 2d9d412 ([Doc] Add release notes for StarRocks v4.0.18 (#82266))
 
 发布日期：2026 年 5 月 9 日
 
@@ -1177,15 +1166,11 @@ products: [oss]
 
 发布日期：2025 年 12 月 25 日
 
-<<<<<<< HEAD
-### 功能优化
-=======
 ### 行为变更 {/* #behavior-changes-9 */}
 
 - 此前，FE 配置项 `max_scalar_operator_flat_children`（默认值为 `10000`）仅限制由 `CASE WHEN` 构建的表达式节点数量。现在它会限制优化器重写的每个标量表达式，并且节点数量会在每次重写后重新计算，而不是复用缓存值。因此，升级后某些之前可以正常运行的查询可能会在分析阶段被拒绝，并提示 `Expression too complex. Current nodes: N, Limit: M.`，这种情况通常发生在内联视图、CTE 或子查询扩展了其表达式树时。请简化表达式，或增大 `max_scalar_operator_flat_children`（该参数可动态修改）。[#66324](https://github.com/StarRocks/starrocks/pull/66324)
 
 ### 功能优化 {/* #improvements-14 */}
->>>>>>> 2d9d412 ([Doc] Add release notes for StarRocks v4.0.18 (#82266))
 
 - 支持针对 STRUCT 数据类型使用 `ORDER BY` 子句 [#66035](https://github.com/StarRocks/starrocks/pull/66035)
 - 支持创建带有属性的 Iceberg 视图，并在 `SHOW CREATE VIEW` 的输出中显示相关属性。[#65938](https://github.com/StarRocks/starrocks/pull/65938)

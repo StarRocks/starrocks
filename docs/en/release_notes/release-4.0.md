@@ -11,16 +11,20 @@ products: [oss]
 **Downgrade Notes**
 
 - After upgrading StarRocks to v4.0, DO NOT downgrade it directly to v3.5.0 & v3.5.1, otherwise it will cause metadata incompatibility and FE crash. You must downgrade the cluster to v3.5.2 or later to prevent these issues.
-- Before downgrading clusters from v4.0.3 to v3.5.2~v3.5.10, execute the following statement:
+- Before downgrading clusters from v4.0.2 to v4.0.1, v4.0.0, and v3.5.2~v3.5.10, execute the following statement:
 
   ```SQL
   SET GLOBAL enable_rewrite_simple_agg_to_meta_scan=false;
   ```
 
+  After upgrading the cluster back to v4.0.2 and later, execute the following statement:
+
+  ```SQL
+  SET GLOBAL enable_rewrite_simple_agg_to_meta_scan=true;
+  ```
+
 :::
 
-<<<<<<< HEAD
-=======
 ## 4.0.18
 
 Release Date: November 13, 2026
@@ -1160,10 +1164,13 @@ The following issues have been fixed:
 - Log leakage from third-party libraries. [#67129](https://github.com/StarRocks/starrocks/pull/67129)
 - Incorrect REST Catalog authentication logic that causes authentication failures. [#66861](https://github.com/StarRocks/starrocks/pull/66861)
 
->>>>>>> 2d9d412 ([Doc] Add release notes for StarRocks v4.0.18 (#82266))
 ## 4.0.3
 
 Release Date: December 25, 2025
+
+### Behavior Changes
+
+- Previously, the FE configuration item `max_scalar_operator_flat_children` (default `10000`) limited the node count only of expressions built by `CASE WHEN`. It now limits every scalar expression that the optimizer rewrites, and the node count is recalculated after each rewrite instead of reusing a cached value. As a result, after an upgrade a query that ran before can be rejected in the analysis phase with `Expression too complex. Current nodes: N, Limit: M.`, typically when inlining a view, a CTE, or a subquery expands its expression tree. Simplify the expression, or increase `max_scalar_operator_flat_children`, which can be modified dynamically. [#66324](https://github.com/StarRocks/starrocks/pull/66324)
 
 ### Improvements
 

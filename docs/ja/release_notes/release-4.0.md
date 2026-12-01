@@ -9,24 +9,13 @@ products: [oss]
 :::warning
 **ダウングレードに関する注意事項**
 
-<<<<<<< HEAD
-- StarRocks を v4.0 にアップグレードした後、v3.5.0 および v3.5.1 にダウングレードしないでください。そうするとメタデータの非互換性が発生し、FE がクラッシュする可能性があります。これらの問題を回避するには、クラスタを v3.5.2 以降にダウングレードする必要があります。
-
-- クラスターを v4.0.3 から v3.5.2～v3.5.10 にダウングレードする前に、以下のステートメントを実行してください。
-=======
 - StarRocks を v4.0 にアップグレードした後、v3.5.0 および v3.5.1 に直接ダウングレードしNOTでください。直接ダウングレードすると、メタデータの非互換性や FE のクラッシュを引き起こします。これらの問題を回避するには、v3.5.2 以降にクラスターをダウングレードする必要があります。
 - クラスターを v4.0.2 から v4.0.1、v4.0.0、v3.5.2～v3.5.10 にダウングレードする前に、次のステートメントを実行してください。
->>>>>>> 2d9d412 ([Doc] Add release notes for StarRocks v4.0.18 (#82266))
 
   ```SQL
   SET GLOBAL enable_rewrite_simple_agg_to_meta_scan=false;
   ```
 
-<<<<<<< HEAD
-:::
-
-## 4.0.10
-=======
   クラスターを v4.0.2 以降に再度アップグレードした後、次のステートメントを実行してください。
 
   ```SQL
@@ -701,7 +690,6 @@ products: [oss]
 - URI が既に末尾のスラッシュで終わっている場合、JDBC URL の構築時に余分な二重スラッシュが生成され、ClickHouse のような厳格なドライバが動作しなくなる問題。[#70992](https://github.com/StarRocks/starrocks/pull/70992)
 
 ## 4.0.10 {/* #4010 */}
->>>>>>> 2d9d412 ([Doc] Add release notes for StarRocks v4.0.18 (#82266))
 
 リリース日：2026年5月9日
 
@@ -1178,15 +1166,11 @@ products: [oss]
 
 リリース日：2025年12月25日
 
-<<<<<<< HEAD
-### 改善点
-=======
 ### 動作の変更 {/* #behavior-changes-9 */}
 
 - これまで、FE の設定項目 `max_scalar_operator_flat_children`（デフォルト `10000`）は、`CASE WHEN` によって構築された式のノード数のみを制限していました。現在は、オプティマイザが書き換えるすべてのスカラー式を対象として制限するようになり、ノード数はキャッシュされた値を再利用するのではなく、書き換えのたびに再計算されます。その結果、アップグレード後に、ビュー、CTE、またはサブクエリのインライン化によって式のツリーが拡大した場合、以前は実行できていたクエリが解析フェーズで `Expression too complex. Current nodes: N, Limit: M.` により拒否されることがあります。式を簡略化するか、動的に変更可能な `max_scalar_operator_flat_children` の値を増やしてください。[#66324](https://github.com/StarRocks/starrocks/pull/66324)
 
 ### 改善 {/* #improvements-14 */}
->>>>>>> 2d9d412 ([Doc] Add release notes for StarRocks v4.0.18 (#82266))
 
 - STRUCT データ型に対する `ORDER BY` 句をサポート [#66035](https://github.com/StarRocks/starrocks/pull/66035)
 - プロパティ付きの Iceberg ビューの作成、および `SHOW CREATE VIEW` の出力でのプロパティ表示をサポート。[#65938](https://github.com/StarRocks/starrocks/pull/65938)
