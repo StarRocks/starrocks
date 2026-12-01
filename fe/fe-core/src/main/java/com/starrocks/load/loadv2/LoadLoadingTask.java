@@ -154,6 +154,10 @@ public class LoadLoadingTask extends LoadTask {
         return loadId;
     }
 
+    public long getTxnId() {
+        return txnId;
+    }
+
     public OlapTable getTargetTable() {
         return table;
     }

@@ -471,7 +471,12 @@ public class BrokerLoadJob extends BulkLoadJob {
             // infos belong to the aborted transaction. Counting it would commit the current
             // transaction before the current attempt's own loading tasks finish, and publish would
             // then fail with "rowset not found" on every replica.
-            if (!idToTasks.containsKey(attachment.getTaskId())) {
+            // Membership in idToTasks alone is not enough: a previous attempt that was still
+            // building its loading tasks when the retry started can put a task into the cleared
+            // map. Every loading task keeps the transaction it was built for, so check that too.
+            LoadTask task = idToTasks.get(attachment.getTaskId());
+            if (task == null
+                    || (task instanceof LoadLoadingTask && ((LoadLoadingTask) task).getTxnId() != transactionId)) {
                 LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
                         .add("task_id", attachment.getTaskId())
                         .add("txn_id", transactionId)
