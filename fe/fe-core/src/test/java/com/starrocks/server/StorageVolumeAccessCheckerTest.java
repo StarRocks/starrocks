@@ -23,6 +23,7 @@ import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -41,22 +42,32 @@ public class StorageVolumeAccessCheckerTest {
         params.put(CloudConfigurationConstants.AWS_S3_REGION, "us-east-1");
         params.put(CloudConfigurationConstants.AWS_S3_ENDPOINT, "https://s3.us-east-1.amazonaws.com");
 
+        List<String> writtenPaths = new ArrayList<>();
+        List<String> deletedPaths = new ArrayList<>();
         new MockUp<HdfsUtil>() {
             @Mock
             public void writeFile(byte[] data, String destFilePath, Map<String, String> properties)
                     throws StarRocksException {
-                // success: no exception
+                writtenPaths.add(destFilePath);
             }
 
             @Mock
             public void deletePath(String path, Map<String, String> properties) throws StarRocksException {
-                // success: no exception
+                deletedPaths.add(path);
             }
         };
 
         // Should not throw any exception
         Assertions.assertDoesNotThrow(() ->
                 StorageVolumeAccessChecker.check(svName, svType, locations, params));
+
+        // Each location gets its own temp file, and every temp file is deleted again.
+        Assertions.assertEquals(2, writtenPaths.size());
+        Assertions.assertTrue(writtenPaths.get(0).startsWith("s3://bucket/path1/" +
+                StorageVolumeAccessChecker.TEMP_FILE_PREFIX), writtenPaths.get(0));
+        Assertions.assertTrue(writtenPaths.get(1).startsWith("s3://bucket/path2/" +
+                StorageVolumeAccessChecker.TEMP_FILE_PREFIX), writtenPaths.get(1));
+        Assertions.assertEquals(writtenPaths, deletedPaths);
     }
 
     @Test
@@ -338,14 +349,56 @@ public class StorageVolumeAccessCheckerTest {
     }
 
     /**
-     * Verifies that a deletePath failure during cleanup does not cause the overall check to fail.
-     * Cleanup of the temp file is best-effort.
+     * A credential that can write but not delete must fail the check: vacuum and DROP TABLE / PARTITION would
+     * never reclaim anything in this location. The error names the temp file that is left behind.
      */
     @Test
-    public void testDeleteFailureIsNonFatal() {
+    public void testDeleteFailureFailsCheck() {
         String svName = "test_sv";
         String svType = "S3";
-        List<String> locations = Collections.singletonList("s3://bucket/path");
+        List<String> locations = Arrays.asList("s3://bucket/path1", "s3://bucket/path2");
+        Map<String, String> params = new HashMap<>();
+
+        List<String> writtenPaths = new ArrayList<>();
+        new MockUp<HdfsUtil>() {
+            @Mock
+            public void writeFile(byte[] data, String destFilePath, Map<String, String> properties)
+                    throws StarRocksException {
+                writtenPaths.add(destFilePath);
+            }
+
+            @Mock
+            public void deletePath(String path, Map<String, String> properties) throws StarRocksException {
+                throw new StarRocksException("delete path " + path + "error",
+                        new RuntimeException("Access Denied. (Service: S3, Status Code: 403)"));
+            }
+        };
+
+        DdlException ex = Assertions.assertThrows(DdlException.class,
+                () -> StorageVolumeAccessChecker.check(svName, svType, locations, params));
+
+        String message = ex.getMessage();
+        Assertions.assertTrue(message.contains("Storage volume accessibility check failed"), message);
+        Assertions.assertTrue(message.contains("'test_sv'"), message);
+        Assertions.assertTrue(message.contains("'s3://bucket/path1'"), message);
+        Assertions.assertTrue(message.contains("cannot delete objects"), message);
+        // The root cause, not the wrapper message, is reported.
+        Assertions.assertTrue(message.contains("Access Denied. (Service: S3, Status Code: 403)"), message);
+        Assertions.assertFalse(message.contains("delete path "), message);
+        // Stops at the first location, and names its temp file so that it can be removed by hand.
+        Assertions.assertEquals(1, writtenPaths.size());
+        Assertions.assertTrue(message.contains("temp file '" + writtenPaths.get(0) + "' is left behind"), message);
+        Assertions.assertTrue(message.contains("never reclaimed"), message);
+    }
+
+    /**
+     * A delete failure without a message falls back to the exception itself.
+     */
+    @Test
+    public void testDeleteFailureWithNullMessage() {
+        String svName = "test_sv";
+        String svType = "AZBLOB";
+        List<String> locations = Collections.singletonList("azblob://container/path");
         Map<String, String> params = new HashMap<>();
 
         new MockUp<HdfsUtil>() {
@@ -357,14 +410,17 @@ public class StorageVolumeAccessCheckerTest {
 
             @Mock
             public void deletePath(String path, Map<String, String> properties) throws StarRocksException {
-                // cleanup fails, but should not surface to the caller
-                throw new StarRocksException("delete failed");
+                throw new StarRocksException((String) null);
             }
         };
 
-        // Delete failure must not fail the overall accessibility check
-        Assertions.assertDoesNotThrow(() ->
-                StorageVolumeAccessChecker.check(svName, svType, locations, params));
+        DdlException ex = Assertions.assertThrows(DdlException.class,
+                () -> StorageVolumeAccessChecker.check(svName, svType, locations, params));
+
+        String message = ex.getMessage();
+        Assertions.assertTrue(message.contains("'azblob://container/path'"), message);
+        Assertions.assertTrue(message.contains("cannot delete objects"), message);
+        Assertions.assertTrue(message.contains("StarRocksException"), message);
     }
 
     /**

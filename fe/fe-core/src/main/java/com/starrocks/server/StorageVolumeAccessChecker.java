@@ -15,11 +15,10 @@
 package com.starrocks.server;
 
 import com.google.common.base.Strings;
+import com.google.common.base.Throwables;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.fs.HdfsUtil;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
 import java.util.HashMap;
 import java.util.List;
@@ -27,7 +26,7 @@ import java.util.Map;
 import java.util.UUID;
 
 public final class StorageVolumeAccessChecker {
-    private static final Logger LOG = LogManager.getLogger(StorageVolumeAccessChecker.class);
+    static final String TEMP_FILE_PREFIX = ".starrocks_sv_access_check_";
 
     private StorageVolumeAccessChecker() {
     }
@@ -36,7 +35,7 @@ public final class StorageVolumeAccessChecker {
             throws DdlException {
         for (String location : locations) {
             // Write an empty temp file and then delete it to verify that the credentials have
-            // actual write access to the location. checkPathExist() only verifies path existence,
+            // actual write and delete access to the location. checkPathExist() only verifies path existence,
             // not write permission, and will silently succeed when the path does not yet exist.
             //
             // Note: For HDFS and object storage (S3/GCS/Azure), writeFile will create intermediate
@@ -44,25 +43,35 @@ public final class StorageVolumeAccessChecker {
             // valid credentials will pass the check, which is the desired behavior — the path will
             // be created on demand when data is actually written.
             String normalizedLoc = location.endsWith("/") ? location : location + "/";
-            String tempPath = normalizedLoc + ".starrocks_sv_access_check_" + UUID.randomUUID();
+            String tempPath = normalizedLoc + TEMP_FILE_PREFIX + UUID.randomUUID();
             try {
                 HdfsUtil.writeFile(new byte[0], tempPath, new HashMap<>(params));
             } catch (StarRocksException e) {
-                Throwable cause = e;
-                while (cause.getCause() != null) {
-                    cause = cause.getCause();
-                }
-                String message = cause.getMessage();
-                throw new DdlException(String.format(
-                        "Storage volume accessibility check failed. storage volume: '%s', type: '%s', location: '%s', error: %s",
-                        svName, svType, location, Strings.isNullOrEmpty(message) ? cause.toString() : message));
+                throw checkFailed(svName, svType, location, rootCauseMessage(e));
             }
-            // Best-effort cleanup; a leftover temp file is harmless but we should try to remove it.
+            // Loads, queries and compaction do not delete objects, but vacuum, DROP TABLE / PARTITION and shard
+            // cleanup do. A credential that cannot delete would pass every load and query while garbage and the
+            // data of dropped tables pile up in the location forever, so a failed delete fails the check.
             try {
                 HdfsUtil.deletePath(tempPath, new HashMap<>(params));
             } catch (StarRocksException e) {
-                LOG.warn("StorageVolumeAccessChecker: failed to delete temp check file {}: {}", tempPath, e.getMessage());
+                throw checkFailed(svName, svType, location, String.format(
+                        "cannot delete objects, temp file '%s' is left behind: %s. Without delete permission, " +
+                                "compaction garbage and the data of dropped tables and partitions are never reclaimed",
+                        tempPath, rootCauseMessage(e)));
             }
         }
+    }
+
+    private static String rootCauseMessage(Throwable e) {
+        Throwable cause = Throwables.getRootCause(e);
+        String message = cause.getMessage();
+        return Strings.isNullOrEmpty(message) ? cause.toString() : message;
+    }
+
+    private static DdlException checkFailed(String svName, String svType, String location, String error) {
+        return new DdlException(String.format(
+                "Storage volume accessibility check failed. storage volume: '%s', type: '%s', location: '%s', error: %s",
+                svName, svType, location, error));
     }
 }
