@@ -1080,9 +1080,17 @@ public class Config extends ConfigBase {
     public static int http_port = 8030;
 
     @ConfField(comment = "Whether to require Basic Auth for external HTTP endpoints. " +
-            "Internal endpoints (FE meta sync, health/metrics probes, OAuth2 callback) are always exempt. " +
+            "Always exempt: the FE bootstrap probe (/api/bootstrap), the OAuth2 callback, and FE meta sync. " +
+            "The health probe (/api/health), /metrics, /api/idle_status and /api/v2/feature require a login " +
+            "but no privilege; allow_anonymous_health_probe exempts /api/health. " +
             "Default false for backward compatibility. Immutable; requires an FE restart to change.")
     public static boolean enable_http_auth = false;
+
+    @ConfField(mutable = true, comment = "Whether /api/health answers requests without credentials when " +
+            "enable_http_auth is true. Set it to true when an orchestrator, such as the kubelet running " +
+            "Kubernetes startup, liveness and readiness probes, calls /api/health without credentials. " +
+            "No effect when enable_http_auth is false.")
+    public static boolean allow_anonymous_health_probe = false;
 
     /**
      * Master switch for Bearer-token authentication on the non-MySQL channels: the HTTP endpoints

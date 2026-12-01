@@ -507,6 +507,7 @@
         "download_low_speed_time",
         "enable_token_check",
         "enable_http_auth",
+        "allow_anonymous_health_probe",
         "enable_stop_be_action"
       ]
     },
