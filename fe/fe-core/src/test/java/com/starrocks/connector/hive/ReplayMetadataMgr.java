@@ -25,6 +25,7 @@ import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.ResourceMgr;
 import com.starrocks.catalog.Table;
+import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.ConnectorMgr;
 import com.starrocks.connector.ConnectorTblMetaInfoMgr;
@@ -48,6 +49,7 @@ import com.starrocks.type.StringType;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -226,7 +228,18 @@ public class ReplayMetadataMgr extends MetadataMgr {
     }
 
     @Override
+    public Optional<ConnectorMetadata> getOptionalMetadata(String catalogName) {
+        if (delegate != null && !replayTableMap.containsKey(catalogName)) {
+            return delegate.getOptionalMetadata(catalogName);
+        }
+        return super.getOptionalMetadata(catalogName);
+    }
+
+    @Override
     public List<RemoteFileInfo> getRemoteFiles(Table table, GetRemoteFilesParams params) {
+        if (table.getType() == Table.TableType.DELTALAKE) {
+            return super.getRemoteFiles(table, params);
+        }
         return Lists.newArrayList(MOCKED_FILES);
     }
 

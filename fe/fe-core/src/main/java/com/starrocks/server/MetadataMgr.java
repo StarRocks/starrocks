@@ -795,7 +795,7 @@ public class MetadataMgr {
                                          TvrVersionRange versionRange) {
         Statistics statistics = computeTableStatistics(session, catalogName, table, columns, partitionKeys,
                 predicate, limit, versionRange);
-        captureExternalTableStatisticsToDump(session, catalogName, table, statistics);
+        captureExternalTableStatisticsToDump(session, catalogName, table, columns, statistics);
         return statistics;
     }
 
@@ -803,9 +803,13 @@ public class MetadataMgr {
     // connector branch and the internal/ANALYZE early-return, iceberg and hive alike -- so replay can feed them
     // back exactly as internal-table statistics are. Only fires while a dump is being taken.
     private void captureExternalTableStatisticsToDump(OptimizerContext session, String catalogName, Table table,
-                                                      Statistics statistics) {
+                                                      Map<ColumnRefOperator, Column> columns, Statistics statistics) {
         if (statistics == null || session == null || session.getDumpInfo() == null
                 || CatalogMgr.isInternalCatalog(catalogName)) {
+            return;
+        }
+        if (table.getType() == Table.TableType.DELTALAKE) {
+            session.getDumpInfo().addConnectorScanStatistics(table, columns, statistics);
             return;
         }
         for (Map.Entry<ColumnRefOperator, ColumnStatistic> e : statistics.getColumnStatistics().entrySet()) {

@@ -17,6 +17,7 @@ package com.starrocks.sql.optimizer.dump;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Resource;
@@ -29,9 +30,11 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.optimizer.MaterializedViewOptimizer;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnDict;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
+import com.starrocks.sql.optimizer.statistics.Statistics;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -76,6 +79,7 @@ public class QueryDumpInfo implements DumpInfo {
     // record it (unlike hive's hms scanRowCount), and without it replay falls back to a tiny default that
     // clamps every column NDV and cardinality. Only emitted by newer dumps.
     private final Map<String, Long> externalTableRowCountMap = new LinkedHashMap<>();
+    private final Map<String, Map<String, Double>> connectorColumnScanRowCounts = new HashMap<>();
     // db.table -> column -> row count of that column's ANALYZE statistics (ConnectorTableColumnStats), for the
     // external tables whose scan statistics came from ANALYZE rather than from the connector. On that path the
     // scan row count is the max over the scanned columns, each SAMPLE-analyzed column extrapolated from its own
@@ -242,6 +246,8 @@ public class QueryDumpInfo implements DumpInfo {
         this.tableMap.clear();
         this.partitionRowCountMap.clear();
         this.tableStatisticsMap.clear();
+        this.externalTableRowCountMap.clear();
+        this.connectorColumnScanRowCounts.clear();
         this.tableGlobalDictMap.clear();
         this.tableColumnMinMaxMap.clear();
         this.createTableStmtMap.clear();
@@ -292,6 +298,31 @@ public class QueryDumpInfo implements DumpInfo {
     @Override
     public void addTableStatistics(Table table, String column, ColumnStatistic columnStatistic) {
         addTableStatistics(getTableName(table.getId()), column, columnStatistic);
+    }
+
+    @Override
+    public void addConnectorScanStatistics(Table table, Map<ColumnRefOperator, Column> columns, Statistics statistics) {
+        if (!tableMap.containsKey(table.getId())) {
+            return;
+        }
+        String tableName = getTableName(table.getId());
+        double rowCount = statistics.getOutputRowCount();
+        boolean validRowCount = Double.isFinite(rowCount) && rowCount >= 0;
+        if (validRowCount) {
+            externalTableRowCountMap.merge(tableName, (long) rowCount, Math::max);
+        }
+        Map<String, Double> scanSizes = connectorColumnScanRowCounts.computeIfAbsent(tableName, key -> new HashMap<>());
+        statistics.getColumnStatistics().forEach((ref, statistic) -> {
+            Column column = columns.get(ref);
+            if (column != null && statistic != null) {
+                String name = column.getName();
+                double scanSize = validRowCount ? rowCount : Double.NEGATIVE_INFINITY;
+                if (!scanSizes.containsKey(name) || scanSize > scanSizes.get(name)) {
+                    scanSizes.put(name, scanSize);
+                    addTableStatistics(tableName, name, statistic);
+                }
+            }
+        });
     }
 
     public void addTableStatistics(String tableName, String column, ColumnStatistic columnStatistic) {
@@ -382,7 +413,9 @@ public class QueryDumpInfo implements DumpInfo {
 
     @Override
     public void addExternalColumnRowCount(Table table, String column, long rowCount) {
-        addExternalColumnRowCount(getTableName(table.getId()), column, rowCount);
+        if (tableMap.containsKey(table.getId())) {
+            addExternalColumnRowCount(getTableName(table.getId()), column, rowCount);
+        }
     }
 
     public void addExternalColumnRowCount(String dbAndTable, String column, long rowCount) {

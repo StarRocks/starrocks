@@ -120,7 +120,7 @@ public class DesensitizedSQLBuilder {
         } else if (table.getType() == Table.TableType.MYSQL || table.getType() == Table.TableType.ELASTICSEARCH
                 || table.getType() == Table.TableType.BROKER || table.getType() == Table.TableType.HIVE
                 || table.getType() == Table.TableType.HUDI || table.getType() == Table.TableType.ICEBERG
-                || table.getType() == Table.TableType.JDBC
+                || table.getType() == Table.TableType.JDBC || table.getType() == Table.TableType.DELTALAKE
                 || table.getType() == Table.TableType.FILE
                 || table.getType() == Table.TableType.BENCHMARK) {
             tableDef = visitor.desensitizeExternalTableDef(pair.first, table);

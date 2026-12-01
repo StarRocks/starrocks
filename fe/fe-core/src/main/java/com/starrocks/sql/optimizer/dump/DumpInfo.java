@@ -15,13 +15,16 @@
 
 package com.starrocks.sql.optimizer.dump;
 
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Resource;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.View;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnDict;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
+import com.starrocks.sql.optimizer.statistics.Statistics;
 
 import java.util.List;
 import java.util.Map;
@@ -44,6 +47,9 @@ public interface DumpInfo {
     }
 
     default void addTableStatistics(Table table, String column, ColumnStatistic columnStatistic) {
+    }
+
+    default void addConnectorScanStatistics(Table table, Map<ColumnRefOperator, Column> columns, Statistics statistics) {
     }
 
     default void addExternalTableRowCount(Table table, long rowCount) {
