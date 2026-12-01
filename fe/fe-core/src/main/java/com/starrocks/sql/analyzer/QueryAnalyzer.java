@@ -2320,25 +2320,33 @@ public class QueryAnalyzer {
                 declareCte(node);
                 return null;
             }
-            if (union.hasWithClause()) {
-                // The union's own with clause is not in scope for its operands here, but the analyzer reads its
-                // CTEs when it falls back to a CTE that is not recursive. Walk them in a scope of their own.
-                inWithClauseOf(union, () -> union.getCteRelations().forEach(cte -> visit(cte, context)));
-            }
-            // The anchor, the first operand, comes before the name; the recursive members after it.
+            // The union's own with clause is in scope for all its operands, as the analyzer has it, so a name an
+            // operand reads that the clause defines is that CTE: looking it up in the current catalog would be a
+            // connector round trip for a table the statement does not read. The recursive CTE's own name belongs to
+            // the enclosing with clause, which has to keep it once the union's scope is left.
+            Set<String> enclosingScope = cteNameStack.peek();
             List<QueryRelation> operands = union.getRelations();
-            visit(operands.get(0), context);
-            declareCte(node);
-            for (QueryRelation member : operands.subList(1, operands.size())) {
-                visit(member, context);
-            }
+            inWithClauseOf(union, () -> {
+                union.getCteRelations().forEach(cte -> visit(cte, context));
+                // The anchor, the first operand, comes before the name; the recursive members after it.
+                visit(operands.get(0), context);
+                declareCte(enclosingScope, node);
+                for (QueryRelation member : operands.subList(1, operands.size())) {
+                    visit(member, context);
+                }
+            });
             return null;
         }
 
         /** Bring the name of {@code cte} into scope in the with clause being walked. */
         private void declareCte(CTERelation cte) {
-            if (!cteNameStack.isEmpty() && cte.getName() != null) {
-                cteNameStack.peek().add(cte.getName());
+            declareCte(cteNameStack.peek(), cte);
+        }
+
+        /** Bring the name of {@code cte} into {@code scope}, a with clause's scope; none when null. */
+        private void declareCte(Set<String> scope, CTERelation cte) {
+            if (scope != null && cte.getName() != null) {
+                scope.add(cte.getName());
             }
         }
 
