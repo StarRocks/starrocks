@@ -14,7 +14,7 @@
 
 // Benchmark: peak input-buffer retention of `lag(col, 1) IGNORE NULLS` and `lead(col, 1) IGNORE
 // NULLS` in the Analytor operator, comparing the legacy whole-partition materializing path against
-// the streaming eviction path (config::pipeline_analytic_enable_ignore_nulls_streaming). LAG evicts
+// the streaming eviction path (config::pipeline_analytic_enable_streaming_process). LAG evicts
 // behind a watermark at the most recent non-null; LEAD instead waits until enough future non-nulls
 // are buffered, then evicts finished prefixes.
 //
@@ -44,6 +44,7 @@
 #include <string>
 #include <vector>
 
+#include "base/utility/defer_op.h"
 #include "bench/thrift_bench_util.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
@@ -117,9 +118,11 @@ static ColumnPtr make_value_chunk_column(Pattern pattern, int64_t begin, int64_t
 }
 
 static void BM_LeadLagIgnoreNulls(benchmark::State& bstate, Fn fn, Pattern pattern, bool streaming) {
+    const bool previous_streaming = config::pipeline_analytic_enable_streaming_process;
+    DeferOp restore_streaming([&] { config::pipeline_analytic_enable_streaming_process = previous_streaming; });
     for (auto _ : bstate) {
         bstate.PauseTiming();
-        config::pipeline_analytic_enable_ignore_nulls_streaming = streaming;
+        config::pipeline_analytic_enable_streaming_process = streaming;
         // Fine-grained eviction so PeakBufferedRows reflects the algorithmic bound rather than the
         // eviction batch size (default 128 chunks would otherwise set a ~128-chunk floor).
         config::pipeline_analytic_removable_chunk_num = 4;
