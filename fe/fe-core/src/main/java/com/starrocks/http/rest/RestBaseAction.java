@@ -118,7 +118,8 @@ public class RestBaseAction extends BaseAction {
      * <p>
      * Subclasses opt out by returning {@code false}:
      * <ul>
-     *   <li>Probes / OAuth callback / internal token-protected endpoints — always {@code false}.</li>
+     *   <li>Bootstrap probe, OAuth callback, internal token-protected endpoints: always
+     *       {@code false}.</li>
      *   <li>Endpoints that historically accepted anonymous requests and are gated for backward
      *       compatibility — return {@link Config#enable_http_auth} so they require Basic only when
      *       the operator opts in.</li>
