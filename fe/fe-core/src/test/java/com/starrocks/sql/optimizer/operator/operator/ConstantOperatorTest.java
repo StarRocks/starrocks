@@ -14,12 +14,15 @@
 
 package com.starrocks.sql.optimizer.operator.operator;
 
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.type.CharType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarbinaryType;
 import com.starrocks.type.VarcharType;
@@ -254,6 +257,45 @@ public class ConstantOperatorTest {
         ConstantOperator binary = ConstantOperator.createBinary(new byte[] {(byte) 0xFF}, VarbinaryType.VARBINARY);
         Assertions.assertEquals(Optional.empty(), binary.castTo(VarcharType.VARCHAR));
         Assertions.assertEquals(Optional.empty(), binary.castTo(CharType.CHAR));
+    }
+
+    @Test
+    public void testCastDateWithBadTimeSeparator() {
+        // The BE casts these to NULL. An explicit cast folds to NULL; an implicit one (e.g. an INSERT sink
+        // adaptation) is left to the BE so strict mode still sees the failed cast.
+        for (String value : new String[] {"2026-11-18X12:00:00", "2026-11-18--12::00::00", "2026-11-18abc",
+                "2026-10-27UTC", "2026-10-27+00:00", "1981-09-06t03:40:33", "2026-11-18t00:00:00Z",
+                "2026-11-18t00:00:00+00:00"}) {
+            ConstantOperator in = ConstantOperator.createVarchar(value);
+            for (Type type : new Type[] {DateType.DATE, DateType.DATETIME}) {
+                ConstantOperator folded = in.castToExplicitly(type).orElseThrow();
+                Assertions.assertTrue(folded.isNull(), value);
+                Assertions.assertEquals(type, folded.getType(), value);
+                Assertions.assertTrue(in.castTo(type).isEmpty(), value);
+            }
+        }
+        Assertions.assertEquals("2026-11-18T12:00",
+                ConstantOperator.createVarchar("2026-11-18T12:00:00").castToExplicitly(DateType.DATETIME)
+                        .orElseThrow().getDatetime().toString());
+        // An uppercase 'T' with a zone still goes through the zone-aware parser.
+        Assertions.assertTrue(ConstantOperator.createVarchar("2026-11-18T00:00:00Z").castTo(DateType.DATETIME).isPresent());
+    }
+
+    @Test
+    public void testCastDateWithBadTimeSeparatorKeptWhenSqlModeErrors() {
+        // These SQL modes turn the failed cast into an error, so the cast must stay in the plan.
+        ConstantOperator in = ConstantOperator.createVarchar("2026-11-18X12:00:00");
+        for (long mode : new long[] {SqlModeHelper.MODE_ALLOW_THROW_EXCEPTION, SqlModeHelper.MODE_FORBID_INVALID_DATE}) {
+            ConnectContext ctx = new ConnectContext();
+            ctx.getSessionVariable().setSqlMode(ctx.getSessionVariable().getSqlMode() | mode);
+            ctx.setThreadLocalInfo();
+            try {
+                Assertions.assertTrue(in.castToExplicitly(DateType.DATETIME).isEmpty(), String.valueOf(mode));
+                Assertions.assertTrue(in.castTo(DateType.DATETIME).isEmpty(), String.valueOf(mode));
+            } finally {
+                ConnectContext.remove();
+            }
+        }
     }
 
     @Test
