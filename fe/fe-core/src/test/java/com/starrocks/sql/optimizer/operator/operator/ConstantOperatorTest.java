@@ -168,8 +168,6 @@ public class ConstantOperatorTest {
     }
 
     @Test
-<<<<<<< HEAD
-=======
     public void testCastDateWithBadTimeSeparator() {
         // The BE casts these to NULL. An explicit cast folds to NULL; an implicit one (e.g. an INSERT sink
         // adaptation) is left to the BE so strict mode still sees the failed cast.
@@ -209,129 +207,6 @@ public class ConstantOperatorTest {
     }
 
     @Test
-    public void testCastSqlTimestampWithOffsetPreservesWallClock() {
-        String[][] testCases = {
-                {"2026-10-20 08:42:44.205260+00:00", "2026-10-20T08:42:44.205260"},
-                {"2026-10-20 08:42:44.205260-00:00", "2026-10-20T08:42:44.205260"},
-                {"2026-10-20 08:42:44.205260+05:30", "2026-10-20T08:42:44.205260"},
-                {"2026-10-20 08:42:44.205260-07:00", "2026-10-20T08:42:44.205260"},
-                {"2026-10-20 08:42:44+00:00", "2026-10-20T08:42:44"},
-                {"2026-10-20 08:42:44.2+05:30", "2026-10-20T08:42:44.200"},
-                {"2026-10-20 08:42:44.205-07:00", "2026-10-20T08:42:44.205"},
-                {"2024-02-29 23:59:59.999999-12:00", "2024-02-29T23:59:59.999999"},
-                {"0001-01-01 00:00:00+14:00", "0001-01-01T00:00:00"},
-                {" \t2026-10-20 08:42:44.205260+00:00\r\n", "2026-10-20T08:42:44.205260"},
-        };
-        for (String[] testCase : testCases) {
-            ConstantOperator input = ConstantOperator.createVarchar(testCase[0]);
-            LocalDateTime expected = LocalDateTime.parse(testCase[1]);
-            Assertions.assertEquals(expected, input.castTo(DateType.DATETIME).orElseThrow().getDatetime(), testCase[0]);
-            Assertions.assertEquals(expected, input.castToExplicitly(DateType.DATETIME).orElseThrow().getDatetime(),
-                    testCase[0]);
-            Assertions.assertEquals(expected.toLocalDate().atStartOfDay(),
-                    input.castTo(DateType.DATE).orElseThrow().getDatetime(), testCase[0]);
-        }
-    }
-
-    @Test
-    public void testCastSqlTimestampWithUtcSuffixPreservesWallClock() {
-        for (String fraction : List.of("", ".2", ".20", ".205", ".2052", ".20526", ".205260")) {
-            String value = "2026-10-20 08:42:44" + fraction + " UTC";
-            LocalDateTime expected = LocalDateTime.parse("2026-10-20T08:42:44" + fraction);
-            ConstantOperator input = ConstantOperator.createVarchar(value);
-            Assertions.assertEquals(expected, input.castTo(DateType.DATETIME).orElseThrow().getDatetime(), value);
-            Assertions.assertEquals(expected,
-                    input.castToExplicitly(DateType.DATETIME).orElseThrow().getDatetime(), value);
-            Assertions.assertEquals(expected.toLocalDate().atStartOfDay(),
-                    input.castTo(DateType.DATE).orElseThrow().getDatetime(), value);
-        }
-        for (String value : List.of("0001-01-01 00:00:00 UTC", "2000-02-29 23:59:59.999999 UTC",
-                "9999-12-31 23:59:59.999999 UTC")) {
-            Assertions.assertEquals(LocalDateTime.parse(value.substring(0, value.length() - 4).replace(' ', 'T')),
-                    ConstantOperator.createVarchar(value).castTo(DateType.DATETIME).orElseThrow().getDatetime(), value);
-        }
-        Assertions.assertEquals(LocalDateTime.of(2026, 10, 20, 8, 42, 44, 205260000),
-                ConstantOperator.createVarchar(" \t2026-10-20 08:42:44.205260 UTC\r\n")
-                        .castTo(DateType.DATETIME).orElseThrow().getDatetime());
-    }
-
-    @Test
-    public void testCastDateOnlyUtcUsesMidnightWallClock() {
-        for (String date : List.of("0001-01-01", "1600-02-29", "1900-02-28", "1969-12-31", "1970-01-01",
-                "2000-02-29", "2026-01-31", "2026-10-27", "2026-11-03", "9999-12-31")) {
-            LocalDateTime expected = LocalDate.parse(date).atStartOfDay();
-            for (String value : List.of(date + " UTC", " \t" + date + " UTC\r\n")) {
-                ConstantOperator input = ConstantOperator.createVarchar(value);
-                Assertions.assertEquals(expected, input.castTo(DateType.DATETIME).orElseThrow().getDatetime(), value);
-                Assertions.assertEquals(expected, input.castToExplicitly(DateType.DATETIME)
-                        .orElseThrow().getDatetime(), value);
-                Assertions.assertEquals(expected, input.castTo(DateType.DATE).orElseThrow().getDate(), value);
-            }
-        }
-    }
-
-    @Test
-    public void testUnsupportedDateOnlyUtcRemainsRuntimeEvaluation() {
-        for (String value : List.of("0000-01-01 UTC", "0000-02-29 UTC", "1900-02-29 UTC", "2026-02-29 UTC",
-                "2026-02-30 UTC", "2026-04-31 UTC", "2026-00-10 UTC", "2026-13-01 UTC", "2026-01-00 UTC",
-                "+2026-10-27 UTC", "02026-10-27 UTC", "10000-01-01 UTC", "2026-1-27 UTC", "2026-10-7 UTC",
-                "2026/10/27 UTC", "2026-10-27 utc", "2026-10-27 GMT", "2026-10-27 Asia/Kolkata",
-                "2026-10-27  UTC", "2026-10-27\tUTC", "2026-10-27 UTCjunk",
-                "2026-10-27 UTC+00:00", "2026-10-27 UTC trailing")) {
-            ConstantOperator input = ConstantOperator.createVarchar(value);
-            Assertions.assertTrue(input.castTo(DateType.DATETIME).isEmpty(), value);
-            Assertions.assertTrue(input.castToExplicitly(DateType.DATETIME).isEmpty(), value);
-            Assertions.assertTrue(input.castTo(DateType.DATE).isEmpty(), value);
-        }
-    }
-
-    @Test
-    public void testCastUnsupportedUtcTimestampKeepsRuntimeEvaluation() {
-        for (String value : List.of("2026-02-29 08:42:44 UTC", "1900-02-29 08:42:44 UTC",
-                "2026-10-20 24:00:00 UTC", "2026-10-20 08:60:00 UTC", "2026-10-20 08:42:60 UTC",
-                "2026-10-20 08:42:44.2052601 UTC", "2026-10-20 08:42 UTC",
-                "2026-10-20 08:42:44 UTC trailing", "2026-10-20 08:42:44 UTC+01:00",
-                "2026-10-20 08:42:44 utc", "2026-10-20 08:42:44 GMT", "2026-10-20 08:42:44 Asia/Kolkata",
-                "2026-10-20T08:42:44 UTC", "0000-01-01 00:00:00 UTC", "0000-02-29 00:00:00 UTC",
-                "+02026-10-20 08:42:44 UTC", "02026-10-20 08:42:44 UTC", "+10000-01-01 00:00:00 UTC")) {
-            ConstantOperator input = ConstantOperator.createVarchar(value);
-            Assertions.assertTrue(input.castTo(DateType.DATETIME).isEmpty(), value);
-            Assertions.assertTrue(input.castToExplicitly(DateType.DATETIME).isEmpty(), value);
-            Assertions.assertTrue(input.castTo(DateType.DATE).isEmpty(), value);
-        }
-    }
-
-    @Test
-    public void testCastUnsupportedSqlTimestampWithOffsetKeepsRuntimeEvaluation() {
-        String[] testCases = {
-                "2026-02-29 08:42:44+00:00",
-                "2026-10-20 24:00:00+00:00",
-                "2026-10-20 08:42:60+00:00",
-                "2026-10-20 08:42:44+24:00",
-                "2026-10-20 08:42:44+05:60",
-                "2026-10-20 08:42:44.2052601+00:00",
-                "2026-10-20 08:42+00:00",
-                "2026-10-20 08:42:44+00:00 trailing",
-                "2026-10-20 08:42:44+00:00:01",
-                "2026-10-20 08:42:44Z",
-                "2026-10-20T08:42:44-07:00",
-                "0000-02-29 08:42:44+00:00",
-                "0000-01-01 08:42:44+00:00",
-                "+02026-10-20 08:42:44+00:00",
-                "+00001-01-01 08:42:44+00:00",
-                "02026-10-20 08:42:44+00:00",
-                "+10000-01-01 08:42:44+00:00",
-        };
-        for (String testCase : testCases) {
-            ConstantOperator input = ConstantOperator.createVarchar(testCase);
-            Assertions.assertTrue(input.castTo(DateType.DATETIME).isEmpty(), testCase);
-            Assertions.assertTrue(input.castToExplicitly(DateType.DATETIME).isEmpty(), testCase);
-            Assertions.assertTrue(input.castTo(DateType.DATE).isEmpty(), testCase);
-        }
-    }
-
-    @Test
->>>>>>> f537b1fbe57... [BugFix][RB-1828] Cast a date followed by a stray character to NULL instead of dropping the time (#71845)
     public void testCastNumberToDate() {
         // YYYYMMDD and YYYYMMDDHHMMSS numbers mean the same as the strings and are folded.
         Assertions.assertEquals("2026-11-18T00:00",
