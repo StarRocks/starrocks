@@ -201,13 +201,6 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 描述：结果缓冲区中的块数量。
 
-<<<<<<< StarRocks
-=======
-## `routine_load_planned_tasks`
-
-- 单位：计数
-- 描述：每个仓库中处于 `NEED_SCHEDULE` 和 `RUNNING` 状态的例行加载作业计划运行的任务数，取各作业最近一次计算的结果。创建例行加载作业时，系统会为每个活动作业重新计算该值，将所有仓库的值相加，并与新作业所在仓库的槽位容量比较。由 Leader FE 上报，带有标签 `warehouse_name`。
-
 ## `routine_load_round_backoffs`
 
 - 单位：计数
@@ -220,32 +213,6 @@ products: [oss, enterprise, cloud, anywhere]
 - 类型：Counter
 - 描述：Routine Load 作业已开始的轮（任务）数累计值，按实际执行方式区分。标签 `execution_path`：`coordinated` 或 `classic`。其增长速率即集群的轮次频率。FE 指标。
 
-## `routine_load_slot_alloc_failed`
-
-- 单位：计数
-- 描述：例行加载任务在调度时没有找到空闲槽位而需要等待的总次数。
-
-## `routine_load_slot_capacity`
-
-- 单位：计数
-- 描述：每个仓库中可同时运行的例行加载任务的最大数量，等于存活节点数乘以 FE 配置 `max_routine_load_task_num_per_be`。由 Leader FE 上报，带有标签 `warehouse_name`。
-
-## `routine_load_slot_full_rounds`
-
-- 单位：计数
-- 描述：例行加载调度器因集群中没有空闲槽位而等待的总次数。等待期间，调度器不会从队列中取出任务。
-
-## `routine_load_slot_in_use`
-
-- 单位：计数
-- 描述：每个仓库中正在运行的例行加载任务占用的槽位数。由 Leader FE 上报，带有标签 `warehouse_name`。
-
-## `routine_load_slot_wait_max_ms`
-
-- 单位：毫秒
-- 描述：每个仓库中等待空闲槽位时间最长的例行加载任务已经等待的时间。没有任务在等待时为 `0`。由 Leader FE 上报，带有标签 `warehouse_name`。
-
->>>>>>> celerdata-enterprise
 ## `routine_load_task_count`
 
 - 单位：计数

@@ -201,13 +201,6 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: Count
 - Description: Number of blocks in the result buffer.
 
-<<<<<<< StarRocks
-=======
-## `routine_load_planned_tasks`
-
-- Unit: Count
-- Description: The number of tasks that the Routine Load jobs in the `NEED_SCHEDULE` and `RUNNING` states plan to run in each warehouse, as each job last worked it out. When a Routine Load job is created, the system works this number out again for every active job, adds it up over all warehouses and compares the sum with the slot capacity of the warehouse of the new job. It is reported by the leader FE with the label `warehouse_name`.
-
 ## `routine_load_round_backoffs`
 
 - Unit: Count
@@ -220,32 +213,6 @@ products: [oss, enterprise, cloud, anywhere]
 - Type: Counter
 - Description: Total number of rounds (tasks) of Routine Load jobs that started, by the way they ran. Label `execution_path`: `coordinated` or `classic`. Its rate is the round frequency of the cluster. FE metric.
 
-## `routine_load_slot_alloc_failed`
-
-- Unit: Count
-- Description: The total number of times a Routine Load task found no free slot when it was scheduled and had to wait.
-
-## `routine_load_slot_capacity`
-
-- Unit: Count
-- Description: The maximum number of Routine Load tasks that can run at the same time in each warehouse, which is the number of alive nodes multiplied by the FE configuration `max_routine_load_task_num_per_be`. It is reported by the leader FE with the label `warehouse_name`.
-
-## `routine_load_slot_full_rounds`
-
-- Unit: Count
-- Description: The total number of times the Routine Load scheduler waited because no slot was free in the cluster. While it waits, it does not take tasks from its queue.
-
-## `routine_load_slot_in_use`
-
-- Unit: Count
-- Description: The number of slots taken by running Routine Load tasks in each warehouse. It is reported by the leader FE with the label `warehouse_name`.
-
-## `routine_load_slot_wait_max_ms`
-
-- Unit: ms
-- Description: The time that the Routine Load task that has waited longest for a free slot has been waiting, in each warehouse. The value is `0` if no task is waiting. It is reported by the leader FE with the label `warehouse_name`.
-
->>>>>>> celerdata-enterprise
 ## `routine_load_task_count`
 
 - Unit: Count

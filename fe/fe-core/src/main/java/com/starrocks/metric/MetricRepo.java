@@ -392,14 +392,9 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_RECEIVED_BYTES;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ERROR_ROWS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_PAUSED;
-<<<<<<< HEAD
-=======
-    public static LongCounterMetric COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED;
-    public static LongCounterMetric COUNTER_ROUTINE_LOAD_SLOT_FULL_ROUNDS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ROUND_BACKOFFS;
->>>>>>> 7151ffd00f4... [Enhancement][RB-787] Add the building blocks of the coordinated execution mode for Kafka routine load (#71126)
     public static LongCounterMetric COUNTER_SHORTCIRCUIT_QUERY;
     public static LongCounterMetric COUNTER_SHORTCIRCUIT_RPC;
     public static LongCounterMetric COUNTER_BACKEND_SERVICE_RPC;
