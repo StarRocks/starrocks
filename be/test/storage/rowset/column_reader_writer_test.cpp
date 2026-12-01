@@ -36,12 +36,14 @@
 
 #include <iostream>
 
+#include "base/coding.h"
 #include "base/compression/block_compression.h"
 #include "base/compression/zstd_dict.h"
 #include "base/testutil/assert.h"
 #include "base/types/decimal12.h"
 #include "base/uid_util.h"
 #include "base/utility/defer_op.h"
+#include "cache/mem_cache/page_handle.h"
 #include "column/array_column.h"
 #include "column/binary_column.h"
 #include "column/chunk_factory.h"
@@ -50,6 +52,7 @@
 #include "column/column_helper.h"
 #include "column/datum_convert.h"
 #include "column/fixed_length_column.h"
+#include "column/geo_column.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
 #include "common/config_rowset_fwd.h"
@@ -109,7 +112,8 @@ protected:
     void test_numeric_types();
 
     std::unique_ptr<ColumnIterator> create_and_init_iterator(ColumnMetaPB& meta, Segment* segment,
-                                                             const std::string& fname);
+                                                             const std::string& fname,
+                                                             const TabletColumn* column = nullptr);
 
     template <LogicalType type>
     static TabletColumn make_tablet_column();
@@ -152,8 +156,9 @@ TabletColumn ColumnReaderWriterTest::make_tablet_column() {
 }
 
 std::unique_ptr<ColumnIterator> ColumnReaderWriterTest::create_and_init_iterator(ColumnMetaPB& meta, Segment* segment,
-                                                                                 const std::string& fname) {
-    ASSIGN_OR_ABORT(_reader, ColumnReader::create(&meta, segment, nullptr));
+                                                                                 const std::string& fname,
+                                                                                 const TabletColumn* column) {
+    ASSIGN_OR_ABORT(_reader, ColumnReader::create(&meta, segment, column));
     ASSIGN_OR_ABORT(auto iter, _reader->new_iterator());
     ASSIGN_OR_ABORT(_read_file, _fs->new_random_access_file(fname));
 
@@ -626,7 +631,79 @@ TEST_F(ColumnReaderWriterTest, test_datetime) {
     test_nullable_data<TYPE_DATETIME, BIT_SHUFFLE, 2>(*col, "1");
 }
 
-// NOLINTNEXTLINE
+TEST_F(ColumnReaderWriterTest, geo_v2_corruption_preserves_previous_page) {
+    const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84"};
+    TabletColumn column(STORAGE_AGGREGATE_NONE, TYPE_GEOGRAPHY, true, 0, 0);
+    column.set_geo_descriptor(descriptor);
+    std::string empty_line(1, '\1');
+    put_fixed32_le(&empty_line, 2);
+    put_fixed32_le(&empty_line, 0);
+
+    PageBuilderOptions page_opts;
+    BinaryPlainPageBuilder builder(page_opts);
+    const Slice values[] = {Slice(""), Slice(empty_line)};
+    ASSERT_EQ(2, builder.add(reinterpret_cast<const uint8_t*>(values), 2));
+    const auto* plain = builder.finish();
+    const BlockCompressionCodec* lz4 = nullptr;
+    ASSERT_OK(get_block_compression_codec(LZ4, &lz4));
+    const uint8_t flags[] = {1, 0};
+    std::string compressed(lz4->max_compressed_len(sizeof(flags)), '\0');
+    Slice nullmap(compressed);
+    ASSERT_OK(lz4->compress(Slice(flags, sizeof(flags)), &nullmap));
+
+    for (bool corrupt_checksum : {false, true}) {
+        SCOPED_TRACE(corrupt_checksum);
+        ColumnMetaPB meta;
+        make_writer_opts<TYPE_GEOGRAPHY, PLAIN_ENCODING, 2>(&meta, true, false);
+        meta.set_compression(NO_COMPRESSION);
+        const auto fname = TEST_DIR + (corrupt_checksum ? "/geo_v2_bad_checksum" : "/geo_v2_short_trailer");
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(fname));
+        OrdinalIndexWriter index;
+        PagePointer ptr;
+        for (rowid_t first : {0u, 2u}) {
+            const bool short_trailer = first != 0 && !corrupt_checksum;
+            const Slice payload = short_trailer ? Slice("abc") : Slice(*plain);
+            const size_t null_size = short_trailer ? 0 : nullmap.size;
+            PageFooterPB footer;
+            footer.set_type(DATA_PAGE);
+            footer.set_uncompressed_size(payload.size + null_size);
+            auto* data = footer.mutable_data_page_footer();
+            data->set_first_ordinal(first);
+            data->set_num_values(2);
+            data->set_nullmap_size(null_size);
+            data->set_null_encoding(LZ4_NULL);
+            data->set_format_version(2);
+            ASSERT_OK(PageIO::write_page(wfile.get(), {payload, Slice(nullmap.data, null_size)}, footer, &ptr));
+            index.append_entry(first, ptr);
+        }
+        ASSERT_OK(index.finish(wfile.get(), meta.add_indexes()));
+        ASSERT_OK(wfile->close());
+        if (corrupt_checksum) {
+            std::string file;
+            ASSERT_OK(_fs->read_file(fname, &file));
+            file[ptr.offset + ptr.size - 1] ^= 1;
+            WritableFileOptions replace_opts{.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
+            ASSIGN_OR_ABORT(auto replacement, _fs->new_writable_file(replace_opts, fname));
+            ASSERT_OK(replacement->append(Slice(file)));
+            ASSERT_OK(replacement->close());
+        }
+        auto segment = create_dummy_segment(fname);
+        auto iter = create_and_init_iterator(meta, segment.get(), fname, &column);
+        ASSERT_OK(iter->seek_to_first());
+        auto dst = NullableColumn::create(GeoColumn::create(GeoColumnDescriptor{descriptor}), NullColumn::create());
+        size_t n = 4;
+        const auto status = iter->next_batch(&n, dst.get());
+        ASSERT_TRUE(status.is_corruption()) << status;
+        const char* message = corrupt_checksum ? "checksum mismatch" : "not enough bytes for trailer";
+        EXPECT_NE(std::string_view::npos, status.message().find(message)) << status;
+        ASSERT_EQ(2, dst->size());
+        ASSERT_EQ(2, dst->null_column_data().size());
+        EXPECT_TRUE(dst->is_null(0));
+        EXPECT_FALSE(dst->is_null(1));
+        EXPECT_EQ(Slice(empty_line), dst->get(1).get_slice());
+    }
+}
+
 TEST_F(ColumnReaderWriterTest, test_binary) {
     auto c = low_cardinality_strings(10000);
     test_nullable_data<TYPE_VARCHAR, DICT_ENCODING, 1>(*c, "0");
