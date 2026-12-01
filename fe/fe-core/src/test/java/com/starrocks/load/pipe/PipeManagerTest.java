@@ -25,6 +25,7 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.LabelAlreadyUsedException;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.fs.HdfsUtil;
 import com.starrocks.load.pipe.filelist.FileListRepo;
@@ -201,7 +202,7 @@ public class PipeManagerTest {
             if (pipe.getState() == Pipe.State.ERROR) {
                 Assertions.fail("pipe in ERROR state: " + pipe);
             }
-            pipe.schedule();
+            pipe.getFileRunner().schedule();
             try {
                 Thread.sleep(100);
             } catch (InterruptedException e) {
@@ -296,7 +297,7 @@ public class PipeManagerTest {
 
         // Validate pipe execution
         Pipe p2 = follower.mayGetPipe(new PipeName(PIPE_TEST_DB, "p2")).get();
-        p2.poll();
+        p2.getFileRunner().poll();
         p1 = follower.mayGetPipe(new PipeName(PIPE_TEST_DB, "p1")).get();
         Assertions.assertEquals(Pipe.State.SUSPEND, p1.getState());
     }
@@ -424,10 +425,10 @@ public class PipeManagerTest {
     private static void failCurrentTask(Pipe pipe, int attempts) {
         for (int i = 0; i < attempts; i++) {
             if (i > 0) {
-                pipe.schedule(); // clear the error -> RUNNABLE
+                pipe.getFileRunner().schedule(); // clear the error -> RUNNABLE
             }
-            pipe.schedule(); // submit -> RUNNING
-            pipe.schedule(); // execution failed -> ERROR
+            pipe.getFileRunner().schedule(); // submit -> RUNNING
+            pipe.getFileRunner().schedule(); // execution failed -> ERROR
         }
     }
 
@@ -521,17 +522,17 @@ public class PipeManagerTest {
         createPipe(sql);
 
         Pipe p3 = getPipe(pipeName);
-        Assertions.assertEquals(0, p3.getLastPolledTime());
-        p3.poll();
+        Assertions.assertEquals(0, p3.getFileRunner().getLastPolledTime());
+        p3.getFileRunner().poll();
 
         Thread.sleep(1000);
-        p3.poll();
+        p3.getFileRunner().poll();
         long timePoint = System.currentTimeMillis() / 1000;
-        long diff = timePoint - p3.getLastPolledTime();
+        long diff = timePoint - p3.getFileRunner().getLastPolledTime();
         Assertions.assertTrue(diff >= 0 && diff <= 10, "Time diff: " + diff + " should less than 10 seconds");
 
-        p3.poll();
-        diff = p3.getLastPolledTime() - timePoint;
+        p3.getFileRunner().poll();
+        diff = p3.getFileRunner().getLastPolledTime() - timePoint;
         Assertions.assertTrue(diff >= 0 && diff <= 10, "Time diff: " + diff + " should less than 10 seconds");
     }
 
@@ -545,9 +546,9 @@ public class PipeManagerTest {
 
         mockTaskExecution(Constants.TaskRunState.SUCCESS);
         Pipe p1 = pm.mayGetPipe(new PipeName(PIPE_TEST_DB, "p3")).get();
-        p1.poll();
-        p1.schedule();
-        p1.schedule();
+        p1.getFileRunner().poll();
+        p1.getFileRunner().schedule();
+        p1.getFileRunner().schedule();
         FilePipeSource source = (FilePipeSource) p1.getPipeSource();
 
         FileListRepo repo = source.getFileListRepo();
@@ -566,44 +567,44 @@ public class PipeManagerTest {
         mockPollError(1);
 
         Pipe p3 = getPipe(pipeName);
-        p3.poll();
+        p3.getFileRunner().poll();
         Assertions.assertEquals(Pipe.State.ERROR, p3.getState());
 
         // clear the error and resume the pipe
         resumePipe(pipeName);
-        p3.setLastPolledTime(0);
+        p3.getFileRunner().setLastPolledTime(0);
         Assertions.assertEquals(Pipe.State.RUNNING, p3.getState());
-        p3.poll();
-        p3.schedule();
+        p3.getFileRunner().poll();
+        p3.getFileRunner().schedule();
         Assertions.assertEquals(Pipe.State.RUNNING, p3.getState());
-        Assertions.assertEquals(1, p3.getRunningTasks().size());
+        Assertions.assertEquals(1, p3.getFileRunner().getRunningTasks().size());
 
         // submit error
         mockTaskSubmission(() -> new SubmitResult("queryid", SubmitResult.SubmitStatus.FAILED));
 
         Thread.sleep(1000);
-        Assertions.assertEquals(1, p3.getRunningTasks().size());
+        Assertions.assertEquals(1, p3.getFileRunner().getRunningTasks().size());
         // retry several times, until failed
         for (int i = 0; i < Pipe.FAILED_TASK_THRESHOLD; i++) {
-            p3.schedule();
+            p3.getFileRunner().schedule();
             Assertions.assertEquals(Pipe.State.RUNNING, p3.getState());
-            Assertions.assertEquals(1, p3.getRunningTasks().size());
-            Assertions.assertTrue(p3.getRunningTasks().stream().allMatch(PipeTaskDesc::isError),
-                    String.format("iteration %d: %s", i, p3.getRunningTasks()));
+            Assertions.assertEquals(1, p3.getFileRunner().getRunningTasks().size());
+            Assertions.assertTrue(p3.getFileRunner().getRunningTasks().stream().allMatch(PipeTaskDesc::isError),
+                    String.format("iteration %d: %s", i, p3.getFileRunner().getRunningTasks()));
 
-            p3.schedule();
+            p3.getFileRunner().schedule();
             Assertions.assertEquals(Pipe.State.RUNNING, p3.getState());
-            Assertions.assertTrue(p3.getRunningTasks().stream().allMatch(PipeTaskDesc::isRunnable),
-                    String.format("iteration %d: %s", i, p3.getRunningTasks()));
+            Assertions.assertTrue(p3.getFileRunner().getRunningTasks().stream().allMatch(PipeTaskDesc::isRunnable),
+                    String.format("iteration %d: %s", i, p3.getFileRunner().getRunningTasks()));
         }
-        p3.schedule();
-        Assertions.assertEquals(Pipe.FAILED_TASK_THRESHOLD + 1, p3.getFailedTaskExecutionCount());
+        p3.getFileRunner().schedule();
+        Assertions.assertEquals(Pipe.FAILED_TASK_THRESHOLD + 1, p3.getFileRunner().getFailedTaskExecutionCount());
         Assertions.assertEquals(Pipe.State.ERROR, p3.getState());
 
         // retry all
         {
             AlterPipeStmt alter = (AlterPipeStmt) UtFrameUtils.parseStmtWithNewParser("alter pipe p3 retry all", ctx);
-            p3.retry((AlterPipeClauseRetry) alter.getAlterPipeClause());
+            p3.getFileRunner().retry((AlterPipeClauseRetry) alter.getAlterPipeClause());
             List<PipeFileRecord> unloadedFiles =
                     p3.getPipeSource().getFileListRepo().listFilesByState(FileListRepo.PipeFileState.UNLOADED, 0);
             Assertions.assertEquals(1, unloadedFiles.size());
@@ -614,33 +615,33 @@ public class PipeManagerTest {
         // retry several times, until failed
         for (int i = 0; i < Pipe.FAILED_TASK_THRESHOLD; i++) {
             // submit task, turn into running
-            p3.schedule();
+            p3.getFileRunner().schedule();
             Assertions.assertEquals(Pipe.State.RUNNING, p3.getState(), String.format("iteration %d", i));
-            Assertions.assertTrue(p3.getRunningTasks().stream().allMatch(PipeTaskDesc::isRunning),
-                    String.format("iteration %d: %s", i, p3.getRunningTasks()));
+            Assertions.assertTrue(p3.getFileRunner().getRunningTasks().stream().allMatch(PipeTaskDesc::isRunning),
+                    String.format("iteration %d: %s", i, p3.getFileRunner().getRunningTasks()));
 
             // task execution failed, turn into error
-            p3.schedule();
+            p3.getFileRunner().schedule();
             Assertions.assertEquals(Pipe.State.RUNNING, p3.getState(), String.format("iteration %d", i));
-            Assertions.assertTrue(p3.getRunningTasks().stream().allMatch(PipeTaskDesc::isError),
-                    String.format("iteration %d: %s", i, p3.getRunningTasks()));
+            Assertions.assertTrue(p3.getFileRunner().getRunningTasks().stream().allMatch(PipeTaskDesc::isError),
+                    String.format("iteration %d: %s", i, p3.getFileRunner().getRunningTasks()));
 
             // cleanup error state, and turn into runnable
-            p3.schedule();
+            p3.getFileRunner().schedule();
             Assertions.assertEquals(Pipe.State.RUNNING, p3.getState(), String.format("iteration %d", i));
-            Assertions.assertTrue(p3.getRunningTasks().stream().allMatch(PipeTaskDesc::isRunnable),
-                    String.format("iteration %d: %s", i, p3.getRunningTasks()));
+            Assertions.assertTrue(p3.getFileRunner().getRunningTasks().stream().allMatch(PipeTaskDesc::isRunnable),
+                    String.format("iteration %d: %s", i, p3.getFileRunner().getRunningTasks()));
         }
-        p3.schedule();
-        p3.schedule();
-        Assertions.assertEquals(Pipe.FAILED_TASK_THRESHOLD + 1, p3.getFailedTaskExecutionCount());
+        p3.getFileRunner().schedule();
+        p3.getFileRunner().schedule();
+        Assertions.assertEquals(Pipe.FAILED_TASK_THRESHOLD + 1, p3.getFileRunner().getFailedTaskExecutionCount());
         Assertions.assertEquals(Pipe.State.ERROR, p3.getState());
 
         // retry all
         if (retryAll) {
             String sql = String.format("alter pipe %s retry all", p3.getName());
             AlterPipeStmt alter = (AlterPipeStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx);
-            p3.retry((AlterPipeClauseRetry) alter.getAlterPipeClause());
+            p3.getFileRunner().retry((AlterPipeClauseRetry) alter.getAlterPipeClause());
             List<PipeFileRecord> unloadedFiles =
                     p3.getPipeSource().getFileListRepo().listFilesByState(FileListRepo.PipeFileState.UNLOADED, 0);
             Assertions.assertEquals(1, unloadedFiles.size());
@@ -652,7 +653,7 @@ public class PipeManagerTest {
                 String sql =
                         String.format("alter pipe %s retry file %s", p3.getName(), Strings.quote(file.getFileName()));
                 AlterPipeStmt alter = (AlterPipeStmt) UtFrameUtils.parseStmtWithNewParser(sql, ctx);
-                p3.retry((AlterPipeClauseRetry) alter.getAlterPipeClause());
+                p3.getFileRunner().retry((AlterPipeClauseRetry) alter.getAlterPipeClause());
             }
             Assertions.assertEquals(Pipe.State.RUNNING, p3.getState());
             List<PipeFileRecord> unloadedFiles =
@@ -661,7 +662,7 @@ public class PipeManagerTest {
         }
 
         // RETRY restarts the pipe with a clean failure count, as RESUME does.
-        Assertions.assertEquals(0, p3.getFailedTaskExecutionCount());
+        Assertions.assertEquals(0, p3.getFileRunner().getFailedTaskExecutionCount());
     }
 
     private Pipe preparePipe(String pipeName) throws Exception {
@@ -671,8 +672,8 @@ public class PipeManagerTest {
 
         // poll the pipe to generate tasks
         Pipe p3 = getPipe(pipeName);
-        p3.poll();
-        p3.setLastPolledTime(0);
+        p3.getFileRunner().poll();
+        p3.getFileRunner().setLastPolledTime(0);
         Assertions.assertEquals(Pipe.State.RUNNING, p3.getState());
         return p3;
     }
@@ -689,7 +690,7 @@ public class PipeManagerTest {
         for (boolean retryAll : Lists.newArrayList(true, false)) {
             final String pipeName = "p3";
             Pipe p3 = preparePipe(pipeName);
-            Assertions.assertEquals(0, p3.getRunningTasks().size());
+            Assertions.assertEquals(0, p3.getFileRunner().getRunningTasks().size());
             pipeRetryFailedTask(p3, retryAll);
             dropPipe(pipeName);
         }
@@ -699,7 +700,7 @@ public class PipeManagerTest {
         for (boolean retryAll : Lists.newArrayList(true, false)) {
             final String pipeName = "p4";
             Pipe p4 = preparePipe(pipeName);
-            Assertions.assertEquals(0, p4.getRunningTasks().size());
+            Assertions.assertEquals(0, p4.getFileRunner().getRunningTasks().size());
             pipeRetryFailedTask(p4, retryAll);
             dropPipe(pipeName);
         }
@@ -723,13 +724,13 @@ public class PipeManagerTest {
         Pipe pipe = preparePipe(pipeName);
         TaskManager taskManager = GlobalStateMgr.getCurrentState().getTaskManager();
 
-        pipe.schedule(); // build the task and submit it
-        Assertions.assertEquals(1, pipe.getRunningTasks().size());
-        String taskName = pipe.getRunningTasks().get(0).getUniqueTaskName();
+        pipe.getFileRunner().schedule(); // build the task and submit it
+        Assertions.assertEquals(1, pipe.getFileRunner().getRunningTasks().size());
+        String taskName = pipe.getFileRunner().getRunningTasks().get(0).getUniqueTaskName();
         Assertions.assertTrue(taskManager.containTask(taskName));
 
-        pipe.schedule(); // the run succeeded: finalize the batch
-        Assertions.assertTrue(pipe.getRunningTasks().isEmpty());
+        pipe.getFileRunner().schedule(); // the run succeeded: finalize the batch
+        Assertions.assertTrue(pipe.getFileRunner().getRunningTasks().isEmpty());
         Assertions.assertEquals(1,
                 pipe.getPipeSource().getFileListRepo().listFilesByState(FileListRepo.PipeFileState.FINISHED, 0).size());
         Assertions.assertFalse(taskManager.containTask(taskName));
@@ -752,20 +753,20 @@ public class PipeManagerTest {
 
         List<String> attemptTaskNames = new ArrayList<>();
         for (int i = 0; i <= Pipe.FAILED_TASK_THRESHOLD; i++) {
-            pipe.schedule(); // submit -> RUNNING
-            String taskName = pipe.getRunningTasks().get(0).getUniqueTaskName();
+            pipe.getFileRunner().schedule(); // submit -> RUNNING
+            String taskName = pipe.getFileRunner().getRunningTasks().get(0).getUniqueTaskName();
             Assertions.assertTrue(taskManager.containTask(taskName), "attempt " + i);
             attemptTaskNames.add(taskName);
 
-            pipe.schedule(); // execution failed -> ERROR, which ends the attempt
+            pipe.getFileRunner().schedule(); // execution failed -> ERROR, which ends the attempt
             Assertions.assertFalse(taskManager.containTask(taskName), "attempt " + i);
 
             if (i < Pipe.FAILED_TASK_THRESHOLD) {
-                pipe.schedule(); // retry as a new task -> RUNNABLE
+                pipe.getFileRunner().schedule(); // retry as a new task -> RUNNABLE
             }
         }
         Assertions.assertEquals(Pipe.State.ERROR, pipe.getState());
-        Assertions.assertTrue(pipe.getRunningTasks().isEmpty());
+        Assertions.assertTrue(pipe.getFileRunner().getRunningTasks().isEmpty());
         Assertions.assertEquals(Pipe.FAILED_TASK_THRESHOLD + 1, attemptTaskNames.stream().distinct().count());
         Assertions.assertFalse(hasPipeTasks(pipeName));
 
@@ -802,20 +803,20 @@ public class PipeManagerTest {
         };
 
         try {
-            pipe.schedule(); // build the task and submit it
+            pipe.getFileRunner().schedule(); // build the task and submit it
             Assertions.assertEquals(1, registeredRuns.size());
-            String taskName = pipe.getRunningTasks().get(0).getUniqueTaskName();
+            String taskName = pipe.getFileRunner().getRunningTasks().get(0).getUniqueTaskName();
 
-            pipe.schedule();
-            pipe.schedule();
-            Assertions.assertEquals(1, pipe.getRunningTasks().size());
-            Assertions.assertTrue(pipe.getRunningTasks().get(0).isRunning());
+            pipe.getFileRunner().schedule();
+            pipe.getFileRunner().schedule();
+            Assertions.assertEquals(1, pipe.getFileRunner().getRunningTasks().size());
+            Assertions.assertTrue(pipe.getFileRunner().getRunningTasks().get(0).isRunning());
             Assertions.assertTrue(taskManager.containTask(taskName));
 
             // the scheduler archives the run
             taskRunScheduler.removeRunningTask(registeredRuns.get(0).getTaskId());
-            pipe.schedule();
-            Assertions.assertTrue(pipe.getRunningTasks().isEmpty());
+            pipe.getFileRunner().schedule();
+            Assertions.assertTrue(pipe.getFileRunner().getRunningTasks().isEmpty());
             Assertions.assertFalse(taskManager.containTask(taskName));
         } finally {
             registeredRuns.forEach(run -> taskRunScheduler.removeRunningTask(run.getTaskId()));
@@ -860,20 +861,22 @@ public class PipeManagerTest {
             }
         };
 
-        pipe.schedule(); // build the task and submit it
-        pipe.schedule();
-        Assertions.assertEquals(1, pipe.getRunningTasks().size());
-        Assertions.assertTrue(pipe.getRunningTasks().get(0).isRunning(), pipe.getRunningTasks().toString());
+        pipe.getFileRunner().schedule(); // build the task and submit it
+        pipe.getFileRunner().schedule();
+        Assertions.assertEquals(1, pipe.getFileRunner().getRunningTasks().size());
+        Assertions.assertTrue(pipe.getFileRunner().getRunningTasks().get(0).isRunning(),
+                pipe.getFileRunner().getRunningTasks().toString());
 
         // The archive completes.
         TaskRunStatus status = submittedRuns.get(0).getStatus();
         status.setState(Constants.TaskRunState.FAILED);
-        status.setErrorMessage(new LabelAlreadyUsedException(pipe.getRunningTasks().get(0).getUniqueTaskName()).getMessage());
+        status.setErrorMessage(new LabelAlreadyUsedException(
+                pipe.getFileRunner().getRunningTasks().get(0).getUniqueTaskName()).getMessage());
         taskRunManager.getTaskRunHistory().addHistory(status);
         archiving.set(false);
 
-        pipe.schedule();
-        Assertions.assertTrue(pipe.getRunningTasks().isEmpty());
+        pipe.getFileRunner().schedule();
+        Assertions.assertTrue(pipe.getFileRunner().getRunningTasks().isEmpty());
         Assertions.assertEquals(1,
                 pipe.getPipeSource().getFileListRepo().listFilesByState(FileListRepo.PipeFileState.FINISHED, 0).size());
         Assertions.assertEquals(0,
@@ -901,18 +904,19 @@ public class PipeManagerTest {
 
         int batches = 3 * (Pipe.FAILED_TASK_THRESHOLD + 1);
         for (int batch = 0; batch < batches; batch++) {
-            pipe.setLastPolledTime(0);
-            pipe.poll(); // stage the next file once the previous batch has loaded
+            pipe.getFileRunner().setLastPolledTime(0);
+            pipe.getFileRunner().poll(); // stage the next file once the previous batch has loaded
             failCurrentTask(pipe, 1);
             Assertions.assertEquals(Pipe.State.RUNNING, pipe.getState(), "batch " + batch);
 
-            pipe.schedule(); // clear the error -> RUNNABLE
-            pipe.schedule(); // resubmit -> RUNNING
-            pipe.schedule(); // the retry loaded -> FINISHED, task removed
+            pipe.getFileRunner().schedule(); // clear the error -> RUNNABLE
+            pipe.getFileRunner().schedule(); // resubmit -> RUNNING
+            pipe.getFileRunner().schedule(); // the retry loaded -> FINISHED, task removed
             Assertions.assertEquals(Pipe.State.RUNNING, pipe.getState(), "batch " + batch);
-            Assertions.assertTrue(pipe.getRunningTasks().isEmpty(), "batch " + batch + ": " + pipe.getRunningTasks());
+            Assertions.assertTrue(pipe.getFileRunner().getRunningTasks().isEmpty(),
+                    "batch " + batch + ": " + pipe.getFileRunner().getRunningTasks());
         }
-        Assertions.assertEquals(0, pipe.getFailedTaskExecutionCount());
+        Assertions.assertEquals(0, pipe.getFileRunner().getFailedTaskExecutionCount());
         Assertions.assertEquals(batches, pipe.getPipeSource().getFileListRepo()
                 .listFilesByState(FileListRepo.PipeFileState.FINISHED, 0).size());
 
@@ -935,11 +939,11 @@ public class PipeManagerTest {
 
         alterPipe("alter pipe " + pipeName + " retry all");
         Assertions.assertEquals(Pipe.State.RUNNING, pipe.getState());
-        Assertions.assertEquals(0, pipe.getFailedTaskExecutionCount());
+        Assertions.assertEquals(0, pipe.getFileRunner().getFailedTaskExecutionCount());
 
         failCurrentTask(pipe, 1);
         Assertions.assertEquals(Pipe.State.RUNNING, pipe.getState());
-        Assertions.assertEquals(1, pipe.getFailedTaskExecutionCount());
+        Assertions.assertEquals(1, pipe.getFileRunner().getFailedTaskExecutionCount());
 
         dropPipe(pipeName);
     }
@@ -963,19 +967,20 @@ public class PipeManagerTest {
             Pipe raised = preparePipe("p_limit_raised");
             failCurrentTask(raised, Pipe.FAILED_TASK_THRESHOLD + 1);
             Assertions.assertEquals(Pipe.State.RUNNING, raised.getState());
-            Assertions.assertTrue(raised.getRunningTasks().isEmpty(), raised.getRunningTasks().toString());
+            Assertions.assertTrue(raised.getFileRunner().getRunningTasks().isEmpty(),
+                    raised.getFileRunner().getRunningTasks().toString());
             Assertions.assertEquals(1, raised.getPipeSource().getFileListRepo()
                     .listFilesByState(FileListRepo.PipeFileState.ERROR, 0).size());
-            Assertions.assertEquals(Pipe.FAILED_TASK_THRESHOLD + 1, raised.getFailedTaskExecutionCount());
+            Assertions.assertEquals(Pipe.FAILED_TASK_THRESHOLD + 1, raised.getFileRunner().getFailedTaskExecutionCount());
 
             // The next batch loads and ends the streak.
             fail.set(false);
-            raised.setLastPolledTime(0);
-            raised.poll();
-            raised.schedule(); // build the task and submit it -> RUNNING
-            raised.schedule(); // loaded -> FINISHED
+            raised.getFileRunner().setLastPolledTime(0);
+            raised.getFileRunner().poll();
+            raised.getFileRunner().schedule(); // build the task and submit it -> RUNNING
+            raised.getFileRunner().schedule(); // loaded -> FINISHED
             Assertions.assertEquals(Pipe.State.RUNNING, raised.getState());
-            Assertions.assertEquals(0, raised.getFailedTaskExecutionCount());
+            Assertions.assertEquals(0, raised.getFileRunner().getFailedTaskExecutionCount());
             dropPipe("p_limit_raised");
 
             fail.set(true);
@@ -983,8 +988,8 @@ public class PipeManagerTest {
             Pipe lowered = preparePipe("p_limit_lowered");
             failCurrentTask(lowered, 2);
             Assertions.assertEquals(Pipe.State.ERROR, lowered.getState());
-            Assertions.assertEquals(2, lowered.getFailedTaskExecutionCount());
-            Assertions.assertEquals(1, lowered.getRunningTasks().size(), "the task still has retries left");
+            Assertions.assertEquals(2, lowered.getFileRunner().getFailedTaskExecutionCount());
+            Assertions.assertEquals(1, lowered.getFileRunner().getRunningTasks().size(), "the task still has retries left");
             dropPipe("p_limit_lowered");
         } finally {
             Config.pipe_max_consecutive_failed_task_executions = defaultLimit;
@@ -1087,7 +1092,7 @@ public class PipeManagerTest {
         // resume after error
         resumePipe(pipeName);
         Assertions.assertEquals(Pipe.State.RUNNING, p3.getState());
-        Assertions.assertEquals(0, p3.getFailedTaskExecutionCount());
+        Assertions.assertEquals(0, p3.getFileRunner().getFailedTaskExecutionCount());
     }
 
     /**
@@ -1106,13 +1111,13 @@ public class PipeManagerTest {
         // normal execution of task, will retry after interruption
         mockTaskLongRunning(10, Constants.TaskRunState.SUCCESS);
         Pipe p = getPipe(name);
-        p.poll();
-        p.schedule();
+        p.getFileRunner().poll();
+        p.getFileRunner().schedule();
 
         // suspend make the pipe-task enter RUNNABLE state
         suspendPipe(name);
-        Assertions.assertEquals(1, p.getRunningTasks().size());
-        Assertions.assertEquals(PipeTaskDesc.PipeTaskState.RUNNABLE, p.getRunningTasks().get(0).getState());
+        Assertions.assertEquals(1, p.getFileRunner().getRunningTasks().size());
+        Assertions.assertEquals(PipeTaskDesc.PipeTaskState.RUNNABLE, p.getFileRunner().getRunningTasks().get(0).getState());
 
         // Throw the LabelAlreadyUsed exception
         // But Pipe could finish since this exception is acceptable
@@ -1136,16 +1141,16 @@ public class PipeManagerTest {
         createPipe(p3Sql);
         Pipe pipe = getPipe(pipeP3);
         Assertions.assertEquals(Pipe.State.RUNNING, pipe.getState());
-        pipe.poll();
-        pipe.schedule();
-        pipe.schedule();
-        pipe.poll();
+        pipe.getFileRunner().poll();
+        pipe.getFileRunner().schedule();
+        pipe.getFileRunner().schedule();
+        pipe.getFileRunner().poll();
         // schedule task
-        pipe.schedule();
+        pipe.getFileRunner().schedule();
         // finalize task
-        pipe.schedule();
+        pipe.getFileRunner().schedule();
         // trigger eos
-        pipe.schedule();
+        pipe.getFileRunner().schedule();
         Assertions.assertTrue(pipe.getPipeSource().eos());
         Assertions.assertEquals(Pipe.State.FINISHED, pipe.getState());
 
@@ -1156,10 +1161,10 @@ public class PipeManagerTest {
         createPipe(p4Sql);
         pipe = getPipe(pipeP4);
         Assertions.assertEquals(Pipe.State.RUNNING, pipe.getState());
-        pipe.poll();
-        pipe.schedule();
-        pipe.poll();
-        pipe.schedule();
+        pipe.getFileRunner().poll();
+        pipe.getFileRunner().schedule();
+        pipe.getFileRunner().poll();
+        pipe.getFileRunner().schedule();
         Assertions.assertFalse(pipe.getPipeSource().eos());
         Assertions.assertEquals(Pipe.State.RUNNING, pipe.getState());
     }
@@ -1609,10 +1614,10 @@ public class PipeManagerTest {
         // loading file and crash
         String name = "p_crash";
         Pipe pipe = getPipe(name);
-        pipe.poll();
-        pipe.schedule();
-        Assertions.assertEquals(1, pipe.getRunningTasks().size());
-        Assertions.assertTrue(StringUtils.isNotEmpty(pipe.getRunningTasks().get(0).getUniqueTaskName()));
+        pipe.getFileRunner().poll();
+        pipe.getFileRunner().schedule();
+        Assertions.assertEquals(1, pipe.getFileRunner().getRunningTasks().size());
+        Assertions.assertTrue(StringUtils.isNotEmpty(pipe.getFileRunner().getRunningTasks().get(0).getUniqueTaskName()));
 
         // recover when transaction failed
         {
@@ -1623,13 +1628,13 @@ public class PipeManagerTest {
             reader.close();
             Assertions.assertEquals(pm.getPipesUnlock(), pm1.getPipesUnlock());
             pipe = pm1.mayGetPipe(new PipeName(PIPE_TEST_DB, name)).get();
-            Assertions.assertFalse(pipe.isRecovered());
-            Assertions.assertFalse(pipe.isRunnable());
+            Assertions.assertFalse(pipe.getFileRunner().isRecovered());
+            Assertions.assertFalse(pipe.getFileRunner().isRunnable());
 
-            pipe.recovery();
+            pipe.getFileRunner().recovery();
             Assertions.assertEquals(1, repo.listFilesByState(FileListRepo.PipeFileState.ERROR, 0).size());
-            Assertions.assertTrue(pipe.isRecovered());
-            Assertions.assertTrue(pipe.isRunnable());
+            Assertions.assertTrue(pipe.getFileRunner().isRecovered());
+            Assertions.assertTrue(pipe.getFileRunner().isRunnable());
         }
 
         // recover when transaction committed
@@ -1650,14 +1655,216 @@ public class PipeManagerTest {
             reader.close();
             Assertions.assertEquals(pm.getPipesUnlock(), pm1.getPipesUnlock());
             pipe = pm1.mayGetPipe(new PipeName(PIPE_TEST_DB, name)).get();
-            Assertions.assertFalse(pipe.isRecovered());
-            Assertions.assertFalse(pipe.isRunnable());
+            Assertions.assertFalse(pipe.getFileRunner().isRecovered());
+            Assertions.assertFalse(pipe.getFileRunner().isRunnable());
 
-            pipe.recovery();
+            pipe.getFileRunner().recovery();
             Assertions.assertEquals(1, repo.listFilesByState(FileListRepo.PipeFileState.FINISHED, 0).size());
-            Assertions.assertTrue(pipe.isRecovered());
-            Assertions.assertTrue(pipe.isRunnable());
+            Assertions.assertTrue(pipe.getFileRunner().isRecovered());
+            Assertions.assertTrue(pipe.getFileRunner().isRunnable());
         }
+    }
+
+    @Test
+    public void testRunnerRecoveredOnlyWhenCreated() throws Exception {
+        mockRepoExecutor();
+        createPipe("create pipe p_rec as insert into tbl1 select * from files('path'='fake://pipe', 'format'='parquet')");
+        Pipe created = getPipe("p_rec");
+        Assertions.assertTrue(created.getFileRunner().isRecovered());
+        Assertions.assertFalse(Pipe.fromJson(created.toJson()).getFileRunner().isRecovered());
+        dropPipe("p_rec");
+    }
+
+    @Test
+    public void testRunnerStateIsNotPersisted() throws Exception {
+        mockRepoExecutor();
+        createPipe("create pipe p_json as insert into tbl1 select * from files('path'='fake://pipe', 'format'='parquet')");
+        Pipe pipe = getPipe("p_json");
+        pipe.getFileRunner().setLastPolledTime(42);
+        String json = pipe.toJson();
+        for (String field : List.of("runningTasks", "failedTaskExecutionCount", "lastPolledTime", "recovered",
+                "fileRunner", "pipe")) {
+            Assertions.assertFalse(json.contains("\"" + field + "\""), field);
+        }
+        Pipe loaded = Pipe.fromJson(json);
+        Assertions.assertNotSame(pipe.getFileRunner(), loaded.getFileRunner());
+        Assertions.assertSame(loaded, loaded.getFileRunner().getPipe());
+        Assertions.assertEquals(0, loaded.getFileRunner().getLastPolledTime());
+        dropPipe("p_json");
+    }
+
+    @Test
+    public void testSchedulerRecoversFileRunnersAcrossHandoff() throws Exception {
+        mockRepoExecutor();
+        mockNewFileOnEachPoll();
+        AtomicInteger submitted = new AtomicInteger();
+        // Runs that never end: the batch is still in flight when leadership ends.
+        mockTaskSubmission(() -> {
+            submitted.incrementAndGet();
+            return new SubmitResult("queryid", SubmitResult.SubmitStatus.SUBMITTED, new CompletableFuture<>());
+        });
+        Pipe pipe = preparePipe("p_hand");
+        FilePipeRunner runner = pipe.getFileRunner();
+        PipeManager pm = ctx.getGlobalStateMgr().getPipeManager();
+        // One scheduler across the handoff: the file barrier closes again after onStopped.
+        PipeScheduler scheduler = new PipeScheduler(pm);
+        FilePipeScheduleHandler files = pm.getFileScheduleHandler();
+        Assertions.assertSame(files, pm.getFileScheduleHandler());
+        scheduler.runAfterLeaseValid();
+        Assertions.assertTrue((boolean) Deencapsulation.getField(files, "recovered"));
+        Assertions.assertEquals(1, runner.getRunningTasks().size());
+        Assertions.assertEquals(1, submitted.get());
+
+        scheduler.onStopped();
+        Assertions.assertFalse((boolean) Deencapsulation.getField(files, "recovered"));
+        Assertions.assertFalse(runner.isRecovered());
+        Assertions.assertTrue(runner.getRunningTasks().isEmpty());
+
+        // The next leader settles the loading file by its label, then loads a new file in a new batch.
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public TransactionStateSnapshot getLabelStatus(long dbId, String label) {
+                return new TransactionStateSnapshot(TransactionStatus.ABORTED, "");
+            }
+        };
+        scheduler.runAfterLeaseValid();
+        Assertions.assertTrue((boolean) Deencapsulation.getField(files, "recovered"));
+        Assertions.assertTrue(runner.isRecovered());
+        new PipeListener(pm).runAfterLeaseValid();
+        Assertions.assertTrue(runner.getLastPolledTime() > 0);
+        scheduler.runAfterLeaseValid();
+        Assertions.assertEquals(1, runner.getRunningTasks().size());
+        Assertions.assertEquals(2, submitted.get());
+        dropPipe("p_hand");
+    }
+
+    private static class CountingHandler implements PipeScheduler.Handler {
+        private int cycles;
+        private int stops;
+
+        @Override
+        public void runCycle(long nowMs) {
+            cycles++;
+        }
+
+        @Override
+        public void onLeaderStopped() {
+            stops++;
+        }
+    }
+
+    @Test
+    public void testSchedulerRunsEveryTypeDespiteFailures() {
+        PipeScheduler.Handler failing = new PipeScheduler.Handler() {
+            @Override
+            public void runCycle(long nowMs) {
+                throw new IllegalStateException("cycle");
+            }
+
+            @Override
+            public void onLeaderStopped() {
+                throw new IllegalStateException("stop");
+            }
+        };
+        CountingHandler counting = new CountingHandler();
+        PipeManager manager = new PipeManager() {
+            @Override
+            public List<PipeScheduler.Handler> getScheduleHandlers() {
+                return List.of(failing, counting);
+            }
+        };
+        PipeScheduler scheduler = new PipeScheduler(manager);
+        scheduler.runAfterLeaseValid();
+        scheduler.onStopped();
+        Assertions.assertEquals(1, counting.cycles);
+        Assertions.assertEquals(1, counting.stops);
+    }
+
+    @Test
+    public void testUnrecoveredFilePipeDoesNotHoldBackOtherTypes() throws Exception {
+        mockRepoExecutor();
+        Pipe pipe = preparePipe("p_unrec");
+        CountingHandler counting = new CountingHandler();
+        PipeManager manager = new PipeManager() {
+            @Override
+            public List<PipeScheduler.Handler> getScheduleHandlers() {
+                return List.of(getFileScheduleHandler(), counting);
+            }
+        };
+        manager.putPipe(pipe);
+        pipe.getFileRunner().resetForLeaderHandoff();
+        new MockUp<FilePipeRunner>() {
+            @Mock
+            public void recovery() {
+                throw new IllegalStateException("file list unavailable");
+            }
+        };
+        new PipeScheduler(manager).runAfterLeaseValid();
+        Assertions.assertFalse((boolean) Deencapsulation.getField(manager.getFileScheduleHandler(), "recovered"));
+        Assertions.assertEquals(1, counting.cycles);
+        dropPipe("p_unrec");
+    }
+
+    @Test
+    public void testFinalizeCountsOnReplayedLoadStatus() throws Exception {
+        mockRepoExecutor();
+        Pipe pipe = preparePipe("p_ls");
+        CompletableFuture<Constants.TaskRunState> future = new CompletableFuture<>();
+        mockTaskSubmission(() -> new SubmitResult("queryid", SubmitResult.SubmitStatus.SUBMITTED, future));
+        pipe.getFileRunner().schedule(); // build the task and submit it
+        Assertions.assertEquals(1, pipe.getFileRunner().getRunningTasks().size());
+
+        // A replayed ALTER replaces load_status while the batch is in flight: the batch counts on the new one.
+        Pipe.LoadStatus replayed = new Pipe.LoadStatus();
+        replayed.loadedFiles = 100;
+        replayed.loadingFiles = 1;
+        AlterPipeLog log = new AlterPipeLog(pipe.getPipeId());
+        log.setLoadStatus(replayed);
+        ctx.getGlobalStateMgr().getPipeManager().getRepo().replayAlterPipe(log);
+
+        future.complete(Constants.TaskRunState.SUCCESS);
+        pipe.getFileRunner().schedule(); // the run succeeded: finalize the batch
+        Assertions.assertTrue(pipe.getFileRunner().getRunningTasks().isEmpty());
+        Assertions.assertEquals(101, pipe.getLoadStatus().loadedFiles);
+        dropPipe("p_ls");
+    }
+
+    @Test
+    public void testReplayedSuspendLeavesTasksAlone() throws Exception {
+        mockRepoExecutor();
+        Pipe pipe = preparePipe("p_rs");
+        CompletableFuture<Constants.TaskRunState> future = new CompletableFuture<>();
+        mockTaskSubmission(() -> new SubmitResult("queryid", SubmitResult.SubmitStatus.SUBMITTED, future));
+        pipe.getFileRunner().schedule(); // build the task and submit it
+        PipeTaskDesc task = pipe.getFileRunner().getRunningTasks().get(0);
+        Assertions.assertTrue(task.isRunning());
+        long loading = pipe.getLoadStatus().loadingFiles;
+        Assertions.assertEquals(1, loading);
+        AtomicInteger interrupts = new AtomicInteger();
+        new MockUp<PipeTaskDesc>() {
+            @Mock
+            public void interrupt(Invocation inv) {
+                interrupts.incrementAndGet();
+                inv.proceed();
+            }
+        };
+
+        // A follower replays the leader's SUSPEND: it only sets the state.
+        AlterPipeLog log = new AlterPipeLog(pipe.getPipeId());
+        log.setState(Pipe.State.SUSPEND);
+        ctx.getGlobalStateMgr().getPipeManager().getRepo().replayAlterPipe(log);
+        Assertions.assertEquals(Pipe.State.SUSPEND, pipe.getState());
+        Assertions.assertSame(task, pipe.getFileRunner().getRunningTasks().get(0));
+        Assertions.assertTrue(task.isRunning());
+        Assertions.assertEquals(loading, pipe.getLoadStatus().loadingFiles);
+        Assertions.assertEquals(0, interrupts.get());
+
+        // Suspending on the leader does interrupt the task.
+        pipe.setState(Pipe.State.RUNNING);
+        pipe.suspend(false);
+        Assertions.assertEquals(1, interrupts.get());
+        Assertions.assertEquals(0, pipe.getLoadStatus().loadingFiles);
+        dropPipe("p_rs");
     }
 
     @Test
