@@ -1,0 +1,50 @@
+-- name: test_paimon_global_index_ann @lumina
+[UC]ann_catalog_name=select 'paimon_ann_${uuid0}';
+[UC]saved_paimon_global_index_mode=select @@paimon_global_index_mode;
+[UC]saved_paimon_reader_mode=select @@paimon_reader_mode;
+[UC]saved_paimon_force_jni_reader=select @@paimon_force_jni_reader;
+create external catalog paimon_ann_${uuid0}
+properties (
+"type" = "paimon",
+"paimon.catalog.type" = "filesystem",
+"paimon.catalog.warehouse" = "${paimon_ann_warehouse}",
+"aws.s3.access_key" = "${oss_ak}",
+"aws.s3.secret_key" = "${oss_sk}",
+"aws.s3.endpoint" = "${oss_endpoint}"
+);
+set paimon_force_jni_reader = false;
+set paimon_reader_mode = 'auto';
+set paimon_global_index_mode = 'off';
+[ORDER]select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5;
+set paimon_global_index_mode = 'distributed';
+[ORDER]select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5;
+function: assert_paimon_global_index_trace("select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5", ["PaimonGlobalIndex.Mode: distributed", "PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback", "PLAN NOT AVAILABLE"])
+function: assert_paimon_readers("select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5", "ann_bruteforce_v1", "native", "INDEXED_SPLIT")
+[ORDER]select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 3 offset 2;
+function: assert_paimon_global_index_trace("select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 3 offset 2", ["PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
+[ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([255.8,3.9,2.9,1] AS ARRAY<FLOAT>)) limit 3;
+function: assert_paimon_global_index_trace("select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([255.8,3.9,2.9,1] AS ARRAY<FLOAT>)) limit 3", ["PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
+[ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_diskann_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 1;
+function: assert_paimon_global_index_trace("select id from paimon_ann_${uuid0}.paimon_test.ann_diskann_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 1", ["PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
+set paimon_global_index_mode = 'auto';
+[ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 1;
+function: assert_paimon_global_index_trace("select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 1", ["PaimonGlobalIndex.Mode: auto", "PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
+set paimon_global_index_mode = 'off';
+[ORDER]select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 where filter_key = 1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5;
+set paimon_global_index_mode = 'distributed';
+[ORDER]select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 where filter_key = 1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5;
+function: assert_paimon_global_index_trace("select id, filter_key from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 where filter_key = 1 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5", ["PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
+[ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 where filter_key = 99 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5;
+function: assert_paimon_global_index_trace("select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 where filter_key = 99 order by approx_l2_distance(vec, CAST([300,6,3,1] AS ARRAY<FLOAT>)) limit 5", ["PaimonGlobalIndex.ANN: applied"], ["PaimonGlobalIndex.Fallback"])
+set paimon_global_index_mode = 'off';
+[ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([cos(0.0),cos(0.0),cos(0.0),cos(0.0)] AS ARRAY<FLOAT>)) limit 1;
+set paimon_global_index_mode = 'distributed';
+[ORDER]select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([cos(0.0),cos(0.0),cos(0.0),cos(0.0)] AS ARRAY<FLOAT>)) limit 1;
+function: assert_paimon_global_index_trace("select id from paimon_ann_${uuid0}.paimon_test.ann_bruteforce_v1 order by approx_l2_distance(vec, CAST([cos(0.0),cos(0.0),cos(0.0),cos(0.0)] AS ARRAY<FLOAT>)) limit 1", ["PaimonGlobalIndex.Mode: distributed"], ["PaimonGlobalIndex.ANN: applied", "PaimonGlobalIndex.Fallback", "PLAN NOT AVAILABLE"])
+CLEANUP {
+  set paimon_force_jni_reader = '${saved_paimon_force_jni_reader}';
+  set paimon_reader_mode = '${saved_paimon_reader_mode}';
+  set paimon_global_index_mode = '${saved_paimon_global_index_mode}';
+  set catalog default_catalog;
+  drop catalog if exists ${ann_catalog_name};
+} END CLEANUP
