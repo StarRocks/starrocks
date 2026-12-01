@@ -1190,12 +1190,12 @@ static void expect_filesystem_of_update(const StarOSWorker::ShardInfo& info, int
     // Served from the filesystem cache while the shard holds the key of the filesystem of |update|.
     auto expected = worker->build_filesystem_from_shard_info(update, {});
     ASSERT_TRUE(expected.ok()) << expected.status();
-    EXPECT_EQ(expected->second.file_system.get(), first->file_system.get());
+    EXPECT_EQ(expected->second.get(), first->get());
     EXPECT_EQ(2, builds.count());
 
     auto second = worker->get_shard_filesystem(info.id, {});
     ASSERT_TRUE(second.ok()) << second.status();
-    EXPECT_EQ(expected->second.file_system.get(), second->file_system.get());
+    EXPECT_EQ(expected->second.get(), second->get());
     EXPECT_EQ(2, builds.count());
 }
 
@@ -1226,7 +1226,7 @@ TEST_F(StarOSWorkerTest, rejected_shard_filesystem_is_not_reused_by_its_rebuild)
         // Served from the filesystem cache: the one just built for |info|.
         auto built = worker->build_filesystem_from_shard_info(info, raw_path);
         ASSERT_TRUE(built.ok()) << built.status();
-        rejected = built->second.file_system;
+        rejected = built->second;
         ASSERT_TRUE(worker->add_shard(update).ok());
     });
     auto fs = worker->get_shard_filesystem(info.id, raw_path);
@@ -1244,7 +1244,7 @@ TEST_F(StarOSWorkerTest, shard_filesystem_built_without_a_storage_change_is_kept
         ASSERT_TRUE(first.ok()) << first.status();
         auto second = worker->get_shard_filesystem(11004, {});
         ASSERT_TRUE(second.ok()) << second.status();
-        EXPECT_EQ(first->file_system.get(), second->file_system.get());
+        EXPECT_EQ(first->get(), second->get());
         EXPECT_EQ(1, builds.count());
     }
     {
@@ -1261,7 +1261,7 @@ TEST_F(StarOSWorkerTest, shard_filesystem_built_without_a_storage_change_is_kept
         EXPECT_EQ(7, kept->hash_code);
         auto second = worker->get_shard_filesystem(11005, {});
         ASSERT_TRUE(second.ok()) << second.status();
-        EXPECT_EQ(first->file_system.get(), second->file_system.get());
+        EXPECT_EQ(first->get(), second->get());
         EXPECT_EQ(1, builds.count());
     }
 }
