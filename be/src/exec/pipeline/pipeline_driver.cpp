@@ -244,6 +244,8 @@ Status PipelineDriver::prepare(RuntimeState* runtime_state) {
     _output_full_timer_sw = runtime_state->obj_pool()->add(new MonotonicStopWatch());
     _pending_finish_timer_sw = runtime_state->obj_pool()->add(new MonotonicStopWatch());
 
+    _prepare_is_done.store(true, std::memory_order_release);
+
     return Status::OK();
 }
 
@@ -538,7 +540,7 @@ void PipelineDriver::report_exec_state_if_necessary() {
 }
 
 void PipelineDriver::runtime_report_action() {
-    if (is_finished()) {
+    if (is_finished() || !prepare_is_done()) {
         return;
     }
 

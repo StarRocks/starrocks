@@ -15,6 +15,7 @@
 #include "exec/pipeline/pipeline_driver_executor.h"
 
 #include <memory>
+#include <unordered_set>
 
 #include "agent/master_info.h"
 #include "exec/pipeline/pipeline_metrics.h"
@@ -313,7 +314,7 @@ void GlobalDriverExecutor::report_exec_state(QueryContext* query_ctx, FragmentCo
     auto* profile = fragment_ctx->runtime_state()->runtime_profile();
     ObjectPool obj_pool;
     if (attach_profile) {
-        profile = _build_merged_instance_profile(query_ctx, fragment_ctx, &obj_pool);
+        profile = _build_merged_instance_profile(query_ctx, fragment_ctx, &obj_pool, done);
 
         // Add counters for query level memory and cpu usage, these two metrics will be specially handled at the frontend
         auto* query_peak_memory = profile->add_counter(
@@ -487,7 +488,7 @@ void GlobalDriverExecutor::iterate_immutable_blocking_driver(const ConstDriverCo
 
 RuntimeProfile* GlobalDriverExecutor::_build_merged_instance_profile(QueryContext* query_ctx,
                                                                      FragmentContext* fragment_ctx,
-                                                                     ObjectPool* obj_pool) {
+                                                                     ObjectPool* obj_pool, bool done) {
     auto* instance_profile = fragment_ctx->runtime_state()->runtime_profile();
     if (!query_ctx->enable_profile()) {
         return instance_profile;
@@ -495,6 +496,15 @@ RuntimeProfile* GlobalDriverExecutor::_build_merged_instance_profile(QueryContex
 
     if (query_ctx->profile_level() >= TPipelineProfileLevel::type::DETAIL) {
         return instance_profile;
+    }
+
+    std::unordered_set<const RuntimeProfile*> unprepared_pipeline_profiles;
+    if (!done) {
+        fragment_ctx->iterate_pipeline([&unprepared_pipeline_profiles](Pipeline* pipeline) {
+            if (!pipeline->is_drivers_prepared()) {
+                unprepared_pipeline_profiles.insert(pipeline->runtime_profile());
+            }
+        });
     }
 
     RuntimeProfile* new_instance_profile = nullptr;
@@ -512,6 +522,9 @@ RuntimeProfile* GlobalDriverExecutor::_build_merged_instance_profile(QueryContex
 
     std::vector<RuntimeProfile*> merged_driver_profiles;
     for (auto* pipeline_profile : pipeline_profiles) {
+        if (!unprepared_pipeline_profiles.empty() && unprepared_pipeline_profiles.contains(pipeline_profile)) {
+            continue;
+        }
         std::vector<RuntimeProfile*> driver_profiles;
         pipeline_profile->get_children(&driver_profiles);
 

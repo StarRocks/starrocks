@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <ctime>
 #include <utility>
 
@@ -48,6 +49,8 @@ public:
     Drivers& drivers();
     const Drivers& drivers() const;
     void count_down_driver(RuntimeState* state);
+    bool is_drivers_prepared() const { return _drivers_prepared.load(std::memory_order_acquire); }
+    void set_drivers_prepared(bool prepared) { _drivers_prepared.store(prepared, std::memory_order_release); }
     void clear_drivers();
 
     SourceOperatorFactory* source_operator_factory() {
@@ -112,6 +115,7 @@ private:
     std::shared_ptr<RuntimeProfile> _runtime_profile = nullptr;
     OpFactories _op_factories;
     Drivers _drivers;
+    std::atomic<bool> _drivers_prepared{false};
     std::atomic<size_t> _num_finished_drivers = 0;
 
     EventPtr _pipeline_event;
