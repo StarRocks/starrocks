@@ -1327,7 +1327,7 @@ public class SystemInfoService implements GsonPostProcessable {
         if (!GlobalStateMgr.isCheckpointThread()) {
             // remove from BackendCoreStat
             BackendResourceStat.getInstance().removeBe(cn.getWarehouseId(), dropComputeNodeLog.getComputeNodeId());
-            // A draining CN can disappear before a failed heartbeat cancels its queries.
+            // After removal, heartbeats stop for this node and cannot cancel its queries. Cancel them here.
             CoordinatorMonitor.getInstance().addDeadBackend(cn.getId());
         }
 
@@ -1370,6 +1370,8 @@ public class SystemInfoService implements GsonPostProcessable {
         if (!GlobalStateMgr.isCheckpointThread()) {
             // remove from BackendCoreStat
             BackendResourceStat.getInstance().removeBe(backend.getWarehouseId(), backend.getId());
+            // After removal, heartbeats stop for this node and cannot cancel its queries. Cancel them here.
+            CoordinatorMonitor.getInstance().addDeadBackend(backend.getId());
         }
         return backend;
     }
