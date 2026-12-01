@@ -120,8 +120,12 @@ void PipelineTestBase::_prepare() {
 }
 
 void PipelineTestBase::_execute() {
-    _fragment_ctx->iterate_drivers(
-            [state = _fragment_ctx->runtime_state()](const DriverPtr& driver) { CHECK_OK(driver->prepare(state)); });
+    _fragment_ctx->iterate_pipeline([state = _fragment_ctx->runtime_state()](Pipeline* pipeline) {
+        for (const auto& driver : pipeline->drivers()) {
+            CHECK_OK(driver->prepare(state));
+        }
+        pipeline->set_drivers_prepared(true);
+    });
 
     _fragment_ctx->iterate_drivers(
             [exec_env = _exec_env](const DriverPtr& driver) { exec_env->wg_driver_executor()->submit(driver.get()); });

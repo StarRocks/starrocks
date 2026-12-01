@@ -184,6 +184,42 @@ public class QueryRuntimeProfileTest {
         Assertions.assertEquals(1000000000L, indexProfile2.getCounter("__MIN_OF_AddChunkTime").getValue());
     }
 
+    @Test
+    public void testBuildQueryProfileSkipsMissingOperatorTotalTime() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        profile.initFragmentProfiles(1);
+        RuntimeProfile instance = new RuntimeProfile("Instance inst-1 (host=10.0.0.1:9060)");
+        instance.addInfoString("Address", "10.0.0.1:9060");
+        instance.addInfoString("InstanceId", "inst-1");
+        instance.addCounter("QueryCumulativeCpuTime", TUnit.TIME_NS, null).setValue(10L);
+        instance.addCounter("QuerySpillBytes", TUnit.BYTES, null).setValue(100L);
+        instance.addCounter("QueryPeakMemoryUsage", TUnit.BYTES, null).setValue(1000L);
+
+        RuntimeProfile pipeline = new RuntimeProfile("Pipeline (driver_id=0)");
+        instance.addChild(pipeline);
+
+        RuntimeProfile preparedOp = new RuntimeProfile("OLAP_SCAN_OPERATOR (plan_node_id=0)");
+        RuntimeProfile preparedCommon = new RuntimeProfile("CommonMetrics");
+        preparedCommon.addCounter("OperatorTotalTime", TUnit.TIME_NS, null).setValue(1234L);
+        preparedOp.addChild(preparedCommon);
+        preparedOp.addChild(new RuntimeProfile("UniqueMetrics"));
+        pipeline.addChild(preparedOp);
+
+        RuntimeProfile unpreparedOp = new RuntimeProfile("HASH_JOIN_PROBE (plan_node_id=1)");
+        unpreparedOp.addChild(new RuntimeProfile("CommonMetrics"));
+        unpreparedOp.addChild(new RuntimeProfile("UniqueMetrics"));
+        pipeline.addChild(unpreparedOp);
+
+        profile.getFragmentProfiles().get(0).addChild(instance);
+
+        RuntimeProfile queryProfile = profile.buildQueryProfile(true);
+        Assertions.assertEquals(1234L, queryProfile.getCounter("QueryCumulativeOperatorTime").getValue());
+        RuntimeProfile mergedFragment = queryProfile.getChildList().get(0).first;
+        RuntimeProfile mergedPipeline = mergedFragment.getChild("Pipeline (driver_id=0)");
+        Assertions.assertNotNull(mergedPipeline);
+        Assertions.assertNotNull(mergedPipeline.getChild("HASH_JOIN_PROBE (plan_node_id=1)"));
+    }
+
     private TReportExecStatusParams buildReportStatus(long valueBase) {
         RuntimeProfile profile = new RuntimeProfile("LoadChannel");
         profile.addInfoString("LoadId", "288fb1df-f955-472f-a377-cb1e10e4d993");

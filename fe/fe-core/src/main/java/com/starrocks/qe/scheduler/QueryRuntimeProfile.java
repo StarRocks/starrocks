@@ -555,8 +555,9 @@ public class QueryRuntimeProfile {
                     }
 
                     Counter operatorTotalTime = commonMetrics.getMaxCounter("OperatorTotalTime");
-                    Preconditions.checkNotNull(operatorTotalTime);
-                    queryCumulativeOperatorTime += operatorTotalTime.getValue();
+                    if (operatorTotalTime != null) {
+                        queryCumulativeOperatorTime += operatorTotalTime.getValue();
+                    }
 
                     Counter scanTime = uniqueMetrics.getMaxCounter("ScanTime");
                     if (scanTime != null) {

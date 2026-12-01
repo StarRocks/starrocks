@@ -244,8 +244,12 @@ void PipeLineFileScanNodeTest::prepare_pipeline() {
 }
 
 void PipeLineFileScanNodeTest::execute_pipeline() {
-    _fragment_ctx->iterate_drivers(
-            [state = _fragment_ctx->runtime_state()](const DriverPtr& driver) { return driver->prepare(state); });
+    _fragment_ctx->iterate_pipeline([state = _fragment_ctx->runtime_state()](Pipeline* pipeline) {
+        for (const auto& driver : pipeline->drivers()) {
+            CHECK_OK(driver->prepare(state));
+        }
+        pipeline->set_drivers_prepared(true);
+    });
 
     _fragment_ctx->iterate_drivers([exec_env = _exec_env](const DriverPtr& driver) {
         LOG(WARNING) << driver->to_readable_string();
