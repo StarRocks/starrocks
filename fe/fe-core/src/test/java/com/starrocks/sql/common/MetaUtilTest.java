@@ -22,16 +22,25 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.system.SystemId;
+import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.common.Config;
+import com.starrocks.common.util.concurrent.lock.LockType;
+import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.ast.KeysType;
+import com.starrocks.thrift.TSchemaTableType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.StringType;
 import com.starrocks.type.StructField;
 import com.starrocks.type.StructType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -257,5 +266,54 @@ public class MetaUtilTest {
         Assertions.assertEquals(List.of(orderBy), MetaUtils.getRangeDistributionColumns(table, 1000L),
                 "its routing columns must stay the sort key, not the primary key");
         Assertions.assertEquals(List.of(orderBy), MetaUtils.getPhysicalSortKeyColumns(table, 1000L));
+    }
+
+    private static SystemTable systemTableWithId(long id) {
+        return new SystemTable(id, "system_table_with_a_user_table_id", Table.TableType.SCHEMA,
+                SystemTable.builder().column("K", IntegerType.BIGINT).build(),
+                TSchemaTableType.SCH_TABLE_BOOKMARK_SUMMARY);
+    }
+
+    @Test
+    public void testLookupDbIdByTableSkipsSystemTableWithItsId() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE test.t_system_table_id (k1 int) DUPLICATE KEY(k1) " +
+                "DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test");
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("test", "t_system_table_id");
+        long tableId = table.getId();
+        SystemTable systemTable = systemTableWithId(tableId);
+
+        // The ids of some system tables (SystemIdEPack) are in the range of user table ids. Look information_schema up
+        // first, holding a system table with the id of the user table.
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public List<Long> getDbIds() {
+                return Lists.newArrayList(SystemId.INFORMATION_SCHEMA_DB_ID, db.getId());
+            }
+
+            @Mock
+            public Table getTable(Invocation invocation, Long dbId, Long id) {
+                if (dbId == SystemId.INFORMATION_SCHEMA_DB_ID && id == tableId) {
+                    return systemTable;
+                }
+                return invocation.proceed(dbId, id);
+            }
+        };
+
+        // A query copy of the table is not the object the database holds, and knows no database yet.
+        OlapTable copy = new OlapTable();
+        Locker locker = new Locker();
+        locker.lockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
+        try {
+            table.copyOnlyForQuery(copy);
+        } finally {
+            locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
+        }
+        Assertions.assertTrue(copy.mayGetDatabaseId().isEmpty());
+        Assertions.assertEquals(db.getId(), MetaUtils.lookupDbIdByTable(copy));
+
+        Assertions.assertTrue(table.mayGetDatabaseId().isEmpty());
+        Assertions.assertEquals(db.getId(), MetaUtils.lookupDbIdByTable(table));
     }
 }

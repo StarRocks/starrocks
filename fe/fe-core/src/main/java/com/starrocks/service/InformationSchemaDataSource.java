@@ -402,7 +402,10 @@ public class InformationSchemaDataSource {
             }
             List<Table> tables = GlobalStateMgr.getCurrentState().getLocalMetastore().getTables(db.getId());
             for (Table table : tables) {
-                if (table.getId() < startTableIdOffset) {
+                // Only native tables and materialized views have partitions to report. Leave the others out
+                // before the set keyed by table id: the ids of some system tables (SystemIdEPack) are in the
+                // range of user table ids, so a system table would hide the user table with its id.
+                if (table.getId() < startTableIdOffset || !table.isNativeTableOrMaterializedView()) {
                     continue;
                 }
                 sortedElements.add(new Element(dbName, db.getId(), table));
@@ -418,9 +421,6 @@ public class InformationSchemaDataSource {
 
         for (Element ele : sortedElements) {
             Table table = ele.table;
-            if (!table.isNativeTableOrMaterializedView()) {
-                continue;
-            }
             try {
                 ConnectContext context = result.buildConnectContext();
                 Authorizer.checkAnyActionOnTableLikeObject(context, ele.dbName, table);

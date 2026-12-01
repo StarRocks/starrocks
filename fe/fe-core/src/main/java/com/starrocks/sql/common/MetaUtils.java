@@ -244,8 +244,11 @@ public class MetaUtils {
         long res = -1;
         for (Long id : GlobalStateMgr.getCurrentState().getLocalMetastore().getDbIds()) {
             Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(id);
-            if (db != null &&
-                    GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getId(), tableId) != null) {
+            // The ids of some system tables (SystemIdEPack) are in the range of user table ids, so a system database
+            // can hold a system table with this id. Only an OlapTable matches: the table may be a query copy, so
+            // it is not the object the database holds.
+            if (db != null && GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getTable(db.getId(), tableId) instanceof OlapTable) {
                 res = db.getId();
                 table.maySetDatabaseId(res);
                 break;

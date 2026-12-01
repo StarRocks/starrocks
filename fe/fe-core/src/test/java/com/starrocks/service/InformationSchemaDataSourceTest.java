@@ -23,6 +23,8 @@ import com.starrocks.authorization.AuthorizationMgr;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.UserIdentity;
+import com.starrocks.catalog.system.SystemId;
+import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.catalog.system.information.InfoSchemaDb;
 import com.starrocks.catalog.system.information.TablesSystemTable;
 import com.starrocks.catalog.system.information.ViewsSystemTable;
@@ -46,6 +48,7 @@ import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.TaskManager;
 import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
@@ -70,15 +73,24 @@ import com.starrocks.thrift.TGetWarehouseQueriesResponse;
 import com.starrocks.thrift.TKeywordInfo;
 import com.starrocks.thrift.TListTableStatusResult;
 import com.starrocks.thrift.TPartitionMetaInfo;
+<<<<<<< HEAD
+=======
+import com.starrocks.thrift.TSchemaTableType;
+import com.starrocks.thrift.TTableBookmarkPartitionInfo;
+import com.starrocks.thrift.TTableBookmarkReferenceInfo;
+import com.starrocks.thrift.TTableBookmarkSummaryInfo;
+>>>>>>> fd7bd801b3a... [BugFix][RB-2143] Keep user tables that share their id with a system table (#71732)
 import com.starrocks.thrift.TTableConfigInfo;
 import com.starrocks.thrift.TTableInfo;
 import com.starrocks.thrift.TTableStatus;
 import com.starrocks.thrift.TTableType;
 import com.starrocks.thrift.TUserIdentity;
 import com.starrocks.thrift.TUserRoles;
+import com.starrocks.type.IntegerType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.StarRocksTestBase;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
@@ -88,6 +100,7 @@ import org.junit.jupiter.api.Test;
 
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -289,6 +302,47 @@ public class InformationSchemaDataSourceTest extends StarRocksTestBase {
                 .filter(t -> t.getTable_name().equals("duplicate_table_with_null")).findFirst().orElseGet(null);
         Assertions.assertEquals("db3", partitionMeta.getDb_name());
         Assertions.assertEquals("duplicate_table_with_null", partitionMeta.getTable_name());
+    }
+
+    @Test
+    public void testGetPartitionsMetaKeepsUserTableWithSystemTableId() throws Exception {
+        starRocksAssert.withDatabase("db_pm_system_id").useDatabase("db_pm_system_id");
+        starRocksAssert.withTable("CREATE TABLE db_pm_system_id.t_user (k1 int) DUPLICATE KEY(k1) " +
+                "DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        long userTableId = GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("db_pm_system_id", "t_user").getId();
+        SystemTable systemTable = new SystemTable(userTableId, "system_table_with_a_user_table_id",
+                Table.TableType.SCHEMA, SystemTable.builder().column("K", IntegerType.BIGINT).build(),
+                TSchemaTableType.SCH_TABLE_BOOKMARK_SUMMARY);
+
+        // The ids of some system tables (SystemIdEPack) are in the range of user table ids. List information_schema
+        // first, holding a system table with the id of the user table.
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public List<String> listDbNames(ConnectContext context) {
+                return Lists.newArrayList(InfoSchemaDb.DATABASE_NAME, "db_pm_system_id");
+            }
+
+            @Mock
+            public List<Table> getTables(Invocation invocation, Long dbId) {
+                List<Table> tables = invocation.proceed(dbId);
+                if (dbId == SystemId.INFORMATION_SCHEMA_DB_ID) {
+                    tables = new ArrayList<>(tables);
+                    tables.add(systemTable);
+                }
+                return tables;
+            }
+        };
+
+        TGetPartitionsMetaRequest req = new TGetPartitionsMetaRequest();
+        TAuthInfo authInfo = new TAuthInfo();
+        authInfo.setUser("root");
+        authInfo.setUser_ip("%");
+        req.setAuth_info(authInfo);
+        TGetPartitionsMetaResponse response = InformationSchemaDataSource.generatePartitionsMetaResponse(req);
+        Assertions.assertEquals(1, response.getPartitions_meta_infos().stream()
+                .filter(t -> t.getDb_name().equals("db_pm_system_id") && t.getTable_name().equals("t_user"))
+                .count());
     }
 
     @Test
