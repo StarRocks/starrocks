@@ -84,12 +84,9 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.nio.ByteBuffer;
-<<<<<<< HEAD
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-=======
-import java.nio.charset.StandardCharsets;
->>>>>>> 381e967747f... [Enhancement][RB-225] Skip external scan files that a broadcast join runtime filter rules out before shipping their scan ranges (#71929)
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -252,19 +249,7 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
                 RemoteFileInfo remoteFileInfo = remoteFileInfoSource.getOutput();
                 IcebergRemoteFileInfo icebergRemoteFileInfo = remoteFileInfo.cast();
                 FileScanTask fileScanTask = icebergRemoteFileInfo.getFileScanTask();
-<<<<<<< HEAD
                 checkFileFormatSupportedDelete(fileScanTask, usedForDelete, usedForDelete && readsRowLineage());
-=======
-                checkFileFormatSupportedDelete(fileScanTask, usedForDelete);
-                // A plain read of a data file whose deletion vector deletes every row returns nothing; DELETE,
-                // UPDATE and MERGE (usedForDelete), rewrites (recordScanFiles) and the equality-delete scan, which
-                // reads the task's delete files rather than its data file, keep it.
-                if (!usedForDelete && !recordScanFiles &&
-                        morParams.getScanTaskType() != IcebergMORParams.ScanTaskType.EQ_DELETE &&
-                        isFullyDeletedByDeletionVector(fileScanTask)) {
-                    Tracers.count(EXTERNAL, "ICEBERG.skippedFullyDeletedDataFiles", 1);
-                    continue;
-                }
                 // A data file no row of which passes a reported runtime filter would be skipped by the BE before it is
                 // opened (ScanRangesPrunedByFileStats); skip it here, before its scan ranges are built and shipped.
                 if (!usedForDelete && !recordScanFiles &&
@@ -275,7 +260,6 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
                     continue;
                 }
                 runtimeFilterSummaries.onFileListed();
->>>>>>> 381e967747f... [Enhancement][RB-225] Skip external scan files that a broadcast join runtime filter rules out before shipping their scan ranges (#71929)
                 res.addAll(toScanRanges(fileScanTask));
                 if (recordScanFiles) {
                     scannedDataFiles.add(fileScanTask.file());

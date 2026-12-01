@@ -43,11 +43,7 @@ import com.starrocks.connector.iceberg.QueueIcebergRemoteFileInfoSource;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.credential.CredentialRefreshPolicy;
-<<<<<<< HEAD
-=======
-import com.starrocks.epack.connector.iceberg.IcebergDeletionVectorSupport;
 import com.starrocks.proto.PScanRuntimeFilterSummary;
->>>>>>> 381e967747f... [Enhancement][RB-225] Skip external scan files that a broadcast join runtime filter rules out before shipping their scan ranges (#71929)
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
