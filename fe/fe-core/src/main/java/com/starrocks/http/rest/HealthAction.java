@@ -56,10 +56,11 @@ public class HealthAction extends RestBaseAction {
 
     // Liveness probe. Historically anonymous; gated for backward compatibility so it
     // requires Basic auth (AuthN-only, no privilege check) only when the operator opts
-    // in via `enable_http_auth`.
+    // in via `enable_http_auth`. `allow_anonymous_health_probe` keeps it anonymous for
+    // orchestrators, such as the kubelet, that probe it without credentials.
     @Override
     public boolean needAuth() {
-        return Config.enable_http_auth;
+        return Config.enable_http_auth && !Config.allow_anonymous_health_probe;
     }
 
     @Override
