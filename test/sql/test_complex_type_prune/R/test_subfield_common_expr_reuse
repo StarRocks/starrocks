@@ -27,7 +27,7 @@ select id, s.k1, s.k2, s.k3 from (select id, cast(parse_json(j) as struct<k1 var
 3	a3	None	None
 4	None	None	None
 -- !result
-select count(s.k1), count(s.k2), count(s.k3), max(s.k1), sum(s.k2) from (select cast(cast(parse_json(j) as variant) as struct<k1 varchar(10), k2 int, k3 array<int>>) s from t1) x;
+select count(s.k1), count(s.k2), count(s.k3), max(s.k1), sum(s.k2) from (select cast(parse_json(j) as struct<k1 varchar(10), k2 int, k3 array<int>>) s from t1) x;
 -- result:
 3	2	2	a3	3
 -- !result

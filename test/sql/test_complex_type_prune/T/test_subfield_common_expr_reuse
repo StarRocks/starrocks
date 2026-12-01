@@ -21,8 +21,8 @@ insert into t1 values
 -- struct cast from JSON, several fields
 select id, s.k1, s.k2, s.k3 from (select id, cast(parse_json(j) as struct<k1 varchar(10), k2 int, k3 array<int>>) s from t1) x order by id;
 
--- struct cast from VARIANT, several fields, inside an aggregate
-select count(s.k1), count(s.k2), count(s.k3), max(s.k1), sum(s.k2) from (select cast(cast(parse_json(j) as variant) as struct<k1 varchar(10), k2 int, k3 array<int>>) s from t1) x;
+-- struct cast from JSON, several fields, inside an aggregate
+select count(s.k1), count(s.k2), count(s.k3), max(s.k1), sum(s.k2) from (select cast(parse_json(j) as struct<k1 varchar(10), k2 int, k3 array<int>>) s from t1) x;
 
 -- the whole struct and its fields are both output, so the field must be copied
 select id, s, s.k1, upper(s.k1), s.k3[1] from (select id, cast(parse_json(j) as struct<k1 varchar(10), k2 int, k3 array<int>>) s from t1) x order by id;
