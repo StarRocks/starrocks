@@ -36,6 +36,7 @@
 
 #include <bvar/bvar.h>
 
+#include <algorithm>
 #include <limits>
 #include <optional>
 #include <ostream>
@@ -79,6 +80,24 @@ void log_create_thread_failure(const std::string& pool_name, const Status* statu
     try {
         const std::string_view reason = status != nullptr ? status->message() : std::string_view("out of memory");
         LOG(ERROR) << "Thread pool failed to create thread: " << reason << ", pool=" << pool_name;
+    } catch (...) {
+    }
+}
+
+// Logs an exception thrown by a task when the pool carries on after it (enable_threadpool_catch_task_exception). It
+// must not throw: the stack trace needs memory, which may be what ran out, and a second exception would leave the
+// worker before its bookkeeping and end the process. 'what' is null for an exception of an unknown type.
+void log_task_exception(const std::string& pool_name, const char* kind, const char* what) noexcept {
+    try {
+        // Lets a test throw here, which is what running out of memory while logging looks like.
+        TEST_SYNC_POINT("ThreadPool::dispatch_thread:log_task_exception");
+        if (what != nullptr) {
+            LOG(ERROR) << "Thread pool task failed with " << kind << " in pool '" << pool_name << "': " << what << "\n"
+                       << get_stack_trace();
+        } else {
+            LOG(ERROR) << "Thread pool task failed with " << kind << " in pool '" << pool_name << "\n"
+                       << get_stack_trace();
+        }
     } catch (...) {
     }
 }
@@ -177,7 +196,12 @@ void ThreadPoolToken::shutdown() {
     _pool->check_not_pool_thread_unlocked();
 
     if (!_entries.empty()) {
-        to_release.emplace(std::move(_entries));
+        // Built empty first, which allocates and may throw while nothing has changed yet, and then filled by move
+        // assignment, which allocates nothing: the tasks move over whole or not at all. Moving them in by
+        // construction would allocate once per priority, and a failure halfway would destroy the tasks already
+        // moved without cancelling them.
+        to_release.emplace();
+        *to_release = std::move(_entries);
         _pool->_total_queued_tasks -= to_release->size();
     }
 
@@ -370,6 +394,17 @@ void ThreadPool::shutdown() {
     std::unique_lock l(_lock);
     check_not_pool_thread_unlocked();
 
+    // Make room for the queued tasks before changing anything. Building the queues they move into allocates and may
+    // throw, which leaves the pool as it was; moving them in below (move assignment) allocates nothing, so once the
+    // pool turns new work away, shutting it down always gets as far as cancelling the tasks and waking the threads.
+    size_t queues_to_release = 0;
+    for (auto* t : _tokens) {
+        if (!t->_entries.empty()) {
+            queues_to_release++;
+        }
+    }
+    to_release.resize(queues_to_release);
+
     // Note: this is the same error seen at submission if the pool is at
     // capacity, so clients can't tell them apart. This isn't really a practical
     // concern though because shutting down a pool typically requires clients to
@@ -381,9 +416,10 @@ void ThreadPool::shutdown() {
         _pool_status = std::move(_shutdown_status);
     }
     _queue.clear();
+    size_t queues_released = 0;
     for (auto* t : _tokens) {
         if (!t->_entries.empty()) {
-            to_release.emplace_back(std::move(t->_entries));
+            to_release[queues_released++] = std::move(t->_entries);
         }
         switch (t->state()) {
         case ThreadPoolToken::State::IDLE:
@@ -722,7 +758,13 @@ void ThreadPool::dispatch_thread() {
     while (true) {
         // Note: Status::Aborted() is used to indicate normal shutdown.
         if (!_pool_status.ok()) {
-            VLOG(2) << "DispatchThread exiting: " << _pool_status.to_string();
+            // A failure to log must not end this thread before it has left the pool below.
+            try {
+                // Lets a test throw here, which is what running out of memory while logging looks like.
+                TEST_SYNC_POINT("ThreadPool::dispatch_thread:log_exit");
+                VLOG(2) << "DispatchThread exiting: " << _pool_status.message();
+            } catch (...) {
+            }
             break;
         }
 
@@ -744,7 +786,15 @@ void ThreadPool::dispatch_thread() {
                 me.not_empty.wait(l);
             } else {
                 auto timeout = std::chrono::nanoseconds(_idle_timeout.ToNanoseconds());
+                if (_num_threads == 1 && _num_threads_pending_start > 0) {
+                    // This thread will stay after the timeout while another thread is being created (below). Wait
+                    // at least a millisecond each time: with an idle timeout of zero it would spin on _lock until
+                    // the creation is done.
+                    timeout = std::max(timeout, std::chrono::nanoseconds(std::chrono::milliseconds(1)));
+                }
                 if (me.not_empty.wait_for(l, timeout) == std::cv_status::timeout) {
+                    // Lets a test count how often an idle thread of this pool wakes up on its timeout.
+                    TEST_SYNC_POINT_CALLBACK("ThreadPool::dispatch_thread:idle_timeout", this);
                     // After much investigation, it appears that pthread condition variables have
                     // a weird behavior in which they can return ETIMEDOUT from timed_wait even if
                     // another thread did in fact signal. Apparently after a timeout there is some
@@ -756,8 +806,13 @@ void ThreadPool::dispatch_thread() {
                     // counts that one as a thread that will run its task (do_submit()), so if the creation
                     // fails, a task queued in the meantime would be left with no thread to run it.
                     if (_queue.empty() && (_num_threads > 1 || _num_threads_pending_start == 0)) {
-                        VLOG(3) << "Releasing worker thread from pool " << _name << " after "
-                                << _idle_timeout.ToMilliseconds() << "ms of idle time.";
+                        // A failure to log must not end this thread before it has left the pool below.
+                        try {
+                            TEST_SYNC_POINT("ThreadPool::dispatch_thread:log_exit");
+                            VLOG(3) << "Releasing worker thread from pool " << _name << " after "
+                                    << _idle_timeout.ToMilliseconds() << "ms of idle time.";
+                        } catch (...) {
+                        }
                         break;
                     }
                 }
@@ -806,21 +861,20 @@ void ThreadPool::dispatch_thread() {
             //
             // The task's destructor runs via task.runnable.reset() below and cleans up
             // RAII-managed resources; non-RAII resources must be managed by the task itself.
+            //
+            // The counter goes first and the logging cannot throw (log_task_exception()): a second exception
+            // from in here would end the process, which is what the setting is there to avoid.
             try {
                 task.runnable->run();
             } catch (const std::bad_alloc& e) {
-                LOG(ERROR) << "Thread pool task failed with std::bad_alloc in pool '" << _name << "': " << e.what()
-                           << "\n"
-                           << get_stack_trace();
                 g_threadpool_task_exception_total << 1;
+                log_task_exception(_name, "std::bad_alloc", e.what());
             } catch (const std::exception& e) {
-                LOG(ERROR) << "Thread pool task failed with exception in pool '" << _name << "': " << e.what() << "\n"
-                           << get_stack_trace();
                 g_threadpool_task_exception_total << 1;
+                log_task_exception(_name, "exception", e.what());
             } catch (...) {
-                LOG(ERROR) << "Thread pool task failed with unknown exception in pool '" << _name << "\n"
-                           << get_stack_trace();
                 g_threadpool_task_exception_total << 1;
+                log_task_exception(_name, "unknown exception", nullptr);
             }
         }
         current_thread->inc_finished_tasks();

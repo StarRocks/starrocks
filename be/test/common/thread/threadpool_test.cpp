@@ -1787,4 +1787,152 @@ TEST_F(ThreadPoolTest, TestConcurrencyLimitedTokenGetsPermitBackWhenTaskThrows) 
     _pool->wait();
 }
 
+// Shutting down a token, and then the pool, cancels each task still queued exactly once and leaves nothing counted,
+// for tasks of both priorities and for every kind of token. Both move the queued tasks into queues built before
+// anything changes, so that running out of memory cannot leave the tasks half moved.
+TEST_F(ThreadPoolTest, TestShutdownCancelsEachQueuedTaskOnce) {
+    ASSERT_OK(rebuild_pool_with_min_max(1, 1));
+    CountDownLatch block_latch(1);
+    SCOPED_CLEANUP({ block_latch.count_down(); });
+    ASSERT_OK(_pool->submit(SlowTask::new_slow_task(&block_latch)));
+    ASSERT_TRUE(wait_until([&]() { return _pool->active_threads() == 1; }));
+
+    std::atomic<int> runs{0};
+    std::atomic<int> cancels{0};
+    auto new_task = [&]() { return std::make_shared<CancellableRunnable>([&]() { runs++; }, [&]() { cancels++; }); };
+    std::unique_ptr<ThreadPoolToken> serial = _pool->new_token(ThreadPool::ExecutionMode::SERIAL);
+    std::unique_ptr<ThreadPoolToken> concurrent = _pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
+    for (ThreadPool::Priority pri : {ThreadPool::LOW_PRIORITY, ThreadPool::HIGH_PRIORITY}) {
+        ASSERT_OK(_pool->submit(new_task(), pri));
+        ASSERT_OK(serial->submit(new_task(), pri));
+        ASSERT_OK(concurrent->submit(new_task(), pri));
+    }
+    ASSERT_EQ(6, _pool->num_queued_tasks());
+
+    serial->shutdown();
+    ASSERT_EQ(2, cancels.load());
+    ASSERT_EQ(4, _pool->num_queued_tasks());
+
+    // No ASSERT until the stopper is joined: returning with a joinable std::thread terminates the process.
+    // shutdown() waits for the resident thread, which is still running the slow task.
+    std::thread stopper([&]() { _pool->shutdown(); });
+    EXPECT_TRUE(wait_until([&]() { return !_pool->is_pool_status_ok(); }));
+    block_latch.count_down();
+    stopper.join();
+    ASSERT_EQ(6, cancels.load());
+    ASSERT_EQ(0, runs.load());
+    ASSERT_EQ(0, _pool->num_queued_tasks());
+}
+
+// A failure to log while a thread leaves the pool must not end the thread before it has left: that would take the
+// process down, and the pool's thread count would never come down. Covered for both ways out: an idle timeout, and
+// the pool shutting down.
+TEST_F(ThreadPoolTest, TestThreadLeavesThePoolWhenLoggingItsExitThrows) {
+    SyncPoint::GetInstance()->SetCallBack("ThreadPool::dispatch_thread:log_exit",
+                                          [](void*) { throw std::bad_alloc(); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    SCOPED_CLEANUP({
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("ThreadPool::dispatch_thread:log_exit");
+    });
+
+    // An idle timeout.
+    ASSERT_OK(rebuild_pool_with_builder(ThreadPoolBuilder(kDefaultPoolName)
+                                                .set_min_threads(0)
+                                                .set_max_threads(1)
+                                                .set_idle_timeout(MonoDelta::FromMilliseconds(1))));
+    CountDownLatch latch(1);
+    ASSERT_OK(_pool->submit_func([&]() { latch.count_down(); }));
+    latch.wait();
+    ASSERT_TRUE(wait_until([&]() { return _pool->num_threads() == 0; }));
+
+    // The pool shutting down.
+    ASSERT_OK(rebuild_pool_with_min_max(2, 2));
+    _pool->shutdown();
+    ASSERT_EQ(0, _pool->num_threads());
+}
+
+// With an idle timeout of zero, the last running thread that stays for a thread being created (see
+// TestLastThreadStaysWhileAnotherIsBeingCreated) still has to sleep between its checks, rather than spin on the
+// pool's lock until the creation is done.
+TEST_F(ThreadPoolTest, TestLastThreadDoesNotSpinWhileAnotherIsBeingCreated) {
+    ASSERT_OK(rebuild_pool_with_builder(ThreadPoolBuilder(kDefaultPoolName)
+                                                .set_min_threads(0)
+                                                .set_max_threads(2)
+                                                .set_idle_timeout(MonoDelta::FromMilliseconds(0))));
+    // The pool's only thread starts on a task that keeps it busy, so the next submit has to create a second thread.
+    CountDownLatch block_latch(1);
+    SCOPED_CLEANUP({ block_latch.count_down(); });
+    ASSERT_OK(_pool->submit(SlowTask::new_slow_task(&block_latch)));
+    ASSERT_TRUE(wait_until([&]() { return _pool->active_threads() == 1; }));
+
+    // That creation is held while the first thread idles, and then fails.
+    CountDownLatch creation_started(1);
+    CountDownLatch creation_resumed(1);
+    std::atomic<bool> first_creation{true};
+    std::atomic<int> idle_timeouts{0};
+    ThreadPool* pool = _pool.get();
+    SyncPoint::GetInstance()->SetCallBack("ThreadPool::create_thread", [&](void* arg) {
+        if (!first_creation.exchange(false)) {
+            return;
+        }
+        creation_started.count_down();
+        creation_resumed.wait();
+        *static_cast<Status*>(arg) = Status::RuntimeError("Could not create thread: Resource temporarily unavailable");
+    });
+    SyncPoint::GetInstance()->SetCallBack("ThreadPool::dispatch_thread:idle_timeout", [&](void* arg) {
+        if (arg == pool) {
+            idle_timeouts++;
+        }
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    SCOPED_CLEANUP({
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("ThreadPool::create_thread");
+        SyncPoint::GetInstance()->ClearCallBack("ThreadPool::dispatch_thread:idle_timeout");
+    });
+
+    // No ASSERT until the submitter is joined: returning with a joinable std::thread terminates the process.
+    std::thread submitter([&]() { EXPECT_TRUE(_pool->submit_func([]() {}).ok()); });
+    creation_started.wait();
+    // The first thread runs both tasks, and then waits for the creation to finish.
+    block_latch.count_down();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const int timeouts = idle_timeouts.load();
+    creation_resumed.count_down();
+    submitter.join();
+    // About one wake-up a millisecond, not one per pass of a busy loop.
+    ASSERT_LT(timeouts, 600);
+    _pool->wait();
+    _pool->shutdown();
+}
+
+// With enable_threadpool_catch_task_exception on, a failure to log the task's exception must not end the worker:
+// the exception is still counted, and the worker carries on with the next task.
+TEST_F(ThreadPoolTest, TestTaskExceptionIsCountedWhenLoggingItThrows) {
+    const bool saved = config::enable_threadpool_catch_task_exception;
+    config::enable_threadpool_catch_task_exception = true;
+    SCOPED_CLEANUP({ config::enable_threadpool_catch_task_exception = saved; });
+    SyncPoint::GetInstance()->SetCallBack("ThreadPool::dispatch_thread:log_task_exception",
+                                          [](void*) { throw std::bad_alloc(); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    SCOPED_CLEANUP({
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("ThreadPool::dispatch_thread:log_task_exception");
+    });
+
+    ASSERT_OK(rebuild_pool_with_min_max(1, 1));
+    const int64_t before = threadpool_task_exception_total_value();
+    ASSERT_GE(before, 0);
+    std::atomic<int> ran_after_throw{0};
+    ASSERT_OK(_pool->submit_func([]() { throw std::bad_alloc(); }));
+    ASSERT_OK(_pool->submit_func([&]() { ran_after_throw.fetch_add(1); }));
+    _pool->wait();
+
+    ASSERT_EQ(1, ran_after_throw.load());
+    ASSERT_EQ(1, _pool->num_threads());
+    ASSERT_EQ(before + 1, threadpool_task_exception_total_value());
+    _pool->shutdown();
+}
+
 } // namespace starrocks
