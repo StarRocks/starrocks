@@ -191,6 +191,8 @@ Status RawSpillerWriter::flush(RuntimeState* state, MemGuard&& guard) {
         });
 
         if (_spiller->is_cancel() || !_spiller->task_status().ok()) {
+            // The mem table is not written; see the partitioned flush task below.
+            _spiller->update_spilled_task_status(Status::Cancelled("cancelled by pipeline"));
             return Status::OK();
         }
 
@@ -380,6 +382,10 @@ Status PartitionedSpillerWriter::flush(RuntimeState* state, bool is_final_flush,
         auto defer = CancelableDefer([&]() { _spiller->update_spilled_task_status(_decrease_running_flush_tasks()); });
 
         if (_spiller->is_cancel() || !_spiller->task_status().ok()) {
+            // The partitions are not written, yet the completion still lowers running_flush_tasks, so is_full()
+            // turns false while their mem tables stay full. Fail the spiller so the sink cannot spill into them or
+            // flush them again.
+            _spiller->update_spilled_task_status(Status::Cancelled("cancelled by pipeline"));
             return Status::OK();
         }
         yield_ctx.time_spent_ns = 0;
