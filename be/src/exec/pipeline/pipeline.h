@@ -48,14 +48,9 @@ public:
     void instantiate_drivers(RuntimeState* state);
     Drivers& drivers();
     const Drivers& drivers() const;
-<<<<<<< HEAD:be/src/exec/pipeline/pipeline.h
     void count_down_driver(RuntimeState* state);
-=======
-    Drivers& mutable_drivers();
     bool is_drivers_prepared() const { return _drivers_prepared.load(std::memory_order_acquire); }
     void set_drivers_prepared(bool prepared) { _drivers_prepared.store(prepared, std::memory_order_release); }
-    void on_driver_finished(RuntimeState* state) override;
->>>>>>> 6e947cd ([BugFix] Publish pipeline drivers after prepare to fix profile report SIGSEGV (#84680)):be/src/exec/runtime/pipeline.h
     void clear_drivers();
 
     SourceOperatorFactory* source_operator_factory() {
