@@ -42,7 +42,7 @@ Returns native XY WKB GEOMETRY with the input CRS and one output per input row. 
 
 ## Resource management
 
-The window operator and coverage kernel use StarRocks query memory accounting and the query memory limit. Cancellation and memory checks run during input admission, kernel loops and output. Native WKB structural bounds and integer-range checks still apply. Errors do not publish partial partition results. No fixed cancellation latency or execution time is promised.
+Memory used by the window operator and the coverage kernel is tracked through StarRocks query memory accounting. There is no per-partition size cap. The coverage kernel does not check query cancellation or the query memory limit itself; these checks happen in the window operator outside the kernel, so a partition is not interrupted while its kernel is running. A partition evaluated while input is still arriving fails with a memory-limit error if an allocation exceeds the query memory limit. The last partition, evaluated after all input has arrived, is not checked against the query memory limit while its kernel runs. Native WKB structural bounds and integer-range checks still apply. Errors do not publish partial partition results. No fixed cancellation latency or execution time is promised.
 
 ## Examples
 
