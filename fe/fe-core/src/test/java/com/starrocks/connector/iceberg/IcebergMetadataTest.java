@@ -3659,6 +3659,81 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertEquals(FILE_A.specId(), Iterables.getOnlyElement(oldFileTask.deletes()).specId());
     }
 
+    @Test
+    public void testPositionDeleteUsesReferencedDataFilePartitionWithinSameSpec() throws Exception {
+        // Reproduces the timestamptz month-boundary mismatch (and any legacy mispartitioned file)
+        // within a single partition spec: the data file lives in month 2026-02 (673), while BE
+        // recomputed the delete file path into month 2026-03 (674). Commit must bind the delete
+        // file to the referenced data file's own partition (673) so all engines (including Iceberg
+        // 1.4.3 that indexes deletes by (spec_id, partition)) apply it.
+        org.apache.iceberg.Schema tsSchema = new org.apache.iceberg.Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "visit_start_time", Types.TimestampType.withZone())
+        );
+        PartitionSpec monthSpec = PartitionSpec.builderFor(tsSchema).month("visit_start_time").build();
+        TestTables.TestTable table = create(tsSchema, monthSpec, "ta_v2_timestamptz_pos_delete", 2);
+
+        DataFile febDataFile = DataFiles.builder(monthSpec)
+                .withPath(table.location() + "/data/visit_start_time_month=2026-02/data.parquet")
+                .withFileSizeInBytes(100)
+                .withPartition(IcebergPartitionData.partitionDataFromPath(
+                        "visit_start_time_month=2026-02", "0", monthSpec))
+                .withRecordCount(2)
+                .build();
+        table.newFastAppend().appendFile(febDataFile).commit();
+
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT,
+                new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG),
+                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
+                "iceberg_table", "", Lists.newArrayList(), table, Maps.newHashMap());
+        new Expectations(metadata) {
+            {
+                metadata.getTable((ConnectContext) any, anyString, anyString);
+                result = icebergTable;
+                minTimes = 0;
+            }
+        };
+        new MockUp<NodeMgr>() {
+            @Mock
+            public Frontend getMySelf() {
+                return new Frontend(FrontendNodeType.LEADER, "test-fe", "127.0.0.1", 9010);
+            }
+        };
+        new MockUp<Frontend>() {
+            @Mock
+            public String getFeVersion() {
+                return "test-version";
+            }
+        };
+
+        String wrongMarchDir = table.location() + "/data/visit_start_time_month=2026-03/";
+        TIcebergDataFile deleteFile = new TIcebergDataFile();
+        deleteFile.setPath(wrongMarchDir + "delete.parquet");
+        deleteFile.setFormat("parquet");
+        deleteFile.setRecord_count(1);
+        deleteFile.setFile_size_in_bytes(100);
+        deleteFile.setPartition_path(wrongMarchDir);
+        deleteFile.setPartition_null_fingerprint("0");
+        deleteFile.setFile_content(TIcebergFileContent.POSITION_DELETES);
+        deleteFile.setReferenced_data_file(febDataFile.location());
+        deleteFile.setColumn_stats(new TIcebergColumnStats());
+
+        TSinkCommitInfo commitInfo = new TSinkCommitInfo();
+        commitInfo.setIceberg_data_file(deleteFile);
+        IcebergMetadata.IcebergSinkExtra extra = new IcebergMetadata.IcebergSinkExtra();
+        extra.setWriteSpecId(monthSpec.specId());
+        extra.setBaseSnapshotId(table.currentSnapshot().snapshotId());
+
+        metadata.finishSink("iceberg_db", "iceberg_table", Lists.newArrayList(commitInfo), null, extra, connectContext);
+        table.refresh();
+
+        FileScanTask task = Iterables.getOnlyElement(table.newScan().planFiles());
+        DeleteFile committed = Iterables.getOnlyElement(task.deletes());
+        Assertions.assertEquals(febDataFile.specId(), committed.specId());
+        Assertions.assertEquals(febDataFile.partition(), committed.partition());
+    }
+
     private void commitPositionDeleteOfFileA(TestTables.TestTable table, int writeSpecId, String relativePartitionPath,
                                              String nullFingerprint, TIcebergDataFile... newDataFiles)
             throws Exception {
