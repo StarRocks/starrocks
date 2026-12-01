@@ -41,7 +41,7 @@ products: [oss]
 
 修复了以下问题：
 
-- 在接收方被取消后，直通（pass-through）交换仍继续追加数据块，并且在 `PassThroughChannel` 上出现了释放后使用（use-after-free）的问题。[#76603](https://github.com/StarRocks/starrocks/pull/76603) [#77088](https://github.com/StarRocks/starrocks/pull/77088)
+- 在接收方被取消后，直通（pass-through）交换仍继续追加数据[118;1:3u块，并且在 `PassThroughChannel` 上出现了释放后使用（use-after-free）的问题。[#76603](https://github.com/StarRocks/starrocks/pull/76603) [#77088](https://github.com/StarRocks/starrocks/pull/77088)
 - 当强制内联限制被触发时，具有多个复用 CTE 的查询会因 `no executable plan for this sql` 而失败；此外，一个在两个不同名称下输出同一列的强制复用 CTE 可能导致 BE 崩溃。[#77018](https://github.com/StarRocks/starrocks/pull/77018) [#80158](https://github.com/StarRocks/starrocks/pull/80158)
 - 现在会拒绝按 `DISTINCT` 丢弃的列进行 `SELECT DISTINCT` 排序。[#77217](https://github.com/StarRocks/starrocks/pull/77217)
 - 分区裁剪问题：在使用推导出的分区谓词进行裁剪时，NULL 分区被错误丢弃；在分区键上进行 `IS NULL` 查找时，查找的是类型最小值而非比最小值更小的值。[#77596](https://github.com/StarRocks/starrocks/pull/77596) [#79257](https://github.com/StarRocks/starrocks/pull/79257)
