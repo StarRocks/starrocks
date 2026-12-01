@@ -967,6 +967,61 @@ TEST_F(MergeParallelPrefillTest, inflight_reads_stay_within_pool_threads) {
     EXPECT_LE(peak.load(), 2);
 }
 
+// Counts the children whose first read started. That read takes 20 ms.
+class SlowFirstReadIterator final : public ChunkIterator {
+public:
+    SlowFirstReadIterator(Schema schema, const std::vector<int32_t>& rows, std::atomic<int>* started)
+            : ChunkIterator(schema, 7),
+              _inner(std::make_shared<VectorChunkIterator>(schema, COL_INT(rows))),
+              _started(started) {
+        _inner->chunk_size(7);
+    }
+
+    void close() override { _inner->close(); }
+
+protected:
+    Status do_get_next(Chunk* chunk) override {
+        if (_reads++ == 0) {
+            ++*_started;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return _inner->get_next(chunk);
+    }
+
+private:
+    std::shared_ptr<VectorChunkIterator> _inner;
+    std::atomic<int>* _started;
+    int _reads = 0;
+};
+
+// NOLINTNEXTLINE
+TEST_F(MergeParallelPrefillTest, failed_read_stops_further_reads) {
+    const int32_t saved_threads = config::compaction_parallel_merge_init_threads;
+    DeferOp restore([&]() { config::compaction_parallel_merge_init_threads = saved_threads; });
+    config::enable_compaction_parallel_merge_init = true;
+    config::compaction_parallel_merge_init_threads = 2;
+
+    // The first child fails at once, while reading the 31 others two at a time takes over 300 ms, so
+    // the failure is known long before they could all be read.
+    constexpr int kChildren = 32;
+    std::atomic<int> started{0};
+    const auto vs = inputs();
+    std::vector<ChunkIteratorPtr> subs;
+    subs.push_back(std::make_shared<ErrorIterator>(_schema, Status::IOError("first child failed")));
+    for (int i = 1; i < kChildren; i++) {
+        subs.push_back(std::make_shared<SlowFirstReadIterator>(_schema, vs[i % vs.size()], &started));
+    }
+    auto iter = new_heap_merge_iterator(subs, kCompactionMerge);
+    ASSERT_TRUE(iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS).ok());
+    auto chunk = ChunkFactory::new_chunk(_schema, 0);
+    const auto status = iter->get_next(chunk.get());
+    EXPECT_TRUE(status.is_io_error()) << status;
+    EXPECT_NE(std::string::npos, status.to_string().find("first child failed")) << status;
+    // The serial path reads none of them; the parallel one reads only those submitted before the
+    // failure was seen.
+    EXPECT_LT(started.load(), kChildren - 1);
+}
+
 // NOLINTNEXTLINE
 TEST_F(MergeIteratorTest, mask_merge) {
     std::vector<int32_t> v1{1, 1, 2, 3, 4, 5};

@@ -15,6 +15,7 @@
 #include "storage_primitive/merge_iterator.h"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <condition_variable>
 #include <future>
@@ -335,7 +336,9 @@ inline Status MergeIterator::init() {
 // Reads the first chunk of every child concurrently, then commits them serially in child order. The
 // commit order is what makes this equivalent to the serial prefill: the heap and the per-child state
 // see the same sequence of updates, and a child that fails surfaces its error at the same point the
-// serial path would. Each read is a demand read of the child's own file; no data is read ahead.
+// serial path would. Once a read has failed, no further read is submitted, as the serial path reads
+// no child after the failed one. Each read is a demand read of the child's own file; no data is read
+// ahead.
 inline Status MergeIterator::parallel_prefill(ThreadPool* pool) {
     const size_t n = _children.size();
     // All children of one reader write the same counters, which are plain fields. Give each child
@@ -360,10 +363,13 @@ inline Status MergeIterator::parallel_prefill(ThreadPool* pool) {
         }
     });
 
+    // Set by a read that fails; the loop below submits no read after it sees it.
+    auto failed = std::make_shared<std::atomic<bool>>(false);
+
     // Reads child `i` and leaves a failure, an allocation or runtime failure included, in its status,
     // where fill_commit() reports it in child order like any other read error. The pool tasks and the
     // inline fallback below both read through here, so a child fails the same way wherever it is read.
-    const auto read_child = [this](size_t i) {
+    const auto read_child = [this, failed](size_t i) {
         const auto read = [&]() -> Status {
             TRY_CATCH_BAD_ALLOC({
                 fill_read(i);
@@ -372,6 +378,9 @@ inline Status MergeIterator::parallel_prefill(ThreadPool* pool) {
         };
         if (auto st = read(); !st.ok()) {
             _fill_status[i] = std::move(st);
+        }
+        if (!_fill_status[i].ok() && !_fill_status[i].is_end_of_file()) {
+            failed->store(true);
         }
     };
 
@@ -382,10 +391,19 @@ inline Status MergeIterator::parallel_prefill(ThreadPool* pool) {
             std::clamp(config::compaction_parallel_merge_init_threads, 1, merge_prefill_pool_threads());
     auto gate = std::make_shared<std::pair<std::mutex, std::condition_variable>>();
     auto inflight = std::make_shared<int>(0);
+    // Children [0, num_read) are read. A failed read stops the loop, and the failed child is one of
+    // those, so the commit below returns the same error as the serial path.
+    size_t num_read = n;
     for (size_t i = 0; i < n; i++) {
         {
             std::unique_lock<std::mutex> l(gate->first);
             gate->second.wait(l, [&]() { return *inflight < inflight_cap; });
+            // A read records its failure before it releases its slot, so a failure that ends this
+            // wait is seen here.
+            if (failed->load()) {
+                num_read = i;
+                break;
+            }
             ++*inflight;
         }
         auto done = [gate, inflight]() {
@@ -429,9 +447,14 @@ inline Status MergeIterator::parallel_prefill(ThreadPool* pool) {
     }
     futures.clear();
 
-    for (size_t i = 0; i < n; i++) {
+    for (size_t i = 0; i < num_read; i++) {
         merge_stats(i);
         RETURN_IF_ERROR(fill_commit(i));
+    }
+    // The loop above has returned the error of the read that stopped the submissions. Never merge
+    // with children left unread.
+    if (num_read < n) {
+        return Status::InternalError("merge prefill stopped without a read error");
     }
     return Status::OK();
 }
