@@ -179,34 +179,20 @@ public class ExpressionAnalyzer {
 
     private boolean isArrayHighOrderFunction(Expr expr) {
         if (expr instanceof FunctionCallExpr) {
-            if (((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_MAP) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_FILTER) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ANY_MATCH) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ALL_MATCH) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.NONE_MATCH) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORTBY) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORT) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.ARRAY_SORT_LAMBDA)) {
-                return true;
-            } else if (((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.TRANSFORM)) {
+            String functionName = ((FunctionCallExpr) expr).getFunctionName();
+            if (functionName.equals(FunctionSet.TRANSFORM)) {
                 // transform just a alias of array_map
                 ((FunctionCallExpr) expr).resetFnName("", FunctionSet.ARRAY_MAP);
                 return true;
             }
+            return FunctionSet.ARRAY_HIGH_ORDER_FUNCTIONS.contains(functionName);
         }
         return false;
     }
 
     private boolean isMapHighOrderFunction(Expr expr) {
-        if (expr instanceof FunctionCallExpr) {
-            if (((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.MAP_FILTER) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.TRANSFORM_VALUES) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.TRANSFORM_KEYS) ||
-                    ((FunctionCallExpr) expr).getFunctionName().equals(FunctionSet.MAP_APPLY)) {
-                return true;
-            }
-        }
-        return false;
+        return expr instanceof FunctionCallExpr
+                && FunctionSet.MAP_HIGH_ORDER_FUNCTIONS.contains(((FunctionCallExpr) expr).getFunctionName());
     }
 
     private boolean isHighOrderFunction(Expr expr) {
@@ -423,7 +409,6 @@ public class ExpressionAnalyzer {
     }
 
     private void bottomUpAnalyze(Visitor visitor, Expr expression, Scope scope) {
-        restoreLambdaWithStringBody(expression);
         boolean hasLambdaFunc = false;
         try {
             hasLambdaFunc = ExprUtils.hasLambdaFunction(expression);
@@ -443,33 +428,6 @@ public class ExpressionAnalyzer {
                 bottomUpAnalyze(visitor, expr, scope);
             }
             visitor.visit(expression, scope);
-        }
-    }
-
-    // `x -> 'abc'` and `(x) -> 'abc'` also match the JSON arrow `primaryExpression ARROW string`, which the grammar
-    // tries before the lambda, so a lambda whose body is a string literal arrives as an ArrowExpr over a bare name.
-    // Where a high-order function takes its lambda (its first or last argument) only a lambda is valid: turn such an
-    // ArrowExpr back into one.
-    private void restoreLambdaWithStringBody(Expr expression) {
-        if (!(expression instanceof FunctionCallExpr) || expression.getChildren().size() < 2) {
-            return;
-        }
-        int[] lambdaPositions = {0, expression.getChildren().size() - 1};
-        for (int i : lambdaPositions) {
-            if (expression.getChild(i) instanceof LambdaFunctionExpr) {
-                return;
-            }
-        }
-        for (int i : lambdaPositions) {
-            Expr child = expression.getChild(i);
-            if (child instanceof ArrowExpr && child.getChild(0) instanceof SlotRef slot
-                    && slot.getQualifiedName() != null && slot.getQualifiedName().getParts().size() == 1
-                    && child.getChild(1) instanceof StringLiteral && isHighOrderFunction(expression)) {
-                expression.setChild(i, new LambdaFunctionExpr(
-                        Lists.newArrayList(child.getChild(1), new LambdaArgument(slot.getColumnName())),
-                        child.getPos()));
-                return;
-            }
         }
     }
 
