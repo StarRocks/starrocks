@@ -30,6 +30,11 @@ function: assert_explain_contains("SELECT id FROM events WHERE dt >= CAST('2026-
 SELECT id FROM events WHERE dt = '2026-11-18 12:00:00abc';
 function: assert_explain_contains("SELECT id FROM events WHERE dt = '2026-11-18 12:00:00abc'", "partitions=3/3")
 
+-- Only 'T' or spaces may follow the date; anything else casts to NULL instead of dropping the time part.
+SELECT id FROM events WHERE dt = CAST('2026-11-18X12:00:00' AS DATETIME);
+SELECT id FROM events WHERE dt = CAST('2026-11-18--12::00::00' AS DATE);
+SELECT id FROM events WHERE dt = '2026-11-18t00:00:00Z';
+
 -- Compare FE constant casts with BE casts of the same strings read from a column.
 CREATE TABLE literals (id INT, value VARCHAR(64))
 DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1');
