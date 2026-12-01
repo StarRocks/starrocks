@@ -383,7 +383,7 @@ public class CatalogUtils {
      * @param partitionName the partition name to check
      * @return the txn prefix (e.g., "txn12345_") if the partition is created by insert overwrite, null otherwise
      */
-    static String extractTxnPrefix(String partitionName) {
+    public static String extractTxnPrefix(String partitionName) {
         if (partitionName == null || !partitionName.startsWith("txn")) {
             return null;
         }
