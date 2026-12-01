@@ -130,18 +130,10 @@ TEST_F(StarCacheEngineTest, unified_instance_takes_starlet_skip_fresh_block_chec
     datacache._storage_root_paths = {root_path};
     config::starlet_star_cache_skip_fresh_block_checksum_verification = false;
 
+    // StarCacheEngine::init hands the option on to starcache, see pass_skip_fresh_block_checksum_verification.
     config::datacache_unified_instance_enable = true;
     ASSIGN_OR_ABORT(auto options, datacache._init_disk_cache_options());
     EXPECT_FALSE(options.skip_fresh_block_checksum_verification);
-
-    auto cache = std::make_shared<StarCacheEngine>();
-    options.mem_space_size = _mem_quota;
-    for (auto& dir : options.dir_spaces) {
-        dir.size = 50 * MB;
-    }
-    ASSERT_OK(cache->init(options));
-    EXPECT_FALSE(cache->starcache_instance()->options()->skip_fresh_block_checksum_verification);
-    ASSERT_OK(cache->shutdown());
 
     // A separate instance only serves the BE's own reads, and starlet configures its own instance.
     config::datacache_unified_instance_enable = false;
