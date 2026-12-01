@@ -16,11 +16,7 @@
 
 #include <limits>
 
-<<<<<<< HEAD:be/test/exec/tablet_sink_sender_range_test.cpp
-=======
-#include "base/testutil/assert.h"
 #include "column/binary_column.h"
->>>>>>> 08d382c ([BugFix] Route range-distributed loads by the unpadded value of CHAR key columns (#85091)):be/test/data_sink/tablet/tablet_sink_sender_range_test.cpp
 #include "column/chunk.h"
 #include "column/datum.h"
 #include "column/fixed_length_column.h"
