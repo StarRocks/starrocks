@@ -14,14 +14,26 @@
 
 #include "formats/csv/csv_reader.h"
 
+#include <algorithm>
 #include <unordered_set>
 
+#include "base/simd/byte_match_mask.h"
 #include "base/string/trim.h"
+#include "common/config_scan_io_fwd.h"
 #include "runtime/current_thread.h"
 
 namespace starrocks {
 
 using Field = Slice;
+
+CSVReader::CSVReader(const CSVParseOptions& parse_options, const size_t bufferSize)
+        : _parse_options(parse_options),
+          _storage(bufferSize),
+          _buff(_storage.data(), _storage.size()),
+          _simd_csv_enabled(config::enable_simd_csv) {
+    _row_delimiter_length = parse_options.row_delimiter.size();
+    _column_delimiter_length = parse_options.column_delimiter.size();
+}
 
 inline bool CSVReader::is_column_delimiter(bool expandBuffer) {
     if (LIKELY(_column_delimiter_length == 1)) {
@@ -105,6 +117,7 @@ char* CSVReader::escapeDataPtr() {
 }
 
 Status CSVReader::buffInit() {
+    _invalidate_special_window();
 #ifndef CSVBENCHMARK
     _buff.compact();
     if (_buff.free_space() > 0) {
@@ -115,6 +128,8 @@ Status CSVReader::buffInit() {
 }
 
 Status CSVReader::readMore(bool expandBuffer) {
+    // Refilling may compact or reallocate the buffer and adds bytes after the old limit.
+    _invalidate_special_window();
     // Once a read of this more_rows() call has timed out, the row being parsed cannot be completed in this call.
     // Every later read fails at once too, also one inside is_row_delimiter() or is_column_delimiter(), which only
     // returns false: the parser then reaches NEWROW without taking bytes of a delimiter for data, and parses the
@@ -135,6 +150,30 @@ Status CSVReader::readMore(bool expandBuffer) {
         _read_timeout = st;
     }
     return st;
+}
+
+size_t CSVReader::_plain_run_length(bool in_enclose) {
+    const size_t pos = _buff.position_offset();
+    const size_t limit = _buff.limit_offset();
+    size_t p = pos;
+    while (p < limit) {
+        if (p < _special_win_begin || p >= _special_win_end) {
+            const size_t len = std::min(limit - p, SIMD::kByteMatchMaskWidth);
+            const char* data = _buff.base_ptr() + p;
+            SIMD::byte_eq_any2_mask_pair(data, len, _parse_options.enclose, _parse_options.escape,
+                                         _parse_options.row_delimiter[0], _parse_options.column_delimiter[0],
+                                         &_special_quote_mask, &_special_delim_mask);
+            _special_win_begin = p;
+            _special_win_end = p + len;
+        }
+        uint64_t special = in_enclose ? _special_quote_mask : (_special_quote_mask | _special_delim_mask);
+        special >>= (p - _special_win_begin);
+        if (special != 0) {
+            return p + __builtin_ctzll(special) - pos;
+        }
+        p = _special_win_end;
+    }
+    return limit - pos;
 }
 
 #define DOUBLE_CHECK_AVAILABLE()                \
@@ -196,6 +235,8 @@ Status CSVReader::more_rows() {
     // form a "\r\n" sequence. The length accounting in NEWROW must debit
     // one additional byte when this is set. See issue #51725.
     bool enclose_trailing_cr_consumed = false;
+    // An empty delimiter has no first byte to look for.
+    const bool simd_csv = _simd_csv_enabled && _row_delimiter_length > 0 && _column_delimiter_length > 0;
     _columns.clear();
     while (true) {
         // At the end of a row, or the end of a column, no new data is read.
@@ -305,6 +346,11 @@ Status CSVReader::more_rows() {
             }
             // other character
             _buff.skip(1);
+            // Every following byte that is neither the enclose nor the escape character would
+            // take this same branch, so skip them all at once.
+            if (simd_csv) {
+                _buff.skip(_plain_run_length(true));
+            }
             break;
 
         case ENCLOSE_ESCAPE:
@@ -376,6 +422,12 @@ Status CSVReader::more_rows() {
 
             _buff.skip(1);
             curState = ORDINARY;
+            // Every following byte that cannot start a delimiter and is neither the enclose nor
+            // the escape character would take this same branch, so skip them all at once. The
+            // trim_space check at the top of this case no longer applies: it resets preState.
+            if (simd_csv) {
+                _buff.skip(_plain_run_length(false));
+            }
             break;
 
         case COLUMN_DELIMITER:
@@ -600,7 +652,6 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
     const size_t size = record.size;
 
     if (_column_delimiter_length == 1) {
-        // Optimized: use memchr for SIMD-optimized character search
         const char delimiter = _parse_options.column_delimiter[0];
         const char* end = record.data + size;
 
@@ -610,33 +661,51 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
             return;
         }
 
-        while (ptr <= end) {
-            const char* next_delimiter = nullptr;
-            if (ptr < end) {
-                next_delimiter = static_cast<const char*>(memchr(ptr, delimiter, end - ptr));
-            }
-
-            if (next_delimiter == nullptr) {
-                // No more delimiters found, add the remaining part
-                if (_parse_options.trim_space) {
-                    std::string_view field = trim_spaces({value, static_cast<size_t>(end - value)});
-                    columns->emplace_back(field.data(), field.size());
-                } else {
-                    columns->emplace_back(value, end - value);
-                }
-                break;
+        auto add_field = [&](const char* field_begin, const char* field_end) {
+            if (_parse_options.trim_space) {
+                std::string_view field = trim_spaces({field_begin, static_cast<size_t>(field_end - field_begin)});
+                columns->emplace_back(field.data(), field.size());
             } else {
-                // Found delimiter, add the field
-                if (_parse_options.trim_space) {
-                    std::string_view field = trim_spaces({value, static_cast<size_t>(next_delimiter - value)});
-                    columns->emplace_back(field.data(), field.size());
-                } else {
-                    columns->emplace_back(value, next_delimiter - value);
+                columns->emplace_back(field_begin, field_end - field_begin);
+            }
+        };
+
+        if (_simd_csv_enabled) {
+            // Locate every delimiter of a 64-byte block with one SIMD compare, then walk the set
+            // bits: for short fields this replaces one memchr call per field.
+            for (const char* block = record.data; block < end;) {
+                const size_t len = std::min(static_cast<size_t>(end - block), SIMD::kByteMatchMaskWidth);
+                uint64_t delimiters = SIMD::byte_eq_mask(block, len, delimiter);
+                block += len;
+                if (delimiters == 0) {
+                    // A field longer than a block: memchr covers long distances faster than
+                    // block-sized steps do. Continue with the block that starts at the delimiter.
+                    if (block < end) {
+                        const void* next = memchr(block, delimiter, end - block);
+                        block = next != nullptr ? static_cast<const char*>(next) : end;
+                    }
+                    continue;
                 }
+                do {
+                    const char* next_delimiter = block - len + __builtin_ctzll(delimiters);
+                    delimiters &= delimiters - 1;
+                    add_field(value, next_delimiter);
+                    value = next_delimiter + 1;
+                } while (delimiters != 0);
+            }
+        } else {
+            while (ptr < end) {
+                const char* next_delimiter = static_cast<const char*>(memchr(ptr, delimiter, end - ptr));
+                if (next_delimiter == nullptr) {
+                    break;
+                }
+                add_field(value, next_delimiter);
                 value = next_delimiter + 1;
                 ptr = next_delimiter + 1;
             }
         }
+        // The part after the last delimiter, which is empty when the record ends with one.
+        add_field(value, end);
     } else {
         const auto* const base = ptr;
 

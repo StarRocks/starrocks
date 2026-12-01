@@ -52,6 +52,11 @@ CONF_mInt32(max_pushdown_conditions_per_column, "1024");
 
 CONF_Bool(enable_check_string_lengths, "true");
 
+// Whether the CSV reader locates delimiter, enclose and escape characters with SIMD compares instead of looking at
+// one byte at a time. Only the speed differs: the parsed rows are the same either way. A change applies to CSV
+// readers created after it, that is, to files and Stream Load pipes opened from then on.
+CONF_mBool(enable_simd_csv, "true");
+
 // es index max result window, and this value affects batch size.
 // if request batch size exceeds this value, ES will return bad request(400)
 // https://www.elastic.co/guide/en/elasticsearch/reference/current/index-modules.html

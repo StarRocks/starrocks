@@ -166,11 +166,7 @@ public:
     using Field = Slice;
     using Fields = std::vector<Field>;
 
-    CSVReader(const CSVParseOptions& parse_options, const size_t bufferSize = kMinBufferSize)
-            : _parse_options(parse_options), _storage(bufferSize), _buff(_storage.data(), _storage.size()) {
-        _row_delimiter_length = parse_options.row_delimiter.size();
-        _column_delimiter_length = parse_options.column_delimiter.size();
-    }
+    CSVReader(const CSVParseOptions& parse_options, const size_t bufferSize = kMinBufferSize);
 
     virtual ~CSVReader() = default;
 
@@ -218,10 +214,35 @@ private:
     Status _expand_buffer();
     Status _expand_buffer_loosely();
 
+    // Returns how many bytes, starting at the current read position, more_rows() can skip without
+    // looking at them one by one: the bytes before the next one that may trigger a state
+    // transition, or all available bytes if there is none. Inside an enclosed column only the
+    // enclose and escape characters matter; elsewhere the first byte of the row and column
+    // delimiters matters too. Never looks past the buffer limit and never reads more data.
+    size_t _plain_run_length(bool in_enclose);
+
+    void _invalidate_special_window() { _special_win_begin = _special_win_end = 0; }
+
     size_t _parsed_bytes = 0;
     size_t _limit = 0;
     // Set by the first read of a more_rows() call that times out (a stream load pipe that has no data yet).
     Status _read_timeout;
+
+    // config::enable_simd_csv as it was when this reader was created. When false, more_rows() and
+    // split_record() look at one byte or one field at a time, as they did before the SIMD paths
+    // existed; the parsed rows are the same either way.
+    const bool _simd_csv_enabled;
+    // Used by more_rows() only. Positions of the bytes that may trigger a state transition within
+    // _buff[_special_win_begin, _special_win_end), one bit per byte; begin == end means no window.
+    // The masks are valid only while those bytes stay where they are and the parse options do not
+    // change. more_rows() drops the window on entry (buffInit) and on every refill it does
+    // (readMore), which are the only places where it moves or adds bytes. Code that moves the
+    // buffer outside more_rows(), such as next_record(Record*), leaves a stale window behind;
+    // that is harmless only because of the drop on entry.
+    size_t _special_win_begin = 0;
+    size_t _special_win_end = 0;
+    uint64_t _special_quote_mask = 0; // enclose or escape character
+    uint64_t _special_delim_mask = 0; // first byte of the row or column delimiter
 };
 
 } // namespace starrocks
