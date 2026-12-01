@@ -18,6 +18,12 @@ Inserts data into an Iceberg table. This feature is supported from v3.1 onwards.
 
 Similar to loading data into StarRocks native tables, if you have the [INSERT privilege](../../../administration/user_privs/authorization/privilege_item.md#table) on an Iceberg table, you can use the [INSERT](../../../sql-reference/sql-statements/loading_unloading/INSERT.md) statement to sink the data to the Iceberg table. Currently, only Parquet-formatted Iceberg tables are supported.
 
+:::caution
+
+StarRocks encodes Iceberg `timestamptz` (`TIMESTAMP WITH TIME ZONE`) data columns and partition transforms in UTC using the session time zone. Because StarRocks represents `timestamptz` as offset-less `DATETIME`, distinct UTC instants in the repeated local hour of a daylight saving time (DST) fall-back transition (for example, `2026-11-01 05:30Z` and `06:30Z` in `America/New_York`) materialize as identical local `DATETIME` values during `INSERT ... SELECT` and are written as the earlier occurrence; set `time_zone = 'UTC'` if exact preservation across DST fall-back transitions is required. When performing a rolling upgrade to a version that includes this behavior, upgrade BE nodes before FE nodes; otherwise an upgraded FE can dispatch the `__iceberg_transform_timestamptz_identity` transform to an older BE and fail writes to `timestamptz`-partitioned Iceberg tables. If existing write jobs manually convert values using `CONVERT_TZ(..., 'UTC')` as a workaround for earlier versions, remove that workaround after upgrading to avoid double timezone conversion.
+
+:::
+
 ### Syntax
 
 ```SQL
