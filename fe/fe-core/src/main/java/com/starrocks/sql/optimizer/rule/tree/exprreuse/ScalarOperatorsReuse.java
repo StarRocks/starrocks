@@ -285,9 +285,9 @@ public class ScalarOperatorsReuse {
 
         @Override
         public ScalarOperator visitInPredicate(InPredicateOperator predicate, Void context) {
-            ScalarOperator operator = new InPredicateOperator(predicate.isNotIn(),
+            ScalarOperator operator = predicate.withArguments(predicate.isNotIn(),
                     predicate.getChildren().stream().map(argument -> argument.accept(this, null))
-                            .toArray(ScalarOperator[]::new));
+                            .collect(Collectors.toList()));
             return tryRewrite(operator);
         }
 
