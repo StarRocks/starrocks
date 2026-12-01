@@ -570,7 +570,7 @@ public:
     void assign_observer();
     bool is_operator_cancelled() const { return _is_operator_cancelled; }
 
-    bool local_prepare_is_done() const { return _local_prepare_is_done; }
+    bool local_prepare_is_done() const { return _local_prepare_is_done.load(std::memory_order_acquire); }
 
 protected:
     PipelineDriver()
