@@ -1740,6 +1740,8 @@ Grouped 执行一次性捕获源版本和 Tablet 范围，在所有选中物理�
   > **注意**
   >
   > 设置使用 Trino 语法后，查询默认对大小写不敏感。因此，您在 StarRocks 内建库、表时必须使用小写的库、表名称，否则查询会失败。
+
+  支持的取值包括 `StarRocks`（默认）、`trino` 和 `druid`。执行 `set sql_dialect = 'druid';` 后，可以在查询中使用 Apache Druid 特有的 SQL 语法，例如 `FLOOR(__time TO MINUTE)`、`granularity` 关键字，并以 `__time` 作为时间列。`druid` 语法当前仅支持 SELECT 查询，不支持多语句和 DDL。
 * 默认值：StarRocks
 * 类型：String
 * 引入版本：v3.0
