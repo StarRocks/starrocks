@@ -27,12 +27,6 @@ JDK_NAME="OpenJDK17U-jdk_aarch64_linux_hotspot_17.0.13_11.tar.gz"
 JDK_SOURCE="jdk-17.0.13+11"
 JDK_MD5SUM="2e942562e2ffa7378c4948041911c3bb"
 
-# HYPERSCAN for aarch64, provided by vectorscan.
-HYPERSCAN_DOWNLOAD="https://github.com/VectorCamp/vectorscan/archive/refs/tags/vectorscan/5.4.12.tar.gz"
-HYPERSCAN_NAME="vectorscan-5.4.12.tar.gz"
-HYPERSCAN_SOURCE="vectorscan-vectorscan-5.4.12"
-HYPERSCAN_MD5SUM="384eab5b23831993df96e5fa55f9951e"
-
 # jindosdk for Aliyun OSS
 JINDOSDK_DOWNLOAD="https://cdn-thirdparty.starrocks.com/jindosdk-4.6.8-linux-el7-aarch64.tar.gz"
 JINDOSDK_NAME="jindosdk-4.6.8-linux-el7-aarch64.tar.gz"
@@ -51,13 +45,13 @@ TENANN_MD5SUM="6f3b7f3c8144f855edfd8a9abf04f82e"
 #TENANN_MD5SUM="8b056305af24dab45ad21f6a037163b8"
 
 # starcache
-STARCACHE_DOWNLOAD="https://cdn-thirdparty.starrocks.com/starcache/v4.3-rc1/starcache-centos7_arm64.tar.gz"
+STARCACHE_DOWNLOAD="https://cdn-thirdparty.starrocks.com/starcache/v4.3-rc3/starcache-centos7_arm64.tar.gz"
 STARCACHE_NAME="starcache.tar.gz"
 STARCACHE_SOURCE="starcache"
-STARCACHE_MD5SUM="4957b4fdcb06c98d5ce1a0c8bff46443"
+STARCACHE_MD5SUM="b8e2eb3c3dbb557bfafc1133ed5fdfbf"
 
 # pprof
-PPROF_DOWNLOAD="https://github.com/StarRocks/pprof/releases/download/release%2F20261022/pprof-linux-arm64"
+PPROF_DOWNLOAD="https://github.com/StarRocks/pprof/releases/download/release%2F20261120/pprof-linux-arm64"
 PPROF_NAME="pprof"
 PPROF_SOURCE="pprof"
-PPROF_MD5SUM="a6c7aa092c1e0f73b92786d308c3a550"
+PPROF_MD5SUM="53b9f01bfb02348d501590331e052643"

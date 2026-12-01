@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
-description: "StarRocks 4.0 リリースノート：DECIMAL256 タイプ、共有データクラスタ向けの File Bundling、マルチテーブルの書き込み-書き込みトランザクション、Iceberg の compaction と隠し..."
+description: "StarRocks 4.0 リリースノート: DECIMAL256、File Bundling、マルチテーブル書き込みトランザクション、Iceberg compaction。"
+products: [oss]
 ---
 
 # StarRocks バージョン 4.0

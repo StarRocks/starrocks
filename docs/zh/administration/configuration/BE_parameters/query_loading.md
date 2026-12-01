@@ -3,6 +3,7 @@ displayed_sidebar: docs
 description: "BE configuration parameters for query execution and data loading."
 sidebar_label: "查询引擎和导入导出"
 keywords: ['Canshu']
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import BEConfigMethod from '../../../_assets/commonMarkdown/BE_config_method.mdx'
@@ -414,6 +415,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：发起 Hedged Read 请求前需要等待多少毫秒。例如，假设该参数设置为 `30`，那么如果一个 Read 任务未能在 30 毫秒内返回结果，则 HDFS 客户端会立即发起一个 Hedged Read，从目标数据块的副本上读取数据。该参数对应 HDFS 集群配置文件 **hdfs-site.xml** 中的 `dfs.client.hedged.read.threshold.millis` 参数。
 - 引入版本：v3.0
 
+### iceberg_metadata_table_cache_capacity
+
+- 默认值：128
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：Iceberg 元数据表（例如 `t$files`、`t$partitions`）的 JNI 扫描器在单个 BE 或 CN 节点上保留的空闲的已反序列化 Iceberg 表的最大数量。同一个查询的所有扫描任务共享一份反序列化后的表，而不是每个任务各自反序列化一份，因此 JVM 堆内存占用与并发扫描任务数无关。60 秒未被使用的表会被释放。取值小于或等于 `0` 时，之后开始的扫描不再共享。
+- 引入版本：-
+
 ### io_coalesce_adaptive_lazy_active
 
 - 默认值：true
@@ -584,6 +594,96 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 是否动态：是
 - 描述：一次对象存储请求停滞多久后客户端放弃并重试。它不是请求的总时限：对 curl 客户端是低速时间，即传输速率低于 1 字节/秒可以持续的时长；对 Poco 客户端是 socket 的收发超时。只要传输仍在推进就不会被中断，无论持续多久。`0` 表示关闭该检查；负值表示沿用客户端自身的默认值，在 Poco 路径上是 60 秒。
 - 引入版本：v3.0.9
+
+### enable_object_storage_fast_retry
+
+- 默认值：false
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：是否立即重发发往存算分离对象存储的慢的小请求。设为 `true` 时，starlet 发出的 PutObject（body 不超过 `object_storage_fast_retry_put_max_bytes`）和 HeadObject 在 SDK 的第一次尝试上带一个覆盖整个请求的短超时（`object_storage_fast_retry_put_timeout_ms`、`object_storage_fast_retry_head_timeout_ms`）。按范围读、范围不超过 `object_storage_fast_retry_get_max_bytes` 的 GetObject 改为限制最多多长时间收不到数据（`object_storage_fast_retry_get_idle_ms`），传得慢但一直有数据的传输不会被中止。超时后中止这次请求，立即在新连接上把同一个已签名的请求再发一次，不经过 SDK 重试的 back-off。一个请求最多有 `object_storage_fast_retry_put_short_attempts` 或 `object_storage_fast_retry_head_short_attempts` 次发送带短超时，每次都要从预算（`object_storage_fast_retry_budget_percent`）里取到令牌。次数用完或者取不到令牌时，下一次发送用原来的超时。每次超时最多让请求多花一个短超时的时间，下一次发送本身的耗时和等待空闲连接的时间另算。SDK 自己的重试、分片上传，以及 BE 为外表、导出、备份创建的对象存储客户端不受影响。被中止的 PutObject 仍可能在重发之后被对象存储执行。开了版本管理的 bucket 上，被中止但已被对象存储执行的 PutObject 会给这个对象多留一个内容相同的版本，需要用 lifecycle 规则清理非当前版本。`enable_poco_client_for_aws_sdk` 为 `true` 时不生效。修改后对之后发出的请求生效，不需要重启。可以通过指标 `object_storage_fast_retry_total` 确认是否生效。
+- 引入版本：-
+
+### object_storage_fast_retry_put_timeout_ms
+
+- 默认值：300
+- 类型：Int
+- 单位：毫秒
+- 是否动态：是
+- 描述：快速重发对 PutObject 使用的短超时（参见 `enable_object_storage_fast_retry`）。它覆盖整个请求：建立连接、TLS 握手、等待 `100 Continue`、发送 body 和等待响应。`0` 表示 PutObject 不做快速重发。
+- 引入版本：-
+
+### object_storage_fast_retry_put_short_attempts
+
+- 默认值：1
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：一个 PutObject 最多有这么多次发送带短超时，取值 1 到 3。次数用完或者预算（`object_storage_fast_retry_budget_percent`）里取不到令牌时，下一次发送用原来的超时。每次超时最多让请求多花一个短超时的时间，下一次发送本身的耗时和等待空闲连接的时间另算。
+- 引入版本：-
+
+### object_storage_fast_retry_put_max_bytes
+
+- 默认值：1048576
+- 类型：Int
+- 单位：字节
+- 是否动态：是
+- 描述：快速重发覆盖的 PutObject body 的大小上限。更大的上传按原样发送。
+- 引入版本：-
+
+### object_storage_fast_retry_head_timeout_ms
+
+- 默认值：300
+- 类型：Int
+- 单位：毫秒
+- 是否动态：是
+- 描述：快速重发对 HeadObject 使用的短超时（参见 `enable_object_storage_fast_retry`）。`0` 表示 HeadObject 不做快速重发。
+- 引入版本：-
+
+### object_storage_fast_retry_head_short_attempts
+
+- 默认值：1
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：一个 HeadObject 最多有这么多次发送带短超时，取值 1 到 3。次数用完或者预算（`object_storage_fast_retry_budget_percent`）里取不到令牌时，下一次发送用原来的超时。
+- 引入版本：-
+
+### object_storage_fast_retry_get_idle_ms
+
+- 默认值：2000
+- 类型：Int
+- 单位：毫秒
+- 是否动态：是
+- 描述：快速重发覆盖的按范围读的 GetObject（见 `enable_object_storage_fast_retry`）最多可以多长时间收不到任何数据，从这次发送开始时算起。超过这个时间，就中止这次发送，立即在新连接上把同一个已签名的请求再发一次。只要还在持续收到数据，不管传输花多长时间都不会被中止。没有数据到达时大约每秒检查一次，所以中止可能比设定值晚最多一秒。`0` 表示对 GetObject 关闭快速重发。
+- 引入版本：-
+
+### object_storage_fast_retry_get_short_attempts
+
+- 默认值：1
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：一个 GetObject 最多有这么多次发送带空闲时间限制（`object_storage_fast_retry_get_idle_ms`），取值 1 到 3。次数用完或者预算（`object_storage_fast_retry_budget_percent`）里取不到令牌时，下一次发送用原来的超时。
+- 引入版本：-
+
+### object_storage_fast_retry_get_max_bytes
+
+- 默认值：1048576
+- 类型：Int
+- 单位：Bytes
+- 是否动态：是
+- 描述：快速重发覆盖的 GetObject 的最大读取范围。重发会从范围的第一个字节开始把整个范围重新读一遍，范围越大，重发的代价越高。没有闭区间范围（`bytes=first-last`）的 GetObject 不会被覆盖。
+- 引入版本：-
+
+### object_storage_fast_retry_budget_percent
+
+- 默认值：2
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：快速重发多发的请求的上限，按每个对象存储客户端上每类请求（PutObject、HeadObject、GetObject）的请求数的百分比计算。超时的发送用完这份预算后，请求不再带短超时，直到又有足够多的请求正常完成，所以对象存储整体变慢时快速重发会自己停下来。每个客户端每类请求初始有 100 个令牌，余额最多 100 个。请求带短超时发送之前先取 1 个令牌，这次发送没有超时就还回去，所以并发的请求不会超出预算；取不到令牌的请求不带短超时发送。GetObject 只在空闲时间超限、要中止这次发送时才取令牌，发送过程中不占令牌；取不到令牌就不中止。取值 0 到 100，`0` 表示关闭快速重发。
+- 引入版本：-
 
 ### parquet_late_materialization_enable
 
@@ -808,6 +908,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Minutes
 - 是否动态：是
 - 描述：Scan Context 的清理间隔。
+- 引入版本：-
+
+### scan_credential_refresh_rpc_timeout_ms
+
+- 默认值：10000
+- 类型：Int
+- 单位：Milliseconds
+- 是否动态：是
+- 描述：当为扫描下发的凭证（Iceberg REST Catalog 的 vended credentials）即将过期时，扫描向其 Coordinator FE 请求续期凭证的 RPC 超时时间。该 RPC 不重试：失败或超时后，扫描继续使用当前凭证，并在一分钟后再次请求。取值小于或等于 `0` 时，之后开始的扫描不再续期，始终使用下发时的凭证。
 - 引入版本：-
 
 ### scanner_row_num
@@ -1591,6 +1700,24 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 是否动态：否
 - 描述：BE 在请求未提供显式超时时使用的 Pulsar 相关 routine load 操作的默认超时（秒）。具体地，`PInternalServiceImplBase::get_pulsar_info` 将该值乘以 1000，形成以毫秒为单位的超时值，传递给用于获取 Pulsar 分区元数据和 backlog 的 routine load 任务执行器方法。增大该值可在 Pulsar 响应较慢时减少超时失败，但会延长故障检测时间；减小该值可在 broker 响应慢时更快失败。与用于 Kafka 的 `routine_load_kafka_timeout_second` 类似。
 - 引入版本：v3.2.0
+
+### routine_load_kafka_consumer_pool_size
+
+- 默认值：64
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：BE 为 routine load 保留的空闲 consumer 的最大数量，作业的下一个任务或下一轮可以复用它们的连接，而不必新建。Kafka 和 Pulsar 的 consumer 共用这个池子和这个上限。池满时关闭空闲最久的 consumer；空闲超过 10 分钟的 consumer 也会被关闭。默认值可容纳每个 BE 16 个 routine load 任务（`max_routine_load_task_num_per_be`）、每个任务最多 3 个 consumer（`max_consumer_num_per_group`）。
+- 引入版本：-
+
+### routine_load_kafka_fetch_queue_backoff_ms
+
+- 默认值：10
+- 类型：Int
+- 单位：毫秒
+- 是否动态：是
+- 描述：Routine Load 的 Kafka consumer 本地消息队列超过 librdkafka 的队列阈值（`queued.min.messages` 或 `queued.max.messages.kbytes`）后，等待多久再拉取该分区。该值作为 `fetch.queue.backoff.ms` 传给 librdkafka，librdkafka 自身的默认值为 1000 ms。队列被消费完时 librdkafka 不会提前拉取，因此等待时间较长时，消费较快的 consumer 会空等剩余的时间，降低 Routine Load 的吞吐。Routine Load 作业的 `property.fetch.queue.backoff.ms` 属性优先于该配置项。设为负数时使用 librdkafka 的默认值，大于 300000 时按 300000 处理。不要设为 `0`：设为 `0` 时，队列超过阈值期间 librdkafka 的 broker 线程会忙等轮询，占用 CPU。修改后，Routine Load 任务会改用按新值创建的 consumer。
+- 引入版本：-
 
 ### routine_load_kafka_timeout_second
 

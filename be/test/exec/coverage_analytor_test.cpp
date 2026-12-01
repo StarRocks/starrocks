@@ -36,8 +36,8 @@
 namespace starrocks {
 namespace {
 TypeDescriptor coverage_type() {
-    return TypeDescriptor::create_geo_type(TYPE_GEOMETRY, {GEO_LOGICAL_TYPE_GEOMETRY, GEO_COORDINATE_SYSTEM_CARTESIAN,
-                                                           GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857});
+    return TypeDescriptor::create_geo_type(TYPE_GEOMETRY,
+                                           {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857});
 }
 std::string bytes(const std::string& text) {
     WkbGeometry geometry;
@@ -211,8 +211,6 @@ Status drive_coverage_analytor(size_t chunk_rows, const std::vector<int32_t>& ke
             const auto* geo =
                     down_cast<const GeoColumn*>(down_cast<const NullableColumn*>(result.get())->data_column().get());
             EXPECT_EQ(geo->descriptor().type, *type.geo_type);
-            EXPECT_EQ(geo->descriptor().storage.dimension, GEO_DIMENSION_XY);
-            EXPECT_EQ(geo->descriptor().storage.validation_state, GEO_VALIDATION_STATE_SEMANTICALLY_VALIDATED);
             ASSIGN_OR_RETURN(auto measured, GeoFunctions::st_geometry_area(nullptr, {result}));
             ColumnViewer<TYPE_DOUBLE> area(measured);
             ASSIGN_OR_RETURN(auto rendered, GeoFunctions::st_geometry_as_text(nullptr, {result}));

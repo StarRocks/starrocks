@@ -24,11 +24,12 @@ set(PLATFORM_TEST_FILES
     llm/ai_http_client_test.cpp
     llm/ai_metrics_test.cpp
     llm/ai_media_input_test.cpp
-    llm/dashscope_multimodal_provider_test.cpp
+    llm/dashscope_provider_test.cpp
     llm/ai_task_dispatcher_test.cpp
     llm/openai_compatible_provider_test.cpp
     llm/ai_rate_limiter_test.cpp
     llm/ai_runtime_test.cpp
+    object_storage_fast_retry_test.cpp
     path_rw_test.cpp
     platform_env_test.cpp
     platform_http_test.cpp

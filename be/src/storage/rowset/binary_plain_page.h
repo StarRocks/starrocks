@@ -260,7 +260,7 @@ public:
         return -1;
     }
 
-    bool supports_read_by_rowids() const override { return Type == TYPE_VARCHAR; }
+    bool supports_read_by_rowids() const override;
 
     uint32_t max_value_length() const {
         // The max value length is an invariant of the (immutable) dictionary/page, but it is

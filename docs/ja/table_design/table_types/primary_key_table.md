@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 description: "主キーテーブルは StarRocks でリアルタイムアップサートと強い一貫性をサポートし、アドホッククエリに効率的です。"
 sidebar_position: 20
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 主キーテーブル
@@ -162,6 +163,8 @@ v3.1.4 以降、StarRocks 共有データクラスタで作成された主キー
 :::note
 
 共有データクラスタでは、主キーテーブルはクラウドネイティブ永続性インデックス（`persistent_index_type = CLOUD_NATIVE`）のみをサポートするようになりました。テーブルの作成または変更時に `persistent_index_type` を `LOCAL` に設定することはサポートされなくなりました。以前 `LOCAL`（またはインメモリ）永続性インデックスで作成された既存のテーブルは、自動的にクラウドネイティブ永続性インデックスにアップグレードされます。
+
+アップグレード前に共有データクラスタで `LOCAL` インデックスを使用していた場合は、アップグレード完了後に各 CN のストレージルートに残った `persistent/<tablet_id>` ディレクトリを手動で削除して、ディスク容量を回収できます。
 
 :::
 

@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 sidebar_label: "Query and Loading"
 description: "BE configuration parameters for query execution and data loading."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import BEConfigMethod from '../../../_assets/commonMarkdown/BE_config_method.mdx'
@@ -417,6 +418,15 @@ This topic introduces the following types of BE configurations:
 - Description: Specifies the number of milliseconds to wait before starting up a hedged read. For example, you have set this parameter to `30`. In this situation, if a read from a block has not returned within 30 milliseconds, your HDFS client immediately starts up a new read against a different block replica. It is equivalent to the `dfs.client.hedged.read.threshold.millis` parameter in the **hdfs-site.xml** file of your HDFS cluster.
 - Introduced in: v3.0
 
+### iceberg_metadata_table_cache_capacity
+
+- Default: 128
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of idle Iceberg tables that the JNI scanner of Iceberg metadata tables (such as `t$files` and `t$partitions`) keeps deserialized on a BE or CN node. All scan tasks of one query share one deserialized table instead of each deserializing its own copy, which keeps the JVM heap usage independent of the number of concurrent scan tasks. A table unused for 60 seconds is released. A value less than or equal to `0` turns the sharing off for scans that start afterwards.
+- Introduced in: -
+
 ### io_coalesce_adaptive_lazy_active
 
 - Default: true
@@ -596,6 +606,96 @@ This topic introduces the following types of BE configurations:
 - Is mutable: Yes
 - Description: How long a request to object storage may stay stalled before the client aborts and retries. This is not a deadline on the request: for the curl client it is the low speed time, the time a transfer may stay below 1 byte/s, and for the Poco client it is the socket send/receive timeout. A transfer that keeps making progress is never cut off, however long it runs. `0` disables the check; a negative value leaves the client on its own default, which on the Poco path is 60 seconds.
 - Introduced in: v3.0.9
+
+### enable_object_storage_fast_retry
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to resend slow small requests to shared-data object storage at once. When `true`, the SDK's first attempt of a PutObject whose body is at most `object_storage_fast_retry_put_max_bytes`, and of a HeadObject, that starlet sends carries a short timeout over the whole request (`object_storage_fast_retry_put_timeout_ms`, `object_storage_fast_retry_head_timeout_ms`). A ranged GetObject of at most `object_storage_fast_retry_get_max_bytes` gets a limit on the time it may go without receiving a byte (`object_storage_fast_retry_get_idle_ms`) instead, so that a transfer that is slow but still receiving data is never cut. When a send with the short timeout times out, it is aborted and the same signed request is sent again at once on a new connection, without the SDK's retry back-off. At most `object_storage_fast_retry_put_short_attempts` or `object_storage_fast_retry_head_short_attempts` sends of a request carry the short timeout, and each needs a token from the budget (`object_storage_fast_retry_budget_percent`). Once they are used up or no token is left, the next send uses the usual timeouts. Each timeout adds at most one short timeout to the time of the request; the time of the next send and any wait for a free connection come on top. The SDK's own retries, multipart uploads, and the object storage clients that BE creates for external tables, unload, and backup are not affected. The object storage may still carry out an aborted PutObject after the resend. On a bucket with versioning enabled, an aborted PutObject that the object storage carried out leaves an extra version of the object with the same content; use a lifecycle rule to remove noncurrent versions. The setting has no effect when `enable_poco_client_for_aws_sdk` is `true`. A change applies to the requests sent after it, without a restart. The metric `object_storage_fast_retry_total` shows whether it takes effect.
+- Introduced in: -
+
+### object_storage_fast_retry_put_timeout_ms
+
+- Default: 300
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The short timeout of a PutObject that fast retry covers (see `enable_object_storage_fast_retry`). It covers the whole request: connection setup, TLS handshake, waiting for `100 Continue`, sending the body, and waiting for the response. `0` turns fast retry off for PutObject.
+- Introduced in: -
+
+### object_storage_fast_retry_put_short_attempts
+
+- Default: 1
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The largest number of sends of a PutObject that carry the short timeout. Valid values: 1 to 3. Once these sends are used up or no token is left in the budget (`object_storage_fast_retry_budget_percent`), the next send uses the usual timeouts. Each timeout adds at most one short timeout to the time of the request; the time of the next send and any wait for a free connection come on top.
+- Introduced in: -
+
+### object_storage_fast_retry_put_max_bytes
+
+- Default: 1048576
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: The largest PutObject body that fast retry covers. Larger uploads are sent unchanged.
+- Introduced in: -
+
+### object_storage_fast_retry_head_timeout_ms
+
+- Default: 300
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The short timeout of a HeadObject that fast retry covers (see `enable_object_storage_fast_retry`). `0` turns fast retry off for HeadObject.
+- Introduced in: -
+
+### object_storage_fast_retry_head_short_attempts
+
+- Default: 1
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The largest number of sends of a HeadObject that carry the short timeout. Valid values: 1 to 3. Once these sends are used up or no token is left in the budget (`object_storage_fast_retry_budget_percent`), the next send uses the usual timeouts.
+- Introduced in: -
+
+### object_storage_fast_retry_get_idle_ms
+
+- Default: 2000
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The longest time a ranged GetObject that fast retry covers (see `enable_object_storage_fast_retry`) may go without receiving a byte, counted from the start of the send. A send that goes longer is aborted, and the same signed request is sent again at once on a new connection. A transfer that keeps receiving bytes is never aborted, however long it takes. The check runs about once per second while no data arrives, so the abort can come up to a second later. `0` turns fast retry off for GetObject.
+- Introduced in: -
+
+### object_storage_fast_retry_get_short_attempts
+
+- Default: 1
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The largest number of sends of a GetObject that carry the idle limit (`object_storage_fast_retry_get_idle_ms`). Valid values: 1 to 3. Once these sends are used up or no token is left in the budget (`object_storage_fast_retry_budget_percent`), the next send uses the usual timeouts.
+- Introduced in: -
+
+### object_storage_fast_retry_get_max_bytes
+
+- Default: 1048576
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: The largest byte range of a GetObject that fast retry covers. A resend reads the whole range again from its first byte, so a larger range costs more to resend. A GetObject without a closed byte range (`bytes=first-last`) is never covered.
+- Introduced in: -
+
+### object_storage_fast_retry_budget_percent
+
+- Default: 2
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The upper bound of the extra requests that fast retry sends, as a percentage of the requests of each kind (PutObject, HeadObject, GetObject) on each object storage client. When sends that time out use up this budget, requests are sent without the short timeout until enough requests complete normally, so fast retry stops by itself when the object storage is slow as a whole. Each client starts with 100 tokens for each kind of request and never holds more than 100. A request takes a token before it is sent with the short timeout and gives it back if that send does not time out, so concurrent requests cannot exceed the budget; a request that finds no token left is sent without the short timeout. A GetObject takes its token only when its idle limit runs out, to abort the send, so it holds none while it runs; without a token it is not aborted. Valid values: 0 to 100. `0` turns fast retry off.
+- Introduced in: -
 
 ### parquet_late_materialization_enable
 
@@ -820,6 +920,15 @@ This topic introduces the following types of BE configurations:
 - Unit: Minutes
 - Is mutable: Yes
 - Description: The time interval at which to clean the Scan Context.
+- Introduced in: -
+
+### scan_credential_refresh_rpc_timeout_ms
+
+- Default: 10000
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The timeout of the RPC with which a scan asks its coordinator FE for renewed credentials once the credentials vended for it (Iceberg REST catalog vended credentials) are about to expire. The RPC is not retried: when it fails or times out, the scan keeps its current credentials and asks again a minute later. A value less than or equal to `0` turns the renewal off for scans that start afterwards, which then keep the credentials they were deployed with.
 - Introduced in: -
 
 ### scanner_row_num
@@ -1571,6 +1680,24 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Is mutable: No
 - Description: Filesystem path where the BE stores data and working files for "pull load" tasks (downloaded source files, task state, temporary output, etc.). The directory must be writable by the BE process and have sufficient disk space for incoming loads. The default is relative to STARROCKS_HOME; tests create and expect this directory to exist (see test configuration).
 - Introduced in: v3.2.0
+
+### routine_load_kafka_consumer_pool_size
+
+- Default: 64
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of idle consumers that a BE keeps for routine load, so that the next task or round of a job reuses their connections instead of creating new ones. Kafka and Pulsar consumers share this pool and this limit. When the pool is full, the consumer that has been idle longest is closed. Consumers idle for more than 10 minutes are also closed. The default value covers 16 routine load tasks per BE (`max_routine_load_task_num_per_be`) with up to 3 consumers each (`max_consumer_num_per_group`).
+- Introduced in: -
+
+### routine_load_kafka_fetch_queue_backoff_ms
+
+- Default: 10
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: How long a Kafka consumer of routine load waits before it fetches a partition again once its local message queue exceeds the queue thresholds of librdkafka (`queued.min.messages` or `queued.max.messages.kbytes`). The value is passed to librdkafka as `fetch.queue.backoff.ms`, whose own default is 1000 ms. librdkafka does not fetch earlier when the queue is drained, so with a long backoff a consumer that reads its queue quickly waits idle for the rest of it, which lowers the throughput of routine load. The `property.fetch.queue.backoff.ms` property of a routine load job overrides this item. A negative value keeps the default of librdkafka, and a value greater than 300000 is treated as 300000. Do not set it to `0`: the librdkafka broker thread then polls in a busy loop while the queue stays over the thresholds, which consumes CPU. After this item is changed, routine load tasks use new consumers that are created with the new value.
+- Introduced in: -
 
 ### routine_load_kafka_timeout_second
 

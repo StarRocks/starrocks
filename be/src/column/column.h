@@ -94,6 +94,9 @@ public:
 
     virtual bool is_binary() const { return false; }
 
+    // GeoColumn only. It is not is_binary(), so code that only needs the raw WKB bytes checks this.
+    virtual bool is_geo() const { return false; }
+
     virtual bool is_decimal() const { return false; }
 
     virtual bool is_date() const { return false; }

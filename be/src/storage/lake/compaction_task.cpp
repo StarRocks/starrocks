@@ -41,6 +41,35 @@ CompactionTask::CompactionTask(VersionedTablet tablet, std::vector<std::shared_p
           _context(context),
           _tablet_schema(std::move(tablet_schema)) {}
 
+int32_t CompactionTask::prefetch_blocks_per_segment() const {
+#ifdef USE_STAROS
+    int64_t blocks = config::lake_compaction_prefetch_window_blocks;
+    if (blocks <= 0 || config::starlet_star_cache_block_size_bytes <= 0) {
+        return 0;
+    }
+    // Leave headroom for the read buffers, merge and writer. Count every physical input
+    // segment, including non-overlapping segments that may be consumed one at a time.
+    const int64_t limit = config::compaction_memory_limit_per_worker;
+    if (limit > 0) {
+        blocks = std::min(blocks, limit / 8 / config::starlet_star_cache_block_size_bytes);
+    }
+    int64_t segments = 0;
+    for (const auto& rowset : _input_rowsets) {
+        segments += rowset->num_segments();
+    }
+    if (blocks <= 0 || segments <= 0) {
+        return 0;
+    }
+    // Keep at least one block ahead per segment: an input of many small segments would otherwise
+    // round its share down to zero and read every block on demand. The budget is then a target: with
+    // more segments than blocks the task requests one block per segment, above the budget and the
+    // memory cap; the remote I/O scheduler's in-flight limit and retain budget bound what it holds.
+    return static_cast<int32_t>(std::max<int64_t>(1, blocks / segments));
+#else
+    return 0;
+#endif
+}
+
 int64_t CompactionTask::stream_buffer_size(int64_t num_streams) {
     const int64_t configured = config::lake_compaction_stream_buffer_size_bytes;
     const int64_t mem_limit = config::compaction_memory_limit_per_worker;
@@ -118,26 +147,23 @@ int32_t CompactionTask::chunk_size_with_held_segments(int64_t held_segments_byte
 Status CompactionTask::execute_index_major_compaction(TxnLogPB* txn_log) {
     if (_tablet.get_schema()->keys_type() == KeysType::PRIMARY_KEYS) {
         SCOPED_RAW_TIMER(&_context->stats->pk_sst_merge_ns);
-        auto metadata = _tablet.metadata();
-        if (metadata->enable_persistent_index() &&
-            metadata->persistent_index_type() == PersistentIndexTypePB::CLOUD_NATIVE) {
-            // For parallel compaction subtasks, skip SST compaction here.
-            // SST compaction will be executed once after all subtasks complete,
-            // in TabletParallelCompactionManager::get_merged_txn_log.
-            // This avoids multiple subtasks competing to compact the same SST files.
-            if (_context->subtask_id >= 0) {
-                return Status::OK();
-            }
-            RETURN_IF_ERROR(_tablet.tablet_manager()->primary_key_mgr()->execute_index_major_compaction(
-                    metadata, txn_log, _context->is_unshare));
-            if (txn_log->has_op_compaction() && !txn_log->op_compaction().input_sstables().empty()) {
-                size_t total_input_sstable_file_size = 0;
-                for (const auto& input_sstable : txn_log->op_compaction().input_sstables()) {
-                    total_input_sstable_file_size += input_sstable.filesize();
-                }
-                _context->stats->input_file_size += total_input_sstable_file_size;
-            }
+        // For parallel compaction subtasks, skip SST compaction here.
+        // SST compaction will be executed once after all subtasks complete,
+        // in TabletParallelCompactionManager::get_merged_txn_log.
+        // This avoids multiple subtasks competing to compact the same SST files.
+        if (_context->subtask_id >= 0) {
             return Status::OK();
+        }
+        // The index sstables are read here and by the merge tasks this starts, on their own pool: as this compaction.
+        ScopedRemoteReadContext remote_read_scope(remote_read_context());
+        RETURN_IF_ERROR(_tablet.tablet_manager()->primary_key_mgr()->execute_index_major_compaction(
+                _tablet.metadata(), txn_log, _context->is_unshare));
+        if (txn_log->has_op_compaction() && !txn_log->op_compaction().input_sstables().empty()) {
+            size_t total_input_sstable_file_size = 0;
+            for (const auto& input_sstable : txn_log->op_compaction().input_sstables()) {
+                total_input_sstable_file_size += input_sstable.filesize();
+            }
+            _context->stats->input_file_size += total_input_sstable_file_size;
         }
     }
     return Status::OK();
@@ -237,17 +263,9 @@ bool CompactionTask::should_enable_pk_index_eager_build(int64_t input_bytes) {
     if (_tablet.get_schema()->keys_type() != KeysType::PRIMARY_KEYS) {
         return false;
     }
-    // Eager PK index build only works when all conditions are met:
-    // 1. whether use cloud native index
-    // 2. whether use light compaction publish
-    // 3. whether input_bytes is large enough
-    auto metadata = _tablet.metadata();
-    bool use_cloud_native_index = metadata->enable_persistent_index() &&
-                                  metadata->persistent_index_type() == PersistentIndexTypePB::CLOUD_NATIVE;
-    bool use_light_compaction_publish = config::enable_light_pk_compaction_publish &&
-                                        StorageEngine::instance()->get_persistent_index_store(_tablet.id()) != nullptr;
-    return use_cloud_native_index && use_light_compaction_publish &&
-           input_bytes >= config::pk_index_eager_build_threshold_bytes;
+    // Every shared-data primary key tablet uses the cloud-native persistent index, so eager PK index build only
+    // depends on whether the input is large enough.
+    return input_bytes >= config::pk_index_eager_build_threshold_bytes;
 }
 
 } // namespace starrocks::lake

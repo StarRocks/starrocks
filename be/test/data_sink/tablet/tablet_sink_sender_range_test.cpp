@@ -17,6 +17,7 @@
 #include <limits>
 
 #include "base/testutil/assert.h"
+#include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
 #include "column/runtime_type_traits.h"
@@ -1539,6 +1540,172 @@ TEST_F(TabletSinkSenderRangeTest, EmptyDistributedExprsSingleTablet) {
         EXPECT_EQ(10000, id);
     }
     ASSERT_EQ(1, index_id_partition_id[_index_id].size());
+}
+
+// A (CHAR(4), BIGINT) range key with the cut ("b", 632). OlapTableSink pads the CHAR slot with NULs
+// before routing, so the chunk below holds "b\0\0\0". Index A routes by per-index expressions, where
+// the CHAR slot is referenced as VARCHAR; index B routes by the partition's distribution slots.
+// NOLINTNEXTLINE
+TEST_F(TabletSinkSenderRangeTest, CompositeCharRangeRoutingWithPaddedRows) {
+    TOlapTableSchemaParam tschema;
+    tschema.db_id = _db_id;
+    tschema.table_id = _table_id;
+    tschema.version = 0;
+    TTupleDescriptor tuple_desc;
+    tuple_desc.id = 0;
+    tuple_desc.byteSize = 32;
+    tuple_desc.numNullBytes = 0;
+    tuple_desc.tableId = _table_id;
+    tschema.tuple_desc = tuple_desc;
+
+    auto make_slot = [](int id, const std::string& name, TPrimitiveType::type type, int len) {
+        TSlotDescriptor slot;
+        slot.id = id;
+        slot.parent = 0;
+        slot.colName = name;
+        slot.slotType.types.emplace_back();
+        slot.slotType.types.back().__set_type(TTypeNodeType::SCALAR);
+        slot.slotType.types.back().__set_scalar_type(TScalarType());
+        slot.slotType.types.back().scalar_type.__set_type(type);
+        if (len > 0) slot.slotType.types.back().scalar_type.__set_len(len);
+        return slot;
+    };
+    tschema.slot_descs.push_back(make_slot(0, "c1", TPrimitiveType::CHAR, 4));
+    tschema.slot_descs.push_back(make_slot(1, "c2", TPrimitiveType::BIGINT, 0));
+
+    auto make_index = [](int64_t index_id) {
+        TOlapTableIndexSchema index_schema;
+        index_schema.id = index_id;
+        index_schema.columns = {"c1", "c2"};
+        index_schema.schema_hash = 0;
+        TOlapTableColumnParam column_param;
+        const std::vector<TPrimitiveType::type> types{TPrimitiveType::CHAR, TPrimitiveType::BIGINT};
+        for (int k = 0; k < 2; ++k) {
+            TColumn tcol;
+            tcol.column_name = index_schema.columns[k];
+            tcol.column_type.type = types[k];
+            if (k == 0) tcol.column_type.__set_len(4);
+            tcol.is_key = true;
+            tcol.is_allow_null = false;
+            tcol.col_unique_id = k;
+            column_param.columns.push_back(tcol);
+            column_param.sort_key_uid.push_back(k);
+        }
+        index_schema.__set_column_param(column_param);
+        return index_schema;
+    };
+    auto make_slot_ref = [](int slot_id, TPrimitiveType::type type) {
+        TExprNode node;
+        node.node_type = TExprNodeType::SLOT_REF;
+        node.type = gen_type_desc(type);
+        node.num_children = 0;
+        TSlotRef t_slot_ref;
+        t_slot_ref.slot_id = slot_id;
+        t_slot_ref.tuple_id = 0;
+        node.__set_slot_ref(t_slot_ref);
+        node.is_nullable = false;
+        TExpr texpr;
+        texpr.nodes.emplace_back(node);
+        return texpr;
+    };
+    TOlapTableIndexSchema index_a = make_index(_index_id);
+    index_a.__set_distributed_exprs(
+            {make_slot_ref(0, TPrimitiveType::VARCHAR), make_slot_ref(1, TPrimitiveType::BIGINT)});
+    tschema.indexes.push_back(index_a);
+    tschema.indexes.push_back(make_index(_index_id + 1));
+
+    auto* state = _make_runtime_state();
+    ASSERT_OK(_schema_param->init(tschema, state));
+
+    TTuple cut;
+    {
+        TVariant c1;
+        c1.__set_type(TypeDescriptor::create_char_type(4).to_thrift());
+        c1.__set_value("b");
+        TVariant c2;
+        c2.__set_type(TYPE_BIGINT_DESC.to_thrift());
+        c2.__set_value("632");
+        cut.__set_values({c1, c2});
+    }
+    TTabletRange below;
+    below.__set_upper_bound(cut);
+    below.__set_upper_bound_included(false);
+    TTabletRange above;
+    above.__set_lower_bound(cut);
+    above.__set_lower_bound_included(true);
+
+    TOlapTablePartitionParam tpartition_param;
+    tpartition_param.db_id = _db_id;
+    tpartition_param.table_id = _table_id;
+    tpartition_param.version = 0;
+    tpartition_param.__set_distributed_columns({"c1", "c2"});
+    tpartition_param.__set_distribution_type(TOlapTableDistributionType::RANGE);
+    TOlapTablePartition tpartition;
+    tpartition.id = 1000;
+    for (int i = 0; i < 2; ++i) {
+        TOlapTableIndexTablets index_tablets;
+        index_tablets.index_id = _index_id + i;
+        const std::vector<TTabletRange> ranges{below, above};
+        for (int j = 0; j < 2; ++j) {
+            TOlapTableTablet tablet;
+            tablet.id = 10000 + i * 100 + j;
+            tablet.__set_range(ranges[j]);
+            index_tablets.tablet_ids.push_back(tablet.id);
+            index_tablets.tablets.push_back(tablet);
+        }
+        tpartition.indexes.push_back(index_tablets);
+    }
+    tpartition_param.partitions.push_back(tpartition);
+    auto* partition_param = _object_pool->add(new OlapTablePartitionParam(
+            std::shared_ptr<OlapTableSchemaParam>(_schema_param, [](auto*) {}), tpartition_param));
+    ASSERT_OK(partition_param->init(state));
+    ASSERT_OK(partition_param->prepare(state));
+    ASSERT_OK(partition_param->open(state));
+
+    PUniqueId load_id;
+    IndexIdToTabletBEMap index_id_to_tablet_be_map;
+    index_id_to_tablet_be_map[_index_id] = {};
+    index_id_to_tablet_be_map[_index_id + 1] = {};
+    std::vector<IndexChannel*> channels;
+    channels.push_back(_object_pool->add(new IndexChannel(nullptr, _index_id, nullptr)));
+    channels.push_back(_object_pool->add(new IndexChannel(nullptr, _index_id + 1, nullptr)));
+    std::unordered_map<int64_t, NodeChannel*> node_channels;
+    std::vector<ExprContext*> output_expr_ctxs;
+    TestRangeTabletSinkSender sender(load_id, 1, index_id_to_tablet_be_map, partition_param, channels, node_channels,
+                                     output_expr_ctxs, false, TWriteQuorumType::MAJORITY, 1);
+
+    // Rows ("b", 600), ("b", 632), ("b", 700): below, at and above the cut.
+    auto c1 = BinaryColumn::create();
+    auto c2 = FixedLengthColumn<int64_t>::create();
+    const std::string b_padded("b\0\0\0", 4);
+    for (int64_t v : {600, 632, 700}) {
+        c1->append_string(b_padded);
+        c2->append(v);
+    }
+    Columns cols;
+    cols.emplace_back(std::move(c1));
+    cols.emplace_back(std::move(c2));
+    Fields fields;
+    fields.emplace_back(std::make_shared<Field>(0, "c1", get_type_info(TYPE_CHAR), false));
+    fields.emplace_back(std::make_shared<Field>(1, "c2", get_type_info(TYPE_BIGINT), false));
+    auto chunk = std::make_shared<Chunk>(std::move(cols), std::make_shared<Schema>(fields));
+    chunk->set_slot_id_to_index(0, 0);
+    chunk->set_slot_id_to_index(1, 1);
+
+    std::vector<OlapTablePartition*> partitions(3, partition_param->get_partitions().begin()->second);
+    std::vector<uint16_t> validate_select_idx = {0, 1, 2};
+    std::unordered_map<int64_t, std::set<int64_t>> index_id_partition_id;
+    ASSERT_OK(
+            sender.send_chunk(_schema_param, partitions, {}, validate_select_idx, index_id_partition_id, chunk.get()));
+    partition_param->close(state);
+
+    const auto& batches = sender.sent_batches();
+    ASSERT_EQ(2, batches.size());
+    for (int i = 0; i < 2; ++i) {
+        SCOPED_TRACE("index " + std::to_string(batches[i].index_id));
+        const int64_t base = 10000 + (batches[i].index_id - _index_id) * 100;
+        EXPECT_EQ((std::vector<int64_t>{base, base + 1, base + 1}), batches[i].tablet_ids);
+    }
 }
 
 } // namespace starrocks

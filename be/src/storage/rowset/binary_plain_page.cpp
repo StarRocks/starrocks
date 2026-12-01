@@ -26,6 +26,7 @@
 
 #include "base/container/raw_container.h"
 #include "base/simd/simd.h"
+#include "base/testutil/sync_point.h"
 #include "column/append_with_mask.h"
 #include "column/binary_column.h"
 #include "column/column_helper.h"
@@ -486,9 +487,19 @@ Status BinaryPlainPageDecoder<Type>::read_by_rowids(const ordinal_t first_ordina
     SliceContainerAdaptor adaptor(slices, total);
     if (column->append_strings(adaptor)) {
         *count = total;
+        if constexpr (Type == TYPE_GEOGRAPHY || Type == TYPE_GEOMETRY) {
+            if (total != 0) {
+                TEST_SYNC_POINT_CALLBACK("BinaryPlainPageDecoder::read_by_rowids:geo", count);
+            }
+        }
         return Status::OK();
     }
     return Status::InvalidArgument("Column::append_strings() not supported");
+}
+
+template <LogicalType Type>
+bool BinaryPlainPageDecoder<Type>::supports_read_by_rowids() const {
+    return Type == TYPE_VARCHAR || Type == TYPE_GEOGRAPHY || Type == TYPE_GEOMETRY;
 }
 
 template class BinaryPlainPageDecoder<TYPE_CHAR>;
@@ -498,5 +509,7 @@ template class BinaryPlainPageDecoder<TYPE_OBJECT>;
 template class BinaryPlainPageDecoder<TYPE_PERCENTILE>;
 template class BinaryPlainPageDecoder<TYPE_JSON>;
 template class BinaryPlainPageDecoder<TYPE_VARBINARY>;
+template class BinaryPlainPageDecoder<TYPE_GEOGRAPHY>;
+template class BinaryPlainPageDecoder<TYPE_GEOMETRY>;
 
 } // namespace starrocks

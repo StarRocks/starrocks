@@ -26,9 +26,8 @@ namespace starrocks {
 struct TypeDescriptor;
 
 // Standalone physical column; not a VARBINARY SQL type or a TypeDescriptor attachment.
-// Semantic metadata is immutable; transport restores storage metadata after validation.
-// A typed materialization placeholder binds its storage metadata on the first payload copy.
-// Populated columns and concrete physical descriptors require identical storage metadata;
+// The descriptor holds only the immutable semantic type; copies and transport require it to match.
+// Rows are WKB and describe their own dimension; kernels check each row.
 // SQL assignment/coercion belongs to FE, not to these physical copy operations.
 // NULL is represented by NullableColumn. Empty bytes are only a default/null placeholder,
 // not an OGC EMPTY geometry. Payload ingestion preserves bytes without eager parsing.
@@ -53,6 +52,16 @@ public:
     void append_wkb(Slice wkb);
     // Batch ingestion from external buffers (must not alias this column).
     void append_wkb_batch(const Slice* values, size_t count);
+    // Byte-level batch appends, same as append_wkb_batch(). They let readers that hand over raw values as
+    // slices (e.g. the binary plain page decoder) fill a GeoColumn, or a NullableColumn over one, through
+    // the generic interface. The bytes are taken as WKB without parsing; this is not a SQL string-to-GEO
+    // conversion, which stays in the FE.
+    [[nodiscard]] bool append_strings(const Slice* data, size_t size) override;
+    [[nodiscard]] bool append_continuous_strings(const Slice* data, size_t size) override;
+    // Borrowed slices over the WKB bytes, one per row, same as BinaryColumn::build_slices(). For byte-level
+    // writers such as the segment column writer. NULL is tracked by an outer NullableColumn, so a NULL row
+    // returns whatever bytes are stored for it. Slices are invalidated by any mutation of this column.
+    void build_slices(Buffer<Slice>& slices) const { _data->build_slices(slices); }
     // Copies source bytes; source and this column must not alias.
     void append_wkb_column(const BinaryColumn& source);
     // Whole-column transport. WKB remains opaque.
@@ -63,6 +72,7 @@ public:
     // Inspection returns a pointer-free value without retaining execution state.
     StatusOr<GeoWkbInfo> inspect_wkb(size_t row) const;
 
+    bool is_geo() const override { return true; }
     size_t size() const override { return _data->size(); }
     size_t capacity() const override { return _data->capacity(); }
     size_t type_size() const override { return sizeof(Slice); }

@@ -853,6 +853,20 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         this.dbId = dbId;
     }
 
+    /**
+     * The database and table ids of the lock that guards this MV's partitions. A synchronous MV that MV rewrite builds
+     * over a rollup index carries the index's id and shares its base table's partitions: its base table's lock.
+     */
+    public Pair<Long, Long> getPartitionLockTarget() {
+        if (refreshScheme != null && refreshScheme.getType() == MaterializedViewRefreshType.SYNC
+                && baseTableInfos != null && baseTableInfos.size() == 1
+                && GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(getDbId(), getId()) == null) {
+            BaseTableInfo baseTable = baseTableInfos.get(0);
+            return Pair.create(baseTable.getDbId(), baseTable.getTableId());
+        }
+        return Pair.create(getDbId(), getId());
+    }
+
     public synchronized boolean isActive() {
         return active;
     }
@@ -911,6 +925,28 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         resetMetadataCache();
         // evict mv rewrite cache when it is inactive
         CachingMvPlanContextBuilder.getInstance().evictMaterializedViewCache(this);
+    }
+
+    /**
+     * Marks this mv inactive only if it is still active at the status epoch {@code seen} was read at, i.e. no
+     * active/inactive transition happened since. A check that observed the mv's metadata at {@code seen} may then
+     * act on it without bumping the status epoch of an mv that is already inactive -- which would fail a concurrent
+     * ALTER MATERIALIZED VIEW ... ACTIVE that pre-resolved against that epoch -- and without inactivating an mv
+     * that has been re-activated meanwhile.
+     *
+     * <p>{@code seen.active()} need not be checked: every activation ({@link #setActive}) bumps the status epoch, so
+     * an mv that was inactive at {@code seen} and still has its epoch is still inactive, and {@code !active} skips it.
+     * {@code active} itself must be checked, since not every write of it bumps the epoch.
+     *
+     * @return whether this call marked the mv inactive
+     */
+    public synchronized boolean setInactiveAndReasonIfUnchanged(StatusSnapshot seen, String reason) {
+        if (!active || statusEpoch != seen.epoch()) {
+            LOG.info("skip setting {} to inactive because of {}: status changed or already inactive", name, reason);
+            return false;
+        }
+        setInactiveAndReason(reason);
+        return true;
     }
 
     /**
@@ -1414,14 +1450,20 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
                 .stream().map(BasePartitionInfo::fromExternalTable).collect(Collectors.toList());
     }
 
+    public Set<String> getUpdatedPartitionNamesOfExternalTable(Table baseTable, boolean isQueryRewrite) {
+        return getUpdatedPartitionNamesOfExternalTable(baseTable, isQueryRewrite, null);
+    }
+
     /**
      * Get the updated partition names of the external base table of the materialized view.
      *
      * @param baseTable:      the external base table of the materialized view to check the updated partition names
      * @param isQueryRewrite: whether it's for query rewrite or not
+     * @param pinnedVersionRange: the frozen snapshot to compare against, null to compare against the live table
      * @return: the updated partition names of the external base table
      */
-    public Set<String> getUpdatedPartitionNamesOfExternalTable(Table baseTable, boolean isQueryRewrite) {
+    public Set<String> getUpdatedPartitionNamesOfExternalTable(Table baseTable, boolean isQueryRewrite,
+                                                               TvrVersionRange pinnedVersionRange) {
         Set<String> result = Sets.newHashSet();
         // NOTE: For query dump replay, ignore updated partition infos only to check mv can rewrite query or not.
         // Ignore partitions when mv 's last refreshed time period is less than `maxMVRewriteStaleness`
@@ -1429,7 +1471,7 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
             return result;
         }
 
-        ConnectorPartitionTraits traits = ConnectorPartitionTraits.build(this, baseTable);
+        ConnectorPartitionTraits traits = ConnectorPartitionTraits.build(this, baseTable, pinnedVersionRange);
         traits.setQueryMVRewrite(isQueryRewrite);
         return traits.getUpdatedPartitionNames(
                 this.getBaseTableInfos(),
@@ -2387,7 +2429,12 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         // ALTER ... ACTIVE re-analyzes this DDL, and the analyzer requires one listed column per
         // query output field, then re-appends storage-filled ones (AUTO_INCREMENT __ROW_ID__ on
         // non-aggregate IVM) itself — listing those here breaks the round trip.
+        // The simple form, shown to users, leaves an incremental mv's hidden columns for the analyzer to regenerate.
+        boolean omitHiddenColumns = simple && getCurrentRefreshMode().isIncrementalOrAuto();
         for (Column column : queryProducedColumns()) {
+            if (omitHiddenColumns && column.isHidden()) {
+                continue;
+            }
             StringBuilder colSb = new StringBuilder();
             // Since mv supports complex expressions as the output column, add `` to support to replay it.
             colSb.append("`" + column.getName() + "`");
@@ -2441,13 +2488,12 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
         if (refreshScheme == null) {
             sb.append("\nREFRESH ").append("UNKNOWN");
         } else {
-            // Prefer the SCHEDULE keyword for scheduled refresh (ASYNC + EVERY). ASYNC is kept
-            // as the legacy synonym in the parser; for bare ASYNC (no EVERY) we still emit
-            // ASYNC because bare SCHEDULE is not a valid form.
+            // Must stay parseable by the current grammar: AlterJobMgr.recreateMVQuery renders the MV
+            // back to DDL and re-parses it when activating, driven by the MVActiveChecker daemon.
             String typeName = refreshScheme.getType().name();
-            if (refreshScheme.getType() == MaterializedViewRefreshType.ASYNC
-                    && refreshScheme.getAsyncRefreshContext().getTimeUnit() != null) {
-                typeName = "SCHEDULE";
+            if (refreshScheme.getType() == MaterializedViewRefreshType.ASYNC) {
+                typeName = refreshScheme.getAsyncRefreshContext().getTimeUnit() != null
+                        ? "SCHEDULE" : "ON_CHANGE";
             }
             if (refreshScheme.getMoment().equals(RefreshMoment.DEFERRED)) {
                 sb.append(String.format("\nREFRESH %s %s", refreshScheme.getMoment(), typeName));
@@ -2529,6 +2575,15 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
             sb.append(StatsConstants.TABLE_PROPERTY_SEPARATOR)
                     .append(PropertyAnalyzer.PROPERTIES_ZSTD_COMPRESSION_COLUMNS)
                     .append("\" = \"").append(zstdCompressionColumns).append("\"");
+        }
+
+        // file_bundling, whichever way it is set. A shared-data MV created before the property applied to materialized
+        // views has no entry for it and reads as false; left out, it would fall back to Config.enable_file_bundling
+        // when this DDL is replayed, and the new MV would use another publish path and metadata format.
+        if (isCloudNativeMaterializedView()
+                && properties.keySet().stream().noneMatch(PropertyAnalyzer.PROPERTIES_FILE_BUNDLING::equalsIgnoreCase)) {
+            sb.append(StatsConstants.TABLE_PROPERTY_SEPARATOR).append(PropertyAnalyzer.PROPERTIES_FILE_BUNDLING)
+                    .append("\" = \"").append(isFileBundling()).append("\"");
         }
 
         // colocate_with

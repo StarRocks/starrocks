@@ -841,7 +841,7 @@ public class ScalarApply2AnalyticRule extends TransformationRule {
 
         @Override
         public ScalarOperator visitInPredicate(InPredicateOperator predicate, Void context) {
-            return new InPredicateOperator(predicate.isNotIn(), cloneChildren(predicate));
+            return predicate.withArguments(predicate.isNotIn(), cloneChildren(predicate));
         }
 
         @Override

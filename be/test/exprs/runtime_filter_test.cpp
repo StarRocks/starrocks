@@ -24,6 +24,7 @@
 #include "column/column_helper.h"
 #include "exec/runtime_filter_compat/runtime_filter_merger.h"
 #include "exec/runtime_filter_compat/runtime_filter_serde.h"
+#include "runtime/runtime_filter_factory.h"
 #include "testutil/column_test_helper.h"
 #include "types/logical_type.h"
 
@@ -386,6 +387,55 @@ TEST_F(RuntimeMembershipFilterTest, TestJoinRuntimeFilter) {
     rf->evaluate(null_literal.get(), &ctx);
     for (auto v : selection) {
         ASSERT_EQ(1, v);
+    }
+}
+
+TEST_F(RuntimeMembershipFilterTest, TestGlobalBloomFilterOnConstantColumnUsesThePartitionOfEachRow) {
+    // A global runtime filter of a shuffle join has one bloom filter per partition. The probe value 7 went to
+    // partition 1 only. A constant probe column has the same value in every row, but the partition of each row
+    // comes from all the partition-by expressions and differs from row to row (RB-1193).
+    TRuntimeBloomFilter<TYPE_INT> partition0;
+    TRuntimeBloomFilter<TYPE_INT> partition1;
+    partition0.init(10);
+    partition1.init(10);
+    partition0.insert(1000);
+    partition1.insert(7);
+    TRuntimeBloomFilter<TYPE_INT> grf;
+    grf.concat(&partition0);
+    grf.concat(&partition1);
+    ASSERT_EQ(2, grf.num_hash_partitions());
+
+    const size_t num_rows = 4;
+    auto column = ColumnHelper::create_const_column<TYPE_INT>(7, num_rows);
+    RuntimeFilter::RunningContext ctx;
+    ctx.use_merged_selection = false;
+    ctx.selection.assign(num_rows, 1);
+    // row 0 and 2 belong to partition 0, row 1 and 3 to partition 1
+    ctx.hash_values = {0, 1, 0, 1};
+    grf.evaluate(column.get(), &ctx);
+    // the rows of partition 1 must be kept: their filter has 7
+    EXPECT_EQ(1, ctx.selection[1]);
+    EXPECT_EQ(1, ctx.selection[3]);
+    // and every row gets the same verdict as in a non-constant column with the same values
+    auto plain_column = ColumnHelper::create_column(TYPE_INT_DESC, false);
+    for (size_t i = 0; i < num_rows; ++i) {
+        plain_column->append_datum(Datum(int32_t(7)));
+    }
+    RuntimeFilter::RunningContext plain_ctx;
+    plain_ctx.use_merged_selection = false;
+    plain_ctx.selection.assign(num_rows, 1);
+    plain_ctx.hash_values = {0, 1, 0, 1};
+    grf.evaluate(plain_column.get(), &plain_ctx);
+    for (size_t i = 0; i < num_rows; ++i) {
+        EXPECT_EQ(plain_ctx.selection[i], ctx.selection[i]) << "row " << i;
+    }
+
+    // the rows of a constant NULL column all take the filter's NULL verdict
+    auto null_column = ColumnHelper::create_const_null_column(num_rows);
+    ctx.selection.assign(num_rows, 1);
+    grf.evaluate(null_column.get(), &ctx);
+    for (size_t i = 0; i < num_rows; ++i) {
+        EXPECT_EQ(0, ctx.selection[i]);
     }
 }
 
@@ -1465,6 +1515,41 @@ TEST_F(RuntimeFilterTest, TestMergerMaxSizeNonPositiveMeansNoLimit) {
 
     params.__set_runtime_filter_max_size(64L * 1024 * 1024);
     EXPECT_EQ(64UL * 1024 * 1024, RuntimeFilterMerger::resolve_max_size(params));
+}
+
+TEST_F(RuntimeMembershipFilterTest, TestBitsetSizeDoesNotWrap) {
+    EXPECT_EQ(1, Bitset<TYPE_BIGINT>::num_bytes_for_span(0));
+    EXPECT_EQ(1, Bitset<TYPE_BIGINT>::num_bytes_for_span(7));
+    EXPECT_EQ(2, Bitset<TYPE_BIGINT>::num_bytes_for_span(8));
+    EXPECT_EQ(size_t{1} << 61, Bitset<TYPE_BIGINT>::num_bytes_for_span(std::numeric_limits<size_t>::max()));
+}
+
+// A BIGINT key whose max - min is in [2^64 - 8, 2^64 - 2] used to size the bitset as 0 bytes, so the
+// filter was always preferred over the bloom filter and the first insert wrote through a null pointer.
+TEST_F(RuntimeMembershipFilterTest, TestNoBitsetFilterForNearFullBigintRange) {
+    constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+    ObjectPool pool;
+    for (int64_t lo_offset : {0, 1, 2, 7, 8}) {
+        Columns columns{ColumnTestHelper::build_column<int64_t>({kMin + lo_offset, kMax})};
+        EXPECT_EQ(nullptr, RuntimeFilterFactory::try_create_bitset_filter(&pool, TYPE_BIGINT, columns, 0, 2))
+                << "lo_offset=" << lo_offset;
+    }
+
+    Columns columns{ColumnTestHelper::build_column<int64_t>({kMax - 20, kMax - 3, kMax})};
+    auto* rf = RuntimeFilterFactory::try_create_bitset_filter(&pool, TYPE_BIGINT, columns, 0, 3);
+    ASSERT_NE(nullptr, rf);
+    auto* bitset_rf = down_cast<ComposedRuntimeBitsetFilter<TYPE_BIGINT>*>(rf);
+    bitset_rf->membership_filter().init(3);
+    EXPECT_EQ(3, bitset_rf->membership_filter().bitset().size());
+    for (int64_t v : {kMax - 20, kMax - 3, kMax}) {
+        bitset_rf->insert(v);
+    }
+    const auto probe = ColumnTestHelper::build_column<int64_t>({kMax - 20, kMax - 19, kMax});
+    RuntimeFilter::RunningContext ctx;
+    ctx.use_merged_selection = false;
+    bitset_rf->evaluate(probe.get(), &ctx);
+    _check_equal(ctx.selection, {1, 0, 1});
 }
 
 INSTANTIATE_TEST_SUITE_P(RuntimeFilterTest, RuntimeFilterTestFixture, ::testing::Values(RF_VERSION_V2, RF_VERSION_V3));

@@ -67,6 +67,7 @@ class ZstdDDict;
 class ColumnPredicate;
 class Column;
 class ZoneMapDetail;
+struct GeoTypeDescriptor;
 
 class BloomFilter;
 class BitmapIndexIterator;
@@ -157,8 +158,42 @@ public:
 
     ZoneMapPB* segment_zone_map() const { return _segment_zone_map.get(); }
 
+    // Where the root pages of this column's indexes are, copied from the footer when the reader is created. Unlike
+    // the index metas, which loading an index releases, these stay valid for the reader's lifetime, so a reader may
+    // look at them while another thread loads the index. A root that is not the sole data page of its index sits
+    // right after that index's other pages. A size of 0 means the column has no such index.
+    struct IndexRootPages {
+        PagePointer ordinal;
+        bool ordinal_root_is_data = true;
+        PagePointer zone_map;
+        bool zone_map_root_is_data = true;
+        PagePointer bloom_filter;
+        bool bloom_filter_root_is_data = true;
+        // The bitmap index loads the root of its dictionary's value index, of its dictionary's ordinal index when it
+        // has one, and of its bitmaps' ordinal index. The dictionary and the bitmaps are IndexedColumns, whose index
+        // has a single level: each root is the only index page of its index, or the only data page of its column.
+        // The load does not read a root that is a data page: the lookups do.
+        PagePointer bitmap_dict_value;
+        bool bitmap_dict_value_root_is_data = true;
+        PagePointer bitmap_dict_ordinal;
+        bool bitmap_dict_ordinal_root_is_data = true;
+        PagePointer bitmap_ordinal;
+        bool bitmap_ordinal_root_is_data = true;
+    };
+    const IndexRootPages& index_root_pages() const { return _index_root_pages; }
+    // Sets the bitmap index roots of |roots| from |meta|, which may also come from an IDG .idx file. The page
+    // pointers are relative to the file that holds the index.
+    static void set_bitmap_index_root_pages(const BitmapIndexPB& meta, IndexRootPages* roots);
+
+    // Observe only successfully published index loads. These readers are immutable after load;
+    // do not inspect the index metas, which the loading thread may already have released.
+    bool has_loaded_ordinal_index() const;
+    bool has_loaded_zone_map_index() const;
+    bool has_loaded_bitmap_index() const;
+
     PagePointer get_dict_page_pointer() const { return _dict_page_pointer; }
     LogicalType column_type() const { return _column_type; }
+    const GeoTypeDescriptor* geo_descriptor() const { return _geo_descriptor.get(); }
     int32_t column_length() const { return _column_length; }
     bool has_all_dict_encoded() const { return _flags & kHasAllDictEncodedMask; }
     bool all_dict_encoded() const { return _flags & kAllDictEncodedMask; }
@@ -264,7 +299,8 @@ private:
     // passed through RandomAccessFileOptions so that the .idx file is
     // read as cleartext rather than ciphertext.
     Status _new_idg_backed_bitmap_index_iterator(const IndexReadOptions& opts, const std::string& idx_filename,
-                                                 const std::string& encryption_meta, BitmapIndexIterator** iterator);
+                                                 const std::string& encryption_meta, int64_t file_size,
+                                                 BitmapIndexIterator** iterator);
 
     // Determines the logical type to use when parsing zone map values for predicate filtering,
     // handling type mismatches between column and predicate types after fast schema evolution
@@ -295,9 +331,11 @@ private:
     // the meta in ColumnReader takes up a lot of memory,
     // and now the content that is not needed in Meta is not saved to ColumnReader
     LogicalType _column_type = TYPE_UNKNOWN;
+    std::unique_ptr<GeoTypeDescriptor> _geo_descriptor;
     [[maybe_unused]] LogicalType _column_child_type = TYPE_UNKNOWN;
     int32_t _column_length = 0; // Original column length from segment footer
     PagePointer _dict_page_pointer;
+    IndexRootPages _index_root_pages;
     // Read side of the per-column ZSTD compression dictionary. Copied from
     // ColumnMetaPB.zstd_compression_dict_page in _init (size 0 when the column has none).
     // The DDict is built once per (segment, column) and then referenced on every

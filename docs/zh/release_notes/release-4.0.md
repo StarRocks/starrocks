@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
-description: "StarRocks 4.0 版本说明：DECIMAL256 类型、存算分离集群的 File Bundling、多表写写事务、Iceberg Compaction 及隐藏..."
+description: "StarRocks 4.0 版本发布说明：DECIMAL256 类型、文件捆绑、多表写入事务、Iceberg 压缩、隐藏分区。"
+products: [oss]
 ---
 
 # StarRocks 4.0 版本
