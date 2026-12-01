@@ -4337,9 +4337,9 @@ TEST_F(LakeTabletReaderSpit, test_index_warm_includes_idg_index_roots) {
                idx_ranges.front().first + static_cast<int64_t>(idx_ranges.front().second) == entry.file_size();
     };
 
-    // c1 = 8 is the row with key 4.
+    // c1 = 16 matches only the row with key 8.
     _tablet_mgr->metacache()->prune();
-    auto eq = [] { return new_column_eq_predicate(get_type_info(TYPE_INT), 1, "8"); };
+    auto eq = [] { return new_column_eq_predicate(get_type_info(TYPE_INT), 1, "16"); };
     auto stats = read(eq(), 1);
     EXPECT_TRUE(covers_tail());
     EXPECT_TRUE(covered(roots.bitmap_dict_value));
@@ -4358,7 +4358,7 @@ TEST_F(LakeTabletReaderSpit, test_index_warm_includes_idg_index_roots) {
 
     // A predicate that can use neither index: the scan does not open the .idx file, so it is not warmed.
     _tablet_mgr->metacache()->prune();
-    read(new_column_ne_predicate(get_type_info(TYPE_INT), 1, "8"), 21);
+    read(new_column_ne_predicate(get_type_info(TYPE_INT), 1, "16"), _tablet_metadata->rowsets(0).num_rows() - 1);
     EXPECT_TRUE(idx_ranges.empty());
 
     // Bitmap index and bloom filter filtering off: neither is warmed.
