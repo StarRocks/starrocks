@@ -152,6 +152,7 @@ import com.starrocks.qe.recursivecte.RecursiveCTEAstCheck;
 import com.starrocks.qe.recursivecte.RecursiveCTEExecutor;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.qe.scheduler.FeExecuteCoordinator;
+import com.starrocks.qe.scheduler.PlanSizeLimit;
 import com.starrocks.qe.scheduler.dag.ExecutionFragment;
 import com.starrocks.qe.scheduler.dag.FragmentInstance;
 import com.starrocks.qe.scheduler.dag.JobSpec;
@@ -1397,6 +1398,9 @@ public class StmtExecutor {
                 context.getState().setErrType(QueryState.ErrType.IGNORE_ERR);
             } else if (e instanceof SqlBlacklistedException) {
                 context.getState().setErrType(QueryState.ErrType.BLACKLISTED);
+            } else if (e instanceof PlanSizeLimit.ExceededException) {
+                // Raised after planning but caused by the query itself, not by the cluster.
+                context.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
             } else if (e instanceof TimeoutException) {
                 context.getState().setErrType(QueryState.ErrType.EXEC_TIME_OUT);
             } else if (e instanceof NoAliveBackendException) {

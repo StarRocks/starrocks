@@ -82,6 +82,7 @@ import com.starrocks.proto.PPlanFragmentCancelReason;
 import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.qe.scheduler.Deployer;
+import com.starrocks.qe.scheduler.PlanSizeLimit;
 import com.starrocks.qe.scheduler.QueryRuntimeProfile;
 import com.starrocks.qe.scheduler.dag.AllAtOnceExecutionSchedule;
 import com.starrocks.qe.scheduler.dag.ExecutionDAG;
@@ -557,6 +558,10 @@ public class DefaultCoordinator extends Coordinator {
     // be for a query like 'SELECT 1').
     // A call to Exec() must precede all other member function calls.
     public void prepareExec() throws StarRocksException {
+        // Before any scan range is listed or fragment serialized: both grow with the plan size.
+        PlanSizeLimit.checkFragmentNum(connectContext, jobSpec.getQueryId(),
+                jobSpec.getFragments().size() + jobSpec.getPreExecutedFragments().size());
+
         if (LOG.isDebugEnabled()) {
             if (!jobSpec.getScanNodes().isEmpty()) {
                 LOG.debug("debug: in Coordinator::exec. query id: {}, planNode: {}",

@@ -1461,6 +1461,13 @@ MySQL JDBC バージョン 8.0.16 以降との互換性のために使用され�
 * **デフォルト**: 0
 * **データ型**: Int
 
+### plan_fragment_num_limit
+
+* **説明**: クエリの実行計画に含まれるフラグメントの最大数です。クエリの計画後、スキャンレンジの列挙とフラグメントのデプロイの前にチェックされ、上限を超えるとクエリはエラーを返します。非常に大きな実行計画（通常、何度も参照され、参照ごとにインライン展開されるビューによって生成されます）は、デプロイ中に FE のメモリを使い果たす可能性があります。`0` に設定すると制限はありません。
+* **スコープ**: Session
+* **デフォルト**: `2000`
+* **データ型**: Int
+
 ### plan_mode
 
 * **説明**: Iceberg Catalog のメタデータ取得戦略。詳細は [Iceberg Catalog metadata retrieval strategy](../data_source/catalog/iceberg/iceberg.md#appendix-periodic-metadata-refresh-strategy) を参照してください。有効な値:

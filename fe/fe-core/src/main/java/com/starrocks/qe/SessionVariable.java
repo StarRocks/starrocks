@@ -1183,6 +1183,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String SCAN_LAKE_PARTITION_NUM_LIMIT = "scan_lake_partition_num_limit";
 
+    public static final String PLAN_FRAGMENT_NUM_LIMIT = "plan_fragment_num_limit";
+
     public static final String ENABLE_CROSS_JOIN = "enable_cross_join";
 
     public static final String ENABLE_NESTED_LOOP_JOIN = "enable_nested_loop_join";
@@ -3464,6 +3466,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // For the maximum number of partitions allowed to be scanned in a single lake table, 0 means no limit.
     @VarAttr(name = SCAN_LAKE_PARTITION_NUM_LIMIT, alias = SCAN_HIVE_PARTITION_NUM_LIMIT)
     private int scanLakePartitionNumLimit = 0;
+
+    // The maximum number of plan fragments of a query, checked before its scan ranges are listed and
+    // its fragments are deployed. A plan this large (typically a view inlined many times) holds the FE
+    // heap with its deploy requests, which carry the descriptor table once per fragment instance.
+    // 0 means no limit.
+    @VarAttr(name = PLAN_FRAGMENT_NUM_LIMIT)
+    private int planFragmentNumLimit = 2000;
 
     @VarAttr(name = ENABLE_CROSS_JOIN)
     private boolean enableCrossJoin = true;
@@ -6496,6 +6505,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setScanLakePartitionNumLimit(int scanLakePartitionNumLimit) {
         this.scanLakePartitionNumLimit = scanLakePartitionNumLimit;
+    }
+
+    public int getPlanFragmentNumLimit() {
+        return planFragmentNumLimit;
+    }
+
+    public void setPlanFragmentNumLimit(int planFragmentNumLimit) {
+        this.planFragmentNumLimit = planFragmentNumLimit;
     }
 
     public boolean isEnableCrossJoin() {
