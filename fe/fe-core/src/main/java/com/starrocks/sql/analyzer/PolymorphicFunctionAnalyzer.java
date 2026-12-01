@@ -367,7 +367,7 @@ public class PolymorphicFunctionAnalyzer {
     static void checkMapKeyType(Type type, NodePosition pos) {
         if (type.isMapType()) {
             MapType map = (MapType) type;
-            if (map.getKeyType().isGeoType() || map.getKeyType().hasNestedGeoType()) {
+            if (containsUnsupportedMapKeyType(map.getKeyType())) {
                 throw new SemanticException("Map key doesn't support type: " + map.getKeyType(), pos);
             }
             checkMapKeyType(map.getValueType(), pos);
@@ -378,6 +378,26 @@ public class PolymorphicFunctionAnalyzer {
                 checkMapKeyType(field.getType(), pos);
             }
         }
+    }
+
+    // MAP keys are hashed and compared for lookups and duplicate-key removal, so every part of a key needs a real
+    // equality. GEO has none. BITMAP, HLL and PERCENTILE columns have no comparison on the BE either: every pair
+    // of values compares equal, so such a key would make lookups and deduplication silently return wrong results.
+    private static boolean containsUnsupportedMapKeyType(Type type) {
+        if (type.isGeoType() || type.isOnlyMetricType()) {
+            return true;
+        }
+        if (type.isArrayType()) {
+            return containsUnsupportedMapKeyType(((ArrayType) type).getItemType());
+        }
+        if (type.isMapType()) {
+            MapType map = (MapType) type;
+            return containsUnsupportedMapKeyType(map.getKeyType()) || containsUnsupportedMapKeyType(map.getValueType());
+        }
+        if (type.isStructType()) {
+            return ((StructType) type).getFields().stream().anyMatch(f -> containsUnsupportedMapKeyType(f.getType()));
+        }
+        return false;
     }
 
     private static Function resolvePolymorphicArrayFunction(Function fn, Type[] inputArgTypes) {
