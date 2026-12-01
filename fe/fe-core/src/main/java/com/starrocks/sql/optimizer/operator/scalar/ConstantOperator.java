@@ -611,18 +611,10 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
                     res = ConstantOperator.createDatetime(dateTime, desc);
                 } else {
                     String dateStr = StringUtils.strip(childString, "\r\n\t ");
-<<<<<<< HEAD
-=======
-                    if (type.isNumericType() && !isNumericDateLiteral(dateStr)) {
-                        // The BE casts numbers with its numeric date rules, not the string parser
-                        // (e.g. 11111 -> 2001-11-11); fold only YYYYMMDD and YYYYMMDDHHMMSS, where both agree.
-                        return Optional.empty();
-                    }
                     if (type.isStringType() && DateUtils.isDateWithBadTimeSeparatorLikeBE(childString)) {
                         // The BE casts it to NULL; the zone-aware parsers below would accept e.g. a lowercase 't'.
                         return Optional.empty();
                     }
->>>>>>> e84a886 ([BugFix] Cast a date followed by a stray character to NULL instead of dropping the time (#85072))
                     LocalDateTime dateTime = DateUtils.parseStrictDateTime(dateStr);
                     if (DateType.DATE.equals(desc)) {
                         dateTime = dateTime.truncatedTo(ChronoUnit.DAYS);
