@@ -244,28 +244,11 @@ Status PipelineDriver::prepare(RuntimeState* runtime_state) {
     _output_full_timer_sw = runtime_state->obj_pool()->add(new MonotonicStopWatch());
     _pending_finish_timer_sw = runtime_state->obj_pool()->add(new MonotonicStopWatch());
 
-    return Status::OK();
-}
-
-<<<<<<< HEAD:be/src/exec/pipeline/pipeline_driver.cpp
-=======
-Status PipelineDriver::prepare_local_state(RuntimeState* runtime_state) {
-    prepare_profile();
-    for (auto& op : _operators) {
-        int64_t time_spent = 0;
-        {
-            SCOPED_RAW_TIMER(&time_spent);
-            RETURN_IF_ERROR(op->prepare_local_state(runtime_state));
-        }
-        op->set_local_prepare_time(time_spent);
-    }
-
-    _local_prepare_is_done.store(true, std::memory_order_release);
+    _prepare_is_done.store(true, std::memory_order_release);
 
     return Status::OK();
 }
 
->>>>>>> 6e947cd ([BugFix] Publish pipeline drivers after prepare to fix profile report SIGSEGV (#84680)):be/src/exec/runtime/pipeline_driver.cpp
 void PipelineDriver::update_peak_driver_queue_size_counter(size_t new_value) {
     if (_peak_driver_queue_size_counter != nullptr) {
         _peak_driver_queue_size_counter->set(new_value);
@@ -557,7 +540,7 @@ void PipelineDriver::report_exec_state_if_necessary() {
 }
 
 void PipelineDriver::runtime_report_action() {
-    if (is_finished() || !local_prepare_is_done()) {
+    if (is_finished() || !prepare_is_done()) {
         return;
     }
 

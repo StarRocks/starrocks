@@ -18,7 +18,6 @@
 #include <thrift/protocol/TDebugProtocol.h>
 
 #include <memory>
-<<<<<<< HEAD
 
 #include "agent/master_info.h"
 #include "common/config.h"
@@ -30,110 +29,6 @@
 #include "util/thrift_rpc_helper.h"
 
 namespace starrocks::pipeline {
-=======
-#include <sstream>
-#include <unordered_set>
-#include <utility>
-#include <vector>
-
-#include "base/failpoint/fail_point.h"
-#include "base/network/network_util.h"
-#include "base/utility/defer_op.h"
-#include "common/config_exec_flow_fwd.h"
-#include "common/config_network_fwd.h"
-#include "common/config_rpc_client_fwd.h"
-#include "common/object_pool.h"
-#include "common/runtime_profile.h"
-#include "common/system/backend_options.h"
-#include "common/system/master_info.h"
-#include "common/util/thrift_client_cache.h"
-#include "exec/pipeline/fragment_context.h"
-#include "exec/pipeline/query_context.h"
-#include "exec/runtime/pipeline.h"
-#include "exec/runtime_compat/runtime_state_helper.h"
-#include "exec_primitive/pipeline/primitives/pipeline_metrics.h"
-#include "gen_cpp/FrontendService.h"
-#include "platform/thrift_rpc_helper.h"
-#include "runtime/current_thread.h"
-#include "runtime/kafka_scan_range_report.h"
-#include "runtime/mem_tracker.h"
-#include "runtime/runtime_env.h"
-
-namespace starrocks::pipeline {
-
-DEFINE_FAIL_POINT(report_exec_state_failed_status);
-
-namespace {
-
-RuntimeProfile* build_merged_instance_profile(QueryRuntimeState* query_runtime_state, FragmentContext* fragment_ctx,
-                                              ObjectPool* obj_pool, bool done) {
-    auto* instance_profile = fragment_ctx->runtime_state()->runtime_profile();
-
-    if (query_runtime_state->profile_level() >= TPipelineProfileLevel::type::DETAIL) {
-        return instance_profile;
-    }
-
-    std::unordered_set<const RuntimeProfile*> unprepared_pipeline_profiles;
-    if (!done) {
-        fragment_ctx->iterate_pipeline([&unprepared_pipeline_profiles](Pipeline* pipeline) {
-            if (!pipeline->is_drivers_prepared()) {
-                unprepared_pipeline_profiles.insert(pipeline->runtime_profile());
-            }
-        });
-    }
-
-    RuntimeProfile* new_instance_profile = nullptr;
-    int64_t process_raw_timer = 0;
-    DeferOp defer([&new_instance_profile, &process_raw_timer]() {
-        if (new_instance_profile != nullptr) {
-            auto* process_timer = ADD_TIMER(new_instance_profile, "BackendProfileMergeTime");
-            COUNTER_SET(process_timer, process_raw_timer);
-        }
-    });
-
-    SCOPED_RAW_TIMER(&process_raw_timer);
-    std::vector<RuntimeProfile*> pipeline_profiles;
-    instance_profile->get_children(&pipeline_profiles);
-
-    std::vector<RuntimeProfile*> merged_driver_profiles;
-    for (auto* pipeline_profile : pipeline_profiles) {
-        if (!unprepared_pipeline_profiles.empty() && unprepared_pipeline_profiles.contains(pipeline_profile)) {
-            continue;
-        }
-        std::vector<RuntimeProfile*> driver_profiles;
-        pipeline_profile->get_children(&driver_profiles);
-
-        if (driver_profiles.empty()) {
-            continue;
-        }
-
-        auto* merged_driver_profile = RuntimeProfile::merge_isomorphic_profiles(obj_pool, driver_profiles);
-
-        // use the name of pipeline' profile as pipeline driver's
-        merged_driver_profile->set_name(pipeline_profile->name());
-
-        // add all the info string and counters of the pipeline's profile
-        // to the pipeline driver's profile
-        merged_driver_profile->copy_all_info_strings_from(pipeline_profile);
-        merged_driver_profile->copy_all_counters_from(pipeline_profile);
-
-        merged_driver_profiles.push_back(merged_driver_profile);
-    }
-
-    new_instance_profile = obj_pool->add(new RuntimeProfile(instance_profile->name()));
-    new_instance_profile->copy_all_info_strings_from(instance_profile);
-    new_instance_profile->copy_all_counters_from(instance_profile);
-    for (auto* merged_driver_profile : merged_driver_profiles) {
-        merged_driver_profile->reset_parent();
-        new_instance_profile->add_child(merged_driver_profile, true, nullptr);
-    }
-
-    return new_instance_profile;
-}
-
-} // namespace
-
->>>>>>> 6e947cd ([BugFix] Publish pipeline drivers after prepare to fix profile report SIGSEGV (#84680))
 std::string to_load_error_http_path(const std::string& file_name) {
     if (file_name.empty()) {
         return "";
@@ -273,20 +168,9 @@ Status ExecStateReporter::report_exec_status(const TReportExecStatusParams& para
     return rpc_status;
 }
 
-<<<<<<< HEAD
 TMVMaintenanceTasks ExecStateReporter::create_report_epoch_params(const QueryContext* query_ctx,
                                                                   const std::vector<FragmentContext*>& fragment_ctxs) {
     TMVMaintenanceTasks params;
-=======
-void ExecStateReporter::report_exec_state(QueryContext* query_ctx, FragmentContext* fragment_ctx, const Status& status,
-                                          bool done) {
-    auto* profile = fragment_ctx->runtime_state()->runtime_profile();
-    auto* query_runtime_state = fragment_ctx->runtime_state()->query_runtime_state();
-    DCHECK(query_runtime_state != nullptr);
-    ObjectPool obj_pool;
-    if (query_runtime_state->enable_profile()) {
-        profile = build_merged_instance_profile(query_runtime_state, fragment_ctx, &obj_pool, done);
->>>>>>> 6e947cd ([BugFix] Publish pipeline drivers after prepare to fix profile report SIGSEGV (#84680))
 
     DCHECK(query_ctx);
     auto* stream_epoch_manager = query_ctx->stream_epoch_manager();

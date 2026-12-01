@@ -175,6 +175,9 @@ void FragmentContext::report_exec_state_if_necessary() {
     }
     if (_last_report_exec_state_ns.compare_exchange_strong(last_report_ns, normalized_report_ns)) {
         iterate_pipeline([](const Pipeline* pipeline) {
+            if (!pipeline->is_drivers_prepared()) {
+                return;
+            }
             for (const auto& driver : pipeline->drivers()) {
                 driver->runtime_report_action();
             }
@@ -446,6 +449,11 @@ Status FragmentContext::prepare_active_drivers() {
     for (auto& group : _execution_groups) {
         RETURN_IF_ERROR(group->prepare_drivers(_runtime_state.get()));
     }
+    iterate_pipeline([](Pipeline* pipeline) {
+        if (!pipeline->drivers().empty() && pipeline->source_operator_factory()->is_adaptive_group_initial_active()) {
+            pipeline->set_drivers_prepared(true);
+        }
+    });
     RETURN_IF_ERROR(submit_all_timer());
     return Status::OK();
 }
