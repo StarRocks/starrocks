@@ -1114,7 +1114,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Int
 - 单位：Bytes
 - 是否动态：是
-- 描述：列模式部分更新的分区过程在刷写到 spill 文件之前最多缓冲的行的大小。刷写时还会同时持有缓冲区的序列化副本，因此内存峰值最多约为该值的两倍，再加上正在读取的更新文件的路由信息（每行 12 字节）。参见 `lake_pk_column_mode_spill_min_source_segments`。
+- 描述：列模式部分更新的分区过程在刷写到 spill 文件之前最多缓冲的行的大小。小于 1 MB 的值按 1 MB 处理，大于 1 GB 的值按 1 GB 处理。缓冲的行一旦超过该值就会刷写，即使一个从更新文件读出的批次还没有处理完，因此最多超出一行的大小加上缓冲区的空闲容量。刷写时还会同时持有缓冲区的序列化副本，因此内存峰值最多约为该值的两倍，再加上正在从更新文件读取的一批行，以及该更新文件的路由信息（每行 12 字节）。参见 `lake_pk_column_mode_spill_min_source_segments`。
 - 引入版本：-
 
 ### enable_load_spill_parallel_merge

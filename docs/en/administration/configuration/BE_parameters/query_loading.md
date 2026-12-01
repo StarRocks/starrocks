@@ -1118,7 +1118,7 @@ This topic introduces the following types of BE configurations:
 - Type: Int
 - Unit: Bytes
 - Is mutable: Yes
-- Description: Maximum size of the rows the partition pass of a column-mode partial update buffers before flushing them to the spill file. During a flush the pass also holds the serialized copy of the buffer, so its peak memory is up to about twice this value plus the routing entries of the update file being read (12 bytes per row). See `lake_pk_column_mode_spill_min_source_segments`.
+- Description: Maximum size of the rows the partition pass of a column-mode partial update buffers before flushing them to the spill file. A value smaller than 1 MB is treated as 1 MB, and a value larger than 1 GB as 1 GB. The buffered rows are flushed as soon as they exceed this value, also in the middle of a batch read from an update file, so they exceed it by at most one row plus the spare capacity of the buffers. During a flush the pass also holds the serialized copy of the buffer, so its peak memory is up to about twice this value plus the batch of rows being read from the update file and the routing entries of that update file (12 bytes per row). See `lake_pk_column_mode_spill_min_source_segments`.
 - Introduced in: -
 
 ### enable_load_spill_parallel_merge

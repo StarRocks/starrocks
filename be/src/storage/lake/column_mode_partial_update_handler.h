@@ -67,11 +67,20 @@ private:
     // its source rowid) to a record of its segment. A flush writes the records of all segments as
     // one block. The segment tasks then read their own records from local disk. The blocks come from the block manager and local spill directories the query and
     // load spill use, so their space counts against the same per-directory limit and a file a dead
-    // process left behind is removed with the other spill leftovers at startup. The pass buffers up to lake_pk_column_mode_spill_buffer_bytes of rows,
-    // plus the serialized copy of the buffer being flushed and the routing entries of the update file
-    // being read (12 bytes per routed row). Apart from a fixed cost per source segment that has
-    // buffered rows and the record index (one entry per source segment and flush), none of it depends
-    // on the number of source segments or update files. It is charged to the update memory tracker.
+    // process left behind is removed with the other spill leftovers at startup.
+    // The pass buffers rows up to lake_pk_column_mode_spill_buffer_bytes (kept between 1 MB and
+    // 1 GB) and flushes them as soon as they pass it, in the middle of a batch read from an update
+    // file too, and before a row that does not fit is added, so the buffers pass the limit by a
+    // single row larger than it and by the capacity their columns add when they grow. It
+    // also holds the batch being read from the update file (all its rows, the ones not routed too),
+    // the serialized copy of the buffer being flushed, which for object columns can be larger than
+    // the buffer, and the routing entries of the update file being read (12 bytes per routed row).
+    // What grows with the number of source segments or update files: a fixed cost per source
+    // segment that has buffered rows, the record index (one entry per source segment and flush,
+    // with one run per update file that has rows in it), and a row count and an iterator per update
+    // file. The iterators are built for all update files before the first is read and each is
+    // closed when its file is done. All of it is charged to the update memory tracker except what
+    // the iterators hold, which is not known here.
     // `num_upt_columns` is the number of columns the update files carry, to size the estimate of
     // what this batch's columns will take on disk.
     Status _spill_update_rows(const std::map<uint32_t, UptidToRowidPairs>& rss_upt_id_to_rowid_pairs,
@@ -80,12 +89,13 @@ private:
     // _update_source_chunk_by_upt: update files in order, rows of one file sorted by source rowid,
     // the condition column compared inline when condition update is on. The rows of one update file
     // are collected from all the records they were written to and applied with a single update_rows()
-    // call. A task holds one record, which carries the segment's rows of every update file read between
-    // two flushes and so at most lake_pk_column_mode_spill_buffer_bytes of them, next to the rows
-    // collected for one update file and, while they are applied, their sorted copy. The collected rows
-    // are at most one update file's columns of this batch, which
-    // the per-segment re-read path holds too, and _read_from_source_segment_and_update sizes `container`
-    // with this update memory in its budget. All of it is charged to the update memory tracker.
+    // call. A task holds one record at a time, as read from disk and decoded, which carries the
+    // segment's rows of every update file read between two flushes and so at most
+    // lake_pk_column_mode_spill_buffer_bytes of them plus one row, next to the rows collected for one
+    // update file and, while they are applied, their sorted copy. The collected rows are at most one
+    // update file's columns of this batch, which the per-segment re-read path holds too, and
+    // _read_from_source_segment_and_update sizes `container` with this update memory in its budget.
+    // All of it is charged to the update memory tracker.
     // When the call fails, the caller applies the range from the update files instead, unless
     // `source_chunk_failed` says the failure happened while rows were written into `container`.
     Status _update_source_chunk_from_spill(uint32_t rssid, const Schema& partial_schema, StreamChunkContainer container,

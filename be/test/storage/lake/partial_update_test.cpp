@@ -17,12 +17,15 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <set>
+#include <tuple>
+#include <utility>
 
 #include "base/container/lru_cache.h"
 #include "base/testutil/assert.h"
@@ -745,9 +748,27 @@ TEST_P(LakePartialUpdateTest, test_column_mode_spills_update_rows) {
         records_written++;
         max_record_len = std::max(max_record_len, *static_cast<int64_t*>(arg));
     });
+    // The buffer limits below are a few bytes, far under the floor the pass raises the limit to.
+    auto no_buffer_floor = [](void* arg) { *static_cast<int64_t*>(arg) = 0; };
+    SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:min_buffer_bytes",
+                                          no_buffer_floor);
+    // Rows are appended to the buffers in pieces whenever a batch could take them over the buffer
+    // limit: a piece of more than one row never takes more than what is left of the limit.
+    std::atomic<int> pieces{0};
+    SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:piece", [&](void* arg) {
+        pieces++;
+        const auto& [room, bytes, rows] = *static_cast<std::tuple<int64_t, int64_t, size_t>*>(arg);
+        EXPECT_GE(rows, 1);
+        EXPECT_TRUE(rows == 1 || bytes <= room) << rows << " rows of " << bytes << " bytes into " << room;
+    });
     SyncPoint::GetInstance()->EnableProcessing();
     DeferOp sync_point_guard([&]() {
         SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:upt_read");
+        SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:piece");
+        SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:min_buffer_bytes");
+        SyncPoint::GetInstance()->ClearCallBack(
+                "ColumnModePartialUpdateHandler::_update_source_chunk_from_spill:update_rows");
+        SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::execute:spill_read_fallback");
         SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:record");
         SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:payload");
         SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:chunk");
@@ -766,7 +787,9 @@ TEST_P(LakePartialUpdateTest, test_column_mode_spills_update_rows) {
     // With `disjoint`, every update file holds the rows of one source segment only.
     // With `condition`, c1 is the merge condition and the rows are expected to end at
     // `expected_ratio`.
-    auto run_update = [&](int update_ratio, bool disjoint = false, bool condition = false, int expected_ratio = 0) {
+    // With `fail_apply`, the first publish fails while the rows are written into a source chunk.
+    auto run_update = [&](int update_ratio, bool disjoint = false, bool condition = false, int expected_ratio = 0,
+                          bool fail_apply = false) {
         if (!condition) {
             expected_ratio = update_ratio;
         }
@@ -795,6 +818,31 @@ TEST_P(LakePartialUpdateTest, test_column_mode_spills_update_rows) {
         }
         ASSERT_OK(delta_writer->finish_with_txnlog());
         delta_writer->close();
+        if (fail_apply) {
+            // A source chunk that failed halfway through update_rows() is not applied to again from
+            // the update files: the publish fails, and a retry starts over.
+            std::atomic<int> injected{0};
+            std::atomic<int> read_fallbacks{0};
+            SyncPoint::GetInstance()->SetCallBack(
+                    "ColumnModePartialUpdateHandler::_update_source_chunk_from_spill:update_rows", [&](void* arg) {
+                        injected++;
+                        *static_cast<Status*>(arg) = Status::InternalError("injected update_rows failure");
+                    });
+            SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::execute:spill_read_fallback",
+                                                  [&](void*) { read_fallbacks++; });
+            auto failed = publish_single_version(tablet_id, version + 1, txn_id);
+            SyncPoint::GetInstance()->ClearCallBack(
+                    "ColumnModePartialUpdateHandler::_update_source_chunk_from_spill:update_rows");
+            SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::execute:spill_read_fallback");
+            ASSERT_FALSE(failed.ok());
+            EXPECT_GT(injected.load(), 0);
+            EXPECT_EQ(0, read_fallbacks.load());
+            EXPECT_EQ(0, spill_disk->get_current_size());
+            // The retry reads the update files again from the start.
+            upt_reads = 0;
+            upt_closes = 0;
+            live_iters = SIZE_MAX;
+        }
         ASSERT_OK(publish_single_version(tablet_id, ++version, txn_id).status());
         ASSERT_EQ(kChunkSize * kSourceSegments, check(version, [expected_ratio](int c0, int c1, int c2) {
                       return (c0 * expected_ratio == c1) && (c0 * 4 == c2);
@@ -810,6 +858,7 @@ TEST_P(LakePartialUpdateTest, test_column_mode_spills_update_rows) {
     // The rows fit the buffer, so they are flushed once, after the last update file: one record per
     // source segment holding its rows of every update file, not one per segment and update file.
     EXPECT_EQ(1, flushes.load());
+    EXPECT_EQ(0, pieces.load());
     EXPECT_EQ(kSourceSegments, baseline_records);
     const int64_t baseline_max_record_len = max_record_len;
     EXPECT_EQ(kSourceSegments, upt_reads.load());
@@ -836,6 +885,32 @@ TEST_P(LakePartialUpdateTest, test_column_mode_spills_update_rows) {
         EXPECT_GT(charged_reads.load(), kSourceSegments * kSourceSegments);
         EXPECT_EQ(kSourceSegments * kSourceSegments, applies.load());
     }
+    // The buffer limit holds inside a batch: with a limit no row fits in and each update file read
+    // as one batch, every row is flushed on its own instead of the whole batch being buffered first.
+    // The last flush, at the end of the pass, has nothing left to write.
+    {
+        ConfigResetGuard<int64_t> buffer_guard(&config::lake_pk_column_mode_spill_buffer_bytes, 1);
+        flushes = 0;
+        pieces = 0;
+        applies = 0;
+        run_update(9);
+        EXPECT_EQ(kChunkSize * kSourceSegments + 1, flushes.load());
+        EXPECT_EQ(kChunkSize * kSourceSegments, pieces.load());
+        EXPECT_EQ(kSourceSegments * kSourceSegments, applies.load());
+        // The same limit with the floor in place: a limit of a few bytes does not write a block per
+        // row, the rows are flushed once.
+        SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:min_buffer_bytes");
+        flushes = 0;
+        pieces = 0;
+        run_update(11);
+        EXPECT_EQ(1, flushes.load());
+        EXPECT_EQ(0, pieces.load());
+        SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:min_buffer_bytes",
+                                              no_buffer_floor);
+    }
+    // A failure while the rows are written into a source chunk fails the publish instead of falling
+    // back, and the retry gives the same result.
+    run_update(13, false, false, 0, true);
     // Buffer limits in between, with each update file read in two chunks: a flush in the middle of
     // an update file leaves that file's rows of a segment in the last run of one record and the
     // first run of the next, and a record holds runs of several update files. Each update file is
@@ -994,6 +1069,31 @@ TEST_P(LakePartialUpdateTest, test_column_mode_spills_update_rows) {
         EXPECT_GT(fallbacks.load(), 0);
         EXPECT_EQ(0, small_disk->get_current_size());
         SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:estimate");
+        // A flush takes its bytes out of the budget before it writes them, so a publish that checks
+        // the budget while the block is being written is told what is left after it. The budget is
+        // half of the directory's quota here. It is given back when the spill is released: the
+        // second update sees the same budget as the first, and so do both after the failed spills
+        // above.
+        const int64_t quota = 1 << 20;
+        for (int round = 0; round < 2; round++) {
+            auto quota_disk = std::make_shared<spill::Dir>(spill_dir, spill_fs, quota);
+            spill::DirManager quota_dir_mgr(std::vector<spill::DirPtr>{quota_disk});
+            StorageEnv::GetInstance()->set_spill_dir_mgr(&quota_dir_mgr);
+            std::atomic<int> reservations{0};
+            SyncPoint::GetInstance()->SetCallBack(
+                    "ColumnModePartialUpdateHandler::_spill_update_rows:reserved", [&](void* arg) {
+                        auto& [left, bytes] = *static_cast<std::pair<std::function<double()>*, int64_t>*>(arg);
+                        reservations++;
+                        EXPECT_GT(bytes, 0);
+                        EXPECT_DOUBLE_EQ(static_cast<double>(quota / 2 - bytes), (*left)());
+                    });
+            fallbacks = 0;
+            run_update(18 + round);
+            SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:reserved");
+            EXPECT_EQ(1, reservations.load());
+            EXPECT_EQ(0, fallbacks.load());
+            EXPECT_EQ(0, quota_disk->get_current_size());
+        }
         fallbacks = 0;
         StorageEnv::GetInstance()->set_spill_dir_mgr(nullptr);
         run_update(16);
@@ -7981,8 +8081,12 @@ TEST_F(LakeColumnModeFlatJsonConfigTest, column_update_through_spill_keeps_json_
                                           [&](void*) { fallbacks++; });
     SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::execute:spill_read_fallback",
                                           [&](void*) { fallbacks++; });
+    // The buffer limit above is under the floor the pass raises it to.
+    SyncPoint::GetInstance()->SetCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:min_buffer_bytes",
+                                          [](void* arg) { *static_cast<int64_t*>(arg) = 0; });
     SyncPoint::GetInstance()->EnableProcessing();
     DeferOp sync_point_guard([]() {
+        SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:min_buffer_bytes");
         SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::_spill_update_rows:upt_read");
         SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::execute:spill_fallback");
         SyncPoint::GetInstance()->ClearCallBack("ColumnModePartialUpdateHandler::execute:spill_read_fallback");
