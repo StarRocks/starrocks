@@ -57,6 +57,378 @@ select id from t1 where y <= 3 order by id;
 1
 3
 -- !result
+-- Full ORDER BY over the original NaN-statistics fixture, without aggregation or LIMIT.
+[ORDER]SELECT id FROM t1 ORDER BY x, id;
+-- result:
+1
+3
+2
+0
+-- !result
+[ORDER]SELECT id FROM t1 ORDER BY x DESC, id;
+-- result:
+0
+2
+3
+1
+-- !result
+[ORDER]SELECT id FROM t1 ORDER BY y, id;
+-- result:
+1
+3
+2
+0
+-- !result
+[ORDER]SELECT id FROM t1 ORDER BY y DESC, id;
+-- result:
+0
+2
+3
+1
+-- !result
+-- Expand the real ORC NaN into three later chunks, after the first 4096 finite rows.
+SET pipeline_dop = 1;
+-- result:
+-- !result
+SET chunk_size = 128;
+-- result:
+-- !result
+SET new_planner_agg_stage = 2;
+-- result:
+-- !result
+SET enable_topn_runtime_filter = true;
+-- result:
+-- !result
+SET topn_push_down_agg_mode = 1;
+-- result:
+-- !result
+-- Hive metastores may classify nontransactional tables as external.
+SET enable_write_hive_external_table = true;
+-- result:
+-- !result
+CREATE TABLE t_topn_nan(id INT, x DOUBLE, y FLOAT)
+PROPERTIES("file_format" = "orc", "location" = "oss://${oss_bucket}/orc_nan_db_${uuid0}/topn_nan");
+-- result:
+-- !result
+INSERT INTO t_topn_nan
+SELECT seq,
+       IF(seq IN (4097, 4225, 4353), n.x, CAST(IF(seq = 4096, -10, 20) AS DOUBLE)),
+       IF(seq IN (4097, 4225, 4353), n.y, CAST(IF(seq = 4096, -10, 20) AS FLOAT))
+FROM t1 n CROSS JOIN TABLE(generate_series(1, 4353)) g(seq)
+WHERE n.id = 0
+ORDER BY seq;
+-- result:
+-- !result
+SELECT COUNT(*), COUNT(x), COUNT(y),
+       SUM(IF(CAST(x AS VARCHAR) = 'nan', 1, 0)),
+       SUM(IF(CAST(y AS VARCHAR) = 'nan', 1, 0))
+FROM t_topn_nan;
+-- result:
+4353	4353	4353	3	3
+-- !result
+-- These external-table plans must activate aggregation TopN pushdown, not only the final sorter.
+function: assert_explain_matches("VERBOSE SELECT x, COUNT(*) FROM t_topn_nan GROUP BY x ORDER BY x DESC LIMIT 1", r"(?s)AGGREGATE(?:(?![0-9]+:[A-Z]).)*streaming preaggregation mode: force_preaggregation(?:(?![0-9]+:[A-Z]).)*build runtime filters:")
+-- result:
+None
+-- !result
+function: assert_explain_matches("VERBOSE SELECT y, COUNT(*) FROM t_topn_nan GROUP BY y ORDER BY y DESC LIMIT 1", r"(?s)AGGREGATE(?:(?![0-9]+:[A-Z]).)*streaming preaggregation mode: force_preaggregation(?:(?![0-9]+:[A-Z]).)*build runtime filters:")
+-- result:
+None
+-- !result
+-- x: full ordering, including NaN ties resolved by id.
+[ORDER]SELECT id FROM t_topn_nan WHERE id BETWEEN 4093 AND 4097 OR id IN (4225, 4353) ORDER BY x, id;
+-- result:
+4096
+4093
+4094
+4095
+4097
+4225
+4353
+-- !result
+[ORDER]SELECT id FROM t_topn_nan WHERE id BETWEEN 4093 AND 4097 OR id IN (4225, 4353) ORDER BY x DESC, id;
+-- result:
+4097
+4225
+4353
+4093
+4094
+4095
+4096
+-- !result
+-- Grouped full ordering must retain the NaN group and all three rows.
+[ORDER]SELECT CAST(x AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY x ORDER BY x;
+-- result:
+-10	1
+20	4349
+nan	3
+-- !result
+[ORDER]SELECT CAST(x AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY x ORDER BY x DESC;
+-- result:
+nan	3
+20	4349
+-10	1
+-- !result
+-- Filtering disabled: plain TopN and grouped TopN use the same expected winners.
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ id FROM t_topn_nan ORDER BY x, id LIMIT 1;
+-- result:
+4096
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(x AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY x ORDER BY x LIMIT 1;
+-- result:
+-10	1
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ id FROM t_topn_nan ORDER BY x, id LIMIT 2;
+-- result:
+4096
+1
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(x AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY x ORDER BY x LIMIT 2;
+-- result:
+-10	1
+20	4349
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ id FROM t_topn_nan ORDER BY x DESC, id LIMIT 1;
+-- result:
+4097
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(x AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY x ORDER BY x DESC LIMIT 1;
+-- result:
+nan	3
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ id FROM t_topn_nan ORDER BY x DESC, id LIMIT 2;
+-- result:
+4097
+4225
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(x AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY x ORDER BY x DESC LIMIT 2;
+-- result:
+nan	3
+20	4349
+-- !result
+-- Filtering enabled: plain TopN and grouped TopN use the same expected winners.
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ id FROM t_topn_nan ORDER BY x, id LIMIT 1;
+-- result:
+4096
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(x AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY x ORDER BY x LIMIT 1;
+-- result:
+-10	1
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ id FROM t_topn_nan ORDER BY x, id LIMIT 2;
+-- result:
+4096
+1
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(x AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY x ORDER BY x LIMIT 2;
+-- result:
+-10	1
+20	4349
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ id FROM t_topn_nan ORDER BY x DESC, id LIMIT 1;
+-- result:
+4097
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(x AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY x ORDER BY x DESC LIMIT 1;
+-- result:
+nan	3
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ id FROM t_topn_nan ORDER BY x DESC, id LIMIT 2;
+-- result:
+4097
+4225
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(x AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY x ORDER BY x DESC LIMIT 2;
+-- result:
+nan	3
+20	4349
+-- !result
+-- y: full ordering, including NaN ties resolved by id.
+[ORDER]SELECT id FROM t_topn_nan WHERE id BETWEEN 4093 AND 4097 OR id IN (4225, 4353) ORDER BY y, id;
+-- result:
+4096
+4093
+4094
+4095
+4097
+4225
+4353
+-- !result
+[ORDER]SELECT id FROM t_topn_nan WHERE id BETWEEN 4093 AND 4097 OR id IN (4225, 4353) ORDER BY y DESC, id;
+-- result:
+4097
+4225
+4353
+4093
+4094
+4095
+4096
+-- !result
+-- Grouped full ordering must retain the NaN group and all three rows.
+[ORDER]SELECT CAST(y AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY y ORDER BY y;
+-- result:
+-10	1
+20	4349
+nan	3
+-- !result
+[ORDER]SELECT CAST(y AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY y ORDER BY y DESC;
+-- result:
+nan	3
+20	4349
+-10	1
+-- !result
+-- Filtering disabled: plain TopN and grouped TopN use the same expected winners.
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ id FROM t_topn_nan ORDER BY y, id LIMIT 1;
+-- result:
+4096
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(y AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY y ORDER BY y LIMIT 1;
+-- result:
+-10	1
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ id FROM t_topn_nan ORDER BY y, id LIMIT 2;
+-- result:
+4096
+1
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(y AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY y ORDER BY y LIMIT 2;
+-- result:
+-10	1
+20	4349
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ id FROM t_topn_nan ORDER BY y DESC, id LIMIT 1;
+-- result:
+4097
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(y AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY y ORDER BY y DESC LIMIT 1;
+-- result:
+nan	3
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ id FROM t_topn_nan ORDER BY y DESC, id LIMIT 2;
+-- result:
+4097
+4225
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(y AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY y ORDER BY y DESC LIMIT 2;
+-- result:
+nan	3
+20	4349
+-- !result
+-- Filtering enabled: plain TopN and grouped TopN use the same expected winners.
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ id FROM t_topn_nan ORDER BY y, id LIMIT 1;
+-- result:
+4096
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(y AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY y ORDER BY y LIMIT 1;
+-- result:
+-10	1
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ id FROM t_topn_nan ORDER BY y, id LIMIT 2;
+-- result:
+4096
+1
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(y AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY y ORDER BY y LIMIT 2;
+-- result:
+-10	1
+20	4349
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ id FROM t_topn_nan ORDER BY y DESC, id LIMIT 1;
+-- result:
+4097
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(y AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY y ORDER BY y DESC LIMIT 1;
+-- result:
+nan	3
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ id FROM t_topn_nan ORDER BY y DESC, id LIMIT 2;
+-- result:
+4097
+4225
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(y AS VARCHAR), COUNT(*) FROM t_topn_nan GROUP BY y ORDER BY y DESC LIMIT 2;
+-- result:
+nan	3
+20	4349
+-- !result
+-- x: single-key ORDER BY LIMIT also exercises the heap pre-filter.
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(x AS VARCHAR) FROM t_topn_nan ORDER BY x LIMIT 1;
+-- result:
+-10
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(x AS VARCHAR) FROM t_topn_nan ORDER BY x LIMIT 2;
+-- result:
+-10
+20
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(x AS VARCHAR) FROM t_topn_nan ORDER BY x DESC LIMIT 1;
+-- result:
+nan
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(x AS VARCHAR) FROM t_topn_nan ORDER BY x DESC LIMIT 2;
+-- result:
+nan
+nan
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(x AS VARCHAR) FROM t_topn_nan ORDER BY x LIMIT 1;
+-- result:
+-10
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(x AS VARCHAR) FROM t_topn_nan ORDER BY x LIMIT 2;
+-- result:
+-10
+20
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(x AS VARCHAR) FROM t_topn_nan ORDER BY x DESC LIMIT 1;
+-- result:
+nan
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(x AS VARCHAR) FROM t_topn_nan ORDER BY x DESC LIMIT 2;
+-- result:
+nan
+nan
+-- !result
+-- y: single-key ORDER BY LIMIT also exercises the heap pre-filter.
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(y AS VARCHAR) FROM t_topn_nan ORDER BY y LIMIT 1;
+-- result:
+-10
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(y AS VARCHAR) FROM t_topn_nan ORDER BY y LIMIT 2;
+-- result:
+-10
+20
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(y AS VARCHAR) FROM t_topn_nan ORDER BY y DESC LIMIT 1;
+-- result:
+nan
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=false, topn_push_down_agg_mode=-1) */ CAST(y AS VARCHAR) FROM t_topn_nan ORDER BY y DESC LIMIT 2;
+-- result:
+nan
+nan
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(y AS VARCHAR) FROM t_topn_nan ORDER BY y LIMIT 1;
+-- result:
+-10
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(y AS VARCHAR) FROM t_topn_nan ORDER BY y LIMIT 2;
+-- result:
+-10
+20
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(y AS VARCHAR) FROM t_topn_nan ORDER BY y DESC LIMIT 1;
+-- result:
+nan
+-- !result
+[ORDER]SELECT /*+ SET_VAR(enable_topn_runtime_filter=true, topn_push_down_agg_mode=1) */ CAST(y AS VARCHAR) FROM t_topn_nan ORDER BY y DESC LIMIT 2;
+-- result:
+nan
+nan
+-- !result
+DROP TABLE t_topn_nan FORCE;
+-- result:
+-- !result
+
 drop table t1 force;
 -- result:
 -- !result
