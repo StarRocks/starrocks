@@ -851,10 +851,10 @@ StatusOr<ColumnReaderPtr> ColumnReaderFactory::create_variant_column_reader(cons
             root_unsupported_reason = shredded_typed_value_unsupported_reason(*typed_value_field);
         }
     }
-    auto reader =
-            std::make_unique<VariantColumnReader>(variant_field, std::move(_metadata_reader), std::move(_value_reader),
-                                                  std::move(shredded_fields), std::move(hints.parsed_shredded_paths),
-                                                  std::move(root_typed_value_reader), std::move(root_typed_value_type));
+    auto reader = std::make_unique<VariantColumnReader>(
+            variant_field, std::move(_metadata_reader), std::move(_value_reader), std::move(shredded_fields),
+            std::move(hints.parsed_shredded_paths), std::move(root_typed_value_reader),
+            std::move(root_typed_value_type), opts.stats);
     reader->set_root_presence(std::move(root_presence));
     reader->set_root_unsupported_reason(std::move(root_unsupported_reason));
     reader->set_root_raw_encoding(root_raw_encoding);
