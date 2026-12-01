@@ -1,4 +1,5 @@
 -- name: test_paimon_global_index_distributed
+[UC]gi_catalog_name=select 'paimon_gi_${uuid0}';
 [UC]saved_paimon_global_index_mode=select @@paimon_global_index_mode;
 [UC]saved_paimon_reader_mode=select @@paimon_reader_mode;
 [UC]saved_paimon_force_jni_reader=select @@paimon_force_jni_reader;
@@ -252,5 +253,5 @@ CLEANUP {
   set paimon_reader_mode = '${saved_paimon_reader_mode}';
   set paimon_global_index_mode = '${saved_paimon_global_index_mode}';
   set catalog default_catalog;
-  drop catalog if exists paimon_gi_${uuid0};
+  drop catalog if exists ${gi_catalog_name};
 } END CLEANUP
