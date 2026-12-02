@@ -37,6 +37,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <vector>
 
 #include "column/datum_convert.h"
 #include "storage/chunk_helper.h"
@@ -494,6 +495,102 @@ TEST_F(BitShufflePageTest, TestReserveHead) {
 
     test_encode_decode_page_template<TYPE_INT, BitshufflePageBuilder<TYPE_INT>, BitShufflePageDecoder<TYPE_INT>, 4>(
             ints.get(), size);
+}
+
+// The buffer grows with the page instead of being reserved whole when the builder is created: values added one at a
+// time (as a dictionary code page adds them) and in uneven batches still fill exactly one page, and decode back.
+TEST_F(BitShufflePageTest, TestBufferGrowsToAFullPage) {
+    PageBuilderOptions options;
+    options.data_page_size = 64 * 1024;
+    BitshufflePageBuilder<TYPE_BIGINT> builder(options);
+    const size_t max_count = options.data_page_size / sizeof(int64_t);
+
+    std::vector<int64_t> values;
+    for (int64_t i = 0; !builder.is_page_full(); i++) {
+        int64_t v = i * 7919 - 13;
+        if (i % 3 == 0) {
+            ASSERT_EQ(1, builder.add_one(reinterpret_cast<const uint8_t*>(&v)));
+            values.push_back(v);
+        } else {
+            int64_t batch[5] = {v, v + 1, v + 2, v + 3, v + 4};
+            uint32_t added = builder.add(reinterpret_cast<const uint8_t*>(batch), 5);
+            values.insert(values.end(), batch, batch + added);
+        }
+    }
+    ASSERT_EQ(max_count, values.size());
+    ASSERT_EQ(max_count, builder.count());
+    int64_t extra = 1;
+    ASSERT_EQ(0, builder.add_one(reinterpret_cast<const uint8_t*>(&extra)));
+
+    OwnedSlice s = builder.finish()->build();
+    Slice encoded_data = s.slice();
+    starrocks::PageFooterPB footer;
+    footer.set_type(starrocks::DATA_PAGE);
+    footer.mutable_data_page_footer()->set_nullmap_size(0);
+    std::unique_ptr<std::vector<uint8_t>> page = nullptr;
+    ASSERT_TRUE(StoragePageDecoder::decode_page(&footer, 0, starrocks::BIT_SHUFFLE, &page, &encoded_data).ok());
+
+    BitShufflePageDecoder<TYPE_BIGINT> decoder(encoded_data);
+    ASSERT_TRUE(decoder.init().ok());
+    for (uint32_t i = 0; i < max_count; i++) {
+        int64_t out;
+        decoder.at_index(i, &out);
+        ASSERT_EQ(values[i], out) << "at index " << i;
+    }
+}
+
+// The buffer starts at 1 KB instead of a page and grows in whole groups of 8 values, so a page that ends at a count
+// that is not a multiple of 8, as the last page of a column writer does, is padded to 8 values in the buffer without
+// growing it. A group of 8 DECIMAL values is 96 bytes, not a power of two.
+TEST_F(BitShufflePageTest, TestBufferHasRoomForThePadding) {
+    PageBuilderOptions options;
+    options.data_page_size = 64 * 1024;
+    {
+        BitshufflePageBuilder<TYPE_BIGINT> builder(options);
+        ASSERT_EQ(size_t(1024), builder.buffer_capacity());
+
+        std::vector<int64_t> values(8002);
+        for (size_t i = 0; i < values.size(); i++) {
+            values[i] = static_cast<int64_t>(i) * 31 - 7;
+        }
+        ASSERT_EQ(4001, builder.add(reinterpret_cast<const uint8_t*>(values.data()), 4001));
+        ASSERT_EQ(4001, builder.add(reinterpret_cast<const uint8_t*>(values.data() + 4001), 4001));
+        const size_t capacity = builder.buffer_capacity();
+        ASSERT_GE(capacity, 8008 * sizeof(int64_t));
+        ASSERT_LE(capacity, options.data_page_size);
+
+        OwnedSlice s = builder.finish()->build();
+        ASSERT_EQ(capacity, builder.buffer_capacity());
+
+        Slice encoded_data = s.slice();
+        starrocks::PageFooterPB footer;
+        footer.set_type(starrocks::DATA_PAGE);
+        footer.mutable_data_page_footer()->set_nullmap_size(0);
+        std::unique_ptr<std::vector<uint8_t>> page = nullptr;
+        ASSERT_TRUE(StoragePageDecoder::decode_page(&footer, 0, starrocks::BIT_SHUFFLE, &page, &encoded_data).ok());
+        BitShufflePageDecoder<TYPE_BIGINT> decoder(encoded_data);
+        ASSERT_TRUE(decoder.init().ok());
+        ASSERT_EQ(values.size(), decoder.count());
+        for (uint32_t i = 0; i < values.size(); i++) {
+            int64_t out;
+            decoder.at_index(i, &out);
+            ASSERT_EQ(values[i], out) << "at index " << i;
+        }
+    }
+    {
+        BitshufflePageBuilder<TYPE_DECIMAL> builder(options);
+        const size_t capacity = builder.buffer_capacity();
+        ASSERT_EQ(size_t(0), capacity % (8 * sizeof(decimal12_t)));
+        // As many values as the first buffer holds, one short of its last group of 8.
+        const auto count = static_cast<uint32_t>(capacity / sizeof(decimal12_t) - 1);
+        std::vector<decimal12_t> decimals;
+        for (uint32_t i = 0; i < count; i++) {
+            decimals.emplace_back(i + 100, i);
+        }
+        ASSERT_EQ(count, builder.add(reinterpret_cast<const uint8_t*>(decimals.data()), count));
+        builder.finish();
+        ASSERT_EQ(capacity, builder.buffer_capacity());
+    }
 }
 
 TEST_F(BitShufflePageTest, TestDecodeVectorized) {
