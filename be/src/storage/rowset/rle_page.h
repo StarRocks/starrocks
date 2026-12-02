@@ -89,9 +89,7 @@ public:
 
     ~RlePageBuilder() override = default;
 
-    bool is_page_full() override {
-        return _rle_encoder->len() >= _options.data_page_size || _count >= _max_count;
-    }
+    bool is_page_full() override { return _rle_encoder->len() >= _options.data_page_size || _count >= _max_count; }
 
     uint32_t add(const uint8_t* vals, uint32_t count) override {
         DCHECK(!_finished);
