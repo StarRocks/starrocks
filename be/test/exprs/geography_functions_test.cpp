@@ -3046,6 +3046,50 @@ TEST_F(geographyFunctionsTest, nativeGeoValiditySeparatesTopologyFromBoundaryErr
     EXPECT_TRUE(ColumnViewer<TYPE_BOOLEAN>(*valid).value(0));
 }
 
+// Spherical validity decided by full construction, i.e. the POLYGON branch of spherical_valid_impl
+// before the one-ring fast path: build every ring into a GeoPolygon and check holes pairwise.
+// POINT, LINESTRING and MULTIPOLYGON verdicts never used that branch and delegate unchanged.
+static bool constructed_spherical_is_valid(const WkbGeometry& geometry) {
+    if (geometry.empty) return true;
+    const auto to_list = [](const std::vector<WkbCoordinate>& ring) {
+        GeoCoordinateList list;
+        for (const auto& point : ring) list.add({point.x, point.y});
+        return list;
+    };
+    switch (geometry.type) {
+    case WkbGeometryType::POLYGON: {
+        GeoCoordinateListList rings;
+        for (const auto& ring : geometry.rings) rings.add(to_list(ring));
+        starrocks::GeoPolygon polygon;
+        if (polygon.from_coords(rings) != GEO_PARSE_OK) return false;
+        std::vector<std::unique_ptr<starrocks::GeoPolygon>> holes;
+        for (size_t i = 1; i < geometry.rings.size(); ++i) {
+            GeoCoordinateListList ring;
+            ring.add(to_list(geometry.rings[i]));
+            auto hole = std::make_unique<starrocks::GeoPolygon>();
+            if (hole->from_coords(ring) != GEO_PARSE_OK) return false;
+            for (const auto& previous : holes) {
+                if (hole->intersects_interior(*previous)) return false;
+            }
+            holes.emplace_back(std::move(hole));
+        }
+        return true;
+    }
+    case WkbGeometryType::MULTIPOINT:
+    case WkbGeometryType::MULTILINESTRING:
+    case WkbGeometryType::GEOMETRYCOLLECTION:
+        for (const auto& child : geometry.children) {
+            if (!constructed_spherical_is_valid(child)) return false;
+        }
+        return true;
+    default: {
+        auto valid = spherical_is_valid(geometry);
+        CHECK(valid.ok()) << valid.status();
+        return *valid;
+    }
+    }
+}
+
 TEST_F(geographyFunctionsTest, nativeGeographyValidityAcrossDirectCheckCutoff) {
     gflags::FlagSaver restore_flags;
     FLAGS_s2debug = false;
@@ -3103,7 +3147,8 @@ TEST_F(geographyFunctionsTest, nativeGeographySingleRingValidityAndFallbacks) {
         ASSERT_TRUE(WkbCodec::parse_wkt(text, &geometry).ok());
         auto valid = spherical_is_valid(geometry);
         ASSERT_TRUE(valid.ok()) << valid.status();
-        expected.push_back(*valid);
+        expected.push_back(constructed_spherical_is_valid(geometry));
+        EXPECT_EQ(expected.back(), *valid) << text;
         std::string wkb;
         ASSERT_TRUE(WkbCodec::to_wkb(geometry, &wkb).ok());
         input->append_wkb(Slice(wkb));
@@ -3120,6 +3165,62 @@ TEST_F(geographyFunctionsTest, nativeGeographySingleRingValidityAndFallbacks) {
         EXPECT_EQ(expected[i], values.value(i));
     }
     EXPECT_TRUE(values.is_null(expected.size()));
+}
+
+// spherical_is_valid gates measurement, centroid and H3 callers. Their one-ring POLYGON inputs
+// now take the direct ring check; the accept/reject verdict must match full construction.
+TEST_F(geographyFunctionsTest, nativeGeographySphericalCallersMatchConstructedValidity) {
+    gflags::FlagSaver restore_flags;
+    FLAGS_s2debug = false;
+    const char* cases[] = {
+            "POLYGON ((0 0, 2 0, 1 2, 0 0))",                                                 // one ring
+            "POLYGON ((0 0, 1 2, 2 0, 0 0))",                                                 // one ring, CW
+            "POLYGON ((179 -1, -179 -1, -179 1, 179 1, 179 -1))",                             // one ring, seam
+            "POLYGON ((-135 80, -45 80, 45 80, 135 80, -135 80))",                            // one ring, pole
+            "POLYGON ((0 0, 2 2, 0 2, 2 0, 0 0))",                                            // bowtie
+            "POLYGON ((0 0, 2 0, 1 1, 2 0, 0 2, 0 0))",                                       // repeated vertex
+            "POLYGON ((0 0, 1 0, 2 0, 0 0))",                                                 // collinear
+            "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 4 2, 4 4, 2 4, 2 2))",             // with hole
+            "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (12 2, 14 2, 14 4, 12 4, 12 2))",        // hole outside
+            "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 4 4, 2 4, 4 2, 2 2))",             // invalid hole
+            "MULTIPOLYGON (((0 0, 2 0, 1 2, 0 0)), ((10 0, 12 0, 11 2, 10 0)))",              // unchanged path
+            "MULTIPOLYGON (((0 0, 2 0, 1 2, 0 0)), ((10 0, 12 2, 10 2, 12 0, 10 0)))",        // unchanged path
+            "GEOMETRYCOLLECTION (POLYGON ((0 0, 2 0, 1 2, 0 0)), LINESTRING (0 0, 1 1))",     // nested one ring
+            "GEOMETRYCOLLECTION (POLYGON ((0 0, 2 2, 0 2, 2 0, 0 0)), LINESTRING (0 0, 1 1))" // nested bowtie
+    };
+    size_t accepted = 0, rejected = 0;
+    for (const auto* text : cases) {
+        SCOPED_TRACE(text);
+        WkbGeometry geometry;
+        ASSERT_TRUE(WkbCodec::parse_wkt(text, &geometry).ok());
+        const bool expected = constructed_spherical_is_valid(geometry);
+        accepted += expected;
+        rejected += !expected;
+
+        auto valid = spherical_is_valid(geometry);
+        ASSERT_TRUE(valid.ok()) << valid.status();
+        EXPECT_EQ(expected, *valid);
+        for (auto kind : {GeoMeasurementKind::LENGTH, GeoMeasurementKind::AREA, GeoMeasurementKind::PERIMETER}) {
+            auto measured = spherical_measurement(geometry, kind);
+            EXPECT_EQ(expected, measured.ok()) << static_cast<int>(kind) << " " << measured.status();
+            if (!expected) EXPECT_EQ("Measurement requires a valid GEOGRAPHY", measured.status().message());
+        }
+        auto centroid = spherical_centroid(geometry);
+        EXPECT_EQ(expected, centroid.ok()) << centroid.status();
+        if (!expected) EXPECT_EQ("ST_Centroid requires a valid GEOGRAPHY", centroid.status().message());
+        if (geometry.type == WkbGeometryType::POLYGON || geometry.type == WkbGeometryType::MULTIPOLYGON) {
+            auto cells = GeoFunctions::h3_polygon_to_cells(
+                    nullptr, {geography({text}), ColumnHelper::create_const_column<TYPE_INT>(3, 1)});
+            // H3 may reject a topologically valid input for its own reasons (e.g. seams or poles),
+            // so only the topology verdict is compared.
+            const bool topology_error =
+                    !cells.ok() &&
+                    cells.status().message() == "H3_PolygonToCells requires valid spherical GEOGRAPHY topology";
+            EXPECT_EQ(!expected, topology_error) << cells.status();
+        }
+    }
+    EXPECT_GT(accepted, 0);
+    EXPECT_GT(rejected, 0);
 }
 
 TEST_F(geographyFunctionsTest, nativeGeographySingleRingValidityWrappers) {
@@ -5244,6 +5345,7 @@ TEST_F(geographyFunctionsTest, h3SingleRingValidityMatchesSphericalPredicate) {
         GeoCoordinateList coordinates;
         for (const auto& point : cases[scenario].rings.front()) coordinates.add({point.x, point.y});
         const bool actual = starrocks::GeoPolygon::is_valid_ring(coordinates);
+        const bool direct = starrocks::GeoPolygon::is_valid_ring_direct(coordinates);
         GeoCoordinateListList rings;
         rings.add(GeoCoordinateList(coordinates));
         starrocks::GeoPolygon original;
@@ -5251,6 +5353,7 @@ TEST_F(geographyFunctionsTest, h3SingleRingValidityMatchesSphericalPredicate) {
         ASSERT_TRUE(expected.ok()) << expected.status();
         EXPECT_EQ(expected.value(), original_valid);
         EXPECT_EQ(expected.value(), actual);
+        EXPECT_EQ(expected.value(), direct);
         accepted += expected.value();
         rejected += !expected.value();
     }
