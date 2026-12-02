@@ -20,6 +20,10 @@
 #include <emmintrin.h>
 #endif
 
+#ifndef BUILD_FORMAT_LIB
+#include <jemalloc/jemalloc.h>
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -36,6 +40,53 @@
 #include "util/raw_container.h"
 
 namespace starrocks {
+
+// Below the page the buffer at least doubles, so that values added in small batches (a nullable column adds each run of
+// non-null values on its own) or one by one (a dictionary page) do not copy the page every time, and it stops at the
+// page, the size main reserves for it. Past the page, for a value that does not fit in the page or for the trailer of
+// a full page, it grows 1/16 more than it needs: room for the next pages to grow a little without a copy, and less than
+// the tenth of the buffer left free that makes the column writer shrink a page it stores uncompressed, with a copy. A
+// page that the column writer hands out uncompressed in a larger size class than its size needs is shrunk there
+// (shrinking_saves_a_size_class()).
+void BinaryPlainPageBuilder::_grow(size_t size) {
+    size_t grown = _buffer.capacity() * 2;
+    if (_options.data_page_size != 0) {
+        if (size <= _options.data_page_size) {
+            grown = std::min<size_t>(grown, _options.data_page_size);
+        } else {
+            grown = size + size / 16;
+        }
+    }
+    _buffer.reserve(std::max(size, grown));
+}
+
+// A value that fills the page while the values still fit in it leaves the trailer to finish(), and the buffer grows at
+// most to the page for the values. add() reserves each batch in a buffer below the page, so a data page only gets here
+// in a buffer of the page or more, where the values fit and finish() copies the page once, as main does. A dictionary
+// page, built one value at a time, stays in the builder until its segment ends: room for its trailer past the page
+// would hold the next jemalloc size class, 1.25 MB against main's 1 MB, until then.
+void BinaryPlainPageBuilder::_reserve_for_value(size_t page_end, size_t value_size) {
+    const size_t values_end = _buffer.size() + value_size;
+    if (_options.data_page_size != 0 && page_end - _reserved_head_size > _options.data_page_size &&
+        values_end <= _options.data_page_size) {
+        _reserve(values_end);
+        return;
+    }
+    _grow(page_end);
+}
+
+// A page handed out uncompressed keeps its buffer until the segment is written, and the memory trackers count the
+// jemalloc size class of the buffer, not its capacity. The room _grow() leaves past the page, a buffer that a longer
+// page left behind, or doubling on a last page that never filled can each take the buffer into a larger class than the
+// page needs while less than a tenth of it is free.
+bool BinaryPlainPageBuilder::shrinking_saves_a_size_class(const faststring& page) const {
+#ifdef BUILD_FORMAT_LIB
+    // The Format SDK library links no jemalloc, and no memory tracker counts its allocations.
+    return false;
+#else
+    return page.size() > 0 && je_nallocx(page.size(), 0) < je_nallocx(page.capacity(), 0);
+#endif
+}
 
 template <LogicalType Type>
 Status BinaryPlainPageDecoder<Type>::get_dict_filter_selection(const std::vector<const ColumnPredicate*>& predicates,
