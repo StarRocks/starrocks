@@ -77,7 +77,9 @@ import com.starrocks.transaction.TabletFailInfo;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TxnCommitAttachment;
 import com.starrocks.transaction.TxnStateChangeCallback;
+import com.starrocks.transaction.VisibleStateWaiter;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import mockit.Delegate;
 import mockit.Expectations;
 import mockit.Injectable;
 import mockit.Invocation;
@@ -98,6 +100,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class BrokerLoadJobTest {
 
@@ -1008,6 +1011,54 @@ public class BrokerLoadJobTest {
     }
 
     @Test
+    public void testLoadingTaskOnFinishedIgnoresTaskOfPreviousAttempt(
+            @Injectable BrokerLoadingTaskAttachment staleAttachment,
+            @Injectable LoadTask pendingTask,
+            @Injectable LoadTask loadingTask,
+            @Mocked GlobalTransactionMgr globalTransactionMgr) throws StarRocksException {
+        // The retried attempt has finished its pending task (1) and still waits for its loading task (2).
+        // A loading task of the aborted attempt (99) reports afterwards with the old transaction's commit
+        // infos. It must not count toward the retried attempt, or the job commits before task 2 writes.
+        BrokerLoadJob brokerLoadJob = new BrokerLoadJob();
+        Deencapsulation.setField(brokerLoadJob, "state", JobState.LOADING);
+        Map<Long, LoadTask> idToTasks = Maps.newHashMap();
+        idToTasks.put(1L, pendingTask);
+        idToTasks.put(2L, loadingTask);
+        Deencapsulation.setField(brokerLoadJob, "idToTasks", idToTasks);
+        Set<Long> finishedTaskIds = Sets.newHashSet(1L);
+        Deencapsulation.setField(brokerLoadJob, "finishedTaskIds", finishedTaskIds);
+        new Expectations() {
+            {
+                staleAttachment.getTaskId();
+                minTimes = 0;
+                result = 99L;
+                staleAttachment.getCounter(BrokerLoadJob.DPP_NORMAL_ALL);
+                minTimes = 0;
+                result = 10;
+                staleAttachment.getCommitInfoList();
+                minTimes = 0;
+                result = Lists.newArrayList(new TabletCommitInfo(10L, 20L));
+            }
+        };
+
+        brokerLoadJob.onTaskFinished(staleAttachment);
+
+        Assertions.assertEquals(Sets.newHashSet(1L), finishedTaskIds);
+        List<TabletCommitInfo> commitInfos = Deencapsulation.getField(brokerLoadJob, "commitInfos");
+        Assertions.assertTrue(commitInfos.isEmpty());
+        EtlStatus loadingStatus = Deencapsulation.getField(brokerLoadJob, "loadingStatus");
+        Assertions.assertNull(loadingStatus.getCounters().get(BrokerLoadJob.DPP_NORMAL_ALL));
+        Assertions.assertEquals(JobState.LOADING, Deencapsulation.getField(brokerLoadJob, "state"));
+        new Verifications() {
+            {
+                globalTransactionMgr.commitTransaction(anyLong, anyLong, (List<TabletCommitInfo>) any,
+                        (List<TabletFailInfo>) any, (TxnCommitAttachment) any);
+                times = 0;
+            }
+        };
+    }
+
+    @Test
     public void testLoadingTaskOnFinishedWithErrorNum(@Injectable BrokerLoadingTaskAttachment attachment1,
                                                       @Injectable BrokerLoadingTaskAttachment attachment2,
                                                       @Injectable LoadTask loadTask1,
@@ -1208,6 +1259,206 @@ public class BrokerLoadJobTest {
         Assertions.assertEquals(99, (int) Deencapsulation.getField(brokerLoadJob, "progress"));
         Assertions.assertEquals(1, brokerLoadJob.getFinishTimestamp());
         Assertions.assertEquals(JobState.LOADING, brokerLoadJob.getState());
+    }
+
+    /**
+     * Move {@code job} to the next attempt as a retry does while an earlier commit call waits: transaction 200 with
+     * loading tasks 4 and 5, of which only task 4 has finished.
+     */
+    private static void startNextAttempt(BrokerLoadJob job, LoadTask pendingTask, LoadLoadingTask task4,
+                                         LoadLoadingTask task5) {
+        Deencapsulation.setField(job, "transactionId", 200L);
+        Map<Long, LoadTask> next = Maps.newHashMap();
+        next.put(3L, pendingTask);
+        next.put(4L, task4);
+        next.put(5L, task5);
+        Deencapsulation.setField(job, "idToTasks", next);
+        Deencapsulation.setField(job, "finishedTaskIds", Sets.newHashSet(3L, 4L));
+        List<TabletCommitInfo> commitInfos = Deencapsulation.getField(job, "commitInfos");
+        commitInfos.clear();
+        commitInfos.add(new TabletCommitInfo(40L, 1L));
+    }
+
+    @Test
+    public void testThrottledCommitDoesNotCommitTheNextAttempt(@Injectable BrokerLoadingTaskAttachment attachment,
+                                                               @Injectable LoadTask pendingTask,
+                                                               @Injectable LoadLoadingTask loadingTask,
+                                                               @Injectable LoadTask nextPendingTask,
+                                                               @Injectable LoadLoadingTask nextTask4,
+                                                               @Injectable LoadLoadingTask nextTask5,
+                                                               @Mocked GlobalStateMgr globalStateMgr,
+                                                               @Injectable Database database,
+                                                               @Mocked GlobalTransactionMgr transactionMgr)
+            throws StarRocksException {
+        // The last loading task of transaction 100 finishes and its commit is throttled. While it waits, the
+        // transaction is aborted and the job retries with transaction 200, which has finished only one of its two
+        // loading tasks. The waiting callback must not commit transaction 200 with that one task's commit infos.
+        BrokerLoadJob brokerLoadJob = new BrokerLoadJob();
+        Deencapsulation.setField(brokerLoadJob, "state", JobState.LOADING);
+        Deencapsulation.setField(brokerLoadJob, "transactionId", 100L);
+        Map<Long, LoadTask> idToTasks = Maps.newHashMap();
+        idToTasks.put(1L, pendingTask);
+        idToTasks.put(2L, loadingTask);
+        Deencapsulation.setField(brokerLoadJob, "idToTasks", idToTasks);
+        Deencapsulation.setField(brokerLoadJob, "finishedTaskIds", Sets.newHashSet(1L));
+        List<Long> committedTxnIds = Lists.newArrayList();
+        new Expectations() {
+            {
+                attachment.getTaskId();
+                minTimes = 0;
+                result = 2L;
+                attachment.getCommitInfoList();
+                minTimes = 0;
+                result = Lists.newArrayList(new TabletCommitInfo(20L, 1L));
+                attachment.getCounter(BrokerLoadJob.DPP_NORMAL_ALL);
+                minTimes = 0;
+                result = 10;
+                attachment.getCounter(BrokerLoadJob.DPP_ABNORMAL_ALL);
+                minTimes = 0;
+                result = 0;
+                globalStateMgr.getLocalMetastore().getDb(anyLong);
+                minTimes = 0;
+                result = database;
+                globalStateMgr.getCurrentState().getGlobalTransactionMgr();
+                minTimes = 0;
+                result = transactionMgr;
+                transactionMgr.commitTransaction(anyLong, anyLong, (List<TabletCommitInfo>) any,
+                        (List<TabletFailInfo>) any, (TxnCommitAttachment) any);
+                minTimes = 0;
+                result = new Delegate<VisibleStateWaiter>() {
+                    VisibleStateWaiter commitTransaction(long dbId, long txnId, List<TabletCommitInfo> infos,
+                                                         List<TabletFailInfo> fails, TxnCommitAttachment txnAttachment)
+                            throws StarRocksException {
+                        committedTxnIds.add(txnId);
+                        if (committedTxnIds.size() == 1) {
+                            startNextAttempt(brokerLoadJob, nextPendingTask, nextTask4, nextTask5);
+                            throw new CommitRateExceededException(txnId, System.currentTimeMillis());
+                        }
+                        return null;
+                    }
+                };
+            }
+        };
+
+        brokerLoadJob.onTaskFinished(attachment);
+
+        Assertions.assertEquals(Lists.newArrayList(100L), committedTxnIds,
+                "the throttled callback of transaction 100 committed another transaction after the retry");
+        Assertions.assertEquals(JobState.LOADING, Deencapsulation.getField(brokerLoadJob, "state"));
+    }
+
+    @Test
+    public void testCommitFailureOfPreviousAttemptDoesNotCancelJob(@Injectable BrokerLoadingTaskAttachment attachment,
+                                                                   @Injectable LoadTask pendingTask,
+                                                                   @Injectable LoadLoadingTask loadingTask,
+                                                                   @Injectable LoadTask nextPendingTask,
+                                                                   @Injectable LoadLoadingTask nextTask4,
+                                                                   @Injectable LoadLoadingTask nextTask5,
+                                                                   @Mocked GlobalStateMgr globalStateMgr,
+                                                                   @Injectable Database database,
+                                                                   @Mocked GlobalTransactionMgr transactionMgr)
+            throws StarRocksException {
+        // Same as above, but the commit of transaction 100 fails after the job moved on to transaction 200.
+        // The failure belongs to the aborted attempt and must not cancel the job that is running transaction 200.
+        BrokerLoadJob brokerLoadJob = new BrokerLoadJob();
+        Deencapsulation.setField(brokerLoadJob, "state", JobState.LOADING);
+        Deencapsulation.setField(brokerLoadJob, "transactionId", 100L);
+        Map<Long, LoadTask> idToTasks = Maps.newHashMap();
+        idToTasks.put(1L, pendingTask);
+        idToTasks.put(2L, loadingTask);
+        Deencapsulation.setField(brokerLoadJob, "idToTasks", idToTasks);
+        Deencapsulation.setField(brokerLoadJob, "finishedTaskIds", Sets.newHashSet(1L));
+        new Expectations() {
+            {
+                attachment.getTaskId();
+                minTimes = 0;
+                result = 2L;
+                attachment.getCounter(BrokerLoadJob.DPP_NORMAL_ALL);
+                minTimes = 0;
+                result = 10;
+                attachment.getCounter(BrokerLoadJob.DPP_ABNORMAL_ALL);
+                minTimes = 0;
+                result = 0;
+                globalStateMgr.getLocalMetastore().getDb(anyLong);
+                minTimes = 0;
+                result = database;
+                globalStateMgr.getCurrentState().getGlobalTransactionMgr();
+                minTimes = 0;
+                result = transactionMgr;
+                transactionMgr.commitTransaction(anyLong, anyLong, (List<TabletCommitInfo>) any,
+                        (List<TabletFailInfo>) any, (TxnCommitAttachment) any);
+                minTimes = 0;
+                result = new Delegate<VisibleStateWaiter>() {
+                    VisibleStateWaiter commitTransaction(long dbId, long txnId, List<TabletCommitInfo> infos,
+                                                         List<TabletFailInfo> fails, TxnCommitAttachment txnAttachment)
+                            throws StarRocksException {
+                        startNextAttempt(brokerLoadJob, nextPendingTask, nextTask4, nextTask5);
+                        throw new StarRocksException("transaction 100 is already aborted");
+                    }
+                };
+            }
+        };
+
+        brokerLoadJob.onTaskFinished(attachment);
+
+        Assertions.assertEquals(JobState.LOADING, Deencapsulation.getField(brokerLoadJob, "state"),
+                "a commit failure of the aborted transaction 100 cancelled the job running transaction 200");
+        long currentTxnId = Deencapsulation.getField(brokerLoadJob, "transactionId");
+        Assertions.assertEquals(200L, currentTxnId);
+        // A cancel clears idToTasks even where the CANCELLED state is only set by replaying the edit log.
+        Map<Long, LoadTask> currentTasks = Deencapsulation.getField(brokerLoadJob, "idToTasks");
+        Assertions.assertEquals(3, currentTasks.size(),
+                "a commit failure of the aborted transaction 100 cancelled the tasks of transaction 200");
+    }
+
+    @Test
+    public void testDataQualityIsCheckedUnderTheJobLock(@Injectable BrokerLoadingTaskAttachment attachment,
+                                                        @Injectable LoadTask loadTask,
+                                                        @Mocked GlobalStateMgr globalStateMgr,
+                                                        @Injectable Database database,
+                                                        @Mocked GlobalTransactionMgr transactionMgr)
+            throws StarRocksException {
+        // A retry resets the loading counters. The last callback of an attempt must judge that attempt's data
+        // quality while it still holds the job lock, not after a retry may have reset the counters.
+        BrokerLoadJob brokerLoadJob = new BrokerLoadJob();
+        Deencapsulation.setField(brokerLoadJob, "state", JobState.LOADING);
+        Deencapsulation.setField(brokerLoadJob, "transactionId", 100L);
+        Map<Long, LoadTask> idToTasks = Maps.newHashMap();
+        idToTasks.put(1L, loadTask);
+        Deencapsulation.setField(brokerLoadJob, "idToTasks", idToTasks);
+        ReentrantReadWriteLock jobLock = Deencapsulation.getField(brokerLoadJob, "lock");
+        List<Boolean> lockedOnCheck = Lists.newArrayList();
+        new MockUp<LoadJob>() {
+            @Mock
+            public boolean checkDataQuality() {
+                lockedOnCheck.add(jobLock.isWriteLockedByCurrentThread());
+                return true;
+            }
+        };
+        new Expectations() {
+            {
+                attachment.getTaskId();
+                minTimes = 0;
+                result = 1L;
+                attachment.getCounter(BrokerLoadJob.DPP_NORMAL_ALL);
+                minTimes = 0;
+                result = 10;
+                attachment.getCounter(BrokerLoadJob.DPP_ABNORMAL_ALL);
+                minTimes = 0;
+                result = 0;
+                globalStateMgr.getLocalMetastore().getDb(anyLong);
+                minTimes = 0;
+                result = database;
+                globalStateMgr.getCurrentState().getGlobalTransactionMgr();
+                minTimes = 0;
+                result = transactionMgr;
+            }
+        };
+
+        brokerLoadJob.onTaskFinished(attachment);
+
+        Assertions.assertEquals(Lists.newArrayList(true), lockedOnCheck,
+                "the data quality of the attempt was checked without the job lock");
     }
 
     @Test
