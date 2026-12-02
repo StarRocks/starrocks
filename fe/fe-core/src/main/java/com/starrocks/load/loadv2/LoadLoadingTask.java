@@ -249,6 +249,7 @@ public class LoadLoadingTask extends LoadTask {
         curCoordinator.setTopProfileSupplier(this::buildRunningTopLevelProfile);
 
         long beginTimeInNanoSecond = TimeUtils.getStartTime();
+        boolean started = false;
         try {
             QeProcessorImpl.INSTANCE.registerQuery(loadId, curCoordinator);
             // A retry or cancel of the job cancels the registered coordinators of the tasks it unregisters. A task
@@ -257,26 +258,34 @@ public class LoadLoadingTask extends LoadTask {
                 throw new LoadException("the loading task belongs to a previous attempt of load job "
                         + callback.getCallbackId());
             }
+            started = true;
             actualExecute(curCoordinator);
         } finally {
-            if (context.getSessionVariable().isEnableProfile() || LoadErrorUtils.enableProfileAfterError(curCoordinator)
-                    || ProfileManager.getInstance().hasProfile(DebugUtil.printId(loadId))) {
-                RuntimeProfile profile = buildFinishedTopLevelProfile();
+            try {
+                // A task rejected before it started has no execution profile to collect.
+                if (started && (context.getSessionVariable().isEnableProfile()
+                        || LoadErrorUtils.enableProfileAfterError(curCoordinator)
+                        || ProfileManager.getInstance().hasProfile(DebugUtil.printId(loadId)))) {
+                    RuntimeProfile profile = buildFinishedTopLevelProfile();
 
-                curCoordinator.getQueryProfile().getCounterTotalTime()
-                        .setValue(TimeUtils.getEstimatedTime(beginTimeInNanoSecond));
-                curCoordinator.collectProfileSync();
-                profile.addChild(curCoordinator.buildQueryProfile(true));
+                    curCoordinator.getQueryProfile().getCounterTotalTime()
+                            .setValue(TimeUtils.getEstimatedTime(beginTimeInNanoSecond));
+                    curCoordinator.collectProfileSync();
+                    profile.addChild(curCoordinator.buildQueryProfile(true));
 
-                StringBuilder builder = new StringBuilder();
-                profile.prettyPrint(builder, "");
-                String profileContent = ProfileManager.getInstance().pushProfile(
-                        loadPlanner.getExecPlan().getProfilingPlan(), profile);
-                if (context.getQueryDetail() != null) {
-                    context.getQueryDetail().setProfile(profileContent);
+                    StringBuilder builder = new StringBuilder();
+                    profile.prettyPrint(builder, "");
+                    String profileContent = ProfileManager.getInstance().pushProfile(
+                            loadPlanner.getExecPlan().getProfilingPlan(), profile);
+                    if (context.getQueryDetail() != null) {
+                        context.getQueryDetail().setProfile(profileContent);
+                    }
                 }
+            } finally {
+                // Unregister even if collecting the profile fails, or the coordinator stays reachable from the
+                // registry.
+                QeProcessorImpl.INSTANCE.unregisterQuery(loadId);
             }
-            QeProcessorImpl.INSTANCE.unregisterQuery(loadId);
         }
     }
 

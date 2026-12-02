@@ -197,7 +197,8 @@ public class LoadLoadingTaskTest {
                                                       @Mocked DefaultCoordinator coordinator) throws Exception {
         // A retry of the job unregisters the tasks of the replaced attempt and cancels their registered
         // coordinators. A task that starts after that must stop once its coordinator is registered, before it
-        // dispatches anything: nothing would cancel it.
+        // dispatches anything: nothing would cancel it. The load profile is on: a rejected task has no execution
+        // profile to collect, and must still unregister its coordinator.
         new Expectations() {
             {
                 idGenerator.getNextId();
@@ -216,7 +217,9 @@ public class LoadLoadingTaskTest {
         database.registerTableUnlocked(olapTable);
         BrokerLoadJob job = new BrokerLoadJob();
         TUniqueId loadId = new TUniqueId(4, 5);
-        LoadLoadingTask task = new LoadLoadingTask.Builder().setLoadId(loadId).setContext(ConnectContext.build())
+        ConnectContext loadContext = ConnectContext.build();
+        loadContext.getSessionVariable().setEnableProfile(true);
+        LoadLoadingTask task = new LoadLoadingTask.Builder().setLoadId(loadId).setContext(loadContext)
                 .setDb(database).setTable(olapTable).setCallback(job)
                 .setJobDeadlineMs(System.currentTimeMillis() + 600_000L).build();
         Deencapsulation.setField(task, "loadPlanner", Mockito.mock(LoadPlanner.class));
@@ -228,6 +231,8 @@ public class LoadLoadingTaskTest {
         new Verifications() {
             {
                 coordinator.exec();
+                times = 0;
+                coordinator.buildQueryProfile(anyBoolean);
                 times = 0;
             }
         };
@@ -242,5 +247,7 @@ public class LoadLoadingTaskTest {
                 times = 1;
             }
         };
+        // Collecting the profile of the stubbed plan fails; the coordinator is unregistered all the same.
+        Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(loadId));
     }
 }
