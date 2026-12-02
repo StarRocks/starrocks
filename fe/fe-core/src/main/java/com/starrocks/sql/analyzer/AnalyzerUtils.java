@@ -962,6 +962,28 @@ public class AnalyzerUtils {
             }
         }
 
+        /**
+         * In {@code WITH w AS (...) (SELECT ...)} the parser puts the with clause on the parenthesized query, a
+         * subquery, and the analyzer reads it there as on any query. {@link AstTraverser} walks only the subquery's
+         * query, so walk its CTEs here, in a scope of their own: their tables are read whether or not the query uses
+         * them, and a name the query reads that they define is a CTE, not a table.
+         */
+        @Override
+        public Void visitSubqueryRelation(SubqueryRelation node, Void context) {
+            if (!node.hasWithClause()) {
+                return super.visitSubqueryRelation(node, context);
+            }
+            cteNameScopes.push(new HashSet<>());
+            recursiveCteScopes.push(node.isHasRecursiveCTE());
+            try {
+                node.getCteRelations().forEach(cte -> visit(cte, context));
+                return super.visitSubqueryRelation(node, context);
+            } finally {
+                recursiveCteScopes.pop();
+                cteNameScopes.pop();
+            }
+        }
+
         // ------------------------------------------- DML Statement -------------------------------------------------------
 
         @Override
