@@ -254,6 +254,12 @@ fslib::RemoteReadSchedulerOptions remote_read_scheduler_options() {
     return opts;
 }
 
+std::string describe_remote_read_weights(const fslib::RemoteReadSchedulerOptions& opts) {
+    return fmt::format("{}:{}:{}:{}:{}", opts.weight(fslib::ReadWorkload::QUERY),
+                       opts.weight(fslib::ReadWorkload::LOAD), opts.weight(fslib::ReadWorkload::COMPACTION),
+                       opts.weight(fslib::ReadWorkload::OTHER_BACKGROUND), opts.weight(fslib::ReadWorkload::PREFETCH));
+}
+
 Status enable_remote_io_scheduler() {
     if (!config::remote_io_scheduler_enable) {
         LOG(INFO) << "remote I/O scheduler disabled (remote_io_scheduler_enable=false); remote reads run unscheduled";
@@ -305,9 +311,7 @@ Status enable_remote_io_scheduler() {
               << " adaptive_limit=" << opts.adaptive_limit << " adaptive_min_inflight=" << opts.adaptive_min_inflight
               << " block_bytes=" << opts.block_bytes << " weight_decay_ios=" << opts.weight_decay_ios
               << " weight_decay_min=" << opts.weight_decay_min
-              << " query:load:compaction:background:prefetch=" << opts.weight(fslib::ReadWorkload::QUERY) << ":"
-              << opts.weight(fslib::ReadWorkload::LOAD) << ":" << opts.weight(fslib::ReadWorkload::COMPACTION) << ":"
-              << opts.weight(fslib::ReadWorkload::OTHER_BACKGROUND) << ":" << opts.weight(fslib::ReadWorkload::PREFETCH)
+              << " query:load:compaction:background:prefetch=" << describe_remote_read_weights(opts)
               << " remote_prefetch_window_blocks=" << config::remote_prefetch_window_blocks
               << " remote_read_skip_contended_cache_writes=" << config::remote_read_skip_contended_cache_writes
               << " remote_read_retain_prefetched_bytes=" << config::remote_read_retain_prefetched_bytes

@@ -2076,6 +2076,7 @@ TEST(RemoteIOSchedulerConfigTest, OptionsFollowConfigs) {
     EXPECT_EQ(4, opts.weight(fslib::ReadWorkload::COMPACTION));
     EXPECT_EQ(2, opts.weight(fslib::ReadWorkload::OTHER_BACKGROUND));
     EXPECT_EQ(6, opts.weight(fslib::ReadWorkload::PREFETCH));
+    EXPECT_EQ("7:3:4:2:6", describe_remote_read_weights(opts));
 
     SCOPED_UPDATE(int32_t, config::remote_read_io_threads, 1000);
     SCOPED_UPDATE(bool, config::remote_read_adaptive_limit, false);
