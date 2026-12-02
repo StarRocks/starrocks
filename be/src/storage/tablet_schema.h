@@ -94,7 +94,6 @@ public:
     ~TabletSchema();
 
     void to_schema_pb(TabletSchemaPB* tablet_meta_pb) const;
-    static Status validate_geo_columns(const TabletSchemaPB& schema);
 
     // Caller should always check the returned value with `invalid_id()`.
     SchemaId id() const { return _id; }

@@ -37,7 +37,6 @@
 #include <gen_cpp/descriptors.pb.h>
 
 #include <algorithm>
-#include <boost/algorithm/string/predicate.hpp>
 #include <cmath>
 #include <map>
 #include <sstream>
@@ -48,67 +47,8 @@
 #include "storage/tablet_schema_map.h"
 #include "storage_primitive/primary_key_encoder.h"
 #include "storage_primitive/schema_helper.h"
-#include "types/geo_srid.h"
 
 namespace starrocks {
-
-namespace {
-
-bool is_geo_type(LogicalType type) {
-    return type == TYPE_GEOGRAPHY || type == TYPE_GEOMETRY;
-}
-
-LogicalType geo_type(const ColumnPB& column) {
-    constexpr std::string_view geography = "GEOGRAPHY";
-    constexpr std::string_view geometry = "GEOMETRY";
-    const auto& type = column.type();
-    if (type.size() == geography.size() && boost::iequals(type, geography)) return TYPE_GEOGRAPHY;
-    if (type.size() == geometry.size() && boost::iequals(type, geometry)) return TYPE_GEOMETRY;
-    return TYPE_UNKNOWN;
-}
-
-Status validate_geo_column(const ColumnPB& column) {
-    for (int i = 0; i < column.unknown_fields().field_count(); ++i) {
-        if (column.unknown_fields().field(i).number() == ColumnPB::kGeoFieldNumber) {
-            return Status::Corruption(
-                    strings::Substitute("Invalid GEO descriptor wire type for column $0", column.name()));
-        }
-    }
-    const auto type = geo_type(column);
-    if (is_geo_type(type) != column.has_geo()) {
-        return Status::Corruption(
-                strings::Substitute("Unexpected GEO descriptor presence for column $0", column.name()));
-    }
-    if (column.has_geo()) {
-        const auto& geo = column.geo();
-        if (!geo.unknown_fields().empty()) {
-            return Status::NotSupported(
-                    strings::Substitute("Unknown GEO descriptor fields for column $0", column.name()));
-        }
-        const bool geography = type == TYPE_GEOGRAPHY;
-        const auto kind = geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY;
-        const auto edge = geo.edge_algorithm();
-        const auto srid = geo.has_srid() ? derive_geo_srid(geo.crs()) : std::nullopt;
-        if (geo.logical_type() != kind || edge == GEO_EDGE_ALGORITHM_UNKNOWN ||
-            (geography ? edge == GEO_EDGE_ALGORITHM_PLANAR : edge != GEO_EDGE_ALGORITHM_PLANAR) || geo.crs().empty() ||
-            (srid && *srid != geo.srid()) || column.children_columns_size() != 0) {
-            return Status::Corruption(strings::Substitute("Invalid GEO descriptor for column $0", column.name()));
-        }
-    }
-    for (const auto& child : column.children_columns()) {
-        RETURN_IF_ERROR(validate_geo_column(child));
-    }
-    return Status::OK();
-}
-
-} // namespace
-
-Status TabletSchema::validate_geo_columns(const TabletSchemaPB& schema) {
-    for (const auto& column : schema.column()) {
-        RETURN_IF_ERROR(validate_geo_column(column));
-    }
-    return Status::OK();
-}
 
 void TabletSchema::append_column(TabletColumn column) {
     if (column.is_key()) {

@@ -1781,23 +1781,6 @@ Status TabletManager::create_tablet_from_meta_snapshot(DataDir* store, TTabletId
     if (snapshot_meta->tablet_meta().updates().next_log_id() != 0) {
         return Status::InternalError("non-zero log id in tablet meta");
     }
-    // The imported schemas become local metadata. Check them before linking snapshot files.
-    const auto& imported_meta = snapshot_meta->tablet_meta();
-    RETURN_IF_ERROR(TabletSchema::validate_geo_columns(imported_meta.schema()));
-    if (imported_meta.has_source_schema()) {
-        RETURN_IF_ERROR(TabletSchema::validate_geo_columns(imported_meta.source_schema()));
-    }
-    const auto validate_rowset_schemas = [](const auto& rowsets) -> Status {
-        for (const auto& rowset : rowsets) {
-            if (rowset.has_tablet_schema()) {
-                RETURN_IF_ERROR(TabletSchema::validate_geo_columns(rowset.tablet_schema()));
-            }
-        }
-        return Status::OK();
-    };
-    RETURN_IF_ERROR(validate_rowset_schemas(imported_meta.rs_metas()));
-    RETURN_IF_ERROR(validate_rowset_schemas(imported_meta.inc_rs_metas()));
-    RETURN_IF_ERROR(validate_rowset_schemas(snapshot_meta->rowset_metas()));
     LOG(INFO) << strings::Substitute("create tablet from snapshot tablet:$0 version:$1 path:$2", tablet_id,
                                      snapshot_meta->snapshot_version(), schema_hash_path);
 
