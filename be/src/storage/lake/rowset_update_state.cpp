@@ -567,17 +567,6 @@ StatusOr<bool> RowsetUpdateState::file_exist(const std::string& full_path) {
 // materializing one per segment.
 static const Filter kNoRowSelector;
 
-<<<<<<< HEAD
-=======
-std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params) {
-    if (params.metadata == nullptr || !params.metadata->has_flat_json_config()) {
-        return nullptr;
-    }
-    auto config = std::make_shared<FlatJsonConfig>();
-    config->update(params.metadata->flat_json_config());
-    return config;
-}
-
 Status RowsetUpdateState::_rewrite_flexible_segment(uint32_t segment_id, const RowsetUpdateStateParams& params,
                                                     const FileInfo& src,
                                                     const std::shared_ptr<FlatJsonConfig>& flat_json_config,
@@ -682,7 +671,6 @@ Status RowsetUpdateState::_rewrite_flexible_segment(uint32_t segment_id, const R
                                                   std::move(vector_index_opts), &file_info->vector_index_ids);
 }
 
->>>>>>> 201dc2e824e... [Enhancement][RB-101] Support flexible partial update in row mode for shared-data primary key tables (experimental, default off) (#65119)
 Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, const RowsetUpdateStateParams& params,
                                           std::map<int, SegmentFileInfo>* replace_segments,
                                           std::vector<FileMetaPB>* orphan_files) {
@@ -825,7 +813,8 @@ Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, c
         } else {
             SegmentFileInfo file_info;
             file_info.path = params.tablet->segment_location(dest_path);
-            RETURN_IF_ERROR(_rewrite_flexible_segment(segment_id, params, src, flat_json_config, unmodified_column_ids,
+            // No table flat JSON config: like the other partial update rewrites here, the new segment follows be.conf.
+            RETURN_IF_ERROR(_rewrite_flexible_segment(segment_id, params, src, nullptr, unmodified_column_ids,
                                                       std::move(vector_index_opts), &file_info));
             file_info.path = dest_path;
             // Every column goes through a column writer, so a synchronous vector index of the dest has been

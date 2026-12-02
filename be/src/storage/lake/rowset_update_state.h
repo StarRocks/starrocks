@@ -28,14 +28,11 @@
 #include "storage/tablet_schema.h"
 #include "storage_primitive/primary_key_encoding_types.h"
 
-<<<<<<< HEAD
-=======
 namespace starrocks {
 class FlatJsonConfig;
 struct RewriteVectorIndexOptions;
 } // namespace starrocks
 
->>>>>>> 201dc2e824e... [Enhancement][RB-101] Support flexible partial update in row mode for shared-data primary key tables (experimental, default off) (#65119)
 namespace starrocks::lake {
 
 using CrossPublishRowSelectorPtr = std::unique_ptr<CrossPublishRowSelector>;

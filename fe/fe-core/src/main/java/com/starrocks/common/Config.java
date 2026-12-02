@@ -4220,16 +4220,6 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static boolean enable_experimental_rowstore = false;
 
-    @ConfField(mutable = true)
-<<<<<<< HEAD
-=======
-    public static boolean enable_experimental_gin = false;
-
-    @ConfField(mutable = true, comment = "Whether to enable the built-in search() function. When enabled, "
-            + "unqualified search() calls are reserved for the built-in function. When disabled, they use normal "
-            + "function resolution.")
-    public static boolean enable_search_function = false;
-
     /**
      * Experimental. Plan JSON stream loads with partial_update_mode=flexible_row as flexible partial updates:
      * each row updates only the columns present in it and the omitted columns keep their current value.
@@ -4242,7 +4232,6 @@ public class Config extends ConfigBase {
     public static boolean enable_flexible_partial_update = false;
 
     @ConfField(mutable = true)
->>>>>>> 201dc2e824e... [Enhancement][RB-101] Support flexible partial update in row mode for shared-data primary key tables (experimental, default off) (#65119)
     public static boolean enable_experimental_mv = true;
 
     /**

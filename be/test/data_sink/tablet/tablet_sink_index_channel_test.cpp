@@ -942,7 +942,6 @@ TEST_F(TabletSinkIndexChannelTest, ConcurrentSendAndIncrementalInit) {
     (void)sink->close(runtime_state.get(), Status::OK());
 }
 
-<<<<<<< HEAD
 TEST_F(TabletSinkIndexChannelTest, DictionaryIdentityAggregationPreservesColumnOrder) {
     TQueryOptions options;
     auto state = _build_runtime_state(options);
@@ -1022,7 +1021,8 @@ TEST_F(TabletSinkIndexChannelTest, DictionaryIdentityAggregationPreservesColumnO
         EXPECT_EQ(channel._valid_dict_cache_info.content_identities.at(column),
                   commit.valid_dict_content_identities[i]);
     }
-=======
+}
+
 static AddChunksRequestBuilder make_two_index_builder(int64_t txn_id, bool flexible_partial_update) {
     AddChunksChannelSpec spec;
     spec.flexible_partial_update = flexible_partial_update;
@@ -1089,7 +1089,6 @@ TEST(AddChunksRequestBuilderTest, other_loads_ship_no_dictionary) {
     auto request = builder.build(tablet_ids, opts);
     EXPECT_FALSE(request.requests(0).has_column_set_dict());
     EXPECT_FALSE(request.requests(1).has_column_set_dict());
->>>>>>> 201dc2e824e... [Enhancement][RB-101] Support flexible partial update in row mode for shared-data primary key tables (experimental, default off) (#65119)
 }
 
 } // namespace starrocks

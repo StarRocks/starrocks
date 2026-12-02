@@ -877,10 +877,6 @@ StatusOr<std::vector<ChunkIteratorPtr>> Rowset::get_each_segment_iterator(const 
     return seg_iterators;
 }
 
-<<<<<<< HEAD
-StatusOr<std::vector<ChunkIteratorPtr>> Rowset::get_each_segment_iterator_with_delvec(
-        const Schema& schema, int64_t version, const MetaFileBuilder* builder, OlapReaderStatistics* stats,
-=======
 StatusOr<ChunkIteratorPtr> Rowset::get_segment_iterator_with_schema(int index, const Schema& schema,
                                                                     const TabletSchemaCSPtr& segment_schema,
                                                                     bool file_data_cache, OlapReaderStatistics* stats) {
@@ -993,9 +989,8 @@ StatusOr<std::vector<int16_t>> Rowset::read_column_set_ids(int index) {
     return set_ids;
 }
 
-StatusOr<std::vector<ChunkIteratorPtr>> Rowset::_build_segment_iterators(
-        const Schema& schema, SegmentReadOptions seg_options,
->>>>>>> 201dc2e824e... [Enhancement][RB-101] Support flexible partial update in row mode for shared-data primary key tables (experimental, default off) (#65119)
+StatusOr<std::vector<ChunkIteratorPtr>> Rowset::get_each_segment_iterator_with_delvec(
+        const Schema& schema, int64_t version, const MetaFileBuilder* builder, OlapReaderStatistics* stats,
         const std::vector<SparseRangePtr>* rowid_range_per_segment,
         const std::vector<OlapReaderStatistics*>* per_segment_stats, const TabletMetadataPtr& delvec_metadata) {
     TRACE_COUNTER_SCOPE_LATENCY_US("get_each_segment_iterator_with_delvec_us");

@@ -1668,7 +1668,6 @@ TEST_F(TransactionStreamLoadActionTest, on_header_numeric_headers_rejected) {
     }
 }
 
-<<<<<<< HEAD
 // skip_header, trim_space, enclose and escape used to be dropped on this endpoint: the plan request sent to the FE
 // never carried them, so a transaction stream load split quoted CSV fields that contain the column separator,
 // loaded header rows as data and kept the spaces around fields, while the streaming endpoint honored the same
@@ -1939,7 +1938,9 @@ TEST_F(TransactionStreamLoadActionTest, csv_format_headers_must_match_across_loa
         doc.Parse(k_response_str.c_str());
         ASSERT_NE(nullptr, std::strstr(doc["Message"].GetString(), "load request not equal last"))
                 << tc.label << " -> " << doc["Message"].GetString();
-=======
+    }
+}
+
 // Transaction stream load does not plan a flexible partial update, so it refuses partial_update_mode=flexible /
 // flexible_row whatever enable_flexible_partial_update says, instead of ignoring the value and running a plain
 // partial update that overwrites the columns a row omits with NULL. The other tokens behave as before, an
@@ -1963,7 +1964,6 @@ TEST_F(TransactionStreamLoadActionTest, partial_update_mode_flexible_rejected) {
         for (const auto& tc : test_cases) {
             ASSERT_NO_FATAL_FAILURE(run_partial_update_mode_case(tc)) << tc.mode << " enabled=" << enabled;
         }
->>>>>>> 201dc2e824e... [Enhancement][RB-101] Support flexible partial update in row mode for shared-data primary key tables (experimental, default off) (#65119)
     }
 }
 
