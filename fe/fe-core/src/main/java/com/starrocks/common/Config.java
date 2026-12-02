@@ -2837,6 +2837,15 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static boolean enable_refresh_hive_partitions_statistics = true;
 
+    @ConfField(mutable = true, comment = "Max number of partitions in one partition column statistics request " +
+            "to the hive metastore. A request for many partitions can be slow (e.g. AWS Glue serves it one " +
+            "partition at a time) and time out as a whole, so the partitions are fetched in batches of this size.")
+    public static int hive_partition_stats_rpc_batch_size = 100;
+
+    @ConfField(mutable = true, comment = "How many times a partition column statistics batch that fails with a " +
+            "transport error (e.g. a read timeout) is split in half and retried. 0 disables the retry.")
+    public static int hive_partition_stats_rpc_max_split_depth = 3;
+
     /**
      * Enable reuse spark column statistics.
      */

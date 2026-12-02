@@ -495,6 +495,52 @@ public class CachingHiveMetastoreTest {
     }
 
     @Test
+    public void testRefreshPartitionKeepsColumnStatsWhenFetchFails() {
+        HiveColumnStats colStats = new HiveColumnStats();
+        HivePartitionStats loaded = new HivePartitionStats(new HiveCommonStats(10, 100, 1), Map.of("col2", colStats));
+        AtomicInteger loadCount = new AtomicInteger(0);
+        List<String> parts = Lists.newArrayList("col1=1", "col1=2");
+        new Expectations(metastore) {
+            {
+                metastore.getPartitionStatistics((com.starrocks.catalog.Table) any, (List<String>) any);
+                result = new Delegate() {
+                    Map<String, HivePartitionStats> getPartitionStatistics(com.starrocks.catalog.Table table,
+                                                                         List<String> partitions) {
+                        if (loadCount.incrementAndGet() == 1) {
+                            return Map.of("col1=1", loaded, "col1=2", loaded);
+                        }
+                        // col1=1: the column stats fetch failed; col1=2: the partition has no column stats now.
+                        return Map.of(
+                                "col1=1", new HivePartitionStats(new HiveCommonStats(20, 200, 2), Map.of(), true),
+                                "col1=2", new HivePartitionStats(new HiveCommonStats(30, 300, 3), Map.of()));
+                    }
+                };
+                minTimes = 0;
+            }
+        };
+
+        CachingHiveMetastore cache = new CachingHiveMetastore(
+                metastore, executor, executor, expireAfterWriteSec, refreshAfterWriteSec, 1000, false);
+        com.starrocks.catalog.Table table = cache.getTable("db1", "table1");
+        cache.getPartitionStatistics(table, parts);
+
+        HivePartitionName name1 = HivePartitionName.of("db1", "table1", "col1=1");
+        HivePartitionName name2 = HivePartitionName.of("db1", "table1", "col1=2");
+        cache.refreshPartition(Lists.newArrayList(name1, name2));
+        Assertions.assertEquals(2, loadCount.get());
+
+        // The failed fetch keeps the cached column stats, with the reloaded common stats.
+        HivePartitionStats stats1 = cache.partitionStatsCache.synchronous().getIfPresent(name1);
+        Assertions.assertEquals(20, stats1.getCommonStats().getRowNums());
+        Assertions.assertSame(colStats, stats1.getColumnStats().get("col2"));
+        Assertions.assertFalse(stats1.isColumnStatsFetchFailed());
+        // A successful fetch replaces them, even with empty column stats.
+        HivePartitionStats stats2 = cache.partitionStatsCache.synchronous().getIfPresent(name2);
+        Assertions.assertEquals(30, stats2.getCommonStats().getRowNums());
+        Assertions.assertTrue(stats2.getColumnStats().isEmpty());
+    }
+
+    @Test
     public void testPartitionNames() {
         HivePartitionKey hivePartitionKey = new HivePartitionKey();
         hivePartitionKey.pushColumn(new StringLiteral(HiveMetaClient.PARTITION_NULL_VALUE), PrimitiveType.NULL_TYPE);
