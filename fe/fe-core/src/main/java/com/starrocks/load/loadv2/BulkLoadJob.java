@@ -371,15 +371,6 @@ public abstract class BulkLoadJob extends LoadJob {
     }
 
     /**
-     * Whether {@code taskId} belongs to the attempt the job is running now. Called from {@link #onTaskFailed} under
-     * the job write lock. The default accepts every task; {@link BrokerLoadJob} retries by replacing its tasks, and a
-     * task of a replaced attempt can still report a failure afterwards.
-     */
-    protected boolean isTaskOfCurrentAttempt(long taskId) {
-        return true;
-    }
-
-    /**
      * Subclass hook invoked from {@link #onTaskFailed} when a retryable failure
      * fires before {@link LoadJob#beginTxn()} has run, so the normal GTM
      * abort → {@code afterAborted} retry cycle never starts. The default is a
