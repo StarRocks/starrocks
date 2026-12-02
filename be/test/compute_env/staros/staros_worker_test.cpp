@@ -2007,10 +2007,18 @@ TEST(RemoteIOSchedulerConfigTest, ValidateRejectsInvalidValues) {
         SCOPED_UPDATE(int32_t, config::remote_read_io_threads, -1);
         EXPECT_TRUE(validate_remote_io_scheduler_config().is_invalid_argument());
     }
-    for (int32_t* weight : {&config::remote_read_query_weight, &config::remote_read_load_weight,
-                            &config::remote_read_compaction_weight, &config::remote_read_background_weight}) {
-        ScopedUpdater<int32_t> zero(*weight, 0);
-        EXPECT_TRUE(validate_remote_io_scheduler_config().is_invalid_argument());
+    for (int32_t* weight :
+         {&config::remote_read_query_weight, &config::remote_read_load_weight, &config::remote_read_compaction_weight,
+          &config::remote_read_background_weight, &config::remote_read_prefetch_weight}) {
+        for (int32_t invalid : {0, -1}) {
+            ScopedUpdater<int32_t> update(*weight, invalid);
+            EXPECT_TRUE(validate_remote_io_scheduler_config().is_invalid_argument()) << invalid;
+        }
+    }
+    {
+        SCOPED_UPDATE(int32_t, config::remote_read_prefetch_weight, 0);
+        EXPECT_NE(std::string::npos,
+                  validate_remote_io_scheduler_config().message().find("remote_read_prefetch_weight"));
     }
     {
         SCOPED_UPDATE(int32_t, config::remote_read_adaptive_min_inflight, 0);
@@ -2052,6 +2060,7 @@ TEST(RemoteIOSchedulerConfigTest, OptionsFollowConfigs) {
     SCOPED_UPDATE(int32_t, config::remote_read_load_weight, 3);
     SCOPED_UPDATE(int32_t, config::remote_read_compaction_weight, 4);
     SCOPED_UPDATE(int32_t, config::remote_read_background_weight, 2);
+    SCOPED_UPDATE(int32_t, config::remote_read_prefetch_weight, 6);
 
     namespace fslib = staros::starlet::fslib;
     auto opts = remote_read_scheduler_options();
@@ -2066,12 +2075,46 @@ TEST(RemoteIOSchedulerConfigTest, OptionsFollowConfigs) {
     EXPECT_EQ(3, opts.weight(fslib::ReadWorkload::LOAD));
     EXPECT_EQ(4, opts.weight(fslib::ReadWorkload::COMPACTION));
     EXPECT_EQ(2, opts.weight(fslib::ReadWorkload::OTHER_BACKGROUND));
+    EXPECT_EQ(6, opts.weight(fslib::ReadWorkload::PREFETCH));
+    EXPECT_EQ("7:3:4:2:6", describe_remote_read_weights(opts));
 
     SCOPED_UPDATE(int32_t, config::remote_read_io_threads, 1000);
     SCOPED_UPDATE(bool, config::remote_read_adaptive_limit, false);
     opts = remote_read_scheduler_options();
     EXPECT_EQ(1000, opts.io_threads);
     EXPECT_FALSE(opts.adaptive_limit);
+}
+
+// The default weights are those of a default-constructed scheduler, the read-ahead's weight included.
+TEST(RemoteIOSchedulerConfigTest, DefaultWeightsMatchStarlet) {
+    namespace fslib = staros::starlet::fslib;
+    EXPECT_EQ(5, config::remote_read_prefetch_weight);
+    const fslib::RemoteReadSchedulerOptions starlet_defaults;
+    const auto opts = remote_read_scheduler_options();
+    for (auto workload : {fslib::ReadWorkload::QUERY, fslib::ReadWorkload::LOAD, fslib::ReadWorkload::COMPACTION,
+                          fslib::ReadWorkload::OTHER_BACKGROUND, fslib::ReadWorkload::PREFETCH}) {
+        EXPECT_EQ(starlet_defaults.weight(workload), opts.weight(workload)) << static_cast<int>(workload);
+    }
+}
+
+// Each weight config sets the weight of its own workload only.
+TEST(RemoteIOSchedulerConfigTest, WeightsAreSetPerWorkload) {
+    namespace fslib = staros::starlet::fslib;
+    const auto before = remote_read_scheduler_options();
+    {
+        SCOPED_UPDATE(int32_t, config::remote_read_prefetch_weight, 2);
+        auto opts = remote_read_scheduler_options();
+        EXPECT_EQ(2, opts.weight(fslib::ReadWorkload::PREFETCH));
+        opts.workload_weights[static_cast<size_t>(fslib::ReadWorkload::PREFETCH)] =
+                before.weight(fslib::ReadWorkload::PREFETCH);
+        EXPECT_EQ(before.workload_weights, opts.workload_weights);
+    }
+    for (int32_t* weight : {&config::remote_read_query_weight, &config::remote_read_load_weight,
+                            &config::remote_read_compaction_weight, &config::remote_read_background_weight}) {
+        ScopedUpdater<int32_t> update(*weight, 100);
+        EXPECT_EQ(before.weight(fslib::ReadWorkload::PREFETCH),
+                  remote_read_scheduler_options().weight(fslib::ReadWorkload::PREFETCH));
+    }
 }
 
 // Disabled, or without the cache, the scheduler stays off and the old read-ahead keeps its configured value.
@@ -2139,6 +2182,16 @@ TEST(RemoteIOSchedulerConfigTest, EnableRejectsInvalidConfig) {
     SCOPED_UPDATE(bool, config::datacache_enable, true);
     SCOPED_UPDATE(bool, config::starlet_use_star_cache, true);
     SCOPED_UPDATE(int32_t, config::remote_read_background_weight, 0);
+    EXPECT_TRUE(enable_remote_io_scheduler().is_invalid_argument());
+    EXPECT_FALSE(remote_io_scheduler_enabled());
+    EXPECT_EQ(nullptr, staros::starlet::fslib::RemoteReadScheduler::instance());
+}
+
+TEST(RemoteIOSchedulerConfigTest, EnableRejectsInvalidPrefetchWeight) {
+    SCOPED_UPDATE(bool, config::remote_io_scheduler_enable, true);
+    SCOPED_UPDATE(bool, config::datacache_enable, true);
+    SCOPED_UPDATE(bool, config::starlet_use_star_cache, true);
+    SCOPED_UPDATE(int32_t, config::remote_read_prefetch_weight, 0);
     EXPECT_TRUE(enable_remote_io_scheduler().is_invalid_argument());
     EXPECT_FALSE(remote_io_scheduler_enabled());
     EXPECT_EQ(nullptr, staros::starlet::fslib::RemoteReadScheduler::instance());

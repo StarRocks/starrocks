@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "common/status.h"
 
@@ -70,6 +71,9 @@ bool turn_io_coalesce_lake_read_off();
 
 // The scheduler options the configs give. Exposed for tests.
 staros::starlet::fslib::RemoteReadSchedulerOptions remote_read_scheduler_options();
+
+// The workload weights of |opts| as query:load:compaction:background:prefetch, for the scheduler's logs.
+std::string describe_remote_read_weights(const staros::starlet::fslib::RemoteReadSchedulerOptions& opts);
 
 // Enables the remote I/O scheduler of starlet when remote_io_scheduler_enable is set and the cache is on, and turns
 // the lake read-ahead strategies it replaces off. Without the cache, or when the scheduler cannot start, it logs a
