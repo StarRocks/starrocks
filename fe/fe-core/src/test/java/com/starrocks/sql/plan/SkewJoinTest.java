@@ -325,6 +325,20 @@ public class SkewJoinTest extends PlanTestBase {
     }
 
     @Test
+    public void testSkewJoinWithBroadcastHintIsNotRewritten() throws Exception {
+        for (String joinType : List.of("inner join", "left join")) {
+            String sql = "select * from test.customer " + joinType + " %s test.part on c_mktsegment = p_name";
+            // These statistics trigger salting when no distribution hint is present.
+            assertCContains(getFragmentPlan(String.format(sql, "")), "rand_col");
+
+            String plan = getFragmentPlan(String.format(sql, "[broadcast]"));
+            assertCContains(plan, joinType.equals("inner join")
+                    ? "join op: INNER JOIN (BROADCAST)" : "join op: LEFT OUTER JOIN (BROADCAST)");
+            assertNotContains(plan, "rand_col", "unnest", "generate_serials");
+        }
+    }
+
+    @Test
     public void testSkewJoinWithStats2() throws Exception {
         // test hive partitioned table
         String sql = "select l_returnflag, t3.c3 from hive0.partitioned_db.lineitem_par join hive0.partitioned_db.t3" +

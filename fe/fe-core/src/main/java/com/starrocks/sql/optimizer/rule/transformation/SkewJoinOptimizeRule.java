@@ -139,6 +139,11 @@ public class SkewJoinOptimizeRule extends TransformationRule {
             return false;
         }
 
+        // Preserve explicit broadcast hints: broadcast joins do not need salting.
+        if (joinOperator.getJoinHint().equals(HintNode.HINT_JOIN_BROADCAST)) {
+            return false;
+        }
+
         // respect the join hint
         if (((LogicalJoinOperator) input.getOp()).getJoinHint().equals(HintNode.HINT_JOIN_SKEW)) {
             return true;
