@@ -45,12 +45,11 @@ public:
             : _metadata(std::move(metadata)) {}
 
     const std::shared_ptr<const TabletMetadataPB>& metadata() const { return _metadata; }
-    StatusOr<bool> validate_geo_columns() const;
+    Status validate_geo_columns() const;
 
 private:
     const std::shared_ptr<const TabletMetadataPB> _metadata;
     mutable OnceFlag _geo_validated;
-    mutable bool _has_geo_columns = false;
 };
 
 using TabletMetadataCacheEntryPtr = std::shared_ptr<const TabletMetadataCacheEntry>;

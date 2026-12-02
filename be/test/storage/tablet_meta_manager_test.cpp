@@ -72,6 +72,7 @@ TabletMetaPB geo_tablet_meta() {
     meta.mutable_tablet_uid()->set_lo(456);
     auto* schema = meta.mutable_schema();
     schema->set_id(50731);
+    schema->set_schema_version(3);
     schema->set_keys_type(DUP_KEYS);
     schema->set_num_short_key_columns(1);
     schema->set_next_column_unique_id(3);
@@ -91,7 +92,7 @@ TabletMetaPB geo_tablet_meta() {
 
 } // namespace
 
-TEST_F(TabletMetaManagerTest, checkpoint_preserves_distinct_geo_rowset_schemas) {
+TEST_F(TabletMetaManagerTest, checkpoint_preserves_geo_in_historical_schema_versions) {
     const auto old_skip_schema = config::skip_schema_in_rowset_meta;
     const auto old_interval = config::tablet_meta_checkpoint_min_interval_secs;
     DeferOp restore_config([&] {
@@ -112,6 +113,7 @@ TEST_F(TabletMetaManagerTest, checkpoint_preserves_distinct_geo_rowset_schemas) 
             {GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", std::nullopt},
             parent_descriptor,
     };
+    const int64_t schema_ids[] = {50729, 50730, pb.schema().id()};
     for (int i = 0; i < std::size(descriptors); ++i) {
         SCOPED_TRACE(i);
         RowsetId rowset_id;
@@ -124,6 +126,8 @@ TEST_F(TabletMetaManagerTest, checkpoint_preserves_distinct_geo_rowset_schemas) 
         rowset_pb.set_start_version(i + 1);
         rowset_pb.set_end_version(i + 1);
         *rowset_pb.mutable_tablet_schema() = pb.schema();
+        rowset_pb.mutable_tablet_schema()->set_id(schema_ids[i]);
+        rowset_pb.mutable_tablet_schema()->set_schema_version(i + 1);
         *rowset_pb.mutable_tablet_schema()->mutable_column(1)->mutable_geo() = descriptors[i].to_protobuf();
         auto rowset_meta = std::make_shared<RowsetMeta>(rowset_pb);
         auto rowset = Rowset::create(rowset_meta->tablet_schema(), "", rowset_meta, _data_dir->get_meta());
@@ -134,9 +138,11 @@ TEST_F(TabletMetaManagerTest, checkpoint_preserves_distinct_geo_rowset_schemas) 
                                                            &bytes));
         RowsetMetaPB committed;
         ASSERT_TRUE(committed.ParseFromString(bytes));
-        const bool embeds_schema = descriptors[i] != parent_descriptor;
+        const bool embeds_schema = schema_ids[i] != pb.schema().id();
         ASSERT_EQ(embeds_schema, committed.has_tablet_schema());
         if (embeds_schema) {
+            EXPECT_EQ(schema_ids[i], committed.tablet_schema().id());
+            EXPECT_EQ(i + 1, committed.tablet_schema().schema_version());
             ASSERT_TRUE(committed.tablet_schema().column(1).has_geo());
             EXPECT_EQ(descriptors[i], GeoTypeDescriptor::from_protobuf(committed.tablet_schema().column(1).geo()));
         }
@@ -164,12 +170,15 @@ TEST_F(TabletMetaManagerTest, checkpoint_preserves_distinct_geo_rowset_schemas) 
     EXPECT_EQ(parent_descriptor, *reloaded.tablet_schema().column(1).geo_descriptor());
     for (int i = 0; i < std::size(descriptors); ++i) {
         SCOPED_TRACE(i);
-        const bool embeds_schema = descriptors[i] != parent_descriptor;
+        const bool embeds_schema = schema_ids[i] != pb.schema().id();
         EXPECT_EQ(embeds_schema, checkpoint.rs_metas(i).has_tablet_schema());
         EXPECT_EQ(embeds_schema, checkpoint.inc_rs_metas(i).has_tablet_schema());
         for (const auto* rowsets : {&reloaded.all_rs_metas(), &reloaded.all_inc_rs_metas()}) {
             ASSERT_EQ(std::size(descriptors), rowsets->size());
-            const auto* geo = (*rowsets)[i]->tablet_schema()->column(1).geo_descriptor();
+            const auto& schema = *(*rowsets)[i]->tablet_schema();
+            EXPECT_EQ(schema_ids[i], schema.id());
+            EXPECT_EQ(i + 1, schema.schema_version());
+            const auto* geo = schema.column(1).geo_descriptor();
             ASSERT_NE(nullptr, geo);
             EXPECT_EQ(descriptors[i], *geo);
         }

@@ -669,7 +669,7 @@ bool Tablet::add_committed_rowset(const RowsetSharedPtr& rowset) {
         return false;
     }
 
-    if (rowset->rowset_meta()->can_skip_tablet_schema(*_max_version_schema)) {
+    if (rowset->rowset_meta()->check_schema_id(_max_version_schema->id())) {
         // make sure the operation of _committed_rs_map is atomic, otherwise you need to hold lock
         _committed_rs_map.insert_or_assign(rowset->rowset_id(), rowset);
         return true;

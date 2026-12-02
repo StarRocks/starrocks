@@ -94,12 +94,7 @@ public:
     ~TabletSchema();
 
     void to_schema_pb(TabletSchemaPB* tablet_meta_pb) const;
-    enum class GeoColumnPresence { Unknown, Absent, Present };
-    // On success, reports the presence of GEO anywhere in this PB's column tree.
-    static Status validate_geo_columns(const TabletSchemaPB& schema, GeoColumnPresence* geo_presence = nullptr);
-    // Compare GEO identity without changing the existing rules for ordinary columns.
-    bool has_same_geo_identity(const TabletSchema& other) const;
-    bool has_same_geo_identity(const TabletSchemaPB& other, GeoColumnPresence other_geo) const;
+    static Status validate_geo_columns(const TabletSchemaPB& schema);
 
     // Caller should always check the returned value with `invalid_id()`.
     SchemaId id() const { return _id; }
@@ -228,7 +223,6 @@ private:
     std::unordered_map<int32_t, int32_t> _unique_id_to_index;
 
     bool _has_bf_fpp = false;
-    bool _has_geo_columns = false;
 
     mutable std::unique_ptr<starrocks::Schema> _schema;
     mutable std::once_flag _init_schema_once_flag;

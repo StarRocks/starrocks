@@ -32,15 +32,13 @@
 
 namespace starrocks::lake {
 
-StatusOr<bool> TabletMetadataCacheEntry::validate_geo_columns() const {
-    RETURN_IF_ERROR(success_once(_geo_validated, [&] {
-        TEST_SYNC_POINT_CALLBACK("TabletMetadataCacheEntry::validate_geo_columns", nullptr);
-        TabletSchema::GeoColumnPresence presence;
-        RETURN_IF_ERROR(TabletSchema::validate_geo_columns(_metadata->schema(), &presence));
-        _has_geo_columns = presence == TabletSchema::GeoColumnPresence::Present;
-        return Status::OK();
-    }));
-    return _has_geo_columns;
+Status TabletMetadataCacheEntry::validate_geo_columns() const {
+    return success_once(_geo_validated,
+                        [&] {
+                            TEST_SYNC_POINT_CALLBACK("TabletMetadataCacheEntry::validate_geo_columns", nullptr);
+                            return TabletSchema::validate_geo_columns(_metadata->schema());
+                        })
+            .status();
 }
 
 StatusOr<MetacacheKey> MetacacheKey::combined_txn_log(const LocationProvider& provider, const std::string& path) {

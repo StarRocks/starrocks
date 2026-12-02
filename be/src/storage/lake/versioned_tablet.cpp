@@ -32,14 +32,12 @@ VersionedTablet::TabletSchemaPtr VersionedTablet::get_schema() const {
 }
 
 StatusOr<VersionedTablet::TabletSchemaPtr> VersionedTablet::get_schema_for_scan() const {
-    TabletSchema::GeoColumnPresence geo_presence;
     if (_metadata_entry) {
-        ASSIGN_OR_RETURN(bool has_geo, _metadata_entry->validate_geo_columns());
-        geo_presence = has_geo ? TabletSchema::GeoColumnPresence::Present : TabletSchema::GeoColumnPresence::Absent;
+        RETURN_IF_ERROR(_metadata_entry->validate_geo_columns());
     } else {
-        RETURN_IF_ERROR(TabletSchema::validate_geo_columns(_metadata->schema(), &geo_presence));
+        RETURN_IF_ERROR(TabletSchema::validate_geo_columns(_metadata->schema()));
     }
-    return GlobalTabletSchemaMap::Instance()->emplace(_metadata->schema(), geo_presence).first;
+    return get_schema();
 }
 
 int64_t VersionedTablet::id() const {

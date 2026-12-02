@@ -1781,7 +1781,7 @@ Status TabletManager::create_tablet_from_meta_snapshot(DataDir* store, TTabletId
     if (snapshot_meta->tablet_meta().updates().next_log_id() != 0) {
         return Status::InternalError("non-zero log id in tablet meta");
     }
-    ASSIGN_OR_RETURN(bool without_geo, TabletMeta::validate_geo_metadata(snapshot_meta->tablet_meta()));
+    RETURN_IF_ERROR(TabletMeta::validate_geo_metadata(snapshot_meta->tablet_meta()));
     for (const auto& rowset : snapshot_meta->rowset_metas()) {
         if (rowset.has_tablet_schema()) {
             RETURN_IF_ERROR(TabletSchema::validate_geo_columns(rowset.tablet_schema()));
@@ -1829,7 +1829,7 @@ Status TabletManager::create_tablet_from_meta_snapshot(DataDir* store, TTabletId
     RETURN_IF_ERROR(TabletMetaManager::put_tablet_meta(store, &wb, snapshot_meta->tablet_meta()));
 
     auto tablet_meta = std::make_shared<TabletMeta>();
-    tablet_meta->init_from_pb(&snapshot_meta->tablet_meta(), /*use_tablet_schema_map=*/true, without_geo);
+    tablet_meta->init_from_pb(&snapshot_meta->tablet_meta(), true);
     if (restore && tablet_meta->tablet_state() == TABLET_SHUTDOWN) {
         // we're restoring tablet from trash, tablet state should be changed from shutdown back to running
         tablet_meta->set_tablet_state(TABLET_RUNNING);

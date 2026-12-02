@@ -140,6 +140,7 @@ protected:
         auto metadata = *_tablet_metadata;
         metadata.set_version(2);
         metadata.mutable_schema()->set_id(next_id());
+        metadata.mutable_schema()->set_schema_version(1);
         auto* array = metadata.mutable_schema()->mutable_column(1);
         array->set_type("ARRAY");
         auto* leaf = array->add_children_columns();
@@ -1231,11 +1232,14 @@ TEST_F(LakeDataSourceTest, scan_geo_validation_follows_metadata_entry_lifetime) 
     EXPECT_EQ("EPSG:3857", crs(*old_reader.TEST_tablet_schema()));
 
     auto* leaf = metadata.mutable_schema()->mutable_column(1)->mutable_children_columns(0);
+    metadata.mutable_schema()->set_id(next_id());
+    metadata.mutable_schema()->set_schema_version(2);
     leaf->mutable_geo()->set_crs("EPSG:03857");
     ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
     ASSERT_OK(next_reader.get_tablet(range.internal_scan_range));
     EXPECT_EQ(2, validations);
     EXPECT_NE(old_reader._tablet.metadata(), next_reader._tablet.metadata());
+    EXPECT_NE(old_reader.TEST_tablet_schema()->id(), next_reader.TEST_tablet_schema()->id());
     EXPECT_EQ("EPSG:03857", crs(*next_reader.TEST_tablet_schema()));
     ASSIGN_OR_ABORT(auto retained, old_reader._tablet.get_schema_for_scan());
     EXPECT_EQ(2, validations);
@@ -1249,6 +1253,8 @@ TEST_F(LakeDataSourceTest, scan_geo_validation_follows_metadata_entry_lifetime) 
     EXPECT_NE(before_eviction, next_reader._tablet.metadata());
     EXPECT_EQ("EPSG:03857", crs(*next_reader.TEST_tablet_schema()));
 
+    metadata.mutable_schema()->set_id(next_id());
+    metadata.mutable_schema()->set_schema_version(3);
     leaf->clear_geo();
     ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
     const auto expected = TabletSchema::validate_geo_columns(metadata.schema());
@@ -1352,17 +1358,30 @@ TEST_F(LakeDataSourceTest, scan_geo_validation_does_not_follow_stamped_or_histor
 TEST_F(LakeDataSourceTest, open_validates_selected_historical_geo_schema_without_schema_key) {
     auto metadata = *_tablet_metadata;
     create_rowsets_for_testing(&metadata, 2);
-    auto historical = make_geo_scan_metadata().schema();
+    auto historical = metadata.schema();
+    historical.set_id(next_id());
+    historical.set_schema_version(1);
+    metadata.mutable_schema()->set_id(next_id());
+    metadata.mutable_schema()->set_schema_version(2);
     const auto historical_id = historical.id();
-    auto* leaf = historical.mutable_column(1)->mutable_children_columns(0);
+    auto* array = historical.add_column();
+    array->set_unique_id(next_id());
+    array->set_name("historical_shapes");
+    array->set_type("ARRAY");
+    array->set_is_nullable(true);
+    auto* leaf = array->add_children_columns();
+    leaf->set_unique_id(next_id());
     leaf->set_name("historical_geo");
+    leaf->set_type("GEOMETRY");
     const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857};
-    leaf->mutable_geo()->set_crs(descriptor.crs);
+    *leaf->mutable_geo() = descriptor.to_protobuf();
     const auto rowset_id = metadata.rowsets(0).id();
-    (*metadata.mutable_rowset_to_schema())[rowset_id] = historical_id;
-    auto& selected = (*metadata.mutable_historical_schemas())[historical_id];
+    const auto invalid_id = next_id();
+    (*metadata.mutable_rowset_to_schema())[rowset_id] = invalid_id;
+    auto& selected = (*metadata.mutable_historical_schemas())[invalid_id];
     selected = historical;
-    selected.mutable_column(1)->mutable_children_columns(0)->clear_geo();
+    selected.set_id(invalid_id);
+    selected.mutable_column(2)->mutable_children_columns(0)->clear_geo();
 
     auto state = create_runtime_state_for_test();
     TDescriptorTableBuilder desc_builder;
@@ -1400,7 +1419,9 @@ TEST_F(LakeDataSourceTest, open_validates_selected_historical_geo_schema_without
     for (bool valid : {false, true}) {
         SCOPED_TRACE(valid);
         if (valid) {
-            selected = historical;
+            metadata.mutable_historical_schemas()->erase(invalid_id);
+            (*metadata.mutable_historical_schemas())[historical_id] = historical;
+            (*metadata.mutable_rowset_to_schema())[rowset_id] = historical_id;
             metadata.set_version(metadata.version() + 1);
         }
         ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
@@ -1415,16 +1436,18 @@ TEST_F(LakeDataSourceTest, open_validates_selected_historical_geo_schema_without
         const auto status = source.open(state.get());
         if (!valid) {
             EXPECT_EQ(0, rowset_reads);
-            EXPECT_FALSE(GlobalTabletSchemaMap::Instance()->contains(historical_id));
+            EXPECT_FALSE(GlobalTabletSchemaMap::Instance()->contains(invalid_id));
             ASSERT_TRUE(status.is_corruption()) << status;
             EXPECT_EQ(expected.message(), status.message());
         } else {
             ASSERT_OK(status);
-            EXPECT_EQ(TYPE_INT, source.TEST_tablet_schema()->column(1).type());
+            EXPECT_EQ(2, source.TEST_tablet_schema()->num_columns());
+            EXPECT_EQ(2, source.TEST_tablet_schema()->schema_version());
             ASSERT_EQ(1, source._reader->_rowsets.size());
             const auto schema = source._reader->_rowsets.front()->tablet_schema();
             EXPECT_EQ(historical_id, schema->id());
-            const auto* geo = schema->column(1).subcolumn(0).geo_descriptor();
+            EXPECT_EQ(1, schema->schema_version());
+            const auto* geo = schema->column(2).subcolumn(0).geo_descriptor();
             ASSERT_NE(nullptr, geo);
             EXPECT_EQ(descriptor, *geo);
             ChunkPtr chunk;

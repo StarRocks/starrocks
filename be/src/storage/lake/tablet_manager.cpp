@@ -1934,9 +1934,8 @@ StatusOr<TabletSchemaPtr> TabletManager::get_tablet_schema(int64_t tablet_id, in
         }
     }
 
-    TabletSchema::GeoColumnPresence geo_presence;
-    RETURN_IF_ERROR(TabletSchema::validate_geo_columns(metadata->schema(), &geo_presence));
-    auto [schema, inserted] = GlobalTabletSchemaMap::Instance()->emplace(metadata->schema(), geo_presence);
+    RETURN_IF_ERROR(TabletSchema::validate_geo_columns(metadata->schema()));
+    auto [schema, inserted] = GlobalTabletSchemaMap::Instance()->emplace(metadata->schema());
     if (UNLIKELY(schema == nullptr)) {
         return Status::InternalError(fmt::format("tablet schema {} failed to emplace in TabletSchemaMap", tablet_id));
     }
@@ -2130,9 +2129,8 @@ StatusOr<TabletSchemaPtr> TabletManager::load_and_parse_schema_file(const std::s
     TabletSchemaPB schema_pb;
     ProtobufFile file(path);
     RETURN_IF_ERROR(file.load(&schema_pb));
-    TabletSchema::GeoColumnPresence geo_presence;
-    RETURN_IF_ERROR(TabletSchema::validate_geo_columns(schema_pb, &geo_presence));
-    auto [schema, inserted] = GlobalTabletSchemaMap::Instance()->emplace(schema_pb, geo_presence);
+    RETURN_IF_ERROR(TabletSchema::validate_geo_columns(schema_pb));
+    auto [schema, inserted] = GlobalTabletSchemaMap::Instance()->emplace(schema_pb);
     if (UNLIKELY(schema == nullptr)) {
         return Status::InternalError("failed to emplace the schema hash map");
     }
