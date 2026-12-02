@@ -14,19 +14,24 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <numeric>
 #include <random>
+#include <tuple>
+#include <vector>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
 #include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
+#include "column/array_column.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
 #include "column/datum_tuple.h"
 #include "column/fixed_length_column.h"
 #include "column/json_column.h"
+#include "column/nullable_column.h"
 #include "column/schema.h"
 #include "common/config_compaction_fwd.h"
 #include "common/config_json_flat_fwd.h"
@@ -470,6 +475,182 @@ TEST_P(LakeDuplicateKeyCompactionTest, test_zero_num_rows_no_crash) {
     ASSERT_OK(task->execute(CompactionTask::kNoCancelFn));
     EXPECT_EQ(100, task_context->progress.value());
 }
+
+// Exercise the parallel prefill with three INT columns and an ARRAY column, in single-column
+// vertical passes and in one horizontal pass. The rows read back must be exactly the rows loaded.
+class LakeWideDuplicateKeyCompactionTest : public LakeCompactionTest {
+public:
+    LakeWideDuplicateKeyCompactionTest() : LakeCompactionTest(kTestDirectory) {
+        _tablet_metadata = generate_simple_tablet_metadata(DUP_KEYS);
+        auto* schema = _tablet_metadata->mutable_schema();
+        auto* c2 = schema->add_column();
+        c2->set_unique_id(next_id());
+        c2->set_name("c2");
+        c2->set_type("INT");
+        c2->set_is_nullable(false);
+        c2->set_is_key(false);
+        c2->set_aggregation("NONE");
+        auto* c3 = schema->add_column();
+        c3->set_unique_id(next_id());
+        c3->set_name("c3");
+        c3->set_type("ARRAY");
+        c3->set_is_nullable(true);
+        c3->set_is_key(false);
+        c3->set_aggregation("NONE");
+        auto* element = c3->add_children_columns();
+        element->set_unique_id(next_id());
+        element->set_name("element");
+        element->set_type("INT");
+        element->set_is_nullable(true);
+        _tablet_schema = TabletSchema::create(_tablet_metadata->schema());
+        _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
+    }
+
+protected:
+    constexpr static const char* const kTestDirectory = "test_lake_wide_compaction_task";
+    constexpr static const int kChunkSize = 12;
+
+    void SetUp() override {
+        LakeCompactionTest::SetUp();
+        CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    }
+
+    // c0, c1, c2 and the elements of c3 in order.
+    using Row = std::tuple<int32_t, int32_t, int32_t, std::vector<int32_t>>;
+
+    // c0 = a permutation of [0, n), the same keys in every rowset, so equal keys from different
+    // rowsets meet in the merge. The values carry the rowset: c1 = 3 * c0 + 1000 * rowset,
+    // c2 = 5 * c0 + 1000 * rowset, c3 = [c0, c0 + 1, rowset]. A value paired with another key, or
+    // with the same key from another rowset, or array elements out of order, make a row that was
+    // never loaded. The rows are also appended to `loaded`.
+    Chunk generate_data(int n, int rowset, std::vector<Row>* loaded) {
+        std::vector<int> v0(n);
+        for (int i = 0; i < n; i++) {
+            v0[i] = i;
+        }
+        std::shuffle(v0.begin(), v0.end(), std::default_random_engine{});
+        auto c0 = Int32Column::create();
+        auto c1 = Int32Column::create();
+        auto c2 = Int32Column::create();
+        auto elements = Int32Column::create();
+        auto element_nulls = NullColumn::create();
+        auto offsets = UInt32Column::create();
+        auto array_nulls = NullColumn::create();
+        offsets->append(0);
+        for (int i = 0; i < n; i++) {
+            const int32_t key = v0[i];
+            const int32_t v1 = key * 3 + 1000 * rowset;
+            const int32_t v2 = key * 5 + 1000 * rowset;
+            const std::vector<int32_t> v3{key, key + 1, rowset};
+            c0->append(key);
+            c1->append(v1);
+            c2->append(v2);
+            for (int32_t e : v3) {
+                elements->append(e);
+                element_nulls->append(0);
+            }
+            offsets->append(static_cast<uint32_t>(elements->size()));
+            array_nulls->append(0);
+            loaded->emplace_back(key, v1, v2, v3);
+        }
+        auto array = ArrayColumn::create(NullableColumn::create(std::move(elements), std::move(element_nulls)),
+                                         std::move(offsets));
+        auto c3 = NullableColumn::create(std::move(array), std::move(array_nulls));
+        return Chunk({std::move(c0), std::move(c1), std::move(c2), std::move(c3)}, _schema);
+    }
+
+    // Every row of `version`, sorted.
+    std::vector<Row> read(int64_t version) {
+        ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_metadata->id(), version));
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), metadata, *_schema);
+        CHECK_OK(reader->prepare());
+        CHECK_OK(reader->open(TabletReaderParams()));
+        auto chunk = ChunkFactory::new_chunk(*_schema, 128);
+        std::vector<Row> rows;
+        while (true) {
+            auto st = reader->get_next(chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); i++) {
+                std::vector<int32_t> v3;
+                const auto array_datum = chunk->get_column_by_index(3)->get(i);
+                for (const auto& e : array_datum.get_array()) {
+                    v3.push_back(e.get_int32());
+                }
+                rows.emplace_back(chunk->get_column_by_index(0)->get(i).get_int32(),
+                                  chunk->get_column_by_index(1)->get(i).get_int32(),
+                                  chunk->get_column_by_index(2)->get(i).get_int32(), std::move(v3));
+            }
+            chunk->reset();
+        }
+        std::sort(rows.begin(), rows.end());
+        return rows;
+    }
+
+    std::shared_ptr<TabletMetadata> _tablet_metadata;
+    std::shared_ptr<TabletSchema> _tablet_schema;
+    std::shared_ptr<Schema> _schema;
+    int64_t _partition_id = next_id();
+};
+
+TEST_P(LakeWideDuplicateKeyCompactionTest, test_parallel_prefill) {
+    const bool saved_prefill = config::enable_compaction_parallel_merge_init;
+    config::enable_compaction_parallel_merge_init = true;
+    DeferOp restore_config([&]() { config::enable_compaction_parallel_merge_init = saved_prefill; });
+
+    auto indexes = std::vector<uint32_t>(kChunkSize);
+    for (int i = 0; i < kChunkSize; i++) {
+        indexes[i] = i;
+    }
+
+    std::vector<Row> loaded;
+    auto version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    for (int i = 0; i < 3; i++) {
+        auto chunk = generate_data(kChunkSize, i, &loaded);
+        auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(chunk, indexes.data(), indexes.size()));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        version++;
+    }
+    std::sort(loaded.begin(), loaded.end());
+    EXPECT_EQ(loaded, read(version));
+
+    auto txn_id = next_id();
+    auto task_context = std::make_unique<CompactionTaskContext>(txn_id, tablet_id, version, false, false, nullptr);
+    ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(task_context.get()));
+    check_task(task);
+    ASSERT_OK(task->execute(CompactionTask::kNoCancelFn));
+    EXPECT_EQ(100, task_context->progress.value());
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+    version++;
+    EXPECT_EQ(loaded, read(version));
+
+    ASSIGN_OR_ABORT(auto new_tablet_metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    ASSERT_EQ(1, new_tablet_metadata->rowsets_size());
+}
+
+INSTANTIATE_TEST_SUITE_P(LakeWideDuplicateKeyCompactionTest, LakeWideDuplicateKeyCompactionTest,
+                         ::testing::Values(CompactionParam{.algorithm = HORIZONTAL_COMPACTION,
+                                                           .enable_size_tiered_compaction_strategy = true},
+                                           CompactionParam{.algorithm = VERTICAL_COMPACTION,
+                                                           .vertical_compaction_max_columns_per_group = 1,
+                                                           .enable_size_tiered_compaction_strategy = true}),
+                         to_string_param_name);
 
 class LakeDuplicateKeyOverlapSegmentsCompactionTest : public LakeCompactionTest {
 public:
