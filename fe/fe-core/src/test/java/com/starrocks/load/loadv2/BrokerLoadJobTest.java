@@ -100,6 +100,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 public class BrokerLoadJobTest {
 
@@ -1408,6 +1409,56 @@ public class BrokerLoadJobTest {
         Map<Long, LoadTask> currentTasks = Deencapsulation.getField(brokerLoadJob, "idToTasks");
         Assertions.assertEquals(3, currentTasks.size(),
                 "a commit failure of the aborted transaction 100 cancelled the tasks of transaction 200");
+    }
+
+    @Test
+    public void testDataQualityIsCheckedUnderTheJobLock(@Injectable BrokerLoadingTaskAttachment attachment,
+                                                        @Injectable LoadTask loadTask,
+                                                        @Mocked GlobalStateMgr globalStateMgr,
+                                                        @Injectable Database database,
+                                                        @Mocked GlobalTransactionMgr transactionMgr)
+            throws StarRocksException {
+        // A retry resets the loading counters. The last callback of an attempt must judge that attempt's data
+        // quality while it still holds the job lock, not after a retry may have reset the counters.
+        BrokerLoadJob brokerLoadJob = new BrokerLoadJob();
+        Deencapsulation.setField(brokerLoadJob, "state", JobState.LOADING);
+        Deencapsulation.setField(brokerLoadJob, "transactionId", 100L);
+        Map<Long, LoadTask> idToTasks = Maps.newHashMap();
+        idToTasks.put(1L, loadTask);
+        Deencapsulation.setField(brokerLoadJob, "idToTasks", idToTasks);
+        ReentrantReadWriteLock jobLock = Deencapsulation.getField(brokerLoadJob, "lock");
+        List<Boolean> lockedOnCheck = Lists.newArrayList();
+        new MockUp<LoadJob>() {
+            @Mock
+            public boolean checkDataQuality() {
+                lockedOnCheck.add(jobLock.isWriteLockedByCurrentThread());
+                return true;
+            }
+        };
+        new Expectations() {
+            {
+                attachment.getTaskId();
+                minTimes = 0;
+                result = 1L;
+                attachment.getCounter(BrokerLoadJob.DPP_NORMAL_ALL);
+                minTimes = 0;
+                result = 10;
+                attachment.getCounter(BrokerLoadJob.DPP_ABNORMAL_ALL);
+                minTimes = 0;
+                result = 0;
+                globalStateMgr.getLocalMetastore().getDb(anyLong);
+                minTimes = 0;
+                result = database;
+                globalStateMgr.getCurrentState().getGlobalTransactionMgr();
+                minTimes = 0;
+                result = transactionMgr;
+            }
+        };
+
+        brokerLoadJob.onTaskFinished(attachment);
+
+        Assertions.assertEquals(Lists.newArrayList(true), lockedOnCheck,
+                "the data quality of the attempt was checked without the job lock");
     }
 
     @Test
