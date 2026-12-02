@@ -1193,6 +1193,24 @@ This topic introduces the following types of BE configurations:
 - Description: Maximum memory per worker thread for partial update operations. Controls the memory footprint of individual worker threads when processing partial updates.
 - Introduced in: -
 
+### lake_pk_column_mode_spill_min_source_segments
+
+- Default: 32
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The minimum number of source segments that the update files of a column-mode partial update on a shared-data Primary Key table must each have rows of, on average weighted by their rows, before the update rows are partitioned by source segment into local spill files under `spill_local_storage_dir` and then applied. All such updates running at the same time may take at most half of the space that is left in the directory with the least space left, counting both its quota and the free space of its disk. An update that does not fit, or that fails while it is spilled or read back, is applied without spilling. When the update is spilled, each update file is read from object storage once per column batch and every source segment reads only its own rows from local disk. Below this number, or when the value is 0 or negative, every source segment re-reads every update file it has rows in, which is slow when the rows of an update file are spread over many segments. Below the default, spilling costs more than the reads from object storage it saves. Update files that each fall into a single source segment are never spilled by default, because the re-read already reads them once. The number counts source segments, not the ranges a segment is applied in: a large source segment is applied in several ranges bounded by `partial_update_memory_limit_per_worker`, and each range re-reads the update files. Set this item to a smaller value, down to 1 to always spill, to cover that case as well. The rows buffered by the partition pass are bounded by `lake_pk_column_mode_spill_buffer_bytes`.
+- Introduced in: -
+
+### lake_pk_column_mode_spill_buffer_bytes
+
+- Default: 67108864
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: Maximum size of the rows the partition pass of a column-mode partial update buffers before flushing them to the spill file. A value smaller than 1 MB is treated as 1 MB, and a value larger than 1 GB as 1 GB. The buffered rows are flushed as soon as they exceed this value, also in the middle of a batch read from an update file, so they exceed it by at most one row plus the spare capacity of the buffers. During a flush the pass also holds the serialized copy of the buffer, so its peak memory is about twice the buffered bytes, which can themselves reach twice this value while a large buffer grows, plus the batch of rows being read from the update file and the routing entries of that update file (12 bytes per row). When the rows are read back, each source segment task holds one flushed record both as read and as decoded, up to about twice this value when a single source segment takes most of a flush, plus the rows of one update file that belong to that segment and their sorted copy, and these tasks run in parallel. See `lake_pk_column_mode_spill_min_source_segments`.
+- Introduced in: -
+
 ### enable_load_spill_parallel_merge
 
 - Default: true
