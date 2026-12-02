@@ -16,6 +16,7 @@ package com.starrocks.connector.hive;
 
 import com.google.common.collect.Lists;
 import com.starrocks.common.Config;
+import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.util.concurrent.lock.BlockingCallValidator;
@@ -41,10 +42,14 @@ import org.apache.logging.log4j.Logger;
 import org.apache.thrift.transport.TTransportException;
 
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static com.starrocks.common.profile.Tracers.Module.EXTERNAL;
 import static com.starrocks.connector.hive.HiveConnector.HIVE_METASTORE_CONNECTION_POOL_SIZE;
@@ -414,83 +419,125 @@ public class HiveMetaClient {
         }
     }
 
+    /**
+     * Fetches the partition column statistics in batches of {@code hive_partition_stats_rpc_batch_size}
+     * partitions, so that one slow request (e.g. AWS Glue serves it one partition at a time) does not time out
+     * as a whole. A batch that fails with a transport error is split in half and retried, at most
+     * {@code hive_partition_stats_rpc_max_split_depth} times; the other batches are not fetched again.
+     * A client that failed is closed, not returned to the pool, and at most one client is in use at a time.
+     *
+     * @throws PartitionColumnStatsException when a batch still fails. The fetch stops there; the exception
+     *                                       carries the statistics fetched so far and the partitions not fetched.
+     */
     public Map<String, List<ColumnStatisticsObj>> getPartitionColumnStats(String dbName, String tblName,
                                                                           List<String> partitionNames, List<String> columnNames) {
         int size = partitionNames.size();
-        Map<String, List<ColumnStatisticsObj>> partitionStats;
         Tracers.record(EXTERNAL, "HMS.PARTITIONS.getPartitionColumnStats." + tblName, size + " partitionStats");
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "HMS.getPartitionColumnStats")) {
+            Map<String, List<ColumnStatisticsObj>> partitionStats =
+                    getPartitionColumnStatsInBatches(dbName, tblName, partitionNames, columnNames);
+            if (partitionStats.size() != partitionNames.size()) {
+                LOG.warn("Expect to fetch {} partitionStats on [{}.{}], but actually fetched {} partition",
+                        partitionNames.size(), dbName, tblName, partitionStats.size());
+            }
+            return partitionStats;
+        }
+    }
+
+    private Map<String, List<ColumnStatisticsObj>> getPartitionColumnStatsInBatches(String dbName,
+                                                                                   String tableName,
+                                                                                   List<String> partNames,
+                                                                                   List<String> columnNames) {
+        int batchSize = Math.max(1, Config.hive_partition_stats_rpc_batch_size);
+        int maxSplitDepth = Math.max(0, Config.hive_partition_stats_rpc_max_split_depth);
+        // Each element is a batch of partition names and the number of times it has been split.
+        Deque<Pair<List<String>, Integer>> pending = new ArrayDeque<>();
+        for (List<String> batch : Lists.partition(partNames, batchSize)) {
+            pending.addLast(Pair.create(batch, 0));
+        }
+
+        Map<String, List<ColumnStatisticsObj>> partitionStats = new HashMap<>();
+        int splitCount = 0;
+        while (!pending.isEmpty()) {
+            Pair<List<String>, Integer> batch = pending.pollFirst();
+            List<String> parts = batch.first;
+            int depth = batch.second;
             RecyclableClient client = null;
-            StarRocksConnectorException connectionException = null;
+            boolean succeeded = false;
             try {
                 client = getClient();
-                partitionStats = client.hiveClient.getPartitionColumnStatistics(dbName, tblName, partitionNames, columnNames);
-                if (partitionStats.size() != partitionNames.size()) {
-                    LOG.warn("Expect to fetch {} partitionStats on [{}.{}], but actually fetched {} partition",
-                            partitionNames.size(), dbName, tblName, partitionStats.size());
-                }
+                partitionStats.putAll(client.hiveClient.getPartitionColumnStatistics(dbName, tableName, parts, columnNames));
+                succeeded = true;
             } catch (TTransportException te) {
-                partitionStats = getPartitionColumnStatsWithRetry(dbName, tblName, partitionNames, columnNames, 1);
+                if (parts.size() > 1 && depth < maxSplitDepth) {
+                    splitCount++;
+                    LOG.warn("Failed to getPartitionColumnStatistics on [{}.{}] for {} partitions, split it in half " +
+                                    "and retry ({} of {} splits), msg: {}", dbName, tableName, parts.size(),
+                            depth + 1, maxSplitDepth, te.getMessage());
+                    int mid = parts.size() / 2;
+                    pending.addFirst(Pair.create(parts.subList(mid, parts.size()), depth + 1));
+                    pending.addFirst(Pair.create(parts.subList(0, mid), depth + 1));
+                    continue;
+                }
+                throw partitionColumnStatsFailure(dbName, tableName, partNames, parts, pending, partitionStats, te);
             } catch (Exception e) {
-                LOG.error("Failed to get partitionStats on {}.{}", dbName, tblName, e);
-                connectionException = new StarRocksConnectorException("Failed to get partitionStats on [%s.%s]" +
-                        " from meta store: %s", dbName, tblName, e.getMessage());
-                throw connectionException;
+                throw partitionColumnStatsFailure(dbName, tableName, partNames, parts, pending, partitionStats, e);
             } finally {
-                if (client == null && connectionException != null) {
-                    LOG.error("Failed to get hive client. {}", connectionException.getMessage());
-                } else if (connectionException != null) {
-                    LOG.error("An exception occurred when using the current long link " +
-                            "to access metastore. msg: {}", connectionException.getMessage());
-                    client.close();
-                } else if (client != null) {
-                    client.finish();
+                if (client != null) {
+                    if (succeeded) {
+                        client.finish();
+                    } else {
+                        // The connection may be broken; do not return it to the pool.
+                        client.close();
+                    }
                 }
             }
+        }
+        if (splitCount > 0) {
+            LOG.info("Succeed to getPartitionColumnStatistics on [{}.{}] for {} partitions after {} splits",
+                    dbName, tableName, partNames.size(), splitCount);
         }
         return partitionStats;
     }
 
-    private Map<String, List<ColumnStatisticsObj>> getPartitionColumnStatsWithRetry(String dbName,
-                                                                                    String tableName,
-                                                                                    List<String> partNames,
-                                                                                    List<String> columnNames,
-                                                                                    int retryNum)
-            throws StarRocksConnectorException {
-        int subListSize = (int) Math.pow(2, retryNum);
-        int subListNum = partNames.size() / subListSize;
-        if (subListNum == 0) {
-            subListNum = 1;
+    private PartitionColumnStatsException partitionColumnStatsFailure(String dbName, String tableName,
+                                                                      List<String> partNames,
+                                                                      List<String> failedBatch,
+                                                                      Deque<Pair<List<String>, Integer>> pending,
+                                                                      Map<String, List<ColumnStatisticsObj>> fetched,
+                                                                      Exception cause) {
+        Set<String> unfetched = new HashSet<>(failedBatch);
+        pending.forEach(batch -> unfetched.addAll(batch.first));
+        LOG.warn("Failed to getPartitionColumnStatistics on [{}.{}]: {} of {} partitions not fetched",
+                dbName, tableName, unfetched.size(), partNames.size(), cause);
+        return new PartitionColumnStatsException(String.format(
+                "Failed to getPartitionColumnStatistics on [%s.%s], %d of %d partitions not fetched, msg: %s",
+                dbName, tableName, unfetched.size(), partNames.size(), cause.getMessage()),
+                cause, fetched, unfetched);
+    }
+
+    /**
+     * A partition column statistics fetch that failed part way. It carries the statistics of the batches that
+     * succeeded and the names of the partitions whose statistics were not fetched.
+     */
+    public static class PartitionColumnStatsException extends StarRocksConnectorException {
+        private final Map<String, List<ColumnStatisticsObj>> fetchedStats;
+        private final Set<String> unfetchedPartitions;
+
+        public PartitionColumnStatsException(String message, Throwable cause,
+                                             Map<String, List<ColumnStatisticsObj>> fetchedStats,
+                                             Set<String> unfetchedPartitions) {
+            super(message, cause);
+            this.fetchedStats = fetchedStats;
+            this.unfetchedPartitions = unfetchedPartitions;
         }
-        List<List<String>> partNamesList = Lists.partition(partNames, subListNum);
-        Map<String, List<ColumnStatisticsObj>> partitionStats = new HashMap<>();
 
-        LOG.warn("Execute getPartitionColumnStatistics on [{}.{}] with {} times retry, slice size is {}, partName size is {}",
-                dbName, tableName, retryNum, subListSize, partNames.size());
+        public Map<String, List<ColumnStatisticsObj>> getFetchedStats() {
+            return fetchedStats;
+        }
 
-        RecyclableClient client = null;
-        try {
-            client = getClient();
-            for (List<String> parts : partNamesList) {
-                partitionStats.putAll(client.hiveClient.getPartitionColumnStatistics(dbName, tableName, parts, columnNames));
-            }
-            LOG.info("Succeed to getPartitionColumnStatistics on [{}.{}] with {} times retry, slice size is {}," +
-                    " partName size is {}", dbName, tableName, retryNum, subListSize, partNames.size());
-            return partitionStats;
-        } catch (TTransportException te) {
-            if (subListNum > 1) {
-                return getPartitionColumnStatsWithRetry(dbName, tableName, partNames, columnNames, retryNum + 1);
-            } else {
-                throw new StarRocksConnectorException("Failed to getPartitionColumnStatistics on [%s.%s] with slice size is %d",
-                        dbName, tableName, subListNum);
-            }
-        } catch (Exception e) {
-            throw new StarRocksConnectorException("Failed to getPartitionColumnStatistics on [%s.%s], msg: %s",
-                    dbName, tableName, e.getMessage());
-        } finally {
-            if (client != null) {
-                client.close();
-            }
+        public Set<String> getUnfetchedPartitions() {
+            return unfetchedPartitions;
         }
     }
 
