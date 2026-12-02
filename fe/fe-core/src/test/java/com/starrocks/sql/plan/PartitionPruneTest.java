@@ -575,6 +575,35 @@ public class PartitionPruneTest extends PlanTestBase {
         }
     }
 
+    /**
+     * A BOOLEAN LIST partition value casts to 1/0, to numbers and strings alike, not to its text TRUE/FALSE.
+     */
+    @Test
+    public void testListPruneCastsBooleanPartitionValueAsNumber() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_list_bool (id int, flag boolean) DUPLICATE KEY(id)"
+                + " PARTITION BY LIST(flag) (PARTITION pt VALUES IN ('true'), PARTITION pf VALUES IN ('false'))"
+                + " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        try {
+            starRocksAssert.query("select id from t_list_bool where flag = 1")
+                    .explainContains("partitions=1/2");
+            starRocksAssert.query("select id from t_list_bool where flag = 0")
+                    .explainContains("partitions=1/2");
+            starRocksAssert.query("select id from t_list_bool where flag > 0")
+                    .explainContains("partitions=1/2");
+            starRocksAssert.query("select id from t_list_bool where flag in (0, 1)")
+                    .explainContains("partitions=2/2");
+            starRocksAssert.query("select id from t_list_bool where flag = 2")
+                    .explainContains("partitions=0/2");
+            // CAST(true AS VARCHAR) is '1', so the true partition must be kept.
+            starRocksAssert.query("select id from t_list_bool where cast(flag as varchar) = '1'")
+                    .explainContains("partitions=1/2");
+            starRocksAssert.query("select id from t_list_bool where cast(flag as varchar) = 'TRUE'")
+                    .explainContains("partitions=0/2");
+        } finally {
+            starRocksAssert.dropTable("t_list_bool");
+        }
+    }
+
     @Test
     public void testGeneratedColumnPruneSkipsNotIn() throws Exception {
         // date_trunc() maps many source values onto one partition value, so NOT IN on the source column
