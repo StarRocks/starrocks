@@ -552,7 +552,13 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
     - Else, if `targetRows > statistic_sample_collect_rows` (Default: 200000), SAMPLE statistics collection is used.
     - Else, FULL statistics collection is used.
   
-  - For First Load: `deltaRatio = loadRows / (totalRows + 1)`
+  - For First Load by INSERT: `deltaRatio = loadRows / (totalRows + 1)`, where `totalRows` is the sum of FE row counts of the candidate first-load logical partitions. Candidates are selected from physical partitions with commit version 2.
+    - If `loadRows` is unavailable or non-positive, statistics collection will not be performed.
+    - If `deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load` (Default: 0.1), statistics collection will not be performed.
+    - Else, if `loadRows > statistic_sample_collect_rows` (Default: 200000), SAMPLE statistics collection is used.
+    - Else, FULL statistics collection is used.
+
+  - For UPDATE, when `enable_statistic_collect_on_update` is enabled: `deltaRatio = loadRows / (totalRows + 1)`. `totalRows` uses a positive table statistics row count, otherwise the sum of FE row counts of the affected partitions.
     - If `deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load` (Default: 0.1), statistics collection will not be performed.
     - Else, if `loadRows > statistic_sample_collect_rows` (Default: 200000), SAMPLE statistics collection is used.
     - Else, FULL statistics collection is used.
@@ -1487,6 +1493,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Days
 - Is mutable: Yes
 - Description: Number of daily partitions to keep in the internal `_statistics_.rejected_records` system table. The value is passed to `TableKeeper` (clamped to a minimum of 1) and reconciled into the target table's `partition_live_number` property on every keeper tick. Adjust this value when you need rejected row history beyond the default week (for audit or longer replay windows) or when storage budgets are tight. The value only affects new daily partitions and the keeper's TTL reconciliation; it does not retroactively restore already-dropped partitions.
+- Introduced in: -
+
+### `routine_load_max_backoff_interval_second`
+
+- Default: 60
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: The upper bound of the wait before a Routine Load job in `coordinated` mode retries after consecutive failed rounds. The wait doubles from 1 second with each failure, and is reset when a round succeeds. While the failed rounds all ran out of time, for example while the object storage is slow, the wait is at most 1 second or the job's `max_consume_duration`, whichever is longer, and each such round halves how long the rounds after it consume, until rounds succeed again. The next round starts after this wait or the job's `load_interval`, whichever is longer.
 - Introduced in: -
 
 ### `routine_load_task_consume_second`

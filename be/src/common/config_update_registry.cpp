@@ -46,6 +46,10 @@ Status ConfigUpdateRegistry::update_config(const std::string& name, const std::s
         }
     }
 
+    // One update at a time, from setting the value to its rollback: a callback that reads several configs, or a
+    // rollback of a config another update set meanwhile, must not see another update half applied. Callbacks must not
+    // call update_config().
+    std::lock_guard serial(_update_mutex);
     Status s = config::set_config(name, value);
     if (s.ok() && callback != nullptr) {
         s = callback();

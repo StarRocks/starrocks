@@ -102,6 +102,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.LongPredicate;
@@ -508,6 +509,8 @@ public class DatabaseTransactionMgr {
             throw new TransactionNotFoundException(transactionId);
         }
         lockedState.writeLock();
+        // The callbacks that beforeStateTransform prepared, kept until afterStateTransform is about to run.
+        List<TxnStateChangeCallback> pendingCallbacks = null;
         try {
             // A rollback sent together with this commit may have aborted the transaction after the lookup above.
             // Commit the current state: committing the looked-up PREPARED copy would write COMMITTED over the abort,
@@ -537,7 +540,7 @@ public class DatabaseTransactionMgr {
             }
 
             // before state transform
-            transactionState.beforeStateTransform(TransactionStatus.COMMITTED);
+            pendingCallbacks = transactionState.beforeStateTransform(TransactionStatus.COMMITTED);
             // COW
             TransactionState copiedState = new TransactionState(transactionState);
             Span unprotectedCommitSpan = TraceManager.startSpan("unprotectedCommitPreparedTransaction", txnSpan);
@@ -571,8 +574,10 @@ public class DatabaseTransactionMgr {
             txnSpan.setAttribute("num_partition", calculateNumPartitions(copiedState));
             unprotectedCommitSpan.end();
             // after state transform
+            List<TxnStateChangeCallback> preparedCallbacks = pendingCallbacks;
+            pendingCallbacks = null;
             try {
-                copiedState.afterStateTransform(TransactionStatus.COMMITTED, true, null);
+                copiedState.afterStateTransform(preparedCallbacks, TransactionStatus.COMMITTED, null);
             } catch (Throwable t) {
                 LOG.warn("transaction after state transform failed: {}", transactionState, t);
             }
@@ -589,6 +594,9 @@ public class DatabaseTransactionMgr {
             LOG.info("transaction:[{}] successfully committed", copiedState);
             return waiter;
         } finally {
+            if (pendingCallbacks != null) {
+                lockedState.abandonStateTransform(pendingCallbacks, TransactionStatus.COMMITTED);
+            }
             lockedState.writeUnlock();
         }
     }
@@ -706,6 +714,8 @@ public class DatabaseTransactionMgr {
         final TransactionState lockedState = transactionState;
         lockedState.writeLock();
         TransactionState copiedState = null;
+        // The callbacks that beforeStateTransform prepared, kept until afterStateTransform is about to run.
+        List<TxnStateChangeCallback> pendingCallbacks = null;
         try {
             // Re-fetch the latest TransactionState under writeLock. Between releasing
             // readLock above and acquiring writeLock here, a concurrent commit path may
@@ -728,8 +738,14 @@ public class DatabaseTransactionMgr {
             }
             // COW
             copiedState = new TransactionState(transactionState);
+            // Decide on the copy before calling the callbacks. beforeAborted may keep a resource for afterAborted, as
+            // RoutineLoadJob keeps its write lock, and a transaction that cannot be aborted never gets to afterAborted.
+            if (!checkAbortable(copiedState, abortPrepared)) {
+                return;
+            }
             // before state transform
-            copiedState.beforeStateTransform(TransactionStatus.ABORTED);
+            pendingCallbacks = copiedState.beforeStateTransform(TransactionStatus.ABORTED);
+            // Marking the copy ABORTED counts a failed transaction and ends its span, so it waits for the callbacks.
             boolean txnOperated = unprotectAbortTransaction(copiedState, abortPrepared, reason);
             if (!txnOperated) {
                 return;
@@ -745,12 +761,17 @@ public class DatabaseTransactionMgr {
                 }
             });
 
+            List<TxnStateChangeCallback> preparedCallbacks = pendingCallbacks;
+            pendingCallbacks = null;
             try {
-                copiedState.afterStateTransform(TransactionStatus.ABORTED, true, reason);
+                copiedState.afterStateTransform(preparedCallbacks, TransactionStatus.ABORTED, reason);
             } catch (Throwable t) {
                 LOG.warn("transaction after state transform failed: {}", transactionState, t);
             }
         } finally {
+            if (pendingCallbacks != null) {
+                copiedState.abandonStateTransform(pendingCallbacks, TransactionStatus.ABORTED);
+            }
             lockedState.writeUnlock();
         }
 
@@ -2270,8 +2291,10 @@ public class DatabaseTransactionMgr {
         }
     }
 
-    private boolean unprotectAbortTransaction(TransactionState transactionState, boolean abortPrepared, String reason)
-            throws StarRocksException {
+    // Whether the transaction can be aborted, without changing it: false when there is nothing to abort, and
+    // TransactionAlreadyCommitException when it is already committed.
+    private static boolean checkAbortable(TransactionState transactionState, boolean abortPrepared)
+            throws TransactionAlreadyCommitException {
         if (transactionState.getTransactionStatus() == TransactionStatus.ABORTED) {
             return false;
         }
@@ -2284,6 +2307,14 @@ public class DatabaseTransactionMgr {
                     transactionState.getTransactionId(), transactionState.getTransactionStatus().toString());
             LOG.warn(msg);
             throw new TransactionAlreadyCommitException(msg);
+        }
+        return true;
+    }
+
+    private boolean unprotectAbortTransaction(TransactionState transactionState, boolean abortPrepared, String reason)
+            throws StarRocksException {
+        if (!checkAbortable(transactionState, abortPrepared)) {
+            return false;
         }
         transactionState.setFinishTime(System.currentTimeMillis());
         transactionState.setReason(reason);
@@ -2610,6 +2641,16 @@ public class DatabaseTransactionMgr {
 
     public void replayUpsertTransactionState(TransactionState transactionState) {
         boolean isCheckpoint = GlobalStateMgr.isCheckpointThread();
+        Database db = globalStateMgr.getLocalMetastore().getDb(transactionState.getDbId());
+        // A VISIBLE record moves the version of every partition the transaction wrote, one at a time. Hold the tables'
+        // WRITE locks as the leader and the batch replay do, before this manager's lock, or a reader holding a table
+        // lock could see the transaction in some partitions only (StarRocksTest#12648).
+        List<Long> lockedTableIds = db != null && transactionState.getTransactionStatus() == TransactionStatus.VISIBLE
+                ? tablesToLockForReplay(transactionState, db) : List.of();
+        Locker locker = new Locker();
+        if (!lockedTableIds.isEmpty()) {
+            locker.lockTablesWithIntensiveDbLock(db.getId(), lockedTableIds, LockType.WRITE);
+        }
         writeLock();
         try {
             if (transactionState.getTransactionStatus() == TransactionStatus.UNKNOWN) {
@@ -2618,7 +2659,6 @@ public class DatabaseTransactionMgr {
             }
             // set transaction status will call txn state change listener
             transactionState.replaySetTransactionStatus();
-            Database db = globalStateMgr.getLocalMetastore().getDb(transactionState.getDbId());
             if (db != null) {
                 if (transactionState.getTransactionStatus() == TransactionStatus.COMMITTED) {
                     if (!isCheckpoint) {
@@ -2644,7 +2684,26 @@ public class DatabaseTransactionMgr {
             }
         } finally {
             writeUnlock();
+            if (!lockedTableIds.isEmpty()) {
+                locker.unLockTablesWithIntensiveDbLock(db.getId(), lockedTableIds, LockType.WRITE);
+            }
         }
+    }
+
+    /**
+     * The tables to lock while a transaction's record is replayed: the ones it was opened on and any other it carries a
+     * commit for, that still exist. A DROP is replayed by this same thread, so the set cannot change meanwhile.
+     */
+    private List<Long> tablesToLockForReplay(TransactionState transactionState, Database db) {
+        Set<Long> tableIds = new TreeSet<>(transactionState.getTableIdList());
+        tableIds.addAll(transactionState.getIdToTableCommitInfos().keySet());
+        List<Long> existing = new ArrayList<>(tableIds.size());
+        for (long tableId : tableIds) {
+            if (globalStateMgr.getLocalMetastore().getTable(db.getId(), tableId) != null) {
+                existing.add(tableId);
+            }
+        }
+        return existing;
     }
 
     public void replayUpsertTransactionStateBatch(TransactionStateBatch transactionStateBatch) {

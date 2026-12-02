@@ -27,12 +27,6 @@ JDK_NAME="OpenJDK17U-jdk_x64_linux_hotspot_17.0.13_11.tar.gz"
 JDK_SOURCE="jdk-17.0.13+11"
 JDK_MD5SUM="6876bb460fbcf6234778a62e1f3c4ae9"
 
-# HYPERSCAN
-HYPERSCAN_DOWNLOAD="https://github.com/intel/hyperscan/archive/v5.4.0.tar.gz"
-HYPERSCAN_NAME="hyperscan-5.4.0.tar.gz"
-HYPERSCAN_SOURCE="hyperscan-5.4.0"
-HYPERSCAN_MD5SUM="65e08385038c24470a248f6ff2fa379b"
-
 # jindosdk for Aliyun OSS
 JINDOSDK_DOWNLOAD="https://cdn-thirdparty.starrocks.com/jindosdk-4.6.8-linux.tar.gz"
 JINDOSDK_NAME="jindosdk-4.6.8-linux.tar.gz"
@@ -46,10 +40,10 @@ TENANN_SOURCE="tenann-v0.5.1-rc2"
 TENANN_MD5SUM="d3ee63132e0d3633fb417789feb9cb03"
 
 # starcache
-STARCACHE_DOWNLOAD="https://cdn-thirdparty.starrocks.com/starcache/v4.3-rc2/starcache-centos7_amd64.tar.gz"
+STARCACHE_DOWNLOAD="https://cdn-thirdparty.starrocks.com/starcache/v4.3-rc3/starcache-centos7_amd64.tar.gz"
 STARCACHE_NAME="starcache.tar.gz"
 STARCACHE_SOURCE="starcache"
-STARCACHE_MD5SUM="ef647eb27cbb4b0038f73a14daf9b6b8"
+STARCACHE_MD5SUM="33feda524ae1c47f2828f09da77e98e6"
 
 # pprof
 PPROF_DOWNLOAD="https://github.com/StarRocks/pprof/releases/download/release%2F20261120/pprof-linux-amd64"

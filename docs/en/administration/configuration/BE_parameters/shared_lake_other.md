@@ -87,6 +87,33 @@ This topic introduces the following types of BE configurations:
 - Description: Whether a compaction task in a shared-data cluster holds its input Segment objects on its own Rowset instances for the whole task, so that the per-column-group passes of vertical compaction reuse them instead of reloading them through the metadata cache. Without holding, whenever the metadata cache cannot hold all input segments (a small `lake_segment_metadata_cache_limit_percent`, or a node crowded with many tablets), every pass reloads and re-parses every input segment; that cost is CPU-bound and proportional to the column count, and can slow a wide-table compaction by an order of magnitude or make it fail with repeated memory-limit retries. While holding, the task does not fill the shared metadata cache with its input segments or delete vectors, because the inputs are deleted right after compaction and caching them only evicts other tablets' entries. The memory cost is one set of input segment metadata per running task, accounted on the compaction task's memory tracker and released with the task. Set this item to `false` to restore the previous behavior, in which compaction reuses segments through the shared metadata cache and fills that cache with its inputs.
 - Introduced in: v4.2
 
+### enable_compaction_parallel_merge_init
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the merge iterator of a compaction task prefills its inputs in parallel. A merge must read one chunk from every input before it can produce a row; by default those first reads happen one after another, so a task with many inputs pays one read round trip per input before any output. When enabled, the first reads are issued in parallel and committed in the original order, which keeps the merge result identical to the serial path. Recommended for shared-data clusters whose compaction reads reach object storage.
+- Introduced in: v4.2
+
+### compaction_parallel_merge_init_threads
+
+- Default: 16
+- Type: Int
+- Unit: -
+- Is mutable: No
+- Description: The maximum number of in-flight prefill reads a single compaction merge may issue at a time, capped by compaction_parallel_merge_init_pool_threads. Reads are executed by the shared prefill thread pool (see compaction_parallel_merge_init_pool_threads), and each read also decodes the first chunk of its input there. Takes effect only when enable_compaction_parallel_merge_init is enabled.
+- Introduced in: v4.2
+
+### compaction_parallel_merge_init_pool_threads
+
+- Default: 64
+- Type: Int
+- Unit: -
+- Is mutable: No
+- Description: The thread count of the shared pool that runs parallel merge prefill reads for all concurrent compaction tasks on the node. It also caps compaction_parallel_merge_init_threads. The default is larger than the per-task in-flight limit so that concurrent tasks do not dilute each other; idle threads are reclaimed after 10 seconds, so an idle node pays nothing for the headroom. The reads also decode on this pool, so a larger value increases CPU and memory use as well as IO concurrency.
+- Introduced in: v4.2
+
 ### enable_lake_compaction_range_split
 
 - Default: true
@@ -360,7 +387,16 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether a query scan in a shared-data cluster, split or not, asynchronously warms the index pages it reads next once it has opened the tablet's segments: the short key index of every segment, the zone map and bloom filter root pages of the predicate columns, and the ordinal index root pages of the read columns. Scans do not wait for the warming, and read as usual if it fails. Segments that the segment metadata filter (`enable_lake_segment_metadata_filter`) excludes from the scan are not warmed. This item takes effect only for queries, and only when the remote I/O scheduler is enabled (`remote_io_scheduler_enable`). It is independent of `lake_scan_parallel_segment_open`. The query profile reports the warming in `TabletPrepareIndexWarmSegments`, `TabletPrepareIndexWarmRanges`, `TabletPrepareIndexWarmBlocks`, `TabletPrepareIndexWarmSkipped`, and `TabletPrepareIndexWarmPrunedSegments`.
+- Description: Whether a query scan in a shared-data cluster, split or not, asynchronously warms the index pages it reads next once it has opened the tablet's segments: the short key index of every segment, the zone map, bloom filter, and bitmap index root pages of the predicate columns, and the ordinal index root pages of the read columns. A bitmap index or bloom filter index that ADD INDEX added through the metadata-only fast path is stored in an Index Delta Group (IDG) `.idx` file of its own: for such an index on a predicate column that a predicate can use, the scan warms the footer of the `.idx` file of every segment at once, reads those footers, and then warms the index root pages they point to. In the same way, the bitmap index lookups of equality and `IN` predicates request the dictionary pages of all their values at once, and then the pages of all the bitmaps they select, before reading them. Apart from those `.idx` footers, scans do not wait for the warming, and read as usual if it fails. Segments that the segment metadata filter (`enable_lake_segment_metadata_filter`) excludes from the scan are not warmed. This item takes effect only for queries, and only when the remote I/O scheduler is enabled (`remote_io_scheduler_enable`). It is independent of `lake_scan_parallel_segment_open`. The query profile reports the warming in `TabletPrepareIndexWarmSegments`, `TabletPrepareIndexWarmRanges`, `TabletPrepareIndexWarmBlocks`, `TabletPrepareIndexWarmSkipped`, and `TabletPrepareIndexWarmPrunedSegments`, and the bitmap index page requests in `BitmapIndexPrefetchPages` and `BitmapIndexPrefetchBlocks`.
+
+### lake_scan_read_ahead_max_blocks
+
+- Default: 2048
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: The cache blocks that all query scans on a BE/CN together may have asked to fetch ahead of their reads and not yet read. This covers the blocks `remote_prefetch_window_blocks` lets each segment keep ahead and those of the segments that `lake_scan_read_ahead_segments` starts early. The segments that read ahead share the limit equally: each keeps at most the limit divided by their number (at least one block), so a scan that starts later still gets its share, and a segment that holds more than its share asks for no more until its reads have consumed the excess. While the node holds this many, a segment asks for no more blocks ahead and a tablet scan starts no next segment early; their reads fetch the data when they reach it. The blocks a read is about to consume are always fetched. Blocks are reserved atomically, so concurrent scans never take the total past the limit. `0` means no limit. The metrics `lake_scan_read_ahead_blocks`, `lake_scan_read_ahead_windows`, and `lake_scan_read_ahead_capped_total` report the current total, the segments that share the limit, and how often the limit held read-ahead back.
+- Introduced in: -
 
 ### lake_scan_read_ahead_segments
 
@@ -368,7 +404,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Type: Int
 - Unit: -
 - Is mutable: Yes
-- Description: With the remote I/O scheduler active, a lake query scan that reads a tablet's segments one after another (the tablet is not split across scan tasks) starts fetching the first blocks of the next segments while it is still reading the current one, once the current segment has asked for all of its own blocks. At most this many segments are read ahead. A next segment starts only while the blocks that all of them have asked for and not yet read are fewer than `remote_prefetch_window_blocks` cache blocks, so the segment started last can take that total to about twice the window. `0` disables it: each segment starts its read-ahead only when its turn comes. Split scans, loads, and compaction are not affected. The query profile reports SegmentReadAheadStarted.
+- Description: With the remote I/O scheduler active, a lake query scan that reads a tablet's segments one after another (the tablet is not split across scan tasks) starts fetching the first blocks of the next segments while it is still reading the current one, once the current segment has asked for all of its own blocks. At most this many segments are read ahead. A next segment starts only while the blocks that all of them have asked for and not yet read are fewer than `remote_prefetch_window_blocks` cache blocks, so the segment started last can take that total to about twice the window. `0` disables it: each segment starts its read-ahead only when its turn comes. Once the segment started last finds every page it asks for already cached, no further segment starts early until a segment read later needs a fetch again. Split scans, loads, and compaction are not affected. The query profile reports SegmentReadAheadStarted.
 - Introduced in: -
 
 ### lake_segment_metadata_cache_limit_percent
@@ -492,7 +528,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Type: Boolean
 - Unit: -
 - Is mutable: No
-- Description: Whether to enable the remote I/O scheduler in a shared-data cluster. When it is enabled, every GET request that a read issues to the object store after a Data Cache miss waits in one scheduler per CN, which grants the requests by weight: queries, loads, compaction, and other background tasks share the object store by `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_compaction_weight`, and `remote_read_background_weight`, the resource groups of the queries share by their `cpu_weight`, and within a resource group a query's share decreases as it reads more, so that a large scan yields to newer, smaller queries. Query scans also read ahead the cache blocks of the pages they are about to read (see `remote_prefetch_window_blocks`). The scheduler requires `datacache_enable` and `starlet_use_star_cache` to be `true`; otherwise the CN logs a warning and reads as if the scheduler were disabled. While the scheduler is enabled, `io_coalesce_lake_read_enable` is set to `false` at startup, `starlet_fs_read_prefetch_enable` is forced off without changing its value, and dynamically enabling either of them is rejected. The configuration file is not changed, so restarting the CN with the scheduler disabled restores both. If a scheduler parameter has an invalid value, the CN refuses to start.
+- Description: Whether to enable the remote I/O scheduler in a shared-data cluster. When it is enabled, every GET request that a read issues to the object store after a Data Cache miss waits in one scheduler per CN, which grants the requests by weight: queries, loads, compaction, other background tasks, and the read-ahead of query scans share the object store by `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_compaction_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight`, the resource groups of the queries share by their `cpu_weight`, and within a resource group a query's share decreases as it reads more, so that a large scan yields to newer, smaller queries. Query scans also read ahead the cache blocks of the pages they are about to read (see `remote_prefetch_window_blocks`). The scheduler requires `datacache_enable` and `starlet_use_star_cache` to be `true`; otherwise the CN logs a warning and reads as if the scheduler were disabled. While the scheduler is enabled, `io_coalesce_lake_read_enable` is set to `false` at startup, `starlet_fs_read_prefetch_enable` is forced off without changing its value, and dynamically enabling either of them is rejected. The configuration file is not changed, so restarting the CN with the scheduler disabled restores both. If a scheduler parameter has an invalid value, the CN refuses to start. The `remote_read_*` parameters of the scheduler are dynamic: a running scheduler applies a new value at once, and an invalid value is rejected while the previous value stays in effect.
 - Introduced in: -
 
 ### remote_prefetch_late_read_ahead_ratio
@@ -504,13 +540,22 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Description: With late materialization, the columns that are read only for the rows passing the predicates are fetched chunk by chunk once those rows are known. From the fourth chunk of a segment reader onwards, once those rows have touched at least this fraction of the pages they span, these columns are read ahead like the predicate columns. A value greater than 1 disables the switch. A change applies to segment readers opened afterwards. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
+### lake_compaction_prefetch_window_blocks
+
+- Default: 32
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: Experimental. Target number of Data Cache blocks a lake compaction task prefetches across its input segments. The budget is capped at one eighth of the configured per-worker memory limit and divided among the physical input segments, rounding down. Each segment still prefetches at least one block, so an input with more segments than the budget prefetches one block per segment and exceeds both the budget and the memory cap. Zero disables prefetch. Requires the remote I/O scheduler, a cache-enabled table, and data cache fills for the compaction mode. Eligible scalar pages use the COMPACTION workload.
+- Introduced in: -
+
 ### remote_prefetch_window_blocks
 
 - Default: 128
 - Type: Int
 - Unit: -
 - Is mutable: Yes
-- Description: The maximum number of Data Cache blocks that a query's segment reader requests ahead of what it is consuming, including blocks that are queued, being fetched, or fetched but not read yet. It limits how far a reader runs ahead of itself; when the blocks are fetched is decided by the scheduler. Loads, compaction, and other background reads do not read ahead. `0` disables the read-ahead. A change applies to segment readers opened afterwards. Takes effect only when `remote_io_scheduler_enable` is `true`.
+- Description: The maximum number of Data Cache blocks that a query's segment reader requests ahead of what it is consuming, including blocks that are queued, being fetched, or fetched but not read yet. It limits how far a reader runs ahead of itself; when the blocks are fetched is decided by the scheduler. Loads and other background reads do not read ahead; compaction reads ahead under `lake_compaction_prefetch_window_blocks`. A query's segment reader takes the whole segment as cached and does not read ahead when, at its first rows, nothing needs a fetch: neither the blocks it first asks for of the columns it reads ahead, up to this number, nor the page of each column it reads late (each block or page is already cached, or the remote I/O scheduler refuses to read it ahead because its queue is full); the query profile reports these readers in RemotePrefetchIdleWindows. `0` disables the read-ahead. A change applies to segment readers opened afterwards. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
 ### remote_read_adaptive_limit
@@ -518,7 +563,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: true
 - Type: Boolean
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: Whether the remote I/O scheduler keeps the number of GET requests in flight, below `remote_read_io_threads`, at what the path to the object store can deliver. Requests that do not fit wait in the scheduler, where the weights decide which goes next, instead of in the network. `false` allows up to `remote_read_io_threads` requests in flight. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
@@ -527,7 +572,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 16
 - Type: Int
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: The minimum number of GET requests in flight under the adaptive limit, which is also the limit the scheduler holds briefly to measure the latency of an unloaded request. It must be positive. Takes effect only when `remote_io_scheduler_enable` and `remote_read_adaptive_limit` are both `true`.
 - Introduced in: -
 
@@ -536,8 +581,8 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 1
 - Type: Int
 - Unit: -
-- Is mutable: No
-- Description: The share of the object store reads of background tasks other than compaction, relative to `remote_read_query_weight`, `remote_read_load_weight`, and `remote_read_compaction_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
+- Is mutable: Yes
+- Description: The share of the object store reads of background tasks other than compaction, relative to `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_compaction_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
 ### remote_read_compaction_weight
@@ -545,8 +590,8 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 1
 - Type: Int
 - Unit: -
-- Is mutable: No
-- Description: The share of the object store reads of compaction relative to `remote_read_query_weight`, `remote_read_load_weight`, and `remote_read_background_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
+- Is mutable: Yes
+- Description: The share of the object store reads of compaction relative to `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
 ### remote_read_io_threads
@@ -554,8 +599,8 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 0
 - Type: Int
 - Unit: -
-- Is mutable: No
-- Description: The number of threads that issue the scheduled GET requests. It caps the number of GET requests in flight on the CN. `0` sets it to the number of lake scan threads, that is, `pipeline_connector_scan_thread_num_per_cpu` multiplied by the number of CPU cores. It must not be negative. Takes effect only when `remote_io_scheduler_enable` is `true`.
+- Is mutable: Yes
+- Description: The number of threads that issue the scheduled GET requests. It caps the number of GET requests in flight on the CN. `0` sets it to the number of lake scan threads, that is, `pipeline_connector_scan_thread_num_per_cpu` multiplied by the number of CPU cores. It must not be negative. Takes effect only when `remote_io_scheduler_enable` is `true`. With `0`, the number follows `pipeline_connector_scan_thread_num_per_cpu` when that changes at run time too; while the scheduler runs, a value of it that leaves no thread is rejected. Lowering it does not cancel the GET requests in flight: new requests wait until fewer than the new value are in flight.
 - Introduced in: -
 
 ### remote_read_load_weight
@@ -563,8 +608,26 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 5
 - Type: Int
 - Unit: -
-- Is mutable: No
-- Description: The share of the object store reads of loads, including publish, primary key indexes, delete files, and the spill of a load, relative to `remote_read_query_weight`, `remote_read_compaction_weight`, and `remote_read_background_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
+- Is mutable: Yes
+- Description: The share of the object store reads of loads, including publish, primary key indexes, delete files, and the spill of a load, relative to `remote_read_query_weight`, `remote_read_compaction_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
+- Introduced in: -
+
+### remote_read_max_queued
+
+- Default: 65536
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of requests that wait in the remote I/O scheduler of a CN. When this many requests are queued, a new read-ahead request is refused, and the block is read when the reader reaches it. A read that a query or task waits for is never refused. Lowering the value cancels no queued request: new read-ahead is refused until fewer requests are queued. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
+- Introduced in: -
+
+### remote_read_prefetch_weight
+
+- Default: 5
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The share of the object store reads that query scans issue ahead of what they read (read-ahead), relative to `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_compaction_weight`, and `remote_read_background_weight` while all of them wait. The read-ahead of a query stays in the resource group of the query, and a block that the query starts to wait for is scheduled with the share of `remote_read_query_weight` again. With the default weights, the read-ahead takes at most 5/14 of the GET requests while queries wait for their reads. The read-ahead of compaction is not included: it shares by `remote_read_compaction_weight`. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
 ### remote_read_query_weight
@@ -572,8 +635,8 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 9
 - Type: Int
 - Unit: -
-- Is mutable: No
-- Description: The share of the object store reads of queries relative to `remote_read_load_weight`, `remote_read_compaction_weight`, and `remote_read_background_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
+- Is mutable: Yes
+- Description: The share of the object store reads of queries relative to `remote_read_load_weight`, `remote_read_compaction_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
 ### remote_read_retain_prefetched_bytes
@@ -599,7 +662,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 1024
 - Type: Int
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: How fast a query's share of its resource group decreases as it reads. The n-th cache block that a query or a background task reads weighs `max(remote_read_weight_decay_min, 2^(-n / remote_read_weight_decay_ios))`, so a large scan yields more and more to newer queries of its resource group. `0` disables the decrease. It must not be negative. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
@@ -608,7 +671,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 0.03125
 - Type: Double
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: The lowest weight that `remote_read_weight_decay_ios` can lower a query's share to. It must be greater than 0 and not greater than 1. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
@@ -829,6 +892,33 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Is mutable: Yes
 - Description: The maximum number of inline cache items in Data Cache. For some particularly small cache blocks, Data Cache stores them in `inline` mode, which caches the block data and metadata together in memory.
 - Introduced in: v3.4.0
+
+### datacache_lru_shard_evict_fallback_enable
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether an LRU shard of Data Cache can evict entries from the other shards when it is being refilled or cannot supply the whole charge by itself. `false` restores the behavior that a shard only evicts its own entries, and `datacache_lru_shard_refill_low_watermark_percent` and `datacache_lru_shard_refill_high_watermark_percent` are ignored.
+- Introduced in: -
+
+### datacache_lru_shard_refill_low_watermark_percent
+
+- Default: 50
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: An LRU shard of Data Cache is refilled from the largest shards instead of evicting its own entries once its usage drops below this percentage of its capacity, until it reaches `datacache_lru_shard_refill_high_watermark_percent`. The value must not exceed `datacache_lru_shard_refill_high_watermark_percent`. Setting both parameters to `0` disables the refill.
+- Introduced in: -
+
+### datacache_lru_shard_refill_high_watermark_percent
+
+- Default: 70
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The percentage of the shard capacity at which the refill of an LRU shard of Data Cache stops. Valid values: `datacache_lru_shard_refill_low_watermark_percent` to `100`. Setting both parameters to `0` disables the refill.
+- Introduced in: -
 
 ### datacache_mem_size
 
@@ -1211,6 +1301,15 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Is mutable: Yes
 - Description: High water memory threshold expressed as a percentage of the process memory limit. When total memory consumption rises above this percentage, BE begins to free memory gradually (currently by evicting data cache and update cache, and by shrinking the shared-data metadata caches) to relieve pressure. The monitor uses this value to compute memory_high = mem_limit * memory_high_level / 100 and, if consumption `>` memory_high, performs controlled eviction guided by the GC advisor; if consumption exceeds memory_urgent_level (a separate config), more aggressive immediate reductions occur. This value is also consulted to disable certain memory‑intensive operations (for example, primary-key preload) when the threshold is exceeded. Must satisfy validation with memory_urgent_level (memory_urgent_level `>` memory_high_level, memory_high_level `>=` 1, memory_urgent_level `<=` 100).
 - Introduced in: v3.2.0
+
+### olap_string_max_length
+
+- Default: 1048576
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: Maximum string length used by BE string functions, such as `repeat` and `concat`, to limit the size of each result. The default is 1 MiB. These functions return `NULL` when a result exceeds this limit. The limit is measured in bytes, not characters.
+- Introduced in: -
 
 ### report_exec_rpc_request_retry_num
 

@@ -87,6 +87,33 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: 共有データクラスタで、コンパクションタスクが入力 Segment オブジェクトを自身の Rowset インスタンス上でタスク終了まで保持するかどうか。保持により、垂直コンパクションのカラムグループごとのパスはメタデータキャッシュ経由で再ロードする代わりにそれらを再利用します。保持しない場合、メタデータキャッシュが全入力 Segment を保持できないとき（`lake_segment_metadata_cache_limit_percent` が小さい、またはノード上のタブレットが多い場合）、各パスが全入力 Segment を再ロード・再パースします。このコストは CPU バウンドでカラム数に比例し、ワイドテーブルのコンパクションを一桁遅くしたり、メモリ制限超過の再試行を繰り返して失敗させたりすることがあります。保持中、タスクは入力 Segment と delete vector を共有メタデータキャッシュに書き込みません。入力はコンパクション完了直後に削除されるため、キャッシュしても他のタブレットのエントリを追い出すだけだからです。メモリコストは実行中タスクごとに入力 Segment メタデータ一式で、コンパクションタスクのメモリトラッカーに計上され、タスクとともに解放されます。`false` に設定すると、共有メタデータキャッシュ経由で Segment を再利用し、そのキャッシュに入力を書き込む以前の動作に戻ります。
 - 導入バージョン: v4.2
 
+### enable_compaction_parallel_merge_init
+
+- デフォルト: false
+- タイプ: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: コンパクションタスクの merge iterator が入力を並列にプリフィルするかどうか。マージは行を出力する前に、すべての入力からチャンクを 1 つずつ読み取る必要があります。デフォルトではこれらの最初の読み取りは順番に実行されるため、入力数の多いタスクは出力を開始する前に入力ごとに 1 回の読み取りラウンドトリップを支払うことになります。有効にすると、最初の読み取りは並列に発行され、元の順序でコミットされるため、マージ結果はシリアル実行時と同一に保たれます。コンパクションの読み取りがオブジェクトストレージに到達する共有データクラスタでの使用を推奨します。
+- 導入バージョン: v4.2
+
+### compaction_parallel_merge_init_threads
+
+- デフォルト: 16
+- タイプ: Int
+- 単位: -
+- 変更可能: いいえ
+- 説明: 単一のコンパクションマージが同時に発行できるプリフィル読み取りの最大数で、compaction_parallel_merge_init_pool_threads を上限とします。読み取りは共有のプリフィルスレッドプール（compaction_parallel_merge_init_pool_threads を参照）で実行され、各読み取りは同じプール上で入力の最初のチャンクのデコードも行います。enable_compaction_parallel_merge_init が有効な場合にのみ効果があります。
+- 導入バージョン: v4.2
+
+### compaction_parallel_merge_init_pool_threads
+
+- デフォルト: 64
+- タイプ: Int
+- 単位: -
+- 変更可能: いいえ
+- 説明: ノード上で同時実行されるすべてのコンパクションタスクの並列マージプリフィル読み取りを実行する共有プールのスレッド数です。compaction_parallel_merge_init_threads の上限にもなります。デフォルト値はタスクごとの同時発行上限より大きく、同時実行するタスクが互いの性能を薄め合わないようになっています。アイドルスレッドは 10 秒後に回収されるため、アイドル状態のノードにこの余裕分のコストは発生しません。読み取りのデコードもこのプールで行われるため、値を大きくすると IO の同時実行数だけでなく CPU とメモリの使用量も増加します。
+- 導入バージョン: v4.2
+
 ### enable_lake_compaction_range_split
 
 - デフォルト: true
@@ -360,7 +387,16 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Boolean
 - 単位: -
 - 変更可能: はい
-- 説明: 共有データクラスタのクエリスキャン（分割の有無を問わない）が Tablet の Segment を開いた後、次に読むインデックスページを非同期でウォームアップするかどうか。対象は各 Segment の短キーインデックス、述語列の zone map と bloom filter のルートページ、読み取り列の ordinal index のルートページです。スキャンはウォームアップの完了を待たず、失敗した場合は通常どおり読み取ります。Segment メタデータフィルター（`enable_lake_segment_metadata_filter`）によってスキャン対象から除外された Segment はウォームアップしません。この項目はクエリにのみ適用され、リモート I/O スケジューラー（`remote_io_scheduler_enable`）が有効な場合にのみ効果があります。`lake_scan_parallel_segment_open` とは独立しています。ウォームアップの状況はクエリプロファイルの `TabletPrepareIndexWarmSegments`、`TabletPrepareIndexWarmRanges`、`TabletPrepareIndexWarmBlocks`、`TabletPrepareIndexWarmSkipped`、`TabletPrepareIndexWarmPrunedSegments` に記録されます。
+- 説明: 共有データクラスタのクエリスキャン（分割の有無を問わない）が Tablet の Segment を開いた後、次に読むインデックスページを非同期でウォームアップするかどうか。対象は各 Segment の短キーインデックス、述語列の zone map、bloom filter、bitmap インデックスのルートページ、読み取り列の ordinal index のルートページです。メタデータのみの高速パスで ADD INDEX により追加された bitmap インデックスと bloom filter インデックスは、インデックスデルタグループ（Index Delta Group、IDG）の独立した `.idx` ファイルに格納されます。述語列にこのようなインデックスがあり、述語がそれを利用できる場合、スキャンは各 Segment の `.idx` ファイルのフッターをまとめてウォームアップし、それらのフッターを読み取った後、フッターが指すインデックスのルートページをウォームアップします。同様に、等値述語と `IN` 述語の bitmap インデックス検索では、すべての値の辞書ページをまとめて要求し、続いて選択したすべての bitmap のページをまとめて要求してから読み取ります。これらの `.idx` ファイルのフッターを除き、スキャンはウォームアップの完了を待たず、失敗した場合は通常どおり読み取ります。Segment メタデータフィルター（`enable_lake_segment_metadata_filter`）によってスキャン対象から除外された Segment はウォームアップしません。この項目はクエリにのみ適用され、リモート I/O スケジューラー（`remote_io_scheduler_enable`）が有効な場合にのみ効果があります。`lake_scan_parallel_segment_open` とは独立しています。ウォームアップの状況はクエリプロファイルの `TabletPrepareIndexWarmSegments`、`TabletPrepareIndexWarmRanges`、`TabletPrepareIndexWarmBlocks`、`TabletPrepareIndexWarmSkipped`、`TabletPrepareIndexWarmPrunedSegments` に、bitmap インデックスページの要求状況は `BitmapIndexPrefetchPages` と `BitmapIndexPrefetchBlocks` に記録されます。
+
+### lake_scan_read_ahead_max_blocks
+
+- デフォルト: 2048
+- タイプ: Long
+- 単位: -
+- 変更可能: はい
+- 説明: BE/CN 上のすべてのクエリスキャンが合計で、先読みとして取得を要求し、まだ読んでいない状態で保持できるキャッシュブロック数。`remote_prefetch_window_blocks` により各 Segment が先読みするブロックと、`lake_scan_read_ahead_segments` により早めに開始した Segment のブロックを含みます。先読み中の Segment はこの上限を均等に分け合い、各 Segment が保持できるのは上限を先読み中の Segment 数で割った数（最低 1 ブロック）までです。そのため、後から開始したスキャンも自分の分を確保できます。自分の分より多く保持している Segment は、超過分を読み終えるまで先読みを要求しません。この数に達すると、Segment はそれ以上先読みを要求せず、Tablet スキャンも次の Segment を早めに開始しません。該当するデータは読む時点で取得されます。直後に読むブロックは常に取得されます。ブロックはアトミックに予約されるため、スキャンが並行しても合計がこの値を超えることはありません。`0` は無制限を意味します。メトリクス `lake_scan_read_ahead_blocks`、`lake_scan_read_ahead_windows`、`lake_scan_read_ahead_capped_total` が、現在の合計、上限を分け合う Segment 数、上限が先読みを抑えた回数を示します。
+- 導入バージョン: -
 
 ### lake_scan_read_ahead_segments
 
@@ -368,7 +404,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Int
 - 単位: -
 - 変更可能: はい
-- 説明: リモート IO スケジューラーが有効な場合、Tablet の Segment を順番に読む lake クエリスキャン（Tablet が複数のスキャンタスクに分割されていない場合）は、現在の Segment が自身のブロックをすべて要求し終えると、現在の Segment を読みながら後続の Segment の先頭ブロックの取得を開始します。先読みする Segment はこの値までです。それらが要求済みで未読のブロックの合計が `remote_prefetch_window_blocks` 個のキャッシュブロック未満のときにのみ次の Segment の先読みを開始するため、最後に開始した Segment によって合計がウィンドウの約 2 倍に達することがあります。`0` を指定すると無効になり、各 Segment は自分の順番が来たときに先読みを開始します。分割スキャン、取り込み、Compaction には影響しません。クエリプロファイルの SegmentReadAheadStarted に記録されます。
+- 説明: リモート IO スケジューラーが有効な場合、Tablet の Segment を順番に読む lake クエリスキャン（Tablet が複数のスキャンタスクに分割されていない場合）は、現在の Segment が自身のブロックをすべて要求し終えると、現在の Segment を読みながら後続の Segment の先頭ブロックの取得を開始します。先読みする Segment はこの値までです。それらが要求済みで未読のブロックの合計が `remote_prefetch_window_blocks` 個のキャッシュブロック未満のときにのみ次の Segment の先読みを開始するため、最後に開始した Segment によって合計がウィンドウの約 2 倍に達することがあります。`0` を指定すると無効になり、各 Segment は自分の順番が来たときに先読みを開始します。最後に開始した Segment が要求したページがすべてキャッシュ済みの場合、後で読む Segment が再びリモートからの取得を必要とするまで、後続の Segment の先読みは開始しません。分割スキャン、取り込み、Compaction には影響しません。クエリプロファイルの SegmentReadAheadStarted に記録されます。
 - 導入バージョン: -
 
 ### lake_segment_metadata_cache_limit_percent
@@ -483,7 +519,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Boolean
 - 単位: -
 - 変更可能: いいえ
-- 説明: 共有データクラスタでリモート I/O スケジューラを有効にするかどうか。有効にすると、Data Cache にヒットせずにオブジェクトストレージへ発行される GET リクエストは、CN ごとに 1 つのスケジューラで待機し、重みに従って許可されます。クエリ、ロード、Compaction、その他のバックグラウンドタスクは `remote_read_query_weight`、`remote_read_load_weight`、`remote_read_compaction_weight`、`remote_read_background_weight` に従ってオブジェクトストレージの読み取り能力を分け合います。クエリ同士はリソースグループの `cpu_weight` に従って分け合い、同じリソースグループ内では読み取り量が多いクエリほど割り当てが減るため、大きなスキャンは新しい小さなクエリに譲ります。クエリのスキャンは、これから読むページのキャッシュブロックも先読みします（`remote_prefetch_window_blocks` を参照）。スケジューラには `datacache_enable` と `starlet_use_star_cache` の両方が `true` である必要があります。そうでない場合、CN は警告ログを出力し、スケジューラが無効な場合と同じように読み取ります。有効な間は、`io_coalesce_lake_read_enable` が起動時に `false` に設定され、`starlet_fs_read_prefetch_enable` は設定値を変えずに強制的に無効になります。これらを動的に有効にする操作は拒否されます。設定ファイルは変更されないため、スケジューラを無効にして CN を再起動すると両方とも元に戻ります。スケジューラのパラメータに不正な値がある場合、CN は起動を拒否します。
+- 説明: 共有データクラスタでリモート I/O スケジューラを有効にするかどうか。有効にすると、Data Cache にヒットせずにオブジェクトストレージへ発行される GET リクエストは、CN ごとに 1 つのスケジューラで待機し、重みに従って許可されます。クエリ、ロード、Compaction、その他のバックグラウンドタスク、クエリの先読みは `remote_read_query_weight`、`remote_read_load_weight`、`remote_read_compaction_weight`、`remote_read_background_weight`、`remote_read_prefetch_weight` に従ってオブジェクトストレージの読み取り能力を分け合います。クエリ同士はリソースグループの `cpu_weight` に従って分け合い、同じリソースグループ内では読み取り量が多いクエリほど割り当てが減るため、大きなスキャンは新しい小さなクエリに譲ります。クエリのスキャンは、これから読むページのキャッシュブロックも先読みします（`remote_prefetch_window_blocks` を参照）。スケジューラには `datacache_enable` と `starlet_use_star_cache` の両方が `true` である必要があります。そうでない場合、CN は警告ログを出力し、スケジューラが無効な場合と同じように読み取ります。有効な間は、`io_coalesce_lake_read_enable` が起動時に `false` に設定され、`starlet_fs_read_prefetch_enable` は設定値を変えずに強制的に無効になります。これらを動的に有効にする操作は拒否されます。設定ファイルは変更されないため、スケジューラを無効にして CN を再起動すると両方とも元に戻ります。スケジューラのパラメータに不正な値がある場合、CN は起動を拒否します。スケジューラの `remote_read_*` パラメータは動的に変更できます。実行中のスケジューラには新しい値がすぐに適用され、不正な値は拒否されて元の値が維持されます。
 - 導入バージョン: -
 
 ### remote_prefetch_late_read_ahead_ratio
@@ -495,13 +531,22 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: 遅延マテリアライゼーションでは、述語を満たす行のためだけに読む列は、それらの行が確定した後にチャンクごとに取得されます。Segment Reader の 4 番目のチャンク以降、それらの行が範囲内のページのうちこの割合以上に触れた場合、これらの列は述語列と同様に先読みされるようになります。1 より大きい値では切り替わりません。変更は以降に開かれる Segment Reader に反映されます。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
 - 導入バージョン: -
 
+### lake_compaction_prefetch_window_blocks
+
+- デフォルト: 32
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: 実験用。lake compaction タスクが入力セグメント全体で先読みして Data Cache に格納する目標ブロック数です。ワーカーのメモリ上限が設定されている場合、予算はその 8 分の 1 に制限され、物理入力セグメント数で割って切り捨てられます。ただし、各セグメントは少なくとも 1 ブロックを先読みするため、セグメント数が予算より多い入力では各セグメントが 1 ブロックずつ先読みし、合計が予算とメモリ上限を超えます。0 で無効になります。remote I/O scheduler、テーブルのキャッシュ、対象の compaction モードのキャッシュ書き込みを有効にする必要があります。対象のスカラーページは COMPACTION ワークロードを使用します。
+- 導入バージョン: -
+
 ### remote_prefetch_window_blocks
 
 - デフォルト: 128
 - タイプ: Int
 - 単位: -
 - 変更可能: はい
-- 説明: クエリの Segment Reader が、消費中の位置より先に要求する Data Cache ブロックの最大数。キュー中、取得中、取得済みで未読のブロックを含みます。Reader がどこまで先行するかを制限するもので、ブロックをいつ取得するかはスケジューラが決めます。ロード、Compaction などのバックグラウンド読み取りは先読みしません。`0` で先読みを無効にします。変更は以降に開かれる Segment Reader に反映されます。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
+- 説明: クエリの Segment Reader が、消費中の位置より先に要求する Data Cache ブロックの最大数。キュー中、取得中、取得済みで未読のブロックを含みます。Reader がどこまで先行するかを制限するもので、ブロックをいつ取得するかはスケジューラが決めます。ロードなどのその他のバックグラウンド読み取りは先読みしません。Compaction の先読みは `lake_compaction_prefetch_window_blocks` で制御します。クエリの Segment Reader は、読み取り開始時に、先読みする列について最初に要求するブロック（最大でこのパラメータの数）と、遅延マテリアライズする各列の最初のページのいずれも取得が不要な場合（すでにキャッシュにある場合、またはキューが満杯のためリモート I/O スケジューラが先読みを拒否した場合）、Segment 全体がキャッシュ済みとみなして先読みしません。このような Reader の数はクエリプロファイルの RemotePrefetchIdleWindows に記録されます。`0` で先読みを無効にします。変更は以降に開かれる Segment Reader に反映されます。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
 - 導入バージョン: -
 
 ### remote_read_adaptive_limit
@@ -509,7 +554,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: true
 - タイプ: Boolean
 - 単位: -
-- 変更可能: いいえ
+- 変更可能: はい
 - 説明: リモート I/O スケジューラが、実行中の GET リクエスト数を `remote_read_io_threads` 以下で、オブジェクトストレージへの経路が処理できる量に合わせるかどうか。収まらないリクエストはネットワークではなくスケジューラで待機し、重みに従って次に実行するものが決まります。`false` の場合、実行中のリクエストは最大 `remote_read_io_threads` 個です。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
 - 導入バージョン: -
 
@@ -518,7 +563,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: 16
 - タイプ: Int
 - 単位: -
-- 変更可能: いいえ
+- 変更可能: はい
 - 説明: 適応的な上限の最小値で、スケジューラが負荷のないリクエストのレイテンシを測定する際に一時的に保持する同時実行数でもあります。正の値である必要があります。`remote_io_scheduler_enable` と `remote_read_adaptive_limit` の両方が `true` の場合にのみ有効です。
 - 導入バージョン: -
 
@@ -527,8 +572,8 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: 1
 - タイプ: Int
 - 単位: -
-- 変更可能: いいえ
-- 説明: すべてが待機している場合の、Compaction 以外のバックグラウンドタスクによるオブジェクトストレージ読み取りの割り当て。`remote_read_query_weight`、`remote_read_load_weight`、`remote_read_compaction_weight` に対する相対値です。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
+- 変更可能: はい
+- 説明: すべてが待機している場合の、Compaction 以外のバックグラウンドタスクによるオブジェクトストレージ読み取りの割り当て。`remote_read_query_weight`、`remote_read_load_weight`、`remote_read_compaction_weight`、`remote_read_prefetch_weight` に対する相対値です。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
 - 導入バージョン: -
 
 ### remote_read_compaction_weight
@@ -536,8 +581,8 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: 1
 - タイプ: Int
 - 単位: -
-- 変更可能: いいえ
-- 説明: すべてが待機している場合の、Compaction によるオブジェクトストレージ読み取りの割り当て。`remote_read_query_weight`、`remote_read_load_weight`、`remote_read_background_weight` に対する相対値です。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
+- 変更可能: はい
+- 説明: すべてが待機している場合の、Compaction によるオブジェクトストレージ読み取りの割り当て。`remote_read_query_weight`、`remote_read_load_weight`、`remote_read_background_weight`、`remote_read_prefetch_weight` に対する相対値です。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
 - 導入バージョン: -
 
 ### remote_read_io_threads
@@ -545,8 +590,8 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: 0
 - タイプ: Int
 - 単位: -
-- 変更可能: いいえ
-- 説明: スケジュールされた GET リクエストを発行するスレッド数。CN 上で実行中の GET リクエスト数の上限になります。`0` の場合、共有データのスキャンスレッド数、つまり `pipeline_connector_scan_thread_num_per_cpu` と CPU コア数の積になります。負の値は指定できません。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
+- 変更可能: はい
+- 説明: スケジュールされた GET リクエストを発行するスレッド数。CN 上で実行中の GET リクエスト数の上限になります。`0` の場合、共有データのスキャンスレッド数、つまり `pipeline_connector_scan_thread_num_per_cpu` と CPU コア数の積になります。負の値は指定できません。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。`0` の場合、スレッド数は `pipeline_connector_scan_thread_num_per_cpu` の動的な変更にも追従します。スケジューラの実行中は、スレッド数が 1 未満になる値は拒否されます。値を小さくしても実行中の GET リクエストはキャンセルされず、新しいリクエストは実行中の数が新しい値を下回るまで待機します。
 - 導入バージョン: -
 
 ### remote_read_load_weight
@@ -554,8 +599,26 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: 5
 - タイプ: Int
 - 単位: -
-- 変更可能: いいえ
-- 説明: すべてが待機している場合の、ロードによるオブジェクトストレージ読み取りの割り当て。Publish、主キーインデックス、削除ファイル、ロードのスピルを含みます。`remote_read_query_weight`、`remote_read_compaction_weight`、`remote_read_background_weight` に対する相対値です。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
+- 変更可能: はい
+- 説明: すべてが待機している場合の、ロードによるオブジェクトストレージ読み取りの割り当て。Publish、主キーインデックス、削除ファイル、ロードのスピルを含みます。`remote_read_query_weight`、`remote_read_compaction_weight`、`remote_read_background_weight`、`remote_read_prefetch_weight` に対する相対値です。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
+- 導入バージョン: -
+
+### remote_read_max_queued
+
+- デフォルト: 65536
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: CN のリモート I/O スケジューラで待機するリクエスト数の上限。待機中のリクエストがこの数に達すると、新しい先読みリクエストは拒否され、そのブロックは読み取り側が実際に読む時点で読み取られます。クエリやタスクが待っている読み取りは拒否されません。値を小さくしても待機中のリクエストは取り消されず、待機数が新しい値を下回るまで新しい先読みは拒否されます。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
+- 導入バージョン: -
+
+### remote_read_prefetch_weight
+
+- デフォルト: 5
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: すべてが待機している場合の、クエリスキャンの先読み（これから読むデータを前もって取得する読み取り）によるオブジェクトストレージ読み取りの割り当て。`remote_read_query_weight`、`remote_read_load_weight`、`remote_read_compaction_weight`、`remote_read_background_weight` に対する相対値です。クエリの先読みはそのクエリのリソースグループに属し、クエリが待ち始めたブロックは再び `remote_read_query_weight` の割り当てでスケジュールされます。デフォルトの重みでは、クエリが読み取りを待っている間、先読みが使う GET リクエストは最大 5/14 です。Compaction の先読みは含まれず、`remote_read_compaction_weight` に従います。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
 - 導入バージョン: -
 
 ### remote_read_query_weight
@@ -563,8 +626,8 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: 9
 - タイプ: Int
 - 単位: -
-- 変更可能: いいえ
-- 説明: すべてが待機している場合の、クエリによるオブジェクトストレージ読み取りの割り当て。`remote_read_load_weight`、`remote_read_compaction_weight`、`remote_read_background_weight` に対する相対値です。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
+- 変更可能: はい
+- 説明: すべてが待機している場合の、クエリによるオブジェクトストレージ読み取りの割り当て。`remote_read_load_weight`、`remote_read_compaction_weight`、`remote_read_background_weight`、`remote_read_prefetch_weight` に対する相対値です。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
 - 導入バージョン: -
 
 ### remote_read_retain_prefetched_bytes
@@ -590,7 +653,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: 1024
 - タイプ: Int
 - 単位: -
-- 変更可能: いいえ
+- 変更可能: はい
 - 説明: 読み取りに応じてクエリのリソースグループ内の割り当てが減る速さ。クエリまたはバックグラウンドタスクが読む n 番目のキャッシュブロックの重みは `max(remote_read_weight_decay_min, 2^(-n / remote_read_weight_decay_ios))` で、大きなスキャンは同じリソースグループの新しいクエリにますます譲ります。`0` で減衰を無効にします。負の値は指定できません。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
 - 導入バージョン: -
 
@@ -599,7 +662,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: 0.03125
 - タイプ: Double
 - 単位: -
-- 変更可能: いいえ
+- 変更可能: はい
 - 説明: `remote_read_weight_decay_ios` によって下がる重みの最小値。0 より大きく 1 以下である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
 - 導入バージョン: -
 
@@ -820,6 +883,33 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 変更可能: いいえ
 - 説明: Data Cache のインラインキャッシュアイテムの最大数。特に小さいキャッシュブロックの場合、Data Cache はそれらを `inline` モードで保存し、ブロックデータとメタデータをメモリに一緒にキャッシュします。
 - 導入バージョン: v3.4.0
+
+### datacache_lru_shard_evict_fallback_enable
+
+- デフォルト: true
+- タイプ: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: Data Cache の LRU シャードが補充中、または自身で十分な空きを確保できない場合に、他のシャードのエントリを削除できるかどうか。`false` に設定すると、シャードが自身のエントリのみを削除する動作に戻り、`datacache_lru_shard_refill_low_watermark_percent` と `datacache_lru_shard_refill_high_watermark_percent` は無視されます。
+- 導入バージョン: -
+
+### datacache_lru_shard_refill_low_watermark_percent
+
+- デフォルト: 50
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: Data Cache の LRU シャードの使用量が容量のこの割合を下回ると、自身のエントリを削除する代わりに最大のシャードから補充され、`datacache_lru_shard_refill_high_watermark_percent` に達するまで続きます。この値は `datacache_lru_shard_refill_high_watermark_percent` を超えてはいけません。両方のパラメータを `0` に設定すると補充は無効になります。
+- 導入バージョン: -
+
+### datacache_lru_shard_refill_high_watermark_percent
+
+- デフォルト: 70
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: Data Cache の LRU シャードの補充を停止する容量の割合。有効な値: `datacache_lru_shard_refill_low_watermark_percent` から `100`。両方のパラメータを `0` に設定すると補充は無効になります。
+- 導入バージョン: -
 
 ### datacache_mem_size
 
@@ -1193,6 +1283,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 変更可能: Yes
 - 説明: プロセスのメモリ上限に対する割合で表されるハイウォーターメモリ閾値。総メモリ使用量がこの割合を超えると、BE はメモリ圧力を緩和するために徐々にメモリを解放し始めます（現在はデータキャッシュと更新キャッシュの追い出し、および共有データのメタデータキャッシュの縮小で実施）。モニタはこの値を用いて memory_high = mem_limit * memory_high_level / 100 を計算し、消費量が `>` memory_high の場合は GC アドバイザに導かれた制御されたエビクションを行います；消費量が別の設定である memory_urgent_level を超えると、より攻撃的な即時削減が行われます。この値は閾値超過時に一部のメモリ集約的な操作（例えば primary-key preload）を無効化するかどうかの判断にも使われます。memory_urgent_level と合わせた検証を満たす必要があります（memory_urgent_level `>` memory_high_level、memory_high_level `>=` 1、memory_urgent_level `<=` 100）。
 - 導入バージョン: v3.2.0
+
+### olap_string_max_length
+
+- デフォルト: 1048576
+- タイプ: Int
+- 単位: バイト
+- 変更可能: はい
+- 説明: `repeat` や `concat` などの BE 文字列関数が、各結果のサイズを制限するために使用する文字列の最大長です。デフォルトは 1 MiB です。結果がこの上限を超えると、これらの関数は `NULL` を返します。上限は文字数ではなくバイト数で計算されます。
+- 導入バージョン: -
 
 ### report_exec_rpc_request_retry_num
 

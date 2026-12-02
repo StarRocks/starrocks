@@ -1084,6 +1084,7 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             streamLoadTask.setLabel(label);
             streamLoadTask.setTUniqueId(loadId);
             streamLoadTask.setCoordinator(coord);
+            streamLoadTask.markLoadingStarted();
 
             QeProcessorImpl.INSTANCE.registerQuery(loadId, coord);
 
@@ -1147,7 +1148,7 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
      */
     private void executeBeforeCheck(TransactionState txnState, TransactionStatus transactionStatus)
             throws TransactionException {
-        // this lock will be released in afterCommitted/afterAborted function if no exception thrown
+        // this lock will be released in afterCommitted, afterAborted or onStateTransformAbandoned if no exception thrown
         writeLock();
 
         // task already pass the checker
@@ -1395,6 +1396,16 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             writeUnlock();
             LOG.debug("unlock write lock of routine load job after aborted: {}", id);
         }
+    }
+
+    // the transaction gave up the change that beforeCommitted or beforeAborted locked the job for, or the job was
+    // stopped and left the callback registry meanwhile, so neither afterCommitted nor afterAborted will run to release
+    // the lock
+    @Override
+    public void onStateTransformAbandoned(TransactionState txnState, TransactionStatus targetStatus) {
+        // this lock is locked in executeBeforeCheck function
+        writeUnlock();
+        LOG.debug("unlock write lock of routine load job after abandoned change to {}: {}", targetStatus, id);
     }
 
     @Override

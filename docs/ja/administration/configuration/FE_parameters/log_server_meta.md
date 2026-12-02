@@ -1340,6 +1340,33 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：アイドル状態のクライアント接続がタイムアウトするまでの時間。FE の Thrift サーバーは、この時間アイドル状態が続いたクライアント接続をクローズします。そのため FE は、他の FE へのプール接続のアイドル時間がこの値の 80% に達すると、次の使用前に新しい接続に置き換えます。これにより、接続先がすでにクローズした可能性のある接続でリクエストを送信することを避けます。すべての FE で同じ値を設定することを推奨します。
 - 導入時期：-
 
+### `thrift_max_frame_size`
+
+- デフォルト：16384000
+- タイプ：Int
+- 単位：Bytes
+- 変更可能：Yes
+- 説明：FE のインメモリ Thrift シリアライズ/デシリアライズ（`ConfigurableSerDesFactory`）、送信 Thrift 接続プール（`ThriftConnectionPool`）、および受信 `ThriftServer` ソケットで許可される最大 Thrift フレームサイズ（バイト単位）。`0` または負の値を設定すると、有効な上限は `2147483647`（`Integer.MAX_VALUE`）になります。`ADMIN SET FRONTEND CONFIG` による実行時の変更は、FE を再起動せずに動的に反映されます。
+- 導入時期：v3.3.3
+
+### `thrift_max_message_size`
+
+- デフォルト：1073741824
+- タイプ：Int
+- 単位：Bytes
+- 変更可能：Yes
+- 説明：FE のインメモリ Thrift デシリアライズ（`ConfigurableSerDesFactory`）、送信 Thrift 接続プールの読み取り（`ThriftConnectionPool`、`TabletCollector` や `TabletStatMgr` など）、および受信 `ThriftServer` リクエスト（BE の `report` RPC など）で受け入れられる最大 Thrift メッセージサイズ（バイト単位）。正の値を設定するとバイト単位の上限が適用され、`0` または負の値（`-1` など）を設定するとメッセージサイズ制限が無効（無制限）になります。`ADMIN SET FRONTEND CONFIG` による変更は、FE を再起動することなく、新規接続および既存のプール接続・持続接続の両方に動的に適用されます。
+- 導入時期：v3.3.3
+
+### `thrift_max_recursion_depth`
+
+- デフォルト：64
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：`ConfigurableSerDesFactory`、送信 `ThriftConnectionPool` 接続、および受信 `ThriftServer` 接続における FE の Thrift デシリアライズおよびフィールドスキップ時に許可される最大ネスト再帰深度。`0` または負の値を設定すると、有効な上限は `2147483647`（`Integer.MAX_VALUE`）になります。`ADMIN SET FRONTEND CONFIG` による実行時の変更は、FE を再起動せずに動的に反映されます。
+- 導入時期：v3.3.3
+
 ### `thrift_rpc_max_body_size`
 
 - デフォルト：-1
@@ -1625,13 +1652,14 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：Connector の書き込みパスから実行される非同期の "refresh other FE" バックグラウンドジョブをスケジュールする、FE グローバルのディスパッチ実行プール内のスレッド数です。これらのスレッドはバックグラウンド更新タスクを起動するだけで、他の FE に対して更新 RPC を直接送信しません。変更は再起動なしで実行中の FE に反映されます。
 - 導入時期：-
 
-### `iceberg_commit_invalidate_other_fe_timeout_ms`
+### `external_table_commit_invalidate_other_fe_timeout_ms`
 
 - デフォルト：3000
+- Alias: `iceberg_commit_invalidate_other_fe_timeout_ms`, `hive_commit_invalidate_other_fe_timeout_ms`, `paimon_commit_invalidate_other_fe_timeout_ms`
 - タイプ：Int
 - 単位：ミリ秒
 - 変更可能：Yes
-- 説明：Iceberg テーブルへのコミット（INSERT、INSERT OVERWRITE、DELETE、UPDATE、MERGE、またはコンパクション）が、他の FE がそのテーブルのキャッシュを破棄するのを待つ最大時間です。これにより、ステートメントが返った後はどの FE でクエリしてもコミットが見えます。時間内に応答しない FE はバックグラウンド更新に任されます。ローリングアップグレード中は、以前のバージョンの FE がテーブルを更新するため、コミットが最大でこの時間待つことがあります。0 以下に設定すると待機しません。
+- 説明：外部カタログのテーブルに対する変更が、他の FE がそのテーブルのキャッシュを破棄するのを待つ最大時間です。これにより、ステートメントが返った後はどの FE でクエリしても変更が見えます。待機するステートメントは、Iceberg テーブルでは INSERT、INSERT OVERWRITE、DELETE、UPDATE、MERGE、コンパクション、TRUNCATE TABLE、ALTER TABLE、DROP TABLE、Hive テーブルでは INSERT、INSERT OVERWRITE、TRUNCATE TABLE、DROP TABLE、ALTER TABLE ADD PARTITION、Paimon テーブルでは INSERT、INSERT OVERWRITE、TRUNCATE TABLE、DROP TABLE です。時間内に応答しない FE はバックグラウンド更新に任されます。ローリングアップグレード中は、以前のバージョンの FE はテーブルを更新する（そのためステートメントが最大でこの時間待つことがあります）か、バックグラウンド更新までキャッシュを保持します。0 以下に設定すると待機しません。このパラメータは Alias に記載されたコネクタごとのパラメータを置き換えるもので、それらの旧名で設定しても有効です。
 - 導入時期：-
 
 ### `refresh_other_fe_rpc_executor_thread_num`
@@ -1790,6 +1818,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：StarRocks が `information_schema.task_runs` の TaskRun 履歴行を逆シリアル化する際、破損または無効な JSON 行は通常、逆シリアル化が警告をログに記録し、RuntimeException をスローします。この項目が `true` に設定されている場合、システムは逆シリアル化エラーをキャッチし、不正な形式のレコードをスキップし、クエリを失敗させるのではなく、残りの行の処理を続行します。これにより、`information_schema.task_runs` クエリは `_statistics_.task_run_history` テーブル内の不正なエントリに対して寛容になります。ただし、これを有効にすると、破損した履歴レコードが明示的なエラーを表面化する代わりにサイレントにドロップされることになります (潜在的なデータ損失)。
 - 導入時期：v3.3.3, v3.4.0, v3.5.0
 
+### `image_download_speed_limit_mb_per_second`
+
+- デフォルト：300
+- タイプ：Int
+- 単位：MB/s
+- 変更可能：Yes
+- 説明：FE が他の FE からメタデータイメージファイルをダウンロードする際の最大速度。イメージはチェックポイントが完了するたびにダウンロードされます。リーダー FE がイメージを作成した FE からダウンロードし、その後ほかの FE がリーダー FE からダウンロードします。イメージファイルは BDB JE メタデータログと同じディスクに書き込まれるため、ディスクの最大速度で書き込むとメタデータログの書き込みが遅れることがあります。FE が起動時にヘルパーノードからダウンロードするイメージ（新しい FE がクラスターに参加する場合など）には、この制限は適用されません。`0` 以下の値は制限なしを意味します。変更は次回のダウンロードから有効になります。
+- 導入時期：v26.4
+
+### `image_download_sync_interval_mb`
+
+- デフォルト：100
+- タイプ：Int
+- 単位：MB
+- 変更可能：Yes
+- 説明：FE が他の FE からメタデータイメージファイルをダウンロードする際、ダウンロード完了時に一度だけ同期するのではなく、この量のデータを書き込むたびにファイルをディスクに同期します。数 GB のイメージを一度に同期すると、書き込みが終わるまでメタデータディスクがビジー状態になり、同じディスク上のメタデータログの書き込みが待たされます。`0` 以下の値は、ダウンロード完了時に一度だけ同期することを意味します。変更は次回のダウンロードから有効になります。
+- 導入時期：v26.4
+
 ### `leader_activation_drain_timeout_sec`
 
 - デフォルト：180
@@ -1884,6 +1930,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：メタデータを格納するディレクトリ。
+- 導入時期：-
+
+### `metadata_ignore_image_checksum_error`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：チェックサム検証に失敗したメタデータイメージ（内容がチェックサムと一致しないイメージ、またはチェックサムのない v2 イメージ）を受け入れるかどうか。デフォルトでは、FE は他の FE からこのようなイメージをダウンロードすると拒否し、自身のメタデータディレクトリからこのようなイメージをロードすると起動しません。値が `TRUE` の場合、FE はイメージを受け入れるかロードし、代わりに **fe.log** に警告を出力します。チェックサム検証自体が誤っている場合の復旧にのみ `TRUE` に設定し、復旧後は `FALSE` に戻してください。`TRUE` の間は、ある FE で破損したイメージが他の FE にロードされる可能性があります。
 - 導入時期：-
 
 ### `metadata_ignore_unknown_operation_type`

@@ -232,10 +232,10 @@ PULSAR_SOURCE=pulsar-client-cpp-3.3.0
 PULSAR_MD5SUM="348b7e5ec39e50547668520d13a417a1"
 
 # zstd
-ZSTD_DOWNLOAD="https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"
-ZSTD_NAME=zstd-1.5.7.tar.gz
-ZSTD_SOURCE=zstd-1.5.7
-ZSTD_MD5SUM="780fc1896922b1bc52a4e90980cdda48"
+ZSTD_DOWNLOAD="https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz"
+ZSTD_NAME=zstd-1.6.0.tar.gz
+ZSTD_SOURCE=zstd-1.6.0
+ZSTD_MD5SUM="b9ed8b476cd65a9c0122d630684237fc"
 
 # brotli
 BROTLI_DOWNLOAD="https://github.com/google/brotli/archive/v1.0.9.tar.gz"
@@ -315,6 +315,12 @@ RAGEL_DOWNLOAD="https://www.colm.net/files/ragel/ragel-6.10.tar.gz"
 RAGEL_NAME="ragel-6.10.tar.gz"
 RAGEL_SOURCE="ragel-6.10"
 RAGEL_MD5SUM="748cae8b50cffe9efcaa5acebc6abf0d"
+
+# HYPERSCAN provided by vectorscan
+HYPERSCAN_DOWNLOAD="https://github.com/VectorCamp/vectorscan/archive/refs/tags/vectorscan/5.4.14.tar.gz"
+HYPERSCAN_NAME="vectorscan-5.4.14.tar.gz"
+HYPERSCAN_SOURCE="vectorscan-vectorscan-5.4.14"
+HYPERSCAN_MD5SUM="f924ffb3c18697f8fba44cdf5e42e455"
 
 # mariadb-connector-c
 MARIADB_DOWNLOAD="https://github.com/mariadb-corporation/mariadb-connector-c/archive/refs/tags/v3.1.14.tar.gz"

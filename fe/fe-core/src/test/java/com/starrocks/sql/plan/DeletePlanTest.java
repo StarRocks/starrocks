@@ -16,7 +16,10 @@ package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.MockedMetadataMgr;
 import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.planner.IcebergScanNode;
 import com.starrocks.planner.PlanFragment;
@@ -24,9 +27,11 @@ import com.starrocks.planner.PlanNode;
 import com.starrocks.planner.ProjectNode;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.QueryState;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.qe.scheduler.dag.ExecutionFragment;
 import com.starrocks.qe.scheduler.dag.FragmentInstance;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.StatementBase;
@@ -186,6 +191,32 @@ public class DeletePlanTest extends PlanTestBase {
     }
 
     @Test
+    public void testIcebergMetadataDeleteOnlyWhenFilterIsWholeCondition() throws Exception {
+        MockedMetadataMgr metadataMgr = (MockedMetadataMgr) GlobalStateMgr.getCurrentState().getMetadataMgr();
+        String catalog = MockIcebergMetadata.MOCKED_ICEBERG_CATALOG_NAME;
+        ConnectorMetadata original = metadataMgr.getOptionalMetadata(catalog).orElseThrow();
+        // Accept every predicate, so the plan shows whether the planner offers a metadata delete at all
+        metadataMgr.registerMockedMetadata(catalog, new MockIcebergMetadata() {
+            @Override
+            public boolean canDeleteUsingMetadata(Table table, ScalarOperator predicate) {
+                return true;
+            }
+        });
+        try {
+            String plan = getDeleteExecPlanString("delete from iceberg0.unpartitioned_db.t0_v2 where id > 0");
+            assertTrue(plan.contains("ICEBERG METADATA DELETE"), plan);
+
+            // The subquery match is an apply below the filter, so the filter alone is not the delete condition
+            plan = getDeleteExecPlanString("delete from iceberg0.unpartitioned_db.t0_v2 "
+                    + "where id in (select id from iceberg0.partitioned_db.t1) and id > 0");
+            assertFalse(plan.contains("ICEBERG METADATA DELETE"), plan);
+            assertTrue(plan.contains("ICEBERG DELETE SINK"), plan);
+        } finally {
+            metadataMgr.registerMockedMetadata(catalog, original);
+        }
+    }
+
+    @Test
     public void testIcebergDeleteOutputColumns() throws Exception {
         // Test that DELETE returns _file and _pos columns for Iceberg position delete
         String sql = "delete from iceberg0.unpartitioned_db.t0_v2 where id = 1";
@@ -338,6 +369,36 @@ public class DeletePlanTest extends PlanTestBase {
         StmtExecutor stmtExecutor = new StmtExecutor(connectContext, statements.get(0));
         stmtExecutor.execute();
         Assertions.assertEquals(QueryState.MysqlStateType.EOF, connectContext.getState().getStateType());
+    }
+
+    // A connector sink turns spill on for its statement; it has to happen before planning, so no fragment keeps
+    // runtime adaptive DOP (which must not run together with spill), and only on a copy of the session variable.
+    @Test
+    public void testIcebergDeleteConnectorSinkSpillBeforePlanning() throws Exception {
+        String sql = "delete from iceberg0.unpartitioned_db.t0_v2 where id in " +
+                "(select id from iceberg0.partitioned_db.t1_v2 group by id)";
+        SessionVariable original = connectContext.getSessionVariable();
+        SessionVariable sv = (SessionVariable) original.clone();
+        connectContext.setSessionVariable(sv);
+        try {
+            sv.setEnableRuntimeAdaptiveDop(true);
+            sv.setEnableSpill(false);
+
+            // without connector sink spill the plan does use runtime adaptive DOP
+            Deencapsulation.setField(sv, "enableConnectorSinkSpill", false);
+            ExecPlan execPlan = getDeleteExecPlan(sql);
+            assertTrue(execPlan.getFragments().stream().anyMatch(PlanFragment::isUseRuntimeAdaptiveDop));
+            assertSame(sv, connectContext.getSessionVariable());
+
+            Deencapsulation.setField(sv, "enableConnectorSinkSpill", true);
+            execPlan = getDeleteExecPlan(sql);
+            assertTrue(execPlan.getFragments().stream().noneMatch(PlanFragment::isUseRuntimeAdaptiveDop));
+            assertTrue(connectContext.getSessionVariable().isEnableSpill());
+            // the user's session variable is left untouched
+            assertFalse(sv.isEnableSpill());
+        } finally {
+            connectContext.setSessionVariable(original);
+        }
     }
 
     private static ExecPlan getDeleteExecPlan(String originStmt) throws Exception {

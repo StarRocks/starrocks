@@ -14,14 +14,28 @@
 
 #include "storage_primitive/merge_iterator.h"
 
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <condition_variable>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <queue>
 #include <vector>
 
+#include "base/time/time.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
+#include "column/nullable_column.h"
 #include "column/sorting/sorting.h"
+#include "common/config_compaction_fwd.h"
+#include "common/logging.h"
+#include "common/thread/threadpool.h"
 #include "gutil/strings/substitute.h"
+#include "runtime/current_thread.h"
+#include "storage_primitive/storage_stats.h"
 
 namespace starrocks {
 
@@ -154,12 +168,50 @@ private:
     std::shared_ptr<std::vector<uint64_t>> _rssid_rowids;
 };
 
+namespace {
+
+// Threads of the prefill pool, which every concurrent merge on this node shares. A merge's own
+// in-flight limit never exceeds it either.
+int merge_prefill_pool_threads() {
+    return std::max(1, config::compaction_parallel_merge_init_pool_threads);
+}
+
+// The prefill borrows no existing pool on purpose: the compaction workers are the callers here,
+// and the ingestion pools serve latency-sensitive writes, so either choice would make this
+// contend with unrelated work. Built once, lazily, so a BE that never enables the config never
+// pays for it.
+ThreadPool* merge_prefill_pool() {
+    static std::unique_ptr<ThreadPool> pool = []() -> std::unique_ptr<ThreadPool> {
+        std::unique_ptr<ThreadPool> p;
+        Status st = ThreadPoolBuilder("merge_prefill")
+                            .set_min_threads(0)
+                            .set_max_threads(merge_prefill_pool_threads())
+                            .set_max_queue_size(INT_MAX)
+                            .set_idle_timeout(MonoDelta::FromMilliseconds(10000))
+                            .build(&p);
+        if (!st.ok()) {
+            LOG(WARNING) << "Failed to create merge prefill thread pool, fall back to serial merge init: " << st;
+            return nullptr;
+        }
+        return p;
+    }();
+    return pool.get();
+}
+
+// A prefill read may itself drive a nested merge iterator. Letting the nested level submit into
+// the same bounded pool and then block on it would deadlock once the pool is saturated, so a
+// nested merge always reads inline.
+thread_local bool tls_in_merge_prefill = false;
+
+} // namespace
+
 class MergeIterator : public ChunkIterator {
 public:
     explicit MergeIterator(std::vector<ChunkIteratorPtr> children)
             : ChunkIterator(children[0]->schema(), children[0]->chunk_size()),
               _children(std::move(children)),
-              _chunk_pool(_children.size()) {
+              _chunk_pool(_children.size()),
+              _fill_status(_children.size()) {
 #ifndef NDEBUG
         // ensure that the children's schemas are all the same.
         for (size_t i = 1; i < _children.size(); i++) {
@@ -176,6 +228,21 @@ public:
     void close() override;
 
     size_t merged_rows() const override { return _merged_rows; }
+
+    // See MergeIteratorOptions::compaction_merge; the factories set it before the first get_next().
+    void set_compaction_merge(bool v) { _compaction_merge = v; }
+
+    OlapReaderStatistics* set_read_stats(OlapReaderStatistics* stats) override {
+        DCHECK(!_inited);
+        OlapReaderStatistics* previous = nullptr;
+        for (auto& child : _children) {
+            if (auto* original = child->set_read_stats(stats); original != nullptr) {
+                DCHECK(previous == nullptr || previous == original);
+                previous = original;
+            }
+        }
+        return previous;
+    }
 
     Status init_encoded_schema(ColumnIdToGlobalDictMap& dict_maps) override {
         RETURN_IF_ERROR(ChunkIterator::init_encoded_schema(dict_maps));
@@ -197,25 +264,207 @@ protected:
     Status init();
     void close_child(size_t child);
 
-    virtual Status fill(size_t child) = 0;
+    // A fill is a read followed by a commit. The read touches only the child's own iterator and
+    // chunk, so different children may read concurrently; it leaves its status in _fill_status.
+    // The commit mutates the shared merge state, so it stays serial and in child order.
+    Status fill(size_t child) {
+        fill_read(child);
+        merge_stats(child);
+        return fill_commit(child);
+    }
+    virtual void fill_read(size_t child) = 0;
+    virtual Status fill_commit(size_t child) = 0;
 
     std::vector<ChunkIteratorPtr> _children;
     std::vector<ChunkPtr> _chunk_pool;
+    std::vector<Status> _fill_status;
     size_t _merged_rows = 0;
     bool _inited = false;
+
+private:
+    // Counters a child writes once the parallel prefill has redirected them. The child keeps
+    // writing them after the prefill, so every commit folds in what was added since the last one.
+    struct ReadStats {
+        OlapReaderStatistics local;
+        OlapReaderStatistics merged;
+        OlapReaderStatistics* destination = nullptr;
+    };
+
+    Status parallel_prefill(ThreadPool* pool);
+    void merge_stats(size_t child);
+
+    // Per child, only after a parallel prefill; null for a child without reader counters.
+    std::vector<std::unique_ptr<ReadStats>> _read_stats;
+    bool _compaction_merge = false;
 };
 
 inline Status MergeIterator::init() {
     DCHECK(_chunk_size > 0);
     DCHECK_EQ(_children.size(), _chunk_pool.size());
-    for (size_t i = 0; i < _children.size(); i++) {
-        // No need to reserve, because it's already reserved in segment interators.
-        // If we reserve here, for small segment files, it will consume large memory then need.
-        _chunk_pool[i] = ChunkFactory::new_chunk(output_schema(), 0);
-        RETURN_IF_ERROR(fill(i));
+    // Only a merge a compaction reader opted in (MergeIteratorOptions::compaction_merge) reads its
+    // children in parallel. Query, load and other merges share this class and keep the serial path
+    // whatever enable_compaction_parallel_merge_init says.
+    ThreadPool* pool = nullptr;
+    if (_compaction_merge && config::enable_compaction_parallel_merge_init && _children.size() > 1 &&
+        !tls_in_merge_prefill) {
+        pool = merge_prefill_pool();
+    }
+    const int64_t start_ns = MonotonicNanos();
+    if (pool != nullptr) {
+        for (auto& chunk : _chunk_pool) {
+            chunk = ChunkFactory::new_chunk(output_schema(), 0);
+        }
+        RETURN_IF_ERROR(parallel_prefill(pool));
+    } else {
+        for (size_t i = 0; i < _children.size(); i++) {
+            // No need to reserve, because it's already reserved in segment interators.
+            // If we reserve here, for small segment files, it will consume large memory then need.
+            _chunk_pool[i] = ChunkFactory::new_chunk(output_schema(), 0);
+            RETURN_IF_ERROR(fill(i));
+        }
+    }
+    if (_compaction_merge) {
+        // Every child is read before the merge emits a row, so a prefill this slow is a real stall.
+        const int64_t cost_ms = (MonotonicNanos() - start_ns) / 1000000;
+        LOG_IF(INFO, cost_ms >= 1000) << "slow merge iterator prefill: children=" << _children.size()
+                                      << ", parallel=" << (pool != nullptr) << ", cost=" << cost_ms << "ms";
     }
     _inited = true;
     return Status::OK();
+}
+
+// Reads the first chunk of every child concurrently, then commits them serially in child order. The
+// commit order is what makes this equivalent to the serial prefill: the heap and the per-child state
+// see the same sequence of updates, and a child that fails surfaces its error at the same point the
+// serial path would. Once a read has failed, no further read is submitted, as the serial path reads
+// no child after the failed one. Each read is a demand read of the child's own file; no data is read
+// ahead.
+inline Status MergeIterator::parallel_prefill(ThreadPool* pool) {
+    const size_t n = _children.size();
+    // All children of one reader write the same counters, which are plain fields. Give each child
+    // its own while it may run off this thread, and fold them in on this thread at every commit.
+    _read_stats.resize(n);
+    for (size_t i = 0; i < n; i++) {
+        auto stats = std::make_unique<ReadStats>();
+        stats->destination = _children[i]->set_read_stats(&stats->local);
+        if (stats->destination != nullptr) {
+            _read_stats[i] = std::move(stats);
+        }
+    }
+
+    std::vector<std::future<void>> futures;
+    futures.reserve(n);
+    // The tasks capture `this`, so every submitted task must finish before returning, even when
+    // something below throws -- a task still running after the iterator is destroyed would touch
+    // freed memory.
+    DeferOp wait_all([&futures]() {
+        for (auto& f : futures) {
+            if (f.valid()) f.wait();
+        }
+    });
+
+    // Set by a read that fails; the loop below submits no read after it sees it.
+    auto failed = std::make_shared<std::atomic<bool>>(false);
+
+    // Reads child `i` and leaves a failure, an allocation or runtime failure included, in its status,
+    // where fill_commit() reports it in child order like any other read error. The pool tasks and the
+    // inline fallback below both read through here, so a child fails the same way wherever it is read.
+    const auto read_child = [this, failed](size_t i) {
+        const auto read = [&]() -> Status {
+            TRY_CATCH_BAD_ALLOC({
+                fill_read(i);
+                return Status::OK();
+            });
+        };
+        if (auto st = read(); !st.ok()) {
+            _fill_status[i] = std::move(st);
+        }
+        if (!_fill_status[i].ok() && !_fill_status[i].is_end_of_file()) {
+            failed->store(true);
+        }
+    };
+
+    MemTracker* mem_tracker = tls_thread_status.mem_tracker();
+    // Per-merge in-flight limit: the pool is shared by concurrent merges, so without it one merge
+    // with many children would occupy the whole pool. It never exceeds the pool size.
+    const int inflight_cap =
+            std::clamp(config::compaction_parallel_merge_init_threads, 1, merge_prefill_pool_threads());
+    auto gate = std::make_shared<std::pair<std::mutex, std::condition_variable>>();
+    auto inflight = std::make_shared<int>(0);
+    // Children [0, num_read) are read. A failed read stops the loop, and the failed child is one of
+    // those, so the commit below returns the same error as the serial path.
+    size_t num_read = n;
+    for (size_t i = 0; i < n; i++) {
+        {
+            std::unique_lock<std::mutex> l(gate->first);
+            gate->second.wait(l, [&]() { return *inflight < inflight_cap; });
+            // A read records its failure before it releases its slot, so a failure that ends this
+            // wait is seen here.
+            if (failed->load()) {
+                num_read = i;
+                break;
+            }
+            ++*inflight;
+        }
+        auto done = [gate, inflight]() {
+            std::lock_guard<std::mutex> l(gate->first);
+            --*inflight;
+            gate->second.notify_one();
+        };
+        // Creating or submitting the task can throw, e.g. std::bad_alloc. submit_func() gives the
+        // strong exception guarantee, so a submission that throws accepted nothing, like one the
+        // pool refused: either way the task never runs.
+        bool submitted = false;
+        try {
+            auto task = std::make_shared<std::packaged_task<void()>>([read_child, i, mem_tracker, done]() {
+                // Memory tracking is thread local: without re-installing the caller's tracker the
+                // bytes read here would vanish from the task's account and escape its memory limit.
+                SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(mem_tracker);
+                tls_in_merge_prefill = true;
+                DeferOp reset_flag([done]() {
+                    tls_in_merge_prefill = false;
+                    done();
+                });
+                read_child(i);
+            });
+            auto future = task->get_future();
+            if (pool->submit_func([task]() { (*task)(); }).ok()) {
+                futures.push_back(std::move(future));
+                submitted = true;
+            }
+        } catch (const std::exception& e) {
+            LOG(WARNING) << "Failed to submit a merge prefill task, reading the child inline: " << e.what();
+        }
+        if (!submitted) {
+            // The task never reached the pool: release its slot and read this child inline. Still
+            // correct, just not overlapped.
+            done();
+            read_child(i);
+        }
+    }
+    for (auto& f : futures) {
+        f.get();
+    }
+    futures.clear();
+
+    for (size_t i = 0; i < num_read; i++) {
+        merge_stats(i);
+        RETURN_IF_ERROR(fill_commit(i));
+    }
+    // The loop above has returned the error of the read that stopped the submissions. Never merge
+    // with children left unread.
+    if (num_read < n) {
+        return Status::InternalError("merge prefill stopped without a read error");
+    }
+    return Status::OK();
+}
+
+inline void MergeIterator::merge_stats(size_t child) {
+    if (child < _read_stats.size() && _read_stats[child] != nullptr) {
+        ReadStats& s = *_read_stats[child];
+        s.destination->add_delta(s.local, s.merged);
+        s.merged = s.local;
+    }
 }
 
 inline void MergeIterator::close_child(size_t child) {
@@ -225,6 +474,8 @@ inline void MergeIterator::close_child(size_t child) {
     _chunk_pool[child].reset();
     _merged_rows += _children[child]->merged_rows();
     _children[child]->close();
+    // Closing can still count, e.g. the IO statistics a segment iterator collects from its files.
+    merge_stats(child);
     _children[child].reset();
 }
 
@@ -256,22 +507,46 @@ protected:
     Status do_get_next(Chunk* chunk, std::vector<uint64_t>* rssid_rowids) override {
         return do_get_next(chunk, nullptr, rssid_rowids);
     }
-    Status fill(size_t child) override;
+    void fill_read(size_t child) override;
+    Status fill_commit(size_t child) override;
 
 private:
     template <typename T, typename Container = std::vector<T>>
     using MinPriorityQueue = std::priority_queue<T, Container, std::greater<T>>;
     using ChunkHeap = MinPriorityQueue<ComparableChunk>;
 
+    // A run of rows picked from one child for the output chunk.
+    struct Run {
+        uint32_t child;
+        uint32_t offset;
+        uint32_t count;
+    };
+    // Appends the runs picked so far to `chunk`, in pick order. Must run before a child's chunk is refilled, since
+    // the runs point into it.
+    void flush_runs(Chunk* chunk);
+    // Whether column `column` is cheap enough to copy twice for the two gathers of flush_runs().
+    bool gather_column(size_t column) const;
+
+    // rssid & rowid of each child's current chunk, from fill_read() to fill_commit(). Only used when
+    // need_rssid_rowids is set, and then sized once before the first fill, so children read
+    // concurrently never reallocate it.
+    std::vector<std::shared_ptr<vector<uint64_t>>> _rssid_rowids;
     ChunkHeap _heap;
     // Set up from the schema on the first fill, once the schema and merge_condition are final.
     MergeKeys _keys;
     bool _keys_ready = false;
+    // The runs picked for the output chunk and not copied yet, and the scratch index arrays of flush_runs().
+    std::vector<Run> _runs;
+    std::vector<uint32_t> _gather_rows;
+    std::vector<uint32_t> _gather_perm;
 };
 
 inline Status HeapMergeIterator::do_get_next(Chunk* chunk, std::vector<RowSourceMask>* source_masks,
                                              std::vector<uint64_t>* rssid_rowids) {
     if (!_inited) {
+        if (need_rssid_rowids) {
+            _rssid_rowids.resize(_children.size());
+        }
         RETURN_IF_ERROR(init());
     }
     size_t rows = 0;
@@ -326,7 +601,8 @@ inline Status HeapMergeIterator::do_get_next(Chunk* chunk, std::vector<RowSource
 
         DCHECK_GT(append_row_num, 0);
 
-        chunk->append(*min_chunk._chunk, offset, append_row_num);
+        // Copied by flush_runs(), once the rows of this output chunk are known.
+        _runs.push_back(Run{min_chunk._order, static_cast<uint32_t>(offset), static_cast<uint32_t>(append_row_num)});
         if (rssid_rowids != nullptr && need_rssid_rowids) {
             // insert into `rssid_rowids` only when need_rssid_rowids is true.
             DCHECK(min_chunk._rssid_rowids != nullptr);
@@ -344,12 +620,15 @@ inline Status HeapMergeIterator::do_get_next(Chunk* chunk, std::vector<RowSource
         if (min_chunk.remaining_rows() > 0) {
             _heap.push(min_chunk);
         } else {
+            // The child's chunk is about to be refilled: copy out what was picked from it first.
+            flush_runs(chunk);
             st = fill(min_chunk._order);
             if (!st.ok()) {
                 break;
             }
         }
     }
+    flush_runs(chunk);
     if (!st.ok()) {
         return st;
     } else if (rows > 0) {
@@ -359,18 +638,116 @@ inline Status HeapMergeIterator::do_get_next(Chunk* chunk, std::vector<RowSource
     }
 }
 
-inline Status HeapMergeIterator::fill(size_t child) {
+// When the children interleave closely, an output chunk is made of many short runs, and appending each run to every
+// column costs a virtual call per column per run. Instead the runs are copied per column with two typed gathers: first
+// the rows of each child, grouped by child, then a permutation back to pick order. Runs this long or longer on average
+// are cheaper to append directly.
+static constexpr uint32_t kMinAvgRunToAppend = 8;
+// The gathers copy every value twice, so they only pay off for values that are cheap to copy: fixed-length values and
+// strings up to this many bytes per row on average. Object (HLL, bitmap, percentile), JSON, array, map and struct
+// values, and longer strings, are appended run by run.
+static constexpr size_t kMaxGatherBytesPerRow = 64;
+
+bool HeapMergeIterator::gather_column(size_t column) const {
+    const Column* col = _chunk_pool[_runs.front().child]->get_column_by_index(column).get();
+    if (col->is_nullable()) {
+        col = down_cast<const NullableColumn*>(col)->data_column().get();
+    }
+    if (col->is_numeric() || col->is_decimal() || col->is_date() || col->is_timestamp()) {
+        return true;
+    }
+    if (!col->is_binary()) {
+        return false;
+    }
+    size_t bytes = 0;
+    size_t rows = 0;
+    for (const auto& child_chunk : _chunk_pool) {
+        // An exhausted child is closed and its chunk released.
+        if (child_chunk == nullptr) {
+            continue;
+        }
+        const Column* src = child_chunk->get_column_by_index(column).get();
+        bytes += src->byte_size();
+        rows += src->size();
+    }
+    return bytes <= kMaxGatherBytesPerRow * rows;
+}
+
+void HeapMergeIterator::flush_runs(Chunk* chunk) {
+    if (_runs.empty()) {
+        return;
+    }
+    const uint32_t first_child = _runs.front().child;
+    uint32_t total = 0;
+    bool one_child = true;
+    for (const Run& r : _runs) {
+        total += r.count;
+        one_child &= r.child == first_child;
+    }
+    if (one_child || total >= kMinAvgRunToAppend * _runs.size()) {
+        for (const Run& r : _runs) {
+            chunk->append(*_chunk_pool[r.child], r.offset, r.count);
+        }
+        _runs.clear();
+        return;
+    }
+    // start[k]: where the rows of child k begin in the grouped order.
+    const size_t num_children = _chunk_pool.size();
+    std::vector<uint32_t> start(num_children + 1, 0);
+    for (const Run& r : _runs) {
+        start[r.child + 1] += r.count;
+    }
+    for (size_t k = 0; k < num_children; ++k) {
+        start[k + 1] += start[k];
+    }
+    _gather_rows.resize(total);
+    _gather_perm.resize(total);
+    std::vector<uint32_t> next(start.begin(), start.end() - 1);
+    uint32_t out = 0;
+    for (const Run& r : _runs) {
+        for (uint32_t i = 0; i < r.count; ++i) {
+            _gather_rows[next[r.child]] = r.offset + i;
+            _gather_perm[out++] = next[r.child]++;
+        }
+    }
+    const size_t num_columns = chunk->num_columns();
+    for (size_t c = 0; c < num_columns; ++c) {
+        Column* dst = chunk->get_column_by_index(c)->as_mutable_raw_ptr();
+        if (!gather_column(c)) {
+            for (const Run& r : _runs) {
+                dst->append(*_chunk_pool[r.child]->get_column_by_index(c), r.offset, r.count);
+            }
+            continue;
+        }
+        auto grouped = dst->clone_empty();
+        grouped->reserve(total);
+        for (size_t k = 0; k < num_children; ++k) {
+            if (start[k + 1] > start[k]) {
+                grouped->append_selective(*_chunk_pool[k]->get_column_by_index(c), _gather_rows.data(), start[k],
+                                          start[k + 1] - start[k]);
+            }
+        }
+        dst->append_selective(*grouped, _gather_perm.data(), 0, total);
+    }
+    _runs.clear();
+}
+
+inline void HeapMergeIterator::fill_read(size_t child) {
     Chunk* chunk = _chunk_pool[child].get();
 
     chunk->reset();
-    std::shared_ptr<vector<uint64_t>> rssid_rowids = std::make_shared<vector<uint64_t>>();
 
-    Status st = Status::OK();
     if (need_rssid_rowids) {
-        st = _children[child]->get_next(chunk, rssid_rowids.get());
+        _rssid_rowids[child] = std::make_shared<vector<uint64_t>>();
+        _fill_status[child] = _children[child]->get_next(chunk, _rssid_rowids[child].get());
     } else {
-        st = _children[child]->get_next(chunk);
+        _fill_status[child] = _children[child]->get_next(chunk);
     }
+}
+
+inline Status HeapMergeIterator::fill_commit(size_t child) {
+    Chunk* chunk = _chunk_pool[child].get();
+    const Status st = _fill_status[child];
     if (st.ok()) {
         size_t num_rows = chunk->num_rows();
         DCHECK_GT(num_rows, 0u);
@@ -386,7 +763,7 @@ inline Status HeapMergeIterator::fill(size_t child) {
             _keys_ready = true;
         }
         if (need_rssid_rowids) {
-            _heap.emplace(chunk, child, &_keys, std::move(rssid_rowids));
+            _heap.emplace(chunk, child, &_keys, std::move(_rssid_rowids[child]));
         } else {
             _heap.emplace(chunk, child, &_keys);
         }
@@ -400,7 +777,8 @@ inline Status HeapMergeIterator::fill(size_t child) {
     return Status::OK();
 }
 
-ChunkIteratorPtr new_heap_merge_iterator(const std::vector<ChunkIteratorPtr>& children) {
+ChunkIteratorPtr new_heap_merge_iterator(const std::vector<ChunkIteratorPtr>& children,
+                                         const MergeIteratorOptions& opts) {
     DCHECK(!children.empty());
     if (children.size() == 1) {
         return children[0];
@@ -411,20 +789,22 @@ ChunkIteratorPtr new_heap_merge_iterator(const std::vector<ChunkIteratorPtr>& ch
     const static size_t kMaxChildrenSize = std::numeric_limits<uint16_t>::max();
 
     if (children.size() <= kMaxChildrenSize) {
-        return std::make_shared<HeapMergeIterator>(children);
+        auto heapMergeIterator = std::make_shared<HeapMergeIterator>(children);
+        heapMergeIterator->set_compaction_merge(opts.compaction_merge);
+        return heapMergeIterator;
     }
     std::vector<ChunkIteratorPtr> sub_merge_iterators;
     sub_merge_iterators.reserve((children.size() + kMaxChildrenSize - 1) / kMaxChildrenSize);
     for (size_t i = 0; i < children.size(); i += kMaxChildrenSize) {
         size_t j = std::min(i + kMaxChildrenSize, children.size());
         std::vector<ChunkIteratorPtr> v(children.begin() + i, children.begin() + j);
-        sub_merge_iterators.emplace_back(new_heap_merge_iterator(v));
+        sub_merge_iterators.emplace_back(new_heap_merge_iterator(v, opts));
     }
-    return new_heap_merge_iterator(sub_merge_iterators);
+    return new_heap_merge_iterator(sub_merge_iterators, opts);
 }
 
 ChunkIteratorPtr new_heap_merge_iterator(const std::vector<ChunkIteratorPtr>& children,
-                                         const std::string& merge_condition) {
+                                         const std::string& merge_condition, const MergeIteratorOptions& opts) {
     DCHECK(!children.empty());
     if (children.size() == 1) {
         return children[0];
@@ -437,6 +817,7 @@ ChunkIteratorPtr new_heap_merge_iterator(const std::vector<ChunkIteratorPtr>& ch
     if (children.size() <= kMaxChildrenSize) {
         auto heapMergeIterator = std::make_shared<HeapMergeIterator>(children);
         heapMergeIterator->merge_condition = merge_condition;
+        heapMergeIterator->set_compaction_merge(opts.compaction_merge);
         return heapMergeIterator;
     }
     std::vector<ChunkIteratorPtr> sub_merge_iterators;
@@ -444,12 +825,13 @@ ChunkIteratorPtr new_heap_merge_iterator(const std::vector<ChunkIteratorPtr>& ch
     for (size_t i = 0; i < children.size(); i += kMaxChildrenSize) {
         size_t j = std::min(i + kMaxChildrenSize, children.size());
         std::vector<ChunkIteratorPtr> v(children.begin() + i, children.begin() + j);
-        sub_merge_iterators.emplace_back(new_heap_merge_iterator(v, merge_condition));
+        sub_merge_iterators.emplace_back(new_heap_merge_iterator(v, merge_condition, opts));
     }
-    return new_heap_merge_iterator(sub_merge_iterators, merge_condition);
+    return new_heap_merge_iterator(sub_merge_iterators, merge_condition, opts);
 }
 
-ChunkIteratorPtr new_heap_merge_iterator(const std::vector<ChunkIteratorPtr>& children, const bool need_rssid_rowids) {
+ChunkIteratorPtr new_heap_merge_iterator(const std::vector<ChunkIteratorPtr>& children, const bool need_rssid_rowids,
+                                         const MergeIteratorOptions& opts) {
     DCHECK(!children.empty());
     if (children.size() == 1) {
         return children[0];
@@ -462,6 +844,7 @@ ChunkIteratorPtr new_heap_merge_iterator(const std::vector<ChunkIteratorPtr>& ch
     if (children.size() <= kMaxChildrenSize) {
         auto heapMergeIterator = std::make_shared<HeapMergeIterator>(children);
         heapMergeIterator->need_rssid_rowids = need_rssid_rowids;
+        heapMergeIterator->set_compaction_merge(opts.compaction_merge);
         return heapMergeIterator;
     }
     std::vector<ChunkIteratorPtr> sub_merge_iterators;
@@ -469,9 +852,9 @@ ChunkIteratorPtr new_heap_merge_iterator(const std::vector<ChunkIteratorPtr>& ch
     for (size_t i = 0; i < children.size(); i += kMaxChildrenSize) {
         size_t j = std::min(i + kMaxChildrenSize, children.size());
         std::vector<ChunkIteratorPtr> v(children.begin() + i, children.begin() + j);
-        sub_merge_iterators.emplace_back(new_heap_merge_iterator(v, need_rssid_rowids));
+        sub_merge_iterators.emplace_back(new_heap_merge_iterator(v, need_rssid_rowids, opts));
     }
-    return new_heap_merge_iterator(sub_merge_iterators, need_rssid_rowids);
+    return new_heap_merge_iterator(sub_merge_iterators, need_rssid_rowids, opts);
 }
 
 // Merge iterator based on source masks.
@@ -490,7 +873,8 @@ public:
 protected:
     Status do_get_next(Chunk* chunk) override { return do_get_next(chunk, nullptr); }
     Status do_get_next(Chunk* chunk, std::vector<RowSourceMask>* source_masks) override;
-    Status fill(size_t child) override;
+    void fill_read(size_t child) override;
+    Status fill_commit(size_t child) override;
 
 private:
     std::vector<MergingChunk> _chunks;
@@ -637,12 +1021,17 @@ inline Status MaskMergeIterator::do_get_next(Chunk* chunk, std::vector<RowSource
     }
 }
 
-inline Status MaskMergeIterator::fill(size_t child) {
+inline void MaskMergeIterator::fill_read(size_t child) {
     Chunk* chunk = _chunk_pool[child].get();
 
     chunk->reset();
 
-    Status st = _children[child]->get_next(chunk);
+    _fill_status[child] = _children[child]->get_next(chunk);
+}
+
+inline Status MaskMergeIterator::fill_commit(size_t child) {
+    Chunk* chunk = _chunk_pool[child].get();
+    const Status st = _fill_status[child];
     if (st.ok()) {
         size_t num_rows = chunk->num_rows();
         DCHECK_GT(num_rows, 0u);
@@ -664,12 +1053,15 @@ inline Status MaskMergeIterator::fill(size_t child) {
 }
 
 ChunkIteratorPtr new_mask_merge_iterator(const std::vector<ChunkIteratorPtr>& children,
-                                         RowSourceMaskBuffer* mask_buffer, RowSourceMaskBuffer* selection_buffer) {
+                                         RowSourceMaskBuffer* mask_buffer, RowSourceMaskBuffer* selection_buffer,
+                                         const MergeIteratorOptions& opts) {
     if (children.size() == 1 && selection_buffer == nullptr) {
         return children[0];
     }
     DCHECK(!children.empty() && children.size() <= RowSourceMask::MAX_SOURCES);
-    return std::make_shared<MaskMergeIterator>(children, mask_buffer, selection_buffer);
+    auto iter = std::make_shared<MaskMergeIterator>(children, mask_buffer, selection_buffer);
+    iter->set_compaction_merge(opts.compaction_merge);
+    return iter;
 }
 
 } // namespace starrocks

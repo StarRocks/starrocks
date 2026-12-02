@@ -88,6 +88,11 @@ CONF_mBool(enable_resolve_hostname_to_ip_in_load_error_url, "false");
 // If no ip match this rule, will choose one randomly.
 CONF_String(priority_networks, "");
 CONF_Bool(net_use_ipv6_when_priority_networks_empty, "false");
+// How long BE/CN startup waits for a non-loopback address to appear when the host only has
+// loopback addresses, e.g. the process was started before DHCP assigned an address. Without
+// the wait, the process picks a loopback address and keeps it until it is restarted.
+// Once the wait times out, the address is chosen as before. 0 disables the wait.
+CONF_Int32(net_wait_for_local_ip_timeout_s, "300");
 
 // Memory urged water level, if the memory usage exceeds this level,
 // be will free up some memory immediately to ensure the system runs smoothly.
@@ -530,6 +535,31 @@ CONF_mInt64(partial_update_memory_limit_per_worker, "2147483648"); // 2GB
 // touching query execution. A value <= 0 falls back to 4096 and a value above 65535 is capped at 65535. Rebuilding
 // the primary key index from segments does not use it.
 CONF_mInt32(pk_vector_chunk_size, "4096");
+// Column-mode partial update: partition the update rows by source segment into the local spill
+// directories (spill_local_storage_dir) once per column batch, so every update file is read from object storage once instead of once per
+// source segment. Applies when the update files feed at least this many source segments each on
+// average (weighted by their matched rows), which is how often the per-segment re-read would read
+// every update file, and all such spills together fit in half of what the spill directory with the
+// least room has left (quota and free disk space). Below the
+// default the serialize, local write and local read of the spill cost more than the remote reads it
+// saves (measured on a shared-data cluster: slower up to 16, faster from 32 on).
+// The count is of source segments, not of the ranges a segment is applied in: a segment too large
+// for one range (see partial_update_memory_limit_per_worker) re-reads every update file once per
+// range, and a lower value, down to 1 for always, spills that as well. <= 0 always uses the
+// re-read.
+CONF_mInt32(lake_pk_column_mode_spill_min_source_segments, "32");
+// Bytes of rows the partition pass may buffer before flushing to the spill file, kept between 1 MB
+// and 1 GB. The buffers are flushed as soon as they pass this, also in the middle of a batch read
+// from an update file, and before a row that does not fit is added, so they pass it by a single
+// row larger than the limit and by the capacity their columns add when they grow (at most
+// doubling). A flush also holds their serialized copy, and the pass holds the batch it is reading
+// from the update file and that file's routing entries (12 bytes per row) next to both, so it
+// peaks at about twice what is buffered plus those, and what is buffered can be up to twice this
+// while a column of a large buffer grows. A segment task reading the spill back holds one record
+// as read and as decoded, about twice this at most when a single source segment takes most of a
+// flush, plus that segment's rows of one update file and their sorted copy, and the tasks of a
+// publish run in parallel.
+CONF_mInt64(lake_pk_column_mode_spill_buffer_bytes, "67108864"); // 64MB
 
 CONF_mInt32(repair_compaction_interval_seconds, "600"); // 10 min
 CONF_Int32(manual_compaction_threads, "4");
@@ -887,11 +917,13 @@ CONF_Int32(load_segment_thread_pool_queue_size, "10240");
 CONF_mBool(enable_lake_segment_metadata_filter, "true");
 
 // Once a query scan of a lake tablet has opened its segments, split or not, start filling the local cache with the
-// index pages its reads need next -- the short key index of every segment, the zone map and bloom filter roots of the
-// predicate columns and the ordinal index roots of the read columns -- asynchronously, without waiting for them. The
-// reads then join those fills instead of fetching one page after another. Takes effect only for queries and only
-// while the remote I/O scheduler is enabled and initialized (remote_io_scheduler_enable); otherwise, and when a file
-// cannot be warmed, the scan reads its index pages as before. Independent of lake_scan_parallel_segment_open.
+// index pages its reads need next -- the short key index of every segment, the zone map, bloom filter and bitmap
+// index roots of the predicate columns and the ordinal index roots of the read columns -- asynchronously, without
+// waiting for them. The reads then join those fills instead of fetching one page after another. The bitmap index
+// lookups of EQ and IN predicates likewise ask for the dictionary pages of all their values at once, and then for the
+// pages of all the bitmaps they selected, before reading them. Takes effect only for queries and only while the remote
+// I/O scheduler is enabled and initialized (remote_io_scheduler_enable); otherwise, and when a file cannot be warmed,
+// the scan reads its index pages as before. Independent of lake_scan_parallel_segment_open.
 CONF_mBool(lake_scan_warm_index, "true");
 
 // When a prepared-split scan's main morsel queue is momentarily empty (its seed page-pruning is still
@@ -914,6 +946,15 @@ CONF_mBool(lake_scan_parallel_segment_open, "true");
 // remote_prefetch_window_blocks blocks not read yet, so the segment started last can take that to about twice the
 // window. 0 starts each segment's read-ahead only when its turn comes.
 CONF_mInt32(lake_scan_read_ahead_segments, "16");
+
+// The cache blocks the query scans of a node may have asked for ahead of their reads and not read yet, all scans
+// together: the blocks remote_prefetch_window_blocks lets each segment reader keep ahead, and those of the segments
+// lake_scan_read_ahead_segments starts early. The windows reading ahead share it equally: each keeps at most the limit
+// divided by their number (at least one block), so a scan that starts later still gets its share. While the node holds
+// this many, a window asks for no more blocks and a tablet scan starts no next segment early; their reads fetch what
+// they need as they reach it. The blocks a read is about to consume are always fetched. Blocks are reserved atomically,
+// so concurrent scans never take the total past the limit. 0 means no limit.
+CONF_mInt64(lake_scan_read_ahead_max_blocks, "2048");
 
 // Fragment thread pool
 CONF_Int32(fragment_pool_thread_num_min, "64");
@@ -954,7 +995,13 @@ CONF_mBool(enable_token_check, "true");
 // - Every other endpoint requires a user the FE leader authenticates, including the health probe
 //   and the Prometheus metrics (/api/health, /metrics, /metrics/memory), which need no privilege.
 //   Most admin endpoints also require a SYSTEM privilege, such as OPERATE.
+//   allow_anonymous_health_probe exempts /api/health.
 CONF_Bool(enable_http_auth, "false");
+
+// Whether /api/health answers requests without credentials when enable_http_auth is true. Set it
+// to true when an orchestrator, such as the kubelet running Kubernetes startup, liveness and
+// readiness probes, calls /api/health without credentials. No effect when enable_http_auth is false.
+CONF_mBool(allow_anonymous_health_probe, "false");
 
 // Whether to enable the BE `/api/_stop_be` HTTP endpoint. When `false`, requests
 // to that endpoint are rejected with HTTP 403 and the BE process is not exited.
@@ -1226,8 +1273,6 @@ CONF_mInt64(max_runnings_transactions_per_txn_map, "100");
 // Recommended setting:
 //   tablet_map_shard_size = total_num_of_tablets_in_BE / 512
 CONF_Int32(tablet_map_shard_size, "1024");
-// The value must be power of two.
-CONF_Int32(pk_index_map_shard_size, "4096");
 
 CONF_String(plugin_path, "${STARROCKS_HOME}/plugin");
 
@@ -1579,6 +1624,53 @@ CONF_Bool(aws_sdk_enable_compliant_rfc3986_encoding, "false");
 // use poco client to replace default curl client
 CONF_Bool(enable_poco_client_for_aws_sdk, "false");
 
+// Fast retry for small requests to shared-data storage.
+// Object storage now and then answers a small request one or two seconds late, while the same request sent
+// again is answered at once. With fast retry, the SDK's first attempt of a small PutObject or a HeadObject that
+// starlet sends carries a short whole-request timeout, and that of a GetObject of a small byte range carries a limit
+// on the time it may go without receiving a byte (object_storage_fast_retry_get_idle_ms). When such a send times
+// out, it is aborted and the same signed request is sent again at once, without the SDK's retry back-off. Once the sends that may
+// carry the short timeout are used up or the budget has no token, the next send uses the usual timeouts. The SDK's
+// own retries and the object storage clients that BE creates for external tables, unload and backup are not
+// affected.
+// Can be changed at runtime and applies to the requests sent after the change. The BE process installs the HTTP
+// client that does it at startup whenever the AWS SDK uses its curl client; while this is false, that client sends
+// every request as the SDK's own client does. It has no effect when enable_poco_client_for_aws_sdk is true.
+CONF_mBool(enable_object_storage_fast_retry, "false");
+// Short timeout of a PutObject whose body is at most object_storage_fast_retry_put_max_bytes. It covers the
+// whole request: connection setup, TLS, waiting for 100 Continue, sending the body and waiting for the response.
+// 0 turns fast retry off for PutObject.
+CONF_mInt64(object_storage_fast_retry_put_timeout_ms, "300");
+// Largest number of sends of such a PutObject that carry the short timeout, 1 to 3. Once these sends are used up or
+// the budget has no token, the next send uses the usual timeouts. Each timeout adds at most one short timeout to
+// the time of the request; the time of the next send and any wait for a free connection come on top.
+CONF_mInt32(object_storage_fast_retry_put_short_attempts, "1");
+// Largest PutObject body that fast retry covers.
+CONF_mInt64(object_storage_fast_retry_put_max_bytes, "1048576");
+// Short timeout of a HeadObject. 0 turns fast retry off for HeadObject.
+CONF_mInt64(object_storage_fast_retry_head_timeout_ms, "300");
+// Largest number of sends of a HeadObject that carry the short timeout, 1 to 3. They work as for PutObject.
+CONF_mInt32(object_storage_fast_retry_head_short_attempts, "1");
+// Longest time a ranged GetObject of at most object_storage_fast_retry_get_max_bytes may go without receiving a
+// byte, from the start of the send. A send that goes longer is aborted on the spot and the same signed request is
+// sent again at once. A transfer that keeps receiving bytes is never aborted, however long it takes. libcurl checks
+// an idle transfer about once per second, so the abort comes up to a second later. 0 turns fast retry off for
+// GetObject.
+CONF_mInt64(object_storage_fast_retry_get_idle_ms, "2000");
+// Largest number of sends of such a GetObject that carry the idle limit, 1 to 3. They work as for PutObject.
+CONF_mInt32(object_storage_fast_retry_get_short_attempts, "1");
+// Largest byte range of a GetObject that fast retry covers. A resend reads the whole range again, so a larger range
+// costs more to resend. A GetObject without a closed byte range (bytes=first-last) is never covered.
+CONF_mInt64(object_storage_fast_retry_get_max_bytes, "1048576");
+// Upper bound of the extra requests that fast retry sends, in percent of the requests of each class on each
+// client. When sends that time out use up this budget, requests go without the short timeout until enough
+// requests complete normally. Each client starts with 100 tokens per class and holds at most 100. A request takes a
+// token before it is sent with the short timeout and gives it back unless that send times out, so concurrent
+// requests cannot exceed the budget; a request that finds no token goes without the short timeout. A GetObject takes
+// its token only when its idle limit runs out, to abort the send, and without one it is not aborted. 0 turns fast
+// retry off.
+CONF_mInt32(object_storage_fast_retry_budget_percent, "2");
+
 // default: 16MB
 CONF_mInt64(experimental_s3_max_single_part_size, "16777216");
 // default: 16MB
@@ -1694,36 +1786,48 @@ CONF_mInt32(starlet_fs_read_prefetch_threadpool_size, "128");
 // a restart with the scheduler disabled restores both. Read once at startup.
 CONF_Bool(remote_io_scheduler_enable, "false");
 // Threads that run the scheduled remote GETs. The pool size caps how many GETs are in flight on the node. 0 (the
-// default) means as many as the lake scan threads (pipeline_connector_scan_thread_num_per_cpu x cores). Read once at
-// startup; only used when remote_io_scheduler_enable is true.
-CONF_Int32(remote_read_io_threads, "0");
+// default) means as many as the lake scan threads (pipeline_connector_scan_thread_num_per_cpu x cores), following an
+// update of that config too, which must then leave at least one thread. Only used when remote_io_scheduler_enable is true. Like the other remote_read_* configs it
+// can be updated while the scheduler runs.
+CONF_mInt32(remote_read_io_threads, "0");
 // Whether the scheduler holds the GETs in flight, below the pool size, to what the path to the object store delivers:
 // what does not fit waits in the scheduler, where the weights decide who goes next, instead of in the network. Off
-// means up to remote_read_io_threads GETs in flight. Read once at startup; only used when remote_io_scheduler_enable
-// is true.
-CONF_Bool(remote_read_adaptive_limit, "true");
+// means up to remote_read_io_threads GETs in flight. Only used when remote_io_scheduler_enable is true.
+CONF_mBool(remote_read_adaptive_limit, "true");
 // The fewest GETs in flight the adaptive limit holds, and the limit it uses to measure the unloaded latency of a GET.
-// Must be positive. Read once at startup; only used when remote_io_scheduler_enable and remote_read_adaptive_limit
-// are true.
-CONF_Int32(remote_read_adaptive_min_inflight, "16");
+// Must be positive. Only used when remote_io_scheduler_enable and remote_read_adaptive_limit are true.
+CONF_mInt32(remote_read_adaptive_min_inflight, "16");
 // The n-th cache block a query (or a background task) reads weighs max(remote_read_weight_decay_min,
 // 2^(-n / remote_read_weight_decay_ios)) of it, so that a big scan yields more and more to newer queries of its
 // resource group. remote_read_weight_decay_ios = 0 turns the decay off; remote_read_weight_decay_min must be in
-// (0, 1]. Read once at startup; only used when remote_io_scheduler_enable is true.
-CONF_Int64(remote_read_weight_decay_ios, "1024");
-CONF_Double(remote_read_weight_decay_min, "0.03125");
+// (0, 1]. Only used when remote_io_scheduler_enable is true.
+CONF_mInt64(remote_read_weight_decay_ios, "1024");
+CONF_mDouble(remote_read_weight_decay_min, "0.03125");
 // Shares of the remote reads of queries, of loads (publish, primary key indexes, delete files and the spill of a
 // load), of compaction and of the other background work while all of them wait: 9:5:1:1 by default. Each must be
-// positive. Read once at startup; only used when remote_io_scheduler_enable is true.
-CONF_Int32(remote_read_query_weight, "9");
-CONF_Int32(remote_read_load_weight, "5");
-CONF_Int32(remote_read_compaction_weight, "1");
-CONF_Int32(remote_read_background_weight, "1");
+// positive. Only used when remote_io_scheduler_enable is true.
+CONF_mInt32(remote_read_query_weight, "9");
+CONF_mInt32(remote_read_load_weight, "5");
+CONF_mInt32(remote_read_compaction_weight, "1");
+CONF_mInt32(remote_read_background_weight, "1");
+// Share of the read-ahead of query scans (the cache blocks a query asks for before it reads them) next to the four
+// shares above. The read-ahead stays in the resource group and the flow of its query; a block a query comes to wait
+// for moves back to remote_read_query_weight. With 5, the default, read-ahead takes at most 5/(9+5) of the GETs while
+// queries wait for their reads. Must be positive. Only used when remote_io_scheduler_enable is true.
+CONF_mInt32(remote_read_prefetch_weight, "5");
+// Requests the scheduler keeps queued on the node: a read-ahead beyond it is refused and its block is read when the
+// query reaches it, while a read somebody waits for is never refused. Lowering it cancels no queued request; new
+// read-ahead is refused until fewer are queued. Must be positive. Only used when remote_io_scheduler_enable is true.
+CONF_mInt32(remote_read_max_queued, "65536");
 // Cache blocks a query's segment reader keeps asked for ahead of what it is consuming -- queued, in flight, or filled
 // and not read yet -- while the remote I/O scheduler is enabled. It bounds how far a reader runs ahead of itself;
-// when the blocks are fetched is the scheduler's decision. Loads, compaction and other background reads do not read
-// ahead. 0 turns the read-ahead off. Applies to the segment readers opened afterwards.
+// when the blocks are fetched is the scheduler's decision. Loads and other background reads do not read ahead;
+// compaction reads ahead under lake_compaction_prefetch_window_blocks. 0 turns the read-ahead off. Applies to the
+// segment readers opened afterwards.
 CONF_mInt32(remote_prefetch_window_blocks, "128");
+// Target cache blocks a lake compaction task requests ahead across its input segments; zero disables it.
+// Every input segment keeps at least one block ahead, so an input with more segments than this exceeds it.
+CONF_mInt32(lake_compaction_prefetch_window_blocks, "32");
 // With late materialization, the columns read only for the rows that pass the predicates are fetched per chunk once
 // those rows are known. From the fourth chunk of a segment reader on, once those rows have touched at least this
 // share of the pages they span, these columns are read ahead like the predicate columns. Above 1, never. Applies to
@@ -2226,6 +2330,16 @@ CONF_Bool(datacache_unified_instance_enable, "true");
 // * lru: the typical `Least Recently Used` eviction policy.
 // * slru: segment lru eviction policies, which can better reduce cache pollution problem.
 CONF_String(datacache_eviction_policy, "slru");
+// Whether an lru shard of datacache can evict entries from the other shards when it is being refilled
+// or cannot supply the whole charge by itself. Setting it to `false` restores the old behavior that a
+// shard only ever evicts its own entries, and the refill watermarks below are ignored.
+CONF_mBool(datacache_lru_shard_evict_fallback_enable, "true");
+// An lru shard of datacache is refilled from the largest shards instead of evicting its own entries
+// once its usage drops below `datacache_lru_shard_refill_low_watermark_percent` of its capacity, until
+// it reaches `datacache_lru_shard_refill_high_watermark_percent`. They should satisfy
+// `low <= high <= 100`, and setting both to `0` disables the refill.
+CONF_mInt32(datacache_lru_shard_refill_low_watermark_percent, "50");
+CONF_mInt32(datacache_lru_shard_refill_high_watermark_percent, "70");
 
 // The BlockCache stores the raw data blocks of external tables and shared-data internal tables.
 // It shares the same limit (datacache_disk_size, datacache_mem_size) with the PageCache.
@@ -2266,8 +2380,6 @@ CONF_mInt32(pindex_major_compaction_num_threads, "0");
 CONF_mInt32(pindex_major_compaction_limit_per_disk, "1");
 // control the persistent index schedule compaction interval
 CONF_mInt64(pindex_major_compaction_schedule_interval_seconds, "15");
-// control the local persistent index in shared_data gc/evict interval
-CONF_mInt64(pindex_shared_data_gc_evict_interval_seconds, "18000"); // 5 hour
 // enable use bloom filter for pindex or not
 CONF_mBool(enable_pindex_filter, "true");
 // enable persistent index compression
@@ -2455,10 +2567,6 @@ CONF_mInt64(lake_vacuum_min_batch_delete_size, "200");
 
 // TOPN RuntimeFilter parameters
 CONF_mInt32(desc_hint_split_range, "10");
-
-// If the local pk index file is older than this threshold
-// it may be evicted if the disk is full
-CONF_mInt64(lake_local_pk_index_unused_threshold_seconds, "86400"); // 1 day
 
 CONF_mBool(lake_enable_vertical_compaction_fill_data_cache, "true");
 
@@ -2747,6 +2855,21 @@ CONF_mInt32(lake_compaction_chunk_size, "4096");
 // CPU-bound and proportional to the column count. Memory cost is one set of segment metadata per
 // running task, bounded by the task's input size.
 CONF_mBool(lake_compaction_hold_input_segments, "true");
+// Merge iterator prefills every child once before the merge can start. That prefill is
+// serial, so a task with S inputs pays S round trips before producing a single row. When
+// enabled, a compaction merge reads the first chunk of its children in parallel and then commits
+// them in the original order, which keeps the merge order and the error semantics identical to
+// the serial path. Only the reads are parallel; heap/state updates stay serial. Every read is a
+// demand read of the merge; nothing is read ahead.
+CONF_mBool(enable_compaction_parallel_merge_init, "false");
+// Per-merge-iterator in-flight prefill read limit, capped by
+// compaction_parallel_merge_init_pool_threads. Each prefill read also decodes the child's first
+// chunk on the shared pool. Only takes effect when enable_compaction_parallel_merge_init is enabled.
+CONF_Int32(compaction_parallel_merge_init_threads, "16");
+// Maximum threads shared by concurrent compaction prefill reads on the node. It also caps
+// compaction_parallel_merge_init_threads. Idle threads are reclaimed after 10s. The reads decode on
+// this pool, so increasing the count can increase CPU and memory contention as well as IO concurrency.
+CONF_Int32(compaction_parallel_merge_init_pool_threads, "64");
 
 // Enable tablet write log tracking for write amplification analysis
 CONF_mBool(enable_tablet_write_log, "false");

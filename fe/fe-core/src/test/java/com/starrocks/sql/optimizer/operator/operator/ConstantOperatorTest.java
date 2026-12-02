@@ -14,12 +14,15 @@
 
 package com.starrocks.sql.optimizer.operator.operator;
 
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.type.CharType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.DecimalType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.Type;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarbinaryType;
 import com.starrocks.type.VarcharType;
@@ -103,6 +106,14 @@ public class ConstantOperatorTest {
                 {"1997-10-07 10:11:12.123", "1997-10-07T00:00", "1997-10-07T10:11:12.123"},
                 {"0097-10-07 10:11:12.123", "0097-10-07T00:00", "0097-10-07T10:11:12.123"},
                 {"2020-02-29 10:11:12.123", "2020-02-29T00:00", "2020-02-29T10:11:12.123"}, // Leap year.
+                {"2019-05-31 10:11:12.1234567", "2019-05-31T00:00", "2019-05-31T10:11:12.123456"},
+                {"2019-05-31 23:59:59.999999999", "2019-05-31T00:00", "2019-05-31T23:59:59.999999"},
+                {"2019-05-31 10:11:12.1234567890", "2019-05-31T00:00", "2019-05-31T10:11:12.123456"},
+                // Other year lengths and separators, as the BE casts them.
+                {"1-05-31", "0001-05-31T00:00", "0001-05-31T00:00"},
+                {"1-05-31 10:11:12.123", "0001-05-31T00:00", "0001-05-31T10:11:12.123"},
+                {"1997/10/07 10:11:12", "1997-10-07T00:00", "1997-10-07T10:11:12"},
+                {"19971007101112", "1997-10-07T00:00", "1997-10-07T10:11:12"},
         };
 
         for (String[] c : testCases) {
@@ -119,9 +130,6 @@ public class ConstantOperatorTest {
                 "20190-05-31",
                 "20190-05-31 10:11:12",
                 "20190-05-31 10:11:12.123",
-                "1-05-31",
-                "1-05-31 10:11:12",
-                "1-05-31 10:11:12.123",
                 // Invalid month.
                 "2019-16-31",
                 "2019-16-31 10:11:12",
@@ -145,7 +153,6 @@ public class ConstantOperatorTest {
                 "2019-05-31 10:61:12.123",
                 "2019-05-31 10:11:61",
                 "2019-05-31 10:11:61.123",
-                "2019-05-31 10:11:12.1234567",
 
                 // Other invalid formats.
                 "2019-05-31-1",
@@ -158,6 +165,61 @@ public class ConstantOperatorTest {
             Assertions.assertFalse(in.castTo(DateType.DATE).isPresent());
             Assertions.assertFalse(in.castTo(DateType.DATETIME).isPresent());
         }
+    }
+
+    @Test
+    public void testCastDateWithBadTimeSeparator() {
+        // The BE casts these to NULL. An explicit cast folds to NULL; an implicit one (e.g. an INSERT sink
+        // adaptation) is left to the BE so strict mode still sees the failed cast.
+        for (String value : new String[] {"2026-11-18X12:00:00", "2026-11-18--12::00::00", "2026-11-18abc",
+                "2026-10-27UTC", "2026-10-27+00:00", "1981-09-06t03:40:33", "2026-11-18t00:00:00Z",
+                "2026-11-18t00:00:00+00:00"}) {
+            ConstantOperator in = ConstantOperator.createVarchar(value);
+            for (Type type : new Type[] {DateType.DATE, DateType.DATETIME}) {
+                ConstantOperator folded = in.castToExplicitly(type).orElseThrow();
+                Assertions.assertTrue(folded.isNull(), value);
+                Assertions.assertEquals(type, folded.getType(), value);
+                Assertions.assertTrue(in.castTo(type).isEmpty(), value);
+            }
+        }
+        Assertions.assertEquals("2026-11-18T12:00",
+                ConstantOperator.createVarchar("2026-11-18T12:00:00").castToExplicitly(DateType.DATETIME)
+                        .orElseThrow().getDatetime().toString());
+        // An uppercase 'T' with a zone still goes through the zone-aware parser.
+        Assertions.assertTrue(ConstantOperator.createVarchar("2026-11-18T00:00:00Z").castTo(DateType.DATETIME).isPresent());
+    }
+
+    @Test
+    public void testCastDateWithBadTimeSeparatorKeptWhenSqlModeErrors() {
+        // These SQL modes turn the failed cast into an error, so the cast must stay in the plan.
+        ConstantOperator in = ConstantOperator.createVarchar("2026-11-18X12:00:00");
+        for (long mode : new long[] {SqlModeHelper.MODE_ALLOW_THROW_EXCEPTION, SqlModeHelper.MODE_FORBID_INVALID_DATE}) {
+            ConnectContext ctx = new ConnectContext();
+            ctx.getSessionVariable().setSqlMode(ctx.getSessionVariable().getSqlMode() | mode);
+            ctx.setThreadLocalInfo();
+            try {
+                Assertions.assertTrue(in.castToExplicitly(DateType.DATETIME).isEmpty(), String.valueOf(mode));
+                Assertions.assertTrue(in.castTo(DateType.DATETIME).isEmpty(), String.valueOf(mode));
+            } finally {
+                ConnectContext.remove();
+            }
+        }
+    }
+
+    @Test
+    public void testCastNumberToDate() {
+        // YYYYMMDD and YYYYMMDDHHMMSS numbers mean the same as the strings and are folded.
+        Assertions.assertEquals("2026-11-18T00:00",
+                ConstantOperator.createInt(20261118).castTo(DateType.DATE).get().getDate().toString());
+        Assertions.assertEquals("2026-11-18T12:00",
+                ConstantOperator.createBigint(20261118120000L).castTo(DateType.DATETIME).get().getDate().toString());
+        // Other numbers follow the BE numeric rules (11111 -> 2001-11-11), so they are left to the BE.
+        Assertions.assertFalse(ConstantOperator.createInt(11111).castTo(DateType.DATETIME).isPresent());
+        Assertions.assertFalse(ConstantOperator.createInt(261118).castTo(DateType.DATE).isPresent());
+        Assertions.assertFalse(ConstantOperator.createDouble(20261118.5).castTo(DateType.DATETIME).isPresent());
+        // The same text as a string uses the string rules.
+        Assertions.assertEquals("2011-11-01T00:00",
+                ConstantOperator.createVarchar("11111").castTo(DateType.DATETIME).get().getDate().toString());
     }
 
     @Test

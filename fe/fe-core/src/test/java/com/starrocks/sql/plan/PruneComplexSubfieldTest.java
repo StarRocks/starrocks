@@ -966,6 +966,35 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
     }
 
     @Test
+    public void testJsonPruneKeyReadWithPathsBelowIt() throws Exception {
+        // A key read whole at a scalar type, with paths below it read in the same query: the key serves those reads
+        // too, so it is read as JSON. It used to keep the BIGINT of its own read while the paths below it were
+        // dropped, and get_json_int(j1, '$.q.6') then extracted from a BIGINT and read NULL.
+        String sql = "select get_json_int(j1, '$.q'), get_json_int(j1, '$.q.6'), " +
+                "get_json_int(j1, '$.q.\"7\"') from js0;";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/q(json)]");
+
+        // read alone, the key keeps the type of its read
+        sql = "select get_json_int(j1, '$.q') from js0;";
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/q(bigint(20))]");
+    }
+
+    @Test
+    public void testJsonPruneKeyWithDash() throws Exception {
+        // A key with '-' is a simple path like any other. It used to fail the key pattern and turn into the whole
+        // column, and then no path read from the column was pruned.
+        String sql = "select json_query(j1, '$.a-b'), json_query(j1, '$.c') from js0;";
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/a-b(json), /j1/c(json)]");
+
+        sql = "select json_query(j1, '$.x.a-b[1]'), get_json_int(j1, '$.c') from js0;";
+        plan = getVerboseExplain(sql);
+        assertContains(plan, "ColumnAccessPath: [/j1/c(bigint(20)), /j1/x/a-b(json)]");
+    }
+
+    @Test
     public void testJsonArrayPat() throws Exception {
         String sql = "select " +
                 "get_json_int(j1, '$.a[2].b[1].c1'), " +

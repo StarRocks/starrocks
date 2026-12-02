@@ -149,6 +149,15 @@ This topic introduces the following types of FE configurations:
 - Description: The maximum number of audit log files that can be retained within each retention period specified by the `audit_log_roll_interval` parameter.
 - Introduced in: -
 
+### `audit_scan_stats_max_scans`
+
+- Default: 1000
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of scan entries that one execution attempt records in the `ScanStats` field of a query audit event. An attempt whose plan has more scan nodes keeps the first entries and is marked `scansTruncated`. `ScanStats` is recorded when the session variable `enable_collect_table_level_scan_stats` is `true`.
+- Introduced in: -
+
 ### `audit_stmt_before_execute`
 
 - Default: false
@@ -1349,6 +1358,33 @@ This topic introduces the following types of FE configurations:
 - Description: The length of time after which idle client connections time out. The FE Thrift server closes a client connection once it has been idle for this long. An FE therefore replaces its own pooled connections to other FEs once they have been idle for 80% of this value, instead of sending a request on a connection that the other FE may already have closed. Set the same value on all FEs.
 - Introduced in: -
 
+### `thrift_max_frame_size`
+
+- Default: 16384000
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: Maximum Thrift frame size (in bytes) configured for FE Thrift serialization/deserialization (`ConfigurableSerDesFactory`), outbound pooled FE Thrift client sockets (`ThriftConnectionPool`), and inbound FE `ThriftServer` sockets. Setting `0` or a negative value sets the effective frame size limit to `2147483647` (`Integer.MAX_VALUE`). Runtime updates via `ADMIN SET FRONTEND CONFIG` apply dynamically to subsequent operations without restarting FE.
+- Introduced in: v3.3.3
+
+### `thrift_max_message_size`
+
+- Default: 1073741824
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: Maximum Thrift message size (in bytes) accepted during FE in-memory Thrift deserialization (`ConfigurableSerDesFactory`), outbound pooled FE Thrift client reads (`ThriftConnectionPool`, such as `TabletCollector` and `TabletStatMgr`), and inbound FE `ThriftServer` requests (such as BE `report` RPCs). A positive value enforces an upper bound in bytes, while `0` or a negative value (for example, `-1`) disables the message size limit (unlimited). Runtime updates via `ADMIN SET FRONTEND CONFIG` apply dynamically to both new and existing pooled or persistent Thrift connections without restarting FE.
+- Introduced in: v3.3.3
+
+### `thrift_max_recursion_depth`
+
+- Default: 64
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: Maximum Thrift nested structure recursion depth allowed during FE Thrift deserialization and field skipping across `ConfigurableSerDesFactory`, outbound `ThriftConnectionPool` connections, and inbound `ThriftServer` connections. Setting `0` or a negative value sets the effective limit to `2147483647` (`Integer.MAX_VALUE`). Runtime updates via `ADMIN SET FRONTEND CONFIG` take effect dynamically without restarting FE.
+- Introduced in: v3.3.3
+
 ### `thrift_rpc_max_body_size`
 
 - Default: -1
@@ -1634,13 +1670,14 @@ This topic introduces the following types of FE configurations:
 - Description: The number of threads in the FE-global dispatch executor for asynchronous "refresh other FE" jobs. These threads only schedule background refresh tasks from connector write paths. They do not send peer FE refresh RPCs directly. Changes take effect on running FEs without restart.
 - Introduced in: -
 
-### `iceberg_commit_invalidate_other_fe_timeout_ms`
+### `external_table_commit_invalidate_other_fe_timeout_ms`
 
 - Default: 3000
+- Alias: `iceberg_commit_invalidate_other_fe_timeout_ms`, `hive_commit_invalidate_other_fe_timeout_ms`, `paimon_commit_invalidate_other_fe_timeout_ms`
 - Type: Int
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: The maximum time a commit to an Iceberg table (INSERT, INSERT OVERWRITE, DELETE, UPDATE, MERGE, or compaction) waits for the other FEs to drop their cached copy of the table, so that a query on any FE sees the commit once the statement returns. An FE that does not respond in time is left to the background refresh. During a rolling upgrade, an FE of an earlier version refreshes the table instead, so a commit can wait up to this long. Set it to 0 or less to disable the wait.
+- Description: The maximum time a change to a table of an external catalog waits for the other FEs to drop their cached copy of the table, so that a query on any FE sees the change once the statement returns. The statements that wait are, on Iceberg tables, INSERT, INSERT OVERWRITE, DELETE, UPDATE, MERGE, compaction, TRUNCATE TABLE, ALTER TABLE, and DROP TABLE; on Hive tables, INSERT, INSERT OVERWRITE, TRUNCATE TABLE, DROP TABLE, and ALTER TABLE ADD PARTITION; and on Paimon tables, INSERT, INSERT OVERWRITE, TRUNCATE TABLE, and DROP TABLE. An FE that does not respond in time is left to the background refresh. During a rolling upgrade, an FE of an earlier version either refreshes the table instead, so a statement can wait up to this long, or keeps its copy until the background refresh. Set it to 0 or less to disable the wait. It replaces the per-connector configurations listed as aliases, which still set it.
 - Introduced in: -
 
 ### `refresh_other_fe_rpc_executor_thread_num`
@@ -1799,6 +1836,24 @@ This topic introduces the following types of FE configurations:
 - Description: When StarRocks deserializes TaskRun history rows for `information_schema.task_runs`, a corrupted or invalid JSON row will normally cause deserialization to log a warning and throw a RuntimeException. If this item is set to `true`, the system will catch deserialization errors, skip the malformed record, and continue processing remaining rows instead of failing the query. This will make `information_schema.task_runs` queries tolerant of bad entries in the `_statistics_.task_run_history` table. Note that enabling it will silently drop corrupted history records (potential data loss) instead of surfacing an explicit error.
 - Introduced in: v3.3.3, v3.4.0, v3.5.0
 
+### `image_download_speed_limit_mb_per_second`
+
+- Default: 300
+- Type: Int
+- Unit: MB/s
+- Is mutable: Yes
+- Description: The maximum speed at which an FE downloads a metadata image file from another FE. An image is downloaded after each checkpoint: the leader FE downloads the new image from the FE that created it, and the other FEs then download it from the leader FE. The image file is written to the same disk as the BDB JE metadata log, so writing it at the full speed of the disk can delay metadata log writes. The limit does not apply to the image that an FE downloads from its helper node at startup, for example when a new FE joins the cluster. A value less than or equal to `0` means no limit. A change takes effect from the next download.
+- Introduced in: v26.4
+
+### `image_download_sync_interval_mb`
+
+- Default: 100
+- Type: Int
+- Unit: MB
+- Is mutable: Yes
+- Description: While an FE downloads a metadata image file from another FE, it syncs the file to disk each time this amount of data has been written, instead of only once when the download is complete. Syncing a whole image of several GB at once keeps the metadata disk busy for as long as writing the image takes, and metadata log writes on the same disk wait behind it. A value less than or equal to `0` means the file is synced only once, when the download is complete. A change takes effect from the next download.
+- Introduced in: v26.4
+
 ### `leader_activation_drain_timeout_sec`
 
 - Default: 180
@@ -1893,6 +1948,15 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The directory that stores metadata.
+- Introduced in: -
+
+### `metadata_ignore_image_checksum_error`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to accept a metadata image that fails its checksum check, that is, an image whose content does not match its checksum, or a v2 image without a checksum. By default, an FE refuses such an image when it downloads it from another FE, and does not start when it loads such an image from its own metadata directory. If the value is `TRUE`, the FE accepts or loads the image and writes a warning to **fe.log** instead. Set this item to `TRUE` only to recover from a checksum check that is wrong, and set it back to `FALSE` afterwards: while it is `TRUE`, an image damaged on one FE can be loaded by the other FEs.
 - Introduced in: -
 
 ### `metadata_ignore_unknown_operation_type`

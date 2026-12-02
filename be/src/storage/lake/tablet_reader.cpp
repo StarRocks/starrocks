@@ -30,6 +30,7 @@
 #include "common/config_ingest_fwd.h"
 #include "common/config_json_flat_fwd.h"
 #include "common/config_lake_fwd.h"
+#include "common/config_rowset_fwd.h"
 #include "common/config_scan_io_fwd.h"
 #include "common/config_staros_worker_fwd.h"
 #include "common/status.h"
@@ -38,13 +39,17 @@
 #include "fs/fs_factory.h"
 #include "fs/remote_read_context.h"
 #include "gutil/stl_util.h"
+#include "platform/key_cache.h"
 #include "runtime/current_thread.h"
 #include "runtime/runtime_env.h"
 #include "runtime/runtime_state.h"
 #include "runtime/type_info_allocator_adapter.h"
 #include "storage/column_predicate_rewriter.h"
+#include "storage/delta_column_group.h"
 #include "storage/flat_json_metrics.h"
 #include "storage/json_path_deriver.h"
+#include "storage/lake/index_delta_group_loader.h"
+#include "storage/lake/index_file_reader.h"
 #include "storage/lake/meta_file.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/segment_metadata_filter.h"
@@ -55,6 +60,7 @@
 #include "storage/query/split_morsel_queue.h"
 #include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/column_reader.h"
+#include "storage/rowset/read_ahead_budget.h"
 #include "storage/rowset/rowid_range_option.h"
 #include "storage/rowset/rowset_options.h"
 #include "storage/rowset/segment_iterator.h"
@@ -470,22 +476,235 @@ static bool allocate_initial_coarse_split(const PreparedSegmentReadStatePtr& seg
     return true;
 }
 
+// Sorts the [begin, end) ranges of |ranges| and merges those that overlap or touch.
+static std::vector<std::pair<int64_t, int64_t>> merge_ranges(std::vector<std::pair<int64_t, int64_t>> ranges) {
+    std::sort(ranges.begin(), ranges.end());
+    std::vector<std::pair<int64_t, int64_t>> merged;
+    for (const auto& r : ranges) {
+        if (!merged.empty() && r.first <= merged.back().second) {
+            merged.back().second = std::max(merged.back().second, r.second);
+        } else {
+            merged.push_back(r);
+        }
+    }
+    return merged;
+}
+
+// Starts filling [offset, offset + length) of |file| -- the segment file, relative to the segment, or an IDG .idx file
+// (|is_idx|) -- and keeps the handle in |state|. Returns false if the file cannot warm.
+static bool start_index_warm(PreparedTabletReadState* state, RandomAccessFile* file, [[maybe_unused]] bool is_idx,
+                             int64_t offset, size_t length, OlapReaderStatistics* stats) {
+    auto handle_or = file->warm_cache_async(offset, length, true /* urgent */);
+#ifdef BE_TEST
+    // Tests see the range and may replace the result.
+    std::tuple<int64_t, size_t, StatusOr<std::shared_ptr<io::CacheWarmHandle>>*> warm_call{offset, length, &handle_or};
+    if (is_idx) {
+        TEST_SYNC_POINT_CALLBACK("TabletReader::warm_prepared_indexes::warm_idx", &warm_call);
+    } else {
+        TEST_SYNC_POINT_CALLBACK("TabletReader::warm_prepared_indexes::warm", &warm_call);
+    }
+#endif
+    if (!handle_or.ok()) {
+        VLOG(2) << "stop warming the indexes of " << file->filename() << ": " << handle_or.status();
+        return false;
+    }
+    stats->lake_prepared_tablet_warm_index_ranges++;
+    stats->lake_prepared_tablet_warm_index_blocks += static_cast<int64_t>((*handle_or)->submitted_blocks());
+    state->index_warm_handles.emplace_back(std::move(handle_or).value());
+    return true;
+}
+
+// An index that ADD INDEX added through the IDG fast path lives in a .idx file of its own, which the segment footer
+// does not point to: a bitmap index, a bloom filter or an ngram bloom filter. For every segment the scan reads a
+// predicate column's such index from, the scan opens the .idx file, reads its footer and loads the index roots, one
+// segment after another. This starts filling the tail of each such .idx file, where its footer is, for all |segments|
+// (rowset id, segment) at once; then reads the footers, which joins those fills, and starts filling the index roots
+// they point to. That wait is the only one of the index warming, and only a tablet with such indexes on |indexes|,
+// the (column, index type) pairs a predicate of the scan can use, has it: the scan reads those footers next anyway.
+// The footer reads count as tablet preparation I/O.
+static void warm_idg_indexes(PreparedTabletReadState* state, const TabletSchema& tablet_schema,
+                             const TabletMetadataPtr& tablet_metadata,
+                             const std::vector<std::pair<uint32_t, Segment*>>& segments,
+                             const std::vector<std::pair<ColumnId, IndexType>>& indexes,
+                             const LakeIOOptions& lake_io_opts, int64_t block_size,
+                             const std::atomic<bool>* is_cancelled, OlapReaderStatistics* stats) {
+    if (indexes.empty() || segments.empty() || tablet_metadata == nullptr || !tablet_metadata->has_idg_meta() ||
+        tablet_metadata->idg_meta().idgs_size() == 0) {
+        return;
+    }
+    LakeIndexDeltaGroupLoader loader(tablet_metadata);
+    // A .idx file whose tail started filling, and the (column unique id, index type) pairs it holds for the scan.
+    struct IdgFile {
+        std::unique_ptr<RandomAccessFile> file;
+        int64_t file_size = 0;
+        std::vector<std::pair<int32_t, IndexType>> indexes;
+    };
+    std::vector<IdgFile> files;
+    for (const auto& [rowset_id, segment] : segments) {
+        if (cancel_requested(is_cancelled)) {
+            return;
+        }
+        IndexDeltaGroupList entries;
+        const TabletSegmentId tsid(tablet_metadata->id(), rowset_id + static_cast<uint32_t>(segment->id()));
+        if (!loader.load(tsid, tablet_metadata->version(), &entries).ok() || entries.empty()) {
+            continue;
+        }
+        // Each index is read from the newest entry that has it, as ColumnReader does.
+        std::vector<std::pair<const IndexDeltaGroupEntry*, std::vector<std::pair<int32_t, IndexType>>>> by_entry;
+        for (const auto& [cid, type] : indexes) {
+            if (cid >= tablet_schema.num_columns()) {
+                continue;
+            }
+            const int32_t uid = tablet_schema.column(cid).unique_id();
+            if (segment->column_with_uid(uid) == nullptr) {
+                continue;
+            }
+            auto entry = std::find_if(entries.begin(), entries.end(), [&](const IndexDeltaGroupEntry& e) {
+                return std::any_of(e.keys.begin(), e.keys.end(), [&](const IndexDeltaGroupEntry::Key& k) {
+                    return k.col_unique_id == uid && k.index_type == type;
+                });
+            });
+            if (entry == entries.end()) {
+                continue;
+            }
+            auto it = std::find_if(by_entry.begin(), by_entry.end(), [&](const auto& f) { return f.first == &*entry; });
+            if (it == by_entry.end()) {
+                by_entry.emplace_back(&*entry, std::vector<std::pair<int32_t, IndexType>>{{uid, type}});
+            } else {
+                it->second.emplace_back(uid, type);
+            }
+        }
+        for (auto& [entry, entry_indexes] : by_entry) {
+            // Without its size, finding the footer of the file would take a request of its own.
+            if (entry->file_size <= 0) {
+                continue;
+            }
+            // Opened as ColumnReader opens it: under the segment's directory, decrypted with the entry's encryption
+            // meta, and with the size from the entry.
+            const std::string& seg_path = segment->file_name();
+            const auto pos = seg_path.find_last_of('/');
+            FileInfo info{.path = pos == std::string::npos ? entry->index_file
+                                                           : seg_path.substr(0, pos + 1) + entry->index_file,
+                          .size = entry->file_size};
+            RandomAccessFileOptions raf_opts;
+            raf_opts.remote_read = lake_io_opts.remote_read;
+            if (!entry->encryption_meta.empty()) {
+                auto encryption_or = KeyCache::instance().unwrap_encryption_meta(entry->encryption_meta);
+                if (!encryption_or.ok()) {
+                    VLOG(2) << "skip warming " << info.path << ": " << encryption_or.status();
+                    continue;
+                }
+                raf_opts.encryption_info = std::move(encryption_or).value();
+            }
+            auto fs_or = FileSystemFactory::CreateSharedFromString(info.path);
+            if (!fs_or.ok()) {
+                VLOG(2) << "skip warming " << info.path << ": " << fs_or.status();
+                continue;
+            }
+            auto file_or = (*fs_or)->new_random_access_file(raf_opts, info);
+            if (!file_or.ok()) {
+                VLOG(2) << "skip warming " << info.path << ": " << file_or.status();
+                continue;
+            }
+            // The footer is small: the last block. A footer that starts in the block before is rare, and its read
+            // fetches that block as before.
+            const int64_t tail = (entry->file_size - 1) / block_size * block_size;
+            if (start_index_warm(state, file_or.value().get(), true, tail, static_cast<size_t>(entry->file_size - tail),
+                                 stats)) {
+                files.push_back(IdgFile{std::move(file_or).value(), entry->file_size, std::move(entry_indexes)});
+            }
+        }
+    }
+    // The footers are read now, while all the tails fill.
+    for (auto& idx : files) {
+        if (cancel_requested(is_cancelled)) {
+            return;
+        }
+        IndexFileReader idx_reader;
+        auto st = idx_reader.init(idx.file.get());
+        const auto io = idx.file->get_io_stats_snapshot();
+        stats->lake_prepared_tablet_io_ns += io.io_ns_read_local_disk + io.io_ns_read_remote;
+        stats->lake_prepared_tablet_io_count += io.io_count_local_disk + io.io_count_remote;
+        stats->lake_prepared_tablet_io_remote_ns += io.io_ns_read_remote;
+        stats->lake_prepared_tablet_io_count_remote += io.io_count_remote;
+        stats->lake_prepared_tablet_bytes_read_remote += io.bytes_read_remote;
+        stats->remote_io_queue_wait_ns += io.remote_queue_wait_ns;
+        stats->remote_io_fill_wait_ns += io.remote_fill_wait_ns;
+        stats->remote_io_fill_joins += io.remote_fill_joins;
+        if (!st.ok()) {
+            VLOG(2) << "skip warming the indexes of " << idx.file->filename() << ": " << st;
+            continue;
+        }
+        std::vector<std::pair<int64_t, int64_t>> blocks;
+        auto add = [&](const PagePointer& pp, bool with_previous_block) {
+            if (pp.size == 0) {
+                return;
+            }
+            const int64_t begin = static_cast<int64_t>(pp.offset);
+            int64_t first = begin / block_size * block_size;
+            if (with_previous_block) {
+                first = std::max<int64_t>(0, first - block_size);
+            }
+            blocks.emplace_back(first,
+                                std::min(idx.file_size, (begin + pp.size + block_size - 1) / block_size * block_size));
+        };
+        for (const auto& [uid, type] : idx.indexes) {
+            const ColumnIndexMetaPB* meta = idx_reader.find(uid, type);
+            if (meta == nullptr) {
+                continue;
+            }
+            if (type == IndexType::BITMAP && meta->has_bitmap_index()) {
+                // As for a bitmap index in the segment: each root is warmed alone. The scan loads a transient reader
+                // every time, so the roots are warmed whether they are data pages or not.
+                ColumnReader::IndexRootPages roots;
+                ColumnReader::set_bitmap_index_root_pages(meta->bitmap_index(), &roots);
+                add(roots.bitmap_dict_value, false);
+                add(roots.bitmap_dict_ordinal, false);
+                add(roots.bitmap_ordinal, false);
+            } else if (meta->has_bloom_filter_index()) {
+                // As for a bloom filter in the segment: the root and the block before it, where its filter pages end.
+                const auto& ordinal = meta->bloom_filter_index().bloom_filter().ordinal_index_meta();
+                add(PagePointer(ordinal.root_page()), !ordinal.is_root_data_page());
+            }
+        }
+        for (const auto& [begin, end] : merge_ranges(std::move(blocks))) {
+            if (end <= begin) {
+                continue;
+            }
+            if (!start_index_warm(state, idx.file.get(), true, begin, static_cast<size_t>(end - begin), stats)) {
+                break;
+            }
+        }
+    }
+}
+
 // lake_scan_warm_index: starts filling the local cache with the index pages the scan of |state| reads next, and
-// returns without waiting. Per segment: the short key index, the zone map and bloom filter roots of |predicate_cids|
-// and the ordinal index roots of |read_cids|. An index root that is not the sole data page of its index sits right
-// after that index's other pages, so the block before it is warmed as well. The fills are scheduled as a demand; the
-// reads that follow join them. Nothing here is required for correctness: a segment whose file cannot warm is read as
+// returns without waiting for them (but see warm_idg_indexes()). Per segment: the short key index, the zone map, bloom filter and bitmap index roots of
+// |predicate_cids| and the ordinal index roots of |read_cids|. An index root that is not the sole data page of its
+// index sits right after that index's other pages, so the block before it is warmed as well (a bitmap index has a
+// single index level, so its roots are warmed alone). The fills are scheduled as a demand; the reads that follow
+// join them. Nothing here is required for correctness: a segment whose file cannot warm is read as
 // before.
+// The indexes of |idg_indexes| that ADD INDEX added through the IDG fast path are warmed by warm_idg_indexes().
 // With a non-null |prune_tree|, a segment that SegmentMetadataFilter excludes is not warmed: Rowset::read skips it by
 // the same test before loading any segment. A rowset whose opened segments are not indexed by metadata position, or a
 // segment without sort key bounds, is warmed as before.
 static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSchema& tablet_schema,
-                                  const std::vector<ColumnId>& predicate_cids, const std::vector<ColumnId>& read_cids,
-                                  const PredicateTree* prune_tree, const LakeIOOptions& query_io_opts,
-                                  const std::atomic<bool>* is_cancelled, OlapReaderStatistics* stats) {
+                                  const TabletMetadataPtr& tablet_metadata, const std::vector<ColumnId>& predicate_cids,
+                                  const std::vector<std::pair<ColumnId, IndexType>>& idg_indexes,
+                                  const std::vector<ColumnId>& read_cids, const PredicateTree* prune_tree,
+                                  const LakeIOOptions& query_io_opts, const std::atomic<bool>* is_cancelled,
+                                  OlapReaderStatistics* stats) {
     LakeIOOptions lake_io_opts = query_io_opts;
     lake_io_opts.remote_read = ScopedRemoteReadContext::or_current(query_io_opts.remote_read);
+#ifdef USE_STAROS
     const int64_t block_size = std::max<int64_t>(1, config::starlet_star_cache_block_size_bytes);
+#else
+    // starlet_star_cache_block_size_bytes exists only in StarOS builds; use its default.
+    const int64_t block_size = 1 << 20;
+#endif
+    // The segments warmed below, by rowset id, for warm_idg_indexes().
+    std::vector<std::pair<uint32_t, Segment*>> idg_segments;
     for (size_t rowset_idx = 0; rowset_idx < state->rowset_segments.size(); ++rowset_idx) {
         const auto& segments = state->rowset_segments[rowset_idx];
         const RowsetMetadataPB* rowset_meta = nullptr;
@@ -507,6 +726,9 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                                                     tablet_schema)) {
                 stats->lake_prepared_tablet_warm_index_pruned_segments++;
                 continue;
+            }
+            if (!idg_indexes.empty() && rowset_idx < state->rowsets.size() && state->rowsets[rowset_idx] != nullptr) {
+                idg_segments.emplace_back(state->rowsets[rowset_idx]->id(), segment.get());
             }
             // Block-aligned [begin, end) ranges in physical file coordinates: a bundled segment starts at its
             // offset in the bundle file, and the cache blocks are aligned to the physical file.
@@ -545,6 +767,19 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                     // A loaded BloomFilterIndexReader keeps its ordinal index, not its filter data pages, so the
                     // root and the block before it are warmed whether it is loaded or not.
                     add(roots.bloom_filter, !roots.bloom_filter_root_is_data);
+                    if (config::enable_index_bitmap_filter) {
+                        // The bitmap index lookups of each segment load these roots before anything else. Their
+                        // indexes have a single level, so no other index page sits before a root. A root that is
+                        // its column's only data page is read by the lookups, not by the load, so a loaded index
+                        // says nothing about it: it is warmed either way.
+                        const bool loaded = reader->has_loaded_bitmap_index();
+                        auto add_bitmap_root = [&](const PagePointer& pp, bool root_is_data) {
+                            add_unloaded(pp, loaded && !root_is_data, false);
+                        };
+                        add_bitmap_root(roots.bitmap_dict_value, roots.bitmap_dict_value_root_is_data);
+                        add_bitmap_root(roots.bitmap_dict_ordinal, roots.bitmap_dict_ordinal_root_is_data);
+                        add_bitmap_root(roots.bitmap_ordinal, roots.bitmap_ordinal_root_is_data);
+                    }
                 }
             }
             for (ColumnId cid : read_cids) {
@@ -559,15 +794,7 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
             if (blocks.empty()) {
                 continue;
             }
-            std::sort(blocks.begin(), blocks.end());
-            std::vector<std::pair<int64_t, int64_t>> merged;
-            for (const auto& b : blocks) {
-                if (!merged.empty() && b.first <= merged.back().second) {
-                    merged.back().second = std::max(merged.back().second, b.second);
-                } else {
-                    merged.push_back(b);
-                }
-            }
+            const auto merged = merge_ranges(std::move(blocks));
             // The segment's own read file applies the bundle offset and the encryption of the segment, so the
             // ranges below are passed relative to the segment. A fill does not need the file once started, so the
             // file is closed when this segment is done. It is not opened retainable: the index blocks go to the
@@ -590,23 +817,11 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                 if (to <= from) {
                     continue;
                 }
-                const int64_t offset = from - object_offset;
-                const auto length = static_cast<size_t>(to - from);
-                auto handle_or = file->warm_cache_async(offset, length, true /* urgent */);
-#ifdef BE_TEST
-                // Tests see the segment-relative range and may replace the result.
-                std::tuple<int64_t, size_t, StatusOr<std::shared_ptr<io::CacheWarmHandle>>*> warm_call{offset, length,
-                                                                                                       &handle_or};
-                TEST_SYNC_POINT_CALLBACK("TabletReader::warm_prepared_indexes::warm", &warm_call);
-#endif
-                if (!handle_or.ok()) {
-                    // A stream that cannot warm at all will not start to: stop asking for this segment.
-                    VLOG(2) << "stop warming the indexes of " << segment->file_name() << ": " << handle_or.status();
+                // A stream that cannot warm at all will not start to: stop asking for this segment.
+                if (!start_index_warm(state, file.get(), false, from - object_offset, static_cast<size_t>(to - from),
+                                      stats)) {
                     break;
                 }
-                stats->lake_prepared_tablet_warm_index_ranges++;
-                stats->lake_prepared_tablet_warm_index_blocks += static_cast<int64_t>((*handle_or)->submitted_blocks());
-                state->index_warm_handles.emplace_back(std::move(handle_or).value());
                 warmed = true;
             }
             if (warmed) {
@@ -614,6 +829,8 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
             }
         }
     }
+    warm_idg_indexes(state, tablet_schema, tablet_metadata, idg_segments, idg_indexes, lake_io_opts, block_size,
+                     is_cancelled, stats);
 }
 
 // Index warming fills the disk cache ahead of ordinary query reads and is independent of parallel segment opening.
@@ -723,6 +940,9 @@ const OlapReaderStatistics& TabletReader::compaction_stats() const {
         _compaction_stats.column_iterator_init_ns += from.column_iterator_init_ns;
         _compaction_stats.io_count_local_disk += from.io_count_local_disk;
         _compaction_stats.io_count_remote += from.io_count_remote;
+        _compaction_stats.remote_prefetch_ranges += from.remote_prefetch_ranges;
+        _compaction_stats.remote_prefetch_blocks += from.remote_prefetch_blocks;
+        _compaction_stats.remote_prefetch_rejected_blocks += from.remote_prefetch_rejected_blocks;
     };
     add_counters(_stats);
     for (const auto& rowset_stats : _parallel_rowset_stats) {
@@ -732,14 +952,24 @@ const OlapReaderStatistics& TabletReader::compaction_stats() const {
 }
 
 TabletReader::RealtimeStats TabletReader::realtime_stats() const {
-    RealtimeStats result{_stats.raw_rows_read, _stats.bytes_read, _stats.decompress_ns, _stats.vec_cond_ns,
-                         _stats.del_filter_ns};
+    RealtimeStats result;
+    result.raw_rows_read = _stats.raw_rows_read;
+    result.bytes_read = _stats.bytes_read;
+    result.decompress_ns = _stats.decompress_ns;
+    result.vec_cond_ns = _stats.vec_cond_ns;
+    result.del_filter_ns = _stats.del_filter_ns;
+    result.rows_del_filtered_after_read = _stats.rows_del_filtered_after_read;
+    result.remote_bytes_read = _stats.remote_bytes_read_with_prepare();
+    result.compressed_bytes_read_local_disk = _stats.compressed_bytes_read_local_disk;
     for (const auto& rowset_stats : _parallel_rowset_stats) {
         result.raw_rows_read += rowset_stats->raw_rows_read;
         result.bytes_read += rowset_stats->bytes_read;
         result.decompress_ns += rowset_stats->decompress_ns;
         result.vec_cond_ns += rowset_stats->vec_cond_ns;
         result.del_filter_ns += rowset_stats->del_filter_ns;
+        result.rows_del_filtered_after_read += rowset_stats->rows_del_filtered_after_read;
+        result.remote_bytes_read += rowset_stats->remote_bytes_read_with_prepare();
+        result.compressed_bytes_read_local_disk += rowset_stats->compressed_bytes_read_local_disk;
     }
     return result;
 }
@@ -1048,6 +1278,36 @@ Status TabletReader::init_compaction_column_paths(const TabletReaderParams& read
             config::enable_compaction_flat_json_mixed_inputs &&
             (flat_json_config != nullptr ? flat_json_config->is_flat_json_enabled() : config::enable_json_flat);
 
+    // A column-mode partial update gives a segment a delta column group, a .cols file holding the whole new column,
+    // and the segment iterator then reads the column from there (SegmentIterator::_get_dcg_segment) through the
+    // access path derived below. Derive the layout from that reader, not the segment's own: a layout that does not
+    // fit the .cols values drops the keys only the .cols file holds and casts its values to the segment's sub-column
+    // types (RB-1351). Only a primary key read loads delta column groups (see Rowset's segment options).
+    const auto& dcgs = _tablet_metadata->dcg_meta().dcgs();
+    const bool reads_dcg = _tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && !dcgs.empty();
+    // The .cols segments opened for the column being derived, whose column readers |readers| points into.
+    std::vector<SegmentPtr> dcg_segments;
+    auto column_reader_of = [&](const Rowset& rowset, const SegmentPtr& segment,
+                                const TabletColumn& col) -> StatusOr<const ColumnReader*> {
+        if (reads_dcg) {
+            // The segment id LakeDeltaColumnGroupLoader looks the segment up by, as the segment iterator builds it.
+            auto it = dcgs.find(static_cast<uint32_t>(rowset.id() + segment->id()));
+            if (it != dcgs.end()) {
+                DeltaColumnGroup dcg;
+                RETURN_IF_ERROR(dcg.load(_tablet_metadata->version(), it->second));
+                const int32_t file_idx = dcg.get_column_idx(col.unique_id()).first;
+                if (file_idx >= 0) {
+                    ASSIGN_OR_RETURN(auto dcg_segment, segment->new_dcg_segment(dcg, file_idx, _tablet_schema,
+                                                                                read_params.lake_io_opts, &_stats));
+                    const ColumnReader* reader = dcg_segment->column_with_uid(col.unique_id());
+                    dcg_segments.emplace_back(std::move(dcg_segment));
+                    return reader;
+                }
+            }
+        }
+        return segment->column_with_uid(col.unique_id());
+    };
+
     std::vector<const ColumnReader*> readers;
     for (size_t i = 0; i < _tablet_schema->num_columns(); i++) {
         const auto& col = _tablet_schema->column(i);
@@ -1057,13 +1317,14 @@ Status TabletReader::init_compaction_column_paths(const TabletReaderParams& read
             continue;
         }
         readers.clear();
+        dcg_segments.clear();
         int num_plain = 0;
         for (const auto& rowset : _rowsets) {
             for (const auto& segment : rowset->get_non_null_segments()) {
                 if (segment->num_rows() == 0) {
                     continue;
                 }
-                auto reader = segment->column_with_uid(col.unique_id());
+                ASSIGN_OR_RETURN(auto reader, column_reader_of(*rowset, segment, col));
                 if (reader != nullptr && reader->column_type() == LogicalType::TYPE_JSON &&
                     nullptr != reader->sub_readers() && !reader->sub_readers()->empty()) {
                     readers.emplace_back(reader);
@@ -1199,7 +1460,24 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
             read_cids.push_back(field->id());
         }
     }
-    warm_prepared_indexes(state, *options.tablet_schema, predicate_cids, read_cids,
+    // The indexes a predicate can use, for those of them ADD INDEX added as IDG .idx files: the scan does not open
+    // a .idx file for any other.
+    std::vector<std::pair<ColumnId, IndexType>> idg_indexes;
+    for (const auto& [cid, preds] : options.pred_tree.get_all_column_predicate_map()) {
+        auto any = [&](auto&& supports) { return std::any_of(preds.begin(), preds.end(), supports); };
+        if (config::enable_index_bitmap_filter && any([](const auto* p) { return p->support_bitmap_filter(); })) {
+            idg_indexes.emplace_back(cid, IndexType::BITMAP);
+        }
+        if (config::enable_index_bloom_filter) {
+            if (any([](const auto* p) { return p->support_original_bloom_filter(); })) {
+                idg_indexes.emplace_back(cid, IndexType::BLOOM_FILTER);
+            }
+            if (any([](const auto* p) { return p->support_ngram_bloom_filter(); })) {
+                idg_indexes.emplace_back(cid, IndexType::NGRAMBF);
+            }
+        }
+    }
+    warm_prepared_indexes(state, *options.tablet_schema, _tablet_metadata, predicate_cids, idg_indexes, read_cids,
                           SegmentMetadataFilter::filter_tree(options), lake_io_opts,
                           params.runtime_state != nullptr ? &params.runtime_state->cancelled_ref() : nullptr, &_stats);
 }
@@ -1232,7 +1510,7 @@ Status TabletReader::build_prepared_tablet_read_state(const TabletReaderParams& 
             _stats.lake_prepared_tablet_segments += rowset->num_segments();
         }
         RETURN_IF_ERROR(open_rowset_segments(rowsets, params.lake_io_opts, /*in_parallel=*/true, is_cancelled,
-                                             prepare_stats, &rowset_segments));
+                                             prepare_stats, &rowset_segments, &state->cached_rowsets));
         // The tasks that had started their IO when the query was cancelled may all have succeeded.
         RETURN_IF_ERROR(check_cancelled(params, _tablet_metadata->id()));
     } else {
@@ -1679,12 +1957,20 @@ Status TabletReader::get_segment_iterators(const TabletReaderParams& params, std
     // A primary key segment iterator loads its delete vector and delta column groups when it is constructed, so a
     // primary key tablet is built inline only when that needs no read: the tablet has no delta column group, and
     // the delete vector of every segment is in the metadata cache (or the segment has none).
+    // A CLASSIC split reads the segments its shared state opened, so the same holds for it when all of them were open
+    // in the metadata cache before the state opened them.
+    const PreparedTabletReadState* inline_state = _nosplit_warm_state.get();
+    const std::vector<bool>* inline_cached = &cached_rowsets;
+    if (classic_state != nullptr) {
+        inline_state = classic_state.get();
+        inline_cached = &classic_state->cached_rowsets;
+    }
     auto pk_iterators_read_nothing = [&]() {
         if (_tablet_metadata->has_dcg_meta() && !_tablet_metadata->dcg_meta().dcgs().empty()) {
             return false;
         }
         for (size_t i = 0; i < _rowsets.size(); ++i) {
-            for (const auto& segment : _nosplit_warm_state->rowset_segments[i]) {
+            for (const auto& segment : inline_state->rowset_segments[i]) {
                 if (segment != nullptr &&
                     !del_vec_cached(_tablet_mgr, *_tablet_metadata, _rowsets[i]->metadata().id() + segment->id())) {
                     return false;
@@ -1694,8 +1980,8 @@ Status TabletReader::get_segment_iterators(const TabletReaderParams& params, std
         return true;
     };
     const bool inline_cached_rowsets =
-            !config::enable_load_segment_parallel && _nosplit_warm_state != nullptr && !cached_rowsets.empty() &&
-            std::all_of(cached_rowsets.begin(), cached_rowsets.end(), [](bool cached) { return cached; }) &&
+            !config::enable_load_segment_parallel && inline_state != nullptr && !inline_cached->empty() &&
+            std::all_of(inline_cached->begin(), inline_cached->end(), [](bool cached) { return cached; }) &&
             (!rs_opts.is_primary_keys || pk_iterators_read_nothing());
 
     // One entry per rowset read, in rowset order: its iterators, or the future that builds them. They are appended
@@ -1900,6 +2186,11 @@ Status TabletReader::init_delete_predicates(const TabletReaderParams& params, De
 }
 
 bool TabletReader::union_reads_ahead(const TabletReaderParams& params) const {
+#ifndef USE_STAROS
+    // The segment readers read ahead only in StarOS builds (see SegmentIterator::_read_ahead_blocks()).
+    (void)params;
+    return false;
+#else
     // A query scan that walks all the segments of the tablet one after another, in ascending order, through the
     // union below starts the read-ahead of the next segments while it reads the current one; a split scan reads its
     // segments from several scan tasks at once already. Only the key types that always take the union branch
@@ -1908,8 +2199,8 @@ bool TabletReader::union_reads_ahead(const TabletReaderParams& params) const {
     const bool union_branch =
             !params.sorted_by_keys_per_tablet && (keys_type == PRIMARY_KEYS || keys_type == DUP_KEYS ||
                                                   (keys_type == UNIQUE_KEYS && params.skip_aggregation));
-    // The segment readers read ahead only for an attributed query read that fills the cache (see
-    // SegmentIterator::_should_read_ahead()); starting the others early would only initialize them before their turn.
+    // A segment reader reads ahead with the query window only for an attributed query read that fills the cache (see
+    // SegmentIterator::_read_ahead_blocks()); starting the others early would only initialize them before their turn.
     const auto& io = params.lake_io_opts;
     const bool cache_read_ahead = io.fill_data_cache && !io.skip_disk_cache && !io.cache_file_only &&
                                   io.remote_read.is_set &&
@@ -1918,6 +2209,7 @@ bool TabletReader::union_reads_ahead(const TabletReaderParams& params) const {
            _is_asc_hint && params.rowid_range_option == nullptr && params.short_key_ranges_option == nullptr &&
            remote_io_scheduler_enabled() && config::lake_scan_read_ahead_segments > 0 &&
            config::remote_prefetch_window_blocks > 0;
+#endif // USE_STAROS
 }
 
 Status TabletReader::init_collector(const TabletReaderParams& params) {
@@ -1943,6 +2235,9 @@ Status TabletReader::init_collector(const TabletReaderParams& params) {
     const auto select_all_keys = _schema.num_key_fields() == _tablet_schema->num_key_columns();
     DCHECK_LE(_schema.num_key_fields(), _tablet_schema->num_key_columns());
 
+    // Only a compaction merge opts into the parallel prefill; see
+    // MergeIteratorOptions. Query merges built here stay untouched by the compaction switches.
+    const MergeIteratorOptions merge_opts{.compaction_merge = is_compaction(params.reader_type)};
     if (seg_iters.empty()) {
         _collect_iter = new_empty_iterator(_schema, params.chunk_size);
     } else if (is_compaction(params.reader_type) && (keys_type == DUP_KEYS || keys_type == PRIMARY_KEYS)) {
@@ -1955,9 +2250,9 @@ Status TabletReader::init_collector(const TabletReaderParams& params) {
         // SegmentIterator  ...    SegmentIterator
         //
         if (_is_vertical_merge && !_is_key) {
-            _collect_iter = new_mask_merge_iterator(seg_iters, _mask_buffer, _selection_buffer);
+            _collect_iter = new_mask_merge_iterator(seg_iters, _mask_buffer, _selection_buffer, merge_opts);
         } else {
-            _collect_iter = new_heap_merge_iterator(seg_iters, keys_type == PRIMARY_KEYS);
+            _collect_iter = new_heap_merge_iterator(seg_iters, keys_type == PRIMARY_KEYS, merge_opts);
         }
     } else if (params.sorted_by_keys_per_tablet && (keys_type == DUP_KEYS || keys_type == PRIMARY_KEYS) &&
                seg_iters.size() > 1) {
@@ -1988,12 +2283,18 @@ Status TabletReader::init_collector(const TabletReaderParams& params) {
         // SegmentIterator  ...    SegmentIterator
         //
         // With _union_reads_ahead, each child is one segment (see union_reads_ahead()).
+#ifdef USE_STAROS
         if (_union_reads_ahead) {
             _collect_iter = new_union_iterator(std::move(seg_iters), config::lake_scan_read_ahead_segments,
-                                               config::remote_prefetch_window_blocks);
+                                               config::remote_prefetch_window_blocks,
+                                               [] { return ReadAheadBudget::instance()->has_room(); });
         } else {
             _collect_iter = new_union_iterator(std::move(seg_iters));
         }
+#else
+        // union_reads_ahead() is always false here.
+        _collect_iter = new_union_iterator(std::move(seg_iters));
+#endif
     } else if ((keys_type == AGG_KEYS || keys_type == UNIQUE_KEYS) && !skip_aggr) {
         //                 Timer
         //                   |
@@ -2020,9 +2321,9 @@ Status TabletReader::init_collector(const TabletReaderParams& params) {
             RuntimeProfile::Counter* aggr_timer = ADD_TIMER(p, "Aggr");
 
             if (_is_vertical_merge && !_is_key) {
-                _collect_iter = new_mask_merge_iterator(seg_iters, _mask_buffer, _selection_buffer);
+                _collect_iter = new_mask_merge_iterator(seg_iters, _mask_buffer, _selection_buffer, merge_opts);
             } else {
-                _collect_iter = new_heap_merge_iterator(seg_iters);
+                _collect_iter = new_heap_merge_iterator(seg_iters, merge_opts);
             }
             _collect_iter = timed_chunk_iterator(_collect_iter, sort_timer);
             if (!_is_vertical_merge) {
@@ -2033,9 +2334,9 @@ Status TabletReader::init_collector(const TabletReaderParams& params) {
             _collect_iter = timed_chunk_iterator(_collect_iter, aggr_timer);
         } else {
             if (_is_vertical_merge && !_is_key) {
-                _collect_iter = new_mask_merge_iterator(seg_iters, _mask_buffer, _selection_buffer);
+                _collect_iter = new_mask_merge_iterator(seg_iters, _mask_buffer, _selection_buffer, merge_opts);
             } else {
-                _collect_iter = new_heap_merge_iterator(seg_iters);
+                _collect_iter = new_heap_merge_iterator(seg_iters, merge_opts);
             }
             if (!_is_vertical_merge) {
                 _collect_iter = new_aggregate_iterator(std::move(_collect_iter), 0);

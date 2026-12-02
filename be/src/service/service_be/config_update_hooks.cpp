@@ -14,6 +14,7 @@
 
 #include "service/service_be/config_update_hooks.h"
 
+#include <fmt/format.h>
 #include <gflags/gflags_declare.h>
 
 #include <algorithm>
@@ -292,6 +293,22 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
         }
         return cache->update_inline_cache_count_limit(config::datacache_inline_item_count_limit);
     });
+    auto update_lru_shard_refill = []() -> Status {
+        LocalDiskCacheEngine* cache = DataCache::GetInstance()->local_disk_cache();
+        if (cache == nullptr || !cache->is_initialized()) {
+            return Status::InternalError("Local cache is not initialized");
+        }
+        int32_t low = config::datacache_lru_shard_refill_low_watermark_percent;
+        int32_t high = config::datacache_lru_shard_refill_high_watermark_percent;
+        if (low < 0 || low > high || high > 100) {
+            return Status::InvalidArgument(fmt::format(
+                    "invalid lru shard refill watermarks: low={}, high={}, expect 0 <= low <= high <= 100", low, high));
+        }
+        return cache->update_lru_shard_refill(config::datacache_lru_shard_evict_fallback_enable, low, high);
+    };
+    registry->register_callback("datacache_lru_shard_evict_fallback_enable", update_lru_shard_refill);
+    registry->register_callback("datacache_lru_shard_refill_low_watermark_percent", update_lru_shard_refill);
+    registry->register_callback("datacache_lru_shard_refill_high_watermark_percent", update_lru_shard_refill);
 #endif
     registry->register_callback("max_compaction_concurrency", [=]() -> Status {
         if (!config::enable_event_based_compaction_framework) {
@@ -527,6 +544,13 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
         update_staros_starcache();
         return Status::OK();
     });
+    for (const char* name :
+         {"remote_read_io_threads", "remote_read_adaptive_limit", "remote_read_adaptive_min_inflight",
+          "remote_read_weight_decay_ios", "remote_read_weight_decay_min", "remote_read_query_weight",
+          "remote_read_load_weight", "remote_read_compaction_weight", "remote_read_background_weight",
+          "remote_read_prefetch_weight", "remote_read_max_queued"}) {
+        registry->register_callback(name, []() -> Status { return apply_remote_io_scheduler_config_update(); });
+    }
     registry->register_callback("io_coalesce_lake_read_enable", [=]() -> Status {
         if (remote_io_scheduler_enabled() && config::io_coalesce_lake_read_enable) {
             return Status::NotSupported(
@@ -585,6 +609,17 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
     registry->register_callback("pipeline_connector_scan_thread_num_per_cpu", [=]() -> Status {
         LOG(INFO) << "set pipeline_connector_scan_thread_num_per_cpu:"
                   << config::pipeline_connector_scan_thread_num_per_cpu;
+        // remote_read_io_threads = 0 sizes a running remote I/O scheduler as the lake scan threads: keep it in step.
+        // First, so that a refused update leaves the scan threads as they were too. A value that leaves no scan thread
+        // is refused then: the scan threads would keep their size while the scheduler went down to one thread.
+        if (config::remote_read_io_threads == 0 && remote_io_scheduler_enabled()) {
+            if (config::pipeline_connector_scan_thread_num_per_cpu * CpuInfo::num_cores() < 1) {
+                return Status::InvalidArgument(
+                        "pipeline_connector_scan_thread_num_per_cpu sizes the remote I/O scheduler "
+                        "(remote_read_io_threads = 0) and must leave it at least one thread");
+            }
+            RETURN_IF_ERROR(apply_remote_io_scheduler_config_update());
+        }
         if (config::pipeline_connector_scan_thread_num_per_cpu > 0) {
             ExecEnv::GetInstance()->workgroup_manager()->change_num_connector_scan_threads(
                     config::pipeline_connector_scan_thread_num_per_cpu * CpuInfo::num_cores());

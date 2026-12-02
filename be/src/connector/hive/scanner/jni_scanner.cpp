@@ -17,15 +17,18 @@
 #include <type_traits>
 #include <utility>
 
+#include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/array_column.h"
 #include "column/map_column.h"
 #include "column/runtime_type_traits.h"
 #include "column/struct_column.h"
 #include "common/config_scan_io_fwd.h"
+#include "common/util/debug_util.h"
 #include "fmt/core.h"
 #include "fs/credential/cloud_configuration_factory.h"
 #include "runtime/descriptors_ext.h"
+#include "runtime/java/java_env.h"
 #include "runtime/java/java_runtime.h"
 #include "runtime/java/jvm_helper.h"
 #include "runtime/java/native_method_helper.h"
@@ -65,6 +68,22 @@ Status JniScanner::do_open(RuntimeState* state) {
 }
 
 void JniScanner::do_close(RuntimeState* runtime_state) noexcept {
+    if (_jni_scanner_obj == nullptr && _jni_scanner_cls == nullptr) {
+        return;
+    }
+    // The last reference to a QueryContext can be dropped inside a brpc completion callback, and then
+    // the scanner is closed on a bthread, which cannot attach to the JVM: getting a JNIEnv there fails
+    // a CHECK and takes the whole process down. Run the JNI calls on a pthread of the JVM call pool
+    // instead and wait for them; call_function_in_pthread() runs them inline on a pthread already.
+    Status st = JavaEnv::GetInstance()->call_function_in_pthread([this]() {
+        _close_jni_scanner();
+        return Status::OK();
+    });
+    LOG_IF(WARNING, !st.ok()) << "Failed to close the off-heap table scanner: " << st;
+}
+
+void JniScanner::_close_jni_scanner() {
+    TEST_SYNC_POINT("JniScanner::_close_jni_scanner");
     if (_jni_scanner_obj != nullptr) {
         JNIEnv* env = JVMHelper::getInstance().getEnv();
         if (_jni_scanner_close != nullptr) {
@@ -698,6 +717,13 @@ std::unique_ptr<JniScanner> create_iceberg_metadata_jni_scanner(const JniScanner
     jni_scanner_params["load_column_stats"] = options.scan_node->load_column_stats ? "true" : "false";
     jni_scanner_params["scanner_type"] = options.scan_node->metadata_table_type;
     jni_scanner_params["table_cache_capacity"] = std::to_string(config::iceberg_metadata_table_cache_capacity);
+    // The JSON forms FE and BE of different builds can both read: the scanner reads them instead of the
+    // Java-serialized ones when the FE that wrote them is not of this build (see IcebergTablePayload).
+    if (options.scan_node->__isset.iceberg_metadata_payload) {
+        jni_scanner_params["iceberg_metadata_payload"] = options.scan_node->iceberg_metadata_payload;
+        jni_scanner_params["iceberg_predicate_json"] = options.scan_node->iceberg_predicate_json;
+        jni_scanner_params["reader_build"] = get_short_version();
+    }
 
     const std::string scanner_factory_class = "com/starrocks/connector/iceberg/IcebergMetadataScannerFactory";
     return std::make_unique<JniScanner>(scanner_factory_class, jni_scanner_params);

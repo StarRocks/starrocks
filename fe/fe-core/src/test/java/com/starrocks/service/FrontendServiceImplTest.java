@@ -15,6 +15,7 @@
 package com.starrocks.service;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Range;
 import com.starrocks.authentication.AuthCredentialKind;
 import com.starrocks.authentication.AuthCredentials;
 import com.starrocks.authentication.AuthenticationException;
@@ -31,7 +32,9 @@ import com.starrocks.catalog.ExpressionRangePartitionInfo;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
+import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.PhysicalPartition;
+import com.starrocks.catalog.RangePartitionInfo;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.Tablet;
@@ -39,13 +42,17 @@ import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.ConfigBase;
+import com.starrocks.common.DdlException;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.PatternMatcher;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.ProfileManager;
 import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
+import com.starrocks.common.util.concurrent.lock.LockType;
+import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.http.rest.MetricsAction;
 import com.starrocks.load.batchwrite.BatchWriteMgr;
@@ -65,7 +72,10 @@ import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.server.NodeMgr;
+import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
+import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.Authorizer;
+import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.system.Frontend;
 import com.starrocks.thrift.FrontendService;
@@ -120,6 +130,7 @@ import com.starrocks.thrift.TManualLoadTxnCommitAttachment;
 import com.starrocks.thrift.TMergeCommitRequest;
 import com.starrocks.thrift.TMergeCommitResult;
 import com.starrocks.thrift.TNetworkAddress;
+import com.starrocks.thrift.TOlapTablePartition;
 import com.starrocks.thrift.TPartitionAccessTimeTableRef;
 import com.starrocks.thrift.TPartitionMeta;
 import com.starrocks.thrift.TPartitionMetaRequest;
@@ -147,9 +158,12 @@ import com.starrocks.thrift.TUpdateResourceUsageRequest;
 import com.starrocks.thrift.TUserIdentity;
 import com.starrocks.transaction.CommitRateExceededException;
 import com.starrocks.transaction.GlobalTransactionMgr;
+import com.starrocks.transaction.TabletCommitInfo;
+import com.starrocks.transaction.TabletFailInfo;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TransactionState.TxnCoordinator;
 import com.starrocks.transaction.TransactionState.TxnSourceType;
+import com.starrocks.transaction.TxnCommitAttachment;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
@@ -893,6 +907,232 @@ public class FrontendServiceImplTest {
 
         Assertions.assertEquals(partition.getStatus().getStatus_code(), TStatusCode.RUNTIME_ERROR);
         Assertions.assertTrue(partition.getStatus().getError_msgs().get(0).contains("already"));
+    }
+
+    @Test
+    public void testConcurrentDynamicOverwritesGetTheirOwnTempPartitions() throws Exception {
+        // An INSERT OVERWRITE with dynamic_overwrite loads into temporary partitions named txn<id>_<name> and swaps them
+        // in by name when it commits. Concurrent overwrites of one partition must each get a temporary partition of
+        // their own, the last commit winning. Handing the second one the first one's temporary partition would let its
+        // commit swap that partition in while the first overwrite still loads into it.
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public TransactionState getTransactionState(long dbId, long transactionId) {
+                return new TransactionState();
+            }
+        };
+
+        String dbName = "test_temp_partition_txn";
+        OlapTable table = createDayPartitionedTable(dbName);
+        try {
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbName);
+            FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+
+            TCreatePartitionResult first = impl.createPartition(createTempPartitionRequest(db, table, 1001L, "2026-01-10"));
+            Assertions.assertEquals(TStatusCode.OK, first.getStatus().getStatus_code(), first.getStatus().toString());
+            Partition firstTempPartition = table.getPartition("txn1001_p20260110", true);
+            Assertions.assertNotNull(firstTempPartition);
+            long firstTempPartitionId = firstTempPartition.getDefaultPhysicalPartition().getId();
+            Assertions.assertEquals(List.of(firstTempPartitionId), returnedPartitionIds(first));
+
+            // The same transaction asking again gets its own temporary partition back.
+            TCreatePartitionResult again = impl.createPartition(createTempPartitionRequest(db, table, 1001L, "2026-01-10"));
+            Assertions.assertEquals(TStatusCode.OK, again.getStatus().getStatus_code(), again.getStatus().toString());
+            Assertions.assertEquals(List.of(firstTempPartitionId), returnedPartitionIds(again));
+
+            // Another transaction overwriting the same day gets a temporary partition of its own, with the same range.
+            TCreatePartitionResult second = impl.createPartition(createTempPartitionRequest(db, table, 1002L, "2026-01-10"));
+            Assertions.assertFalse(returnedPartitionIds(second).contains(firstTempPartitionId),
+                    "txn 1002 was handed the temporary partition of txn 1001: " + second);
+            Assertions.assertEquals(TStatusCode.OK, second.getStatus().getStatus_code(), second.getStatus().toString());
+            Partition secondTempPartition = table.getPartition("txn1002_p20260110", true);
+            Assertions.assertNotNull(secondTempPartition);
+            Assertions.assertEquals(List.of(secondTempPartition.getDefaultPhysicalPartition().getId()),
+                    returnedPartitionIds(second));
+            Assertions.assertSame(firstTempPartition, table.getPartition("txn1001_p20260110", true));
+            RangePartitionInfo partitionInfo = (RangePartitionInfo) table.getPartitionInfo();
+            Range<PartitionKey> dayRange = partitionInfo.getIdToRange(true).get(firstTempPartition.getId());
+            Assertions.assertEquals(dayRange, partitionInfo.getIdToRange(true).get(secondTempPartition.getId()));
+            Assertions.assertEquals(List.of(firstTempPartition.getId(), secondTempPartition.getId()),
+                    partitionInfo.getSortedRangeMap(true).stream().map(Map.Entry::getKey).collect(Collectors.toList()));
+
+            // A transaction overwriting another day is no conflict.
+            TCreatePartitionResult otherDay =
+                    impl.createPartition(createTempPartitionRequest(db, table, 1003L, "2026-01-11"));
+            Assertions.assertEquals(TStatusCode.OK, otherDay.getStatus().getStatus_code(), otherDay.getStatus().toString());
+            Partition otherDayTempPartition = table.getPartition("txn1003_p20260111", true);
+            Assertions.assertNotNull(otherDayTempPartition);
+            Assertions.assertEquals(List.of(otherDayTempPartition.getDefaultPhysicalPartition().getId()),
+                    returnedPartitionIds(otherDay));
+
+            // Commit 1002 first and 1001 last, swapping them in as InsertOverwriteJobRunner does: the last commit wins,
+            // and the day is left with one formal partition while the other day's temporary partition stays indexed.
+            for (String tempPartitionName : List.of("txn1002_p20260110", "txn1001_p20260110")) {
+                try (AutoCloseableLock ignore = new AutoCloseableLock(new Locker(), db.getId(),
+                        Lists.newArrayList(table.getId()), LockType.WRITE)) {
+                    table.replaceMatchPartitions(db.getId(), List.of(tempPartitionName));
+                }
+            }
+            Partition day = table.getPartition("p20260110");
+            Assertions.assertNotNull(day);
+            Assertions.assertEquals(firstTempPartition.getId(), day.getId());
+            Assertions.assertNull(table.getPartition("txn1001_p20260110", true));
+            Assertions.assertNull(table.getPartition("txn1002_p20260110", true));
+            Assertions.assertEquals(List.of(firstTempPartition.getId()), partitionInfo.getIdToRange(false).entrySet().stream()
+                    .filter(entry -> entry.getValue().equals(dayRange)).map(Map.Entry::getKey).collect(Collectors.toList()));
+            Assertions.assertEquals(List.of(firstTempPartition.getId()), partitionInfo.getSortedRangeMap(false).stream()
+                    .filter(entry -> entry.getValue().equals(dayRange)).map(Map.Entry::getKey).collect(Collectors.toList()));
+            Assertions.assertEquals(List.of(otherDayTempPartition.getId()),
+                    partitionInfo.getSortedRangeMap(true).stream().map(Map.Entry::getKey).collect(Collectors.toList()));
+        } finally {
+            starRocksAssert.dropDatabase(dbName);
+        }
+    }
+
+    @Test
+    public void testDynamicOverwriteKeepsItsTempPartitionWhenThePartitionIsRenamed() throws Exception {
+        // A dynamic overwrite's temporary partition takes the name of the formal partition that holds its range. A strict
+        // REPLACE PARTITION with use_temp_partition_name between two requests of one overwrite renames that partition,
+        // so the second request comes with another name for the same range. It gets the overwrite's temporary
+        // partition back: a second one would be swapped in next to the first at commit.
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public TransactionState getTransactionState(long dbId, long transactionId) {
+                return new TransactionState();
+            }
+        };
+
+        String dbName = "test_temp_partition_rename";
+        OlapTable table = createDayPartitionedTable(dbName);
+        try {
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbName);
+            FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+            TCreatePartitionRequest formalRequest = createTempPartitionRequest(db, table, 3000L, "2026-01-20");
+            formalRequest.setIs_temp(false);
+            assertSucceeded(impl.createPartition(formalRequest));
+            TCreatePartitionResult first =
+                    assertSucceeded(impl.createPartition(createTempPartitionRequest(db, table, 3001L, "2026-01-20")));
+            Partition tempPartition = table.getPartition("txn3001_p20260120", true);
+            Assertions.assertNotNull(tempPartition);
+            long tempPartitionId = tempPartition.getDefaultPhysicalPartition().getId();
+            Assertions.assertEquals(List.of(tempPartitionId), returnedPartitionIds(first));
+
+            // another overwrite's temporary partition of the day takes the day's place under its own name
+            assertSucceeded(impl.createPartition(createTempPartitionRequest(db, table, 3002L, "2026-01-20")));
+            replaceKeepingTempPartitionName(dbName, "p20260120", "txn3002_p20260120");
+            Assertions.assertNull(table.getPartition("p20260120"));
+            Assertions.assertNotNull(table.getPartition("txn3002_p20260120"));
+
+            TCreatePartitionResult again =
+                    assertSucceeded(impl.createPartition(createTempPartitionRequest(db, table, 3001L, "2026-01-20")));
+            Assertions.assertEquals(List.of(tempPartitionId), returnedPartitionIds(again));
+            Assertions.assertEquals(List.of("txn3001_p20260120"),
+                    table.getTempPartitions().stream().map(Partition::getName).collect(Collectors.toList()));
+
+            // That temporary partition still names the partition it was to replace, while another one holds the day
+            // now, so the commit refuses to swap it in.
+            DdlException e = Assertions.assertThrows(DdlException.class,
+                    () -> table.checkReplaceMatchPartitions(List.of("txn3001_p20260120")));
+            Assertions.assertTrue(e.getMessage().contains("overlaps partition txn3002_p20260120 "), e.getMessage());
+        } finally {
+            starRocksAssert.dropDatabase(dbName);
+        }
+    }
+
+    @Test
+    public void testDynamicOverwriteCommitRefusesTwoTempPartitionsOverOneRange() throws Exception {
+        // Two requests of one overwrite that run at the same time as a rename of the formal partition holding their
+        // range: the one parsed before the rename brings the old name, the other one the new name, and neither sees
+        // the other's temporary partition when it is analyzed. Both are created over the day. The commit must not swap
+        // both in, which would leave two formal partitions over the day.
+        String dbName = "test_temp_partition_rename_race";
+        OlapTable table = createDayPartitionedTable(dbName);
+        try {
+            Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbName);
+            List<List<String>> day = List.of(List.of("2026-01-20"));
+            addPartitions(db, table, AnalyzerUtils.getAddPartitionClauseFromPartitionValues(table, day, false, null));
+            addPartitions(db, table, AnalyzerUtils.getAddPartitionClauseFromPartitionValues(table, day, true, "txn3002"));
+            AddPartitionClause beforeRename =
+                    AnalyzerUtils.getAddPartitionClauseFromPartitionValues(table, day, true, "txn3001");
+            replaceKeepingTempPartitionName(dbName, "p20260120", "txn3002_p20260120");
+            AddPartitionClause afterRename =
+                    AnalyzerUtils.getAddPartitionClauseFromPartitionValues(table, day, true, "txn3001");
+            new AlterTableClauseAnalyzer(table).analyze(connectContext, beforeRename);
+            new AlterTableClauseAnalyzer(table).analyze(connectContext, afterRename);
+            GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .addPartitions(connectContext, db, table.getName(), beforeRename);
+            GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .addPartitions(connectContext, db, table.getName(), afterRename);
+            List<String> tempPartitionNames = List.of("txn3001_p20260120", "txn3001_txn3002_p20260120");
+            for (String tempPartitionName : tempPartitionNames) {
+                Assertions.assertNotNull(table.getPartition(tempPartitionName, true), tempPartitionName);
+            }
+
+            DdlException e = Assertions.assertThrows(DdlException.class,
+                    () -> table.checkReplaceMatchPartitions(tempPartitionNames));
+            Assertions.assertTrue(e.getMessage().contains("temporary partition txn3001_txn3002_p20260120 "),
+                    e.getMessage());
+            Assertions.assertTrue(e.getMessage().contains("overlaps temporary partition txn3001_p20260120 "),
+                    e.getMessage());
+        } finally {
+            starRocksAssert.dropDatabase(dbName);
+        }
+    }
+
+    // A table partitioned by day, in a database of its own.
+    private static OlapTable createDayPartitionedTable(String dbName) throws Exception {
+        starRocksAssert.withDatabase(dbName)
+                .withTable("CREATE TABLE " + dbName + ".t (\n" +
+                        "    event_day DATE,\n" +
+                        "    site_id INT DEFAULT '10',\n" +
+                        "    pv BIGINT DEFAULT '0'\n" +
+                        ")\n" +
+                        "DUPLICATE KEY(event_day, site_id)\n" +
+                        "PARTITION BY date_trunc('day', event_day)\n" +
+                        "DISTRIBUTED BY HASH(event_day, site_id) BUCKETS 1\n" +
+                        "PROPERTIES (\"replication_num\" = \"1\");");
+        return (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(dbName, "t");
+    }
+
+    // A strict REPLACE PARTITION that keeps the temporary partition's name, which renames the partition it replaces.
+    // The statement is analyzed once: analysis takes the properties out of it, so analyzing it again, as
+    // StarRocksAssert.alterTable does, falls back to use_temp_partition_name = false.
+    private static void replaceKeepingTempPartitionName(String dbName, String partitionName, String tempPartitionName)
+            throws Exception {
+        String sql = "ALTER TABLE " + dbName + ".t REPLACE PARTITION (" + partitionName + ") " +
+                "WITH TEMPORARY PARTITION (" + tempPartitionName + ") " +
+                "PROPERTIES (\"strict_range\" = \"true\", \"use_temp_partition_name\" = \"true\")";
+        DDLStmtExecutor.execute(UtFrameUtils.parseStmtWithNewParser(sql, connectContext), connectContext);
+    }
+
+    private static void addPartitions(Database db, OlapTable table, AddPartitionClause clause) throws Exception {
+        new AlterTableClauseAnalyzer(table).analyze(connectContext, clause);
+        GlobalStateMgr.getCurrentState().getLocalMetastore().addPartitions(connectContext, db, table.getName(), clause);
+    }
+
+    private static TCreatePartitionResult assertSucceeded(TCreatePartitionResult result) {
+        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatus_code(), result.getStatus().toString());
+        return result;
+    }
+
+    private static TCreatePartitionRequest createTempPartitionRequest(Database db, Table table, long txnId,
+                                                                      String partitionValue) {
+        TCreatePartitionRequest request = new TCreatePartitionRequest();
+        request.setDb_id(db.getId());
+        request.setTable_id(table.getId());
+        request.setTxn_id(txnId);
+        request.setIs_temp(true);
+        List<List<String>> partitionValues = Lists.newArrayList();
+        partitionValues.add(Lists.newArrayList(partitionValue));
+        request.setPartition_values(partitionValues);
+        return request;
+    }
+
+    private static List<Long> returnedPartitionIds(TCreatePartitionResult result) {
+        if (!result.isSetPartitions()) {
+            return List.of();
+        }
+        return result.getPartitions().stream().map(TOlapTablePartition::getId).collect(Collectors.toList());
     }
 
     @Test
@@ -1806,6 +2046,59 @@ public class FrontendServiceImplTest {
             Assertions.assertEquals(2, loadInfo.getNum_sink_rows());
             Assertions.assertEquals(1, loadInfo.getNum_filtered_rows());
         }
+    }
+
+    @Test
+    public void testLoadTxnCommitPublishTimeoutRecordsCounters() throws TException {
+        FrontendServiceImpl impl = spy(new FrontendServiceImpl(exeEnv));
+        TNetworkAddress address = new TNetworkAddress();
+        address.setHostname("127.0.0.1");
+        address.setPort(9030);
+        doReturn(address).when(impl).getClientAddr();
+
+        String db = "test";
+        String table = "test_load";
+        long txnId = testBeginAndPutTxn(impl, db, table);
+        TLoadTxnCommitRequest request = buildCommitRequest(txnId, db, table);
+        request.getTxnCommitAttachment().getManualLoadTxnCommitAttachment().setReceivedBytes(4096L);
+
+        // The transaction commits but does not become visible within the RPC timeout.
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public boolean commitAndPublishTransaction(Database database, long transactionId,
+                                                       List<TabletCommitInfo> tabletCommitInfos,
+                                                       List<TabletFailInfo> tabletFailInfos, long timeoutMillis,
+                                                       TxnCommitAttachment txnCommitAttachment) {
+                return false;
+            }
+        };
+        TLoadTxnCommitResult result = impl.loadTxnCommit(request);
+        assertEquals(TStatusCode.PUBLISH_TIMEOUT, result.getStatus().status_code);
+
+        // The load still reports the counters the backend sent with the commit.
+        StreamLoadTask streamLoadTask =
+                GlobalStateMgr.getCurrentState().getStreamLoadMgr().getSyncSteamLoadTaskByTxnId(txnId);
+        Assertions.assertNotNull(streamLoadTask);
+        TLoadInfo loadInfo = streamLoadTask.toThrift().get(0);
+        Assertions.assertEquals(2, loadInfo.getNum_sink_rows());
+        Assertions.assertEquals(1, loadInfo.getNum_filtered_rows());
+        Assertions.assertEquals(3, loadInfo.getNum_scan_rows());
+        Assertions.assertEquals(4096L, loadInfo.getNum_scan_bytes());
+    }
+
+    @Test
+    public void testStreamLoadPutMarksLoadStart() throws TException {
+        FrontendServiceImpl impl = spy(new FrontendServiceImpl(exeEnv));
+        TNetworkAddress address = new TNetworkAddress();
+        address.setHostname("127.0.0.1");
+        address.setPort(9030);
+        doReturn(address).when(impl).getClientAddr();
+
+        long txnId = testBeginAndPutTxn(impl, "test", "test_load");
+        StreamLoadTask streamLoadTask =
+                GlobalStateMgr.getCurrentState().getStreamLoadMgr().getSyncSteamLoadTaskByTxnId(txnId);
+        Assertions.assertNotNull(streamLoadTask);
+        Assertions.assertTrue(streamLoadTask.toThrift().get(0).isSetLoad_start_time_ms());
     }
 
     @Test

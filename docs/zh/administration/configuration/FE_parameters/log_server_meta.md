@@ -149,6 +149,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 在 `audit_log_roll_interval` 参数指定的每个保留期内，可以保留的审计日志文件的最大数量。
 - 引入版本: -
 
+### `audit_scan_stats_max_scans`
+
+- 默认值: 1000
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 一次执行尝试（attempt）在查询审计事件 `ScanStats` 字段中最多记录的 scan 条目数。计划中 scan 节点更多时只保留前面的条目，并将该 attempt 标记为 `scansTruncated`。会话变量 `enable_collect_table_level_scan_stats` 为 `true` 时才记录 `ScanStats`。
+- 引入版本: -
+
 ### `audit_stmt_before_execute`
 
 - 默认值: false
@@ -1348,6 +1357,33 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 空闲客户端连接超时的时间长度。FE Thrift 服务器会关闭空闲达到该时长的客户端连接。因此，FE 连接池中通往其他 FE 的连接空闲达到该值的 80% 后，会在下次使用前被替换为新连接，避免在对端可能已经关闭的连接上发送请求。建议所有 FE 使用相同的取值。
 - 引入版本: -
 
+### `thrift_max_frame_size`
+
+- 默认值: 16384000
+- 类型: Int
+- 单位: 字节
+- 是否可变: Yes
+- 描述: FE 内存 Thrift 序列化/反序列化（`ConfigurableSerDesFactory`）、FE 出站 Thrift 连接池（`ThriftConnectionPool`）及入站 `ThriftServer` 连接允许的最大 Thrift 帧大小（以字节为单位）。设置为 `0` 或负值时，有效帧大小上限设为 `2147483647`（`Integer.MAX_VALUE`）。通过 `ADMIN SET FRONTEND CONFIG` 在线修改后无需重启 FE 即可动态生效。
+- 引入版本: v3.3.3
+
+### `thrift_max_message_size`
+
+- 默认值: 1073741824
+- 类型: Int
+- 单位: 字节
+- 是否可变: Yes
+- 描述: FE 内存 Thrift 反序列化（`ConfigurableSerDesFactory`）、FE 出站 Thrift 连接池读取（`ThriftConnectionPool`，如 `TabletCollector` 与 `TabletStatMgr`）以及入站 `ThriftServer` 请求（如 BE 全量 `report` 上报）允许的最大 Thrift 消息大小（以字节为单位）。设置正值时按该字节上限进行检查；设置为 `0` 或负值（例如 `-1`）时表示禁用消息大小限制（无上限）。通过 `ADMIN SET FRONTEND CONFIG` 在线修改后，对新建连接以及连接池复用和服务端长连接均动态生效，无需重启 FE。
+- 引入版本: v3.3.3
+
+### `thrift_max_recursion_depth`
+
+- 默认值: 64
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: FE 在 `ConfigurableSerDesFactory`、出站 `ThriftConnectionPool` 连接及入站 `ThriftServer` 连接上进行 Thrift 反序列化和跳过未知字段时允许的最大嵌套递归深度。设置为 `0` 或负值时，有效上限设为 `2147483647`（`Integer.MAX_VALUE`）。通过 `ADMIN SET FRONTEND CONFIG` 在线修改后无需重启 FE 即可动态生效。
+- 引入版本: v3.3.3
+
 ### `thrift_rpc_max_body_size`
 
 - 默认值: -1
@@ -1633,13 +1669,14 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: FE 全局异步调度线程池中的线程数，用于处理来自 Connector 写入路径的 “refresh other FE” 后台任务。这些线程仅负责调度后台刷新任务，不会直接向其他 FE 发送刷新 RPC。修改后可在运行中的 FE 上动态生效，无需重启。
 - 引入版本: -
 
-### `iceberg_commit_invalidate_other_fe_timeout_ms`
+### `external_table_commit_invalidate_other_fe_timeout_ms`
 
 - 默认值: 3000
+- 别名: `iceberg_commit_invalidate_other_fe_timeout_ms`, `hive_commit_invalidate_other_fe_timeout_ms`, `paimon_commit_invalidate_other_fe_timeout_ms`
 - 类型: Int
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: Iceberg 表提交（INSERT、INSERT OVERWRITE、DELETE、UPDATE、MERGE 或 compaction）返回前，等待其他 FE 删除该表缓存的最长时间，使语句返回后在任意 FE 上查询都能看到这次提交。在该时间内没有响应的 FE 由后台刷新更新。滚动升级期间，旧版本的 FE 会改为刷新该表，因此一次提交最多可能等待这么久。设置为 0 或更小的值表示不等待。
+- 描述: 外部 catalog 中的表发生变更后，语句返回前等待其他 FE 删除该表缓存的最长时间，使语句返回后在任意 FE 上查询都能看到这次变更。会等待的语句：Iceberg 表为 INSERT、INSERT OVERWRITE、DELETE、UPDATE、MERGE、compaction、TRUNCATE TABLE、ALTER TABLE 和 DROP TABLE；Hive 表为 INSERT、INSERT OVERWRITE、TRUNCATE TABLE、DROP TABLE 和 ALTER TABLE ADD PARTITION；Paimon 表为 INSERT、INSERT OVERWRITE、TRUNCATE TABLE 和 DROP TABLE。在该时间内没有响应的 FE 由后台刷新更新。滚动升级期间，旧版本的 FE 或者改为刷新该表（因此一条语句最多可能等待这么久），或者保留缓存直到后台刷新。设置为 0 或更小的值表示不等待。该参数取代了别名中列出的各连接器参数，用这些旧名设置仍然生效。
 - 引入版本: -
 
 ### `refresh_other_fe_rpc_executor_thread_num`
@@ -1798,6 +1835,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 当 StarRocks 反序列化 `information_schema.task_runs` 的 TaskRun 历史行时，损坏或无效的 JSON 行通常会导致反序列化记录警告并抛出 RuntimeException。如果此项设置为 `true`，系统将捕获反序列化错误，跳过格式错误的记录，并继续处理剩余行而不是使查询失败。这将使 `information_schema.task_runs` 查询能够容忍 `_statistics_.task_run_history` 表中的错误条目。请注意，启用它将静默丢弃损坏的历史记录（潜在数据丢失），而不是显式报错。
 - 引入版本: v3.3.3, v3.4.0, v3.5.0
 
+### `image_download_speed_limit_mb_per_second`
+
+- 默认值: 300
+- 类型: Int
+- 单位: MB/s
+- 是否可变: Yes
+- 描述: FE 从其他 FE 下载元数据镜像文件时的最大速度。每次 checkpoint 完成后都会下载镜像：Leader FE 从生成镜像的 FE 下载，其他 FE 再从 Leader FE 下载。镜像文件与 BDB JE 元数据日志写在同一块磁盘上，以磁盘的最大速度写入镜像会拖慢元数据日志的写入。FE 启动时从 helper 节点下载镜像（例如新 FE 加入集群时）不受此限制。取值小于或等于 `0` 表示不限速。修改后从下一次下载开始生效。
+- 引入版本: v26.4
+
+### `image_download_sync_interval_mb`
+
+- 默认值: 100
+- 类型: Int
+- 单位: MB
+- 是否可变: Yes
+- 描述: FE 从其他 FE 下载元数据镜像文件时，每写入这么多数据就将文件刷盘一次，而不是等下载完成后一次性刷盘。一次性刷入几 GB 的镜像会让元数据盘在整个写入期间保持繁忙，同一块磁盘上的元数据日志写入需要排队等待。取值小于或等于 `0` 表示只在下载完成后刷盘一次。修改后从下一次下载开始生效。
+- 引入版本: v26.4
+
 ### `leader_activation_drain_timeout_sec`
 
 - 默认值: 180
@@ -1892,6 +1947,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 存储元数据的目录。
+- 引入版本: -
+
+### `metadata_ignore_image_checksum_error`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否接受未通过 checksum 校验的元数据 image，即内容与其 checksum 不一致的 image，或者没有 checksum 的 v2 image。默认情况下，FE 从其他 FE 下载到这样的 image 时会拒收，从自身元数据目录加载这样的 image 时无法启动。如果值为 `TRUE`，FE 会接受或加载该 image，并在 **fe.log** 中记录一条警告。仅在 checksum 校验本身出错时用于恢复，恢复后请改回 `FALSE`：该值为 `TRUE` 时，一个 FE 上损坏的 image 可能被其他 FE 加载。
 - 引入版本: -
 
 ### `metadata_ignore_unknown_operation_type`

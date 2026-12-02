@@ -630,6 +630,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_PUSH_DOWN_GROUPINGSET_CASCADE_LEVEL =
             "cbo_push_down_groupingset_cascade_level";
     public static final String CBO_DEBUG_ALIVE_BACKEND_NUMBER = "cbo_debug_alive_backend_number";
+    public static final String ENABLE_CBO_WAREHOUSE_EXEC_NODES = "enable_cbo_warehouse_exec_nodes";
     public static final String CBO_PRUNE_SUBFIELD = "cbo_prune_subfield";
     public static final String CBO_PRUNE_JSON_SUBFIELD = "cbo_prune_json_subfield";
     public static final String CBO_PRUNE_JSON_SUBFIELD_DEPTH = "cbo_prune_json_subfield_depth";
@@ -865,6 +866,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String PAIMON_READER_MODE = "paimon_reader_mode";
     public static final String AVRO_USE_JNI_READER = "avro_use_jni_reader";
     public static final String ENABLE_DYNAMIC_PRUNE_SCAN_RANGE = "enable_dynamic_prune_scan_range";
+    public static final String ENABLE_RUNTIME_FILTER_SCAN_RANGE_PRUNING = "enable_runtime_filter_scan_range_pruning";
     public static final String IO_TASKS_PER_SCAN_OPERATOR = "io_tasks_per_scan_operator";
     public static final String CONNECTOR_IO_TASKS_PER_SCAN_OPERATOR = "connector_io_tasks_per_scan_operator";
     public static final String ENABLE_CONNECTOR_ADAPTIVE_IO_TASKS = "enable_connector_adaptive_io_tasks";
@@ -1181,6 +1183,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String SCAN_OLAP_PARTITION_NUM_LIMIT = "scan_olap_partition_num_limit";
 
     public static final String SCAN_LAKE_PARTITION_NUM_LIMIT = "scan_lake_partition_num_limit";
+
+    public static final String PLAN_FRAGMENT_NUM_LIMIT = "plan_fragment_num_limit";
 
     public static final String ENABLE_CROSS_JOIN = "enable_cross_join";
 
@@ -2050,6 +2054,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VariableMgr.VarAttr(name = CBO_DEBUG_ALIVE_BACKEND_NUMBER, flag = VariableMgr.INVISIBLE)
     private int cboDebugAliveBackendNumber = 0;
+
+    // In shared-data mode, the planner counts the alive execution nodes of the query's warehouse when it costs
+    // broadcast and hash joins and decides runtime filters. Turn it off to go back to the previous counts: the alive
+    // backends for the broadcast cost, the broadcast_row_limit check and runtime filters, and the alive backends plus
+    // every alive compute node of the cluster for the hash join cost. Shared-nothing mode is not affected either way.
+    @VariableMgr.VarAttr(name = ENABLE_CBO_WAREHOUSE_EXEC_NODES, flag = VariableMgr.INVISIBLE)
+    private boolean enableCboWarehouseExecNodes = true;
 
     @VariableMgr.VarAttr(name = TRANSACTION_VISIBLE_WAIT_TIMEOUT)
     private long transactionVisibleWaitTimeout = 10;
@@ -3057,6 +3068,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ENABLE_DYNAMIC_PRUNE_SCAN_RANGE)
     private boolean enableDynamicPruneScanRange = true;
 
+    // The FE skips the files of an external table scan that a join runtime filter rules out before it ships their
+    // scan ranges: the BEs report the filters that arrived at the scan with the replies to its incremental scan range
+    // deployments. Only files the BE would skip itself are skipped (enable_dynamic_prune_scan_range turns both off).
+    @VariableMgr.VarAttr(name = ENABLE_RUNTIME_FILTER_SCAN_RANGE_PRUNING)
+    private boolean enableRuntimeFilterScanRangePruning = true;
+
     @VariableMgr.VarAttr(name = IO_TASKS_PER_SCAN_OPERATOR)
     private int ioTasksPerScanOperator = 4;
 
@@ -3117,7 +3134,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     private boolean paimonForceJNIReader = false;
 
     @VariableMgr.VarAttr(name = PAIMON_GLOBAL_INDEX_MODE)
-    private String paimonGlobalIndexMode = PaimonGlobalIndexMode.LOCAL.modeName();
+    private String paimonGlobalIndexMode = PaimonGlobalIndexMode.AUTO.modeName();
 
     @VariableMgr.VarAttr(name = PAIMON_READER_MODE)
     private String paimonReaderMode = PaimonReaderMode.AUTO.name();
@@ -3436,6 +3453,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = ENABLE_COLLECT_TABLE_LEVEL_SCAN_STATS)
     private boolean enableCollectTableLevelScanStats = true;
 
+    public boolean isEnableCollectTableLevelScanStats() {
+        return enableCollectTableLevelScanStats;
+    }
+
     @VarAttr(name = HIVE_TEMP_STAGING_DIR)
     private String hiveTempStagingDir = "/tmp/starrocks";
 
@@ -3452,6 +3473,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // For the maximum number of partitions allowed to be scanned in a single lake table, 0 means no limit.
     @VarAttr(name = SCAN_LAKE_PARTITION_NUM_LIMIT, alias = SCAN_HIVE_PARTITION_NUM_LIMIT)
     private int scanLakePartitionNumLimit = 0;
+
+    // The maximum number of plan fragments of a query, checked before its scan ranges are listed and
+    // its fragments are deployed. A plan this large (typically a view inlined many times) holds the FE
+    // heap with its deploy requests, which carry the descriptor table once per fragment instance.
+    // 0 means no limit.
+    @VarAttr(name = PLAN_FRAGMENT_NUM_LIMIT)
+    private int planFragmentNumLimit = 2000;
 
     @VarAttr(name = ENABLE_CROSS_JOIN)
     private boolean enableCrossJoin = true;
@@ -4444,6 +4472,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return queryMemLimit;
     }
 
+    public void copyQueryQueuePolicyFrom(SessionVariable caller) {
+        enableQueryQueue = caller.enableQueryQueue;
+        // Inherit queue classification without applying the unrelated execution-mode presets.
+        execMode = caller.execMode;
+    }
+
     public void copyQueryResourcePolicyFrom(SessionVariable caller) {
         queryMemLimit = caller.queryMemLimit;
         maxExecMemByte = caller.maxExecMemByte;
@@ -5016,6 +5050,18 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return cboDebugAliveBackendNumber;
     }
 
+    public void setCboDebugAliveBackendNumber(int cboDebugAliveBackendNumber) {
+        this.cboDebugAliveBackendNumber = cboDebugAliveBackendNumber;
+    }
+
+    public boolean isEnableCboWarehouseExecNodes() {
+        return enableCboWarehouseExecNodes;
+    }
+
+    public void setEnableCboWarehouseExecNodes(boolean enableCboWarehouseExecNodes) {
+        this.enableCboWarehouseExecNodes = enableCboWarehouseExecNodes;
+    }
+
     public long getTransactionVisibleWaitTimeout() {
         return transactionVisibleWaitTimeout;
     }
@@ -5272,7 +5318,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     }
 
     public boolean isEnableRuntimeAdaptiveDop() {
-        return enablePipelineEngine && enableRuntimeAdaptiveDop;
+        // Runtime adaptive DOP is not used together with spill: a spill-process pipeline is its own adaptive
+        // group, instantiated and prepared before the spilling operators it serves, and the BE crashes when the
+        // two disagree on the lifetime of the shared aggregator (#84323).
+        return enablePipelineEngine && enableRuntimeAdaptiveDop && !enableSpill;
     }
 
     public long getAdaptiveDopMaxBlockRowsPerDriverSeq() {
@@ -6465,6 +6514,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.scanLakePartitionNumLimit = scanLakePartitionNumLimit;
     }
 
+    public int getPlanFragmentNumLimit() {
+        return planFragmentNumLimit;
+    }
+
+    public void setPlanFragmentNumLimit(int planFragmentNumLimit) {
+        this.planFragmentNumLimit = planFragmentNumLimit;
+    }
+
     public boolean isEnableCrossJoin() {
         return enableCrossJoin;
     }
@@ -7464,5 +7521,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public boolean isEnableDynamicPruneScanRange() {
         return enableDynamicPruneScanRange;
+    }
+
+    public boolean isEnableRuntimeFilterScanRangePruning() {
+        return enableRuntimeFilterScanRangePruning;
+    }
+
+    public void setEnableRuntimeFilterScanRangePruning(boolean enableRuntimeFilterScanRangePruning) {
+        this.enableRuntimeFilterScanRangePruning = enableRuntimeFilterScanRangePruning;
     }
 }

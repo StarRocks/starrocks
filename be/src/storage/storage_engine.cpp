@@ -575,15 +575,6 @@ DataDir* StorageEngine::get_store(int64_t path_hash) {
     return nullptr;
 }
 
-// maybe nullptr if as cn
-DataDir* StorageEngine::get_persistent_index_store(int64_t tablet_id) {
-    auto stores = get_stores<false>();
-    if (stores.empty()) {
-        return nullptr;
-    }
-    return stores[tablet_id % stores.size()];
-}
-
 static bool too_many_disks_are_failed(uint32_t unused_num, uint32_t total_num) {
     return total_num == 0 || unused_num * 100 / total_num > config::max_percentage_of_error_disk;
 }
@@ -665,10 +656,6 @@ void StorageEngine::stop() {
     JOIN_THREAD(_pk_index_major_compaction_thread)
 
     JOIN_THREAD(_pk_dump_thread);
-
-#ifdef USE_STAROS
-    JOIN_THREAD(_local_pk_index_shared_data_gc_evict_thread)
-#endif
 
     JOIN_THREAD(_fd_cache_clean_thread)
 

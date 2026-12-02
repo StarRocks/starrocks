@@ -80,7 +80,8 @@ public class IcebergRuntimeFilterStatsColumnsPlanTest extends ConnectorPlanTestB
         }
     }
 
-    // Only the types the BE builds a file zone map for ask for statistics: a string join key does not.
+    // The types the BE builds a file zone map for ask for statistics; a string join key only for the FE's runtime
+    // filter scan range pruning.
     @Test
     public void testOnlyZoneMapTypesAreStatsCandidates() throws Exception {
         ExecPlan plan = getExecPlan("select a.id from iceberg0.unpartitioned_db.t0 a " +
@@ -88,9 +89,15 @@ public class IcebergRuntimeFilterStatsColumnsPlanTest extends ConnectorPlanTestB
         IcebergScanNode probe = (IcebergScanNode) scanUnder(findHashJoin(plan).getChild(0));
         Assertions.assertEquals(Set.of("id", "data"), probe.getRuntimeFilterProbeColumnNames());
         Set<String> readSchema = Set.of("id", "data", "date");
-        Assertions.assertEquals(Set.of("id"), probe.runtimeFilterProbeStatsCandidates(readSchema, Set.of()));
+        Assertions.assertEquals(Set.of("id", "data"), probe.runtimeFilterProbeStatsCandidates(readSchema, Set.of()));
         // columns the min/max optimization already requests are not asked again
-        Assertions.assertEquals(Set.of(), probe.runtimeFilterProbeStatsCandidates(readSchema, Set.of("id")));
+        Assertions.assertEquals(Set.of("data"), probe.runtimeFilterProbeStatsCandidates(readSchema, Set.of("id")));
+        connectContext.getSessionVariable().setEnableRuntimeFilterScanRangePruning(false);
+        try {
+            Assertions.assertEquals(Set.of("id"), probe.runtimeFilterProbeStatsCandidates(readSchema, Set.of()));
+        } finally {
+            connectContext.getSessionVariable().setEnableRuntimeFilterScanRangePruning(true);
+        }
     }
 
     // A timestamp without time zone prunes by its bounds; one with time zone does not (its bounds are converted to

@@ -233,6 +233,20 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Bytes
 - Description: Memory used by the INT8 column pool.
 
+## `internal_service_rpc_request_bytes`
+
+- Unit: Bytes
+- Type: Cumulative
+- Labels: `method` (the name of the BE internal service bRPC method, for example, `transmit_chunk`)
+- Description: Total size of the request payloads that the BE internal service received, that is, the size of the request message plus the size of its attachment.
+
+## `internal_service_rpc_response_bytes`
+
+- Unit: Bytes
+- Type: Cumulative
+- Labels: `method` (the name of the BE internal service bRPC method, for example, `transmit_chunk`)
+- Description: Total size of the response payloads that the BE internal service sent, that is, the size of the response message plus the size of its attachment.
+
 ## `jwks_fetch_latency_ms`
 
 - Unit: ms
@@ -454,6 +468,24 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Unit: Count
 - Type: Gauge
 - Description: Cumulative number of tablet publishes since this BE/CN started that a retried publish answered from the new version's tablet metadata already written in storage, instead of applying the transactions again. Only a retry (a publish of a partition whose earlier request was sent and did not finish) whose new version is not in the metadata cache is counted; tablets answered from the metadata cache and first attempts are not. Shared-data clusters only. Exported through `/metrics` when `dump_metrics_with_bvar` is enabled.
+
+## `lake_scan_read_ahead_blocks`
+
+- Unit: Count
+- Type: Instantaneous
+- Description: Shared-data only. Cache blocks that the query scans on this BE/CN have asked to fetch ahead of their reads and have not read yet, all scans together. This covers the read-ahead window of each segment (`remote_prefetch_window_blocks`) and the segments started early (`lake_scan_read_ahead_segments`). `lake_scan_read_ahead_max_blocks` limits it.
+
+## `lake_scan_read_ahead_capped_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Number of times a query scan on this BE/CN asked for fewer blocks ahead, or did not start the next segment early, because the node already held `lake_scan_read_ahead_max_blocks` blocks ahead, or the segment already held its share of them. A steadily growing value means the limit is holding read-ahead back; those reads fetch their data when they reach it.
+
+## `lake_scan_read_ahead_windows`
+
+- Unit: Count
+- Type: Instantaneous
+- Description: Shared-data only. Segments of the query scans on this BE/CN that are reading ahead. While `lake_scan_read_ahead_max_blocks` is set, each of them keeps at most that limit divided by this number of blocks ahead.
 
 ## `lake_segment_cache_hit_minute`
 
@@ -734,6 +766,13 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 - Unit: Count
 - Description: Total number of packets sent through the network.
+
+## `object_storage_fast_retry_total`
+
+- Unit: Count
+- Type: Cumulative
+- Labels: `request` (`put_object`, `head_object`, or `get_object`), `result` (`expired`, `resend_fast`, `resend_slow`, `resend_error`, or `no_budget`)
+- Description: Events of the fast retry for small requests to shared-data object storage (`enable_object_storage_fast_retry`). `expired`: a send that carried the short timeout got no response in time and was aborted; for `get_object`, a send that went longer than the idle limit without receiving a byte. `resend_fast`: a resend got a response within the short timeout. `resend_slow`: a resend got a response but took longer than the short timeout. `resend_error`: a resend ended with a network error, and the SDK retries the request as usual. `no_budget`: a send went without the short timeout because the budget (`object_storage_fast_retry_budget_percent`) had run out; for `get_object`, a send that went past the idle limit was not aborted because the budget had run out. Registered when `enable_poco_client_for_aws_sdk` is `false`.
 
 ## `ordinal_index_mem_bytes`
 
