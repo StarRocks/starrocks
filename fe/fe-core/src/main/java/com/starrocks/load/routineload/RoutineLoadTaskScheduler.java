@@ -300,7 +300,16 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
 
         // allocate BE slot for this task.
         // this should be done before txn begin, or the txn may be begun successfully but failed to be allocated.
+<<<<<<< HEAD
         if (!allocateTaskToBe(routineLoadTaskInfo)) {
+=======
+        long beId = allocateTaskToBe(routineLoadTaskInfo);
+        if (beId == RoutineLoadTaskInfo.INVALID_BE_ID) {
+            routineLoadTaskInfo.markSlotWait(System.currentTimeMillis());
+            if (MetricRepo.hasInit) {
+                MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED.increase(1L);
+            }
+>>>>>>> a819aed8aa4... [BugFix][RB-976] Keep routine load task slots from leaking when a job stops during scheduling (#68056)
             // allocate failed, push it back to the queue to wait next scheduling
             delayPutToQueue(routineLoadTaskInfo,
                     String.format("failed to allocate be slot, wait for %s second to schedule again, " +
@@ -310,6 +319,22 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
                             Config.max_routine_load_task_num_per_be));
             return;
         }
+<<<<<<< HEAD
+=======
+        routineLoadTaskInfo.clearSlotWait();
+        // Hand the slot to the task only if the task is still in its job: a PAUSE, STOP or reschedule while the task
+        // was being scheduled dropped it from the job, which released only the slots its tasks held then, so this
+        // slot would never be released.
+        if (!routineLoadTaskInfo.getJob().runIfTaskInJob(routineLoadTaskInfo, () -> routineLoadTaskInfo.setBeId(beId))) {
+            routineLoadManager.releaseBeTaskSlot(routineLoadTaskInfo.getWarehouseId(), routineLoadTaskInfo.getJobId(), beId);
+            LOG.warn(new LogBuilder(LogKey.ROUTINE_LOAD_TASK, routineLoadTaskInfo.getId())
+                    .add("job_id", routineLoadTaskInfo.getJobId())
+                    .add("be_id", beId)
+                    .add("error_msg", "task has been abandoned when allocating be slot, release the slot")
+                    .build());
+            return;
+        }
+>>>>>>> a819aed8aa4... [BugFix][RB-976] Keep routine load task slots from leaking when a job stops during scheduling (#68056)
 
         // begin txn
         try {
@@ -381,12 +406,23 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
     }
 
     private void releaseBeSlot(RoutineLoadTaskInfo routineLoadTaskInfo) {
-        // release the BE slot
-        routineLoadManager.releaseBeTaskSlot(
-                routineLoadTaskInfo.getWarehouseId(), routineLoadTaskInfo.getJobId(), routineLoadTaskInfo.getBeId());
-        // set beId to INVALID_BE_ID to avoid release slot repeatedly,
-        // when job set to paused/cancelled, the slot will be release again if beId is not INVALID_BE_ID
-        routineLoadTaskInfo.setBeId(RoutineLoadTaskInfo.INVALID_BE_ID);
+        // Release the BE slot only if the task is still in its job. A job that dropped the task meanwhile (PAUSE,
+        // STOP, reschedule or a renew) released the slot then, and releasing it again would count the BE as running
+        // fewer tasks than it does.
+        boolean released = routineLoadTaskInfo.getJob().runIfTaskInJob(routineLoadTaskInfo, () -> {
+            routineLoadManager.releaseBeTaskSlot(
+                    routineLoadTaskInfo.getWarehouseId(), routineLoadTaskInfo.getJobId(), routineLoadTaskInfo.getBeId());
+            // set beId to INVALID_BE_ID to avoid release slot repeatedly,
+            // when job set to paused/cancelled, the slot will be release again if beId is not INVALID_BE_ID
+            routineLoadTaskInfo.setBeId(RoutineLoadTaskInfo.INVALID_BE_ID);
+        });
+        if (!released) {
+            LOG.info(new LogBuilder(LogKey.ROUTINE_LOAD_TASK, routineLoadTaskInfo.getId())
+                    .add("job_id", routineLoadTaskInfo.getJobId())
+                    .add("be_id", routineLoadTaskInfo.getBeId())
+                    .add("msg", "task has left the job, which released its be slot")
+                    .build());
+        }
     }
 
     private void updateBackendSlotIfNecessary() {
@@ -437,9 +473,9 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
     // try to allocate a task to BE which has idle slot.
     // 1. First is to check if the previous allocated BE is available. If yes, allocate task to previous BE.
     // 2. If not, try to find a better one with most idle slots.
-    // return true if allocate successfully. return false if failed.
-    // throw exception if unrecoverable errors happen.
-    private boolean allocateTaskToBe(RoutineLoadTaskInfo routineLoadTaskInfo) {
+    // return the id of the BE whose slot was taken, or INVALID_BE_ID if no BE has an idle slot.
+    // the caller hands the slot to the task.
+    private long allocateTaskToBe(RoutineLoadTaskInfo routineLoadTaskInfo) {
         if (routineLoadTaskInfo.getPreviousBeId() != -1L) {
             if (routineLoadManager.takeNodeById(routineLoadTaskInfo.getWarehouseId(),
                     routineLoadTaskInfo.getJobId(), routineLoadTaskInfo.getPreviousBeId()) != -1L) {
@@ -450,25 +486,23 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
                             .add("msg", "task use the previous be id")
                             .build());
                 }
-                routineLoadTaskInfo.setBeId(routineLoadTaskInfo.getPreviousBeId());
-                return true;
+                return routineLoadTaskInfo.getPreviousBeId();
             }
         }
 
         // the previous BE is not available, try to find a better one
         long beId = routineLoadManager.takeBeTaskSlot(routineLoadTaskInfo.getWarehouseId(), routineLoadTaskInfo.getJobId());
         if (beId < 0) {
-            return false;
+            return RoutineLoadTaskInfo.INVALID_BE_ID;
         }
 
-        routineLoadTaskInfo.setBeId(beId);
         if (LOG.isDebugEnabled()) {
             LOG.debug(new LogBuilder(LogKey.ROUTINE_LOAD_TASK, routineLoadTaskInfo.getId())
                     .add("job_id", routineLoadTaskInfo.getJobId())
-                    .add("be_id", routineLoadTaskInfo.getBeId())
+                    .add("be_id", beId)
                     .add("msg", "task has been allocated to be")
                     .build());
         }
-        return true;
+        return beId;
     }
 }

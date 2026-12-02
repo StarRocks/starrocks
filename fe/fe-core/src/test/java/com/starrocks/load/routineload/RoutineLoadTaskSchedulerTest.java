@@ -43,6 +43,7 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.thrift.TRoutineLoadTask;
 import com.starrocks.utframe.UtFrameUtils;
+import mockit.Delegate;
 import mockit.Expectations;
 import mockit.Injectable;
 import mockit.Mock;
@@ -177,6 +178,9 @@ public class RoutineLoadTaskSchedulerTest {
         KafkaTaskInfo routineLoadTaskInfo1 = new KafkaTaskInfo(new UUID(1, 1), routineLoadJob, 20000,
                 System.currentTimeMillis(), partitionIdToOffset, Config.routine_load_task_timeout_second * 1000);
         routineLoadTaskInfoQueue.add(routineLoadTaskInfo1);
+        // the scheduler hands a slot only to a task that is still in its job
+        routineLoadJob.state = RoutineLoadJob.JobState.RUNNING;
+        routineLoadJob.routineLoadTaskInfoList.add(routineLoadTaskInfo1);
 
         Map<Long, RoutineLoadTaskInfo> idToRoutineLoadTask = Maps.newHashMap();
         idToRoutineLoadTask.put(1L, routineLoadTaskInfo1);
@@ -230,13 +234,10 @@ public class RoutineLoadTaskSchedulerTest {
         RoutineLoadTaskScheduler routineLoadTaskScheduler = new RoutineLoadTaskScheduler();
 
         Deencapsulation.setField(routineLoadTaskScheduler, "needScheduleTasksQueue", routineLoadTaskInfoQueue);
-        try {
-            routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1);
-        } catch (Exception e) {
-            Assertions.assertTrue(e instanceof StarRocksException);
-            Assertions.assertEquals("txn does not exist: 1", e.getMessage());
-            Assertions.assertEquals(RoutineLoadJob.JobState.PAUSED, routineLoadJob.state);
-        }
+        StarRocksException e = Assertions.assertThrows(StarRocksException.class,
+                () -> routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1));
+        Assertions.assertEquals("txn does not exist: 1", e.getMessage());
+        Assertions.assertEquals(RoutineLoadJob.JobState.PAUSED, routineLoadJob.state);
     }
 
     @Test
@@ -254,6 +255,9 @@ public class RoutineLoadTaskSchedulerTest {
         KafkaTaskInfo routineLoadTaskInfo1 = new KafkaTaskInfo(new UUID(1, 1), routineLoadJob, 20000,
                 System.currentTimeMillis(), partitionIdToOffset, Config.routine_load_task_timeout_second * 1000);
         routineLoadTaskInfoQueue.add(routineLoadTaskInfo1);
+        // the scheduler hands a slot only to a task that is still in its job
+        routineLoadJob.state = RoutineLoadJob.JobState.RUNNING;
+        routineLoadJob.routineLoadTaskInfoList.add(routineLoadTaskInfo1);
 
         Map<Long, RoutineLoadTaskInfo> idToRoutineLoadTask = Maps.newHashMap();
         idToRoutineLoadTask.put(1L, routineLoadTaskInfo1);
@@ -307,16 +311,135 @@ public class RoutineLoadTaskSchedulerTest {
         RoutineLoadTaskScheduler routineLoadTaskScheduler = new RoutineLoadTaskScheduler();
 
         Deencapsulation.setField(routineLoadTaskScheduler, "needScheduleTasksQueue", routineLoadTaskInfoQueue);
-        try {
-            routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1);
-        } catch (Exception e) {
-            Assertions.assertTrue(e instanceof MetaNotFoundException);
-            Assertions.assertEquals("database 1 does not exist", e.getMessage());
-            Assertions.assertEquals(RoutineLoadJob.JobState.CANCELLED, routineLoadJob.state);
-        }
+        MetaNotFoundException e = Assertions.assertThrows(MetaNotFoundException.class,
+                () -> routineLoadTaskScheduler.scheduleOneTask(routineLoadTaskInfo1));
+        Assertions.assertEquals("database 1 does not exist", e.getMessage());
+        Assertions.assertEquals(RoutineLoadJob.JobState.CANCELLED, routineLoadJob.state);
     }
 
     @Test
+<<<<<<< HEAD
+=======
+    public void testScheduleOneTaskTracksSlotWait(@Injectable KafkaRoutineLoadJob routineLoadJob) throws Exception {
+        MetricRepo.init();
+        Map<Integer, Long> partitionIdToOffset = Maps.newHashMap();
+        partitionIdToOffset.put(1, 100L);
+        KafkaTaskInfo task = new KafkaTaskInfo(new UUID(1, 1), routineLoadJob, 20000,
+                System.currentTimeMillis(), partitionIdToOffset, Config.routine_load_task_timeout_second * 1000);
+
+        GlobalStateMgr.getCurrentState().setRoutineLoadMgr(routineLoadManager);
+
+        new Expectations() {
+            {
+                routineLoadManager.checkTaskInJob(anyLong, (UUID) any);
+                minTimes = 0;
+                result = true;
+
+                routineLoadManager.getJob(anyLong);
+                minTimes = 0;
+                result = routineLoadJob;
+
+                // the first two attempts find no free slot, the third one gets a slot on node 1
+                routineLoadManager.takeBeTaskSlot(anyLong, anyLong);
+                minTimes = 0;
+                returns(-1L, -1L, 1L);
+
+                // the task is still in its job, so the scheduler hands it the slot and releases it after the failure
+                routineLoadJob.runIfTaskInJob((RoutineLoadTaskInfo) any, (Runnable) any);
+                minTimes = 0;
+                result = new Delegate() {
+                    public boolean runIfTaskInJob(RoutineLoadTaskInfo taskInfo, Runnable action) {
+                        action.run();
+                        return true;
+                    }
+                };
+            }
+        };
+
+        // 1 means new data, 0 means no new data and -1 means the check fails with an error
+        AtomicInteger readiness = new AtomicInteger(1);
+        new MockUp<KafkaTaskInfo>() {
+            @Mock
+            public boolean readyToExecute() {
+                if (readiness.get() < 0) {
+                    throw new IllegalStateException("kafka is not reachable");
+                }
+                return readiness.get() > 0;
+            }
+        };
+        new MockUp<RoutineLoadTaskInfo>() {
+            @Mock
+            public void beginTxn() {
+            }
+
+            @Mock
+            public TRoutineLoadTask createRoutineLoadTask() throws StarRocksException {
+                throw new StarRocksException("stop once the slot is taken");
+            }
+        };
+
+        RoutineLoadTaskScheduler scheduler = new RoutineLoadTaskScheduler();
+        long failedBefore = MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED.getValue();
+        Assertions.assertEquals(-1L, task.getSlotWaitStartMs());
+
+        // no free slot: the task is marked as waiting and the failure is counted
+        scheduler.scheduleOneTask(task);
+        long firstWaitStart = task.getSlotWaitStartMs();
+        Assertions.assertTrue(firstWaitStart >= 0);
+        Assertions.assertEquals(failedBefore + 1, MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED.getValue().longValue());
+
+        // a second failure is counted too but does not move the time the task started waiting
+        Thread.sleep(5);
+        scheduler.scheduleOneTask(task);
+        Assertions.assertEquals(firstWaitStart, task.getSlotWaitStartMs());
+        Assertions.assertEquals(failedBefore + 2, MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED.getValue().longValue());
+
+        // the slot is taken: the task is no longer waiting, whatever happens to it afterwards
+        Assertions.assertThrows(StarRocksException.class, () -> scheduler.scheduleOneTask(task));
+        Assertions.assertEquals(-1L, task.getSlotWaitStartMs());
+        Assertions.assertEquals(failedBefore + 2, MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED.getValue().longValue());
+
+        // a task with nothing to read does not need a slot, so it is not waiting for one
+        task.markSlotWait(1L);
+        readiness.set(0);
+        scheduler.scheduleOneTask(task);
+        Assertions.assertEquals(-1L, task.getSlotWaitStartMs());
+
+        // the same when the readiness check fails with an error
+        task.markSlotWait(1L);
+        readiness.set(-1);
+        scheduler.scheduleOneTask(task);
+        Assertions.assertEquals(-1L, task.getSlotWaitStartMs());
+        Assertions.assertEquals(failedBefore + 2, MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED.getValue().longValue());
+    }
+
+    @Test
+    public void testProcessCountsRoundsBlockedOnFullSlots() throws Exception {
+        MetricRepo.init();
+        new Expectations() {
+            {
+                routineLoadManager.getClusterIdleSlotNum();
+                minTimes = 0;
+                result = 0;
+                routineLoadManager.updateBeTaskSlot();
+                minTimes = 0;
+            }
+        };
+        RoutineLoadTaskScheduler scheduler = new RoutineLoadTaskScheduler(routineLoadManager);
+        long before = MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_FULL_ROUNDS.getValue();
+        try {
+            // the interrupt cuts the sleep of the blocked round short, the round is counted before the sleep
+            Thread.currentThread().interrupt();
+            Assertions.assertThrows(InterruptedException.class, scheduler::process);
+        } finally {
+            // Clear the flag so it cannot leak into other tests on this worker thread.
+            Thread.interrupted();
+        }
+        Assertions.assertEquals(before + 1, MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_FULL_ROUNDS.getValue().longValue());
+    }
+
+    @Test
+>>>>>>> a819aed8aa4... [BugFix][RB-976] Keep routine load task slots from leaking when a job stops during scheduling (#68056)
     public void testOnStoppedShutsDownPoolsAndStartRebuildsThem() {
         // onStopped() must shutdownNow() both executors so their worker threads exit promptly
         // during the drain. A subsequent start() must rebuild both pools so the scheduler is
