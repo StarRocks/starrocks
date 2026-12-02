@@ -25,13 +25,9 @@
 #include "exprs/literal.h"
 #include "exprs/predicate.h"
 #include "gutil/strings/substitute.h"
-<<<<<<< HEAD
+#include "runtime/current_thread.h"
 #include "runtime/types.h"
 #include "simd/simd.h"
-=======
-#include "runtime/current_thread.h"
-#include "types/type_descriptor.h"
->>>>>>> 34874b5 ([BugFix] Check the memory limit when the BE folds a constant expression (#84864))
 
 namespace starrocks {
 

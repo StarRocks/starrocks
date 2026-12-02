@@ -40,7 +40,6 @@
 #include <utility>
 #include <vector>
 
-<<<<<<< HEAD
 #include "column/fixed_length_column.h"
 #include "common/object_pool.h"
 #include "common/status.h"
@@ -76,6 +75,7 @@
 #include "exprs/subfield_expr.h"
 #include "gutil/casts.h"
 #include "gutil/strings/substitute.h"
+#include "runtime/current_thread.h"
 #include "runtime/runtime_state.h"
 #include "types/logical_type.h"
 #include "util/failpoint/fail_point.h"
@@ -87,11 +87,6 @@
 #include "exprs/jit/jit_engine.h"
 #include "exprs/jit/jit_expr.h"
 #endif
-=======
-#include "base/failpoint/fail_point.h"
-#include "exprs/expr_context.h"
-#include "runtime/current_thread.h"
->>>>>>> 34874b5 ([BugFix] Check the memory limit when the BE folds a constant expression (#84864))
 
 #pragma clang diagnostic push
 #pragma ide diagnostic ignored "EndlessLoop"

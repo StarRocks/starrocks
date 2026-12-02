@@ -15,12 +15,7 @@
 #include "exec/pipeline/set/union_const_source_operator.h"
 
 #include "column/column_helper.h"
-<<<<<<< HEAD
-=======
-#include "exprs/expr_executor.h"
 #include "runtime/current_thread.h"
-#include "runtime/runtime_state.h"
->>>>>>> 34874b5 ([BugFix] Check the memory limit when the BE folds a constant expression (#84864))
 
 namespace starrocks::pipeline {
 
