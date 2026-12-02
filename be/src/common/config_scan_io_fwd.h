@@ -52,6 +52,15 @@ CONF_mInt32(max_pushdown_conditions_per_column, "1024");
 
 CONF_Bool(enable_check_string_lengths, "true");
 
+// Whether the CSV reader uses SIMD compares to split rows into fields: to find the column delimiters of a row when
+// the column delimiter is one character, and, when an enclose or escape character is set, to skip the bytes of a
+// field that are none of the delimiter, enclose and escape characters. When false it uses one memchr per field, or
+// looks at one byte at a time when an enclose or escape character is set. Only the speed differs: the parsed rows are
+// the same either way. This covers CSV data in loading and in queries on files, and Hive text files that set neither
+// an enclose nor an escape character (with one set, Hive text files are split by other code, which this does not
+// change). A change applies to readers created after it, that is, to files and Stream Load pipes opened from then on.
+CONF_mBool(enable_simd_csv, "true");
+
 // es index max result window, and this value affects batch size.
 // if request batch size exceeds this value, ES will return bad request(400)
 // https://www.elastic.co/guide/en/elasticsearch/reference/current/index-modules.html

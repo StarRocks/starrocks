@@ -166,11 +166,7 @@ public:
     using Field = Slice;
     using Fields = std::vector<Field>;
 
-    CSVReader(const CSVParseOptions& parse_options, const size_t bufferSize = kMinBufferSize)
-            : _parse_options(parse_options), _storage(bufferSize), _buff(_storage.data(), _storage.size()) {
-        _row_delimiter_length = parse_options.row_delimiter.size();
-        _column_delimiter_length = parse_options.column_delimiter.size();
-    }
+    CSVReader(const CSVParseOptions& parse_options, const size_t bufferSize = kMinBufferSize);
 
     virtual ~CSVReader() = default;
 
@@ -181,6 +177,9 @@ public:
     Status more_rows();
 
     void set_limit(size_t limit) { _limit = limit; }
+
+    // Whether this reader takes the SIMD paths. See _simd_csv_enabled.
+    bool simd_csv_enabled() const { return _simd_csv_enabled; }
 
     void split_record(const Record& record, Fields* fields) const;
 
@@ -218,10 +217,62 @@ private:
     Status _expand_buffer();
     Status _expand_buffer_loosely();
 
+    // Returns how many bytes, starting at the current read position, more_rows() can skip without
+    // looking at them one by one: the bytes before the next one that may trigger a state
+    // transition, or all available bytes if there is none. Inside an enclosed column only the
+    // enclose and escape characters matter; elsewhere the first byte of the row and column
+    // delimiters matters too. Never looks past the buffer limit and never reads more data.
+    size_t _plain_run_length(bool in_enclose) {
+        const size_t pos = _buff.position_offset();
+        const size_t limit = _buff.limit_offset();
+        // In columns of two or three bytes the next byte, or the one after it, is special already.
+        // A few compares settle that for less than a look at the window costs.
+        const auto is_special = [&](char c) {
+            return c == _parse_options.enclose || c == _parse_options.escape ||
+                   (!in_enclose && (c == _parse_options.column_delimiter[0] || c == _parse_options.row_delimiter[0]));
+        };
+        if (pos < limit && is_special(_buff.get_char(pos))) {
+            return 0;
+        }
+        if (pos + 1 < limit && is_special(_buff.get_char(pos + 1))) {
+            return 1;
+        }
+        // The next special byte is usually within the window already computed.
+        if (pos >= _special_win_begin && pos < _special_win_end) {
+            const uint64_t special = (in_enclose ? _special_quote_mask : (_special_quote_mask | _special_delim_mask)) >>
+                                     (pos - _special_win_begin);
+            if (special != 0) {
+                return __builtin_ctzll(special);
+            }
+        }
+        return _plain_run_length_slow(in_enclose);
+    }
+    // The general case of _plain_run_length(): computes windows until one has a special byte.
+    size_t _plain_run_length_slow(bool in_enclose);
+
+    void _invalidate_special_window() { _special_win_begin = _special_win_end = 0; }
+
     size_t _parsed_bytes = 0;
     size_t _limit = 0;
     // Set by the first read of a more_rows() call that times out (a stream load pipe that has no data yet).
     Status _read_timeout;
+
+    // config::enable_simd_csv as it was when this reader was created. When false, more_rows() looks
+    // at one byte at a time and split_record() finds one delimiter at a time with memchr. The
+    // parsed rows are the same either way. split_record() with a column delimiter of several
+    // characters does not depend on it.
+    const bool _simd_csv_enabled;
+    // Used by more_rows() only. Positions of the bytes that may trigger a state transition within
+    // _buff[_special_win_begin, _special_win_end), one bit per byte; begin == end means no window.
+    // The masks are valid only while those bytes stay where they are and the parse options do not
+    // change. more_rows() drops the window on entry (buffInit), where it compacts the buffer, and
+    // again on every refill (readMore). Code that runs between two more_rows() calls may move the
+    // bytes or the read position (next_record(Record*), a subclass resetting the buffer) without
+    // dropping the window: the drop on entry is what makes that safe, so it must stay.
+    size_t _special_win_begin = 0;
+    size_t _special_win_end = 0;
+    uint64_t _special_quote_mask = 0; // enclose or escape character
+    uint64_t _special_delim_mask = 0; // first byte of the row or column delimiter
 };
 
 } // namespace starrocks
