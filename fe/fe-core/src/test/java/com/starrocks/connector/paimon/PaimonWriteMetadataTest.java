@@ -568,7 +568,7 @@ public class PaimonWriteMetadataTest {
                 info -> info.setRow_count(-1),
                 info -> info.setRow_count(1),
                 info -> info.setSerializer_version(11),
-                info -> info.setSerializer_version(13),
+                info -> info.setSerializer_version(14),
                 info -> info.setCommit_messages(new byte[3]),
                 info -> info.setCommit_messages(ByteBuffer.allocate(4).putInt(-1).array()),
                 info -> info.setCommit_messages(ByteBuffer.allocate(4).putInt(Integer.MAX_VALUE).array()),

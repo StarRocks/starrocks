@@ -166,7 +166,7 @@ TEST_F(PaimonChunkSinkTest, EmptyDriverReportsVersionedTerminalProducerAndNoSnap
     EXPECT_TRUE(info.prepare_complete);
     EXPECT_EQ(print_id(state.fragment_instance_id()) + ":3", info.producer_id);
     EXPECT_EQ(0, info.attempt_id);
-    EXPECT_EQ(12, info.serializer_version);
+    EXPECT_EQ(13, info.serializer_version);
     EXPECT_EQ(0, info.row_count);
     EXPECT_EQ(std::string(4, '\0'), info.commit_messages); // SerializeList: big-endian count, no version prefix.
     EXPECT_TRUE(info.owned_files.empty());

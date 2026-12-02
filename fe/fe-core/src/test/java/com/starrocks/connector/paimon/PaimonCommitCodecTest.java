@@ -49,6 +49,7 @@ class PaimonCommitCodecTest {
         byte[] nativeEmptyList = new byte[] {0, 0, 0, 0};
         assertEquals(12, serializer.getVersion());
         assertTrue(PaimonCommitCodec.decode(12, nativeEmptyList).isEmpty());
+        assertTrue(PaimonCommitCodec.decode(13, nativeEmptyList).isEmpty());
         DataOutputSerializer output = new DataOutputSerializer(32);
         serializer.serializeList(List.of(), output);
         assertArrayEquals(nativeEmptyList, output.getCopyOfBuffer());
@@ -69,6 +70,25 @@ class PaimonCommitCodecTest {
             byte[] list = ByteBuffer.allocate(Integer.BYTES + single.length).putInt(1).put(single).array();
             assertEquals(1, PaimonCommitCodec.decode(12, list).size());
             assertArrayEquals(single, serializer.serialize(PaimonCommitCodec.decode(12, list).get(0)));
+        }
+    }
+
+    @Test
+    void testExactPublicNativeVersion13FixtureWithJava20() throws IOException {
+        try (InputStream v12Fixture = getClass().getResourceAsStream("/paimon/public-v0.3.0-commit-v12.base64");
+                InputStream v13Fixture = getClass().getResourceAsStream("/paimon/public-v0.4.0-commit-v13.base64")) {
+            org.junit.jupiter.api.Assertions.assertNotNull(v12Fixture);
+            org.junit.jupiter.api.Assertions.assertNotNull(v13Fixture);
+            byte[] v12Single =
+                    Base64.getMimeDecoder().decode(new String(v12Fixture.readAllBytes(), StandardCharsets.US_ASCII));
+            byte[] v13Single =
+                    Base64.getMimeDecoder().decode(new String(v13Fixture.readAllBytes(), StandardCharsets.US_ASCII));
+            assertEquals(1649, v13Single.length);
+            byte[] v13List = ByteBuffer.allocate(Integer.BYTES + v13Single.length).putInt(1).put(v13Single).array();
+            List<org.apache.paimon.table.sink.CommitMessage> decoded = PaimonCommitCodec.decode(13, v13List);
+            assertEquals(1, decoded.size());
+            CommitMessageSerializer serializer = new CommitMessageSerializer();
+            assertArrayEquals(v12Single, serializer.serialize(decoded.get(0)));
         }
     }
 
@@ -119,7 +139,7 @@ class PaimonCommitCodecTest {
     @Test
     void testVersionIsNotGuessedFromPayload() {
         assertThrows(StarRocksConnectorException.class, () -> PaimonCommitCodec.decode(11, new byte[4]));
-        assertThrows(StarRocksConnectorException.class, () -> PaimonCommitCodec.decode(13, new byte[4]));
+        assertThrows(StarRocksConnectorException.class, () -> PaimonCommitCodec.decode(14, new byte[4]));
     }
 
     @Test
