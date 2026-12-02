@@ -41,6 +41,7 @@
 #include "formats/parquet/schema.h"
 #include "gutil/casts.h"
 #include "gutil/strings/substitute.h"
+#include "storage_primitive/column_and_predicate.h"
 #include "storage_primitive/column_expr_predicate.h"
 #include "types/type_info.h"
 #include "types/variant_value.h"
@@ -209,6 +210,250 @@ static bool can_delegate_across_integer_widening(const std::vector<const ColumnP
         }
     }
     return true;
+}
+
+// ---- A DECIMAL virtual column over a DECIMAL leaf ---------------------------------------------------------------------
+// CAST(leaf AS DECIMAL(p2, s2)) of a leaf DECIMAL(p1, s1) with unscaled values U1 gives U2 = U1 * 10^(s2 - s1) when
+// s1 <= s2 (exact), and a rounding of U1 / 10^(s1 - s2) when s1 > s2. The rounding is not assumed: U2 is taken to be
+// floor(x) or ceil(x) of x = U1 / d, which holds for any rounding mode, so the restated bounds are widened by one unit
+// of the target scale. A cast that overflows is NULL and satisfies no comparison, so a bound that
+// also admits those values is only weaker.
+
+bool is_decimal_type(LogicalType type) {
+    return type == TYPE_DECIMAL32 || type == TYPE_DECIMAL64 || type == TYPE_DECIMAL128;
+}
+
+// The leaf is limited to 18 digits so that its unscaled values fit an int64_t and the arithmetic below fits 128 bits.
+bool is_decimal_over_decimal(const TypeDescriptor& leaf_type, const TypeDescriptor& virtual_type) {
+    return is_decimal_type(leaf_type.type) && is_decimal_type(virtual_type.type) && !(leaf_type == virtual_type) &&
+           leaf_type.precision >= 1 && leaf_type.precision <= 18 && leaf_type.scale >= 0 &&
+           leaf_type.scale <= leaf_type.precision && virtual_type.precision >= 1 && virtual_type.precision <= 38 &&
+           virtual_type.scale >= 0 && virtual_type.scale <= virtual_type.precision;
+}
+
+StatusOr<int128_t> decimal_operand(const Datum& datum, LogicalType type) {
+    switch (type) {
+    case TYPE_DECIMAL32:
+        return datum.get_int32();
+    case TYPE_DECIMAL64:
+        return datum.get_int64();
+    case TYPE_DECIMAL128:
+        return datum.get_int128();
+    default:
+        return Status::NotSupported(fmt::format("not a decimal type: {}", type));
+    }
+}
+
+int128_t power_of_ten(int exponent) {
+    int128_t value = 1;
+    for (int i = 0; i < exponent; ++i) value *= 10;
+    return value;
+}
+
+int128_t floor_divide(int128_t a, int128_t positive) {
+    int128_t quotient = a / positive;
+    if (a % positive != 0 && a < 0) --quotient;
+    return quotient;
+}
+
+int128_t ceil_divide(int128_t a, int128_t positive) {
+    int128_t quotient = a / positive;
+    if (a % positive != 0 && a > 0) ++quotient;
+    return quotient;
+}
+
+// a * d, where d <= 10^18: an |a| beyond 10^19 is already beyond every leaf value, so it is kept as a large sentinel
+// that is still far from overflowing 128 bits.
+int128_t scaled_up(int128_t a, int128_t d) {
+    constexpr int128_t kBeyondLeaf = static_cast<int128_t>(1000000000000000000LL) * 10;
+    if (a > kBeyondLeaf) return kBeyondLeaf * 1000000000000LL;
+    if (a < -kBeyondLeaf) return -kBeyondLeaf * 1000000000000LL;
+    return a * d;
+}
+
+// The unscaled leaf values U1 for which the cast value satisfies `U2 OP c`: inclusive bounds, either end missing.
+struct LeafBounds {
+    bool never = false;
+    bool always = false;
+    std::optional<int128_t> lower;
+    std::optional<int128_t> upper;
+};
+
+LeafBounds decimal_comparison_bounds(PredicateType kind, int128_t c, int leaf_scale, int virtual_scale) {
+    LeafBounds bounds;
+    if (leaf_scale <= virtual_scale) {
+        const int128_t k = power_of_ten(virtual_scale - leaf_scale);
+        switch (kind) {
+        case PredicateType::kEQ:
+            if (c % k != 0) {
+                bounds.never = true;
+            } else {
+                bounds.lower = bounds.upper = c / k;
+            }
+            break;
+        case PredicateType::kLT:
+            bounds.upper = ceil_divide(c, k) - 1;
+            break;
+        case PredicateType::kLE:
+            bounds.upper = floor_divide(c, k);
+            break;
+        case PredicateType::kGT:
+            bounds.lower = floor_divide(c, k) + 1;
+            break;
+        case PredicateType::kGE:
+            bounds.lower = ceil_divide(c, k);
+            break;
+        default: // kNE: reads every row group
+            bounds.always = true;
+            break;
+        }
+        return bounds;
+    }
+    const int128_t d = power_of_ten(leaf_scale - virtual_scale);
+    switch (kind) {
+    case PredicateType::kEQ:
+        bounds.lower = scaled_up(c - 1, d) + 1;
+        bounds.upper = scaled_up(c + 1, d) - 1;
+        break;
+    case PredicateType::kLT:
+        bounds.upper = scaled_up(c, d) - 1;
+        break;
+    case PredicateType::kLE:
+        bounds.upper = scaled_up(c + 1, d) - 1;
+        break;
+    case PredicateType::kGT:
+        bounds.lower = scaled_up(c, d) + 1;
+        break;
+    case PredicateType::kGE:
+        bounds.lower = scaled_up(c - 1, d) + 1;
+        break;
+    default:
+        bounds.always = true;
+        break;
+    }
+    return bounds;
+}
+
+// Restates predicates on a DECIMAL virtual column as predicates on the DECIMAL leaf; anything else reads the row group.
+Status rewrite_decimal_over_decimal_predicates(const std::vector<const ColumnPredicate*>& predicates,
+                                               const TypeDescriptor& leaf_type, const TypeDescriptor& virtual_type,
+                                               ObjectPool* pool,
+                                               std::vector<const ColumnPredicate*>* rewritten_predicates) {
+    TypeInfoPtr leaf_info = get_type_info(leaf_type);
+    if (leaf_info == nullptr) {
+        return Status::NotSupported(fmt::format("unsupported delegate leaf type: {}", leaf_type.debug_string()));
+    }
+    const int64_t max_unscaled = static_cast<int64_t>(power_of_ten(leaf_type.precision) - 1);
+    auto datum = [&](int64_t unscaled) -> Datum {
+        switch (leaf_type.type) {
+        case TYPE_DECIMAL32:
+            return Datum(static_cast<int32_t>(unscaled));
+        case TYPE_DECIMAL64:
+            return Datum(static_cast<int64_t>(unscaled));
+        default:
+            return Datum(static_cast<int128_t>(unscaled));
+        }
+    };
+    // The cast of a leaf value is NULL when it does not fit the virtual type, which also satisfies IS NULL.
+    const bool cast_can_overflow =
+            virtual_type.precision - virtual_type.scale <
+            leaf_type.precision - leaf_type.scale + (leaf_type.scale > virtual_type.scale ? 1 : 0);
+
+    for (const ColumnPredicate* predicate : predicates) {
+        if (predicate == nullptr) {
+            return Status::InvalidArgument("predicate should not be null");
+        }
+        const ColumnId id = predicate->column_id();
+        const PredicateType kind = predicate->type();
+        const LogicalType operand_type = predicate->type_info()->type();
+        LeafBounds bounds;
+        switch (kind) {
+        case PredicateType::kEQ:
+        case PredicateType::kNE:
+        case PredicateType::kLT:
+        case PredicateType::kLE:
+        case PredicateType::kGT:
+        case PredicateType::kGE: {
+            ASSIGN_OR_RETURN(const int128_t operand, decimal_operand(predicate->value(), operand_type));
+            bounds = decimal_comparison_bounds(kind, operand, leaf_type.scale, virtual_type.scale);
+            break;
+        }
+        case PredicateType::kInList: {
+            // The union of the ranges of the operands: from the lowest lower bound to the highest upper bound.
+            bool any = false;
+            int128_t lowest = 0;
+            int128_t highest = 0;
+            for (const Datum& value : predicate->values()) {
+                ASSIGN_OR_RETURN(const int128_t operand, decimal_operand(value, operand_type));
+                const LeafBounds one =
+                        decimal_comparison_bounds(PredicateType::kEQ, operand, leaf_type.scale, virtual_type.scale);
+                if (one.never) continue;
+                lowest = any ? std::min(lowest, *one.lower) : *one.lower;
+                highest = any ? std::max(highest, *one.upper) : *one.upper;
+                any = true;
+            }
+            bounds.never = !any;
+            if (any) {
+                bounds.lower = lowest;
+                bounds.upper = highest;
+            }
+            break;
+        }
+        case PredicateType::kNotInList:
+            bounds.always = true;
+            break;
+        case PredicateType::kIsNull:
+        case PredicateType::kNotNull: {
+            if (kind == PredicateType::kIsNull && cast_can_overflow) {
+                return Status::NotSupported("IS NULL of a cast that can overflow is not restated on the decimal leaf");
+            }
+            ColumnPredicate* null_predicate = new_column_null_predicate(leaf_info, id, kind == PredicateType::kIsNull);
+            pool->add(null_predicate);
+            rewritten_predicates->emplace_back(null_predicate);
+            continue;
+        }
+        default:
+            return Status::NotSupported(
+                    fmt::format("predicate type {} cannot be restated on the decimal leaf", static_cast<int>(kind)));
+        }
+
+        // Clamp the bounds to the values of the leaf: a bound beyond them decides the outcome.
+        if (!bounds.never && !bounds.always) {
+            if (bounds.lower.has_value() && *bounds.lower > max_unscaled) bounds.never = true;
+            if (bounds.upper.has_value() && *bounds.upper < -max_unscaled) bounds.never = true;
+            if (bounds.lower.has_value() && *bounds.lower <= -max_unscaled) bounds.lower.reset();
+            if (bounds.upper.has_value() && *bounds.upper >= max_unscaled) bounds.upper.reset();
+            if (!bounds.never && !bounds.lower.has_value() && !bounds.upper.has_value()) bounds.always = true;
+            if (!bounds.never && bounds.lower.has_value() && bounds.upper.has_value() &&
+                *bounds.lower > *bounds.upper) {
+                bounds.never = true;
+            }
+        }
+
+        const ColumnPredicate* rewritten = nullptr;
+        if (bounds.never) {
+            rewritten = pool->add(new_column_lt_predicate_from_datum(leaf_info, id, datum(-max_unscaled)));
+        } else if (bounds.always) {
+            rewritten = pool->add(new_column_ge_predicate_from_datum(leaf_info, id, datum(-max_unscaled)));
+        } else {
+            std::vector<const ColumnPredicate*> children;
+            if (bounds.lower.has_value()) {
+                children.push_back(pool->add(
+                        new_column_ge_predicate_from_datum(leaf_info, id, datum(static_cast<int64_t>(*bounds.lower)))));
+            }
+            if (bounds.upper.has_value()) {
+                children.push_back(pool->add(
+                        new_column_le_predicate_from_datum(leaf_info, id, datum(static_cast<int64_t>(*bounds.upper)))));
+            }
+            // One bound is the predicate itself; two bounds are one conjunction, so the caller's AND / OR is kept.
+            rewritten = children.size() == 1 ? children[0] : pool->add(new ColumnAndPredicate(leaf_info, id, children));
+        }
+        if (rewritten == nullptr) {
+            return Status::InternalError("could not build the predicate on the decimal leaf");
+        }
+        rewritten_predicates->emplace_back(rewritten);
+    }
+    return Status::OK();
 }
 
 Status rewrite_delegate_predicates(const std::vector<const ColumnPredicate*>& predicates,
@@ -3782,8 +4027,10 @@ bool VariantVirtualZoneMapReader::_prepare_delegate_predicates(
     // ColumnPredicate::convert_to() converts only the literal; it does not derive the inverse
     // predicate of CAST(leaf AS virtual_type). For a lossy cross-type projection, delegating
     // the converted predicate to leaf statistics can incorrectly prune matching rows.
-    // The exception is a lossless integer widening whose literals all fit the narrower leaf type.
-    if (*leaf_type != _virtual_slot_type &&
+    // The exceptions are a lossless integer widening whose literals all fit the narrower leaf type, and a DECIMAL leaf
+    // under a DECIMAL type of another precision or scale (rewrite_decimal_over_decimal_predicates).
+    const bool decimal_over_decimal = is_decimal_over_decimal(*leaf_type, _virtual_slot_type);
+    if (*leaf_type != _virtual_slot_type && !decimal_over_decimal &&
         !can_delegate_across_integer_widening(predicates, *leaf_type, _virtual_slot_type)) {
         VLOG_FILE << "skip cross-type variant virtual predicate pushdown for path="
                   << _leaf_path.to_shredded_path().value_or("") << ", leaf type=" << leaf_type->debug_string()
@@ -3802,7 +4049,9 @@ bool VariantVirtualZoneMapReader::_prepare_delegate_predicates(
 
     // TODO(variant): remove virtual-slot/leaf duality by materializing rewritten predicates
     // once during planning instead of per filter invocation.
-    Status st = rewrite_delegate_predicates(predicates, *leaf_type, pool, rewritten_predicates);
+    Status st = decimal_over_decimal ? rewrite_decimal_over_decimal_predicates(
+                                               predicates, *leaf_type, _virtual_slot_type, pool, rewritten_predicates)
+                                     : rewrite_delegate_predicates(predicates, *leaf_type, pool, rewritten_predicates);
     if (!st.ok()) {
         VLOG_FILE << "skip variant virtual typed_value pushdown for path=" << _leaf_path.to_shredded_path().value_or("")
                   << ", slot type " << _virtual_slot_type.debug_string() << " cannot delegate to leaf type "

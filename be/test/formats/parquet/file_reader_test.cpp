@@ -6173,9 +6173,10 @@ TEST_F(FileReaderTest, test_read_variant_virtual_column_skips_row_groups) {
                  return v;
              }(),
              0},
-            // operands outside the INT32 range of the leaf: decided without converting them as literals
-            {"age = 5000000000", compare(TExprOpcode::EQ, 5000000000), {}, 2},
-            {"age > 5000000000", compare(TExprOpcode::GT, 5000000000), {}, 2},
+            // operands outside the INT32 range of the leaf are not restated on its statistics (the literal would
+            // wrap): every row group is read and the predicate is evaluated on the values
+            {"age = 5000000000", compare(TExprOpcode::EQ, 5000000000), {}, 0},
+            {"age > 5000000000", compare(TExprOpcode::GT, 5000000000), {}, 0},
             {"age < 5000000000", compare(TExprOpcode::LT, 5000000000),
              [&] {
                  auto v = range(0, 28);
@@ -6270,7 +6271,8 @@ TEST_F(FileReaderTest, test_read_variant_virtual_column_skips_pages) {
     enum class Pruning { kNone, kSome, kAll };
     struct Case {
         std::string name;
-        std::string leaf; // the shredded field
+        std::string leaf;     // the shredded field
+        bool decimal = false; // a DECIMAL(27, 9) slot instead of a BIGINT one
         std::function<void(SlotId, std::vector<TExpr>*)> make;
         std::vector<double> expected;
         Pruning pruning;
@@ -6280,23 +6282,40 @@ TEST_F(FileReaderTest, test_read_variant_virtual_column_skips_pages) {
             ParquetUTBase::append_bigint_conjunct(opcode, slot, value, exprs);
         };
     };
+    auto decimal_compare = [](TExprOpcode::type opcode, const std::string& value) {
+        return [opcode, value](SlotId slot, std::vector<TExpr>* exprs) {
+            ParquetUTBase::append_decimal_conjunct(opcode, slot, value, exprs);
+        };
+    };
     auto range = [](double first, double last, double step = 1) {
         std::vector<double> values;
         for (double v = first; v <= last; v += step) values.push_back(v);
         return values;
     };
     const std::vector<Case> cases = {
-            {"age >= 1900", "age", bigint_compare(TExprOpcode::GE, 1900), range(1900, 1999), Pruning::kSome},
-            {"age < 100", "age", bigint_compare(TExprOpcode::LT, 100), range(0, 99), Pruning::kSome},
-            {"age = 1234", "age", bigint_compare(TExprOpcode::EQ, 1234), {1234}, Pruning::kSome},
-            {"age >= 0", "age", bigint_compare(TExprOpcode::GE, 0), range(0, 1999), Pruning::kNone},
-            {"age = 5000000000", "age", bigint_compare(TExprOpcode::EQ, 5000000000), {}, Pruning::kAll},
+            {"age >= 1900", "age", false, bigint_compare(TExprOpcode::GE, 1900), range(1900, 1999), Pruning::kSome},
+            {"age < 100", "age", false, bigint_compare(TExprOpcode::LT, 100), range(0, 99), Pruning::kSome},
+            {"age = 1234", "age", false, bigint_compare(TExprOpcode::EQ, 1234), {1234}, Pruning::kSome},
+            {"age >= 0", "age", false, bigint_compare(TExprOpcode::GE, 0), range(0, 1999), Pruning::kNone},
+            // an operand outside the INT32 range of the leaf is not restated on its statistics: all pages are read
+            {"age = 5000000000", "age", false, bigint_compare(TExprOpcode::EQ, 5000000000), {}, Pruning::kNone},
+            // a DECIMAL(27, 9) slot over the DECIMAL(9, 2) leaf `price`: the cast is exact, and `=` is two bounds
+            {"price > 1990.0", "price", true, decimal_compare(TExprOpcode::GT, "1990.0"), range(1990.25, 1999.25),
+             Pruning::kSome},
+            {"price < 10.0", "price", true, decimal_compare(TExprOpcode::LT, "10.0"), range(0.25, 9.25),
+             Pruning::kSome},
+            {"price = 500.25", "price", true, decimal_compare(TExprOpcode::EQ, "500.25"), {500.25}, Pruning::kSome},
+            // no row has this price, but the pages that could hold it are read
+            {"price = 500.0", "price", true, decimal_compare(TExprOpcode::EQ, "500.0"), {}, Pruning::kSome},
+            {"price >= 0.0", "price", true, decimal_compare(TExprOpcode::GE, "0.0"), range(0.25, 1999.25),
+             Pruning::kNone},
     };
 
     for (const auto& c : cases) {
         SCOPED_TRACE(c.name);
         auto file_reader = _create_file_reader(file_path, 4096);
-        const TypeDescriptor slot_type = TYPE_BIGINT_DESC;
+        const TypeDescriptor slot_type =
+                c.decimal ? TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL128, 27, 9) : TYPE_BIGINT_DESC;
         const std::string slot_name = "data." + c.leaf;
         Utils::SlotDesc slot_descs[] = {{slot_name, slot_type}, {""}};
         auto ctx = _create_scan_context(slot_descs, file_path);
@@ -6345,7 +6364,8 @@ TEST_F(FileReaderTest, test_read_variant_virtual_column_skips_pages) {
             const ColumnPtr& column = chunk->get_column_by_slot_id(slot->id());
             for (size_t row = 0; row < chunk->num_rows(); ++row) {
                 ASSERT_FALSE(column->is_null(row));
-                actual.push_back(static_cast<double>(column->get(row).get_int64()));
+                actual.push_back(c.decimal ? static_cast<double>(column->get(row).get_int128()) / 1e9
+                                           : static_cast<double>(column->get(row).get_int64()));
             }
         }
         std::sort(actual.begin(), actual.end());
