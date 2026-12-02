@@ -392,6 +392,9 @@ public final class MetricRepo {
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_RECEIVED_BYTES;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_ERROR_ROWS;
     public static LongCounterMetric COUNTER_ROUTINE_LOAD_PAUSED;
+    public static LongCounterMetric COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS;
+    public static LongCounterMetric COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS;
+    public static LongCounterMetric COUNTER_ROUTINE_LOAD_ROUND_BACKOFFS;
     public static LongCounterMetric COUNTER_SHORTCIRCUIT_QUERY;
     public static LongCounterMetric COUNTER_SHORTCIRCUIT_RPC;
     public static LongCounterMetric COUNTER_BACKEND_SERVICE_RPC;
@@ -1159,6 +1162,18 @@ public final class MetricRepo {
         COUNTER_ROUTINE_LOAD_ERROR_ROWS = new LongCounterMetric("routine_load_error_rows", MetricUnit.ROWS,
                 "total error rows of routine load");
         STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_ERROR_ROWS);
+        // the rounds of routine load jobs by the way they ran; their rate is the cluster's round frequency
+        COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS = new LongCounterMetric("routine_load_rounds", MetricUnit.REQUESTS,
+                "total rounds of routine load jobs by the way they ran");
+        COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS.addLabel(new MetricLabel("execution_path", "coordinated"));
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_COORDINATED_ROUNDS);
+        COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS = new LongCounterMetric("routine_load_rounds", MetricUnit.REQUESTS,
+                "total rounds of routine load jobs by the way they ran");
+        COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS.addLabel(new MetricLabel("execution_path", "classic"));
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_CLASSIC_ROUNDS);
+        COUNTER_ROUTINE_LOAD_ROUND_BACKOFFS = new LongCounterMetric("routine_load_round_backoffs",
+                MetricUnit.REQUESTS, "total failed rounds of coordinated routine load jobs that retry after a backoff");
+        STARROCKS_METRIC_REGISTER.addMetric(COUNTER_ROUTINE_LOAD_ROUND_BACKOFFS);
 
         COUNTER_UNFINISHED_BACKUP_JOB = new LongCounterMetric("unfinished_backup_job", MetricUnit.REQUESTS,
                 "current unfinished backup job");
