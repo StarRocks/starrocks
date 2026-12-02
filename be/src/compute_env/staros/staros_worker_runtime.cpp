@@ -24,7 +24,6 @@
 #include <limits>
 #include <utility>
 
-#include "base/failpoint/fail_point.h"
 #include "common/config_staros_worker_fwd.h"
 #include "common/configbase.h"
 #include "common/gflags_utils.h"
@@ -34,6 +33,7 @@
 #include "common/system/cpu_info.h"
 #include "common/thread/threadpool.h"
 #include "common/util/table_metrics.h"
+#include "compute_env/staros/cache_fill_fault_injector.h"
 #include "compute_env/staros/staros_status.h"
 #include "compute_env/staros/staros_worker.h"
 #include "fs/remote_read_context.h"
@@ -83,40 +83,7 @@ DECLARE_int64(remote_read_retain_prefetched_bytes);
 
 namespace starrocks {
 
-#if defined(FIU_ENABLE) && defined(STARLET_HAS_CACHE_FILL_FAULT_INJECTOR)
-DEFINE_FAIL_POINT(remote_io_block_read_error);
-DEFINE_FAIL_POINT(remote_io_block_short_read);
-DEFINE_FAIL_POINT(remote_io_fill_complete_error);
-DEFINE_FAIL_POINT(remote_io_handle_release_pause);
-#endif
-
 namespace {
-
-#if defined(FIU_ENABLE) && defined(STARLET_HAS_CACHE_FILL_FAULT_INJECTOR)
-// Installed once before the scheduler starts. Runtime controls and hit/pause evidence belong
-// to the existing BE failpoint registry; StarOS owns status propagation and resource cleanup.
-absl::Status inject_cache_fill_fault(staros::starlet::fslib::CacheFillFaultPoint point) {
-    using Point = staros::starlet::fslib::CacheFillFaultPoint;
-    switch (point) {
-    case Point::BEFORE_READ:
-        FAIL_POINT_TRIGGER_RETURN(remote_io_block_read_error,
-                                  absl::UnavailableError("injected remote_io_block_read_error"));
-        break;
-    case Point::SHORT_READ:
-        FAIL_POINT_TRIGGER_RETURN(remote_io_block_short_read,
-                                  absl::DataLossError("injected remote_io_block_short_read"));
-        break;
-    case Point::BEFORE_COMPLETE:
-        FAIL_POINT_TRIGGER_RETURN(remote_io_fill_complete_error,
-                                  absl::UnavailableError("injected remote_io_fill_complete_error"));
-        break;
-    case Point::BEFORE_HANDLE_RELEASE:
-        FAIL_POINT_TRIGGER_EXECUTE(remote_io_handle_release_pause, {});
-        break;
-    }
-    return absl::OkStatus();
-}
-#endif
 
 // Both globals are read by any thread that touches a starlet-backed filesystem and are released by
 // `shutdown_staros_worker()` while such threads may still be running, so every access goes through
