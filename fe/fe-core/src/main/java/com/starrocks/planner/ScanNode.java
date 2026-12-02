@@ -87,6 +87,11 @@ public abstract class ScanNode extends PlanNode {
     protected DataCacheOptions dataCacheOptions = null;
     protected long warehouseId = WarehouseManager.DEFAULT_WAREHOUSE_ID;
     protected ScanOptimizeOption scanOptimizeOption;
+
+    // Set to true when the pushed-down limit has been reached. Subclasses that support limit
+    // pushdown (HDFS, Iceberg, DeltaLake) inherit this field and should check it in
+    // getScanRangeLocations() to stop returning scan ranges once the limit is hit.
+    protected volatile boolean reachLimit = false;
     // The column names applied dict optimization
     // used for explain
     protected final List<String> appliedDictStringColumns = new ArrayList<>();
@@ -165,6 +170,11 @@ public abstract class ScanNode extends PlanNode {
     }
 
     public void setReachLimit() {
+        reachLimit = true;
+    }
+
+    public boolean reachLimit() {
+        return reachLimit;
     }
 
     // A complete runtime filter that a BE reports to have arrived at this scan.

@@ -31,6 +31,7 @@
 #include "exec/pipeline/empty_set_operator.h"
 #include "exec/pipeline/fragment_execution_params.h"
 #include "exec/pipeline/query_context.h"
+#include "exec/runtime/query_context_manager.h"
 #include "exec/pipeline/scan/morsel_queue_factory.h"
 #include "exec/pipeline_node.h"
 #include "exec/runtime/fragment_context.h"
@@ -401,3 +402,43 @@ TEST_F(FragmentExecutorPartitionTest, DriverAdmissionPrecedesInstantiation) {
 }
 
 } // namespace starrocks::orchestration
+
+// Regression test for #85244: append_incremental_scan_ranges must return OK
+// (not InternalError) when the fragment has already finished, so that late
+// scan ranges delivered after a limit query's fragment exits don't fail the query.
+TEST(FragmentExecutorAppendIncrementalScanRangesTest, ReturnsOkWhenFragmentCtxIsNull) {
+    ComputeEnv compute_env;
+    ExecEnv exec_env;
+    exec_env.set_compute_env(&compute_env);
+    exec_env._query_context_mgr = new pipeline::QueryContextManager(5);
+    ASSERT_OK(exec_env._query_context_mgr->init(nullptr));
+    exec_env._refresh_service_contexts();
+
+    TUniqueId query_id;
+    query_id.__set_hi(100);
+    query_id.__set_lo(200);
+    TUniqueId instance_id;
+    instance_id.__set_hi(999);
+    instance_id.__set_lo(888);
+
+    // Register a QueryContext so query_ctx is not null, but leave fragment_ctx unregistered.
+    auto query_ctx = exec_env.query_context_mgr()->get_or_register(query_id);
+    ASSERT_TRUE(query_ctx.ok());
+    ASSERT_NE(nullptr, *query_ctx);
+
+    TExecPlanFragmentParams request;
+    TPlanFragmentExecParams params;
+    params.__set_query_id(query_id);
+    params.__set_fragment_instance_id(instance_id);
+    request.__set_params(params);
+    // request.fragment must NOT be set (DCHECK in append_incremental_scan_ranges)
+
+    TExecPlanFragmentResult result;
+    auto status = FragmentExecutor::append_incremental_scan_ranges(&exec_env, std::move(request), &result);
+    EXPECT_TRUE(status.ok()) << status;
+
+    exec_env.query_context_mgr()->remove(query_id);
+    delete exec_env._query_context_mgr;
+    exec_env._query_context_mgr = nullptr;
+    exec_env.set_compute_env(nullptr);
+}

@@ -94,7 +94,6 @@ public class IcebergScanNode extends ScanNode {
     private IcebergConnectorScanRangeSource scanRangeSource = null;
     private final IcebergTableMORParams tableFullMORParams;
     private final IcebergMORParams morParams;
-    private volatile boolean reachLimit = false;
     private int selectedPartitionCount = -1;
     private Optional<List<BucketProperty>> bucketProperties = Optional.empty();
     private PartitionIdGenerator partitionIdGenerator = null;
@@ -135,11 +134,6 @@ public class IcebergScanNode extends ScanNode {
     }
 
     @Override
-    public void setReachLimit() {
-        reachLimit = true;
-    }
-
-    @Override
     public void addRuntimeFilterSummary(PScanRuntimeFilterSummary summary) {
         IcebergConnectorScanRangeSource source = scanRangeSource;
         if (source != null) {
@@ -164,6 +158,9 @@ public class IcebergScanNode extends ScanNode {
 
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
+        if (reachLimit) {
+            return List.of();
+        }
         if (tvrVersionRange.isEmpty() || scanRangeSource == null) {
             return List.of();
         }
