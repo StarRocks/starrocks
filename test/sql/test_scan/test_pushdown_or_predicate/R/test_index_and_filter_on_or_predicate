@@ -1327,15 +1327,9 @@ select count(1) from t1 where c_int_2_seq*2 = (1280000*2+20)*2 or c_int_2_seq*2 
 update information_schema.be_configs set value="false" where name= "enable_index_page_level_zonemap_filter";
 -- result:
 -- !result
-update information_schema.be_configs set value="true" where name= "enable_index_segment_level_zonemap_filter";
--- result:
--- !result
-update information_schema.be_configs set value="true" where name= "enable_index_page_level_zonemap_filter";
--- result:
--- !result
-update information_schema.be_configs set value="true" where name= "enable_index_bloom_filter";
--- result:
--- !result
-update information_schema.be_configs set value="true" where name= "enable_index_bitmap_filter";
--- result:
--- !result
+CLEANUP {
+  update information_schema.be_configs set value="true" where name= "enable_index_segment_level_zonemap_filter";
+  update information_schema.be_configs set value="true" where name= "enable_index_page_level_zonemap_filter";
+  update information_schema.be_configs set value="true" where name= "enable_index_bloom_filter";
+  update information_schema.be_configs set value="true" where name= "enable_index_bitmap_filter";
+} END CLEANUP
