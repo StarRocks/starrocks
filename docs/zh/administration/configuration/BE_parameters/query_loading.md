@@ -1215,6 +1215,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：控制 random bucketing 大小检查在 Lake metadata 缓存未命中时是否允许回退到对象存储 LIST。`true` 表示回退到 LIST 元数据文件计算 base size（历史行为、估算更准确）；`false` 表示跳过 LIST，直接使用 `base_size = 0`，可减少 LIST object 请求，但因大小估算精度下降，可能使 immutable 标记稍晚触发。
 - 引入版本：4.1.0, 4.0.7, 3.5.15
 
+### enable_simd_csv
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：CSV 读取器将 CSV 数据的行拆分为字段时是否使用 SIMD 指令。该参数只影响 CSV 数据的解析速度，取 `true` 或 `false` 解析出的行相同。修改后对之后打开的数据文件和 Stream Load 作业生效。
+- 引入版本：-
+
 ### enable_stream_load_verbose_log
 
 - 默认值：false
