@@ -1326,6 +1326,24 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Description: The amount of time after which a connection to a Hive metastore times out.
 - Introduced in: -
 
+### `hive_partition_stats_rpc_batch_size`
+
+- Default: 100
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of partitions in one partition column statistics request to the Hive metastore. A request for many partitions can be slow, for example when the metastore is backed by AWS Glue, which serves it one partition at a time, and a request that times out returns nothing. StarRocks therefore fetches the partition column statistics in batches of this size.
+- Introduced in: -
+
+### `hive_partition_stats_rpc_max_split_depth`
+
+- Default: 3
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The number of times a batch of the partition column statistics request is split in half and retried after it fails with a transport error, such as a read timeout. Only the failed batch is retried. If the batch still fails, StarRocks stops fetching the remaining batches of the request, and the partitions that were not fetched have no column statistics; a background refresh keeps their cached column statistics. `0` disables the retry.
+- Introduced in: -
+
 ### `jdbc_connection_idle_timeout_ms`
 
 - Default: 600000

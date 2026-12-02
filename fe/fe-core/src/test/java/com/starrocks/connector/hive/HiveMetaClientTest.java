@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.hive;
 
+import com.starrocks.common.Config;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import mockit.Expectations;
@@ -27,6 +28,7 @@ import org.apache.hadoop.hive.metastore.HiveMetaHookLoader;
 import org.apache.hadoop.hive.metastore.HiveMetaStoreClient;
 import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.hive.metastore.RetryingMetaStoreClient;
+import org.apache.hadoop.hive.metastore.api.ColumnStatisticsObj;
 import org.apache.hadoop.hive.metastore.api.MetaException;
 import org.apache.hadoop.hive.metastore.api.Partition;
 import org.apache.hadoop.hive.metastore.api.Table;
@@ -36,15 +38,22 @@ import org.apache.thrift.transport.TTransportException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static com.starrocks.connector.hive.HiveConnector.HIVE_METASTORE_CONNECTION_POOL_SIZE;
 
@@ -325,9 +334,6 @@ public class HiveMetaClientTest {
                 metaStoreClient.getTableColumnStatistics(dbName, tblName, new ArrayList<>());
                 result = any;
 
-                metaStoreClient.getPartitionColumnStatistics(dbName, tblName, new ArrayList<>(), new ArrayList<>());
-                result = any;
-
                 metaStoreClient.getNextNotification(0, 0, null);
                 result = any;
             }
@@ -345,11 +351,167 @@ public class HiveMetaClientTest {
         Assertions.assertThrows(StarRocksConnectorException.class,
                 () -> client.getPartitionsByNames(dbName, tblName, Arrays.asList("retry")));
 
-        Assertions.assertThrows(StarRocksConnectorException.class,
-                () -> client.getPartitionColumnStats(dbName, tblName, new ArrayList<>(), Arrays.asList()));
+        // No partitions, no request.
+        Assertions.assertTrue(client.getPartitionColumnStats(dbName, tblName, new ArrayList<>(), Arrays.asList()).isEmpty());
         client.getTableColumnStats(dbName, tblName, new ArrayList<>());
         client.getNextNotification(0, 0, null);
 
     }
-}
 
+    /**
+     * A metastore client whose partition column statistics call fails with a transport error when
+     * {@code failsOn} matches the requested partitions. It records every request and every close.
+     */
+    private static class FakePartitionStatsClient {
+        final List<List<String>> requests = new ArrayList<>();
+        int closeCount = 0;
+        Predicate<List<String>> failsOn = parts -> false;
+        boolean failWithMetaException = false;
+
+        @SuppressWarnings("unchecked")
+        IMetaStoreClient proxy() {
+            return (IMetaStoreClient) Proxy.newProxyInstance(IMetaStoreClient.class.getClassLoader(),
+                    new Class<?>[] {IMetaStoreClient.class}, (p, method, args) -> {
+                        if (method.getName().equals("close")) {
+                            closeCount++;
+                            return null;
+                        }
+                        if (method.getName().equals("getPartitionColumnStatistics") && args.length == 4) {
+                            List<String> parts = new ArrayList<>((List<String>) args[2]);
+                            requests.add(parts);
+                            if (failsOn.test(parts)) {
+                                if (failWithMetaException) {
+                                    throw new MetaException("rejected");
+                                }
+                                throw new TTransportException("Socket is closed by peer");
+                            }
+                            Map<String, List<ColumnStatisticsObj>> res = new HashMap<>();
+                            parts.forEach(part -> res.put(part, new ArrayList<>()));
+                            return res;
+                        }
+                        return null;
+                    });
+        }
+    }
+
+    private static List<String> partitions(int n) {
+        return IntStream.range(0, n).mapToObj(i -> "p" + i).collect(Collectors.toList());
+    }
+
+    private HiveMetaClient newClient(FakePartitionStatsClient fake) {
+        IMetaStoreClient proxy = fake.proxy();
+        new MockUp<RetryingMetaStoreClient>() {
+            @Mock
+            public IMetaStoreClient getProxy(Configuration hiveConf, HiveMetaHookLoader hookLoader,
+                                             ConcurrentHashMap<String, Long> metaCallTimeMap, String mscClassName,
+                                             boolean allowEmbedded) throws MetaException {
+                return proxy;
+            }
+        };
+        HiveConf hiveConf = new HiveConf();
+        hiveConf.set(MetastoreConf.ConfVars.THRIFT_URIS.getHiveName(), "thrift://127.0.0.1:90300");
+        return new HiveMetaClient(hiveConf);
+    }
+
+    private static void withStatsRpcConfig(int batchSize, int maxSplitDepth, Runnable body) {
+        int oldBatchSize = Config.hive_partition_stats_rpc_batch_size;
+        int oldMaxSplitDepth = Config.hive_partition_stats_rpc_max_split_depth;
+        Config.hive_partition_stats_rpc_batch_size = batchSize;
+        Config.hive_partition_stats_rpc_max_split_depth = maxSplitDepth;
+        try {
+            body.run();
+        } finally {
+            Config.hive_partition_stats_rpc_batch_size = oldBatchSize;
+            Config.hive_partition_stats_rpc_max_split_depth = oldMaxSplitDepth;
+        }
+    }
+
+    private static List<Integer> requestSizes(FakePartitionStatsClient fake) {
+        return fake.requests.stream().map(List::size).collect(Collectors.toList());
+    }
+
+    @Test
+    public void testPartitionColumnStatsFetchedInBatches() {
+        FakePartitionStatsClient fake = new FakePartitionStatsClient();
+        HiveMetaClient client = newClient(fake);
+        withStatsRpcConfig(3, 3, () -> {
+            Map<String, List<ColumnStatisticsObj>> stats =
+                    client.getPartitionColumnStats("db", "tbl", partitions(7), Arrays.asList("c1"));
+            Assertions.assertEquals(7, stats.size());
+            Assertions.assertEquals(Arrays.asList(3, 3, 1), requestSizes(fake));
+            Assertions.assertEquals(0, fake.closeCount);
+        });
+    }
+
+    @Test
+    public void testPartitionColumnStatsSplitsOnlyFailedBatch() {
+        FakePartitionStatsClient fake = new FakePartitionStatsClient();
+        // A request for more than 2 partitions that includes p5 times out.
+        fake.failsOn = parts -> parts.size() > 2 && parts.contains("p5");
+        HiveMetaClient client = newClient(fake);
+        withStatsRpcConfig(4, 3, () -> {
+            Map<String, List<ColumnStatisticsObj>> stats =
+                    client.getPartitionColumnStats("db", "tbl", partitions(8), Arrays.asList("c1"));
+            Assertions.assertEquals(8, stats.size());
+            // p0..p3 is fetched once; only the failed batch p4..p7 is split.
+            Assertions.assertEquals(Arrays.asList(
+                    partitions(4),
+                    Arrays.asList("p4", "p5", "p6", "p7"),
+                    Arrays.asList("p4", "p5"),
+                    Arrays.asList("p6", "p7")), fake.requests);
+            // The client of the failed request is closed, not returned to the pool.
+            Assertions.assertEquals(1, fake.closeCount);
+        });
+    }
+
+    @Test
+    public void testPartitionColumnStatsStopsAtMaxSplitDepth() {
+        FakePartitionStatsClient fake = new FakePartitionStatsClient();
+        fake.failsOn = parts -> parts.contains("p4");
+        HiveMetaClient client = newClient(fake);
+        withStatsRpcConfig(4, 1, () -> {
+            HiveMetaClient.PartitionColumnStatsException e = Assertions.assertThrows(
+                    HiveMetaClient.PartitionColumnStatsException.class,
+                    () -> client.getPartitionColumnStats("db", "tbl", partitions(12), Arrays.asList("c1")));
+            // p0..p3 ok, p4..p7 fails, split once into p4,p5 which fails again: stop, p8..p11 is not requested.
+            Assertions.assertEquals(Arrays.asList(4, 4, 2), requestSizes(fake));
+            Assertions.assertEquals(new HashSet<>(partitions(4)), e.getFetchedStats().keySet());
+            Set<String> unfetched = new HashSet<>(partitions(12));
+            unfetched.removeAll(partitions(4));
+            Assertions.assertEquals(unfetched, e.getUnfetchedPartitions());
+            Assertions.assertEquals(2, fake.closeCount);
+        });
+    }
+
+    @Test
+    public void testPartitionColumnStatsSinglePartitionFailureNotSplit() {
+        FakePartitionStatsClient fake = new FakePartitionStatsClient();
+        fake.failsOn = parts -> true;
+        HiveMetaClient client = newClient(fake);
+        withStatsRpcConfig(500, 3, () -> {
+            Assertions.assertThrows(HiveMetaClient.PartitionColumnStatsException.class,
+                    () -> client.getPartitionColumnStats("db", "tbl", partitions(1), Arrays.asList("c1")));
+            Assertions.assertEquals(Arrays.asList(1), requestSizes(fake));
+        });
+    }
+
+    @Test
+    public void testPartitionColumnStatsNoSplitWhenDisabledOrNonTransportError() {
+        FakePartitionStatsClient fake = new FakePartitionStatsClient();
+        fake.failsOn = parts -> true;
+        HiveMetaClient client = newClient(fake);
+        withStatsRpcConfig(500, 0, () -> {
+            Assertions.assertThrows(HiveMetaClient.PartitionColumnStatsException.class,
+                    () -> client.getPartitionColumnStats("db", "tbl", partitions(10), Arrays.asList("c1")));
+            Assertions.assertEquals(Arrays.asList(10), requestSizes(fake));
+        });
+
+        fake.requests.clear();
+        fake.failWithMetaException = true;
+        withStatsRpcConfig(500, 3, () -> {
+            Assertions.assertThrows(HiveMetaClient.PartitionColumnStatsException.class,
+                    () -> client.getPartitionColumnStats("db", "tbl", partitions(10), Arrays.asList("c1")));
+            Assertions.assertEquals(Arrays.asList(10), requestSizes(fake));
+        });
+    }
+}
