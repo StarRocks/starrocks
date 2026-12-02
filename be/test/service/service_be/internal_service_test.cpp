@@ -15,6 +15,7 @@
 #include "service/service_be/internal_service.h"
 
 #include <brpc/controller.h>
+#include <google/protobuf/descriptor.h>
 #include <gtest/gtest.h>
 
 #include <memory>
@@ -23,6 +24,7 @@
 #include "exec/tablet_sink_index_channel.h"
 #include "runtime/exec_env.h"
 #include "service/brpc_service_test_util.h"
+#include "util/starrocks_metrics.h"
 
 namespace starrocks {
 
@@ -158,6 +160,47 @@ TEST_F(InternalServiceTest, test_load_diagnose) {
     st = Status(response.stack_trace_status());
     ASSERT_FALSE(st.ok());
     ASSERT_TRUE(st.message().find("can't find the load channel") != std::string::npos);
+}
+
+TEST_F(InternalServiceTest, test_call_method_records_rpc_payload_bytes) {
+    // StarRocksMetrics is a process-wide singleton shared with other tests, so only assert on deltas.
+    auto* starrocks_metrics = StarRocksMetrics::instance();
+    auto* registry = starrocks_metrics->metrics();
+
+    const auto* method = PInternalService::descriptor()->FindMethodByName("get_load_replica_status");
+    ASSERT_NE(nullptr, method);
+    auto* method_metrics = starrocks_metrics->internal_service_rpc_metrics(method);
+    ASSERT_NE(nullptr, method_metrics);
+    MetricLabels labels;
+    labels.add("method", "get_load_replica_status");
+    ASSERT_EQ(&method_metrics->request_bytes, registry->get_metric("internal_service_rpc_request_bytes", labels));
+    ASSERT_EQ(&method_metrics->response_bytes, registry->get_metric("internal_service_rpc_response_bytes", labels));
+
+    const int64_t request_bytes_before = method_metrics->request_bytes.value();
+    const int64_t response_bytes_before = method_metrics->response_bytes.value();
+
+    BackendInternalServiceImpl<PInternalService> service(ExecEnv::GetInstance());
+    PLoadReplicaStatusRequest request;
+    request.mutable_load_id()->set_hi(0);
+    request.mutable_load_id()->set_lo(0);
+    request.set_txn_id(1);
+    request.set_sink_id(1);
+    request.set_node_id(1);
+    request.add_tablet_ids(1);
+    PLoadReplicaStatusResult response;
+    brpc::Controller cntl;
+    const std::string attachment = "0123456789";
+    cntl.request_attachment().append(attachment);
+    MockClosure closure;
+
+    service.CallMethod(method, &cntl, &request, &response, &closure);
+
+    ASSERT_TRUE(closure.has_run());
+    ASSERT_EQ(1, response.replica_statuses_size());
+    ASSERT_EQ(request_bytes_before + static_cast<int64_t>(request.ByteSizeLong() + attachment.size()),
+              method_metrics->request_bytes.value());
+    ASSERT_EQ(response_bytes_before + static_cast<int64_t>(response.ByteSizeLong()),
+              method_metrics->response_bytes.value());
 }
 
 TEST_F(InternalServiceTest, test_get_load_replica_status) {
