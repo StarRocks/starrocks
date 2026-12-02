@@ -576,6 +576,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: すべてが待機している場合の、ロードによるオブジェクトストレージ読み取りの割り当て。Publish、主キーインデックス、削除ファイル、ロードのスピルを含みます。`remote_read_query_weight`、`remote_read_compaction_weight`、`remote_read_background_weight`、`remote_read_prefetch_weight` に対する相対値です。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
 - 導入バージョン: -
 
+### remote_read_max_queued
+
+- デフォルト: 65536
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: CN のリモート I/O スケジューラで待機するリクエスト数の上限。待機中のリクエストがこの数に達すると、新しい先読みリクエストは拒否され、そのブロックは読み取り側が実際に読む時点で読み取られます。クエリやタスクが待っている読み取りは拒否されません。値を小さくしても待機中のリクエストは取り消されず、待機数が新しい値を下回るまで新しい先読みは拒否されます。正の値である必要があります。`remote_io_scheduler_enable` が `true` の場合にのみ有効です。
+- 導入バージョン: -
+
 ### remote_read_prefetch_weight
 
 - デフォルト: 5

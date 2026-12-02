@@ -183,6 +183,11 @@ CONF_mInt32(remote_read_background_weight, "1");
 // queries wait for their reads. Must be positive. Only used when remote_io_scheduler_enable is true.
 CONF_mInt32(remote_read_prefetch_weight, "5");
 
+// Requests the scheduler keeps queued on the node: a read-ahead beyond it is refused and its block is read when the
+// query reaches it, while a read somebody waits for is never refused. Lowering it cancels no queued request; new
+// read-ahead is refused until fewer are queued. Must be positive. Only used when remote_io_scheduler_enable is true.
+CONF_mInt32(remote_read_max_queued, "65536");
+
 // Cache blocks a query's segment reader keeps asked for ahead of what it is consuming -- queued, in flight, or filled
 // and not read yet -- while the remote I/O scheduler is enabled. It bounds how far a reader runs ahead of itself;
 // when the blocks are fetched is the scheduler's decision. Loads and other background reads do not read ahead;

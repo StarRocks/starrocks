@@ -262,6 +262,10 @@ Status validate_remote_io_scheduler_config() {
                 config::remote_read_adaptive_min_inflight, config::remote_read_weight_decay_ios,
                 config::remote_read_weight_decay_min));
     }
+    if (config::remote_read_max_queued <= 0) {
+        return Status::InvalidArgument(
+                fmt::format("remote_read_max_queued must be positive (got {})", config::remote_read_max_queued));
+    }
     if (config::remote_read_retain_prefetched_bytes < 0) {
         return Status::InvalidArgument(fmt::format("remote_read_retain_prefetched_bytes must not be negative (got {})",
                                                    config::remote_read_retain_prefetched_bytes));
@@ -282,6 +286,7 @@ fslib::RemoteReadSchedulerOptions remote_read_scheduler_options() {
     opts.adaptive_min_inflight = config::remote_read_adaptive_min_inflight;
     opts.weight_decay_ios = config::remote_read_weight_decay_ios;
     opts.weight_decay_min = config::remote_read_weight_decay_min;
+    opts.max_queued = config::remote_read_max_queued;
     auto weight = [&](fslib::ReadWorkload workload) -> int32_t& {
         return opts.workload_weights[static_cast<size_t>(workload)];
     };
@@ -353,7 +358,7 @@ Status enable_remote_io_scheduler() {
     LOG(INFO) << "remote I/O scheduler enabled: io_threads=" << opts.io_threads
               << " adaptive_limit=" << opts.adaptive_limit << " adaptive_min_inflight=" << opts.adaptive_min_inflight
               << " block_bytes=" << opts.block_bytes << " weight_decay_ios=" << opts.weight_decay_ios
-              << " weight_decay_min=" << opts.weight_decay_min
+              << " weight_decay_min=" << opts.weight_decay_min << " max_queued=" << opts.max_queued
               << " query:load:compaction:background:prefetch=" << describe_remote_read_weights(opts)
               << " remote_prefetch_window_blocks=" << config::remote_prefetch_window_blocks
               << " remote_read_skip_contended_cache_writes=" << config::remote_read_skip_contended_cache_writes
@@ -381,7 +386,7 @@ Status apply_remote_io_scheduler_config_update() {
 }
 
 Status update_remote_io_scheduler(const RemoteReadSchedulerUpdate& update) {
-    // As at startup: block_bytes comes from a static config and max_queued from no config, so both stay as in force.
+    // As at startup: block_bytes comes from a static config, so it stays as in force.
     const fslib::RemoteReadSchedulerOptions opts = remote_read_scheduler_options();
     if (auto st = update(opts); !st.ok()) {
         return Status::InvalidArgument(fmt::format("remote I/O scheduler update rejected: {}", st.message()));
@@ -389,6 +394,7 @@ Status update_remote_io_scheduler(const RemoteReadSchedulerUpdate& update) {
     LOG(INFO) << "remote I/O scheduler updated: io_threads=" << opts.io_threads
               << " adaptive_limit=" << opts.adaptive_limit << " adaptive_min_inflight=" << opts.adaptive_min_inflight
               << " weight_decay_ios=" << opts.weight_decay_ios << " weight_decay_min=" << opts.weight_decay_min
+              << " max_queued=" << opts.max_queued
               << " query:load:compaction:background:prefetch=" << describe_remote_read_weights(opts);
     return Status::OK();
 }
