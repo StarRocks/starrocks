@@ -21,7 +21,9 @@
 #include "column/struct_column.h"
 #include "column/type_traits.h"
 #include "fmt/core.h"
+#include "testutil/sync_point.h"
 #include "udf/java/java_udf.h"
+#include "udf/java/utils.h"
 #include "util/defer_op.h"
 
 namespace starrocks {
@@ -57,6 +59,24 @@ Status JniScanner::do_open(RuntimeState* state) {
 }
 
 void JniScanner::do_close(RuntimeState* runtime_state) noexcept {
+    if (_jni_scanner_obj == nullptr && _jni_scanner_cls == nullptr) {
+        return;
+    }
+    // The last reference to a QueryContext can be dropped inside a brpc completion callback, and then
+    // the scanner is closed on a bthread, which cannot attach to the JVM: getting a JNIEnv there fails
+    // a CHECK and takes the whole process down. Run the JNI calls on a pthread of the connector scan
+    // executor instead and wait for them; call_hdfs_scan_function_in_pthread() runs them inline on a
+    // pthread already.
+    auto ret = call_hdfs_scan_function_in_pthread([this]() {
+        _close_jni_scanner();
+        return Status::OK();
+    });
+    Status st = ret->get_future().get();
+    LOG_IF(WARNING, !st.ok()) << "Failed to close the off-heap table scanner: " << st;
+}
+
+void JniScanner::_close_jni_scanner() {
+    TEST_SYNC_POINT("JniScanner::_close_jni_scanner");
     if (_jni_scanner_obj != nullptr) {
         JNIEnv* env = JVMFunctionHelper::getInstance().getEnv();
         if (_jni_scanner_close != nullptr) {
