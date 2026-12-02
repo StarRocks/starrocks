@@ -57,6 +57,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileStore;
 import java.nio.file.Files;
@@ -71,10 +72,15 @@ public class MetaHelper {
     public static final String X_IMAGE_SIZE = "X-Image-Size";
     public static final String X_IMAGE_CHECKSUM = "X-Image-Checksum";
     private static final int BUFFER_BYTES = 8 * 1024;
-    private static final int CHECKPOINT_LIMIT_BYTES = 30 * 1024 * 1024;
+    private static final int NO_SPEED_LIMIT = 0;
 
-    public static int getLimit() {
-        return CHECKPOINT_LIMIT_BYTES;
+    /**
+     * {@code image_download_speed_limit_mb_per_second} in bytes per second, the unit of
+     * {@link IOUtils#copyBytes}. 0 is no limit.
+     */
+    private static int downloadSpeedLimit() {
+        long bytesPerSecond = Config.image_download_speed_limit_mb_per_second * 1024L * 1024L;
+        return (int) Math.max(0, Math.min(Integer.MAX_VALUE, bytesPerSecond));
     }
 
     // rename the .PART_SUFFIX file to filename
@@ -88,6 +94,17 @@ public class MetaHelper {
     }
 
     public static void downloadImageFile(String urlStr, int timeout, String journalId, File destDir)
+            throws IOException {
+        downloadImageFile(urlStr, timeout, journalId, destDir, true);
+    }
+
+    /**
+     * Same as {@link #downloadImageFile(String, int, String, File)}, with the choice of not limiting the
+     * speed to {@code image_download_speed_limit_mb_per_second}. An FE that downloads an image from its
+     * helper node at startup does not limit it.
+     */
+    public static void downloadImageFile(String urlStr, int timeout, String journalId, File destDir,
+                                         boolean limitSpeed)
             throws IOException {
         HttpURLConnection conn = null;
         String checksum = null;
@@ -109,13 +126,19 @@ public class MetaHelper {
 
             BufferedInputStream bin = new BufferedInputStream(conn.getInputStream());
 
-            // Do not limit speed in client side.
-            long bytes = IOUtils.copyBytes(bin, out, BUFFER_BYTES, CHECKPOINT_LIMIT_BYTES, false);
+            // The image is synced to disk piece by piece while it is written. Otherwise all of it stays in the
+            // page cache until the force() below, which then writes it in one go and keeps the meta disk, which
+            // the BDB journal shares, busy for as long as that takes.
+            long syncIntervalBytes = Config.image_download_sync_interval_mb * 1024L * 1024L;
+            FileChannel channel = out.getChannel();
+            long bytes = IOUtils.copyBytes(bin, out, BUFFER_BYTES,
+                    limitSpeed ? downloadSpeedLimit() : NO_SPEED_LIMIT, false,
+                    syncIntervalBytes, () -> channel.force(false));
             if ((imageSize > 0) && (bytes != imageSize)) {
                 throw new IOException("Unexpected image size, expected: " + imageSize + ", actual: " + bytes);
             }
 
-            out.getChannel().force(true);
+            channel.force(true);
 
             checksum = conn.getHeaderField(X_IMAGE_CHECKSUM);
         } finally {
@@ -189,8 +212,7 @@ public class MetaHelper {
 
             BufferedInputStream bin = new BufferedInputStream(conn.getInputStream());
 
-            // Do not limit speed in client side.
-            long bytes = IOUtils.copyBytes(bin, out, BUFFER_BYTES, CHECKPOINT_LIMIT_BYTES, true);
+            long bytes = IOUtils.copyBytes(bin, out, BUFFER_BYTES, NO_SPEED_LIMIT, true);
 
             if ((imageSize > 0) && (bytes != imageSize)) {
                 throw new IOException("Unexpected image size, expected: " + imageSize + ", actual: " + bytes);
