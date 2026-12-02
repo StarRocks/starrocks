@@ -24,12 +24,24 @@ import com.starrocks.load.loadv2.LoadJob;
 import com.starrocks.load.streamload.StreamLoadHttpHeader;
 import com.starrocks.load.streamload.StreamLoadInfo;
 import com.starrocks.load.streamload.StreamLoadKvParams;
+<<<<<<< HEAD
+=======
+import com.starrocks.planner.ScanNode;
+import com.starrocks.qe.SessionVariable;
+>>>>>>> 740e603 ([BugFix] Honor the timezone header in merge commit and parallel transaction stream loads (#85170))
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.LoadPlanner;
 import com.starrocks.task.LoadEtlTask;
+import com.starrocks.thrift.TExpr;
+import com.starrocks.thrift.TExprNode;
 import com.starrocks.thrift.TLoadInfo;
+<<<<<<< HEAD
+=======
+import com.starrocks.thrift.TQueryGlobals;
+import com.starrocks.thrift.TQueryOptions;
+>>>>>>> 740e603 ([BugFix] Honor the timezone header in merge commit and parallel transaction stream loads (#85170))
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TStreamLoadInfo;
 import com.starrocks.thrift.TUniqueId;
@@ -40,6 +52,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -823,6 +839,159 @@ public class MergeCommitTaskTest extends BatchWriteTestBase {
         assertEquals(MergeCommitTask.TaskState.FINISHED, task.getTaskState().first);
         // the bytes the backends received for the merged requests, not the bytes the sink wrote
         assertEquals(4096, task.toThrift().get(0).getNum_scan_bytes());
+    }
+
+    @Test
+    public void testTimezoneReachesQueryGlobals() throws Exception {
+        // The compute nodes evaluate from_unixtime(), now() and DEFAULT CURRENT_TIMESTAMP in the time zone of the
+        // query globals. The task's session starts from the global time_zone, which must not win over the request's.
+        SessionVariable globalDefault = GlobalStateMgr.getCurrentState().getVariableMgr().getDefaultSessionVariable();
+        String saved = globalDefault.getTimeZone();
+        globalDefault.setTimeZone("Europe/Berlin");
+        try {
+            assertEquals("America/Los_Angeles", runAndGetQueryGlobals("America/Los_Angeles").getTime_zone());
+            assertEquals("UTC", runAndGetQueryGlobals("UTC").getTime_zone());
+            assertEquals("+05:30", runAndGetQueryGlobals("+5:30").getTime_zone());
+            // Stream Load accepts the CST alias, which stands for Asia/Shanghai.
+            assertEquals("Asia/Shanghai", runAndGetQueryGlobals("CST").getTime_zone());
+        } finally {
+            globalDefault.setTimeZone(saved);
+        }
+    }
+
+    @Test
+    public void testNoTimezoneKeepsGlobalTimeZone() throws Exception {
+        // A request without timezone keeps the global time_zone, as merge commit loads have always done.
+        SessionVariable globalDefault = GlobalStateMgr.getCurrentState().getVariableMgr().getDefaultSessionVariable();
+        String saved = globalDefault.getTimeZone();
+        globalDefault.setTimeZone("Europe/Berlin");
+        try {
+            assertEquals("Europe/Berlin", runAndGetQueryGlobals(null).getTime_zone());
+        } finally {
+            globalDefault.setTimeZone(saved);
+        }
+    }
+
+    /**
+     * Runs a merge commit task whose request sets {@code timezone} to the given value (null: not set) and returns the
+     * query globals the compute nodes would execute its plan with.
+     */
+    private TQueryGlobals runAndGetQueryGlobals(String timezone) throws Exception {
+        Map<String, String> map = new HashMap<>(kvParams.toMap());
+        if (timezone != null) {
+            map.put(StreamLoadHttpHeader.HTTP_TIMEZONE, timezone);
+        }
+        StreamLoadKvParams params = new StreamLoadKvParams(map);
+        StreamLoadInfo info = StreamLoadInfo.fromHttpStreamLoadRequest(null, -1, Optional.empty(), params,
+                CRAcquireContext.of(WarehouseManager.DEFAULT_WAREHOUSE_NAME));
+        TUniqueId taskLoadId = UUIDUtil.genTUniqueId();
+        String taskLabel = "merge_commit_tz_" + DebugUtil.printId(taskLoadId);
+        MergeCommitTask task = new MergeCommitTask(
+                GlobalStateMgr.getCurrentState().getNextId(),
+                DATABASE_1.getId(),
+                new TableId(DB_NAME_1, TABLE_NAME_1_1),
+                taskLabel,
+                taskLoadId,
+                info,
+                1000,
+                params,
+                "root",
+                warehouseName,
+                new HashSet<>(Arrays.asList(10002L, 10003L)),
+                coordinatorFactory,
+                loadExecuteCallback);
+
+        stubCoordinatorSuccess();
+        // Build the job spec from the planned load the way DefaultCoordinator.Factory does.
+        AtomicReference<TQueryGlobals> queryGlobals = new AtomicReference<>();
+        when(coordinatorFactory.createStreamLoadScheduler(any(LoadPlanner.class))).thenAnswer(invocation -> {
+            LoadPlanner loadPlanner = invocation.getArgument(0);
+            queryGlobals.set(JobSpec.Factory.fromStreamLoadJobSpec(loadPlanner).getQueryGlobals());
+            return coordinator;
+        });
+
+        task.run();
+        assertEquals(TransactionStatus.VISIBLE, getTxnStatus(taskLabel));
+        assertNotNull(queryGlobals.get());
+        return queryGlobals.get();
+    }
+
+    @Test
+    public void testTimezoneReachesDefaultCurrentTimestamp() throws Exception {
+        // The planner computes DEFAULT CURRENT_TIMESTAMP of a column the load leaves out as a constant, in the session
+        // time zone bound while it plans, so the request's timezone must be set before planning.
+        SessionVariable globalDefault = GlobalStateMgr.getCurrentState().getVariableMgr().getDefaultSessionVariable();
+        String saved = globalDefault.getTimeZone();
+        globalDefault.setTimeZone("Europe/Berlin");
+        try {
+            assertPlannedDefaultCurrentTimestamp("America/Los_Angeles", "America/Los_Angeles");
+            assertPlannedDefaultCurrentTimestamp(null, "Europe/Berlin");
+        } finally {
+            globalDefault.setTimeZone(saved);
+        }
+    }
+
+    /**
+     * Plans a merge commit task into {@code c0} of a table whose {@code c1} is DEFAULT CURRENT_TIMESTAMP, with the
+     * request's {@code timezone} set to the given value (null: not set), and checks that the planner computed
+     * {@code c1} as the start time of the load's session in {@code expectedZone}. The load stops before it executes.
+     */
+    private void assertPlannedDefaultCurrentTimestamp(String timezone, String expectedZone) throws Exception {
+        Map<String, String> map = new HashMap<>(kvParams.toMap());
+        map.put(StreamLoadHttpHeader.HTTP_COLUMNS, "c0");
+        if (timezone != null) {
+            map.put(StreamLoadHttpHeader.HTTP_TIMEZONE, timezone);
+        }
+        StreamLoadKvParams params = new StreamLoadKvParams(map);
+        StreamLoadInfo info = StreamLoadInfo.fromHttpStreamLoadRequest(null, -1, Optional.empty(), params,
+                CRAcquireContext.of(WarehouseManager.DEFAULT_WAREHOUSE_NAME));
+        TUniqueId taskLoadId = UUIDUtil.genTUniqueId();
+        MergeCommitTask task = new MergeCommitTask(
+                GlobalStateMgr.getCurrentState().getNextId(),
+                DATABASE_1.getId(),
+                new TableId(DB_NAME_1, TABLE_NAME_1_3),
+                "merge_commit_tz_default_" + DebugUtil.printId(taskLoadId),
+                taskLoadId,
+                info,
+                1000,
+                params,
+                "root",
+                warehouseName,
+                new HashSet<>(Arrays.asList(10002L, 10003L)),
+                coordinatorFactory,
+                loadExecuteCallback);
+
+        AtomicReference<LocalDateTime> defaultValue = new AtomicReference<>();
+        AtomicReference<LocalDateTime> expected = new AtomicReference<>();
+        when(coordinatorFactory.createStreamLoadScheduler(any(LoadPlanner.class))).thenAnswer(invocation -> {
+            LoadPlanner loadPlanner = invocation.getArgument(0);
+            defaultValue.set(getPlannedDefaultValue(loadPlanner, "c1"));
+            expected.set(LocalDateTime.ofInstant(Instant.ofEpochMilli(loadPlanner.getContext().getStartTime()),
+                    ZoneId.of(expectedZone)).truncatedTo(ChronoUnit.SECONDS));
+            throw new RuntimeException("stopped before execution");
+        });
+
+        task.run();
+        assertNotNull(expected.get());
+        assertEquals(expected.get(), defaultValue.get());
+    }
+
+    /** The constant the planner computed for the default of a column the load leaves out, or null if it reads it. */
+    private static LocalDateTime getPlannedDefaultValue(LoadPlanner loadPlanner, String columnName) {
+        ScanNode scanNode = loadPlanner.getScanNodes().get(0);
+        int slotId = scanNode.getDesc().getSlots().stream()
+                .filter(slot -> slot.getColumn() != null && slot.getColumn().getName().equalsIgnoreCase(columnName))
+                .findFirst().orElseThrow().getId().asInt();
+        TExpr expr = scanNode.getScanRangeLocations(0).get(0).getScan_range().getBroker_scan_range().getParams()
+                .getExpr_of_dest_slot().get(slotId);
+        for (TExprNode node : expr.getNodes()) {
+            String value = node.isSetDate_literal() ? node.getDate_literal().getValue()
+                    : node.isSetString_literal() ? node.getString_literal().getValue() : null;
+            if (value != null) {
+                return LocalDateTime.parse(value.substring(0, 19).replace(' ', 'T'));
+            }
+        }
+        return null;
     }
 
     private MergeCommitTask createTaskWithState(MergeCommitTask.TaskState targetState) {

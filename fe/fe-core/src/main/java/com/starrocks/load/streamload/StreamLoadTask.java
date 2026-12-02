@@ -928,6 +928,25 @@ public class StreamLoadTask extends AbstractStreamLoadTask {
         if (table == null) {
             getTable();
         }
+<<<<<<< HEAD
+=======
+        // The compute nodes record rejected rows only when the plan's query options carry log_rejected_record_num,
+        // and the coordinator builds those options from this task's session (SessionVariable#toThrift). A request
+        // that sets it, 0 included, wins; one that does not keeps the session's value, which a new session takes from
+        // the global one.
+        if (streamLoadInfo.isLogRejectedRecordNumSet()) {
+            context.getSessionVariable().setLogRejectedRecordNum(streamLoadInfo.getLogRejectedRecordNum());
+        }
+        // The request's timezone is the session time zone of the load: the coordinator takes the query globals' time
+        // zone, which the compute nodes evaluate from_unixtime() and now() in, from this task's session (JobSpec), and
+        // the planner computes DEFAULT CURRENT_TIMESTAMP in it. A request that does not set timezone keeps the
+        // session's, which a new session takes from the global time_zone. JobSpec cannot parse the CST alias that the
+        // request may use, so pass the zone it stands for.
+        if (streamLoadParams.getTimezone().isPresent()) {
+            String timezone = streamLoadInfo.getTimezone();
+            context.getSessionVariable().setTimeZone(TimeUtils.TIME_ZONE_ALIAS_MAP.getOrDefault(timezone, timezone));
+        }
+>>>>>>> 740e603 ([BugFix] Honor the timezone header in merge commit and parallel transaction stream loads (#85170))
         LoadPlanner loadPlanner = new LoadPlanner(id, loadId, txnId, dbId, dbName, table,
                 streamLoadInfo.isStrictMode(), streamLoadInfo.getTimezone(), streamLoadInfo.isPartialUpdate(),
                 context, null, streamLoadInfo.getLoadMemLimit(), streamLoadInfo.getExecMemLimit(),
