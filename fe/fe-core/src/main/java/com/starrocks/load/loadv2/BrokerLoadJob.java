@@ -758,11 +758,12 @@ public class BrokerLoadJob extends BulkLoadJob {
 
     private void onLoadingTaskFinished(BrokerLoadingTaskAttachment attachment) {
         // The commit below runs after the job lock is released and may sleep on commit throttling. A retry can
-        // replace this attempt meanwhile, so commit with the transaction and commit infos of the attempt that
-        // made the decision, never with whatever the job holds when the commit runs.
+        // replace this attempt meanwhile, so commit with the transaction, commit infos and data quality of the
+        // attempt that made the decision, never with whatever the job holds when the commit runs.
         long attemptTxnId;
         List<TabletCommitInfo> attemptCommitInfos;
         List<TabletFailInfo> attemptFailInfos;
+        boolean attemptDataQualified;
         writeLock();
         try {
             // check if job has been cancelled
@@ -806,6 +807,8 @@ public class BrokerLoadJob extends BulkLoadJob {
             attemptTxnId = transactionId;
             attemptCommitInfos = Lists.newArrayList(commitInfos);
             attemptFailInfos = Lists.newArrayList(failInfos);
+            // A retry resets the loading counters, so read them under the lock as well.
+            attemptDataQualified = checkDataQuality();
         } finally {
             writeUnlock();
         }
@@ -817,7 +820,7 @@ public class BrokerLoadJob extends BulkLoadJob {
         }
 
         // check data quality
-        if (!checkDataQuality()) {
+        if (!attemptDataQualified) {
             cancelAttempt(attemptTxnId,
                     new FailMsg(FailMsg.CancelType.ETL_QUALITY_UNSATISFIED,
                             DataQualityException.QUALITY_FAIL_MSG +
