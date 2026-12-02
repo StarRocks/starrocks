@@ -1070,6 +1070,33 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：アイドル状態のクライアント接続がタイムアウトするまでの時間。FE の Thrift サーバーは、この時間アイドル状態が続いたクライアント接続をクローズします。そのため FE は、他の FE へのプール接続のアイドル時間がこの値の 80% に達すると、次の使用前に新しい接続に置き換えます。これにより、接続先がすでにクローズした可能性のある接続でリクエストを送信することを避けます。すべての FE で同じ値を設定することを推奨します。
 - 導入時期：-
 
+### `thrift_max_frame_size`
+
+- デフォルト：16384000
+- タイプ：Int
+- 単位：Bytes
+- 変更可能：Yes
+- 説明：FE のインメモリ Thrift シリアライズ/デシリアライズ（`ConfigurableSerDesFactory`）、送信 Thrift 接続プール（`ThriftConnectionPool`）、および受信 `ThriftServer` ソケットで許可される最大 Thrift フレームサイズ（バイト単位）。`0` または負の値を設定すると、有効な上限は `2147483647`（`Integer.MAX_VALUE`）になります。`ADMIN SET FRONTEND CONFIG` による実行時の変更は、FE を再起動せずに動的に反映されます。
+- 導入時期：v3.3.3
+
+### `thrift_max_message_size`
+
+- デフォルト：1073741824
+- タイプ：Int
+- 単位：Bytes
+- 変更可能：Yes
+- 説明：FE のインメモリ Thrift デシリアライズ（`ConfigurableSerDesFactory`）、送信 Thrift 接続プールの読み取り（`ThriftConnectionPool`、`TabletCollector` や `TabletStatMgr` など）、および受信 `ThriftServer` リクエスト（BE の `report` RPC など）で受け入れられる最大 Thrift メッセージサイズ（バイト単位）。正の値を設定するとバイト単位の上限が適用され、`0` または負の値（`-1` など）を設定するとメッセージサイズ制限が無効（無制限）になります。`ADMIN SET FRONTEND CONFIG` による変更は、FE を再起動することなく、新規接続および既存のプール接続・持続接続の両方に動的に適用されます。
+- 導入時期：v3.3.3
+
+### `thrift_max_recursion_depth`
+
+- デフォルト：64
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：`ConfigurableSerDesFactory`、送信 `ThriftConnectionPool` 接続、および受信 `ThriftServer` 接続における FE の Thrift デシリアライズおよびフィールドスキップ時に許可される最大ネスト再帰深度。`0` または負の値を設定すると、有効な上限は `2147483647`（`Integer.MAX_VALUE`）になります。`ADMIN SET FRONTEND CONFIG` による実行時の変更は、FE を再起動せずに動的に反映されます。
+- 導入時期：v3.3.3
+
 ### `thrift_rpc_max_body_size`
 
 - デフォルト：-1
