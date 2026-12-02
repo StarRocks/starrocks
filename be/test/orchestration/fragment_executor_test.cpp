@@ -31,13 +31,13 @@
 #include "exec/pipeline/empty_set_operator.h"
 #include "exec/pipeline/fragment_execution_params.h"
 #include "exec/pipeline/query_context.h"
+#include "exec/runtime/query_context_manager.h"
 #include "exec/pipeline/scan/morsel_queue_factory.h"
 #include "exec/pipeline_node.h"
 #include "exec/runtime/fragment_context.h"
 #include "exec/runtime/group_execution/execution_group.h"
 #include "exec/runtime/pipeline.h"
 #include "exec/runtime/pipeline_builder_context.h"
-#include "exec/runtime/query_context_manager.h"
 #include "exec/runtime_compat/runtime_state_helper.h"
 #include "exec_primitive/pipeline/scan/fixed_morsel_queue.h"
 #include "gen_cpp/Descriptors_types.h"
@@ -401,8 +401,6 @@ TEST_F(FragmentExecutorPartitionTest, DriverAdmissionPrecedesInstantiation) {
     }
 }
 
-} // namespace starrocks::orchestration
-
 // Regression test for #85244: append_incremental_scan_ranges must return OK
 // (not InternalError) when the fragment has already finished, so that late
 // scan ranges delivered after a limit query's fragment exits don't fail the query.
@@ -442,3 +440,6 @@ TEST(FragmentExecutorAppendIncrementalScanRangesTest, ReturnsOkWhenFragmentCtxIs
     exec_env._query_context_mgr = nullptr;
     exec_env.set_compute_env(nullptr);
 }
+
+
+} // namespace starrocks::orchestration
