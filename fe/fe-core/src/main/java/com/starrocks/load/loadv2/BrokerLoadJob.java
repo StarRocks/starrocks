@@ -380,6 +380,15 @@ public class BrokerLoadJob extends BulkLoadJob {
         // Submit task outside the database lock, cause it may take a while if task queue is full. Submit this
         // attempt's own tasks: newLoadingTasks is shared with any retry that replaces this attempt meanwhile.
         for (LoadTask loadTask : attemptTasks) {
+            // A retry can replace this attempt while submit() blocks. Its remaining tasks would run against the
+            // aborted transaction, and the retry, which cancels the registered tasks, can no longer reach them.
+            if (!isCurrentAttempt(attemptTxnId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("txn_id", attemptTxnId)
+                        .add("error_msg", "stop submitting the loading tasks of a previous attempt")
+                        .build());
+                return;
+            }
             submitTask(GlobalStateMgr.getCurrentState().getLoadingLoadTaskScheduler(), loadTask);
         }
     }
