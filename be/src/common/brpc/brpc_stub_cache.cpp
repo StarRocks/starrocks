@@ -193,16 +193,17 @@ BrpcStubCache::~BrpcStubCache() {
 }
 
 void BrpcStubCache::reset_failed_channels() {
-    std::vector<std::pair<butil::EndPoint, std::vector<std::shared_ptr<PInternalService_RecoverableStub>>>> pools;
+    std::vector<std::pair<butil::EndPoint, std::shared_ptr<StubPool>>> pools;
     {
         std::lock_guard<SpinLock> l(_lock);
         pools.reserve(_stub_map.size());
         for (auto& entry : _stub_map) {
-            pools.emplace_back(entry.first, entry.second->_stubs);
+            pools.emplace_back(entry.first, entry.second);
         }
     }
-    // Reset outside the lock
-    for (const auto& [endpoint, stubs] : pools) {
+    // Snapshot each pool without holding the cache lock, then reset outside both locks.
+    for (const auto& [endpoint, pool] : pools) {
+        const auto stubs = pool->snapshot_stubs();
         size_t num_reset = 0;
         for (const auto& stub : stubs) {
             if (stub->reset_channel_if_failed()) {
@@ -295,6 +296,11 @@ BrpcStubCache::StubPool::StubPool() {
 BrpcStubCache::StubPool::~StubPool() {
     _stubs.clear();
     _cleanup_task.reset();
+}
+
+std::vector<std::shared_ptr<PInternalService_RecoverableStub>> BrpcStubCache::StubPool::snapshot_stubs() {
+    std::lock_guard l(_mutex);
+    return _stubs;
 }
 
 std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::StubPool::get_or_create(

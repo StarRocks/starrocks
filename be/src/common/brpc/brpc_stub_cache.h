@@ -141,10 +141,12 @@ public:
         ~StubPool();
         std::shared_ptr<PInternalService_RecoverableStub> get_or_create(const butil::EndPoint& endpoint);
         StatusOr<StubSelection> acquire_least_loaded(const butil::EndPoint& endpoint, int64_t payload_bytes);
+        std::vector<std::shared_ptr<PInternalService_RecoverableStub>> snapshot_stubs();
 
         std::shared_ptr<PInternalService_RecoverableStub> _create_stub_locked(const butil::EndPoint& endpoint);
 
         std::mutex _mutex;
+        // Protected by _mutex; the cache lock only protects the map and cleanup tasks.
         std::vector<std::shared_ptr<PInternalService_RecoverableStub>> _stubs;
         // Round-robin cursor for get_or_create(). Kept separate from the least-loaded cursor below so that
         // least-loaded selection (used by exchange sinks) does not perturb the even distribution that

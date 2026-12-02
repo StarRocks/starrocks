@@ -366,6 +366,67 @@ TEST_F(BrpcStubCacheTest, test_reset_failed_channels) {
     ASSERT_EQ(failed_group + 2, failed_stub->connection_group());
 }
 
+TEST_F(BrpcStubCacheTest, test_reset_failed_channels_during_stub_creation) {
+    // Exercise first-stub creation at the default limit as well as growth through both writer paths.
+    // ThreadSanitizer detects an unsynchronized reset snapshot even if the race does not cause a crash.
+    for (const int connection_limit : {1, 4}) {
+        SCOPED_TRACE(connection_limit);
+        config::brpc_max_connections_per_server = connection_limit;
+        BrpcStubCache cache(_timer.get());
+        std::vector<std::pair<butil::EndPoint, std::shared_ptr<BrpcStubCache::StubPool>>> pools;
+        for (int i = 0; i < 64; ++i) {
+            butil::EndPoint endpoint;
+            ASSERT_EQ(0, str2endpoint("127.0.0.1", 12300 + i, &endpoint));
+            auto pool = cache.get_or_create_pool(endpoint);
+            ASSERT_NE(nullptr, pool);
+            ASSERT_TRUE(pool->snapshot_stubs().empty());
+            pools.emplace_back(endpoint, std::move(pool));
+        }
+
+        CountDownLatch reset_started(1);
+        std::atomic<bool> stop_reset{false};
+        std::thread reset_thread([&] {
+            cache.reset_failed_channels();
+            reset_started.count_down();
+            while (!stop_reset.load(std::memory_order_relaxed)) {
+                cache.reset_failed_channels();
+            }
+        });
+        DeferOp join_reset([&] {
+            stop_reset.store(true, std::memory_order_relaxed);
+            reset_thread.join();
+        });
+        reset_started.wait();
+
+        // Retain reservations so least-loaded selection creates a new stub rather than reusing an idle one.
+        std::vector<PInternalService_RecoverableStub::RpcInFlightGuard> reservations;
+        for (int stub_index = 0; stub_index < connection_limit; ++stub_index) {
+            for (size_t pool_index = 0; pool_index < pools.size(); ++pool_index) {
+                const auto& [endpoint, pool] = pools[pool_index];
+                if ((pool_index + stub_index) % 2 == 0) {
+                    auto stub = cache.get_stub(endpoint);
+                    ASSERT_NE(nullptr, stub);
+                    reservations.emplace_back(stub->reserve_rpc());
+                } else {
+                    auto selection = pool->acquire_least_loaded(endpoint, 0);
+                    ASSERT_OK(selection.status());
+                    reservations.emplace_back(std::move(selection).value().reservation);
+                }
+            }
+        }
+
+        for (const auto& [endpoint, pool] : pools) {
+            const auto stubs = pool->snapshot_stubs();
+            ASSERT_EQ(connection_limit, stubs.size());
+            for (const auto& stub : stubs) {
+                ASSERT_NE(nullptr, stub);
+                ASSERT_EQ(endpoint, stub->endpoint());
+                ASSERT_EQ(1, stub->num_in_flight_rpcs());
+            }
+        }
+    }
+}
+
 TEST_F(BrpcStubCacheTest, test_failed_channel_reset_task) {
     config::brpc_failed_channel_reset_interval_s = 1;
     RefusingPort port;
