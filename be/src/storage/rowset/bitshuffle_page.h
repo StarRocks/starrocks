@@ -257,12 +257,8 @@ private:
         return &_compressed_data;
     }
 
-<<<<<<< HEAD
     enum { SIZE_OF_TYPE = TypeTraits<Type>::size };
-=======
-    enum { SIZE_OF_TYPE = StorageCppTypeSize<Type> };
     static constexpr size_t kInitialBufferBytes = 1024;
->>>>>>> 9ac1e88 ([BugFix] Grow page builder buffers with the page instead of reserving a full page up front (#85167))
     uint8_t _reserved_head_size{0};
     uint32_t _max_count;
     uint32_t _count{0};

@@ -41,19 +41,6 @@
 
 namespace starrocks {
 
-<<<<<<< HEAD
-=======
-void BinaryPlainPageBuilder::reset() {
-    _offsets.clear();
-    // The buffer grows as values are added; add() reserves each batch at once. Reserving the whole page up front cost
-    // every column writer a page however few values it wrote, and a dictionary page is 1 MB: a flush of a flat JSON
-    // column split into thousands of sub-columns reserved about 1 GB for a few hundred rows.
-    _buffer.resize(_reserved_head_size);
-    _next_offset = 0;
-    _size_estimate = sizeof(uint32_t);
-    _finished = false;
-}
-
 // Below the page the buffer at least doubles, so that values added in small batches (a nullable column adds each run of
 // non-null values on its own) or one by one (a dictionary page) do not copy the page every time, and it stops at the
 // page, the size main reserves for it. Past the page, for a value that does not fit in the page or for the trailer of
@@ -101,61 +88,6 @@ bool BinaryPlainPageBuilder::shrinking_saves_a_size_class(const faststring& page
 #endif
 }
 
-template <LogicalType Type>
-Status BinaryPlainPageDecoder<Type>::init() {
-    RETURN_IF(_parsed, Status::OK());
-
-    if (_data.size < sizeof(uint32_t)) {
-        std::stringstream ss;
-        ss << "file corruption: not enough bytes for trailer in BinaryPlainPageDecoder ."
-              "invalid data size:"
-           << _data.size << ", trailer size:" << sizeof(uint32_t);
-        return Status::Corruption(ss.str());
-    }
-
-    // Decode trailer. Whether the offset array is delta-encoded (string lengths) or absolute
-    // offsets is determined by the column encoding (PLAIN_ENCODING_DELTA_OFFSET), passed in as
-    // `_delta_offset`; the count field is a plain element count.
-    _num_elems = decode_fixed32_le((const uint8_t*)&_data[_data.get_size() - sizeof(uint32_t)]);
-    _offsets_pos = static_cast<uint32_t>(_data.get_size()) - (_num_elems + 1) * static_cast<uint32_t>(sizeof(uint32_t));
-    if (!_delta_offset) {
-        // Absolute offsets: alias directly into the page (zero-copy).
-        _offsets_ptr = reinterpret_cast<uint32_t*>(_data.data + _offsets_pos);
-    } else {
-        // Delta-encoded: prefix-sum the on-disk deltas into an owned absolute-offset array so
-        // that every other decoder method (which expects absolute offsets) is unchanged.
-        const auto* const deltas = reinterpret_cast<const uint8_t*>(_data.data + _offsets_pos);
-        _abs_offsets.resize(_num_elems);
-        uint32_t acc = 0;
-        for (uint32_t i = 0; i < _num_elems; i++) {
-            acc += decode_fixed32_le(deltas + i * sizeof(uint32_t));
-            _abs_offsets[i] = acc;
-        }
-        _offsets_ptr = _abs_offsets.data();
-        _offsets_materialized = true;
-    }
-    // TODO: align offset
-
-    if (_data.size < config::small_dictionary_page_size) {
-        _parsed_datas = std::vector<Slice>();
-        _parsed_datas->reserve(_num_elems);
-        for (uint32_t i = 0; i < _num_elems; i++) {
-            const uint32_t off1 = offset_uncheck(i);
-            const uint32_t off2 = offset(i + 1);
-            Slice s(&_data[off1], off2 - off1);
-            _parsed_datas->emplace_back(s);
-        }
-    }
-
-    _parsed = true;
-
-    uint32_t total_bytes = _offsets_pos;
-    _estimated_row_size = _num_elems == 0 ? 0 : total_bytes / _num_elems;
-
-    return Status::OK();
-}
-
->>>>>>> 9ac1e88 ([BugFix] Grow page builder buffers with the page instead of reserving a full page up front (#85167))
 template <LogicalType Type>
 Status BinaryPlainPageDecoder<Type>::get_dict_filter_selection(const std::vector<const ColumnPredicate*>& predicates,
                                                                const uint8_t** selection, uint32_t* dict_size,

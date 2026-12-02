@@ -47,19 +47,14 @@
 #include "column/vectorized_fwd.h"
 #include "gutil/casts.h"
 #include "runtime/mem_pool.h"
+#include "runtime/types.h"
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate.h"
 #include "storage/olap_common.h"
 #include "storage/range.h"
 #include "storage/rowset/page_decoder.h"
 #include "storage/types.h"
-<<<<<<< HEAD
 #include "testutil/assert.h"
-=======
-#include "storage_primitive/column_predicate_factory.h"
-#include "storage_primitive/range.h"
-#include "types/type_descriptor.h"
->>>>>>> 9ac1e88 ([BugFix] Grow page builder buffers with the page instead of reserving a full page up front (#85167))
 
 namespace starrocks {
 
@@ -184,8 +179,6 @@ TEST_F(BinaryPlainPageTest, test_reserve_head) {
               "['first value', 'second value', 'third value', 'fourth value', 'fifth value', 'first value']");
 }
 
-<<<<<<< HEAD
-=======
 // The buffer grows as values are appended instead of being reserved whole by reset(): a builder with a 1 MB page, the
 // size of a dictionary page, writes a page of a few values into a buffer far smaller than the page, and after reset()
 // fills a page to its size limit again.
@@ -677,54 +670,6 @@ TEST_F(BinaryPlainPageTest, test_full_dictionary_page_stays_within_the_page) {
     }
 }
 
-TEST_F(BinaryPlainPageTest, TestGetOffsetsForZeroCopy) {
-    {
-        PageBuilderOptions options;
-        options.data_page_size = 256 * 1024;
-        BinaryPlainPageBuilder builder(options);
-
-        OwnedSlice page = builder.finish()->build();
-        BinaryPlainPageDecoder<TYPE_VARCHAR> decoder(page.slice());
-        ASSERT_OK(decoder.init());
-
-        BinaryColumn::Offsets offsets;
-        decoder.get_offsets_for_zero_copy(offsets);
-
-        ASSERT_EQ(1, offsets.size());
-        EXPECT_EQ(0, offsets[0]);
-        EXPECT_FALSE(offsets.is_large());
-    }
-
-    {
-        PageBuilderOptions options;
-        options.data_page_size = 256 * 1024;
-        BinaryPlainPageBuilder builder(options);
-        Slice slices[] = {
-                "alpha",
-                "",
-                "bb",
-                "ccc",
-        };
-
-        ASSERT_EQ(4, builder.add((const uint8_t*)slices, 4));
-        OwnedSlice page = builder.finish()->build();
-        BinaryPlainPageDecoder<TYPE_VARCHAR> decoder(page.slice());
-        ASSERT_OK(decoder.init());
-
-        BinaryColumn::Offsets offsets;
-        decoder.get_offsets_for_zero_copy(offsets);
-
-        ASSERT_EQ(5, offsets.size());
-        EXPECT_FALSE(offsets.is_large());
-        EXPECT_EQ(0, offsets[0]);
-        EXPECT_EQ(5, offsets[1]);
-        EXPECT_EQ(5, offsets[2]);
-        EXPECT_EQ(7, offsets[3]);
-        EXPECT_EQ(10, offsets[4]);
-    }
-}
-
->>>>>>> 9ac1e88 ([BugFix] Grow page builder buffers with the page instead of reserving a full page up front (#85167))
 TEST_F(BinaryPlainPageTest, TestNextBatchWithFilter) {
     PageBuilderOptions options;
     options.data_page_size = 256 * 1024;

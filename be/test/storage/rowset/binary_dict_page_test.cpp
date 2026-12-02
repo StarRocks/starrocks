@@ -654,11 +654,11 @@ TEST_F(BinaryDictPageTest, TestReserveDictionary) {
         ASSERT_TRUE(page_decoder.init().ok());
         ASSERT_EQ(slices.size(), page_decoder.count());
 
-        auto column = ChunkFactory::column_from_field_type(TYPE_VARCHAR, false);
+        auto column = ChunkHelper::column_from_field_type(TYPE_VARCHAR, false);
         size_t size = slices.size();
         ASSERT_TRUE(page_decoder.next_batch(&size, column.get()).ok());
         ASSERT_EQ(slices.size(), size);
-        auto values = GetStorageContainer<TYPE_VARCHAR>::get_data(column);
+        auto* values = reinterpret_cast<const Slice*>(column->raw_data());
         for (size_t i = 0; i < slices.size(); i++) {
             ASSERT_EQ(slices[i], values[i]) << "reserve " << reserve_bytes << " index " << i;
         }

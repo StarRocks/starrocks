@@ -138,30 +138,10 @@ public:
     faststring* finish() override {
         DCHECK(!_finished);
         DCHECK_EQ(_next_offset + _reserved_head_size, _buffer.size());
-<<<<<<< HEAD
-        _buffer.reserve(_size_estimate);
+        _reserve(_reserved_head_size + _size_estimate);
         // Set up trailer
         for (uint32_t _offset : _offsets) {
             put_fixed32_le(&_buffer, _offset);
-=======
-        _reserve(_reserved_head_size + _size_estimate);
-        // Set up trailer. With delta encoding we store each value's delta from the previous
-        // offset (i.e. its length; the first entry is offsets[0] == 0). The trailer keeps the
-        // same size (one uint32 per value) and the count field stays a plain count, but the
-        // values are near-constant for fixed-ish strings and compress far better than
-        // monotonically increasing absolute offsets. The format is identified by the column's
-        // encoding (PLAIN_ENCODING_DELTA_OFFSET), not by any in-trailer flag.
-        if (_delta_offset) {
-            uint32_t prev = 0;
-            for (uint32_t off : _offsets) {
-                put_fixed32_le(&_buffer, off - prev);
-                prev = off;
-            }
-        } else {
-            for (uint32_t offset : _offsets) {
-                put_fixed32_le(&_buffer, offset);
-            }
->>>>>>> 9ac1e88 ([BugFix] Grow page builder buffers with the page instead of reserving a full page up front (#85167))
         }
         put_fixed32_le(&_buffer, _offsets.size());
         if (!_offsets.empty()) {
@@ -174,7 +154,9 @@ public:
 
     void reset() override {
         _offsets.clear();
-        _buffer.reserve(_options.data_page_size == 0 ? config::data_page_size : _options.data_page_size);
+        // The buffer grows as values are added; add() reserves each batch at once. Reserving the whole page up front
+        // cost every column writer a page however few values it wrote, and a dictionary page is 1 MB: a flush of a flat
+        // JSON column split into thousands of sub-columns reserved about 1 GB for a few hundred rows.
         _buffer.resize(_reserved_head_size);
         _next_offset = 0;
         _size_estimate = sizeof(uint32_t);
