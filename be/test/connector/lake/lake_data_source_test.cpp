@@ -17,8 +17,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <barrier>
-#include <future>
 #include <sstream>
 #include <vector>
 
@@ -70,7 +68,6 @@
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/short_key_range_option.h"
 #include "storage/tablet_schema.h"
-#include "storage/tablet_schema_map.h"
 #include "storage_primitive/vector_search_option.h"
 
 // Query-local range task validation.
@@ -136,22 +133,6 @@ public:
     void TearDown() override { CHECK_OK(fs::remove_all(kRootLocation)); }
 
 protected:
-    TabletMetadata make_geo_scan_metadata() {
-        auto metadata = *_tablet_metadata;
-        metadata.set_version(2);
-        metadata.mutable_schema()->set_id(next_id());
-        metadata.mutable_schema()->set_schema_version(1);
-        auto* array = metadata.mutable_schema()->mutable_column(1);
-        array->set_type("ARRAY");
-        auto* leaf = array->add_children_columns();
-        leaf->set_unique_id(next_id());
-        leaf->set_type("GEOMETRY");
-        *leaf->mutable_geo() =
-                GeoTypeDescriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857}
-                        .to_protobuf();
-        return metadata;
-    }
-
     void create_rowsets_for_testing(TabletMetadata* tablet_metadata, int64_t version) {
         std::vector<int> k0{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22}; // 23 rows
         std::vector<int> v0{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 41, 44};
@@ -1143,219 +1124,7 @@ TEST_F(LakeDataSourceTest, get_tablet_schema) {
     ASSERT_EQ(schema_id, tablet_schema->id());
 }
 
-TEST_F(LakeDataSourceTest, validates_geo_metadata_before_schema_cache) {
-    auto state = create_runtime_state_for_test();
-    const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857};
-    for (const std::string source : {"unkeyed", "current", "historical"}) {
-        SCOPED_TRACE(source);
-        auto metadata = *_tablet_metadata;
-        metadata.set_id(next_id());
-        const auto schema_id = next_id();
-        metadata.mutable_schema()->set_id(source == "historical" ? next_id() : schema_id);
-        auto* schema = metadata.mutable_schema();
-        if (source == "historical") {
-            schema = &(*metadata.mutable_historical_schemas())[schema_id];
-            *schema = metadata.schema();
-            schema->set_id(schema_id);
-        }
-        auto plan = create_lake_plan_node();
-        if (source != "unkeyed") {
-            TTableSchemaKey key;
-            key.__set_schema_id(schema_id);
-            plan.lake_scan_node.__set_schema_key(key);
-        }
-        connector::LakeDataSourceProvider provider(plan);
-        provider.set_lake_tablet_manager(_tablet_mgr);
-        const auto range = create_scan_ranges({&metadata}).front().scan_range;
-        connector::LakeDataSource ds(&provider, range);
-        ds._runtime_state = state.get();
-
-        schema->mutable_column(1)->set_type("GEOMETRY");
-        ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
-        _tablet_mgr->prune_metacache();
-        auto st = ds.get_tablet(range.internal_scan_range);
-        ASSERT_TRUE(st.is_corruption()) << st;
-        ASSERT_EQ(nullptr, ds.TEST_tablet_schema());
-        ASSERT_FALSE(GlobalTabletSchemaMap::Instance()->contains(schema_id));
-        ASSERT_EQ(nullptr, _tablet_mgr->get_cached_schema(schema_id));
-
-        *schema->mutable_column(1)->mutable_geo() = descriptor.to_protobuf();
-        metadata.set_version(metadata.version() + 1);
-        ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
-        auto valid_range = range.internal_scan_range;
-        valid_range.__set_version(std::to_string(metadata.version()));
-        ASSERT_OK(ds.get_tablet(valid_range));
-        auto loaded = ds.TEST_tablet_schema();
-        ASSERT_NE(nullptr, loaded);
-        ASSERT_NE(nullptr, loaded->column(1).geo_descriptor());
-        EXPECT_EQ(TYPE_GEOMETRY, loaded->column(1).type());
-        EXPECT_EQ(descriptor, *loaded->column(1).geo_descriptor());
-        // A keyed cache hit can still serve the checked schema without inspecting the older PB.
-        ASSERT_OK(ds.get_tablet(source == "unkeyed" ? valid_range : range.internal_scan_range));
-        EXPECT_EQ(loaded, ds.TEST_tablet_schema());
-    }
-
-    connector::LakeDataSourceProvider provider(create_lake_plan_node());
-    provider.set_lake_tablet_manager(_tablet_mgr);
-    const auto range = create_scan_ranges({_tablet_metadata.get()}).front().scan_range;
-    connector::LakeDataSource ds(&provider, range);
-    ASSERT_OK(ds.get_tablet(range.internal_scan_range));
-    EXPECT_EQ(TYPE_INT, ds.TEST_tablet_schema()->column(1).type());
-    EXPECT_EQ(nullptr, ds.TEST_tablet_schema()->column(1).geo_descriptor());
-}
-
-TEST_F(LakeDataSourceTest, scan_geo_validation_follows_metadata_entry_lifetime) {
-    auto metadata = make_geo_scan_metadata();
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
-    _tablet_mgr->prune_metacache();
-    auto* sync = SyncPoint::GetInstance();
-    int validations = 0;
-    sync->SetCallBack("TabletMetadataCacheEntry::validate_geo_columns", [&](void*) { ++validations; });
-    sync->EnableProcessing();
-    DeferOp defer([&] {
-        sync->ClearAllCallBacks();
-        sync->DisableProcessing();
-    });
-    auto crs = [](const TabletSchema& schema) {
-        const auto* geo = schema.column(1).subcolumn(0).geo_descriptor();
-        return geo == nullptr ? std::string() : geo->crs;
-    };
-    connector::LakeDataSourceProvider provider(create_lake_plan_node());
-    provider.set_lake_tablet_manager(_tablet_mgr);
-    auto range = create_scan_ranges({&metadata}).front().scan_range;
-    connector::LakeDataSource old_reader(&provider, range);
-    connector::LakeDataSource next_reader(&provider, range);
-    ASSERT_OK(old_reader.get_tablet(range.internal_scan_range));
-    ASSERT_OK(next_reader.get_tablet(range.internal_scan_range));
-    EXPECT_EQ(1, validations);
-    EXPECT_EQ(old_reader._tablet.metadata(), next_reader._tablet.metadata());
-    EXPECT_EQ("EPSG:3857", crs(*old_reader.TEST_tablet_schema()));
-
-    auto* leaf = metadata.mutable_schema()->mutable_column(1)->mutable_children_columns(0);
-    metadata.mutable_schema()->set_id(next_id());
-    metadata.mutable_schema()->set_schema_version(2);
-    leaf->mutable_geo()->set_crs("EPSG:03857");
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
-    ASSERT_OK(next_reader.get_tablet(range.internal_scan_range));
-    EXPECT_EQ(2, validations);
-    EXPECT_NE(old_reader._tablet.metadata(), next_reader._tablet.metadata());
-    EXPECT_NE(old_reader.TEST_tablet_schema()->id(), next_reader.TEST_tablet_schema()->id());
-    EXPECT_EQ("EPSG:03857", crs(*next_reader.TEST_tablet_schema()));
-    ASSIGN_OR_ABORT(auto retained, old_reader._tablet.get_schema_for_scan());
-    EXPECT_EQ(2, validations);
-    EXPECT_EQ(old_reader.TEST_tablet_schema(), retained);
-    EXPECT_EQ("EPSG:3857", crs(*retained));
-
-    auto before_eviction = next_reader._tablet.metadata();
-    _tablet_mgr->prune_metacache();
-    ASSERT_OK(next_reader.get_tablet(range.internal_scan_range));
-    EXPECT_EQ(3, validations);
-    EXPECT_NE(before_eviction, next_reader._tablet.metadata());
-    EXPECT_EQ("EPSG:03857", crs(*next_reader.TEST_tablet_schema()));
-
-    metadata.mutable_schema()->set_id(next_id());
-    metadata.mutable_schema()->set_schema_version(3);
-    leaf->clear_geo();
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
-    const auto expected = TabletSchema::validate_geo_columns(metadata.schema());
-    ASSERT_TRUE(expected.is_corruption());
-    for (int i = 0; i < 2; ++i) {
-        auto status = next_reader.get_tablet(range.internal_scan_range);
-        EXPECT_TRUE(status.is_corruption()) << status;
-        EXPECT_EQ(expected.message(), status.message());
-    }
-    EXPECT_EQ(5, validations);
-    ASSIGN_OR_ABORT(auto uncached,
-                    _tablet_mgr->get_tablet_for_scan(metadata.id(), metadata.version(),
-                                                     CacheOptions{.fill_meta_cache = false, .skip_meta_cache = true}));
-    EXPECT_EQ(nullptr, uncached._metadata_entry);
-    auto status = uncached.get_schema_for_scan().status();
-    EXPECT_TRUE(status.is_corruption()) << status;
-    EXPECT_EQ(expected.message(), status.message());
-}
-
-TEST_F(LakeDataSourceTest, parallel_scans_validate_one_metadata_entry_once) {
-    auto metadata = make_geo_scan_metadata();
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
-    auto* sync = SyncPoint::GetInstance();
-    std::atomic<int> validations{0};
-    sync->SetCallBack("TabletMetadataCacheEntry::validate_geo_columns", [&](void*) { ++validations; });
-    sync->EnableProcessing();
-    DeferOp defer([&] {
-        sync->ClearAllCallBacks();
-        sync->DisableProcessing();
-    });
-    connector::LakeDataSourceProvider provider(create_lake_plan_node());
-    provider.set_lake_tablet_manager(_tablet_mgr);
-    const auto range = create_scan_ranges({&metadata}).front().scan_range;
-    constexpr int readers = 8;
-    std::barrier start(readers);
-    std::vector<std::future<StatusOr<TabletSchemaCSPtr>>> scans;
-    for (int i = 0; i < readers; ++i) {
-        scans.push_back(std::async(std::launch::async, [&]() -> StatusOr<TabletSchemaCSPtr> {
-            connector::LakeDataSource source(&provider, range);
-            start.arrive_and_wait();
-            RETURN_IF_ERROR(source.get_tablet(range.internal_scan_range));
-            return source.TEST_tablet_schema();
-        }));
-    }
-    ASSIGN_OR_ABORT(auto first, scans.front().get());
-    for (size_t i = 1; i < scans.size(); ++i) {
-        ASSIGN_OR_ABORT(auto schema, scans[i].get());
-        EXPECT_EQ(first, schema);
-    }
-    EXPECT_EQ(1, validations);
-}
-
-TEST_F(LakeDataSourceTest, scan_geo_validation_does_not_follow_stamped_or_historical_schema) {
-    auto metadata = make_geo_scan_metadata();
-    const auto historical_id = next_id();
-    auto historical = metadata.schema();
-    historical.set_id(historical_id);
-    historical.mutable_column(1)->mutable_children_columns(0)->mutable_geo()->set_crs("EPSG:03857");
-    (*metadata.mutable_historical_schemas())[historical_id] = historical;
-    const auto invalid_id = next_id();
-    auto& invalid = (*metadata.mutable_historical_schemas())[invalid_id];
-    invalid = historical;
-    invalid.set_id(invalid_id);
-    invalid.mutable_column(1)->mutable_children_columns(0)->clear_geo();
-    metadata.add_rowsets()->set_id(1);
-    (*metadata.mutable_rowset_to_schema())[1] = historical_id;
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
-    ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet_for_scan(metadata.id(), metadata.version()));
-    ASSERT_OK(tablet.get_schema_for_scan());
-    auto rowsets = tablet.get_rowsets();
-    ASSERT_EQ(1, rowsets.size());
-    auto* geo = rowsets[0]->tablet_schema()->column(1).subcolumn(0).geo_descriptor();
-    ASSERT_NE(nullptr, geo);
-    EXPECT_EQ("EPSG:03857", geo->crs);
-
-    const int64_t stamped_id = next_id();
-    auto key = MetacacheKey::tablet_metadata(_tablet_mgr->tablet_metadata_location(stamped_id, metadata.version()));
-    const auto entry = _tablet_mgr->metacache()->cache_tablet_metadata(key, tablet.metadata());
-    ASSERT_OK(entry->validate_geo_columns());
-    ASSIGN_OR_ABORT(auto stamped, _tablet_mgr->get_tablet_for_scan(stamped_id, metadata.version()));
-    EXPECT_EQ(stamped_id, stamped.id());
-    EXPECT_NE(tablet.metadata(), stamped.metadata());
-    EXPECT_EQ(nullptr, stamped._metadata_entry);
-    ASSERT_OK(stamped.get_schema_for_scan());
-
-    auto plan = create_lake_plan_node();
-    TTableSchemaKey schema_key;
-    schema_key.__set_schema_id(invalid_id);
-    plan.lake_scan_node.__set_schema_key(schema_key);
-    connector::LakeDataSourceProvider provider(plan);
-    provider.set_lake_tablet_manager(_tablet_mgr);
-    auto state = create_runtime_state_for_test();
-    const auto range = create_scan_ranges({&metadata}).front().scan_range;
-    connector::LakeDataSource source(&provider, range);
-    source._runtime_state = state.get();
-    auto status = source.get_tablet(range.internal_scan_range);
-    EXPECT_TRUE(status.is_corruption()) << status;
-    EXPECT_FALSE(GlobalTabletSchemaMap::Instance()->contains(invalid_id));
-}
-
-TEST_F(LakeDataSourceTest, open_validates_selected_historical_geo_schema_without_schema_key) {
+TEST_F(LakeDataSourceTest, open_preserves_historical_geo_schema_without_schema_key) {
     auto metadata = *_tablet_metadata;
     create_rowsets_for_testing(&metadata, 2);
     auto historical = metadata.schema();
@@ -1376,12 +1145,10 @@ TEST_F(LakeDataSourceTest, open_validates_selected_historical_geo_schema_without
     const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857};
     *leaf->mutable_geo() = descriptor.to_protobuf();
     const auto rowset_id = metadata.rowsets(0).id();
-    const auto invalid_id = next_id();
-    (*metadata.mutable_rowset_to_schema())[rowset_id] = invalid_id;
-    auto& selected = (*metadata.mutable_historical_schemas())[invalid_id];
-    selected = historical;
-    selected.set_id(invalid_id);
-    selected.mutable_column(2)->mutable_children_columns(0)->clear_geo();
+    (*metadata.mutable_rowset_to_schema())[rowset_id] = historical_id;
+    (*metadata.mutable_historical_schemas())[historical_id] = std::move(historical);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+    _tablet_mgr->prune_metacache();
 
     auto state = create_runtime_state_for_test();
     TDescriptorTableBuilder desc_builder;
@@ -1405,58 +1172,29 @@ TEST_F(LakeDataSourceTest, open_validates_selected_historical_geo_schema_without
     connector::LakeDataSourceProvider provider(plan);
     provider.set_lake_tablet_manager(_tablet_mgr);
 
-    auto* sync = SyncPoint::GetInstance();
-    int rowset_reads = 0;
-    sync->SetCallBack("Rowset::read::seg_options", [&](void*) { ++rowset_reads; });
-    sync->EnableProcessing();
-    DeferOp defer([&] {
-        sync->ClearAllCallBacks();
-        sync->DisableProcessing();
-    });
+    const auto range = create_scan_ranges({&metadata}).front().scan_range;
+    pipeline::ScanMorsel morsel(plan.node_id, range);
+    RuntimeProfile profile("LakeDataSourceTest");
+    connector::LakeDataSource source(&provider, range);
+    source.set_runtime_profile(&profile);
+    source.set_morsel(&morsel);
+    DeferOp close([&] { source.close(state.get()); });
 
-    const auto expected = TabletSchema::validate_geo_columns(selected);
-    ASSERT_TRUE(expected.is_corruption());
-    for (bool valid : {false, true}) {
-        SCOPED_TRACE(valid);
-        if (valid) {
-            metadata.mutable_historical_schemas()->erase(invalid_id);
-            (*metadata.mutable_historical_schemas())[historical_id] = historical;
-            (*metadata.mutable_rowset_to_schema())[rowset_id] = historical_id;
-            metadata.set_version(metadata.version() + 1);
-        }
-        ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
-        const auto range = create_scan_ranges({&metadata}).front().scan_range;
-        pipeline::ScanMorsel morsel(plan.node_id, range);
-        RuntimeProfile profile("LakeDataSourceTest");
-        connector::LakeDataSource source(&provider, range);
-        source.set_runtime_profile(&profile);
-        source.set_morsel(&morsel);
-        DeferOp close([&] { source.close(state.get()); });
-
-        const auto status = source.open(state.get());
-        if (!valid) {
-            EXPECT_EQ(0, rowset_reads);
-            EXPECT_FALSE(GlobalTabletSchemaMap::Instance()->contains(invalid_id));
-            ASSERT_TRUE(status.is_corruption()) << status;
-            EXPECT_EQ(expected.message(), status.message());
-        } else {
-            ASSERT_OK(status);
-            EXPECT_EQ(2, source.TEST_tablet_schema()->num_columns());
-            EXPECT_EQ(2, source.TEST_tablet_schema()->schema_version());
-            ASSERT_EQ(1, source._reader->_rowsets.size());
-            const auto schema = source._reader->_rowsets.front()->tablet_schema();
-            EXPECT_EQ(historical_id, schema->id());
-            EXPECT_EQ(1, schema->schema_version());
-            const auto* geo = schema->column(2).subcolumn(0).geo_descriptor();
-            ASSERT_NE(nullptr, geo);
-            EXPECT_EQ(descriptor, *geo);
-            ChunkPtr chunk;
-            ASSERT_OK(source.get_next(state.get(), &chunk));
-            ASSERT_NE(nullptr, chunk);
-            EXPECT_GT(chunk->num_rows(), 0);
-            EXPECT_GT(rowset_reads, 0);
-        }
-    }
+    ASSERT_OK(source.open(state.get()));
+    EXPECT_EQ(2, source.TEST_tablet_schema()->num_columns());
+    EXPECT_EQ(2, source.TEST_tablet_schema()->schema_version());
+    ASSERT_EQ(1, source._reader->_rowsets.size());
+    const auto schema = source._reader->_rowsets.front()->tablet_schema();
+    EXPECT_EQ(historical_id, schema->id());
+    EXPECT_EQ(1, schema->schema_version());
+    const auto& geo_column = schema->column(2).subcolumn(0);
+    EXPECT_EQ(TYPE_GEOMETRY, geo_column.type());
+    ASSERT_NE(nullptr, geo_column.geo_descriptor());
+    EXPECT_EQ(descriptor, *geo_column.geo_descriptor());
+    ChunkPtr chunk;
+    ASSERT_OK(source.get_next(state.get(), &chunk));
+    ASSERT_NE(nullptr, chunk);
+    EXPECT_GT(chunk->num_rows(), 0);
 }
 
 TEST_F(LakeDataSourceTest, propagate_sample_options) {

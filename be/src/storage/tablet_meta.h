@@ -130,7 +130,6 @@ public:
 
     Status serialize(std::string* meta_binary);
     Status deserialize(std::string_view data);
-    static Status validate_geo_metadata(const TabletMetaPB& meta);
     void init_from_pb(TabletMetaPB* ptablet_meta_pb, bool use_tablet_schema_map = true);
 
     void to_meta_pb(TabletMetaPB* tablet_meta_pb, bool skip_tablet_schema = false);

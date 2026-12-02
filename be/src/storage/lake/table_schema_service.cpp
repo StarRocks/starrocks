@@ -80,7 +80,7 @@ StatusOr<TabletSchemaPtr> TableSchemaService::get_schema_for_load(const TableSch
                                                                   int64_t txn_id,
                                                                   const TabletMetadataPtr& tablet_meta) {
     int64_t schema_id = schema_key.schema_id();
-    ASSIGN_OR_RETURN(auto schema, _get_local_schema(schema_id, tablet_meta));
+    TabletSchemaPtr schema = _get_local_schema(schema_id, tablet_meta);
     if (schema != nullptr) {
         VLOG(2) << "get load schema from local. db_id: " << schema_key.db_id()
                 << ", table_id: " << schema_key.table_id() << ", schema_id: " << schema_id
@@ -118,7 +118,7 @@ StatusOr<TabletSchemaPtr> TableSchemaService::get_schema_for_scan(const TableSch
                                                                   const TNetworkAddress& coordinator_fe,
                                                                   const TabletMetadataPtr& tablet_meta) {
     int64_t schema_id = schema_key.schema_id();
-    ASSIGN_OR_RETURN(auto schema, _get_local_schema(schema_id, tablet_meta));
+    TabletSchemaPtr schema = _get_local_schema(schema_id, tablet_meta);
     if (schema != nullptr) {
         VLOG(2) << "get scan schema from local. db_id: " << schema_key.db_id()
                 << ", table_id: " << schema_key.table_id() << ", schema_id: " << schema_id
@@ -142,8 +142,7 @@ StatusOr<TabletSchemaPtr> TableSchemaService::get_schema_for_scan(const TableSch
     return _get_remote_schema(request, coordinator_fe);
 }
 
-StatusOr<TabletSchemaPtr> TableSchemaService::_get_local_schema(int64_t schema_id,
-                                                                const TabletMetadataPtr& tablet_meta) {
+TabletSchemaPtr TableSchemaService::_get_local_schema(int64_t schema_id, const TabletMetadataPtr& tablet_meta) {
     auto schema = _tablet_mgr->get_cached_schema(schema_id);
     if (schema != nullptr) {
         g_schema_cache_hit << 1;
@@ -161,7 +160,6 @@ StatusOr<TabletSchemaPtr> TableSchemaService::_get_local_schema(int64_t schema_i
             }
         }
         if (schema_pb != nullptr) {
-            RETURN_IF_ERROR(TabletSchema::validate_geo_columns(*schema_pb));
             schema = TabletSchema::create(*schema_pb);
             _tablet_mgr->cache_schema(schema);
             g_tablet_metadata_hit << 1;
@@ -172,7 +170,7 @@ StatusOr<TabletSchemaPtr> TableSchemaService::_get_local_schema(int64_t schema_i
     }
 
     g_local_miss << 1;
-    return TabletSchemaPtr{};
+    return nullptr;
 }
 
 StatusOr<TabletSchemaPtr> TableSchemaService::_get_remote_schema(const TGetTableSchemaRequest& request,

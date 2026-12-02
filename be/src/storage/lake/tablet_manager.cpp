@@ -1072,12 +1072,13 @@ StatusOr<TabletMetadataPtr> TabletManager::get_tablet_metadata(const string& pat
     return get_tablet_metadata_impl(path, tablet_id, cache_opts, expected_gtid, fs, initial_order);
 }
 
-StatusOr<TabletMetadataPtr> TabletManager::get_tablet_metadata_impl(
-        const string& path, int64_t anchor_tablet_id, const CacheOptions& cache_opts, int64_t expected_gtid,
-        const std::shared_ptr<FileSystem>& fs, InitialMetadataOrder initial_order, TabletMetadataCacheEntryPtr* entry) {
+StatusOr<TabletMetadataPtr> TabletManager::get_tablet_metadata_impl(const string& path, int64_t anchor_tablet_id,
+                                                                    const CacheOptions& cache_opts,
+                                                                    int64_t expected_gtid,
+                                                                    const std::shared_ptr<FileSystem>& fs,
+                                                                    InitialMetadataOrder initial_order) {
     if (!cache_opts.skip_meta_cache) {
-        if (auto ptr = _metacache->lookup_tablet_metadata_and_entry(MetacacheKey::tablet_metadata(path), entry);
-            ptr != nullptr) {
+        if (auto ptr = _metacache->lookup_tablet_metadata(MetacacheKey::tablet_metadata(path)); ptr != nullptr) {
             TRACE("got cached tablet metadata");
             return ptr;
         }
@@ -1179,8 +1180,7 @@ StatusOr<TabletMetadataPtr> TabletManager::get_tablet_metadata_impl(
     }
 
     if (cache_opts.fill_meta_cache) {
-        auto inserted = _metacache->cache_tablet_metadata(MetacacheKey::tablet_metadata(path), metadata_or.value());
-        if (entry != nullptr) *entry = std::move(inserted);
+        _metacache->cache_tablet_metadata(MetacacheKey::tablet_metadata(path), metadata_or.value());
     }
     TRACE("end read tablet metadata");
     return metadata_or.value();
@@ -1934,7 +1934,6 @@ StatusOr<TabletSchemaPtr> TabletManager::get_tablet_schema(int64_t tablet_id, in
         }
     }
 
-    RETURN_IF_ERROR(TabletSchema::validate_geo_columns(metadata->schema()));
     auto [schema, inserted] = GlobalTabletSchemaMap::Instance()->emplace(metadata->schema());
     if (UNLIKELY(schema == nullptr)) {
         return Status::InternalError(fmt::format("tablet schema {} failed to emplace in TabletSchemaMap", tablet_id));
@@ -2129,7 +2128,6 @@ StatusOr<TabletSchemaPtr> TabletManager::load_and_parse_schema_file(const std::s
     TabletSchemaPB schema_pb;
     ProtobufFile file(path);
     RETURN_IF_ERROR(file.load(&schema_pb));
-    RETURN_IF_ERROR(TabletSchema::validate_geo_columns(schema_pb));
     auto [schema, inserted] = GlobalTabletSchemaMap::Instance()->emplace(schema_pb);
     if (UNLIKELY(schema == nullptr)) {
         return Status::InternalError("failed to emplace the schema hash map");
@@ -2206,20 +2204,6 @@ StatusOr<VersionedTablet> TabletManager::get_tablet(int64_t tablet_id, int64_t v
     CacheOptions cache_opts{.fill_meta_cache = fill_meta_cache, .fill_data_cache = fill_data_cache};
     ASSIGN_OR_RETURN(auto metadata, get_tablet_metadata(tablet_id, version, cache_opts));
     return VersionedTablet(this, std::move(metadata));
-}
-
-StatusOr<VersionedTablet> TabletManager::get_tablet_for_scan(int64_t tablet_id, int64_t version,
-                                                             const CacheOptions& cache_opts) {
-    TEST_ERROR_POINT("TabletManager::get_tablet_metadata");
-    TabletMetadataCacheEntryPtr entry;
-    ASSIGN_OR_RETURN(auto metadata,
-                     get_tablet_metadata_impl(tablet_metadata_location(tablet_id, version), tablet_id, cache_opts, 0,
-                                              nullptr, InitialMetadataOrder::kPerTabletFirst, &entry));
-    if (metadata->id() != tablet_id) {
-        // The stamped copy is a distinct PB with no scan validation result.
-        return VersionedTablet(this, stamp_tablet_id(std::move(metadata), tablet_id));
-    }
-    return VersionedTablet(this, std::move(metadata), std::move(entry));
 }
 
 // Whether a cached |segment| can serve a request for |tablet_schema|.

@@ -214,13 +214,11 @@ TEST_F(SnapshotManagerTest, create_tablet_validates_geo_before_changes) {
 
     const auto meta_path = _clone_dir + "/meta";
     TabletMeta reloaded;
-    for (auto* candidate : {schema, rowset_schema}) {
-        SCOPED_TRACE(candidate->id());
-        candidate->mutable_column(1)->set_type("GEOMETRY");
+    const auto expect_rejected = [&](bool unknown_descriptor_fields = false) {
         ASSERT_OK(snapshot.serialize_to_file(meta_path));
         ASSIGN_OR_ABORT(auto checksum, fs::md5sum(meta_path));
         auto status = manager->create_tablet_from_meta_snapshot(store, tablet_id, schema_hash, _clone_dir);
-        ASSERT_TRUE(status.is_corruption()) << status;
+        ASSERT_TRUE(unknown_descriptor_fields ? status.is_not_supported() : status.is_corruption()) << status;
         EXPECT_FALSE(GlobalTabletSchemaMap::Instance()->contains(schema->id()));
         EXPECT_FALSE(GlobalTabletSchemaMap::Instance()->contains(rowset_schema->id()));
         EXPECT_EQ(nullptr, manager->get_tablet(tablet_id));
@@ -235,13 +233,47 @@ TEST_F(SnapshotManagerTest, create_tablet_validates_geo_before_changes) {
         EXPECT_EQ(expected, files);
         ASSIGN_OR_ABORT(auto persisted_checksum, fs::md5sum(meta_path));
         EXPECT_EQ(checksum, persisted_checksum);
+    };
+    for (auto* candidate : {schema, rowset_schema}) {
+        SCOPED_TRACE(candidate->id());
+        candidate->mutable_column(1)->set_type("GEOMETRY");
+        ASSERT_NO_FATAL_FAILURE(expect_rejected());
         candidate->mutable_column(1)->set_type("INT");
+    }
+    *meta.mutable_source_schema() = *schema;
+    meta.mutable_source_schema()->mutable_column(1)->set_type("GEOMETRY");
+    ASSERT_NO_FATAL_FAILURE(expect_rejected());
+    meta.clear_source_schema();
+    for (auto* rowsets : {meta.mutable_rs_metas(), meta.mutable_inc_rs_metas()}) {
+        auto* rowset = rowsets->Add();
+        rowset->set_deprecated_rowset_id(0);
+        auto* embedded = rowset->mutable_tablet_schema();
+        *embedded = *schema;
+        auto* nested = embedded->mutable_column(1);
+        nested->set_type("ARRAY");
+        auto* child = nested->add_children_columns();
+        child->set_unique_id(3);
+        child->set_type("GEOMETRY");
+        ASSERT_NO_FATAL_FAILURE(expect_rejected());
+        rowsets->Clear();
     }
 
     const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857",
                                        std::nullopt};
-    rowset_schema->mutable_column(1)->set_type("GEOMETRY");
-    *rowset_schema->mutable_column(1)->mutable_geo() = descriptor.to_protobuf();
+    auto* rowset_geo_column = rowset_schema->mutable_column(1);
+    rowset_geo_column->set_type("GEOMETRY");
+    auto* geo = rowset_geo_column->mutable_geo();
+    *geo = descriptor.to_protobuf();
+    geo->set_edge_algorithm(GEO_EDGE_ALGORITHM_SPHERICAL);
+    ASSERT_NO_FATAL_FAILURE(expect_rejected());
+    geo->set_edge_algorithm(GEO_EDGE_ALGORITHM_PLANAR);
+    geo->mutable_unknown_fields()->AddVarint(GeoTypeDescPB::kEdgeAlgorithmFieldNumber, 99);
+    ASSERT_NO_FATAL_FAILURE(expect_rejected(true));
+    geo->mutable_unknown_fields()->Clear();
+    rowset_geo_column->mutable_unknown_fields()->AddVarint(ColumnPB::kGeoFieldNumber, 1);
+    ASSERT_NO_FATAL_FAILURE(expect_rejected());
+    rowset_geo_column->mutable_unknown_fields()->Clear();
+
     ASSERT_OK(snapshot.serialize_to_file(meta_path));
     ASSERT_OK(manager->create_tablet_from_meta_snapshot(store, tablet_id, schema_hash, _clone_dir));
     ASSERT_OK(TabletMetaManager::get_tablet_meta(store, tablet_id, schema_hash, &reloaded));

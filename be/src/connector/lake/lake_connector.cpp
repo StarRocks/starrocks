@@ -406,13 +406,12 @@ Status LakeDataSource::get_tablet(const TInternalScanRange& scan_range) {
     int64_t tablet_id = scan_range.tablet_id;
     int64_t version = strtoul(scan_range.version.c_str(), nullptr, 10);
     auto* tablet_manager = _provider->tablet_manager();
-    const auto& lake_scan_node = _provider->_t_lake_scan_node;
-    auto tablet_or = lake_scan_node.__isset.schema_key ? tablet_manager->get_tablet(tablet_id, version)
-                                                       : tablet_manager->get_tablet_for_scan(tablet_id, version);
+    auto tablet_or = tablet_manager->get_tablet(tablet_id, version);
     if (!tablet_or.ok()) {
         return as_lake_meta_version_status(scan_range, version, tablet_or.status());
     }
     _tablet = std::move(tablet_or).value();
+    auto& lake_scan_node = _provider->_t_lake_scan_node;
     if (lake_scan_node.__isset.schema_key) {
         const auto& t_schema_key = lake_scan_node.schema_key;
         TableSchemaKeyPB schema_key_pb;
@@ -426,7 +425,7 @@ Status LakeDataSource::get_tablet(const TInternalScanRange& scan_range) {
     } else {
         // no table schema meta indicates FE has not been upgraded to use fast schema evolution v2,
         // so fallback to the old way to get schema from tablet metadata
-        ASSIGN_OR_RETURN(_tablet_schema, _tablet.get_schema_for_scan());
+        _tablet_schema = _tablet.get_schema();
     }
     return Status::OK();
 }

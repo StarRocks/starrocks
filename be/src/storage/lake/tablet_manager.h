@@ -59,7 +59,6 @@ using TabletAndRowsets = std::tuple<std::shared_ptr<Tablet>, std::vector<BaseRow
 
 class CompactionScheduler;
 class Metacache;
-class TabletMetadataCacheEntry;
 class VersionedTablet;
 class TableSchemaService;
 
@@ -91,8 +90,6 @@ public:
 
     StatusOr<VersionedTablet> get_tablet(int64_t tablet_id, int64_t version, bool fill_meta_cache = true,
                                          bool fill_data_cache = true);
-    StatusOr<VersionedTablet> get_tablet_for_scan(int64_t tablet_id, int64_t version,
-                                                  const CacheOptions& cache_opts = {});
 
     StatusOr<CompactionTaskPtr> compact(CompactionTaskContext* context);
 
@@ -540,10 +537,10 @@ private:
     // Shared body of the get_tablet_metadata() overloads. |path| names the metadata to read and keys
     // the metacache; storage is resolved through |anchor_tablet_id|, which every public overload
     // except get_tablet_metadata_via_anchor() sets to the tablet id parsed from |path|.
-    StatusOr<TabletMetadataPtr> get_tablet_metadata_impl(
-            const std::string& path, int64_t anchor_tablet_id, const CacheOptions& cache_opts, int64_t expected_gtid,
-            const std::shared_ptr<FileSystem>& fs, InitialMetadataOrder initial_order,
-            std::shared_ptr<const TabletMetadataCacheEntry>* entry = nullptr);
+    StatusOr<TabletMetadataPtr> get_tablet_metadata_impl(const std::string& path, int64_t anchor_tablet_id,
+                                                         const CacheOptions& cache_opts, int64_t expected_gtid,
+                                                         const std::shared_ptr<FileSystem>& fs,
+                                                         InitialMetadataOrder initial_order);
     // Shared body of the get_single_tablet_metadata() overloads. The metacache is keyed by |tablet_id|;
     // the bundle is read through |anchor_tablet_id|.
     StatusOr<TabletMetadataPtr> get_single_tablet_metadata_impl(int64_t tablet_id, int64_t version,

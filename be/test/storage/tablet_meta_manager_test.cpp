@@ -26,7 +26,6 @@
 #include "common/config_storage_fwd.h"
 #include "common/system/cpu_info.h"
 #include "storage/del_vector.h"
-#include "storage/protobuf_file.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_meta_manager.h"
 #include "storage/tablet.h"
@@ -185,7 +184,7 @@ TEST_F(TabletMetaManagerTest, checkpoint_preserves_geo_in_historical_schema_vers
     }
 }
 
-TEST_F(TabletMetaManagerTest, checked_geo_metadata_loads_from_file_memory_and_bytes) {
+TEST_F(TabletMetaManagerTest, geo_metadata_round_trips_through_file_memory_and_bytes) {
     auto pb = geo_tablet_meta();
     auto tablet_meta = TabletMeta::create();
     auto schema = TabletSchema::create(pb.schema());
@@ -240,55 +239,6 @@ TEST_F(TabletMetaManagerTest, reads_legacy_non_geo_schema_without_geo_field) {
         EXPECT_FALSE(rewritten.column(i).has_geo());
         EXPECT_EQ(nullptr, meta.tablet_schema().column(i).geo_descriptor());
     }
-}
-
-TEST_F(TabletMetaManagerTest, invalid_geo_metadata_is_rejected_before_installing_schemas) {
-    const auto path = _data_dir->path() + "/bad.hdr";
-    const auto good = geo_tablet_meta();
-    const auto check_rejection = [&](const TabletMetaPB& bad, bool unknown_descriptor = false) {
-        ASSERT_OK(ProtobufFileWithHeader(path).save(bad));
-        std::ifstream file(path, std::ios::binary);
-        ASSERT_TRUE(file);
-        const std::string framed(std::istreambuf_iterator<char>{file}, {});
-        TabletMeta meta;
-        meta.set_tablet_id(777);
-        for (const auto& status : {meta.create_from_file(path), meta.create_from_memory(framed),
-                                   meta.deserialize(bad.SerializeAsString())}) {
-            EXPECT_TRUE(unknown_descriptor ? status.is_not_supported() : status.is_corruption()) << status;
-        }
-        EXPECT_EQ(777, meta.tablet_id());
-        EXPECT_FALSE(GlobalTabletSchemaMap::Instance()->contains(good.schema().id()));
-    };
-    auto bad = good;
-    bad.mutable_schema()->mutable_column(1)->clear_geo();
-    check_rejection(bad);
-    bad = good;
-    *bad.mutable_source_schema() = good.schema();
-    bad.mutable_source_schema()->mutable_column(1)->mutable_geo()->set_edge_algorithm(GEO_EDGE_ALGORITHM_SPHERICAL);
-    check_rejection(bad);
-    bad = good;
-    auto* rs = bad.add_rs_metas();
-    rs->set_deprecated_rowset_id(0);
-    *rs->mutable_tablet_schema() = good.schema();
-    rs->mutable_tablet_schema()->mutable_column(1)->mutable_geo()->set_srid(4326);
-    check_rejection(bad);
-    bad = good;
-    rs = bad.add_inc_rs_metas();
-    rs->set_deprecated_rowset_id(0);
-    *rs->mutable_tablet_schema() = good.schema();
-    auto* nested = rs->mutable_tablet_schema()->mutable_column(1);
-    nested->clear_geo();
-    nested->set_type("ARRAY");
-    auto* child = nested->add_children_columns();
-    child->set_unique_id(3);
-    child->set_type("Geometry");
-    check_rejection(bad);
-    bad = good;
-    bad.mutable_schema()->mutable_column(1)->mutable_unknown_fields()->AddVarint(ColumnPB::kGeoFieldNumber, 1);
-    check_rejection(bad);
-    bad = good;
-    bad.mutable_schema()->mutable_column(1)->mutable_geo()->mutable_unknown_fields()->AddVarint(2, 99);
-    check_rejection(bad, true);
 }
 
 // NOLINTNEXTLINE

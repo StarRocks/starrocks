@@ -14,8 +14,6 @@
 
 #include "storage/lake/versioned_tablet.h"
 
-#include "base/phmap/phmap.h"
-#include "storage/lake/metacache.h"
 #include "storage/lake/pk_tablet_writer.h"
 #include "storage/lake/primary_key_manager.h"
 #include "storage/lake/rowset.h"
@@ -29,15 +27,6 @@ namespace starrocks::lake {
 
 VersionedTablet::TabletSchemaPtr VersionedTablet::get_schema() const {
     return GlobalTabletSchemaMap::Instance()->emplace(_metadata->schema()).first;
-}
-
-StatusOr<VersionedTablet::TabletSchemaPtr> VersionedTablet::get_schema_for_scan() const {
-    if (_metadata_entry) {
-        RETURN_IF_ERROR(_metadata_entry->validate_geo_columns());
-    } else {
-        RETURN_IF_ERROR(TabletSchema::validate_geo_columns(_metadata->schema()));
-    }
-    return get_schema();
 }
 
 int64_t VersionedTablet::id() const {
@@ -105,23 +94,6 @@ StatusOr<std::unique_ptr<TabletReader>> VersionedTablet::new_reader(
         res = std::make_unique<TabletReader>(_tablet_mgr, _metadata, std::move(schema), could_split,
                                              could_split_physically, rowsets);
     } else {
-        // Split morsels reuse rowsets from the root reader. Check each selected historical schema
-        // before that reader materializes rowsets and looks up their schemas in the global cache.
-        const auto& rowset_to_schema = _metadata->rowset_to_schema();
-        if (!rowset_to_schema.empty()) {
-            phmap::flat_hash_set<int64_t> checked;
-            for (const auto& rowset : _metadata->rowsets()) {
-                auto mapping = rowset_to_schema.find(rowset.id());
-                if (mapping == rowset_to_schema.end() || !checked.insert(mapping->second).second) {
-                    continue;
-                }
-                auto historical = _metadata->historical_schemas().find(mapping->second);
-                if (historical == _metadata->historical_schemas().end()) {
-                    return Status::Corruption("Missing historical schema " + std::to_string(mapping->second));
-                }
-                RETURN_IF_ERROR(TabletSchema::validate_geo_columns(historical->second));
-            }
-        }
         res = std::make_unique<TabletReader>(_tablet_mgr, _metadata, std::move(schema), could_split,
                                              could_split_physically);
     }

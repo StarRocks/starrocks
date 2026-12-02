@@ -41,7 +41,6 @@
 #include "storage/metadata_util.h"
 #include "storage/protobuf_file.h"
 #include "storage/tablet_schema.h"
-#include "storage/tablet_schema_map.h"
 
 namespace starrocks::lake {
 
@@ -608,7 +607,7 @@ TEST_F(TableSchemaServiceTest, load_fallback_to_schema_file) {
     }
 }
 
-TEST_F(TableSchemaServiceTest, load_fallback_validates_geo_before_schema_cache) {
+TEST_F(TableSchemaServiceTest, load_fallback_preserves_geo_descriptor) {
     ScopedSyncPoint sp;
     setup_rpc_method_not_found();
     const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84",
@@ -623,26 +622,16 @@ TEST_F(TableSchemaServiceTest, load_fallback_validates_geo_before_schema_cache) 
         column->set_unique_id(30);
         column->set_name("g");
         column->set_type("GEOGRAPHY");
-        const auto path = join_path(_tablet_manager->tablet_root_location(tablet_id), schema_filename(schema_id));
-        if (schema_file) {
-            ASSERT_OK(ProtobufFile(path).save(*schema));
-        } else {
-            ASSERT_OK(_tablet_manager->put_tablet_metadata(*metadata));
-        }
-        const auto key = create_schema_info(schema_id, 100, 101);
-        auto result = _schema_service->get_schema_for_load(key, tablet_id, 1);
-        ASSERT_TRUE(result.status().is_corruption()) << result.status();
-        EXPECT_FALSE(GlobalTabletSchemaMap::Instance()->contains(schema_id));
-        EXPECT_EQ(nullptr, _tablet_manager->get_cached_schema(schema_id));
-
         *column->mutable_geo() = descriptor.to_protobuf();
         if (schema_file) {
+            const auto path = join_path(_tablet_manager->tablet_root_location(tablet_id), schema_filename(schema_id));
             ASSERT_OK(ProtobufFile(path).save(*schema));
         } else {
-            metadata->set_version(metadata->version() + 1);
             ASSERT_OK(_tablet_manager->put_tablet_metadata(*metadata));
+            _tablet_manager->prune_metacache();
         }
-        ASSIGN_OR_ABORT(auto loaded, _schema_service->get_schema_for_load(key, tablet_id, 2));
+        const auto key = create_schema_info(schema_id, 100, 101);
+        ASSIGN_OR_ABORT(auto loaded, _schema_service->get_schema_for_load(key, tablet_id, 1));
         const auto& geo_column = loaded->column(loaded->num_columns() - 1);
         EXPECT_EQ(TYPE_GEOGRAPHY, geo_column.type());
         ASSERT_NE(nullptr, geo_column.geo_descriptor());

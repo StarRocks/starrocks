@@ -52,24 +52,6 @@
 
 namespace starrocks {
 
-Status TabletMeta::validate_geo_metadata(const TabletMetaPB& meta) {
-    RETURN_IF_ERROR(TabletSchema::validate_geo_columns(meta.schema()));
-    if (meta.has_source_schema()) {
-        RETURN_IF_ERROR(TabletSchema::validate_geo_columns(meta.source_schema()));
-    }
-    for (const auto& rowset : meta.rs_metas()) {
-        if (rowset.has_tablet_schema()) {
-            RETURN_IF_ERROR(TabletSchema::validate_geo_columns(rowset.tablet_schema()));
-        }
-    }
-    for (const auto& rowset : meta.inc_rs_metas()) {
-        if (rowset.has_tablet_schema()) {
-            RETURN_IF_ERROR(TabletSchema::validate_geo_columns(rowset.tablet_schema()));
-        }
-    }
-    return Status::OK();
-}
-
 Status TabletMeta::create(const TCreateTabletReq& request, const TabletUid& tablet_uid, uint64_t shard_id,
                           uint32_t next_unique_id,
                           const std::unordered_map<uint32_t, uint32_t>& col_ordinal_to_unique_id,
@@ -173,7 +155,6 @@ Status TabletMeta::create_from_file(const string& file_path) {
         LOG(WARNING) << "Fail to load tablet meta file: " << st;
         return st;
     }
-    RETURN_IF_ERROR(validate_geo_metadata(tablet_meta_pb));
     init_from_pb(&tablet_meta_pb, true); // use tablet schema map to share the tablet schemas with same schema id
     return Status::OK();
 }
@@ -185,7 +166,6 @@ Status TabletMeta::create_from_memory(std::string_view data) {
         LOG(WARNING) << "Fail to load tablet meta from memory: " << st;
         return st;
     }
-    RETURN_IF_ERROR(validate_geo_metadata(tablet_meta_pb));
     init_from_pb(&tablet_meta_pb, false); // not use tablet schema map to share the tablet schemas with same schema id
     return Status::OK();
 }
@@ -287,7 +267,6 @@ Status TabletMeta::deserialize(std::string_view data) {
         LOG(WARNING) << "parse tablet meta failed";
         return Status::InternalError("parse TabletMetaPB from string failed");
     }
-    RETURN_IF_ERROR(validate_geo_metadata(tablet_meta_pb));
     init_from_pb(&tablet_meta_pb);
     return Status::OK();
 }

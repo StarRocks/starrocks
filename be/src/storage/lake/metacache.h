@@ -16,11 +16,9 @@
 
 #include <memory>
 #include <string_view>
-#include <utility>
 #include <variant>
 #include <vector>
 
-#include "base/concurrency/once.h"
 #include "gutil/macros.h"
 #include "storage/lake/metacache_key.h"
 
@@ -37,24 +35,7 @@ class CombinedTxnLogPB;
 
 namespace starrocks::lake {
 
-// A metadata LRU entry owns one immutable snapshot. Its scan validation result
-// has the same lifetime, including when a reader outlives eviction or replacement.
-class TabletMetadataCacheEntry {
-public:
-    explicit TabletMetadataCacheEntry(std::shared_ptr<const TabletMetadataPB> metadata)
-            : _metadata(std::move(metadata)) {}
-
-    const std::shared_ptr<const TabletMetadataPB>& metadata() const { return _metadata; }
-    Status validate_geo_columns() const;
-
-private:
-    const std::shared_ptr<const TabletMetadataPB> _metadata;
-    mutable OnceFlag _geo_validated;
-};
-
-using TabletMetadataCacheEntryPtr = std::shared_ptr<const TabletMetadataCacheEntry>;
-
-using CacheValue = std::variant<TabletMetadataCacheEntryPtr, std::shared_ptr<const TxnLogPB>,
+using CacheValue = std::variant<std::shared_ptr<const TabletMetadataPB>, std::shared_ptr<const TxnLogPB>,
                                 std::shared_ptr<const TabletSchema>, std::shared_ptr<const DelVector>,
                                 std::shared_ptr<Segment>, std::shared_ptr<const CombinedTxnLogPB>, bool>;
 
@@ -75,9 +56,6 @@ public:
 
     std::shared_ptr<const TabletMetadataPB> lookup_tablet_metadata(const MetacacheKey& key);
 
-    std::shared_ptr<const TabletMetadataPB> lookup_tablet_metadata_and_entry(const MetacacheKey& key,
-                                                                             TabletMetadataCacheEntryPtr* entry);
-
     std::shared_ptr<const TxnLogPB> lookup_txn_log(const MetacacheKey& key);
 
     std::shared_ptr<const CombinedTxnLogPB> lookup_combined_txn_log(const MetacacheKey& key);
@@ -96,8 +74,7 @@ public:
 
     bool lookup_bundled_metadata_marker(const MetacacheKey& key);
 
-    TabletMetadataCacheEntryPtr cache_tablet_metadata(const MetacacheKey& key,
-                                                      std::shared_ptr<const TabletMetadataPB> metadata);
+    void cache_tablet_metadata(const MetacacheKey& key, std::shared_ptr<const TabletMetadataPB> metadata);
 
     void cache_tablet_schema(const MetacacheKey& key, std::shared_ptr<const TabletSchema> schema, size_t size);
 
