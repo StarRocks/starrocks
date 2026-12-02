@@ -89,6 +89,7 @@
 
 #include "column/column.h"
 #include "column/column_helper.h"
+#include "common/config_scan_io_fwd.h"
 #include "common/logging.h"
 #include "connector/hive/scanner/hdfs_scanner_text.h"
 #include "formats/csv/converter.h"
@@ -791,6 +792,14 @@ static void warm_all_datasets() {
 // Runs during static initialization, before BENCHMARK_MAIN()'s generated main() body
 // (benchmark::Initialize/RunSpecifiedBenchmarks) -- static-storage-duration
 // initializers in a translation unit always run before that TU's main() executes.
+// This binary does not load the BE configs, so every config is zero and CSVReader would take its
+// path without SIMD. Turn it on as the BE default has it; CSV_BENCH_SIMD=0 measures the other path.
+static const bool kSimdCsvConfigured = [] {
+    const char* simd = std::getenv("CSV_BENCH_SIMD");
+    config::enable_simd_csv = simd == nullptr || std::string(simd) != "0";
+    return true;
+}();
+
 static const bool kDatasetsWarmed = [] {
     warm_all_datasets();
     return true;

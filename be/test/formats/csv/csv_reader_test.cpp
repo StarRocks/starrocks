@@ -16,6 +16,11 @@
 
 #include <gtest/gtest.h>
 
+#include <memory>
+#include <random>
+
+#include "base/testutil/sync_point.h"
+#include "common/config_scan_io_fwd.h"
 #include "types/type_descriptor.h"
 
 namespace starrocks::csv {
@@ -599,6 +604,319 @@ TEST_F(CSVReaderTest, test_more_rows_delimiters_at_end_of_data) {
         SCOPED_TRACE(c.data + " behind timed-out reads");
         expect_same_rows_across_timed_out_reads(c.options, c.data);
     }
+}
+
+// Creates a reader with config::enable_simd_csv set to |simd| and restores the config afterwards:
+// a reader keeps the value it saw when it was created.
+template <typename ReaderT, typename... Args>
+static std::unique_ptr<ReaderT> make_reader(bool simd, Args&&... args) {
+    const bool saved = starrocks::config::enable_simd_csv;
+    starrocks::config::enable_simd_csv = simd;
+    auto reader = std::make_unique<ReaderT>(std::forward<Args>(args)...);
+    starrocks::config::enable_simd_csv = saved;
+    // Otherwise a comparison of the two kinds of reader would compare one path with itself.
+    EXPECT_EQ(simd, reader->simd_csv_enabled());
+    return reader;
+}
+
+// config::enable_simd_csv must decide which code runs: the comparisons of the two kinds of reader
+// below would pass just as well if both took the same path.
+TEST_F(CSVReaderTest, test_simd_csv_config_selects_path) {
+    size_t split_simd = 0;
+    size_t skip_simd = 0;
+    auto* sync_point = starrocks::SyncPoint::GetInstance();
+    sync_point->SetCallBack("CSVReader::split_record:simd", [&](void*) { ++split_simd; });
+    sync_point->SetCallBack("CSVReader::_plain_run_length_slow", [&](void*) { ++skip_simd; });
+    sync_point->EnableProcessing();
+
+    const std::string line = "aaaa,bbbb,cccc";
+    const std::string data = std::string(200, 'x') + ",\"" + std::string(200, 'y') + "\"\n";
+    starrocks::CSVParseOptions enclose_options("\n", ",", 0, false, '\\', '"');
+    for (bool simd : {false, true}) {
+        split_simd = 0;
+        skip_simd = 0;
+        starrocks::CSVReader::Fields fields;
+        make_reader<MockCSVReader>(simd, _parse_options)->split_record({line.data(), line.size()}, &fields);
+        EXPECT_EQ(3u, fields.size());
+        EXPECT_EQ(simd ? 1u : 0u, split_simd);
+
+        std::vector<std::vector<std::string>> rows;
+        ASSERT_TRUE(make_reader<StringCSVReader>(simd, enclose_options, data)->read_all_rows(&rows).ok());
+        ASSERT_EQ(1u, rows.size());
+        EXPECT_EQ((std::vector<std::string>{std::string(200, 'x'), std::string(200, 'y')}), rows[0]);
+        // Both the unenclosed and the enclosed column are skipped over when SIMD is on.
+        if (simd) {
+            EXPECT_GE(skip_simd, 2u);
+        } else {
+            EXPECT_EQ(0u, skip_simd);
+        }
+    }
+
+    sync_point->ClearCallBack("CSVReader::split_record:simd");
+    sync_point->ClearCallBack("CSVReader::_plain_run_length_slow");
+    sync_point->DisableProcessing();
+}
+
+// With SIMD, split_record() looks at 64 bytes at a time and builds the positions of the
+// delimiters only for blocks that have one. Put delimiters on both sides of the block boundary,
+// at the very end of the record, and nowhere at all. The path without SIMD must give the same
+// fields.
+TEST_F(CSVReaderTest, test_split_record_across_simd_blocks) {
+    // The SIMD paths are what a reader takes by default.
+    EXPECT_TRUE(MockCSVReader(_parse_options).simd_csv_enabled());
+    for (bool simd : {true, false}) {
+        auto reader = make_reader<MockCSVReader>(simd, _parse_options);
+        {
+            std::string data = std::string(63, 'a') + "," + std::string(64, 'b') + ",," + std::string(130, 'c') + ",";
+            starrocks::CSVReader::Record record{data.data(), data.size()};
+            starrocks::CSVReader::Fields fields;
+            reader->split_record(record, &fields);
+            ASSERT_EQ(5u, fields.size()) << simd;
+            EXPECT_EQ(std::string(63, 'a'), fields[0].to_string());
+            EXPECT_EQ(std::string(64, 'b'), fields[1].to_string());
+            EXPECT_EQ("", fields[2].to_string());
+            EXPECT_EQ(std::string(130, 'c'), fields[3].to_string());
+            EXPECT_EQ("", fields[4].to_string());
+        }
+        {
+            starrocks::CSVParseOptions options = _parse_options;
+            options.trim_space = true;
+            auto trimming = make_reader<MockCSVReader>(simd, options);
+            std::string data = "  a b ,," + std::string(70, ' ') + "c" + std::string(70, ' ') + ",   ";
+            starrocks::CSVReader::Record record{data.data(), data.size()};
+            starrocks::CSVReader::Fields fields;
+            trimming->split_record(record, &fields);
+            ASSERT_EQ(4u, fields.size()) << simd;
+            EXPECT_EQ("a b", fields[0].to_string());
+            EXPECT_EQ("", fields[1].to_string());
+            EXPECT_EQ("c", fields[2].to_string());
+            EXPECT_EQ("", fields[3].to_string());
+        }
+        {
+            // Short fields, long fields that span blocks without a delimiter, then short fields
+            // again, the first of them right after a long one and the last ones at the end of the
+            // record.
+            // The 70-byte fields end a few bytes into the block after the one they fill.
+            std::vector<std::string> expected = {
+                    "a", "bb", std::string(200, 'c'), std::string(65, 'd'), "e", "f", "", std::string(300, 'g'),
+                    "",  "h",  std::string(70, 'i'),  std::string(70, 'j'), "k"};
+            std::string data;
+            for (const auto& field : expected) {
+                data += field + ",";
+            }
+            data.pop_back();
+            starrocks::CSVReader::Record record{data.data(), data.size()};
+            starrocks::CSVReader::Fields fields;
+            reader->split_record(record, &fields);
+            ASSERT_EQ(expected.size(), fields.size()) << simd;
+            for (size_t i = 0; i < expected.size(); ++i) {
+                EXPECT_EQ(expected[i], fields[i].to_string()) << simd << " field " << i;
+            }
+        }
+        {
+            std::string data(200, 'x');
+            starrocks::CSVReader::Record record{data.data(), data.size()};
+            starrocks::CSVReader::Fields fields;
+            reader->split_record(record, &fields);
+            ASSERT_EQ(1u, fields.size()) << simd;
+            EXPECT_EQ(data, fields[0].to_string());
+        }
+        {
+            std::string data(129, ',');
+            starrocks::CSVReader::Record record{data.data(), data.size()};
+            starrocks::CSVReader::Fields fields;
+            reader->split_record(record, &fields);
+            ASSERT_EQ(130u, fields.size()) << simd;
+            for (const auto& field : fields) {
+                EXPECT_EQ(0u, field.size);
+            }
+        }
+    }
+}
+
+// Random records, from delimiters only to fields of several blocks, split with and without SIMD.
+// The fields must be the same slices of the record, not only equal text.
+TEST_F(CSVReaderTest, test_split_record_simd_matches_memchr) {
+    std::mt19937_64 rng(20261201);
+    size_t total_fields = 0;
+    for (int iter = 0; iter < 1000; ++iter) {
+        starrocks::CSVParseOptions options = _parse_options;
+        options.column_delimiter = rng() % 2 == 0 ? "," : "\t";
+        options.trim_space = rng() % 3 == 0;
+        const char delimiter = options.column_delimiter[0];
+        const size_t delimiter_one_in = 1 + rng() % 300;
+        // An exact-size allocation lets ASAN catch a read past the record.
+        const size_t size = rng() % 700;
+        std::unique_ptr<char[]> data(new char[size]);
+        for (size_t i = 0; i < size; ++i) {
+            const auto r = rng();
+            data[i] = r % delimiter_one_in == 0 ? delimiter : (r % 7 == 1 ? ' ' : static_cast<char>('a' + r % 26));
+        }
+        starrocks::CSVReader::Record record{data.get(), size};
+        starrocks::CSVReader::Fields with_simd;
+        starrocks::CSVReader::Fields without_simd;
+        make_reader<MockCSVReader>(true, options)->split_record(record, &with_simd);
+        make_reader<MockCSVReader>(false, options)->split_record(record, &without_simd);
+        ASSERT_EQ(without_simd.size(), with_simd.size()) << "iteration " << iter;
+        for (size_t i = 0; i < with_simd.size(); ++i) {
+            ASSERT_EQ(without_simd[i].size, with_simd[i].size) << "iteration " << iter << " field " << i;
+            if (size > 0 && with_simd[i].size > 0) {
+                ASSERT_EQ(without_simd[i].data, with_simd[i].data) << "iteration " << iter << " field " << i;
+            }
+        }
+        total_fields += with_simd.size();
+    }
+    EXPECT_GT(total_fields, 1000u);
+}
+
+// more_rows() skips the plain bytes of a column with a SIMD scan. Columns longer than one
+// 64-byte block, with the bytes that end a column placed right at block boundaries. This checks
+// the values for such input; that the scan changes nothing is the comparison test below.
+TEST_F(CSVReaderTest, test_more_rows_long_columns) {
+    starrocks::CSVParseOptions options("\n", ",", 0, false, '\\', '"');
+    const std::string plain(150, 'p');
+    // Delimiters and a doubled enclose inside an enclosed column are content.
+    const std::string enclosed = std::string(63, 'e') + ",\n" + std::string(70, 'f') + "\"\"" + std::string(64, 'g');
+    const std::string enclosed_value =
+            std::string(63, 'e') + ",\n" + std::string(70, 'f') + "\"" + std::string(64, 'g');
+    // An escaped column delimiter in an unenclosed column is content too.
+    const std::string escaped = std::string(64, 'h') + "\\," + std::string(64, 'i');
+    const std::string escaped_value = std::string(64, 'h') + "," + std::string(64, 'i');
+    const std::string data = plain + ",\"" + enclosed + "\"," + escaped + "\n" + "1,2,3\n";
+
+    // Whole input in one buffer, then small chunks so that columns straddle refills.
+    for (size_t chunk : {SIZE_MAX, size_t{1}, size_t{7}, size_t{64}, size_t{65}}) {
+        StringCSVReader reader(options, data, chunk, 32);
+        std::vector<std::vector<std::string>> rows;
+        auto st = reader.read_all_rows(&rows);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        ASSERT_EQ(2u, rows.size()) << chunk;
+        ASSERT_EQ(3u, rows[0].size()) << chunk;
+        EXPECT_EQ(plain, rows[0][0]) << chunk;
+        EXPECT_EQ(enclosed_value, rows[0][1]) << chunk;
+        EXPECT_EQ(escaped_value, rows[0][2]) << chunk;
+        EXPECT_EQ((std::vector<std::string>{"1", "2", "3"}), rows[1]) << chunk;
+    }
+}
+
+// The SIMD skip must never change what more_rows() produces, including for malformed input: an
+// enclose character in the middle of a column, an unterminated enclosed column, an escape before
+// an ordinary character, a delimiter that is also the enclose or escape character. Parse random
+// input with config::enable_simd_csv on and off and compare everything a caller can see: the
+// columns, where each row starts and ends in the buffer, the timeouts and the final status.
+TEST_F(CSVReaderTest, test_more_rows_simd_csv_matches_bytewise) {
+    struct ParsedColumn {
+        size_t start_pos;
+        size_t length;
+        bool is_escaped_column;
+        std::string bytes;
+        bool operator==(const ParsedColumn&) const = default;
+    };
+    struct ParsedRow {
+        size_t parsed_start;
+        size_t parsed_end;
+        std::vector<ParsedColumn> columns;
+        bool operator==(const ParsedRow&) const = default;
+    };
+    struct Parsed {
+        std::vector<ParsedRow> rows;
+        // How many rows had been returned at each timed-out read.
+        std::vector<size_t> timeouts_at_row;
+        std::string final_status;
+        bool operator==(const Parsed&) const = default;
+    };
+    class Reader : public StringCSVReader {
+    public:
+        using StringCSVReader::StringCSVReader;
+        Parsed parse(size_t max_calls) {
+            Parsed parsed;
+            for (size_t calls = 0;; ++calls) {
+                if (calls > max_calls) {
+                    parsed.final_status = "no progress";
+                    return parsed;
+                }
+                starrocks::CSVRow row;
+                auto st = next_record(row);
+                if (st.is_time_out()) {
+                    parsed.timeouts_at_row.push_back(parsed.rows.size());
+                    continue;
+                }
+                if (!st.ok()) {
+                    parsed.final_status = st.code_as_string();
+                    return parsed;
+                }
+                auto& parsed_row = parsed.rows.emplace_back();
+                parsed_row.parsed_start = row.parsed_start;
+                parsed_row.parsed_end = row.parsed_end;
+                for (const auto& column : row.columns) {
+                    const char* base = column.is_escaped_column ? escapeDataPtr() : buffBasePtr();
+                    const size_t capacity = column.is_escaped_column ? _escape_data.size() : buff_capacity();
+                    auto& parsed_column = parsed_row.columns.emplace_back();
+                    parsed_column.start_pos = column.start_pos;
+                    parsed_column.length = column.length;
+                    parsed_column.is_escaped_column = column.is_escaped_column;
+                    // Some malformed rows make the parser report a length that does not fit its
+                    // storage; compare the numbers alone for those.
+                    if (column.start_pos <= capacity && column.length <= capacity - column.start_pos) {
+                        parsed_column.bytes.assign(base + column.start_pos, column.length);
+                    }
+                }
+            }
+        }
+    };
+
+    const std::string row_delimiters[] = {"\n", "\r\n", "||", "\\"};
+    // Also a delimiter equal to the enclose or the escape character, and a space, which trim_space
+    // treats specially.
+    const std::string column_delimiters[] = {",", "|", "\t", "ab", "\"", "\\", " "};
+    const char special[] = {',', '"', '\n', '\\', '\r', ' ', 'a', 'b', '|', '\t', '\0'};
+    std::mt19937_64 rng(20261119);
+    size_t total_rows = 0;
+    size_t total_timeouts = 0;
+    size_t limited_runs = 0;
+    for (int iter = 0; iter < 4000; ++iter) {
+        starrocks::CSVParseOptions options;
+        options.row_delimiter = row_delimiters[rng() % std::size(row_delimiters)];
+        options.column_delimiter = column_delimiters[rng() % std::size(column_delimiters)];
+        options.trim_space = rng() % 3 == 0;
+        const int enclose_escape = rng() % 3;
+        options.enclose = enclose_escape != 1 ? '"' : 0;
+        options.escape = enclose_escape != 0 ? '\\' : 0;
+
+        // From input made of special bytes only to long runs of plain bytes.
+        const size_t special_one_in = 1 + rng() % 24;
+        std::string data(rng() % 600, 'x');
+        for (auto& ch : data) {
+            ch = rng() % special_one_in == 0 ? special[rng() % sizeof(special)] : static_cast<char>('d' + rng() % 20);
+        }
+        const size_t max_chunk = 1 + rng() % 200;
+        const size_t buffer_size = 16 + rng() % 300;
+        // A timed-out read makes more_rows() return in the middle of a row and parse it again.
+        const bool timeouts = rng() % 4 == 0;
+        // more_rows() stops once it has parsed more than this many bytes; 0 is no limit.
+        const size_t limit = rng() % 4 == 0 ? 1 + rng() % (data.size() + 1) : 0;
+        const size_t max_calls = 8 * (data.size() + 1) + 16;
+
+        Parsed parsed[2];
+        for (bool simd : {false, true}) {
+            auto reader = make_reader<Reader>(simd, options, data, max_chunk, buffer_size);
+            if (timeouts) {
+                reader->time_out_before_each_chunk();
+            }
+            reader->set_limit(limit);
+            parsed[simd] = reader->parse(max_calls);
+        }
+        ASSERT_TRUE(parsed[0] == parsed[1]) << "iteration " << iter;
+        ASSERT_NE("no progress", parsed[0].final_status) << "iteration " << iter;
+        total_rows += parsed[0].rows.size();
+        total_timeouts += parsed[0].timeouts_at_row.size();
+        limited_runs += limit > 0;
+    }
+    // The inputs must actually have produced rows, timeouts and limited runs for the comparison
+    // to mean anything.
+    EXPECT_GT(total_rows, 4000u);
+    EXPECT_GT(total_timeouts, 1000u);
+    EXPECT_GT(limited_runs, 500u);
 }
 
 } // namespace starrocks::csv
