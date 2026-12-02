@@ -17,11 +17,13 @@
 #ifdef USE_STAROS
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 
 #include "common/status.h"
+#include "common/statusor.h"
 
 namespace starcache {
 class StarCache;
@@ -30,6 +32,7 @@ class StarCache;
 namespace staros::starlet {
 class Starlet;
 namespace fslib {
+class RemoteReadExecutor;
 struct RemoteReadSchedulerOptions;
 } // namespace fslib
 } // namespace staros::starlet
@@ -89,6 +92,20 @@ Status update_remote_read_retain_prefetched_bytes();
 // which starlet reads whenever it creates a channel to StarMgr or to a peer. Called during worker
 // init, before starlet creates any channel; exposed for tests.
 void apply_starlet_grpc_client_proxy_config();
+
+// Applies an update of the remote_read_* configs that size and weigh the running scheduler. Without a running scheduler
+// the value is only kept, for the next start. An invalid value, or one the scheduler refuses, is an error: the config
+// registry then rolls the config back, and the scheduler keeps the options it had.
+Status apply_remote_io_scheduler_config_update();
+
+// The part of apply_remote_io_scheduler_config_update() that builds the options from the configs and hands them to a
+// running scheduler through `update`. Exposed for tests, which never run the process-wide scheduler.
+using RemoteReadSchedulerUpdate = std::function<Status(const staros::starlet::fslib::RemoteReadSchedulerOptions&)>;
+Status update_remote_io_scheduler(const RemoteReadSchedulerUpdate& update);
+
+// The executor the remote I/O scheduler runs its grants on: a StarRocks ThreadPool of at most io_threads threads, which
+// keeps no idle thread, so that an update of remote_read_io_threads resizes it. Exposed for tests.
+StatusOr<std::shared_ptr<staros::starlet::fslib::RemoteReadExecutor>> new_remote_read_executor(int32_t io_threads);
 
 #ifdef BE_TEST
 void set_staros_worker_for_test(std::shared_ptr<StarOSWorker> worker);
