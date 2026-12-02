@@ -159,6 +159,14 @@ public class MysqlServerTest {
             Assertions.assertFalse(server.isHealthy());
             Assertions.assertFalse(ExecuteEnv.getInstance().isMysqlServerHealthy());
             Assertions.assertEquals(0, exitCalls.get());
+
+            // Enabling fail-fast later must still allow a subsequent fatal error to trigger exit once.
+            Config.mysql_server_exit_on_fatal_error = true;
+            server.getWorkerThreadGroup().uncaughtException(ioThread, new OutOfMemoryError("second"));
+            Assertions.assertEquals(1, exitCalls.get());
+
+            server.getWorkerThreadGroup().uncaughtException(ioThread, new OutOfMemoryError("third"));
+            Assertions.assertEquals(1, exitCalls.get());
         } finally {
             server.stop();
             server.shutdownWorker();
