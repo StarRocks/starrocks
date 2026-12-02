@@ -1935,4 +1935,31 @@ TEST_F(ThreadPoolTest, TestTaskExceptionIsCountedWhenLoggingItThrows) {
     _pool->shutdown();
 }
 
+// Registering a new token can throw (the pool's set of tokens allocates), and the token made for it is then destroyed
+// on the way out. Its destructor takes the pool lock, so new_token() must not hold the lock by then, or the pool stays
+// locked for good; and the token must not try to leave a set it was never added to. The pool goes on as before.
+TEST_F(ThreadPoolTest, TestNewTokenThatFailsToRegisterLeavesThePoolUsable) {
+    ASSERT_OK(rebuild_pool_with_min_max(1, 1));
+    SyncPoint::GetInstance()->SetCallBack("ThreadPool::new_token:register", [](void*) { throw std::bad_alloc(); });
+    SyncPoint::GetInstance()->EnableProcessing();
+    SCOPED_CLEANUP({
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearCallBack("ThreadPool::new_token:register");
+    });
+
+    ASSERT_THROW((void)_pool->new_token(ThreadPool::ExecutionMode::SERIAL), std::bad_alloc);
+    // Only the pool's own token, used for tokenless submission, is registered.
+    ASSERT_EQ(1u, _pool->_tokens.size());
+
+    SyncPoint::GetInstance()->DisableProcessing();
+    std::unique_ptr<ThreadPoolToken> token = _pool->new_token(ThreadPool::ExecutionMode::SERIAL);
+    std::atomic<int> runs{0};
+    ASSERT_OK(token->submit_func([&]() { runs++; }));
+    token->wait();
+    ASSERT_EQ(1, runs.load());
+    token.reset();
+    ASSERT_EQ(1u, _pool->_tokens.size());
+    _pool->shutdown();
+}
+
 } // namespace starrocks

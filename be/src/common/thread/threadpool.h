@@ -563,6 +563,10 @@ private:
     // Number of worker threads currently executing tasks belonging to this
     // token.
     int _active_threads{0};
+
+    // Whether ThreadPool::new_token() added this token to its pool's set. Set under the pool lock before the token is
+    // handed out; a token that failed to register is destroyed without being removed from the set.
+    bool _registered{false};
 };
 // A class use to limit the number of tasks submitted to the thread pool.
 class ConcurrencyLimitedThreadPoolToken {

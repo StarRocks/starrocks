@@ -91,12 +91,14 @@ void log_task_exception(const std::string& pool_name, const char* kind, const ch
     try {
         // Lets a test throw here, which is what running out of memory while logging looks like.
         TEST_SYNC_POINT("ThreadPool::dispatch_thread:log_task_exception");
+        // Built before the log message: glog still writes out a message that an exception destroys, and an exception
+        // from writing it while this one is in flight would end the process.
+        const std::string stack = get_stack_trace();
         if (what != nullptr) {
             LOG(ERROR) << "Thread pool task failed with " << kind << " in pool '" << pool_name << "': " << what << "\n"
-                       << get_stack_trace();
+                       << stack;
         } else {
-            LOG(ERROR) << "Thread pool task failed with " << kind << " in pool '" << pool_name << "\n"
-                       << get_stack_trace();
+            LOG(ERROR) << "Thread pool task failed with " << kind << " in pool '" << pool_name << "'\n" << stack;
         }
     } catch (...) {
     }
@@ -165,7 +167,10 @@ ThreadPoolToken::ThreadPoolToken(ThreadPool* pool, ThreadPool::ExecutionMode mod
 
 ThreadPoolToken::~ThreadPoolToken() {
     shutdown();
-    _pool->release_token(this);
+    // A token that ThreadPool::new_token() failed to register is not in the pool's set.
+    if (_registered) {
+        _pool->release_token(this);
+    }
 }
 
 Status ThreadPoolToken::submit(std::shared_ptr<Runnable> r, ThreadPool::Priority pri) {
@@ -456,9 +461,14 @@ void ThreadPool::shutdown() {
 }
 
 std::unique_ptr<ThreadPoolToken> ThreadPool::new_token(ExecutionMode mode) {
-    std::lock_guard unique_lock(_lock);
+    // Made before the pool lock is taken: registering it can throw (the set allocates), and the token is then destroyed
+    // on the way out, after the lock is released. Its destructor takes the lock, and unregisters only a registered token.
     std::unique_ptr<ThreadPoolToken> t(new ThreadPoolToken(this, mode));
+    std::lock_guard unique_lock(_lock);
+    // Lets a test throw here, which is what running out of memory while registering looks like.
+    TEST_SYNC_POINT("ThreadPool::new_token:register");
     InsertOrDie(&_tokens, t.get());
+    t->_registered = true;
     return t;
 }
 
@@ -863,7 +873,9 @@ void ThreadPool::dispatch_thread() {
             // RAII-managed resources; non-RAII resources must be managed by the task itself.
             //
             // The counter goes first and the logging cannot throw (log_task_exception()): a second exception
-            // from in here would end the process, which is what the setting is there to avoid.
+            // from in here would end the process, which is what the setting is there to avoid. The counter still
+            // allocates on its first update in a thread (bvar gives each thread its own agent), but no catched scope
+            // is active here, so that fails only when the allocator itself does, which the BE does not survive anyway.
             try {
                 task.runnable->run();
             } catch (const std::bad_alloc& e) {
