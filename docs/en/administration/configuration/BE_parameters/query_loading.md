@@ -607,6 +607,15 @@ This topic introduces the following types of BE configurations:
 - Description: How long a request to object storage may stay stalled before the client aborts and retries. This is not a deadline on the request: for the curl client it is the low speed time, the time a transfer may stay below 1 byte/s, and for the Poco client it is the socket send/receive timeout. A transfer that keeps making progress is never cut off, however long it runs. `0` disables the check; a negative value leaves the client on its own default, which on the Poco path is 60 seconds.
 - Introduced in: v3.0.9
 
+### enable_object_storage_shared_dns_cache
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the object storage clients that use the AWS SDK's curl HTTP client share one DNS cache in the BE or CN process. Without it, each connection keeps a DNS cache of its own, so every new connection looks the endpoint up again. After a restart, the first queries open hundreds of connections within a second, and if one of these DNS queries is lost, glibc sends it again only after 5 seconds, which delays the query by about 5 seconds. With the shared cache, a host is looked up once and the answer serves every connection for 60 seconds. Until a host has been looked up once in the process, one request looks it up and the other requests to the same host wait for the answer. A and AAAA queries are sent as before, so both IPv4 and IPv6 endpoints work. The setting has no effect when `enable_poco_client_for_aws_sdk` is `true`. A change applies to the requests sent after it, without a restart. The metrics `object_storage_dns_lookup_total`, `object_storage_dns_slow_lookup_total`, and `object_storage_new_socket_total` show the lookups.
+- Introduced in: -
+
 ### enable_object_storage_fast_retry
 
 - Default: false

@@ -1,0 +1,144 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+#include <aws/core/http/curl/CurlHttpClient.h>
+#include <curl/curl.h>
+
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+#include "base/metrics.h"
+
+namespace starrocks {
+
+// One DNS cache for the curl handles of all object storage clients in the process.
+//
+// The SDK's curl client gives each connection handle a DNS cache of its own, so every new connection looks the
+// endpoint up again. After a restart the pools are empty, and the first scan opens hundreds of connections within a
+// second, each with an A and an AAAA query. When the local stub resolver or the upstream resolver drops one of them,
+// glibc sends it again only after 5 seconds, and the connection starts that late.
+//
+// With enable_object_storage_shared_dns_cache, the handles share one libcurl DNS cache (CURLOPT_SHARE with
+// CURL_LOCK_DATA_DNS): a host and port is looked up once, and the answer serves every handle until it is
+// kDnsCacheTimeoutSec old. libcurl does not merge lookups that miss the cache at the same time, so until a host and
+// port has been looked up once in the process, one request looks it up and the other requests to it wait, at most
+// kFirstLookupMaxWait, until the answer is in the cache. When that lookup fails, for example because it ran out of
+// the connect timeout, one of the waiting requests looks the host up next, so that the waiting requests do not all
+// look it up at once. The lookup itself is unchanged: A and AAAA queries as before, so IPv4 and IPv6 both work.
+class ObjectStorageSharedDns {
+public:
+    // How long an answer stays in the shared cache, as libcurl's default for a handle's own cache.
+    static constexpr long kDnsCacheTimeoutSec = 60;
+    // Longest wait of a request for the first lookup of its host by another request. Longer than glibc's 5 seconds
+    // before it sends a lost query again, so that the waiters do not start their own lookups just before the
+    // answer comes.
+    static constexpr std::chrono::milliseconds kFirstLookupMaxWait{10000};
+    // A send whose name lookup took this long counts as a slow lookup.
+    static constexpr int64_t kSlowLookupMs = 1000;
+
+    static ObjectStorageSharedDns* instance();
+
+    CURLSH* share() const { return _share; }
+
+    // object_storage_dns_lookup_total: lookups that libcurl started, that is answers not found in a DNS cache.
+    // object_storage_dns_slow_lookup_total: sends whose name lookup took kSlowLookupMs or longer.
+    // object_storage_new_socket_total: sockets opened for new connections, one per address tried, whether the
+    // address came from a cache or from a lookup.
+    void install(MetricRegistry* registry);
+
+    int64_t lookups() const { return _lookups.value(); }
+    int64_t slow_lookups() const { return _slow_lookups.value(); }
+    int64_t new_sockets() const { return _new_sockets.value(); }
+
+    // The first lookup of a host and port in the process, led by one request. It succeeds when the leader opens a
+    // socket, which libcurl does after the address is in the cache, or when the leader's send succeeds without one,
+    // on a connection that was open already. When the leader's send fails without a socket, the next request leads.
+    class FirstLookup {
+    public:
+        FirstLookup(ObjectStorageSharedDns* dns, std::string host) : _dns(dns), _host(std::move(host)) {}
+
+        // Called by libcurl when the leader opens a socket.
+        void on_socket();
+        // Called when the leader's send returns, also when it throws (succeeded = false).
+        void on_send_end(bool succeeded);
+
+    private:
+        ObjectStorageSharedDns* const _dns;
+        const std::string _host;
+        const std::chrono::steady_clock::time_point _start = std::chrono::steady_clock::now();
+        bool _ended = false;
+    };
+
+    // Before a send to host ("host:port"). Returns the first lookup that this request leads, or nullptr when the
+    // host has been looked up already, after waiting for another request that leads its first lookup.
+    std::unique_ptr<FirstLookup> before_send(const std::string& host);
+
+    void on_lookup() { _lookups.increment(1); }
+    void on_new_socket() { _new_sockets.increment(1); }
+    void on_slow_lookup() { _slow_lookups.increment(1); }
+
+private:
+    ObjectStorageSharedDns();
+
+    struct HostState {
+        bool looked_up = false;
+        bool leading = false;
+        int64_t waiters = 0;
+    };
+
+    void end_first_lookup(const std::string& host, bool looked_up, int64_t elapsed_ms);
+
+    static void lock(CURL* handle, curl_lock_data data, curl_lock_access access, void* user);
+    static void unlock(CURL* handle, curl_lock_data data, void* user);
+
+    CURLSH* _share = nullptr;
+    std::array<std::mutex, CURL_LOCK_DATA_LAST> _share_mutexes;
+
+    std::mutex _hosts_mutex;
+    std::condition_variable _hosts_cv;
+    std::unordered_map<std::string, HostState> _hosts;
+
+    IntCounter _lookups{MetricUnit::OPERATIONS};
+    IntCounter _slow_lookups{MetricUnit::OPERATIONS};
+    IntCounter _new_sockets{MetricUnit::OPERATIONS};
+    MetricRegistry* _registry = nullptr;
+};
+
+// The SDK's curl HTTP client with the shared DNS cache of ObjectStorageSharedDns. Every request is sent as the SDK's
+// own client sends it, except that its handle uses the shared cache while enable_object_storage_shared_dns_cache is
+// true.
+class SharedDnsCurlHttpClient : public Aws::Http::CurlHttpClient {
+public:
+    explicit SharedDnsCurlHttpClient(const Aws::Client::ClientConfiguration& client_config)
+            : Aws::Http::CurlHttpClient(client_config) {}
+
+    std::shared_ptr<Aws::Http::HttpResponse> MakeRequest(
+            const std::shared_ptr<Aws::Http::HttpRequest>& request,
+            Aws::Utils::RateLimits::RateLimiterInterface* readLimiter = nullptr,
+            Aws::Utils::RateLimits::RateLimiterInterface* writeLimiter = nullptr) const override;
+
+protected:
+    // Subclasses that override it call it first.
+    void OverrideOptionsOnConnectionHandle(CURL* handle) const override;
+};
+
+} // namespace starrocks

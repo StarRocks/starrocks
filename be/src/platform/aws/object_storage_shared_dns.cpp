@@ -1,0 +1,229 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "platform/aws/object_storage_shared_dns.h"
+
+#include <aws/core/http/HttpRequest.h>
+#include <aws/core/http/HttpResponse.h>
+#include <aws/core/http/URI.h>
+#include <aws/core/monitoring/HttpClientMetrics.h>
+
+#include <utility>
+
+#include "common/config_object_storage_fwd.h"
+#include "common/logging.h"
+
+namespace starrocks {
+
+namespace {
+
+// The first lookup that the send in progress on this thread leads, handed to OverrideOptionsOnConnectionHandle().
+// CurlHttpClient::MakeRequest() sends synchronously on the calling thread and calls the override right before
+// curl_easy_perform(); the override clears it, and ScopedFirstLookup clears it again when the send returns.
+thread_local ObjectStorageSharedDns::FirstLookup* tls_first_lookup = nullptr;
+
+class ScopedFirstLookup {
+public:
+    explicit ScopedFirstLookup(ObjectStorageSharedDns::FirstLookup* lookup) : _lookup(lookup) {
+        tls_first_lookup = lookup;
+    }
+    ~ScopedFirstLookup() {
+        tls_first_lookup = nullptr;
+        if (_lookup != nullptr) {
+            _lookup->on_send_end(_succeeded);
+        }
+    }
+
+    void set_succeeded(bool succeeded) { _succeeded = succeeded; }
+
+    ScopedFirstLookup(const ScopedFirstLookup&) = delete;
+    ScopedFirstLookup& operator=(const ScopedFirstLookup&) = delete;
+
+private:
+    ObjectStorageSharedDns::FirstLookup* const _lookup;
+    bool _succeeded = false;
+};
+
+// CURLOPT_RESOLVER_START_FUNCTION: libcurl calls it when it starts a lookup, that is when the answer is not in the
+// handle's DNS cache.
+int on_resolver_start(void* /*resolver_state*/, void* /*reserved*/, void* /*user*/) {
+    ObjectStorageSharedDns::instance()->on_lookup();
+    return 0;
+}
+
+// CURLOPT_SOCKOPTFUNCTION: libcurl calls it for every socket that it opens for a new connection, after the address
+// is known.
+int on_socket(void* user, curl_socket_t /*fd*/, curlsocktype /*purpose*/) {
+    ObjectStorageSharedDns::instance()->on_new_socket();
+    if (user != nullptr) {
+        static_cast<ObjectStorageSharedDns::FirstLookup*>(user)->on_socket();
+    }
+    return CURL_SOCKOPT_OK;
+}
+
+int64_t elapsed_ms(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+// The key of the DNS cache of libcurl: host and port.
+std::string host_key(const Aws::Http::URI& uri) {
+    return std::string(uri.GetAuthority().c_str()) + ":" + std::to_string(uri.GetPort());
+}
+
+} // namespace
+
+ObjectStorageSharedDns::ObjectStorageSharedDns() {
+    _share = curl_share_init();
+    if (_share == nullptr) {
+        LOG(WARNING) << "curl_share_init failed, object storage clients keep a DNS cache per connection";
+        return;
+    }
+    curl_share_setopt(_share, CURLSHOPT_LOCKFUNC, &ObjectStorageSharedDns::lock);
+    curl_share_setopt(_share, CURLSHOPT_UNLOCKFUNC, &ObjectStorageSharedDns::unlock);
+    curl_share_setopt(_share, CURLSHOPT_USERDATA, this);
+    curl_share_setopt(_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
+}
+
+ObjectStorageSharedDns* ObjectStorageSharedDns::instance() {
+    // Process-lifetime singleton: handles that use the share may be cleaned up at any time until the process exits,
+    // and registered metrics keep back-pointers to the registry.
+    static auto* instance = new ObjectStorageSharedDns();
+    return instance;
+}
+
+void ObjectStorageSharedDns::lock(CURL* /*handle*/, curl_lock_data data, curl_lock_access /*access*/, void* user) {
+    static_cast<ObjectStorageSharedDns*>(user)->_share_mutexes[data].lock();
+}
+
+void ObjectStorageSharedDns::unlock(CURL* /*handle*/, curl_lock_data data, void* user) {
+    static_cast<ObjectStorageSharedDns*>(user)->_share_mutexes[data].unlock();
+}
+
+void ObjectStorageSharedDns::install(MetricRegistry* registry) {
+    if (_registry != nullptr) {
+        DCHECK_EQ(_registry, registry);
+        return;
+    }
+    _registry = registry;
+    registry->register_metric("object_storage_dns_lookup_total", &_lookups);
+    registry->register_metric("object_storage_dns_slow_lookup_total", &_slow_lookups);
+    registry->register_metric("object_storage_new_socket_total", &_new_sockets);
+}
+
+std::unique_ptr<ObjectStorageSharedDns::FirstLookup> ObjectStorageSharedDns::before_send(const std::string& host) {
+    std::unique_lock lock(_hosts_mutex);
+    HostState& state = _hosts[host];
+    if (state.looked_up) {
+        return nullptr;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + kFirstLookupMaxWait;
+    bool waited = false;
+    while (!state.looked_up) {
+        if (!state.leading) {
+            // No lookup in flight: the one before failed, or there was none yet. This request leads the next one.
+            state.leading = true;
+            if (waited) {
+                --state.waiters;
+            }
+            return std::make_unique<FirstLookup>(this, host);
+        }
+        if (!waited) {
+            waited = true;
+            ++state.waiters;
+        }
+        if (_hosts_cv.wait_until(lock, deadline) == std::cv_status::timeout && !state.looked_up) {
+            LOG(WARNING) << "object storage DNS: gave up waiting for the first lookup of " << host << " after "
+                         << kFirstLookupMaxWait.count() << " ms";
+            break;
+        }
+    }
+    return nullptr;
+}
+
+void ObjectStorageSharedDns::end_first_lookup(const std::string& host, bool looked_up, int64_t elapsed_ms) {
+    int64_t waiters = 0;
+    {
+        std::lock_guard lock(_hosts_mutex);
+        HostState& state = _hosts[host];
+        state.leading = false;
+        state.looked_up = state.looked_up || looked_up;
+        waiters = looked_up ? std::exchange(state.waiters, 0) : state.waiters;
+    }
+    _hosts_cv.notify_all();
+    if (looked_up) {
+        LOG(INFO) << "object storage DNS: first lookup of " << host << " took " << elapsed_ms << " ms, " << waiters
+                  << " requests waited for it";
+    } else if (waiters > 0) {
+        LOG(INFO) << "object storage DNS: the first lookup of " << host << " failed after " << elapsed_ms << " ms, "
+                  << waiters << " requests wait for the next one";
+    }
+}
+
+void ObjectStorageSharedDns::FirstLookup::on_socket() {
+    if (!_ended) {
+        _ended = true;
+        _dns->end_first_lookup(_host, true, elapsed_ms(_start));
+    }
+}
+
+void ObjectStorageSharedDns::FirstLookup::on_send_end(bool succeeded) {
+    if (!_ended) {
+        _ended = true;
+        // A send that succeeded without a socket used a connection that was open already, so the host needs no
+        // lookup for the waiting requests to go on.
+        _dns->end_first_lookup(_host, succeeded, elapsed_ms(_start));
+    }
+}
+
+std::shared_ptr<Aws::Http::HttpResponse> SharedDnsCurlHttpClient::MakeRequest(
+        const std::shared_ptr<Aws::Http::HttpRequest>& request,
+        Aws::Utils::RateLimits::RateLimiterInterface* readLimiter,
+        Aws::Utils::RateLimits::RateLimiterInterface* writeLimiter) const {
+    auto* dns = ObjectStorageSharedDns::instance();
+    std::unique_ptr<ObjectStorageSharedDns::FirstLookup> first_lookup;
+    if (config::enable_object_storage_shared_dns_cache && dns->share() != nullptr) {
+        first_lookup = dns->before_send(host_key(request->GetUri()));
+    }
+    std::shared_ptr<Aws::Http::HttpResponse> response;
+    {
+        ScopedFirstLookup scoped_first_lookup(first_lookup.get());
+        response = CurlHttpClient::MakeRequest(request, readLimiter, writeLimiter);
+        scoped_first_lookup.set_succeeded(!response->HasClientError());
+    }
+
+    // CurlHttpClient records the name lookup time of the send, 0 when it reused a connection.
+    const auto& metrics = request->GetRequestMetrics();
+    const auto it = metrics.find(
+            Aws::Monitoring::GetHttpClientMetricNameByType(Aws::Monitoring::HttpClientMetricsType::DnsLatency));
+    if (it != metrics.end() && it->second >= ObjectStorageSharedDns::kSlowLookupMs) {
+        dns->on_slow_lookup();
+        LOG(WARNING) << "object storage DNS: looking up " << request->GetUri().GetAuthority() << " took " << it->second
+                     << " ms";
+    }
+    return response;
+}
+
+void SharedDnsCurlHttpClient::OverrideOptionsOnConnectionHandle(CURL* handle) const {
+    // A handle keeps its share across curl_easy_reset() when the pool takes it back, so it is set, or cleared when
+    // the switch is off, for every send.
+    CURLSH* share =
+            config::enable_object_storage_shared_dns_cache ? ObjectStorageSharedDns::instance()->share() : nullptr;
+    curl_easy_setopt(handle, CURLOPT_SHARE, share);
+    curl_easy_setopt(handle, CURLOPT_DNS_CACHE_TIMEOUT, ObjectStorageSharedDns::kDnsCacheTimeoutSec);
+    curl_easy_setopt(handle, CURLOPT_RESOLVER_START_FUNCTION, &on_resolver_start);
+    curl_easy_setopt(handle, CURLOPT_SOCKOPTFUNCTION, &on_socket);
+    curl_easy_setopt(handle, CURLOPT_SOCKOPTDATA, std::exchange(tls_first_lookup, nullptr));
+}
+
+} // namespace starrocks

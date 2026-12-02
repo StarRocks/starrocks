@@ -767,12 +767,30 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 描述：通过网络发送的数据包总数。
 
+## `object_storage_dns_lookup_total`
+
+- 单位：计数
+- 类型：累计
+- 描述：对象存储客户端在 DNS 缓存中没有找到解析结果、因而发起的 DNS 解析次数（`enable_object_storage_shared_dns_cache`）。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
+
+## `object_storage_dns_slow_lookup_total`
+
+- 单位：计数
+- 类型：累计
+- 描述：DNS 解析耗时 1 秒及以上的对象存储请求数。每次还会打一条 WARNING 日志。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
+
 ## `object_storage_fast_retry_total`
 
 - 单位：计数
 - 类型：累计
 - 标签：`request`（`put_object`、`head_object` 或 `get_object`），`result`（`expired`、`resend_fast`、`resend_slow`、`resend_error` 或 `no_budget`）
 - 描述：发往存算分离对象存储的小请求的快速重发（`enable_object_storage_fast_retry`）的事件数。`expired`：带短超时的一次发送没有及时收到响应，被中止；对 `get_object` 来说，是一次发送超过空闲时间限制都没有收到数据。`resend_fast`：一次重发在短超时内收到响应。`resend_slow`：一次重发收到了响应，但用时超过短超时。`resend_error`：一次重发以网络错误结束，之后由 SDK 按原来的方式重试。`no_budget`：预算（`object_storage_fast_retry_budget_percent`）用完，一次发送没有带短超时；对 `get_object` 来说，是一次发送超过了空闲时间限制，但因为预算用完没有被中止。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
+
+## `object_storage_new_socket_total`
+
+- 单位：计数
+- 类型：累计
+- 描述：对象存储客户端为新连接打开的 socket 数，每尝试一个地址算一个，不论地址来自 DNS 缓存还是新的解析。与 `object_storage_dns_lookup_total` 对比，可以看出有多少新连接直接用了缓存中的地址。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
 
 ## `ordinal_index_mem_bytes`
 

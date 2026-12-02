@@ -129,6 +129,16 @@ CONF_Bool(enable_poco_client_for_aws_sdk, "false");
 // every request as the SDK's own client does. It has no effect when enable_poco_client_for_aws_sdk is true.
 CONF_mBool(enable_object_storage_fast_retry, "false");
 
+// Whether the curl HTTP clients of object storage share one DNS cache in the process. Each connection handle of
+// the AWS SDK's curl client otherwise keeps a DNS cache of its own, so every new connection looks the endpoint up
+// again, and the burst of lookups when the connection pools fill up after a restart can lose a query, which glibc
+// sends again only after 5 seconds. With the shared cache, a host is looked up once and the answer serves every
+// connection for 60 seconds; until a host has been looked up once in the process, one request looks it up and the
+// other requests to it wait for the answer. A and AAAA queries are sent as before, so IPv4 and IPv6 both work.
+// Can be changed at runtime and applies to the requests sent after the change. It has no effect when
+// enable_poco_client_for_aws_sdk is true.
+CONF_mBool(enable_object_storage_shared_dns_cache, "true");
+
 // Short timeout of a PutObject whose body is at most object_storage_fast_retry_put_max_bytes. It covers the
 // whole request: connection setup, TLS, waiting for 100 Continue, sending the body and waiting for the response.
 // 0 turns fast retry off for PutObject.

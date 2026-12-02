@@ -595,6 +595,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：一次对象存储请求停滞多久后客户端放弃并重试。它不是请求的总时限：对 curl 客户端是低速时间，即传输速率低于 1 字节/秒可以持续的时长；对 Poco 客户端是 socket 的收发超时。只要传输仍在推进就不会被中断，无论持续多久。`0` 表示关闭该检查；负值表示沿用客户端自身的默认值，在 Poco 路径上是 60 秒。
 - 引入版本：v3.0.9
 
+### enable_object_storage_shared_dns_cache
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：使用 AWS SDK curl HTTP 客户端的对象存储客户端是否在 BE 或 CN 进程内共用一份 DNS 缓存。不开启时，每个连接各有一份 DNS 缓存，每建一个新连接都要重新解析一次 endpoint。重启后最初几条查询会在 1 秒内建立数百个连接，其中只要丢一个 DNS 查询，glibc 要等 5 秒才重发，查询因此慢约 5 秒。开启后，同一个域名只解析一次，解析结果在 60 秒内供所有连接使用。进程内第一次解析某个域名时，只由一个请求去解析，发往同一域名的其他请求等这次解析的结果。A 和 AAAA 查询照常发送，IPv4 和 IPv6 的 endpoint 都能正常使用。`enable_poco_client_for_aws_sdk` 为 `true` 时不生效。修改后对之后发出的请求生效，不需要重启。可以通过指标 `object_storage_dns_lookup_total`、`object_storage_dns_slow_lookup_total` 和 `object_storage_new_socket_total` 查看解析情况。
+- 引入版本：-
+
 ### enable_object_storage_fast_retry
 
 - 默认值：false
