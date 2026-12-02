@@ -462,6 +462,15 @@ public class MergeCommitTask extends AbstractStreamLoadTask implements Runnable 
         context.setCurrentRoleIds(Sets.newHashSet(PrivilegeBuiltinConstants.ROOT_ROLE_ID));
         context.setQualifiedUser(UserIdentity.ROOT.getUser());
         context.setCurrentComputeResource(streamLoadInfo.getComputeResource());
+        // The request's timezone is the session time zone of the load: the coordinator takes the query globals' time
+        // zone, which the compute nodes evaluate from_unixtime() and now() in, from this session (JobSpec), and the
+        // planner computes DEFAULT CURRENT_TIMESTAMP in it. A request that does not set timezone keeps the session's,
+        // which a new session takes from the global time_zone. JobSpec cannot parse the CST alias that the request may
+        // use, so pass the zone it stands for.
+        if (loadKvParams.getTimezone().isPresent()) {
+            String timezone = streamLoadInfo.getTimezone();
+            context.getSessionVariable().setTimeZone(TimeUtils.TIME_ZONE_ALIAS_MAP.getOrDefault(timezone, timezone));
+        }
 
         if (table.enableLoadProfile()) {
             long sampleIntervalMs = Config.load_profile_collect_interval_second * 1000;
