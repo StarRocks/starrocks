@@ -203,12 +203,15 @@ Status validate_remote_io_scheduler_config() {
                 fmt::format("remote_read_io_threads must not be negative (got {})", config::remote_read_io_threads));
     }
     if (config::remote_read_query_weight <= 0 || config::remote_read_load_weight <= 0 ||
-        config::remote_read_compaction_weight <= 0 || config::remote_read_background_weight <= 0) {
-        return Status::InvalidArgument(
-                fmt::format("remote_read_query_weight, remote_read_load_weight, remote_read_compaction_weight and "
-                            "remote_read_background_weight must be positive (got {}, {}, {} and {})",
-                            config::remote_read_query_weight, config::remote_read_load_weight,
-                            config::remote_read_compaction_weight, config::remote_read_background_weight));
+        config::remote_read_compaction_weight <= 0 || config::remote_read_background_weight <= 0 ||
+        config::remote_read_prefetch_weight <= 0) {
+        return Status::InvalidArgument(fmt::format(
+                "remote_read_query_weight, remote_read_load_weight, remote_read_compaction_weight, "
+                "remote_read_background_weight and remote_read_prefetch_weight must be positive (got {}, {}, {}, {} "
+                "and {})",
+                config::remote_read_query_weight, config::remote_read_load_weight,
+                config::remote_read_compaction_weight, config::remote_read_background_weight,
+                config::remote_read_prefetch_weight));
     }
     if (config::remote_read_adaptive_min_inflight <= 0 || config::remote_read_weight_decay_ios < 0 ||
         !(config::remote_read_weight_decay_min > 0 && config::remote_read_weight_decay_min <= 1)) {
@@ -245,7 +248,16 @@ fslib::RemoteReadSchedulerOptions remote_read_scheduler_options() {
     weight(fslib::ReadWorkload::LOAD) = config::remote_read_load_weight;
     weight(fslib::ReadWorkload::COMPACTION) = config::remote_read_compaction_weight;
     weight(fslib::ReadWorkload::OTHER_BACKGROUND) = config::remote_read_background_weight;
+    // Starlet schedules the read-ahead of a query here, in the resource group and flow of the query: a BE read never
+    // names this workload itself.
+    weight(fslib::ReadWorkload::PREFETCH) = config::remote_read_prefetch_weight;
     return opts;
+}
+
+std::string describe_remote_read_weights(const fslib::RemoteReadSchedulerOptions& opts) {
+    return fmt::format("{}:{}:{}:{}:{}", opts.weight(fslib::ReadWorkload::QUERY),
+                       opts.weight(fslib::ReadWorkload::LOAD), opts.weight(fslib::ReadWorkload::COMPACTION),
+                       opts.weight(fslib::ReadWorkload::OTHER_BACKGROUND), opts.weight(fslib::ReadWorkload::PREFETCH));
 }
 
 Status enable_remote_io_scheduler() {
@@ -299,9 +311,7 @@ Status enable_remote_io_scheduler() {
               << " adaptive_limit=" << opts.adaptive_limit << " adaptive_min_inflight=" << opts.adaptive_min_inflight
               << " block_bytes=" << opts.block_bytes << " weight_decay_ios=" << opts.weight_decay_ios
               << " weight_decay_min=" << opts.weight_decay_min
-              << " query:load:compaction:background=" << config::remote_read_query_weight << ":"
-              << config::remote_read_load_weight << ":" << config::remote_read_compaction_weight << ":"
-              << config::remote_read_background_weight
+              << " query:load:compaction:background:prefetch=" << describe_remote_read_weights(opts)
               << " remote_prefetch_window_blocks=" << config::remote_prefetch_window_blocks
               << " remote_read_skip_contended_cache_writes=" << config::remote_read_skip_contended_cache_writes
               << " remote_read_retain_prefetched_bytes=" << config::remote_read_retain_prefetched_bytes
