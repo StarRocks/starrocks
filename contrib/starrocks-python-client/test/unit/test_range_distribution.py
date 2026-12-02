@@ -18,7 +18,7 @@ from sqlalchemy import testing
 from sqlalchemy.testing import fixtures
 
 from starrocks.common.consts import TableConfigKey
-from starrocks.common.utils import is_range_distribution
+from starrocks.common.utils import is_random_distribution, is_range_distribution
 from starrocks.engine.interfaces import ReflectedDistributionInfo
 from starrocks.reflection import StarRocksTableDefinitionParser
 
@@ -44,6 +44,23 @@ class IsRangeDistributionTest(fixtures.TestBase):
     )
     def test_is_range_distribution(self, value, expected):
         assert is_range_distribution(value) is expected
+
+
+class IsRandomDistributionTest(fixtures.TestBase):
+    @testing.combinations(
+        ("RANDOM", True),
+        ("random", True),
+        ("RANDOM BUCKETS 4", True),
+        ("RANGE", False),
+        ("HASH(random_col)", False),
+        ("", False),
+        (None, False),
+        (ReflectedDistributionInfo(type="RANDOM", columns=None, distribution_method=None, buckets=4), True),
+        (ReflectedDistributionInfo(type="HASH", columns=["id"], distribution_method=None, buckets=8), False),
+        argnames="value, expected",
+    )
+    def test_is_random_distribution(self, value, expected):
+        assert is_random_distribution(value) is expected
 
 
 class ReflectedRangeDistributionTest(fixtures.TestBase):
