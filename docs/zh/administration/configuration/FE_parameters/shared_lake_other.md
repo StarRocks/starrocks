@@ -1140,6 +1140,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 连接 Hive metastore 的超时时长。
 - 引入版本: -
 
+### `hive_partition_stats_rpc_batch_size`
+
+- 默认值: 100
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 向 Hive metastore 请求分区列统计信息时，单次请求包含的最大分区数。一次请求的分区过多时可能很慢（例如 AWS Glue 会逐个分区处理），而超时的请求不会返回任何结果。因此 StarRocks 按该大小分批获取分区列统计信息。
+- 引入版本: -
+
+### `hive_partition_stats_rpc_max_split_depth`
+
+- 默认值: 3
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 分区列统计信息请求中的某一批因传输错误（例如读超时）失败后，将其对半拆分并重试的最大次数。只重试失败的那一批。如果仍然失败，StarRocks 不再获取该请求剩余的批次，未获取到的分区没有列统计信息；后台刷新时会保留这些分区已缓存的列统计信息。设置为 `0` 表示不重试。
+- 引入版本: -
+
 ### `jdbc_connection_idle_timeout_ms`
 
 - 默认值: 600000
