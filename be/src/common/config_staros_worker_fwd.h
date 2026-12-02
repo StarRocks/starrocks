@@ -178,6 +178,13 @@ CONF_Int32(remote_read_compaction_weight, "1");
 
 CONF_Int32(remote_read_background_weight, "1");
 
+// Share of the read-ahead of query scans (the cache blocks a query asks for before it reads them) next to the four
+// shares above. The read-ahead stays in the resource group and the flow of its query; a block a query comes to wait
+// for moves back to remote_read_query_weight. With 5, the default, read-ahead takes at most 5/(9+5) of the GETs while
+// queries wait for their reads. Must be positive. Read once at startup; only used when remote_io_scheduler_enable is
+// true.
+CONF_Int32(remote_read_prefetch_weight, "5");
+
 // Cache blocks a query's segment reader keeps asked for ahead of what it is consuming -- queued, in flight, or filled
 // and not read yet -- while the remote I/O scheduler is enabled. It bounds how far a reader runs ahead of itself;
 // when the blocks are fetched is the scheduler's decision. Loads and other background reads do not read ahead;
