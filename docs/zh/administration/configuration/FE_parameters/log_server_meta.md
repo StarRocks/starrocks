@@ -1014,6 +1014,33 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 空闲客户端连接超时的时间长度。
 - 引入版本: -
 
+### `thrift_max_frame_size`
+
+- 默认值: 16384000
+- 类型: Int
+- 单位: 字节
+- 是否可变: Yes
+- 描述: FE 内存 Thrift 序列化/反序列化（`ConfigurableSerDesFactory`）、FE 出站 Thrift 连接池（`ThriftConnectionPool`）及入站 `ThriftServer` 连接允许的最大 Thrift 帧大小（以字节为单位）。设置为 `0` 或负值时，有效帧大小上限设为 `2147483647`（`Integer.MAX_VALUE`）。通过 `ADMIN SET FRONTEND CONFIG` 在线修改后无需重启 FE 即可动态生效。
+- 引入版本: v3.3.3
+
+### `thrift_max_message_size`
+
+- 默认值: 1073741824
+- 类型: Int
+- 单位: 字节
+- 是否可变: Yes
+- 描述: FE 内存 Thrift 反序列化（`ConfigurableSerDesFactory`）、FE 出站 Thrift 连接池读取（`ThriftConnectionPool`，如 `TabletCollector` 与 `TabletStatMgr`）以及入站 `ThriftServer` 请求（如 BE 全量 `report` 上报）允许的最大 Thrift 消息大小（以字节为单位）。设置正值时按该字节上限进行检查；设置为 `0` 或负值（例如 `-1`）时表示禁用消息大小限制（无上限）。通过 `ADMIN SET FRONTEND CONFIG` 在线修改后，对新建连接以及连接池复用和服务端长连接均动态生效，无需重启 FE。
+- 引入版本: v3.3.3
+
+### `thrift_max_recursion_depth`
+
+- 默认值: 64
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: FE 在 `ConfigurableSerDesFactory`、出站 `ThriftConnectionPool` 连接及入站 `ThriftServer` 连接上进行 Thrift 反序列化和跳过未知字段时允许的最大嵌套递归深度。设置为 `0` 或负值时，有效上限设为 `2147483647`（`Integer.MAX_VALUE`）。通过 `ADMIN SET FRONTEND CONFIG` 在线修改后无需重启 FE 即可动态生效。
+- 引入版本: v3.3.3
+
 ### `thrift_rpc_max_body_size`
 
 - 默认值: -1
