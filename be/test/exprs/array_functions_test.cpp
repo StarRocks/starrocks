@@ -6327,6 +6327,47 @@ TEST_F(ArrayFunctionsTest, array_generate_date_with_day_unit) {
     delete ctx;
 }
 
+// The zero date 0000-00-00 (what BE FROM_DAYS(-1) returns) is 32 days before 0000-01-01. A DATE series that
+// steps onto it exactly keeps it as the last element, even though the scalar date add functions give NULL there.
+TEST_F(ArrayFunctionsTest, array_generate_date_reaches_zero_date) {
+    const DateValue zero_date{date::ZERO_EPOCH_JULIAN};
+    ASSERT_TRUE(zero_date.is_valid_non_strict());
+    ASSERT_FALSE(zero_date.is_valid());
+
+    // {unit, start, step}: 32 days, and 5 weeks (35 days), back to the zero date.
+    const std::vector<std::tuple<const char*, DateValue, int32_t>> cases = {
+            {"day", DateValue::create(0, 1, 1), 32},
+            {"week", DateValue::create(0, 1, 4), 5},
+    };
+    for (const auto& [unit, start, step] : cases) {
+        std::vector<FunctionContext::TypeDesc> arg_types = {TYPE_DATE_DESC, TYPE_DATE_DESC, TYPE_INT_DESC,
+                                                            TYPE_VARCHAR_DESC};
+        auto ctx = FunctionContext::create_test_context(std::move(arg_types),
+                                                        TypeDescriptor::create_array_type(TYPE_DATE_DESC));
+        auto unit_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(Slice(unit), 1);
+        ctx->set_constant_columns({nullptr, nullptr, nullptr, unit_column});
+        ASSERT_TRUE(ArrayGenerate<TYPE_DATE>::prepare(ctx, FunctionContext::FRAGMENT_LOCAL).ok());
+
+        auto start_column = ColumnHelper::create_column(TYPE_DATE_DESC, true);
+        auto stop_column = ColumnHelper::create_column(TYPE_DATE_DESC, true);
+        auto step_column = ColumnHelper::create_column(TYPE_INT_DESC, true);
+        start_column->append_datum(start);
+        stop_column->append_datum(zero_date);
+        step_column->append_datum(Datum(step));
+
+        auto dest_column =
+                ArrayGenerate<TYPE_DATE>::process(ctx, {start_column, stop_column, step_column, unit_column}).value();
+        ASSERT_EQ(dest_column->size(), 1) << unit;
+        auto array = dest_column->get(0).get_array();
+        ASSERT_EQ(array.size(), 2) << unit;
+        EXPECT_EQ(start, array[0].get_date()) << unit;
+        EXPECT_EQ(zero_date, array[1].get_date()) << unit;
+
+        ASSERT_TRUE(ArrayGenerate<TYPE_DATE>::close(ctx, FunctionContext::FRAGMENT_LOCAL).ok());
+        delete ctx;
+    }
+}
+
 TEST_F(ArrayFunctionsTest, array_generate_datetime_with_hour_unit) {
     // Test DATETIME type with HOUR unit
     std::vector<FunctionContext::TypeDesc> arg_types = {
