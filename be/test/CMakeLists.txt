@@ -7,6 +7,13 @@ set(EXEC_FILES
         ./agent/heartbeat_server_test.cpp
         ./agent/resource_group_usage_recorder_test.cpp
         ./common/uri_test.cpp
+<<<<<<< HEAD
+=======
+        ./formats/puffin/deletion_vector_blob_test.cpp
+        ./formats/puffin/puffin_writer_test.cpp
+        ./formats/puffin/iceberg_dv_writer_test.cpp
+        ./common/flexible_partial_update_test.cpp
+>>>>>>> 201dc2e824e... [Enhancement][RB-101] Support flexible partial update in row mode for shared-data primary key tables (experimental, default off) (#65119)
         ./connector_sink/iceberg_table_sink_test.cpp
         ./platform/fs_broker_test.cpp
         ./exec/pipeline/schedule/observer_test.cpp
@@ -283,6 +290,11 @@ SET(DW_TEST_FILES
     ./storage/del_vector_test.cpp
     ./storage/dictionary_cache_manager_test.cpp
     ./storage/fast_schema_evolution_test.cpp
+<<<<<<< HEAD
+=======
+    ./storage/fixed_fifo_cache_test.cpp
+    ./storage/flexible_row_merger_test.cpp
+>>>>>>> 201dc2e824e... [Enhancement][RB-101] Support flexible partial update in row mode for shared-data primary key tables (experimental, default off) (#65119)
     ./storage/get_use_pk_index_test.cpp
     ./storage/index/vector_index_test.cpp
     ./storage/index/vector_search_test.cpp
@@ -317,6 +329,7 @@ SET(DW_TEST_FILES
     ./storage/lake/metacache_adjuster_test.cpp
     ./storage/lake/meta_file_test.cpp
     ./storage/lake/lake_proto_normalizer_test.cpp
+    ./storage/lake/flexible_partial_update_test.cpp
     ./storage/lake/partial_update_test.cpp
     ./storage/lake/partial_update_vector_index_test.cpp
     ./storage/lake/persistent_index_memtable_test.cpp
