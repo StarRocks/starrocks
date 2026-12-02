@@ -479,8 +479,11 @@ public class BrokerLoadJobTest {
         failMsg = new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, "load_run_fail");
         brokerLoadJob.onTaskFailed(taskId, failMsg, null);
 
+        // A retryable failure only aborts the transaction; the retry starts from afterAborted, so the job keeps
+        // its tasks until then.
         Map<Long, LoadTask> idToTasks = Deencapsulation.getField(brokerLoadJob, "idToTasks");
-        Assertions.assertEquals(0, idToTasks.size());
+        Assertions.assertEquals(1, idToTasks.size());
+        Assertions.assertEquals(JobState.PENDING, brokerLoadJob.getState());
     }
 
     @Test
