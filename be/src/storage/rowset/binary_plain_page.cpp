@@ -20,6 +20,10 @@
 #include <emmintrin.h>
 #endif
 
+#ifndef BUILD_FORMAT_LIB
+#include <jemalloc/jemalloc.h>
+#endif
+
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -37,6 +41,121 @@
 
 namespace starrocks {
 
+<<<<<<< HEAD
+=======
+void BinaryPlainPageBuilder::reset() {
+    _offsets.clear();
+    // The buffer grows as values are added; add() reserves each batch at once. Reserving the whole page up front cost
+    // every column writer a page however few values it wrote, and a dictionary page is 1 MB: a flush of a flat JSON
+    // column split into thousands of sub-columns reserved about 1 GB for a few hundred rows.
+    _buffer.resize(_reserved_head_size);
+    _next_offset = 0;
+    _size_estimate = sizeof(uint32_t);
+    _finished = false;
+}
+
+// Below the page the buffer at least doubles, so that values added in small batches (a nullable column adds each run of
+// non-null values on its own) or one by one (a dictionary page) do not copy the page every time, and it stops at the
+// page, the size main reserves for it. Past the page, for a value that does not fit in the page or for the trailer of
+// a full page, it grows 1/16 more than it needs: room for the next pages to grow a little without a copy, and less than
+// the tenth of the buffer left free that makes the column writer shrink a page it stores uncompressed, with a copy. A
+// page that the column writer hands out uncompressed in a larger size class than its size needs is shrunk there
+// (shrinking_saves_a_size_class()).
+void BinaryPlainPageBuilder::_grow(size_t size) {
+    size_t grown = _buffer.capacity() * 2;
+    if (_options.data_page_size != 0) {
+        if (size <= _options.data_page_size) {
+            grown = std::min<size_t>(grown, _options.data_page_size);
+        } else {
+            grown = size + size / 16;
+        }
+    }
+    _buffer.reserve(std::max(size, grown));
+}
+
+// A value that fills the page while the values still fit in it leaves the trailer to finish(), and the buffer grows at
+// most to the page for the values. add() reserves each batch in a buffer below the page, so a data page only gets here
+// in a buffer of the page or more, where the values fit and finish() copies the page once, as main does. A dictionary
+// page, built one value at a time, stays in the builder until its segment ends: room for its trailer past the page
+// would hold the next jemalloc size class, 1.25 MB against main's 1 MB, until then.
+void BinaryPlainPageBuilder::_reserve_for_value(size_t page_end, size_t value_size) {
+    const size_t values_end = _buffer.size() + value_size;
+    if (_options.data_page_size != 0 && page_end - _reserved_head_size > _options.data_page_size &&
+        values_end <= _options.data_page_size) {
+        _reserve(values_end);
+        return;
+    }
+    _grow(page_end);
+}
+
+// A page handed out uncompressed keeps its buffer until the segment is written, and the memory trackers count the
+// jemalloc size class of the buffer, not its capacity. The room _grow() leaves past the page, a buffer that a longer
+// page left behind, or doubling on a last page that never filled can each take the buffer into a larger class than the
+// page needs while less than a tenth of it is free.
+bool BinaryPlainPageBuilder::shrinking_saves_a_size_class(const faststring& page) const {
+#ifdef BUILD_FORMAT_LIB
+    // The Format SDK library links no jemalloc, and no memory tracker counts its allocations.
+    return false;
+#else
+    return page.size() > 0 && je_nallocx(page.size(), 0) < je_nallocx(page.capacity(), 0);
+#endif
+}
+
+template <LogicalType Type>
+Status BinaryPlainPageDecoder<Type>::init() {
+    RETURN_IF(_parsed, Status::OK());
+
+    if (_data.size < sizeof(uint32_t)) {
+        std::stringstream ss;
+        ss << "file corruption: not enough bytes for trailer in BinaryPlainPageDecoder ."
+              "invalid data size:"
+           << _data.size << ", trailer size:" << sizeof(uint32_t);
+        return Status::Corruption(ss.str());
+    }
+
+    // Decode trailer. Whether the offset array is delta-encoded (string lengths) or absolute
+    // offsets is determined by the column encoding (PLAIN_ENCODING_DELTA_OFFSET), passed in as
+    // `_delta_offset`; the count field is a plain element count.
+    _num_elems = decode_fixed32_le((const uint8_t*)&_data[_data.get_size() - sizeof(uint32_t)]);
+    _offsets_pos = static_cast<uint32_t>(_data.get_size()) - (_num_elems + 1) * static_cast<uint32_t>(sizeof(uint32_t));
+    if (!_delta_offset) {
+        // Absolute offsets: alias directly into the page (zero-copy).
+        _offsets_ptr = reinterpret_cast<uint32_t*>(_data.data + _offsets_pos);
+    } else {
+        // Delta-encoded: prefix-sum the on-disk deltas into an owned absolute-offset array so
+        // that every other decoder method (which expects absolute offsets) is unchanged.
+        const auto* const deltas = reinterpret_cast<const uint8_t*>(_data.data + _offsets_pos);
+        _abs_offsets.resize(_num_elems);
+        uint32_t acc = 0;
+        for (uint32_t i = 0; i < _num_elems; i++) {
+            acc += decode_fixed32_le(deltas + i * sizeof(uint32_t));
+            _abs_offsets[i] = acc;
+        }
+        _offsets_ptr = _abs_offsets.data();
+        _offsets_materialized = true;
+    }
+    // TODO: align offset
+
+    if (_data.size < config::small_dictionary_page_size) {
+        _parsed_datas = std::vector<Slice>();
+        _parsed_datas->reserve(_num_elems);
+        for (uint32_t i = 0; i < _num_elems; i++) {
+            const uint32_t off1 = offset_uncheck(i);
+            const uint32_t off2 = offset(i + 1);
+            Slice s(&_data[off1], off2 - off1);
+            _parsed_datas->emplace_back(s);
+        }
+    }
+
+    _parsed = true;
+
+    uint32_t total_bytes = _offsets_pos;
+    _estimated_row_size = _num_elems == 0 ? 0 : total_bytes / _num_elems;
+
+    return Status::OK();
+}
+
+>>>>>>> 9ac1e88 ([BugFix] Grow page builder buffers with the page instead of reserving a full page up front (#85167))
 template <LogicalType Type>
 Status BinaryPlainPageDecoder<Type>::get_dict_filter_selection(const std::vector<const ColumnPredicate*>& predicates,
                                                                const uint8_t** selection, uint32_t* dict_size,

@@ -228,8 +228,9 @@ public:
     // Speculate char/varchar encoding and reset encoding
     void speculate_column_and_set_encoding(const Column& column);
 
-    // Speculate char/varchar encoding
-    EncodingTypePB speculate_string_encoding(const BinaryColumn& bin_col);
+    // Speculate char/varchar encoding. For dictionary encoding, |dict_bytes| is set to the size estimate of the
+    // dictionary page of the distinct values in |bin_col| (0 when the column is too short to speculate on).
+    EncodingTypePB speculate_string_encoding(const BinaryColumn& bin_col, size_t* dict_bytes);
 
     Status finish_current_page() override { return _scalar_column_writer->finish_current_page(); };
 
@@ -549,6 +550,12 @@ inline Status ScalarColumnWriter::set_encoding(const EncodingTypePB& encoding) {
     return Status::OK();
 }
 
+void ScalarColumnWriter::reserve_dictionary(size_t bytes) {
+    if (_page_builder != nullptr) {
+        _page_builder->reserve_dictionary(bytes);
+    }
+}
+
 Status ScalarColumnWriter::write_ordinal_index() {
     return _ordinal_index_builder->finish(_wfile, _opts.meta->add_indexes());
 }
@@ -655,7 +662,10 @@ Status ScalarColumnWriter::finish_current_page() {
         // is swaped to the encoded_values for opt the memory allocation.
         // In this scenario, the page is all 256K, bug actual data size is 6K.
         // So, we should shrink the page to the right size.
-        if (space_saving >= _opts.compression_min_space_saving) {
+        // A plain page whose buffer has room for the next pages is also shrunk when its size takes a smaller allocator
+        // size class than its buffer, the memory the page holds until the segment is written.
+        if (space_saving >= _opts.compression_min_space_saving ||
+            _page_builder->shrinking_saves_a_size_class(*encoded_values)) {
             encoded_values->shrink_to_fit();
         }
 
@@ -866,33 +876,45 @@ Status StringColumnWriter::append(const Column& column) {
 
 inline void StringColumnWriter::speculate_column_and_set_encoding(const Column& column) {
     Status st;
+    size_t dict_bytes = 0;
     if (column.is_nullable()) {
         const auto& data_col = down_cast<const NullableColumn&>(column).data_column();
         const auto& bin_col = down_cast<const BinaryColumn&>(*data_col);
-        const auto detect_encoding = speculate_string_encoding(bin_col);
+        const auto detect_encoding = speculate_string_encoding(bin_col, &dict_bytes);
         st = _scalar_column_writer->set_encoding(detect_encoding);
     } else if (column.is_binary()) {
         const auto& bin_col = down_cast<const BinaryColumn&>(column);
-        auto detect_encoding = speculate_string_encoding(bin_col);
+        auto detect_encoding = speculate_string_encoding(bin_col, &dict_bytes);
         st = _scalar_column_writer->set_encoding(detect_encoding);
     }
     CHECK(st.ok()) << st;
+    // The values the speculation went through are the first the column writer adds (all of them when the segment has
+    // fewer rows than a speculation takes), so their dictionary is reserved once instead of grown value by value.
+    if (dict_bytes > 0) {
+        _scalar_column_writer->reserve_dictionary(dict_bytes);
+    }
 }
 
-inline EncodingTypePB StringColumnWriter::speculate_string_encoding(const BinaryColumn& bin_col) {
+inline EncodingTypePB StringColumnWriter::speculate_string_encoding(const BinaryColumn& bin_col, size_t* dict_bytes) {
+    *dict_bytes = 0;
     auto row_count = bin_col.size();
     auto ratio = config::dictionary_encoding_ratio;
     auto max_card = static_cast<size_t>(static_cast<double>(row_count) * ratio);
 
     if (row_count > dictionary_min_rowcount) {
         phmap::flat_hash_set<size_t> hash_set;
+        // The size estimate of a dictionary page of the distinct values: their bytes, one offset each and the count.
+        size_t distinct_bytes = sizeof(uint32_t);
         for (size_t i = 0; i < row_count; i++) {
-            size_t hash = SliceHash()(bin_col.get_slice(i));
-            hash_set.insert(hash);
+            Slice value = bin_col.get_slice(i);
+            if (hash_set.insert(SliceHash()(value)).second) {
+                distinct_bytes += value.size + sizeof(uint32_t);
+            }
             if (hash_set.size() > max_card) {
                 return PLAIN_ENCODING;
             }
         }
+        *dict_bytes = distinct_bytes;
     }
 
     return DICT_ENCODING;

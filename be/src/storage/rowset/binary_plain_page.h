@@ -45,6 +45,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 
@@ -83,6 +84,28 @@ public:
     uint32_t add(const uint8_t* vals, uint32_t count) override {
         DCHECK(!_finished);
         const auto* slices = reinterpret_cast<const Slice*>(vals);
+        const size_t page = _reserved_head_size + _options.data_page_size;
+        // Batches are scanned for the room to reserve only while the buffer holds less than a page, as on the first
+        // page of a column writer. reset() keeps the capacity, and a page stored uncompressed hands its buffer out and
+        // takes the compression buffer in its place, about a page (LZ4 saved 0.8% on pages of 1-2 byte values, short of
+        // the 10% to store them compressed), which is grown to the page instead: scanning the batch for those pages
+        // added work to every value without saving any copy.
+        if (_buffer.capacity() < page / 2) {
+            _reserve_for_batch(slices, count);
+        } else if (_buffer.capacity() < _options.data_page_size) {
+            if (_offsets.empty()) {
+                // A page starts in a buffer of half a page or more but less than a page: what a column writer that has
+                // filled a page gets back after storing it uncompressed, the compression buffer, the size of the page
+                // compressed. Grow it to the page now, while it holds no value, instead of copying the values when they
+                // fill the buffer. Not in reset(): after the last page of a column writer no value comes.
+                _buffer.reserve(_options.data_page_size);
+            } else {
+                // The page goes on in a buffer of half a page or more but less than a page, as the first page of a
+                // column writer does when its values come in chunks: the batch that fills the page then gets it with
+                // its trailer in one allocation, rather than the page now and room past it in finish().
+                _reserve_for_batch(slices, count);
+            }
+        }
         for (auto i = 0; i < count; i++) {
             if (!add_slice(slices[i])) {
                 return i;
@@ -96,6 +119,13 @@ public:
             return false;
         }
         DCHECK_EQ(_buffer.size(), _reserved_head_size + _next_offset);
+        // Room for the page as finish() writes it if it ends with this value: the values, an offset for each and the
+        // count. A page that ends here is then not copied again in finish() for its trailer, unless this value fills
+        // the page while the values still fit in it (_reserve_for_value()).
+        const size_t page_end = _reserved_head_size + _size_estimate + s.size + sizeof(uint32_t);
+        if (page_end > _buffer.capacity()) {
+            _reserve_for_value(page_end, s.size);
+        }
         _offsets.push_back(_next_offset);
         _buffer.append(s.data, s.size);
 
@@ -108,10 +138,30 @@ public:
     faststring* finish() override {
         DCHECK(!_finished);
         DCHECK_EQ(_next_offset + _reserved_head_size, _buffer.size());
+<<<<<<< HEAD
         _buffer.reserve(_size_estimate);
         // Set up trailer
         for (uint32_t _offset : _offsets) {
             put_fixed32_le(&_buffer, _offset);
+=======
+        _reserve(_reserved_head_size + _size_estimate);
+        // Set up trailer. With delta encoding we store each value's delta from the previous
+        // offset (i.e. its length; the first entry is offsets[0] == 0). The trailer keeps the
+        // same size (one uint32 per value) and the count field stays a plain count, but the
+        // values are near-constant for fixed-ish strings and compress far better than
+        // monotonically increasing absolute offsets. The format is identified by the column's
+        // encoding (PLAIN_ENCODING_DELTA_OFFSET), not by any in-trailer flag.
+        if (_delta_offset) {
+            uint32_t prev = 0;
+            for (uint32_t off : _offsets) {
+                put_fixed32_le(&_buffer, off - prev);
+                prev = off;
+            }
+        } else {
+            for (uint32_t offset : _offsets) {
+                put_fixed32_le(&_buffer, offset);
+            }
+>>>>>>> 9ac1e88 ([BugFix] Grow page builder buffers with the page instead of reserving a full page up front (#85167))
         }
         put_fixed32_le(&_buffer, _offsets.size());
         if (!_offsets.empty()) {
@@ -131,9 +181,23 @@ public:
         _finished = false;
     }
 
+    bool shrinking_saves_a_size_class(const faststring& page) const override;
+
+    // Reserves the buffer for |bytes| of the page's size estimate (values, one offset each and the count), at most a
+    // page. A dictionary page whose values are known before they are added is then allocated once.
+    void reserve(size_t bytes) {
+        if (_options.data_page_size != 0) {
+            bytes = std::min<size_t>(bytes, _options.data_page_size);
+        }
+        _buffer.reserve(_reserved_head_size + bytes);
+    }
+
     uint32_t count() const override { return _offsets.size(); }
 
     uint64_t size() const override { return _size_estimate; }
+
+    // The capacity of the buffer the values are added to, for tests.
+    size_t buffer_capacity() const { return _buffer.capacity(); }
 
     Status get_first_value(void* value) const override {
         DCHECK(_finished);
@@ -166,6 +230,35 @@ private:
         Slice s = get_value(idx);
         value->assign_copy((const uint8_t*)s.data, s.size);
     }
+
+    // Makes room, in one allocation, for the values of |slices| that fit in the page and for the trailer finish()
+    // appends. Appending them one by one lets faststring grow the buffer by half each time, which copies the first
+    // page of every column writer several times over before it is full.
+    void _reserve_for_batch(const Slice* slices, uint32_t count) {
+        size_t estimate = _size_estimate;
+        for (uint32_t i = 0; i < count; i++) {
+            if (_options.data_page_size != 0 && estimate > _options.data_page_size) {
+                break;
+            }
+            estimate += slices[i].size + sizeof(uint32_t);
+        }
+        // The estimate already counts the trailer.
+        _reserve(_reserved_head_size + estimate);
+    }
+
+    // Makes room for |size| bytes; _grow() picks the capacity.
+    void _reserve(size_t size) {
+        if (size > _buffer.capacity()) {
+            _grow(size);
+        }
+    }
+
+    // Grows the buffer to hold |size| bytes.
+    void _grow(size_t size);
+
+    // Makes room for a value of |value_size| bytes, with which the page as finish() writes it ends at |page_end|, past
+    // the capacity.
+    void _reserve_for_value(size_t page_end, size_t value_size);
 
     uint8_t _reserved_head_size{0};
     size_t _size_estimate{0};
