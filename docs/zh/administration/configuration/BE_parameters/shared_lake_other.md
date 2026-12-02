@@ -582,6 +582,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：多方同时等待时，导入读取对象存储的份额，与 `remote_read_query_weight`、`remote_read_compaction_weight`、`remote_read_background_weight`、`remote_read_prefetch_weight` 相对。导入的读取包括 Publish、主键索引、删除文件以及导入的落盘。必须为正数。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
 - 引入版本：-
 
+### remote_read_max_queued
+
+- 默认值：65536
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：CN 上远程 I/O 调度器中排队请求数的上限。排队请求数达到该值后，新的预读请求被拒绝，相应的块等读取方实际读到时再读取。查询或任务正在等待的读请求不受此限制。调小该值不会取消已排队的请求，排队请求数降到新值以下之前，新的预读请求都会被拒绝。必须为正数。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
+- 引入版本：-
+
 ### remote_read_prefetch_weight
 
 - 默认值：5

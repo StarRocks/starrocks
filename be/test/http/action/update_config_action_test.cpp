@@ -709,6 +709,7 @@ TEST_F(ConfigUpdateHooksTest, remote_io_scheduler_configs_refuse_invalid_values)
             {"remote_read_compaction_weight", "0", "4"},
             {"remote_read_background_weight", "0", "2"},
             {"remote_read_prefetch_weight", "0", "6"},
+            {"remote_read_max_queued", "0", "1024"},
     };
     auto value_of = [](const std::string& name) {
         for (const auto& info : config::list_configs()) {

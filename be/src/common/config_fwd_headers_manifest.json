@@ -754,6 +754,7 @@
         "remote_read_compaction_weight",
         "remote_read_background_weight",
         "remote_read_prefetch_weight",
+        "remote_read_max_queued",
         "remote_prefetch_window_blocks",
         "remote_read_skip_contended_cache_writes"
       ]
