@@ -634,9 +634,8 @@ static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_variant_reader_with
         tparquet::ColumnChunk chunk;
         chunk.__set_file_path("col" + std::to_string(i));
         chunk.file_offset = 0;
-        chunk.meta_data.__set_type((i == 3)             ? tparquet::Type::INT64
-                                   : (i == 6 || i == 8) ? tparquet::Type::INT32
-                                                        : tparquet::Type::BYTE_ARRAY);
+        chunk.meta_data.__set_type((i == 3) ? tparquet::Type::INT64
+                                            : (i == 6 || i == 8) ? tparquet::Type::INT32 : tparquet::Type::BYTE_ARRAY);
         chunk.meta_data.data_page_offset = i * 10;
         chunk.meta_data.total_compressed_size = 1;
         if (i == 0 && metadata_null_count.has_value()) {
@@ -1357,9 +1356,9 @@ TEST(VariantZoneMapTest, ZoneMapReaderRestatesDecimalPredicatesOnTheDecimalLeaf)
         return Datum(unscaled);
     };
     auto virtual_type_of = [](const Case& c) {
-        const LogicalType type = c.virtual_precision <= 9    ? TYPE_DECIMAL32
-                                 : c.virtual_precision <= 18 ? TYPE_DECIMAL64
-                                                             : TYPE_DECIMAL128;
+        const LogicalType type = c.virtual_precision <= 9
+                                         ? TYPE_DECIMAL32
+                                         : c.virtual_precision <= 18 ? TYPE_DECIMAL64 : TYPE_DECIMAL128;
         return TypeDescriptor::create_decimalv3_type(type, c.virtual_precision, c.virtual_scale);
     };
 
