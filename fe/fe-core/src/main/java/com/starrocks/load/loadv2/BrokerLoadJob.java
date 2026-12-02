@@ -205,6 +205,7 @@ public class BrokerLoadJob extends BulkLoadJob {
      * @param attachment BrokerPendingTaskAttachment
      */
     private void onPendingTaskFinished(BrokerPendingTaskAttachment attachment) {
+        long attemptTxnId;
         writeLock();
         try {
             // check if job has been cancelled
@@ -225,26 +226,68 @@ public class BrokerLoadJob extends BulkLoadJob {
                 return;
             }
 
+            // A retry clears idToTasks, begins a new transaction and registers a new pending task. A pending task of
+            // the replaced attempt that finishes afterwards must neither count toward the new attempt nor build
+            // loading tasks for its transaction.
+            if (!idToTasks.containsKey(attachment.getTaskId())) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", attachment.getTaskId())
+                        .add("error_msg", "ignore the pending task of a previous attempt")
+                        .build());
+                return;
+            }
+
             // add task id into finishedTaskIds
             finishedTaskIds.add(attachment.getTaskId());
+            attemptTxnId = transactionId;
         } finally {
             writeUnlock();
         }
 
         try {
             Database db = getDb();
-            createLoadingTask(db, attachment);
+            createLoadingTask(db, attachment, attemptTxnId);
         } catch (Exception e) {
             LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
                     .add("database_id", dbId)
                     .add("error_msg", "Failed to divide job into loading task.")
                     .build(), e);
-            cancelJobWithoutCheck(new FailMsg(FailMsg.CancelType.ETL_RUN_FAIL, e.getMessage()), true, true);
-            return;
+            cancelAttemptOfPendingTask(attachment.getTaskId(),
+                    new FailMsg(FailMsg.CancelType.ETL_RUN_FAIL, e.getMessage()));
         }
     }
 
-    private void createLoadingTask(Database db, BrokerPendingTaskAttachment attachment) throws StarRocksException {
+    /**
+     * Cancel the job for a failure of the attempt that pending task {@code pendingTaskId} started. A retry replaces
+     * the pending task, so if it is no longer registered, the failure belongs to a replaced attempt and says nothing
+     * about the current one: it is only logged.
+     */
+    private void cancelAttemptOfPendingTask(long pendingTaskId, FailMsg failMsg) {
+        writeLock();
+        try {
+            if (isTxnDone() || !idToTasks.containsKey(pendingTaskId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", pendingTaskId)
+                        .add("state", state)
+                        .add("error_msg", "ignore the failure of a previous attempt: " + failMsg.getMsg())
+                        .build());
+                return;
+            }
+            unprotectedExecuteCancel(failMsg, true);
+            logFinalOperation();
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    /**
+     * Build the loading tasks of the attempt of transaction {@code attemptTxnId}, register them, and submit them.
+     * Building runs without the job lock and a retry can replace the attempt meanwhile, so the tasks are built into
+     * a local list and registered all at once by {@link #registerLoadingTasks}, only if the attempt is still current.
+     */
+    private void createLoadingTask(Database db, BrokerPendingTaskAttachment attachment, long attemptTxnId)
+            throws StarRocksException {
+        List<LoadLoadingTask> attemptTasks = Lists.newArrayList();
         // divide job into broker loading task by table
         Locker locker = new Locker();
         locker.lockDatabase(db.getId(), LockType.READ);
@@ -296,7 +339,7 @@ public class BrokerLoadJob extends BulkLoadJob {
                         .setJobDeadlineMs(getDeadlineMs())
                         .setExecMemLimit(loadMemLimit)
                         .setStrictMode(strictMode)
-                        .setTxnId(transactionId)
+                        .setTxnId(attemptTxnId)
                         .setCallback(this)
                         .setTimezone(timezone).setTimeoutS(timeoutSecond)
                         .setCreateTimestamp(createTimestamp)
@@ -317,20 +360,13 @@ public class BrokerLoadJob extends BulkLoadJob {
                         .build();
 
                 task.prepare();
-
-                // update total loading task scan range num
-                idToTasks.put(task.getSignature(), task);
-                loadIds.add(DebugUtil.printId(loadId));
-                // idToTasks contains previous LoadPendingTasks, so idToTasks is just used to save all tasks.
-                // use newLoadingTasks to save new created loading tasks and submit them later.
-                newLoadingTasks.add(task);
-                // load id will be added to loadStatistic when executing this task
+                attemptTasks.add(task);
 
                 // save all related tables and rollups in transaction state
                 TransactionState txnState =
-                        GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionState(dbId, transactionId);
+                        GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getTransactionState(dbId, attemptTxnId);
                 if (txnState == null) {
-                    throw new StarRocksException("txn does not exist: " + transactionId);
+                    throw new StarRocksException("txn does not exist: " + attemptTxnId);
                 }
                 txnState.addTableIndexes(table);
             }
@@ -339,10 +375,61 @@ public class BrokerLoadJob extends BulkLoadJob {
             locker.unLockDatabase(db.getId(), LockType.READ);
         }
 
-        // Submit task outside the database lock, cause it may take a while if task queue is full.
-        for (LoadTask loadTask : newLoadingTasks) {
+        if (!registerLoadingTasks(attemptTxnId, attemptTasks)) {
+            return;
+        }
+        // Submit task outside the database lock, cause it may take a while if task queue is full. Submit this
+        // attempt's own tasks: newLoadingTasks is shared with any retry that replaces this attempt meanwhile.
+        for (LoadTask loadTask : attemptTasks) {
+            // A retry can replace this attempt while submit() blocks. Its remaining tasks would run against the
+            // aborted transaction, and the retry, which cancels the registered tasks, can no longer reach them.
+            if (!isCurrentAttempt(attemptTxnId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("txn_id", attemptTxnId)
+                        .add("error_msg", "stop submitting the loading tasks of a previous attempt")
+                        .build());
+                return;
+            }
             submitTask(GlobalStateMgr.getCurrentState().getLoadingLoadTaskScheduler(), loadTask);
         }
+    }
+
+    /**
+     * Register the loading tasks built for transaction {@code attemptTxnId}, all at once under the job write lock,
+     * if the job is still loading in that transaction. Registering a task of a replaced attempt would let it count
+     * toward the next attempt, and registering one task at a time would let the first of them finish, and complete
+     * the attempt, before the rest are registered. Returns {@code false} when the attempt was replaced; its tasks
+     * must not be submitted.
+     */
+    private boolean registerLoadingTasks(long attemptTxnId, List<LoadLoadingTask> tasks) {
+        writeLock();
+        try {
+            if (transactionId != attemptTxnId || state != JobState.LOADING) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("txn_id", attemptTxnId)
+                        .add("state", state)
+                        .add("error_msg", "discard the loading tasks of a previous attempt")
+                        .build());
+                return false;
+            }
+            for (LoadLoadingTask task : tasks) {
+                idToTasks.put(task.getSignature(), task);
+                loadIds.add(DebugUtil.printId(task.getLoadId()));
+                newLoadingTasks.add(task);
+            }
+            return true;
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    /**
+     * A retry clears idToTasks and registers the next attempt's tasks, both under the job write lock, so a task
+     * that is not registered belongs to an attempt that a retry has replaced. A cancel clears idToTasks as well.
+     */
+    @Override
+    public boolean isTaskOfCurrentAttempt(long taskId) {
+        return idToTasks.containsKey(taskId);
     }
 
     @Override
