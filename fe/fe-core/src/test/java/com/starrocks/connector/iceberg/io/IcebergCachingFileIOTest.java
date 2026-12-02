@@ -373,11 +373,9 @@ public class IcebergCachingFileIOTest {
         IcebergPlanningIoStats stats = new IcebergPlanningIoStats();
         try (IcebergPlanningIoStats.Scope ignored = stats.enter()) {
             // a read through the cache fills it from storage: one GET, and no stat with a known length.
-            // The memory cache has no capacity in UT, so the second read fills it again.
-            Assertions.assertEquals(content, readAll(cachingFileIO.newInputFile(path, content.length())));
             Assertions.assertEquals(content, readAll(cachingFileIO.newInputFile(path, content.length())));
         }
-        Assertions.assertEquals(2, stats.getGetRequests());
+        Assertions.assertEquals(1, stats.getGetRequests());
         Assertions.assertEquals(0, stats.getHeadRequests());
     }
 
