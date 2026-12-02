@@ -59,6 +59,7 @@
 #include "storage/lake/primary_key_manager.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/tablet_manager.h"
+#include "storage/lake/tablet_reader.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/base_rowset.h"
@@ -1121,6 +1122,79 @@ TEST_F(LakeDataSourceTest, get_tablet_schema) {
     auto tablet_schema = ds.TEST_tablet_schema();
     ASSERT_TRUE(tablet_schema != nullptr);
     ASSERT_EQ(schema_id, tablet_schema->id());
+}
+
+TEST_F(LakeDataSourceTest, open_preserves_historical_geo_schema_without_schema_key) {
+    auto metadata = *_tablet_metadata;
+    create_rowsets_for_testing(&metadata, 2);
+    auto historical = metadata.schema();
+    historical.set_id(next_id());
+    historical.set_schema_version(1);
+    metadata.mutable_schema()->set_id(next_id());
+    metadata.mutable_schema()->set_schema_version(2);
+    const auto historical_id = historical.id();
+    auto* array = historical.add_column();
+    array->set_unique_id(next_id());
+    array->set_name("historical_shapes");
+    array->set_type("ARRAY");
+    array->set_is_nullable(true);
+    auto* leaf = array->add_children_columns();
+    leaf->set_unique_id(next_id());
+    leaf->set_name("historical_geo");
+    leaf->set_type("GEOMETRY");
+    const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857", 3857};
+    *leaf->mutable_geo() = descriptor.to_protobuf();
+    const auto rowset_id = metadata.rowsets(0).id();
+    (*metadata.mutable_rowset_to_schema())[rowset_id] = historical_id;
+    (*metadata.mutable_historical_schemas())[historical_id] = std::move(historical);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(metadata));
+    _tablet_mgr->prune_metacache();
+
+    auto state = create_runtime_state_for_test();
+    TDescriptorTableBuilder desc_builder;
+    TTupleDescriptorBuilder tuple_builder;
+    TSlotDescriptorBuilder slot_builder;
+    tuple_builder.add_slot(slot_builder.type(TYPE_INT).column_name("c0").column_pos(0).nullable(false).build());
+    tuple_builder.build(&desc_builder);
+    DescriptorTbl* desc = nullptr;
+    ASSERT_OK(DescriptorTbl::create(state.get(), state->obj_pool(), desc_builder.desc_tbl(), &desc,
+                                    config::vector_chunk_size));
+    state->set_desc_tbl(desc);
+    TTableDescriptor table;
+    table.__set_id(0);
+    table.__set_tableType(TTableType::OLAP_TABLE);
+    table.__set_tableName("test_table");
+    table.__set_dbName("test_db");
+    desc->get_tuple_descriptor(0)->set_table_desc(state->obj_pool()->add(new OlapTableDescriptor(table)));
+
+    const auto plan = create_lake_plan_node();
+    ASSERT_FALSE(plan.lake_scan_node.__isset.schema_key);
+    connector::LakeDataSourceProvider provider(plan);
+    provider.set_lake_tablet_manager(_tablet_mgr);
+
+    const auto range = create_scan_ranges({&metadata}).front().scan_range;
+    pipeline::ScanMorsel morsel(plan.node_id, range);
+    RuntimeProfile profile("LakeDataSourceTest");
+    connector::LakeDataSource source(&provider, range);
+    source.set_runtime_profile(&profile);
+    source.set_morsel(&morsel);
+    DeferOp close([&] { source.close(state.get()); });
+
+    ASSERT_OK(source.open(state.get()));
+    EXPECT_EQ(2, source.TEST_tablet_schema()->num_columns());
+    EXPECT_EQ(2, source.TEST_tablet_schema()->schema_version());
+    ASSERT_EQ(1, source._reader->_rowsets.size());
+    const auto schema = source._reader->_rowsets.front()->tablet_schema();
+    EXPECT_EQ(historical_id, schema->id());
+    EXPECT_EQ(1, schema->schema_version());
+    const auto& geo_column = schema->column(2).subcolumn(0);
+    EXPECT_EQ(TYPE_GEOMETRY, geo_column.type());
+    ASSERT_NE(nullptr, geo_column.geo_descriptor());
+    EXPECT_EQ(descriptor, *geo_column.geo_descriptor());
+    ChunkPtr chunk;
+    ASSERT_OK(source.get_next(state.get(), &chunk));
+    ASSERT_NE(nullptr, chunk);
+    EXPECT_GT(chunk->num_rows(), 0);
 }
 
 TEST_F(LakeDataSourceTest, propagate_sample_options) {

@@ -94,7 +94,7 @@ public:
     LogicalType type() const { return _type; }
     void set_type(LogicalType type) { _type = type; }
 
-    // In-memory metadata for scalar GEO columns. ColumnPB cannot carry this descriptor yet.
+    // Descriptor for scalar GEO columns, persisted in ColumnPB.geo.
     void set_geo_descriptor(GeoTypeDescriptor descriptor) {
         _get_or_alloc_extra_fields()->geo_descriptor = std::make_shared<const GeoTypeDescriptor>(std::move(descriptor));
     }
