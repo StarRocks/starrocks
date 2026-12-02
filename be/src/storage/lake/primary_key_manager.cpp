@@ -1993,9 +1993,8 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
             // stays at zero, and the delete vectors and schemas sharing the cache get flushed out
             // with it. Going through TabletManager::load_segment anyway would also be strictly more
             // expensive than the static open, because it hands the Segment a TabletManager and every
-            // column index load then calls update_cache_size(), which walks all of the segment's
-            // column readers and takes a cache lock. The static open leaves that pointer null and
-            // skips the whole accounting path.
+            // column index load then calls update_cache_size(), which takes a cache lock. The static
+            // open leaves that pointer null and skips the whole accounting path.
             //
             // Comparing the cache's own usage against its capacity does NOT work as a signal -- an LRU
             // evicts to stay under capacity, so it reports room even while it thrashes.

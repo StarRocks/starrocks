@@ -1346,4 +1346,311 @@ TEST_F(SegmentReaderWriterTest, TestCheckColumnUniqueIdUniqueness) {
             << "Error message should indicate duplicate column id in tablet schema.";
 }
 
+<<<<<<< HEAD
+=======
+// lake_segment_footer_read_corruption reports Corruption for a footer that was read and parsed fine.
+// With the heal switched off (and a memory file is no starlet file, so the drop would report
+// NotSupported anyway) the open fails with the injected error; once disarmed the same segment opens.
+// The drop + single re-read only works on a starlet file, so the recovery is verified on a
+// shared-data cluster.
+TEST_F(SegmentReaderWriterTest, TestSegmentFooterReadCorruptionFailPoint) {
+    const bool old_clear_corrupted_cache_data = config::lake_clear_corrupted_cache_data;
+    config::lake_clear_corrupted_cache_data = false;
+    DeferOp restore([&] { config::lake_clear_corrupted_cache_data = old_clear_corrupted_cache_data; });
+
+    std::shared_ptr<TabletSchema> tablet_schema = TabletSchemaHelper::create_tablet_schema();
+    SegmentWriterOptions opts;
+    static int seg_id = 0;
+    std::string filename = strings::Substitute("$0/footer_fp_seg_$1.dat", kSegmentDir, seg_id++);
+    ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(filename));
+    SegmentWriter writer(std::move(wfile), 0, tablet_schema, opts);
+    ASSERT_OK(writer.init());
+    auto schema = ChunkHelper::convert_schema(tablet_schema);
+    auto chunk = ChunkFactory::new_chunk(schema, 100);
+    for (size_t rid = 0; rid < 100; ++rid) {
+        auto cols = chunk->columns();
+        for (int cid = 0; cid < tablet_schema->num_columns(); ++cid) {
+            int row_block_id = rid / opts.num_rows_per_block;
+            cols[cid]->as_mutable_ptr()->append_datum(DefaultIntGenerator(rid, cid, row_block_id));
+        }
+    }
+    ASSERT_OK(writer.append_chunk(*chunk));
+    uint64_t file_size, index_size, footer_position;
+    ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_position));
+
+    {
+        ScopedFailPointArm arm("lake_segment_footer_read_corruption");
+        auto result = Segment::open(_fs, FileInfo{filename}, 0, tablet_schema);
+        ASSERT_TRUE(result.status().is_corruption()) << result.status();
+        EXPECT_TRUE(result.status().message().find("lake_segment_footer_read_corruption") != std::string::npos)
+                << result.status();
+    }
+    ASSIGN_OR_ABORT(auto segment, Segment::open(_fs, FileInfo{filename}, 0, tablet_schema));
+    EXPECT_EQ(100u, segment->num_rows());
+}
+
+// A predicate on a virtual column (_tablet_id_, _row_id_, ...) must not be served the bitmap index
+// of an unrelated real column. cid_2_ucid in SegmentIterator::_apply_bitmap_index() deliberately
+// skips virtual columns, but the resulting miss used to be looked up with operator[], which inserts
+// and returns unique id 0 -- a REAL column's id, since the first column of a table gets uid 0. The
+// virtual-column predicate then received that column's bitmap index while read_file stayed nullptr
+// (a virtual column has no entry in _column_files), and the dictionary seek aborted the BE on
+// `Check failed: 'read_file' Must be non nullptr` in PageIO.
+TEST_F(SegmentReaderWriterTest, TestVirtualColumnPredicateGetsNoBitmapIndex) {
+    // Column unique id 0 owns a bitmap index: exactly the id an unmatched virtual column resolved to.
+    std::shared_ptr<TabletSchema> tablet_schema = TabletSchemaHelper::create_tablet_schema(
+            {create_int_key_pb(0, /*is_nullable=*/false, /*is_bf_column=*/false, /*has_bitmap_index=*/true),
+             create_int_value_pb(1)});
+
+    // The row count has to clear the bitmap selectivity gate: BitmapIndexSeeker skips a bitmap index
+    // unless selected * 1000 <= cardinality * config::bitmap_max_filter_ratio (default 1). With one
+    // distinct value per row, 2000 rows make a single-value lookup pass that gate, so the assertion
+    // below really proves the real column's index is used. (The crash this test guards against
+    // happens in seek_dictionary, i.e. before that gate, and needs no particular row count.)
+    constexpr int kNumRows = 2000;
+    constexpr int64_t kTabletId = 776655;
+
+    SegmentWriterOptions opts;
+    opts.num_rows_per_block = 10;
+    const auto file_name = kSegmentDir + "/virtual_column_bitmap_index";
+    ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+    SegmentWriter writer(std::move(wfile), 0, tablet_schema, opts);
+    ASSERT_OK(writer.init());
+
+    auto write_schema = ChunkHelper::convert_schema(tablet_schema);
+    auto chunk = ChunkFactory::new_chunk(write_schema, kNumRows);
+    for (int i = 0; i < kNumRows; ++i) {
+        auto cols = chunk->columns();
+        cols[0]->as_mutable_ptr()->append_datum(Datum(static_cast<int32_t>(i)));
+        cols[1]->as_mutable_ptr()->append_datum(Datum(static_cast<int32_t>(i + 1)));
+    }
+    ASSERT_OK(writer.append_chunk(*chunk));
+    uint64_t file_size = 0;
+    uint64_t index_size = 0;
+    uint64_t footer_position = 0;
+    ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_position));
+
+    ASSIGN_OR_ABORT(auto segment, Segment::open(_fs, FileInfo{file_name}, 0, tablet_schema));
+    ASSERT_EQ(kNumRows, segment->num_rows());
+
+    ASSIGN_OR_ABORT(auto read_tablet_schema, extend_schema_by_virtual_columns(tablet_schema));
+    ColumnId tablet_id_cid = 0;
+    for (size_t i = 0; i < read_tablet_schema->num_columns(); ++i) {
+        if (read_tablet_schema->column(i).name() == PlanNodesConstants().TABLET_ID_COLUMN_NAME) {
+            tablet_id_cid = static_cast<ColumnId>(i);
+        }
+    }
+    ASSERT_GE(tablet_id_cid, 2u) << "_tablet_id_ must be appended after the two real columns";
+    auto read_schema = ChunkHelper::convert_schema(read_tablet_schema, {0, 1, tablet_id_cid});
+
+    auto scan = [&](ColumnPredicate* predicate, int64_t* bitmap_filtered) -> StatusOr<int64_t> {
+        OlapReaderStatistics stats;
+        SegmentReadOptions seg_options;
+        PredicateAndNode pred_root;
+        pred_root.add_child(PredicateColumnNode{predicate});
+        seg_options.fs = _fs;
+        seg_options.stats = &stats;
+        seg_options.tablet_id = kTabletId;
+        seg_options.tablet_schema = read_tablet_schema;
+        seg_options.pred_tree = PredicateTree::create(std::move(pred_root));
+        ASSIGN_OR_RETURN(auto seg_iter, segment->new_iterator(read_schema, seg_options));
+        auto read_chunk = ChunkFactory::new_chunk(read_schema, kNumRows);
+        int64_t count = 0;
+        while (true) {
+            read_chunk->reset();
+            auto st = seg_iter->get_next(read_chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            RETURN_IF_ERROR(st);
+            count += read_chunk->num_rows();
+        }
+        *bitmap_filtered = stats.rows_bitmap_index_filtered;
+        return count;
+    };
+
+    // Guard the guard: the bitmap index really is written for the real column and really is used,
+    // otherwise a predicate on the virtual column could never have reached it.
+    {
+        auto predicate = new_column_eq_predicate(get_type_info(LogicalType::TYPE_INT), 0, "5");
+        auto pred_guard = std::unique_ptr<ColumnPredicate>{predicate};
+        int64_t bitmap_filtered = 0;
+        ASSIGN_OR_ABORT(auto rows, scan(predicate, &bitmap_filtered));
+        EXPECT_EQ(1, rows);
+        EXPECT_GT(bitmap_filtered, 0) << "the real column's bitmap index was not exercised";
+    }
+
+    // This is the case that used to abort the BE. The predicate must be evaluated against the
+    // virtual column's values instead of against a foreign bitmap index, and every row of the
+    // segment carries the tablet id.
+    {
+        const auto operand = std::to_string(kTabletId);
+        auto predicate = new_column_eq_predicate(get_type_info(LogicalType::TYPE_BIGINT), tablet_id_cid, operand);
+        auto pred_guard = std::unique_ptr<ColumnPredicate>{predicate};
+        int64_t bitmap_filtered = 0;
+        ASSIGN_OR_ABORT(auto rows, scan(predicate, &bitmap_filtered));
+        EXPECT_EQ(kNumRows, rows);
+        EXPECT_EQ(0, bitmap_filtered) << "a virtual column must not be pruned by any bitmap index";
+    }
+
+    // ... and a tablet id that does not belong to this segment keeps no row at all.
+    {
+        const auto operand = std::to_string(kTabletId + 1);
+        auto predicate = new_column_eq_predicate(get_type_info(LogicalType::TYPE_BIGINT), tablet_id_cid, operand);
+        auto pred_guard = std::unique_ptr<ColumnPredicate>{predicate};
+        int64_t bitmap_filtered = 0;
+        ASSIGN_OR_ABORT(auto rows, scan(predicate, &bitmap_filtered));
+        EXPECT_EQ(0, rows);
+        EXPECT_EQ(0, bitmap_filtered) << "a virtual column must not be pruned by any bitmap index";
+    }
+}
+
+// Sum of mem_usage() over the segment's column readers, computed by walking them, as
+// Segment::_column_index_mem_usage() did before it kept a running total.
+static size_t walk_column_readers_mem_usage(const Segment& segment) {
+    size_t size = 0;
+    for (const auto& [uid, reader] : segment._column_readers) {
+        size += reader->mem_usage();
+    }
+    return size;
+}
+
+// Loads every index of |reader| and of its sub-column readers one at a time, and checks after each load that the
+// segment's running total still equals the walk.
+static void load_indexes_and_check_mem_usage(const Segment& segment, ColumnReader* reader,
+                                             const IndexReadOptions& opts) {
+    const std::vector<std::function<Status()>> loads{
+            [&] { return reader->load_ordinal_index(opts); },
+            [&] { return reader->_load_zonemap_index(opts); },
+            [&] { return reader->_load_bitmap_index(opts); },
+            [&] { return reader->_load_bloom_filter_index(opts); },
+    };
+    for (const auto& load : loads) {
+        ASSERT_OK(load());
+        EXPECT_EQ(walk_column_readers_mem_usage(segment), segment._column_index_mem_usage()) << reader->name();
+    }
+    if (reader->sub_readers() != nullptr) {
+        for (const auto& sub_reader : *reader->sub_readers()) {
+            load_indexes_and_check_mem_usage(segment, sub_reader.get(), opts);
+        }
+    }
+}
+
+// Segment::mem_usage() adds up what its column readers report instead of walking them on every call: the segment
+// counts a reader once when it takes it, and the reader reports each later change of its own mem_usage(). The total
+// must stay equal to the walk after the footer is opened, after a scan loads the ordinal indexes, and after every
+// other kind of index loads, sub-column readers included.
+TEST_F(SegmentReaderWriterTest, TestColumnReadersMemUsageFollowsIndexLoads) {
+    // k: INT key with a zone map, a bloom filter and a bitmap index; v: VARCHAR; a: ARRAY<INT>, whose ordinal
+    // indexes belong to its sub-column readers.
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_num_rows_per_row_block(1024);
+    *schema_pb.add_column() =
+            create_int_key_pb(1, /*is_nullable=*/true, /*is_bf_column=*/true, /*has_bitmap_index=*/true);
+    ColumnPB* v = schema_pb.add_column();
+    v->set_unique_id(2);
+    v->set_name("v");
+    v->set_type("VARCHAR");
+    v->set_is_key(false);
+    v->set_is_nullable(true);
+    v->set_length(64);
+    v->set_aggregation("NONE");
+    ColumnPB* a = schema_pb.add_column();
+    a->set_unique_id(3);
+    a->set_name("a");
+    a->set_type("ARRAY");
+    a->set_is_key(false);
+    a->set_is_nullable(true);
+    a->set_length(24);
+    a->set_aggregation("NONE");
+    ColumnPB* element = a->add_children_columns();
+    element->set_unique_id(4);
+    element->set_name("element");
+    element->set_type("INT");
+    element->set_is_key(false);
+    element->set_is_nullable(true);
+    element->set_length(4);
+    element->set_aggregation("NONE");
+    auto tablet_schema = TabletSchema::create(schema_pb);
+
+    constexpr size_t kRows = 4096;
+    const std::string file_name = kSegmentDir + "/column_readers_mem_usage";
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+        SegmentWriterOptions opts;
+        SegmentWriter writer(std::move(wfile), 0, tablet_schema, opts);
+        ASSERT_OK(writer.init());
+        auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), kRows);
+        auto cols = chunk->columns();
+        for (size_t i = 0; i < kRows; ++i) {
+            const auto row = static_cast<int32_t>(i);
+            cols[0]->as_mutable_ptr()->append_datum(Datum(row));
+            const std::string value = strings::Substitute("value_$0", row % 97);
+            cols[1]->as_mutable_ptr()->append_datum(Datum(Slice(value)));
+            cols[2]->as_mutable_ptr()->append_datum(Datum(DatumArray{Datum(row), Datum(row + 1)}));
+        }
+        ASSERT_OK(writer.append_chunk(*chunk));
+        uint64_t file_size = 0, index_size = 0, footer_position = 0;
+        ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_position));
+    }
+
+    ASSIGN_OR_ABORT(auto segment, Segment::open(_fs, FileInfo{file_name}, 0, tablet_schema));
+    ASSERT_EQ(kRows, segment->num_rows());
+    ASSERT_EQ(3, segment->_column_readers.size());
+    ASSERT_NE(nullptr, segment->column_with_uid(3)->sub_readers());
+
+    const size_t opened = walk_column_readers_mem_usage(*segment);
+    EXPECT_EQ(opened, segment->_column_index_mem_usage());
+    EXPECT_EQ(segment->_basic_info_mem_usage() + segment->_loaded_key_index_mem_usage.load() + opened,
+              segment->mem_usage());
+
+    // A full scan loads the ordinal indexes through the iterator init, with the cache size updated in batch mode.
+    {
+        auto schema = ChunkHelper::convert_schema(tablet_schema);
+        SegmentReadOptions read_opts;
+        read_opts.fs = _fs;
+        OlapReaderStatistics stats;
+        read_opts.stats = &stats;
+        ASSIGN_OR_ABORT(auto iter, segment->new_iterator(schema, read_opts));
+        auto read_chunk = ChunkFactory::new_chunk(schema, 1024);
+        size_t rows = 0;
+        while (true) {
+            read_chunk->reset();
+            auto st = iter->get_next(read_chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            ASSERT_OK(st);
+            rows += read_chunk->num_rows();
+        }
+        ASSERT_EQ(kRows, rows);
+    }
+    EXPECT_TRUE(segment->column_with_uid(1)->has_loaded_ordinal_index());
+    EXPECT_TRUE(segment->column_with_uid(2)->has_loaded_ordinal_index());
+    const size_t scanned = walk_column_readers_mem_usage(*segment);
+    // Otherwise the check below would hold even if no reader reported its load.
+    EXPECT_NE(opened, scanned);
+    EXPECT_EQ(scanned, segment->_column_index_mem_usage());
+
+    // Then every index the scan did not need, such as k's zone map, bitmap index and bloom filter.
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    OlapReaderStatistics index_stats;
+    IndexReadOptions index_opts;
+    index_opts.read_file = rfile.get();
+    index_opts.stats = &index_stats;
+    for (const auto& [uid, reader] : segment->_column_readers) {
+        load_indexes_and_check_mem_usage(*segment, reader.get(), index_opts);
+    }
+    const auto* k = segment->column_with_uid(1);
+    EXPECT_TRUE(k->has_loaded_zone_map_index());
+    EXPECT_TRUE(k->_bitmap_index->loaded());
+    EXPECT_TRUE(k->_bloom_filter_index->loaded());
+    EXPECT_EQ(segment->_basic_info_mem_usage() + segment->_loaded_key_index_mem_usage.load() +
+                      walk_column_readers_mem_usage(*segment),
+              segment->mem_usage());
+}
+
+>>>>>>> 3c0be23c924... [BugFix][RB-2128] Keep a running total of a segment's column reader memory (#71703)
 } // namespace starrocks
