@@ -321,4 +321,19 @@ public class LiteralExprCompareTest {
         Assertions.assertTrue(!string4.equals(empty) && 1 == string4.compareLiteral(empty));
     }
 
+    @Test
+    public void nonAsciiStringTest() {
+        // UTF-8 bytes compare unsigned, as BE does: non-ASCII sorts after ASCII.
+        LiteralExpr ascii = new StringLiteral("x");
+        LiteralExpr shanghai = new StringLiteral("上海");
+        LiteralExpr beijing = new StringLiteral("北京");
+
+        Assertions.assertEquals(1, shanghai.compareLiteral(ascii));
+        Assertions.assertEquals(-1, ascii.compareLiteral(shanghai));
+        // 上 is U+4E0A (E4 B8 8A), 北 is U+5317 (E5 8C 97)
+        Assertions.assertEquals(-1, shanghai.compareLiteral(beijing));
+        Assertions.assertEquals(1, beijing.compareLiteral(shanghai));
+        Assertions.assertEquals(0, shanghai.compareLiteral(new StringLiteral("上海")));
+    }
+
 }
