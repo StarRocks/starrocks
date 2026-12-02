@@ -62,6 +62,7 @@ import com.starrocks.persist.NextIdLog;
 import com.starrocks.persist.WALApplier;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.ast.AlterLoadStmt;
 import com.starrocks.sql.ast.BrokerDesc;
 import com.starrocks.sql.ast.DataDescription;
@@ -69,6 +70,8 @@ import com.starrocks.sql.ast.LabelName;
 import com.starrocks.sql.ast.LoadStmt;
 import com.starrocks.task.LeaderTask;
 import com.starrocks.task.LeaderTaskExecutor;
+import com.starrocks.task.PriorityLeaderTask;
+import com.starrocks.task.PriorityLeaderTaskExecutor;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.transaction.CommitRateExceededException;
 import com.starrocks.transaction.GlobalTransactionMgr;
@@ -101,6 +104,7 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.BooleanSupplier;
 
 public class BrokerLoadJobTest {
 
@@ -1598,5 +1602,385 @@ public class BrokerLoadJobTest {
             }
         }
         Assertions.fail("expected MetaNotFoundException in the cause chain, got: " + thrown);
+    }
+
+    /** Register {@code task} as a task of the attempt the job is running now. */
+    private static void registerTask(BrokerLoadJob job, long taskId, LoadTask task) {
+        Map<Long, LoadTask> idToTasks = Deencapsulation.getField(job, "idToTasks");
+        idToTasks.put(taskId, task);
+    }
+
+    /** Retry the job as afterAborted does: under the job lock, replace the current attempt with a new pending one. */
+    private static void retry(BrokerLoadJob job) {
+        job.writeLock();
+        try {
+            Deencapsulation.invoke(job, "unprotectedRetryFromPending",
+                    new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, "synthetic abort"), "synthetic retry");
+        } finally {
+            job.writeUnlock();
+        }
+    }
+
+    private static long currentPendingTaskId(BrokerLoadJob job) {
+        Map<Long, LoadTask> idToTasks = Deencapsulation.getField(job, "idToTasks");
+        return idToTasks.entrySet().stream()
+                .filter(entry -> entry.getValue() instanceof BrokerLoadPendingTask)
+                .map(Map.Entry::getKey)
+                .findFirst()
+                .orElseThrow();
+    }
+
+    private static final long ATTEMPT_DB_ID = 100L;
+    private static final long ATTEMPT_TABLE_ID = 2001L;
+    private static final long ATTEMPT_TXN_ID = 200L;
+
+    private static FileGroupAggKey attemptAggKey() {
+        return new FileGroupAggKey(ATTEMPT_TABLE_ID, Lists.newArrayList());
+    }
+
+    /** What the pending task of {@code pendingTaskId} reports when it finishes: the files of the one table. */
+    private static BrokerPendingTaskAttachment pendingTaskResult(long pendingTaskId) {
+        BrokerPendingTaskAttachment attachment = new BrokerPendingTaskAttachment(pendingTaskId);
+        attachment.addFileStatus(attemptAggKey(), Lists.newArrayList());
+        return attachment;
+    }
+
+    private interface AttemptStep {
+        void run() throws StarRocksException;
+    }
+
+    /** Points in an attempt at which a test can step in, for example to retry the job there. */
+    private static final class AttemptHooks {
+        Runnable onPreSplit = () -> { };
+        AttemptStep onPrepareLoadingTask = () -> { };
+        Runnable onSubmitLoadingTask = () -> { };
+        final List<Long> submittedLoadingTaskIds = Lists.newArrayList();
+    }
+
+    /**
+     * A broker load job of one table whose pending task has been submitted. The rest of an attempt runs on stubs:
+     * transaction ATTEMPT_TXN_ID begins, and the loading task is prepared and submitted but does not run.
+     */
+    private static BrokerLoadJob newJobOfOneTable(GlobalTransactionMgr globalTransactionMgr, Database db,
+                                                  OlapTable table, AttemptHooks hooks) throws Exception {
+        GlobalStateMgr.getCurrentState().setEditLog(new EditLog(new ArrayBlockingQueue<>(100)));
+        new MockUp<EditLog>() {
+            @Mock
+            public void logSaveNextId(long nextId, WALApplier walApplier) {
+                walApplier.apply(new NextIdLog(nextId));
+            }
+
+            @Mock
+            public void logEndLoadJob(LoadJobFinalOperation loadJobFinalOperation, WALApplier walApplier) {
+                walApplier.apply(loadJobFinalOperation);
+            }
+        };
+        new MockUp<LoadJob>() {
+            @Mock
+            public Database getDb() {
+                return db;
+            }
+        };
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Table getTable(Long dbId, Long tableId) {
+                return table;
+            }
+        };
+        new MockUp<BrokerLoadJob>() {
+            @Mock
+            void firePreSplitHooks(ConnectContext context, Database db, BrokerDesc brokerDesc,
+                                   ComputeResource computeResource, List<BrokerLoadJob.PreSplitHookInput> inputs,
+                                   Map<String, String> sessionVariables, BooleanSupplier shouldAbort,
+                                   PreSplitProfile preSplitProfile) {
+                hooks.onPreSplit.run();
+            }
+        };
+        new MockUp<LoadLoadingTask>() {
+            @Mock
+            public void prepare() throws StarRocksException {
+                hooks.onPrepareLoadingTask.run();
+            }
+        };
+        new MockUp<LeaderTaskExecutor>() {
+            @Mock
+            public boolean submit(PriorityLeaderTask task) {
+                return true;
+            }
+        };
+        new MockUp<PriorityLeaderTaskExecutor>() {
+            @Mock
+            public boolean submit(PriorityLeaderTask task) {
+                hooks.submittedLoadingTaskIds.add(task.getSignature());
+                hooks.onSubmitLoadingTask.run();
+                return true;
+            }
+        };
+        new Expectations() {
+            {
+                db.getId();
+                result = ATTEMPT_DB_ID;
+                minTimes = 0;
+                table.getId();
+                result = ATTEMPT_TABLE_ID;
+                minTimes = 0;
+                globalTransactionMgr.beginTransaction(anyLong, (List<Long>) any, anyString, (TUniqueId) any,
+                        (TransactionState.TxnCoordinator) any,
+                        (TransactionState.LoadJobSourceType) any, anyLong, anyLong, (ComputeResource) any);
+                result = ATTEMPT_TXN_ID;
+                minTimes = 0;
+            }
+        };
+
+        BrokerLoadJob job = new BrokerLoadJob();
+        job.setConnectContext(Mockito.mock(ConnectContext.class));
+        Deencapsulation.setField(job, "dbId", ATTEMPT_DB_ID);
+        Deencapsulation.setField(job, "label", "attempt-test");
+        BrokerFileGroupAggInfo fileGroupAggInfo = Deencapsulation.getField(job, "fileGroupAggInfo");
+        fileGroupAggInfo.getAggKeyToFileGroups().put(attemptAggKey(), Lists.newArrayList());
+        job.unprotectedExecuteJob();
+        return job;
+    }
+
+    /** The job runs a new attempt that has only its pending task: nothing of a replaced attempt leaked into it. */
+    private static void assertOnlyNewPendingAttempt(BrokerLoadJob job, long replacedPendingTaskId) {
+        Assertions.assertEquals(JobState.PENDING, job.getState());
+        Assertions.assertFalse(job.hasBegunTransaction(), "a replaced attempt began the new attempt's transaction");
+        Map<Long, LoadTask> idToTasks = Deencapsulation.getField(job, "idToTasks");
+        Assertions.assertEquals(1, idToTasks.size(), "a replaced attempt registered tasks in the new one: " + idToTasks);
+        Assertions.assertNotEquals(replacedPendingTaskId, currentPendingTaskId(job));
+        Set<Long> finishedTaskIds = Deencapsulation.getField(job, "finishedTaskIds");
+        Assertions.assertTrue(finishedTaskIds.isEmpty(), "a replaced attempt finished tasks in the new one");
+        List<LoadTask> newLoadingTasks = Deencapsulation.getField(job, "newLoadingTasks");
+        Assertions.assertTrue(newLoadingTasks.isEmpty());
+    }
+
+    @Test
+    public void testPendingTaskOfReplacedAttemptIsIgnored(@Mocked GlobalTransactionMgr globalTransactionMgr,
+                                                          @Mocked Locker locker,
+                                                          @Injectable Database db,
+                                                          @Injectable OlapTable table) throws Exception {
+        // The pending task of an attempt finishes after a retry replaced that attempt. It must not count toward
+        // the new attempt, nor begin its transaction and build its loading tasks.
+        AttemptHooks hooks = new AttemptHooks();
+        BrokerLoadJob job = newJobOfOneTable(globalTransactionMgr, db, table, hooks);
+        long replacedPendingTaskId = currentPendingTaskId(job);
+        retry(job);
+
+        job.onTaskFinished(pendingTaskResult(replacedPendingTaskId));
+
+        assertOnlyNewPendingAttempt(job, replacedPendingTaskId);
+        Assertions.assertTrue(hooks.submittedLoadingTaskIds.isEmpty());
+    }
+
+    @Test
+    public void testRetryDuringPreSplitStopsTheReplacedAttempt(@Mocked GlobalTransactionMgr globalTransactionMgr,
+                                                               @Mocked Locker locker,
+                                                               @Injectable Database db,
+                                                               @Injectable OlapTable table) throws Exception {
+        // A retry replaces the attempt while its pending task callback runs the pre-split hook. The job is
+        // PENDING again, but for the new attempt: the callback must not begin a transaction for it.
+        AttemptHooks hooks = new AttemptHooks();
+        BrokerLoadJob job = newJobOfOneTable(globalTransactionMgr, db, table, hooks);
+        long replacedPendingTaskId = currentPendingTaskId(job);
+        hooks.onPreSplit = () -> retry(job);
+
+        job.onTaskFinished(pendingTaskResult(replacedPendingTaskId));
+
+        assertOnlyNewPendingAttempt(job, replacedPendingTaskId);
+        Assertions.assertTrue(hooks.submittedLoadingTaskIds.isEmpty());
+    }
+
+    @Test
+    public void testRetryWhileBuildingLoadingTasksDiscardsThem(@Mocked GlobalTransactionMgr globalTransactionMgr,
+                                                               @Mocked Locker locker,
+                                                               @Injectable Database db,
+                                                               @Injectable OlapTable table) throws Exception {
+        // The attempt began its transaction and builds its loading tasks without the job lock. A retry replaces
+        // it meanwhile. The tasks built for the replaced transaction must be neither registered in the new
+        // attempt, where they would count toward its completion, nor submitted.
+        AttemptHooks hooks = new AttemptHooks();
+        BrokerLoadJob job = newJobOfOneTable(globalTransactionMgr, db, table, hooks);
+        long replacedPendingTaskId = currentPendingTaskId(job);
+        hooks.onPrepareLoadingTask = () -> retry(job);
+
+        job.onTaskFinished(pendingTaskResult(replacedPendingTaskId));
+
+        assertOnlyNewPendingAttempt(job, replacedPendingTaskId);
+        Assertions.assertTrue(hooks.submittedLoadingTaskIds.isEmpty(),
+                "the loading tasks of the replaced transaction were submitted");
+    }
+
+    @Test
+    public void testRetryWhileSubmittingLoadingTasksKeepsTheJob(@Mocked GlobalTransactionMgr globalTransactionMgr,
+                                                               @Mocked Locker locker,
+                                                               @Injectable Database db,
+                                                               @Injectable OlapTable table) throws Exception {
+        // A retry replaces the attempt while it submits its loading tasks. The retry clears the job's task lists;
+        // the submitting callback must not iterate one of them, or it fails and cancels the job.
+        AttemptHooks hooks = new AttemptHooks();
+        BrokerLoadJob job = newJobOfOneTable(globalTransactionMgr, db, table, hooks);
+        long replacedPendingTaskId = currentPendingTaskId(job);
+        hooks.onSubmitLoadingTask = () -> {
+            if (hooks.submittedLoadingTaskIds.size() == 1) {
+                retry(job);
+            }
+        };
+
+        job.onTaskFinished(pendingTaskResult(replacedPendingTaskId));
+
+        Assertions.assertEquals(1, hooks.submittedLoadingTaskIds.size());
+        assertOnlyNewPendingAttempt(job, replacedPendingTaskId);
+    }
+
+    @Test
+    public void testFailureOfReplacedAttemptWhileBuildingDoesNotCancelTheJob(
+            @Mocked GlobalTransactionMgr globalTransactionMgr,
+            @Mocked Locker locker,
+            @Injectable Database db,
+            @Injectable OlapTable table) throws Exception {
+        // A retry replaces the attempt while it builds its loading tasks, and then building fails. The failure
+        // belongs to the replaced attempt and must not cancel the job, which now runs the new attempt.
+        AttemptHooks hooks = new AttemptHooks();
+        BrokerLoadJob job = newJobOfOneTable(globalTransactionMgr, db, table, hooks);
+        long replacedPendingTaskId = currentPendingTaskId(job);
+        hooks.onPrepareLoadingTask = () -> {
+            retry(job);
+            throw new LoadException("synthetic plan failure of the replaced attempt");
+        };
+
+        job.onTaskFinished(pendingTaskResult(replacedPendingTaskId));
+
+        assertOnlyNewPendingAttempt(job, replacedPendingTaskId);
+    }
+
+    @Test
+    public void testFailureOfCurrentAttemptWhileBuildingCancelsTheJob(
+            @Mocked GlobalTransactionMgr globalTransactionMgr,
+            @Mocked Locker locker,
+            @Injectable Database db,
+            @Injectable OlapTable table) throws Exception {
+        // Control for the test above: without a retry, a failure to build the loading tasks still cancels the job.
+        AttemptHooks hooks = new AttemptHooks();
+        BrokerLoadJob job = newJobOfOneTable(globalTransactionMgr, db, table, hooks);
+        hooks.onPrepareLoadingTask = () -> {
+            throw new LoadException("synthetic plan failure");
+        };
+
+        job.onTaskFinished(pendingTaskResult(currentPendingTaskId(job)));
+
+        Assertions.assertEquals(JobState.CANCELLED, job.getState());
+        Assertions.assertTrue(hooks.submittedLoadingTaskIds.isEmpty());
+    }
+
+    @Test
+    public void testAttemptRegistersAndSubmitsItsLoadingTasks(@Mocked GlobalTransactionMgr globalTransactionMgr,
+                                                             @Mocked Locker locker,
+                                                             @Injectable Database db,
+                                                             @Injectable OlapTable table) throws Exception {
+        // Control for the tests above: without a retry, the attempt begins its transaction, then registers and
+        // submits its loading task.
+        AttemptHooks hooks = new AttemptHooks();
+        BrokerLoadJob job = newJobOfOneTable(globalTransactionMgr, db, table, hooks);
+        long pendingTaskId = currentPendingTaskId(job);
+
+        job.onTaskFinished(pendingTaskResult(pendingTaskId));
+
+        Assertions.assertEquals(JobState.LOADING, job.getState());
+        Assertions.assertEquals(ATTEMPT_TXN_ID, job.getTransactionId());
+        Map<Long, LoadTask> idToTasks = Deencapsulation.getField(job, "idToTasks");
+        Assertions.assertEquals(2, idToTasks.size());
+        Assertions.assertEquals(1, hooks.submittedLoadingTaskIds.size());
+        long loadingTaskId = hooks.submittedLoadingTaskIds.get(0);
+        Assertions.assertTrue(idToTasks.get(loadingTaskId) instanceof LoadLoadingTask);
+        Assertions.assertEquals(Sets.newHashSet(pendingTaskId),
+                Deencapsulation.<Set<Long>>getField(job, "finishedTaskIds"));
+    }
+
+    @Test
+    public void testFailureOfReplacedAttemptDoesNotAbortTheCurrentTransaction(
+            @Mocked GlobalTransactionMgr globalTransactionMgr,
+            @Injectable LoadTask pendingTask,
+            @Injectable LoadLoadingTask loadingTask) throws StarRocksException {
+        // The job runs transaction 200 with pending task 3 and loading task 4. A task of a replaced attempt (99)
+        // reports a failure afterwards. It must not abort transaction 200: that would waste a retry, and cancel
+        // the job once retries run out.
+        GlobalStateMgr.getCurrentState().setEditLog(new EditLog(new ArrayBlockingQueue<>(100)));
+        new MockUp<EditLog>() {
+            @Mock
+            public void logEndLoadJob(LoadJobFinalOperation loadJobFinalOperation, WALApplier walApplier) {
+                walApplier.apply(loadJobFinalOperation);
+            }
+        };
+        BrokerLoadJob brokerLoadJob = new BrokerLoadJob();
+        Deencapsulation.setField(brokerLoadJob, "state", JobState.LOADING);
+        Deencapsulation.setField(brokerLoadJob, "transactionId", 200L);
+        registerTask(brokerLoadJob, 3L, pendingTask);
+        registerTask(brokerLoadJob, 4L, loadingTask);
+        FailMsg failMsg = new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, "[E1008]Reached timeout=7200000ms");
+
+        brokerLoadJob.retryTime = 1;
+        brokerLoadJob.onTaskFailed(99L, failMsg, null);
+        Assertions.assertEquals(1, brokerLoadJob.retryTime);
+
+        // Retries have run out: a failure of the current attempt would cancel the job, one of a replaced attempt
+        // must not.
+        brokerLoadJob.retryTime = 0;
+        brokerLoadJob.onTaskFailed(99L, failMsg, null);
+
+        Assertions.assertEquals(JobState.LOADING, brokerLoadJob.getState());
+        Assertions.assertEquals(200L, brokerLoadJob.getTransactionId());
+        Map<Long, LoadTask> idToTasks = Deencapsulation.getField(brokerLoadJob, "idToTasks");
+        Assertions.assertEquals(2, idToTasks.size());
+        new Verifications() {
+            {
+                globalTransactionMgr.abortTransaction(anyLong, anyLong, anyString, (List<TabletFailInfo>) any);
+                times = 0;
+            }
+        };
+    }
+
+    @Test
+    public void testFailureAbortsTheTransactionOfItsOwnAttempt(@Mocked GlobalTransactionMgr globalTransactionMgr,
+                                                               @Injectable LoadTask pendingTask,
+                                                               @Injectable LoadLoadingTask loadingTask,
+                                                               @Injectable LoadTask nextPendingTask,
+                                                               @Injectable LoadLoadingTask nextTask4,
+                                                               @Injectable LoadLoadingTask nextTask5)
+            throws StarRocksException {
+        // Loading task 2 of transaction 100 fails. The abort runs after the job lock is released, and by then
+        // another failure of transaction 100 may have aborted it and the job moved on to transaction 200. The
+        // callback must abort transaction 100, the one of its own attempt, not transaction 200.
+        BrokerLoadJob brokerLoadJob = new BrokerLoadJob();
+        Deencapsulation.setField(brokerLoadJob, "state", JobState.LOADING);
+        Deencapsulation.setField(brokerLoadJob, "transactionId", 100L);
+        registerTask(brokerLoadJob, 1L, pendingTask);
+        registerTask(brokerLoadJob, 2L, loadingTask);
+        AtomicInteger writeUnlockCalls = new AtomicInteger(0);
+        new MockUp<LoadJob>() {
+            @Mock
+            public void writeUnlock(Invocation invocation) {
+                invocation.proceed();
+                if (writeUnlockCalls.incrementAndGet() == 1) {
+                    startNextAttempt(brokerLoadJob, nextPendingTask, nextTask4, nextTask5);
+                }
+            }
+        };
+        List<Long> abortedTxnIds = Lists.newArrayList();
+        new Expectations() {
+            {
+                globalTransactionMgr.abortTransaction(anyLong, anyLong, anyString, (List<TabletFailInfo>) any);
+                minTimes = 0;
+                result = new Delegate<Void>() {
+                    void abortTransaction(long dbId, long txnId, String reason, List<TabletFailInfo> failInfos) {
+                        abortedTxnIds.add(txnId);
+                    }
+                };
+            }
+        };
+
+        brokerLoadJob.onTaskFailed(2L, new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, "[E1008]Reached timeout"), null);
+
+        Assertions.assertEquals(Lists.newArrayList(100L), abortedTxnIds);
     }
 }
