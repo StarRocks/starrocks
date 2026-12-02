@@ -1809,6 +1809,24 @@ This topic introduces the following types of FE configurations:
 - Description: When StarRocks deserializes TaskRun history rows for `information_schema.task_runs`, a corrupted or invalid JSON row will normally cause deserialization to log a warning and throw a RuntimeException. If this item is set to `true`, the system will catch deserialization errors, skip the malformed record, and continue processing remaining rows instead of failing the query. This will make `information_schema.task_runs` queries tolerant of bad entries in the `_statistics_.task_run_history` table. Note that enabling it will silently drop corrupted history records (potential data loss) instead of surfacing an explicit error.
 - Introduced in: v3.3.3, v3.4.0, v3.5.0
 
+### `image_download_speed_limit_mb_per_second`
+
+- Default: 300
+- Type: Int
+- Unit: MB/s
+- Is mutable: Yes
+- Description: The maximum speed at which an FE downloads a metadata image file from another FE. An image is downloaded after each checkpoint: the leader FE downloads the new image from the FE that created it, and the other FEs then download it from the leader FE. The image file is written to the same disk as the BDB JE metadata log, so writing it at the full speed of the disk can delay metadata log writes. The limit does not apply to the image that an FE downloads from its helper node at startup, for example when a new FE joins the cluster. A value less than or equal to `0` means no limit. A change takes effect from the next download.
+- Introduced in: v26.4
+
+### `image_download_sync_interval_mb`
+
+- Default: 100
+- Type: Int
+- Unit: MB
+- Is mutable: Yes
+- Description: While an FE downloads a metadata image file from another FE, it syncs the file to disk each time this amount of data has been written, instead of only once when the download is complete. Syncing a whole image of several GB at once keeps the metadata disk busy for as long as writing the image takes, and metadata log writes on the same disk wait behind it. A value less than or equal to `0` means the file is synced only once, when the download is complete. A change takes effect from the next download.
+- Introduced in: v26.4
+
 ### `leader_activation_drain_timeout_sec`
 
 - Default: 180
