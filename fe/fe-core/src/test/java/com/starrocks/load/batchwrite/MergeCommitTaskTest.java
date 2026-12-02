@@ -24,12 +24,10 @@ import com.starrocks.load.loadv2.LoadJob;
 import com.starrocks.load.streamload.StreamLoadHttpHeader;
 import com.starrocks.load.streamload.StreamLoadInfo;
 import com.starrocks.load.streamload.StreamLoadKvParams;
-<<<<<<< HEAD
-=======
 import com.starrocks.planner.ScanNode;
 import com.starrocks.qe.SessionVariable;
->>>>>>> 740e603 ([BugFix] Honor the timezone header in merge commit and parallel transaction stream loads (#85170))
 import com.starrocks.qe.scheduler.Coordinator;
+import com.starrocks.qe.scheduler.dag.JobSpec;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.LoadPlanner;
@@ -37,11 +35,7 @@ import com.starrocks.task.LoadEtlTask;
 import com.starrocks.thrift.TExpr;
 import com.starrocks.thrift.TExprNode;
 import com.starrocks.thrift.TLoadInfo;
-<<<<<<< HEAD
-=======
 import com.starrocks.thrift.TQueryGlobals;
-import com.starrocks.thrift.TQueryOptions;
->>>>>>> 740e603 ([BugFix] Honor the timezone header in merge commit and parallel transaction stream loads (#85170))
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TStreamLoadInfo;
 import com.starrocks.thrift.TUniqueId;
@@ -67,6 +61,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
