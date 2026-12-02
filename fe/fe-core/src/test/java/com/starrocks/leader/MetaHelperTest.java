@@ -18,13 +18,17 @@ package com.starrocks.leader;
 import com.starrocks.common.Config;
 import com.starrocks.common.InvalidMetaDirException;
 import com.starrocks.persist.ImageFormatVersion;
+import com.starrocks.utframe.MockImageSource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -139,5 +143,103 @@ public class MetaHelperTest {
                 MetaHelper.getImageFileDir("", ImageFormatVersion.v2));
         Assertions.assertEquals(Config.meta_dir + "/image/starmgr/v2",
                 MetaHelper.getImageFileDir("/starmgr", ImageFormatVersion.v2));
+    }
+
+    /**
+     * An image is synced while it is written, so that the force() at the end has less than one interval left
+     * to write. With an interval shorter than the image, the part file is synced several times before the
+     * image is complete. The image that is published is the same.
+     */
+    @Test
+    public void testDownloadImageFileSyncsWhileItWrites() throws Exception {
+        byte[] image = new byte[3 * 1024 * 1024 + 4096];
+        new Random(7).nextBytes(image);
+        String checksum = MockImageSource.checksum(image);
+        File dir = newImageDir();
+        int interval = Config.image_download_sync_interval_mb;
+        Config.image_download_sync_interval_mb = 1;
+        try (MockImageSource source = new MockImageSource(image, checksum, 147304, ImageFormatVersion.v2)) {
+            MetaHelper.downloadImageFile(source.imageUrl(), 5000, "147304", dir);
+        } finally {
+            Config.image_download_sync_interval_mb = interval;
+        }
+        Assertions.assertArrayEquals(image, Files.readAllBytes(new File(dir, "image.147304").toPath()));
+        Assertions.assertEquals(checksum, Files.readString(new File(dir, "checksum.147304").toPath()));
+        Assertions.assertFalse(new File(dir, "image.147304" + MetaHelper.PART_SUFFIX).exists());
+    }
+
+    /**
+     * image_download_speed_limit_mb_per_second is in MB per second: the 256 KB of the image take a quarter of
+     * a second at 1 MB per second.
+     */
+    @Test
+    public void testDownloadImageFileLimitsTheSpeed() throws Exception {
+        byte[] image = MockImageSource.imageBytes();
+        String checksum = MockImageSource.checksum(image);
+        File dir = newImageDir();
+        int limit = Config.image_download_speed_limit_mb_per_second;
+        Config.image_download_speed_limit_mb_per_second = 1;
+        long elapsedMs;
+        try (MockImageSource source = new MockImageSource(image, checksum, 147304, ImageFormatVersion.v2)) {
+            long startNs = System.nanoTime();
+            MetaHelper.downloadImageFile(source.imageUrl(), 5000, "147304", dir);
+            elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+        } finally {
+            Config.image_download_speed_limit_mb_per_second = limit;
+        }
+        Assertions.assertTrue(elapsedMs >= 200, "downloaded in " + elapsedMs + " ms");
+        Assertions.assertArrayEquals(image, Files.readAllBytes(new File(dir, "image.147304").toPath()));
+    }
+
+    /**
+     * An FE that downloads an image from its helper node at startup does not limit the speed: the 3 MB of the
+     * image would take three seconds at 1 MB per second.
+     */
+    @Test
+    public void testDownloadImageFileDoesNotLimitTheSpeedWhenAskedNotTo() throws Exception {
+        byte[] image = new byte[3 * 1024 * 1024];
+        new Random(7).nextBytes(image);
+        String checksum = MockImageSource.checksum(image);
+        File dir = newImageDir();
+        int limit = Config.image_download_speed_limit_mb_per_second;
+        Config.image_download_speed_limit_mb_per_second = 1;
+        long elapsedMs;
+        try (MockImageSource source = new MockImageSource(image, checksum, 147304, ImageFormatVersion.v2)) {
+            long startNs = System.nanoTime();
+            MetaHelper.downloadImageFile(source.imageUrl(), 5000, "147304", dir, false);
+            elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+        } finally {
+            Config.image_download_speed_limit_mb_per_second = limit;
+        }
+        Assertions.assertTrue(elapsedMs < 2000, "downloaded in " + elapsedMs + " ms");
+        Assertions.assertArrayEquals(image, Files.readAllBytes(new File(dir, "image.147304").toPath()));
+    }
+
+    /**
+     * 0 turns either of them off: the image is synced only once, at the end, and its speed is not limited.
+     */
+    @Test
+    public void testDownloadImageFileWithoutSyncIntervalAndSpeedLimit() throws Exception {
+        byte[] image = MockImageSource.imageBytes();
+        String checksum = MockImageSource.checksum(image);
+        File dir = newImageDir();
+        int interval = Config.image_download_sync_interval_mb;
+        int limit = Config.image_download_speed_limit_mb_per_second;
+        Config.image_download_sync_interval_mb = 0;
+        Config.image_download_speed_limit_mb_per_second = 0;
+        try (MockImageSource source = new MockImageSource(image, checksum, 147304, ImageFormatVersion.v2)) {
+            MetaHelper.downloadImageFile(source.imageUrl(), 5000, "147304", dir);
+        } finally {
+            Config.image_download_sync_interval_mb = interval;
+            Config.image_download_speed_limit_mb_per_second = limit;
+        }
+        Assertions.assertArrayEquals(image, Files.readAllBytes(new File(dir, "image.147304").toPath()));
+        Assertions.assertEquals(checksum, Files.readString(new File(dir, "checksum.147304").toPath()));
+    }
+
+    private File newImageDir() {
+        File dir = new File(testDir, "image/v2");
+        Assertions.assertTrue(dir.mkdirs());
+        return dir;
     }
 }

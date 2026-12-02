@@ -818,6 +818,27 @@ public class Config extends ConfigBase {
     public static boolean checkpoint_only_on_leader = false;
 
     /**
+     * While an FE downloads a metadata image from another FE, it syncs the image file to disk each time this
+     * many MB have been written, instead of only once when the download is complete. A single sync of a whole
+     * image keeps the meta disk busy for as long as writing the image takes, and the BDB journal writes on the
+     * same disk wait behind it.
+     * 0 or a negative value: sync only once, when the download is complete.
+     * A change takes effect from the next download.
+     */
+    @ConfField(mutable = true)
+    public static int image_download_sync_interval_mb = 100;
+
+    /**
+     * The maximum speed, in MB per second, at which an FE downloads a metadata image from another FE.
+     * It does not apply to the image that an FE downloads from its helper node at startup, for example when a
+     * new FE joins the cluster.
+     * 0 or a negative value: no limit.
+     * A change takes effect from the next download.
+     */
+    @ConfField(mutable = true)
+    public static int image_download_speed_limit_mb_per_second = 300;
+
+    /**
      * the max txn number which bdbje can roll back when trying to rejoin the group
      */
     @ConfField
