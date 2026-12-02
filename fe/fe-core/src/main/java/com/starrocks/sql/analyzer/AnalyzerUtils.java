@@ -1215,10 +1215,10 @@ public class AnalyzerUtils {
      * <p>A CTE is in scope only after its own definition: in {@code WITH t0 AS (SELECT * FROM t0)} the inner
      * {@code t0} is the table. In a WITH RECURSIVE clause a CTE defined by a union is in scope after its anchor, the
      * first operand, and before its recursive members, the other operands, as
-     * {@code QueryAnalyzer#tryProcessRecursiveCte} has it: a self-reference there is the CTE, not a table. That
-     * analysis takes the operands alone: the union's own with clause is not in scope for them. When it finds no
-     * self-reference, the analyzer analyzes the whole definition again as a CTE that is not recursive, with the
-     * union's own with clause.
+     * {@code QueryAnalyzer#tryProcessRecursiveCte} has it: a self-reference there is the CTE, not a table. The
+     * union's own with clause is in scope for all the operands, and comes before the recursive CTE's name, so a
+     * same-named CTE defined there shadows it. When it finds no self-reference, the analyzer analyzes the whole
+     * definition again as a CTE that is not recursive, under the same scoping.
      *
      * <p>For the walks that run before analysis, which must agree with the analyzer on what is a table. The
      * parser does not mark a CTE recursive, so {@code AstTraverser#visitCTE} does not leave the recursive members

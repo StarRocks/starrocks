@@ -424,6 +424,27 @@ public class StatementPlannerExternalTablesLockTest extends ConnectorPlanTestBas
     }
 
     /**
+     * The union that defines a recursive CTE can have a with clause of its own, in scope for all the operands: the
+     * tbl0 the operands read is the union's tbl0 CTE. With a JDBC current database, taking it for a table would send
+     * a lookup through the connector for a table the statement does not read, every table it reads being internal.
+     */
+    @Test
+    public void testRecursiveCteUnionWithClauseIsNotLookedUpInTheCurrentCatalog() throws Exception {
+        assertInJdbcDatabase(() -> {
+            AtomicInteger getTableCalls = new AtomicInteger();
+            registerBlockingJdbcMetadata(new CountDownLatch(1), new CountDownLatch(0), getTableCalls);
+            String sql = "with recursive r as (with tbl0 as (select v1 from default_catalog.test.t0) "
+                    + "select v1 from tbl0 union all select v1 + 1 from r where v1 < 3) select * from r";
+            StatementBase stmt = UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(sql, connectContext);
+            try (PlannerMetaLocker locker = new PlannerMetaLocker(connectContext, stmt)) {
+                Assertions.assertFalse(locker.isEmpty(), "t0 has to be in the lock set");
+                StatementPlanner.analyzeStatement(stmt, connectContext, locker);
+            }
+            Assertions.assertEquals(0, getTableCalls.get(), "the union's CTE was looked up as a JDBC table");
+        });
+    }
+
+    /**
      * The pre-pass also walks analyzed statements, such as the INSERT a CTAS carries. There a reference to a recursive
      * CTE shares the definition's query, so walking into it goes round a cycle. A recursive member with a WITH
      * RECURSIVE of its own has the walk treat such a reference as a recursive CTE definition.
@@ -437,10 +458,9 @@ public class StatementPlannerExternalTablesLockTest extends ConnectorPlanTestBas
     }
 
     /**
-     * A recursive CTE's definition is analyzed operand by operand, without the union's own with clause; finding no
-     * self-reference, the analyzer analyzes the whole definition again, with that with clause. Here the union's
-     * tbl0 CTE reads the JDBC table tbl0, which the operands also read, the union's CTE not being in scope for them.
-     * The pre-pass has to walk the union's with clause too, or the analyzer fetches that tbl0 holding t0's lock.
+     * The union that defines a recursive CTE can have a with clause of its own. Here the union's tbl0 CTE reads the
+     * JDBC table tbl0, the CTE not being in scope in its own definition. The pre-pass has to walk the union's with
+     * clause too, or the analyzer fetches that tbl0 holding t0's lock.
      */
     @Test
     public void testRecursiveCteUnionWithClauseFromExternalTableNotUnderLock() throws Exception {

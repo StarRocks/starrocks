@@ -195,16 +195,19 @@ public class CopyUnsafeTablesCollectorTest extends ConnectorPlanTestBase {
     }
 
     /**
-     * A recursive CTE's definition is analyzed operand by operand, without the union's own with clause; finding no
-     * self-reference, the analyzer analyzes the whole definition again, with that with clause. Here the operands read
-     * the table t0, the union's t0 CTE not being in scope for them, and that CTE reads t1: both are read, so both are
-     * locked.
+     * The union that defines a recursive CTE can have a with clause of its own, which the analyzer has in scope for
+     * all the operands. An operand's t0 is then the union's t0 CTE, not the table t0, and only the t1 that CTE reads
+     * is locked: whether the CTE turns out recursive or not, and with the recursive CTE's own name still in scope for
+     * its recursive member and the outer query.
      */
     @Test
-    public void testARecursiveCteUnionWithClauseIsLocked() throws Exception {
-        Assertions.assertEquals(Set.of(tableId("test", "t0"), tableId("test", "t1")),
+    public void testARecursiveCteUnionWithClauseIsInScopeForItsOperands() throws Exception {
+        Assertions.assertEquals(Set.of(tableId("test", "t1")),
                 lockedTableIds("with recursive r as (with t0 as (select v4 as v1 from test.t1) "
                         + "select v1 from t0 union all select v1 from t0) select * from r"));
+        Assertions.assertEquals(Set.of(tableId("test", "t1")),
+                lockedTableIds("with recursive r as (with t0 as (select v4 as v1 from test.t1) "
+                        + "select v1 from t0 union all select v1 + 1 from r where v1 < 3) select * from r"));
     }
 
     /**
