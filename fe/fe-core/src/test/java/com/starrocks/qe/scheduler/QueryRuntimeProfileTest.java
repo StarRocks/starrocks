@@ -418,6 +418,24 @@ public class QueryRuntimeProfileTest {
         Assertions.assertEquals(3000,
                 queryProfile.getCounter(ProfileKeyDictionary.QUERY_PEAK_MEMORY_USAGE_PER_NODE).getValue());
         Assertions.assertEquals(3500, queryProfile.getCounter(ProfileKeyDictionary.QUERY_SUM_MEMORY_USAGE).getValue());
+        Assertions.assertEquals(300, queryProfile.getCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME).getValue());
+
+        RuntimeProfile repeated = profile.buildQueryProfile(true);
+        Assertions.assertEquals(35, repeated.getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME).getValue());
+        Assertions.assertEquals(350, repeated.getCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES).getValue());
+        Assertions.assertEquals(3500, repeated.getCounter(ProfileKeyDictionary.QUERY_SUM_MEMORY_USAGE).getValue());
+        Assertions.assertEquals(3000, repeated.getCounter(ProfileKeyDictionary.QUERY_PEAK_MEMORY_USAGE_PER_NODE).getValue());
+        Assertions.assertEquals(300, repeated.getCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME).getValue());
+
+        RuntimeProfile continuing = fragment1.getChildList().get(0).first;
+        withQueryCounters(continuing, 40, 400, 4000);
+        RuntimeProfile updated = profile.buildQueryProfile(true);
+        Assertions.assertEquals(45, updated.getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME).getValue());
+        Assertions.assertEquals(450, updated.getCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES).getValue());
+        Assertions.assertEquals(4500, updated.getCounter(ProfileKeyDictionary.QUERY_SUM_MEMORY_USAGE).getValue());
+        Assertions.assertEquals(400, updated.getCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME).getValue());
+        Assertions.assertNotNull(continuing.getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME));
+        Assertions.assertNull(updated.getChild("Fragment 1").getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME));
     }
 
     @Test
@@ -455,6 +473,7 @@ public class QueryRuntimeProfileTest {
         instance.addCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME, TUnit.TIME_NS, null).setValue(cpuTime);
         instance.addCounter(ProfileKeyDictionary.QUERY_SPILL_BYTES, TUnit.BYTES, null).setValue(spillBytes);
         instance.addCounter("QueryPeakMemoryUsage", TUnit.BYTES, null).setValue(peakMemory);
+        instance.addCounter(ProfileKeyDictionary.QUERY_EXECUTION_WALL_TIME, TUnit.TIME_NS, null).setValue(cpuTime * 10);
         return instance;
     }
 
