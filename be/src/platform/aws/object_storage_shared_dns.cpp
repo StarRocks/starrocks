@@ -19,6 +19,7 @@
 #include <aws/core/http/URI.h>
 #include <aws/core/monitoring/HttpClientMetrics.h>
 
+#include <algorithm>
 #include <utility>
 
 #include "common/config_object_storage_fwd.h"
@@ -121,13 +122,14 @@ void ObjectStorageSharedDns::install(MetricRegistry* registry) {
     registry->register_metric("object_storage_new_socket_total", &_new_sockets);
 }
 
-std::unique_ptr<ObjectStorageSharedDns::FirstLookup> ObjectStorageSharedDns::before_send(const std::string& host) {
+std::unique_ptr<ObjectStorageSharedDns::FirstLookup> ObjectStorageSharedDns::before_send(
+        const std::string& host, std::chrono::milliseconds max_wait, const std::function<bool()>& cancelled) {
     std::unique_lock lock(_hosts_mutex);
     HostState& state = _hosts[host];
     if (state.looked_up) {
         return nullptr;
     }
-    const auto deadline = std::chrono::steady_clock::now() + kFirstLookupMaxWait;
+    const auto deadline = std::chrono::steady_clock::now() + max_wait;
     bool waited = false;
     while (!state.looked_up) {
         if (!state.leading) {
@@ -142,11 +144,25 @@ std::unique_ptr<ObjectStorageSharedDns::FirstLookup> ObjectStorageSharedDns::bef
             waited = true;
             ++state.waiters;
         }
-        if (_hosts_cv.wait_until(lock, deadline) == std::cv_status::timeout && !state.looked_up) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
             LOG(WARNING) << "object storage DNS: gave up waiting for the first lookup of " << host << " after "
-                         << kFirstLookupMaxWait.count() << " ms";
+                         << max_wait.count() << " ms";
             break;
         }
+        _hosts_cv.wait_until(lock, std::min(deadline, now + kWaitSlice));
+        if (cancelled != nullptr && !state.looked_up) {
+            // Checked without the lock: it reads the client and the request, not the host states.
+            lock.unlock();
+            const bool stop = cancelled();
+            lock.lock();
+            if (stop) {
+                break;
+            }
+        }
+    }
+    if (waited && !state.looked_up) {
+        --state.waiters;
     }
     return nullptr;
 }
@@ -186,6 +202,13 @@ void ObjectStorageSharedDns::FirstLookup::on_send_end(bool succeeded) {
     }
 }
 
+SharedDnsCurlHttpClient::SharedDnsCurlHttpClient(const Aws::Client::ClientConfiguration& client_config)
+        : Aws::Http::CurlHttpClient(client_config),
+          _first_lookup_max_wait(std::clamp(std::chrono::milliseconds(ObjectStorageSharedDns::kFirstLookupAttempts *
+                                                                      client_config.connectTimeoutMs),
+                                            ObjectStorageSharedDns::kWaitSlice,
+                                            ObjectStorageSharedDns::kFirstLookupMaxWait)) {}
+
 std::shared_ptr<Aws::Http::HttpResponse> SharedDnsCurlHttpClient::MakeRequest(
         const std::shared_ptr<Aws::Http::HttpRequest>& request,
         Aws::Utils::RateLimits::RateLimiterInterface* readLimiter,
@@ -193,7 +216,9 @@ std::shared_ptr<Aws::Http::HttpResponse> SharedDnsCurlHttpClient::MakeRequest(
     auto* dns = ObjectStorageSharedDns::instance();
     std::unique_ptr<ObjectStorageSharedDns::FirstLookup> first_lookup;
     if (config::enable_object_storage_shared_dns_cache && dns->share() != nullptr) {
-        first_lookup = dns->before_send(host_key(request->GetUri()));
+        first_lookup = dns->before_send(host_key(request->GetUri()), _first_lookup_max_wait, [this, &request] {
+            return !IsRequestProcessingEnabled() || !ContinueRequest(*request);
+        });
     }
     std::shared_ptr<Aws::Http::HttpResponse> response;
     {

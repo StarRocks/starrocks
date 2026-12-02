@@ -262,6 +262,43 @@ TEST_F(ObjectStorageSharedDnsTest, a_send_on_an_open_connection_ends_the_first_l
     EXPECT_EQ(nullptr, dns->before_send(host));
 }
 
+TEST_F(ObjectStorageSharedDnsTest, a_waiter_stops_at_its_max_wait) {
+    auto* dns = ObjectStorageSharedDns::instance();
+    const std::string host = "max-wait.test:1";
+    std::unique_ptr<ObjectStorageSharedDns::FirstLookup> leader = dns->before_send(host);
+    ASSERT_NE(nullptr, leader);
+
+    // The leader's lookup hangs: the waiter goes on by itself after its max wait, without leading.
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(nullptr, dns->before_send(host, std::chrono::milliseconds(300)));
+    const auto waited_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    EXPECT_GE(waited_ms, 300);
+    EXPECT_LT(waited_ms, 5000);
+    leader->on_socket();
+}
+
+TEST_F(ObjectStorageSharedDnsTest, a_cancelled_waiter_stops_waiting) {
+    auto* dns = ObjectStorageSharedDns::instance();
+    const std::string host = "cancelled.test:1";
+    std::unique_ptr<ObjectStorageSharedDns::FirstLookup> leader = dns->before_send(host);
+    ASSERT_NE(nullptr, leader);
+
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> waiter_done{false};
+    std::thread waiter([&] {
+        EXPECT_EQ(nullptr, dns->before_send(host, std::chrono::milliseconds(60000), [&] { return cancelled.load(); }));
+        waiter_done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_FALSE(waiter_done.load());
+    // The request is cancelled, or its client shuts down, while the leader's lookup still hangs.
+    cancelled = true;
+    waiter.join();
+    EXPECT_TRUE(waiter_done.load());
+    leader->on_socket();
+}
+
 TEST_F(ObjectStorageSharedDnsTest, plain_clients_share_the_cache) {
     FastRetryHttpClientFactory factory;
     EXPECT_NE(nullptr, dynamic_cast<SharedDnsCurlHttpClient*>(factory.CreateHttpClient(client_config()).get()));

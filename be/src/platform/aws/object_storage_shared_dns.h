@@ -21,6 +21,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -40,18 +41,23 @@ namespace starrocks {
 // With enable_object_storage_shared_dns_cache, the handles share one libcurl DNS cache (CURLOPT_SHARE with
 // CURL_LOCK_DATA_DNS): a host and port is looked up once, and the answer serves every handle until it is
 // kDnsCacheTimeoutSec old. libcurl does not merge lookups that miss the cache at the same time, so until a host and
-// port has been looked up once in the process, one request looks it up and the other requests to it wait, at most
-// kFirstLookupMaxWait, until the answer is in the cache. When that lookup fails, for example because it ran out of
+// port has been looked up once in the process, one request looks it up and the other requests to it wait until the
+// answer is in the cache, at most for kFirstLookupAttempts times the connect timeout of their client and never longer
+// than kFirstLookupMaxWait; a request that is cancelled, or whose client shuts down, stops waiting at once. When that lookup fails, for example because it ran out of
 // the connect timeout, one of the waiting requests looks the host up next, so that the waiting requests do not all
 // look it up at once. The lookup itself is unchanged: A and AAAA queries as before, so IPv4 and IPv6 both work.
 class ObjectStorageSharedDns {
 public:
     // How long an answer stays in the shared cache, as libcurl's default for a handle's own cache.
     static constexpr long kDnsCacheTimeoutSec = 60;
-    // Longest wait of a request for the first lookup of its host by another request. Longer than glibc's 5 seconds
-    // before it sends a lost query again, so that the waiters do not start their own lookups just before the
-    // answer comes.
+    // A request waits for the first lookup of its host by other requests at most for this many connect timeouts of
+    // its client: libcurl counts the lookup in the connect timeout, so each lookup that fails gives up within one,
+    // and the next waiting request looks the host up.
+    static constexpr int64_t kFirstLookupAttempts = 3;
+    // Upper bound of that wait, whatever the connect timeout.
     static constexpr std::chrono::milliseconds kFirstLookupMaxWait{10000};
+    // How often a waiting request checks whether it was cancelled.
+    static constexpr std::chrono::milliseconds kWaitSlice{50};
     // A send whose name lookup took this long counts as a slow lookup.
     static constexpr int64_t kSlowLookupMs = 1000;
 
@@ -89,8 +95,11 @@ public:
     };
 
     // Before a send to host ("host:port"). Returns the first lookup that this request leads, or nullptr when the
-    // host has been looked up already, after waiting for another request that leads its first lookup.
-    std::unique_ptr<FirstLookup> before_send(const std::string& host);
+    // host has been looked up already, after waiting for another request that leads its first lookup. The wait ends
+    // after max_wait, or as soon as cancelled() returns true.
+    std::unique_ptr<FirstLookup> before_send(const std::string& host,
+                                             std::chrono::milliseconds max_wait = kFirstLookupMaxWait,
+                                             const std::function<bool()>& cancelled = nullptr);
 
     void on_lookup() { _lookups.increment(1); }
     void on_new_socket() { _new_sockets.increment(1); }
@@ -128,8 +137,7 @@ private:
 // true.
 class SharedDnsCurlHttpClient : public Aws::Http::CurlHttpClient {
 public:
-    explicit SharedDnsCurlHttpClient(const Aws::Client::ClientConfiguration& client_config)
-            : Aws::Http::CurlHttpClient(client_config) {}
+    explicit SharedDnsCurlHttpClient(const Aws::Client::ClientConfiguration& client_config);
 
     std::shared_ptr<Aws::Http::HttpResponse> MakeRequest(
             const std::shared_ptr<Aws::Http::HttpRequest>& request,
@@ -139,6 +147,10 @@ public:
 protected:
     // Subclasses that override it call it first.
     void OverrideOptionsOnConnectionHandle(CURL* handle) const override;
+
+private:
+    // Longest wait for the first lookup of a host by another request.
+    const std::chrono::milliseconds _first_lookup_max_wait;
 };
 
 } // namespace starrocks
