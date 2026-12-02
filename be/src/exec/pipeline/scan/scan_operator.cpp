@@ -395,7 +395,15 @@ bool ScanOperator::is_finished() const {
     }
 
     // Any io task is running or needs to run.
-    if (_num_running_io_tasks > 0 || _morsel_queue->has_more() || !_morsel_queue->empty()) {
+    if (_num_running_io_tasks > 0) {
+        return false;
+    }
+
+    // Once the pushed down limit has been reached, neither the remaining morsels nor the scan ranges
+    // that FE may still deliver are useful. FE stops delivering incremental scan ranges once it is
+    // informed of reach_limit, so waiting for a terminal has_more=false sentinel here would block
+    // this operator until the query times out.
+    if (!_morsel_queue->reach_limit() && (_morsel_queue->has_more() || !_morsel_queue->empty())) {
         return false;
     }
 
