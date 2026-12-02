@@ -35,6 +35,7 @@ set(EXPR_TEST_FILES
     function_context_core_test.cpp
     expr_test.cpp
     expr_factory_core_test.cpp
+    column_access_path_resolver_test.cpp
     expr_context_core_test.cpp
     binary_function_test.cpp
     binary_functions_test.cpp
