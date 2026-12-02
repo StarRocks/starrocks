@@ -521,34 +521,8 @@ public class HiveMetaClient {
             return fetchedStats;
         }
 
-<<<<<<< HEAD
-        RecyclableClient client = null;
-        try {
-            client = getClient();
-            for (List<String> parts : partNamesList) {
-                partitionStats.putAll(client.hiveClient.getPartitionColumnStatistics(dbName, tableName, parts, columnNames));
-            }
-            LOG.info("Succeed to getPartitionColumnStatistics on [{}.{}] with {} times retry, slice size is {}," +
-                            " partName size is {}", dbName, tableName, retryNum, subListSize, partNames.size());
-            return partitionStats;
-        } catch (TTransportException te) {
-            if (subListNum > 1) {
-                return getPartitionColumnStatsWithRetry(dbName, tableName, partNames, columnNames, retryNum + 1);
-            } else {
-                throw new StarRocksConnectorException("Failed to getPartitionColumnStatistics on [%s.%s] with slice size is %d",
-                        dbName, tableName, subListNum);
-            }
-        } catch (Exception e) {
-            throw new StarRocksConnectorException("Failed to getPartitionColumnStatistics on [%s.%s], msg: %s",
-                    dbName, tableName, e.getMessage());
-        } finally {
-            if (client != null) {
-                client.close();
-            }
-=======
         public Set<String> getUnfetchedPartitions() {
             return unfetchedPartitions;
->>>>>>> 3d74ea1 ([BugFix] Fetch Hive partition column stats in batches and keep cached stats on failure (#85287))
         }
     }
 

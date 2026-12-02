@@ -14,11 +14,7 @@
 
 package com.starrocks.connector.hive;
 
-<<<<<<< HEAD
-=======
 import com.starrocks.common.Config;
-import com.starrocks.common.util.LogUtil;
->>>>>>> 3d74ea1 ([BugFix] Fetch Hive partition column stats in batches and keep cached stats on failure (#85287))
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import mockit.Expectations;
 import mockit.Mock;
