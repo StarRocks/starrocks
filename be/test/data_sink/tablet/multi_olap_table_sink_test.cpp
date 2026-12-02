@@ -218,6 +218,7 @@ protected:
                           std::unordered_map<int64_t, std::set<int64_t>>& /*index_id_partition_id*/,
                           Chunk* chunk) override {
             chunks.push_back(chunk);
+            chunk_rows.push_back(chunk->num_rows());
             for (uint16_t row : validate_select_idx) {
                 rows.push_back(chunk->debug_row(row));
                 row_partition_ids.push_back(partitions[row]->id);
@@ -226,8 +227,10 @@ protected:
             return Status::OK();
         }
 
-        // The chunks the sink sent, the rows of them it sent and the partition of each row.
+        // The chunks the sink sent, their sizes (a copy is gone once the send returns), the rows of them it sent and
+        // the partition of each row.
         std::vector<Chunk*> chunks;
+        std::vector<size_t> chunk_rows;
         std::vector<std::string> rows;
         std::vector<int64_t> row_partition_ids;
         std::set<int64_t> partition_ids;
@@ -573,16 +576,22 @@ protected:
 // A row of a partition the table lacks makes the source sink request the partition and return EAgain, and
 // OlapTableSinkOperator sends the same chunk again once the partition exists. The temp partition must get exactly the
 // rows the source sink sent to its source partition, on that second send too, though the first one already validated
-// the chunk in place. Which rows the source sink sends then is up to OlapTableSink.
+// the chunk in place. Which rows the source sink sends then is up to OlapTableSink; the long string fails it on both
+// sends, so the temp-partition sink gets a copy of fewer rows than the chunk holds.
 TEST_F(MultiOlapTableSinkDoubleWriteResendTest, resend_double_writes_the_rows_the_first_sink_sent) {
+    bool old_enable_check_string_lengths = config::enable_check_string_lengths;
+    config::enable_check_string_lengths = true;
+    DeferOp defer([&]() { config::enable_check_string_lengths = old_enable_check_string_lengths; });
+
     ASSERT_NO_FATAL_FAILURE(_create_sink(false));
     //   row 0: (1, 10, "a", 1)
     //   row 1: (NULL, 20, "b", 1)  a NULL key
     //   row 2: (3, NULL, "c", 1)   a NULL in NOT NULL v
     //   row 3: (4, 40, "d", 200)   p = 200: no partition yet
     //   row 4: (5, 50, NULL, 1)
-    ChunkPtr chunk = _build_chunk({1, std::nullopt, 3, 4, 5}, {10, 20, std::nullopt, 40, 50},
-                                  {"a", "b", "c", "d", std::nullopt}, {1, 1, 1, 200, 1});
+    //   row 5: (6, 60, "long", 1)  a string too long for VARCHAR(3)
+    ChunkPtr chunk = _build_chunk({1, std::nullopt, 3, 4, 5, 6}, {10, 20, std::nullopt, 40, 50, 60},
+                                  {"a", "b", "c", "d", std::nullopt, "long"}, {1, 1, 1, 200, 1, 1});
     ASSERT_TRUE(_sink->send_chunk_nonblocking(_state.get(), chunk.get()).is_eagain());
     EXPECT_TRUE(_senders[0]->chunks.empty());
     EXPECT_TRUE(_senders[1]->chunks.empty());
@@ -612,6 +621,9 @@ TEST_F(MultiOlapTableSinkDoubleWriteResendTest, resend_double_writes_the_rows_th
     ASSERT_FALSE(source_partition_rows.empty());
     EXPECT_EQ(source_partition_rows, _senders[1]->rows);
     EXPECT_EQ(std::set<int64_t>{kTempPartitionId}, _senders[1]->partition_ids);
+    // The temp-partition sink was given only the rows the source sink sent, never the long string.
+    EXPECT_LT(_senders[0]->rows.size(), chunk->num_rows());
+    EXPECT_EQ(std::vector<size_t>{_senders[0]->rows.size()}, _senders[1]->chunk_rows);
 }
 
 } // namespace starrocks
