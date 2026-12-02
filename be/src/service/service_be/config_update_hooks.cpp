@@ -548,7 +548,7 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
          {"remote_read_io_threads", "remote_read_adaptive_limit", "remote_read_adaptive_min_inflight",
           "remote_read_weight_decay_ios", "remote_read_weight_decay_min", "remote_read_query_weight",
           "remote_read_load_weight", "remote_read_compaction_weight", "remote_read_background_weight",
-          "remote_read_prefetch_weight"}) {
+          "remote_read_prefetch_weight", "remote_read_max_queued"}) {
         registry->register_callback(name, []() -> Status { return apply_remote_io_scheduler_config_update(); });
     }
     registry->register_callback("io_coalesce_lake_read_enable", [=]() -> Status {

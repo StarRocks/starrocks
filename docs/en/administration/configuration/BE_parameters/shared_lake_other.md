@@ -585,6 +585,15 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Description: The share of the object store reads of loads, including publish, primary key indexes, delete files, and the spill of a load, relative to `remote_read_query_weight`, `remote_read_compaction_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
+### remote_read_max_queued
+
+- Default: 65536
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of requests that wait in the remote I/O scheduler of a CN. When this many requests are queued, a new read-ahead request is refused, and the block is read when the reader reaches it. A read that a query or task waits for is never refused. Lowering the value cancels no queued request: new read-ahead is refused until fewer requests are queued. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
+- Introduced in: -
+
 ### remote_read_prefetch_weight
 
 - Default: 5
