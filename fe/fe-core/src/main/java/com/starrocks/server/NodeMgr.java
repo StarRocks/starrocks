@@ -726,12 +726,7 @@ public class NodeMgr {
             LOG.info("start to download image.{} version:{}, from {}", remoteImageJournalId,
                     remoteStorageInfo.getImageFormatVersion(), url);
             MetaHelper.downloadImageFile(url, HTTP_TIMEOUT_SECOND * 1000,
-<<<<<<< HEAD
-                    Long.toString(remoteImageJournalId), new File(imageFileDir));
-=======
-                    Long.toString(remoteImageJournalId), new File(imageFileDir),
-                    remoteStorageInfo.getImageFormatVersion(), null, false);
->>>>>>> 9b9a9c2 ([BugFix] Sync a downloaded FE image piece by piece and make its speed limit work (#85117))
+                    Long.toString(remoteImageJournalId), new File(imageFileDir), false);
         } else {
             LOG.info("skip download image for {}, current version {} >= version {} from {}",
                     imageFileDir, localImageJournalId, remoteImageJournalId, helperNode);

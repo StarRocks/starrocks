@@ -1493,8 +1493,6 @@ This topic introduces the following types of FE configurations:
 - Description: When StarRocks deserializes TaskRun history rows for `information_schema.task_runs`, a corrupted or invalid JSON row will normally cause deserialization to log a warning and throw a RuntimeException. If this item is set to `true`, the system will catch deserialization errors, skip the malformed record, and continue processing remaining rows instead of failing the query. This will make `information_schema.task_runs` queries tolerant of bad entries in the `_statistics_.task_run_history` table. Note that enabling it will silently drop corrupted history records (potential data loss) instead of surfacing an explicit error.
 - Introduced in: v3.3.3, v3.4.0, v3.5.0
 
-<<<<<<< HEAD
-=======
 ### `image_download_speed_limit_mb_per_second`
 
 - Default: 300
@@ -1513,25 +1511,6 @@ This topic introduces the following types of FE configurations:
 - Description: While an FE downloads a metadata image file from another FE, it syncs the file to disk each time this amount of data has been written, instead of only once when the download is complete. Syncing a whole image of several GB at once keeps the metadata disk busy for as long as writing the image takes, and metadata log writes on the same disk wait behind it. A value less than or equal to `0` means the file is synced only once, when the download is complete. A change takes effect from the next download.
 - Introduced in: v26.4
 
-### `leader_activation_drain_timeout_sec`
-
-- Default: 180
-- Type: Int
-- Unit: Seconds
-- Is mutable: Yes
-- Description: Timeout for a follower activating as leader to wait for its metadata replay thread to drain and stop before the node starts writing the journal. If the replay thread does not stop within this time (for example, a replay applier pinned on a lock it cannot acquire), the FE process is terminated for a clean restart, because activating as leader while the replayer is still applying journal entries would double-apply and corrupt metadata. Catching up to the latest metadata happens separately during journal replay and is not bounded by this timeout.
-- Introduced in: v4.2.0
-
-### `leader_demotion_drain_timeout_sec`
-
-- Default: 180
-- Type: Int
-- Unit: Seconds
-- Is mutable: Yes
-- Description: Timeout used during leader demotion to seal and stop the journal writer and to wait for in-flight leader WAL applies to drain. If the journal writer cannot be sealed within this time, the demotion stage fails and the FE process is terminated for a clean restart, rather than let a stale leader's write slip past the WAL-apply fence. Increase this if sealing the journal writer or draining in-flight applies routinely needs more than the default during demotion.
-- Introduced in: v4.2.0
-
->>>>>>> 9b9a9c2 ([BugFix] Sync a downloaded FE image piece by piece and make its speed limit work (#85117))
 ### `lock_checker_interval_second`
 
 - Default: 30

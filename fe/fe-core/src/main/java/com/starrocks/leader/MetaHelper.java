@@ -95,17 +95,16 @@ public class MetaHelper {
 
     public static void downloadImageFile(String urlStr, int timeout, String journalId, File destDir)
             throws IOException {
-        downloadImageFile(urlStr, timeout, journalId, destDir, imageFormatVersion, onConnect, true);
+        downloadImageFile(urlStr, timeout, journalId, destDir, true);
     }
 
     /**
-     * Same as {@link #downloadImageFile(String, int, String, File, ImageFormatVersion, Consumer)}, with the
-     * choice of not limiting the speed to {@code image_download_speed_limit_mb_per_second}. An FE that
-     * downloads an image from its helper node at startup does not limit it.
+     * Same as {@link #downloadImageFile(String, int, String, File)}, with the choice of not limiting the
+     * speed to {@code image_download_speed_limit_mb_per_second}. An FE that downloads an image from its
+     * helper node at startup does not limit it.
      */
     public static void downloadImageFile(String urlStr, int timeout, String journalId, File destDir,
-                                         ImageFormatVersion imageFormatVersion,
-                                         Consumer<HttpURLConnection> onConnect, boolean limitSpeed)
+                                         boolean limitSpeed)
             throws IOException {
         HttpURLConnection conn = null;
         String checksum = null;
@@ -127,19 +126,14 @@ public class MetaHelper {
 
             BufferedInputStream bin = new BufferedInputStream(conn.getInputStream());
 
-<<<<<<< HEAD
-            // Do not limit speed in client side.
-            long bytes = IOUtils.copyBytes(bin, out, BUFFER_BYTES, CHECKPOINT_LIMIT_BYTES, false);
-=======
             // The image is synced to disk piece by piece while it is written. Otherwise all of it stays in the
             // page cache until the force() below, which then writes it in one go and keeps the meta disk, which
             // the BDB journal shares, busy for as long as that takes.
             long syncIntervalBytes = Config.image_download_sync_interval_mb * 1024L * 1024L;
             FileChannel channel = out.getChannel();
-            long bytes = IOUtils.copyBytes(bin, new CheckedOutputStream(out, crc), BUFFER_BYTES,
+            long bytes = IOUtils.copyBytes(bin, out, BUFFER_BYTES,
                     limitSpeed ? downloadSpeedLimit() : NO_SPEED_LIMIT, false,
                     syncIntervalBytes, () -> channel.force(false));
->>>>>>> 9b9a9c2 ([BugFix] Sync a downloaded FE image piece by piece and make its speed limit work (#85117))
             if ((imageSize > 0) && (bytes != imageSize)) {
                 throw new IOException("Unexpected image size, expected: " + imageSize + ", actual: " + bytes);
             }
