@@ -1032,21 +1032,39 @@ public class AnalyzerUtils {
             if (relations.isEmpty()) {
                 return;
             }
-            // Mirror QueryAnalyzer.tryProcessRecursiveCte: the first set-op child is the anchor.
-            // The current CTE name is not visible there, so a same-named table must still be collected.
-            visit(relations.get(0), context);
-
-            // Only recursive members can see the current CTE name. Keep that visibility in a temporary
-            // scope so unresolved self-references are skipped without hiding anchor base tables.
-            Set<String> recursiveNames = new HashSet<>();
-            addCteName(recursiveNames, cteRelation);
-            cteNameScopes.push(recursiveNames);
+            // The set operation's own with clause (WITH w AS (...) SELECT ... UNION ALL ...) is in scope for all
+            // its children, as QueryAnalyzer has it. The children are walked here rather than through visitSetOp,
+            // so walk that clause the way visitSetOp would: its CTE bodies are read, and a child's reference to
+            // one of its names is that CTE, not a table.
+            boolean hasWithClause = setOperationRelation.hasWithClause();
+            if (hasWithClause) {
+                cteNameScopes.push(new HashSet<>());
+                recursiveCteScopes.push(setOperationRelation.isHasRecursiveCTE());
+            }
             try {
-                for (int i = 1; i < relations.size(); i++) {
-                    visit(relations.get(i), context);
+                setOperationRelation.getCteRelations().forEach(cte -> visit(cte, context));
+
+                // Mirror QueryAnalyzer.tryProcessRecursiveCte: the first set-op child is the anchor.
+                // The current CTE name is not visible there, so a same-named table must still be collected.
+                visit(relations.get(0), context);
+
+                // Only recursive members can see the current CTE name. Keep that visibility in a temporary
+                // scope so unresolved self-references are skipped without hiding anchor base tables.
+                Set<String> recursiveNames = new HashSet<>();
+                addCteName(recursiveNames, cteRelation);
+                cteNameScopes.push(recursiveNames);
+                try {
+                    for (int i = 1; i < relations.size(); i++) {
+                        visit(relations.get(i), context);
+                    }
+                } finally {
+                    cteNameScopes.pop();
                 }
             } finally {
-                cteNameScopes.pop();
+                if (hasWithClause) {
+                    recursiveCteScopes.pop();
+                    cteNameScopes.pop();
+                }
             }
         }
 
