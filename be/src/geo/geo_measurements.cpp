@@ -149,7 +149,9 @@ bool spherical_valid_impl(const WkbGeometry& geometry) {
         // A one-ring polygon is valid iff S2Loop::IsValid() accepts the ring: to_s2polygon has no
         // hole to check and the hole-relationship pass is vacuous. is_valid_ring_direct applies
         // the same predicates without building an S2Loop/S2Polygon or a shape index.
-        if (geometry.rings.size() == 1) return GeoPolygon::is_valid_ring_direct(coordinates(geometry.rings[0]));
+        if (geometry.rings.size() == 1) {
+            return GeoPolygon::is_valid_ring_direct(coordinates(geometry.rings[0]));
+        }
         GeoPolygon polygon;
         return spherical_polygon(geometry, &polygon) == GEO_PARSE_OK &&
                spherical_polygon_has_valid_hole_relationships(geometry);
