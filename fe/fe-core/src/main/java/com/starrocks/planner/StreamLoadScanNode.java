@@ -47,6 +47,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.CsvFormat;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
+import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.load.Load;
@@ -70,6 +71,7 @@ import com.starrocks.thrift.TEnvelopeType;
 import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.thrift.TFileFormatType;
 import com.starrocks.thrift.TFileScanNode;
+import com.starrocks.thrift.TKafkaScanRange;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TPlanNode;
 import com.starrocks.thrift.TPlanNodeType;
@@ -135,6 +137,9 @@ public class StreamLoadScanNode extends LoadScanNode {
     private int batchWriteIntervalMs;
     private ImmutableMap<String, String> batchWriteParameters;
     private Set<Long> batchWriteBackendIds;
+    // Routine load in the coordinated execution mode: one scan range per <node id, Kafka partitions>. Each range
+    // reads its own pipe, which the node fills from Kafka, so it gets a fresh load id and no channel id.
+    private List<Pair<Long, TKafkaScanRange>> kafkaScanRanges;
 
     private List<ComputeNode> computeNodes;
     private int nextBe = 0;
@@ -208,6 +213,11 @@ public class StreamLoadScanNode extends LoadScanNode {
         this.batchWriteIntervalMs = batchWriteIntervalMs;
         this.batchWriteParameters = loadParameters;
         this.batchWriteBackendIds = new HashSet<>(batchWriteBackendIds);
+    }
+
+    public void setKafkaScanRanges(List<Pair<Long, TKafkaScanRange>> kafkaScanRanges) {
+        setNeedAssignBE(true);
+        this.kafkaScanRanges = kafkaScanRanges;
     }
 
     public boolean nullExprInAutoIncrement() {
@@ -324,6 +334,16 @@ public class StreamLoadScanNode extends LoadScanNode {
                 }
                 computeNodes.add(computeNode);
             }
+        } else if (kafkaScanRanges != null) {
+            computeNodes = Lists.newArrayList();
+            for (Pair<Long, TKafkaScanRange> range : kafkaScanRanges) {
+                ComputeNode computeNode = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo()
+                        .getBackendOrComputeNode(range.first);
+                if (computeNode == null || !computeNode.isAvailable()) {
+                    throw new StarRocksException(String.format("Routine load node [%s] is not available", range.first));
+                }
+                computeNodes.add(computeNode);
+            }
         } else {
             computeNodes = getAvailableComputeNodes(computeResource);
             Collections.shuffle(computeNodes, random);
@@ -422,7 +442,8 @@ public class StreamLoadScanNode extends LoadScanNode {
     }
 
     private void createScanRange() throws StarRocksException {
-        for (int i = 0; i < this.numInstances; i++) {
+        int rangeNum = kafkaScanRanges != null ? kafkaScanRanges.size() : this.numInstances;
+        for (int i = 0; i < rangeNum; i++) {
             TBrokerScanRange brokerScanRange = new TBrokerScanRange();
             brokerScanRange.setParams(paramCreateContext.params);
 
@@ -468,7 +489,9 @@ public class StreamLoadScanNode extends LoadScanNode {
             rangeDesc.setCompression_type(streamLoadInfo.getPayloadCompressionType());
             brokerScanRange.addToRanges(rangeDesc);
             brokerScanRange.setBroker_addresses(Lists.newArrayList());
-            if (needAssignBE && !syncStreamLoad) {
+            if (kafkaScanRanges != null) {
+                brokerScanRange.setKafka_scan_range(kafkaScanRanges.get(i).second);
+            } else if (needAssignBE && !syncStreamLoad) {
                 brokerScanRange.setChannel_id(curChannelId++);
                 brokerScanRange.setEnable_batch_write(enableBatchWrite);
                 brokerScanRange.setBatch_write_interval_ms(batchWriteIntervalMs);
@@ -480,6 +503,7 @@ public class StreamLoadScanNode extends LoadScanNode {
             locations.setScan_range(scanRange);
 
             if (needAssignBE) {
+                // a Kafka scan range runs on the node chosen for its instance, in the order of the ranges
                 ComputeNode selectedBackend = computeNodes.get(nextBe++);
                 nextBe = nextBe % computeNodes.size();
                 TScanRangeLocation location = new TScanRangeLocation();

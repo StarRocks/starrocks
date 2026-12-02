@@ -66,6 +66,7 @@ import com.starrocks.sql.optimizer.statistics.ColumnDict;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.thrift.TBrokerFileStatus;
+import com.starrocks.thrift.TKafkaScanRange;
 import com.starrocks.thrift.TPartialUpdateMode;
 import com.starrocks.thrift.TPartitionType;
 import com.starrocks.thrift.TResultSinkType;
@@ -153,6 +154,8 @@ public class LoadPlanner {
     private int batchWriteIntervalMs;
     private ImmutableMap<String, String> batchWriteParameters;
     private Set<Long> batchWriteBackendIds;
+    // Only valid for routine load in the coordinated execution mode: <node id, the Kafka partitions it consumes>
+    private List<Pair<Long, TKafkaScanRange>> kafkaScanRanges;
 
     @VisibleForTesting
     public LoadPlanner(long loadJobId, TUniqueId loadId, long txnId, long dbId, OlapTable destTable,
@@ -283,6 +286,12 @@ public class LoadPlanner {
         this.syncStreamLoadBackendId = syncStreamLoadBackendId;
     }
 
+    // Plans a routine load round in the coordinated execution mode: one scan range per instance, each on its node
+    // and consuming its Kafka partitions into its own pipe. The planner must be built with one instance per range.
+    public void setKafkaScanRanges(List<Pair<Long, TKafkaScanRange>> kafkaScanRanges) {
+        this.kafkaScanRanges = kafkaScanRanges;
+    }
+
     public void setPartialUpdateMode(TPartialUpdateMode mode) {
         this.partialUpdateMode = mode;
     }
@@ -355,6 +364,12 @@ public class LoadPlanner {
 
         if (isMissAutoIncrementColumn.size() != 0) {
             this.missAutoIncrementColumn = isMissAutoIncrementColumn.get(0);
+        }
+        // A routine load round in the coordinated execution mode checks its merge condition against the columns it
+        // loads now, as StreamLoadPlanner does for every task of the classic mode: the condition column may have been
+        // dropped since the job was created, or left out of the columns of a partial update.
+        if (kafkaScanRanges != null) {
+            Load.checkMergeCondition(mergeConditionStr, olapDestTable, destColumns, missAutoIncrementColumn);
         }
 
         generateTupleDescriptor(destColumns, isPrimaryKey);
@@ -488,6 +503,9 @@ public class LoadPlanner {
             if (enableBatchWrite) {
                 streamScanNode.setBatchWrite(batchWriteIntervalMs, batchWriteParameters, batchWriteBackendIds);
             }
+            if (kafkaScanRanges != null) {
+                streamScanNode.setKafkaScanRanges(kafkaScanRanges);
+            }
             streamScanNode.setUseVectorizedLoad(true);
             streamScanNode.init(descTable);
             streamScanNode.finalizeStats();
@@ -528,6 +546,11 @@ public class LoadPlanner {
             OlapTable olapTable = (OlapTable) destTable;
             boolean enableAutomaticPartition;
             if (fileGroups != null && fileGroups.stream().anyMatch(BrokerFileGroup::isSpecifyPartition)) {
+                enableAutomaticPartition = false;
+            } else if (kafkaScanRanges != null && streamLoadInfo.isSpecifiedPartitions()) {
+                // A routine load round in the coordinated execution mode into the partitions its job names filters
+                // the rows outside them, as StreamLoadPlanner plans the tasks of the classic mode, instead of creating
+                // partitions for them.
                 enableAutomaticPartition = false;
             } else {
                 enableAutomaticPartition = olapTable.supportedAutomaticPartition();

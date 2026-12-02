@@ -26,6 +26,7 @@ import com.starrocks.qe.scheduler.dag.JobSpec;
 import com.starrocks.task.LoadEtlTask;
 import com.starrocks.thrift.FrontendServiceVersion;
 import com.starrocks.thrift.TCounterAggregateType;
+import com.starrocks.thrift.TKafkaScanRangeReport;
 import com.starrocks.thrift.TLoadDataCacheMetrics;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TReportExecStatusParams;
@@ -42,6 +43,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -555,6 +557,47 @@ public class QueryRuntimeProfileTest {
         TRuntimeProfileTree profileTree = profile.toThrift();
         params.setLoad_channel_profile(profileTree);
 
+        return params;
+    }
+
+    // The Kafka scan range reports of the instances of a routine load round merge into one: the offsets of their
+    // partitions, the rows and bytes they received, and whether every instance that told reached the end.
+    @Test
+    public void testMergeKafkaScanRangeReports() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        Assertions.assertNull(profile.getKafkaScanRangeReport());
+
+        applyLoadInformation(profile, kafkaScanRangeReport(Map.of(0, 9L), 10, 100, true));
+        applyLoadInformation(profile, kafkaScanRangeReport(Map.of(1, 19L, 2, 4L), 20, 200, false));
+        applyLoadInformation(profile, kafkaScanRangeReport(Map.of(3, 0L), 1, 10, null));
+        TKafkaScanRangeReport merged = profile.getKafkaScanRangeReport();
+        Assertions.assertEquals(Map.of(0, 9L, 1, 19L, 2, 4L, 3, 0L), merged.getPartition_cmt_offset());
+        Assertions.assertEquals(31, merged.getReceived_rows());
+        Assertions.assertEquals(310, merged.getReceived_bytes());
+        Assertions.assertFalse(merged.isReached_end());
+
+        QueryRuntimeProfile allReachedEnd = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        applyLoadInformation(allReachedEnd, kafkaScanRangeReport(Map.of(0, 9L), 10, 100, true));
+        applyLoadInformation(allReachedEnd, kafkaScanRangeReport(Map.of(1, 9L), 10, 100, true));
+        Assertions.assertTrue(allReachedEnd.getKafkaScanRangeReport().isReached_end());
+    }
+
+    private static void applyLoadInformation(QueryRuntimeProfile profile, TReportExecStatusParams params) {
+        profile.buildLoadInformationUpdates(null, params).forEach(Runnable::run);
+    }
+
+    private static TReportExecStatusParams kafkaScanRangeReport(Map<Integer, Long> offsets, long rows, long bytes,
+                                                                Boolean reachedEnd) {
+        TKafkaScanRangeReport report = new TKafkaScanRangeReport();
+        report.setPartition_cmt_offset(new HashMap<>(offsets));
+        report.setPartition_cmt_offset_timestamp(new HashMap<>());
+        report.setReceived_rows(rows);
+        report.setReceived_bytes(bytes);
+        if (reachedEnd != null) {
+            report.setReached_end(reachedEnd);
+        }
+        TReportExecStatusParams params = new TReportExecStatusParams(FrontendServiceVersion.V1);
+        params.setKafka_scan_range_report(report);
         return params;
     }
 }

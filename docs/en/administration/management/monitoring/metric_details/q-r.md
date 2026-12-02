@@ -201,10 +201,22 @@ products: [oss, enterprise, cloud, anywhere]
 - Unit: Count
 - Description: Number of blocks in the result buffer.
 
+## `routine_load_round_backoffs`
+
+- Unit: Count
+- Type: Counter
+- Description: Total number of failed rounds of Routine Load jobs in the `coordinated` execution mode that wait for a backoff before they retry. FE metric.
+
+## `routine_load_rounds`
+
+- Unit: Count
+- Type: Counter
+- Description: Total number of rounds (tasks) of Routine Load jobs that started, by the way they ran. Label `execution_path`: `coordinated` or `classic`. Its rate is the round frequency of the cluster. FE metric.
+
 ## `routine_load_task_count`
 
 - Unit: Count
-- Description: Number of currently running Routine Load tasks.
+- Description: Number of Routine Load tasks that are queued or running on the BE. In the `coordinated` execution mode, each instance of a round on the BE counts as one task until it finishes consuming from Kafka.
 
 ## `rowset_count_generated_and_in_use`
 
