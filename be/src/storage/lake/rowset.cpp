@@ -92,20 +92,40 @@ static const TabletSchemaPB& rowset_schema_pb(const TabletMetadataPB& tablet_met
     return schema_it->second;
 }
 
+// Whether get_seek_range() can decode a range for rowset |rowset_index| of |tablet_metadata|, written with
+// |rowset_schema|: the rowset or its tablet has a range, and the rowset is not a primary-key one with a separate sort
+// key, which get_seek_range() reads without a seek range. Only such a Rowset can need the current schema. The range
+// checks come first: they are two field reads, and settle every rowset of a tablet without ranges (every
+// hash-distributed tablet) before the sort key is looked at.
+static bool may_decode_seek_range(const TabletMetadataPB& tablet_metadata, int rowset_index,
+                                  const TabletSchema& rowset_schema) {
+    if (!tablet_metadata.has_range() && !tablet_metadata.rowsets(rowset_index).has_range()) {
+        return false;
+    }
+    return !(rowset_schema.keys_type() == KeysType::PRIMARY_KEYS && rowset_schema.has_separate_sort_key());
+}
+
 std::vector<RowsetPtr> Rowset::get_rowsets(TabletManager* tablet_mgr, const TabletMetadataPtr& tablet_metadata) {
     std::vector<RowsetPtr> rowsets;
     rowsets.reserve(tablet_metadata->rowsets_size());
     // Reuse the lookup result for each exact schema in this metadata snapshot. Key by address to keep different
     // protobufs separate even when they share a schema id.
     phmap::flat_hash_map<const TabletSchemaPB*, TabletSchemaPtr> schemas;
+    // The Rowsets that can decode a seek range share one holder, so together they look the current schema up at most
+    // once. It is created at the first such rowset and passed on to every later one; the constructor of a Rowset
+    // that cannot decode a range drops it.
+    std::shared_ptr<CurrentTabletSchemaHolder> current_tablet_schema;
     for (int i = 0, size = tablet_metadata->rowsets_size(); i < size; ++i) {
         const TabletSchemaPB* schema_pb = &rowset_schema_pb(*tablet_metadata, i);
         auto [it, inserted] = schemas.try_emplace(schema_pb);
         if (inserted) {
             it->second = GlobalTabletSchemaMap::Instance()->emplace(*schema_pb).first;
         }
-        rowsets.emplace_back(
-                std::make_shared<Rowset>(tablet_mgr, tablet_metadata, i, 0 /* compaction_segment_limit */, it->second));
+        if (current_tablet_schema == nullptr && may_decode_seek_range(*tablet_metadata, i, *it->second)) {
+            current_tablet_schema = std::make_shared<CurrentTabletSchemaHolder>(tablet_metadata);
+        }
+        rowsets.emplace_back(std::make_shared<Rowset>(tablet_mgr, tablet_metadata, i, 0 /* compaction_segment_limit */,
+                                                      it->second, current_tablet_schema));
     }
     return rowsets;
 }
@@ -121,19 +141,29 @@ Rowset::Rowset(TabletManager* tablet_mgr, int64_t tablet_id, const RowsetMetadat
           _compaction_segment_limit(0) {}
 
 Rowset::Rowset(TabletManager* tablet_mgr, TabletMetadataPtr tablet_metadata, int rowset_index,
-               size_t compaction_segment_limit, TabletSchemaPtr tablet_schema)
+               size_t compaction_segment_limit, TabletSchemaPtr tablet_schema,
+               std::shared_ptr<CurrentTabletSchemaHolder> current_tablet_schema)
         : _tablet_mgr(tablet_mgr),
           _tablet_id(tablet_metadata->id()),
           _metadata(&tablet_metadata->rowsets(rowset_index)),
           _index(rowset_index),
           _tablet_schema(std::move(tablet_schema)),
           _tablet_metadata(std::move(tablet_metadata)),
+          _current_tablet_schema(std::move(current_tablet_schema)),
           _parallel_load(config::enable_load_segment_parallel),
           _compaction_segment_limit(0) {
     if (_tablet_schema == nullptr) {
         _tablet_schema =
                 GlobalTabletSchemaMap::Instance()->emplace(rowset_schema_pb(*_tablet_metadata, rowset_index)).first;
     }
+    if (!may_decode_seek_range(*_tablet_metadata, rowset_index, *_tablet_schema)) {
+        // get_seek_range() returns before it needs the current schema.
+        _current_tablet_schema.reset();
+    } else if (_current_tablet_schema == nullptr) {
+        _current_tablet_schema = std::make_shared<CurrentTabletSchemaHolder>(_tablet_metadata);
+    }
+    DCHECK(_current_tablet_schema == nullptr ||
+           _current_tablet_schema->tablet_metadata().get() == _tablet_metadata.get());
 
     // if segments are loaded in parallel, can not perform partial compaction, since
     // loaded segments might not be in the same sequence than that in rowset metadata
@@ -178,6 +208,9 @@ Rowset::Rowset(TabletManager* tablet_mgr, TabletMetadataPtr tablet_metadata, int
         _tablet_schema =
                 GlobalTabletSchemaMap::Instance()->emplace(_tablet_metadata->historical_schemas().at(schema_id)).first;
     }
+    if (may_decode_seek_range(*_tablet_metadata, rowset_index, *_tablet_schema)) {
+        _current_tablet_schema = std::make_shared<CurrentTabletSchemaHolder>(_tablet_metadata);
+    }
 }
 
 Rowset::~Rowset() {
@@ -193,6 +226,16 @@ Rowset::~Rowset() {
         DCHECK_EQ(_metadata, &_tablet_metadata->rowsets(_index))
                 << "tablet metadata been modified during rowset been destroyed";
     }
+}
+
+const TabletSchemaCSPtr& CurrentTabletSchemaHolder::get() {
+    TEST_SYNC_POINT_CALLBACK("CurrentTabletSchemaHolder::get::enter", this);
+    // The lookup cannot fail, so call_once marking the work done cannot hide a failure.
+    std::call_once(_once, [this] {
+        TEST_SYNC_POINT_CALLBACK("CurrentTabletSchemaHolder::get::lookup", nullptr);
+        _schema = GlobalTabletSchemaMap::Instance()->emplace(_tablet_metadata->schema()).first;
+    });
+    return _schema;
 }
 
 StatusOr<std::optional<SeekRange>> Rowset::get_seek_range(const TabletSchemaCSPtr& decoding_schema) const {
@@ -214,6 +257,8 @@ StatusOr<std::optional<SeekRange>> Rowset::get_seek_range(const TabletSchemaCSPt
     if (range_pb == nullptr) {
         return std::optional<SeekRange>{};
     }
+    // The constructors give every Rowset with tablet metadata that gets here a holder (may_decode_seek_range()).
+    DCHECK(_tablet_metadata == nullptr || _current_tablet_schema != nullptr);
 
     // By default, the SeekRange seeks into THIS rowset's segments, laid out per _tablet_schema
     // (for an old rowset, an archived historical schema with fewer sort-key columns than the current
@@ -224,13 +269,17 @@ StatusOr<std::optional<SeekRange>> Rowset::get_seek_range(const TabletSchemaCSPt
     // per-rowset range at a later arity onto an old rowset. create_seek_range_from projects such a wider
     // bound onto _tablet_schema's sort key, comparing the added columns' defaults (what old rows in this
     // rowset read) -- taken from the current tablet schema -- against the dropped trailing bound values.
-    TabletSchemaCSPtr current_schema =
-            _tablet_metadata != nullptr ? GlobalTabletSchemaMap::Instance()->emplace(_tablet_metadata->schema()).first
-                                        : nullptr;
+    const auto& seek_schema = decoding_schema != nullptr ? decoding_schema : _tablet_schema;
+    // This runs once per rowset per read. An exact decode -- every rowset written with the current sort key --
+    // never reads the current schema, so it is looked up only for a wider bound, and then once for all the Rowsets
+    // of a get_rowsets() call. Without tablet metadata there is no current schema to pass, as before.
+    TabletSchemaCSPtr current_schema;
+    if (_current_tablet_schema != nullptr && TabletRangeHelper::needs_current_schema(*range_pb, *seek_schema)) {
+        current_schema = _current_tablet_schema->get();
+    }
 
     // Do not use mem_pool here. SeekRange will reference the data owned by protobuf metadata,
     // and metadata lifetime is guaranteed to outlive rowset iterators.
-    const auto& seek_schema = decoding_schema != nullptr ? decoding_schema : _tablet_schema;
     ASSIGN_OR_RETURN(auto range,
                      TabletRangeHelper::create_seek_range_from(*range_pb, seek_schema, nullptr, current_schema));
     return std::optional<SeekRange>(std::move(range));

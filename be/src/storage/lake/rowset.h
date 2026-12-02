@@ -149,10 +149,34 @@ struct PreparedTabletReadState {
     }
 };
 
+// The current schema of |tablet_metadata|, looked up in GlobalTabletSchemaMap by the first get() and kept after that.
+// Rowset::get_seek_range() needs it only to decode a range bound wider than the decoding schema's sort key. That map
+// picks its lock by schema id, so every tablet of a table shares the lock, and each lookup also compares the unique
+// ids of all columns. Rowset::get_rowsets() hands one holder to all the Rowsets it builds that can decode a seek
+// range, so a read looks the current schema up at most once, however many of its rowsets need it.
+class CurrentTabletSchemaHolder {
+public:
+    explicit CurrentTabletSchemaHolder(TabletMetadataPtr tablet_metadata)
+            : _tablet_metadata(std::move(tablet_metadata)) {}
+
+    DISALLOW_COPY_AND_MOVE(CurrentTabletSchemaHolder);
+
+    // Thread-safe: split readers decode the seek ranges of shared Rowsets concurrently.
+    const TabletSchemaCSPtr& get();
+
+    const TabletMetadataPtr& tablet_metadata() const { return _tablet_metadata; }
+
+private:
+    const TabletMetadataPtr _tablet_metadata;
+    std::once_flag _once;
+    TabletSchemaCSPtr _schema;
+};
+
 class Rowset : public BaseRowset {
 public:
     // One Rowset per rowset of |tablet_metadata|. Rowsets written with the same schema share one TabletSchema,
-    // looked up in GlobalTabletSchemaMap once per call.
+    // looked up in GlobalTabletSchemaMap once per call. The Rowsets that can decode a seek range share one
+    // CurrentTabletSchemaHolder; a tablet without ranges creates none.
     static std::vector<RowsetPtr> get_rowsets(TabletManager* tablet_mgr, const TabletMetadataPtr& tablet_metadata);
 
     // Does NOT take the ownership of |tablet_mgr| and |metadata|.
@@ -168,12 +192,18 @@ public:
     // Note: the caller must ensure that the object pointed by |tablet_metadata| will not be updated during
     // the lifecycle of this Rowset, otherwise the behavior is undefined.
     //
+    // |current_tablet_schema| lets Rowsets of the same |tablet_metadata| share one lookup of the current schema. A
+    // Rowset that can decode a seek range (it or its tablet has a range, and it is not a primary-key rowset with a
+    // separate sort key) keeps it, or makes a holder of its own when it is nullptr; any other Rowset keeps none.
+    //
     // Requires:
     //  - |tablet_mgr| and |tablet_metadata| is not nullptr
     //  - 0 <= |rowset_index| && |rowset_index| < tablet_metadata->rowsets_size()
     //  - |tablet_schema|, when not nullptr, is built from the schema this rowset maps to in |tablet_metadata|
+    //  - |current_tablet_schema|, when not nullptr, holds this same |tablet_metadata|
     explicit Rowset(TabletManager* tablet_mgr, TabletMetadataPtr tablet_metadata, int rowset_index,
-                    size_t compaction_segment_limit, TabletSchemaPtr tablet_schema = nullptr);
+                    size_t compaction_segment_limit, TabletSchemaPtr tablet_schema = nullptr,
+                    std::shared_ptr<CurrentTabletSchemaHolder> current_tablet_schema = nullptr);
 
     // Create a Rowset with a specific segment range [segment_start, segment_end).
     // Used for large rowset split compaction where a single rowset is split into multiple subtasks.
@@ -401,6 +431,10 @@ private:
     int _index;
     TabletSchemaPtr _tablet_schema;
     TabletMetadataPtr _tablet_metadata;
+    // The current schema of _tablet_metadata, for get_seek_range(). Only a Rowset that can decode a seek range has one
+    // (see the constructor): shared by the Rowsets of one get_rowsets() call, its own when built otherwise. nullptr
+    // for any other Rowset and for one built without tablet metadata.
+    std::shared_ptr<CurrentTabletSchemaHolder> _current_tablet_schema;
     std::vector<SegmentSharedPtr> _segments;
     // Set once get_segments_checked() materializes _segments. Keyed on an explicit flag (not
     // _segments.empty()) so a zero-segment rowset loads once, and stays false on a transient
