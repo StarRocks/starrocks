@@ -1295,6 +1295,33 @@ This topic introduces the following types of FE configurations:
 - Description: The length of time after which idle client connections time out. The FE Thrift server closes a client connection once it has been idle for this long. An FE therefore replaces its own pooled connections to other FEs once they have been idle for 80% of this value, instead of sending a request on a connection that the other FE may already have closed. Set the same value on all FEs.
 - Introduced in: -
 
+### `thrift_max_frame_size`
+
+- Default: 16384000
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: Maximum Thrift frame size (in bytes) configured for FE Thrift serialization/deserialization (`ConfigurableSerDesFactory`), outbound pooled FE Thrift client sockets (`ThriftConnectionPool`), and inbound FE `ThriftServer` sockets. Setting `0` or a negative value sets the effective frame size limit to `2147483647` (`Integer.MAX_VALUE`). Runtime updates via `ADMIN SET FRONTEND CONFIG` apply dynamically to subsequent operations without restarting FE.
+- Introduced in: v3.3.3
+
+### `thrift_max_message_size`
+
+- Default: 1073741824
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: Maximum Thrift message size (in bytes) accepted during FE in-memory Thrift deserialization (`ConfigurableSerDesFactory`), outbound pooled FE Thrift client reads (`ThriftConnectionPool`, such as `TabletCollector` and `TabletStatMgr`), and inbound FE `ThriftServer` requests (such as BE `report` RPCs). A positive value enforces an upper bound in bytes, while `0` or a negative value (for example, `-1`) disables the message size limit (unlimited). Runtime updates via `ADMIN SET FRONTEND CONFIG` apply dynamically to both new and existing pooled or persistent Thrift connections without restarting FE.
+- Introduced in: v3.3.3
+
+### `thrift_max_recursion_depth`
+
+- Default: 64
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: Maximum Thrift nested structure recursion depth allowed during FE Thrift deserialization and field skipping across `ConfigurableSerDesFactory`, outbound `ThriftConnectionPool` connections, and inbound `ThriftServer` connections. Setting `0` or a negative value sets the effective limit to `2147483647` (`Integer.MAX_VALUE`). Runtime updates via `ADMIN SET FRONTEND CONFIG` take effect dynamically without restarting FE.
+- Introduced in: v3.3.3
+
 ### `thrift_rpc_max_body_size`
 
 - Default: -1
