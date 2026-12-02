@@ -331,17 +331,17 @@ void GlobalDriverExecutor::report_exec_state(QueryContext* query_ctx, FragmentCo
 }
 
 void GlobalDriverExecutor::report_audit_statistics(QueryContext* query_ctx, FragmentContext* fragment_ctx) {
-    if (!query_ctx->mark_audit_statistics_reported()) {
-        return;
-    }
-
-    auto query_statistics = query_ctx->final_query_statistic();
+    auto query_statistics = query_ctx->audit_query_statistic();
 
     TReportAuditStatisticsParams params;
     params.__set_query_id(fragment_ctx->query_id());
     params.__set_fragment_instance_id(fragment_ctx->fragment_instance_id());
     params.__set_audit_statistics({});
     query_statistics->to_params(&params.audit_statistics);
+    if (auto backend_id = get_backend_id(); backend_id.has_value()) {
+        params.__set_backend_id(backend_id.value());
+        params.__set_cumulative_cpu_cost_ns(query_ctx->audit_cpu_cost());
+    }
 
     auto fe_addr = fragment_ctx->fe_addr();
     if (fe_addr.hostname.empty()) {
@@ -373,17 +373,17 @@ void GlobalDriverExecutor::report_audit_statistics(QueryContext* query_ctx, Frag
 }
 
 void GlobalDriverExecutor::report_audit_statistics_on_failure(QueryContext* query_ctx, FragmentContext* fragment_ctx) {
-    if (!query_ctx->mark_audit_statistics_reported()) {
-        return;
-    }
-
-    auto query_statistics = query_ctx->snapshot_query_statistic();
+    auto query_statistics = query_ctx->audit_query_statistic();
 
     TReportAuditStatisticsParams params;
     params.__set_query_id(fragment_ctx->query_id());
     params.__set_fragment_instance_id(fragment_ctx->fragment_instance_id());
     params.__set_audit_statistics({});
     query_statistics->to_params(&params.audit_statistics);
+    if (auto backend_id = get_backend_id(); backend_id.has_value()) {
+        params.__set_backend_id(backend_id.value());
+        params.__set_cumulative_cpu_cost_ns(query_ctx->audit_cpu_cost());
+    }
 
     auto fe_addr = fragment_ctx->fe_addr();
     if (fe_addr.hostname.empty()) {

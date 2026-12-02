@@ -430,6 +430,12 @@ void QueryStatisticsRecvr::aggregate(QueryStatistics* statistics) {
     _query_statistics.for_each([&statistics](const auto& pair) { statistics->merge(pair.first, *pair.second); });
 }
 
+int64_t QueryStatisticsRecvr::consume_cpu_cost() {
+    int64_t cpu_ns = 0;
+    _query_statistics.for_each([&cpu_ns](const auto& pair) { cpu_ns += pair.second->consume_cpu_cost(); });
+    return cpu_ns;
+}
+
 QueryStatisticsRecvr::~QueryStatisticsRecvr() {
     _query_statistics.for_each_m([](auto& pair) { delete pair.second; });
     _query_statistics.clear();

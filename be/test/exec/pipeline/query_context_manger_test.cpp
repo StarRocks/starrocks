@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <random>
+#include <thread>
 
 #include "base/testutil/assert.h"
 #include "compute_env/workgroup/work_group.h"
@@ -28,6 +30,100 @@
 #include "runtime/service_contexts.h"
 
 namespace starrocks::pipeline {
+
+TEST(QueryContextManagerTest, auditCpuStatisticsIncludeLaterInstances) {
+    auto parent = std::make_shared<MemTracker>(MemTrackerType::QUERY_POOL, -1, "parent", nullptr);
+    QueryContext query_ctx;
+    query_ctx.init_mem_tracker(-1, parent.get());
+    query_ctx.set_final_sink();
+    query_ctx.query_runtime_state().incr_cpu_cost(100);
+    query_ctx.query_runtime_state().update_scan_stats(1, 10, 20);
+    query_ctx.incr_transmitted_bytes(30);
+
+    PQueryStatistics upstream;
+    upstream.set_cpu_cost_ns(50);
+    query_ctx.maintained_query_recv()->insert(upstream, 0);
+    auto stats = query_ctx.audit_query_statistic();
+    ASSERT_EQ(150, stats->get_cpu_ns());
+    ASSERT_EQ(10, stats->get_scan_rows());
+    ASSERT_EQ(30, stats->get_transmitted_bytes());
+    ASSERT_EQ(150, query_ctx.audit_cpu_cost());
+
+    query_ctx.query_runtime_state().incr_cpu_cost(25);
+    upstream.set_cpu_cost_ns(10);
+    upstream.set_scan_rows(40);
+    upstream.set_scan_bytes(50);
+    upstream.set_transmitted_bytes(60);
+    query_ctx.maintained_query_recv()->insert(upstream, 0);
+    ASSERT_EQ(nullptr, query_ctx.intermediate_query_statistic(0));
+    stats = query_ctx.audit_query_statistic();
+    ASSERT_EQ(0, stats->get_cpu_ns());
+    ASSERT_EQ(0, stats->get_scan_rows());
+    ASSERT_EQ(0, stats->get_transmitted_bytes());
+    ASSERT_EQ(185, query_ctx.audit_cpu_cost());
+
+    stats = query_ctx.final_query_statistic();
+    ASSERT_EQ(125, stats->get_cpu_ns());
+    ASSERT_EQ(50, stats->get_scan_rows());
+    ASSERT_EQ(90, stats->get_transmitted_bytes());
+    ASSERT_EQ(185, query_ctx.audit_cpu_cost());
+    query_ctx.audit_query_statistic();
+    ASSERT_EQ(185, query_ctx.audit_cpu_cost());
+    ASSERT_EQ(125, query_ctx.query_runtime_state().cpu_cost());
+}
+
+TEST(QueryContextManagerTest, auditCpuStatisticsRetainSnapshotCpuOnFailure) {
+    QueryContext query_ctx;
+    query_ctx.query_runtime_state().incr_cpu_cost(100);
+    PQueryStatistics upstream;
+    upstream.set_cpu_cost_ns(50);
+    query_ctx.maintained_query_recv()->insert(upstream, 0);
+    ASSERT_EQ(150, query_ctx.snapshot_query_statistic()->get_cpu_ns());
+    ASSERT_EQ(100, query_ctx.audit_query_statistic()->get_cpu_ns());
+    ASSERT_EQ(150, query_ctx.audit_cpu_cost());
+
+    query_ctx.query_runtime_state().incr_cpu_cost(25);
+    upstream.set_cpu_cost_ns(10);
+    query_ctx.maintained_query_recv()->insert(upstream, 1);
+    ASSERT_EQ(0, query_ctx.audit_query_statistic()->get_cpu_ns());
+    ASSERT_EQ(185, query_ctx.audit_cpu_cost());
+    ASSERT_EQ(125, query_ctx.query_runtime_state().cpu_cost());
+    ASSERT_FALSE(query_ctx.mark_audit_statistics_reported());
+}
+
+TEST(QueryContextManagerTest, concurrentAuditReportsSendOtherStatisticsOnce) {
+    auto parent = std::make_shared<MemTracker>(MemTrackerType::QUERY_POOL, -1, "parent", nullptr);
+    QueryContext query_ctx;
+    query_ctx.init_mem_tracker(-1, parent.get());
+    query_ctx.set_final_sink();
+    query_ctx.query_runtime_state().incr_cpu_cost(100);
+    query_ctx.query_runtime_state().update_scan_stats(1, 10, 20);
+    query_ctx.incr_transmitted_bytes(30);
+    PQueryStatistics upstream;
+    upstream.set_cpu_cost_ns(50);
+    query_ctx.maintained_query_recv()->insert(upstream, 0);
+
+    std::vector<int64_t> reported_cpu(7);
+    std::atomic<int64_t> scan_rows = 0;
+    std::atomic<int64_t> transmitted_bytes = 0;
+    std::vector<std::thread> reporters;
+    for (int instance = 0; instance < 7; ++instance) {
+        reporters.emplace_back([&, instance] {
+            query_ctx.query_runtime_state().incr_cpu_cost(10);
+            auto stats = query_ctx.audit_query_statistic();
+            scan_rows += stats->get_scan_rows();
+            transmitted_bytes += stats->get_transmitted_bytes();
+            reported_cpu[instance] = query_ctx.audit_cpu_cost();
+        });
+    }
+    for (auto& reporter : reporters) {
+        reporter.join();
+    }
+    ASSERT_EQ(220, *std::max_element(reported_cpu.begin(), reported_cpu.end()));
+    ASSERT_EQ(10, scan_rows.load());
+    ASSERT_EQ(30, transmitted_bytes.load());
+    ASSERT_EQ(170, query_ctx.query_runtime_state().cpu_cost());
+}
 
 TEST(QueryContextManagerTest, QueryCancelReleasesRunningQueryTokenOnce) {
     auto query_ctx = QueryContext::create();

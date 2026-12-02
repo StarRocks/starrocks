@@ -954,6 +954,8 @@ struct TReportAuditStatisticsParams {
     1: optional Types.TUniqueId query_id
     2: optional Types.TUniqueId fragment_instance_id
     3: optional TAuditStatistics audit_statistics
+    4: optional i64 backend_id
+    5: optional i64 cumulative_cpu_cost_ns
 }
 
 struct TFeResult {

@@ -157,6 +157,8 @@ public:
     std::shared_ptr<QueryStatistics> final_query_statistic();
     // Snapshot statistic without requiring final sink (best-effort, used for failure/cancel reporting).
     std::shared_ptr<QueryStatistics> snapshot_query_statistic();
+    std::shared_ptr<QueryStatistics> audit_query_statistic();
+    int64_t audit_cpu_cost() const { return _query_runtime_state.cpu_cost() + _received_cpu_cost_ns.load(); }
     std::shared_ptr<QueryStatisticsRecvr> maintained_query_recv();
     bool is_final_sink() const { return _is_final_sink; }
     void set_final_sink() { _is_final_sink = true; }
@@ -208,6 +210,8 @@ private:
     std::atomic<int64_t> _total_spill_bytes = 0;
     std::atomic<int64_t> _total_transmitted_bytes = 0;
     std::atomic_bool _audit_statistics_reported = false;
+    std::mutex _audit_statistics_lock;
+    std::atomic<int64_t> _received_cpu_cost_ns = 0;
 
     bool _is_final_sink = false;
     std::shared_ptr<QueryStatisticsRecvr> _sub_plan_query_statistics_recvr; // For receive

@@ -180,6 +180,7 @@ public class DefaultCoordinator extends Coordinator {
     private volatile long cancelledAtMs = -1;
 
     private PQueryStatistics auditStatistics;
+    private final Map<Long, Long> auditCpuCostByBackend = new HashMap<>();
 
     private final QueryRuntimeProfile queryProfile;
 
@@ -1616,6 +1617,12 @@ public class DefaultCoordinator extends Coordinator {
     @Override
     public synchronized void updateAuditStatistics(TReportAuditStatisticsParams params) {
         PQueryStatistics newAuditStatistics = AuditStatisticsUtil.toProtobuf(params.audit_statistics);
+        if (newAuditStatistics != null && params.isSetBackend_id() && params.isSetCumulative_cpu_cost_ns()) {
+            long previousCpuCost = auditCpuCostByBackend.getOrDefault(params.getBackend_id(), 0L);
+            long cpuCost = Math.max(previousCpuCost, params.getCumulative_cpu_cost_ns());
+            newAuditStatistics.cpuCostNs = cpuCost - previousCpuCost;
+            auditCpuCostByBackend.put(params.getBackend_id(), cpuCost);
+        }
         if (auditStatistics == null) {
             auditStatistics = newAuditStatistics;
         } else {
