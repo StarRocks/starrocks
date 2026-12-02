@@ -1850,6 +1850,36 @@ public class BrokerLoadJobTest {
     }
 
     @Test
+    public void testRetryWhileSubmittingStopsSubmittingTheReplacedAttempt(
+            @Mocked GlobalTransactionMgr globalTransactionMgr,
+            @Mocked Locker locker,
+            @Injectable Database db,
+            @Injectable OlapTable table) throws Exception {
+        // The attempt loads two tables, and a retry replaces it while it submits the first loading task. The
+        // second task belongs to the aborted transaction: it must not be submitted, since the retry that cancels
+        // the registered tasks can no longer reach it.
+        AttemptHooks hooks = new AttemptHooks();
+        BrokerLoadJob job = newJobOfOneTable(globalTransactionMgr, db, table, hooks);
+        FileGroupAggKey secondTable = new FileGroupAggKey(ATTEMPT_TABLE_ID + 1, Lists.newArrayList());
+        BrokerFileGroupAggInfo fileGroupAggInfo = Deencapsulation.getField(job, "fileGroupAggInfo");
+        fileGroupAggInfo.getAggKeyToFileGroups().put(secondTable, Lists.newArrayList());
+        long replacedPendingTaskId = currentPendingTaskId(job);
+        BrokerPendingTaskAttachment result = pendingTaskResult(replacedPendingTaskId);
+        result.addFileStatus(secondTable, Lists.newArrayList());
+        hooks.onSubmitLoadingTask = () -> {
+            if (hooks.submittedLoadingTaskIds.size() == 1) {
+                retry(job);
+            }
+        };
+
+        job.onTaskFinished(result);
+
+        Assertions.assertEquals(1, hooks.submittedLoadingTaskIds.size(),
+                "a loading task of the replaced attempt was submitted after the retry");
+        assertOnlyNewPendingAttempt(job, replacedPendingTaskId);
+    }
+
+    @Test
     public void testFailureOfReplacedAttemptWhileBuildingDoesNotCancelTheJob(
             @Mocked GlobalTransactionMgr globalTransactionMgr,
             @Mocked Locker locker,
