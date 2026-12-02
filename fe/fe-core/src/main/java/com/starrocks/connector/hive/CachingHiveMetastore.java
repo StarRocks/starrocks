@@ -608,7 +608,7 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
                         i, Math.min(i + Config.max_hive_partitions_per_rpc, presentPartitionStatistics.size()));
                 Map<HivePartitionName, HivePartitionStats> updatedPartitionStats =
                         loadPartitionsStatistics(partsToFetch);
-                partitionStatsCache.synchronous().putAll(updatedPartitionStats);
+                putReloadedPartitionStatistics(updatedPartitionStats);
             }
         }, partitionStatsCacheExecutor).whenComplete((ignored, throwable) -> {
             refreshingPartitionStatsTables.remove(databaseTableName);
@@ -616,6 +616,36 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
                 LOG.warn("Failed to refresh partition statistics for {}", databaseTableName, throwable);
             }
         });
+    }
+
+    /**
+     * Puts reloaded partition statistics into the cache. When the column statistics of a partition could not be
+     * fetched, its cached column statistics are kept (with the reloaded common statistics), so a failed refresh
+     * does not replace good statistics with empty ones. The partition is fetched again on the next refresh.
+     */
+    private void putReloadedPartitionStatistics(Map<HivePartitionName, HivePartitionStats> reloaded) {
+        Map<HivePartitionName, HivePartitionStats> toPut = Maps.newHashMapWithExpectedSize(reloaded.size());
+        int keptCount = 0;
+        for (Map.Entry<HivePartitionName, HivePartitionStats> entry : reloaded.entrySet()) {
+            HivePartitionStats stats = entry.getValue();
+            if (stats.isColumnStatsFetchFailed()) {
+                CompletableFuture<HivePartitionStats> cachedFuture = partitionStatsCache.getIfPresent(entry.getKey());
+                // Only look at an entry that is already loaded; never wait for an in-flight load here.
+                HivePartitionStats cached = cachedFuture == null || cachedFuture.isCompletedExceptionally() ?
+                        null : cachedFuture.getNow(null);
+                if (cached != null && !cached.isColumnStatsFetchFailed() && !cached.getColumnStats().isEmpty()) {
+                    stats = new HivePartitionStats(stats.getCommonStats(), cached.getColumnStats());
+                    keptCount++;
+                }
+            }
+            toPut.put(entry.getKey(), stats);
+        }
+        partitionStatsCache.synchronous().putAll(toPut);
+        if (keptCount > 0) {
+            HivePartitionName name = reloaded.keySet().iterator().next();
+            LOG.warn("Failed to refresh column statistics of {} partitions on [{}.{}], keep the cached ones",
+                    keptCount, name.getDatabaseName(), name.getTableName());
+        }
     }
 
     private <T> List<HivePartitionName> refreshPartitions(List<HivePartitionName> presentInCache,
@@ -653,7 +683,7 @@ public class CachingHiveMetastore extends CachingMetastore implements IHiveMetas
             partitionCache.putAll(updatedPartitions);
 
             Map<HivePartitionName, HivePartitionStats> updatePartitionStats = loadPartitionsStatistics(partitionNames);
-            partitionStatsCache.synchronous().putAll(updatePartitionStats);
+            putReloadedPartitionStatistics(updatePartitionStats);
 
             if (enableListNameCache && !partitionNames.isEmpty()) {
                 HivePartitionName firstName = partitionNames.get(0);
