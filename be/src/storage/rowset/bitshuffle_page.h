@@ -106,7 +106,10 @@ class BitshufflePageBuilder final : public PageBuilder {
 public:
     explicit BitshufflePageBuilder(const PageBuilderOptions& options)
             : _max_count(options.data_page_size / SIZE_OF_TYPE) {
-        _data.reserve(ALIGN_UP(_max_count, 8u) * SIZE_OF_TYPE);
+        // The buffer grows with the page (_reserve_for), up to the page size. Reserving the whole page up front cost
+        // every column writer a page however few values it wrote: a flush of a flat JSON column split into thousands
+        // of sub-columns reserved hundreds of MB for a few hundred rows.
+        _data.reserve(_aligned_bytes(kInitialBufferBytes));
     }
 
     void reserve_head(uint8_t head_size) override {
@@ -120,6 +123,7 @@ public:
         DCHECK(!_finished);
         uint32_t to_add = std::min<uint32_t>(_max_count - _count, count);
         size_t old_sz = _data.size();
+        _reserve_for(old_sz + to_add * SIZE_OF_TYPE);
         _data.resize(old_sz + to_add * SIZE_OF_TYPE);
         memcpy(&_data[old_sz], vals, to_add * SIZE_OF_TYPE);
         _count += to_add;
@@ -131,6 +135,7 @@ public:
             return 0;
         }
         size_t old_sz = _data.size();
+        _reserve_for(old_sz + SIZE_OF_TYPE);
         _data.resize(old_sz + SIZE_OF_TYPE);
         _count += 1;
         if constexpr (SIZE_OF_TYPE == 1) {
@@ -173,6 +178,9 @@ public:
 
     uint64_t size() const override { return _data.size(); }
 
+    // The capacity of the buffer the values are added to, for tests.
+    size_t buffer_capacity() const { return _data.capacity(); }
+
     Status get_first_value(void* value) const override {
         DCHECK(_finished);
         if (_count == 0) {
@@ -199,6 +207,28 @@ public:
     }
 
 private:
+    // The bytes of a full page.
+    size_t _max_bytes() const { return static_cast<size_t>(ALIGN_UP(_max_count, 8u)) * SIZE_OF_TYPE; }
+
+    // |bytes| rounded up to whole groups of 8 values, at most a full page. _finish() pads the values to a multiple of
+    // 8 with push_back(), which grows a buffer that has no room left by half and copies it; a buffer of whole groups
+    // always has room for the padding. Rounded by division, not ALIGN_UP, which needs a power of two: a group of 8
+    // DATE_V1 values is 24 bytes, of DECIMAL values 96.
+    size_t _aligned_bytes(size_t bytes) const {
+        const size_t group_bytes = 8 * SIZE_OF_TYPE;
+        return std::min((bytes + group_bytes - 1) / group_bytes * group_bytes, _max_bytes());
+    }
+
+    // Makes room for |size| bytes: faststring::resize() grows to exactly the size asked, which would copy the page
+    // for every value add_one() appends, so grow to twice the size asked, in whole groups of 8 values and never past
+    // a full page. A batch the size of the last one then fits without another copy: two 4096-value add() calls of
+    // BIGINT fill a page with one allocation and no copy.
+    void _reserve_for(size_t size) {
+        if (size > _data.capacity()) {
+            _data.reserve(_aligned_bytes(std::max(size, std::min(size * 2, _max_bytes()))));
+        }
+    }
+
     faststring* _finish() {
         // Do padding so that the input num of element is multiple of 8.
         int num_elems_after_padding = ALIGN_UP(_count, 8U);
@@ -229,6 +259,7 @@ private:
     }
 
     enum { SIZE_OF_TYPE = StorageCppTypeSize<Type> };
+    static constexpr size_t kInitialBufferBytes = 1024;
     uint8_t _reserved_head_size{0};
     uint32_t _max_count;
     uint32_t _count{0};
