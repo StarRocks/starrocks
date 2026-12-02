@@ -249,6 +249,12 @@ public class LoadLoadingTask extends LoadTask {
         long beginTimeInNanoSecond = TimeUtils.getStartTime();
         try {
             QeProcessorImpl.INSTANCE.registerQuery(loadId, curCoordinator);
+            // A retry or cancel of the job cancels the registered coordinators of the tasks it unregisters. A task
+            // that it unregistered before this check would otherwise run unseen: it must not start.
+            if (!callback.isTaskOfCurrentAttempt(signature)) {
+                throw new LoadException("the loading task belongs to a previous attempt of load job "
+                        + callback.getCallbackId());
+            }
             actualExecute(curCoordinator);
         } finally {
             if (context.getSessionVariable().isEnableProfile() || LoadErrorUtils.enableProfileAfterError(curCoordinator)

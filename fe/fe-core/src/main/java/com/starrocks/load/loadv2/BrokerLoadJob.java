@@ -424,10 +424,10 @@ public class BrokerLoadJob extends BulkLoadJob {
 
     /**
      * A retry clears idToTasks and registers the next attempt's tasks, both under the job write lock, so a task
-     * that is not registered belongs to an attempt that a retry has replaced.
+     * that is not registered belongs to an attempt that a retry has replaced. A cancel clears idToTasks as well.
      */
     @Override
-    protected boolean isTaskOfCurrentAttempt(long taskId) {
+    public boolean isTaskOfCurrentAttempt(long taskId) {
         return idToTasks.containsKey(taskId);
     }
 
