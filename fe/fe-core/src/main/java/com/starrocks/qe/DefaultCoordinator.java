@@ -104,6 +104,7 @@ import com.starrocks.system.ComputeNode;
 import com.starrocks.thrift.TDescriptorTable;
 import com.starrocks.thrift.TExecPlanFragmentParams;
 import com.starrocks.thrift.TExplainLevel;
+import com.starrocks.thrift.TKafkaScanRangeReport;
 import com.starrocks.thrift.TLoadJobType;
 import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TQueryOptions;
@@ -463,6 +464,11 @@ public class DefaultCoordinator extends Coordinator {
     @Override
     public List<String> getRejectedRecordPaths() {
         return queryProfile.getRejectedRecordPaths();
+    }
+
+    @Override
+    public TKafkaScanRangeReport getKafkaScanRangeReport() {
+        return queryProfile.getKafkaScanRangeReport();
     }
 
     @Override

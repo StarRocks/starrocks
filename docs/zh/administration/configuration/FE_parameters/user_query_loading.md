@@ -1494,6 +1494,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 内部系统表 `_statistics_.rejected_records` 保留的每日分区数。该值会被传递给 `TableKeeper`（下限为 1），并在每次 keeper 调度时被反写到目标表的 `partition_live_number` 属性。当需要将拒绝行历史保留更久（用于审计或更长时间窗口的回放）或存储预算紧张时，可调整此值。该值只影响新建的每日分区及 keeper 的 TTL 对齐，不会使已被清理的分区恢复。
 - 引入版本: -
 
+### `routine_load_max_backoff_interval_second`
+
+- 默认值: 60
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: `coordinated` 方式的 Routine Load 作业连续多轮失败后，重试前等待时间的上限。等待时间从 1 秒起随每次失败翻倍，任一轮成功后重新计算。如果失败的轮次都是超时（例如对象存储变慢时），等待时间不超过 1 秒和作业的 `max_consume_duration` 中较长的一个，并且每个超时的轮次会让之后轮次的消费时间减半，直到再有轮次成功。下一轮在这个等待时间和作业的 `load_interval` 中较长的一个过去之后开始。
+- 引入版本: -
+
 ### `routine_load_task_consume_second`
 
 - 默认值: 15

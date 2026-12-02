@@ -120,6 +120,15 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
     @SerializedName("isSetStoragePath")
     private volatile boolean isSetStoragePath = false;
 
+    // Whether the node can consume Kafka scan ranges of routine load rounds, from its last successful heartbeat. Not
+    // persisted: until the first heartbeat after a restart, the rounds that would use the node run in the classic way.
+    // Unlike the lake fast path below, a failed heartbeat keeps it, or every heartbeat that fails once would send the
+    // next round back to the classic way. That leaves a short window: a node that exits abnormally and is back on an
+    // older version before its next successful heartbeat fails the rounds planned on it meanwhile, which abort and are
+    // retried after a backoff, in the classic way once that heartbeat arrives, and does not commit the consumer group
+    // offsets sent to it, which only the lag the group shows depends on; no data is lost.
+    private volatile boolean kafkaScanRangeSupported = false;
+
     // Whether the node reported in its last heartbeat that it handles the lake ADD/DROP INDEX fast path.
     // Persisted for admission checks, but dispatch still requires a live heartbeat of the current leader session.
     @SerializedName("supportLakeIndexFastPath")
@@ -221,6 +230,15 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
     // for test only
     public void setIsStoragePath(boolean isSetStoragePath) {
         this.isSetStoragePath = isSetStoragePath;
+    }
+
+    public boolean isKafkaScanRangeSupported() {
+        return kafkaScanRangeSupported;
+    }
+
+    // for test only
+    public void setKafkaScanRangeSupported(boolean kafkaScanRangeSupported) {
+        this.kafkaScanRangeSupported = kafkaScanRangeSupported;
     }
 
     public boolean isSupportLakeIndexFastPath() {
@@ -611,6 +629,8 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
                 isChanged = true;
                 this.isSetStoragePath = hbResponse.isSetStoragePath();
             }
+            // runtime only, so a change needs no journal
+            this.kafkaScanRangeSupported = hbResponse.isKafkaScanRangeSupported();
 
             if (this.supportLakeIndexFastPath != hbResponse.isSupportLakeIndexFastPath()) {
                 isChanged = true;

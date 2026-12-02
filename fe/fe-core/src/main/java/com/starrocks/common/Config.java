@@ -2546,6 +2546,16 @@ public class Config extends ConfigBase {
     public static long routine_load_task_timeout_second = 60;
 
     /**
+     * The upper bound of the retry wait of a coordinated routine load job after consecutive failed rounds. The wait
+     * doubles from 1s with each failure. While the failed rounds all ran out of time, the wait stays within the job's
+     * max_consume_duration, or 1s if that is shorter. The next round starts after this wait or the job's load_interval,
+     * whichever is longer.
+     */
+    @ConfField(mutable = true, comment = "The upper bound of the retry wait of a coordinated routine load job " +
+            "after consecutive failed rounds")
+    public static long routine_load_max_backoff_interval_second = 60;
+
+    /**
      * kafka util request timeout
      */
     @ConfField(mutable = true)
