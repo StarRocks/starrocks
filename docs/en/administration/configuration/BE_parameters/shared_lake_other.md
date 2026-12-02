@@ -501,7 +501,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Type: Boolean
 - Unit: -
 - Is mutable: No
-- Description: Whether to enable the remote I/O scheduler in a shared-data cluster. When it is enabled, every GET request that a read issues to the object store after a Data Cache miss waits in one scheduler per CN, which grants the requests by weight: queries, loads, compaction, other background tasks, and the read-ahead of query scans share the object store by `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_compaction_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight`, the resource groups of the queries share by their `cpu_weight`, and within a resource group a query's share decreases as it reads more, so that a large scan yields to newer, smaller queries. Query scans also read ahead the cache blocks of the pages they are about to read (see `remote_prefetch_window_blocks`). The scheduler requires `datacache_enable` and `starlet_use_star_cache` to be `true`; otherwise the CN logs a warning and reads as if the scheduler were disabled. While the scheduler is enabled, `io_coalesce_lake_read_enable` is set to `false` at startup, `starlet_fs_read_prefetch_enable` is forced off without changing its value, and dynamically enabling either of them is rejected. The configuration file is not changed, so restarting the CN with the scheduler disabled restores both. If a scheduler parameter has an invalid value, the CN refuses to start.
+- Description: Whether to enable the remote I/O scheduler in a shared-data cluster. When it is enabled, every GET request that a read issues to the object store after a Data Cache miss waits in one scheduler per CN, which grants the requests by weight: queries, loads, compaction, other background tasks, and the read-ahead of query scans share the object store by `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_compaction_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight`, the resource groups of the queries share by their `cpu_weight`, and within a resource group a query's share decreases as it reads more, so that a large scan yields to newer, smaller queries. Query scans also read ahead the cache blocks of the pages they are about to read (see `remote_prefetch_window_blocks`). The scheduler requires `datacache_enable` and `starlet_use_star_cache` to be `true`; otherwise the CN logs a warning and reads as if the scheduler were disabled. While the scheduler is enabled, `io_coalesce_lake_read_enable` is set to `false` at startup, `starlet_fs_read_prefetch_enable` is forced off without changing its value, and dynamically enabling either of them is rejected. The configuration file is not changed, so restarting the CN with the scheduler disabled restores both. If a scheduler parameter has an invalid value, the CN refuses to start. The `remote_read_*` parameters of the scheduler are dynamic: a running scheduler applies a new value at once, and an invalid value is rejected while the previous value stays in effect.
 - Introduced in: -
 
 ### remote_prefetch_late_read_ahead_ratio
@@ -536,7 +536,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: true
 - Type: Boolean
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: Whether the remote I/O scheduler keeps the number of GET requests in flight, below `remote_read_io_threads`, at what the path to the object store can deliver. Requests that do not fit wait in the scheduler, where the weights decide which goes next, instead of in the network. `false` allows up to `remote_read_io_threads` requests in flight. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
@@ -545,7 +545,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 16
 - Type: Int
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: The minimum number of GET requests in flight under the adaptive limit, which is also the limit the scheduler holds briefly to measure the latency of an unloaded request. It must be positive. Takes effect only when `remote_io_scheduler_enable` and `remote_read_adaptive_limit` are both `true`.
 - Introduced in: -
 
@@ -554,7 +554,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 1
 - Type: Int
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: The share of the object store reads of background tasks other than compaction, relative to `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_compaction_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
@@ -563,7 +563,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 1
 - Type: Int
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: The share of the object store reads of compaction relative to `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
@@ -572,8 +572,8 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 0
 - Type: Int
 - Unit: -
-- Is mutable: No
-- Description: The number of threads that issue the scheduled GET requests. It caps the number of GET requests in flight on the CN. `0` sets it to the number of lake scan threads, that is, `pipeline_connector_scan_thread_num_per_cpu` multiplied by the number of CPU cores. It must not be negative. Takes effect only when `remote_io_scheduler_enable` is `true`.
+- Is mutable: Yes
+- Description: The number of threads that issue the scheduled GET requests. It caps the number of GET requests in flight on the CN. `0` sets it to the number of lake scan threads, that is, `pipeline_connector_scan_thread_num_per_cpu` multiplied by the number of CPU cores. It must not be negative. Takes effect only when `remote_io_scheduler_enable` is `true`. With `0`, the number follows `pipeline_connector_scan_thread_num_per_cpu` when that changes at run time too; while the scheduler runs, a value of it that leaves no thread is rejected. Lowering it does not cancel the GET requests in flight: new requests wait until fewer than the new value are in flight.
 - Introduced in: -
 
 ### remote_read_load_weight
@@ -581,7 +581,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 5
 - Type: Int
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: The share of the object store reads of loads, including publish, primary key indexes, delete files, and the spill of a load, relative to `remote_read_query_weight`, `remote_read_compaction_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
@@ -590,7 +590,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 5
 - Type: Int
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: The share of the object store reads that query scans issue ahead of what they read (read-ahead), relative to `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_compaction_weight`, and `remote_read_background_weight` while all of them wait. The read-ahead of a query stays in the resource group of the query, and a block that the query starts to wait for is scheduled with the share of `remote_read_query_weight` again. With the default weights, the read-ahead takes at most 5/14 of the GET requests while queries wait for their reads. The read-ahead of compaction is not included: it shares by `remote_read_compaction_weight`. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
@@ -599,7 +599,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 9
 - Type: Int
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: The share of the object store reads of queries relative to `remote_read_load_weight`, `remote_read_compaction_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
@@ -626,7 +626,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 1024
 - Type: Int
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: How fast a query's share of its resource group decreases as it reads. The n-th cache block that a query or a background task reads weighs `max(remote_read_weight_decay_min, 2^(-n / remote_read_weight_decay_ios))`, so a large scan yields more and more to newer queries of its resource group. `0` disables the decrease. It must not be negative. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 
@@ -635,7 +635,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Default: 0.03125
 - Type: Double
 - Unit: -
-- Is mutable: No
+- Is mutable: Yes
 - Description: The lowest weight that `remote_read_weight_decay_ios` can lower a query's share to. It must be greater than 0 and not greater than 1. Takes effect only when `remote_io_scheduler_enable` is `true`.
 - Introduced in: -
 

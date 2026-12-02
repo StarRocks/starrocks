@@ -20,6 +20,7 @@
 #include <starlet.h>
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <utility>
 
@@ -28,7 +29,9 @@
 #include "common/gflags_utils.h"
 #include "common/logging.h"
 #include "common/shutdown_hook.h"
+#include "common/statusor.h"
 #include "common/system/cpu_info.h"
+#include "common/thread/threadpool.h"
 #include "common/util/table_metrics.h"
 #include "compute_env/staros/staros_status.h"
 #include "compute_env/staros/staros_worker.h"
@@ -177,11 +180,49 @@ void release_fill_buffer(char* buffer) {
     delete[] buffer;
 }
 
+// Runs the scheduler's grants on a StarRocks ThreadPool, so that remote_read_io_threads resizes the IO threads at run
+// time. It runs nothing else: a task that waited for the scheduler would wait behind its own grants.
+class ThreadPoolRemoteReadExecutor final : public fslib::RemoteReadExecutor {
+public:
+    explicit ThreadPoolRemoteReadExecutor(std::unique_ptr<ThreadPool> pool) : _pool(std::move(pool)) {}
+    ~ThreadPoolRemoteReadExecutor() override { _pool->shutdown(); }
+
+    // A refused task fails its grant; a refused size fails the update.
+    absl::Status submit(std::function<void()> task) override {
+        return to_absl(_pool->submit_func(std::move(task)), absl::StatusCode::kResourceExhausted);
+    }
+
+    absl::Status set_max_threads(int32_t threads) override {
+        return to_absl(_pool->update_max_threads(threads), absl::StatusCode::kInvalidArgument);
+    }
+
+    // ThreadPool::wait() covers queued tasks too; the pool runs nothing but the scheduler's grants.
+    void wait() override { _pool->wait(); }
+
+private:
+    static absl::Status to_absl(const Status& st, absl::StatusCode code) {
+        return st.ok() ? absl::OkStatus() : absl::Status(code, st.to_string());
+    }
+
+    std::unique_ptr<ThreadPool> _pool;
+};
+
 bool update_starlet_flag(const char* name, const std::string& value) {
     return !staros::starlet::common::GFlagsUtils::UpdateFlagValue(name, value).empty();
 }
 
 } // namespace
+
+StatusOr<std::shared_ptr<staros::starlet::fslib::RemoteReadExecutor>> new_remote_read_executor(int32_t io_threads) {
+    std::unique_ptr<ThreadPool> pool;
+    // No idle thread is kept: a smaller remote_read_io_threads lets the surplus exit once idle.
+    RETURN_IF_ERROR(ThreadPoolBuilder("remote_read_io")
+                            .set_min_threads(0)
+                            .set_max_threads(io_threads)
+                            .set_max_queue_size(std::numeric_limits<int>::max())
+                            .build(&pool));
+    return std::make_shared<ThreadPoolRemoteReadExecutor>(std::move(pool));
+}
 
 bool turn_io_coalesce_lake_read_off() {
     const bool configured = config::io_coalesce_lake_read_enable;
@@ -274,7 +315,9 @@ Status enable_remote_io_scheduler() {
         return Status::OK();
     }
     RETURN_IF_ERROR(validate_remote_io_scheduler_config());
-    const fslib::RemoteReadSchedulerOptions opts = remote_read_scheduler_options();
+    fslib::RemoteReadSchedulerOptions opts = remote_read_scheduler_options();
+    // The IO threads live in a StarRocks ThreadPool: it reports a thread that cannot start, and resizes at run time.
+    ASSIGN_OR_RETURN(opts.executor, new_remote_read_executor(opts.io_threads));
     // Installed before the scheduler exists, so that no fill buffer is ever allocated with another allocator.
     if (auto st = fslib::set_fill_buffer_allocator(
                 fslib::FillBufferAllocator{&allocate_fill_buffer, &release_fill_buffer});
@@ -318,6 +361,35 @@ Status enable_remote_io_scheduler() {
               << "; effective starlet_fs_read_prefetch_enable=false (configured "
               << config::starlet_fs_read_prefetch_enable << "), io_coalesce_lake_read_enable set to false (configured "
               << configured_io_coalesce_lake_read << ")";
+    return Status::OK();
+}
+
+Status apply_remote_io_scheduler_config_update() {
+    // Checked as at startup even without a running scheduler, so that a value the next start would refuse is refused
+    // now.
+    RETURN_IF_ERROR(validate_remote_io_scheduler_config());
+    if (!remote_io_scheduler_enabled()) {
+        LOG(INFO) << "remote I/O scheduler not running; the remote_read_* config takes effect when it starts";
+        return Status::OK();
+    }
+    // Through the exported entry point: starlet keeps RemoteReadScheduler hidden, and a BE module can be a shared
+    // library of its own (see enable_remote_io_scheduler()).
+    return update_remote_io_scheduler([](const fslib::RemoteReadSchedulerOptions& opts) -> Status {
+        const absl::Status st = fslib::update_remote_read_scheduler(opts);
+        return st.ok() ? Status::OK() : Status::InvalidArgument(st.ToString());
+    });
+}
+
+Status update_remote_io_scheduler(const RemoteReadSchedulerUpdate& update) {
+    // As at startup: block_bytes comes from a static config and max_queued from no config, so both stay as in force.
+    const fslib::RemoteReadSchedulerOptions opts = remote_read_scheduler_options();
+    if (auto st = update(opts); !st.ok()) {
+        return Status::InvalidArgument(fmt::format("remote I/O scheduler update rejected: {}", st.message()));
+    }
+    LOG(INFO) << "remote I/O scheduler updated: io_threads=" << opts.io_threads
+              << " adaptive_limit=" << opts.adaptive_limit << " adaptive_min_inflight=" << opts.adaptive_min_inflight
+              << " weight_decay_ios=" << opts.weight_decay_ios << " weight_decay_min=" << opts.weight_decay_min
+              << " query:load:compaction:background:prefetch=" << describe_remote_read_weights(opts);
     return Status::OK();
 }
 

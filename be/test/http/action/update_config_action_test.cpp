@@ -19,6 +19,7 @@
 #include <iterator>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "agent/agent_server.h"
 #include "base/container/lru_cache.h"
@@ -688,6 +689,80 @@ TEST_F(ConfigUpdateHooksTest, remote_io_scheduler_rejects_conflicting_updates) {
     EXPECT_OK(registry->update_config("starlet_fs_read_prefetch_enable", "true"));
     EXPECT_TRUE(config::starlet_fs_read_prefetch_enable);
     EXPECT_TRUE(FLAGS_fs_enable_buffer_prefetch);
+}
+
+// The remote_read_* configs that size and weigh the remote I/O scheduler are checked as at startup: an invalid value is
+// refused and rolled back. Without a running scheduler a valid value is only kept, for the next start.
+TEST_F(ConfigUpdateHooksTest, remote_io_scheduler_configs_refuse_invalid_values) {
+    struct Case {
+        const char* name;
+        const char* invalid;
+        const char* valid;
+    };
+    const std::vector<Case> cases = {
+            {"remote_read_io_threads", "-1", "8"},
+            {"remote_read_adaptive_limit", "maybe", "false"},
+            {"remote_read_adaptive_min_inflight", "0", "24"},
+            {"remote_read_weight_decay_ios", "-5", "64"},
+            {"remote_read_weight_decay_min", "2", "0.5"},
+            {"remote_read_query_weight", "0", "3"},
+            {"remote_read_load_weight", "0", "2"},
+            {"remote_read_compaction_weight", "0", "4"},
+            {"remote_read_background_weight", "0", "2"},
+            {"remote_read_prefetch_weight", "0", "6"},
+    };
+    auto value_of = [](const std::string& name) {
+        for (const auto& info : config::list_configs()) {
+            if (info.name == name) return info.value;
+        }
+        return std::string();
+    };
+    std::vector<std::string> saved;
+    for (const auto& c : cases) saved.push_back(value_of(c.name));
+    // Restored through set_config, so that a later rollback finds the values recorded here.
+    DeferOp restore([&] {
+        for (size_t i = 0; i < cases.size(); ++i) {
+            EXPECT_OK(config::set_config(cases[i].name, saved[i]));
+        }
+    });
+    // Configured for the scheduler, which validates these configs, but not running it.
+    SCOPED_UPDATE(bool, config::remote_io_scheduler_enable, true);
+    SCOPED_UPDATE(bool, config::datacache_enable, true);
+    SCOPED_UPDATE(bool, config::starlet_use_star_cache, true);
+    ASSERT_FALSE(remote_io_scheduler_enabled());
+
+    auto* registry = ConfigUpdateRegistry::instance();
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        const std::string before = value_of(c.name);
+        EXPECT_FALSE(registry->update_config(c.name, c.invalid).ok());
+        EXPECT_EQ(before, value_of(c.name));
+        EXPECT_OK(registry->update_config(c.name, c.valid));
+        EXPECT_EQ(c.valid, value_of(c.name));
+    }
+}
+
+// With remote_read_io_threads = 0 a running scheduler is sized as the lake scan threads, so an update of
+// pipeline_connector_scan_thread_num_per_cpu goes through the scheduler's update first. A value that leaves no scan
+// thread is refused, and so is one the scheduler update refuses (a unit test has no process-wide scheduler); either is
+// rolled back before the scan threads change.
+TEST_F(ConfigUpdateHooksTest, scan_threads_update_goes_through_the_remote_io_scheduler) {
+    const double saved = config::pipeline_connector_scan_thread_num_per_cpu;
+    SCOPED_UPDATE(bool, config::remote_io_scheduler_enable, true);
+    SCOPED_UPDATE(bool, config::datacache_enable, true);
+    SCOPED_UPDATE(bool, config::starlet_use_star_cache, true);
+    SCOPED_UPDATE(int32_t, config::remote_read_io_threads, 0);
+    g_remote_io_scheduler_enabled.store(true);
+    DeferOp restore([] { g_remote_io_scheduler_enabled.store(false); });
+    auto* registry = ConfigUpdateRegistry::instance();
+
+    auto st = registry->update_config("pipeline_connector_scan_thread_num_per_cpu", "0");
+    EXPECT_TRUE(st.is_invalid_argument()) << st;
+    EXPECT_EQ(saved, config::pipeline_connector_scan_thread_num_per_cpu);
+
+    st = registry->update_config("pipeline_connector_scan_thread_num_per_cpu", std::to_string(saved + 1));
+    EXPECT_TRUE(st.is_invalid_argument()) << st;
+    EXPECT_EQ(saved, config::pipeline_connector_scan_thread_num_per_cpu);
 }
 
 TEST_F(ConfigUpdateHooksTest, update_remote_read_skip_contended_cache_writes) {
