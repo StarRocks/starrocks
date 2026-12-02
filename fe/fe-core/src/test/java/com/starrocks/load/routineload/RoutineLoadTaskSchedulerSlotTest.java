@@ -19,6 +19,7 @@ import com.google.common.collect.Sets;
 import com.starrocks.common.Config;
 import com.starrocks.common.InternalErrorCode;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
@@ -80,7 +81,8 @@ public class RoutineLoadTaskSchedulerSlotTest {
         KafkaTaskInfo task = new KafkaTaskInfo(UUIDUtil.genUUID(), job, 20000, System.currentTimeMillis(),
                 partitionIdToOffset, Config.routine_load_task_timeout_second * 1000L);
         job.routineLoadTaskInfoList.add(task);
-        routineLoadMgr.idToRoutineLoadJob.put(jobId, job);
+        Map<Long, RoutineLoadJob> idToRoutineLoadJob = Deencapsulation.getField(routineLoadMgr, "idToRoutineLoadJob");
+        idToRoutineLoadJob.put(jobId, job);
         return task;
     }
 

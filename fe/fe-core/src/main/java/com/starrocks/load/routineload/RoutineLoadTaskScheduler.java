@@ -300,16 +300,8 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
 
         // allocate BE slot for this task.
         // this should be done before txn begin, or the txn may be begun successfully but failed to be allocated.
-<<<<<<< HEAD
-        if (!allocateTaskToBe(routineLoadTaskInfo)) {
-=======
         long beId = allocateTaskToBe(routineLoadTaskInfo);
         if (beId == RoutineLoadTaskInfo.INVALID_BE_ID) {
-            routineLoadTaskInfo.markSlotWait(System.currentTimeMillis());
-            if (MetricRepo.hasInit) {
-                MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED.increase(1L);
-            }
->>>>>>> a819aed8aa4... [BugFix][RB-976] Keep routine load task slots from leaking when a job stops during scheduling (#68056)
             // allocate failed, push it back to the queue to wait next scheduling
             delayPutToQueue(routineLoadTaskInfo,
                     String.format("failed to allocate be slot, wait for %s second to schedule again, " +
@@ -319,9 +311,6 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
                             Config.max_routine_load_task_num_per_be));
             return;
         }
-<<<<<<< HEAD
-=======
-        routineLoadTaskInfo.clearSlotWait();
         // Hand the slot to the task only if the task is still in its job: a PAUSE, STOP or reschedule while the task
         // was being scheduled dropped it from the job, which released only the slots its tasks held then, so this
         // slot would never be released.
@@ -334,7 +323,6 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
                     .build());
             return;
         }
->>>>>>> a819aed8aa4... [BugFix][RB-976] Keep routine load task slots from leaking when a job stops during scheduling (#68056)
 
         // begin txn
         try {
