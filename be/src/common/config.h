@@ -1761,37 +1761,35 @@ CONF_mInt32(starlet_fs_read_prefetch_threadpool_size, "128");
 // a restart with the scheduler disabled restores both. Read once at startup.
 CONF_Bool(remote_io_scheduler_enable, "false");
 // Threads that run the scheduled remote GETs. The pool size caps how many GETs are in flight on the node. 0 (the
-// default) means as many as the lake scan threads (pipeline_connector_scan_thread_num_per_cpu x cores). Read once at
-// startup; only used when remote_io_scheduler_enable is true.
-CONF_Int32(remote_read_io_threads, "0");
+// default) means as many as the lake scan threads (pipeline_connector_scan_thread_num_per_cpu x cores), following an
+// update of that config too, which must then leave at least one thread. Only used when remote_io_scheduler_enable is true. Like the other remote_read_* configs it
+// can be updated while the scheduler runs.
+CONF_mInt32(remote_read_io_threads, "0");
 // Whether the scheduler holds the GETs in flight, below the pool size, to what the path to the object store delivers:
 // what does not fit waits in the scheduler, where the weights decide who goes next, instead of in the network. Off
-// means up to remote_read_io_threads GETs in flight. Read once at startup; only used when remote_io_scheduler_enable
-// is true.
-CONF_Bool(remote_read_adaptive_limit, "true");
+// means up to remote_read_io_threads GETs in flight. Only used when remote_io_scheduler_enable is true.
+CONF_mBool(remote_read_adaptive_limit, "true");
 // The fewest GETs in flight the adaptive limit holds, and the limit it uses to measure the unloaded latency of a GET.
-// Must be positive. Read once at startup; only used when remote_io_scheduler_enable and remote_read_adaptive_limit
-// are true.
-CONF_Int32(remote_read_adaptive_min_inflight, "16");
+// Must be positive. Only used when remote_io_scheduler_enable and remote_read_adaptive_limit are true.
+CONF_mInt32(remote_read_adaptive_min_inflight, "16");
 // The n-th cache block a query (or a background task) reads weighs max(remote_read_weight_decay_min,
 // 2^(-n / remote_read_weight_decay_ios)) of it, so that a big scan yields more and more to newer queries of its
 // resource group. remote_read_weight_decay_ios = 0 turns the decay off; remote_read_weight_decay_min must be in
-// (0, 1]. Read once at startup; only used when remote_io_scheduler_enable is true.
-CONF_Int64(remote_read_weight_decay_ios, "1024");
-CONF_Double(remote_read_weight_decay_min, "0.03125");
+// (0, 1]. Only used when remote_io_scheduler_enable is true.
+CONF_mInt64(remote_read_weight_decay_ios, "1024");
+CONF_mDouble(remote_read_weight_decay_min, "0.03125");
 // Shares of the remote reads of queries, of loads (publish, primary key indexes, delete files and the spill of a
 // load), of compaction and of the other background work while all of them wait: 9:5:1:1 by default. Each must be
-// positive. Read once at startup; only used when remote_io_scheduler_enable is true.
-CONF_Int32(remote_read_query_weight, "9");
-CONF_Int32(remote_read_load_weight, "5");
-CONF_Int32(remote_read_compaction_weight, "1");
-CONF_Int32(remote_read_background_weight, "1");
+// positive. Only used when remote_io_scheduler_enable is true.
+CONF_mInt32(remote_read_query_weight, "9");
+CONF_mInt32(remote_read_load_weight, "5");
+CONF_mInt32(remote_read_compaction_weight, "1");
+CONF_mInt32(remote_read_background_weight, "1");
 // Share of the read-ahead of query scans (the cache blocks a query asks for before it reads them) next to the four
 // shares above. The read-ahead stays in the resource group and the flow of its query; a block a query comes to wait
 // for moves back to remote_read_query_weight. With 5, the default, read-ahead takes at most 5/(9+5) of the GETs while
-// queries wait for their reads. Must be positive. Read once at startup; only used when remote_io_scheduler_enable is
-// true.
-CONF_Int32(remote_read_prefetch_weight, "5");
+// queries wait for their reads. Must be positive. Only used when remote_io_scheduler_enable is true.
+CONF_mInt32(remote_read_prefetch_weight, "5");
 // Cache blocks a query's segment reader keeps asked for ahead of what it is consuming -- queued, in flight, or filled
 // and not read yet -- while the remote I/O scheduler is enabled. It bounds how far a reader runs ahead of itself;
 // when the blocks are fetched is the scheduler's decision. Loads and other background reads do not read ahead;
