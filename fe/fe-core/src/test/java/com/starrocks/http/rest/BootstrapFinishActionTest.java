@@ -16,8 +16,10 @@ package com.starrocks.http.rest;
 
 import com.starrocks.http.BaseRequest;
 import com.starrocks.http.BaseResponse;
+import com.starrocks.mysql.MysqlServer;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.NodeMgr;
+import com.starrocks.service.ExecuteEnv;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.junit.jupiter.api.Test;
@@ -61,5 +63,38 @@ public class BootstrapFinishActionTest {
         // The leader's heartbeat to this FE reads it: the FE rebuilds the payload of a lake index fast-path job it
         // takes over.
         assertTrue(result.rebuildsLakeIndexPayload());
+    }
+
+    @Test
+    public void testUnhealthyMysqlServerReturnsFailed(@Mocked GlobalStateMgr globalStateMgr) throws Exception {
+        new Expectations() {
+            {
+                GlobalStateMgr.getCurrentState();
+                result = globalStateMgr;
+                globalStateMgr.isReady();
+                result = true;
+            }
+        };
+        MysqlServer unhealthyServer = mock(MysqlServer.class);
+        when(unhealthyServer.isHealthy()).thenReturn(false);
+        ExecuteEnv.getInstance().setMysqlServer(unhealthyServer);
+        try {
+            BaseRequest request = mock(BaseRequest.class);
+            BaseResponse response = new BaseResponse();
+
+            new BootstrapFinishAction(null) {
+                @Override
+                public void sendResult(BaseRequest request, BaseResponse response) {
+                    // Leave the reply in the response for the test to read.
+                }
+            }.executeWithoutPassword(request, response);
+
+            BootstrapFinishAction.BootstrapResult result =
+                    BootstrapFinishAction.BootstrapResult.fromJson(response.getContent().toString());
+            assertEquals(ActionStatus.FAILED, result.status);
+            assertEquals("mysql server is unhealthy", result.msg);
+        } finally {
+            ExecuteEnv.getInstance().setMysqlServer(null);
+        }
     }
 }

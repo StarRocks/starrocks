@@ -16,6 +16,7 @@ package com.starrocks.mysql.nio;
 
 import com.starrocks.common.Config;
 import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.mysql.RequestPackage;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectProcessor;
 import com.starrocks.qe.SqlModeHelper;
@@ -277,5 +278,50 @@ public class MySQLReadListenerTest {
         } finally {
             Config.mysql_service_kill_after_disconnect = savedKillAfterDisconnect;
         }
+    }
+
+    @Test
+    public void testOutOfMemoryInHandleEventKillsAndCleansUpWithoutPropagating(
+            @Mocked ConduitStreamSourceChannel channel) throws Exception {
+        new Expectations() {
+            {
+                channel.read((ByteBuffer) any);
+                result = new OutOfMemoryError("injected");
+            }
+        };
+
+        Assertions.assertDoesNotThrow(() -> listener.handleEvent(channel));
+
+        new Verifications() {
+            {
+                ctx.setKilled();
+                times = 1;
+                ctx.cleanup();
+                times = 1;
+            }
+        };
+    }
+
+    @Test
+    public void testOutOfMemoryInHandleRequestKillsAndCleansUpWithoutPropagating() throws Exception {
+        new Expectations() {
+            {
+                connectProcessor.processOnce((RequestPackage) any);
+                result = new OutOfMemoryError("injected");
+            }
+        };
+
+        Method handleRequest = MySQLReadListener.class.getDeclaredMethod("handleRequest", RequestPackage.class);
+        handleRequest.setAccessible(true);
+        Assertions.assertDoesNotThrow(() -> handleRequest.invoke(listener, new RequestPackage(0, ByteBuffer.allocate(0))));
+
+        new Verifications() {
+            {
+                ctx.setKilled();
+                times = 1;
+                ctx.cleanup();
+                times = 1;
+            }
+        };
     }
 }

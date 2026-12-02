@@ -34,6 +34,7 @@
 
 package com.starrocks.mysql;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.starrocks.common.Config;
 import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.util.NetUtils;
@@ -45,19 +46,27 @@ import org.xnio.OptionMap;
 import org.xnio.Options;
 import org.xnio.StreamConnection;
 import org.xnio.Xnio;
+import org.xnio.XnioIoThread;
 import org.xnio.XnioWorker;
 import org.xnio.channels.AcceptingChannel;
 
 import java.io.IOException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 
 // MySQL protocol network service
 public class MysqlServer {
     private static final Logger LOG = LogManager.getLogger(MysqlServer.class);
+    private static final BiConsumer<Integer, Throwable> DEFAULT_FATAL_EXIT_HANDLER = MysqlServer::defaultFatalExit;
 
     protected int port;
     protected volatile boolean running;
+    private volatile boolean healthy = true;
+    private final AtomicBoolean fatalErrorHandled = new AtomicBoolean(false);
     private ConnectScheduler scheduler = null;
+    private final ThreadGroup workerThreadGroup;
+    private final BiConsumer<Integer, Throwable> fatalExitHandler;
     private final XnioWorker xnioWorker;
 
     private final AcceptListener acceptListener;
@@ -69,13 +78,82 @@ public class MysqlServer {
             .newDaemonCacheThreadPool(Config.max_mysql_service_task_threads_num, "starrocks-mysql-nio-pool", true);
 
     public MysqlServer(int port, ConnectScheduler connectScheduler) {
+        this(port, connectScheduler, DEFAULT_FATAL_EXIT_HANDLER);
+    }
+
+    @VisibleForTesting
+    MysqlServer(int port, ConnectScheduler connectScheduler, BiConsumer<Integer, Throwable> fatalExitHandler) {
         this.port = port;
+        this.fatalExitHandler = fatalExitHandler == null ? DEFAULT_FATAL_EXIT_HANDLER : fatalExitHandler;
+        this.workerThreadGroup = new ThreadGroup("starrocks-mysql-nio") {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                if (!(t instanceof XnioIoThread)) {
+                    super.uncaughtException(t, e);
+                    return;
+                }
+                handleFatalWorkerThreadError(t, e);
+            }
+        };
         this.xnioWorker = Xnio.getInstance().createWorkerBuilder()
                 .setWorkerName("starrocks-mysql-nio")
+                .setThreadGroup(workerThreadGroup)
                 .setWorkerIoThreads(Config.mysql_service_io_threads_num)
                 .setExternalExecutorService(taskService).build();
         // connectScheduler only used for idle check.
         this.acceptListener = new AcceptListener(connectScheduler);
+    }
+
+    private static void defaultFatalExit(int status, Throwable cause) {
+        if (cause instanceof OutOfMemoryError) {
+            // Avoid ShutdownHook allocations or blocking when the heap is exhausted.
+            Runtime.getRuntime().halt(status);
+        }
+        try {
+            System.exit(status);
+        } catch (Throwable ignored) {
+            Runtime.getRuntime().halt(status);
+        }
+    }
+
+    private void handleFatalWorkerThreadError(Thread t, Throwable e) {
+        // Flip health with zero heap allocation before attempting to log or exit.
+        healthy = false;
+        boolean first = fatalErrorHandled.compareAndSet(false, true);
+        try {
+            LOG.fatal("Fatal uncaught error in MySQL NIO thread {}, marking MySQL server unhealthy",
+                    t.getName(), e);
+        } catch (Throwable ignored) {
+            // Do not let secondary OOM during logging skip fail-fast handling.
+        }
+        if (first && Config.mysql_server_exit_on_fatal_error) {
+            try {
+                fatalExitHandler.accept(-1, e);
+            } catch (Throwable ignored) {
+                if (fatalExitHandler == DEFAULT_FATAL_EXIT_HANDLER) {
+                    Runtime.getRuntime().halt(-1);
+                }
+            }
+        }
+    }
+
+    public boolean isHealthy() {
+        return healthy;
+    }
+
+    @VisibleForTesting
+    ThreadGroup getWorkerThreadGroup() {
+        return workerThreadGroup;
+    }
+
+    @VisibleForTesting
+    XnioWorker getXnioWorker() {
+        return xnioWorker;
+    }
+
+    @VisibleForTesting
+    void shutdownWorker() {
+        xnioWorker.shutdown();
     }
 
     // start MySQL protocol service

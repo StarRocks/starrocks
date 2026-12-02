@@ -312,6 +312,34 @@ public class SRTThreadPoolServerTest {
         Assertions.assertEquals(1, server.reportExpiredConnections(true));
     }
 
+    @Test
+    public void testAcceptOutOfMemoryKeepsAcceptorLoopAlive() throws Exception {
+        TServerTransport serverTransport = Mockito.mock(TServerTransport.class);
+        TTransport secondClient = Mockito.mock(TTransport.class);
+        ExecutorService executor = Mockito.mock(ExecutorService.class);
+
+        SRTThreadPoolServer server = new SRTThreadPoolServer(
+                new SRTThreadPoolServer.Args(serverTransport)
+                        .processor(Mockito.mock(TProcessor.class))
+                        .executorService(executor));
+        AtomicInteger acceptCalls = new AtomicInteger(0);
+        Mockito.when(serverTransport.accept()).thenAnswer(invocation -> {
+            int call = acceptCalls.getAndIncrement();
+            if (call == 0) {
+                throw new OutOfMemoryError("injected");
+            }
+            if (call == 1) {
+                return secondClient;
+            }
+            server.stop();
+            throw new TTransportException("stop test server");
+        });
+
+        Assertions.assertTimeoutPreemptively(Duration.ofSeconds(5), server::execute);
+
+        Mockito.verify(executor, Mockito.times(1)).execute(Mockito.any(Runnable.class));
+    }
+
     /** Runs the expiry bookkeeping a worker does, without needing a real queued connection. */
     private void expire(SRTThreadPoolServer server, int count) {
         TTransport client = Mockito.mock(TTransport.class);

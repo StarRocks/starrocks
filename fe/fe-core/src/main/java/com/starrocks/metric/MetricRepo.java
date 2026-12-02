@@ -549,6 +549,7 @@ public final class MetricRepo {
 
     // Currently, we use gauge for safe mode metrics, since we do not have unTyped metrics till now
     public static GaugeMetricImpl<Integer> GAUGE_SAFE_MODE;
+    public static GaugeMetric<Integer> GAUGE_MYSQL_SERVER_HEALTHY;
     public static GaugeMetric<Long> GAUGE_THRIFT_SERVER_ACCEPTOR_STALL_MS;
     public static LongCounterMetric COUNTER_THRIFT_SERVER_REJECTED_CONNECTIONS;
     public static LongCounterMetric COUNTER_THRIFT_SERVER_EXPIRED_CONNECTIONS;
@@ -579,6 +580,16 @@ public final class MetricRepo {
         GAUGE_ROUTINE_LOAD_LAGS = new ArrayList<>();
         GAUGE_MEMORY_USAGE_STATS = new ArrayList<>();
         GAUGE_OBJECT_COUNT_STATS = new ArrayList<>();
+
+        GAUGE_MYSQL_SERVER_HEALTHY = new GaugeMetric<>(
+                "mysql_server_healthy", MetricUnit.NOUNIT,
+                "1 if the MySQL server NIO threads are healthy, 0 if a fatal uncaught error occurred") {
+            @Override
+            public Integer getValue() {
+                return ExecuteEnv.getInstance().isMysqlServerHealthy() ? 1 : 0;
+            }
+        };
+        STARROCKS_METRIC_REGISTER.addMetric(GAUGE_MYSQL_SERVER_HEALTHY);
 
         GAUGE_THRIFT_SERVER_ACCEPTOR_STALL_MS = new GaugeMetric<>(
                 "thrift_server_acceptor_stall_ms", MetricUnit.MILLISECONDS,

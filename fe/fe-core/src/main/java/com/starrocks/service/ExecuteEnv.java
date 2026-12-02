@@ -35,12 +35,14 @@
 package com.starrocks.service;
 
 import com.starrocks.common.Config;
+import com.starrocks.mysql.MysqlServer;
 import com.starrocks.qe.ConnectScheduler;
 
 // Execute environment, used to save other module, need to singleton
 public class ExecuteEnv {
     private static final ExecuteEnv INSTANCE = new ExecuteEnv();
     private ConnectScheduler scheduler;
+    private volatile MysqlServer mysqlServer;
 
     private ExecuteEnv() {
     }
@@ -56,5 +58,18 @@ public class ExecuteEnv {
 
     public ConnectScheduler getScheduler() {
         return scheduler;
+    }
+
+    public MysqlServer getMysqlServer() {
+        return mysqlServer;
+    }
+
+    public void setMysqlServer(MysqlServer mysqlServer) {
+        this.mysqlServer = mysqlServer;
+    }
+
+    public boolean isMysqlServerHealthy() {
+        MysqlServer server = this.mysqlServer;
+        return server == null || server.isHealthy();
     }
 }

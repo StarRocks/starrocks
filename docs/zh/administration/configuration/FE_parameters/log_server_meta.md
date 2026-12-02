@@ -1192,6 +1192,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: MySQL 协议通道单次写包的超时时间。限制 FE worker 在发送结果行时等待慢客户端 TCP 接收缓冲区排空的时长。不限制的话 worker 可能在 `Selector.select()` 上无限阻塞，且查询无法被 `KILL QUERY` 终止。设置为 `0` 禁用（旧版无限等待行为）。
 - 引入版本: v4.1
 
+### `mysql_server_exit_on_fatal_error`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 当未捕获的致命错误（如 `OutOfMemoryError`）导致 MySQL NIO Accept 或 I/O 工作线程退出时，是否主动终止 FE 进程。开启后可由外部守护进程自动拉起重启 FE，避免 `9030` 端口处于假死监听状态。关闭时 FE 进程不退出，但会将 `/api/health`、`/api/bootstrap` 和 `mysql_server_healthy` 标记为不健康。
+- 引入版本: -
+
 ### `mysql_server_version`
 
 - 默认值: 8.0.33

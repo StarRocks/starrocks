@@ -47,6 +47,7 @@ import com.starrocks.http.BaseResponse;
 import com.starrocks.http.IllegalArgException;
 import com.starrocks.monitor.jvm.JvmStats;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.service.ExecuteEnv;
 import io.netty.handler.codec.http.HttpMethod;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -84,7 +85,9 @@ public class BootstrapFinishAction extends RestBaseAction {
 
         // to json response
         BootstrapResult result;
-        if (isReady) {
+        if (!ExecuteEnv.getInstance().isMysqlServerHealthy()) {
+            result = new BootstrapResult("mysql server is unhealthy");
+        } else if (isReady) {
             result = new BootstrapResult();
             String token = request.getSingleParameter(TOKEN);
             if (!Strings.isNullOrEmpty(token)) {

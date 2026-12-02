@@ -183,6 +183,7 @@ public class StarRocksFEServer {
                 httpsServer.get().start();
             }
             qeService.start();
+            ExecuteEnv.getInstance().setMysqlServer(qeService.getMysqlServer());
             arrowFlightSqlService.start();
 
             if (Config.enable_groovy_debug_server) {

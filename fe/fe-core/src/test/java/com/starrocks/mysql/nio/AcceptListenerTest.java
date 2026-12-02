@@ -15,13 +15,16 @@
 package com.starrocks.mysql.nio;
 
 import com.starrocks.qe.ConnectScheduler;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.xnio.StreamConnection;
+import org.xnio.XnioWorker;
 import org.xnio.channels.AcceptingChannel;
 
 import java.net.InetSocketAddress;
 
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -45,5 +48,39 @@ public class AcceptListenerTest {
         verify(connection).close();
         verify(channel, never()).getWorker();
         verify(scheduler, never()).registerConnection(any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testOutOfMemoryInAcceptPathClosesConnectionAndDoesNotPropagate() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        StreamConnection connection = mock(StreamConnection.class);
+        when(channel.accept()).thenReturn(connection);
+        when(connection.getPeerAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 9030));
+        when(scheduler.getNextConnectionId()).thenThrow(new OutOfMemoryError("injected"));
+
+        Assertions.assertDoesNotThrow(() -> new AcceptListener(scheduler).handleEvent(channel));
+
+        verify(connection).close();
+        verify(channel, never()).getWorker();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testOutOfMemoryInWorkerExecuteClosesConnectionAndDoesNotPropagate() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        StreamConnection connection = mock(StreamConnection.class);
+        XnioWorker worker = mock(XnioWorker.class);
+        when(channel.accept()).thenReturn(connection);
+        when(connection.getPeerAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 9030));
+        when(scheduler.getNextConnectionId()).thenReturn(1);
+        when(channel.getWorker()).thenReturn(worker);
+        doThrow(new OutOfMemoryError("injected")).when(worker).execute(any(Runnable.class));
+
+        Assertions.assertDoesNotThrow(() -> new AcceptListener(scheduler).handleEvent(channel));
+
+        verify(connection).close();
     }
 }

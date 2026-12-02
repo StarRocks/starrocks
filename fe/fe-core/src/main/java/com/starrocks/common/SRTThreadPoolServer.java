@@ -267,15 +267,32 @@ public class SRTThreadPoolServer extends TServer {
                 submitClient(client);
             } catch (TTransportException ttx) {
                 if (!stopped_) {
-                    LOG.warn("Transport error occurred during acceptance of message.", ttx);
+                    warnSafely("Transport error occurred during acceptance of message.", ttx);
                 }
             } catch (Throwable t) {
-                LOG.warn("Error occurred during acceptance of message.", t);
+                warnSafely("Error occurred during acceptance of message.", t);
+                if (t instanceof OutOfMemoryError && !stopped_) {
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    } catch (OutOfMemoryError ignored) {
+                        // Ignore secondary OOM while backing off.
+                    }
+                }
             }
         }
         // The acceptor is the only reporter, so flush what the open window still holds.
         // Unreachable outside tests -- see serve().
         reportRejectedConnections(true);
+    }
+
+    private static void warnSafely(String msg, Throwable t) {
+        try {
+            LOG.warn(msg, t);
+        } catch (OutOfMemoryError ignored) {
+            // Keep the thrift accept loop alive when logging itself runs out of heap.
+        }
     }
 
     @VisibleForTesting
@@ -287,8 +304,16 @@ public class SRTThreadPoolServer extends TServer {
             recordRejectedConnection(client);
             client.close();
         } catch (Throwable t) {
-            client.close();
-            LOG.error("ExecutorService threw error: " + t, t);
+            try {
+                client.close();
+            } catch (Throwable ignored) {
+                // Best-effort close.
+            }
+            try {
+                LOG.error("ExecutorService threw error: {}", t.getMessage(), t);
+            } catch (OutOfMemoryError ignored) {
+                // Keep the thrift accept loop alive when logging itself runs out of heap.
+            }
         }
     }
 

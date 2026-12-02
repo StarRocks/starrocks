@@ -68,5 +68,9 @@ public class QeService {
             return false;
         }
     }
+
+    public MysqlServer getMysqlServer() {
+        return mysqlServer;
+    }
 }
 

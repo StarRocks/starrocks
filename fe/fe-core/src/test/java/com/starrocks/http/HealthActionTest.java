@@ -15,16 +15,22 @@
 package com.starrocks.http;
 
 import com.starrocks.http.rest.HealthAction;
+import com.starrocks.mysql.MysqlServer;
+import com.starrocks.service.ExecuteEnv;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.util.ReferenceCountUtil;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class HealthActionTest extends HttpServerTestUtils {
 
@@ -48,6 +54,37 @@ public class HealthActionTest extends HttpServerTestUtils {
         assertEquals(0, executor.pendingTaskCount());
         assertEquals(0, context.numResponses());
         assertFalse(context.isFlushed());
+    }
+
+    @Test
+    public void testUnhealthyMysqlServerReturnsInternalServerError() {
+        MysqlServer unhealthyServer = mock(MysqlServer.class);
+        when(unhealthyServer.isHealthy()).thenReturn(false);
+        ExecuteEnv.getInstance().setMysqlServer(unhealthyServer);
+        try {
+            AtomicReference<HttpResponseStatus> statusRef = new AtomicReference<>();
+            class UnhealthyProbeAction extends HealthAction {
+                UnhealthyProbeAction(ActionController controller) {
+                    super(controller);
+                }
+
+                @Override
+                public void sendResult(BaseRequest request, BaseResponse response, HttpResponseStatus status) {
+                    statusRef.set(status);
+                }
+
+                void invokeExecuteWithoutPassword(BaseRequest request, BaseResponse response) {
+                    super.executeWithoutPassword(request, response);
+                }
+            }
+            UnhealthyProbeAction action = new UnhealthyProbeAction(new ActionController());
+            BaseRequest request = mock(BaseRequest.class);
+            BaseResponse response = new BaseResponse();
+            action.invokeExecuteWithoutPassword(request, response);
+            assertEquals(HttpResponseStatus.INTERNAL_SERVER_ERROR, statusRef.get());
+        } finally {
+            ExecuteEnv.getInstance().setMysqlServer(null);
+        }
     }
 
     private static class MockHealthAction extends HealthAction {
