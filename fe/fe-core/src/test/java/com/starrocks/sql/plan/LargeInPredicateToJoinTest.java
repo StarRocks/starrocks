@@ -525,7 +525,7 @@ public class LargeInPredicateToJoinTest extends PlanTestBase {
         assertLargeNotInTransformation("select * from t0 where not (v1 in (1, 2, 3, 4))");
 
         LargeInPredicateOperator in = new LargeInPredicateOperator("1, 2, 3, 4", List.of(1L, 2L, 3L, 4L), 4, false,
-                IntegerType.BIGINT, List.of(new ColumnRefOperator(1, IntegerType.BIGINT, "v1", true),
+                Type.BIGINT, List.of(new ColumnRefOperator(1, Type.BIGINT, "v1", true),
                         ConstantOperator.createBigint(1)));
         InPredicateOperator negated = in.withArguments(true, in.getChildren());
         assertInstanceOf(LargeInPredicateOperator.class, negated);
