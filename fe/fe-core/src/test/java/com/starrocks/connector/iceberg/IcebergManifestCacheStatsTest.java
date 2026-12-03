@@ -61,6 +61,7 @@ import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.ParallelIterable;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -130,8 +131,12 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
     }
 
     private static Set<String> planFiles(TableScan scan) throws IOException {
+        return filePaths(planTasks(scan));
+    }
+
+    private static Set<String> filePaths(Iterable<FileScanTask> tasks) {
         Set<String> files = new TreeSet<>();
-        for (FileScanTask task : planTasks(scan)) {
+        for (FileScanTask task : tasks) {
             files.add(task.file().location());
         }
         return files;
@@ -178,7 +183,13 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         Mockito.clearInvocations(executor);
         StarRocksIcebergTableScan warmScan = (StarRocksIcebergTableScan) newScan(catalog, table, filter)
                 .planWith(executor);
-        Assertions.assertEquals(singleMatch, planFiles(warmScan));
+        try (CloseableIterable<FileScanTask> tasks = warmScan.planFiles()) {
+            // Inspect planning inside SnapshotScan's completion wrapper, but consume and close the wrapper
+            // so the scan-report callback still runs.
+            CloseableIterable<?> plannedTasks = Deencapsulation.getField(tasks, "val$iterable");
+            Assertions.assertFalse(plannedTasks instanceof ParallelIterable<?>, "One cached manifest filters inline");
+            Assertions.assertEquals(singleMatch, filePaths(tasks));
+        }
         Assertions.assertEquals(1, warmScan.getCachedDataManifests());
         Assertions.assertEquals(FILES, warmScan.getCachedDataFileEntries());
         Mockito.verify(executor, Mockito.never()).execute(Mockito.any(Runnable.class));
@@ -192,15 +203,39 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         Assertions.assertEquals(twoMatches, planFiles(mixedScan));
         Assertions.assertEquals(1, mixedScan.getCachedDataManifests());
         Assertions.assertEquals(FILES, mixedScan.getCachedDataFileEntries());
-        Mockito.verify(executor).execute(Mockito.any(Runnable.class));
+        // The one cold manifest plans inline; cached work uses a separate filtering pool.
+        Mockito.verify(executor, Mockito.never()).execute(Mockito.any(Runnable.class));
+
+        // A fresh catalog has no cached manifests, so both cold reads use the supplied planning executor.
+        Mockito.clearInvocations(executor);
+        StarRocksIcebergTableScan coldMultiScan = (StarRocksIcebergTableScan) newScan(newCatalog(Map.of()), table, filter)
+                .planWith(executor);
+        Assertions.assertEquals(twoMatches, planFiles(coldMultiScan));
+        Assertions.assertEquals(0, coldMultiScan.getCachedDataManifests());
+        Assertions.assertEquals(0L, coldMultiScan.getCachedDataFileEntries());
+        Mockito.verify(executor, Mockito.times(2)).execute(Mockito.any(Runnable.class));
 
         Mockito.clearInvocations(executor);
         StarRocksIcebergTableScan multiScan = (StarRocksIcebergTableScan) newScan(catalog, table, filter)
                 .planWith(executor);
-        Assertions.assertEquals(twoMatches, planFiles(multiScan));
+        try (CloseableIterable<FileScanTask> tasks = multiScan.planFiles()) {
+            CloseableIterable<?> plannedTasks = Deencapsulation.getField(tasks, "val$iterable");
+            Assertions.assertInstanceOf(ParallelIterable.class, plannedTasks);
+            ExecutorService filterPool = Deencapsulation.getField(plannedTasks, "workerPool");
+            Assertions.assertNotSame(executor, filterPool);
+            ExecutorService trackedFilterPool = Mockito.mock(ExecutorService.class);
+            Mockito.doAnswer(invocation -> {
+                filterPool.execute(invocation.getArgument(0));
+                return null;
+            }).when(trackedFilterPool).execute(Mockito.any(Runnable.class));
+            // Track this scan's real filtering submissions without replacing the shared pool.
+            Deencapsulation.setField(plannedTasks, "workerPool", trackedFilterPool);
+            Assertions.assertEquals(twoMatches, filePaths(tasks));
+            Mockito.verify(trackedFilterPool, Mockito.times(2)).execute(Mockito.any(Runnable.class));
+        }
         Assertions.assertEquals(2, multiScan.getCachedDataManifests());
         Assertions.assertEquals(2L * FILES, multiScan.getCachedDataFileEntries());
-        Mockito.verify(executor, Mockito.times(2)).execute(Mockito.any(Runnable.class));
+        Mockito.verify(executor, Mockito.never()).execute(Mockito.any(Runnable.class));
     }
 
     @Test
