@@ -634,6 +634,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_PRUNE_SUBFIELD = "cbo_prune_subfield";
     public static final String CBO_PRUNE_JSON_SUBFIELD = "cbo_prune_json_subfield";
     public static final String CBO_PRUNE_JSON_SUBFIELD_DEPTH = "cbo_prune_json_subfield_depth";
+    public static final String ENABLE_UNION_CHILD_SUBFIELD_PUSHDOWN = "enable_union_child_subfield_pushdown";
     public static final String CBO_PUSH_DOWN_AGG_WITH_MULTI_COLUMN_STATS = "cbo_push_down_aggregate_with_multi_column_stats";
     public static final String CBO_USE_HISTOGRAM_EVALUDATE_LIST_PARTITION = "cbo_use_histogram_evaluate_list_partition";
     public static final String ENABLE_OPTIMIZER_REWRITE_GROUPINGSETS_TO_UNION_ALL =
@@ -1744,6 +1745,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = CBO_PRUNE_JSON_SUBFIELD_DEPTH, flag = VariableMgr.INVISIBLE)
     private int cboPruneJsonSubfieldDepth = 20;
 
+    @VarAttr(name = ENABLE_UNION_CHILD_SUBFIELD_PUSHDOWN)
+    private boolean enableUnionChildSubfieldPushdown = true;
+
     @VarAttr(name = CBO_USE_HISTOGRAM_EVALUDATE_LIST_PARTITION, flag = VariableMgr.INVISIBLE)
     private boolean cboUseHistogramEvaluateListPartition = false;
 
@@ -2782,6 +2786,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setCboPruneJsonSubfield(boolean cboPruneJsonSubfield) {
         this.cboPruneJsonSubfield = cboPruneJsonSubfield;
+    }
+
+    public boolean isEnableUnionChildSubfieldPushdown() {
+        return enableUnionChildSubfieldPushdown;
+    }
+
+    public void setEnableUnionChildSubfieldPushdown(boolean enableUnionChildSubfieldPushdown) {
+        this.enableUnionChildSubfieldPushdown = enableUnionChildSubfieldPushdown;
     }
 
     public void setEnableArrayLowCardinalityOptimize(boolean enableArrayLowCardinalityOptimize) {
