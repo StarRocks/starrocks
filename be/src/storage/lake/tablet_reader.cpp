@@ -1338,7 +1338,22 @@ Status TabletReader::init_compaction_column_paths(const TabletReaderParams& read
         const bool mixed = !readers.empty() && readers.size() + num_plain == num_readers && num_plain > 0;
         if (readers.size() == num_readers || (mixed && mixed_inputs)) {
             JsonPathDeriver deriver;
+<<<<<<< HEAD
             deriver.init_flat_json_config(flat_json_config.get());
+=======
+
+            // _tablet_metadata is the version this reader was opened on, so the table's own
+            // flat_json properties are already in hand. Probing TabletManager's cache for them
+            // instead only added a way to lose them: a miss there yields no config at all, and the
+            // deriver then falls back to the be.conf globals -- deciding the compacted column's
+            // shape from the wrong settings on a table that set its own.
+            if (_tablet_metadata->has_flat_json_config()) {
+                auto flat_json_config = std::make_shared<FlatJsonConfig>();
+                flat_json_config->update(_tablet_metadata->flat_json_config());
+                deriver.init_flat_json_config(flat_json_config.get());
+            }
+
+>>>>>>> 776590ca08f... [BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#62374)
             deriver.derived(readers);
             auto paths = deriver.flat_paths();
             auto types = deriver.flat_types();

@@ -543,6 +543,18 @@ StatusOr<bool> RowsetUpdateState::file_exist(const std::string& full_path) {
 // materializing one per segment.
 static const Filter kNoRowSelector;
 
+<<<<<<< HEAD
+=======
+std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params) {
+    if (params.metadata == nullptr || !params.metadata->has_flat_json_config()) {
+        return nullptr;
+    }
+    auto config = std::make_shared<FlatJsonConfig>();
+    config->update(params.metadata->flat_json_config());
+    return config;
+}
+
+>>>>>>> 776590ca08f... [BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#62374)
 Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, const RowsetUpdateStateParams& params,
                                           std::map<int, SegmentFileInfo>* replace_segments,
                                           std::vector<FileMetaPB>* orphan_files) {
@@ -667,6 +679,10 @@ Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, c
     const Filter& owned = narrowed_emit ? narrowed_owned : reported_owned;
     const bool filter_unowned_rows = narrowed_emit || !reported_owned.empty();
 
+<<<<<<< HEAD
+=======
+    auto flat_json_config = publish_flat_json_config(params);
+>>>>>>> 776590ca08f... [BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#62374)
     int64_t t_rewrite_start = MonotonicMillis();
     if (has_auto_increment_partial_update_state(params) &&
         !_auto_increment_partial_update_states[segment_id].skip_rewrite) {
