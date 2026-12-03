@@ -122,6 +122,11 @@ public class ScalarOperatorToIcebergExpr {
                 ? new IcebergContext(context.getSchema(), context.isInsideNot(), true)
                 : context;
         List<Expression> expressions = Lists.newArrayList();
+<<<<<<< HEAD
+=======
+        ExclusionRanges exclusionRanges = null;
+        OrNotEqualRanges orNotEqualRanges = null;
+>>>>>>> 83edd78d3a8... [Enhancement][RB-1656] Preserve OR branches when pruning Iceberg not-equal predicates (#69819)
         for (ScalarOperator operator : operators) {
             Expression filterExpr = operator.accept(visitor, effectiveContext);
             if (filterExpr == null) {
@@ -129,12 +134,20 @@ public class ScalarOperatorToIcebergExpr {
                     LOG.debug("Strict mode: cannot convert operator {}", operator.debugString());
                     return null;
                 }
+                orNotEqualRanges = OrNotEqualRanges.collect(orNotEqualRanges, operator, visitor,
+                        effectiveContext, true);
                 continue;
             }
 
             try {
                 Binder.bind(context.getSchema(), filterExpr, false);
                 expressions.add(filterExpr);
+<<<<<<< HEAD
+=======
+                exclusionRanges = ExclusionRanges.collect(exclusionRanges, operator, effectiveContext);
+                orNotEqualRanges = OrNotEqualRanges.collect(orNotEqualRanges, operator, visitor,
+                        effectiveContext, false);
+>>>>>>> 83edd78d3a8... [Enhancement][RB-1656] Preserve OR branches when pruning Iceberg not-equal predicates (#69819)
             } catch (ValidationException e) {
                 if (strict) {
                     LOG.debug("Strict mode: bind failed, {}", operator.debugString());
@@ -160,9 +173,19 @@ public class ScalarOperatorToIcebergExpr {
             }
         }
 
+<<<<<<< HEAD
         LOG.debug("Number of predicates pushed down / Total number of predicates: {}/{}",
                 expressions.size(), operators.size());
         return expressions.stream().reduce(Expressions.alwaysTrue(), Expressions::and);
+=======
+        Expression result = expressions.stream().reduce(Expressions.alwaysTrue(), Expressions::and);
+        result = exclusionRanges == null ? result : exclusionRanges.appendTo(result);
+        result = orNotEqualRanges == null ? result : orNotEqualRanges.appendTo(result);
+        int recovered = orNotEqualRanges == null ? 0 : orNotEqualRanges.recoveredPredicates;
+        LOG.debug("Number of predicates pushed down / Total number of predicates: {}/{}",
+                expressions.size() + recovered, operators.size());
+        return result;
+>>>>>>> 83edd78d3a8... [Enhancement][RB-1656] Preserve OR branches when pruning Iceberg not-equal predicates (#69819)
     }
 
     /**
@@ -219,6 +242,585 @@ public class ScalarOperatorToIcebergExpr {
         }
     }
 
+<<<<<<< HEAD
+=======
+    /**
+     * Bounded SQL exclusion file-pruning supplements. Native conversion and BE predicates remain intact.
+     * Only a successful positive conjunct can be collected; no collector is allocated for other predicates.
+     */
+    private static final class ExclusionRanges {
+        private static final int MAX_STRING_VALUES = 16;
+        private static final int MAX_INTEGER_VALUES = 32;
+        private static final int MAX_STRING_LENGTH = 256;
+        private final IcebergContext context;
+        private List<InPredicateOperator> candidates;
+        private List<ScalarOperator> singletons;
+        private int remainingValues = 128;
+        private int remainingStringChars = 4096;
+
+        private ExclusionRanges(IcebergContext context) {
+            this.context = context;
+        }
+
+        private static ExclusionRanges collect(ExclusionRanges ranges, ScalarOperator operator, IcebergContext context) {
+            if (context.isStrict() || context.isInsideNot()) {
+                return ranges;
+            }
+            if (operator instanceof CompoundPredicateOperator compound) {
+                if (compound.getCompoundType() == CompoundPredicateOperator.CompoundType.AND) {
+                    ranges = collect(ranges, compound.getChild(0), context);
+                    ranges = collect(ranges, compound.getChild(1), context);
+                }
+            } else if (operator instanceof InPredicateOperator in && eligibleType(in, context) != null) {
+                if (ranges == null) {
+                    ranges = new ExclusionRanges(context);
+                }
+                if (in.getChildren().size() == 2) {
+                    ranges.addSingleton(in);
+                } else {
+                    if (ranges.candidates == null) {
+                        ranges.candidates = Lists.newArrayList();
+                    }
+                    ranges.candidates.add(in);
+                }
+            } else if (operator instanceof BinaryPredicateOperator binary && binary.getBinaryType() == BinaryType.NE
+                    && eligibleType(binary, context) != null) {
+                if (ranges == null) {
+                    ranges = new ExclusionRanges(context);
+                }
+                ranges.addSingleton(binary);
+            }
+            return ranges;
+        }
+
+        private void addSingleton(ScalarOperator operator) {
+            if (singletons == null) {
+                singletons = Lists.newArrayList();
+            }
+            singletons.add(operator);
+        }
+
+        private Expression appendTo(Expression base) {
+            if (base.op() == Expression.Operation.FALSE) {
+                return base;
+            }
+            // All native predicates/preimages run first. One gate skips every supplement when they reject a file.
+            List<Expression> supplements = Lists.newArrayList();
+            // New singleton candidates must not consume the budget of previously supported multi-value predicates.
+            if (candidates != null) {
+                for (InPredicateOperator candidate : candidates) {
+                    appendSupplement(ranges(candidate), supplements);
+                }
+            }
+            if (singletons != null) {
+                for (ScalarOperator candidate : singletons) {
+                    Expression range = candidate instanceof InPredicateOperator in ? ranges(in)
+                            : singleRange(candidate.getChild(0), (ConstantOperator) candidate.getChild(1),
+                                    eligibleType((BinaryPredicateOperator) candidate, context));
+                    appendSupplement(range, supplements);
+                }
+            }
+            return supplements.isEmpty() ? base : and(base, conjunction(supplements, 0, supplements.size()));
+        }
+
+        private void appendSupplement(Expression range, List<Expression> supplements) {
+            if (range == null) {
+                return;
+            }
+            try {
+                Binder.bind(context.getSchema(), range, false);
+                supplements.add(range);
+            } catch (ValidationException e) {
+                // A failed supplement must not discard the already validated native predicate.
+                LOG.debug("binding supplementary exclusion ranges {} failed", range);
+            }
+        }
+
+        private static Expression conjunction(List<Expression> expressions, int start, int end) {
+            if (end - start == 1) {
+                return expressions.get(start);
+            }
+            int middle = start + (end - start) / 2;
+            return and(conjunction(expressions, start, middle), conjunction(expressions, middle, end));
+        }
+
+        private static Type eligibleType(InPredicateOperator in, IcebergContext context) {
+            if (!in.isNotIn() || in.isSubquery() || !(in.getChild(0) instanceof ColumnRefOperator column)) {
+                return null;
+            }
+            int count = in.getChildren().size() - 1;
+            PrimitiveType primitive = column.getType().getPrimitiveType();
+            int limit = primitive == PrimitiveType.VARCHAR ? MAX_STRING_VALUES
+                    : primitive == PrimitiveType.INT || primitive == PrimitiveType.BIGINT ? MAX_INTEGER_VALUES : 0;
+            // Check the raw length before extracting literals, sorting, or allocating a supplemental tree.
+            if (count < 1 || count > limit) {
+                return null;
+            }
+            return columnType(column, context);
+        }
+
+        private static Type eligibleType(BinaryPredicateOperator binary, IcebergContext context) {
+            if (binary.getBinaryType() != BinaryType.NE || !(binary.getChild(0) instanceof ColumnRefOperator column)
+                    || !(binary.getChild(1) instanceof ConstantOperator constant)) {
+                return null;
+            }
+            Type type = columnType(column, context);
+            Object value = type == null ? null : literal(constant, type);
+            return value == null || value instanceof String string && string.length() > MAX_STRING_LENGTH ? null : type;
+        }
+
+        private static Type columnType(ColumnRefOperator column, IcebergContext context) {
+            PrimitiveType primitive = column.getType().getPrimitiveType();
+            String name = getColumnName(column);
+            Type type = name == null ? null : context.getSchema().fieldType(name);
+            if (type == null) {
+                return null;
+            }
+            boolean matches = primitive == PrimitiveType.VARCHAR && type.typeId() == Type.TypeID.STRING
+                    || primitive == PrimitiveType.INT && type.typeId() == Type.TypeID.INTEGER
+                    || primitive == PrimitiveType.BIGINT && type.typeId() == Type.TypeID.LONG;
+            return matches ? type : null;
+        }
+
+        private static Expression nativeIntegerNotEqual(BinaryPredicateOperator binary, IcebergContext context) {
+            if (context.isStrict() || context.isInsideNot()) {
+                return null;
+            }
+            Type type = eligibleType(binary, context);
+            if (type == null || type.typeId() == Type.TypeID.STRING) {
+                return null;
+            }
+            return notEqual(getColumnName(binary.getChild(0)), literal((ConstantOperator) binary.getChild(1), type));
+        }
+
+        /**
+         * Normalize only exact integer literals for a bounded NOT IN, without changing the generic literal converter.
+         * The SQL column and constants are never modified; out-of-range or incompatible literals retain fallback.
+         */
+        private static Expression nativeIntegerNotIn(InPredicateOperator in, IcebergContext context) {
+            if (context.isStrict() || context.isInsideNot()) {
+                return null;
+            }
+            Type type = eligibleType(in, context);
+            if (type == null || type.typeId() == Type.TypeID.STRING) {
+                return null;
+            }
+            List<Object> values = Lists.newArrayListWithCapacity(in.getChildren().size() - 1);
+            for (ScalarOperator child : in.getListChildren()) {
+                if (!(child instanceof ConstantOperator constant)) {
+                    return null;
+                }
+                Object value = literal(constant, type);
+                if (value == null) {
+                    return null;
+                }
+                values.add(value);
+            }
+            return notIn(getColumnName(in.getChild(0)), values);
+        }
+
+        private static Object literal(ConstantOperator constant, Type type) {
+            if (constant.isNull()) {
+                return null;
+            }
+            if (type.typeId() == Type.TypeID.STRING) {
+                return constant.getType().isVarchar() ? constant.getVarchar() : null;
+            }
+            long value;
+            switch (constant.getType().getPrimitiveType()) {
+                case TINYINT:
+                    value = constant.getTinyInt();
+                    break;
+                case SMALLINT:
+                    value = constant.getSmallint();
+                    break;
+                case INT:
+                    value = constant.getInt();
+                    break;
+                case BIGINT:
+                    value = constant.getBigint();
+                    break;
+                case LARGEINT:
+                    // A signed minimum literal may be parsed as LARGEINT before numeric simplification.
+                    BigInteger large = constant.getLargeInt();
+                    if (type.typeId() == Type.TypeID.INTEGER) {
+                        if (large.compareTo(BigInteger.valueOf(Integer.MIN_VALUE)) < 0
+                                || large.compareTo(BigInteger.valueOf(Integer.MAX_VALUE)) > 0) {
+                            return null;
+                        }
+                        return Integer.valueOf(large.intValue());
+                    }
+                    if (large.compareTo(BigInteger.valueOf(Long.MIN_VALUE)) < 0
+                            || large.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+                        return null;
+                    }
+                    return Long.valueOf(large.longValue());
+                default:
+                    return null;
+            }
+            if (type.typeId() == Type.TypeID.INTEGER) {
+                if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) {
+                    return null;
+                }
+                return Integer.valueOf((int) value);
+            }
+            return Long.valueOf(value);
+        }
+
+        private Expression ranges(InPredicateOperator in) {
+            int count = in.getChildren().size() - 1;
+            if (count > remainingValues) {
+                return null;
+            }
+            Type type = eligibleType(in, context);
+            if (type == null) {
+                return null;
+            }
+            if (count == 1) {
+                return in.getChild(1) instanceof ConstantOperator constant
+                        ? singleRange(in.getChild(0), constant, type) : null;
+            }
+            Object[] values = new Object[count];
+            int stringChars = 0;
+            for (int i = 0; i < count; ++i) {
+                if (!(in.getChild(i + 1) instanceof ConstantOperator constant)) {
+                    return null;
+                }
+                Object value = literal(constant, type);
+                if (value == null) {
+                    return null;
+                }
+                if (value instanceof String string) {
+                    if (string.length() > MAX_STRING_LENGTH) {
+                        return null;
+                    }
+                    stringChars += string.length();
+                    if (stringChars > remainingStringChars) {
+                        return null;
+                    }
+                }
+                values[i] = value;
+            }
+            Comparator<Object> comparator = Comparators.forType(type.asPrimitiveType());
+            Arrays.sort(values, comparator);
+            for (int i = 1; i < count; ++i) {
+                if (comparator.compare(values[i - 1], values[i]) == 0) {
+                    return null;
+                }
+            }
+            remainingValues -= count;
+            remainingStringChars -= stringChars;
+            String name = getColumnName(in.getChild(0));
+            Expression ranges;
+            if (count == 2) {
+                // Tiny lists retain the cheap three-gap order for wide or unknown statistics.
+                ranges = or(lessThan(name, values[0]),
+                        or(and(greaterThan(name, values[0]), lessThan(name, values[1])),
+                                greaterThan(name, values[1])));
+            } else {
+                Expression interior = and(greaterThan(name, values[0]), and(lessThan(name, values[count - 1]),
+                        decision(name, values, 1, count - 1)));
+                ranges = or(lessThan(name, values[0]), or(greaterThan(name, values[count - 1]), interior));
+            }
+            // NULL is outside the SQL WHERE matching domain; never rely on SDK LT(NULL, x).
+            return and(notNull(name), ranges);
+        }
+
+        private Expression singleRange(ScalarOperator column, ConstantOperator constant, Type type) {
+            if (remainingValues == 0 || type == null) {
+                return null;
+            }
+            Object value = literal(constant, type);
+            if (value == null) {
+                return null;
+            }
+            if (value instanceof String string) {
+                if (string.length() > MAX_STRING_LENGTH || string.length() > remainingStringChars) {
+                    return null;
+                }
+                remainingStringChars -= string.length();
+            }
+            remainingValues--;
+            String name = getColumnName(column);
+            // The SQL WHERE matching domain excludes NULL, unlike the SDK's native negative predicates.
+            return and(notNull(name), or(lessThan(name, value), greaterThan(name, value)));
+        }
+
+        private static Expression decision(String name, Object[] values, int start, int end) {
+            if (start == end) {
+                return Expressions.alwaysTrue();
+            }
+            int middle = start + (end - start) / 2;
+            return or(and(lessThan(name, values[middle]), decision(name, values, start, middle)),
+                    and(greaterThan(name, values[middle]), decision(name, values, middle + 1, end)));
+        }
+    }
+
+    /**
+     * A bounded, branch-preserving refinement for NE below a positive OR. The old native/preimage and
+     * top-level NOT IN gates run first. In particular, an exclusion inside OR is never appended by itself
+     * as a global conjunct: its sibling branches remain in the complete supplementary subtree.
+     */
+    private static final class OrNotEqualRanges {
+        private static final int MAX_NODES = 128;
+        private static final int MAX_EXCLUSIONS = 16;
+        private static final int MAX_LIKE_PATTERN_CHARS = 4096;
+        private final IcebergExprVisitor visitor;
+        private final IcebergContext context;
+        private final List<Expression> supplements = Lists.newArrayList();
+        private int remainingNodes = MAX_NODES;
+        private int remainingExclusions = MAX_EXCLUSIONS;
+        private int remainingStringChars = 1024;
+        private int remainingLikePatternChars = MAX_LIKE_PATTERN_CHARS;
+        private int recoveredPredicates;
+        private boolean truncated;
+        private boolean refined;
+
+        private OrNotEqualRanges(IcebergExprVisitor visitor, IcebergContext context) {
+            this.visitor = visitor;
+            this.context = context;
+        }
+
+        // Native-null roots may be recovered by a complete, bound subtree. Native binding failures
+        // never call this hook, so a failed native binding cannot be bypassed by an optional supplement.
+        private static OrNotEqualRanges collect(OrNotEqualRanges ranges, ScalarOperator operator,
+                                               IcebergExprVisitor visitor, IcebergContext context,
+                                               boolean recoverNative) {
+            if (ranges != null && !ranges.hasBudget() || !mayRefine(operator, context)) {
+                return ranges;
+            }
+            if (ranges == null) {
+                ranges = new OrNotEqualRanges(visitor, context);
+            }
+            Expression refinement = ranges.refine(operator);
+            if (refinement != null) {
+                ranges.add(refinement, operator, recoverNative);
+            }
+            return ranges;
+        }
+
+        private boolean hasBudget() {
+            return remainingNodes > 0 && remainingExclusions > 0;
+        }
+
+        private static boolean mayRefine(ScalarOperator operator, IcebergContext context) {
+            // Ordinary scalar predicates allocate no helper and do not traverse a second time.
+            return !context.isStrict() && !context.isInsideNot()
+                    && operator instanceof CompoundPredicateOperator && probe(operator, false, MAX_NODES) < 0;
+        }
+
+        // Negative means a candidate was found; otherwise return the remaining allocation-free search budget.
+        private static int probe(ScalarOperator operator, boolean insideOr, int remaining) {
+            if (remaining == 0) {
+                return 0;
+            }
+            --remaining;
+            if (operator instanceof CompoundPredicateOperator compound) {
+                if (compound.getCompoundType() == CompoundPredicateOperator.CompoundType.NOT) {
+                    return remaining;
+                }
+                insideOr |= compound.getCompoundType() == CompoundPredicateOperator.CompoundType.OR;
+                remaining = probe(compound.getChild(0), insideOr, remaining);
+                return remaining < 0 ? remaining : probe(compound.getChild(1), insideOr, remaining);
+            }
+            boolean candidate = operator instanceof BinaryPredicateOperator binary
+                    && binary.getBinaryType() == BinaryType.NE
+                    || operator instanceof InPredicateOperator in && in.isNotIn()
+                    && !in.isSubquery() && in.getChildren().size() == 2;
+            return insideOr && candidate ? -1 : remaining;
+        }
+
+        private Expression refine(ScalarOperator operator) {
+            truncated = false;
+            Expression result = subtree(operator, false);
+            return truncated || !refined ? null : result;
+        }
+
+        private Expression subtree(ScalarOperator operator, boolean insideOr) {
+            refined = false;
+            if (remainingNodes == 0) {
+                truncated = true;
+                return null;
+            }
+            --remainingNodes;
+            if (operator instanceof CompoundPredicateOperator compound) {
+                if (compound.getCompoundType() == CompoundPredicateOperator.CompoundType.NOT) {
+                    // Do not refine below NOT: inclusive supersets cannot be negated safely.
+                    return null;
+                }
+                boolean isOr = compound.getCompoundType() == CompoundPredicateOperator.CompoundType.OR;
+                Expression left = subtree(compound.getChild(0), insideOr || isOr);
+                boolean leftRefined = refined;
+                if (isOr && left == null) {
+                    // The OR cannot be completed. Charge the skipped branch's input/NE budgets as
+                    // before, but do not convert or allocate a tree that would immediately be discarded.
+                    consumeSkipped(compound.getChild(1), true);
+                    refined = false;
+                    return null;
+                }
+                Expression right = subtree(compound.getChild(1), insideOr || isOr);
+                boolean rightRefined = refined;
+                if (left != null && right != null) {
+                    refined = leftRefined || rightRefined;
+                    return isOr ? or(left, right) : and(left, right);
+                }
+                // Match native inclusive conversion: AND permits a weaker child; OR needs both branches.
+                // A dropped branch must not make an unchanged surviving subtree look newly refined.
+                refined = !isOr && (left != null ? leftRefined : rightRefined);
+                return isOr ? null : left == null ? right : left;
+            }
+            if (!reserveChildren(operator) || !reserveLikePattern(operator)) {
+                return null;
+            }
+            if (insideOr && remainingExclusions > 0) {
+                Expression exclusion = exclusion(operator, true);
+                if (exclusion != null) {
+                    refined = true;
+                    return exclusion;
+                }
+            }
+            return operator.accept(visitor, context);
+        }
+
+        private void consumeSkipped(ScalarOperator operator, boolean insideOr) {
+            if (remainingNodes == 0) {
+                truncated = true;
+                return;
+            }
+            --remainingNodes;
+            if (operator instanceof CompoundPredicateOperator compound) {
+                if (compound.getCompoundType() != CompoundPredicateOperator.CompoundType.NOT) {
+                    boolean belowOr = insideOr || compound.getCompoundType() == CompoundPredicateOperator.CompoundType.OR;
+                    consumeSkipped(compound.getChild(0), belowOr);
+                    consumeSkipped(compound.getChild(1), belowOr);
+                }
+            } else if (reserveChildren(operator) && reserveLikePattern(operator)
+                    && insideOr && remainingExclusions > 0) {
+                exclusion(operator, false);
+            }
+        }
+
+        private boolean reserveLikePattern(ScalarOperator operator) {
+            if (!(operator instanceof LikePredicateOperator like)) {
+                return true;
+            }
+            // A consolidated REGEXP proof may compare an equal-but-copied literal before exposing
+            // its source LIKEs. Bound that validation before asking for the proof a second time.
+            if (like.getChild(1) instanceof ConstantOperator literal && !literal.isNull()
+                    && literal.getType().isStringType()
+                    && literal.getVarchar().length() > remainingLikePatternChars) {
+                return false;
+            }
+            List<String> sources = like.getSourceLikePatterns();
+            if (!sources.isEmpty()) {
+                // Consolidation preserves at most two source LIKEs. Their prefixes, rather than
+                // the REGEXP literal, are copied again by the optional conversion.
+                for (String source : sources) {
+                    if (source.length() > remainingLikePatternChars) {
+                        return false;
+                    }
+                    remainingLikePatternChars -= source.length();
+                }
+            } else if (like.getLikeType() == LikePredicateOperator.LikeType.LIKE
+                    && like.getChild(1) instanceof ConstantOperator pattern
+                    && !pattern.isNull() && pattern.getType().isStringType()) {
+                int length = pattern.getVarchar().length();
+                if (length > remainingLikePatternChars) {
+                    return false;
+                }
+                remainingLikePatternChars -= length;
+            }
+            return true;
+        }
+
+        private boolean reserveChildren(ScalarOperator operator) {
+            // Count leaf operands too: a huge IN list or function tree must not be converted a second time
+            // merely because another OR branch contains an eligible NE. Raw length short-circuits first.
+            List<ScalarOperator> children = operator.getChildren();
+            if (children.size() > remainingNodes) {
+                truncated = true;
+                return false;
+            }
+            for (ScalarOperator child : children) {
+                if (remainingNodes == 0) {
+                    truncated = true;
+                    return false;
+                }
+                --remainingNodes;
+                if (!reserveChildren(child)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private Expression exclusion(ScalarOperator operator, boolean build) {
+            ScalarOperator lhs;
+            ScalarOperator rhs;
+            if (operator instanceof BinaryPredicateOperator binary && binary.getBinaryType() == BinaryType.NE) {
+                lhs = binary.getChild(0);
+                rhs = binary.getChild(1);
+                if (lhs instanceof ConstantOperator) {
+                    lhs = binary.getChild(1);
+                    rhs = binary.getChild(0);
+                }
+            } else if (operator instanceof InPredicateOperator in && in.isNotIn()
+                    && !in.isSubquery() && in.getChildren().size() == 2) {
+                lhs = in.getChild(0);
+                rhs = in.getChild(1);
+            } else {
+                return null;
+            }
+            if (!(lhs instanceof ColumnRefOperator column) || !(rhs instanceof ConstantOperator constant)) {
+                return null;
+            }
+            Type type = ExclusionRanges.columnType(column, context);
+            Object value = type == null ? null : ExclusionRanges.literal(constant, type);
+            if (value == null) {
+                return null;
+            }
+            if (value instanceof String string) {
+                if (string.length() > ExclusionRanges.MAX_STRING_LENGTH || string.length() > remainingStringChars) {
+                    return null;
+                }
+                remainingStringChars -= string.length();
+            }
+            --remainingExclusions;
+            if (!build) {
+                return null;
+            }
+            String name = column.getName();
+            // Keep the exact native NE first. SQL NULL is not part of the NE branch's matching domain;
+            // NULLs accepted by a sibling IS NULL branch are retained by the enclosing OR instead.
+            return and(notEqual(name, value), and(notNull(name), or(lessThan(name, value), greaterThan(name, value))));
+        }
+
+        private void add(Expression refinement, ScalarOperator operator, boolean recoverNative) {
+            try {
+                Binder.bind(context.getSchema(), refinement, false);
+                supplements.add(refinement);
+                if (recoverNative) {
+                    recoveredPredicates++;
+                }
+            } catch (ValidationException e) {
+                // Preserve the original native failure diagnostic for a recovery; an optional refinement
+                // of an already bound native predicate keeps its existing DEBUG-only fallback.
+                if (recoverNative) {
+                    LOG.error("binding to the table schema failed, cannot be pushed down scanOperator: {}",
+                            operator.debugString());
+                } else {
+                    LOG.debug("binding branch-preserving exclusion ranges {} failed", refinement);
+                }
+            }
+        }
+
+        private Expression appendTo(Expression base) {
+            return supplements.isEmpty() || base.op() == Expression.Operation.FALSE ? base
+                    : and(base, ExclusionRanges.conjunction(supplements, 0, supplements.size()));
+        }
+    }
+
+>>>>>>> 83edd78d3a8... [Enhancement][RB-1656] Preserve OR branches when pruning Iceberg not-equal predicates (#69819)
     private static class IcebergExprVisitor extends ScalarOperatorVisitor<Expression, IcebergContext> {
 
         private static Type getResultType(String columnName, IcebergContext context) {
