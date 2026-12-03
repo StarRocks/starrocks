@@ -20,7 +20,6 @@ import com.starrocks.persist.DropComputeNodeLog;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.system.ComputeNode;
-import com.starrocks.system.SystemInfoService;
 import com.starrocks.warehouse.Warehouse;
 import com.starrocks.warehouse.WarehouseTestBase;
 import mockit.Mock;
@@ -105,11 +104,11 @@ public class WarehouseComputeResourceProviderTest extends WarehouseTestBase {
 
     @Test
     public void testProviderGetAliveComputeNodesAfterConcurrentDrop() {
-        ComputeResource computeResource = acquireDefaultWarehouseResource();
-        SystemInfoService nodes = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
-        ComputeNode survivor = nodes.getBackendOrComputeNode(10001L);
-        ComputeNode dropped = new ComputeNode(10002L, "127.0.0.2", 9050);
-        dropped.setStarletPort(9070);
+        // GIVEN
+        final var computeResource = acquireDefaultWarehouseResource();
+        final var nodes = GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo();
+        final var survivor = nodes.getBackendOrComputeNode(10001L);
+        final var dropped = new ComputeNode(10002L, "127.0.0.2", 9050);
         nodes.addComputeNode(dropped);
 
         new MockUp<StarOSAgent>() {
@@ -122,6 +121,7 @@ public class WarehouseComputeResourceProviderTest extends WarehouseTestBase {
             }
         };
 
+        // WHEN / THEN
         Assertions.assertEquals(List.of(survivor), provider.getAliveComputeNodes(computeResource));
     }
 
