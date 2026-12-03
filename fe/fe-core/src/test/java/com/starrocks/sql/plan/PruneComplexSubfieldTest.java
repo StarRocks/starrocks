@@ -15,12 +15,15 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.common.FeConstants;
+import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
+    private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
+
     @BeforeAll
     public static void beforeClass() throws Exception {
         PlanTestNoneDBBase.beforeClass();
@@ -950,7 +953,7 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         // the same terms. They were not: ColumnAccessPath normalized, the collector's own AccessPath
         // did not, and any subfield read as CHAR more than once (a projection and a predicate, two
         // projections) degraded to reading the whole document instead of the sub-column.
-        String path = "ColumnAccessPath: [/j1/s(varchar(2147482624))]";
+        String path = "ColumnAccessPath: [/j1/s(varchar(" + MAX_LEN + "))]";
 
         assertContains(getVerboseExplain("select cast(j1->'$.s' as char) from js0"), path);
         assertContains(getVerboseExplain(
@@ -1228,7 +1231,7 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         plan = getVerboseExplain(sql);
         assertContains(plan, "abs[(get_json_double[([2: j1, JSON, true], '$.a');");
         assertContains(plan, "concat[(get_json_string[([2: j1, JSON, true], '$.b');");
-        assertContains(plan, "ColumnAccessPath: [/j1/a(double), /j1/b(varchar(2147482624))]");
+        assertContains(plan, "ColumnAccessPath: [/j1/a(double), /j1/b(varchar(" + MAX_LEN + "))]");
 
         sql = "select abs(j1->'$.a'), concat(j1->'$.a', 'abc') from js0;";
         plan = getVerboseExplain(sql);
@@ -1258,7 +1261,7 @@ public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
         plan = getFragmentPlan(sql);
         assertContains(plan, "CAST(get_json_string(2: j1, 'a') AS CHAR(5))");
         plan = getVerboseExplain(sql);
-        assertContains(plan, "ColumnAccessPath: [/j1/a(varchar)]");
+        assertContains(plan, "ColumnAccessPath: [/j1/a(varchar(" + MAX_LEN + "))]");
 
         sql = "select v1 from js0 where cast(j1->'a' as char(5)) = 'hello'";
         plan = getFragmentPlan(sql);

@@ -21,12 +21,15 @@ import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VariantType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 public class VariantPathRewriteTest extends ConnectorPlanTestBase {
+    private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
+
     private static final String VARIANT_TABLE = "iceberg0.unpartitioned_db.variant_t0";
 
     @Test
@@ -173,7 +176,8 @@ public class VariantPathRewriteTest extends ConnectorPlanTestBase {
         String verbose = getVerboseExplain(sql);
         assertContains(verbose, "ColumnAccessPath:");
         assertContains(verbose, "/v(bigint(20))/metrics(bigint(20))/views(bigint(20))");
-        assertContains(verbose, "/v(varchar(2147482624))/profile(varchar(2147482624))/department(varchar(2147482624))");
+        assertContains(verbose, "/v(varchar(" + MAX_LEN
+                + "))/profile(varchar(" + MAX_LEN + "))/department(varchar(" + MAX_LEN + "))");
     }
 
     @Test
@@ -243,7 +247,7 @@ public class VariantPathRewriteTest extends ConnectorPlanTestBase {
         try {
             String sql = "select get_variant_int(v, '$.a.b'), get_variant_string(v, '$.c') from " + VARIANT_TABLE;
             String plan = getVerboseExplain(sql);
-            assertContains(plan, "ColumnAccessPath: [/v/a/b(bigint(20)), /v/c(varchar(2147482624))]");
+            assertContains(plan, "ColumnAccessPath: [/v/a/b(bigint(20)), /v/c(varchar(" + MAX_LEN + "))]");
 
             sql = "select get_variant_int(v, '$.a'), get_variant_string(v, '$.a') from " + VARIANT_TABLE;
             plan = getVerboseExplain(sql);
@@ -268,7 +272,7 @@ public class VariantPathRewriteTest extends ConnectorPlanTestBase {
             sql = "select get_variant_int(v, 'a.b'), get_variant_string(v, '$.\"profile.name\".first') from "
                     + VARIANT_TABLE;
             plan = getVerboseExplain(sql);
-            assertContains(plan, "ColumnAccessPath: [/v/\"profile.name\"/first(varchar(2147482624)), /v/a/b(bigint(20))]");
+            assertContains(plan, "ColumnAccessPath: [/v/\"profile.name\"/first(varchar(" + MAX_LEN + ")), /v/a/b(bigint(20))]");
 
             sql = "select variant_query(v, '$.a.b'), get_variant_string(v, '$.a.b') from " + VARIANT_TABLE;
             plan = getVerboseExplain(sql);

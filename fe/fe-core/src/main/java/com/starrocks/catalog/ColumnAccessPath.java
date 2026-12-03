@@ -25,11 +25,7 @@ import com.starrocks.type.InvalidType;
 import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.Type;
-<<<<<<< HEAD
-=======
-import com.starrocks.type.TypeDeserializer;
 import com.starrocks.type.TypeFactory;
->>>>>>> 8f55f356214... [BugFix] Stop an expression CHAR type from becoming a storage column type (#62267)
 import com.starrocks.type.TypeSerializer;
 
 import java.util.List;

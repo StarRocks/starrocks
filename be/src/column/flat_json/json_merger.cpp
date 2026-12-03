@@ -35,7 +35,6 @@
 namespace starrocks {
 
 namespace {
-<<<<<<< HEAD
 // The keys that occur more than once in the object `obj`; stored JSON keeps repeated keys. Most objects have none,
 // and a sorted object keeps its index in key order, where a repeated key is adjacent: that case costs one pass over
 // the index and allocates nothing.
@@ -60,7 +59,6 @@ phmap::flat_hash_set<std::string_view> repeated_keys(const vpack::Slice& obj) {
     }
     return repeated;
 }
-=======
 
 // JSON_MERGE_FUNC is keyed by the storage types a flat subcolumn can actually hold, while the leaf
 // type reaching the merger comes from the query's ColumnAccessPath and so is whatever the FE asked
@@ -82,7 +80,6 @@ void merge_leaf_or_null(vpack::Builder* builder, const std::string_view& name, L
     builder->addUnchecked(name.data(), name.size(), vpack::Value(vpack::ValueType::Null));
 }
 
->>>>>>> 8f55f356214... [BugFix] Stop an expression CHAR type from becoming a storage column type (#62267)
 } // namespace
 
 JsonMerger::JsonMerger(const std::vector<std::string>& paths, const std::vector<LogicalType>& types, bool has_remain)
