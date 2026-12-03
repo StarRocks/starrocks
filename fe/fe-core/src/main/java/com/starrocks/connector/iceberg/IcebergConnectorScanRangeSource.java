@@ -114,6 +114,8 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
     private final IcebergMORParams morParams;
     private final Optional<List<BucketProperty>> bucketProperties;
     private final RemoteFileInfoSource remoteFileInfoSource;
+    // The first pull of the source, started on another thread by startPlanningAhead(); waited for before any use.
+    private volatile IcebergPlanningAhead planningAhead;
 
     // specId, StructLikeWrapper -> partitionId
     private final Map<Pair<Integer, StructLikeWrapper>, Long> partitionKeyToId = Maps.newHashMap();
@@ -199,15 +201,44 @@ public class IcebergConnectorScanRangeSource extends ConnectorScanRangeSource {
         this.appliedEqualDeleteFiles.clear();
     }
 
+    /**
+     * Starts the file planning of this scan on another thread, so that it overlaps the planning of the other scans
+     * of the query. Every later use of the source first waits for it.
+     */
+    public void startPlanningAhead() {
+        if (planningAhead == null) {
+            // published before it is scheduled, so a concurrent close always finds it and waits for the pull
+            IcebergPlanningAhead ahead = IcebergPlanningAhead.create(remoteFileInfoSource);
+            planningAhead = ahead;
+            ahead.submit();
+        }
+    }
+
+    // The handle stays published until the pull ahead has finished, so a concurrent close (query cancellation)
+    // also waits for it instead of closing the source under the pull.
+    private void awaitPlanningAhead() {
+        IcebergPlanningAhead ahead = planningAhead;
+        if (ahead != null) {
+            ahead.await();
+            planningAhead = null;
+        }
+    }
+
     @Override
     public boolean sourceHasMoreOutput() {
         try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.hasMoreOutput")) {
+            awaitPlanningAhead();
             return remoteFileInfoSource.hasMoreOutput();
         }
     }
 
     @Override
     public void close() {
+        try {
+            awaitPlanningAhead();
+        } catch (RuntimeException e) {
+            LOG.warn("Iceberg planning ahead failed before close", e);
+        }
         AtomicBoolean finished = new AtomicBoolean(false);
         CompletableFuture.delayedExecutor(CLOSE_WARN_DELAY_SECONDS, TimeUnit.SECONDS).execute(() -> {
             if (!finished.get()) {
