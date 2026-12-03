@@ -21,11 +21,7 @@
 
 #include "base/status.h"
 #include "base/statusor.h"
-<<<<<<< HEAD
-=======
 #include "base/types/int128.h"
-#include "common/config_json_flat_fwd.h"
->>>>>>> bff2d10 ([BugFix] Stop a JSON integer above int64 max from aborting the BE (#85344))
 #include "types/json_value_converter.h"
 #include "velocypack/ValueType.h"
 #include "velocypack/vpack.h"
