@@ -262,7 +262,6 @@ public class StatisticsCalcUtilsTest {
         Assertions.assertEquals(1, rowCount);
     }
 
-<<<<<<< HEAD
     /**
      * The row count should come from the base index only and not from the sum of the base index and its rollups,
      */
@@ -298,7 +297,8 @@ public class StatisticsCalcUtilsTest {
         return new LogicalOlapScanOperator(table, Map.of(ref, column), Map.of(column, ref), null, -1, null,
                 indexMetaId, partitionIds, null, false, Lists.newArrayList(), Lists.newArrayList(),
                 Lists.newArrayList(), false);
-=======
+    }
+
     @Test
     public void testUnknownColumnsProbeIgnoresSyntheticColumns() {
         OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
@@ -434,6 +434,5 @@ public class StatisticsCalcUtilsTest {
             GlobalStateMgr.getCurrentState().setStatisticStorage(original);
             connectContext.setDumpInfo(originalDump);
         }
->>>>>>> f6030c02f75... [BugFix][RB-701] Keep table-column statistics for JSON path scans (#65578)
     }
 }
