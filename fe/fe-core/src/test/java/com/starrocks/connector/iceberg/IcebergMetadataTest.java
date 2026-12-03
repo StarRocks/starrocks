@@ -170,11 +170,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
-<<<<<<< HEAD
-=======
-import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
->>>>>>> 0d9a260 ([BugFix] Stop planning an Iceberg table as empty after a failed lazy snapshot load (#85401))
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;

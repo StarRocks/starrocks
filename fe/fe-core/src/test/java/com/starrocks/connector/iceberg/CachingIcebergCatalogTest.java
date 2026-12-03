@@ -38,11 +38,8 @@ import org.apache.iceberg.BaseMetastoreTableOperations;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
-<<<<<<< HEAD
 import org.apache.iceberg.DeleteFile;
-=======
 import org.apache.iceberg.HasTableOperations;
->>>>>>> 0d9a260 ([BugFix] Stop planning an Iceberg table as empty after a failed lazy snapshot load (#85401))
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.MetadataTableUtils;
