@@ -11,12 +11,11 @@ products: [oss]
 **Upgrade Notes**
 
 - FE recommends JDK 21. JDK 17 is still supported but deprecated, and FE prints a warning when it starts on JDK 17. The `JAVA_OPTS_FOR_JDK_*` variables in **fe.conf** are no longer read. Move any JVM options in them to `JAVA_OPTS` before upgrading.
-- From v4.2, BE and CN nodes write string columns with a new page encoding by default (BE configuration item `enable_binary_plain_delta_offset`, default `true`). Versions earlier than v4.2 cannot read segments written with this encoding. Before a rolling upgrade, set `enable_binary_plain_delta_offset` to `false` on every BE and CN node, and set it back to `true` only after all BE and CN nodes run v4.2 and you no longer plan to roll back.
 
 **Downgrade Notes**
 
 - TBD: the earliest version that a v4.2 cluster can be downgraded to.
-- Segments already written with `enable_binary_plain_delta_offset` enabled cannot be read after a downgrade to a version earlier than v4.2.
+- If you set the BE configuration item `enable_binary_plain_delta_offset` to `true` (default `false`), segments written with the delta-offset encoding cannot be read after a downgrade to a version earlier than v4.2. Keep it `false` until you no longer plan to downgrade.
 
 :::
 
@@ -36,7 +35,7 @@ Release Date: November 27, 2026
 - `SHOW DATABASES FROM <catalog>` on an external catalog now requires a privilege on that catalog, consistent with `SET CATALOG`. [#81414](https://github.com/StarRocks/starrocks/pull/81414)
 - When `enable_http_auth` is enabled, the public probe and observability HTTP endpoints also require authentication. No privilege check is applied to them. [#74741](https://github.com/StarRocks/starrocks/pull/74741)
 - Reads of Hive text tables (OpenCSVSerde and LazySimpleSerDe) now follow Hive semantics for quote characters, `ESCAPED BY`, MAP values in text format, and row splitting. Query results on affected data can differ from earlier versions. [#75595](https://github.com/StarRocks/starrocks/pull/75595)
-- Paimon tables are now read with the native C++ reader (paimon-cpp) by default. The new session variable `paimon_reader_mode` (`AUTO`, `JNI`, or `NATIVE`; default `AUTO`) selects the reader. Set it to `JNI` to use the Java reader. [#78189](https://github.com/StarRocks/starrocks/pull/78189) [#78563](https://github.com/StarRocks/starrocks/pull/78563)
+- With the default value `AUTO` of the new session variable `paimon_reader_mode`, Paimon splits that StarRocks cannot read directly as raw data files are now read with the native C++ reader (paimon-cpp) when they are compatible, instead of the JNI reader. Incompatible splits still use the JNI reader. Set `paimon_reader_mode` to `JNI` to force the JNI reader, or to `NATIVE` to require paimon-cpp. [#78189](https://github.com/StarRocks/starrocks/pull/78189) [#78563](https://github.com/StarRocks/starrocks/pull/78563) [#79856](https://github.com/StarRocks/starrocks/pull/79856)
 - In shared-data clusters, horizontal compaction no longer writes its input data to the data cache by default, which avoids evicting data that queries use. To restore the previous behavior, set the BE configuration item `lake_enable_horizontal_compaction_fill_data_cache` to `true`. [#76859](https://github.com/StarRocks/starrocks/pull/76859)
 - The legacy `ai_query` function is removed. Use the AI functions backed by AI providers, such as `ai_complete`. The BE configuration items `llm_cache_size`, `llm_max_concurrent_queries`, and `llm_max_queue_size` are removed. [#81607](https://github.com/StarRocks/starrocks/pull/81607)
 - The default value of the FE configuration item `history_job_keep_max_num` is increased from `1000` to `10000`. [#80583](https://github.com/StarRocks/starrocks/pull/80583)
@@ -138,7 +137,7 @@ Release Date: November 27, 2026
 
 - **Native Paimon Reader**
 
-  Adds a native C++ reader for Paimon tables (paimon-cpp), enabled by default (see Behavior Changes), with `DATE` and `DECIMAL` predicate pushdown. Also supports the Paimon VARIANT type, Paimon deletion vector v2, and `TRUNCATE` on Paimon tables. Upgrades the Paimon library to 2.0.0. [#76898](https://github.com/StarRocks/starrocks/pull/76898) [#78189](https://github.com/StarRocks/starrocks/pull/78189) [#78563](https://github.com/StarRocks/starrocks/pull/78563) [#79129](https://github.com/StarRocks/starrocks/pull/79129) [#79856](https://github.com/StarRocks/starrocks/pull/79856) [#78074](https://github.com/StarRocks/starrocks/pull/78074) [#78124](https://github.com/StarRocks/starrocks/pull/78124) [#72249](https://github.com/StarRocks/starrocks/pull/72249) [#67559](https://github.com/StarRocks/starrocks/pull/67559) [#79390](https://github.com/StarRocks/starrocks/pull/79390)
+  Adds a native C++ reader for Paimon tables (paimon-cpp), which `AUTO` mode now prefers for compatible splits (see Behavior Changes), with `DATE` and `DECIMAL` predicate pushdown. Also supports the Paimon VARIANT type, Paimon deletion vector v2, and `TRUNCATE` on Paimon tables. Upgrades the Paimon library to 2.0.0. [#76898](https://github.com/StarRocks/starrocks/pull/76898) [#78189](https://github.com/StarRocks/starrocks/pull/78189) [#78563](https://github.com/StarRocks/starrocks/pull/78563) [#79129](https://github.com/StarRocks/starrocks/pull/79129) [#79856](https://github.com/StarRocks/starrocks/pull/79856) [#78074](https://github.com/StarRocks/starrocks/pull/78074) [#78124](https://github.com/StarRocks/starrocks/pull/78124) [#72249](https://github.com/StarRocks/starrocks/pull/72249) [#67559](https://github.com/StarRocks/starrocks/pull/67559) [#79390](https://github.com/StarRocks/starrocks/pull/79390)
 
 - **Apache Fluss Catalog**
 
@@ -164,7 +163,7 @@ Release Date: November 27, 2026
 - Supports running Stream Load and Routine Load on the pipeline engine, controlled by the FE configuration items `enable_pipeline_stream_load` and `enable_pipeline_routine_load` (both default `false`). [#76201](https://github.com/StarRocks/starrocks/pull/76201)
 - Supports writing rejected records to a system table, controlled by the BE configuration item `enable_rejected_record_sync` (default `false`). [#71761](https://github.com/StarRocks/starrocks/pull/71761)
 - Supports per-column ZSTD compression with a shared dictionary for large string and JSON columns. [#76871](https://github.com/StarRocks/starrocks/pull/76871)
-- Adds a delta-offset page encoding for string columns, which compresses better than absolute offsets (see Upgrade Notes). [#74574](https://github.com/StarRocks/starrocks/pull/74574)
+- Adds a delta-offset page encoding for string columns, which compresses better than absolute offsets. It is controlled by the BE configuration item `enable_binary_plain_delta_offset` and is disabled by default (see Downgrade Notes). [#74574](https://github.com/StarRocks/starrocks/pull/74574) [#84586](https://github.com/StarRocks/starrocks/pull/84586)
 - Time columns in `information_schema.loads` now have millisecond precision. [#73740](https://github.com/StarRocks/starrocks/pull/73740)
 
 ### Query Engine
