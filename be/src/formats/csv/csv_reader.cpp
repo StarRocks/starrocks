@@ -186,6 +186,11 @@ size_t CSVReader::_plain_run_length_slow(bool in_enclose) {
             _special_win_end = p + len;
         }
         uint64_t special = in_enclose ? _special_quote_mask : (_special_quote_mask | _special_delim_mask);
+        if (_special_win_begin == p && _special_win_end - p == SIMD::kByteMatchMaskWidth &&
+            __builtin_popcountll(special) >= (in_enclose ? kDenseWindowQuotes : kDenseWindowSpecials)) {
+            TEST_SYNC_POINT_CALLBACK("CSVReader::_plain_run_length_slow:dense", nullptr);
+            _scalar_until = _special_win_end + kScalarSpan;
+        }
         special >>= (p - _special_win_begin);
         if (special != 0) {
             return p + __builtin_ctzll(special) - pos;
@@ -366,7 +371,7 @@ Status CSVReader::more_rows() {
             // other character
             _buff.skip(1);
             // Every following byte that is neither the enclose nor the escape character would
-            // take this same branch, so skip them all at once.
+            // take this same branch: skip those that _plain_run_length() vouches for.
             if (LIKELY(simd_csv)) {
                 _buff.skip(_plain_run_length(true));
             }
@@ -442,9 +447,29 @@ Status CSVReader::more_rows() {
             _buff.skip(1);
             curState = ORDINARY;
             // Every following byte that cannot start a delimiter and is neither the enclose nor
-            // the escape character would take this same branch, so skip them all at once. The
-            // trim_space check at the top of this case no longer applies: it resets preState.
+            // the escape character would take this same branch: skip those that
+            // _plain_run_length() vouches for. The trim_space check at the top of this case no
+            // longer applies: it resets preState.
             if (LIKELY(simd_csv)) {
+                // Short columns often end right here, and for them the look ahead below would
+                // only repeat what the next iteration finds out anyway. Take the delimiter now,
+                // exactly as the checks at the top of this case would on the next iteration.
+                // Delimiters of several characters are left to those checks, which may have to
+                // read more data.
+                if (_buff.available() >= 1) {
+                    const char next = *(_buff.position());
+                    if (_row_delimiter_length == 1 && next == _parse_options.row_delimiter[0]) {
+                        _buff.skip(1);
+                        curState = NEWROW;
+                        break;
+                    }
+                    if (_column_delimiter_length == 1 && next == _parse_options.column_delimiter[0] &&
+                        next != _parse_options.row_delimiter[0]) {
+                        _buff.skip(1);
+                        curState = COLUMN_DELIMITER;
+                        break;
+                    }
+                }
                 _buff.skip(_plain_run_length(false));
             }
             break;
