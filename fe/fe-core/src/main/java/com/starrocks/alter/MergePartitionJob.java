@@ -931,16 +931,11 @@ public class MergePartitionJob extends AlterJobV2 implements GsonPostProcessable
         if (jobState.isFinalState()) {
             return false;
         }
-        cancelInternal();
+        cancelInternal(getTmpPartitionIds());
 
         jobState = JobState.CANCELLED;
         this.errMsg = errMsg;
         this.finishedTimeMs = System.currentTimeMillis();
-<<<<<<< HEAD
-=======
-        persistStateChange(this, JobState.CANCELLED, () -> cancelInternal(getTmpPartitionIds()));
-
->>>>>>> 5f4b8e3 ([BugFix] Clean up temporary partitions when replaying cancelled merges (#85422))
         LOG.info("cancel {} job {}, err: {}", this.type, jobId, errMsg);
         GlobalStateMgr.getCurrentState().getEditLog().logAlterJob(this);
         span.setStatus(StatusCode.ERROR, errMsg);
@@ -948,16 +943,7 @@ public class MergePartitionJob extends AlterJobV2 implements GsonPostProcessable
         return true;
     }
 
-<<<<<<< HEAD
-    private void cancelInternal() {
-=======
-    @Override
-    public AlterJobV2 copyForPersist() {
-        return new MergePartitionJob(this);
-    }
-
     private void cancelInternal(List<Long> tempPartitionIds) {
->>>>>>> 5f4b8e3 ([BugFix] Clean up temporary partitions when replaying cancelled merges (#85422))
         // remove temp partitions, and set state to NORMAL
         Database db = null;
         Locker locker = new Locker();
