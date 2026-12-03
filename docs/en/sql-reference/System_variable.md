@@ -199,6 +199,13 @@ Supports `SET`, `SET GLOBAL`, and statement-level `SET_VAR` hints without restar
 * **Data type**: String
 * **Scope**: Session
 
+### array_agg_low_cardinality_optimize
+
+* **Description**: Whether to apply low-cardinality (dictionary-based) optimization to [`array_agg`](sql-functions/array-functions/array_agg.md) on low-cardinality string columns. Takes effect only when `array_low_cardinality_optimize` and `struct_low_cardinality_optimize` are also `true`.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
+
 ### array_low_cardinality_optimize
 
 * **Scope**: Session
@@ -260,8 +267,8 @@ Used for MySQL client compatibility. No practical usage.
 ### blacklist_backup_routing
 
 * **Scope**: Session
-* **Description**: In shared-data mode, if the compute node the plan prefers for a scan is not among the workers available to the current query (for example, the node is down or appears on the host blocklist), the planner must choose a backup compute node. This variable sets how that backup is chosen among eligible nodes (other than the primary). `RANDOM` samples uniformly at random from the eligible set. `CIRCULAR` walks the sorted compute node id ring from the primary and takes the first eligible node (deterministic). `TABLET_HASH` takes the eligible node with the highest hash of the tablet and the node (rendezvous hashing): the tablets of an unavailable node spread evenly over the other nodes, while each tablet keeps going to the same backup across queries, so its data is cached on only one backup node. For a colocated scan, the hash uses the colocation group and the bucket instead of the tablet, so every table in the group sends the same bucket to the same backup. FEs choose the same backup for a tablet as long as they see the same set of eligible nodes. The variable also applies when a load (for example, `INSERT`) writes to a tablet whose compute node is unavailable. Which nodes are eligible for backup also depends on `skip_black_list`: by default, nodes on the host blocklist are excluded; if `skip_black_list` is `true`, a node that is on the blocklist may still be chosen as a backup when it is otherwise available (for example, alive and in the warehouse).
-* **Default**: `TABLET_HASH`
+* **Description**: In shared-data mode, if the compute node the plan prefers for a scan is not among the workers available to the current query (for example, the node is down or appears on the host blocklist), the planner must choose a backup compute node. This variable sets how that backup is chosen among eligible nodes (other than the primary). `RANDOM` samples uniformly at random from the eligible set. `CIRCULAR` walks the sorted compute node id ring from the primary and takes the first eligible node (deterministic). `TABLET_HASH` takes the eligible node with the highest hash of the tablet and the node (rendezvous hashing): the tablets of an unavailable node spread evenly over the other nodes, while each tablet keeps going to the same backup across queries, so its data is cached on only one backup node. For a colocated scan, the hash uses the colocation group and the bucket instead of the tablet, so every table in the group sends the same bucket to the same backup. FEs choose the same backup for a tablet as long as they see the same set of eligible nodes. The variable also applies when a load (for example, `INSERT`) writes to a tablet whose compute node is unavailable. Which nodes are eligible for backup also depends on `skip_black_list`: by default, nodes on the host blocklist are excluded; if `skip_black_list` is `true`, a node that is on the blocklist may still be chosen as a backup when it is otherwise available (for example, alive and in the warehouse). The default value is changed from `CIRCULAR` to `TABLET_HASH` in v4.2.0.
+* **Default**: `TABLET_HASH` (versions earlier than v4.2.0: `CIRCULAR`)
 * **Data type**: String
 * **Valid values**: `CIRCULAR`, `RANDOM`, `TABLET_HASH`
 * **Introduced in**: v4.1.1
@@ -409,6 +416,13 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Data Type**: boolean
 * **Introduced in**: v3.5.0
 
+### cbo_variant_path_rewrite
+
+* **Description**: Whether the optimizer rewrites VARIANT path functions that use constant paths, such as `get_variant_int(v, '$.a.b')`, into direct reads of the subfield (`v.a.b`) in queries on Iceberg tables, so that these reads can use subfield pruning and predicate pushdown on shredded VARIANT columns. Only paths made up of object field names are rewritten.
+* **Default**: false
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
+
 ### character_set_database (global)
 
 * **Data type**: StringThe character set supported by StarRocks. Only UTF8 (`utf8`) is supported.
@@ -467,6 +481,16 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Default**: uncompressed
 * **Data type**: String
 * **Introduced in**: v3.2.3
+
+### connector_sink_shuffle_mode
+
+* **Description**: Whether to shuffle data by the partition columns before writing it to a partitioned Iceberg or Hive table. With the shuffle, the data of each partition is written by one node, which produces fewer and larger files. From v4.2.0 onwards, this variable also applies to Hive tables. Valid values:
+  * `force`: Always shuffles.
+  * `auto`: Shuffles when the estimated number of partitions to write is at least 500 or at least twice the number of BE and CN nodes.
+  * `never`: Never shuffles.
+* **Default**: auto
+* **Data type**: String
+* **Introduced in**: v4.0.5
 
 ### connector_sink_target_max_file_size
 
@@ -625,6 +649,13 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: false
 * **Introduced in**: v3.4.0
 
+### dynamic_partition_prune_limit
+
+* **Description**: The maximum number of partition key values in a partition for BE-side dynamic partition pruning. FE sends the value range of the partition columns of each partition to BE, so that BE can prune partitions during execution. FE does not send the range of a partition that covers more partition key values than this limit, and BE does not prune that partition dynamically.
+* **Default**: 4096
+* **Data type**: Int
+* **Introduced in**: v4.1.1
+
 ### enable_adaptive_sink_dop
 
 * **Description**: Specifies whether to enable adaptive parallelism for data loading. After this feature is enabled, the system automatically sets load parallelism for INSERT INTO and Broker Load jobs, which is equivalent to the mechanism of `pipeline_dop`. The default behavior varies by version:
@@ -772,6 +803,20 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: true
 * **Introduced in**: v3.3.0
 
+### enable_global_late_materialization
+
+* **Description**: Whether to enable global late materialization. When it is enabled, for a query with a LIMIT (for example, `ORDER BY ... LIMIT`), StarRocks first reads only the columns needed to produce the result rows, and reads the other columns only for the rows left after the LIMIT is applied. This reduces the data read when a query returns a few rows from a large table. The default value is changed from `false` to `true` in v4.2.0.
+* **Default**: true (versions earlier than v4.2.0: false)
+* **Data type**: Boolean
+* **Introduced in**: v4.1.0
+
+### enable_global_late_materialization_cost_based
+
+* **Description**: Whether global late materialization decides by cost whether to apply. When it is enabled, global late materialization applies only to a query that has an `ORDER BY ... LIMIT` or a LIMIT above a join, and only to a scan whose deferred columns are estimated to be larger than the row ID columns that it adds. When it is disabled, global late materialization can apply to any query that has a LIMIT. Takes effect only when `enable_global_late_materialization` is `true`.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
+
 ### enable_global_runtime_filter
 
 Whether to enable global runtime filter (RF for short). RF filters data at runtime. Data filtering often occurs in the Join stage. During multi-table joins, optimizations such as predicate pushdown are used to filter data, in order to reduce the number of scanned rows for Join and the I/O in the Shuffle stage, thereby speeding up the query.
@@ -918,6 +963,13 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Default**: `true`
 * **Data Type**: boolean
 * **Introduced in**: v3.2.0
+
+### enable_low_cardinality_optimize_for_union_all
+
+* **Description**: Whether to apply low-cardinality optimization through UNION ALL. When it is enabled, StarRocks merges the global dictionaries of the low-cardinality string columns from the inputs of a UNION ALL, so that its output column stays dictionary-encoded. The merge is skipped if the merged dictionary exceeds the threshold set by the FE configuration item `low_cardinality_threshold`.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
 
 ### enable_materialized_view_agg_pushdown_rewrite
 
@@ -1363,6 +1415,20 @@ The commands affected by this variable are as follows:
 
 * Show PROC: Forwarding to the leader FE allows users to view the PROC information stored in the metadata. This is mainly used for metadata comparison. Some PROC paths, such as `/transactions` and `/routine_loads`, are always forwarded to the leader FE, regardless of this variable.
 
+### global_late_materialization_max_fetch_ops
+
+* **Description**: The maximum number of Fetch operators that global late materialization can add to a query plan. A Fetch operator reads the deferred columns by row ID. After this limit is reached, the remaining deferred columns are read by the scan instead.
+* **Default**: 4
+* **Data type**: Int
+* **Introduced in**: v4.2.0
+
+### global_late_materialization_max_limit
+
+* **Description**: The LIMIT threshold of global late materialization. The deferred columns are read only above an operator whose LIMIT is smaller than this value, so that they are read for at most this number of rows. If no operator in a query has a LIMIT smaller than this value, the columns are not deferred.
+* **Default**: 4096
+* **Data type**: Int
+* **Introduced in**: v4.2.0
+
 ### group_concat_max_len
 
 * **Description**: The maximum length of string returned by the [group_concat](sql-functions/string-functions/group_concat.md) function.
@@ -1627,6 +1693,13 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: 3000
 * **Unit**: ms
 
+### ngram_search_support_utf8
+
+* **Description**: Whether [`ngram_search`](sql-functions/string-functions/ngram_search.md) and `ngram_search_case_insensitive` compute n-grams by UTF-8 characters instead of bytes. Set it to `true` to compute the similarity of non-ASCII text, such as Chinese or Cyrillic text, correctly.
+* **Default**: false
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
+
 ### one_tablet_opt_max_tablet_rows
 
 * **Description**: Controls the single-tablet optimization by tablet size. When a query is pruned to a single tablet, StarRocks can run the aggregation in a single phase and gather the result on a single node, skipping the shuffle. This is efficient for a small tablet, but will serialize the whole query on one node when the tablet is large. If the row count of the selected single tablet exceeds this threshold, the optimization is disabled and a normal distributed (shuffled) plan is used instead. Set it to `-1` to disable this gate and always apply the single-tablet optimization regardless of tablet size.
@@ -1758,7 +1831,7 @@ Used for compatibility with MySQL JDBC versions 8.0.16 and above. No practical u
   * `auto`: The system will automatically select the retrieval plan.
   * `local`: The FE parses Iceberg manifest files locally and streams scan ranges to BEs incrementally as manifests are processed. This avoids collecting all splits before execution begins, reducing memory usage and first-byte latency.
   * `distributed`: Manifest parsing is offloaded to multiple BEs in parallel. The FE must wait for all BEs to finish before delivering any scan ranges, which can cause high memory usage and long wait times on large tables with many manifest files. Prefer this only if FE CPU is a bottleneck and the table has a very large number of manifests.
-* **Default**: local (changed from `auto` in v3.5; with incremental scan range delivery enabled by default since v3.5, `local` mode provides lower memory usage and lower latency than `distributed` for most workloads)
+* **Default**: local (changed from `auto` in v4.2.0; with incremental scan range delivery enabled by default since v3.5, `local` mode provides lower memory usage and lower latency than `distributed` for most workloads)
 * **Introduced in**: v3.3.3
 
 #### enable_iceberg_column_statistics
@@ -2085,6 +2158,13 @@ Used to specify the preaggregation mode for the first phase of GROUP BY. If the 
 * `auto`: The system first tries local preaggregation. If the effect is not satisfactory, it switches to the streaming mode. This is the default value.
 * `force_preaggregation`: The system directly performs local preaggregation.
 * `force_streaming`: The system directly performs streaming.
+
+### struct_low_cardinality_optimize
+
+* **Description**: Whether to apply low-cardinality (dictionary-based) optimization to the STRING and `ARRAY<STRING>` fields of STRUCT columns. Fields of nested STRUCTs are not supported. `array_agg_low_cardinality_optimize` also requires this variable to be `true`.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
 
 ### system_time_zone
 

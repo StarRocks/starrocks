@@ -176,12 +176,12 @@ This topic introduces the following types of FE configurations:
 
 ### `allow_implicit_key_column_in_agg_add_column`
 
-- Default: false
+- Default: false (versions earlier than v4.2.0: true)
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether `ALTER TABLE ... ADD COLUMN` on an Aggregate table may create a key column when the new column specifies neither an aggregate function nor the `KEY` keyword. Such a statement is ambiguous, and creating a key column changes the table's aggregation key and rewrites existing data. When set to `false`, the statement is rejected and the error names both options. Set to `true` to restore the earlier behavior, where the column is created as a key column. This item is mutable but is not persisted across a restart unless it is set with `WITH PERSISTENT`.
-- Introduced in: v4.2.0
+- Description: Whether `ALTER TABLE ... ADD COLUMN` on an Aggregate table may create a key column when the new column specifies neither an aggregate function nor the `KEY` keyword. Such a statement is ambiguous, and creating a key column changes the table's aggregation key and rewrites existing data. When set to `false`, the statement is rejected and the error names both options. Set to `true` to restore the earlier behavior, where the column is created as a key column. This item is mutable but is not persisted across a restart unless it is set with `WITH PERSISTENT`. The default value is changed from `true` to `false` in v4.2.0.
+- Introduced in: v4.1.6
 
 ### `alter_table_timeout_second`
 

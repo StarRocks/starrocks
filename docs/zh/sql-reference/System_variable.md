@@ -202,6 +202,13 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **数据类型**：String
 * **作用域**：Session
 
+### array_agg_low_cardinality_optimize
+
+* 描述：是否对低基数字符串列上的 [`array_agg`](sql-functions/array-functions/array_agg.md) 应用低基数（基于字典的）优化。仅当 `array_low_cardinality_optimize` 和 `struct_low_cardinality_optimize` 也为 `true` 时生效。
+* 默认值：true
+* 类型：Boolean
+* 引入版本：v4.2.0
+
 ### array_low_cardinality_optimize
 
 * **作用域**: Session
@@ -257,9 +264,9 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 ### blacklist_backup_routing
 
 * **范围**：Session
-* **描述**：在 shared-data（存算分离）模式下，若某次扫描在规划中偏好的计算节点不在本查询当前可使用的计算节点范围内（例如节点宕机或出现在主机黑名单上），则规划器需另选备份计算节点。本变量控制在该候选集合中如何挑选备份节点。`RANDOM` 在候选集中均匀随机选取。`CIRCULAR` 在按 id 排好序的节点环上、从主节点起向后寻找第一个可用候选（确定性、与旧版行为类似）。`TABLET_HASH` 对 tablet 与各候选节点计算哈希（rendezvous hashing），选取哈希值最大的节点：不可用节点上的 tablet 会均匀分散到其余节点，而同一个 tablet 在不同查询中始终落到同一个备份节点，其数据只需缓存在这一个节点上。Colocate 扫描以 Colocation Group 和分桶代替 tablet 计算哈希，同一 Group 内各表的同一分桶会选中同一个备份节点。只要各 FE 看到的候选节点相同，它们为同一 tablet 选出的备份节点也相同。导入（例如 `INSERT`）写入的 tablet 所在计算节点不可用时，同样按本变量选择备份节点。哪些节点可作为备份还受 `skip_black_list` 影响：默认会排除位于主机黑名单上的节点；`skip_black_list` 为 `true` 时，位于黑名单的节点在集群中仍属可用时，也可能被选为备份。
+* **描述**：在 shared-data（存算分离）模式下，若某次扫描在规划中偏好的计算节点不在本查询当前可使用的计算节点范围内（例如节点宕机或出现在主机黑名单上），则规划器需另选备份计算节点。本变量控制在该候选集合中如何挑选备份节点。`RANDOM` 在候选集中均匀随机选取。`CIRCULAR` 在按 id 排好序的节点环上、从主节点起向后寻找第一个可用候选（确定性、与旧版行为类似）。`TABLET_HASH` 对 tablet 与各候选节点计算哈希（rendezvous hashing），选取哈希值最大的节点：不可用节点上的 tablet 会均匀分散到其余节点，而同一个 tablet 在不同查询中始终落到同一个备份节点，其数据只需缓存在这一个节点上。Colocate 扫描以 Colocation Group 和分桶代替 tablet 计算哈希，同一 Group 内各表的同一分桶会选中同一个备份节点。只要各 FE 看到的候选节点相同，它们为同一 tablet 选出的备份节点也相同。导入（例如 `INSERT`）写入的 tablet 所在计算节点不可用时，同样按本变量选择备份节点。哪些节点可作为备份还受 `skip_black_list` 影响：默认会排除位于主机黑名单上的节点；`skip_black_list` 为 `true` 时，位于黑名单的节点在集群中仍属可用时，也可能被选为备份。v4.2.0 起默认值由 `CIRCULAR` 改为 `TABLET_HASH`。
 
-* **默认值**：`TABLET_HASH`
+* **默认值**：`TABLET_HASH`（v4.2.0 之前的版本：`CIRCULAR`）
 * **类型**：String
 * **合法取值**：`CIRCULAR`、`RANDOM`、`TABLET_HASH`
 * **引入版本**：v4.1.1
@@ -380,6 +387,13 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **数据类型**: boolean
 * **引入版本**: v3.5.0
 
+### cbo_variant_path_rewrite
+
+* 描述：查询 Iceberg 表时，优化器是否将使用常量路径的 VARIANT 路径函数（例如 `get_variant_int(v, '$.a.b')`）改写为直接读取子字段（`v.a.b`），使这些读取可以利用 Shredded VARIANT 列的子字段裁剪和谓词下推。仅改写只由对象字段名组成的路径。
+* 默认值：false
+* 类型：Boolean
+* 引入版本：v4.2.0
+
 ### character_set_database（global）
 
 * 描述：StarRocks 数据库支持的字符集，当前仅支持 UTF8 编码（`utf8`）。
@@ -421,6 +435,16 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * 默认值：uncompressed
 * 类型：String
 * 引入版本：v3.2.3
+
+### connector_sink_shuffle_mode
+
+* 描述：向 Iceberg 或 Hive 分区表写入数据前，是否按分区列对数据进行 Shuffle。Shuffle 后，每个分区的数据只由一个节点写入，从而生成更少、更大的文件。v4.2.0 起，该变量同样适用于 Hive 表。有效值：
+  * `force`：始终 Shuffle。
+  * `auto`：当预估写入的分区数不少于 500，或不少于 BE 和 CN 节点数的两倍时 Shuffle。
+  * `never`：从不 Shuffle。
+* 默认值：auto
+* 类型：String
+* 引入版本：v4.0.5
 
 ### connector_sink_target_max_file_size
 
@@ -548,6 +572,13 @@ FROM test;
 * 默认值：false
 * 引入版本：v3.4.0
 
+### dynamic_partition_prune_limit
+
+* 描述：BE 侧动态分区裁剪中单个分区的分区键取值数上限。FE 会将每个分区的分区列取值范围发送给 BE，以便 BE 在执行过程中裁剪分区。如果某个分区覆盖的分区键取值数超过该上限，FE 不会发送该分区的取值范围，BE 也不会对该分区进行动态裁剪。
+* 默认值：4096
+* 类型：Int
+* 引入版本：v4.1.1
+
 ### enable_adaptive_sink_dop
 
 * 描述：是否开启导入自适应并行度。开启后 INSERT INTO 和 Broker Load 自动设置导入并行度，保持和 `pipeline_dop` 一致。默认行为因版本而异：
@@ -668,6 +699,20 @@ FROM test;
 * 描述：查询时是否使用[全文倒排索引](../table_design/indexes/inverted_index.md)。
 * 默认值：true
 * 引入版本：v3.3.0
+
+### enable_global_late_materialization
+
+* 描述：是否启用全局延迟物化。启用后，对于带 LIMIT 的查询（例如 `ORDER BY ... LIMIT`），StarRocks 先只读取生成结果行所需的列，在应用 LIMIT 之后，只为剩余的行读取其他列。当查询从大表中返回少量行时，可以减少读取的数据量。v4.2.0 起默认值由 `false` 改为 `true`。
+* 默认值：true（v4.2.0 之前的版本：false）
+* 类型：Boolean
+* 引入版本：v4.1.0
+
+### enable_global_late_materialization_cost_based
+
+* 描述：全局延迟物化是否基于代价决定是否生效。启用后，全局延迟物化仅对包含 `ORDER BY ... LIMIT` 或在 Join 之上有 LIMIT 的查询生效，并且仅对预估被延迟的列大于其新增的行 ID 列的扫描生效。关闭后，全局延迟物化可以对任何带 LIMIT 的查询生效。仅当 `enable_global_late_materialization` 为 `true` 时生效。
+* 默认值：true
+* 类型：Boolean
+* 引入版本：v4.2.0
 
 ### enable_global_runtime_filter
 
@@ -796,6 +841,13 @@ FROM test;
 * **默认值**: `true`
 * **数据类型**: boolean
 * **引入版本**: v3.2.0
+
+### enable_low_cardinality_optimize_for_union_all
+
+* 描述：是否对 UNION ALL 应用低基数优化。启用后，StarRocks 会合并 UNION ALL 各输入中低基数字符串列的全局字典，使 UNION ALL 的输出列保持字典编码。如果合并后的字典超过 FE 配置项 `low_cardinality_threshold` 设置的阈值，则不合并。
+* 默认值：true
+* 类型：Boolean
+* 引入版本：v4.2.0
 
 ### enable_materialized_view_agg_pushdown_rewrite
 
@@ -1157,6 +1209,20 @@ FROM test;
 
   转发到 Leader 可以查看 Leader FE 元数据中存储的相关 PROC 的信息。主要用于元数据比对。部分 PROC 路径（如 `/transactions` 和 `/routine_loads`）无论该参数如何设置，始终会转发到 Leader FE。
 
+### global_late_materialization_max_fetch_ops
+
+* 描述：全局延迟物化在一个查询计划中最多可添加的 Fetch 算子数。Fetch 算子按行 ID 读取被延迟的列。达到该上限后，其余被延迟的列改由扫描直接读取。
+* 默认值：4
+* 类型：Int
+* 引入版本：v4.2.0
+
+### global_late_materialization_max_limit
+
+* 描述：全局延迟物化的 LIMIT 阈值。被延迟的列只在 LIMIT 小于该值的算子之上读取，因此最多只需为该数量的行读取这些列。如果查询中没有 LIMIT 小于该值的算子，则不延迟读取这些列。
+* 默认值：4096
+* 类型：Int
+* 引入版本：v4.2.0
+
 ### group_concat_max_len
 
 * 描述：[group_concat](sql-functions/string-functions/group_concat.md) 函数返回的字符串的最大长度，单位为字符。
@@ -1396,6 +1462,13 @@ FROM test;
 * 默认值：3000
 * 单位：毫秒
 
+### ngram_search_support_utf8
+
+* 描述：[`ngram_search`](sql-functions/string-functions/ngram_search.md) 和 `ngram_search_case_insensitive` 是否按 UTF-8 字符（而非字节）计算 n-gram。如需正确计算中文、西里尔文等非 ASCII 文本的相似度，请设为 `true`。
+* 默认值：false
+* 类型：Boolean
+* 引入版本：v4.2.0
+
 ### one_tablet_opt_max_tablet_rows
 
 * 描述：按 Tablet 大小控制单 Tablet 优化。当查询被裁剪到单个 Tablet 时，StarRocks 可将聚合合并为一阶段并在单个节点上汇聚结果，从而跳过 Shuffle。这对小 Tablet 很高效，但当 Tablet 很大时会把整个查询串行化到单个节点上。如果所选单个 Tablet 的行数超过该阈值，则禁用该优化，改用常规的分布式（Shuffle）计划。设置为 `-1` 可禁用该门控，无论 Tablet 大小都始终应用单 Tablet 优化。
@@ -1523,7 +1596,7 @@ FROM test;
   * `auto`：系统自动选择方案。
   * `local`：由 FE 在本地解析 Iceberg manifest 文件，并在解析过程中将 scan range 增量下发给 BE，无需等待所有 manifest 解析完成，可降低内存占用和首包延迟。
   * `distributed`：将 manifest 解析任务分发给多个 BE 并行处理，但 FE 需等待所有 BE 返回结果后才能下发 scan range，对于 manifest 文件较多的大表，可能导致较高内存占用和较长等待时间。仅在 FE CPU 成为瓶颈且 manifest 数量极多时建议使用。
-* 默认值：local（v3.5 起由 `auto` 改为 `local`；v3.5 起增量 scan range 下发默认开启，`local` 模式在大多数场景下内存占用更低、延迟更小）
+* 默认值：local（v4.2.0 起由 `auto` 改为 `local`；v3.5 起增量 scan range 下发默认开启，`local` 模式在大多数场景下内存占用更低、延迟更小）
 * 引入版本：v3.3.3
 
 #### enable_iceberg_column_statistics
@@ -1816,6 +1889,13 @@ set sql_mode = 'PIPES_AS_CONCAT,ERROR_IF_OVERFLOW,GROUP_CONCAT_LEGACY';
 * `auto`（默认值）：先探索本地预聚合，如果预聚合效果好，则进行本地预聚合；否则切换成流式。默认值，建议保留。
 * `force_preaggregation`: 不进行探索，直接进行本地预聚合。
 * `force_streaming`: 不进行探索，直接做流式。
+
+### struct_low_cardinality_optimize
+
+* 描述：是否对 STRUCT 列中 STRING 和 `ARRAY<STRING>` 类型的字段应用低基数（基于字典的）优化。不支持嵌套 STRUCT 中的字段。`array_agg_low_cardinality_optimize` 也要求该变量为 `true`。
+* 默认值：true
+* 类型：Boolean
+* 引入版本：v4.2.0
 
 ### system_time_zone (global)
 

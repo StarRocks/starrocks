@@ -748,6 +748,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：GC 线程清理过期数据的间隔时间。
 - 引入版本：-
 
+### pipeline_analytic_enable_ignore_nulls_streaming
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：是否以流式方式计算带 `IGNORE NULLS` 的窗口函数。开启后，计算过程中不再需要的行会及时从输入缓冲区中释放，而不是将整个分区保存在内存中。设为 `false` 可回退为物化整个分区的方式。
+- 引入版本：v4.2.0
+
 ### pipeline_connector_scan_thread_num_per_cpu
 
 - 默认值：8
@@ -856,6 +865,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：高优先级 exec-state-report 线程池的最大线程数。该线程池由 `ExecStateReporter` 用于将高优先级执行状态报告（如紧急 Fragment 失败）从 BE 异步地通过 RPC 上报给 FE。与普通线程池不同，该线程池的任务队列无上限。启动时实际使用的线程数为 `max(1, priority_exec_state_report_max_threads)`。运行时修改此配置会触发对所有 Executor Set（共享和独占）中优先级线程池调用 `update_max_threads`。普通线程池由 `exec_state_report_max_threads` 控制。
 - 引入版本：v4.1.0, v4.0.8, v3.5.15
 
+### python_udf_rpc_timeout_ms
+
+- 默认值：0
+- 类型：Int
+- 单位：毫秒
+- 是否动态：是
+- 描述：调用 [Python UDF](../../../sql-reference/sql-functions/Python_UDF.md) Worker（本地 Worker 或通过 `service_url` 指定的外部 Worker）的超时时间。Worker 无法连接或卡住时，查询会在超时后失败，而不会一直挂起。该超时覆盖整个调用流，因此应设为大于最长 UDF 查询的执行时间。`0` 表示不超时。
+- 引入版本：v4.2.0
+
 ### query_cache_capacity
 
 - 默认值：536870912
@@ -955,6 +973,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：限制 ConnectorScanNode 可同时运行的远端扫描器（HDFS/对象存储等）数量上限。启动时会用此值裁剪估算并发，运行时调度 pending scanner 也会受其限制，用于控制线程、内存和文件句柄压力。
 - 引入版本：v3.2.0
 
+### shared_scan_output_chunk_batch_size
+
+- 默认值：8
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：仅用于 Shared Scan。扫描连续发送给同一个消费者的 Chunk 数，发送完后再切换到下一个消费者。较大的值使消费者每次可以处理多个 Chunk，从而减少 Pipeline 调度开销。设为 `1` 时按 Chunk 逐个轮流发送给各消费者。该值在查询 Fragment 启动时读取，因此修改后仅对之后启动的查询生效。
+- 引入版本：v4.2.0
+
 ### spill_max_dir_bytes_ratio
 
 - 默认值：0.5
@@ -1002,11 +1029,11 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 
 ### enable_vector_index_block_cache
 
-- 默认值：true
+- 默认值：false
 - 类型：Boolean
 - 单位：-
 - 是否动态：是
-- 描述：是否按倒排列表 Block 缓存 IVFPQ 索引。开启后，StarRocks 仅加载并缓存查询需要的 IVFPQ Block；关闭后缓存整个 IVFPQ 索引文件。该配置不改变 HNSW 的缓存方式。
+- 描述：是否按倒排列表 Block 缓存 IVFPQ 索引。开启后，StarRocks 仅加载并缓存查询需要的 IVFPQ Block；关闭后缓存整个 IVFPQ 索引文件。该配置不改变 HNSW 的缓存方式。v4.2.0 起默认值由 `true` 改为 `false`。
 - 引入版本：-
 
 ### config_vector_index_build_concurrency
@@ -1151,6 +1178,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 是否动态：是
 - 描述：每个向量索引构建器的暂存 Buffer 在将数据加入内存索引前最多保留的行数。该配置可以限制构建 HNSW Flat 索引时的暂存 Buffer 内存，但不限制训练后索引本身的大小。设置为 `0` 可禁用中间 Flush，并缓存整个 Segment。
 - 引入版本：-
+
+### vector_index_cosine_backend
+
+- 默认值：l2
+- 类型：String
+- 单位：-
+- 是否动态：否
+- 描述：构建使用余弦相似度的非量化（Flat）HNSW 索引和 IVF 索引时使用的底层实现。有效值：`l2` 和 `inner_product`。`l2` 保持 v4.2.0 之前的索引格式。使用余弦相似度的量化 HNSW 索引始终使用 `inner_product`。
+- 引入版本：v4.2.0
 
 ### vector_chunk_size
 

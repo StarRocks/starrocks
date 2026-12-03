@@ -1480,6 +1480,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: StarRocks journal 使用的 Berkeley DB Java Edition (JE) 环境的后台清理线程数。此值在 `BDBEnvironment.initConfigs` 中的环境初始化期间读取，并使用 `Config.bdbje_cleaner_threads` 应用于 `EnvironmentConfig.CLEANER_THREADS`。它控制 JE 日志清理和空间回收的并行度；增加它可以加快清理速度，但代价是会增加额外的 CPU 和 I/O 干扰前台操作。更改仅在 BDB 环境（重新）初始化时生效，因此需要重启前端才能应用新值。
 - 引入版本: v3.2.0
 
+### `bdbje_free_disk_size`
+
+- 默认值: 5368709120
+- 类型: Long
+- 单位: 字节
+- 是否可变: No
+- 描述: Berkeley DB JE（bdb-je）在 `meta_dir` 所在磁盘卷上保留的空闲空间。默认值为 5 GiB，与 bdb-je 的默认值相同。FE 启动时也会检查该值，如果磁盘卷的剩余空间小于该值，FE 拒绝启动。如果元数据盘快满导致 FE 无法启动，可以临时调小该值，让 bdb-je 能够打开并回收其保留的文件。bdb-je 的日常维护需要这部分空闲空间，如果设置的值远小于默认值，FE 虽然能启动，但可能拒绝元数据写入。修改后需重启 FE 生效。
+- 引入版本: v4.2.0
+
 ### `bdbje_heartbeat_timeout_second`
 
 - 默认值: 30
