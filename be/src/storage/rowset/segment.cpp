@@ -684,7 +684,48 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
             }
         }
     }
-    if (column_reader->is_flat_json() && !may_contains && !has_flatten_descendant) {
+    // The opposite shape: an ANCESTOR of the requested path is itself stored as a JSON sub-column
+    // (e.g. sub-column "a" of type JSON while "a.b.d" is asked for). The flattener stores a node as
+    // a JSON sub-column whenever the node carries both object and scalar values in the segment
+    // (JsonPathDeriver::_dfs_finalize), so one row with `{"a": 1}` alongside rows with
+    // `{"a":{"b":{"d":2}}}` -- or a compaction that merges segments of differing shapes -- collapses
+    // the whole subtree into the "a" sub-column. Its descendants then live INSIDE that sub-column,
+    // not in remain, so the remain bloom filter (which only ever learns the direct children of the
+    // collapsed node) misses the leaf name and the field is wrongly reported as absent. The value is
+    // intact on disk and HyperJsonTransformer already knows how to flatten a target out of a shorter
+    // source path, so hand the read to the iterator below instead of short-circuiting to NULL.
+    bool has_json_ancestor_subcolumn = false;
+    if (sub_readers) {
+        // Walk the requested path level by level so the comparison lands on path-segment boundaries:
+        // "a" must not be taken as an ancestor of "ab" or of "a.b" spelled as the single quoted key
+        // `"a.b"`. A flat sub-column name is always a '.'-join of separator-free keys (a key carrying
+        // the separator is never extracted, see JsonPathDeriver::_dfs_finalize), so once a level key
+        // contains a '.', neither it nor anything below it can name one.
+        std::string ancestor;
+        std::string_view rest = field_name;
+        while (!has_json_ancestor_subcolumn) {
+            auto [key, next] = JsonFlatPath::split_path(rest);
+            if (next.empty() || key.find('.') != std::string_view::npos) {
+                // `key` is the requested leaf itself (not an ancestor), or is unaddressable
+                break;
+            }
+            if (!ancestor.empty()) {
+                ancestor.push_back('.');
+            }
+            ancestor.append(key);
+            for (size_t i = user_sub_begin; i < user_sub_end; ++i) {
+                const auto& sub_reader = (*sub_readers)[i];
+                // Only a JSON ancestor can still hold the descendant. A scalar one (every row's "a"
+                // is a number) genuinely has no "a.b.d", and NULL is the right answer for it.
+                if (sub_reader->column_type() == TYPE_JSON && sub_reader->name() == ancestor) {
+                    has_json_ancestor_subcolumn = true;
+                    break;
+                }
+            }
+            rest = next;
+        }
+    }
+    if (column_reader->is_flat_json() && !may_contains && !has_flatten_descendant && !has_json_ancestor_subcolumn) {
         // create an iterator always return NULL for fields that don't exist in this segment
         auto default_null_iter = std::make_unique<DefaultValueColumnIterator>(false, "", true, get_type_info(column),
                                                                               column.length(), num_rows());
