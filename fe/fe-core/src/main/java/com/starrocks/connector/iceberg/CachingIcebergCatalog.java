@@ -42,6 +42,7 @@ import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StarRocksIcebergTableScan;
@@ -310,9 +311,78 @@ public class CachingIcebergCatalog implements IcebergCatalog {
                 && tables.asMap().remove(key, cachedTable)) {
             LOG.warn("Evicted cached iceberg table {}.{}.{}: it lost its metadata to a refresh that did not find it",
                     catalogName, key.dbName, key.tableName);
+        } else if (hasLostCurrentSnapshot(cachedTable) && tables.asMap().remove(key, cachedTable)) {
+            LOG.warn("Evicted cached iceberg table {}.{}.{}: its current snapshot is gone after a failed lazy " +
+                    "snapshot load", catalogName, key.dbName, key.tableName);
         }
     }
 
+<<<<<<< HEAD
+=======
+    // A REST catalog in snapshot-loading-mode=refs loads the snapshot history on first use. When that load
+    // returns a list without the current snapshot, Iceberg has already replaced the snapshot map before its
+    // validation throws, so the shared metadata keeps a main branch whose snapshot it can no longer resolve.
+    static boolean hasLostCurrentSnapshot(Table table) {
+        if (!(table instanceof HasTableOperations hasOps) || hasOps.operations() == null) {
+            return false;
+        }
+        TableMetadata metadata = hasOps.operations().current();
+        return metadata != null && metadata.ref(SnapshotRef.MAIN_BRANCH) != null && metadata.currentSnapshot() == null;
+    }
+
+    // do not cache if it is a REST Catalog that forwards the session's JWT, as the loaded table is per user.
+    private boolean tableCacheAllowed(ConnectContext connectContext) {
+        return icebergProperties.isEnableIcebergTableCache() &&
+                !(delegate instanceof IcebergRESTCatalog restCatalog && restCatalog.forwardsSessionToken(connectContext));
+    }
+
+    private Table recordLoadTime(Table table) {
+        if (table != null) {
+            tableLoadTimes.put(table, System.currentTimeMillis());
+        }
+        return table;
+    }
+
+    @Override
+    public OptionalLong tableLoadedAtMs(ConnectContext connectContext, String dbName, String tableName, Table table,
+                                        long nowMs) {
+        if (connectContext != null && !tableCacheAllowed(connectContext)) {
+            return OptionalLong.of(nowMs);
+        }
+        Long loadedAt = tableLoadTimes.getIfPresent(table);
+        return loadedAt == null ? OptionalLong.empty() : OptionalLong.of(loadedAt);
+    }
+
+    @Override
+    public Set<String> statsColumnsKeptByManifestCache(Table table, Schema schema, Set<String> columnNames) {
+        if (columnNames.isEmpty() || !icebergProperties.isIcebergManifestCacheWithColumnStatistics()) {
+            return Set.of();
+        }
+        Map<Integer, String> namesById = new HashMap<>();
+        for (String name : columnNames) {
+            Types.NestedField field = schema.findField(name);
+            if (field != null) {
+                namesById.put(field.fieldId(), name);
+            }
+        }
+        if (namesById.isEmpty()) {
+            return Set.of();
+        }
+        int limit = Math.max(icebergProperties.getIcebergManifestCacheStatisticsMaxColumns(), 0);
+        Set<String> kept = new HashSet<>();
+        for (Integer id : StarRocksIcebergTableScan.statsColumnIdsKeptByCache(table, schema, limit, namesById.keySet())) {
+            kept.add(namesById.get(id));
+        }
+        return kept;
+    }
+
+    @Override
+    public Table getTableUncached(ConnectContext connectContext, String dbName, String tableName)
+            throws StarRocksConnectorException {
+        return delegate.getTableUncached(connectContext, dbName, tableName);
+    }
+
+>>>>>>> 0d9a260 ([BugFix] Stop planning an Iceberg table as empty after a failed lazy snapshot load (#85401))
     @Override
     public boolean tableExists(ConnectContext connectContext, String dbName, String tableName)
             throws StarRocksConnectorException {
@@ -784,6 +854,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         List<List<String>> partitionNames = getAllCachedPartitionNames();
         counter.put("Database", databases.estimatedSize());
         counter.put("Table", tables.estimatedSize());
+<<<<<<< HEAD
         counter.put("TableSnapshot", tables.asMap().values()
                 .stream()
                 .mapToLong(this::countSnapshotsSafe)
@@ -800,6 +871,11 @@ public class CachingIcebergCatalog implements IcebergCatalog {
                 .stream()
                 .mapToLong(Set::size)
                 .sum());
+=======
+        counter.put("PartitionNames", stats(partitionStore, Kind.PARTITIONS).items());
+        counter.put("ManifestOfDataFile", stats(dataFileStore, Kind.DATA_FILES).items());
+        counter.put("ManifestOfDeleteFile", stats(deleteFileStore, Kind.DELETE_FILES).items());
+>>>>>>> 0d9a260 ([BugFix] Stop planning an Iceberg table as empty after a failed lazy snapshot load (#85401))
         return counter;
     }
 
@@ -828,6 +904,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         }
         return size;
     }
+<<<<<<< HEAD
 
     private static long weightedSize(com.github.benmanes.caffeine.cache.Cache<?, ?> cache) {
         // Weights are applied by Caffeine's maintenance, which may still be queued on the executor.
@@ -846,4 +923,6 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         }
         return ops.current().snapshots().size();
     }
+=======
+>>>>>>> 0d9a260 ([BugFix] Stop planning an Iceberg table as empty after a failed lazy snapshot load (#85401))
 }
