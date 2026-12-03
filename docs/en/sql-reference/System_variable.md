@@ -1154,6 +1154,23 @@ When aggregation spilling is enabled, grouping keys that cannot be sorted, such 
 * **Data Type**: boolean
 * **Introduced in**: v3.2.4
 
+<<<<<<< HEAD
+=======
+### enable_union_child_subfield_pushdown
+
+* **Description**: Allows the optimizer to visit UNION branches and push down their own JSON or complex-type subfield expressions even when no subfield expression needs to be pushed down from above the UNION. This can expose scan access paths for expressions inside a branch, such as a JSON extraction above a JOIN. Requires the applicable subfield-pruning optimizations to be enabled. Setting this variable to `false` restores the previous behavior for this branch traversal only; it does not disable existing pushdown of subfield expressions from above a UNION or optimization of queries without a UNION. Check `ColumnAccessPath` or `ExtendedColumnAccessPath` in `EXPLAIN VERBOSE` to inspect the selected paths.
+* **Default**: `true`
+* **Data type**: Boolean
+* **Scope**: Session
+
+### enable_vector_index_refine
+
+* **Description**: Whether to recompute exact distances from the original vectors and rerank candidates returned by a quantized vector index. This variable applies to IVFPQ and HNSW indexes using the `sq4`, `sq8`, or `pq` quantizer. It has no effect on unquantized HNSW indexes (`quantizer = flat`). Enabling it can improve result accuracy but increases I/O and computation. Use `EXPLAIN` and check `Refine: ON/OFF` to confirm whether refinement is active.
+* **Default**: `false`
+* **Data type**: Boolean
+* **Scope**: Session
+
+>>>>>>> 7dc7644 ([BugFix] Restore subfield pushdown inside UNION branches (#85379))
 ### enable_view_based_mv_rewrite
 
 * **Description**: Whether to enable query rewrite for logical view-based materialized views. If this item is set to `true`, the logical view is used as a unified node to rewrite the queries against itself for better performance. If this item is set to `false`, the system transcribes the queries against logical views into queries against physical tables or materialized views and then rewrites them.

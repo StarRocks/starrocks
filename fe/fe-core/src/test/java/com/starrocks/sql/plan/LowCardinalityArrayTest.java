@@ -192,7 +192,11 @@ public class LowCardinalityArrayTest extends PlanTestBase {
         String sql = "with cte as (select * from supplier_nullable, unnest(S_ADDRESS)) " +
                 "select * from cte union all select * from cte";
         String plan = getVerboseExplain(sql);
+<<<<<<< HEAD
         assertContains(plan, "39: DictDefine(37: S_ADDRESS, [<place-holder>])");
+=======
+        assertContains(plan, "42: DictDefine(39: S_ADDRESS, [<place-holder>])");
+>>>>>>> 7dc7644 ([BugFix] Restore subfield pushdown inside UNION branches (#85379))
         connectContext.getSessionVariable().setCboCteReuse(false);
     }
 
