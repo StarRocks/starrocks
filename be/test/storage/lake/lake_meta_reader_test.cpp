@@ -39,6 +39,7 @@
 #include "test_util.h"
 #include "testutil/assert.h"
 #include "testutil/id_generator.h"
+#include "util/defer_op.h"
 
 namespace starrocks::lake {
 
@@ -233,28 +234,15 @@ TEST_F(LakeMetaReaderTest, test_get_segments_rowset_ids) {
 // JSON column carrying `extended`, with one FIELD child per subfield.
 static ColumnAccessPathPtr make_extended_json_path(const std::string& root_column, const std::string& field,
                                                    const TypeDescriptor& value_type) {
-    TColumnAccessPath tleaf;
-    tleaf.__set_type(TAccessPathType::FIELD);
-    tleaf.__set_from_predicate(false);
-    tleaf.__set_extended(false);
-    tleaf.__set_type_desc(value_type.to_thrift());
-
-    TColumnAccessPath troot;
-    troot.__set_type(TAccessPathType::ROOT);
-    troot.__set_from_predicate(false);
-    troot.__set_extended(true);
-    troot.__set_type_desc(value_type.to_thrift());
-    troot.__set_children({tleaf});
-
-    std::vector<std::string> resolved = {root_column, field};
-    size_t resolve_index = 0;
-    auto resolver = [&](const TColumnAccessPath&) -> StatusOr<std::string> {
-        CHECK_LT(resolve_index, resolved.size());
-        return resolved[resolve_index++];
-    };
-    auto res = ColumnAccessPath::create(troot, resolver);
-    CHECK(res.ok()) << res.status();
-    return std::move(res).value();
+    // branch-4.1's ColumnAccessPath::create(TColumnAccessPath, ...) resolves node names by evaluating
+    // an expression, which the FE supplies but a unit test cannot easily build. Assemble the same tree
+    // directly instead: a ROOT node named after the JSON column with one FIELD child per subfield, and
+    // `extended` plus the subfield value type set on the root (what LakeMetaReader::init reads).
+    ASSIGN_OR_ABORT(auto root, ColumnAccessPath::create(TAccessPathType::ROOT, root_column, 0));
+    ColumnAccessPath::insert_json_path(root.get(), value_type.type, field);
+    root->set_extended(true);
+    root->set_value_type(value_type);
+    return root;
 }
 
 // A tablet whose only value column is a JSON column, optionally carrying a default value.
@@ -300,7 +288,12 @@ static std::shared_ptr<TabletMetadataPB> generate_json_tablet_metadata(const std
 // "Dict Decode failed" error. Keep the meta path in step with the scan path.
 TEST_F(LakeMetaReaderTest, test_extended_json_subfield_inherits_root_default_value) {
     auto metadata = generate_json_tablet_metadata(R"({"f2":"hello"})");
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*metadata));
+    // branch-4.1's LakeMetaReader::init reads the tablet through ExecEnv's lake tablet manager, not one
+    // passed in the params, so point that manager at this test's directory while the test runs.
+    auto* tablet_mgr = ExecEnv::GetInstance()->lake_tablet_manager();
+    auto backup_lp = tablet_mgr->TEST_set_location_provider(_lp);
+    DeferOp restore_lp([&] { (void)tablet_mgr->TEST_set_location_provider(backup_lp); });
+    ASSERT_OK(tablet_mgr->put_tablet_metadata(*metadata));
 
     std::vector<ColumnAccessPathPtr> paths;
     paths.emplace_back(make_extended_json_path("j", "f2", TypeDescriptor::create_varchar_type(65533)));
@@ -309,7 +302,6 @@ TEST_F(LakeMetaReaderTest, test_extended_json_subfield_inherits_root_default_val
 
     std::map<int32_t, std::string> id_to_names;
     LakeMetaReaderParams params;
-    params.tablet_manager = _tablet_mgr.get();
     params.tablet_id = metadata->id();
     params.version = Version(0, 1);
     params.id_to_names = &id_to_names;
@@ -333,14 +325,17 @@ TEST_F(LakeMetaReaderTest, test_extended_json_subfield_inherits_root_default_val
 // would invent a value the data scan never returns.
 TEST_F(LakeMetaReaderTest, test_extended_json_subfield_without_root_default_value) {
     auto metadata = generate_json_tablet_metadata("");
-    ASSERT_OK(_tablet_mgr->put_tablet_metadata(*metadata));
+    // See test_extended_json_subfield_inherits_root_default_value.
+    auto* tablet_mgr = ExecEnv::GetInstance()->lake_tablet_manager();
+    auto backup_lp = tablet_mgr->TEST_set_location_provider(_lp);
+    DeferOp restore_lp([&] { (void)tablet_mgr->TEST_set_location_provider(backup_lp); });
+    ASSERT_OK(tablet_mgr->put_tablet_metadata(*metadata));
 
     std::vector<ColumnAccessPathPtr> paths;
     paths.emplace_back(make_extended_json_path("j", "f2", TypeDescriptor::create_varchar_type(65533)));
 
     std::map<int32_t, std::string> id_to_names;
     LakeMetaReaderParams params;
-    params.tablet_manager = _tablet_mgr.get();
     params.tablet_id = metadata->id();
     params.version = Version(0, 1);
     params.id_to_names = &id_to_names;
