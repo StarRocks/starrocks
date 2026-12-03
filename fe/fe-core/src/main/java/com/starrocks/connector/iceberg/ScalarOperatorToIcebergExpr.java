@@ -52,15 +52,19 @@ import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.types.Comparators;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -122,11 +126,8 @@ public class ScalarOperatorToIcebergExpr {
                 ? new IcebergContext(context.getSchema(), context.isInsideNot(), true)
                 : context;
         List<Expression> expressions = Lists.newArrayList();
-<<<<<<< HEAD
-=======
         ExclusionRanges exclusionRanges = null;
         OrNotEqualRanges orNotEqualRanges = null;
->>>>>>> 83edd78d3a8... [Enhancement][RB-1656] Preserve OR branches when pruning Iceberg not-equal predicates (#69819)
         for (ScalarOperator operator : operators) {
             Expression filterExpr = operator.accept(visitor, effectiveContext);
             if (filterExpr == null) {
@@ -142,12 +143,9 @@ public class ScalarOperatorToIcebergExpr {
             try {
                 Binder.bind(context.getSchema(), filterExpr, false);
                 expressions.add(filterExpr);
-<<<<<<< HEAD
-=======
                 exclusionRanges = ExclusionRanges.collect(exclusionRanges, operator, effectiveContext);
                 orNotEqualRanges = OrNotEqualRanges.collect(orNotEqualRanges, operator, visitor,
                         effectiveContext, false);
->>>>>>> 83edd78d3a8... [Enhancement][RB-1656] Preserve OR branches when pruning Iceberg not-equal predicates (#69819)
             } catch (ValidationException e) {
                 if (strict) {
                     LOG.debug("Strict mode: bind failed, {}", operator.debugString());
@@ -173,11 +171,6 @@ public class ScalarOperatorToIcebergExpr {
             }
         }
 
-<<<<<<< HEAD
-        LOG.debug("Number of predicates pushed down / Total number of predicates: {}/{}",
-                expressions.size(), operators.size());
-        return expressions.stream().reduce(Expressions.alwaysTrue(), Expressions::and);
-=======
         Expression result = expressions.stream().reduce(Expressions.alwaysTrue(), Expressions::and);
         result = exclusionRanges == null ? result : exclusionRanges.appendTo(result);
         result = orNotEqualRanges == null ? result : orNotEqualRanges.appendTo(result);
@@ -185,7 +178,6 @@ public class ScalarOperatorToIcebergExpr {
         LOG.debug("Number of predicates pushed down / Total number of predicates: {}/{}",
                 expressions.size() + recovered, operators.size());
         return result;
->>>>>>> 83edd78d3a8... [Enhancement][RB-1656] Preserve OR branches when pruning Iceberg not-equal predicates (#69819)
     }
 
     /**
@@ -242,8 +234,6 @@ public class ScalarOperatorToIcebergExpr {
         }
     }
 
-<<<<<<< HEAD
-=======
     /**
      * Bounded SQL exclusion file-pruning supplements. Native conversion and BE predicates remain intact.
      * Only a successful positive conjunct can be collected; no collector is allocated for other predicates.
@@ -820,9 +810,7 @@ public class ScalarOperatorToIcebergExpr {
         }
     }
 
->>>>>>> 83edd78d3a8... [Enhancement][RB-1656] Preserve OR branches when pruning Iceberg not-equal predicates (#69819)
     private static class IcebergExprVisitor extends ScalarOperatorVisitor<Expression, IcebergContext> {
-
         private static Type getResultType(String columnName, IcebergContext context) {
             Preconditions.checkNotNull(context);
             return getColumnType(columnName, context);
@@ -886,6 +874,21 @@ public class ScalarOperatorToIcebergExpr {
         }
 
         @Override
+        public Expression visitVariableReference(ColumnRefOperator operator, IcebergContext context) {
+            if (context.isStrict() || context.isInsideNot() || !operator.getType().isBoolean()) {
+                return null;
+            }
+            // The optimizer simplifies boolean_column = TRUE to the column itself. Only a resolved,
+            // top-level BOOLEAN column is eligible; casts, subfields and other types retain the fallback.
+            String columnName = getColumnName(operator);
+            if (columnName == null) {
+                return null;
+            }
+            Type type = context.getSchema().fieldType(columnName);
+            return type != null && type.typeId() == Type.TypeID.BOOLEAN ? equal(columnName, true) : null;
+        }
+
+        @Override
         public Expression visitIsNullPredicate(IsNullPredicateOperator operator, IcebergContext context) {
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null || getResultType(columnName, context) == null) {
@@ -900,6 +903,12 @@ public class ScalarOperatorToIcebergExpr {
 
         @Override
         public Expression visitBinaryPredicate(BinaryPredicateOperator operator, IcebergContext context) {
+            if (operator.getBinaryType() == BinaryType.NE) {
+                Expression exactInteger = ExclusionRanges.nativeIntegerNotEqual(operator, context);
+                if (exactInteger != null) {
+                    return exactInteger;
+                }
+            }
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null) {
                 return derivePreimage(operator.getChild(0), operator.getBinaryType(),
@@ -951,6 +960,10 @@ public class ScalarOperatorToIcebergExpr {
 
         @Override
         public Expression visitInPredicate(InPredicateOperator operator, IcebergContext context) {
+            Expression integerNotIn = ExclusionRanges.nativeIntegerNotIn(operator, context);
+            if (integerNotIn != null) {
+                return integerNotIn;
+            }
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null) {
                 return operator.isNotIn() ? null : derivePreimage(operator.getChild(0), BinaryType.EQ,
@@ -1009,23 +1022,66 @@ public class ScalarOperatorToIcebergExpr {
                 return null;
             }
 
-            if (operator.getLikeType() == LikePredicateOperator.LikeType.LIKE && getResultType(columnName, context) != null) {
+            if (!operator.getSourceLikePatterns().isEmpty()) {
+                if (!canPruneLikePrefix(operator, columnName, context)) {
+                    return null;
+                }
+                Expression result = null;
+                for (String pattern : operator.getSourceLikePatterns()) {
+                    int prefixLength = fixedLikePrefixLength(pattern);
+                    if (prefixLength <= 0) {
+                        return null;
+                    }
+                    Expression branch = startsWith(columnName, pattern.substring(0, prefixLength));
+                    result = result == null ? branch : Expressions.or(result, branch);
+                }
+                return result;
+            }
+
+            if (!operator.hasExplicitEscape() && operator.getLikeType() == LikePredicateOperator.LikeType.LIKE
+                    && getResultType(columnName, context) != null) {
                 if (operator.getChild(1).getType().isStringType()) {
                     String literal = (String) getLiteralValue(operator.getChild(1), getResultType(columnName, context));
                     if (literal == null) {
                         return null;
                     }
-                    // startsWith compares the prefix against the file bounds as a plain string, so a pattern
-                    // still holding SQL wildcards prunes data files that do hold matching rows: '_' matches
-                    // any single character, and '\' escapes the character behind it, including a trailing
-                    // '%' that is then not a wildcard at all. FlussPredicateConverter rejects the same two.
-                    if (literal.indexOf("%") == literal.length() - 1
-                            && literal.indexOf('_') < 0 && literal.indexOf('\\') < 0) {
-                        return startsWith(columnName, literal.substring(0, literal.length() - 1));
+                    // Backslash can escape either wildcard: do not interpret such patterns here.
+                    int firstPercent = literal.indexOf('%');
+                    int firstUnderscore = literal.indexOf('_');
+                    if ((firstPercent < 0 && firstUnderscore < 0) || literal.indexOf('\\') >= 0) {
+                        return null;
+                    }
+                    if (firstUnderscore < 0 && firstPercent == literal.length() - 1) {
+                        // A single trailing '%' is exactly startsWith, including the existing '%' case.
+                        return startsWith(columnName, literal.substring(0, firstPercent));
+                    }
+                    int firstWildcard = firstPercent < 0 ? firstUnderscore
+                            : firstUnderscore < 0 ? firstPercent : Math.min(firstPercent, firstUnderscore);
+                    // A complex LIKE only implies startsWith: retain the complete row predicate and use
+                    // this superset for inclusive pruning, never under NOT or for strict conversion.
+                    if (firstWildcard > 0 && canPruneLikePrefix(operator, columnName, context)) {
+                        return startsWith(columnName, literal.substring(0, firstWildcard));
                     }
                 }
             }
             return null;
+        }
+
+        private static boolean canPruneLikePrefix(LikePredicateOperator operator, String columnName,
+                                                  IcebergContext context) {
+            return usePreimage(context) && operator.getChild(0) instanceof ColumnRefOperator
+                    && operator.getChild(0).getType().isVarchar()
+                    && getResultType(columnName, context) != null
+                    && getResultType(columnName, context).typeId() == Type.TypeID.STRING;
+        }
+
+        private static int fixedLikePrefixLength(String pattern) {
+            if (pattern.indexOf('\\') >= 0) {
+                return -1;
+            }
+            int percent = pattern.indexOf('%');
+            int underscore = pattern.indexOf('_');
+            return percent < 0 ? underscore : underscore < 0 ? percent : Math.min(percent, underscore);
         }
 
         @Override
