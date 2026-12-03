@@ -216,7 +216,7 @@ insert into t4_${uuid0} values
 -- !result
 select flat_json_meta(j) from t4_${uuid0}[_META_];
 -- result:
-["nulls(TINYINT), dbl(DOUBLE), ints(BIGINT), mix(JSON), uints(LARGEINT)"]
+["nulls(TINYINT), dbl(DOUBLE), ints(BIGINT), mix(DOUBLE), uints(LARGEINT)"]
 -- !result
 select k, j from t4_${uuid0} order by k;
 -- result:
