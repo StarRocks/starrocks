@@ -593,6 +593,8 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
         boolean isChanged = false;
         boolean changedToShutdown = false;
         boolean becomeDead = false;
+        // the node restarted or came back, possibly with a new IP
+        boolean mayHaveNewAddress = false;
         int oldHeartbeatRetryTimes = this.heartbeatRetryTimes;
         if (hbResponse.getStatus() == HeartbeatResponse.HbStatus.OK) {
             if (this.version == null) {
@@ -654,6 +656,7 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
                 // but alive state may be not changed since the BE may be restarted in a short time
                 // we need notify coordinator to cancel query
                 becomeDead = true;
+                mayHaveNewAddress = true;
             }
 
             if (!isAlive.get()) {
@@ -661,6 +664,7 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
                 LOG.info("{} is alive, last start time: {}, hbTime: {}", this.toString(), this.lastStartTime,
                         hbResponse.getHbTime());
                 setAlive(true);
+                mayHaveNewAddress = true;
             }
 
             if (this.cpuCores != hbResponse.getCpuCores()) {
@@ -748,6 +752,7 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
                 boolean newIsAlive = hbResponse.aliveStatus == HeartbeatResponse.AliveStatus.ALIVE;
                 if (setAlive(newIsAlive)) {
                     LOG.info("{} alive status is changed to {}", this, newIsAlive);
+                    mayHaveNewAddress |= newIsAlive;
                 }
             }
         }
@@ -762,6 +767,20 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
             if (becomeDead) {
                 // the node is firmly dead.
                 CoordinatorMonitor.getInstance().addDeadBackend(id);
+            }
+            if (mayHaveNewAddress) {
+                if (!isReplay) {
+                    // The leader's heartbeat has just reached the node by its hostname, so the JVM DNS cache holds
+                    // its current IP. Resolve the hostname again now instead of handing out the old IP for up to one
+                    // more TTL.
+                    DnsCache.invalidate(host);
+                } else {
+                    // A follower's JVM DNS cache may still hold the old IP, and resolving now would keep that for
+                    // another TTL. But an entry older than the TTL, e.g. one not refreshed while the node was down,
+                    // comes from a JVM DNS cache entry that has expired as well: start its refresh now, so the
+                    // first request that uses the node gets the result rather than the old IP.
+                    DnsCache.refreshIfDue(host);
+                }
             }
         }
         // If heartbeatRetryTimes is changed, replicate this HbResponse to followers as well.
