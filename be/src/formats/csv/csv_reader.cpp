@@ -735,12 +735,9 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
         if (_simd_csv_enabled) {
             TEST_SYNC_POINT_CALLBACK("CSVReader::split_record:simd", nullptr);
             // Look at the record 64 bytes at a time. A block without the delimiter costs one cheap
-            // test, which saves the cost of one memchr call per field; for a block with
-            // delimiters, one bit mask gives the positions of all of them. After
-            // kLongFieldBlocks blocks in a row without a delimiter the field is long, and memchr
-            // finds its end, as on the path without SIMD.
-            constexpr int kLongFieldBlocks = 8;
-            int blocks_without_delimiter = 0;
+            // test, so a long field is skipped about as fast as memchr skips it, without the cost
+            // of one memchr call per field; for a block with delimiters, one bit mask gives the
+            // positions of all of them.
             auto add_fields = [&](const char* block, uint64_t delimiters) {
                 while (delimiters != 0) {
                     const char* next_delimiter = block + __builtin_ctzll(delimiters);
@@ -750,19 +747,9 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
                 }
             };
             const char* scan = record.data;
-            while (static_cast<size_t>(end - scan) >= SIMD::kByteMatchMaskWidth) {
+            for (; static_cast<size_t>(end - scan) >= SIMD::kByteMatchMaskWidth; scan += SIMD::kByteMatchMaskWidth) {
                 if (SIMD::byte_eq_any_in_block(scan, delimiter)) {
                     add_fields(scan, SIMD::byte_eq_mask(scan, SIMD::kByteMatchMaskWidth, delimiter));
-                    blocks_without_delimiter = 0;
-                    scan += SIMD::kByteMatchMaskWidth;
-                    continue;
-                }
-                scan += SIMD::kByteMatchMaskWidth;
-                if (++blocks_without_delimiter == kLongFieldBlocks) {
-                    blocks_without_delimiter = 0;
-                    const void* next_delimiter = memchr(scan, delimiter, end - scan);
-                    // The next block starts at the delimiter, or there is none left.
-                    scan = next_delimiter != nullptr ? static_cast<const char*>(next_delimiter) : end;
                 }
             }
             // The last bytes, fewer than one block.
