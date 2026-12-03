@@ -62,6 +62,7 @@ import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -74,6 +75,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import static com.starrocks.connector.iceberg.IcebergMetadataTest.DEFAULT_CATALOG_PROPERTIES;
@@ -104,8 +106,11 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
 
     // file i holds ids [10 * i, 10 * i + 9]; `id` is neither a partition source (bucket(data)) nor a sort column
     private void appendFiles(Table table) {
-        AppendFiles append = table.newAppend();
-        for (int i = 0; i < FILES; i++) {
+        appendFiles(table.newAppend(), 0);
+    }
+
+    private void appendFiles(AppendFiles append, int start) {
+        for (int i = start; i < start + FILES; i++) {
             append.appendFile(DataFiles.builder(SPEC_A)
                     .withPath("/path/to/data-id-" + i + ".parquet")
                     .withFileSizeInBytes(10)
@@ -120,8 +125,12 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
 
     private static Set<String> planFiles(CachingIcebergCatalog catalog, Table table, Expression filter)
             throws IOException {
+        return planFiles(newScan(catalog, table, filter));
+    }
+
+    private static Set<String> planFiles(TableScan scan) throws IOException {
         Set<String> files = new TreeSet<>();
-        for (FileScanTask task : planTasks(catalog, table, filter)) {
+        for (FileScanTask task : planTasks(scan)) {
             files.add(task.file().location());
         }
         return files;
@@ -129,14 +138,68 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
 
     private static List<FileScanTask> planTasks(CachingIcebergCatalog catalog, Table table, Expression filter)
             throws IOException {
+        return planTasks(newScan(catalog, table, filter));
+    }
+
+    private static TableScan newScan(CachingIcebergCatalog catalog, Table table, Expression filter) {
         StarRocksIcebergTableScanContext scanContext =
                 new StarRocksIcebergTableScanContext(CATALOG_NAME, DB_NAME, TABLE_NAME, PlanMode.LOCAL);
-        try (CloseableIterable<FileScanTask> tasks = catalog.getTableScan(table, scanContext)
+        return catalog.getTableScan(table, scanContext)
                 .useSnapshot(table.currentSnapshot().snapshotId())
-                .filter(filter)
-                .planFiles()) {
+                .filter(filter);
+    }
+
+    private static List<FileScanTask> planTasks(TableScan scan) throws IOException {
+        try (CloseableIterable<FileScanTask> tasks = scan.planFiles()) {
             return Lists.newArrayList(tasks);
         }
+    }
+
+    @Test
+    public void testCachedManifestPlanning() throws IOException {
+        CachingIcebergCatalog catalog = newCatalog(Map.of());
+        Table table = mockedNativeTableA;
+        appendFiles(table);
+        Expression filter = Expressions.in("id", 25, 105);
+        ExecutorService executor = Mockito.mock(ExecutorService.class);
+        Mockito.doAnswer(invocation -> {
+            invocation.<Runnable>getArgument(0).run();
+            return null;
+        }).when(executor).execute(Mockito.any(Runnable.class));
+
+        Set<String> singleMatch = Set.of("/path/to/data-id-2.parquet");
+        StarRocksIcebergTableScan coldScan = (StarRocksIcebergTableScan) newScan(catalog, table, filter)
+                .planWith(executor);
+        Assertions.assertEquals(singleMatch, planFiles(coldScan));
+        Assertions.assertEquals(0, coldScan.getCachedDataManifests());
+        Assertions.assertEquals(0L, coldScan.getCachedDataFileEntries());
+
+        Mockito.clearInvocations(executor);
+        StarRocksIcebergTableScan warmScan = (StarRocksIcebergTableScan) newScan(catalog, table, filter)
+                .planWith(executor);
+        Assertions.assertEquals(singleMatch, planFiles(warmScan));
+        Assertions.assertEquals(1, warmScan.getCachedDataManifests());
+        Assertions.assertEquals(FILES, warmScan.getCachedDataFileEntries());
+        Mockito.verify(executor, Mockito.never()).execute(Mockito.any(Runnable.class));
+
+        // Add one cold manifest without merging the already cached manifest.
+        appendFiles(table.newFastAppend(), FILES);
+        Assertions.assertEquals(2, table.currentSnapshot().dataManifests(table.io()).size());
+        Set<String> twoMatches = Set.of("/path/to/data-id-2.parquet", "/path/to/data-id-10.parquet");
+        StarRocksIcebergTableScan mixedScan = (StarRocksIcebergTableScan) newScan(catalog, table, filter)
+                .planWith(executor);
+        Assertions.assertEquals(twoMatches, planFiles(mixedScan));
+        Assertions.assertEquals(1, mixedScan.getCachedDataManifests());
+        Assertions.assertEquals(FILES, mixedScan.getCachedDataFileEntries());
+        Mockito.verify(executor).execute(Mockito.any(Runnable.class));
+
+        Mockito.clearInvocations(executor);
+        StarRocksIcebergTableScan multiScan = (StarRocksIcebergTableScan) newScan(catalog, table, filter)
+                .planWith(executor);
+        Assertions.assertEquals(twoMatches, planFiles(multiScan));
+        Assertions.assertEquals(2, multiScan.getCachedDataManifests());
+        Assertions.assertEquals(2L * FILES, multiScan.getCachedDataFileEntries());
+        Mockito.verify(executor, Mockito.times(2)).execute(Mockito.any(Runnable.class));
     }
 
     @Test
