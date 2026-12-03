@@ -282,6 +282,8 @@ private:
     std::vector<std::vector<std::string>> _partition_not_exist_row_values;
     bool _enable_automatic_partition = false;
     bool _dynamic_overwrite = false;
+    // A nonblocking send returned EAgain to wait for the partitions it requested. The next send is the resend of its
+    // chunk, which that send already validated.
     bool _has_automatic_partition = false;
     std::atomic<bool> _is_automatic_partition_running = false;
     Status _automatic_partition_status;
