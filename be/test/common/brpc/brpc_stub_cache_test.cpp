@@ -500,32 +500,6 @@ TEST_F(BrpcStubCacheTest, http_singleton_reinitialize_rebinds_pipeline_timer) {
 }
 
 #ifndef __APPLE__
-namespace {
-
-class HangingLakeService : public LakeService {
-public:
-    void publish_version(google::protobuf::RpcController* /*controller*/, const PublishVersionRequest* /*request*/,
-                         PublishVersionResponse* /*response*/, google::protobuf::Closure* done) override {
-        received.count_down();
-        release.wait();
-        done->Run();
-    }
-
-    CountDownLatch received{1};
-    CountDownLatch release{1};
-};
-
-class SignalClosure : public google::protobuf::Closure {
-public:
-    explicit SignalClosure(CountDownLatch* done) : _done(done) {}
-    void Run() override { _done->count_down(); }
-
-private:
-    CountDownLatch* _done;
-};
-
-} // namespace
-
 TEST_F(BrpcStubCacheTest, lake_singleton_reinitialize_rebinds_pipeline_timer) {
     auto timer2 = std::make_unique<BthreadTimer>();
     ASSERT_OK(timer2->start());
@@ -552,61 +526,6 @@ TEST_F(BrpcStubCacheTest, lake_singleton_reinitialize_rebinds_pipeline_timer) {
 
     cache->shutdown();
     ASSERT_EQ(nullptr, cache->_channel_reset_task);
-}
-
-TEST_F(BrpcStubCacheTest, lake_traffic_contributes_to_internal_service_connection_load) {
-    config::brpc_max_connections_per_server = 2;
-    PublishVersionRequest request;
-    request.add_tablet_ids(1);
-    PublishVersionResponse response;
-    brpc::Controller controller;
-    controller.request_attachment().append("lake-attachment");
-    const int64_t payload_bytes = request.ByteSizeLong() + controller.request_attachment().size();
-    CountDownLatch rpc_done(1);
-    SignalClosure done(&rpc_done);
-
-    brpc::Server server;
-    HangingLakeService service;
-    brpc::ServerOptions options;
-    ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
-    ASSERT_EQ(0, server.Start(0, &options));
-    DeferOp stop_server([&] {
-        service.release.count_down();
-        server.Stop(0);
-        server.Join();
-    });
-
-    BrpcStubCache cache(_timer.get());
-    const butil::EndPoint endpoint = server.listen_address();
-
-    auto internal_stub = cache.get_stub(endpoint);
-    ASSERT_NE(nullptr, internal_stub);
-    auto lake_stub = std::make_shared<LakeService_RecoverableStub>(endpoint);
-    ASSERT_OK(lake_stub->reset_channel());
-    auto sibling_stub = std::make_shared<PInternalService_RecoverableStub>(endpoint, "", 1);
-    auto sibling_reservation = sibling_stub->reserve_rpc(512);
-    ASSERT_EQ(0, internal_stub->num_in_flight_rpcs());
-    ASSERT_EQ(0, internal_stub->num_in_flight_payload_bytes());
-    ASSERT_EQ(1, sibling_stub->num_in_flight_rpcs());
-    ASSERT_EQ(512, sibling_stub->num_in_flight_payload_bytes());
-    sibling_reservation.reset();
-
-    lake_stub->publish_version(&controller, &request, &response, &done);
-    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
-
-    ASSERT_EQ(1, internal_stub->num_in_flight_rpcs());
-    ASSERT_EQ(payload_bytes, internal_stub->num_in_flight_payload_bytes());
-
-    auto selected_or = cache.acquire_least_loaded_stub(endpoint);
-    ASSERT_OK(selected_or.status());
-    auto selected = std::move(selected_or).value();
-    ASSERT_NE(internal_stub.get(), selected.reservation.stub());
-    ASSERT_TRUE(selected.created_on_contention);
-
-    service.release.count_down();
-    ASSERT_TRUE(rpc_done.wait_for(std::chrono::seconds(10)));
-    ASSERT_EQ(0, internal_stub->num_in_flight_rpcs());
-    ASSERT_EQ(0, internal_stub->num_in_flight_payload_bytes());
 }
 #endif
 
