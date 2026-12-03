@@ -32,11 +32,6 @@ import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.rule.RuleType;
-<<<<<<< HEAD
-=======
-import com.starrocks.type.ArrayType;
-import com.starrocks.type.Type;
->>>>>>> c339573 ([BugFix] Report flat_json_meta misuse from the frontend instead of a backend (#85333))
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.List;
@@ -100,8 +95,8 @@ public class PushDownFlatJsonMetaToMetaScanRule extends TransformationRule {
                 return false;
             }
             Type type = column.getType();
-            if (!type.isJsonType() && !type.isVariantType() && !type.isComplexType()) {
-                throw new SemanticException("flat_json_meta only supports JSON, ARRAY, MAP, STRUCT and VARIANT"
+            if (!type.isJsonType() && !type.isComplexType()) {
+                throw new SemanticException("flat_json_meta only supports JSON, ARRAY, MAP and STRUCT"
                         + " columns, but column '" + column.getName() + "' is " + type.toSql());
             }
         }

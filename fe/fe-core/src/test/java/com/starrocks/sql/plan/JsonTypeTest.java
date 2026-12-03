@@ -259,10 +259,10 @@ public class JsonTypeTest extends PlanTestBase {
         // A non-JSON column reaches the JSON overload through an implicit cast, so the call itself looks
         // well typed; only the column the meta scan is handed is wrong.
         assertSemanticExceptionMessage("select flat_json_meta(v_VARCHAR) from tjson_test[_META_]",
-                "flat_json_meta only supports JSON, ARRAY, MAP, STRUCT and VARIANT columns,"
+                "flat_json_meta only supports JSON, ARRAY, MAP and STRUCT columns,"
                         + " but column 'v_VARCHAR' is varchar(1)");
         assertSemanticExceptionMessage("select flat_json_meta(v_INT) from tjson_test[_META_]",
-                "flat_json_meta only supports JSON, ARRAY, MAP, STRUCT and VARIANT columns,"
+                "flat_json_meta only supports JSON, ARRAY, MAP and STRUCT columns,"
                         + " but column 'v_INT' is int(11)");
 
         // Without the hint there is no meta scan, so PushDownFlatJsonMetaToMetaScanRule never matches and

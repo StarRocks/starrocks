@@ -39,11 +39,11 @@ with c as (select j as m from t[_META_]) select flat_json_meta(m) from c;
 -- !result
 select flat_json_meta(s) from t[_META_];
 -- result:
-[REGEX].*flat_json_meta only supports JSON, ARRAY, MAP, STRUCT and VARIANT columns, but column 's' is varchar.*
+[REGEX].*flat_json_meta only supports JSON, ARRAY, MAP and STRUCT columns, but column 's' is varchar.*
 -- !result
 select flat_json_meta(k) from t[_META_];
 -- result:
-[REGEX].*flat_json_meta only supports JSON, ARRAY, MAP, STRUCT and VARIANT columns, but column 'k' is int.*
+[REGEX].*flat_json_meta only supports JSON, ARRAY, MAP and STRUCT columns, but column 'k' is int.*
 -- !result
 select flat_json_meta(j) from t;
 -- result:
