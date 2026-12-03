@@ -258,8 +258,8 @@ public class FullStatisticsCollectJob extends StatisticsCollectJob {
 
         int count = 0;
         int maxRetryTimes = 5;
-        StatementBase insertStmt = createInsertStmt();
         do {
+            StatementBase insertStmt = createInsertStmt();
             LOG.debug("statistics insert sql size:" + rowsBuffer.size());
             StmtExecutor executor = StmtExecutor.newInternalExecutor(context, insertStmt);
             context.setExecutor(executor);

@@ -167,8 +167,8 @@ public class HyperStatisticsCollectJob extends StatisticsCollectJob {
 
         int count = 0;
         int maxRetryTimes = 5;
-        StatementBase insertStmt = createInsertStmt();
         do {
+            StatementBase insertStmt = createInsertStmt();
             checkCancelled(analyzeStatus);
             // Calculate and set remaining timeout for this insert task
             calculateAndSetRemainingTimeout(context, analyzeStatus);
