@@ -14,10 +14,14 @@
 
 #include "storage_primitive/tablet_column_util.h"
 
+#include <google/protobuf/util/message_differencer.h>
+
+#include "column/schema.h"
 #include "gen_cpp/Descriptors_types.h"
 #include "gen_cpp/Types_types.h"
 #include "gen_cpp/tablet_schema.pb.h"
 #include "gtest/gtest.h"
+#include "types/type_descriptor.h"
 
 namespace starrocks {
 
@@ -60,6 +64,45 @@ TEST(TabletColumnUtilTest, ConvertToNewVersionBuildsTypeDescFromLegacyColumnType
     EXPECT_EQ(TPrimitiveType::VARCHAR, column.type_desc.types[0].scalar_type.type);
     EXPECT_EQ(32, column.type_desc.types[0].scalar_type.len);
     EXPECT_EQ(12, column.index_len);
+}
+
+// The full-row column added by TabletManager for COLUMN_WITH_ROW tablets used to be built with the legacy
+// TColumnType and converted by convert_to_new_version. It is now built with type_desc directly. The two
+// TColumns differ (e.g. precision/scale are no longer marked as set in TScalarType), but the ColumnPB that
+// is persisted in the tablet meta must be exactly the same. Remove this case together with
+// convert_to_new_version.
+TEST(TabletColumnUtilTest, FullRowColumnLegacyAndTypeDescProduceSameColumnPb) {
+    auto fill_common_fields = [](TColumn* column) {
+        column->__set_column_name(Schema::FULL_ROW_COLUMN);
+        column->__set_aggregation_type(TAggregationType::REPLACE);
+        column->__set_is_allow_null(false);
+        column->__set_default_value("");
+    };
+
+    // Legacy definition, as TabletManager::_create_tablet_meta_unlocked built it before.
+    TColumn legacy_column;
+    fill_common_fields(&legacy_column);
+    TColumnType ctype;
+    ctype.__set_type(TPrimitiveType::VARCHAR);
+    ctype.__set_len(TypeDescriptor::MAX_VARCHAR_LENGTH);
+    legacy_column.__set_column_type(ctype);
+    convert_to_new_version(&legacy_column);
+
+    // Current definition in TabletManager::_create_tablet_meta_unlocked.
+    TColumn new_column;
+    fill_common_fields(&new_column);
+    new_column.__set_type_desc(TYPE_VARCHAR_DESC.to_thrift());
+    new_column.__set_index_len(0);
+
+    const int32_t unique_id = 4;
+    ColumnPB legacy_pb;
+    ASSERT_TRUE(t_column_to_pb_column(unique_id, legacy_column, &legacy_pb).ok());
+    ColumnPB new_pb;
+    ASSERT_TRUE(t_column_to_pb_column(unique_id, new_column, &new_pb).ok());
+
+    EXPECT_TRUE(google::protobuf::util::MessageDifferencer::Equals(legacy_pb, new_pb))
+            << "legacy: " << legacy_pb.ShortDebugString() << "\nnew: " << new_pb.ShortDebugString();
+    EXPECT_EQ(legacy_pb.SerializeAsString(), new_pb.SerializeAsString());
 }
 
 TEST(TabletColumnUtilTest, ConvertScalarTColumnToColumnPbPreservesMetadata) {
