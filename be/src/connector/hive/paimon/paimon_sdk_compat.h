@@ -36,6 +36,8 @@ namespace starrocks::paimon_compat {
 // without exposing a direct path-based schema loader in public headers. This maps a virtual
 // FileSystemCatalog table root onto `table_location` so Catalog::LoadTableSchema() runs
 // SchemaManager::Latest() against arbitrary physical locations (HMS/DLF/REST/external tables).
+std::shared_ptr<paimon::FileSystem> create_table_root_file_system(std::shared_ptr<paimon::FileSystem> base,
+                                                                  std::string table_location);
 paimon::Result<std::shared_ptr<paimon::DataSchema>> load_latest_data_schema(
         const std::shared_ptr<paimon::FileSystem>& fs, const std::string& table_location);
 

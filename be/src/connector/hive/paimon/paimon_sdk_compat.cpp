@@ -263,6 +263,11 @@ void ensure_factory_registered() {
 
 } // namespace
 
+std::shared_ptr<paimon::FileSystem> create_table_root_file_system(std::shared_ptr<paimon::FileSystem> base,
+                                                                  std::string table_location) {
+    return std::make_shared<TableRootFileSystem>(std::move(base), std::move(table_location));
+}
+
 paimon::Result<std::shared_ptr<paimon::DataSchema>> load_latest_data_schema(
         const std::shared_ptr<paimon::FileSystem>& fs, const std::string& table_location) {
     if (!fs) {
@@ -271,7 +276,7 @@ paimon::Result<std::shared_ptr<paimon::DataSchema>> load_latest_data_schema(
     if (table_location.empty()) {
         return paimon::Status::Invalid("Paimon table location is empty when loading table schema");
     }
-    auto mapped_fs = std::make_shared<TableRootFileSystem>(fs, table_location);
+    auto mapped_fs = create_table_root_file_system(fs, table_location);
     PAIMON_ASSIGN_OR_RAISE(std::unique_ptr<paimon::Catalog> catalog,
                            paimon::Catalog::Create(kVirtualWarehouse, {}, std::move(mapped_fs)));
     PAIMON_ASSIGN_OR_RAISE(std::shared_ptr<paimon::Schema> schema,
