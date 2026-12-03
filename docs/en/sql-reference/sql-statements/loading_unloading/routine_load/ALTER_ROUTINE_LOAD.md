@@ -69,6 +69,8 @@ FROM data_source
 
   - `task_timeout_second` or `load_timeout`
 
+  The descriptive names (`max_concurrency`, `max_error_rows`, `load_interval`, `error_window_rows`, `max_consume_duration`, and `load_timeout`) are supported from v4.2.1 onwards.
+
   - `max_batch_size`
 
   - `jsonpaths`

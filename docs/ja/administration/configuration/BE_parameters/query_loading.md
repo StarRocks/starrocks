@@ -187,7 +187,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: Apache Arrow のプロセス全体で共有される I/O スレッドプールのスレッド数。Arrow の非同期 I/O タスクはこのプールで実行されます。`0` の場合、Arrow が起動時に決定したサイズを使用します。環境変数 `ARROW_IO_THREADS` が正の整数であればその値、そうでなければ 8 です。`0` より大きい値を設定すると、`ARROW_IO_THREADS` より優先されます。有効範囲: [0, 32768]。変更は再起動なしで即座に反映されます。増やすと待機中のタスク用のスレッドがすぐに起動し、減らすと余分なスレッドは実行中のタスクを終えた後に終了します。`0` に戻すと、Arrow が起動時に決定したサイズに戻ります。設定ファイルの値が範囲外の場合、BE は警告ログを出力し、Arrow が決定したサイズを維持します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### clear_udf_cache_when_start
 
@@ -399,7 +399,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: Iceberg メタデータテーブル（`t$files`、`t$partitions` など）の JNI スキャナーが BE または CN ノード上で保持する、未使用のデシリアライズ済み Iceberg テーブルの最大数。1 つのクエリのすべてのスキャンタスクは、タスクごとに個別にデシリアライズする代わりに、1 つのデシリアライズ済みテーブルを共有します。そのため、JVM ヒープの使用量は同時実行のスキャンタスク数に依存しません。60 秒間使用されなかったテーブルは解放されます。`0` 以下の値を指定すると、それ以降に開始するスキャンでは共有が無効になります。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### io_coalesce_adaptive_lazy_active
 
@@ -588,7 +588,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 共有データクラスタのオブジェクトストレージへの、遅い小さなリクエストをすぐに再送するかどうか。`true` の場合、starlet が送信する PutObject（body が `object_storage_fast_retry_put_max_bytes` 以下）と HeadObject について、SDK の最初の試行にリクエスト全体に対する短いタイムアウト（`object_storage_fast_retry_put_timeout_ms`、`object_storage_fast_retry_head_timeout_ms`）を設定します。範囲が `object_storage_fast_retry_get_max_bytes` 以下の範囲指定の GetObject には、代わりにデータを受信しないまま待てる時間の上限（`object_storage_fast_retry_get_idle_ms`）を設定するため、遅くてもデータを受信し続けている転送は中断されません。タイムアウトするとそのリクエストを中断し、SDK のリトライの back-off を経ずに、同じ署名済みリクエストを新しい接続ですぐに再送します。1 つのリクエストで短いタイムアウトを設定する送信は最大で `object_storage_fast_retry_put_short_attempts` または `object_storage_fast_retry_head_short_attempts` 回で、送信のたびに予算（`object_storage_fast_retry_budget_percent`）からトークンを取得する必要があります。回数を使い切るか、トークンを取得できない場合、次の送信は通常のタイムアウトを使用します。タイムアウトするたびに、リクエストの所要時間は最大で短いタイムアウト 1 回分増えます。次の送信自体の所要時間と空き接続を待つ時間は別です。SDK 自身のリトライ、マルチパートアップロード、および BE が外部テーブル、アンロード、バックアップ用に作成するオブジェクトストレージクライアントには影響しません。中断された PutObject が、再送の後にオブジェクトストレージで実行される可能性があります。バージョニングが有効なバケットでは、中断されたもののオブジェクトストレージで実行された PutObject により、同じ内容のバージョンが 1 つ余分に残るため、ライフサイクルルールで非最新バージョンを削除してください。`enable_poco_client_for_aws_sdk` が `true` の場合は効果がありません。変更は再起動なしで、変更後に送信されるリクエストに適用されます。有効になっているかどうかはメトリクス `object_storage_fast_retry_total` で確認できます。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### object_storage_fast_retry_put_timeout_ms
 
@@ -597,7 +597,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: ミリ秒
 - 変更可能: はい
 - 説明: 高速再送（`enable_object_storage_fast_retry` を参照）が PutObject に使用する短いタイムアウト。接続の確立、TLS ハンドシェイク、`100 Continue` の待機、body の送信、応答の待機を含むリクエスト全体に適用されます。`0` は PutObject の高速再送を無効にします。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### object_storage_fast_retry_put_short_attempts
 
@@ -606,7 +606,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 1 つの PutObject で短いタイムアウトを設定する送信の最大回数。有効な値: 1 ～ 3。回数を使い切るか、予算（`object_storage_fast_retry_budget_percent`）からトークンを取得できない場合、次の送信は通常のタイムアウトを使用します。タイムアウトするたびに、リクエストの所要時間は最大で短いタイムアウト 1 回分増えます。次の送信自体の所要時間と空き接続を待つ時間は別です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### object_storage_fast_retry_put_max_bytes
 
@@ -615,7 +615,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: バイト
 - 変更可能: はい
 - 説明: 高速再送の対象となる PutObject の body の最大サイズ。これより大きいアップロードはそのまま送信されます。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### object_storage_fast_retry_head_timeout_ms
 
@@ -624,7 +624,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: ミリ秒
 - 変更可能: はい
 - 説明: 高速再送（`enable_object_storage_fast_retry` を参照）が HeadObject に使用する短いタイムアウト。`0` は HeadObject の高速再送を無効にします。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### object_storage_fast_retry_head_short_attempts
 
@@ -633,7 +633,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 1 つの HeadObject で短いタイムアウトを設定する送信の最大回数。有効な値: 1 ～ 3。回数を使い切るか、予算（`object_storage_fast_retry_budget_percent`）からトークンを取得できない場合、次の送信は通常のタイムアウトを使用します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### object_storage_fast_retry_get_idle_ms
 
@@ -642,7 +642,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: ミリ秒
 - 変更可能: はい
 - 説明: 高速再送の対象となる範囲指定の GetObject（`enable_object_storage_fast_retry` を参照）が、送信開始からデータを 1 バイトも受信しないまま待てる最長時間。これを超えるとその送信を中断し、同じ署名済みリクエストを新しい接続ですぐに再送します。データを受信し続けている転送は、どれだけ時間がかかっても中断されません。データが届かない間はおよそ 1 秒ごとに確認するため、中断は最大 1 秒遅れることがあります。`0` は GetObject の高速再送を無効にします。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### object_storage_fast_retry_get_short_attempts
 
@@ -651,7 +651,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 1 つの GetObject で無受信時間の上限（`object_storage_fast_retry_get_idle_ms`）を設定する送信の最大回数。有効な値: 1 ～ 3。回数を使い切るか、予算（`object_storage_fast_retry_budget_percent`）からトークンを取得できない場合、次の送信は通常のタイムアウトを使用します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### object_storage_fast_retry_get_max_bytes
 
@@ -660,7 +660,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: Bytes
 - 変更可能: はい
 - 説明: 高速再送の対象となる GetObject の最大読み取り範囲。再送では範囲の先頭バイトから範囲全体を読み直すため、範囲が大きいほど再送のコストが高くなります。閉じた範囲（`bytes=first-last`）を指定しない GetObject は対象外です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### object_storage_fast_retry_budget_percent
 
@@ -669,7 +669,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 高速再送が送信する追加リクエストの上限で、各オブジェクトストレージクライアントにおける種類ごと（PutObject、HeadObject、GetObject）のリクエスト数に対する割合です。タイムアウトした送信がこの予算を使い切ると、十分な数のリクエストが正常に完了するまで、リクエストは短いタイムアウトなしで送信されます。そのため、オブジェクトストレージ全体が遅い場合、高速再送は自動的に停止します。各クライアントは種類ごとに 100 個のトークンで開始し、残高は最大 100 個です。リクエストは短いタイムアウトを設定して送信する前にトークンを 1 個取得し、その送信がタイムアウトしなければ返却するため、同時に送信されるリクエストが予算を超えることはありません。トークンが残っていないリクエストは短いタイムアウトなしで送信されます。GetObject は無受信時間の上限を超えて送信を中断するときにだけトークンを取得するため、送信中はトークンを保持しません。トークンを取得できない場合は中断しません。有効な値: 0 ～ 100。`0` は高速再送を無効にします。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### parquet_late_materialization_enable
 
@@ -894,7 +894,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: ミリ秒
 - 変更可能: はい
 - 説明: スキャンに払い出された認証情報（Iceberg REST カタログの vended credentials）の有効期限が近づいたときに、スキャンがコーディネーター FE に更新済みの認証情報を要求する RPC のタイムアウト。この RPC はリトライされません。失敗またはタイムアウトした場合、スキャンは現在の認証情報を使い続け、1 分後に再度要求します。`0` 以下の値を指定すると、それ以降に開始するスキャンでは更新が無効になり、デプロイ時の認証情報を使い続けます。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### scanner_row_num
 
@@ -1166,7 +1166,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 共有データの主キーテーブルでカラムモードの部分更新を行う際、各更新ファイルが行を持つソースセグメント数の平均（行数による加重平均）がこの値以上の場合に、更新行をソースセグメント単位で `spill_local_storage_dir` 配下のローカル spill ファイルに分割してから適用します。同時に実行されるこの種の更新は、合計で、残り容量が最も少ないディレクトリに残っている容量の半分までしか使いません。残り容量はディレクトリのクォータとディスクの実際の空き容量の両方で決まります。収まらない場合、または spill の書き込みや読み戻しの途中で失敗した場合は、spill を使わずに適用します。spill を使う場合、各更新ファイルはカラムバッチごとにオブジェクトストレージから一度だけ読み込まれ、各ソースセグメントは自分の行だけをローカルディスクから読み込みます。この値より少ない場合、またはこの値が 0 以下の場合は、各ソースセグメントが関係する更新ファイルをすべて読み直すため、1 つの更新ファイルの行が多数のセグメントに分散していると遅くなります。デフォルト値より少ない場合、spill のコストは節約できるオブジェクトストレージの読み込みを上回ります。各更新ファイルが 1 つのソースセグメントにしか行を持たない場合は、読み直しでも一度しか読まないため、デフォルトでは spill を使いません。この値はソースセグメント数を数えるもので、1 つのセグメントが分割される範囲の数ではありません。大きなソースセグメントは `partial_update_memory_limit_per_worker` の制限に従って複数の範囲に分けて適用され、範囲ごとに更新ファイルを読み直します。この値を小さくすると（1 にすると常に spill を使います）、その場合も spill を使います。分割処理がバッファする行は `lake_pk_column_mode_spill_buffer_bytes` で制限されます。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### lake_pk_column_mode_spill_buffer_bytes
 
@@ -1175,7 +1175,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: Bytes
 - 変更可能: はい
 - 説明: カラムモード部分更新の分割処理が spill ファイルに書き出す前にバッファする行のサイズの上限。1 MB 未満の値は 1 MB、1 GB を超える値は 1 GB として扱われます。バッファした行がこの値を超えると、更新ファイルから読み込んだバッチの途中であってもすぐに書き出すため、超過は最大で 1 行分とバッファの空き容量までです。書き出し中はバッファのシリアライズ済みコピーも保持するため、メモリのピークはバッファ済みバイト数の約 2 倍（大きなバッファが拡張される間、バッファ済みバイト数自体がこの値の最大 2 倍になることがあります）に、更新ファイルから読み込み中の 1 バッチ分の行と、その更新ファイルのルーティング情報（1 行あたり 12 バイト）を加えた量になります。行を読み戻す際、各ソースセグメントのタスクは書き出された 1 レコードを読み込んだままのデータとデコード後のデータの両方で保持します。1 つのソースセグメントが 1 回の書き出しの大部分を占める場合は最大でこの値の約 2 倍に、1 つの更新ファイルのうちそのセグメントに属する行とそのソート済みコピーを加えた量になり、これらのタスクは並列に実行されます。`lake_pk_column_mode_spill_min_source_segments` を参照。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### enable_load_spill_parallel_merge
 
@@ -1618,7 +1618,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - Description: BE がルーチンロード用に保持するアイドル状態のコンシューマーの最大数。ジョブの次のタスクやラウンドは、新しく作成する代わりにそれらの接続を再利用します。Kafka と Pulsar のコンシューマーは、このプールとこの上限を共有します。プールがいっぱいになると、最も長くアイドル状態のコンシューマーが閉じられます。10 分以上アイドル状態のコンシューマーも閉じられます。デフォルト値は、BE あたり 16 個のルーチンロードタスク（`max_routine_load_task_num_per_be`）と、タスクあたり最大 3 個のコンシューマー（`max_consumer_num_per_group`）に対応します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### routine_load_kafka_fetch_queue_backoff_ms
 
@@ -1627,7 +1627,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: ミリ秒
 - 変更可能: はい
 - 説明: ルーチンロードの Kafka コンシューマーのローカルメッセージキューが librdkafka のキューのしきい値（`queued.min.messages` または `queued.max.messages.kbytes`）を超えた後、そのパーティションを再びフェッチするまでの待機時間。この値は `fetch.queue.backoff.ms` として librdkafka に渡されます。librdkafka 自体のデフォルトは 1000 ms です。キューが空になっても librdkafka は早めにフェッチしないため、待機時間が長いと、キューを速く読むコンシューマーは残りの時間を待つことになり、ルーチンロードのスループットが低下します。ルーチンロードジョブの `property.fetch.queue.backoff.ms` プロパティはこの項目より優先されます。負の値を指定すると librdkafka のデフォルトを使用し、300000 より大きい値は 300000 として扱われます。`0` に設定しないでください。`0` の場合、キューがしきい値を超えている間、librdkafka のブローカースレッドがビジーループでポーリングし、CPU を消費します。変更後、ルーチンロードのタスクは新しい値で作成されたコンシューマーを使用します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.1
 
 ### routine_load_kafka_timeout_second
 

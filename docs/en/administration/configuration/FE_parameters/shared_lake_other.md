@@ -496,7 +496,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Controls admission of new shared-data Compaction jobs. Valid values are `NORMAL` and `ALLOWLIST` (case-sensitive). `NORMAL` ignores `lake_compaction_allow_table_ids` and preserves existing scheduling. `ALLOWLIST` only permits tables listed in `lake_compaction_allow_table_ids`. An invalid mode blocks new jobs and logs a warning. Changes take effect on configuration refresh without a restart and do not cancel or drain running jobs. The existing denylist and task limits apply in both modes, including to manual Compaction.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `lake_compaction_allow_table_ids`
 
@@ -505,7 +505,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Semicolon-separated positive **table IDs**, for example `12345;98765`. Used only in `ALLOWLIST` mode; an empty list permits no tables. Partition IDs and `*` are not supported. A table entry covers all its physical partitions, including future partitions. Invalid input blocks new jobs in `ALLOWLIST` mode and logs a warning; it does not affect `NORMAL` mode. `lake_compaction_disable_ids` takes precedence for both tables and partitions, and `lake_compaction_max_tasks = 0` still disables all new jobs. Changes take effect on configuration refresh without a restart.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 For a replication migration, keep `lake_compaction_max_tasks = 0` while setting an empty allowlist and switching to `ALLOWLIST`; wait for existing Compaction jobs to finish before starting replication. Restore a nonzero task limit only after the mode has taken effect. Users manage the list manually; no migration-tool changes or automatic list maintenance are required.
 
@@ -698,7 +698,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: No
 - Description: In a shared-data cluster, whether the gRPC connections that StarMgr in the FE opens to the CNs, and that the FE opens to StarMgr, go through an HTTP proxy. The FE takes the proxy from the JVM proxy settings, such as `-Dhttps.proxyHost`, not directly from the `http_proxy` or `https_proxy` environment variables. The default value `false` makes these connections ignore the JVM proxy settings and connect directly, so a proxy configured for other outbound traffic of the FE cannot capture the traffic between cluster nodes. Set this item to `true` only if these connections must go through the proxy, as they did in earlier versions. This item does not affect other outbound traffic of the FE. The FE reads this item once at startup, so a change takes effect only after the FE restarts. For the connections that CNs open, see the BE parameter `starlet_grpc_client_enable_http_proxy`.
-- Introduced in: v26.3
+- Introduced in: v4.2.1
 
 ### `star_client_get_shard_info_batch_size`
 
@@ -854,7 +854,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to retry a batch publish of a shared-data table that did not finish with only the transactions of that attempt, including a batch of one transaction, so that the retry does not take in the transactions committed since. Without it, the retry batch is rebuilt from scratch and takes in those transactions, so the new version of every partition changes and the work the earlier attempt finished at the old version cannot be reused. Set it to `false` to rebuild retry batches as before, from the next publish round. Effective only when `lake_enable_batch_publish_version` is `true`.
-- Introduced in: v26.2
+- Introduced in: v4.2.1
 
 ### `lake_enable_tablet_creation_optimization`
 
@@ -945,7 +945,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: How many more times the commit of an Iceberg `rewrite_data_files` is retried on a freshly loaded table after Iceberg's own commit retries (table property `commit.retry.num-retries`) all lose to concurrent commits from other writers, for example a streaming job that keeps appending to the table. The retries back off exponentially from 1 second up to 30 seconds. Conflicting changes, such as a concurrent delete on a file being rewritten, are never retried. `0` disables these retries. The whole commit must still finish within `iceberg_commit_queue_timeout_seconds`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `iceberg_commit_queue_max_size`
 
@@ -1008,7 +1008,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: How the FE sends the Iceberg table and predicate of a metadata table query (such as `$files`, `$snapshots`, and `$partitions`) to the BEs and CNs. The FE always sends them as Java-serialized objects, which a BE can fail to read when it runs another build than the FE with another Iceberg version, as during a rolling upgrade. `0`: only the Java-serialized form. `1`: while some alive BE or CN reports another build than the FE, the FE also sends a JSON form that any build can read, and those nodes read it. `2`: the FE always sends the JSON form and every BE and CN reads it. Use `2` for testing only.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `iceberg_remove_orphan_files_min_retention_seconds`
 
@@ -1387,7 +1387,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: The maximum number of partitions in one partition column statistics request to the Hive metastore. A request for many partitions can be slow, for example when the metastore is backed by AWS Glue, which serves it one partition at a time, and a request that times out returns nothing. StarRocks therefore fetches the partition column statistics in batches of this size.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `hive_partition_stats_rpc_max_split_depth`
 
@@ -1396,7 +1396,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: The number of times a batch of the partition column statistics request is split in half and retried after it fails with a transport error, such as a read timeout. Only the failed batch is retried. If the batch still fails, StarRocks stops fetching the remaining batches of the request, and the partitions that were not fetched have no column statistics; a background refresh keeps their cached column statistics. `0` disables the retry.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `jdbc_connection_idle_timeout_ms`
 
@@ -1693,7 +1693,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: How long an incremental refresh of a materialized view waits, before it plans, for the committed transactions on the materialized view to become visible. If one is still not visible by then, the refresh fails without writing data, and the next refresh waits again.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `mv_plan_cache_max_size`
 
