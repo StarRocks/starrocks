@@ -41,18 +41,22 @@ namespace starrocks {
 // With enable_object_storage_shared_dns_cache, the handles share one libcurl DNS cache (CURLOPT_SHARE with
 // CURL_LOCK_DATA_DNS): a host and port is looked up once, and the answer serves every handle until it is
 // kDnsCacheTimeoutSec old. libcurl does not merge lookups that miss the cache at the same time, so until a host and
-// port has been looked up once in the process, one request looks it up and the other requests to it wait until the
-// answer is in the cache, at most for kFirstLookupAttempts times the connect timeout of their client and never longer
-// than kFirstLookupMaxWait; a request that is cancelled, or whose client shuts down, stops waiting at once. When that lookup fails, for example because it ran out of
-// the connect timeout, one of the waiting requests looks the host up next, so that the waiting requests do not all
-// look it up at once. The lookup itself is unchanged: A and AAAA queries as before, so IPv4 and IPv6 both work.
+// port has been looked up once in the process, one request leads its lookup and the other requests to it wait until
+// the answer is in the cache.
+// - A leader's turn lasts one connect timeout of its client. A lookup whose query was lost does not end the send then:
+//   libcurl's threaded resolver waits for getaddrinfo() when it gives up, which glibc lets resend the query only
+//   after 5 seconds. So when the turn is over without an answer, one waiting request leads the next lookup, and the
+//   waiting requests do not all look the host up at once.
+// - A request waits at most kFirstLookupAttempts connect timeouts, never longer than kFirstLookupMaxWait, and stops at
+//   once when it is cancelled or its client shuts down. Any request that went through the gate opens it for the others
+//   when it opens a socket.
+// The lookup itself is unchanged: A and AAAA queries as before, so IPv4 and IPv6 both work.
 class ObjectStorageSharedDns {
 public:
     // How long an answer stays in the shared cache, as libcurl's default for a handle's own cache.
     static constexpr long kDnsCacheTimeoutSec = 60;
     // A request waits for the first lookup of its host by other requests at most for this many connect timeouts of
-    // its client: libcurl counts the lookup in the connect timeout, so each lookup that fails gives up within one,
-    // and the next waiting request looks the host up.
+    // its client, that is this many turns of leaders.
     static constexpr int64_t kFirstLookupAttempts = 3;
     // Upper bound of that wait, whatever the connect timeout.
     static constexpr std::chrono::milliseconds kFirstLookupMaxWait{10000};
@@ -75,29 +79,37 @@ public:
     int64_t slow_lookups() const { return _slow_lookups.value(); }
     int64_t new_sockets() const { return _new_sockets.value(); }
 
-    // The first lookup of a host and port in the process, led by one request. It succeeds when the leader opens a
-    // socket, which libcurl does after the address is in the cache, or when the leader's send succeeds without one,
-    // on a connection that was open already. When the leader's send fails without a socket, the next request leads.
+    // A send to a host and port that has not been looked up yet in the process. The host counts as looked up once any
+    // such send opens a socket, which libcurl does after the address is in the cache, or once one succeeds without a
+    // socket, on a connection that was open already. A leader's turn ends when its send fails without a socket, or
+    // when the turn is over; a late end of an earlier turn does not end the current one.
     class FirstLookup {
     public:
-        FirstLookup(ObjectStorageSharedDns* dns, std::string host) : _dns(dns), _host(std::move(host)) {}
+        FirstLookup(ObjectStorageSharedDns* dns, std::string host, bool leader, uint64_t turn)
+                : _dns(dns), _host(std::move(host)), _leader(leader), _turn(turn) {}
 
-        // Called by libcurl when the leader opens a socket.
+        bool leader() const { return _leader; }
+
+        // Called by libcurl when the send opens a socket.
         void on_socket();
-        // Called when the leader's send returns, also when it throws (succeeded = false).
+        // Called when the send returns, also when it throws (succeeded = false).
         void on_send_end(bool succeeded);
 
     private:
         ObjectStorageSharedDns* const _dns;
         const std::string _host;
+        const bool _leader;
+        const uint64_t _turn;
         const std::chrono::steady_clock::time_point _start = std::chrono::steady_clock::now();
         bool _ended = false;
     };
 
-    // Before a send to host ("host:port"). Returns the first lookup that this request leads, or nullptr when the
-    // host has been looked up already, after waiting for another request that leads its first lookup. The wait ends
-    // after max_wait, or as soon as cancelled() returns true.
+    // Before a send to host ("host:port"). Returns nullptr when the host has been looked up already, also after
+    // waiting for others to look it up. Otherwise returns the send's part in the first lookup: as the leader, for a
+    // turn of at most `turn`, when no other request leads or the current turn is over; or, after waiting for leaders
+    // for max_wait or until cancelled() returns true, as a send that goes on by itself.
     std::unique_ptr<FirstLookup> before_send(const std::string& host,
+                                             std::chrono::milliseconds turn = kFirstLookupMaxWait,
                                              std::chrono::milliseconds max_wait = kFirstLookupMaxWait,
                                              const std::function<bool()>& cancelled = nullptr);
 
@@ -111,10 +123,14 @@ private:
     struct HostState {
         bool looked_up = false;
         bool leading = false;
+        // Counts the turns of leaders; identifies the current one.
+        uint64_t turn = 0;
+        std::chrono::steady_clock::time_point turn_end;
         int64_t waiters = 0;
     };
 
-    void end_first_lookup(const std::string& host, bool looked_up, int64_t elapsed_ms);
+    // The end of a send that went through the gate of an unresolved host.
+    void end_first_lookup(const std::string& host, bool looked_up, bool leader, uint64_t turn, int64_t elapsed_ms);
 
     static void lock(CURL* handle, curl_lock_data data, curl_lock_access access, void* user);
     static void unlock(CURL* handle, curl_lock_data data, void* user);
@@ -149,7 +165,9 @@ protected:
     void OverrideOptionsOnConnectionHandle(CURL* handle) const override;
 
 private:
-    // Longest wait for the first lookup of a host by another request.
+    // Length of a leader's turn: the connect timeout of the client.
+    const std::chrono::milliseconds _first_lookup_turn;
+    // Longest wait for the first lookup of a host by other requests.
     const std::chrono::milliseconds _first_lookup_max_wait;
 };
 

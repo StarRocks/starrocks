@@ -23,10 +23,13 @@
 #include <aws/core/utils/memory/AWSMemory.h>
 #include <aws/core/utils/memory/stl/AWSStringStream.h>
 #include <curl/curl.h>
+#include <dlfcn.h>
 #include <gtest/gtest.h>
+#include <netdb.h>
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -37,6 +40,26 @@
 #include "common/config_object_storage_fwd.h"
 #include "fs/plain_aws_http_client_scope.h"
 #include "platform/aws/object_storage_fast_retry.h"
+
+// Resolves kSlowDnsHost to 127.0.0.1, the first time only after a stall: like a query that was lost and that glibc
+// sends again 5 seconds later. Every other name goes to the real getaddrinfo().
+namespace starrocks::shared_dns_test {
+constexpr char kSlowDnsHost[] = "slow-dns.shared-dns-test";
+constexpr int kStallMs = 3000;
+std::atomic<int> slow_dns_lookups{0};
+} // namespace starrocks::shared_dns_test
+
+extern "C" int getaddrinfo(const char* node, const char* service, const struct addrinfo* hints, struct addrinfo** res) {
+    using Fn = int (*)(const char*, const char*, const struct addrinfo*, struct addrinfo**);
+    static const auto real = reinterpret_cast<Fn>(dlsym(RTLD_NEXT, "getaddrinfo"));
+    if (node != nullptr && strcmp(node, starrocks::shared_dns_test::kSlowDnsHost) == 0) {
+        if (starrocks::shared_dns_test::slow_dns_lookups.fetch_add(1) == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(starrocks::shared_dns_test::kStallMs));
+        }
+        return real("127.0.0.1", service, hints, res);
+    }
+    return real(node, service, hints, res);
+}
 
 namespace starrocks {
 
@@ -267,15 +290,24 @@ TEST_F(ObjectStorageSharedDnsTest, a_waiter_stops_at_its_max_wait) {
     const std::string host = "max-wait.test:1";
     std::unique_ptr<ObjectStorageSharedDns::FirstLookup> leader = dns->before_send(host);
     ASSERT_NE(nullptr, leader);
+    EXPECT_TRUE(leader->leader());
 
-    // The leader's lookup hangs: the waiter goes on by itself after its max wait, without leading.
+    // The leader's lookup hangs within its turn: the waiter goes on by itself after its max wait, without leading.
     const auto start = std::chrono::steady_clock::now();
-    EXPECT_EQ(nullptr, dns->before_send(host, std::chrono::milliseconds(300)));
+    std::unique_ptr<ObjectStorageSharedDns::FirstLookup> released =
+            dns->before_send(host, std::chrono::milliseconds(60000), std::chrono::milliseconds(300));
     const auto waited_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    ASSERT_NE(nullptr, released);
+    EXPECT_FALSE(released->leader());
     EXPECT_GE(waited_ms, 300);
     EXPECT_LT(waited_ms, 5000);
-    leader->on_socket();
+
+    // A request that went on by itself opens the gate for the others when it gets an answer.
+    released->on_socket();
+    EXPECT_EQ(nullptr, dns->before_send(host));
+    leader->on_send_end(false);
+    EXPECT_EQ(nullptr, dns->before_send(host));
 }
 
 TEST_F(ObjectStorageSharedDnsTest, a_cancelled_waiter_stops_waiting) {
@@ -287,7 +319,11 @@ TEST_F(ObjectStorageSharedDnsTest, a_cancelled_waiter_stops_waiting) {
     std::atomic<bool> cancelled{false};
     std::atomic<bool> waiter_done{false};
     std::thread waiter([&] {
-        EXPECT_EQ(nullptr, dns->before_send(host, std::chrono::milliseconds(60000), [&] { return cancelled.load(); }));
+        std::unique_ptr<ObjectStorageSharedDns::FirstLookup> lookup =
+                dns->before_send(host, std::chrono::milliseconds(60000), std::chrono::milliseconds(60000),
+                                 [&] { return cancelled.load(); });
+        ASSERT_NE(nullptr, lookup);
+        EXPECT_FALSE(lookup->leader());
         waiter_done = true;
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -297,6 +333,83 @@ TEST_F(ObjectStorageSharedDnsTest, a_cancelled_waiter_stops_waiting) {
     waiter.join();
     EXPECT_TRUE(waiter_done.load());
     leader->on_socket();
+}
+
+TEST_F(ObjectStorageSharedDnsTest, the_next_request_leads_when_a_turn_is_over) {
+    auto* dns = ObjectStorageSharedDns::instance();
+    const std::string host = "turn-over.test:1";
+    const std::chrono::milliseconds turn(200);
+    // The first leader's query was lost: libcurl's threaded resolver keeps its send until glibc resends the query,
+    // long after the connect timeout, so its send neither opens a socket nor ends within its turn.
+    std::unique_ptr<ObjectStorageSharedDns::FirstLookup> stuck = dns->before_send(host, turn);
+    ASSERT_NE(nullptr, stuck);
+    ASSERT_TRUE(stuck->leader());
+
+    const auto start = std::chrono::steady_clock::now();
+    std::unique_ptr<ObjectStorageSharedDns::FirstLookup> next =
+            dns->before_send(host, std::chrono::milliseconds(60000), std::chrono::milliseconds(60000));
+    const auto waited_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    ASSERT_NE(nullptr, next);
+    EXPECT_TRUE(next->leader());
+    EXPECT_GE(waited_ms, 150);
+    EXPECT_LT(waited_ms, 5000);
+
+    // The late failure of the first turn does not end the second: a new request still waits for it.
+    stuck->on_send_end(false);
+    std::atomic<bool> waiter_done{false};
+    std::thread waiter([&] {
+        EXPECT_EQ(nullptr, dns->before_send(host, std::chrono::milliseconds(60000), std::chrono::milliseconds(60000)));
+        waiter_done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    EXPECT_FALSE(waiter_done.load());
+    next->on_socket();
+    waiter.join();
+    EXPECT_TRUE(waiter_done.load());
+}
+
+TEST_F(ObjectStorageSharedDnsTest, a_lost_query_holds_the_others_for_one_connect_timeout) {
+    // The first lookup of the host stalls for kStallMs. libcurl's threaded resolver keeps that send until the stalled
+    // getaddrinfo() returns, although its connect timeout of 1 second is over long before. The other requests must
+    // not wait for it: after one connect timeout the next request looks the host up, and opens the gate for the rest.
+    DelayingHttpServer server([](size_t, const ReceivedRequest&) -> int64_t { return 0; });
+    const std::string url = std::string("http://") + shared_dns_test::kSlowDnsHost + ":" +
+                            std::to_string(server.port()) + "/bucket/key";
+    SharedDnsCurlHttpClient client(client_config());
+
+    std::atomic<int> failures{0};
+    std::atomic<int64_t> slowest_ok_ms{0};
+    auto send = [&] {
+        const auto start = std::chrono::steady_clock::now();
+        auto response = client.MakeRequest(head_request(url));
+        const int64_t ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        if (response->HasClientError()) {
+            failures.fetch_add(1);
+        } else {
+            int64_t seen = slowest_ok_ms.load();
+            while (ms > seen && !slowest_ok_ms.compare_exchange_weak(seen, ms)) {
+            }
+        }
+    };
+    std::thread first(send);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::vector<std::thread> others;
+    for (int i = 1; i < kThreads; ++i) {
+        others.emplace_back(send);
+    }
+    for (auto& thread : others) {
+        thread.join();
+    }
+    first.join();
+
+    // Only the request whose lookup stalled fails, with its connect timeout.
+    EXPECT_EQ(1, failures.load());
+    // The others got through after about one connect timeout, not after the stall.
+    EXPECT_LT(slowest_ok_ms.load(), shared_dns_test::kStallMs - 500);
+    // The stalled lookup and the one that took over; the rest came from the shared cache.
+    EXPECT_EQ(2, shared_dns_test::slow_dns_lookups.load());
 }
 
 TEST_F(ObjectStorageSharedDnsTest, plain_clients_share_the_cache) {
