@@ -600,31 +600,43 @@ public class TableProperty implements Writable, GsonPostProcessable {
             // runs on every image load (gsonPostProcess), so the factors would be lost on the next
             // checkpoint. On a malformed value, warn and keep defaults instead of failing the image
             // load, matching buildLakeCompactionMaxParallel().
+            //
+            // Read the factors whatever flat_json.enable says. Disabling flat JSON keeps the factors in
+            // the properties map (FlatJsonConfig.toProperties() omits them while disabled and
+            // modifyTableProperties() only putAll()s, so the earlier keys survive), and re-enabling
+            // restores them from the in-memory config. Skipping the read here reset that config to the
+            // Config defaults on every reload, and the next re-enable persisted those defaults over the
+            // user's values -- the same two ALTERs produced a different table depending on whether an FE
+            // restart or a failover happened in between.
             try {
                 double flatJsonNullFactor = Config.flat_json_null_factor;
                 double flatJsonSparsityFactory = Config.flat_json_sparsity_factory;
                 int flatJsonColumnMax = Config.flat_json_column_max;
-                if (enableFlatJson) {
-                    if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR)) {
-                        flatJsonNullFactor = Double.parseDouble(
-                                properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR));
-                    }
-                    if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR)) {
-                        flatJsonSparsityFactory = Double.parseDouble(
-                                properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR));
-                    }
-                    if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX)) {
-                        flatJsonColumnMax = Integer.parseInt(
-                                properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX));
-                    }
+                // Guard on the value, not on containsKey(): gson turns a JSON null into a present key
+                // with a null value, and Double.parseDouble(null) throws NullPointerException rather
+                // than NumberFormatException. That is also what buildLakeCompactionMaxParallel() does.
+                String nullFactor = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_NULL_FACTOR);
+                if (nullFactor != null) {
+                    flatJsonNullFactor = Double.parseDouble(nullFactor);
+                }
+                String sparsityFactor = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_SPARSITY_FACTOR);
+                if (sparsityFactor != null) {
+                    flatJsonSparsityFactory = Double.parseDouble(sparsityFactor);
+                }
+                String columnMax = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_COLUMN_MAX);
+                if (columnMax != null) {
+                    flatJsonColumnMax = Integer.parseInt(columnMax);
                 }
                 flatJsonConfig = new FlatJsonConfig(enableFlatJson, flatJsonNullFactor,
                         flatJsonSparsityFactory, flatJsonColumnMax);
-                if (properties.containsKey(PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION)) {
-                    flatJsonConfig.setVersion(Long.parseLong(properties.get(
-                            PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION)));
+                String version = properties.get(PropertyAnalyzer.PROPERTIES_FLAT_JSON_VERSION);
+                if (version != null) {
+                    flatJsonConfig.setVersion(Long.parseLong(version));
                 }
-            } catch (NumberFormatException e) {
+                // Catch RuntimeException, not just NumberFormatException: nothing this block computes
+                // is worth failing an image load over, and the only calls it makes are the parses above
+                // and a field-assigning constructor, so widening cannot swallow a bug from elsewhere.
+            } catch (RuntimeException e) {
                 LOG.warn("Invalid flat_json property value, using defaults: {}", e.getMessage());
                 flatJsonConfig = new FlatJsonConfig(enableFlatJson, Config.flat_json_null_factor,
                         Config.flat_json_sparsity_factory, Config.flat_json_column_max);
