@@ -1899,8 +1899,13 @@ build_formula_flatbuffers() {
 }
 
 build_brotli() {
+    local brotli_version="${BROTLI_SOURCE#brotli-}"
     if [[ -f "${TP_INSTALL_DIR}/lib/libbrotlicommon.a" &&
-          -f "${TP_INCLUDE_DIR}/brotli/decode.h" ]]; then
+          ! -L "${TP_INSTALL_DIR}/lib/libbrotlicommon.a" &&
+          -f "${TP_INCLUDE_DIR}/brotli/decode.h" &&
+          ! -L "${TP_INCLUDE_DIR}/brotli/decode.h" &&
+          -f "${TP_INSTALL_DIR}/lib/pkgconfig/libbrotlidec.pc" ]] &&
+       grep -qx "Version: ${brotli_version}" "${TP_INSTALL_DIR}/lib/pkgconfig/libbrotlidec.pc"; then
         return 0
     fi
 
@@ -1920,23 +1925,19 @@ build_brotli() {
         -DBROTLI_DISABLE_TESTS=ON \
         -DBROTLI_BUNDLED_MODE=OFF
     "${BUILD_SYSTEM}" -j "${PARALLEL}"
+    rm -rf "${TP_INCLUDE_DIR}/brotli"
+    rm -f "${TP_INSTALL_DIR}/lib64/libbrotli"*.a "${TP_INSTALL_DIR}/lib64/libbrotli"*.dylib \
+          "${TP_INSTALL_DIR}/lib/libbrotli"*.a "${TP_INSTALL_DIR}/lib/libbrotli"*.dylib
     "${BUILD_SYSTEM}" install
+    safe_remove_glob "${TP_INSTALL_DIR}/lib64/libbrotli"*.dylib
     safe_remove_glob "${TP_INSTALL_DIR}/lib/libbrotli"*.dylib
     sync_lib64_links
 }
 
 build_formula_brotli() {
-    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
-        build_brotli
-        return 0
-    fi
-
-    ensure_formula brotli
-    local prefix
-    prefix="$(formula_prefix brotli)"
-    link_children_if_missing "${prefix}/include/brotli" "${TP_INCLUDE_DIR}/brotli"
-    link_matching_if_missing "${TP_INSTALL_DIR}/lib" "${prefix}/lib/libbrotli"*.a "${prefix}/lib/libbrotli"*.dylib
-    sync_lib64_links
+    # Always build pinned brotli from source on macOS so CVE-2026-111497 is
+    # remediated regardless of the host's Homebrew brotli version.
+    build_brotli
 }
 
 build_arrow() {
@@ -1995,7 +1996,7 @@ build_arrow() {
     # Adding _Protobuf (capital) would break Flight configure.
 
     local formula
-    for formula in rapidjson zlib lz4 snappy brotli flatbuffers; do
+    for formula in rapidjson zlib lz4 snappy flatbuffers; do
         ensure_formula "${formula}"
     done
 
@@ -2035,12 +2036,8 @@ build_arrow() {
         ensure_formula zstd
         zstd_prefix="$(formula_prefix zstd)"
     fi
-    if [[ "${STARROCKS_USE_NIX_DEPS:-0}" == "1" ]]; then
-        build_brotli
-        brotli_prefix="${TP_INSTALL_DIR}"
-    else
-        brotli_prefix="$(formula_prefix brotli)"
-    fi
+    build_brotli
+    brotli_prefix="${TP_INSTALL_DIR}"
     flatbuffers_prefix="$(formula_prefix flatbuffers)"
 
     local arrow_simd_level="DEFAULT"
