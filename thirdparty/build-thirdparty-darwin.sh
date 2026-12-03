@@ -1914,14 +1914,13 @@ build_brotli() {
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${TP_INSTALL_DIR}" \
         -DCMAKE_INSTALL_LIBDIR=lib \
-        -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        -DBUILD_SHARED_LIBS=OFF \
+        -DBROTLI_DISABLE_TESTS=ON \
+        -DBROTLI_BUNDLED_MODE=OFF
     "${BUILD_SYSTEM}" -j "${PARALLEL}"
     "${BUILD_SYSTEM}" install
-    for lib in brotlienc brotlidec brotlicommon; do
-        if [[ -f "${TP_INSTALL_DIR}/lib/lib${lib}-static.a" ]]; then
-            mv -f "${TP_INSTALL_DIR}/lib/lib${lib}-static.a" "${TP_INSTALL_DIR}/lib/lib${lib}.a"
-        fi
-    done
     safe_remove_glob "${TP_INSTALL_DIR}/lib/libbrotli"*.dylib
     sync_lib64_links
 }
