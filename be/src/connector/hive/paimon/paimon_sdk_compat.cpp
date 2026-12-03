@@ -90,19 +90,30 @@ public:
 
     paimon::Result<paimon::FileStatus> GetFileStatus(const std::string& path) const override {
         PAIMON_ASSIGN_OR_RAISE(std::string mapped, _rewrite(path));
-        return _base->GetFileStatus(mapped);
+        PAIMON_ASSIGN_OR_RAISE(paimon::FileStatus status, _base->GetFileStatus(mapped));
+        PAIMON_ASSIGN_OR_RAISE(std::string virtual_path, _to_virtual(status.GetPath()));
+        return paimon::FileStatus(std::move(virtual_path), status.GetLen(), status.IsDir(),
+                                  status.GetModificationTime());
     }
 
     paimon::Status ListDir(const std::string& directory,
                            std::vector<paimon::BasicFileStatus>* file_status_list) const override {
         PAIMON_ASSIGN_OR_RAISE(std::string mapped, _rewrite(directory));
-        return _base->ListDir(mapped, file_status_list);
+        const size_t start = file_status_list != nullptr ? file_status_list->size() : 0;
+        PAIMON_RETURN_NOT_OK(_base->ListDir(mapped, file_status_list));
+        return _rewrite_list(file_status_list, start, [](const paimon::BasicFileStatus& entry, std::string vpath) {
+            return paimon::BasicFileStatus(std::move(vpath), entry.IsDir());
+        });
     }
 
     paimon::Status ListFileStatus(const std::string& path,
                                   std::vector<paimon::FileStatus>* file_status_list) const override {
         PAIMON_ASSIGN_OR_RAISE(std::string mapped, _rewrite(path));
-        return _base->ListFileStatus(mapped, file_status_list);
+        const size_t start = file_status_list != nullptr ? file_status_list->size() : 0;
+        PAIMON_RETURN_NOT_OK(_base->ListFileStatus(mapped, file_status_list));
+        return _rewrite_list(file_status_list, start, [](const paimon::FileStatus& entry, std::string vpath) {
+            return paimon::FileStatus(std::move(vpath), entry.GetLen(), entry.IsDir(), entry.GetModificationTime());
+        });
     }
 
     paimon::Result<bool> Exists(const std::string& path) const override {
@@ -137,6 +148,35 @@ private:
             return std::string(_table_location) + std::string(suffix);
         }
         return paimon::Status::Invalid(fmt::format("Unexpected virtual table path: {}", path));
+    }
+
+    paimon::Result<std::string> _to_virtual(std::string_view physical_path) const {
+        std::string_view trimmed = physical_path;
+        while (trimmed.size() > 1 && trimmed.back() == '/') {
+            trimmed.remove_suffix(1);
+        }
+        if (trimmed == _table_location) {
+            return std::string(kVirtualPrefix);
+        }
+        const std::string_view prefix = _table_location == "/" ? std::string_view{} : std::string_view(_table_location);
+        if (trimmed.size() > prefix.size() && trimmed.substr(0, prefix.size()) == prefix &&
+            trimmed[prefix.size()] == '/') {
+            return std::string(kVirtualPrefix) + std::string(trimmed.substr(prefix.size()));
+        }
+        return paimon::Status::Invalid(fmt::format("Unexpected physical table path: {}", physical_path));
+    }
+
+    template <typename Entry, typename RebuildFn>
+    paimon::Status _rewrite_list(std::vector<Entry>* list, size_t start, RebuildFn&& rebuild) const {
+        for (size_t i = start; i < list->size(); ++i) {
+            auto virtual_res = _to_virtual((*list)[i].GetPath());
+            if (!virtual_res.ok()) {
+                list->resize(start);
+                return virtual_res.status();
+            }
+            (*list)[i] = rebuild((*list)[i], std::move(virtual_res).value());
+        }
+        return paimon::Status::OK();
     }
 
     std::shared_ptr<paimon::FileSystem> _base;

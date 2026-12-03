@@ -246,27 +246,36 @@ TEST(PaimonSdkCompatTest, TableRootFileSystemMapsPathsAndRejectsWrites) {
     ASSERT_TRUE(exists_file.ok()) << exists_file.status().ToString();
     EXPECT_TRUE(exists_file.value());
 
+    auto root_status_res = root_fs->GetFileStatus("/_db.db/_tbl");
+    ASSERT_TRUE(root_status_res.ok()) << root_status_res.status().ToString();
+    EXPECT_EQ("/_db.db/_tbl", root_status_res.value().GetPath());
+
     auto status_res = root_fs->GetFileStatus("/_db.db/_tbl/schema/schema-0");
     ASSERT_TRUE(status_res.ok()) << status_res.status().ToString();
+    EXPECT_EQ("/_db.db/_tbl/schema/schema-0", status_res.value().GetPath());
     EXPECT_EQ(14U, status_res.value().GetLen());
 
     auto in_by_path = root_fs->Open("/_db.db/_tbl/schema/schema-0");
     ASSERT_TRUE(in_by_path.ok()) << in_by_path.status().ToString();
     EXPECT_TRUE(in_by_path.value()->Close().ok());
 
-    paimon::FileStatus virtual_status("/_db.db/_tbl/schema/schema-0", status_res.value().GetLen(), false,
-                                      status_res.value().GetModificationTime());
-    auto in_by_status = root_fs->Open(virtual_status);
+    auto in_by_status = root_fs->Open(status_res.value());
     ASSERT_TRUE(in_by_status.ok()) << in_by_status.status().ToString();
     EXPECT_TRUE(in_by_status.value()->Close().ok());
 
     std::vector<paimon::BasicFileStatus> basic_entries;
     EXPECT_TRUE(root_fs->ListDir("/_db.db/_tbl/schema", &basic_entries).ok());
-    EXPECT_EQ(1U, basic_entries.size());
+    ASSERT_EQ(1U, basic_entries.size());
+    EXPECT_EQ("/_db.db/_tbl/schema/schema-0", basic_entries[0].GetPath());
 
     std::vector<paimon::FileStatus> full_entries;
     EXPECT_TRUE(root_fs->ListFileStatus("/_db.db/_tbl/schema", &full_entries).ok());
-    EXPECT_EQ(1U, full_entries.size());
+    ASSERT_EQ(1U, full_entries.size());
+    EXPECT_EQ("/_db.db/_tbl/schema/schema-0", full_entries[0].GetPath());
+
+    auto in_by_list_status = root_fs->Open(full_entries[0]);
+    ASSERT_TRUE(in_by_list_status.ok()) << in_by_list_status.status().ToString();
+    EXPECT_TRUE(in_by_list_status.value()->Close().ok());
 
     std::string content;
     EXPECT_TRUE(root_fs->ReadFile("/_db.db/_tbl/schema/schema-0", &content).ok());
@@ -276,6 +285,12 @@ TEST(PaimonSdkCompatTest, TableRootFileSystemMapsPathsAndRejectsWrites) {
     auto slash_exists = slash_root_fs->Exists("/_db.db/_tbl" + schema_file.string());
     ASSERT_TRUE(slash_exists.ok()) << slash_exists.status().ToString();
     EXPECT_TRUE(slash_exists.value());
+    auto slash_root_status = slash_root_fs->GetFileStatus("/_db.db/_tbl");
+    ASSERT_TRUE(slash_root_status.ok()) << slash_root_status.status().ToString();
+    EXPECT_EQ("/_db.db/_tbl", slash_root_status.value().GetPath());
+    auto slash_file_status = slash_root_fs->GetFileStatus("/_db.db/_tbl" + schema_file.string());
+    ASSERT_TRUE(slash_file_status.ok()) << slash_file_status.status().ToString();
+    EXPECT_EQ("/_db.db/_tbl" + schema_file.string(), slash_file_status.value().GetPath());
 
     EXPECT_TRUE(root_fs->Exists("/other/path").status().IsInvalid());
     EXPECT_TRUE(root_fs->Create("/_db.db/_tbl/file", true).status().IsNotImplemented());
