@@ -743,6 +743,11 @@ abstract public class PlanNode extends TreeNode<PlanNode> {
         }
         List<List<Expr>> candidatesOfSlotExprs =
                 exprs.stream().map(expr -> candidatesOfSlotExpr(expr, couldBound).get()).collect(Collectors.toList());
+        // An expression without any candidate yields no permutation, and an empty result would read as "no
+        // partition-by expressions needed": a runtime filter pushed below a shuffle then tests the wrong partition.
+        if (candidatesOfSlotExprs.stream().anyMatch(List::isEmpty)) {
+            return Optional.empty();
+        }
         return Optional.of(candidateOfPartitionByExprs(candidatesOfSlotExprs));
     }
 
