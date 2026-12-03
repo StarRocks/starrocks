@@ -20,6 +20,8 @@ class TabletSchema;
 
 class Column;
 
+class FlatJsonConfig;
+
 // Directs how the segment rewrite produces vector indexes for the dest segment. Shared-data
 // callers fill the location-provider-resolved .vi paths (keyed on the dest segment name) plus the
 // schema's index_build_mode/threshold; the rewrite then mirrors the normal lake writer: sync
@@ -43,13 +45,9 @@ public:
     // read from src, write to dest
     // this function will read data from src_file and write to dest file first
     // then append write_column to dest file
-    //
-    // |flat_json_config| is the table-level flat JSON config of the tablet whose data is rewritten,
-    // or nullptr for a table that carries none (its tablet meta then has no flat_json_config field
-    // at all, and SegmentWriter keeps the be.conf global behavior). It is deliberately NOT defaulted:
-    // a rewrite that leaves it unset silently re-derives the JSON physical form from the be.conf
-    // globals instead of the table's own flat_json properties -- the exact defect this parameter
-    // exists to prevent -- so every caller is made to name where its config comes from.
+    // Each rewrite requires the owning table's flat JSON config explicitly. nullptr means the
+    // tablet metadata carries no config and preserves the SegmentWriter global fallback.
+    // Do not default this parameter: a missed caller must fail compilation, not lose table config.
     static Status rewrite_partial_update(const FileInfo& src, FileInfo* dest,
                                          const std::shared_ptr<const TabletSchema>& tschema,
                                          const std::shared_ptr<FlatJsonConfig>& flat_json_config,
@@ -58,7 +56,6 @@ public:
                                          SegmentFileMark segment_file_mark = {},
                                          RewriteVectorIndexOptions vector_index_opts = {},
                                          std::vector<int64_t>* out_vector_index_ids = nullptr);
-<<<<<<< HEAD
     // Rewrite a cross-published partial-update segment into a file holding ONLY the rows |owned|
     // marks as this tablet's.
     //
@@ -94,21 +91,17 @@ public:
     // the samples by addressing rows the file no longer holds.
     static Status rewrite_partial_update_owned_only(
             const FileInfo& src, SegmentFileInfo* dest, const std::shared_ptr<const TabletSchema>& tschema,
-            const std::vector<uint32_t>& resolved_column_ids, MutableColumns& resolved_columns, const Filter& owned,
-            uint32_t emitted_rowid_base, uint32_t segment_id, const FooterPointerPB& partial_rowset_footer,
-            SegmentFileMark segment_file_mark = {}, RewriteVectorIndexOptions vector_index_opts = {},
-            std::vector<int64_t>* out_vector_index_ids = nullptr);
+            const std::shared_ptr<FlatJsonConfig>& flat_json_config, const std::vector<uint32_t>& resolved_column_ids,
+            MutableColumns& resolved_columns, const Filter& owned, uint32_t emitted_rowid_base, uint32_t segment_id,
+            const FooterPointerPB& partial_rowset_footer, SegmentFileMark segment_file_mark = {},
+            RewriteVectorIndexOptions vector_index_opts = {}, std::vector<int64_t>* out_vector_index_ids = nullptr);
 
-=======
-    // See rewrite_partial_update for |flat_json_config|.
->>>>>>> 6fb4e3dec48... [BugFix] Carry a table's flat JSON config into every path that rewrites segment data (#62168)
     static Status rewrite_auto_increment(const std::string& src_path, const std::string& dest_path,
                                          const TabletSchemaCSPtr& tschema,
                                          const std::shared_ptr<FlatJsonConfig>& flat_json_config,
                                          AutoIncrementPartialUpdateState& auto_increment_partial_update_state,
                                          std::vector<uint32_t>& column_ids, MutableColumns* columns,
                                          SegmentFileMark segment_file_mark = {});
-<<<<<<< HEAD
     // |filter_unowned| makes this rewrite keep only the rows |owned| marks, the same way
     // rewrite_partial_update_owned_only does, and |dest| then comes back with its own row count and
     // sort-key fields. It is a separate argument rather than |owned| being non-empty because the two
@@ -117,12 +110,7 @@ public:
     // while the rewrite must still drop every source row.
     static Status rewrite_auto_increment_lake(
             const FileInfo& src, SegmentFileInfo* dest, const TabletSchemaCSPtr& tschema,
-=======
-    // See rewrite_partial_update for |flat_json_config|.
-    static Status rewrite_auto_increment_lake(
-            const FileInfo& src, FileInfo* dest, const TabletSchemaCSPtr& tschema,
             const std::shared_ptr<FlatJsonConfig>& flat_json_config,
->>>>>>> 6fb4e3dec48... [BugFix] Carry a table's flat JSON config into every path that rewrites segment data (#62168)
             starrocks::lake::AutoIncrementPartialUpdateState& auto_increment_partial_update_state,
             const std::vector<uint32_t>& unmodified_column_ids, MutableColumns* unmodified_column_data,
             const starrocks::lake::Tablet* tablet, RewriteVectorIndexOptions vector_index_opts = {},

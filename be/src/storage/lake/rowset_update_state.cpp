@@ -688,18 +688,12 @@ Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, c
         SegmentFileInfo file_info;
         file_info.path = params.tablet->segment_location(dest_path);
         RETURN_IF_ERROR(SegmentRewriter::rewrite_auto_increment_lake(
-<<<<<<< HEAD
-                src, &file_info, params.tablet_schema, _auto_increment_partial_update_states[segment_id],
-                unmodified_column_ids, has_partial_update_state(params) ? rewrite_write_columns : nullptr,
-                params.tablet, std::move(vector_index_opts), &file_info.vector_index_ids, owned,
-                _upserts[segment_id] != nullptr ? _upserts[segment_id]->physical_rowid_base() : 0,
-                filter_unowned_rows));
-=======
                 src, &file_info, params.tablet_schema, flat_json_config,
                 _auto_increment_partial_update_states[segment_id], unmodified_column_ids,
                 has_partial_update_state(params) ? rewrite_write_columns : nullptr, params.tablet,
-                std::move(vector_index_opts), &file_info.vector_index_ids));
->>>>>>> 6fb4e3dec48... [BugFix] Carry a table's flat JSON config into every path that rewrites segment data (#62168)
+                std::move(vector_index_opts), &file_info.vector_index_ids, owned,
+                _upserts[segment_id] != nullptr ? _upserts[segment_id]->physical_rowid_base() : 0,
+                filter_unowned_rows));
         file_info.path = dest_path;
         stamp_rewrite_vector_index_owner(params, &file_info);
         (*replace_segments)[segment_id] = file_info;
@@ -708,25 +702,19 @@ Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, c
         SegmentFileInfo file_info;
         file_info.path = params.tablet->segment_location(dest_path);
 
-<<<<<<< HEAD
         if (filter_unowned_rows) {
             RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update_owned_only(
-                    src, &file_info, params.tablet_schema, unmodified_column_ids, *rewrite_write_columns, owned,
-                    _upserts[segment_id]->physical_rowid_base(), segment_id, partial_rowset_footer,
-                    {root_path, std::to_string(rowset_meta.id())}, std::move(vector_index_opts),
+                    src, &file_info, params.tablet_schema, flat_json_config, unmodified_column_ids,
+                    *rewrite_write_columns, owned, _upserts[segment_id]->physical_rowid_base(), segment_id,
+                    partial_rowset_footer, {root_path, std::to_string(rowset_meta.id())}, std::move(vector_index_opts),
                     &file_info.vector_index_ids));
         } else {
             RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update(
-                    src, &file_info, params.tablet_schema, unmodified_column_ids, *rewrite_write_columns, segment_id,
-                    partial_rowset_footer, {root_path, std::to_string(rowset_meta.id())}, std::move(vector_index_opts),
+                    src, &file_info, params.tablet_schema, flat_json_config, unmodified_column_ids,
+                    *rewrite_write_columns, segment_id, partial_rowset_footer,
+                    {root_path, std::to_string(rowset_meta.id())}, std::move(vector_index_opts),
                     &file_info.vector_index_ids));
         }
-=======
-        RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update(
-                src, &file_info, params.tablet_schema, flat_json_config, unmodified_column_ids, *rewrite_write_columns,
-                segment_id, partial_rowset_footer, {root_path, std::to_string(rowset_meta.id())},
-                std::move(vector_index_opts), &file_info.vector_index_ids));
->>>>>>> 6fb4e3dec48... [BugFix] Carry a table's flat JSON config into every path that rewrites segment data (#62168)
         file_info.path = dest_path;
 
         // Sync indexes on the *updated* columns are not rebuilt by the rewrite (their data is
