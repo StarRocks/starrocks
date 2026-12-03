@@ -234,7 +234,6 @@ TEST_F(DefaultValueColumnIteratorTest, no_leak_for_struct_default_value) {
     }
 }
 
-<<<<<<< HEAD
 // ---------------------------------------------------------------------------
 // Constant folding of the zone map for a column that is physically absent from
 // the segment. Every row of such a column holds the same value, so the zone map
@@ -678,8 +677,6 @@ TEST_F(DefaultValueColumnIteratorTest, config_off_restores_legacy_behaviour) {
     ASSERT_EQ(4u, bounded.span_size());
 }
 
-} // namespace starrocks
-=======
 // A CHAR default value whose column declares no width.
 //
 // The width handed to this iterator is TabletColumn::length(), an int32_t. A materialized CHAR
@@ -733,4 +730,3 @@ TEST_F(DefaultValueColumnIteratorTest, char_default_value_keeps_declared_padding
 }
 
 } // namespace starrocks
->>>>>>> 7f4ff205459... [BugFix] Stop an unbounded CHAR length from reaching the default value buffer (#62138)
