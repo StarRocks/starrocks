@@ -47,9 +47,6 @@ static StatusOr<RunTimeCppType<ResultType>> get_number_from_vpjson(const vpack::
             return static_cast<RunTimeCppType<ResultType>>(v);
         } else if (slice.isDouble()) {
             auto v = slice.getDouble();
-<<<<<<< HEAD
-            if (v < static_cast<double>(min) || v > static_cast<double>(max)) {
-=======
             // Accept the interval a double represents exactly, which is also the interval an
             // ordinary CAST(double AS <integer>) accepts: check_signed_number_overflow() in
             // base/types/numeric_types.h tests `v >= -2^(N-1) && v < 2^(N-1)`, for the same reason.
@@ -65,7 +62,6 @@ static StatusOr<RunTimeCppType<ResultType>> get_number_from_vpjson(const vpack::
             constexpr double upper_bound_exclusive = -lower_bound;
             // v != v is a NaN, which compares false against every bound.
             if (v != v || v < lower_bound || v >= upper_bound_exclusive) {
->>>>>>> 548e7708e1e... [BugFix] Truncate a JSON double into a narrow integer the way an ordinary CAST does (#61952)
                 return Status::JsonFormatError("cast number overflow");
             }
             return static_cast<RunTimeCppType<ResultType>>(v);
