@@ -79,6 +79,10 @@ BrpcConnectionLoadRegistry& connection_load_registry() {
 
 } // namespace
 
+bool brpc_least_loaded_selection_enabled() {
+    return config::brpc_connection_type == "single" && config::brpc_max_connections_per_server > 1;
+}
+
 BrpcConnectionLoadGuard::BrpcConnectionLoadGuard(std::shared_ptr<BrpcConnectionLoad> load, int64_t payload_bytes)
         : _load(std::move(load)),
           _in_flight_before(_load->_num_in_flight_rpcs.fetch_add(1)),
@@ -116,7 +120,7 @@ void BrpcConnectionLoadGuard::reset() {
 std::shared_ptr<BrpcConnectionLoad> get_brpc_connection_load(const butil::EndPoint& endpoint,
                                                              const std::string& protocol,
                                                              int64_t connection_group_seed) {
-    if (config::brpc_connection_type != "single") {
+    if (!brpc_least_loaded_selection_enabled()) {
         return std::make_shared<BrpcConnectionLoad>();
     }
     return connection_load_registry().get(endpoint, protocol, connection_group_seed);

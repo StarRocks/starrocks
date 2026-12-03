@@ -766,7 +766,7 @@ TEST_F(BrpcStubCacheTest, acquire_least_loaded_stub_prefers_lower_payload_load) 
     ASSERT_TRUE(selected.selected_at_connection_limit);
 }
 
-TEST_F(BrpcStubCacheTest, dynamic_selection_requires_single_connection_type) {
+TEST_F(BrpcStubCacheTest, dynamic_selection_requires_multiple_single_connections) {
     BrpcStubCache cache(_timer.get());
     TNetworkAddress address;
     address.hostname = "127.0.0.1";
@@ -774,6 +774,11 @@ TEST_F(BrpcStubCacheTest, dynamic_selection_requires_single_connection_type) {
     auto stub = cache.get_stub(address);
     ASSERT_NE(nullptr, stub);
 
+    auto default_selection = cache.acquire_least_loaded_stub(stub->endpoint());
+    ASSERT_FALSE(default_selection.ok());
+    ASSERT_TRUE(default_selection.status().is_not_supported());
+
+    config::brpc_max_connections_per_server = 2;
     for (const auto* connection_type : {"pooled", "short"}) {
         config::brpc_connection_type = connection_type;
         auto selection = cache.acquire_least_loaded_stub(stub->endpoint());

@@ -29,6 +29,10 @@ class RpcController;
 
 namespace starrocks {
 
+// Least-loaded selection and per-connection accounting only help when a peer can have more than one single
+// connection. With the default of one connection, keep the original dispatch path.
+bool brpc_least_loaded_selection_enabled();
+
 class BrpcConnectionLoad;
 
 class BrpcConnectionLoadGuard {

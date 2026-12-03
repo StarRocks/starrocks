@@ -591,7 +591,7 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
-        if (config::brpc_connection_type != "single") {
+        if (!brpc_least_loaded_selection_enabled()) {
             request.brpc_stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
             return Status::OK();
         }

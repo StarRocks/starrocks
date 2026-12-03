@@ -565,11 +565,15 @@ protected:
     }
 };
 
+class SinkBufferDefaultConnectionCountTest : public SinkBufferCancelTest,
+                                             public testing::WithParamInterface<const char*> {};
+
 // cancel_one_sinker() must actively cancel in-flight RPCs. We launch an RPC against a server that
 // never responds, then cancel and assert the buffer reaches the finished state quickly (i.e. the
 // failure callback fired with ECANCELED) rather than blocking until the RPC timeout.
-TEST_F(SinkBufferCancelTest, cancel_aborts_inflight_rpc) {
-    config::brpc_connection_type = "pooled";
+TEST_P(SinkBufferDefaultConnectionCountTest, cancel_aborts_inflight_rpc) {
+    config::brpc_connection_type = GetParam();
+    config::brpc_max_connections_per_server = 1;
     brpc::Server server;
     HangingInternalService service;
     brpc::ServerOptions options;
@@ -599,6 +603,7 @@ TEST_F(SinkBufferCancelTest, cancel_aborts_inflight_rpc) {
     ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
     EXPECT_EQ(0, stub->num_in_flight_rpcs());
     EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
+    EXPECT_EQ(nullptr, buffer->sink_ctx(dest_id.lo).stub_pool);
     EXPECT_FALSE(buffer->is_finished());
 
     // While the RPC is in flight, its memory is still accounted to the sink buffer and the profile
@@ -636,7 +641,7 @@ TEST_F(SinkBufferCancelTest, cancel_aborts_inflight_rpc) {
     EXPECT_EQ(0, stub->num_in_flight_rpcs());
     EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
 
-    RuntimeProfile profile("pooled exchange");
+    RuntimeProfile profile("default connection count exchange");
     buffer->update_profile(&profile);
     EXPECT_EQ(0, profile.get_counter("RpcBusyStubSelectionCount")->value());
     EXPECT_EQ(0, profile.get_counter("RpcSelectedStubInflightMax")->value());
@@ -647,6 +652,8 @@ TEST_F(SinkBufferCancelTest, cancel_aborts_inflight_rpc) {
             std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - cancel_start);
     EXPECT_LT(elapsed.count(), 30) << "cancellation did not abort the in-flight RPC promptly";
 }
+
+INSTANTIATE_TEST_SUITE_P(ConnectionTypes, SinkBufferDefaultConnectionCountTest, testing::Values("single", "pooled"));
 
 TEST_F(SinkBufferCancelTest, single_mode_selects_least_loaded_stub_and_reports_contention) {
     config::brpc_connection_type = "single";
@@ -735,6 +742,7 @@ TEST_F(SinkBufferCancelTest, single_mode_selects_least_loaded_stub_and_reports_c
 
 TEST_F(SinkBufferCancelTest, single_mode_falls_back_to_request_stub_without_cache) {
     config::brpc_connection_type = "single";
+    config::brpc_max_connections_per_server = 2;
 
     brpc::Server server;
     HangingInternalService service;

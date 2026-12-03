@@ -181,7 +181,7 @@ private:
 
         TNetworkAddress dest_addrs;
 
-        // Cached least-loaded stub pool for this destination (only used when brpc_connection_type=single).
+        // Cached least-loaded stub pool for this destination (only used when least-loaded selection is enabled).
         // Resolved once and held for the query's lifetime so the per-chunk send path avoids the process-global
         // BrpcStubCache lock; the cache keeps an in-use pool alive, so this reference also pins it in the cache.
         // Only touched under `mutex`, which is held throughout _try_to_send_rpc/_send_rpc.

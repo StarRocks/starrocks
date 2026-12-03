@@ -283,8 +283,9 @@ std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::get_stub(const 
 
 StatusOr<BrpcStubCache::StubSelection> BrpcStubCache::acquire_least_loaded_stub(const butil::EndPoint& endpoint,
                                                                                 int64_t payload_bytes) {
-    if (config::brpc_connection_type != "single") {
-        return Status::NotSupported("dynamic bRPC stub selection requires connection_type=single");
+    if (!brpc_least_loaded_selection_enabled()) {
+        return Status::NotSupported(
+                "dynamic bRPC stub selection requires connection_type=single and brpc_max_connections_per_server > 1");
     }
     return get_or_create_pool(endpoint)->acquire_least_loaded(endpoint, payload_bytes);
 }

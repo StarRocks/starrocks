@@ -31,7 +31,7 @@ void call_with_accounting(LakeService_RecoverableStub* owner, const std::shared_
                           google::protobuf::Closure* done) {
     BrpcConnectionLoadGuard reservation;
     google::protobuf::Closure* closure = done;
-    if (config::brpc_connection_type == "single") {
+    if (brpc_least_loaded_selection_enabled()) {
         reservation = load->reserve(brpc_request_payload_bytes(request, controller));
         if (done != nullptr) {
             closure = new BrpcInFlightClosure(std::move(reservation), done);

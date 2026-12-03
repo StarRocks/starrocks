@@ -32,7 +32,7 @@ public:
                     google::protobuf::Closure* done) override {
         PInternalService_RecoverableStub::RpcInFlightGuard reservation;
         google::protobuf::Closure* closure = done;
-        if (config::brpc_connection_type == "single") {
+        if (brpc_least_loaded_selection_enabled()) {
             reservation = _owner->reserve_rpc(brpc_request_payload_bytes(request, controller));
             if (done != nullptr) {
                 closure = new BrpcInFlightClosure(std::move(reservation), done);
