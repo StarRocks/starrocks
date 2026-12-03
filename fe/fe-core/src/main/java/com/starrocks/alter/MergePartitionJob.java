@@ -931,7 +931,7 @@ public class MergePartitionJob extends AlterJobV2 implements GsonPostProcessable
         if (jobState.isFinalState()) {
             return false;
         }
-        cancelInternal();
+        cancelInternal(getTmpPartitionIds());
 
         jobState = JobState.CANCELLED;
         this.errMsg = errMsg;
@@ -943,7 +943,7 @@ public class MergePartitionJob extends AlterJobV2 implements GsonPostProcessable
         return true;
     }
 
-    private void cancelInternal() {
+    private void cancelInternal(List<Long> tempPartitionIds) {
         // remove temp partitions, and set state to NORMAL
         Database db = null;
         Locker locker = new Locker();
@@ -969,31 +969,29 @@ public class MergePartitionJob extends AlterJobV2 implements GsonPostProcessable
             }
             Preconditions.checkState(table instanceof OlapTable);
             OlapTable targetTable = (OlapTable) table;
-            Set<Tablet> sourceTablets = Sets.newHashSet();
-            if (getTmpPartitionIds() != null) {
-                for (long pid : getTmpPartitionIds()) {
-                    // A temp partition that was already swapped in keeps its id and is live now, so leave it alone.
-                    if (!targetTable.isTempPartition(pid)) {
-                        continue;
-                    }
-                    LOG.info("merge partitions job {} drop temp partition:{}", jobId, pid);
+            Set<Tablet> tempTablets = Sets.newHashSet();
+            for (long pid : tempPartitionIds) {
+                // A temp partition that was already swapped in keeps its id and is live now, so leave it alone.
+                if (!targetTable.isTempPartition(pid)) {
+                    continue;
+                }
+                LOG.info("merge partitions job {} drop temp partition:{}", jobId, pid);
 
-                    Partition partition = targetTable.getPartition(pid);
-                    if (partition != null) {
-                        for (MaterializedIndex index : partition.getDefaultPhysicalPartition()
-                                .getAllMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
-                            // hash set is able to deduplicate the elements
-                            sourceTablets.addAll(index.getTablets());
-                        }
-                        targetTable.dropTempPartition(partition.getName(), true);
-                    } else {
-                        LOG.warn("partition {} is null", pid);
+                Partition partition = targetTable.getPartition(pid);
+                if (partition != null) {
+                    for (MaterializedIndex index : partition.getDefaultPhysicalPartition()
+                            .getAllMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
+                        // hash set is able to deduplicate the elements
+                        tempTablets.addAll(index.getTablets());
                     }
+                    targetTable.dropTempPartition(partition.getName(), true);
+                } else {
+                    LOG.warn("partition {} is null", pid);
                 }
             }
-            // mark all source tablet ids force delete to drop it directly on BE,
+            // mark all removed temp tablet ids force delete to drop it directly on BE,
             // not to move it to trash
-            sourceTablets.forEach(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()::markTabletForceDelete);
+            tempTablets.forEach(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()::markTabletForceDelete);
             targetTable.setState(OlapTableState.NORMAL);
         } catch (Exception e) {
             LOG.warn("exception when cancel merge partition job.", e);
@@ -1119,7 +1117,8 @@ public class MergePartitionJob extends AlterJobV2 implements GsonPostProcessable
      * Replay job in CANCELLED state.
      */
     private void replayCancelled(MergePartitionJob replayedJob) {
-        cancelInternal();
+        // A cancellation can follow temp partition creation before any WAITING_TXN entry was persisted.
+        cancelInternal(replayedJob.getTmpPartitionIds());
         this.jobState = JobState.CANCELLED;
         this.finishedTimeMs = replayedJob.finishedTimeMs;
         this.errMsg = replayedJob.errMsg;
