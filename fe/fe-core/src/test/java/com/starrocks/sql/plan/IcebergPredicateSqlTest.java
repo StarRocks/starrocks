@@ -1,0 +1,179 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.sql.plan;
+
+import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
+import com.starrocks.sql.optimizer.OptExpression;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.types.Types;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+
+public class IcebergPredicateSqlTest extends PlanTestBase {
+    @Test
+    public void testTrinoTimestampCastBoundsReachIceberg() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE timestamp_cast_predicate (ts DATETIME) "
+                + "DUPLICATE KEY(ts) DISTRIBUTED BY HASH(ts) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "ts", Types.TimestampType.withoutZone()));
+            LocalDateTime lower = LocalDateTime.of(2026, 10, 20, 8, 42, 44, 205260000);
+            long lowerMicros = lower.toEpochSecond(ZoneOffset.UTC) * 1_000_000L + lower.getNano() / 1000;
+            long upperMicros = lowerMicros + 14L * 24 * 60 * 60 * 1_000_000;
+            for (String offset : new String[] {"+00:00", "+05:30", "-07:00"}) {
+                String sql = "SELECT * FROM timestamp_cast_predicate WHERE ts BETWEEN "
+                        + "CAST('2026-10-20 08:42:44.205260" + offset + "' AS TIMESTAMP) AND "
+                        + "CAST('2026-11-03 08:42:44.205260" + offset + "' AS TIMESTAMP)";
+                ScalarOperator predicate = scanPredicate(getExecPlan("EXPLAIN " + sql).getPhysicalPlan());
+                Assertions.assertNotNull(predicate);
+                Assertions.assertFalse(predicate.toString().contains("cast"), predicate.toString());
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                Assertions.assertEquals(Expression.Operation.AND, actual.op(), offset);
+                String filter = actual.toString();
+                Assertions.assertTrue(filter.contains(Expressions.greaterThanOrEqual("ts", lowerMicros).toString()), filter);
+                Assertions.assertTrue(filter.contains(Expressions.lessThanOrEqual("ts", upperMicros).toString()), filter);
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("timestamp_cast_predicate");
+        }
+    }
+
+    @Test
+    public void testTrinoUtcTimestampComparisonsReachIceberg() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE utc_timestamp_cast_predicate (ts DATETIME) "
+                + "DUPLICATE KEY(ts) DISTRIBUTED BY HASH(ts) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "ts", Types.TimestampType.withoutZone()));
+            for (String targetType : new String[] {"TIMESTAMP", "TIMESTAMP(6)"}) {
+                LocalDateTime lower = LocalDateTime.of(2026, 10, 22, 12, 0, 5,
+                        targetType.equals("TIMESTAMP") ? 0 : 205260000);
+                long lowerMicros = lower.toEpochSecond(ZoneOffset.UTC) * 1_000_000L + lower.getNano() / 1000;
+                long upperMicros = lowerMicros + 2_000_000L;
+                String lowerCast = "CAST('" + lower.toString().replace('T', ' ') + " UTC' AS " + targetType + ")";
+                String upperCast = "CAST('" + lower.plusSeconds(2).toString().replace('T', ' ')
+                        + " UTC' AS " + targetType + ")";
+                String[] predicates = {"ts < " + lowerCast, "ts <= " + lowerCast, "ts > " + lowerCast,
+                        "ts >= " + lowerCast, "ts = " + lowerCast, "ts BETWEEN " + lowerCast + " AND " + upperCast};
+                Expression[] expected = {Expressions.lessThan("ts", lowerMicros),
+                        Expressions.lessThanOrEqual("ts", lowerMicros), Expressions.greaterThan("ts", lowerMicros),
+                        Expressions.greaterThanOrEqual("ts", lowerMicros), Expressions.equal("ts", lowerMicros),
+                        Expressions.and(Expressions.greaterThanOrEqual("ts", lowerMicros),
+                                Expressions.lessThanOrEqual("ts", upperMicros))};
+                for (int i = 0; i < predicates.length; i++) {
+                    ScalarOperator predicate = scanPredicate(getExecPlan(
+                            "EXPLAIN SELECT * FROM utc_timestamp_cast_predicate WHERE " + predicates[i]).getPhysicalPlan());
+                    Assertions.assertNotNull(predicate);
+                    Assertions.assertFalse(predicate.toString().contains("cast"), predicate.toString());
+                    Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                            new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                    // AND predicates may be reordered by the optimizer, so compare each conjunct independently.
+                    String filter = actual.toString();
+                    if (i == predicates.length - 1) {
+                        Assertions.assertTrue(filter.contains(Expressions.greaterThanOrEqual("ts", lowerMicros).toString()),
+                                filter);
+                        Assertions.assertTrue(filter.contains(Expressions.lessThanOrEqual("ts", upperMicros).toString()),
+                                filter);
+                    } else {
+                        Assertions.assertTrue(filter.contains(expected[i].toString()), filter);
+                    }
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("utc_timestamp_cast_predicate");
+        }
+    }
+
+    @Test
+    public void testComplexLikePrefixReachesIcebergWithoutReplacingResidual() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE complex_like_predicate (s VARCHAR(512)) "
+                + "DUPLICATE KEY(s) DISTRIBUTED BY HASH(s) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "s", Types.StringType.get()));
+            String[][] cases = { {"www.example.test/travel/link?ref=%target=%", "www.example.test/travel/link?ref="},
+                    {"Mozilla/%ScriptShell/%", "Mozilla/"}, {"verify-account-%.test", "verify-account-"},
+                    {"中文😀%后缀%", "中文😀"}, {"abc%%tail%", "abc"}};
+            for (String[] entry : cases) {
+                ScalarOperator predicate = scanPredicate(getExecPlan("SELECT * FROM complex_like_predicate WHERE s LIKE '"
+                        + entry[0] + "'").getPhysicalPlan());
+                Assertions.assertNotNull(predicate);
+                Assertions.assertTrue(predicate.toString().contains(entry[0]), predicate.toString());
+                String before = predicate.toString();
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                Assertions.assertEquals(Expressions.startsWith("s", entry[1]).toString(), actual.toString());
+                Assertions.assertEquals(before, predicate.toString(), "Preserve the full residual after simplification");
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("complex_like_predicate");
+        }
+    }
+
+    @Test
+    public void testSimplifiedBooleanPredicateReachesIceberg() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE boolean_iceberg_predicate (id INT, flag BOOLEAN) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                    Types.NestedField.optional(2, "flag", Types.BooleanType.get()));
+            for (String sqlPredicate : new String[] {"flag = TRUE", "flag"}) {
+                ScalarOperator predicate = scanPredicate(getExecPlan("EXPLAIN SELECT * FROM boolean_iceberg_predicate WHERE "
+                        + sqlPredicate).getPhysicalPlan());
+                Assertions.assertInstanceOf(ColumnRefOperator.class, predicate);
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                Assertions.assertEquals(Expressions.equal("flag", true).toString(), actual.toString());
+                // Conversion must not remove the scan's residual predicate.
+                Assertions.assertEquals("flag", ((ColumnRefOperator) predicate)
+                        .getName());
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("boolean_iceberg_predicate");
+        }
+    }
+
+    private static ScalarOperator scanPredicate(OptExpression expression) {
+        if (expression.getOp() instanceof PhysicalScanOperator scan) {
+            return scan.getPredicate();
+        }
+        for (OptExpression input : expression.getInputs()) {
+            ScalarOperator result = scanPredicate(input);
+            if (result != null) {
+                return result;
+            }
+        }
+        return null;
+    }
+}
