@@ -348,11 +348,11 @@ StatusOr<CheckedSchema> check_current_schema(const TPaimonTableSink& sink,
                                              const std::shared_ptr<paimon::FileSystem>& fs) {
     ASSIGN_OR_RETURN(auto native,
                      native_result(paimon_compat::load_latest_data_schema(fs, sink.location), "load table schema"));
-    // Java 2.0 can relocate data directories; public C++ 0.4 does not implement that layout.
+    // Java 2.0 can relocate data directories; Paimon C++ writes do not implement that layout.
     // Reject it before routing or writer construction, rather than preparing files FE cannot own.
     const auto& native_options = native->Options();
     if (native_options.find("data-file.path-directory") != native_options.end()) {
-        return Status::NotSupported("Paimon C++ 0.4 writes do not support data-file.path-directory");
+        return Status::NotSupported("Paimon C++ writes do not support data-file.path-directory");
     }
     auto external = native_options.find("data-file.external-paths");
     if (external != native_options.end() && !external->second.empty()) {
@@ -831,7 +831,7 @@ public:
                                 kExpectedPaimonCommitSerializerVersion, commit_version));
         }
         this->profile = profile;
-        profile->add_info_string("PaimonWriter", "native-cpp-0.4/protocol-1; FE publishes snapshots");
+        profile->add_info_string("PaimonWriter", "native-cpp/protocol-1; FE publishes snapshots");
         profile->add_info_string("PaimonWriteOnly", "true (operation-local; existing files are never compacted)");
         profile->add_info_string("PaimonCommitPhase", "WRITING");
         write_time = ADD_TIMER(profile, "WriteFileTime");

@@ -28,24 +28,21 @@ class ReadContextBuilder;
 
 namespace starrocks::paimon_compat {
 
-// paimon-cpp 0.4.0 compatibility helpers.
-// Each helper isolates a gap introduced in upstream paimon-cpp 0.4.0 and is intended to be
-// removed once upstream paimon-cpp (target: 0.5.0) restores native support.
+// paimon-cpp SDK integration helpers.
 
-// paimon-cpp 0.4.0 workaround: Table::Create(fs, table_path, identifier) was removed in 0.4.0
-// without exposing a direct path-based schema loader in public headers. This maps a virtual
-// FileSystemCatalog table root onto `table_location` so Catalog::LoadTableSchema() runs
-// SchemaManager::Latest() against arbitrary physical locations (HMS/DLF/REST/external tables).
+// paimon-cpp does not expose a direct path-based schema loader in public headers after removing
+// Table::Create(fs, table_path, identifier). This maps a virtual FileSystemCatalog table root
+// onto `table_location` so Catalog::LoadTableSchema() reads the latest schema from arbitrary
+// physical locations (HMS/DLF/REST/external tables).
 std::shared_ptr<paimon::FileSystem> create_table_root_file_system(std::shared_ptr<paimon::FileSystem> base,
                                                                   std::string table_location);
 paimon::Result<std::shared_ptr<paimon::DataSchema>> load_latest_data_schema(
         const std::shared_ptr<paimon::FileSystem>& fs, const std::string& table_location);
 
-// paimon-cpp 0.4.0 workaround: BlobViewLookup::LoadTableDescriptorChunk() instantiates its
-// upstream dependency catalog with file_system=nullptr even in path-only (!catalog) reads, causing
-// remote tables (OSS/S3/HDFS) to fall back to LocalFileSystem. Register a StarRocks
-// FileSystemFactory and bind a scoped per-scanner token via ReadContext options so
-// ResolvingFileSystem routes upstream table I/O back through the scanner's PaimonFileSystem.
+// BlobViewLookup::LoadTableDescriptorChunk() constructs its dependency catalog with
+// file_system=nullptr so dependency tables build their own FileSystem from options/factories.
+// Register a StarRocks FileSystemFactory and bind a scoped per-scanner token via ReadContext
+// options so ResolvingFileSystem routes upstream table I/O through StarRocks's PaimonFileSystem.
 class ScopedBlobViewFsRegistration {
 public:
     ScopedBlobViewFsRegistration() = default;

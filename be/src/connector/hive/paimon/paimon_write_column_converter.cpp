@@ -173,9 +173,9 @@ Status validate_variant_value(std::string_view raw, const std::vector<std::strin
             expected = 17;
             break;
         default:
-            // StarRocks also has TIME_NTZ and nanosecond timestamp tags. Public Paimon 0.4
+            // StarRocks also has TIME_NTZ and nanosecond timestamp tags. Paimon C++
             // does not support them; never silently reinterpret them as another primitive.
-            return Status::NotSupported("VARIANT primitive is not supported by public Paimon 0.4");
+            return Status::NotSupported("VARIANT primitive is not supported by Paimon C++");
         }
         return raw.size() == expected ? Status::OK() : Status::InvalidArgument("Invalid VARIANT primitive extent");
     }
