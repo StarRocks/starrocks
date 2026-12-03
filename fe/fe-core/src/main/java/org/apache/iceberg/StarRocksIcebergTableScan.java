@@ -68,6 +68,8 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import static com.starrocks.connector.ConnectorMetadataCache.invalidateIfSame;
+import static com.starrocks.connector.ConnectorMetadataCache.putIfAbsent;
 import static com.starrocks.connector.PartitionUtil.executeInNewThread;
 import static com.starrocks.connector.iceberg.IcebergApiConverter.mayHaveEqualityDeletes;
 
@@ -407,7 +409,7 @@ public class StarRocksIcebergTableScan
                     }
                     matchingCachedDeleteFiles.addAll(deleteFiles);
                 } else {
-                    deleteFileCache.put(manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
+                    putIfAbsent(deleteFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
                     metaFileCacheMap.computeIfAbsent(icebergTableName,
                             t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
                     deleteManifestWithoutCache.add(manifestFile);
@@ -480,7 +482,7 @@ public class StarRocksIcebergTableScan
                 }
             } else {
                 if (!onlyReadCache) {
-                    dataFileCache.put(manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
+                    putIfAbsent(dataFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
                     metaFileCacheMap.computeIfAbsent(icebergTableName,
                             t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
                 }
@@ -664,7 +666,7 @@ public class StarRocksIcebergTableScan
 
     public void refreshDataFileCache(List<ManifestFile> manifestFiles) {
         manifestFiles.forEach(manifestFile -> {
-            dataFileCache.put(manifestEntriesCacheKey(manifestFile), Sets.newHashSet());
+            putIfAbsent(dataFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
             metaFileCacheMap.computeIfAbsent(icebergTableName,
                     t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
         });
@@ -709,7 +711,7 @@ public class StarRocksIcebergTableScan
 
                     matchingCachedDeleteFiles.addAll(deleteFiles);
                 } else {
-                    deleteFileCache.put(manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
+                    putIfAbsent(deleteFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
                     metaFileCacheMap.computeIfAbsent(icebergTableName,
                             t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
                     deleteManifestWithoutCache.add(manifestFile);
@@ -927,10 +929,10 @@ public class StarRocksIcebergTableScan
             if (!files.isEmpty()) {
                 // A non-empty entry that fails the count check is a corrupted/incomplete cache write, not a
                 // normal empty placeholder; log it so this failure path is no longer silent.
-                LOG.warn("Dropping incomplete Iceberg manifest cache entry {}: cached {} files, manifest expects {}",
+                LOG.warn("Found incomplete Iceberg manifest cache entry {}: cached {} files, manifest expects {}",
                         manifest.path(), files.size(), expectedLiveFilesCount(manifest));
             }
-            cache.invalidate(manifestEntriesCacheKey(manifest));
+            invalidateIfSame(cache, manifestEntriesCacheKey(manifest), files);
         }
         return null;
     }
