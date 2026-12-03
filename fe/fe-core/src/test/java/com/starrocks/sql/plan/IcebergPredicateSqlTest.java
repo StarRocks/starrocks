@@ -26,7 +26,41 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+
 public class IcebergPredicateSqlTest extends PlanTestBase {
+    @Test
+    public void testTrinoTimestampCastBoundsReachIceberg() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE timestamp_cast_predicate (ts DATETIME) "
+                + "DUPLICATE KEY(ts) DISTRIBUTED BY HASH(ts) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "ts", Types.TimestampType.withoutZone()));
+            LocalDateTime lower = LocalDateTime.of(2026, 10, 20, 8, 42, 44, 205260000);
+            long lowerMicros = lower.toEpochSecond(ZoneOffset.UTC) * 1_000_000L + lower.getNano() / 1000;
+            long upperMicros = lowerMicros + 14L * 24 * 60 * 60 * 1_000_000;
+            for (String offset : new String[] {"+00:00", "+05:30", "-07:00"}) {
+                String sql = "SELECT * FROM timestamp_cast_predicate WHERE ts BETWEEN "
+                        + "CAST('2026-10-20 08:42:44.205260" + offset + "' AS TIMESTAMP) AND "
+                        + "CAST('2026-11-03 08:42:44.205260" + offset + "' AS TIMESTAMP)";
+                ScalarOperator predicate = scanPredicate(getExecPlan("EXPLAIN " + sql).getPhysicalPlan());
+                Assertions.assertNotNull(predicate);
+                Assertions.assertFalse(predicate.toString().contains("cast"), predicate.toString());
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                Assertions.assertEquals(Expression.Operation.AND, actual.op(), offset);
+                String filter = actual.toString();
+                Assertions.assertTrue(filter.contains(Expressions.greaterThanOrEqual("ts", lowerMicros).toString()), filter);
+                Assertions.assertTrue(filter.contains(Expressions.lessThanOrEqual("ts", upperMicros).toString()), filter);
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("timestamp_cast_predicate");
+        }
+    }
+
     @Test
     public void testTrinoIntegralScientificPredicatesReachIceberg() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();

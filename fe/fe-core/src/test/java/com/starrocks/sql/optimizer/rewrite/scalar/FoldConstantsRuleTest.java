@@ -203,6 +203,36 @@ public class FoldConstantsRuleTest {
     }
 
     @Test
+    public void foldSpaceSeparatedTimestampWithOffsetPreservesWallClock() {
+        for (String offset : List.of("+00:00", "+05:30", "-07:00")) {
+            for (boolean implicit : new boolean[] {false, true}) {
+                for (String fraction : List.of("", ".2", ".205", ".205260")) {
+                    String value = "2026-10-20 08:42:44" + fraction + offset;
+                    ScalarOperator cast = new CastOperator(DateType.DATETIME,
+                            ConstantOperator.createVarchar(value), implicit);
+                    LocalDateTime expected = LocalDateTime.parse("2026-10-20T08:42:44" + fraction);
+                    assertEquals(ConstantOperator.createDatetime(expected), rule.apply(cast, null), value);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void unsupportedSpaceSeparatedTimestampCastsRemainUnfolded() {
+        for (String value : List.of(
+                "2026-02-30 08:42:44.205260+00:00",
+                "2026-10-20 24:42:44.205260+00:00",
+                "2026-10-20 08:42:44.205260+19:00",
+                "2026-10-20 08:42:44.205260+00:60",
+                "+02026-10-20 08:42:44.205260+00:00",
+                "2026-10-20 08:42:44.205260+00:00junk",
+                "2026-10-20 08:42:44.2052601+00:00")) {
+            CastOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value));
+            assertEquals(cast, rule.apply(cast, null), value);
+        }
+    }
+
+    @Test
     public void explicitCharCastTruncatesButAssignmentCastPreservesValue() {
         ConstantOperator value = ConstantOperator.createBigint(1775580223839L);
         CharType target = new CharType(10);

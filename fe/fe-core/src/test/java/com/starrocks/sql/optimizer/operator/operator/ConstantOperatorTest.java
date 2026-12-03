@@ -168,6 +168,7 @@ public class ConstantOperatorTest {
     }
 
     @Test
+<<<<<<< HEAD
     public void testCastDateWithBadTimeSeparator() {
         // The BE casts these to NULL. An explicit cast folds to NULL; an implicit one (e.g. an INSERT sink
         // adaptation) is left to the BE so strict mode still sees the failed cast.
@@ -203,10 +204,64 @@ public class ConstantOperatorTest {
             } finally {
                 ConnectContext.remove();
             }
+=======
+    public void testCastSqlTimestampWithOffsetPreservesWallClock() {
+        String[][] testCases = {
+                {"2026-10-20 08:42:44.205260+00:00", "2026-10-20T08:42:44.205260"},
+                {"2026-10-20 08:42:44.205260-00:00", "2026-10-20T08:42:44.205260"},
+                {"2026-10-20 08:42:44.205260+05:30", "2026-10-20T08:42:44.205260"},
+                {"2026-10-20 08:42:44.205260-07:00", "2026-10-20T08:42:44.205260"},
+                {"2026-10-20 08:42:44+00:00", "2026-10-20T08:42:44"},
+                {"2026-10-20 08:42:44.2+05:30", "2026-10-20T08:42:44.200"},
+                {"2026-10-20 08:42:44.205-07:00", "2026-10-20T08:42:44.205"},
+                {"2024-02-29 23:59:59.999999-12:00", "2024-02-29T23:59:59.999999"},
+                {"0001-01-01 00:00:00+14:00", "0001-01-01T00:00:00"},
+                {" \t2026-10-20 08:42:44.205260+00:00\r\n", "2026-10-20T08:42:44.205260"},
+        };
+        for (String[] testCase : testCases) {
+            ConstantOperator input = ConstantOperator.createVarchar(testCase[0]);
+            LocalDateTime expected = LocalDateTime.parse(testCase[1]);
+            Assertions.assertEquals(expected, input.castTo(DateType.DATETIME).orElseThrow().getDatetime(), testCase[0]);
+            Assertions.assertEquals(expected, input.castToExplicitly(DateType.DATETIME).orElseThrow().getDatetime(),
+                    testCase[0]);
+            Assertions.assertEquals(expected.toLocalDate().atStartOfDay(),
+                    input.castTo(DateType.DATE).orElseThrow().getDatetime(), testCase[0]);
         }
     }
 
     @Test
+    public void testCastUnsupportedSqlTimestampWithOffsetKeepsRuntimeEvaluation() {
+        String[] testCases = {
+                "2026-02-29 08:42:44+00:00",
+                "2026-10-20 24:00:00+00:00",
+                "2026-10-20 08:42:60+00:00",
+                "2026-10-20 08:42:44+24:00",
+                "2026-10-20 08:42:44+05:60",
+                "2026-10-20 08:42:44.2052601+00:00",
+                "2026-10-20 08:42+00:00",
+                "2026-10-20 08:42:44+00:00 trailing",
+                "2026-10-20 08:42:44+00:00:01",
+                "2026-10-20 08:42:44Z",
+                "2026-10-20 08:42:44 UTC",
+                "2026-10-20T08:42:44-07:00",
+                "0000-02-29 08:42:44+00:00",
+                "0000-01-01 08:42:44+00:00",
+                "+02026-10-20 08:42:44+00:00",
+                "+00001-01-01 08:42:44+00:00",
+                "02026-10-20 08:42:44+00:00",
+                "+10000-01-01 08:42:44+00:00",
+        };
+        for (String testCase : testCases) {
+            ConstantOperator input = ConstantOperator.createVarchar(testCase);
+            Assertions.assertTrue(input.castTo(DateType.DATETIME).isEmpty(), testCase);
+            Assertions.assertTrue(input.castToExplicitly(DateType.DATETIME).isEmpty(), testCase);
+            Assertions.assertTrue(input.castTo(DateType.DATE).isEmpty(), testCase);
+>>>>>>> f6e4b96c342... [BugFix][RB-1514] Fold space-separated timestamp casts with UTC offsets (#69206)
+        }
+    }
+
+    @Test
+<<<<<<< HEAD
     public void testCastNumberToDate() {
         // YYYYMMDD and YYYYMMDDHHMMSS numbers mean the same as the strings and are folded.
         Assertions.assertEquals("2026-11-18T00:00",
@@ -223,6 +278,8 @@ public class ConstantOperatorTest {
     }
 
     @Test
+=======
+>>>>>>> f6e4b96c342... [BugFix][RB-1514] Fold space-separated timestamp casts with UTC offsets (#69206)
     public void testCastDateToNumber() throws Exception {
         ConstantOperator date = ConstantOperator.createDate(LocalDateTime.of(2023, 01, 01, 0, 0));
         ConstantOperator datetime = ConstantOperator.createDatetime(LocalDateTime.of(2023, 01, 01, 0, 0, 0));
