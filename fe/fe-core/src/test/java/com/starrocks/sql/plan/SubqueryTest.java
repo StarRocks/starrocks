@@ -2128,4 +2128,35 @@ public class SubqueryTest extends PlanTestBase {
                 "  |  \n" +
                 "  3:ASSERT NUMBER OF ROWS");
     }
+
+    @Test
+    public void testCorrelatedColumnInJoinOnClauseOfExistsSubquery() throws Exception {
+        String sql = "SELECT * FROM t0 WHERE EXISTS (" +
+                " SELECT 1 FROM t1 JOIN t2 ON t1.v4 = t2.v7 AND t2.v8 = t0.v2" +
+                " WHERE t1.v5 = t0.v1)";
+        String plan = getFragmentPlan(sql);
+    }
+
+    @Test
+    public void testCorrelatedColumnInLeftJoinOnClauseOfExistsSubquery() throws Exception {
+        String sql = "SELECT * FROM t0 WHERE EXISTS (" +
+                " SELECT 1 FROM t1 LEFT JOIN t2 ON t1.v4 = t2.v7 AND t2.v8 = t0.v2" +
+                " WHERE t1.v5 = t0.v1)";
+        String plan = getFragmentPlan(sql);
+    }
+
+    @Test
+    public void testCorrelatedColumnInFullJoinOnClauseOfExistsSubquery() throws Exception {
+        String sql = "SELECT * FROM t0 WHERE EXISTS (" +
+                " SELECT 1 FROM t1 FULL JOIN t2 ON t1.v4 = t2.v7 AND t2.v8 = t0.v2)";
+        String plan = getFragmentPlan(sql);
+    }
+
+    @Test
+    public void testCorrelatedColumnInLeftJoinOnClauseOfScalarSubquery() throws Exception {
+        String sql = "SELECT t0.v1, (" +
+                " SELECT COUNT(t2.v7) FROM t1 LEFT JOIN t2 ON t1.v4 = t2.v7 AND t2.v8 = t0.v2" +
+                " WHERE t1.v5 = t0.v1) FROM t0";
+        String plan = getFragmentPlan(sql);
+    }
 }
