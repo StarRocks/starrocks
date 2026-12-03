@@ -578,7 +578,6 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     @Override
-<<<<<<< HEAD
     public TableVersionRange getTableVersionRange(String dbName, Table table,
                                                   Optional<ConnectorTableVersion> startVersion,
                                                   Optional<ConnectorTableVersion> endVersion) {
@@ -588,92 +587,9 @@ public class IcebergMetadata implements ConnectorMetadata {
 
         if (endVersion.isEmpty()) {
             IcebergTable icebergTable = (IcebergTable) table;
-            Optional<Long> snapshotId = Optional.ofNullable(icebergTable.getNativeTable().currentSnapshot())
+            Optional<Long> snapshotId = Optional.ofNullable(currentSnapshotOrFail(icebergTable))
                     .map(Snapshot::snapshotId);
             return TableVersionRange.withEnd(snapshotId);
-=======
-    public TvrTableSnapshot getCurrentTvrSnapshot(String dbName, Table table) {
-        IcebergTable icebergTable = (IcebergTable) table;
-        return TvrTableSnapshot.of(Optional.ofNullable(currentSnapshotOrFail(icebergTable)).map(Snapshot::snapshotId));
-    }
-
-    @Override
-    public List<TvrTableDeltaTrait> listTableDeltaTraits(String dbName, Table table,
-                                                         TvrTableSnapshot fromSnapshotExclusive,
-                                                         TvrTableSnapshot toSnapshotInclusive) {
-        if (fromSnapshotExclusive.equals(toSnapshotInclusive)) {
-            return Collections.emptyList();
-        }
-        // fromSnapshotExclusive can be empty, but toSnapshotInclusive must have a valid snapshot ID
-        final Long fromSnapshotIdExclusive = fromSnapshotExclusive.isEmpty() ? null : fromSnapshotExclusive.getSnapshotId();
-        final long toSnapshotIdInclusive =
-                toSnapshotInclusive.end().orElseThrow(() -> new StarRocksConnectorException(
-                        "toSnapshotInclusive must have a valid snapshot ID"));
-        final IcebergTable icebergTable = (IcebergTable) table;
-        final org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
-
-        if (fromSnapshotIdExclusive != null &&
-                !SnapshotUtil.isParentAncestorOf(nativeTable, toSnapshotIdInclusive, fromSnapshotIdExclusive)) {
-            throw new StarRocksConnectorException(
-                    "Starting snapshot (exclusive) %s is not a parent ancestor of end snapshot %s",
-                    fromSnapshotIdExclusive, toSnapshotIdInclusive);
-        }
-
-        long lastSnapshotId = toSnapshotIdInclusive;
-
-        final List<TvrTableDeltaTrait> tvrDeltaTraits = Lists.newArrayList();
-        // snapshot from the last to the first
-        final Iterable<Snapshot> snapshots = SnapshotUtil.ancestorsBetween(
-                toSnapshotIdInclusive, fromSnapshotIdExclusive, nativeTable::snapshot);
-        for (Snapshot snapshot : snapshots) {
-            // Skip REPLACE (compaction) snapshots - they rewrite files without changing logical data,
-            // consistent with Iceberg's IncrementalAppendScan and IncrementalChangelogScan behavior.
-            if (DataOperations.REPLACE.equals(snapshot.operation())) {
-                // A REPLACE still ends the range preceding it, so it stays a usable boundary for an older
-                // delta. Before anything is emitted it would instead strand the range end on a snapshot
-                // no delta covers, which the caller reads as a lineage break.
-                if (!tvrDeltaTraits.isEmpty()) {
-                    lastSnapshotId = snapshot.snapshotId();
-                }
-                continue;
-            }
-            long currentSnapshotId = snapshot.snapshotId();
-            TvrTableDelta delta = TvrTableDelta.of(currentSnapshotId, lastSnapshotId);
-            TvrDeltaStats stats = TvrDeltaStats.of(snapshot);
-            if (snapshot.operation() != null && snapshot.operation().equals(DataOperations.APPEND)) {
-                tvrDeltaTraits.add(TvrTableDeltaTrait.ofMonotonic(delta, stats));
-            } else {
-                tvrDeltaTraits.add(TvrTableDeltaTrait.ofRetractable(delta, stats));
-            }
-            lastSnapshotId = currentSnapshotId;
-        }
-        if (tvrDeltaTraits.isEmpty()) {
-            // Nothing but skipped REPLACEs in range: emit one zero-stats delta spanning it so the caller
-            // advances past the compaction. An empty list means "no delta derivable" and fails the refresh.
-            return List.of(TvrTableDeltaTrait.ofMonotonic(
-                    TvrTableDelta.of(fromSnapshotExclusive.to, toSnapshotInclusive.to), TvrDeltaStats.EMPTY));
-        }
-        // reserve to ensure the last snapshot is in the last of the collection.
-        Collections.reverse(tvrDeltaTraits);
-        return tvrDeltaTraits;
-    }
-
-    @Override
-    public Optional<Long> getVersionCommitTimeMillis(String dbName, Table table, long version) {
-        Snapshot snapshot = ((IcebergTable) table).getNativeTable().snapshot(version);
-        return snapshot == null ? Optional.empty() : Optional.of(snapshot.timestampMillis());
-    }
-
-    @Override
-    public TvrVersionRange getTableVersionRange(String dbName, Table table,
-                                                Optional<ConnectorTableVersion> startVersion,
-                                                Optional<ConnectorTableVersion> endVersion) {
-        final IcebergTable icebergTable = (IcebergTable) table;
-        Optional<Long> start = startVersion.map(v -> getSnapshotIdFromVersion(icebergTable.getNativeTable(), v));
-        Optional<Long> end = endVersion.map(v -> getSnapshotIdFromVersion(icebergTable.getNativeTable(), v));
-        if (start.isEmpty() && end.isEmpty()) {
-            return TvrTableSnapshot.of(Optional.ofNullable(currentSnapshotOrFail(icebergTable)).map(Snapshot::snapshotId));
->>>>>>> 0d9a260 ([BugFix] Stop planning an Iceberg table as empty after a failed lazy snapshot load (#85401))
         } else {
             Long snapshotId = getSnapshotIdFromVersion(((IcebergTable) table).getNativeTable(), endVersion.get());
             return TableVersionRange.withEnd(Optional.of(snapshotId));

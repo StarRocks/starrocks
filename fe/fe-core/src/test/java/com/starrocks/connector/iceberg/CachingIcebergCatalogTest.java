@@ -32,12 +32,8 @@ import mockit.Expectations;
 import mockit.Mocked;
 import mockit.Verifications;
 import org.apache.iceberg.BaseTable;
-<<<<<<< HEAD
-=======
-import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.HasTableOperations;
->>>>>>> 0d9a260 ([BugFix] Stop planning an Iceberg table as empty after a failed lazy snapshot load (#85401))
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.MetadataTableUtils;
@@ -324,33 +320,6 @@ public class CachingIcebergCatalogTest {
         cachingIcebergCatalog.invalidateCache("test", "table");
     }
 
-    @Test
-<<<<<<< HEAD
-=======
-    public void testReloadCachedTableThatLostItsMetadata(@Mocked IcebergCatalog icebergCatalog) {
-        AtomicReference<String> location = new AtomicReference<>("hdfs://path/to/table/metadata/v1.metadata.json");
-        BaseMetastoreTableOperations ops = Mockito.mock(BaseMetastoreTableOperations.class);
-        Mockito.when(ops.currentMetadataLocation()).thenAnswer(invocation -> location.get());
-        Table cached = new BaseTable(ops, "test.table");
-        Table reloaded = createBaseTableWithManifests(1, 1);
-        new Expectations() {
-            {
-                icebergCatalog.getTable(connectContext, "test", "table");
-                returns(cached, reloaded);
-                times = 2;
-            }
-        };
-        CachingIcebergCatalog cachingIcebergCatalog = new CachingIcebergCatalog(CATALOG_NAME, icebergCatalog,
-                DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
-        Assertions.assertSame(cached, cachingIcebergCatalog.getTable(connectContext, "test", "table"));
-        Assertions.assertSame(cached, cachingIcebergCatalog.getTable(connectContext, "test", "table"));
-
-        // A commit racing an external drop refreshes the shared operations into a table that is not found.
-        location.set(null);
-        Assertions.assertSame(reloaded, cachingIcebergCatalog.getTable(connectContext, "test", "table"));
-        Assertions.assertSame(reloaded, cachingIcebergCatalog.getTable(connectContext, "test", "table"));
-    }
-
     // A table whose metadata loads its snapshot history lazily, as a REST catalog does in snapshot-loading-mode=refs.
     // Its history load returns a list without the current snapshot.
     static Table createTableWithBrokenLazySnapshots() {
@@ -407,33 +376,6 @@ public class CachingIcebergCatalogTest {
     }
 
     @Test
-    public void testTableLoadedAtMs(@Mocked IcebergCatalog icebergCatalog) {
-        Table nativeTable = createBaseTableWithManifests(1, 1);
-        new Expectations() {
-            {
-                icebergCatalog.getTable(connectContext, "test", "table");
-                result = nativeTable;
-                minTimes = 1;
-            }
-        };
-        CachingIcebergCatalog cachingIcebergCatalog = new CachingIcebergCatalog(CATALOG_NAME, icebergCatalog,
-                DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
-        long before = System.currentTimeMillis();
-        Table cached = cachingIcebergCatalog.getTable(connectContext, "test", "table");
-        long now = System.currentTimeMillis();
-        OptionalLong loadedAt = cachingIcebergCatalog.tableLoadedAtMs(connectContext, "test", "table", cached, now);
-        Assertions.assertTrue(loadedAt.isPresent());
-        Assertions.assertTrue(loadedAt.getAsLong() >= before - 1000 && loadedAt.getAsLong() <= now,
-                before + " <= " + loadedAt + " <= " + now);
-
-        // A table object the cache did not load: its age is unknown.
-        Assertions.assertFalse(cachingIcebergCatalog.tableLoadedAtMs(connectContext, "test", "table",
-                createBaseTableWithManifests(1, 1), now).isPresent());
-        cachingIcebergCatalog.invalidateCache("test", "table");
-    }
-
-    @Test
->>>>>>> 0d9a260 ([BugFix] Stop planning an Iceberg table as empty after a failed lazy snapshot load (#85401))
     public void testGetTableIOError(@Mocked IcebergCatalog icebergCatalog) {
         new Expectations() {
             {
