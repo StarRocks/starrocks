@@ -31,11 +31,8 @@ import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.rule.RuleType;
-<<<<<<< HEAD
 import com.starrocks.type.ArrayType;
-=======
 import com.starrocks.type.Type;
->>>>>>> f08ff0347ee... [BugFix] Report flat_json_meta misuse from the frontend instead of a backend (#61691)
 import org.apache.commons.collections4.CollectionUtils;
 
 import java.util.List;
