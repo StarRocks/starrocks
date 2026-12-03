@@ -413,13 +413,22 @@ public class ScalarOperatorToIcebergExpr {
                     if (literal == null) {
                         return null;
                     }
-                    // startsWith compares the prefix against the file bounds as a plain string, so a pattern
-                    // still holding SQL wildcards prunes data files that do hold matching rows: '_' matches
-                    // any single character, and '\' escapes the character behind it, including a trailing
-                    // '%' that is then not a wildcard at all. FlussPredicateConverter rejects the same two.
-                    if (literal.indexOf("%") == literal.length() - 1
-                            && literal.indexOf('_') < 0 && literal.indexOf('\\') < 0) {
-                        return startsWith(columnName, literal.substring(0, literal.length() - 1));
+                    // Do not interpret SQL escapes or '_' as literal prefix characters.
+                    int firstWildcard = literal.indexOf('%');
+                    if (firstWildcard < 0 || literal.indexOf('_') >= 0 || literal.indexOf('\\') >= 0) {
+                        return null;
+                    }
+                    if (firstWildcard == literal.length() - 1) {
+                        // A single trailing '%' is exactly startsWith, including the existing '%' case.
+                        return startsWith(columnName, literal.substring(0, firstWildcard));
+                    }
+                    // A complex LIKE only implies startsWith: retain the complete row predicate and use
+                    // this superset for inclusive pruning, never under NOT or for strict conversion.
+                    if (firstWildcard > 0 && usePreimage(context)
+                            && operator.getChild(0) instanceof ColumnRefOperator
+                            && operator.getChild(0).getType().isVarchar()
+                            && getResultType(columnName, context).typeId() == Type.TypeID.STRING) {
+                        return startsWith(columnName, literal.substring(0, firstWildcard));
                     }
                 }
             }
