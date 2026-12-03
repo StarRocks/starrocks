@@ -46,9 +46,16 @@ import java.text.DecimalFormat;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
@@ -94,8 +101,6 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
     private static final BigInteger MAX_LARGE_INT = new BigInteger("2").pow(127).subtract(BigInteger.ONE);
     private static final BigInteger MIN_LARGE_INT = new BigInteger("2").pow(128).multiply(BigInteger.valueOf(-1));
 
-<<<<<<< HEAD
-=======
     private static final DateTimeFormatter SQL_DATETIME_WITH_OFFSET_FORMATTER = new DateTimeFormatterBuilder()
             .appendValue(ChronoField.YEAR, 4)
             .appendPattern("-MM-dd HH:mm:ss")
@@ -112,7 +117,6 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
             .toFormatter(Locale.ROOT)
             .withResolverStyle(ResolverStyle.STRICT);
 
->>>>>>> c949c469143... [BugFix][RB-1651] Fold date-only UTC cast constants for Iceberg pruning (#69805)
     private static void requiredValid(LocalDateTime dateTime) throws SemanticException {
         if (null == dateTime || dateTime.isBefore(MIN_DATETIME) || dateTime.isAfter(MAX_DATETIME)) {
             throw new SemanticException("Invalid date value: " + (dateTime == null ? "NULL" : dateTime.toString()));
@@ -641,7 +645,7 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
                         // The BE casts it to NULL; the zone-aware parsers below would accept e.g. a lowercase 't'.
                         return Optional.empty();
                     }
-                    LocalDateTime dateTime = DateUtils.parseStrictDateTime(dateStr);
+                    LocalDateTime dateTime = parseDateTimeForCast(dateStr);
                     if (DateType.DATE.equals(desc)) {
                         dateTime = dateTime.truncatedTo(ChronoUnit.DAYS);
                     }
@@ -677,10 +681,10 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         return Optional.ofNullable(res);
     }
 
-<<<<<<< HEAD
     private static boolean isNumericDateLiteral(String str) {
         return (str.length() == 8 || str.length() == 14) && str.chars().allMatch(c -> c >= '0' && c <= '9');
-=======
+    }
+
     private static LocalDateTime parseDateTimeForCast(String dateStr) {
         try {
             return DateUtils.parseStrictDateTime(dateStr);
@@ -709,7 +713,6 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
             throw new DateTimeParseException("Year outside supported cast range", dateStr, 0);
         }
         return dateTime;
->>>>>>> c949c469143... [BugFix][RB-1651] Fold date-only UTC cast constants for Iceberg pruning (#69805)
     }
 
     /**

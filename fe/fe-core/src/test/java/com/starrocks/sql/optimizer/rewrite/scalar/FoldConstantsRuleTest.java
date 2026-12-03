@@ -204,8 +204,6 @@ public class FoldConstantsRuleTest {
     }
 
     @Test
-<<<<<<< HEAD
-=======
     public void foldSpaceSeparatedTimestampWithOffsetPreservesWallClock() {
         for (String offset : List.of("+00:00", "+05:30", "-07:00")) {
             for (boolean implicit : new boolean[] {false, true}) {
@@ -284,7 +282,6 @@ public class FoldConstantsRuleTest {
     }
 
     @Test
->>>>>>> c949c469143... [BugFix][RB-1651] Fold date-only UTC cast constants for Iceberg pruning (#69805)
     public void explicitCharCastTruncatesButAssignmentCastPreservesValue() {
         ConstantOperator value = ConstantOperator.createBigint(1775580223839L);
         CharType target = new CharType(10);
