@@ -1293,9 +1293,6 @@ public class LoadPlannerTest {
         columns.add(new Column("v2", IntegerType.BIGINT, false, null, true, null, ""));
         new Expectations() {
             {
-                table.getId();
-                minTimes = 0;
-                result = TABLE_ID;
                 table.isCloudNativeTableOrMaterializedView();
                 result = cloudNative;
                 minTimes = 0;

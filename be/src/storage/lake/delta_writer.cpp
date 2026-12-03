@@ -631,7 +631,7 @@ inline Status DeltaWriterImpl::reset_memtable() {
     }
 
     if (_flexible_row_merger != nullptr) {
-        _mem_table->set_flexible_row_merger(_flexible_row_merger.get());
+        mem_table->set_flexible_row_merger(_flexible_row_merger.get());
     }
 
     PrimaryKeyEncodingType pk_encoding_type = PrimaryKeyEncodingType::PK_ENCODING_TYPE_NONE;
