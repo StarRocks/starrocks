@@ -816,6 +816,14 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Default**: true
 * **Introduced in**: v26.2
 
+### enable_iceberg_parallel_scan_planning
+
+* **Scope**: Session
+* **Description**: Whether a query with more than one Iceberg scan starts the file planning of all its scans at the same time before it sends their first scan ranges to the BEs. When it is disabled, each scan plans its files only when its turn comes, so the planning time of the scans adds up. Scans of tables with equality delete files, and scans that do not send their scan ranges in batches, are not affected.
+* **Default**: `true`
+* **Data Type**: boolean
+* **Introduced in**: -
+
 ### enable_incremental_mv
 
 * **Description**: Session flag that controls whether the server will plan and keep an in-memory plan for materialized views that use incremental refresh. When enabled, `MaterializedViewAnalyzer.planMVQuery` will proceed for create-MV statements whose refresh scheme is an `IncrementalRefreshSchemeDesc`: it builds the logical and physical plan for the view query and sets the session `enableMVPlanner` flag (`setMVPlanner(true)`). When disabled, planning for incremental-refresh MVs is skipped. Accessible via `isEnableIncrementalRefreshMV()` and `setEnableIncrementalRefreshMv(boolean)` in `SessionVariable`.
