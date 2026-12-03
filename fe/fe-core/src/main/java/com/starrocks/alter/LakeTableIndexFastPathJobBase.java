@@ -716,8 +716,12 @@ public abstract class LakeTableIndexFastPathJobBase extends AlterJobV2 {
 
     /** The txn info this job's publish sends, so BE reads the same txn log a publish would. */
     private TxnInfoPB abortTxnInfo() {
-        return TxnInfoHelper.forJobPublish(watershedTxnId, TxnTypePB.TXN_NORMAL, System.currentTimeMillis(),
-                commitGtid);
+        TxnInfoPB txnInfo = new TxnInfoPB();
+        txnInfo.txnId = watershedTxnId;
+        txnInfo.combinedTxnLog = false;
+        txnInfo.commitTime = System.currentTimeMillis() / 1000;
+        txnInfo.txnType = TxnTypePB.TXN_NORMAL;
+        return txnInfo;
     }
 
     /**

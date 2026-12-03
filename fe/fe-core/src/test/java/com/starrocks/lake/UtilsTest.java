@@ -276,7 +276,11 @@ public class UtilsTest {
                 return "cn-1".equals(host) ? service1 : service2;
             }
         };
-        TxnInfoPB txnInfo = TxnInfoHelper.forJobPublish(7L, TxnTypePB.TXN_NORMAL, 0L, 0L);
+        TxnInfoPB txnInfo = new TxnInfoPB();
+        txnInfo.txnId = 7L;
+        txnInfo.combinedTxnLog = false;
+        txnInfo.commitTime = 0L;
+        txnInfo.txnType = TxnTypePB.TXN_NORMAL;
 
         Utils.abortTxnWithCleanup(List.of(101L, 102L, 103L, 104L, 105L), Map.of(101L, 1L, 102L, 3L, 103L, 2L),
                 txnInfo, resource);
