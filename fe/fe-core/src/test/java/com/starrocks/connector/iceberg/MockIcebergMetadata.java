@@ -69,6 +69,17 @@ public class MockIcebergMetadata implements ConnectorMetadata {
     public static final String MOCKED_PARTITIONED_TRANSFORMS_DB_NAME = "partitioned_transforms_db";
 
     public static final String MOCKED_UNPARTITIONED_TABLE_NAME0 = "t0";
+<<<<<<< HEAD
+=======
+    public static final String MOCKED_UNPARTITIONED_V2_TABLE_NAME = "t0_v2";
+    public static final String MOCKED_UNPARTITIONED_VARIANT_TABLE_NAME = "variant_t0";
+    // A VARIANT column whose name carries a "." -- legal in an Iceberg schema, and the shape that the
+    // extended column's flat identity cannot round trip.
+    public static final String MOCKED_UNPARTITIONED_VARIANT_DOTTED_TABLE_NAME = "variant_dotted_t0";
+    public static final String MOCKED_UNPARTITIONED_TABLE_NUMERIC = "t_numeric";
+    public static final String MOCKED_UNPARTITIONED_COMPLEX_TABLE_NAME = "t_complex";
+    public static final String MOCKED_UNKNOWN_TYPE_TABLE_NAME = "t_unknown_types";
+>>>>>>> e26f9d8 ([BugFix] Do not rewrite a JSON path whose column name cannot survive the linear path (#85339))
     public static final String MOCKED_PARTITIONED_TABLE_NAME1 = "t1";
 
     // string partition table
@@ -147,9 +158,120 @@ public class MockIcebergMetadata implements ConnectorMetadata {
         Schema schema =
                 new Schema(required(3, "id", Types.IntegerType.get()),
                         required(4, "data", Types.StringType.get()),
+<<<<<<< HEAD
                         required(5, "date", Types.StringType.get()));
         PartitionSpec spec =
                 PartitionSpec.builderFor(schema).build();
+=======
+                        required(5, "date", Types.StringType.get())),
+                3);
+        // V2 unpartitioned table for UPDATE tests (format version 2)
+        registerUnpartitionedTable(icebergTableInfoMap, MOCKED_UNPARTITIONED_V2_TABLE_NAME,
+                ImmutableList.of(new Column("id", IntegerType.INT, true),
+                        new Column("data", StringType.STRING, true),
+                        new Column("date", StringType.STRING, true)),
+                new Schema(required(3, "id", Types.IntegerType.get()),
+                        required(4, "data", Types.StringType.get()),
+                        required(5, "date", Types.StringType.get())),
+                2);
+        registerUnpartitionedTable(icebergTableInfoMap, MOCKED_UNPARTITIONED_VARIANT_TABLE_NAME,
+                ImmutableList.of(new Column("id", IntegerType.INT, true),
+                        new Column("v", VariantType.VARIANT, true)),
+                new Schema(required(3, "id", Types.IntegerType.get()),
+                        required(4, "v", Types.VariantType.get())),
+                3);
+        registerUnpartitionedTable(icebergTableInfoMap, MOCKED_UNPARTITIONED_VARIANT_DOTTED_TABLE_NAME,
+                ImmutableList.of(new Column("id", IntegerType.INT, true),
+                        new Column("v.a", VariantType.VARIANT, true)),
+                new Schema(required(9, "id", Types.IntegerType.get()),
+                        required(10, "v.a", Types.VariantType.get())),
+                3);
+        registerUnpartitionedTable(icebergTableInfoMap, MOCKED_UNPARTITIONED_TABLE_NUMERIC,
+                ImmutableList.of(new Column("id", IntegerType.INT, true),
+                        new Column("c1", IntegerType.INT, true),
+                        new Column("c2", IntegerType.INT, true)),
+                new Schema(required(6, "id", Types.IntegerType.get()),
+                        required(7, "c1", Types.IntegerType.get()),
+                        required(8, "c2", Types.IntegerType.get())),
+                3);
+        registerUnpartitionedTable(icebergTableInfoMap, MOCKED_UNPARTITIONED_COMPLEX_TABLE_NAME,
+                ImmutableList.of(new Column("k", IntegerType.INT, true),
+                        new Column("name", StringType.STRING, true),
+                        new Column("arr", new ArrayType(IntegerType.INT), true),
+                        new Column("st", new StructType(Lists.newArrayList(
+                                new StructField("a", IntegerType.INT), new StructField("b", IntegerType.INT))), true),
+                        new Column("mp", new MapType(IntegerType.INT, IntegerType.INT), true),
+                        new Column("arr_st", new ArrayType(new StructType(Lists.newArrayList(
+                                new StructField("a", IntegerType.INT)))), true),
+                        new Column("st_arr", new StructType(Lists.newArrayList(
+                                new StructField("a", new ArrayType(IntegerType.INT)))), true),
+                        new Column("v", IntegerType.BIGINT, true)),
+                new Schema(required(1, "k", Types.IntegerType.get()),
+                        required(2, "name", Types.StringType.get()),
+                        required(3, "arr", Types.ListType.ofRequired(4, Types.IntegerType.get())),
+                        required(5, "st", Types.StructType.of(required(6, "a", Types.IntegerType.get()),
+                                required(7, "b", Types.IntegerType.get()))),
+                        required(8, "mp", Types.MapType.ofRequired(9, 10,
+                                Types.IntegerType.get(), Types.IntegerType.get())),
+                        required(11, "arr_st", Types.ListType.ofRequired(12,
+                                Types.StructType.of(required(13, "a", Types.IntegerType.get())))),
+                        required(14, "st_arr", Types.StructType.of(required(15, "a",
+                                Types.ListType.ofRequired(16, Types.IntegerType.get())))),
+                        required(17, "v", Types.LongType.get())),
+                3);
+    }
+
+    private static void registerUnpartitionedTable(Map<String, IcebergTableInfo> icebergTableInfoMap,
+                                                   String tableName,
+                                                   List<Column> schemas,
+                                                   Schema schema,
+                                                   int formatVersion) throws IOException {
+        List<Column> fullSchemas = addMetaColumns(schemas);
+        PartitionSpec spec = PartitionSpec.builderFor(schema).build();
+        TestTables.TestTable baseTable = TestTables.create(
+                new File(getStarRocksHome() + "/" + MOCKED_UNPARTITIONED_DB_NAME + "/" + tableName),
+                tableName, schema, spec, formatVersion);
+
+        MockIcebergTable mockIcebergTable = new MockIcebergTable(tableName.hashCode(), tableName,
+                MOCKED_ICEBERG_CATALOG_NAME, null, MOCKED_UNPARTITIONED_DB_NAME,
+                tableName, fullSchemas, baseTable, null, "");
+
+        List<String> colNames = fullSchemas.stream().map(Column::getName).collect(Collectors.toList());
+        Map<String, ColumnStatistic> columnStatisticMap = colNames.stream().collect(Collectors.toMap(Function.identity(),
+                col -> ColumnStatistic.unknown()));
+
+        icebergTableInfoMap.put(tableName,
+                new IcebergTableInfo(mockIcebergTable, Lists.newArrayList(), 100, columnStatisticMap));
+    }
+
+    public static void mockUnknownTypeTable() throws IOException {
+        MOCK_TABLE_MAP.putIfAbsent(MOCKED_UNPARTITIONED_DB_NAME, new CaseInsensitiveMap<>());
+        Map<String, IcebergTableInfo> icebergTableInfoMap = MOCK_TABLE_MAP.get(MOCKED_UNPARTITIONED_DB_NAME);
+
+        Schema schema = new Schema(
+                Types.NestedField.optional(3, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(4, "data", Types.StringType.get()),
+                Types.NestedField.optional(5, "geo_col", Types.GeometryType.of("IGNF:ATI")),
+                Types.NestedField.optional(7, "geography_col", Types.GeographyType.crs84()),
+                Types.NestedField.optional(6, "ts_nano_col", Types.TimestampNanoType.withoutZone()),
+                Types.NestedField.optional(8, "locations", Types.ListType.ofOptional(9, Types.StructType.of(
+                        Types.NestedField.optional(10, "shape", Types.GeographyType.crs84()),
+                        Types.NestedField.optional(11, "label", Types.StringType.get())))),
+                Types.NestedField.optional(12, "geom_scalar", Types.GeometryType.crs84()),
+                Types.NestedField.optional(13, "geom_array", Types.ListType.ofOptional(14, Types.GeometryType.crs84())),
+                Types.NestedField.optional(15, "geom_map",
+                        Types.MapType.ofOptional(16, 17, Types.IntegerType.get(), Types.GeometryType.of("EPSG:3857"))),
+                Types.NestedField.optional(18, "geom_struct", Types.StructType.of(
+                        Types.NestedField.optional(19, "shape", Types.GeometryType.of("EPSG:3857")),
+                        Types.NestedField.optional(20, "label", Types.StringType.get()))),
+                Types.NestedField.optional(21, "geom_locations", Types.ListType.ofOptional(22, Types.StructType.of(
+                        Types.NestedField.optional(23, "shape", Types.GeometryType.crs84()),
+                        Types.NestedField.optional(24, "label", Types.StringType.get())))),
+                Types.NestedField.optional(25, "bad_geom_array",
+                        Types.ListType.ofOptional(26, Types.GeometryType.of("IGNF:ATI"))));
+        List<Column> schemas = addMetaColumns(IcebergApiConverter.toFullSchemas(schema));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).build();
+>>>>>>> e26f9d8 ([BugFix] Do not rewrite a JSON path whose column name cannot survive the linear path (#85339))
         TestTables.TestTable baseTable = TestTables.create(
                 new File(getStarRocksHome() + "/" + MOCKED_UNPARTITIONED_DB_NAME + "/" +
                         MOCKED_UNPARTITIONED_TABLE_NAME0), MOCKED_UNPARTITIONED_TABLE_NAME0,
