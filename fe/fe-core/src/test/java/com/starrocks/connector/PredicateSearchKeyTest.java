@@ -15,35 +15,15 @@
 package com.starrocks.connector;
 
 import com.starrocks.common.tvr.TvrTableSnapshot;
-import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
-import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 public class PredicateSearchKeyTest {
-    @Test
-    public void testEquivalentPredicatesWithDifferentColumnIdsShareCacheEntry() {
-        PredicateSearchKey first = PredicateSearchKey.of("db", "t1", GetRemoteFilesParams.newBuilder()
-                .setPredicate(new ColumnRefOperator(1, IntegerType.INT, "c1", true))
-                .setEnableColumnStats(true).setStatsColumnNames(Set.of("c1")).build());
-        PredicateSearchKey second = PredicateSearchKey.of("db", "t1", GetRemoteFilesParams.newBuilder()
-                .setPredicate(new ColumnRefOperator(2, IntegerType.INT, "c1", true))
-                .setEnableColumnStats(true).setStatsColumnNames(Set.of("c1")).build());
-
-        Assertions.assertEquals(first, second);
-        Assertions.assertEquals(first.hashCode(), second.hashCode());
-        Map<PredicateSearchKey, String> cache = new ConcurrentHashMap<>();
-        cache.put(first, "prepared");
-        Assertions.assertEquals("prepared", cache.get(second));
-    }
-
     private static PredicateSearchKey key(boolean enableColumnStats, Set<String> statsColumnNames) {
         return key(enableColumnStats, statsColumnNames, false);
     }

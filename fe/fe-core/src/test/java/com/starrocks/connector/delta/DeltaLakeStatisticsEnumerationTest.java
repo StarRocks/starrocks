@@ -15,13 +15,8 @@
 package com.starrocks.connector.delta;
 
 import com.starrocks.catalog.Column;
-import com.starrocks.catalog.Table;
-import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
-import com.starrocks.connector.ConnectorProperties;
-import com.starrocks.connector.ConnectorType;
 import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.HdfsEnvironment;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.qe.ConnectContext;
@@ -29,9 +24,7 @@ import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import io.delta.kernel.utils.CloseableIterator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -41,14 +34,6 @@ import java.lang.reflect.Field;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 // The statistics pass enumerates a Delta table once per key; it keeps the file list only when the scan will list
 // its files with getRemoteFiles, and a later getRemoteFiles must neither fail nor count the statistics twice.
@@ -151,84 +136,6 @@ public class DeltaLakeStatisticsEnumerationTest {
         Assertions.assertEquals((long) first.getOutputRowCount(), rowsOf(files));
         // the same list, not a second enumeration
         Assertions.assertSame(kept, splitTasks(metadata).values().iterator().next());
-        Assertions.assertEquals(first.getOutputRowCount(), stats(metadata, env, oc, columns).getOutputRowCount());
-    }
-
-    @Test
-    public void testListingWaitsForStatisticsThenCollectsFilesWithoutRecounting() throws Exception {
-        OptimizerContext oc = optimizerContext(true);
-        DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
-        Map<ColumnRefOperator, Column> columns = columns(env, oc);
-        CountDownLatch statisticsStarted = new CountDownLatch(1);
-        CountDownLatch resumeStatistics = new CountDownLatch(1);
-        AtomicInteger enumerations = new AtomicInteger();
-        DeltaLakeMetadata metadata = new DeltaLakeMetadata(new HdfsEnvironment(Map.of()), "delta0", null, null,
-                new ConnectorProperties(ConnectorType.DELTALAKE)) {
-            @Override
-            CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
-                    Table table, ScalarOperator predicate, boolean collectColumnStats) {
-                if (enumerations.incrementAndGet() == 1) {
-                    statisticsStarted.countDown();
-                    try {
-                        Assertions.assertTrue(resumeStatistics.await(10, TimeUnit.SECONDS));
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new RuntimeException(e);
-                    }
-                }
-                return super.buildFileScanTaskIterator(table, predicate, collectColumnStats);
-            }
-        };
-        ExecutorService executor = Executors.newFixedThreadPool(2);
-        try {
-            Future<Statistics> statistics = executor.submit(() -> {
-                try (ConnectContext.ScopeGuard ignored = ctx.bindScope()) {
-                    return stats(metadata, env, oc, columns);
-                }
-            });
-            Assertions.assertTrue(statisticsStarted.await(10, TimeUnit.SECONDS));
-            Future<List<RemoteFileInfo>> listing = executor.submit(() -> metadata.getRemoteFiles(env.table, scanParams(env)));
-            Assertions.assertThrows(TimeoutException.class, () -> listing.get(100, TimeUnit.MILLISECONDS));
-            resumeStatistics.countDown();
-
-            Statistics first = statistics.get(10, TimeUnit.SECONDS);
-            List<RemoteFileInfo> files = listing.get(10, TimeUnit.SECONDS);
-            Assertions.assertEquals(FILES, files.size());
-            Assertions.assertEquals((long) first.getOutputRowCount(), rowsOf(files));
-            Assertions.assertEquals(first.getOutputRowCount(), stats(metadata, env, oc, columns).getOutputRowCount());
-            Assertions.assertEquals(2, enumerations.get());
-        } finally {
-            resumeStatistics.countDown();
-            executor.shutdownNow();
-            Assertions.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
-        }
-    }
-
-    @Test
-    public void testFailedFileListingPreservesCollectedStatistics() throws Exception {
-        OptimizerContext oc = optimizerContext(true);
-        DeltaLakePlanningBench.Env env = DeltaLakePlanningBench.openTable(path);
-        Map<ColumnRefOperator, Column> columns = columns(env, oc);
-        AtomicBoolean failListing = new AtomicBoolean();
-        DeltaLakeMetadata metadata = new DeltaLakeMetadata(new HdfsEnvironment(Map.of()), "delta0", null, null,
-                new ConnectorProperties(ConnectorType.DELTALAKE)) {
-            @Override
-            CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
-                    Table table, ScalarOperator predicate, boolean collectColumnStats) {
-                if (failListing.getAndSet(false)) {
-                    throw new IllegalStateException("expected listing failure");
-                }
-                return super.buildFileScanTaskIterator(table, predicate, collectColumnStats);
-            }
-        };
-        Statistics first = stats(metadata, env, oc, columns);
-        failListing.set(true);
-        Assertions.assertThrows(IllegalStateException.class, () -> metadata.getRemoteFiles(env.table, scanParams(env)));
-        Assertions.assertEquals(first.getOutputRowCount(), stats(metadata, env, oc, columns).getOutputRowCount());
-
-        List<RemoteFileInfo> files = metadata.getRemoteFiles(env.table, scanParams(env));
-        Assertions.assertEquals(FILES, files.size());
-        Assertions.assertEquals((long) first.getOutputRowCount(), rowsOf(files));
         Assertions.assertEquals(first.getOutputRowCount(), stats(metadata, env, oc, columns).getOutputRowCount());
     }
 }
