@@ -83,6 +83,7 @@ public:
     int64_t get_mem_bytes() const { return mem_cost_bytes; }
     int64_t get_transmitted_bytes() const { return transmitted_bytes; }
     int64_t get_cpu_ns() const { return cpu_ns; }
+    int64_t consume_cpu_cost() { return cpu_ns.exchange(0); }
     int64_t get_read_local_cnt() const { return read_local_cnt; }
     int64_t get_read_remote_cnt() const { return read_remote_cnt; }
 
@@ -147,6 +148,7 @@ public:
 
     void insert(const PQueryStatistics& statistics, int sender_id);
     void aggregate(QueryStatistics* statistics);
+    int64_t consume_cpu_cost();
 
 private:
     phmap::parallel_flat_hash_map<int, QueryStatistics*, phmap::Hash<int>, phmap::EqualTo<int>,

@@ -310,7 +310,6 @@ std::shared_ptr<QueryStatistics> QueryContext::intermediate_query_statistic(int6
 std::shared_ptr<QueryStatistics> QueryContext::final_query_statistic() {
     DCHECK(_is_final_sink) << "must be final sink";
     auto res = std::make_shared<QueryStatistics>();
-    res->add_cpu_costs(_query_runtime_state.cpu_cost());
     res->add_mem_costs(mem_cost_bytes());
     res->add_spill_bytes(get_spill_bytes());
     res->add_read_stats(get_read_local_cnt(), get_read_remote_cnt());
@@ -326,12 +325,13 @@ std::shared_ptr<QueryStatistics> QueryContext::final_query_statistic() {
     }
 
     _sub_plan_query_statistics_recvr->aggregate(res.get());
+    _received_cpu_cost_ns += res->get_cpu_ns();
+    res->add_cpu_costs(_query_runtime_state.cpu_cost());
     return res;
 }
 
 std::shared_ptr<QueryStatistics> QueryContext::snapshot_query_statistic() {
     auto res = std::make_shared<QueryStatistics>();
-    res->add_cpu_costs(_query_runtime_state.cpu_cost());
     if (_mem_tracker != nullptr) {
         res->add_mem_costs(mem_cost_bytes());
     }
@@ -349,7 +349,18 @@ std::shared_ptr<QueryStatistics> QueryContext::snapshot_query_statistic() {
     }
 
     _sub_plan_query_statistics_recvr->aggregate(res.get());
+    _received_cpu_cost_ns += res->get_cpu_ns();
+    res->add_cpu_costs(_query_runtime_state.cpu_cost());
     return res;
+}
+
+std::shared_ptr<QueryStatistics> QueryContext::audit_query_statistic() {
+    std::lock_guard lock(_audit_statistics_lock);
+    if (mark_audit_statistics_reported()) {
+        return snapshot_query_statistic();
+    }
+    _received_cpu_cost_ns += _sub_plan_query_statistics_recvr->consume_cpu_cost();
+    return std::make_shared<QueryStatistics>();
 }
 
 } // namespace starrocks::pipeline
