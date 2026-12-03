@@ -300,6 +300,7 @@ void JsonPathDeriver::derived(const std::vector<const ColumnReader*>& json_reade
             input_paths.emplace(sub->name());
             // compaction only extract common leaf, extract parent node need more compute on remain, it's bad performance
             auto leaf = _normalize_exists_path(sub->name(), _path_root.get(), 0);
+<<<<<<< HEAD
             std::optional<flat_json::JsonValueStats> stats;
             if (const auto* pb = sub->json_value_stats(); pb != nullptr) {
                 stats.emplace();
@@ -318,6 +319,11 @@ void JsonPathDeriver::derived(const std::vector<const ColumnReader*>& json_reade
                     leaf, sub->column_type(), reader->num_rows(),
                     sub->column_type() == LogicalType::TYPE_BIGINT ? bigint_range_of(sub.get()) : std::nullopt,
                     stats.has_value() ? &*stats : nullptr);
+=======
+            leaf->json_type = flat_json::merge_compatibility_type(
+                    leaf->json_type, flat_json::LOGICAL_TYPE_TO_JSON_BITS.at(sub->column_type()));
+            leaf->hits += reader->num_rows();
+>>>>>>> 5f6af9f0a5d... [BugFix] Stop flat JSON from merging an integer path into a double (#61828)
         }
     }
 
@@ -405,6 +411,7 @@ void JsonPathDeriver::_derived_on_flat_json(const std::vector<const Column*>& js
 
         for (size_t i = 0; i < paths.size(); i++) {
             auto leaf = _normalize_exists_path(paths[i], _path_root.get(), hits);
+<<<<<<< HEAD
             std::optional<flat_json::JsonValueStats> stats;
             if (types[i] == LogicalType::TYPE_JSON) {
                 stats.emplace();
@@ -414,6 +421,11 @@ void JsonPathDeriver::_derived_on_flat_json(const std::vector<const Column*>& js
                     leaf, types[i], hits,
                     types[i] == LogicalType::TYPE_BIGINT ? bigint_range_of(*json_col->get_flat_field(i)) : std::nullopt,
                     stats.has_value() ? &*stats : nullptr);
+=======
+            leaf->json_type = flat_json::merge_compatibility_type(leaf->json_type,
+                                                                  flat_json::LOGICAL_TYPE_TO_JSON_BITS.at(types[i]));
+            leaf->hits += hits;
+>>>>>>> 5f6af9f0a5d... [BugFix] Stop flat JSON from merging an integer path into a double (#61828)
         }
     }
 }
