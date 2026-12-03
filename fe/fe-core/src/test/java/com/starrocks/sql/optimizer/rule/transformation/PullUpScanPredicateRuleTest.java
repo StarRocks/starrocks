@@ -15,9 +15,10 @@
 package com.starrocks.sql.optimizer.rule.transformation;
 
 import com.google.common.collect.ImmutableList;
+import com.starrocks.analysis.BinaryType;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.OlapTable;
-import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
@@ -30,7 +31,6 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-import com.starrocks.type.IntegerType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -45,11 +45,11 @@ public class PullUpScanPredicateRuleTest {
     public void testPreserveScanOutputs(boolean hasOtherOutput) {
         ColumnRefFactory factory = new ColumnRefFactory();
         OptimizerContext context = OptimizerFactory.mockContext(factory);
-        ColumnRefOperator v1 = factory.create("v1", IntegerType.BIGINT, true);
-        ColumnRefOperator v2 = factory.create("v2", IntegerType.BIGINT, true);
-        ColumnRefOperator autoFill = factory.create("auto_fill_col", IntegerType.TINYINT, false);
-        Column c1 = new Column("v1", IntegerType.BIGINT);
-        Column c2 = new Column("v2", IntegerType.BIGINT);
+        ColumnRefOperator v1 = factory.create("v1", Type.BIGINT, true);
+        ColumnRefOperator v2 = factory.create("v2", Type.BIGINT, true);
+        ColumnRefOperator autoFill = factory.create("auto_fill_col", Type.TINYINT, false);
+        Column c1 = new Column("v1", Type.BIGINT);
+        Column c2 = new Column("v2", Type.BIGINT);
         Map<ColumnRefOperator, Column> columns = new HashMap<>();
         columns.put(v1, c1);
         columns.put(v2, c2);
@@ -57,7 +57,7 @@ public class PullUpScanPredicateRuleTest {
         refs.put(c1, v1);
         refs.put(c2, v2);
         ScalarOperator predicate = new BinaryPredicateOperator(BinaryType.GT,
-                new CallOperator("add", IntegerType.BIGINT, ImmutableList.of(v1, v2)), ConstantOperator.createBigint(10));
+                new CallOperator("add", Type.BIGINT, ImmutableList.of(v1, v2)), ConstantOperator.createBigint(10));
         LogicalOlapScanOperator scan = new LogicalOlapScanOperator(new OlapTable(), columns, refs, null,
                 Operator.DEFAULT_LIMIT, predicate);
         Map<ColumnRefOperator, ScalarOperator> outputs = new HashMap<>();
