@@ -668,12 +668,6 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         return Optional.ofNullable(res);
     }
 
-<<<<<<< HEAD
-=======
-    private static boolean isNumericDateLiteral(String str) {
-        return (str.length() == 8 || str.length() == 14) && str.chars().allMatch(c -> c >= '0' && c <= '9');
-    }
-
     private static LocalDateTime parseDateTimeForCast(String dateStr) {
         try {
             return DateUtils.parseStrictDateTime(dateStr);
@@ -694,7 +688,6 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         }
     }
 
->>>>>>> 9bb440b ([BugFix] Preserve simplified boolean predicates in Iceberg pruning (#85384))
     /**
      * Fold a cast whose source is a BINARY/VARBINARY constant.
      * <p>
