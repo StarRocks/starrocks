@@ -37,6 +37,8 @@ import org.xnio.conduits.ConduitStreamSourceChannel;
 
 import java.net.InetSocketAddress;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -102,6 +104,7 @@ public class AcceptListenerTest {
             ArgumentCaptor<ConnectContext> ctxCaptor = ArgumentCaptor.forClass(ConnectContext.class);
             verify(scheduler).registerConnection(ctxCaptor.capture());
             ConnectContext ctx = ctxCaptor.getValue();
+            Assertions.assertEquals("app-user", ctx.getQualifiedUser());
             Assertions.assertEquals(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS, ctx.getState().getErrorCode());
             Assertions.assertTrue(
                     ctx.getState().getErrorMessage().startsWith("Reach user-level(qualifiedUser: app_user"),
@@ -109,8 +112,112 @@ public class AcceptListenerTest {
         });
 
         Assertions.assertEquals(0, scheduler.getConnectionNum());
-        Assertions.assertNull(scheduler.getUserConnectionMap().get("app-user"),
+        Assertions.assertTrue(scheduler.getUserConnectionMap().isEmpty(),
                 "connection count leaked: " + scheduler.getUserConnectionMap());
+    }
+
+    // Expected behavior from issue 83622 / PR 85420 review: if a registered connection is closed and
+    // unregistered while MysqlProto.authenticate is in flight (before qualifiedUser is rewritten) and
+    // authentication later returns OK, onUserChanged must skip the transfer so no orphaned count is
+    // created for the matched account, and AcceptListener must neither send OK nor accept queries.
+    @Test
+    public void testConcurrentCloseBeforeUserRewriteDuringAuthenticateSkipsTransfer() throws Exception {
+        ConnectScheduler scheduler = newScheduler();
+        AtomicReference<ConnectContext> capturedCtx = new AtomicReference<>();
+        runAccept(scheduler, 1000L, 0, (ctx, closeConnection) -> {
+            capturedCtx.set(ctx);
+            closeConnection.run();
+            ctx.setQualifiedUser("app_user");
+            return NegotiateState.OK;
+        }, (connection, sourceChannel, closeConnection) -> {
+            verify(sourceChannel, never()).resumeReads();
+            Assertions.assertNotEquals(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS,
+                    capturedCtx.get().getState().getErrorCode());
+        });
+
+        Assertions.assertEquals(0, scheduler.getConnectionNum());
+        Assertions.assertTrue(scheduler.getUserConnectionMap().isEmpty(),
+                "connection count leaked: " + scheduler.getUserConnectionMap());
+    }
+
+    // Same race when the concurrent close happens after authenticate has already rewritten
+    // context.getQualifiedUser() to the matched account but before onUserChanged() runs:
+    // unregisterConnection must decrement the login-name bucket it originally counted, not a sibling
+    // session of the matched account, and onUserChanged must then skip incrementing the matched account.
+    @Test
+    public void testConcurrentCloseAfterUserRewriteDuringAuthenticateReleasesLoginUser() throws Exception {
+        ConnectScheduler scheduler = newScheduler();
+        ConnectContext sibling = registerExistingAccountSession(scheduler, 2, "app_user");
+        try {
+            AtomicReference<ConnectContext> capturedCtx = new AtomicReference<>();
+            runAccept(scheduler, 1000L, 0, (ctx, closeConnection) -> {
+                capturedCtx.set(ctx);
+                ctx.setQualifiedUser("app_user");
+                closeConnection.run();
+                return NegotiateState.OK;
+            }, (connection, sourceChannel, closeConnection) -> {
+                verify(sourceChannel, never()).resumeReads();
+                Assertions.assertNotEquals(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS,
+                        capturedCtx.get().getState().getErrorCode());
+            });
+
+            Assertions.assertEquals(1, scheduler.getConnectionNum());
+            Assertions.assertNull(scheduler.getUserConnectionMap().get("app-user"),
+                    "login user count leaked: " + scheduler.getUserConnectionMap());
+            AtomicInteger accountCount = scheduler.getUserConnectionMap().get("app_user");
+            Assertions.assertNotNull(accountCount);
+            Assertions.assertEquals(1, accountCount.get());
+        } finally {
+            scheduler.unregisterConnection(sibling);
+        }
+
+        Assertions.assertEquals(0, scheduler.getConnectionNum());
+        Assertions.assertTrue(scheduler.getUserConnectionMap().isEmpty());
+    }
+
+    // Expected behavior from issue 83622: if MysqlProto.authenticate rewrites qualifiedUser to the matched
+    // account and then fails (for example ERR_GROUP_ACCESS_DENY or SET_DATABASE_FAILED), closing the
+    // connection must still release the login-name count instead of decrementing the matched account.
+    @Test
+    public void testAuthFailureAfterUserRewriteReleasesLoginUser() throws Exception {
+        ConnectScheduler scheduler = newScheduler();
+        ConnectContext sibling = registerExistingAccountSession(scheduler, 2, "app_user");
+        try {
+            runAccept(scheduler, 1000L, 0, (ctx, closeConnection) -> {
+                ctx.setQualifiedUser("app_user");
+                return NegotiateState.SET_DATABASE_FAILED;
+            }, (connection, sourceChannel, closeConnection) -> {
+                verify(sourceChannel, never()).resumeReads();
+                closeConnection.run();
+            });
+
+            Assertions.assertEquals(1, scheduler.getConnectionNum());
+            Assertions.assertNull(scheduler.getUserConnectionMap().get("app-user"),
+                    "login user count leaked: " + scheduler.getUserConnectionMap());
+            AtomicInteger accountCount = scheduler.getUserConnectionMap().get("app_user");
+            Assertions.assertNotNull(accountCount);
+            Assertions.assertEquals(1, accountCount.get());
+        } finally {
+            scheduler.unregisterConnection(sibling);
+        }
+
+        Assertions.assertEquals(0, scheduler.getConnectionNum());
+        Assertions.assertTrue(scheduler.getUserConnectionMap().isEmpty());
+    }
+
+    private static ConnectContext registerExistingAccountSession(ConnectScheduler scheduler, int connId, String user) {
+        GlobalStateMgr globalStateMgr = mock(GlobalStateMgr.class);
+        AuthenticationMgr authenticationMgr = mock(AuthenticationMgr.class);
+        when(globalStateMgr.getAuthenticationMgr()).thenReturn(authenticationMgr);
+        when(authenticationMgr.getMaxConn(any())).thenReturn(1000L);
+        when(globalStateMgr.getTemporaryTableMgr()).thenReturn(mock(TemporaryTableMgr.class));
+
+        ConnectContext existing = new ConnectContext();
+        existing.setGlobalStateMgr(globalStateMgr);
+        existing.setConnectionId(connId);
+        existing.setQualifiedUser(user);
+        Assertions.assertTrue(scheduler.registerConnection(existing).first);
+        return existing;
     }
 
     // The real scheduler does the counting; only the FE-id based connection id needs a stand-in.
@@ -120,18 +227,46 @@ public class AcceptListenerTest {
         return scheduler;
     }
 
+    @FunctionalInterface
+    private interface PostAcceptAssertion {
+        void accept(StreamConnection connection, ConduitStreamSourceChannel sourceChannel, Runnable closeConnection);
+    }
+
     // Logs in as "app-user", authenticates as account "app_user" whose connection limit is accountMaxConn
     // (every other name gets 1000), runs the checks, then fires the close listener like a closed socket.
-    @SuppressWarnings("unchecked")
     private static void loginAndClose(ConnectScheduler scheduler, long accountMaxConn,
                                       Consumer<StreamConnection> checkBeforeClose) throws Exception {
+        runAccept(scheduler, accountMaxConn, 1, (ctx, closeConnection) -> {
+            ctx.setQualifiedUser("app_user");
+            return NegotiateState.OK;
+        }, (connection, sourceChannel, closeConnection) -> {
+            checkBeforeClose.accept(connection);
+            closeConnection.run();
+        });
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void runAccept(ConnectScheduler scheduler, long accountMaxConn, int expectedResponsePackets,
+                                  BiFunction<ConnectContext, Runnable, NegotiateState> authenticateAction,
+                                  PostAcceptAssertion postAcceptAssertion) throws Exception {
         AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
         StreamConnection connection = mock(StreamConnection.class);
+        ConduitStreamSourceChannel sourceChannel = mock(ConduitStreamSourceChannel.class);
         XnioWorker worker = mock(XnioWorker.class);
-        when(connection.getSourceChannel()).thenReturn(mock(ConduitStreamSourceChannel.class));
+        when(connection.getSourceChannel()).thenReturn(sourceChannel);
         when(channel.accept()).thenReturn(connection);
         when(channel.getWorker()).thenReturn(worker);
         when(connection.getPeerAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 9030));
+        AtomicReference<ChannelListener<StreamConnection>> registeredCloseListener = new AtomicReference<>();
+        doAnswer(invocation -> {
+            registeredCloseListener.set(invocation.getArgument(0));
+            return null;
+        }).when(connection).setCloseListener(any(ChannelListener.class));
+        Runnable closeConnection = () -> {
+            ChannelListener<StreamConnection> listener = registeredCloseListener.get();
+            Assertions.assertNotNull(listener, "close listener was not registered");
+            listener.handleEvent(connection);
+        };
         doAnswer(invocation -> {
             ((Runnable) invocation.getArgument(0)).run();
             return null;
@@ -156,22 +291,16 @@ public class AcceptListenerTest {
                 return new MysqlProto.NegotiateResult(authPacket, NegotiateState.OK);
             });
             mockedProto.when(() -> MysqlProto.authenticate(any(ConnectContext.class), any())).thenAnswer(invocation -> {
-                ((ConnectContext) invocation.getArgument(0)).setQualifiedUser("app_user");
-                return new MysqlProto.NegotiateResult(authPacket, NegotiateState.OK);
+                ConnectContext ctx = invocation.getArgument(0);
+                NegotiateState state = authenticateAction.apply(ctx, closeConnection);
+                return new MysqlProto.NegotiateResult(authPacket, state);
             });
 
             new AcceptListener(scheduler).handleEvent(channel);
 
-            // Both the success path and the reject path send exactly one response packet
-            // (OK after a moved count, or the error packet when the account is at its limit).
-            mockedProto.verify(() -> MysqlProto.sendResponsePacket(any()), times(1));
+            mockedProto.verify(() -> MysqlProto.sendResponsePacket(any()), times(expectedResponsePackets));
 
-            checkBeforeClose.accept(connection);
-
-            ArgumentCaptor<ChannelListener<StreamConnection>> closeListener =
-                    ArgumentCaptor.forClass(ChannelListener.class);
-            verify(connection).setCloseListener(closeListener.capture());
-            closeListener.getValue().handleEvent(connection);
+            postAcceptAssertion.accept(connection, sourceChannel, closeConnection);
         }
     }
 }

@@ -121,7 +121,11 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
                         Pair<Boolean, String> userChangeResult =
                                 connectScheduler.onUserChanged(context, loginUser, context.getQualifiedUser());
                         if (!userChangeResult.first) {
-                            // keep the login name so that cleanup releases the count it was registered with
+                            if (connectScheduler.getContext(context.getConnectionId()) != context) {
+                                // The connection was already unregistered while authentication was in flight.
+                                throw new AfterConnectedException(userChangeResult.second);
+                            }
+                            // Keep context aligned with the registered user name until cleanup.
                             context.setQualifiedUser(loginUser);
                             context.getState().setErrorCode(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS);
                             context.getState().setError(userChangeResult.second);
