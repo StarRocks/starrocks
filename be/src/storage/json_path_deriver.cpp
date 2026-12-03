@@ -448,10 +448,12 @@ void JsonPathDeriver::_derived(const Column* col, size_t mark_row) {
         JsonValue* json = json_col->get_object(i);
         auto vslice = json->to_vslice();
 
-        if (vslice.isNull() || vslice.isNone()) {
+        if (vslice.isNone()) {
             continue;
         }
 
+        // A top-level JSON null has no extractable keys, but still needs remain to preserve its
+        // value. SQL NULL rows and internal None placeholders are handled separately above.
         if (vslice.isEmptyObject() || !vslice.isObject()) {
             _has_remain = true;
             continue;

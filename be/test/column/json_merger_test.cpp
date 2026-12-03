@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "column/fixed_length_column.h"
+#include "column/flat_json/json_flattener.h"
 #include "column/json_column.h"
 #include "column/nullable_column.h"
 #include "types/json_value.h"
@@ -70,6 +71,7 @@ TEST(JsonMergerTest, DoesNotRetainNullableResult) {
     EXPECT_EQ(1, result->use_count());
 }
 
+<<<<<<< HEAD
 TEST(JsonMergerTest, NonObjectRootDoesNotMatchParentPath) {
     const std::vector<std::string> values = {"null", "[]", "[1,2]", "1", "1.5", R"("text")", "true", "false"};
     for (const auto& path : {"o", "o.n", "\"o.x\""}) {
@@ -90,6 +92,90 @@ TEST(JsonMergerTest, NonObjectRootDoesNotMatchParentPath) {
         }
     }
 }
+=======
+TEST(JsonMergerTest, FlattenPreservesJsonNullSeparatelyFromSqlNullAndNone) {
+    for (bool nullable_input : {false, true}) {
+        auto data = JsonColumn::create();
+        const std::vector<JsonValue> values = {JsonValue::parse(R"({"a":1})").value(),
+                                               JsonValue::from_null(),
+                                               JsonValue::parse("{}").value(),
+                                               JsonValue::parse(R"("null")").value(),
+                                               JsonValue::parse("[1,null]").value(),
+                                               JsonValue::from_int(7),
+                                               JsonValue::from_none()};
+        for (const auto& value : values) {
+            data->append(value);
+        }
+        ColumnPtr input;
+        if (nullable_input) {
+            auto nulls = NullColumn::create();
+            nulls->append_default(values.size());
+            auto nullable = NullableColumn::create(std::move(data), std::move(nulls));
+            nullable->append_nulls(1);
+            input = std::move(nullable);
+        } else {
+            input = std::move(data);
+        }
+
+        JsonFlattener flattener({"a"}, {TYPE_BIGINT}, true);
+        flattener.flatten(input.get());
+        Columns flat;
+        for (auto& column : flattener.mutable_result()) {
+            flat.emplace_back(std::move(column));
+        }
+        const auto* remain = down_cast<const JsonColumn*>(flat.back().get());
+        ASSERT_EQ(input->size(), remain->size());
+        // None and SQL NULL must retain the old empty placeholder; JSON null must not use it.
+        EXPECT_TRUE(remain->get_object(1)->to_vslice().isNull());
+        EXPECT_FALSE(remain->get_object(1)->is_invalid());
+        EXPECT_TRUE(remain->get_object(6)->is_invalid());
+        if (nullable_input) {
+            EXPECT_TRUE(remain->get_object(7)->is_invalid());
+        }
+
+        JsonMerger merger({"a"}, {TYPE_BIGINT}, true);
+        auto merged = merger.merge(flat);
+        for (size_t row = 0; row < 6; ++row) {
+            EXPECT_EQ(values[row], *merged->get(row).get_json()) << "row=" << row;
+        }
+        // Requesting a nullable result must not turn the JSON null payload into a SQL NULL flag.
+        merger.set_output_nullable(true);
+        auto nullable_merged = merger.merge(flat);
+        EXPECT_FALSE(nullable_merged->is_null(1));
+        EXPECT_TRUE(value_at(nullable_merged, 1).to_vslice().isNull());
+
+        // Read-side extraction has no remain output and must still produce null child values.
+        JsonFlattener field_only({"a"}, {TYPE_BIGINT}, false);
+        field_only.flatten(input.get());
+        auto fields = field_only.mutable_result();
+        ASSERT_EQ(1, fields.size());
+        EXPECT_EQ(1, fields[0]->get(0).get_int64());
+        EXPECT_TRUE(fields[0]->is_null(1));
+        EXPECT_TRUE(fields[0]->is_null(6));
+        if (nullable_input) EXPECT_TRUE(fields[0]->is_null(7));
+    }
+}
+
+// A row whose value AT the requested path is {} was reported as SQL NULL. Once `o.x` is a
+// sub-column, the merge of $.o for such a row adds nothing -- o.x is null for it and the remain
+// only holds the skeleton -- and the empty result was read as "this row has no `o`".
+TEST(JsonMergerTest, EmptyObjectAtRootPathIsAValueNotNull) {
+    const int64_t one = 1;
+    // documents, in order: {"o":{"x":1}} / {"o":{}} -- the defect / {"p":1}, no `o` at all, which
+    // must stay NULL / {"o":{"z":9}}, answerable from the remain alone
+    auto columns = make_subtree_columns({
+            {&one, R"({"o":{}})"},
+            {nullptr, R"({"o":{}})"},
+            {nullptr, R"({"p":1})"},
+            {nullptr, R"({"o":{"z":9}})"},
+    });
+
+    JsonMerger merger({"o.x"}, {TYPE_BIGINT}, true);
+    merger.set_root_path("o");
+    merger.set_output_nullable(true);
+
+    auto result = merger.merge(columns);
+>>>>>>> 547dedf3153... [BugFix] Preserve top-level JSON null when flattening JSON (#62556)
 
 TEST(JsonMergerTest, WholeDocumentPreservesNonObjectRoots) {
     const std::vector<std::string> values = {"null", "[]", "[1,2]", "1", "1.5", R"("text")", "true", "false"};
