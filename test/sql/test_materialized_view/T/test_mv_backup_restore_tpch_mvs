@@ -1,4 +1,4 @@
--- name: test_mv_backup_restore_tpch_mvs @sequential
+-- name: test_mv_backup_restore_tpch_mvs @native @sequential
 -- A restore rebuilds an mv once from each restored base table and once from the mv itself;
 -- with these table names the base tables come first for some mvs.
 admin set frontend config('enable_backup_materialized_view'='true');
