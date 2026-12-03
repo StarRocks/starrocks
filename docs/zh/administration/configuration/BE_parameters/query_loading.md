@@ -46,7 +46,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：非负整数
 - 是否动态：是
 - 描述：单个 AI task 的最长独立生命周期，覆盖准入、首次 HTTP attempt、所有重试与 backoff，以及 completion 分类。这些阶段共用一个绝对 request deadline，不会在每次 attempt 时重新计时。在每个异步边界，实际 deadline 取该不可变 request deadline 与 Query 当前 deadline 中较早者；Query 取消和 deadline 更新在 task 的整个生命周期内始终实时生效。`0` 表示禁用独立的 request 限制，仅使用实时 Query 生命周期。需要更快终止慢模型调用时可调小该值。新打开的 AI fragment/operator 会将该值作为一个完整 immutable runtime snapshot 的一部分捕获；已经打开的 fragment 继续使用原 snapshot。修改无需重启 BE。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### ai_function_connect_timeout_ms
 
@@ -56,7 +56,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：非负整数
 - 是否动态：是
 - 描述：AI HTTP attempt 建立连接所允许的最长时间。启用独立 request deadline 时，transport 还会以剩余 request 生命周期限制连接建立时间，且不会延长该 deadline。`0` 表示禁用独立的连接限制。如果两个独立限制都为 `0`，transport 不设置静态 connection 或 request timeout，但仍会实时检查 Query 取消和 deadline。调小可更快发现无法访问的模型 endpoint；连接建立较慢的网络可适当调大。新打开的 AI fragment/operator 会将该值作为一个完整 immutable runtime snapshot 的一部分捕获；已经打开的 fragment 继续使用原 snapshot。修改无需重启 BE。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### ai_function_max_response_bytes
 
@@ -66,7 +66,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：正整数
 - 是否动态：是
 - 描述：单次 AI HTTP attempt 可接受的 response body 最大大小。超过限制的响应会在 Provider 解析前被拒绝，以限制 BE 内存消耗。仅在模型确实会返回更大响应时调高。新打开的 AI fragment/operator 会将该值作为一个完整 immutable runtime snapshot 的一部分捕获；已经打开的 fragment 继续使用原 snapshot。修改无需重启 BE。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### ai_function_max_input_file_bytes
 
@@ -76,7 +76,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：正整数
 - 是否动态：是
 - 描述：传入 `ai_complete` 或 `ai_embed` 的每个 inline FILE 的原始字节数上限，在 AI 自身复制载荷和进行 Base64 编码前检查。默认值为 10 MiB。仅在所选提供商和模型支持更大输入时调高。该参数不控制扫描或 Chunk 物化；这些内存分配与 AI 载荷仍受查询内存跟踪约束。无效或超限的 inline 输入遵循 `ai_function_on_error`。新打开的 AI fragment/operator 将该值捕获到不可变运行时快照中；已打开的 fragment 继续使用原快照。修改无需重启 BE。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### ai_function_worker_thread_num
 
@@ -86,7 +86,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：正整数
 - 是否动态：是
 - 描述：处理 AI HTTP completion 和响应分类的 worker 数量。completion 处理出现积压时可调大；需要限制 CPU 和内存开销时可调小。该参数不会改变 BE 启动时确定的 AI completion queue 固定容量。运行时修改会实时调整 worker pool，无需重启 BE。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### ai_function_sub_chunk_size
 
@@ -96,7 +96,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：正整数
 - 是否动态：是
 - 描述：AI 执行 sub-chunk 中分组的最大行数。较小的值提供更细的调度和取消粒度，但会增加调度开销；较大的值可减少调度开销，但每个任务会保留更多行。新打开的 AI fragment/operator 会将该值作为一个完整 immutable runtime snapshot 的一部分捕获；已经打开的 fragment 继续使用原 snapshot。修改无需重启 BE。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### ai_function_max_retries
 
@@ -106,7 +106,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：非负整数
 - 是否动态：是
 - 描述：当最近一次失败为可重试的传输或 Provider 错误时，允许的最大共享 retry ordinal，不包含首次 HTTP attempt。普通重试与 throttle 重试消耗同一个 retry ordinal；该上限不会与 throttle 上限相加。设置为 `0` 可禁用普通可重试错误后的重试。新打开的 AI fragment/operator 会将该值作为一个完整 immutable runtime snapshot 的一部分捕获；已经打开的 fragment 继续使用原 snapshot。修改无需重启 BE。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### ai_function_max_retries_on_throttle
 
@@ -116,7 +116,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：非负整数
 - 是否动态：是
 - 描述：当最近一次失败为 Provider 限流（例如 HTTP 429）时，允许的最大共享 retry ordinal，不包含首次 HTTP attempt。普通重试与 throttle 重试消耗同一个 retry ordinal，因此该参数是当前失败类型使用的不同上限，不是独立重试预算。设置为 `0` 可禁用限流后的重试。新打开的 AI fragment/operator 会将该值作为一个完整 immutable runtime snapshot 的一部分捕获；已经打开的 fragment 继续使用原 snapshot。修改无需重启 BE。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### ai_function_on_error
 
@@ -126,7 +126,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：`ignore`、`fail`
 - 是否动态：是
 - 描述：控制 AI 函数的行级错误处理。`ignore` 对失败行返回 NULL 并继续查询；`fail` 会终止查询。新打开的 AI fragment/operator 会将该值作为一个完整 immutable runtime snapshot 的一部分捕获；已经打开的 fragment 继续使用原 snapshot。修改无需重启 BE。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### ai_function_rate_limit_qps_chat
 
@@ -136,7 +136,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：正整数
 - 是否动态：是
 - 描述：每个 BE 中按 endpoint、credential 和 capability 分桶的 chat/text AI HTTP attempt 请求准入速率。为遵守 Provider 配额或降低出站负载可调小；仅在 Provider 与 BE 均有足够容量时调大。运行时修改会实时生效并唤醒等待中的准入请求，无需重启 BE。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### ai_function_rate_limit_qps_embedding
 
@@ -146,7 +146,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：正整数
 - 是否动态：是
 - 描述：每个 BE 中按端点、凭证和 capability 分桶的文本向量 HTTP attempt 准入速率。该限制独立于 `ai_function_rate_limit_qps_chat`，同时仍受进程级 `ai_function_max_inflight` 限制。可调小以遵守提供商配额或控制出站负载；仅在提供商和 BE 均有容量时调大。运行时修改实时生效，无需重启 BE。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### ai_function_max_inflight
 
@@ -156,7 +156,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有效值：正整数
 - 是否动态：是
 - 描述：进程级可同时持有 in-flight 准入许可的 AI HTTP attempt 上限。调小可限制 HTTP 与 response memory 压力。该参数是全局准入限制，不是每 Query 配额。运行时修改会实时生效并唤醒等待中的准入请求，无需重启 BE；BE 启动时确定的 completion queue 固定容量不会改变。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### agg_hash_map_prefetch_dist
 
@@ -241,7 +241,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：
 - 是否动态：是
 - 描述：当参与 Compaction 的 segment 中，JSON 列一部分以 Flat JSON 存储、一部分以完整 JSON 存储时，是否把完整 JSON 的 segment 按其他 segment 的 Flat JSON 布局读出，且所有子列都使用 JSON 类型。这样输出可以边读边写，不必把整个 segment 缓存在内存中。JSON 类型的子列会记录其值的类型和范围，之后的 Compaction 可以据此改用能精确保存所有值的类型。仅在 `enable_compaction_flat_json` 为 `true` 且表开启了 Flat JSON 时生效。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### enable_compaction_flat_json_partial_paths
 
@@ -250,7 +250,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：
 - 是否动态：是
 - 描述：Flat JSON 的 Compaction 中，某个子列只在部分输入 segment 中存在时，如果包含它的行数足够多（`json_flat_sparsity_factor`），是否在输出中保留这个子列。不含该子列的 segment 从其剩余 JSON 中提供对应的值；若这样的 segment 可能在剩余 JSON 中存有该值，该子列使用 JSON 类型。关闭时，Compaction 只保留所有输入 segment 都有的子列，任一输入 segment 未拍平的 key 都存入剩余 JSON。仅在 `enable_compaction_flat_json` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### enable_default_value_column_zonemap_filter
 
@@ -260,7 +260,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 取值范围：`true`、`false`
 - 是否动态：是
 - 描述：是否通过常量折叠对 segment 中物理缺失的列进行数据裁剪。通过 fast schema evolution（`ALTER TABLE ... ADD COLUMN`）新增的列不会写入已有的 segment，因此该列的每一行都是列默认值（或 `NULL`）。取值为 `true` 时，针对该列的谓词会直接对这个常量求值，若不可能命中则整个 segment 被跳过。取值为 `false` 时，这些 segment 会被完整读取，且每个批次都会重新按删除条件检查，即该选项引入之前的行为。如果新增过列的表出现查询结果异常，可将其设为 `false` 回滚。该选项与 `enable_index_page_level_zonemap_filter` 相互独立，后者无法覆盖 runtime filter 路径。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### enable_json_flat
 
@@ -296,7 +296,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：为发生落盘的排序算子启用 pipeline 事件调度器，替代轮询自旋（poll-spinning）。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### enable_string_prefix_zonemap
 
@@ -323,7 +323,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Bytes
 - 是否动态：是
 - 描述：Exchange Sink 中每个 Driver 在 Shuffle 时用于缓存待发送数据的最大内存。Shuffle 时，Exchange Sink 会为每个目标 Pipeline Driver 保留一个未填满的 Chunk，Chunk 填满后才会发送。当这些 Chunk 的总大小超过该阈值时，会立即全部发送并清空；如果清空后仍占用超过阈值一半的内存，则会依次释放这些 Chunk，直到占用降至阈值的一半以下。设置为 `0` 或更小的值表示不限制。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### exchg_node_buffer_size_bytes
 
@@ -719,7 +719,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：控制是否在 Parquet Reader 内部对已解码的数据行求值 Join Runtime Filter 的布尔值，从而在物化 Lazy 列之前提前过滤掉不匹配的行。`true` 表示启用该行级下推，`false` 表示禁用，此时 Runtime Filter 仅用于 row group 及 page 统计信息裁剪，行级过滤改由下游的 Scan 算子完成。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### path_gc_check_step
 
@@ -836,16 +836,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：控制 `ScanExecutor` 是否使用 `LockFreeWorkGroupScanTaskQueue` 来调度 OLAP scan 和 connector scan 任务。开启后，扫描任务会通过“每个 workgroup 的无锁队列 + workgroup 级协调器”进行调度，相比原先基于互斥锁的 `WorkGroupScanTaskQueue` 可以降低竞争开销。排障或回滚时，可将该参数设置为 `false` 以切回旧的 scan task queue 实现。
-- 引入版本：v4.1.0
-
-### pk_index_parallel_get_threadpool_size
-
-- 默认值：1048576
-- 类型：Int
-- 单位：Tasks
-- 是否动态：是
-- 描述：设置用于 shared-data（cloud-native / lake）模式下 PK 索引并行获取操作的 "cloud_native_pk_index_get" 线程池的最大队列大小（待处理任务数量）。该池的实际线程数由 `pk_index_parallel_get_threadpool_max_threads` 控制；此设置仅限制可排队等待执行的任务数量。非常大的默认值（2^20）实际上使队列近似无界；降低此值可以防止排队任务导致的内存过度增长，但在队列已满时可能导致任务提交阻塞或失败。应根据工作负载并发性和内存约束与 `pk_index_parallel_get_threadpool_max_threads` 一起调优。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### priority_exec_state_report_max_threads
 
@@ -899,7 +890,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：否
 - 描述：每个 BE 上用于合并和投递 Global Runtime Filter 的线程数。同一个 Runtime Filter 的所有事件由同一个线程处理，不同的 Runtime Filter 分散到各个线程。取值小于或等于 `1` 时只使用一个线程。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### scan_context_gc_interval_min
 
@@ -980,7 +971,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Threads
 - 是否动态：否
 - 描述：设置 JVM 调用 PriorityThreadPool 的大小，用于必须在 pthread 上执行的内部 JNI 工作，例如 HDFS/libhdfs close 和 stat 操作以及 JNI 全局引用清理。该线程池独立于 `udf_thread_pool_size`，避免通用 JVM 工作与 Java UDF 执行竞争。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### udf_thread_pool_size
 
@@ -1034,7 +1025,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：比例
 - 是否动态：是
 - 描述：异步向量索引构建可使用的 BE/CN CPU 核数目标比例。构建 CPU 预算为 `max(2, floor(cpu_cores * value))`，构建线程池大小由该预算和 `config_vector_index_build_concurrency` 共同决定。由于最小预算为 `2`，小规格机器或较小的比例可能使实际值超过配置比例。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### enable_vector_adaptive_search
 
@@ -1043,7 +1034,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：HNSW 向量索引自适应 `ef_search` 缩放的总开关。开启时，BE 会根据 segment 行数为每个 segment 调整有效 `ef_search`，从而在 compaction 合并大 segment 后无需手动调参即可保持召回率。设置为 `false` 时关闭自适应缩放，按用户指定的 `ef_search` 原值执行。
-- 引入版本：-
+- 引入版本：v4.2.0
 ### vector_query_cache_capacity
 
 - 默认值：`20%`
@@ -1105,7 +1096,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：自适应 `ef_search` 的增长斜率。缩放系数为 `1 + alpha * log2(segment_rows / vector_adaptive_ef_baseline_rows)`。值越大召回提升越多但 CPU 开销越高；值越小则相反。仅在 `enable_vector_adaptive_search=true` 且 `segment_rows > vector_adaptive_ef_baseline_rows` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### vector_adaptive_ef_baseline_rows
 
@@ -1114,7 +1105,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Rows
 - 是否动态：是
 - 描述：自适应 `ef_search` 不进行缩放的 segment 行数基线。低于该阈值的 segment 使用用户指定的 `ef_search`；高于该阈值的 segment 会得到放大的有效 `ef_search`，用以补偿较大 HNSW 图的搜索深度。仅在 `enable_vector_adaptive_search=true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### vector_adaptive_ef_cap
 
@@ -1123,7 +1114,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：自适应 `ef_search` 倍率上限。即使 segment 极大也将放大倍率限制在该上限内，避免 CPU 与延迟在极端情况下失控。仅在 `enable_vector_adaptive_search=true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### vector_index_brute_selectivity_threshold
 
@@ -1132,7 +1123,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：比例
 - 是否动态：是
 - 描述：带残余标量过滤条件的向量查询从过滤式 HNSW 遍历切换为精确计算的选择率阈值。如果匹配行数不超过 Segment 总行数的该比例，StarRocks 会直接对过滤后的候选项计算距离。设置为 `0` 可禁用该比例判断；候选数量不大于查询 `k` 时的独立短路仍然生效。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### enable_vector_index_topk_underfill_fallback
 
@@ -1141,7 +1132,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：是否通过精确暴力计算避免 top-k 向量检索返回结果不足。设置为 `true` 时，如果谓词或运行时过滤器在 Segment 级 ANN 检索之后执行，StarRocks 会直接改走精确计算；如果带预过滤条件的 ANN 检索返回行数小于 `min(k, 匹配候选数)`，StarRocks 会对匹配候选项进行精确重算。设置为 `false` 时，即使部分谓词或运行时过滤器只能在 ANN 候选生成后执行，StarRocks 仍保留 ANN 物理执行路径，并且不会触发基于结果数量的精确重算，因此最终结果可能少于 `k` 行。基于结果数量的回退仅作用于 top-k 检索，不作用于范围检索，因为范围检索返回较少结果可能表示没有更多候选项满足指定半径。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### vector_index_build_flush_threshold_rows
 
@@ -1150,7 +1141,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：行
 - 是否动态：是
 - 描述：每个向量索引构建器的暂存 Buffer 在将数据加入内存索引前最多保留的行数。该配置可以限制构建 HNSW Flat 索引时的暂存 Buffer 内存，但不限制训练后索引本身的大小。设置为 `0` 可禁用中间 Flush，并缓存整个 Segment。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### vector_chunk_size
 
@@ -1314,7 +1305,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：拒绝记录同步守护线程的特性开关。启用后，BE 常驻的 `RejectedRecordSyncDaemon` 会扫描 `RejectedRecordWriter` 产生的分片级 JSON Lines 文件，并通过 merge-commit Stream Load 批量回写到 `_statistics_.rejected_records` 系统表。在分阶段上线期间默认关闭：升级到含该守护线程的版本后，只有在运维显式开启后集群才会开始向新系统表写入数据。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### rejected_record_sync_interval_sec
 
@@ -1323,7 +1314,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：秒
 - 是否动态：是
 - 描述：`RejectedRecordSyncDaemon` 的扫描周期。未找到新文件的 tick 为 no-op。减小该值可降低拒绝行在 `_statistics_.rejected_records` 中可查询的延迟，增大该值可减轻文件系统压力。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### rejected_record_sync_max_batch_rows
 
@@ -1332,7 +1323,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：行
 - 是否动态：是
 - 描述：单次 merge-commit Stream Load 批次的行数上限。在守护线程拼装文件内容的过程中按行强制执行，因此一个超大单文件也会被拆分；超出上限的回写量会在连续 tick 间拆分。该上限用于限制 Stream Load 事务规模，避免一次过大的 flush 反压影响无关的 load。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### rejected_record_sync_max_batch_bytes
 
@@ -1341,7 +1332,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：字节
 - 是否动态：是
 - 描述：守护线程每次 POST 拼装的 Stream Load payload 字节上限。与 `rejected_record_sync_max_batch_rows` 同时生效，确保即使列很宽或 `error_message` 很长的 load 也不会在内存里组装出 GB 级 payload。当上限在文件中途被触发时，守护线程会提交当前批次并开启新的 payload；该文件保留到其全部行都已发送为止。建议不超过 FE 的 `streaming_load_max_mb`，以避免 FE 侧拒收。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### rejected_record_sync_max_backoff_sec
 
@@ -1350,7 +1341,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：秒
 - 是否动态：是
 - 描述：当 `post_to_stream_load` 持续失败时 tick 间隔的上限。守护线程每次失败后将休眠时间翻倍（`rejected_record_sync_interval_sec << 连续失败次数`），直到达到该上限；一次成功后立即回到基础间隔。避免长时间 FE 宕机时每 `rejected_record_sync_interval_sec` 秒都产生一条 WARN 日志 + 一次 `_sync_failures` 计数。`Uninitialized` 状态（"master FE 尚未就绪"）不计入失败连续数。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### rejected_record_local_retention_hours
 
@@ -1359,7 +1350,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：小时
 - 是否动态：是
 - 描述：本地 JSON Lines 文件被守护线程回收前的最长保留时间。作为兜底上限：同步失败通常每个 tick 都会重试，但在 FE 不可达、系统表被删除、鉴权异常等配置异常场景下，该配置可防止文件无限堆积占满存储路径。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### rejected_record_sync_post_timeout_sec
 
@@ -1368,7 +1359,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：秒
 - 是否动态：是
 - 描述：守护线程向 FE 发起 Stream Load PUT 请求时的单次超时时间。merge-commit 批次可能因为多个 BE 并发请求被合并到同一事务而在 FE 提交队列短暂等待，因此该值故意设置得比默认查询超时更宽松。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### load_process_max_memory_limit_bytes
 

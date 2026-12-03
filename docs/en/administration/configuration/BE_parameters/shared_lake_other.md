@@ -139,7 +139,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The tracked memory budget for synchronous allocations made while processing one `/api/cloudnative/dump_tablet_metadata` request on a CN. It uses the standard MemTracker accounting granularity rather than enforcing a byte-exact ceiling. It covers metadata inspection, sensitive-field redaction, and JSON serialization, but not the metadata already stored in the CN metadata cache or the asynchronous HTTP output buffer. Each request uses the value captured when it is admitted. If this value is less than or equal to `0`, new requests fail closed.
-- Introduced in: v4.2
+- Introduced in: v4.1.7
 
 ### lake_dump_tablet_metadata_per_request_json_size_limit_bytes
 
@@ -148,7 +148,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The maximum size of the complete JSON response for one `/api/cloudnative/dump_tablet_metadata` request. The size is checked before the response is handed to the HTTP output buffer. Each request uses the value captured when it is admitted. If this value is less than or equal to `0`, new requests fail closed.
-- Introduced in: v4.2
+- Introduced in: v4.1.7
 
 ### lake_dump_tablet_metadata_max_concurrency
 
@@ -157,7 +157,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Requests
 - Is mutable: Yes
 - Description: The maximum number of `/api/cloudnative/dump_tablet_metadata` requests admitted concurrently on one CN. A request continues to occupy one slot until its HTTP request is released. Increasing the value applies immediately to new requests. Decreasing it does not cancel admitted requests, and new requests are rejected until the active count is below the new limit. If this value is less than or equal to `0`, new requests fail closed.
-- Introduced in: v4.2
+- Introduced in: v4.1.7
 
 ### lake_enable_del_file_crc_check
 
@@ -166,7 +166,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to verify a Primary Key delete file (`.del`) of a shared-data cluster against the CRC32C recorded in its metadata when the file is read back during transaction publish or Primary Key index rebuild. When a mismatch is detected, the operation fails with a corruption error instead of erasing the wrong primary keys. Delete files written before the checksum existed carry none and are always accepted, so this item has no effect on data written by an earlier version. Writing the checksum is not controlled by this item; this item only controls verification.
-- Introduced in: v4.2
+- Introduced in: v4.1.5
 
 ### lake_enable_pk_preserve_txn_delete_order
 
@@ -184,7 +184,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to write tablet metadata and transaction log files of a shared-data cluster with an Adler-32 checksum, so that corruption of these files can be detected when they are read. Regardless of this item, readers always detect and verify the checksum automatically when it is present; this item only controls the write format. Set it to `false` only while the cluster may still be downgraded to a version that predates the checksummed format. During a rolling upgrade or a downgrade, an earlier BE or CN uses the legacy reader and cannot parse files written in the new format.
-- Introduced in: v4.2
+- Introduced in: v4.1.3
 
 ### lake_replication_enable_light_schema_change
 
@@ -246,7 +246,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether automatic compaction of a shared-data Primary Key tablet can select Base Compaction when its delete ratio or delete-row count reaches a threshold. This switch only controls automatic Base Compaction triggered by deletes and does not affect ordinary Cumulative Compaction. It is disabled by default because large tablets under continuous updates or deletes can frequently reach the absolute delete-row threshold and repeatedly rewrite data. Manual `ALTER TABLE ... COMPACT` requests bypass this switch and both delete thresholds; tablets without deleted rows fall back to ordinary compaction selection. Neither automatic nor manual requests guarantee a full-tablet merge in one execution. See [Base Compaction for Primary Key tables](../../management/compaction.md#primary-key-base-compaction).
-- Introduced in: v4.1.7, v26.2.1
+- Introduced in: v4.1.7
 
 ### lake_pk_compaction_base_delete_ratio_threshold
 
@@ -432,7 +432,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: Seconds
 - Is mutable: Yes
 - Description: How long a BE or CN in a shared-data cluster keeps the storage location of a tablet it does not own, so that touching the tablet again within this time does not request the location from StarMgr. A node keeps two kinds of locations. The first kind is what it requested from StarMgr, counted in `starrocks_be_staros_shard_info_fallback_total`, when it read or wrote the files of a tablet assigned to another node, for example when several nodes write the same tablet in one load, or when a vacuum reads the metadata of every tablet in a partition; lookups answered by them are counted in `staros_shard_info_fallback_cache_hits_total`. The second kind is what the nodes that own the tablets hand over to the node that coordinates a load into a table with `file_bundling` enabled, together with their transaction logs, so that the coordinating node writes the combined transaction log of each partition without requesting the location; lookups answered by them are counted in `lake_tablet_location_handoff_hits_total`. The node that owns a tablet receives storage volume updates pushed by StarMgr, while a kept location picks them up only after it expires, so this item also bounds how long such a node can keep using outdated storage volume settings, such as rotated credentials. The kept locations include the credentials of the storage volume. `0` disables both kinds: nothing is handed over or kept, and every such lookup requests the location from StarMgr.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### lake_tablet_metadata_cache_limit_percent
 
@@ -493,7 +493,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The largest gap between two required Parquet ranges that the Paimon native reader still merges into one read. A larger value trades read amplification for fewer requests. The default matches `io_coalesce_read_max_distance_size` used by the StarRocks native Parquet reader; paimon-cpp's own default is far smaller and produces many small requests on object storage.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### primary_key_index_memory_high_percent
 
@@ -682,7 +682,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether every part of a multipart upload to S3 or an S3-compatible object store, except the last one, has exactly the same size. Some S3-compatible object stores, such as Cloudflare R2, reject a multipart upload whose non-trailing parts differ in length with the error `InvalidPart: All non-trailing parts must have the same length`. Enable this item when you use such a store. When it is enabled, every part except the last one is exactly the configured part size: `starlet_fslib_s3_min_upload_part_size` for starlet uploads in a shared-data cluster, and `experimental_s3_min_upload_part_size` for other buffered S3 uploads from BE. The default `false` keeps the existing behavior, which uploads the whole buffer as one part whenever it reaches the part size, so part sizes vary. Files written by the Parquet, ORC, and CSV file writers, for example by `INSERT INTO FILES` or by Hive and Iceberg sinks, are uploaded part by part as they are produced and are not affected by this item. A change takes effect on uploads started afterwards. S3 allows at most 10,000 parts per upload, so an object uploaded in equal parts cannot exceed 10,000 times the part size, about 48.8 GiB with the default 5 MiB starlet part size. Raise the part size to write larger objects.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### starlet_filesystem_instance_cache_capacity
 
@@ -999,7 +999,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to allow the system to clear the corrupted data cache of external table files (for example, Hive and Iceberg tables). When a scan fails to decode a file whose content was read from the data cache, the system drops the cached blocks it read, so that the next read of the file recovers from the remote storage. For Parquet files, if no row has been returned yet, the system first reads the file again bypassing the data cache, and drops the cached blocks only if this read succeeds. This item does not affect the internal tables of shared-data clusters, which are controlled by `lake_clear_corrupted_cache_data`.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### jdbc_connection_idle_timeout_ms
 
