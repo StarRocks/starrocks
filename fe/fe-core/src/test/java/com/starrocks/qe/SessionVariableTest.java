@@ -335,7 +335,6 @@ public class SessionVariableTest {
     }
 
     @Test
-<<<<<<< HEAD
     public void testGroupedRangeModeIsSessionOnlyAndIndependentOfParallel() throws Exception {
         SessionVariable variables = new SessionVariable();
         Assertions.assertFalse(variables.isRangeScanExecutionOverride());
@@ -363,7 +362,9 @@ public class SessionVariableTest {
 
         variables.setEnableSpill(false);
         Assertions.assertTrue(variables.isEnableRuntimeAdaptiveDop());
-=======
+    }
+
+    @Test
     public void testUnionChildSubfieldPushdownState() throws Exception {
         SessionVariable variables = new SessionVariable();
         Assertions.assertTrue(variables.isEnableUnionChildSubfieldPushdown());
@@ -376,6 +377,6 @@ public class SessionVariableTest {
         restored.replayFromJson(variables.getJsonString());
         Assertions.assertFalse(restored.isEnableUnionChildSubfieldPushdown());
         Assertions.assertFalse(variables.clone().isEnableUnionChildSubfieldPushdown());
->>>>>>> 0b7d7c8e348... [BugFix][RB-855] Restore subfield pushdown inside UNION branches (#67329)
     }
+
 }
