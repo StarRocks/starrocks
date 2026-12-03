@@ -21,14 +21,21 @@ import com.starrocks.catalog.FunctionSet;
 import com.starrocks.common.Config;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CaseWhenOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+<<<<<<< HEAD
+=======
+import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.MatchExprOperator;
+>>>>>>> 44021e58cc3... [Enhancement][RB-1653] Prune underscore LIKE prefixes through consolidation (#69814)
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.tree.exprreuse.ScalarOperatorsReuse;
+import com.starrocks.type.BooleanType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import org.apache.logging.log4j.LogManager;
@@ -77,6 +84,48 @@ public class ScalarOperatorsReuseTest {
     }
 
     @Test
+<<<<<<< HEAD
+=======
+    public void testReusedLikeProjectionKeepsMutableChildren() {
+        ColumnRefOperator input = columnRefFactory.create("s", StringType.STRING, true);
+        CallOperator lower = new CallOperator("lower", StringType.STRING, List.of(input));
+        LikePredicateOperator like = new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE,
+                lower, ConstantOperator.createVarchar("abc_%"));
+        ColumnRefOperator lowered = columnRefFactory.create("lowered", StringType.STRING, true);
+        ColumnRefOperator matches = columnRefFactory.create("matches", BooleanType.BOOLEAN, true);
+        Projection result = ScalarOperatorsReuse.rewriteProjectionOrLambdaExpr(
+                new Projection(Map.of(lowered, lower, matches, like)), columnRefFactory, false);
+        assertFalse(result.getCommonSubOperatorMap().isEmpty());
+        LikePredicateOperator rewritten = (LikePredicateOperator) result.getColumnRefMap().get(matches);
+        rewritten.setChild(0, rewritten.getChild(0).clone());
+        assertTrue(rewritten.getChild(0).isColumnRef());
+    }
+
+    @Test
+    public void testMatchOperatorsReuseOnlyIdenticalOperatorKinds() {
+        ColumnRefOperator column = columnRefFactory.create("content", StringType.STRING, true);
+        ConstantOperator query = ConstantOperator.createVarchar("foo bar");
+        MatchExprOperator match1 = new MatchExprOperator(MatchExpr.MatchOperator.MATCH, column, query);
+        MatchExprOperator match2 = new MatchExprOperator(MatchExpr.MatchOperator.MATCH, column, query);
+        MatchExprOperator any1 = new MatchExprOperator(MatchExpr.MatchOperator.MATCH_ANY, column, query);
+        MatchExprOperator any2 = new MatchExprOperator(MatchExpr.MatchOperator.MATCH_ANY, column, query);
+        MatchExprOperator all1 = new MatchExprOperator(MatchExpr.MatchOperator.MATCH_ALL, column, query);
+        MatchExprOperator all2 = new MatchExprOperator(MatchExpr.MatchOperator.MATCH_ALL, column, query);
+
+        Map<Integer, Map<ScalarOperator, ColumnRefOperator>> common =
+                ScalarOperatorsReuse.collectCommonSubScalarOperators(
+                        null, ImmutableList.of(match1, match2, any1, any2, all1, all2), columnRefFactory);
+        Set<MatchExpr.MatchOperator> commonOperators = common.values().stream()
+                .flatMap(level -> level.keySet().stream())
+                .filter(MatchExprOperator.class::isInstance)
+                .map(operator -> ((MatchExprOperator) operator).getMatchOperator())
+                .collect(Collectors.toSet());
+
+        assertEquals(Set.of(MatchExpr.MatchOperator.values()), commonOperators);
+    }
+
+    @Test
+>>>>>>> 44021e58cc3... [Enhancement][RB-1653] Prune underscore LIKE prefixes through consolidation (#69814)
     public void testThreeAdd() {
         ColumnRefOperator column1 = columnRefFactory.create("t1", IntegerType.INT, true);
         ColumnRefOperator column2 = columnRefFactory.create("t2", IntegerType.INT, true);

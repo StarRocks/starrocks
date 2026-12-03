@@ -407,12 +407,30 @@ public class ScalarOperatorToIcebergExpr {
                 return null;
             }
 
-            if (operator.getLikeType() == LikePredicateOperator.LikeType.LIKE && getResultType(columnName, context) != null) {
+            if (!operator.getSourceLikePatterns().isEmpty()) {
+                if (!canPruneLikePrefix(operator, columnName, context)) {
+                    return null;
+                }
+                Expression result = null;
+                for (String pattern : operator.getSourceLikePatterns()) {
+                    int prefixLength = fixedLikePrefixLength(pattern);
+                    if (prefixLength <= 0) {
+                        return null;
+                    }
+                    Expression branch = startsWith(columnName, pattern.substring(0, prefixLength));
+                    result = result == null ? branch : Expressions.or(result, branch);
+                }
+                return result;
+            }
+
+            if (!operator.hasExplicitEscape() && operator.getLikeType() == LikePredicateOperator.LikeType.LIKE
+                    && getResultType(columnName, context) != null) {
                 if (operator.getChild(1).getType().isStringType()) {
                     String literal = (String) getLiteralValue(operator.getChild(1), getResultType(columnName, context));
                     if (literal == null) {
                         return null;
                     }
+<<<<<<< HEAD
                     // startsWith compares the prefix against the file bounds as a plain string, so a pattern
                     // still holding SQL wildcards prunes data files that do hold matching rows: '_' matches
                     // any single character, and '\' escapes the character behind it, including a trailing
@@ -420,10 +438,45 @@ public class ScalarOperatorToIcebergExpr {
                     if (literal.indexOf("%") == literal.length() - 1
                             && literal.indexOf('_') < 0 && literal.indexOf('\\') < 0) {
                         return startsWith(columnName, literal.substring(0, literal.length() - 1));
+=======
+                    // Backslash can escape either wildcard: do not interpret such patterns here.
+                    int firstPercent = literal.indexOf('%');
+                    int firstUnderscore = literal.indexOf('_');
+                    if ((firstPercent < 0 && firstUnderscore < 0) || literal.indexOf('\\') >= 0) {
+                        return null;
+                    }
+                    if (firstUnderscore < 0 && firstPercent == literal.length() - 1) {
+                        // A single trailing '%' is exactly startsWith, including the existing '%' case.
+                        return startsWith(columnName, literal.substring(0, firstPercent));
+                    }
+                    int firstWildcard = firstPercent < 0 ? firstUnderscore
+                            : firstUnderscore < 0 ? firstPercent : Math.min(firstPercent, firstUnderscore);
+                    // A complex LIKE only implies startsWith: retain the complete row predicate and use
+                    // this superset for inclusive pruning, never under NOT or for strict conversion.
+                    if (firstWildcard > 0 && canPruneLikePrefix(operator, columnName, context)) {
+                        return startsWith(columnName, literal.substring(0, firstWildcard));
+>>>>>>> 44021e58cc3... [Enhancement][RB-1653] Prune underscore LIKE prefixes through consolidation (#69814)
                     }
                 }
             }
             return null;
+        }
+
+        private static boolean canPruneLikePrefix(LikePredicateOperator operator, String columnName,
+                                                  IcebergContext context) {
+            return usePreimage(context) && operator.getChild(0) instanceof ColumnRefOperator
+                    && operator.getChild(0).getType().isVarchar()
+                    && getResultType(columnName, context) != null
+                    && getResultType(columnName, context).typeId() == Type.TypeID.STRING;
+        }
+
+        private static int fixedLikePrefixLength(String pattern) {
+            if (pattern.indexOf('\\') >= 0) {
+                return -1;
+            }
+            int percent = pattern.indexOf('%');
+            int underscore = pattern.indexOf('_');
+            return percent < 0 ? underscore : underscore < 0 ? percent : Math.min(percent, underscore);
         }
 
         @Override
