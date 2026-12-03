@@ -1238,7 +1238,10 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
                     false));
         }
 
-        return new ArithmeticExpr(operator, left, right);
+        ArithmeticExpr arithmetic = new ArithmeticExpr(operator, left, right);
+        // Trino divides integers with truncation; the analyzer picks INT_DIVIDE once the operand types are known
+        arithmetic.setIntegerOperandsTruncate(operator == ArithmeticExpr.Operator.DIVIDE);
+        return arithmetic;
     }
 
     @Override

@@ -8225,7 +8225,17 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                     false, pos);
         }
 
-        return new ArithmeticExpr(operator, left, right, pos);
+        return newBinaryArithmetic(operator, left, right, pos);
+    }
+
+    // Builds a number arithmetic in either syntax, `a / b` or divide(a, b), so that a division follows the parse's
+    // division mode. Interval arithmetic is built directly: dividing an interval is not integer division in Trino.
+    private ArithmeticExpr newBinaryArithmetic(ArithmeticExpr.Operator operator, Expr left, Expr right,
+                                               NodePosition pos) {
+        ArithmeticExpr arithmetic = new ArithmeticExpr(operator, left, right, pos);
+        arithmetic.setIntegerOperandsTruncate(operator == ArithmeticExpr.Operator.DIVIDE &&
+                SqlModeHelper.check(sqlMode, SqlModeHelper.MODE_TRINO_INTEGER_DIVISION));
+        return arithmetic;
     }
 
     private static ArithmeticExpr.Operator getArithmeticBinaryOperator(Token operator) {
@@ -8437,7 +8447,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
             Expr e1 = (Expr) visit(context.expression(0));
             Expr e2 = (Expr) visit(context.expression(1));
-            return new ArithmeticExpr(ArithmeticExpr.getArithmeticOperator(functionName), e1, e2, pos);
+            return newBinaryArithmetic(ArithmeticExpr.getArithmeticOperator(functionName), e1, e2, pos);
         }
 
         // add default delimiters and rewrite str_to_map(str, del1, del2) to str_to_map(split(str, del1),del2)

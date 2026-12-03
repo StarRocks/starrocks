@@ -14,7 +14,9 @@
 
 package com.starrocks.connector.parser.trino;
 
+import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.common.UnsupportedException;
 import com.starrocks.sql.parser.SqlParser;
@@ -104,6 +106,31 @@ public class TrinoQueryTest extends TrinoTestBase {
                 "<slot 12> : CAST(4: td AS DOUBLE) / 2.0");
         assertPlanContains("select td / decimal '2.0' from tall", "<slot 12> : CAST(4: td AS DECIMAL", " / 2");
         assertPlanContains("select sum(v1) over (order by v2 / 2) from t0", "2: v2 DIV 2");
+
+        try {
+            connectContext.getSessionVariable().setSqlDialect("starrocks");
+            starRocksAssert.withTable("CREATE TABLE t_largeint (k BIGINT, l LARGEINT) DUPLICATE KEY(k) " +
+                    "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+        }
+        assertPlanContains("select l / 2 from t_largeint", "2: l DIV 2");
+
+        // USE is not Trino syntax, so the batch falls back to the StarRocks parser; its query keeps Trino division
+        // wherever `/` appears, so GROUP BY still matches the select list
+        List<StatementBase> statements = SqlParser.parse("use test; select 7 / 2", connectContext.getSessionVariable());
+        assertPlanContains(statements.get(1), "<slot 2> : 3");
+        statements = SqlParser.parse("use test; select divide(7, 2)", connectContext.getSessionVariable());
+        assertPlanContains(statements.get(1), "<slot 2> : 3");
+        statements = SqlParser.parse("use test; select v1 / 2, count(*) from t0 group by v1 / 2",
+                connectContext.getSessionVariable());
+        assertPlanContains(statements.get(1), "1: v1 DIV 2");
+        statements = SqlParser.parse("use test; select sum(v1) over (order by v2 / 2) from t0",
+                connectContext.getSessionVariable());
+        assertPlanContains(statements.get(1), "2: v2 DIV 2");
+        // A quoted PREPARE body is parsed separately and still divides the Trino way
+        statements = SqlParser.parse("use test; prepare p from 'select 7 / 2'", connectContext.getSessionVariable());
+        assertPlanContains(((PrepareStmt) statements.get(1)).getInnerStmt(), "<slot 2> : 3");
 
         try {
             connectContext.getSessionVariable().setSqlDialect("starrocks");

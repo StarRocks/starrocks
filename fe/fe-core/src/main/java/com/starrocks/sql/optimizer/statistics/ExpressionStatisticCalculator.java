@@ -983,17 +983,29 @@ public class ExpressionStatisticCalculator {
                                     left.getMinValue() * right.getMaxValue()),
                             left.getMaxValue() * right.getMinValue()), left.getMaxValue() * right.getMaxValue());
                     break;
+                case FunctionSet.INT_DIVIDE:
                 case FunctionSet.DIVIDE:
-                    minValue = Math.min(Math.min(
+                    if (callOperator.getFnName().equalsIgnoreCase(FunctionSet.INT_DIVIDE) &&
+                            !(callOperator.getChild(0).getType().isFixedPointType() &&
+                                    callOperator.getChild(1).getType().isFixedPointType())) {
+                        // Native decimal DIV also resolves to int_divide; it keeps the unknown statistics it had
+                        return ColumnStatistic.unknown();
+                    }
+                    double quotientMin = Math.min(Math.min(
                                     Math.min(left.getMinValue() / divisorNotZero(right.getMinValue()),
                                             left.getMinValue() / divisorNotZero(right.getMaxValue())),
                                     left.getMaxValue() / divisorNotZero(right.getMinValue())),
                             left.getMaxValue() / divisorNotZero(right.getMaxValue()));
-                    maxValue = Math.max(Math.max(
+                    double quotientMax = Math.max(Math.max(
                                     Math.max(left.getMinValue() / divisorNotZero(right.getMinValue()),
                                             left.getMinValue() / divisorNotZero(right.getMaxValue())),
                                     left.getMaxValue() / divisorNotZero(right.getMinValue())),
                             left.getMaxValue() / divisorNotZero(right.getMaxValue()));
+                    // int_divide between integers (Trino's / and native DIV) truncates the quotient toward zero.
+                    // Truncation never reorders values, so its bounds are the divide bounds, truncated.
+                    boolean truncates = callOperator.getFnName().equalsIgnoreCase(FunctionSet.INT_DIVIDE);
+                    minValue = truncates ? truncateTowardZero(quotientMin) : quotientMin;
+                    maxValue = truncates ? truncateTowardZero(quotientMax) : quotientMax;
                     break;
                 case FunctionSet.MOD:
                 case FunctionSet.FMOD:
@@ -1457,6 +1469,10 @@ public class ExpressionStatisticCalculator {
 
         private double divisorNotZero(double value) {
             return value == 0 ? 1.0 : value;
+        }
+
+        private static double truncateTowardZero(double value) {
+            return value < 0 ? Math.ceil(value) : Math.floor(value);
         }
 
         private static String booleanToMcvValue(boolean bool) {

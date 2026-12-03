@@ -100,6 +100,11 @@ public class SqlModeHelper {
     // Users must add an explicit CAST to perform such conversions.
     public static final long MODE_FORBID_INVALID_IMPLICIT_CAST = 1L << 38;
 
+    // Internal, never set in a session and not in MODE_ALLOWED_MASK: the parser builds `/` with Trino integer division.
+    // SqlParser sets it while parsing a Trino session's statements that fell back to the StarRocks parser, so that
+    // every nested parse of such a statement (hint expressions, a quoted PREPARE body) divides the same way.
+    public static final long MODE_TRINO_INTEGER_DIVISION = 1L << 62;
+
     public static final long MODE_ALLOWED_MASK =
             (MODE_REAL_AS_FLOAT | MODE_PIPES_AS_CONCAT | MODE_ANSI_QUOTES |
                     MODE_IGNORE_SPACE | MODE_NOT_USED | MODE_ONLY_FULL_GROUP_BY |
