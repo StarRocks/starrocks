@@ -22,23 +22,11 @@
 #include <string>
 #include <vector>
 
-<<<<<<< HEAD
-=======
-#include "base/failpoint/fail_point.h"
-#include "base/testutil/assert.h"
-#include "base/utility/defer_op.h"
->>>>>>> bd855f8 ([BugFix] Make a flat JSON write fallback visible, and stop miscounting schema changes (#85337))
 #include "column/column_access_path.h"
 #include "column/json_column.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
-<<<<<<< HEAD
 #include "common/config.h"
-=======
-#include "common/config_compaction_fwd.h"
-#include "common/config_json_flat_fwd.h"
-#include "common/config_scan_io_fwd.h"
->>>>>>> bd855f8 ([BugFix] Make a flat JSON write fallback visible, and stop miscounting schema changes (#85337))
 #include "common/statusor.h"
 #include "fs/fs_memory.h"
 #include "gen_cpp/PlanNodes_types.h"
@@ -54,6 +42,7 @@
 #include "testutil/assert.h"
 #include "types/logical_type.h"
 #include "util/defer_op.h"
+#include "util/failpoint/fail_point.h"
 #include "util/json.h"
 #include "util/json_flattener.h"
 #include "util/starrocks_metrics.h"
@@ -503,62 +492,6 @@ TEST_F(FlatJsonColumnCompactTest, testFlatJsonCompactToJson) {
     EXPECT_EQ(R"({"a": 3, "b": 23})", read_col->debug_item(2));
     EXPECT_EQ(R"({"a": 4, "b": 24})", read_col->debug_item(3));
     EXPECT_EQ(R"({"a": 5, "b": 25})", read_col->debug_item(4));
-}
-
-TEST_F(FlatJsonColumnCompactTest, testUniformInputSchemasAreNotASchemaChange) {
-    // pre_col is null until the first flat input and check_is_same_schema() answers false for null, so
-    // the first input always looked like a change. That made flat_json_compaction_schema_change_total
-    // count "this compaction had a flat input" rather than "the inputs disagreed about the shape" --
-    // every compaction of a flat column reported at least one change, which is the opposite of a signal.
-    int64_t before = FlatJsonMetrics::instance()->flat_json_compaction_schema_change_total.value();
-
-    // clang-format off
-    MutableColumns jsons = to_mutable_columns({
-            flat_json(R"({"a": 1, "b": 21})", false),
-            flat_json(R"({"a": 2, "b": 22})", false),
-            flat_json(R"({"a": 3, "b": 23})", false),
-    });
-    // clang-format on
-
-    MutableColumnPtr read_col = jsons[0]->clone_empty();
-    ColumnWriterOptions writer_opts;
-    writer_opts.need_flat = true;
-    test_json(writer_opts, jsons, read_col);
-
-    EXPECT_EQ(before, FlatJsonMetrics::instance()->flat_json_compaction_schema_change_total.value());
-    // Without this the test passes when nothing was flattened at all and the branch never ran.
-    EXPECT_TRUE(_meta->json_meta().is_flat());
-    EXPECT_EQ(3, read_col->size());
-}
-
-TEST_F(FlatJsonColumnCompactTest, testDifferingInputSchemaIsStillCounted) {
-    // The other half of the same fix: a genuine disagreement between input segments must still count,
-    // once per differing input, so the counter keeps answering "how much form drift is there".
-    int64_t before = FlatJsonMetrics::instance()->flat_json_compaction_schema_change_total.value();
-
-    // Both shapes have to clear the deriver's sparsity gate or nothing is extracted at all and the
-    // compaction takes the plain-merge path, where this code never runs -- three rows with one odd one
-    // out produced exactly that, a test that asserted nothing.
-    // clang-format off
-    MutableColumns jsons = to_mutable_columns({
-            flat_json(R"({"a": 1, "b": 21})", false),
-            flat_json(R"({"a": 2, "b": 22})", false),
-            flat_json(R"({"a": 3, "b": 23})", false),
-            flat_json(R"({"a": 4, "c": 24})", false),
-            flat_json(R"({"a": 5, "c": 25})", false),
-            flat_json(R"({"a": 6, "c": 26})", false),
-    });
-    // clang-format on
-
-    MutableColumnPtr read_col = jsons[0]->clone_empty();
-    ColumnWriterOptions writer_opts;
-    writer_opts.need_flat = true;
-    test_json(writer_opts, jsons, read_col);
-
-    // One change, at the fourth input: the first three agree, and the first is not a change.
-    EXPECT_EQ(before + 1, FlatJsonMetrics::instance()->flat_json_compaction_schema_change_total.value());
-    EXPECT_TRUE(_meta->json_meta().is_flat());
-    EXPECT_EQ(6, read_col->size());
 }
 
 TEST_F(FlatJsonColumnCompactTest, testFlatJsonCompactToJsonWithConfig) {
@@ -2970,14 +2903,14 @@ TEST_F(FlatJsonColumnCompactTest, testCompactFallsBackWhenSubfieldExceedsStringL
 
     std::string oversized(200, 'x');
     // clang-format off
-    MutableColumns jsons = to_mutable_columns({
+    Columns jsons = {
             normal_json(R"({"a": 1, "s": "s1"})", false),
             normal_json(R"({"a": 2, "s": "s2"})", false),
             normal_json(fmt::format(R"({{"a": 3, "s": "{}"}})", oversized), false),
-    });
+    };
     // clang-format on
 
-    MutableColumnPtr read_col = jsons[0]->clone_empty();
+    ColumnPtr read_col = jsons[0]->clone_empty();
     ColumnWriterOptions writer_opts;
     writer_opts.need_flat = true;
     test_json(writer_opts, jsons, read_col);
@@ -3005,14 +2938,14 @@ TEST_F(FlatJsonColumnCompactTest, testCompactFallsBackWhenFlatSubfieldExceedsStr
 
     std::string oversized(200, 'y');
     // clang-format off
-    MutableColumns jsons = to_mutable_columns({
+    Columns jsons = {
             flat_json(R"({"a": 1, "s": "s1"})", false),
             flat_json(R"({"a": 2, "s": "s2"})", false),
             flat_json(fmt::format(R"({{"a": 3, "s": "{}"}})", oversized), false),
-    });
+    };
     // clang-format on
 
-    MutableColumnPtr read_col = jsons[0]->clone_empty();
+    ColumnPtr read_col = jsons[0]->clone_empty();
     ColumnWriterOptions writer_opts;
     writer_opts.need_flat = true;
     test_json(writer_opts, jsons, read_col);
@@ -3036,14 +2969,14 @@ TEST_F(FlatJsonColumnCompactTest, testCompactFallsBackWhenFirstColumnExceedsStri
 
     std::string oversized(200, 'z');
     // clang-format off
-    MutableColumns jsons = to_mutable_columns({
+    Columns jsons = {
             normal_json(fmt::format(R"({{"a": 1, "s": "{}"}})", oversized), false),
             normal_json(R"({"a": 2, "s": "s2"})", false),
             normal_json(R"({"a": 3, "s": "s3"})", false),
-    });
+    };
     // clang-format on
 
-    MutableColumnPtr read_col = jsons[0]->clone_empty();
+    ColumnPtr read_col = jsons[0]->clone_empty();
     ColumnWriterOptions writer_opts;
     writer_opts.need_flat = true;
     test_json(writer_opts, jsons, read_col);
@@ -3070,16 +3003,16 @@ TEST_F(FlatJsonColumnCompactTest, testNullableCompactFallsBackWhenSubfieldExceed
     // column once nulls exceed config::json_flat_null_factor (0.3), which would abandon flattening
     // before it ever reached the length check and leave this test asserting nothing.
     // clang-format off
-    MutableColumns jsons = to_mutable_columns({
+    Columns jsons = {
             normal_json(R"({"a": 1, "s": "s1"})", true),
             normal_json(R"(NULL)", true),
             normal_json(R"({"a": 3, "s": "s3"})", true),
             normal_json(R"({"a": 4, "s": "s4"})", true),
             normal_json(fmt::format(R"({{"a": 5, "s": "{}"}})", oversized), true),
-    });
+    };
     // clang-format on
 
-    MutableColumnPtr read_col = jsons[0]->clone_empty();
+    ColumnPtr read_col = jsons[0]->clone_empty();
     ColumnWriterOptions writer_opts;
     writer_opts.need_flat = true;
     test_json(writer_opts, jsons, read_col);
@@ -3105,15 +3038,15 @@ TEST_F(FlatJsonColumnCompactTest, testMixedFlatAndPlainCompactFallsBack) {
 
     std::string oversized(200, 'm');
     // clang-format off
-    MutableColumns jsons = to_mutable_columns({
+    Columns jsons = {
             flat_json(R"({"a": 1, "s": "s1"})", false),
             normal_json(R"({"a": 2, "s": "s2"})", false),
             flat_json(R"({"a": 3, "s": "s3"})", false),
             normal_json(fmt::format(R"({{"a": 4, "s": "{}"}})", oversized), false),
-    });
+    };
     // clang-format on
 
-    MutableColumnPtr read_col = jsons[1]->clone_empty();
+    ColumnPtr read_col = jsons[1]->clone_empty();
     ColumnWriterOptions writer_opts;
     writer_opts.need_flat = true;
     test_json(writer_opts, jsons, read_col);
@@ -3144,23 +3077,23 @@ TEST_F(FlatJsonColumnCompactTest, testCompactFallsBackOnAnyWriteFailure) {
     });
 
     // clang-format off
-    MutableColumns jsons = to_mutable_columns({
+    Columns jsons = {
             normal_json(R"({"a": 1, "b": 21})", false),
             normal_json(R"({"a": 2, "b": 22})", false),
             normal_json(R"({"a": 3, "b": 23})", false),
-    });
+    };
     // clang-format on
 
-    int64_t fallbacks_before = FlatJsonMetrics::instance()->flat_json_compaction_fallback_total.value();
+    int64_t fallbacks_before = StarRocksMetrics::instance()->flat_json_compaction_fallback_total.value();
 
-    MutableColumnPtr read_col = jsons[0]->clone_empty();
+    ColumnPtr read_col = jsons[0]->clone_empty();
     ColumnWriterOptions writer_opts;
     writer_opts.need_flat = true;
     test_json(writer_opts, jsons, read_col);
 
     // The fallback is otherwise invisible -- the compaction succeeds and the column just quietly
     // stops being flat -- so the counter is the only thing an operator can see.
-    EXPECT_EQ(fallbacks_before + 1, FlatJsonMetrics::instance()->flat_json_compaction_fallback_total.value());
+    EXPECT_EQ(fallbacks_before + 1, StarRocksMetrics::instance()->flat_json_compaction_fallback_total.value());
     EXPECT_FALSE(_meta->json_meta().is_flat());
     EXPECT_EQ(0, _meta->children_columns_size());
     auto* read_json = get_json_column(read_col);

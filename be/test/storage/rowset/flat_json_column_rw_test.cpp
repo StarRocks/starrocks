@@ -19,24 +19,12 @@
 #include <memory>
 #include <vector>
 
-<<<<<<< HEAD
-=======
-#include "base/testutil/assert.h"
-#include "base/testutil/parallel_test.h"
-#include "base/utility/defer_op.h"
-#include "column/chunk_factory.h"
->>>>>>> bd855f8 ([BugFix] Make a flat JSON write fallback visible, and stop miscounting schema changes (#85337))
 #include "column/column_access_path.h"
 #include "column/column_helper.h"
 #include "column/json_column.h"
 #include "column/nullable_column.h"
 #include "column/vectorized_fwd.h"
-<<<<<<< HEAD
 #include "common/config.h"
-=======
-#include "common/config_json_flat_fwd.h"
-#include "common/config_scan_io_fwd.h"
->>>>>>> bd855f8 ([BugFix] Make a flat JSON write fallback visible, and stop miscounting schema changes (#85337))
 #include "common/statusor.h"
 #include "fs/fs.h"
 #include "fs/fs_memory.h"
@@ -44,12 +32,8 @@
 #include "gutil/casts.h"
 #include "storage/aggregate_type.h"
 #include "storage/chunk_helper.h"
-<<<<<<< HEAD
 #include "storage/chunk_iterator.h"
 #include "storage/flat_json_config.h"
-=======
-#include "storage/flat_json_metrics.h"
->>>>>>> bd855f8 ([BugFix] Make a flat JSON write fallback visible, and stop miscounting schema changes (#85337))
 #include "storage/olap_common.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/column_reader.h"
@@ -63,8 +47,10 @@
 #include "testutil/assert.h"
 #include "testutil/parallel_test.h"
 #include "types/logical_type.h"
+#include "util/defer_op.h"
 #include "util/json.h"
 #include "util/json_flattener.h"
+#include "util/starrocks_metrics.h"
 
 namespace starrocks {
 
@@ -319,7 +305,7 @@ TEST_F(FlatJsonColumnRWTest, testWriteFallbackIsCountedAndLogged) {
     config::olap_string_max_length = 64;
     DeferOp reset_limit([&]() { config::olap_string_max_length = old_limit; });
 
-    MutableColumnPtr write_col = JsonColumn::create();
+    ColumnPtr write_col = JsonColumn::create();
     auto* json_col = down_cast<JsonColumn*>(write_col.get());
     std::string oversized(200, 'n');
     ASSIGN_OR_ABORT(auto jv1, JsonValue::parse(R"({"a": 1, "s": "s1"})"));
@@ -333,14 +319,14 @@ TEST_F(FlatJsonColumnRWTest, testWriteFallbackIsCountedAndLogged) {
     json_col->append(&jv4);
     json_col->append(&jv5);
 
-    int64_t before = FlatJsonMetrics::instance()->flat_json_write_fallback_total.value();
+    int64_t before = StarRocksMetrics::instance()->flat_json_write_fallback_total.value();
 
-    MutableColumnPtr read_col = JsonColumn::create();
+    ColumnPtr read_col = JsonColumn::create();
     ColumnWriterOptions writer_opts;
     writer_opts.need_flat = true;
     test_json(writer_opts, "/test_flat_json_write_fallback.data", write_col, read_col, nullptr);
 
-    EXPECT_EQ(before + 1, FlatJsonMetrics::instance()->flat_json_write_fallback_total.value());
+    EXPECT_EQ(before + 1, StarRocksMetrics::instance()->flat_json_write_fallback_total.value());
     EXPECT_FALSE(_meta->json_meta().is_flat());
     auto* read_json = down_cast<JsonColumn*>(read_col.get());
     EXPECT_EQ(5, read_json->size());
@@ -353,7 +339,7 @@ TEST_F(FlatJsonColumnRWTest, testNothingWorthFlatteningIsNotAFallback) {
     // json_flat_sparsity_factory -- and the deriver returns nothing. That reaches finish() through the
     // same failure branch as a real fallback, and counting or warning about it would fire on ordinary
     // tables of unstructured documents, which is exactly the noise that makes a warning worthless.
-    MutableColumnPtr write_col = JsonColumn::create();
+    ColumnPtr write_col = JsonColumn::create();
     auto* json_col = down_cast<JsonColumn*>(write_col.get());
     ASSIGN_OR_ABORT(auto jv1, JsonValue::parse(R"({"k1": 1})"));
     ASSIGN_OR_ABORT(auto jv2, JsonValue::parse(R"({"k2": 2})"));
@@ -366,14 +352,14 @@ TEST_F(FlatJsonColumnRWTest, testNothingWorthFlatteningIsNotAFallback) {
     json_col->append(&jv4);
     json_col->append(&jv5);
 
-    int64_t before = FlatJsonMetrics::instance()->flat_json_write_fallback_total.value();
+    int64_t before = StarRocksMetrics::instance()->flat_json_write_fallback_total.value();
 
-    MutableColumnPtr read_col = JsonColumn::create();
+    ColumnPtr read_col = JsonColumn::create();
     ColumnWriterOptions writer_opts;
     writer_opts.need_flat = true;
     test_json(writer_opts, "/test_flat_json_no_paths.data", write_col, read_col, nullptr);
 
-    EXPECT_EQ(before, FlatJsonMetrics::instance()->flat_json_write_fallback_total.value());
+    EXPECT_EQ(before, StarRocksMetrics::instance()->flat_json_write_fallback_total.value());
     EXPECT_FALSE(_meta->json_meta().is_flat());
     auto* read_json = down_cast<JsonColumn*>(read_col.get());
     EXPECT_EQ(5, read_json->size());

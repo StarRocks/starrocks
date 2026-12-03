@@ -251,7 +251,7 @@ Status FlatJsonColumnCompactor::_compact_columns(Columns& json_datas) {
     // above has already gone through _merge_columns(), and retrying it after a failure there would
     // append every row a second time.
 
-    FlatJsonMetrics::instance()->flat_json_compaction_fallback_total.increment(1);
+    StarRocksMetrics::instance()->flat_json_compaction_fallback_total.increment(1);
 
     // json_datas holds one entry per append(), i.e. per chunk, not per row -- and the sources are
     // all still intact here precisely because the release was moved out of the flatten loop.
@@ -373,16 +373,6 @@ Status FlatJsonColumnCompactor::_flatten_columns(Columns& json_datas) {
             _flat_columns = flattener.mutable_result();
         } else {
             if (!check_is_same_schema(pre_col, json_col)) {
-<<<<<<< HEAD
-=======
-                // Only a difference from a schema we have already seen is a change. pre_col is null
-                // until the first flat input, and check_is_same_schema() answers false for null, so
-                // counting unconditionally here made every compaction of a flat column report at least
-                // one "schema change" -- the metric measured "had a flat input", not form drift.
-                if (pre_col != nullptr) {
-                    FlatJsonMetrics::instance()->flat_json_compaction_schema_change_total.increment(1);
-                }
->>>>>>> bd855f8 ([BugFix] Make a flat JSON write fallback visible, and stop miscounting schema changes (#85337))
                 transformer.init_compaction_task(json_col->flat_column_paths(), json_col->flat_column_types(),
                                                  json_col->has_remain());
                 pre_col = json_col;
