@@ -538,7 +538,12 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
     bool skip_early_sst_compact = false;
     const bool is_row_mode_partial_update =
             op_write.has_txn_meta() && op_write.rewrite_segments_meta_size() > 0 && op_write.rowset().num_rows() > 0;
-    const bool use_parallel_partial_update = is_row_mode_partial_update && local_segments > 1;
+    // A flexible partial update (flexible_row) publishes its segments one by one: a segment whose rows repeat
+    // a key of an earlier segment of this load must read that segment's merged row as the current value of
+    // the columns its own rows do not declare, which only exists once the earlier segment is in the index.
+    const bool flexible_partial_update = op_write.has_txn_meta() && op_write.txn_meta().flexible_partial_update();
+    const bool use_parallel_partial_update =
+            is_row_mode_partial_update && local_segments > 1 && !flexible_partial_update;
 
     // 2. Process segments in batches. In parallel mode, each batch runs Phase 1 (parallel
     // load+rewrite) then Phase 2 (sequential _do_update), releasing upserts per batch to
@@ -1993,9 +1998,8 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
             // stays at zero, and the delete vectors and schemas sharing the cache get flushed out
             // with it. Going through TabletManager::load_segment anyway would also be strictly more
             // expensive than the static open, because it hands the Segment a TabletManager and every
-            // column index load then calls update_cache_size(), which walks all of the segment's
-            // column readers and takes a cache lock. The static open leaves that pointer null and
-            // skips the whole accounting path.
+            // column index load then calls update_cache_size(), which takes a cache lock. The static
+            // open leaves that pointer null and skips the whole accounting path.
             //
             // Comparing the cache's own usage against its capacity does NOT work as a signal -- an LRU
             // evicts to stay under capacity, so it reports room even while it thrashes.

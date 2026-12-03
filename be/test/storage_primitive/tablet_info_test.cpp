@@ -97,6 +97,55 @@ TEST_F(OlapTablePartitionParamTest, to_protobuf) {
     }
 }
 
+TEST_F(OlapTablePartitionParamTest, thrift_column_conversion_status) {
+    TDescriptorTable desc_tbl;
+    auto t_schema = get_schema(&desc_tbl);
+
+    TColumnType type;
+    type.__set_type(TPrimitiveType::VARCHAR);
+    type.__set_len(20);
+    type.__set_index_len(12);
+    TColumn legacy;
+    legacy.__set_column_name("c3");
+    legacy.__set_col_unique_id(3);
+    legacy.__set_column_type(type);
+    legacy.__set_is_allow_null(true);
+    legacy.__set_aggregation_type(TAggregationType::NONE);
+
+    TOlapTableColumnParam column_param;
+    column_param.__set_columns({legacy});
+    t_schema.indexes.front().__set_column_param(column_param);
+
+    OlapTableSchemaParam schema;
+    auto status = schema.init(t_schema);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto* param = schema.indexes().front()->column_param;
+    ASSERT_NE(nullptr, param);
+    ASSERT_EQ(1, param->columns.size());
+    EXPECT_EQ(TYPE_VARCHAR, param->columns.front()->type());
+    EXPECT_EQ("c3", param->columns.front()->name());
+    EXPECT_EQ(3, param->columns.front()->unique_id());
+    EXPECT_EQ(12, param->columns.front()->index_length());
+    EXPECT_TRUE(param->columns.front()->is_nullable());
+
+    TTypeNode array;
+    array.__set_type(TTypeNodeType::ARRAY);
+    auto unsupported = gen_type_desc(TPrimitiveType::FILE);
+    unsupported.types.insert(unsupported.types.begin(), array);
+    TColumn invalid = legacy;
+    invalid.__set_column_name("c1");
+    invalid.__set_col_unique_id(1);
+    invalid.__set_type_desc(unsupported);
+    column_param.__set_columns({legacy, invalid});
+    t_schema.indexes.front().__set_column_param(column_param);
+
+    OlapTableSchemaParam rejected_schema;
+    status = rejected_schema.init(t_schema);
+    EXPECT_TRUE(status.is_not_supported()) << status;
+    EXPECT_EQ("Native FILE column persistence is not supported", status.message());
+    EXPECT_TRUE(rejected_schema.indexes().empty());
+}
+
 TEST_F(OlapTablePartitionParamTest, unknown_distributed_col) {
     TDescriptorTable t_desc_tbl;
     auto t_schema = get_schema(&t_desc_tbl);
