@@ -51,6 +51,7 @@ import org.xnio.XnioWorker;
 import org.xnio.channels.AcceptingChannel;
 
 import java.io.IOException;
+import java.io.PrintStream;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
@@ -119,12 +120,31 @@ public class MysqlServer {
         }
     }
 
+    @VisibleForTesting
+    static void writeFatalStderrFallback(Thread t, Throwable e, PrintStream err) {
+        if (err == null) {
+            return;
+        }
+        try {
+            err.print("Fatal uncaught error in MySQL NIO thread ");
+            err.print(t != null ? t.getName() : "unknown");
+            err.println(", terminating FE");
+            if (e != null) {
+                e.printStackTrace(err);
+            }
+            err.flush();
+        } catch (Throwable ignored) {
+            // Best-effort stderr diagnostic; never block fail-fast exit.
+        }
+    }
+
     private void handleFatalWorkerThreadError(Thread t, Throwable e) {
         try {
             LOG.fatal("Fatal uncaught error in MySQL NIO thread {}, terminating FE", t.getName(), e);
         } catch (Throwable ignored) {
             // Do not let secondary OOM during logging skip fail-fast handling.
         }
+        writeFatalStderrFallback(t, e, System.err);
         if (fatalExitTriggered.compareAndSet(false, true)) {
             try {
                 fatalExitHandler.accept(-1, e);

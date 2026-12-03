@@ -132,19 +132,25 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
                         acceptedContext.cleanup();
                         acceptedContext.getState().setError(e.getMessage());
                     } catch (Throwable e) {
-                        if (e instanceof Error) {
-                            LOG.error("connect processor exception because ", e);
-                        } else {
-                            // should be unexpected exception, so print warn log
-                            LOG.warn("connect processor exception because ", e);
+                        logAcceptFailureSafely(e);
+                        try {
+                            acceptedContext.cleanup();
+                        } catch (Throwable ignored) {
+                            // Best-effort cleanup on OOM/error path.
                         }
-                        acceptedContext.cleanup();
-                        acceptedContext.getState().setError(e.getMessage());
+                        try {
+                            acceptedContext.getState().setError(e.getMessage());
+                        } catch (Throwable ignored) {
+                            // Best-effort state update on OOM/error path.
+                        }
                     } finally {
-                        // Ignore the NegotiateState.READ_FIRST_AUTH_PKG_FAILED connections,
-                        // because this maybe caused by port probe.
-                        if (result != null && result.state() != NegotiateState.READ_FIRST_AUTH_PKG_FAILED) {
-                            LogUtil.logConnectionInfoToAuditLogAndQueryQueue(acceptedContext, result.authPacket());
+                        try {
+                            // Ignore the NegotiateState.READ_FIRST_AUTH_PKG_FAILED connections,
+                            // because this maybe caused by port probe.
+                            if (result != null && result.state() != NegotiateState.READ_FIRST_AUTH_PKG_FAILED) {
+                                LogUtil.logConnectionInfoToAuditLogAndQueryQueue(acceptedContext, result.authPacket());
+                            }
+                        } finally {
                             ConnectContext.remove();
                         }
                     }
@@ -153,13 +159,17 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
                 cleanupAfterAcceptFailure(acceptedConnection, acceptedContext, e);
             }
         } catch (IOException e) {
-            LOG.warn("Connection accept failed.", e);
+            try {
+                LOG.warn("Connection accept failed.", e);
+            } catch (OutOfMemoryError ignored) {
+                // Keep the XNIO I/O thread alive when logging itself runs out of heap.
+            }
         } catch (Throwable e) {
             cleanupAfterAcceptFailure(connection, context, e);
         }
     }
 
-    private void cleanupAfterAcceptFailure(StreamConnection connection, ConnectContext context, Throwable e) {
+    private static void logAcceptFailureSafely(Throwable e) {
         try {
             if (e instanceof Error) {
                 LOG.error("connect processor exception because ", e);
@@ -168,8 +178,12 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
                 LOG.warn("connect processor exception because ", e);
             }
         } catch (OutOfMemoryError ignored) {
-            // Keep the XNIO I/O thread alive when logging itself runs out of heap.
+            // Keep the thread alive when logging itself runs out of heap.
         }
+    }
+
+    private void cleanupAfterAcceptFailure(StreamConnection connection, ConnectContext context, Throwable e) {
+        logAcceptFailureSafely(e);
         try {
             if (context != null) {
                 context.cleanup();

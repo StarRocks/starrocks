@@ -125,4 +125,40 @@ public class AcceptListenerTest {
         verify(connection).close();
         Assertions.assertNull(ConnectContext.get());
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testAcceptIOExceptionDoesNotPropagateOrScheduleWorker() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        when(channel.accept()).thenThrow(new IOException("accept boom"));
+
+        Assertions.assertDoesNotThrow(() -> new AcceptListener(scheduler).handleEvent(channel));
+
+        verify(channel, never()).getWorker();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testWorkerTaskErrorIgnoresCleanupFailureAndRemovesThreadLocal() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        StreamConnection connection = mock(StreamConnection.class);
+        XnioWorker worker = mock(XnioWorker.class);
+        when(channel.accept()).thenReturn(connection);
+        when(connection.getPeerAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 9030));
+        when(scheduler.getNextConnectionId()).thenReturn(1);
+        when(channel.getWorker()).thenReturn(worker);
+        when(connection.getSinkChannel()).thenThrow(new OutOfMemoryError("sink oom"));
+        doThrow(new IOException("close boom")).when(connection).close();
+
+        new AcceptListener(scheduler).handleEvent(channel);
+
+        ArgumentCaptor<Runnable> taskCaptor = ArgumentCaptor.forClass(Runnable.class);
+        verify(worker).execute(taskCaptor.capture());
+
+        Assertions.assertDoesNotThrow(() -> taskCaptor.getValue().run());
+        verify(connection).close();
+        Assertions.assertNull(ConnectContext.get());
+    }
 }

@@ -39,7 +39,10 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.xnio.XnioIoThread;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -177,5 +180,20 @@ public class MysqlServerTest {
             server.stop();
             server.shutdownWorker();
         }
+    }
+
+    @Test
+    public void testWriteFatalStderrFallbackWritesDiagnosticsAndSwallowsErrors() {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        PrintStream ps = new PrintStream(out, true, StandardCharsets.UTF_8);
+        MysqlServer.writeFatalStderrFallback(
+                new Thread("starrocks-mysql-nio Accept"), new OutOfMemoryError("heap"), ps);
+
+        String text = out.toString(StandardCharsets.UTF_8);
+        Assertions.assertTrue(text.contains("starrocks-mysql-nio Accept"));
+        Assertions.assertTrue(text.contains("OutOfMemoryError"));
+        Assertions.assertTrue(text.contains("heap"));
+
+        Assertions.assertDoesNotThrow(() -> MysqlServer.writeFatalStderrFallback(null, null, null));
     }
 }
