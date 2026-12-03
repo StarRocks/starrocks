@@ -20,18 +20,27 @@
 #include <limits>
 
 #include "base/testutil/assert.h"
+#include "base/uid_util.h"
 #include "base/utility/defer_op.h"
-<<<<<<< HEAD
-=======
 #include "column/binary_column.h"
 #include "column/chunk_factory.h"
 #include "column/column_helper.h"
->>>>>>> 67a181c6d4f... [BugFix] Stop integer zone maps from hiding cast-generated NULLs (#62559)
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
+#include "fs/fs_memory.h"
+#include "gen_cpp/segment.pb.h"
+#include "storage/rowset/column_reader.h"
+#include "storage/rowset/column_writer.h"
 #include "storage/rowset/default_value_column_iterator.h"
+#include "storage/rowset/segment.h"
 #include "storage/rowset/series_column_iterator.h"
+#include "storage/tablet_schema_helper.h"
+#include "storage/types.h"
+#include "storage_primitive/column_predicate_factory.h"
+#include "testutil/schema_test_helper.h"
+#include "types/date_value.h"
 #include "types/json_value.h"
+#include "types/timestamp_value.h"
 
 namespace starrocks {
 
@@ -197,8 +206,6 @@ INSTANTIATE_TEST_SUITE_P(numeric_test, CastColumnIteratorWithNumericTypeTest,
                          testing::Values(TestParameter{false, false}, TestParameter{false, true},
                                          TestParameter{true, false}, TestParameter{true, true}));
 
-<<<<<<< HEAD
-=======
 // A zone map records the min and max the source column itself computed, but ColumnReader parses those
 // bytes back with the *predicate's* type. Behind a CastColumnIterator the two types differ by
 // construction, so these tests pin down which pairs may keep sharing a zone map and which have to hand
@@ -382,6 +389,53 @@ TEST_F(CastColumnIteratorZoneMapTest, zone_map_still_prunes_across_integer_widen
     EXPECT_LT(ranges.span_size(), kNumRows / 8);
 }
 
+// The other pruning that has to survive: a CHAR whose length changed, which reaches the reader as a
+// CHAR-to-VARCHAR cast. ColumnReader::_get_zone_map_parse_type() already keeps parsing those zone maps
+// as CHAR so the padding is stripped, and the byte-wise order is the same on both sides.
+TEST_F(CastColumnIteratorZoneMapTest, zone_map_still_prunes_across_char_to_varchar) {
+    write_column_with_zone_map(create_char_key(1, false, 4), *ascending_int_strings(true));
+
+    std::unique_ptr<ColumnPredicate> pred(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 0, "0009"));
+    auto ranges = zone_map_ranges(TypeDescriptor::from_logical_type(TYPE_CHAR, 4),
+                                  TypeDescriptor::from_logical_type(TYPE_VARCHAR, 128), pred.get());
+
+    EXPECT_TRUE(covers(ranges, 8));
+    EXPECT_LT(ranges.span_size(), kNumRows / 8);
+}
+
+// The third pruning that has to survive: a DATE widened to DATETIME. The zone map reads back as that
+// day's midnight, which is exactly where the cast puts every stored DATE.
+TEST_F(CastColumnIteratorZoneMapTest, zone_map_still_prunes_across_date_to_datetime) {
+    write_column_with_zone_map(TabletColumn(STORAGE_AGGREGATE_NONE, TYPE_DATE, false), *ascending_dates());
+
+    std::unique_ptr<ColumnPredicate> pred(
+            new_column_eq_predicate(get_type_info(TYPE_DATETIME), 0, "2000-01-10 00:00:00"));
+    auto ranges = zone_map_ranges(TypeDescriptor::from_logical_type(TYPE_DATE),
+                                  TypeDescriptor::from_logical_type(TYPE_DATETIME), pred.get());
+
+    // Row 8 holds 2000-01-10: the dates start at 2000-01-02.
+    EXPECT_TRUE(covers(ranges, 8));
+    EXPECT_LT(ranges.span_size(), kNumRows / 8);
+}
+
+// But not the other way round. Turning a DATETIME back into a DATE is a rewriting schema change
+// today, so this direction reads no zone map and has no pruning to win, and it stays shut because
+// the cost of being wrong is asymmetric: DateValue::from_string() answers a string it cannot read by
+// substituting 1400-01-01 rather than failing, and a min and a max collapsed there take the whole
+// column with them in silence. This pins the rule as one-directional -- made symmetric, it answers
+// this query with 16 rows out of 4096.
+TEST_F(CastColumnIteratorZoneMapTest, zone_map_is_not_shared_between_datetime_and_date) {
+    write_column_with_zone_map(TabletColumn(STORAGE_AGGREGATE_NONE, TYPE_DATETIME, false), *ascending_datetimes());
+
+    std::unique_ptr<ColumnPredicate> pred(new_column_eq_predicate(get_type_info(TYPE_DATE), 0, "2000-01-10"));
+    auto ranges = zone_map_ranges(TypeDescriptor::from_logical_type(TYPE_DATETIME),
+                                  TypeDescriptor::from_logical_type(TYPE_DATE), pred.get());
+
+    // Row 8 holds 2000-01-10 13:45:00, the day the predicate names.
+    EXPECT_TRUE(covers(ranges, 8));
+    EXPECT_EQ(kNumRows, ranges.span_size());
+}
+
 // Every signed integer pair: same-type reads and widening may prune a non-null page for IS NULL;
 // narrowing must keep it even when this particular page happens not to contain an overflowing value.
 TEST_F(CastColumnIteratorZoneMapTest, integer_zone_map_forwarding_requires_same_type_or_widening) {
@@ -454,52 +508,4 @@ TEST_F(CastColumnIteratorZoneMapTest, largeint_narrowing_keeps_pages_that_produc
     }
 }
 
-// The other pruning that has to survive: a CHAR whose length changed, which reaches the reader as a
-// CHAR-to-VARCHAR cast. ColumnReader::_get_zone_map_parse_type() already keeps parsing those zone maps
-// as CHAR so the padding is stripped, and the byte-wise order is the same on both sides.
-TEST_F(CastColumnIteratorZoneMapTest, zone_map_still_prunes_across_char_to_varchar) {
-    write_column_with_zone_map(create_char_key(1, false, 4), *ascending_int_strings(true));
-
-    std::unique_ptr<ColumnPredicate> pred(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 0, "0009"));
-    auto ranges = zone_map_ranges(TypeDescriptor::from_logical_type(TYPE_CHAR, 4),
-                                  TypeDescriptor::from_logical_type(TYPE_VARCHAR, 128), pred.get());
-
-    EXPECT_TRUE(covers(ranges, 8));
-    EXPECT_LT(ranges.span_size(), kNumRows / 8);
-}
-
-// The third pruning that has to survive: a DATE widened to DATETIME. The zone map reads back as that
-// day's midnight, which is exactly where the cast puts every stored DATE.
-TEST_F(CastColumnIteratorZoneMapTest, zone_map_still_prunes_across_date_to_datetime) {
-    write_column_with_zone_map(TabletColumn(STORAGE_AGGREGATE_NONE, TYPE_DATE, false), *ascending_dates());
-
-    std::unique_ptr<ColumnPredicate> pred(
-            new_column_eq_predicate(get_type_info(TYPE_DATETIME), 0, "2000-01-10 00:00:00"));
-    auto ranges = zone_map_ranges(TypeDescriptor::from_logical_type(TYPE_DATE),
-                                  TypeDescriptor::from_logical_type(TYPE_DATETIME), pred.get());
-
-    // Row 8 holds 2000-01-10: the dates start at 2000-01-02.
-    EXPECT_TRUE(covers(ranges, 8));
-    EXPECT_LT(ranges.span_size(), kNumRows / 8);
-}
-
-// But not the other way round. Turning a DATETIME back into a DATE is a rewriting schema change
-// today, so this direction reads no zone map and has no pruning to win, and it stays shut because
-// the cost of being wrong is asymmetric: DateValue::from_string() answers a string it cannot read by
-// substituting 1400-01-01 rather than failing, and a min and a max collapsed there take the whole
-// column with them in silence. This pins the rule as one-directional -- made symmetric, it answers
-// this query with 16 rows out of 4096.
-TEST_F(CastColumnIteratorZoneMapTest, zone_map_is_not_shared_between_datetime_and_date) {
-    write_column_with_zone_map(TabletColumn(STORAGE_AGGREGATE_NONE, TYPE_DATETIME, false), *ascending_datetimes());
-
-    std::unique_ptr<ColumnPredicate> pred(new_column_eq_predicate(get_type_info(TYPE_DATE), 0, "2000-01-10"));
-    auto ranges = zone_map_ranges(TypeDescriptor::from_logical_type(TYPE_DATETIME),
-                                  TypeDescriptor::from_logical_type(TYPE_DATE), pred.get());
-
-    // Row 8 holds 2000-01-10 13:45:00, the day the predicate names.
-    EXPECT_TRUE(covers(ranges, 8));
-    EXPECT_EQ(kNumRows, ranges.span_size());
-}
-
->>>>>>> 67a181c6d4f... [BugFix] Stop integer zone maps from hiding cast-generated NULLs (#62559)
 } // namespace starrocks

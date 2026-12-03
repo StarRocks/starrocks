@@ -20,11 +20,10 @@
 #include "exprs/cast_expr.h"
 #include "exprs/column_ref.h"
 #include "runtime/descriptors.h"
+#include "types/logical_type.h"
 
 namespace starrocks {
 
-<<<<<<< HEAD
-=======
 namespace {
 
 // A zone map keeps the source column's min/max in the form that column writes them, and
@@ -68,20 +67,16 @@ bool zone_map_survives_cast(const TypeDescriptor& source, const TypeDescriptor& 
 
 } // namespace
 
->>>>>>> 67a181c6d4f... [BugFix] Stop integer zone maps from hiding cast-generated NULLs (#62559)
 CastColumnIterator::CastColumnIterator(std::unique_ptr<ColumnIterator> source_iter, const TypeDescriptor& source_type,
                                        const TypeDescriptor& target_type, bool nullable_source, bool flat_json_source)
         : ColumnIteratorDecorator(source_iter.release(), kTakesOwnership),
           _obj_pool(new ObjectPool()),
 
           _source_chunk(),
-<<<<<<< HEAD
           _flat_json_to_json(flat_json_source && target_type.type == TYPE_JSON &&
                              flat_json::JSON_MERGE_FUNC.contains(source_type.type)),
-          _source_type(source_type.type) {
-=======
+          _source_type(source_type.type),
           _zone_map_forwardable(zone_map_survives_cast(source_type, target_type)) {
->>>>>>> 67a181c6d4f... [BugFix] Stop integer zone maps from hiding cast-generated NULLs (#62559)
     auto slot_id = SlotId{0};
     auto column = ColumnHelper::create_column(source_type, nullable_source);
     auto slot_desc = SlotDescriptor(slot_id, "", source_type);

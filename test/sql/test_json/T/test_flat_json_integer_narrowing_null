@@ -78,4 +78,40 @@ select count(*) from bounds_off where get_json_int(j, '$.u') is not null;
 set cbo_json_v2_rewrite = false;
 select id from bounds_off where get_json_int(j, '$.u') is null order by id;
 set cbo_json_v2_rewrite = true;
+-- Target precision policy deliberately gives the original negative+wide-UInt bounds fixture a
+-- JSON sub-column. Keep all of its inputs and row results as a fallback/negative-endpoint control.
+-- This independent copy changes only n47 from INT64_MIN to0, so every numeric value is nonnegative
+-- and the metadata MUST say LARGEINT. Its remaining overflow/missing/SQLNULL rows are identical.
+create table typed_bounds_on like flat_on;
+create table typed_bounds_off like flat_off;
+insert into typed_bounds_on
+select n, case when n = 50 then null else parse_json(case
+when n >= 48 then '{}'
+when n = 47 then '{"u":0}' when n = 46 then '{"u":9223372036854775807}'
+when n >= 41 then '{"u":18446744073709551614}'
+else concat('{"u":', n, '}') end) end
+from table(generate_series(1, 50)) g(n);
+insert into typed_bounds_off
+select n, case when n = 50 then null else parse_json(case
+when n >= 48 then '{}'
+when n = 47 then '{"u":0}' when n = 46 then '{"u":9223372036854775807}'
+when n >= 41 then '{"u":18446744073709551614}'
+else concat('{"u":', n, '}') end) end
+from table(generate_series(1, 50)) g(n);
+select flat_json_meta(j) from typed_bounds_on [_META_];
+select flat_json_meta(j) from typed_bounds_off [_META_];
+set cbo_json_v2_rewrite = true;
+select id, get_json_int(j, '$.u') from typed_bounds_on where id >= 41 order by id;
+select id from typed_bounds_on where get_json_int(j, '$.u') is null order by id;
+select count(*) from typed_bounds_on where get_json_int(j, '$.u') is not null;
+select id from typed_bounds_on where cast(j->'$.u' as bigint) is null order by id;
+set cbo_json_v2_rewrite = false;
+select id from typed_bounds_on where get_json_int(j, '$.u') is null order by id;
+set cbo_json_v2_rewrite = true;
+select id, get_json_int(j, '$.u') from typed_bounds_off where id >= 41 order by id;
+select id from typed_bounds_off where get_json_int(j, '$.u') is null order by id;
+select count(*) from typed_bounds_off where get_json_int(j, '$.u') is not null;
+set cbo_json_v2_rewrite = false;
+select id from typed_bounds_off where get_json_int(j, '$.u') is null order by id;
+set cbo_json_v2_rewrite = true;
 drop database test_db_${uuid0};

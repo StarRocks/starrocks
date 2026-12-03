@@ -183,7 +183,7 @@ from table(generate_series(1, 50)) g(n);
 -- !result
 select flat_json_meta(j) from bounds_on [_META_];
 -- result:
-["nulls(TINYINT), u(LARGEINT), remain(JSON)"]
+["nulls(TINYINT), u(JSON), remain(JSON)"]
 -- !result
 select flat_json_meta(j) from bounds_off [_META_];
 -- result:
@@ -280,6 +280,142 @@ set cbo_json_v2_rewrite = false;
 -- result:
 -- !result
 select id from bounds_off where get_json_int(j, '$.u') is null order by id;
+-- result:
+41
+42
+43
+44
+45
+48
+49
+50
+-- !result
+set cbo_json_v2_rewrite = true;
+-- result:
+-- !result
+create table typed_bounds_on like flat_on;
+-- result:
+-- !result
+create table typed_bounds_off like flat_off;
+-- result:
+-- !result
+insert into typed_bounds_on
+select n, case when n = 50 then null else parse_json(case
+when n >= 48 then '{}'
+when n = 47 then '{"u":0}' when n = 46 then '{"u":9223372036854775807}'
+when n >= 41 then '{"u":18446744073709551614}'
+else concat('{"u":', n, '}') end) end
+from table(generate_series(1, 50)) g(n);
+-- result:
+-- !result
+insert into typed_bounds_off
+select n, case when n = 50 then null else parse_json(case
+when n >= 48 then '{}'
+when n = 47 then '{"u":0}' when n = 46 then '{"u":9223372036854775807}'
+when n >= 41 then '{"u":18446744073709551614}'
+else concat('{"u":', n, '}') end) end
+from table(generate_series(1, 50)) g(n);
+-- result:
+-- !result
+select flat_json_meta(j) from typed_bounds_on [_META_];
+-- result:
+["nulls(TINYINT), u(LARGEINT), remain(JSON)"]
+-- !result
+select flat_json_meta(j) from typed_bounds_off [_META_];
+-- result:
+[]
+-- !result
+set cbo_json_v2_rewrite = true;
+-- result:
+-- !result
+select id, get_json_int(j, '$.u') from typed_bounds_on where id >= 41 order by id;
+-- result:
+41	None
+42	None
+43	None
+44	None
+45	None
+46	9223372036854775807
+47	0
+48	None
+49	None
+50	None
+-- !result
+select id from typed_bounds_on where get_json_int(j, '$.u') is null order by id;
+-- result:
+41
+42
+43
+44
+45
+48
+49
+50
+-- !result
+select count(*) from typed_bounds_on where get_json_int(j, '$.u') is not null;
+-- result:
+42
+-- !result
+select id from typed_bounds_on where cast(j->'$.u' as bigint) is null order by id;
+-- result:
+41
+42
+43
+44
+45
+48
+49
+50
+-- !result
+set cbo_json_v2_rewrite = false;
+-- result:
+-- !result
+select id from typed_bounds_on where get_json_int(j, '$.u') is null order by id;
+-- result:
+41
+42
+43
+44
+45
+48
+49
+50
+-- !result
+set cbo_json_v2_rewrite = true;
+-- result:
+-- !result
+select id, get_json_int(j, '$.u') from typed_bounds_off where id >= 41 order by id;
+-- result:
+41	None
+42	None
+43	None
+44	None
+45	None
+46	9223372036854775807
+47	0
+48	None
+49	None
+50	None
+-- !result
+select id from typed_bounds_off where get_json_int(j, '$.u') is null order by id;
+-- result:
+41
+42
+43
+44
+45
+48
+49
+50
+-- !result
+select count(*) from typed_bounds_off where get_json_int(j, '$.u') is not null;
+-- result:
+42
+-- !result
+set cbo_json_v2_rewrite = false;
+-- result:
+-- !result
+select id from typed_bounds_off where get_json_int(j, '$.u') is null order by id;
 -- result:
 41
 42
