@@ -502,7 +502,7 @@ public class StatisticUtils {
 
     // Marks a stored column_name as a hash. Raw names with this prefix are hashed as well, so a stored
     // name that starts with it is always a hash and can never be the raw name of another column.
-    static final String HASHED_COLUMN_NAME_PREFIX = "hash_";
+    static final String HASHED_COLUMN_NAME_PREFIX = "__sr_pk_hash_";
 
     // The column_name stored in column_statistics: the raw name, or HASHED_COLUMN_NAME_PREFIX plus a
     // deterministic, fixed-length (32 hex chars) hash if it exceeds the PK size limit.
