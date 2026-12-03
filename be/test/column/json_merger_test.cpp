@@ -104,7 +104,6 @@ TEST(JsonMergerTest, DoesNotRetainNullableResult) {
     EXPECT_EQ(1, result->use_count());
 }
 
-<<<<<<< HEAD
 TEST(JsonMergerTest, NonObjectRootDoesNotMatchParentPath) {
     const std::vector<std::string> values = {"null", "[]", "[1,2]", "1", "1.5", R"("text")", "true", "false"};
     for (const auto& path : {"o", "o.n", "\"o.x\""}) {
@@ -296,7 +295,8 @@ TEST(JsonMergerTest, EmptyRootPathPreservesWholeDocument) {
     auto result = merger.merge({leaf, remain});
     ASSERT_FALSE(result->is_null(0));
     EXPECT_EQ(JsonValue::parse(R"({"o":{"v":10,"s":"x"},"other":[1,2]})").value(), *result->get(0).get_json());
-=======
+}
+
 // A row whose value AT the requested path is {} was reported as SQL NULL. Once `o.x` is a
 // sub-column, the merge of $.o for such a row adds nothing -- o.x is null for it and the remain
 // only holds the skeleton -- and the empty result was read as "this row has no `o`".
@@ -381,7 +381,6 @@ TEST(JsonMergerTest, WholeColumnMergeStillNullsAnEmptyResult) {
     EXPECT_FALSE(result->is_null(1));
     EXPECT_EQ(JsonValue::parse(R"({"o": {}})").value(), value_at(result, 1));
     EXPECT_TRUE(result->is_null(2));
->>>>>>> 2bc43b4724e... [BugFix] Tell an empty JSON object apart from a missing key when merging a subtree (#62035)
 }
 
 } // namespace starrocks
