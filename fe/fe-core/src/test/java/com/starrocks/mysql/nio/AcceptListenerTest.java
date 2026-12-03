@@ -14,13 +14,16 @@
 
 package com.starrocks.mysql.nio;
 
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectScheduler;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.xnio.StreamConnection;
 import org.xnio.XnioWorker;
 import org.xnio.channels.AcceptingChannel;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -82,5 +85,44 @@ public class AcceptListenerTest {
         Assertions.assertDoesNotThrow(() -> new AcceptListener(scheduler).handleEvent(channel));
 
         verify(connection).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testRuntimeExceptionBeforeContextCreationClosesConnectionSafely() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        StreamConnection connection = mock(StreamConnection.class);
+        when(channel.accept()).thenReturn(connection);
+        when(connection.getPeerAddress()).thenThrow(new RuntimeException("peer boom"));
+        doThrow(new IOException("close boom")).when(connection).close();
+
+        Assertions.assertDoesNotThrow(() -> new AcceptListener(scheduler).handleEvent(channel));
+
+        verify(connection).close();
+        Assertions.assertNull(ConnectContext.get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testWorkerTaskErrorCleansUpContextWithoutPropagating() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        StreamConnection connection = mock(StreamConnection.class);
+        XnioWorker worker = mock(XnioWorker.class);
+        when(channel.accept()).thenReturn(connection);
+        when(connection.getPeerAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 9030));
+        when(scheduler.getNextConnectionId()).thenReturn(1);
+        when(channel.getWorker()).thenReturn(worker);
+        when(connection.getSinkChannel()).thenThrow(new RuntimeException("sink boom"));
+
+        new AcceptListener(scheduler).handleEvent(channel);
+
+        ArgumentCaptor<Runnable> taskCaptor = ArgumentCaptor.forClass(Runnable.class);
+        verify(worker).execute(taskCaptor.capture());
+
+        Assertions.assertDoesNotThrow(() -> taskCaptor.getValue().run());
+        verify(connection).close();
+        Assertions.assertNull(ConnectContext.get());
     }
 }

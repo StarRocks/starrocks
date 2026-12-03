@@ -99,6 +99,7 @@ public class MysqlServerTest {
             Assertions.assertTrue(server.isHealthy());
 
             ExecuteEnv.getInstance().setMysqlServer(server);
+            Assertions.assertSame(server, ExecuteEnv.getInstance().getMysqlServer());
             Assertions.assertTrue(ExecuteEnv.getInstance().isMysqlServerHealthy());
             Assertions.assertEquals(1, MetricRepo.GAUGE_MYSQL_SERVER_HEALTHY.getValue());
 
@@ -167,6 +168,76 @@ public class MysqlServerTest {
 
             server.getWorkerThreadGroup().uncaughtException(ioThread, new OutOfMemoryError("third"));
             Assertions.assertEquals(1, exitCalls.get());
+        } finally {
+            server.stop();
+            server.shutdownWorker();
+        }
+    }
+
+    @Test
+    public void testDefaultFatalExitHaltsOnOomAndExitsOrFallsBackOtherwise() {
+        AtomicInteger exitCalls = new AtomicInteger(0);
+        AtomicInteger exitStatus = new AtomicInteger(0);
+        AtomicInteger haltCalls = new AtomicInteger(0);
+        AtomicInteger haltStatus = new AtomicInteger(0);
+
+        MysqlServer.defaultFatalExit(-1, new OutOfMemoryError("oom"),
+                status -> {
+                    exitCalls.incrementAndGet();
+                    exitStatus.set(status);
+                },
+                status -> {
+                    haltCalls.incrementAndGet();
+                    haltStatus.set(status);
+                });
+        Assertions.assertEquals(0, exitCalls.get());
+        Assertions.assertEquals(1, haltCalls.get());
+        Assertions.assertEquals(-1, haltStatus.get());
+
+        exitCalls.set(0);
+        exitStatus.set(0);
+        haltCalls.set(0);
+        haltStatus.set(0);
+        MysqlServer.defaultFatalExit(-2, new AssertionError("non-oom"),
+                status -> {
+                    exitCalls.incrementAndGet();
+                    exitStatus.set(status);
+                },
+                status -> {
+                    haltCalls.incrementAndGet();
+                    haltStatus.set(status);
+                });
+        Assertions.assertEquals(1, exitCalls.get());
+        Assertions.assertEquals(-2, exitStatus.get());
+        Assertions.assertEquals(0, haltCalls.get());
+
+        haltCalls.set(0);
+        haltStatus.set(0);
+        MysqlServer.defaultFatalExit(-3, new AssertionError("exit fails"),
+                status -> {
+                    throw new SecurityException("blocked");
+                },
+                status -> {
+                    haltCalls.incrementAndGet();
+                    haltStatus.set(status);
+                });
+        Assertions.assertEquals(1, haltCalls.get());
+        Assertions.assertEquals(-3, haltStatus.get());
+    }
+
+    @Test
+    public void testFatalWorkerThreadErrorSwallowsCustomExitHandlerException() {
+        Config.mysql_server_exit_on_fatal_error = true;
+        int port = UtFrameUtils.findValidPort();
+        MysqlServer server = new MysqlServer(port, null, (status, cause) -> {
+            throw new RuntimeException("exit handler boom");
+        });
+        try {
+            Assertions.assertTrue(server.start());
+            XnioIoThread ioThread = server.getXnioWorker().getIoThread(0);
+            Assertions.assertDoesNotThrow(() -> server.getWorkerThreadGroup()
+                    .uncaughtException(ioThread, new OutOfMemoryError("injected")));
+            Assertions.assertFalse(server.isHealthy());
         } finally {
             server.stop();
             server.shutdownWorker();

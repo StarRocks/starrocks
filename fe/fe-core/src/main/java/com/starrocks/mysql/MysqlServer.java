@@ -54,11 +54,13 @@ import java.io.IOException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import java.util.function.IntConsumer;
 
 // MySQL protocol network service
 public class MysqlServer {
     private static final Logger LOG = LogManager.getLogger(MysqlServer.class);
-    private static final BiConsumer<Integer, Throwable> DEFAULT_FATAL_EXIT_HANDLER = MysqlServer::defaultFatalExit;
+    private static final BiConsumer<Integer, Throwable> DEFAULT_FATAL_EXIT_HANDLER =
+            (status, cause) -> defaultFatalExit(status, cause, System::exit, Runtime.getRuntime()::halt);
 
     protected int port;
     protected volatile boolean running;
@@ -104,15 +106,17 @@ public class MysqlServer {
         this.acceptListener = new AcceptListener(connectScheduler);
     }
 
-    private static void defaultFatalExit(int status, Throwable cause) {
+    @VisibleForTesting
+    static void defaultFatalExit(int status, Throwable cause, IntConsumer exitAction, IntConsumer haltAction) {
         if (cause instanceof OutOfMemoryError) {
             // Avoid ShutdownHook allocations or blocking when the heap is exhausted.
-            Runtime.getRuntime().halt(status);
+            haltAction.accept(status);
+            return;
         }
         try {
-            System.exit(status);
+            exitAction.accept(status);
         } catch (Throwable ignored) {
-            Runtime.getRuntime().halt(status);
+            haltAction.accept(status);
         }
     }
 

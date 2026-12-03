@@ -340,6 +340,65 @@ public class SRTThreadPoolServerTest {
         Mockito.verify(executor, Mockito.times(1)).execute(Mockito.any(Runnable.class));
     }
 
+    @Test
+    public void testAcceptOutOfMemoryPreservesInterruptDuringBackoff() throws Exception {
+        TServerTransport serverTransport = Mockito.mock(TServerTransport.class);
+        ExecutorService executor = Mockito.mock(ExecutorService.class);
+
+        SRTThreadPoolServer server = new SRTThreadPoolServer(
+                new SRTThreadPoolServer.Args(serverTransport)
+                        .processor(Mockito.mock(TProcessor.class))
+                        .executorService(executor));
+        AtomicInteger acceptCalls = new AtomicInteger(0);
+        Mockito.when(serverTransport.accept()).thenAnswer(invocation -> {
+            if (acceptCalls.getAndIncrement() == 0) {
+                Thread.currentThread().interrupt();
+                throw new OutOfMemoryError("injected");
+            }
+            server.stop();
+            throw new TTransportException("stop test server");
+        });
+
+        boolean interrupted = Assertions.assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+            server.execute();
+            return Thread.currentThread().isInterrupted();
+        });
+        Assertions.assertTrue(interrupted);
+    }
+
+    @Test
+    public void testSubmitClientClosesClientWhenExecutorThrowsError() {
+        TServerTransport serverTransport = Mockito.mock(TServerTransport.class);
+        TTransport client = Mockito.mock(TTransport.class);
+        ExecutorService executor = Mockito.mock(ExecutorService.class);
+        Mockito.doThrow(new OutOfMemoryError("injected")).when(executor).execute(Mockito.any(Runnable.class));
+
+        SRTThreadPoolServer server = new SRTThreadPoolServer(
+                new SRTThreadPoolServer.Args(serverTransport)
+                        .processor(Mockito.mock(TProcessor.class))
+                        .executorService(executor));
+
+        Assertions.assertDoesNotThrow(() -> server.submitClient(client));
+        Mockito.verify(client).close();
+    }
+
+    @Test
+    public void testSubmitClientIgnoresCloseFailureWhenExecutorThrowsError() {
+        TServerTransport serverTransport = Mockito.mock(TServerTransport.class);
+        TTransport client = Mockito.mock(TTransport.class);
+        ExecutorService executor = Mockito.mock(ExecutorService.class);
+        Mockito.doThrow(new OutOfMemoryError("injected")).when(executor).execute(Mockito.any(Runnable.class));
+        Mockito.doThrow(new RuntimeException("close failed")).when(client).close();
+
+        SRTThreadPoolServer server = new SRTThreadPoolServer(
+                new SRTThreadPoolServer.Args(serverTransport)
+                        .processor(Mockito.mock(TProcessor.class))
+                        .executorService(executor));
+
+        Assertions.assertDoesNotThrow(() -> server.submitClient(client));
+        Mockito.verify(client).close();
+    }
+
     /** Runs the expiry bookkeeping a worker does, without needing a real queued connection. */
     private void expire(SRTThreadPoolServer server, int count) {
         TTransport client = Mockito.mock(TTransport.class);

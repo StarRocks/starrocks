@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.xnio.XnioWorker;
 import org.xnio.conduits.ConduitStreamSourceChannel;
 
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -282,7 +283,7 @@ public class MySQLReadListenerTest {
 
     @Test
     public void testOutOfMemoryInHandleEventKillsAndCleansUpWithoutPropagating(
-            @Mocked ConduitStreamSourceChannel channel) throws Exception {
+            @Mocked ConduitStreamSourceChannel channel) throws IOException {
         new Expectations() {
             {
                 channel.read((ByteBuffer) any);
@@ -314,6 +315,32 @@ public class MySQLReadListenerTest {
         Method handleRequest = MySQLReadListener.class.getDeclaredMethod("handleRequest", RequestPackage.class);
         handleRequest.setAccessible(true);
         Assertions.assertDoesNotThrow(() -> handleRequest.invoke(listener, new RequestPackage(0, ByteBuffer.allocate(0))));
+
+        new Verifications() {
+            {
+                ctx.setKilled();
+                times = 1;
+                ctx.cleanup();
+                times = 1;
+            }
+        };
+    }
+
+    @Test
+    public void testKillAndCleanupQuietlySwallowsErrorsFromSetKilledAndCleanup(
+            @Mocked ConduitStreamSourceChannel channel) throws IOException {
+        new Expectations() {
+            {
+                channel.read((ByteBuffer) any);
+                result = new OutOfMemoryError("read oom");
+                ctx.setKilled();
+                result = new OutOfMemoryError("kill oom");
+                ctx.cleanup();
+                result = new RuntimeException("cleanup failed");
+            }
+        };
+
+        Assertions.assertDoesNotThrow(() -> listener.handleEvent(channel));
 
         new Verifications() {
             {
