@@ -575,6 +575,10 @@ struct TIcebergSchemaField {
     // You can fill other field properties here if you needed
     // .......
 
+    // True for Iceberg timestamptz (TimestampType.withZone()) fields so writers encode values in UTC
+    // and set Parquet TimestampLogicalType.isAdjustedToUTC=true. Unset/false preserves wall-clock encoding.
+    7: optional bool is_adjusted_to_utc
+
     // Children fields for struct, map and list(array)
     100: optional list<TIcebergSchemaField> children
 }
