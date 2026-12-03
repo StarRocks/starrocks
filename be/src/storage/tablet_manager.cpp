@@ -1507,7 +1507,7 @@ Status TabletManager::_create_tablet_meta_unlocked(const TCreateTabletReq& reque
         normal_request.tablet_schema.columns.emplace_back();
         TColumn& column = normal_request.tablet_schema.columns.back();
         column.__set_column_name(Schema::FULL_ROW_COLUMN);
-        column.__set_type_desc(TypeDescriptor::create_varchar_type(TypeDescriptor::MAX_VARCHAR_LENGTH).to_thrift());
+        column.__set_type_desc(TYPE_VARCHAR_DESC.to_thrift());
         // Keep index_len at 0, the value the legacy TColumnType path always produced for this column.
         // Leaving it unset would make t_column_to_pb_column fall back to 10 for VARCHAR and change the
         // persisted ColumnPB.index_length of newly created tablets.
