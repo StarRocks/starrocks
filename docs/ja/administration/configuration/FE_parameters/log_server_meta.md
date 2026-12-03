@@ -1175,15 +1175,6 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：MySQL プロトコルチャネルにおけるパケット単位の書き込みタイムアウト。結果行を送信する際、低速クライアントの TCP 受信バッファが空くまで FE ワーカーが待つ時間を制限します。これを設けないと、ワーカーが `Selector.select()` で無期限にブロックし、クエリが `KILL QUERY` で終了できなくなります。`0` に設定するとタイムアウトを無効化します（従来の無期限待機の動作）。
 - 導入時期：v4.1
 
-### `mysql_server_exit_on_fatal_error`
-
-- デフォルト：true
-- タイプ：Boolean
-- 単位：-
-- 変更可能：Yes
-- 説明：捕捉されない致命的なエラー（`OutOfMemoryError` など）によって MySQL NIO Accept または I/O ワーカースレッドが終了した際に、FE プロセスを終了するかどうかを指定します。有効にすると、ポート `9030` がゾンビ状態で待ち受け続けるのを防ぎ、外部スーパーバイザが FE を再起動できるようになります。無効の場合、FE は起動したまま `/api/health`、`/api/bootstrap`、および `mysql_server_healthy` を異常状態として報告します。
-- 導入時期：-
-
 ### `mysql_server_version`
 
 - デフォルト：8.0.33

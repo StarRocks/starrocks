@@ -56,7 +56,6 @@ import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.RunMode;
-import com.starrocks.service.ExecuteEnv;
 import com.starrocks.service.FrontendOptions;
 import com.starrocks.system.HeartbeatResponse.HbStatus;
 import com.starrocks.thrift.TBackendInfo;
@@ -416,9 +415,6 @@ public class HeartbeatMgr extends LeaderDaemon {
         public HeartbeatResponse call() {
             if (fe.getHost().equals(GlobalStateMgr.getCurrentState().getNodeMgr().getSelfNode().first)) {
                 // heartbeat to self
-                if (!ExecuteEnv.getInstance().isMysqlServerHealthy()) {
-                    return new FrontendHbResponse(fe.getNodeName(), "mysql server is unhealthy");
-                }
                 if (GlobalStateMgr.getCurrentState().isReady()) {
                     FrontendHbResponse response = new FrontendHbResponse(fe.getNodeName(), Config.query_port,
                             Config.rpc_port, GlobalStateMgr.getCurrentState().getMaxJournalId(),

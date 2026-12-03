@@ -747,12 +747,6 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 ## `metadata_mem_bytes (Deprecated)`
 
-## `mysql_server_healthy`
-
-- 単位: -
-- タイプ: Gauge
-- 説明: FE MySQL サーバーの NIO スレッドの健全性状態。`1` は Accept および I/O ワーカースレッドが正常であることを示し、`0` は捕捉されない致命的なエラーによりいずれかのスレッドが終了したことを示します。
-
 ## `network_receive_bytes`
 
 - 単位: バイト

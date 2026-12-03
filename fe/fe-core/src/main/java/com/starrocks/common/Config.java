@@ -1407,14 +1407,6 @@ public class Config extends ConfigBase {
     public static int max_mysql_service_task_threads_num = 4096;
 
     /**
-     * Whether to terminate the FE process when a fatal uncaught error (such as OutOfMemoryError)
-     * kills a MySQL NIO Accept or I/O worker thread. Exiting lets an external supervisor restart
-     * the FE instead of leaving port 9030 stuck in a zombie state.
-     */
-    @ConfField(mutable = true)
-    public static boolean mysql_server_exit_on_fatal_error = true;
-
-    /**
      * Per-packet write timeout for MysqlChannel result delivery. Bounds how long the FE
      * worker can wait for a slow client's TCP recv buffer to drain; without this the
      * worker can sit in {@code Selector.select()} indefinitely and the query becomes

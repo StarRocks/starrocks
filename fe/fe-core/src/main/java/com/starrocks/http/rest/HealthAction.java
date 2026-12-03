@@ -41,7 +41,6 @@ import com.starrocks.http.BaseResponse;
 import com.starrocks.http.IllegalArgException;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.GracefulExitFlag;
-import com.starrocks.service.ExecuteEnv;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
 
@@ -66,7 +65,7 @@ public class HealthAction extends RestBaseAction {
 
     @Override
     protected void executeWithoutPassword(BaseRequest request, BaseResponse response) {
-        if (GracefulExitFlag.isGracefulExit() || !ExecuteEnv.getInstance().isMysqlServerHealthy()) {
+        if (GracefulExitFlag.isGracefulExit()) {
             sendResult(request, response, HttpResponseStatus.INTERNAL_SERVER_ERROR);
         } else {
             response.setContentType("application/json");

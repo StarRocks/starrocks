@@ -747,12 +747,6 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## `metadata_mem_bytes (Deprecated)`
 
-## `mysql_server_healthy`
-
-- 单位：-
-- 类型：Gauge
-- 描述：FE MySQL 服务器 NIO 线程的健康状态。`1` 表示 Accept 和 I/O 工作线程健康；`0` 表示其中有线程因未捕获的致命错误而退出。
-
 ## `network_receive_bytes`
 
 - 单位：字节

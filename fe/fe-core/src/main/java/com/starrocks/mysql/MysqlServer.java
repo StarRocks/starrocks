@@ -64,7 +64,6 @@ public class MysqlServer {
 
     protected int port;
     protected volatile boolean running;
-    private volatile boolean healthy = true;
     private final AtomicBoolean fatalExitTriggered = new AtomicBoolean(false);
     private ConnectScheduler scheduler = null;
     private final ThreadGroup workerThreadGroup;
@@ -121,15 +120,12 @@ public class MysqlServer {
     }
 
     private void handleFatalWorkerThreadError(Thread t, Throwable e) {
-        // Flip health with zero heap allocation before attempting to log or exit.
-        healthy = false;
         try {
-            LOG.fatal("Fatal uncaught error in MySQL NIO thread {}, marking MySQL server unhealthy",
-                    t.getName(), e);
+            LOG.fatal("Fatal uncaught error in MySQL NIO thread {}, terminating FE", t.getName(), e);
         } catch (Throwable ignored) {
             // Do not let secondary OOM during logging skip fail-fast handling.
         }
-        if (Config.mysql_server_exit_on_fatal_error && fatalExitTriggered.compareAndSet(false, true)) {
+        if (fatalExitTriggered.compareAndSet(false, true)) {
             try {
                 fatalExitHandler.accept(-1, e);
             } catch (Throwable ignored) {
@@ -138,10 +134,6 @@ public class MysqlServer {
                 }
             }
         }
-    }
-
-    public boolean isHealthy() {
-        return healthy;
     }
 
     @VisibleForTesting

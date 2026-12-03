@@ -1193,15 +1193,6 @@ This topic introduces the following types of FE configurations:
 - Description: Per-packet write timeout for the MySQL protocol channel. Bounds how long the FE worker can wait for a slow client's TCP recv buffer to drain when sending result rows. Without this bound the worker can block in `Selector.select()` indefinitely and the query becomes unkillable via `KILL QUERY`. Set to `0` to disable (legacy unbounded wait).
 - Introduced in: v4.1
 
-### `mysql_server_exit_on_fatal_error`
-
-- Default: true
-- Type: Boolean
-- Unit: -
-- Is mutable: Yes
-- Description: Whether to terminate the FE process when a fatal uncaught error (such as `OutOfMemoryError`) terminates a MySQL NIO Accept or I/O worker thread. Enabling this allows an external process supervisor to restart the FE instead of leaving port `9030` in a zombie listening state. When disabled, the FE stays up and marks `/api/health`, `/api/bootstrap`, and `mysql_server_healthy` as unhealthy.
-- Introduced in: -
-
 ### `mysql_server_version`
 
 - Default: 8.0.33

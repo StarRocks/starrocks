@@ -747,12 +747,6 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 ## `metadata_mem_bytes (Deprecated)`
 
-## `mysql_server_healthy`
-
-- Unit: -
-- Type: Gauge
-- Description: Health status of the FE MySQL server NIO threads. `1` indicates the Accept and I/O worker threads are healthy; `0` indicates a fatal uncaught error terminated one of them.
-
 ## `network_receive_bytes`
 
 - Unit: Bytes

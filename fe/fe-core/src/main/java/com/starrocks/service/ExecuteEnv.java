@@ -35,16 +35,12 @@
 package com.starrocks.service;
 
 import com.starrocks.common.Config;
-import com.starrocks.mysql.MysqlServer;
 import com.starrocks.qe.ConnectScheduler;
-
-import java.util.concurrent.atomic.AtomicReference;
 
 // Execute environment, used to save other module, need to singleton
 public class ExecuteEnv {
     private static final ExecuteEnv INSTANCE = new ExecuteEnv();
     private ConnectScheduler scheduler;
-    private final AtomicReference<MysqlServer> mysqlServer = new AtomicReference<>();
 
     private ExecuteEnv() {
     }
@@ -60,18 +56,5 @@ public class ExecuteEnv {
 
     public ConnectScheduler getScheduler() {
         return scheduler;
-    }
-
-    public MysqlServer getMysqlServer() {
-        return mysqlServer.get();
-    }
-
-    public void setMysqlServer(MysqlServer mysqlServer) {
-        this.mysqlServer.set(mysqlServer);
-    }
-
-    public boolean isMysqlServerHealthy() {
-        MysqlServer server = this.mysqlServer.get();
-        return server == null || server.isHealthy();
     }
 }
