@@ -1,0 +1,24 @@
+-- name: test_gin_match_union_fusion
+CREATE DATABASE db_${uuid0};
+USE db_${uuid0};
+CREATE TABLE raw_data (
+  k INT NOT NULL,
+  search_text VARCHAR(200),
+  INDEX gin_text(search_text) USING GIN("parser"="english", "imp_lib"="builtin")
+) DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num"="1");
+INSERT INTO raw_data VALUES (1,'etl'),(2,'okta'),(3,'etl okta'),(4,'other'),(5,NULL),(6,''),(7,'ETL'),(8,'okta etl');
+SET cbo_extract_common_plan = true;
+SELECT 'etl', count(*) FROM raw_data WHERE search_text MATCH 'etl' UNION ALL SELECT 'okta', count(*) FROM raw_data WHERE search_text MATCH 'okta';
+SELECT 'etl', count(*) FROM raw_data WHERE search_text MATCH 'etl' AND k > 1 UNION ALL SELECT 'okta', count(*) FROM raw_data WHERE search_text MATCH 'okta' AND k > 2;
+SELECT 'etl', count(*) FROM raw_data WHERE search_text MATCH 'etl' OR k = 4 UNION ALL SELECT 'okta', count(*) FROM raw_data WHERE search_text MATCH 'okta' OR k = 6;
+SELECT 'any', count(*) FROM raw_data WHERE search_text MATCH_ANY 'etl okta' UNION ALL SELECT 'all', count(*) FROM raw_data WHERE search_text MATCH_ALL 'etl okta';
+SELECT 'etl', sum(k) FROM raw_data WHERE search_text MATCH 'etl' UNION ALL SELECT 'okta', sum(k) FROM raw_data WHERE search_text MATCH 'okta';
+SELECT 'etl', count(distinct k) FROM raw_data WHERE search_text MATCH 'etl' UNION ALL SELECT 'missing', count(distinct k) FROM raw_data WHERE search_text MATCH 'missing';
+SELECT 'etl', count(*) FROM raw_data WHERE search_text MATCH 'etl' UNION ALL SELECT 'same', count(*) FROM raw_data WHERE search_text MATCH 'etl';
+SELECT 'low', count(*) FROM raw_data WHERE search_text MATCH 'etl' AND k > 1 UNION ALL SELECT 'high', count(*) FROM raw_data WHERE search_text MATCH 'etl' AND k > 7;
+SELECT 'low', count(*) FROM raw_data WHERE k > 4 UNION ALL SELECT 'high', count(*) FROM raw_data WHERE k > 6;
+SET cbo_extract_common_plan = false;
+SELECT 'etl', count(*) FROM raw_data WHERE search_text MATCH 'etl' UNION ALL SELECT 'okta', count(*) FROM raw_data WHERE search_text MATCH 'okta';
+DROP DATABASE db_${uuid0};

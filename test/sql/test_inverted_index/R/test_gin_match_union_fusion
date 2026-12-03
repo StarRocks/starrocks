@@ -1,0 +1,78 @@
+-- name: test_gin_match_union_fusion
+CREATE DATABASE db_${uuid0};
+-- result:
+-- !result
+USE db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE raw_data (
+  k INT NOT NULL,
+  search_text VARCHAR(200),
+  INDEX gin_text(search_text) USING GIN("parser"="english", "imp_lib"="builtin")
+) DUPLICATE KEY(k)
+DISTRIBUTED BY HASH(k) BUCKETS 1
+PROPERTIES("replication_num"="1");
+-- result:
+-- !result
+INSERT INTO raw_data VALUES (1,'etl'),(2,'okta'),(3,'etl okta'),(4,'other'),(5,NULL),(6,''),(7,'ETL'),(8,'okta etl');
+-- result:
+-- !result
+SET cbo_extract_common_plan = true;
+-- result:
+-- !result
+SELECT 'etl', count(*) FROM raw_data WHERE search_text MATCH 'etl' UNION ALL SELECT 'okta', count(*) FROM raw_data WHERE search_text MATCH 'okta';
+-- result:
+etl	4
+okta	3
+-- !result
+SELECT 'etl', count(*) FROM raw_data WHERE search_text MATCH 'etl' AND k > 1 UNION ALL SELECT 'okta', count(*) FROM raw_data WHERE search_text MATCH 'okta' AND k > 2;
+-- result:
+etl	3
+okta	2
+-- !result
+SELECT 'etl', count(*) FROM raw_data WHERE search_text MATCH 'etl' OR k = 4 UNION ALL SELECT 'okta', count(*) FROM raw_data WHERE search_text MATCH 'okta' OR k = 6;
+-- result:
+etl	5
+okta	4
+-- !result
+SELECT 'any', count(*) FROM raw_data WHERE search_text MATCH_ANY 'etl okta' UNION ALL SELECT 'all', count(*) FROM raw_data WHERE search_text MATCH_ALL 'etl okta';
+-- result:
+any	5
+all	2
+-- !result
+SELECT 'etl', sum(k) FROM raw_data WHERE search_text MATCH 'etl' UNION ALL SELECT 'okta', sum(k) FROM raw_data WHERE search_text MATCH 'okta';
+-- result:
+etl	19
+okta	13
+-- !result
+SELECT 'etl', count(distinct k) FROM raw_data WHERE search_text MATCH 'etl' UNION ALL SELECT 'missing', count(distinct k) FROM raw_data WHERE search_text MATCH 'missing';
+-- result:
+etl	4
+missing	0
+-- !result
+SELECT 'etl', count(*) FROM raw_data WHERE search_text MATCH 'etl' UNION ALL SELECT 'same', count(*) FROM raw_data WHERE search_text MATCH 'etl';
+-- result:
+etl	4
+same	4
+-- !result
+SELECT 'low', count(*) FROM raw_data WHERE search_text MATCH 'etl' AND k > 1 UNION ALL SELECT 'high', count(*) FROM raw_data WHERE search_text MATCH 'etl' AND k > 7;
+-- result:
+low	3
+high	1
+-- !result
+SELECT 'low', count(*) FROM raw_data WHERE k > 4 UNION ALL SELECT 'high', count(*) FROM raw_data WHERE k > 6;
+-- result:
+low	4
+high	2
+-- !result
+SET cbo_extract_common_plan = false;
+-- result:
+-- !result
+SELECT 'etl', count(*) FROM raw_data WHERE search_text MATCH 'etl' UNION ALL SELECT 'okta', count(*) FROM raw_data WHERE search_text MATCH 'okta';
+-- result:
+etl	4
+okta	3
+-- !result
+DROP DATABASE db_${uuid0};
+-- result:
+-- !result
