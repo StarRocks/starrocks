@@ -630,7 +630,6 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
                     res = ConstantOperator.createDatetime(dateTime, desc);
                 } else {
                     String dateStr = StringUtils.strip(childString, "\r\n\t ");
-<<<<<<< HEAD
                     if (type.isNumericType() && !isNumericDateLiteral(dateStr)) {
                         // The BE casts numbers with its numeric date rules, not the string parser
                         // (e.g. 11111 -> 2001-11-11); fold only YYYYMMDD and YYYYMMDDHHMMSS, where both agree.
@@ -640,10 +639,7 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
                         // The BE casts it to NULL; the zone-aware parsers below would accept e.g. a lowercase 't'.
                         return Optional.empty();
                     }
-                    LocalDateTime dateTime = DateUtils.parseStrictDateTime(dateStr);
-=======
                     LocalDateTime dateTime = parseDateTimeForCast(dateStr);
->>>>>>> f6e4b96c342... [BugFix][RB-1514] Fold space-separated timestamp casts with UTC offsets (#69206)
                     if (DateType.DATE.equals(desc)) {
                         dateTime = dateTime.truncatedTo(ChronoUnit.DAYS);
                     }
@@ -679,10 +675,10 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         return Optional.ofNullable(res);
     }
 
-<<<<<<< HEAD
     private static boolean isNumericDateLiteral(String str) {
         return (str.length() == 8 || str.length() == 14) && str.chars().allMatch(c -> c >= '0' && c <= '9');
-=======
+    }
+
     private static LocalDateTime parseDateTimeForCast(String dateStr) {
         try {
             return DateUtils.parseStrictDateTime(dateStr);
@@ -697,7 +693,6 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
             }
             return dateTime.toLocalDateTime();
         }
->>>>>>> f6e4b96c342... [BugFix][RB-1514] Fold space-separated timestamp casts with UTC offsets (#69206)
     }
 
     /**

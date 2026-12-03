@@ -168,7 +168,6 @@ public class ConstantOperatorTest {
     }
 
     @Test
-<<<<<<< HEAD
     public void testCastDateWithBadTimeSeparator() {
         // The BE casts these to NULL. An explicit cast folds to NULL; an implicit one (e.g. an INSERT sink
         // adaptation) is left to the BE so strict mode still sees the failed cast.
@@ -204,7 +203,26 @@ public class ConstantOperatorTest {
             } finally {
                 ConnectContext.remove();
             }
-=======
+        }
+    }
+
+    @Test
+    public void testCastNumberToDate() {
+        // YYYYMMDD and YYYYMMDDHHMMSS numbers mean the same as the strings and are folded.
+        Assertions.assertEquals("2026-11-18T00:00",
+                ConstantOperator.createInt(20261118).castTo(DateType.DATE).get().getDate().toString());
+        Assertions.assertEquals("2026-11-18T12:00",
+                ConstantOperator.createBigint(20261118120000L).castTo(DateType.DATETIME).get().getDate().toString());
+        // Other numbers follow the BE numeric rules (11111 -> 2001-11-11), so they are left to the BE.
+        Assertions.assertFalse(ConstantOperator.createInt(11111).castTo(DateType.DATETIME).isPresent());
+        Assertions.assertFalse(ConstantOperator.createInt(261118).castTo(DateType.DATE).isPresent());
+        Assertions.assertFalse(ConstantOperator.createDouble(20261118.5).castTo(DateType.DATETIME).isPresent());
+        // The same text as a string uses the string rules.
+        Assertions.assertEquals("2011-11-01T00:00",
+                ConstantOperator.createVarchar("11111").castTo(DateType.DATETIME).get().getDate().toString());
+    }
+
+    @Test
     public void testCastSqlTimestampWithOffsetPreservesWallClock() {
         String[][] testCases = {
                 {"2026-10-20 08:42:44.205260+00:00", "2026-10-20T08:42:44.205260"},
@@ -256,30 +274,10 @@ public class ConstantOperatorTest {
             Assertions.assertTrue(input.castTo(DateType.DATETIME).isEmpty(), testCase);
             Assertions.assertTrue(input.castToExplicitly(DateType.DATETIME).isEmpty(), testCase);
             Assertions.assertTrue(input.castTo(DateType.DATE).isEmpty(), testCase);
->>>>>>> f6e4b96c342... [BugFix][RB-1514] Fold space-separated timestamp casts with UTC offsets (#69206)
         }
     }
 
     @Test
-<<<<<<< HEAD
-    public void testCastNumberToDate() {
-        // YYYYMMDD and YYYYMMDDHHMMSS numbers mean the same as the strings and are folded.
-        Assertions.assertEquals("2026-11-18T00:00",
-                ConstantOperator.createInt(20261118).castTo(DateType.DATE).get().getDate().toString());
-        Assertions.assertEquals("2026-11-18T12:00",
-                ConstantOperator.createBigint(20261118120000L).castTo(DateType.DATETIME).get().getDate().toString());
-        // Other numbers follow the BE numeric rules (11111 -> 2001-11-11), so they are left to the BE.
-        Assertions.assertFalse(ConstantOperator.createInt(11111).castTo(DateType.DATETIME).isPresent());
-        Assertions.assertFalse(ConstantOperator.createInt(261118).castTo(DateType.DATE).isPresent());
-        Assertions.assertFalse(ConstantOperator.createDouble(20261118.5).castTo(DateType.DATETIME).isPresent());
-        // The same text as a string uses the string rules.
-        Assertions.assertEquals("2011-11-01T00:00",
-                ConstantOperator.createVarchar("11111").castTo(DateType.DATETIME).get().getDate().toString());
-    }
-
-    @Test
-=======
->>>>>>> f6e4b96c342... [BugFix][RB-1514] Fold space-separated timestamp casts with UTC offsets (#69206)
     public void testCastDateToNumber() throws Exception {
         ConstantOperator date = ConstantOperator.createDate(LocalDateTime.of(2023, 01, 01, 0, 0));
         ConstantOperator datetime = ConstantOperator.createDatetime(LocalDateTime.of(2023, 01, 01, 0, 0, 0));
