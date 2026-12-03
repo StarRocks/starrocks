@@ -23,10 +23,7 @@
 #include "base/string/slice.h"
 #include "butil/time.h"
 #include "column/array_column.h"
-<<<<<<< HEAD
 #include "column/column_viewer.h"
-=======
->>>>>>> 8f2846bd494... [BugFix] Read a constant JSON cast to STRUCT or MAP as the many rows it claims (#62440)
 #include "column/const_column.h"
 #include "column/fixed_length_column.h"
 #include "column/json_column.h"
@@ -3705,7 +3702,6 @@ TEST_F(VectorizedCastExprTest, base_shredded_typed_variant_overlay_cast_mismatch
     ASSERT_TRUE(result->is_null(0));
 }
 
-<<<<<<< HEAD
 // A row that exists only in typed shredded columns has no stored row ref: the cast rebuilds it into a
 // local buffer. The value must be read while that buffer is alive. The string is longer than the SSO
 // limit so a dangling read lands on freed heap memory (caught by ASAN).
@@ -3826,7 +3822,8 @@ TEST_F(VectorizedCastExprTest, variant_nan_cast_to_json_follows_double_cast) {
     ColumnPtr null_result = cast_from_variant(json_type, make_column(false), true);
     ASSERT_EQ(1, null_result->size());
     EXPECT_TRUE(null_result->is_null(0));
-=======
+}
+
 // A constant JSON source is unpacked by ColumnViewer, so every JSON -> nested type cast only builds
 // a single physical row and has to re-wrap the result in a ConstColumn; CastJsonToMap did not, and
 // handed a one-row non-constant column into a chunk of many rows (BE SIGSEGV in MapElementExpr).
@@ -3895,7 +3892,6 @@ TEST_F(VectorizedCastExprTest, const_json_to_nested_keeps_row_count) {
             EXPECT_EQ(R"({"c": 7})", (*json_result)->debug_item(i)) << "row " << i;
         }
     }
->>>>>>> 8f2846bd494... [BugFix] Read a constant JSON cast to STRUCT or MAP as the many rows it claims (#62440)
 }
 
 } // namespace starrocks
