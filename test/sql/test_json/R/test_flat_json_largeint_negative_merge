@@ -17,7 +17,7 @@ insert into t1_${uuid0} values
 -- !result
 select flat_json_meta(j) from t1_${uuid0}[_META_];
 -- result:
-["nulls(TINYINT), p(BIGINT), v(LARGEINT)"]
+["nulls(TINYINT), p(BIGINT), v(JSON)"]
 -- !result
 select k, j from t1_${uuid0} order by k;
 -- result:
@@ -130,7 +130,7 @@ insert into t5_${uuid0} values (5, parse_json('{"v":-21}')), (6, parse_json('{"v
 -- !result
 select flat_json_meta(j) from t5_${uuid0}[_META_];
 -- result:
-["nulls(TINYINT), v(LARGEINT)"]
+["nulls(TINYINT), v(JSON)"]
 -- !result
 select k, get_json_string(j, '$.v') as v from t5_${uuid0} order by k;
 -- result:
