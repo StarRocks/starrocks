@@ -149,21 +149,12 @@ void merge_number(vpack::Builder* builder, const std::string_view& name, const C
     const auto data = col->immutable_data().data();
 
     if constexpr (TYPE == LogicalType::TYPE_LARGEINT) {
-<<<<<<< HEAD
         // The value is a JSON integer: unsigned past INT64_MAX, or negative where an older deriver met negative
         // integers with such values at LARGEINT. Writing a negative one as uint64_t would change it.
         if (data[idx] < 0) {
             builder->addUnchecked(name.data(), name.size(), vpack::Value(static_cast<int64_t>(data[idx])));
         } else {
             builder->addUnchecked(name.data(), name.size(), vpack::Value(static_cast<uint64_t>(data[idx])));
-=======
-        // A LARGEINT path is the merge of the vpack Int and UInt encodings, so the value can be
-        // negative here; only its sign says which encoding it has to go back to.
-        if (data[idx] < 0) {
-            builder->addUnchecked(name.data(), name.size(), vpack::Value((int64_t)data[idx]));
-        } else {
-            builder->addUnchecked(name.data(), name.size(), vpack::Value((uint64_t)data[idx]));
->>>>>>> d25ea0adf06... [BugFix] Rebuild a negative flat JSON integer as signed, not as its unsigned twin (#61909)
         }
     } else {
         builder->addUnchecked(name.data(), name.size(), vpack::Value(data[idx]));
