@@ -228,6 +228,33 @@ size_t CSVReader::_plain_run_length_slow(bool in_enclose) {
         DOUBLE_CHECK_AVAILABLE()           \
     }
 
+// What follows an ordinary byte outside enclosed columns when the SIMD paths are on. Short columns
+// often end right there: a row or column delimiter of one character is taken on the spot, exactly
+// as the checks at the top of the ORDINARY case would take it on the next iteration, which saves
+// that iteration. Delimiters of several characters are left to those checks, which may have to
+// read more data. Otherwise the plain bytes that _plain_run_length() vouches for are skipped:
+// each of them would take the "ordinary byte" branch of the ORDINARY case, which does nothing
+// but step over it. The macro leaves the switch with `break`: use it only directly in a case of
+// the switch in more_rows(), never inside a loop there.
+#define AFTER_ORDINARY_BYTE()                                                                  \
+    if (LIKELY(simd_csv)) {                                                                    \
+        if (_buff.available() >= 1) {                                                          \
+            const char next = *(_buff.position());                                             \
+            if (_row_delimiter_length == 1 && next == _parse_options.row_delimiter[0]) {       \
+                _buff.skip(1);                                                                 \
+                curState = NEWROW;                                                             \
+                break;                                                                         \
+            }                                                                                  \
+            if (_column_delimiter_length == 1 && next == _parse_options.column_delimiter[0] && \
+                next != _parse_options.row_delimiter[0]) {                                     \
+                _buff.skip(1);                                                                 \
+                curState = COLUMN_DELIMITER;                                                   \
+                break;                                                                         \
+            }                                                                                  \
+        }                                                                                      \
+        _buff.skip(_plain_run_length(false));                                                  \
+    }
+
 Status CSVReader::more_rows() {
     if (UNLIKELY(_limit > 0 && _parsed_bytes > _limit)) {
         return Status::EndOfFile("Reached limit");
@@ -310,10 +337,24 @@ Status CSVReader::more_rows() {
                 column_start = _buff.position_offset();
                 curState = ENCLOSE;
                 is_enclose_column = true;
+                // The ENCLOSE case steps over every byte that is neither the enclose nor the
+                // escape character and does nothing else with it.
+                if (LIKELY(simd_csv)) {
+                    _buff.skip(_plain_run_length(true));
+                }
                 break;
             }
             curState = ORDINARY;
             _buff.skip(1);
+            // The next iteration is the ORDINARY case, which does for the next byte just what it
+            // does after an ordinary byte of its own, provided its trim_space check has nothing
+            // to do. That check acts when preState is ENCLOSE. As the states are wired today
+            // preState is never ENCLOSE here with trim_space on (the ORDINARY case resets it
+            // when an enclosed column ends), so the condition only keeps this shortcut from
+            // depending on that.
+            if (!(UNLIKELY(_parse_options.trim_space) && preState == ENCLOSE)) {
+                AFTER_ORDINARY_BYTE()
+            }
             break;
 
         // ENCLOSE state can only be entered with a START state.
@@ -446,32 +487,9 @@ Status CSVReader::more_rows() {
 
             _buff.skip(1);
             curState = ORDINARY;
-            // Every following byte that cannot start a delimiter and is neither the enclose nor
-            // the escape character would take this same branch: skip those that
-            // _plain_run_length() vouches for. The trim_space check at the top of this case no
-            // longer applies: it resets preState.
-            if (LIKELY(simd_csv)) {
-                // Short columns often end right here, and for them the look ahead below would
-                // only repeat what the next iteration finds out anyway. Take the delimiter now,
-                // exactly as the checks at the top of this case would on the next iteration.
-                // Delimiters of several characters are left to those checks, which may have to
-                // read more data.
-                if (_buff.available() >= 1) {
-                    const char next = *(_buff.position());
-                    if (_row_delimiter_length == 1 && next == _parse_options.row_delimiter[0]) {
-                        _buff.skip(1);
-                        curState = NEWROW;
-                        break;
-                    }
-                    if (_column_delimiter_length == 1 && next == _parse_options.column_delimiter[0] &&
-                        next != _parse_options.row_delimiter[0]) {
-                        _buff.skip(1);
-                        curState = COLUMN_DELIMITER;
-                        break;
-                    }
-                }
-                _buff.skip(_plain_run_length(false));
-            }
+            // The trim_space check at the top of this case no longer applies to the bytes that
+            // follow: it has reset preState.
+            AFTER_ORDINARY_BYTE()
             break;
 
         case COLUMN_DELIMITER:
@@ -717,9 +735,12 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
         if (_simd_csv_enabled) {
             TEST_SYNC_POINT_CALLBACK("CSVReader::split_record:simd", nullptr);
             // Look at the record 64 bytes at a time. A block without the delimiter costs one cheap
-            // test, so a long field is skipped about as fast as memchr skips it, without the cost
-            // of one memchr call per field; for a block with delimiters, one bit mask gives the
-            // positions of all of them.
+            // test, which saves the cost of one memchr call per field; for a block with
+            // delimiters, one bit mask gives the positions of all of them. After
+            // kLongFieldBlocks blocks in a row without a delimiter the field is long, and memchr
+            // finds its end, as on the path without SIMD.
+            constexpr int kLongFieldBlocks = 8;
+            int blocks_without_delimiter = 0;
             auto add_fields = [&](const char* block, uint64_t delimiters) {
                 while (delimiters != 0) {
                     const char* next_delimiter = block + __builtin_ctzll(delimiters);
@@ -729,9 +750,19 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
                 }
             };
             const char* scan = record.data;
-            for (; static_cast<size_t>(end - scan) >= SIMD::kByteMatchMaskWidth; scan += SIMD::kByteMatchMaskWidth) {
+            while (static_cast<size_t>(end - scan) >= SIMD::kByteMatchMaskWidth) {
                 if (SIMD::byte_eq_any_in_block(scan, delimiter)) {
                     add_fields(scan, SIMD::byte_eq_mask(scan, SIMD::kByteMatchMaskWidth, delimiter));
+                    blocks_without_delimiter = 0;
+                    scan += SIMD::kByteMatchMaskWidth;
+                    continue;
+                }
+                scan += SIMD::kByteMatchMaskWidth;
+                if (++blocks_without_delimiter == kLongFieldBlocks) {
+                    blocks_without_delimiter = 0;
+                    const void* next_delimiter = memchr(scan, delimiter, end - scan);
+                    // The next block starts at the delimiter, or there is none left.
+                    scan = next_delimiter != nullptr ? static_cast<const char*>(next_delimiter) : end;
                 }
             }
             // The last bytes, fewer than one block.
