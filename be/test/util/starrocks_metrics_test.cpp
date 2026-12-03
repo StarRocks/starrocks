@@ -34,9 +34,14 @@
 
 #include "util/starrocks_metrics.h"
 
+#include <google/protobuf/descriptor.h>
 #include <gtest/gtest.h>
 
+#include <string>
+
 #include "common/config.h"
+#include "gen_cpp/internal_service.pb.h"
+#include "gen_cpp/lake_service.pb.h"
 #include "storage/page_cache.h"
 #include "testutil/assert.h"
 #include "util/logging.h"
@@ -377,6 +382,44 @@ TEST_F(StarRocksMetricsTest, test_metrics_register) {
     ASSERT_NE(nullptr, instance->get_metric("clone_task_copy_bytes", MetricLabels().add("type", "INTRA_NODE")));
     ASSERT_NE(nullptr, instance->get_metric("clone_task_copy_duration_ms", MetricLabels().add("type", "INTER_NODE")));
     ASSERT_NE(nullptr, instance->get_metric("clone_task_copy_duration_ms", MetricLabels().add("type", "INTRA_NODE")));
+    ASSERT_NE(nullptr, instance->get_metric("internal_service_rpc_request_bytes",
+                                            MetricLabels().add("method", "transmit_chunk")));
+    ASSERT_NE(nullptr, instance->get_metric("internal_service_rpc_response_bytes",
+                                            MetricLabels().add("method", "transmit_chunk")));
+}
+
+TEST_F(StarRocksMetricsTest, InternalServiceRpcPayloadMetricsRegistered) {
+    // StarRocksMetrics is a process-wide singleton shared with other tests, so only assert on deltas.
+    auto* metrics = StarRocksMetrics::instance();
+    auto* registry = metrics->metrics();
+
+    const auto* service = PInternalService::descriptor();
+    for (int i = 0; i < service->method_count(); ++i) {
+        const auto* method = service->method(i);
+        auto* method_metrics = metrics->internal_service_rpc_metrics(method);
+        ASSERT_NE(nullptr, method_metrics) << method->name();
+
+        MetricLabels labels;
+        labels.add("method", method->name());
+        auto* request_metric = registry->get_metric("internal_service_rpc_request_bytes", labels);
+        auto* response_metric = registry->get_metric("internal_service_rpc_response_bytes", labels);
+        ASSERT_EQ(&method_metrics->request_bytes, request_metric) << method->name();
+        ASSERT_EQ(&method_metrics->response_bytes, response_metric) << method->name();
+
+        const int64_t request_bytes_before = method_metrics->request_bytes.value();
+        const int64_t response_bytes_before = method_metrics->response_bytes.value();
+        method_metrics->request_bytes.increment(i + 1);
+        method_metrics->response_bytes.increment(2 * (i + 1));
+        ASSERT_EQ(std::to_string(request_bytes_before + i + 1), request_metric->to_string());
+        ASSERT_EQ(std::to_string(response_bytes_before + 2 * (i + 1)), response_metric->to_string());
+    }
+}
+
+TEST_F(StarRocksMetricsTest, InternalServiceRpcMetricsIgnoreForeignMethods) {
+    auto* metrics = StarRocksMetrics::instance();
+    ASSERT_EQ(nullptr, metrics->internal_service_rpc_metrics(nullptr));
+    ASSERT_EQ(nullptr,
+              metrics->internal_service_rpc_metrics(LakeService::descriptor()->FindMethodByName("publish_version")));
 }
 
 } // namespace starrocks

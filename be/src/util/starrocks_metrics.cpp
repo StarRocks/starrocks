@@ -34,10 +34,12 @@
 
 #include "util/starrocks_metrics.h"
 
+#include <google/protobuf/descriptor.h>
 #include <unistd.h>
 
 #include "exec/pipeline/pipeline_metrics.h"
 #include "fs/fs.h"
+#include "gen_cpp/internal_service.pb.h"
 #include "util/system_metrics.h"
 
 namespace starrocks {
@@ -263,6 +265,29 @@ StarRocksMetrics::StarRocksMetrics() : _metrics(_s_registry_name) {
 
     REGISTER_STARROCKS_METRIC(short_circuit_request_total);
     REGISTER_STARROCKS_METRIC(short_circuit_request_duration_us);
+    _install_internal_service_rpc_metrics();
+}
+
+void StarRocksMetrics::_install_internal_service_rpc_metrics() {
+    const auto* service = PInternalService::descriptor();
+    _internal_service_rpc_metrics = std::vector<RpcMethodMetrics>(service->method_count());
+    for (int i = 0; i < service->method_count(); ++i) {
+        MetricLabels labels;
+        labels.add("method", service->method(i)->name());
+
+        auto& metrics = _internal_service_rpc_metrics[i];
+        _metrics.register_metric("internal_service_rpc_request_bytes", labels, &metrics.request_bytes);
+        _metrics.register_metric("internal_service_rpc_response_bytes", labels, &metrics.response_bytes);
+    }
+    _internal_service_descriptor = service;
+}
+
+StarRocksMetrics::RpcMethodMetrics* StarRocksMetrics::internal_service_rpc_metrics(
+        const google::protobuf::MethodDescriptor* method) {
+    if (method == nullptr || method->service() != _internal_service_descriptor) {
+        return nullptr;
+    }
+    return &_internal_service_rpc_metrics[method->index()];
 }
 
 void StarRocksMetrics::initialize(const std::vector<std::string>& paths, bool init_system_metrics,
