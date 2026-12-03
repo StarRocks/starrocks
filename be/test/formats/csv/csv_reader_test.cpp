@@ -755,10 +755,9 @@ TEST_F(CSVReaderTest, test_split_record_across_simd_blocks) {
             // Short fields, long fields that span blocks without a delimiter, then short fields
             // again, the first of them right after a long one and the last ones at the end of the
             // record.
-            // The 70-byte fields end a few bytes into the block after the one they fill. A field
-            // of 575 bytes or more has 8 blocks without a delimiter in it wherever it starts, so
-            // that memchr takes over: the fields right after such a field, an empty one too, must
-            // not be lost, and the last field of the record is one for which memchr finds nothing.
+            // The 70-byte fields end a few bytes into the block after the one they fill. The
+            // fields of 600 bytes and more span many blocks without a delimiter: the fields right
+            // after such a field, an empty one too, must not be lost, nor a long last field.
             std::vector<std::string> expected = {"a",
                                                  "bb",
                                                  std::string(200, 'c'),
@@ -792,7 +791,7 @@ TEST_F(CSVReaderTest, test_split_record_across_simd_blocks) {
                 EXPECT_EQ(expected[i], fields[i].to_string()) << simd << " field " << i;
             }
         }
-        // No delimiter at all, in less than 8 blocks, in exactly 8, and in more.
+        // No delimiter at all, in records of a few blocks, of exactly 8, and of more.
         for (size_t size : {size_t{200}, size_t{512}, size_t{513}, size_t{2000}}) {
             std::string data(size, 'x');
             starrocks::CSVReader::Record record{data.data(), data.size()};
