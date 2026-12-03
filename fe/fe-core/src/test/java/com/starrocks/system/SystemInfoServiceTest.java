@@ -28,6 +28,7 @@ import com.starrocks.persist.EditLog;
 import com.starrocks.persist.UpdateBackendInfo;
 import com.starrocks.persist.UpdateHistoricalNodeLog;
 import com.starrocks.persist.WALApplier;
+import com.starrocks.qe.CoordinatorMonitor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.server.RunMode;
@@ -42,6 +43,7 @@ import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
+import mockit.Verifications;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -56,6 +58,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -295,6 +298,201 @@ public class SystemInfoServiceTest {
 
         Config.enable_trace_historical_node = savedConfig;
     }
+
+    @Test
+    public void testDropComputeNodeNotifiesAfterJournalApplication() throws Exception {
+        mockFunc();
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_NOTHING;
+            }
+        };
+        CoordinatorMonitor monitor = CoordinatorMonitor.getInstance();
+        new Expectations(monitor) {
+            {
+                monitor.addDeadBackend(anyLong);
+                result = true;
+                minTimes = 0;
+            }
+        };
+        AtomicReference<WALApplier> journalApplier = new AtomicReference<>();
+        new MockUp<EditLog>() {
+            @Mock
+            public void logDropComputeNode(DropComputeNodeLog log, WALApplier applier) {
+                journalApplier.set(applier);
+            }
+        };
+        ComputeNode cn = new ComputeNode(10001, "newHost", 1000);
+        service.addComputeNode(cn);
+
+        service.dropComputeNode("newHost", 1000, null, null);
+        Assertions.assertSame(cn, service.getComputeNode(cn.getId()));
+        new Verifications() {
+            {
+                monitor.addDeadBackend(cn.getId());
+                times = 0;
+            }
+        };
+
+        Assertions.assertNotNull(journalApplier.get());
+        journalApplier.get().apply(new DropComputeNodeLog(cn.getId()));
+        Assertions.assertNull(service.getComputeNode(cn.getId()));
+        new Verifications() {
+            {
+                monitor.addDeadBackend(cn.getId());
+                times = 1;
+            }
+        };
+    }
+
+    @Test
+    public void testReplayDropComputeNodeNotifiesOnce() {
+        CoordinatorMonitor monitor = CoordinatorMonitor.getInstance();
+        new Expectations(monitor) {
+            {
+                monitor.addDeadBackend(anyLong);
+                result = true;
+                minTimes = 0;
+            }
+        };
+        ComputeNode cn = new ComputeNode(10001, "newHost", 1000);
+        service.addComputeNode(cn);
+        DropComputeNodeLog log = new DropComputeNodeLog(cn.getId());
+
+        service.replayDropComputeNode(log);
+        service.replayDropComputeNode(log);
+
+        Assertions.assertNull(service.getComputeNode(cn.getId()));
+        new Verifications() {
+            {
+                monitor.addDeadBackend(cn.getId());
+                times = 1;
+            }
+        };
+    }
+
+    @Test
+    public void testCheckpointDropComputeNodeDoesNotNotify() {
+        CoordinatorMonitor monitor = CoordinatorMonitor.getInstance();
+        new Expectations(monitor) {
+            {
+                GlobalStateMgr.isCheckpointThread();
+                result = true;
+
+                monitor.addDeadBackend(anyLong);
+                times = 0;
+            }
+        };
+        ComputeNode cn = new ComputeNode(10001, "newHost", 1000);
+        service.addComputeNode(cn);
+
+        service.replayDropComputeNode(new DropComputeNodeLog(cn.getId()));
+
+        Assertions.assertNull(service.getComputeNode(cn.getId()));
+    }
+
+    @Test
+    public void testDropBackendNotifiesAfterJournalApplication() throws Exception {
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public GlobalStateMgr getCurrentState() {
+                return globalStateMgr;
+            }
+        };
+        new MockUp<RunMode>() {
+            @Mock
+            public RunMode getCurrentRunMode() {
+                return RunMode.SHARED_NOTHING;
+            }
+        };
+        CoordinatorMonitor monitor = CoordinatorMonitor.getInstance();
+        new Expectations(monitor) {
+            {
+                globalStateMgr.getEditLog();
+                result = editLog;
+
+                monitor.addDeadBackend(anyLong);
+                result = true;
+                minTimes = 0;
+            }
+        };
+        AtomicReference<WALApplier> journalApplier = new AtomicReference<>();
+        new MockUp<EditLog>() {
+            @Mock
+            public void logDropBackend(DropBackendInfo info, WALApplier applier) {
+                journalApplier.set(applier);
+            }
+        };
+        Backend be = new Backend(10001, "newHost", 1000);
+        service.addBackend(be);
+
+        service.dropBackend("newHost", 1000, null, null, false);
+        Assertions.assertSame(be, service.getBackend(be.getId()));
+        new Verifications() {
+            {
+                monitor.addDeadBackend(be.getId());
+                times = 0;
+            }
+        };
+
+        Assertions.assertNotNull(journalApplier.get());
+        journalApplier.get().apply(new DropBackendInfo(be.getId()));
+        Assertions.assertNull(service.getBackend(be.getId()));
+        new Verifications() {
+            {
+                monitor.addDeadBackend(be.getId());
+                times = 1;
+            }
+        };
+    }
+
+    @Test
+    public void testReplayDropBackendNotifiesOnce() {
+        CoordinatorMonitor monitor = CoordinatorMonitor.getInstance();
+        new Expectations(monitor) {
+            {
+                monitor.addDeadBackend(anyLong);
+                result = true;
+                minTimes = 0;
+            }
+        };
+        Backend be = new Backend(10001, "newHost", 1000);
+        service.addBackend(be);
+        DropBackendInfo info = new DropBackendInfo(be.getId());
+
+        service.replayDropBackend(info);
+        service.replayDropBackend(info);
+
+        Assertions.assertNull(service.getBackend(be.getId()));
+        new Verifications() {
+            {
+                monitor.addDeadBackend(be.getId());
+                times = 1;
+            }
+        };
+    }
+
+    @Test
+    public void testCheckpointDropBackendDoesNotNotify() {
+        CoordinatorMonitor monitor = CoordinatorMonitor.getInstance();
+        new Expectations(monitor) {
+            {
+                GlobalStateMgr.isCheckpointThread();
+                result = true;
+
+                monitor.addDeadBackend(anyLong);
+                times = 0;
+            }
+        };
+        Backend be = new Backend(10001, "newHost", 1000);
+        service.addBackend(be);
+
+        service.replayDropBackend(new DropBackendInfo(be.getId()));
+
+        Assertions.assertNull(service.getBackend(be.getId()));
+    }
+
     @Test
     public void testDropComputeNode2() throws Exception {
         new MockUp<RunMode>() {
