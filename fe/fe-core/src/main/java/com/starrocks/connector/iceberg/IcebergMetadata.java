@@ -491,6 +491,9 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
 
         IcebergAlterTableExecutor executor = new IcebergAlterTableExecutor(stmt, table, icebergCatalog, context, hdfsEnvironment);
+        // A rename drops the old name, and the new one too: this FE or a peer may still cache a table that had it
+        // before, dropped by another engine
+        Optional<String> newTableName = renamedTo(stmt);
         ShowResultSet resultSet;
         try {
             resultSet = executor.execute();
@@ -501,11 +504,11 @@ public class IcebergMetadata implements ConnectorMetadata {
                 LOG.warn("Commit state of ALTER TABLE {}.{}.{} is unknown, dropping the cached table",
                         catalogName, dbName, tableName, e);
                 invalidateCachedTableEverywhere(dbName, tableName);
+                newTableName.ifPresent(name -> invalidateCachedTableEverywhere(dbName, name));
             }
             throw e;
         }
 
-        Optional<String> newTableName = renamedTo(stmt);
         synchronized (this) {
             tables.remove(TableIdentifier.of(dbName, tableName));
             newTableName.ifPresent(name -> tables.remove(TableIdentifier.of(dbName, name)));
@@ -515,18 +518,22 @@ public class IcebergMetadata implements ConnectorMetadata {
                 LOG.error("Failed to refresh caching iceberg table.");
                 icebergCatalog.invalidateCache(dbName, tableName);
             }
-            asyncRefreshOthersFeMetadataCache(dbName, tableName);
-            // as for the old name, the fallback for a peer the wait below misses or skips (a timeout of 0 or less)
-            newTableName.ifPresent(name -> asyncRefreshOthersFeMetadataCache(dbName, name));
         }
         // Schema and property changes, branches and tags, and the table procedures (rollback, cherry-pick,
-        // expire snapshots, ...) all commit new table metadata. A rename drops the old name, and the new one too:
-        // a peer may still cache a table that had it before, dropped by another engine.
-        if (!commitsOnlyThroughSink(stmt)) {
-            invalidateOthersFeTable(dbName, tableName);
-            newTableName.ifPresent(name -> invalidateOthersFeTable(dbName, name));
-        }
+        // expire snapshots, ...) all commit new table metadata.
+        notifyOthersFeTableAltered(stmt, dbName, tableName);
+        newTableName.ifPresent(name -> notifyOthersFeTableAltered(stmt, dbName, name));
         return resultSet;
+    }
+
+    // The background refresh always, as the fallback for a peer the wait misses or skips (a timeout of 0 or less),
+    // and the wait for the other FEs, unless the statement committed only through finishSink, which already waited
+    private void notifyOthersFeTableAltered(AlterTableStmt stmt, String dbName, String tableName) {
+        if (commitsOnlyThroughSink(stmt)) {
+            asyncRefreshOthersFeMetadataCache(dbName, tableName);
+        } else {
+            notifyOthersFeTableChanged(dbName, tableName);
+        }
     }
 
     private static Optional<String> renamedTo(AlterTableStmt stmt) {

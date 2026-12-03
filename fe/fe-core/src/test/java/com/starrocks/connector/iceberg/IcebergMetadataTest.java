@@ -2351,8 +2351,38 @@ public class IcebergMetadataTest extends TableTestBase {
 
         Assertions.assertAll(
                 () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "newTbl"))),
-                () -> Assertions.assertEquals(List.of(refreshOf("db", "tbl"), refreshOf("db", "newTbl"),
-                        invalidationOf("db", "tbl"), invalidationOf("db", "newTbl")), requests));
+                () -> Assertions.assertEquals(List.of(refreshOf("db", "tbl"), invalidationOf("db", "tbl"),
+                        refreshOf("db", "newTbl"), invalidationOf("db", "newTbl")), requests));
+    }
+
+    @Test
+    public void testAlterTableRenameWithAnUnknownCommitStateDropsBothNames(
+            @Mocked IcebergHiveCatalog icebergHiveCatalog) throws Exception {
+        // The rename may have landed although the statement fails: what this FE or a peer caches under either name
+        // can be stale
+        new MockUp<ConnectorAlterTableExecutor>() {
+            @Mock
+            public ShowResultSet execute() {
+                throw new CommitStateUnknownException(new RuntimeException("503 from the catalog"));
+            }
+        };
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), null);
+        Map<TableIdentifier, org.apache.iceberg.Table> cached = cachedNativeTables(metadata);
+        cached.put(TableIdentifier.of("db", "tbl"), mockedNativeTableA);
+        cached.put(TableIdentifier.of("db", "newTbl"), mockedNativeTableA);
+        List<String> requests = recordOtherFeRequests();
+
+        Assertions.assertThrows(CommitStateUnknownException.class,
+                () -> metadata.alterTable(new ConnectContext(), new AlterTableStmt(
+                        createTableRef(new TableName("db", "tbl")),
+                        Lists.newArrayList(new TableRenameClause("newTbl")))));
+
+        Assertions.assertAll(
+                () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "tbl"))),
+                () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "newTbl"))),
+                () -> Assertions.assertEquals(List.of(refreshOf("db", "tbl"), invalidationOf("db", "tbl"),
+                        refreshOf("db", "newTbl"), invalidationOf("db", "newTbl")), requests));
     }
 
     @Test
