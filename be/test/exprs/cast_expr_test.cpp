@@ -2512,8 +2512,8 @@ TEST_F(VectorizedCastExprTest, json_to_array) {
     EXPECT_EQ("[1,2,3]", cast_json_to_array(cast_expr, TYPE_INT, "[1,2,3]"));
     EXPECT_EQ("[1,2,3]", cast_json_to_array(cast_expr, TYPE_INT, "[1,   2,  3]"));
     EXPECT_EQ("[]", cast_json_to_array(cast_expr, TYPE_INT, "[]"));
-    EXPECT_EQ("[]", cast_json_to_array(cast_expr, TYPE_INT, ""));
-    EXPECT_EQ("[]", cast_json_to_array(cast_expr, TYPE_INT, "a"));
+    EXPECT_EQ("NULL", cast_json_to_array(cast_expr, TYPE_INT, ""));
+    EXPECT_EQ("NULL", cast_json_to_array(cast_expr, TYPE_INT, "a"));
     EXPECT_EQ("[NULL,NULL]", cast_json_to_array(cast_expr, TYPE_INT, "[\"a\",\"b\"]"));
 
     EXPECT_EQ("[1.1,2.2,3.3]", cast_json_to_array(cast_expr, TYPE_DOUBLE, "[1.1,2.2,3.3]"));
@@ -2525,7 +2525,7 @@ TEST_F(VectorizedCastExprTest, json_to_array) {
 
     EXPECT_EQ(R"([{"a": 1},{"a": 2}])", cast_json_to_array(cast_expr, TYPE_JSON, R"([{"a": 1}, {"a": 2}])"));
     EXPECT_EQ(R"([null,{"a": 2}])", cast_json_to_array(cast_expr, TYPE_JSON, R"( [null, {"a": 2}] )"));
-    EXPECT_EQ(R"([])", cast_json_to_array(cast_expr, TYPE_JSON, R"( {"a": 1} )"));
+    EXPECT_EQ("NULL", cast_json_to_array(cast_expr, TYPE_JSON, R"( {"a": 1} )"));
 }
 
 static ColumnPtr cast_json_to_array_ptr(TExprNode& cast_expr, LogicalType element_type, const ColumnPtr& src) {
@@ -2680,8 +2680,8 @@ TEST_F(VectorizedCastExprTest, json_to_struct) {
               cast_json_to_struct(cast_expr, {TYPE_INT, TYPE_INT, TYPE_INT}, {"col1", "col2", "col3"}, "[1,   2,  3]"));
     EXPECT_EQ("{col1:NULL,col2:NULL,col3:NULL}",
               cast_json_to_struct(cast_expr, {TYPE_INT, TYPE_INT, TYPE_INT}, {"col1", "col2", "col3"}, "[]"));
-    EXPECT_EQ("{col1:NULL}", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, ""));
-    EXPECT_EQ("{col1:NULL}", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, "a"));
+    EXPECT_EQ("NULL", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, ""));
+    EXPECT_EQ("NULL", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, "a"));
     EXPECT_EQ("{col1:NULL,col2:NULL}",
               cast_json_to_struct(cast_expr, {TYPE_INT, TYPE_INT}, {"col1", "col2"}, R"(["a","b"])"));
 
@@ -2781,6 +2781,260 @@ static ColumnPtr cast_to_variant(const TypeDescriptor& from_type, const ColumnPt
     return expr->evaluate(nullptr, nullptr);
 }
 
+<<<<<<< HEAD
+=======
+static ColumnPtr cast_from_variant(const TTypeDesc& to_type_desc, const ColumnPtr& column,
+                                   bool allow_throw_exception = false) {
+    TExprNode cast_expr;
+    cast_expr.opcode = TExprOpcode::CAST;
+    cast_expr.node_type = TExprNodeType::CAST_EXPR;
+    cast_expr.num_children = 1;
+    cast_expr.__isset.opcode = true;
+    cast_expr.__isset.child_type = true;
+    cast_expr.child_type = to_thrift(TYPE_VARIANT);
+    cast_expr.type = to_type_desc;
+    cast_expr.__set_child_type_desc(TypeDescriptor(TYPE_VARIANT).to_thrift());
+
+    ObjectPool pool;
+    std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, cast_expr, allow_throw_exception));
+    TExprNode child_node;
+    child_node.node_type = TExprNodeType::SLOT_REF;
+    child_node.type = gen_type_desc(TPrimitiveType::VARIANT);
+    child_node.child_type = TPrimitiveType::VARIANT;
+    child_node.num_children = 0;
+    child_node.__isset.child_type = true;
+    MockExpr child(child_node, column);
+    expr->_children.push_back(&child);
+    return expr->evaluate(nullptr, nullptr);
+}
+
+// Runs a throwing VARIANT cast and returns the error it raised, or "" when it did not raise one.
+static std::string cast_from_variant_error(const TTypeDesc& to_type_desc, const ColumnPtr& column) {
+    try {
+        cast_from_variant(to_type_desc, column, true);
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
+}
+
+static ColumnPtr make_const_variant_column_from_json(const std::string& json_text, size_t size) {
+    auto json = JsonValue::parse(json_text);
+    CHECK(json.ok()) << json.status().to_string();
+    auto encoded = VariantEncoder::encode_json_to_variant(json.value());
+    CHECK(encoded.ok()) << encoded.status().to_string();
+
+    auto variant_column = VariantColumn::create();
+    variant_column->append(encoded.value());
+    return ConstColumn::create(std::move(variant_column), size);
+}
+
+static VariantRowValue make_variant_row_from_json(const std::string& json_text) {
+    auto json = JsonValue::parse(json_text);
+    CHECK(json.ok()) << json.status().to_string();
+    auto encoded = VariantEncoder::encode_json_to_variant(json.value());
+    CHECK(encoded.ok()) << encoded.status().to_string();
+    return encoded.value();
+}
+
+// A cast may produce a SQL NULL even when its input has no SQL NULL bitmap.
+// Exercise the same values with all input wrappers; collection contents must not
+// decide whether the row-level bitmap is retained.
+TEST_F(VectorizedCastExprTest, complex_cast_preserves_generated_row_nulls) {
+    const std::vector<JsonValue> values = {JsonValue::parse(R"({"a":1})").value(),
+                                           JsonValue::parse("[1,2]").value(),
+                                           JsonValue::from_int(7),
+                                           JsonValue::parse("[]").value(),
+                                           JsonValue::parse("{}").value(),
+                                           JsonValue::parse(R"({"b":7})").value(),
+                                           JsonValue::parse(R"({"a":null})").value(),
+                                           JsonValue::parse("[null]").value(),
+                                           JsonValue::from_null(),
+                                           JsonValue::from_bool(true),
+                                           JsonValue::from_string("text")};
+    const std::vector<std::string> array_expected = {"NULL", "[1,2]",  "NULL", "[]",   "NULL", "NULL",
+                                                     "NULL", "[NULL]", "NULL", "NULL", "NULL"};
+    const std::vector<std::string> json_struct_expected = {"{a:1}",    "{a:1}",    "NULL",     "{a:NULL}",
+                                                           "{a:NULL}", "{a:NULL}", "{a:NULL}", "{a:NULL}",
+                                                           "NULL",     "NULL",     "NULL"};
+    const std::vector<std::string> variant_struct_expected = {
+            "{a:1}", "NULL", "NULL", "NULL", "{a:NULL}", "{a:NULL}", "{a:NULL}", "NULL", "NULL", "NULL", "NULL"};
+
+    for (bool variant : {false, true}) {
+        for (bool array : {false, true}) {
+            const auto& expected = array ? array_expected : (variant ? variant_struct_expected : json_struct_expected);
+            for (bool nullable : {false, true}) {
+                for (bool constant : {false, true}) {
+                    SCOPED_TRACE(::testing::Message() << "variant=" << variant << ", array=" << array
+                                                      << ", nullable=" << nullable << ", constant=" << constant);
+                    const size_t batches = constant ? values.size() : 1;
+                    for (size_t batch = 0; batch < batches; ++batch) {
+                        MutableColumnPtr data = variant ? MutableColumnPtr(VariantColumn::create())
+                                                        : MutableColumnPtr(JsonColumn::create());
+                        const size_t rows = constant ? 1 : values.size();
+                        for (size_t row = 0; row < rows; ++row) {
+                            const auto& value = values[constant ? batch : row];
+                            if (variant) {
+                                auto encoded = VariantEncoder::encode_json_to_variant(value);
+                                ASSERT_TRUE(encoded.ok());
+                                down_cast<VariantColumn*>(data.get())->append(encoded.value());
+                            } else {
+                                down_cast<JsonColumn*>(data.get())->append(value);
+                            }
+                        }
+                        if (nullable) {
+                            data = NullableColumn::create(std::move(data), NullColumn::create(rows, DATUM_NOT_NULL));
+                            if (!constant) {
+                                data->append_nulls(1);
+                            }
+                        }
+                        ColumnPtr input = std::move(data);
+                        if (constant) {
+                            input = ConstColumn::create(std::move(input), 3);
+                        }
+
+                        TExprNode node;
+                        node.__set_node_type(TExprNodeType::CAST_EXPR);
+                        node.__set_opcode(TExprOpcode::CAST);
+                        node.__set_num_children(1);
+                        node.__set_child_type(variant ? TPrimitiveType::VARIANT : TPrimitiveType::JSON);
+                        node.__set_type(array ? gen_array_type_desc(TPrimitiveType::INT)
+                                              : gen_struct_type_desc({TPrimitiveType::INT}, {"a"}));
+                        ObjectPool pool;
+                        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, node));
+                        ASSERT_NE(nullptr, expr);
+                        MockExpr child(TypeDescriptor(variant ? TYPE_VARIANT : TYPE_JSON), input);
+                        expr->add_child(&child);
+                        auto result = expr->evaluate_checked(nullptr, nullptr);
+                        ASSERT_TRUE(result.ok()) << result.status();
+                        ASSERT_EQ(input->size(), result.value()->size());
+                        ASSERT_EQ(constant, result.value()->is_constant());
+                        const Column* output = result.value().get();
+                        if (constant) {
+                            output = down_cast<const ConstColumn*>(output)->data_column().get();
+                        }
+                        for (size_t row = 0; row < rows; ++row) {
+                            const auto& want = expected[constant ? batch : row];
+                            EXPECT_EQ(want, output->debug_item(row));
+                            EXPECT_EQ(want == "NULL", output->is_null(row));
+                        }
+                        if (nullable && !constant) {
+                            EXPECT_TRUE(output->is_null(rows));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static StatusOr<std::string> variant_json_at(const ColumnPtr& result, size_t row_num) {
+    auto* data_col = ColumnHelper::get_data_column(result.get());
+    auto* variant_col = down_cast<const VariantColumn*>(data_col);
+    VariantRowValue cell;
+    const VariantRowValue* row = variant_col->get_row_value(row_num, &cell);
+    if (row == nullptr) {
+        return Status::InvalidArgument("failed to get variant row value");
+    }
+    return row->to_json();
+}
+
+static ColumnPtr make_root_typed_only_variant_bigint_column(const std::vector<int64_t>& values,
+                                                            const std::vector<uint8_t>& is_null) {
+    auto data = Int64Column::create();
+    auto null = NullColumn::create();
+    CHECK_EQ(values.size(), is_null.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        data->append(values[i]);
+        null->append(is_null[i]);
+    }
+
+    return cast_to_variant(TYPE_BIGINT_DESC, NullableColumn::create(std::move(data), std::move(null)));
+}
+
+static ColumnPtr make_root_typed_only_variant_array_column(const std::vector<DatumArray>& values,
+                                                           const std::vector<uint8_t>& is_null) {
+    CHECK_EQ(values.size(), is_null.size());
+    auto array_col = ColumnHelper::create_column(TYPE_ARRAY_INT_DESC, true);
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (is_null[i] != 0) {
+            array_col->append_nulls(1);
+        } else {
+            array_col->append_datum(Datum(values[i]));
+        }
+    }
+
+    return cast_to_variant(TYPE_ARRAY_INT_DESC, array_col);
+}
+
+static ColumnPtr make_base_shredded_root_bigint_variant_column(const std::vector<int64_t>& values,
+                                                               const std::vector<uint8_t>& is_null) {
+    auto data = Int64Column::create();
+    auto null = NullColumn::create();
+    CHECK_EQ(values.size(), is_null.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        data->append(values[i]);
+        null->append(is_null[i]);
+    }
+
+    return cast_to_variant(TYPE_BIGINT_DESC, NullableColumn::create(std::move(data), std::move(null)));
+}
+
+static ColumnPtr make_root_typed_only_variant_map_column(const std::vector<DatumMap>& values,
+                                                         const std::vector<uint8_t>& is_null) {
+    CHECK_EQ(values.size(), is_null.size());
+    TypeDescriptor map_type = TypeDescriptor::create_map_type(TYPE_VARCHAR_DESC, TYPE_INT_DESC);
+    auto map_col = ColumnHelper::create_column(map_type, true);
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (is_null[i] != 0) {
+            map_col->append_nulls(1);
+        } else {
+            map_col->append_datum(Datum(values[i]));
+        }
+    }
+    return cast_to_variant(map_type, map_col);
+}
+
+static ColumnPtr make_root_typed_only_variant_struct_column(const std::vector<DatumStruct>& values,
+                                                            const std::vector<uint8_t>& is_null) {
+    CHECK_EQ(values.size(), is_null.size());
+    TypeDescriptor struct_type = TypeDescriptor::create_struct_type({"x", "y"}, {TYPE_INT_DESC, TYPE_VARCHAR_DESC});
+    auto struct_col = ColumnHelper::create_column(struct_type, true);
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (is_null[i] != 0) {
+            struct_col->append_nulls(1);
+        } else {
+            struct_col->append_datum(Datum(values[i]));
+        }
+    }
+    return cast_to_variant(struct_type, struct_col);
+}
+
+static ColumnPtr make_base_shredded_root_typed_variant_column(const VariantRowValue& typed_variant, size_t rows) {
+    auto variant = VariantColumn::create();
+    for (size_t i = 0; i < rows; ++i) {
+        variant->append(typed_variant);
+    }
+    return variant;
+}
+
+static void assert_const_or_expanded_result(const ColumnPtr& result, size_t input_size,
+                                            const std::string& expected_debug) {
+    // A constant input must still cover every input row: the caller reads the result at the chunk's row count.
+    ASSERT_EQ(input_size, result->size());
+    const size_t rows = result->size();
+    for (size_t i = 0; i < rows; ++i) {
+        ASSERT_FALSE(result->is_null(i));
+        std::string debug = result->debug_item(i);
+        constexpr std::string_view kConstPrefix = "CONST: ";
+        if (debug.rfind(kConstPrefix.data(), 0) == 0) {
+            debug.erase(0, kConstPrefix.size());
+        }
+        EXPECT_EQ(expected_debug, debug);
+    }
+}
+
+>>>>>>> bbc2504 ([UT] Preserve row NULLs generated by JSON and VARIANT casts (#85368))
 TEST_F(VectorizedCastExprTest, json_to_map) {
     EXPECT_EQ(R"({'1':1,'2':true,'3':null,'4':[5, 6, 7],'5':{"k51": "v51"}})",
               cast_json_to_map(TYPE_VARCHAR, TYPE_JSON,
