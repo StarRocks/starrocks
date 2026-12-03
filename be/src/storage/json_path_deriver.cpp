@@ -671,13 +671,13 @@ void dfs_downgrade_uint(JsonFlatPath* node) {
     }
 }
 
-<<<<<<< HEAD
 static void dfs_mark_remain(JsonFlatPath* node) {
     node->remain = true;
     for (auto& [_, child] : node->children) {
         dfs_mark_remain(child.get());
     }
-=======
+}
+
 // A flat JSON sub-column is addressed by a PATH STRING whose levels are joined with '.', and a key
 // that carries the separator itself is wrapped in quotes (the FE wraps it, see
 // SubfieldAccessPathNormalizer.formatJsonPath) and unwrapped again by JsonFlatPath::split_path().
@@ -695,7 +695,6 @@ static bool key_survives_path_round_trip(const std::string_view& key) {
     const std::string as_level = std::string(key) + ".probe";
     auto [level_key, level_next] = JsonFlatPath::split_path(as_level);
     return level_key == key && level_next == "probe";
->>>>>>> 3ec20fc1d49... [BugFix] Keep a JSON key whose path string does not round-trip out of the flat schema (#61951)
 }
 
 // why dfs? because need compute parent isn't extract base on bottom-up, stack is not suitable
