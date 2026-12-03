@@ -51,22 +51,7 @@ public class StatisticsUtils {
     private static final Logger LOG = LogManager.getLogger(StatisticsUtils.class);
 
     public static Table getTableByUUID(ConnectContext context, String tableUUID) {
-<<<<<<< HEAD
-        String[] splits = tableUUID.split("\\.");
-
-        Preconditions.checkState(splits.length == 4);
-        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(context, splits[0], splits[1], splits[2]);
-        if (table == null) {
-            throw new SemanticException("Table [%s.%s.%s] does not exist", splits[0], splits[1], splits[2]);
-        }
-        if (table.getUUID().equals(tableUUID)) {
-            return table;
-        } else {
-            throw new SemanticException("Table [%s.%s.%s] does not exist", splits[0], splits[1], splits[2]);
-        }
-=======
         return resolveStatisticsTable(context, parseStatisticsTableName(tableUUID), tableUUID);
->>>>>>> f34f343b26f... [BugFix] Resolve Iceberg ANALYZE statistics for nested namespaces (#71917)
     }
 
     public static Triple<String, Database, Table> getTableTripleByUUID(ConnectContext context, String tableUUID) {
@@ -76,20 +61,14 @@ public class StatisticsUtils {
             throw new SemanticException("Database [%s.%s] does not exist", name.catalog(), name.database());
         }
 
-<<<<<<< HEAD
-        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(context, splits[0], splits[1], splits[2]);
-        if (table == null) {
-            throw new SemanticException("Table [%s.%s.%s] does not exist", splits[0], splits[1], splits[2]);
-=======
         return ImmutableTriple.of(name.catalog(), db, resolveStatisticsTable(context, name, tableUUID));
     }
 
     private static Table resolveStatisticsTable(ConnectContext context, StatisticsTableName name, String tableUUID) {
-        Table table = GlobalStateMgr.getCurrentState().getStatisticStorage()
-                .resolveConnectorTableForStatistics(context, name.catalog(), name.database(), name.table());
+        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr()
+                .getTable(context, name.catalog(), name.database(), name.table());
         if (table == null || !table.getUUID().equals(tableUUID)) {
             throw new SemanticException("Table [%s.%s.%s] does not exist", name.catalog(), name.database(), name.table());
->>>>>>> f34f343b26f... [BugFix] Resolve Iceberg ANALYZE statistics for nested namespaces (#71917)
         }
         return table;
     }
