@@ -585,8 +585,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
             connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         }
     }
-<<<<<<< HEAD
-=======
 
     /**
      * A table may legally own a column whose name is literally a JSON path -- a varchar `j.a` beside a
@@ -775,5 +773,4 @@ public class JsonPathRewriteTest extends PlanTestBase {
         }
     }
 
->>>>>>> 8790d50cea6... [BugFix] Do not rewrite a JSON path whose column name cannot survive the linear path (#61818)
 }
