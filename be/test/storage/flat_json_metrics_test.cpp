@@ -73,10 +73,8 @@ TEST(FlatJsonMetricsTest, InstallRegistersDurationAndCompactionMetrics) {
     metrics.flat_json_compaction_schema_change_total.increment(11);
     assert_metric_value(&registry, "flat_json_compaction_schema_change_total", "11");
 
-<<<<<<< HEAD
     metrics.flat_json_compaction_streaming_total.increment(12);
     assert_metric_value(&registry, "flat_json_compaction_streaming_total", "12");
-=======
     metrics.flat_json_compaction_fallback_total.increment(12);
     assert_metric_value(&registry, "flat_json_compaction_fallback_total", "12");
 
@@ -87,7 +85,6 @@ TEST(FlatJsonMetricsTest, InstallRegistersDurationAndCompactionMetrics) {
 
     metrics.flat_json_write_declined_total.increment(14);
     assert_metric_value(&registry, "flat_json_write_declined_total", "14");
->>>>>>> 41d27c38f9a... [BugFix] Report why a JSON column was not flattened instead of staying silent (#62390)
 }
 
 } // namespace starrocks

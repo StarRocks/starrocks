@@ -516,7 +516,6 @@ TEST_F(JsonFlattenerTest, testClean) {
     }
 }
 
-<<<<<<< HEAD
 // Key names that are data (ids, timestamps) give every row new paths, none of which can ever reach
 // the sparsity threshold. The derivation trie must stay bounded regardless, the common key must still
 // be extracted, and everything else must survive flattening in the remain column.
@@ -1146,7 +1145,9 @@ TEST_F(JsonFlattenerTest, testCompactionMovingRepeatedKeyOutOfRemainKeepsEveryCo
         };
         EXPECT_EQ(keys(want.to_vslice()), keys(got->to_vslice()))
                 << "row " << row << ": want " << inputs[row] << ", got " << got->to_string_uncheck();
-=======
+    }
+}
+
 // The deriver can stop before it reads a single document, on a rule of its own with a config knob
 // behind it. What it hands back then is an empty path list -- the very same thing it hands back for
 // a column of unstructured documents, which the writer is deliberately silent about. So the reason
@@ -1231,7 +1232,6 @@ TEST_F(JsonFlattenerTest, testDeclinedReasonNullFactor) {
 
         EXPECT_TRUE(jf.flat_paths().empty());
         EXPECT_TRUE(jf.declined_reason().ok()) << jf.declined_reason();
->>>>>>> 41d27c38f9a... [BugFix] Report why a JSON column was not flattened instead of staying silent (#62390)
     }
 }
 
