@@ -44,10 +44,7 @@
 #include "common/config_compaction_fwd.h"
 #include "common/config_ingest_fwd.h"
 #include "common/config_json_flat_fwd.h"
-<<<<<<< HEAD
 #include "common/config_lake_fwd.h"
-=======
->>>>>>> 776590ca08f... [BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#62374)
 #include "common/config_primary_key_fwd.h"
 #include "common/config_rowset_fwd.h"
 #include "common/config_storage_fwd.h"
@@ -57,10 +54,7 @@
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
 #include "gutil/strings/substitute.h"
-<<<<<<< HEAD
 #include "io/input_stream.h"
-=======
->>>>>>> 776590ca08f... [BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#62374)
 #include "platform/key_cache.h"
 #include "storage/chunk_helper.h"
 #include "storage/datum_variant.h"
@@ -70,19 +64,13 @@
 #include "storage/lake/delta_writer.h"
 #include "storage/lake/meta_file.h"
 #include "storage/lake/metacache.h"
-<<<<<<< HEAD
 #include "storage/lake/rowset_update_state.h"
-=======
->>>>>>> 776590ca08f... [BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#62374)
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/tablet_reader.h"
 #include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_writer.h"
 #include "storage/lake/test_util.h"
-<<<<<<< HEAD
 #include "storage/rowset/column_iterator.h"
-=======
->>>>>>> 776590ca08f... [BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#62374)
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_options.h"
@@ -7788,26 +7776,7 @@ TEST_F(LakePcuSchemaDriftTest, WriteThenDropTargetColumn_ReturnsInternalError) {
             << "expected 'unique id' in message; got: " << st.message();
 }
 
-<<<<<<< HEAD
 // A primary key tablet with a JSON column, for a column-mode partial update followed by a compaction.
-=======
-// A table's flat JSON properties must survive a lake column-mode partial update whose tablet
-// metadata happens not to be in TabletManager's cache.
-//
-// ColumnModePartialUpdateHandler::_prepare_delta_column_group_writer builds the SegmentWriterOptions
-// for the .cols delta column group by hand, so it does not go through RowsetWriterContext where the
-// other writers pick the table config up. It used to read the config through
-// TabletManager::get_latest_cached_tablet_metadata(), which only probes the metacache and never
-// falls back to the object store, and it treated "not cached" as "this table sets no config".
-// That probe misses right after a BE restart, after an LRU eviction, and on any node that has not
-// itself published this tablet -- the options then carry no config and SegmentWriter falls back to
-// config::enable_json_flat, so a table created with "flat_json.enable" = "false" has its JSON
-// column silently flattened, with the table property still reading "false" and nothing in the log
-// or the metrics to say otherwise.
-//
-// The publish metadata the handler is already handed is version-pinned, so reading the config from
-// there is both correct and free. Pruning the metacache below is what a BE restart does to it.
->>>>>>> 776590ca08f... [BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#62374)
 class LakeColumnModeFlatJsonConfigTest : public TestBase {
 public:
     LakeColumnModeFlatJsonConfigTest() : TestBase(kTestDirectory) {
@@ -7941,7 +7910,6 @@ public:
         return forms;
     }
 
-<<<<<<< HEAD
     // Whether a delta column group of |metadata| holds the column with |unique_id|.
     static bool has_dcg_of(const TabletMetadataPB& metadata, int32_t unique_id) {
         for (const auto& [_, dcg] : metadata.dcg_meta().dcgs()) {
@@ -8071,7 +8039,8 @@ public:
         for (const auto& [where, is_flat] : collect_json_column_forms(version)) {
             EXPECT_TRUE(is_flat) << where;
         }
-=======
+    }
+
     // One full load, then one COLUMN_UPDATE_MODE partial update of the JSON column, with the
     // metacache pruned in between so the publish runs against a cold cache the way it does after a
     // BE restart. Returns the physical form of the JSON column everywhere it landed.
@@ -8125,7 +8094,6 @@ public:
 
         CHECK_OK(publish_single_version(tablet_id, ++version, txn_id).status());
         return collect_json_column_forms(version);
->>>>>>> 776590ca08f... [BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#62374)
     }
 
     constexpr static const char* const kTestDirectory = "test_lake_column_mode_flat_json_config";
@@ -8143,7 +8111,6 @@ protected:
     Chunk::SlotHashMap _partial_slot_cid_map;
 };
 
-<<<<<<< HEAD
 // A column-mode partial update gives a segment a .cols delta column group holding the whole new JSON column, and
 // the segment iterator reads that column from the .cols file. Compaction derived the flat JSON layout from the
 // segments' own column readers and read the .cols values through it, so a string written over the segments' BIGINT
@@ -8594,7 +8561,6 @@ INSTANTIATE_TEST_SUITE_P(LakeMultiStatementPartialUpdateTest, LakeMultiStatement
                              return info.param == 1 ? std::string("serial_rewrite") : std::string("parallel_rewrite");
                          });
 
-=======
 TEST_F(LakeColumnModeFlatJsonConfigTest, column_update_keeps_table_flat_json_config_on_cold_cache) {
     // The defect only shows when the be.conf global says "flatten": the table's "do not" is then the
     // only thing that can stop it.
@@ -8637,5 +8603,4 @@ TEST_F(LakeColumnModeFlatJsonConfigTest, column_update_follows_globals_when_tabl
     }
 }
 
->>>>>>> 776590ca08f... [BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#62374)
 } // namespace starrocks::lake

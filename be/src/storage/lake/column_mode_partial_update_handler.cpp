@@ -62,6 +62,7 @@
 #include "storage/lake/meta_file.h"
 #include "storage/lake/parallel_task_runner.h"
 #include "storage/lake/primary_key_manager.h"
+#include "storage/lake/rowset_update_state.h"
 #include "storage/pk_vector_chunk_size.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/column_reader.h"

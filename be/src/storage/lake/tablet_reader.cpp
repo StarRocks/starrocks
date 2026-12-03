@@ -1268,10 +1268,11 @@ Status TabletReader::init_compaction_column_paths(const TabletReaderParams& read
     }
 
     std::shared_ptr<FlatJsonConfig> flat_json_config;
-    if (auto metadata = _tablet_mgr->get_latest_cached_tablet_metadata(_tablet_metadata->id());
-        metadata && metadata->has_flat_json_config()) {
+    // Read the version this reader was opened on. A newer cached metadata must not supply
+    // this compaction's config; missing config means globals for both the gate and the deriver.
+    if (_tablet_metadata->has_flat_json_config()) {
         flat_json_config = std::make_shared<FlatJsonConfig>();
-        flat_json_config->update(metadata->flat_json_config());
+        flat_json_config->update(_tablet_metadata->flat_json_config());
     }
     // Only a table that flattens JSON writes the output flat; otherwise inputs read flat are merged back.
     const bool mixed_inputs =
@@ -1338,22 +1339,7 @@ Status TabletReader::init_compaction_column_paths(const TabletReaderParams& read
         const bool mixed = !readers.empty() && readers.size() + num_plain == num_readers && num_plain > 0;
         if (readers.size() == num_readers || (mixed && mixed_inputs)) {
             JsonPathDeriver deriver;
-<<<<<<< HEAD
             deriver.init_flat_json_config(flat_json_config.get());
-=======
-
-            // _tablet_metadata is the version this reader was opened on, so the table's own
-            // flat_json properties are already in hand. Probing TabletManager's cache for them
-            // instead only added a way to lose them: a miss there yields no config at all, and the
-            // deriver then falls back to the be.conf globals -- deciding the compacted column's
-            // shape from the wrong settings on a table that set its own.
-            if (_tablet_metadata->has_flat_json_config()) {
-                auto flat_json_config = std::make_shared<FlatJsonConfig>();
-                flat_json_config->update(_tablet_metadata->flat_json_config());
-                deriver.init_flat_json_config(flat_json_config.get());
-            }
-
->>>>>>> 776590ca08f... [BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#62374)
             deriver.derived(readers);
             auto paths = deriver.flat_paths();
             auto types = deriver.flat_types();
