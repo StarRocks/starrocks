@@ -191,6 +191,7 @@ public class FunctionSet {
     public static final String SM3 = "sm3";
     public static final String BLAKE3 = "blake3";
     public static final String FROM_BINARY = "from_binary";
+    public static final String FROM_UTF8 = "from_utf8";
     public static final String TO_BINARY = "to_binary";
     // NOTE: those functions are used to encode the fingerprint of the data, it is used to identify the data in the database.
     // Don't change the implementation of these functions, otherwise it may cause compatibility issues for incrmental mvs.

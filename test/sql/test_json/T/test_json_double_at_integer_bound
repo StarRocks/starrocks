@@ -6,8 +6,8 @@
 -- `v > 2^127`. A bound is not greater than itself, so exactly 2^63 reached static_cast<int64_t> and
 -- exactly 2^127 reached static_cast<int128_t>, which is undefined for a value the type cannot hold
 -- and produced the type minimum. Powers of two are exact in a double, so the guard now rejects
--- everything at or above 2^(N-1) as well. TINYINT, SMALLINT and INT hold their maximum exactly, so
--- their guard was already right and does not move, which the second table pins down.
+-- everything at or above 2^(N-1) as well. The newer narrow-integer behavior follows the ordinary
+-- CAST interval and truncation contract; the second table checks both conversions together.
 create table t1_${uuid0} (k int, j json) duplicate key(k)
   distributed by hash(k) buckets 1 properties("replication_num"="1","flat_json.enable"="false");
 -- Every value here is a JSON double except k=11, a vpack integer that stands for the branch this
@@ -47,11 +47,10 @@ select k, cast(j->'$.v' as bigint) as v from t1_${uuid0} order by k;
 select k, cast(j->'$.v' as largeint) as v from t1_${uuid0} order by k;
 create table t2_${uuid0} (k int, j json) duplicate key(k)
   distributed by hash(k) buckets 1 properties("replication_num"="1","flat_json.enable"="false");
--- With the pruning on a narrow cast is routed through BIGINT and never reaches the narrow guards, so
--- with it still off this is the only statement in the case that exercises them. 127, 32767 and
--- 2147483647 are all below 2^53 and a double holds them exactly, so these guards were already right
--- and none of these answers may move: a fraction just above the maximum is rejected, as it was
--- before, while the same value one width up is accepted and truncated.
+-- Keep pruning off so the narrow JSON casts reach their own guards, rather than a BIGINT scan read.
+-- Match ordinary CAST on the exact interval [-2^(N-1), 2^(N-1)): positive fractions just above the
+-- integer maximum truncate towards zero, while the exclusive upper bound and values below the
+-- inclusive lower bound are rejected. Keep every original boundary and compare both paths below.
 insert into t2_${uuid0} values
   (1, parse_json('{"v":127.0}')),
   (2, parse_json('{"v":127.5}')),
@@ -68,6 +67,13 @@ insert into t2_${uuid0} values
   (13, parse_json('{"v":-2147483648.0}'));
 select k, cast(j->'$.v' as tinyint) as t, cast(j->'$.v' as smallint) as s,
        cast(j->'$.v' as int) as i, cast(j->'$.v' as bigint) as b
+  from t2_${uuid0} order by k;
+-- NULL-safe equality pins overflow NULLs as well as the exact truncated values.
+select k,
+       cast(j->'$.v' as tinyint) <=> cast(get_json_double(j, '$.v') as tinyint) as same_t,
+       cast(j->'$.v' as smallint) <=> cast(get_json_double(j, '$.v') as smallint) as same_s,
+       cast(j->'$.v' as int) <=> cast(get_json_double(j, '$.v') as int) as same_i,
+       cast(j->'$.v' as bigint) <=> cast(get_json_double(j, '$.v') as bigint) as same_b
   from t2_${uuid0} order by k;
 set cbo_prune_json_subfield = true;
 create table t3_${uuid0} (k int, j json) duplicate key(k)

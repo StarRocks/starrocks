@@ -29,6 +29,7 @@
 
 #include "base/bthreads/util.h"
 #include "base/coding.h"
+#include "base/container/lru_cache.h"
 #include "base/failpoint/fail_point.h"
 #include "base/hash/crc32c.h"
 #include "base/path/filesystem_util.h"
@@ -58,13 +59,16 @@
 #include "storage/lake/versioned_tablet.h"
 #include "storage/protobuf_file.h"
 #include "storage/rowset/column_iterator.h"
+#include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment.h"
+#include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage/utils.h"
+#include "storage_primitive/chunk_iterator.h"
 #include "test_util.h"
 #include "types/datum.h"
 
@@ -3458,6 +3462,50 @@ TEST_F(LakeTabletManagerTest, load_segment_schema_mismatch_preserves_newer_repla
     EXPECT_EQ(winner.get(), repeated.get());
     EXPECT_EQ(0, repeated_stats.segments_opened);
     EXPECT_EQ(1, callback_count);
+}
+
+// The segment metadata cache sizes itself by the charge each segment reports, and Segment::mem_usage() adds up what
+// its column readers report instead of walking them. The charge must still move with mem_usage() when an iterator
+// init loads the column indexes with the cache size updated in batch mode, and equal it when the entry leaves.
+TEST_F(LakeTabletManagerTest, segment_cache_charge_follows_column_index_loads) {
+    ASSIGN_OR_ABORT(auto data, write_segment_schema_cache_test_data(_tablet_manager));
+    const auto cache_key = starrocks::lake::MetacacheKey::TEST_from_string(data.file_info.cache_key());
+    auto* metacache = _tablet_manager->metacache();
+    size_t footer_hint = 16 * 1024;
+    ASSIGN_OR_ABORT(auto segment, _tablet_manager->load_segment(data.file_info, 0, &footer_hint, LakeIOOptions{},
+                                                                /*fill_meta_cache=*/true, data.full_schema));
+    ASSERT_EQ(segment.get(), metacache->lookup_segment(cache_key).get());
+    const size_t opened_cache_usage = metacache->segment_metadata_memory_usage();
+    const size_t opened_mem_usage = segment->mem_usage();
+
+    {
+        auto schema = ChunkHelper::convert_schema(data.full_schema);
+        SegmentReadOptions read_opts;
+        read_opts.fs = data.fs;
+        OlapReaderStatistics stats;
+        read_opts.stats = &stats;
+        ASSIGN_OR_ABORT(auto iter, segment->new_iterator(schema, read_opts));
+        auto chunk = ChunkFactory::new_chunk(schema, 16);
+        ASSERT_OK(iter->get_next(chunk.get()));
+        ASSERT_EQ(3, chunk->num_rows());
+        iter->close();
+    }
+    ASSERT_TRUE(segment->column_with_uid(0)->has_loaded_ordinal_index());
+    ASSERT_TRUE(segment->column_with_uid(1)->has_loaded_ordinal_index());
+    const size_t read_mem_usage = segment->mem_usage();
+    // Otherwise the checks below would hold even if no load reached the cache.
+    ASSERT_NE(opened_mem_usage, read_mem_usage);
+
+    // The charge moved by exactly what mem_usage() moved...
+    EXPECT_EQ(static_cast<int64_t>(read_mem_usage) - static_cast<int64_t>(opened_mem_usage),
+              static_cast<int64_t>(metacache->segment_metadata_memory_usage()) -
+                      static_cast<int64_t>(opened_cache_usage));
+    // ...and is mem_usage() itself: erasing the entry gives back that much, plus the handle and key the cache charges
+    // for every entry.
+    const size_t cache_usage_before_erase = metacache->segment_metadata_memory_usage();
+    metacache->erase(cache_key);
+    EXPECT_EQ(read_mem_usage + LRUCache::key_handle_size(CacheKey(cache_key.view())),
+              cache_usage_before_erase - metacache->segment_metadata_memory_usage());
 }
 
 #ifdef USE_STAROS

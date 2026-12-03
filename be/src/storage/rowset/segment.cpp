@@ -519,7 +519,12 @@ Status Segment::_create_column_readers(SegmentFooterPB* footer) {
         if (!res.ok()) {
             return res.status();
         }
-        _column_readers.emplace(column.unique_id(), std::move(res).value());
+        auto [it, inserted] = _column_readers.emplace(column.unique_id(), std::move(res).value());
+        if (inserted) {
+            // From here on the reader reports every change of its mem_usage() through
+            // add_column_reader_mem_usage(), so this is the only time it is measured whole.
+            add_column_reader_mem_usage(static_cast<int64_t>(it->second->mem_usage()));
+        }
     }
     return Status::OK();
 }
@@ -634,9 +639,14 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
     // Check if it's a sub-column of FlatJSON
     // case 1: it's not a FlatJSON
     // case 2: it's a FlatJSON, but it's not a flatten column in the FlatJSON
+    // Only the user paths are matched by name here. The internal "nulls" and "remain" sub-columns
+    // share this list, and a user JSON key may legitimately be called "nulls" or "remain" -- matching
+    // those by name reads the null flags, or the whole remain object, in place of the user's value.
     auto sub_readers = _column_readers[source_id]->sub_readers();
+    auto [user_sub_begin, user_sub_end] = _column_readers[source_id]->user_sub_reader_range();
     if (sub_readers) {
-        for (auto& sub_reader : *sub_readers) {
+        for (size_t i = user_sub_begin; i < user_sub_end; ++i) {
+            auto& sub_reader = (*sub_readers)[i];
             if (field_name == sub_reader->name()) {
                 auto source_iter = std::make_unique<ScalarColumnIterator>(sub_reader.get());
                 LogicalType reader_type = sub_reader.get()->column_type();
@@ -677,8 +687,8 @@ StatusOr<ColumnIteratorUPtr> Segment::_new_extended_column_iterator(const Tablet
     bool has_flatten_descendant = false;
     if (sub_readers) {
         const std::string prefix = std::string(field_name) + ".";
-        for (auto& sub_reader : *sub_readers) {
-            if (std::string_view(sub_reader->name()).starts_with(prefix)) {
+        for (size_t i = user_sub_begin; i < user_sub_end; ++i) {
+            if (std::string_view((*sub_readers)[i]->name()).starts_with(prefix)) {
                 has_flatten_descendant = true;
                 break;
             }
@@ -767,12 +777,11 @@ Status Segment::get_short_key_index(std::vector<std::string>* sk_index_values) {
 }
 
 size_t Segment::_column_index_mem_usage() const {
-    size_t size = 0;
-    for (auto& r : _column_readers) {
-        auto& reader = r.second;
-        size += reader->mem_usage();
-    }
-    return size;
+    // Kept current by the column readers instead of walked: a walk costs one call per column, and
+    // mem_usage() runs every time an iterator init loads an index of this segment (in a vertical
+    // compaction, once per column group and segment) and every time a compaction re-measures its held
+    // input segments.
+    return static_cast<size_t>(std::max<int64_t>(0, _column_readers_mem_usage.load(std::memory_order_relaxed)));
 }
 
 void Segment::turn_off_batch_update_cache_size() {
