@@ -48,6 +48,12 @@ void FlatJsonMetrics::install(MetricRegistry* registry) {
     REGISTER_FLAT_JSON_METRIC(flat_json_compaction_mixed_inputs_total);
     REGISTER_FLAT_JSON_METRIC(flat_json_compaction_plain_fallback_total);
     REGISTER_FLAT_JSON_METRIC(flat_json_compaction_schema_change_total);
+<<<<<<< HEAD
+=======
+    REGISTER_FLAT_JSON_METRIC(flat_json_compaction_fallback_total);
+    REGISTER_FLAT_JSON_METRIC(flat_json_write_fallback_total);
+    REGISTER_FLAT_JSON_METRIC(flat_json_write_declined_total);
+>>>>>>> 41d27c38f9a... [BugFix] Report why a JSON column was not flattened instead of staying silent (#62390)
 
 #undef REGISTER_FLAT_JSON_METRIC
 }
