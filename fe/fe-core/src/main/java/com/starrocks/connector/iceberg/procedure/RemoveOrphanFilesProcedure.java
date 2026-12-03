@@ -33,8 +33,10 @@ import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.hadoop.HiddenPathFilter;
 import org.apache.iceberg.io.CloseableIterable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -50,6 +52,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static com.starrocks.connector.iceberg.IcebergUtil.fileName;
 import static org.apache.iceberg.ReachableFileUtil.metadataFileLocations;
@@ -162,7 +165,8 @@ public class RemoveOrphanFilesProcedure extends IcebergTableProcedure {
 
         validFileNames.add("version-hint.text");
 
-        scanAndDeleteInvalidFiles(location, olderThanMillis, validFileNames, context.hdfsEnvironment());
+        scanAndDeleteInvalidFiles(location, table.location(), olderThanMillis, validFileNames, table.specs(),
+                context.hdfsEnvironment());
         return null;
     }
 
@@ -234,17 +238,30 @@ public class RemoveOrphanFilesProcedure extends IcebergTableProcedure {
         };
     }
 
-    private void scanAndDeleteInvalidFiles(String tableLocation, long expiration, Set<String> validFiles,
+    private void scanAndDeleteInvalidFiles(String location, String tableLocation, long expiration,
+                                           Set<String> validFiles, Map<Integer, PartitionSpec> specs,
                                            HdfsEnvironment hdfsEnvironment) {
         try {
-            URI uri = new Path(tableLocation).toUri();
+            URI uri = new Path(location).toUri();
             FileSystem fileSystem = FileSystem.get(uri, hdfsEnvironment.getConfiguration());
-            RemoteIterator<LocatedFileStatus> allFiles = fileSystem.listFiles(new Path(tableLocation), true);
+            Path tableRoot = fileSystem.makeQualified(new Path(tableLocation));
+            RemoteIterator<LocatedFileStatus> allFiles = fileSystem.listFiles(new Path(location), true);
+            Set<String> hiddenPartitionPrefixes = specs.values().stream()
+                    .flatMap(spec -> spec.fields().stream())
+                    .map(field -> field.name())
+                    .filter(name -> name.startsWith("_") || name.startsWith("."))
+                    .map(name -> name + "=")
+                    .collect(Collectors.toSet());
             List<Path> filesToDelete = new ArrayList<>();
             while (allFiles.hasNext()) {
                 LocatedFileStatus entry = allFiles.next();
+                Path filePath = fileSystem.makeQualified(entry.getPath());
+                if (isHiddenPath(tableRoot, filePath, hiddenPartitionPrefixes)) {
+                    continue;
+                }
                 FileStatus status = fileSystem.getFileStatus(entry.getPath());
-                if (status.getModificationTime() < expiration && !validFiles.contains(entry.getPath().getName())) {
+                if (status.getModificationTime() < expiration &&
+                        !validFiles.contains(entry.getPath().getName())) {
                     filesToDelete.add(entry.getPath());
                     if (filesToDelete.size() >= DELETE_BATCH_SIZE) {
                         deleteFiles(fileSystem, filesToDelete);
@@ -260,6 +277,19 @@ public class RemoveOrphanFilesProcedure extends IcebergTableProcedure {
             String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getName();
             throw new StarRocksConnectorException("Failed accessing data: " + msg, e);
         }
+    }
+
+    private static boolean isHiddenPath(Path scanRoot, Path filePath, Set<String> hiddenPartitionPrefixes) {
+        Path currentPath = filePath;
+        while (currentPath != null && !currentPath.equals(scanRoot)) {
+            String name = currentPath.getName();
+            boolean isHiddenPartitionPath = hiddenPartitionPrefixes.stream().anyMatch(name::startsWith);
+            if (!isHiddenPartitionPath && !HiddenPathFilter.get().accept(currentPath)) {
+                return true;
+            }
+            currentPath = currentPath.getParent();
+        }
+        return currentPath == null;
     }
 
     private void deleteFiles(FileSystem fs, List<Path> files) {
