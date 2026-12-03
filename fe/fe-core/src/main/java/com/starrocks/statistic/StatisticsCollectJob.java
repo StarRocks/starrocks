@@ -170,6 +170,22 @@ public abstract class StatisticsCollectJob {
         DEFAULT_VELOCITY_ENGINE.setProperty(VelocityEngine.RUNTIME_LOG_REFERENCE_LOG_INVALID, false);
     }
 
+    // Only first-load INSERT and OVERWRITE set this after the factory has resolved the logical partitions.
+    private List<Long> firstLoadRowCountPartitions;
+
+    void markFirstLoadRowCountScope() {
+        firstLoadRowCountPartitions = BasicStatsMeta.boundedRefreshPartitions(getCollectedPartitionIds());
+    }
+
+    List<Long> getFirstLoadRowCountPartitions() {
+        return firstLoadRowCountPartitions;
+    }
+
+    // Legacy table-wide SAMPLE and other jobs cannot declare a partition scope.
+    List<Long> getCollectedPartitionIds() {
+        return null;
+    }
+
     public abstract void collect(ConnectContext context, AnalyzeStatus analyzeStatus) throws Exception;
 
     protected void checkCancelled(AnalyzeStatus analyzeStatus) throws DdlException {

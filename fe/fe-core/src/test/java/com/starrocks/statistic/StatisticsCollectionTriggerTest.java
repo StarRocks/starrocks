@@ -643,11 +643,22 @@ public class StatisticsCollectionTriggerTest extends PlanTestBase {
 
         // case: overwrite a lot of data, need to re-collect statistics
         {
+            long selectedId = table.getPartition("p2").getId();
+            CompletableFuture<List<Long>> scope = new CompletableFuture<>();
+            new MockUp<StatisticExecutor>() {
+                @Mock
+                public AnalyzeStatus collectStatistics(ConnectContext ctx, StatisticsCollectJob job,
+                                                       AnalyzeStatus status, boolean refreshAsync, boolean resetWarehouse) {
+                    scope.complete(job.getFirstLoadRowCountPartitions());
+                    return status;
+                }
+            };
             InsertOverwriteJobStats stats = new InsertOverwriteJobStats(
-                    List.of(sourceId), List.of(targetId), 1000, 50000);
+                    List.of(sourceId), List.of(selectedId), 1000, 50000);
             StatisticsCollectionTrigger trigger =
                     StatisticsCollectionTrigger.triggerOnInsertOverwrite(stats, db, table, true, true);
             Assertions.assertEquals(StatsConstants.AnalyzeType.FULL, trigger.getAnalyzeType());
+            Assertions.assertEquals(List.of(selectedId), scope.get(5, TimeUnit.SECONDS));
         }
 
         // case: overwrite a lot of data, need to re-collect statistics
