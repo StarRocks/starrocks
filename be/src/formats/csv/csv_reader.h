@@ -217,16 +217,17 @@ private:
     Status _expand_buffer();
     Status _expand_buffer_loosely();
 
-    // Returns how many bytes, starting at the current read position, more_rows() can skip without
-    // looking at them one by one: the bytes before the next one that may trigger a state
-    // transition, or all available bytes if there is none. Inside an enclosed column only the
-    // enclose and escape characters matter; elsewhere the first byte of the row and column
-    // delimiters matters too. Never looks past the buffer limit and never reads more data.
+    // Returns a number of bytes, starting at the current read position, that more_rows() can skip
+    // without looking at them one by one: none of them can trigger a state transition. Inside an
+    // enclosed column only the enclose and escape characters can; elsewhere the first byte of the
+    // row and column delimiters can too. The result is a lower bound of the run of such bytes, not
+    // always all of it: 0 is always a correct answer, the caller then takes the bytes one at a
+    // time. Never looks past the buffer limit and never reads more data.
     size_t _plain_run_length(bool in_enclose) {
         const size_t pos = _buff.position_offset();
         const size_t limit = _buff.limit_offset();
-        // In columns of two or three bytes the next byte, or the one after it, is special already.
-        // A few compares settle that for less than a look at the window costs.
+        // In short columns the next byte, or the one after it, is special already. A few compares
+        // settle that for less than a look at the window costs.
         const auto is_special = [&](char c) {
             return c == _parse_options.enclose || c == _parse_options.escape ||
                    (!in_enclose && (c == _parse_options.column_delimiter[0] || c == _parse_options.row_delimiter[0]));
@@ -238,19 +239,42 @@ private:
             return 1;
         }
         // The next special byte is usually within the window already computed.
+        const bool scalar_mode = pos < _scalar_until;
         if (pos >= _special_win_begin && pos < _special_win_end) {
             const uint64_t special = (in_enclose ? _special_quote_mask : (_special_quote_mask | _special_delim_mask)) >>
                                      (pos - _special_win_begin);
             if (special != 0) {
                 return __builtin_ctzll(special);
             }
+            if (scalar_mode) {
+                // The rest of the window is plain; stop there instead of computing the next one.
+                return _special_win_end - pos;
+            }
+        }
+        // Where special bytes are dense, computing a window for every 64 bytes costs more than
+        // the skips save. The two bytes just looked at are plain: skip those and leave the rest
+        // to the next call. When the next call is three bytes on (the two skipped here and one
+        // the caller took as an ordinary byte) and ends up here again, the run of plain bytes is
+        // going on: after a few such calls in succession the column is long enough for windows
+        // to pay off again.
+        if (scalar_mode && pos + 1 < limit) {
+            _scalar_chain = pos == _scalar_chain_pos ? _scalar_chain + 1 : 1;
+            _scalar_chain_pos = pos + 3;
+            if (_scalar_chain < kScalarChainLimit) {
+                return 2;
+            }
+            _scalar_until = 0;
         }
         return _plain_run_length_slow(in_enclose);
     }
     // The general case of _plain_run_length(): computes windows until one has a special byte.
     size_t _plain_run_length_slow(bool in_enclose);
 
-    void _invalidate_special_window() { _special_win_begin = _special_win_end = 0; }
+    // Also forgets what was derived from the window: _scalar_until and the chain of calls.
+    void _invalidate_special_window() {
+        _special_win_begin = _special_win_end = _scalar_until = 0;
+        _scalar_chain = 0;
+    }
 
     size_t _parsed_bytes = 0;
     size_t _limit = 0;
@@ -273,6 +297,25 @@ private:
     size_t _special_win_end = 0;
     uint64_t _special_quote_mask = 0; // enclose or escape character
     uint64_t _special_delim_mask = 0; // first byte of the row or column delimiter
+    // Set when a window turns out dense with special bytes, as it is where columns of different
+    // small widths are mixed: below this buffer offset _plain_run_length() answers from the two
+    // bytes it looks at instead of asking for another window. Past it the next window measures
+    // the density again; a long column ends it earlier, see _scalar_chain.
+    size_t _scalar_until = 0;
+    // How many consecutive calls got as far as answering 2 under _scalar_until, and the position
+    // the next call must have to count as consecutive.
+    size_t _scalar_chain_pos = 0;
+    uint32_t _scalar_chain = 0;
+    // A full window with at least this many special bytes counts as dense. Inside enclosed
+    // columns only the enclose and escape characters are counted, and enclose characters come two
+    // per column, so the same number of them means longer runs between them.
+    static constexpr int kDenseWindowSpecials = 16;
+    static constexpr int kDenseWindowQuotes = 22;
+    // How far past a dense window _scalar_until is put.
+    static constexpr size_t kScalarSpan = 256;
+    // The consecutive call, counted by _scalar_chain, that goes back to windows instead of
+    // answering 2.
+    static constexpr uint32_t kScalarChainLimit = 3;
 };
 
 } // namespace starrocks

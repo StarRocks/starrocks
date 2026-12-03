@@ -626,16 +626,19 @@ TEST_F(CSVReaderTest, test_simd_csv_config_selects_path) {
     size_t split_simd = 0;
     size_t skip_simd = 0;
     size_t plain_blocks = 0;
+    size_t dense_windows = 0;
     auto* sync_point = starrocks::SyncPoint::GetInstance();
     sync_point->SetCallBack("CSVReader::split_record:simd", [&](void*) { ++split_simd; });
     sync_point->SetCallBack("CSVReader::_plain_run_length_slow", [&](void*) { ++skip_simd; });
     sync_point->SetCallBack("CSVReader::_plain_run_length_slow:plain_block", [&](void*) { ++plain_blocks; });
+    sync_point->SetCallBack("CSVReader::_plain_run_length_slow:dense", [&](void*) { ++dense_windows; });
     sync_point->EnableProcessing();
     // The callbacks refer to the locals above: remove them however the test ends.
     starrocks::DeferOp clear_sync_points([&] {
         sync_point->ClearCallBack("CSVReader::split_record:simd");
         sync_point->ClearCallBack("CSVReader::_plain_run_length_slow");
         sync_point->ClearCallBack("CSVReader::_plain_run_length_slow:plain_block");
+        sync_point->ClearCallBack("CSVReader::_plain_run_length_slow:dense");
         sync_point->DisableProcessing();
     });
 
@@ -656,6 +659,7 @@ TEST_F(CSVReaderTest, test_simd_csv_config_selects_path) {
 
         skip_simd = 0;
         plain_blocks = 0;
+        dense_windows = 0;
         std::vector<std::vector<std::string>> rows;
         ASSERT_TRUE(make_reader<StringCSVReader>(simd, enclose_options, long_columns)->read_all_rows(&rows).ok());
         ASSERT_EQ(1u, rows.size());
@@ -678,6 +682,37 @@ TEST_F(CSVReaderTest, test_simd_csv_config_selects_path) {
         EXPECT_EQ(simd, skip_simd > 0);
         // No block is free of delimiters here, so the cheap test must not be made at all.
         EXPECT_EQ(0u, plain_blocks);
+        // And one delimiter every 6 bytes is not dense: every block gets its window.
+        EXPECT_EQ(0u, dense_windows);
+
+        // Columns of 1 and 4 bytes mixed, outside and inside enclose characters, for more than
+        // the span a dense window stands for: the windows are dense with special bytes, so only
+        // one in several is computed, and a long column after them goes back to windows.
+        for (bool enclosed : {false, true}) {
+            std::string mixed;
+            std::vector<std::string> expected_row;
+            for (int i = 0; i < 200; ++i) {
+                const std::string value = i % 4 == 0 ? "abcd" : "e";
+                expected_row.push_back(value);
+                mixed += enclosed ? "\"" + value + "\"," : value + ",";
+            }
+            expected_row.emplace_back(300, 'z');
+            mixed += enclosed ? "\"" + expected_row.back() + "\"\n" : expected_row.back() + "\n";
+            skip_simd = 0;
+            dense_windows = 0;
+            plain_blocks = 0;
+            rows.clear();
+            ASSERT_TRUE(make_reader<StringCSVReader>(simd, enclose_options, mixed)->read_all_rows(&rows).ok());
+            ASSERT_EQ(1u, rows.size());
+            EXPECT_EQ(expected_row, rows[0]) << enclosed;
+            // Dense more than once: past the span of the first dense window the density is
+            // measured again.
+            EXPECT_EQ(simd, dense_windows >= 2) << enclosed << " " << dense_windows;
+            EXPECT_EQ(simd, plain_blocks > 0) << enclosed;
+            // The short columns take up 9 blocks and more. Were a window computed for each of
+            // them, the count would be at least that.
+            EXPECT_LE(skip_simd, 6u) << enclosed;
+        }
     }
 }
 
