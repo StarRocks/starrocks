@@ -604,6 +604,33 @@ public class PartitionPruneTest extends PlanTestBase {
         }
     }
 
+    /**
+     * A DATETIME range partition [03:00, 04:00) also holds 03:59:59.x rows, so a predicate whose upper bound
+     * is inside the last second does not cover the partition and must stay on the scan.
+     */
+    @Test
+    public void testDatetimePartitionPredicateKeptInsideLastSecond() throws Exception {
+        starRocksAssert.withTable("CREATE TABLE t_range_dt (k int, ts datetime) DUPLICATE KEY(k)"
+                + " PARTITION BY RANGE(ts) (PARTITION p03 VALUES [('2026-02-01 03:00:00'), ('2026-02-01 04:00:00')),"
+                + " PARTITION p04 VALUES [('2026-02-01 04:00:00'), ('2026-02-01 05:00:00')))"
+                + " DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        try {
+            starRocksAssert.query("select k from t_range_dt where ts <= '2026-02-01 03:59:59'")
+                    .explainContains("partitions=1/2", "PREDICATES: 2: ts <= '2026-02-01 03:59:59'");
+            starRocksAssert.query("select k from t_range_dt where ts < '2026-02-01 03:59:59.5'")
+                    .explainContains("partitions=1/2", "PREDICATES: 2: ts < '2026-02-01 03:59:59.500000'");
+            // A bound at or above the partition's upper bound still covers it, so the predicate is removed.
+            starRocksAssert.query("select k from t_range_dt where ts < '2026-02-01 04:00:00'")
+                    .explainContains("partitions=1/2");
+            starRocksAssert.query("select k from t_range_dt where ts < '2026-02-01 04:00:00'")
+                    .explainWithout("PREDICATES");
+            starRocksAssert.query("select k from t_range_dt where ts >= '2026-02-01 03:00:00'")
+                    .explainWithout("PREDICATES");
+        } finally {
+            starRocksAssert.dropTable("t_range_dt");
+        }
+    }
+
     @Test
     public void testGeneratedColumnPruneSkipsNotIn() throws Exception {
         // date_trunc() maps many source values onto one partition value, so NOT IN on the source column
