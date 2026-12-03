@@ -205,6 +205,9 @@ public class Config extends ConfigBase {
     public static int audit_log_delete_count = -1;
     @ConfField(mutable = true)
     public static boolean audit_log_json_format = false;
+    @ConfField(mutable = true, comment = "Max number of scan entries an execution attempt records in the " +
+            "ScanStats column of the audit log. An attempt with more scan nodes is marked scansTruncated.")
+    public static int audit_scan_stats_max_scans = 1000;
     @ConfField(mutable = true, comment = "Max length of the error message recorded in the audit log, truncate " +
             "messages longer than this specified limit. Set to 0 to stop recording error messages. Default: 1024")
     public static int audit_log_error_message_max_length = 1024;
@@ -594,6 +597,16 @@ public class Config extends ConfigBase {
     public static int label_keep_max_second = 3 * 24 * 3600; // 3 days
 
     /**
+     * Whether the load job views (information_schema loads, load_tracking_logs, routine_load_jobs, stream_loads,
+     * SHOW LOAD / STREAM LOAD / ROUTINE LOAD, their SHOW PROC nodes and /api/{db}/_load_info) show a job only to
+     * callers with a privilege on its target tables or OPERATE, and its rejected rows and the fields leading to them
+     * only to callers with SELECT on them. Setting it to false returns every view to its earlier checks, and exposes
+     * the rejected rows and error-log URLs to the users those checks let through.
+     */
+    @ConfField(mutable = true)
+    public static boolean enable_new_load_job_privilege_check = true;
+
+    /**
      * for load job managed by LoadManager, such as Insert, Broker load and Spark load.
      */
     @ConfField(mutable = true)
@@ -661,6 +674,9 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true, comment = "Minimum schedule interval of a task")
     public static int task_min_schedule_interval_s = 10;
+
+    @ConfField(mutable = true, comment = "Interval of TaskManager TaskRun dispatch scheduler in milliseconds")
+    public static int task_runs_dispatch_interval_ms = 1000;
 
     @ConfField(mutable = true, comment = "Interval of TableKeeper daemon")
     public static int table_keeper_interval_second = 30;
@@ -937,6 +953,27 @@ public class Config extends ConfigBase {
     public static boolean checkpoint_only_on_leader = false;
 
     /**
+     * While an FE downloads a metadata image from another FE, it syncs the image file to disk each time this
+     * many MB have been written, instead of only once when the download is complete. A single sync of a whole
+     * image keeps the meta disk busy for as long as writing the image takes, and the BDB journal writes on the
+     * same disk wait behind it.
+     * 0 or a negative value: sync only once, when the download is complete.
+     * A change takes effect from the next download.
+     */
+    @ConfField(mutable = true)
+    public static int image_download_sync_interval_mb = 100;
+
+    /**
+     * The maximum speed, in MB per second, at which an FE downloads a metadata image from another FE.
+     * It does not apply to the image that an FE downloads from its helper node at startup, for example when a
+     * new FE joins the cluster.
+     * 0 or a negative value: no limit.
+     * A change takes effect from the next download.
+     */
+    @ConfField(mutable = true)
+    public static int image_download_speed_limit_mb_per_second = 300;
+
+    /**
      * the max txn number which bdbje can roll back when trying to rejoin the group
      */
     @ConfField
@@ -1067,9 +1104,43 @@ public class Config extends ConfigBase {
     public static int http_port = 8030;
 
     @ConfField(comment = "Whether to require Basic Auth for external HTTP endpoints. " +
-            "Internal endpoints (FE meta sync, health/metrics probes, OAuth2 callback) are always exempt. " +
+            "Always exempt: the FE bootstrap probe (/api/bootstrap), the OAuth2 callback, and FE meta sync. " +
+            "The health probe (/api/health), /metrics, /api/idle_status and /api/v2/feature require a login " +
+            "but no privilege; allow_anonymous_health_probe exempts /api/health. " +
             "Default false for backward compatibility. Immutable; requires an FE restart to change.")
     public static boolean enable_http_auth = false;
+
+    @ConfField(mutable = true, comment = "Whether /api/health answers requests without credentials when " +
+            "enable_http_auth is true. Set it to true when an orchestrator, such as the kubelet running " +
+            "Kubernetes startup, liveness and readiness probes, calls /api/health without credentials. " +
+            "No effect when enable_http_auth is false.")
+    public static boolean allow_anonymous_health_probe = false;
+
+    /**
+     * Master switch for Bearer-token authentication on the non-MySQL channels: the HTTP endpoints
+     * (SQL API, Stream Load, Web UI, /metrics), Arrow Flight SQL, and the load RPCs a BE forwards
+     * with auth_type=bearer. The token is verified against the JWT and OAuth2 security integrations
+     * in {@code authentication_chain}, routed by its issuer, exactly as a MySQL token login is.
+     * When false those channels refuse any {@code Authorization: Bearer ...} and only Basic (and the
+     * Arrow Flight session tokens) remain; MySQL protocol authentication is never gated by this.
+     */
+    @ConfField(mutable = true)
+    public static boolean enable_rest_bearer_authentication = true;
+
+    /**
+     * Lets a security-integration user present a JWT as the password of a MySQL login (the
+     * {@code mysql_clear_password} frame). When such a password has the shape of a JWT, the chain
+     * first offers it as a Bearer token to the JWT and OAuth 2.0 integrations; only if none
+     * accepts it is it tried as a password against the LDAP integrations. This is what lets a
+     * MySQL client without the OpenID Connect plugin log in through a JWT integration that shares
+     * {@code authentication_chain} with an LDAP one. MySQL only: HTTP and Arrow Flight carry a
+     * token in a Bearer header, so their Basic passwords are never read as tokens. Off by default:
+     * a password that happens to look like a token then costs one refused token verification
+     * before the password path, and the password path is the only one the login's outcome is
+     * counted under.
+     */
+    @ConfField(mutable = true)
+    public static boolean authentication_chain_accept_jwt_as_password = false;
 
     /**
      * Fe https port
@@ -1322,6 +1393,14 @@ public class Config extends ConfigBase {
     public static boolean mysql_service_kill_after_disconnect = true;
 
     /**
+     * Offer the MySQL compressed protocol (zlib and zstd) in the handshake. Only clients that ask for it
+     * (e.g. mysql --compression-algorithms=zstd, JDBC useCompression=true) get compressed traffic.
+     * Applies to new connections.
+     */
+    @ConfField(mutable = true)
+    public static boolean mysql_service_compression_enabled = true;
+
+    /**
      * max num of thread to handle task in mysql.
      */
     @ConfField
@@ -1390,13 +1469,31 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int lake_batch_publish_max_version_num = 10;
 
+    /**
+     * @deprecated No effect. Every transaction that no longer waits for an earlier one starts a publish batch in
+     * each round, and the batch is published whatever its size, up to {@code lake_batch_publish_max_version_num}. A
+     * minimum above 1 was unsafe: a batch that could never grow to the minimum, for example the last loads of a
+     * table that becomes idle or a chain blocked at a multi-table transaction, was dropped in every round with no
+     * fallback, so its committed transactions never became visible and later loads on the same tables queued
+     * behind them. Kept, and still mutable, only so that an existing fe.conf entry or ADMIN SET FRONTEND CONFIG
+     * on it keeps working.
+     */
     @ConfField(mutable = true)
+    @Deprecated
     public static int lake_batch_publish_min_version_num = 1;
 
     @ConfField(mutable = true, comment = "Allow batching consecutive multi-table transactions into one publish. " +
-            "Effective only when lake_enable_batch_publish_version is true. Enable this only after all FE nodes " +
-            "are upgraded to a version that supports it.")
-    public static boolean lake_enable_batch_publish_multi_table = false;
+            "Effective only when lake_enable_batch_publish_version is true. An FE older than 4.1.5 replays such " +
+            "a batch incorrectly (it applies the visible log of the first table only). When upgrading from such " +
+            "a version, keep this false on the upgraded FEs until all FEs are upgraded. When downgrading to such " +
+            "a version, set it to false and wait until the transactions committed before the change are " +
+            "visible before creating the metadata image.")
+    public static boolean lake_enable_batch_publish_multi_table = true;
+
+    @ConfField(mutable = true, comment = "Retry a lake publish batch that did not finish with only the transactions " +
+            "of that attempt, so that every partition keeps the new version of the attempt. When false, a retry " +
+            "batch is rebuilt as usual and may take in transactions committed since.")
+    public static boolean lake_enable_batch_publish_retry_freeze = true;
 
     /**
      * Minimum interval, in milliseconds, before PublishVersionDaemon retries a partition whose last publish
@@ -1425,7 +1522,16 @@ public class Config extends ConfigBase {
             "is ever suspected of regressing.")
     public static boolean lake_enable_per_partition_coordinator_txn_log = true;
 
+    /**
+     * @deprecated No effect. Whether the tablets of a shared-data partition share one version-1 tablet
+     * metadata object is decided by the table property {@code file_bundling} alone, and the rollup and
+     * schema-change jobs always create per-tablet version-1 metadata. As a switch of its own this item was
+     * unsafe: on a table without {@code file_bundling}, a rollup or schema-change job wrote the shared object
+     * of its new index to the same name as the base index's and overwrote it. Kept, and still mutable, only
+     * so that an existing fe.conf entry or ADMIN SET FRONTEND CONFIG on it keeps working.
+     */
     @ConfField(mutable = true)
+    @Deprecated
     public static boolean lake_enable_tablet_creation_optimization = false;
 
     @ConfField(mutable = true, comment = "Max retry times for failed create tablet tasks in shared-data mode. " +
@@ -1649,6 +1755,17 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int max_running_txn_num_per_db = 1000;
 
+    /**
+     * How far ahead, in milliseconds, the gtid generator reserves a batch when the next gtid would
+     * pass the current batch end. Must be {@code >= 1}; values below 1 are treated as 1. Must also
+     * fit in the remaining 42-bit snowflake timestamp ({@code GtidGenerator.MAX_TIMESTAMP}); a
+     * larger value fails {@code nextGtid} rather than wrapping the batch end. A larger valid window
+     * writes journal less often. The side effect is that unused reservation is discarded on
+     * leader failover, so the timestamp field can jump forward by up to this window.
+     */
+    @ConfField(mutable = true)
+    public static long gtid_batch_window_ms = 5000;
+
     @ConfField(mutable = true, comment = "A comma-separated list of transaction latency metric groups to report. " +
             "Load job source types (see TransactionState.LoadJobSourceType) are categorized into logical groups " +
             "for monitoring. When a group is enabled, its name is added as a 'type' label to transaction metrics. " +
@@ -1736,7 +1853,7 @@ public class Config extends ConfigBase {
     public static long catalog_trash_expire_second = 86400L; // 1day
 
     /**
-     * The retention time for partition dropped by insert overwrite/mv rewrite etc.
+     * The retention time for partition dropped by insert overwrite/mv rewrite/partition ttl etc.
      */
     @ConfField(mutable = true)
     public static long partition_recycle_retention_period_secs = 30 * 60L; // 30mins
@@ -2429,6 +2546,16 @@ public class Config extends ConfigBase {
     public static long routine_load_task_timeout_second = 60;
 
     /**
+     * The upper bound of the retry wait of a coordinated routine load job after consecutive failed rounds. The wait
+     * doubles from 1s with each failure. While the failed rounds all ran out of time, the wait stays within the job's
+     * max_consume_duration, or 1s if that is shorter. The next round starts after this wait or the job's load_interval,
+     * whichever is longer.
+     */
+    @ConfField(mutable = true, comment = "The upper bound of the retry wait of a coordinated routine load job " +
+            "after consecutive failed rounds")
+    public static long routine_load_max_backoff_interval_second = 60;
+
+    /**
      * kafka util request timeout
      */
     @ConfField(mutable = true)
@@ -2506,6 +2633,35 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static String[] authentication_chain = {SecurityIntegration.AUTHENTICATION_CHAIN_MECHANISM_NATIVE};
+
+
+    /**
+     * JWKS cache lifetime in seconds. HTTP Bearer authenticates fully on every request, so the JWK
+     * set is cached per JWKS URL instead of being fetched each time.
+     */
+    @ConfField(mutable = true)
+    public static int jwks_cache_ttl_seconds = 600;
+
+    /**
+     * Refresh the cached JWKS this many seconds before it expires, in the background, to reduce
+     * cache misses.
+     */
+    @ConfField(mutable = true)
+    public static int jwks_cache_refresh_ahead_seconds = 300;
+
+    /**
+     * When the IdP is unreachable, keep serving the stale (expired) JWKS for at most this many
+     * seconds.
+     */
+    @ConfField(mutable = true)
+    public static int jwks_cache_outage_ttl_seconds = 3600;
+
+    /**
+     * Lower bound (seconds) on how often an unknown {@code kid} may trigger a forced JWKS refresh,
+     * to guard against kid-flooding.
+     */
+    @ConfField(mutable = true)
+    public static int jwks_cache_refresh_rate_limit_seconds = 30;
 
     /**
      * If set to true, the granularity of auth check extends to the column level
@@ -2629,6 +2785,24 @@ public class Config extends ConfigBase {
     public static boolean authentication_ldap_case_insensitive = false;
 
     /**
+     * Whether a group name from a login matches a {@code GRANT ... TO EXTERNAL GROUP} entry or a
+     * {@code permitted_groups} entry that differs from it only in case.
+     * <p>
+     * On by default because the first source of such groups was LDAP, whose {@code cn} is
+     * case-insensitive in the directory: a GRANT written in another case than the directory
+     * returns must not silently have no effect. An identity provider that distinguishes groups by
+     * case (groups read from a JWT claim, for instance) wants this off, so that {@code Admins} and
+     * {@code admins} stay two groups.
+     * <p>
+     * Only the comparison is affected. The names are stored and reported exactly as they arrived,
+     * and handed to Apache Ranger unchanged, whatever this is set to.
+     */
+    @ConfField(mutable = true, comment = "Whether group names are matched ignoring case in " +
+            "GRANT ... TO EXTERNAL GROUP and in the permitted_groups of a security integration. " +
+            "Names are never rewritten; only the comparison changes.")
+    public static boolean authentication_group_case_insensitive = true;
+
+    /**
      * For forward compatibility, will be removed later.
      * check token when download image file.
      */
@@ -2740,7 +2914,15 @@ public class Config extends ConfigBase {
      *   - Else if targetRows > statistic_sample_collect_rows: Use SAMPLE statistics
      *   - Else: Use FULL statistics
      *
-     * - For First Load:
+     * - For First Load by INSERT (physical partition commit version == 2):
+     *   totalRows = sum of FE row counts of the candidate first-load logical partitions
+     *   deltaRatio = loadRows / (totalRows + 1)
+     *   - If deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load: No collection
+     *   - Else if loadRows > statistic_sample_collect_rows: Use SAMPLE statistics
+     *   - Else: Use FULL statistics
+     *
+     * - For UPDATE (when enable_statistic_collect_on_update is enabled):
+     *   totalRows = positive table row count from statistics metadata, otherwise affected partitions' FE row counts
      *   deltaRatio = loadRows / (totalRows + 1)
      *   - If deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load: No collection
      *   - Else if loadRows > statistic_sample_collect_rows: Use SAMPLE statistics
@@ -2941,6 +3123,14 @@ public class Config extends ConfigBase {
             "rather than re-collected (a stale value is never served). Set to 0 to disable throttling.")
     public static int min_max_stats_collect_interval_sec = 60;
 
+    @ConfField(mutable = true, comment = "Do not collect min/max statistics for a table with more tablets than " +
+            "this. Min/max stats are collected via a [_META_] MetaScan over the whole table, whose planning " +
+            "(tablet locations, scan ranges) and execution cost grow with the tablet count. Such a table gets no " +
+            "min/max optimization (compressed group-by key, min()/max() folding), but a value already cached for " +
+            "the current data version is still used. A skip is not cached, so a raised limit applies within " +
+            "min_max_stats_collect_interval_sec. Set to 0 or a negative value to disable the limit.")
+    public static int min_max_stats_collect_max_tablets = 100000;
+
     /**
      * The column statistic cache update interval
      */
@@ -3053,7 +3243,10 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true, comment = "The change ratio threshold for triggering statistics collection. " +
             "For INSERT OVERWRITE: deltaRatio = |targetRows - sourceRows| / (sourceRows + 1). " +
-            "For first load: deltaRatio = loadRows / (totalRows + 1). " +
+            "For first load by INSERT: deltaRatio = loadRows / (totalRows + 1), where totalRows is the sum of FE " +
+            "row counts of the candidate first-load logical partitions. " +
+            "For UPDATE: deltaRatio = loadRows / (totalRows + 1). " +
+            "totalRows uses a positive table statistics row count, otherwise affected partitions' FE row counts. " +
             "If deltaRatio < this threshold (default 0.1 or 10%), statistics collection is skipped. " +
             "Used in conjunction with enable_statistic_collect_on_first_load.")
     public static double statistic_sample_collect_ratio_threshold_of_first_load = 0.1;
@@ -3137,6 +3330,17 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static long connector_table_query_trigger_analyze_max_pending_task_num = 100;
 
+    // A query-triggered analyze that fails leaves the statistics it was collecting still missing, so the
+    // next query asks for it again and the scheduler runs it again one tick later - a retry every
+    // connector_table_query_trigger_task_schedule_interval seconds, for as long as the failure lasts. The
+    // interval settings above cannot stop it: they are measured against metadata a failed job never wrote.
+    // After each consecutive failure the table is left alone for twice as long, starting at a minute and
+    // stopping at this ceiling; one success clears it. Manual ANALYZE is never held back.
+    @ConfField(mutable = true, comment = "Longest a table whose query-triggered analyze keeps failing is " +
+            "left alone before being tried again; the wait doubles from one minute up to this value and is " +
+            "reset by a successful collection. <= 0 disables the backoff and retries on every schedule tick.")
+    public static long connector_table_query_trigger_analyze_failure_backoff_max_second = 1800; // default 30min
+
     @ConfField(mutable = true)
     public static long connector_table_query_trigger_task_schedule_interval = 30; // unit: second, default 30s
 
@@ -3173,6 +3377,51 @@ public class Config extends ConfigBase {
             "<= 0 means no separate ceiling and a query may use the job's whole remaining budget. Always " +
             "additionally bounded by statistic_collect_query_timeout.")
     public static long connector_table_analyze_query_timeout = 360; // unit: second, default 6min
+
+    // A collection query that a backend rejects for want of memory is waited out rather than counted as a
+    // failed partition, because the shortage is caused by other work and passes on its own. That only holds
+    // for a spike. Under a sustained shortage every query is rejected, and without a ceiling the job would
+    // sleep away its whole deadline (statistic_collect_query_timeout, an hour by default) while holding one
+    // of the few analyze slots - no statistics collected, and none collectable for any other table either.
+    // This caps the total time one job may spend waiting; past it the job stops waiting, its failures count
+    // against statistic_full_statistics_failure_tolerance_ratio as they did before retries existed, and it
+    // ends early enough to be re-triggered once the cluster has room again. The default covers a spike
+    // lasting minutes - the one this was written for cleared in about a second.
+    @ConfField(mutable = true, comment = "Total time an external-table analyze job may spend waiting for a " +
+            "backend to free memory before it stops retrying; <= 0 means unlimited waiting, bounded only by " +
+            "statistic_collect_query_timeout.")
+    public static long connector_table_analyze_memory_backoff_budget_second = 300; // unit: second, default 5min
+
+    // A collection that is cut short still writes rows for the partitions it read, and metadata saying how
+    // many partitions that was, so the read path scales them correctly. Below some coverage that stops
+    // being worth doing: row counts extrapolate, but NDV does not, and NDV is what join cardinality
+    // estimates are most sensitive to. A column collected from a twentieth of its partitions would give
+    // the optimizer an NDV roughly twenty times too small, stated as fact. Recording nothing for it
+    // instead falls back to the connector's own table metadata, which supplies an accurate row count and
+    // no NDV - a default selectivity rather than a confidently wrong one. Measured against what the
+    // collection asked for, so a sample is not "sparse" merely for being a sample.
+    @ConfField(mutable = true, comment = "Least fraction of the partitions an external-table analyze asked " +
+            "for that must actually be collected before a column's statistics are recorded; below it the " +
+            "column is left to the connector's own table metadata. <= 0 records whatever was collected.")
+    public static double connector_table_analyze_min_column_coverage_ratio = 0.5;
+
+    // An external-table analyze deletes the statistics of partitions that are no longer in the table's partition
+    // list, since the read path aggregates every partition's rows and a dropped partition's would otherwise keep
+    // skewing NDV, row count and min/max. A partition's rows are deleted only once none of them has been written
+    // for this long: the partition list a job holds can lag the table, and a concurrent job that saw a newer
+    // snapshot may just have collected a partition this job does not know about yet.
+    @ConfField(mutable = true, comment = "External-table analyze deletes the column statistics of partitions " +
+            "that no longer exist once none of their rows has been written for this many seconds; " +
+            "<= 0 disables the cleanup.")
+    public static long connector_table_analyze_dropped_partition_stats_grace_second = 86400; // default 1 day
+
+    // The cleanup above only runs at the end of a collection, so a partition dropped after the table's last
+    // collection (or still inside the grace at it) keeps its statistics until the next one. The leader also runs
+    // the same cleanup periodically, at most once per this interval, over a bounded number of tables per round.
+    @ConfField(mutable = true, comment = "Interval at which the leader FE periodically deletes the column " +
+            "statistics of dropped partitions of external tables, independent of collections; <= 0 disables " +
+            "the periodic cleanup.")
+    public static long connector_table_analyze_dropped_partition_stats_cleanup_interval_second = 3600;
 
     /**
      * If set to true, Planner will try to select replica of tablet on same host as this Frontend.
@@ -3375,6 +3624,18 @@ public class Config extends ConfigBase {
     public static int refresh_other_fe_rpc_executor_thread_num = 4;
 
     /**
+     * Max time a change to a table of an external catalog waits for the other FEs to drop their cached copy of the
+     * table, so that a query on any FE sees the change once the statement returns. The statements that wait: on
+     * Iceberg, INSERT, INSERT OVERWRITE, DELETE, UPDATE, MERGE, compaction, TRUNCATE, ALTER TABLE and DROP TABLE; on
+     * Hive, INSERT, INSERT OVERWRITE, TRUNCATE, DROP TABLE and ADD PARTITION; on Paimon, INSERT, INSERT OVERWRITE,
+     * TRUNCATE and DROP TABLE. 0 or less disables the wait. Replaces the per-connector configs, whose names are kept
+     * as aliases.
+     */
+    @ConfField(mutable = true, aliases = {"iceberg_commit_invalidate_other_fe_timeout_ms",
+            "hive_commit_invalidate_other_fe_timeout_ms", "paimon_commit_invalidate_other_fe_timeout_ms"})
+    public static int external_table_commit_invalidate_other_fe_timeout_ms = 3000;
+
+    /**
      * Background refresh external table metadata interval in milliseconds.
      */
     @ConfField(mutable = true)
@@ -3424,33 +3685,42 @@ public class Config extends ConfigBase {
     public static int iceberg_table_refresh_expire_sec = 86400;
 
     /**
-     * iceberg metadata cache dir
+     * How the FE ships an Iceberg table to the BE metadata table scanners. 0: the Java-serialized table only,
+     * as before. 1: also a JSON form FE and BE of different versions can both read, while some alive BE or CN
+     * runs another build than this FE (a rolling upgrade); such a BE reads the JSON one. 2: always the JSON form
+     * too, and every BE reads it; for tests only (a BE without JSON support still reads the Java one).
      */
     @ConfField(mutable = true)
+    public static int iceberg_metadata_table_payload_mode = 1;
+
+    /**
+     * iceberg metadata cache dir
+     */
+    @ConfField
     public static String iceberg_metadata_cache_disk_path = Config.STARROCKS_HOME_DIR + "/caches/iceberg";
 
     /**
      * iceberg metadata memory cache total size, default 0MB (turn off)
      */
-    @ConfField(mutable = true)
+    @ConfField
     public static long iceberg_metadata_memory_cache_capacity = 0L;
 
     /**
      * iceberg metadata memory cache expiration time, default 86500s
      */
-    @ConfField(mutable = true)
+    @ConfField
     public static long iceberg_metadata_memory_cache_expiration_seconds = 86500;
 
     /**
      * enable iceberg metadata disk cache, default false
      */
-    @ConfField(mutable = true)
+    @ConfField
     public static boolean enable_iceberg_metadata_disk_cache = false;
 
     /**
      * iceberg metadata disk cache total size, default 2GB
      */
-    @ConfField(mutable = true)
+    @ConfField
     public static long iceberg_metadata_disk_cache_capacity = 2147483648L;
 
     /**
@@ -3462,8 +3732,50 @@ public class Config extends ConfigBase {
     /**
      * iceberg metadata cache max entry size, default 0L (turn off)
      */
-    @ConfField(mutable = true)
+    @ConfField
     public static long iceberg_metadata_cache_max_entry_size = 0L;
+
+    /**
+     * Share of the FE heap for one cache of the data files of cached Iceberg manifests, shared by all Iceberg
+     * catalogs, so it bounds their total however many catalogs there are. 0 (the default) keeps a cache per
+     * catalog, sized by the catalog property iceberg_data_file_cache_memory_usage_ratio; above 0 that property is
+     * ignored.
+     */
+    @ConfField
+    public static double iceberg_data_file_cache_global_memory_ratio = 0;
+
+    /**
+     * Share of the FE heap for one cache of Iceberg delete files, shared by all Iceberg catalogs; the built delete
+     * file indexes get the same share in a cache of their own, as per catalog. 0 (the default) keeps both per
+     * catalog, sized by the catalog property iceberg_delete_file_cache_memory_usage_ratio; above 0 that property is
+     * ignored.
+     */
+    @ConfField
+    public static double iceberg_delete_file_cache_global_memory_ratio = 0;
+
+    /**
+     * Share of the FE heap for one cache of Iceberg partition maps, shared by all Iceberg catalogs. 0 (the default)
+     * keeps a cache per catalog, sized by the catalog property iceberg_partition_cache_memory_usage_ratio; above 0
+     * that property is ignored.
+     */
+    @ConfField
+    public static double iceberg_partition_cache_global_memory_ratio = 0;
+
+    /**
+     * Share of the FE heap for one cache of parsed Delta Lake checkpoint files, shared by all Delta Lake catalogs,
+     * so it bounds their total however many catalogs there are. 0 (the default) keeps a cache per catalog, sized by
+     * the catalog property deltalake_checkpoint_meta_cache_memory_usage_ratio; above 0 that property is ignored.
+     */
+    @ConfField
+    public static double deltalake_checkpoint_meta_cache_global_memory_ratio = 0;
+
+    /**
+     * Share of the FE heap for one cache of parsed Delta Lake log (JSON) files, shared by all Delta Lake catalogs.
+     * 0 (the default) keeps a cache per catalog, sized by the catalog property
+     * deltalake_json_meta_cache_memory_usage_ratio; above 0 that property is ignored.
+     */
+    @ConfField
+    public static double deltalake_json_meta_cache_global_memory_ratio = 0;
 
     /**
      * Whether to enable commit queue for Iceberg tables to avoid concurrent commit conflicts.
@@ -3498,6 +3810,15 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static int iceberg_commit_queue_timeout_seconds = 300;
+
+    /**
+     * How many more times an Iceberg rewrite (rewrite_data_files) commit is retried, each time on a freshly
+     * loaded table, after Iceberg's own commit retries (table property commit.retry.num-retries) all lost to
+     * concurrent commits from other writers. Rounds back off exponentially from 1 second up to 30 seconds.
+     * 0 disables the extra retries.
+     */
+    @ConfField(mutable = true)
+    public static int iceberg_rewrite_commit_max_retries = 5;
 
     /**
      * The maximum number of pending commit operations per Iceberg table.
@@ -3836,8 +4157,19 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static int starmgr_grpc_timeout_seconds = 5;
 
-    @ConfField(mutable = true, comment = "Number of threads for handling gRPC server I/O")
+    @ConfField(mutable = true, comment = "Maximum number of threads that run the starmgr gRPC server handlers. "
+            + "The pool keeps one thread per CPU core and starts more only while all of its threads are busy; "
+            + "the extra threads exit after 60 seconds idle. Calls wait in a queue once this many threads are busy. "
+            + "Valid values: 1 or more; fe.conf and ADMIN SET FRONTEND CONFIG reject a value of 0 or less.")
     public static int starmgr_grpc_server_max_worker_threads = 1024;
+
+    @ConfField(mutable = false, comment = "Whether the shared-data gRPC channels in the FE, from StarMgr to the "
+            + "compute nodes and from the StarOS client to StarMgr, go through the HTTP proxy that the JVM proxy "
+            + "settings select, such as -Dhttps.proxyHost. These channels only connect cluster nodes, so by default "
+            + "they ignore the JVM proxy and connect directly. Read once at FE startup: StarMgr and the StarOS client "
+            + "build their channels at unrelated times, so a runtime change would reach some channels and not "
+            + "others. Default: false")
+    public static boolean starmgr_grpc_client_enable_http_proxy = false;
 
     @ConfField(mutable = true)
     public static int star_client_read_timeout_seconds = 15;
@@ -3847,6 +4179,12 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true)
     public static int star_client_write_timeout_seconds = 30;
+
+    @ConfField(mutable = true, comment = "Max number of shards in one StarMgr getShardInfo call when FE resolves the "
+            + "compute nodes of many tablets at once (query planning, loads, vacuum, shard deletion). StarMgr holds "
+            + "its shard lock while it builds the reply, which blocks StarMgr writes and journal replay, so a larger "
+            + "batch blocks them for longer; values < 1 are treated as 1.")
+    public static int star_client_get_shard_info_batch_size = 1024;
 
     // ***********************************************************
     // * END: of Cloud native meta server related configurations
@@ -3872,9 +4210,6 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true)
     public static boolean enable_experimental_rowstore = false;
-
-    @ConfField(mutable = true)
-    public static boolean enable_experimental_gin = false;
 
     @ConfField(mutable = true)
     public static boolean enable_experimental_mv = true;
@@ -3976,7 +4311,7 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true, comment = "Default max parallel compaction subtasks per tablet when not specified in " +
             "table properties. 0 means disable parallel compaction.")
-    public static int lake_compaction_max_parallel_default = 3;
+    public static int lake_compaction_max_parallel_default = 5;
 
     @ConfField(mutable = true)
     public static int lake_compaction_history_size = 20;
@@ -4019,8 +4354,23 @@ public class Config extends ConfigBase {
             aliases = {"lake_compaction_disable_tables"})
     public static String lake_compaction_disable_ids = "";
 
+    @ConfField(mutable = true, acceptEmpty = true, comment = "Compaction admission mode: NORMAL ignores the allowlist; " +
+            "ALLOWLIST only allows tables in lake_compaction_allow_table_ids.")
+    public static String lake_compaction_admission_mode = "NORMAL";
+
+    @ConfField(mutable = true, comment = "Table IDs allowed to compact in ALLOWLIST mode, format:'id1;id2'. " +
+            "An empty string allows no tables. lake_compaction_disable_ids takes precedence.")
+    public static String lake_compaction_allow_table_ids = "";
+
     @ConfField(mutable = true, comment = "partitions which can be vacuumed immediately, test only, format:'id1;id2'")
     public static String lake_vacuum_immediately_partition_ids = "";
+
+    @ConfField(mutable = true, comment = "partitions whose incremental vacuum state should be force-reset, a "
+            + "recovery escape hatch for a wedged propose/commit that never advances, format:'id1;id2'. Only "
+            + "the serving leader honors it: ADMIN SET FRONTEND CONFIG broadcasts the value to every FE, and "
+            + "a node discards whatever it inherited when it becomes leader, so a request must be re-issued "
+            + "after a failover")
+    public static String lake_vacuum_reset_partition_ids = "";
 
     @ConfField(mutable = true, comment = "the max number of threads for publishing version",
             aliases = {"lake_publish_version_max_threads"})
@@ -4152,6 +4502,17 @@ public class Config extends ConfigBase {
             "Determine whether a vacuum operation needs to be initiated based on the vacuum version.\n")
     public static boolean lake_autovacuum_detect_vaccumed_version = true;
 
+    @ConfField(mutable = true, comment =
+            "Per-round work cap for the incremental (bounded, resumable) shared-data auto vacuum: the most " +
+                    "metadata versions one AutoVacuum round may commit and propose for a partition. The " +
+                    "incremental protocol is always on and cannot be disabled -- the legacy one-shot path " +
+                    "cannot safely resume after it (it would stop at the chain holes a bounded round leaves " +
+                    "and miss garbage below them), so there is no fall-back. This value only bounds how much " +
+                    "each round does, so a large backlog drains across many rounds instead of timing out one " +
+                    "RPC. Default 500. Values below 100 are clamped up to 100 (a smaller per-round budget " +
+                    "would need too many rounds to drain a backlog). Does not change tablet-to-node routing.")
+    public static long lake_autovacuum_max_versions_per_round = 500;
+
     @ConfField(mutable = true, comment = "the minimum delay between full vacuum runs on any given partition")
     public static long lake_fullvacuum_partition_naptime_seconds = 3600L * 24L;
 
@@ -4241,6 +4602,15 @@ public class Config extends ConfigBase {
     public static boolean metadata_ignore_unknown_subtype = false;
 
     /**
+     * Whether to accept a checkpoint image that fails its checksum check (the bytes do not match the checksum,
+     * or a v2 image has none): when it is downloaded from another FE, and when it is loaded at startup.
+     * Each such image is then logged as a warning instead of being refused. Only for recovery, when the check
+     * itself is wrong: while it is true, an image damaged on one FE's disk can reach and be loaded by others.
+     */
+    @ConfField(mutable = true)
+    public static boolean metadata_ignore_image_checksum_error = false;
+
+    /**
      * Number of profile infos reserved by `ProfileManager` for recently executed query.
      * Default value: 500
      */
@@ -4320,6 +4690,18 @@ public class Config extends ConfigBase {
     public static String ssl_keystore_location = "";
 
     /**
+     * the keystore type. Empty means auto detection.
+     */
+    @ConfField
+    public static String ssl_keystore_type = "";
+
+    /**
+     * the keystore security provider
+     */
+    @ConfField
+    public static String ssl_keystore_provider = "";
+
+    /**
      * the password of keystore file
      */
     @ConfField(sensitive = true)
@@ -4338,10 +4720,40 @@ public class Config extends ConfigBase {
     public static String ssl_truststore_location = "";
 
     /**
+     * the truststore type. Empty means auto detection.
+     */
+    @ConfField
+    public static String ssl_truststore_type = "";
+
+    /**
+     * the truststore security provider
+     */
+    @ConfField
+    public static String ssl_truststore_provider = "";
+
+    /**
      * the password of truststore file
      */
     @ConfField(sensitive = true)
     public static String ssl_truststore_password = "";
+
+    /**
+     * the security provider class for SSL keystore and truststore
+     */
+    @ConfField
+    public static String ssl_security_provider_class = "";
+
+    /**
+     * the security provider name for SSL keystore and truststore
+     */
+    @ConfField
+    public static String ssl_security_provider_name = "";
+
+    /**
+     * the security provider jar path for SSL keystore and truststore
+     */
+    @ConfField
+    public static String ssl_security_provider_path = "";
 
     /**
      * Allow only secure transport from clients
@@ -4500,6 +4912,10 @@ public class Config extends ConfigBase {
     public static int pipe_scheduler_interval_millis = 1000;
     @ConfField(mutable = true, comment = "default poll interval of pipe")
     public static int pipe_default_poll_interval_s = 60 * 5;
+    @ConfField(mutable = true, comment = "A pipe changes to ERROR and stops loading when more than this many " +
+            "task executions fail in a row. Retries of a failed task count as executions. A task that loads " +
+            "successfully, ALTER PIPE RESUME, and ALTER PIPE RETRY reset the count.")
+    public static int pipe_max_consecutive_failed_task_executions = 5;
 
     @ConfField(mutable = true)
     public static long mv_active_checker_interval_seconds = 60;
@@ -4509,8 +4925,9 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static boolean enable_mv_automatic_active_check = true;
-    @ConfField(mutable = true, comment = "Whether to enable the automatic related materialized views since of base table's " +
-            "schema changes")
+    @ConfField(mutable = true, comment = "Whether to inactivate the materialized views on a base table or view when its " +
+            "schema or definition changes or it is dropped. Renaming or swapping a base table, or renaming a base " +
+            "materialized view, always inactivates them")
     public static boolean enable_mv_automatic_inactive_by_base_table_changes = true;
 
     @ConfField(mutable = true, comment = "The max retry times for base table change when refreshing materialized view")
@@ -4525,6 +4942,11 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true, comment = "The default try lock timeout for mv refresh to try base table/mv dbs' lock")
     public static int mv_refresh_try_lock_timeout_ms = 30 * 1000;
+
+    @ConfField(mutable = true, comment = "How long an incremental refresh waits for the materialized view's " +
+            "committed transactions to become visible before it reads the view. The refresh fails when they " +
+            "are still not visible by then, and the next refresh tries again")
+    public static long mv_incremental_refresh_wait_visible_timeout_ms = 300 * 1000L;
 
     @ConfField(mutable = true, comment = "materialized view can refresh at most 64 partition at a time")
     public static int mv_max_partitions_num_per_refresh = 64;
@@ -4562,7 +4984,8 @@ public class Config extends ConfigBase {
             "adaptive by default")
     public static String default_mv_partition_refresh_strategy = "adaptive";
 
-    @ConfField(mutable = true)
+    @ConfField(mutable = true, comment = "Deprecated and has no effect: a materialized view created without "
+            + "the refresh_mode property is always PCT")
     public static String default_mv_refresh_mode = "pct";
 
     @ConfField(mutable = true, comment = "Check the schema of materialized view's base table strictly or not")
@@ -4710,7 +5133,8 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true, comment = "Force refresh MV regardless of base table changes. " +
             "0: disabled (default), 1: non-partitioned, 2: range partitioned, 4: list partitioned. " +
-            "Combine values for multiple types.")
+            "Combine values for multiple types. Does not apply to a materialized view whose "
+            + "refresh_mode is INCREMENTAL, which is maintained from base table changes by definition.")
     public static int mv_refresh_force_partition_type = 0;
 
     /**
@@ -4938,6 +5362,18 @@ public class Config extends ConfigBase {
      */
     @ConfField
     public static int arrow_flight_port = -1;
+
+    /**
+     * Largest request header block, in bytes, the Arrow Flight SQL server accepts - all headers of
+     * one gRPC request together. The first request of a session carries the client's credential in
+     * a header, and a JWT that lists many groups grows with them: two hundred group IDs, the most
+     * Microsoft Entra ID puts into a token, come to about 10 KB. gRPC's own default is 8 KB, which
+     * would refuse such a token before authentication even starts; the default here matches
+     * http_max_header_size so the same token works on both channels.
+     */
+    @ConfField(comment = "Maximum size in bytes of the request header block the Arrow Flight SQL server "
+            + "accepts. Raise it when clients send large JWTs, for example ones that list many groups.")
+    public static int arrow_flight_max_header_size = 32768;
 
     @ConfField(mutable = true)
     public static int arrow_token_cache_size = 1024;
@@ -5204,8 +5640,15 @@ public class Config extends ConfigBase {
 
     /**
      * Tablet splitting and merging will make tablet size around this value.
+     *
+     * <p>While this value is positive, a range-distributed table with the tablet_reshard_target_size table
+     * property uses that property in its place. Zero disables automatic split and merge for every table,
+     * including tables with the property.
      */
-    @ConfField(mutable = true, comment = "Tablet splitting and merging will make tablet size around this value.")
+    @ConfField(mutable = true, comment = "Tablet splitting and merging will make tablet size around this value. "
+            + "While it is positive, a range-distributed table with the tablet_reshard_target_size table property "
+            + "uses that property instead. Zero disables automatic split and merge for every table, including "
+            + "tables with the property.")
     public static long tablet_reshard_target_size = 10L * 1024L * 1024L * 1024L;
 
     /**
@@ -5229,17 +5672,22 @@ public class Config extends ConfigBase {
      * during pre-split so that splitting a small load across many compute nodes does not
      * carve tablets smaller than this value. Should be <= tablet_reshard_target_size.
      *
-     * <p>Also the floor under the target an under-provisioned index splits at -- an index holding
-     * fewer tablets than the bound aims at one tablet per slot in it, but never at less than this --
-     * so raising this to tune pre-split also delays that split. The bound is the warehouse's
-     * compute-node count capped by tablet_reshard_max_split_count, so lowering that configuration
-     * lowers both the width this rule aims for and the tablet count at which it stops. The adaptive walk
-     * floors its child count and will not act until a tablet is worth two whole targets, so unlike
-     * the size rule it does not produce children below the target it aimed at.
+     * <p>Also the smallest tablet the adaptive split produces while it widens an under-provisioned index -- an
+     * index holding fewer tablets than the bound and less data than that many target sizes gets its free slots
+     * one child at a time, largest pieces first, among the tablets the size-based split does not already split,
+     * but never a child below this -- so raising this to tune pre-split also delays that split. The bound is the warehouse's
+     * compute-node count capped by tablet_reshard_max_split_count, so lowering that configuration lowers the
+     * tablet count at which it stops.
+     *
+     * <p>A value at or above the table's own target size (the tablet_reshard_target_size table property of a
+     * range-distributed table that has one, else the tablet_reshard_target_size configuration) turns the
+     * adaptive split off for that table.
      */
-    @ConfField(mutable = true, comment = "Minimum size of a tablet produced by pre-split, and the lower "
-            + "bound on the target an under-provisioned index splits at. Should be no larger than "
-            + "tablet_reshard_target_size; setting it at or above that disables the adaptive split.")
+    @ConfField(mutable = true, comment = "Minimum size of a tablet produced by pre-split, and the smallest "
+            + "tablet the adaptive split produces while it widens an under-provisioned index. "
+            + "Should be no larger than tablet_reshard_target_size; setting it at or above a table's target size (its "
+            + "tablet_reshard_target_size table property if it has one, else the tablet_reshard_target_size "
+            + "configuration) disables the adaptive split for that table.")
     public static long tablet_reshard_min_split_size = 2L * 1024L * 1024L * 1024L;
 
     @ConfField(mutable = true, comment = "TTL in milliseconds for the range-colocate checker's "
@@ -5386,19 +5834,24 @@ public class Config extends ConfigBase {
 
     /**
      * Target tablet size Sample-Based Tablet Pre-Split sizes a load's split count against, in bytes.
-     * Zero (the default) inherits tablet_reshard_target_size.
+     * Zero (the default) inherits tablet_reshard_target_size. A range-distributed table with the
+     * tablet_reshard_target_size table property is pre-split against that property instead while the
+     * tablet_reshard_target_size configuration is positive.
      *
      * <p>Exists so pre-split can be tuned independently of the background split/merge daemon.
-     * The daemon keeps every tablet in the cluster near tablet_reshard_target_size, so lowering
-     * that value to buy more write parallelism for one load would also shrink every unrelated
-     * tablet. Lowering this value instead only affects how finely a load's target partitions are
-     * pre-split; the daemon still converges them back toward tablet_reshard_target_size afterwards,
-     * so a load can be written in parallel without permanently raising the cluster's tablet count.
+     * The daemon keeps each table's tablets near that table's target (its tablet_reshard_target_size
+     * property while set and the tablet_reshard_target_size configuration is positive, otherwise that
+     * configuration), so lowering a target to buy more write parallelism for one load would also shrink
+     * every unrelated tablet that follows it. Lowering this value instead only affects how finely a load's
+     * target partitions are pre-split; the daemon still converges them back toward their table's target
+     * afterwards, so a load can be written in parallel without permanently raising the cluster's tablet count.
      */
     @ConfField(mutable = true, comment = "Target tablet size in bytes that Sample-Based Tablet "
             + "Pre-Split sizes a load's split count against. Zero (default) inherits "
-            + "tablet_reshard_target_size. Lower it to give a load more write parallelism without "
-            + "shrinking every tablet in the cluster: the background split/merge daemon keeps using "
+            + "tablet_reshard_target_size. A range-distributed table with the tablet_reshard_target_size table "
+            + "property is pre-split against that property instead while the tablet_reshard_target_size "
+            + "configuration is positive. Lower it to give a load more write parallelism without shrinking "
+            + "every tablet in the cluster: the background split/merge daemon keeps using "
             + "tablet_reshard_target_size, so it merges the finer tablets back afterwards.")
     public static long tablet_pre_split_target_size = 0L;
 
@@ -5488,23 +5941,6 @@ public class Config extends ConfigBase {
             "timeout.")
     public static int failpoint_pause_timeout_second = 300;
 
-    @ConfField(mutable = true, comment = "Complete HTTPS POST URL for SYSTEM ai_complete calls")
-    public static String ai_default_chat_endpoint = "";
-
-    @ConfField(mutable = true, comment = "Default model for SYSTEM ai_complete calls without an explicit model")
-    public static String ai_default_chat_model = "";
-
-    @ConfField(mutable = true, comment = "Provider for SYSTEM ai_complete calls; openai_compatible or qwen_compatible")
-    public static String ai_default_chat_provider = "";
-    @ConfField(mutable = true, comment = "Complete HTTPS POST URL for SYSTEM ai_embed calls")
-    public static String ai_default_embedding_endpoint = "";
-
-    @ConfField(mutable = true, comment = "Default model for SYSTEM ai_embed calls without an explicit model")
-    public static String ai_default_embedding_model = "";
-
-    @ConfField(mutable = true, comment = "Provider for SYSTEM ai_embed calls; openai_compatible or dashscope_multimodal")
-    public static String ai_default_embedding_provider = "";
-
     /**
      * How the FE reacts when a metadata lock is requested on an object the internal catalog does
      * not own -- a database from an external catalog, or a placeholder table id such as the
@@ -5540,6 +5976,19 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static String lock_blocking_call_validation_mode = "warn";
+
+    /**
+     * How the FE reacts when a published native table or materialized view is copied for planning
+     * ({@code OlapTable#copyOnlyForQuery}) by a thread that holds neither that table's READ/WRITE lock
+     * nor its database's. The copy walks the live partition and index maps, so a concurrent DDL, an
+     * INSERT OVERWRITE swapping partitions or a follower's replayer can change them under it: the
+     * statement fails with a ConcurrentModificationException, or plans off half-applied metadata.
+     *
+     * {@code off} skips the check, {@code warn} logs the violation with the copier's stack and lets
+     * the copy proceed, {@code error} refuses it. Mutable. Unrecognized values behave as {@code warn}.
+     */
+    @ConfField(mutable = true)
+    public static String lock_snapshot_copy_validation_mode = "warn";
 
     /**
      * Minimum interval in milliseconds between lock-invariant violation log lines <b>from the same

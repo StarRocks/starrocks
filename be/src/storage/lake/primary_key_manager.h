@@ -18,10 +18,10 @@
 #include <unordered_map>
 
 #include "cache/dynamic_cache.h"
+#include "column/column.h"
 #include "runtime/runtime_fwd.h"
 #include "storage/del_vector.h"
 #include "storage/lake/lake_persistent_index.h"
-#include "storage/lake/primary_key_compaction_state.h"
 #include "storage/lake/rowset_update_state.h"
 #include "storage/lake/tablet_metadata.h"
 #include "storage/lake/types_fwd.h"
@@ -29,6 +29,7 @@
 namespace starrocks {
 
 class Cache;
+class RandomAccessFile;
 class TxnLogPB_OpWrite;
 
 namespace lake {
@@ -47,10 +48,15 @@ public:
 
     void update_memory_usage();
 
+    void set_capacity(int64_t cache_limit);
+
     Cache* cache() { return _cache.get(); }
 
 private:
+    // Protects _memory_usage and its sync to _mem_tracker.
     std::mutex _mutex;
+    // Serializes set_capacity() so the cache capacity and the tracker limit change together.
+    std::mutex _capacity_mutex;
     size_t _memory_usage{0};
     std::unique_ptr<Cache> _cache;
     std::unique_ptr<MemTracker> _mem_tracker;
@@ -62,8 +68,19 @@ private:
 class RssidFileInfoContainer {
 public:
     void add_rssid_to_file(const TabletMetadata& metadata);
-    void add_rssid_to_file(const RowsetMetadataPB& meta, uint32_t rowset_id, uint32_t segment_idx,
-                           const std::map<int, SegmentFileInfo>& replace_segments);
+    // Register the segment at position `segment_pos` of `meta`, a rowset whose id is `rowset_id`,
+    // taking its file from `replace_segments` (keyed by segment position) when it was rewritten.
+    // `segment_idx_base` is where the rowset's segment indexes start inside the rowset `rowset_id`
+    // names: non-zero for an op_write batch-applied after other op_writes of the same transaction,
+    // whose segments MetaFileBuilder appends at assigned_segment_idx() of the merged rowset.
+    void add_rssid_to_file(const RowsetMetadataPB& meta, uint32_t rowset_id, uint32_t segment_pos,
+                           const std::map<int, SegmentFileInfo>& replace_segments, uint32_t segment_idx_base = 0);
+    // Register the segments of the op_writes `builder` has batch-applied so far (the earlier statements
+    // of a multi-statement transaction), which reach the tablet metadata only in set_final_rowset(),
+    // under the rssids the primary index already gives their rows: `rowset_id`, the tablet's
+    // next_rowset_id(), plus their segment index in the pending rowset. A segment a row-mode partial
+    // update rewrote is registered with the rewritten file.
+    void add_pending_rowset(const MetaFileBuilder& builder, uint32_t rowset_id);
 
     const std::unordered_map<uint32_t, FileInfo>& rssid_to_file() const { return _rssid_to_file_info; }
     const std::unordered_map<uint32_t, uint32_t>& rssid_to_rowid() const { return _rssid_to_rowid; }
@@ -75,7 +92,7 @@ private:
     std::unordered_map<uint32_t, uint32_t> _rssid_to_rowid;
 };
 
-// Manages primary-key indexes and the rowset update/compaction state used by shared-data tablets.
+// Manages primary-key indexes and the rowset update state used by shared-data tablets.
 class PrimaryKeyManager {
 public:
     PrimaryKeyManager(std::shared_ptr<LocationProvider> location_provider, MemTracker* mem_tracker);
@@ -89,29 +106,44 @@ public:
     int64_t get_cache_expire_ms() const { return _cache_expire_ms; }
 
     // publish primary key tablet, update primary index and delvec, then update meta file
+    //
+    // |base_metadata| is the tablet's metadata at |base_version| when the caller already holds it, else null.
+    // The delete vector of every old segment this write deletes rows from is then read through it, not by
+    // reading the base version back from storage once per segment.
     Status publish_primary_key_tablet(const TxnLogPB_OpWrite& op_write, int64_t txn_id,
                                       const TabletMetadataPtr& metadata, Tablet* tablet, IndexEntry* index_entry,
-                                      MetaFileBuilder* builder, int64_t base_version, bool batch_apply = false);
+                                      MetaFileBuilder* builder, int64_t base_version,
+                                      const TabletMetadataPtr& base_metadata, bool batch_apply = false);
 
-    Status _read_chunk_for_upsert(const TxnLogPB_OpWrite& op_write, const TabletSchemaCSPtr& tschema, Tablet* tablet,
-                                  const std::shared_ptr<FileSystem>& fs, uint32_t seg,
-                                  const std::vector<uint32_t>& insert_rowids, const std::vector<uint32_t>& update_cids,
-                                  ChunkPtr* out_chunk);
+    // Materialize one batch of inserted rows out of an already-opened source segment. The segment is
+    // opened once per source segment by `_open_upsert_source_segment` and reused across batches;
+    // re-opening it per batch would re-parse the footer and rebuild a column reader for every column
+    // of the schema each time.
+    Status _read_chunk_for_upsert(const TxnLogPB_OpWrite& op_write, const TabletSchemaCSPtr& tschema, Segment* segment,
+                                  RandomAccessFile* read_file, const std::vector<uint32_t>& insert_rowids,
+                                  const std::vector<uint32_t>& update_cids, ChunkPtr* out_chunk);
+
+    Status _open_upsert_source_segment(const TxnLogPB_OpWrite& op_write, const TabletSchemaCSPtr& tschema,
+                                       Tablet* tablet, const std::shared_ptr<FileSystem>& fs, uint32_t seg,
+                                       SegmentPtr* segment, std::unique_ptr<RandomAccessFile>* read_file);
 
     Status _handle_column_upsert_mode(const TxnLogPB_OpWrite& op_write, int64_t txn_id,
                                       const TabletMetadataPtr& metadata, Tablet* tablet, LakePersistentIndex& index,
-                                      MetaFileBuilder* builder, int64_t base_version, uint32_t rowset_id,
+                                      MetaFileBuilder* builder, int64_t base_version,
+                                      const TabletMetadataPtr& base_metadata, uint32_t rowset_id,
                                       const std::vector<std::vector<uint32_t>>& insert_rowids_by_segment,
                                       uint32_t* new_del_rebuild_rssid);
 
     Status _handle_delete_files(const TxnLogPB_OpWrite& op_write, int64_t txn_id, const TabletMetadataPtr& metadata,
                                 Tablet* tablet, LakePersistentIndex& index, IndexEntry* index_entry,
-                                MetaFileBuilder* builder, int64_t base_version, uint32_t del_rebuild_rssid,
-                                const RowsetUpdateStateParams& params);
+                                MetaFileBuilder* builder, int64_t base_version, const TabletMetadataPtr& base_metadata,
+                                uint32_t del_rebuild_rssid, const RowsetUpdateStateParams& params);
 
+    // |base_metadata|: as for publish_primary_key_tablet().
     Status publish_column_mode_partial_update(const TxnLogPB_OpWrite& op_write, int64_t txn_id,
                                               const TabletMetadataPtr& metadata, Tablet* tablet,
-                                              IndexEntry* index_entry, MetaFileBuilder* builder, int64_t base_version);
+                                              IndexEntry* index_entry, MetaFileBuilder* builder, int64_t base_version,
+                                              const TabletMetadataPtr& base_metadata);
 
     // get rowids from primary index by each upserts
     Status get_rowids_from_pkindex(int64_t tablet_id, int64_t base_version, const MutableColumns& upserts,
@@ -136,9 +168,12 @@ public:
                              bool with_default, const std::map<uint32_t, std::vector<uint32_t>>& rowids_by_rssid,
                              MutableColumns* columns, const std::map<string, string>* column_to_expr_value = nullptr,
                              AutoIncrementPartialUpdateState* auto_increment_state = nullptr);
-    // get delvec by version
-    Status get_del_vec(const TabletSegmentId& tsid, int64_t version, const MetaFileBuilder* builder, bool fill_cache,
-                       DelVectorPtr* pdelvec);
+    // Get the delete vector of |tsid| at |version|: the one |builder| holds if any, else the one recorded in the
+    // tablet metadata at |version|. |base_metadata| is that metadata when the caller already holds it, else
+    // null, and is used only when it is this tablet's at |version|; otherwise the metadata is read back from
+    // storage, which is a full metadata read for every call when the metacache does not keep it.
+    Status get_del_vec(const TabletSegmentId& tsid, int64_t version, const MetaFileBuilder* builder,
+                       const TabletMetadataPtr& base_metadata, bool fill_cache, DelVectorPtr* pdelvec);
 
     // get delvec from tablet meta file
     Status get_del_vec_in_meta(const TabletSegmentId& tsid, int64_t meta_ver, bool fill_cache, DelVector* delvec);
@@ -153,13 +188,11 @@ public:
     // avoiding repeated metadata loads for each segment.
     size_t get_rowset_num_deletes(const TabletMetadata& metadata, const RowsetMetadataPB& rowset_meta);
 
+    // Resolve the compaction against the writes published since it started, using the rows mapper (.lcrm) the
+    // compaction wrote, then update the primary index, delvecs and tablet metadata.
     Status publish_primary_compaction(const TxnLogPB_OpCompaction& op_compaction, int64_t txn_id,
                                       const TabletMetadataPtr& metadata, const Tablet& tablet, IndexEntry* index_entry,
                                       MetaFileBuilder* builder, int64_t base_version);
-
-    Status light_publish_primary_compaction(const TxnLogPB_OpCompaction& op_compaction, int64_t txn_id,
-                                            const TabletMetadataPtr& metadata, const Tablet& tablet,
-                                            IndexEntry* index_entry, MetaFileBuilder* builder, int64_t base_version);
 
     bool try_remove_primary_index_cache(uint32_t tablet_id);
 
@@ -175,19 +208,23 @@ public:
 
     void expire_cache();
 
-    void evict_cache(int64_t memory_urgent_level, int64_t memory_high_level);
-    void preload_compaction_state(const TxnLog& txnlog, const Tablet& tablet, const TabletSchemaCSPtr& tablet_schema);
+    // Shrink the primary index cache to |percent|% of its capacity if it holds more. Indexes in use are kept.
+    void evict_cache(int32_t percent);
 
     // check if pk index's cache ref == ref_cnt
     bool TEST_check_primary_index_cache_ref(uint32_t tablet_id, uint32_t ref_cnt);
 
     bool TEST_check_update_state_cache_absent(uint32_t tablet_id, int64_t txn_id);
-    bool TEST_check_compaction_cache_absent(uint32_t tablet_id, int64_t txn_id);
-    void TEST_remove_compaction_cache(uint32_t tablet_id, int64_t txn_id);
 
-    Status update_primary_index_memory_limit(int32_t update_memory_limit_percent);
+    // Re-derive the index cache capacity, the block cache capacity and the update state tracker limit from the
+    // current primary key mem tracker limit, after it changed.
+    void refresh_mem_limits();
 
-    MemTracker* compaction_state_mem_tracker() const { return _compaction_state_mem_tracker.get(); }
+    // Re-apply lake_pk_preload_memory_limit_percent to the update state tracker.
+    void refresh_preload_mem_limit();
+
+    // Re-apply lake_pk_index_block_cache_limit_percent to the primary index sstable block cache.
+    void refresh_block_cache_mem_limit();
 
     MemTracker* update_state_mem_tracker() const { return _update_state_mem_tracker.get(); }
 
@@ -196,9 +233,17 @@ public:
     MemTracker* mem_tracker() const { return _primary_key_mem_tracker; }
 
     // get or create primary index, and prepare primary index state
+    //
+    // |base_metadata| is the tablet's metadata at |base_version| when the caller already holds it, else null.
+    // A cold index rebuilds with the delete vectors in it instead of reading the base version back from
+    // storage; see LakePersistentIndex::load_from_lake_tablet().
+    // |index_rebuilt|, when given, is set to whether this call loaded the index and rebuilt rows from segments;
+    // pass it on to LakePersistentIndex::commit() as wait_inflight_flushes.
     StatusOr<IndexEntry*> prepare_primary_index(const TabletMetadataPtr& metadata, MetaFileBuilder* builder,
                                                 int64_t base_version, int64_t new_version,
-                                                std::unique_ptr<std::lock_guard<std::shared_timed_mutex>>& lock);
+                                                std::unique_ptr<std::lock_guard<std::shared_timed_mutex>>& lock,
+                                                const TabletMetadataPtr& base_metadata = nullptr,
+                                                bool* index_rebuilt = nullptr);
 
     // Charge |index_entry| at its index's current memory_usage() and refresh the lake_pk_index_cache_* gauges.
     // Caller holds the index lock.
@@ -228,23 +273,20 @@ public:
     // during this call.
     StatusOr<TabletMetadataPtr> flush_pk_memtable(const TabletMetadataPtr& metadata, int64_t generation_version);
 
+    // |base_metadata|, |index_rebuilt|: as for prepare_primary_index().
     StatusOr<IndexEntry*> rebuild_primary_index(const TabletMetadataPtr& metadata, MetaFileBuilder* builder,
                                                 int64_t base_version, int64_t new_version,
-                                                std::unique_ptr<std::lock_guard<std::shared_timed_mutex>>& lock);
+                                                std::unique_ptr<std::lock_guard<std::shared_timed_mutex>>& lock,
+                                                const TabletMetadataPtr& base_metadata = nullptr,
+                                                bool* index_rebuilt = nullptr);
 
     DynamicCache<uint64_t, LakePersistentIndex>& index_cache() { return _index_cache; }
 
-    void lock_shard_pk_index_shard(int64_t tablet_id) { _get_pk_index_shard_lock(tablet_id).lock_shared(); }
-
-    void unlock_shard_pk_index_shard(int64_t tablet_id) { _get_pk_index_shard_lock(tablet_id).unlock_shared(); }
-
-    bool try_lock_pk_index_shard(int64_t tablet_id) { return _get_pk_index_shard_lock(tablet_id).try_lock(); }
-
-    void unlock_pk_index_shard(int64_t tablet_id) { _get_pk_index_shard_lock(tablet_id).unlock(); }
-
     void try_remove_cache(uint32_t tablet_id, int64_t txn_id);
 
-    Status execute_index_major_compaction(const TabletMetadataPtr& metadata, TxnLogPB* txn_log);
+    // With unshare, rewrite the index files the tablet cannot keep as they are instead of picking by size, unless the
+    // tablet's sort key is not its primary key, in which case no index file is compacted.
+    Status execute_index_major_compaction(const TabletMetadataPtr& metadata, TxnLogPB* txn_log, bool unshare = false);
 
     PersistentIndexBlockCache* block_cache() { return _block_cache.get(); }
 
@@ -253,12 +295,16 @@ public:
     int64_t get_index_memory_size(int64_t tablet_id) const;
 
 private:
+    int64_t _calc_preload_mem_limit() const;
+    int64_t _calc_block_cache_mem_limit() const;
+
     // print memory tracker state
     void _print_memory_stats();
     Status _do_update(uint32_t rowset_id, int32_t upsert_idx, const SegmentPKIteratorPtr& upsert,
-                      LakePersistentIndex& index, DeletesMap* new_deletes, bool read_only, bool is_cloud_native_index);
+                      LakePersistentIndex& index, DeletesMap* new_deletes, bool read_only);
     Status _do_delete(uint32_t del_id, uint32_t del_rssid, const RowsetUpdateStateParams& params,
-                      RowsetUpdateState& state, LakePersistentIndex& index, DeletesMap* new_deletes);
+                      RowsetUpdateState& state, LakePersistentIndex& index, DeletesMap* new_deletes,
+                      std::vector<FileMetaPB>* orphan_files);
 
     // Performs condition-based merge update using parallel chunk-level execution for segments
     // WITHOUT pre-materialized SST files. Unlike the SST-backed sibling, new-row condition values
@@ -276,8 +322,6 @@ private:
 
     Status _handle_index_op(int64_t tablet_id, int64_t base_version, bool need_lock,
                             const std::function<void(LakePersistentIndex&)>& op);
-
-    std::shared_mutex& _get_pk_index_shard_lock(int64_t tabletId) { return _get_pk_index_shard(tabletId).lock; }
 
     // Processes a single chunk during parallel condition merge.
     // Compares condition column values between old and new rows to decide which rows to delete.
@@ -298,15 +342,6 @@ private:
                                               const SegmentPKIteratorPtr& upsert, LakePersistentIndex& index,
                                               DeletesMap* new_deletes);
 
-    struct PkIndexShard {
-        mutable std::shared_mutex lock;
-    };
-
-    PkIndexShard& _get_pk_index_shard(int64_t tabletId);
-
-    // decide whether use light publish compaction stategy or not
-    bool _use_light_publish_primary_compaction(const TxnLogPB_OpCompaction& op_compaction);
-
     static const size_t kPrintMemoryStatsInterval = 300; // 5min
 private:
     // default 6min
@@ -316,8 +351,6 @@ private:
 
     // rowset cache
     DynamicCache<string, RowsetUpdateState> _update_state_cache;
-    // compaction cache
-    DynamicCache<string, PrimaryKeyCompactionState> _compaction_cache;
     std::atomic<int64_t> _last_clear_expired_cache_millis = 0;
     std::shared_ptr<LocationProvider> _location_provider;
     TabletManager* _tablet_mgr = nullptr;
@@ -327,9 +360,6 @@ private:
     MemTracker* _primary_key_mem_tracker = nullptr;
     std::unique_ptr<MemTracker> _index_cache_mem_tracker;
     std::unique_ptr<MemTracker> _update_state_mem_tracker;
-    std::unique_ptr<MemTracker> _compaction_state_mem_tracker;
-
-    std::vector<PkIndexShard> _pk_index_shards;
 
     std::unique_ptr<PersistentIndexBlockCache> _block_cache;
 };

@@ -37,7 +37,6 @@ package com.starrocks.http.action;
 import com.google.common.base.Strings;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.authorization.PrivilegeType;
-import com.starrocks.catalog.UserIdentity;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
 import com.starrocks.common.proc.ProcNodeInterface;
@@ -53,7 +52,6 @@ import com.starrocks.http.rest.RestBaseResult;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.Authorizer;
-import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.cookie.DefaultCookie;
@@ -174,34 +172,29 @@ public class WebBaseAction extends BaseAction {
         }
 
         // cookie is invalid.
-        ActionAuthorizationInfo authInfo;
         try {
-            authInfo = getAuthorizationInfo(request);
-            UserIdentity currentUser = checkPassword(authInfo);
+            // Authenticate onto the context the NODE check below uses, so the roles an LDAP or
+            // security-integration group maps to are present on it. Authenticating onto a throwaway
+            // context and copying only the UserIdentity across would leave that check looking at
+            // user-owned roles alone, and deny a user whose NODE privilege comes from a group.
+            ConnectContext ctx = new ConnectContext(null);
+            ctx.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
+            ctx.setRemoteIP(request.getHostString());
+            checkCredential(ctx, parseAuthCredentials(request));
+
             if (needAdmin()) {
                 try {
-                    ConnectContext context = new ConnectContext();
-                    context.setCurrentUserIdentity(currentUser);
-                    context.setCurrentRoleIds(currentUser);
-
-                    Authorizer.checkSystemAction(context, PrivilegeType.NODE);
+                    Authorizer.checkSystemAction(ctx, PrivilegeType.NODE);
                 } catch (AccessDeniedException e) {
-                    checkUserOwnsAdminRole(currentUser);
+                    checkAdminRole(ctx);
                 }
             }
             request.setAuthorized(true);
             SessionValue value = new SessionValue();
-            value.currentUser = currentUser;
+            value.connectContext = ctx;
             addSession(request, response, value);
 
-            ConnectContext ctx = new ConnectContext(null);
-            ctx.setQualifiedUser(authInfo.fullUserName);
             ctx.setQueryId(UUIDUtil.genUUID());
-            ctx.setRemoteIP(authInfo.remoteIp);
-            ctx.setCurrentUserIdentity(currentUser);
-            ctx.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
-            ctx.setCurrentRoleIds(currentUser);
-
             ctx.setThreadLocalInfo();
 
             return true;
@@ -225,12 +218,9 @@ public class WebBaseAction extends BaseAction {
 
             try {
                 try {
-                    ConnectContext context = new ConnectContext();
-                    context.setCurrentUserIdentity(sessionValue.currentUser);
-                    context.setCurrentRoleIds(sessionValue.currentUser);
-                    Authorizer.checkSystemAction(context, PrivilegeType.NODE);
+                    Authorizer.checkSystemAction(sessionValue.connectContext, PrivilegeType.NODE);
                 } catch (AccessDeniedException e) {
-                    checkUserOwnsAdminRole(sessionValue.currentUser);
+                    checkAdminRole(sessionValue.connectContext);
                 }
                 authorized = true;
             } catch (AccessDeniedException e) {
@@ -242,12 +232,14 @@ public class WebBaseAction extends BaseAction {
                 request.setAuthorized(true);
 
                 ConnectContext ctx = new ConnectContext(null);
-                ctx.setQualifiedUser(sessionValue.currentUser.getUser());
+                ctx.setQualifiedUser(sessionValue.connectContext.getCurrentUserIdentity().getUser());
                 ctx.setQueryId(UUIDUtil.genUUID());
                 ctx.setRemoteIP(request.getHostString());
-                ctx.setCurrentUserIdentity(sessionValue.currentUser);
+                ctx.setCurrentUserIdentity(sessionValue.connectContext.getCurrentUserIdentity());
                 ctx.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
-                ctx.setCurrentRoleIds(sessionValue.currentUser);
+                ctx.setCurrentRoleIds(sessionValue.connectContext.getCurrentRoleIds());
+                // Group-mapped roles and Ranger evaluate the groups; the stored context already resolved them.
+                ctx.setGroups(sessionValue.connectContext.getGroups());
 
                 ctx.setThreadLocalInfo();
                 return true;
@@ -269,7 +261,7 @@ public class WebBaseAction extends BaseAction {
     }
 
     protected void writeAuthResponse(BaseRequest request, BaseResponse response) {
-        response.updateHeader(HttpHeaderNames.WWW_AUTHENTICATE.toString(), "Basic realm=\"\"");
+        addAuthChallenges(response);
         writeResponse(request, response, HttpResponseStatus.UNAUTHORIZED);
     }
 

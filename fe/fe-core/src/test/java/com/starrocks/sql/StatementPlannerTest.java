@@ -30,6 +30,7 @@ import com.starrocks.sql.ast.CTERelation;
 import com.starrocks.sql.ast.FileTableFunctionRelation;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.JoinRelation;
+import com.starrocks.sql.ast.PivotRelation;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.Relation;
@@ -77,14 +78,79 @@ import static org.mockito.Mockito.times;
 class StatementPlannerTest extends PlanTestBase {
 
     @Test
-    public void testAuthorizationPrecedesAIProviderResolution() throws Exception {
+    public void testGeometryPublicOutput() throws Exception {
+        String geometry = "ST_GeomFromText('POINT (1 2)', 'EPSG:3857')";
+        String column = "ST_GeomFromText(if(v1 IS NULL, NULL, 'POINT (1 2)'), 'EPSG:3857')";
+        for (String sql : List.of("select " + geometry, "select ST_GeomFromText(NULL, 'EPSG:3857')",
+                "select * from (select " + geometry + " g) t",
+                "with c as (select " + geometry + " g) select g from c",
+                "select " + geometry + " union all select NULL", "select " + column + " from t0",
+                "select g from (select " + column + " g from t0) t",
+                "with c as (select " + column + " g from t0) select g from c")) {
+            getFragmentPlan("explain " + sql);
+            for (String prefix : List.of("", "explain analyze ")) {
+                StatementBase stmt = UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(prefix + sql, connectContext);
+                try (PlannerMetaLocker locker = new PlannerMetaLocker(connectContext, stmt)) {
+                    SemanticException error = assertThrows(SemanticException.class,
+                            () -> StatementPlanner.analyzeStatement(stmt, connectContext, locker));
+                    assertTrue(error.getMessage().contains(
+                            "GEOMETRY query results are not supported; use ST_AsText or ST_AsBinary"), error.getMessage());
+                }
+            }
+        }
+        for (String sql : List.of("select ST_GeogFromText('POINT (1 2)')",
+                "select ST_AsText(g), ST_AsBinary(g), g IS NULL from (select " + geometry + " g) t",
+                "select ST_AsText((select " + geometry + "))",
+                "select ST_AsText(g) from (select " + geometry + " g union all select NULL) u",
+                "insert into blackhole() select " + geometry,
+                "create view scalar_geo_view as select " + geometry + " g",
+                "create table scalar_geo_ctas as select ST_AsText(" + geometry + ") g")) {
+            StatementBase stmt = UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(sql, connectContext);
+            try (PlannerMetaLocker locker = new PlannerMetaLocker(connectContext, stmt)) {
+                StatementPlanner.analyzeStatement(stmt, connectContext, locker);
+            }
+        }
+    }
+
+    @Test
+    public void testNestedGeoPublicOutput() throws Exception {
+        for (String geo : List.of("ST_GeogFromText('POINT (1 2)')",
+                "ST_GeomFromText('POINT (1 2)', 'EPSG:3857')")) {
+            for (String value : List.of("[g]", "map{'k': g}", "row([g])")) {
+                String sql = "select " + value + " from (select " + geo + " g) t";
+                getFragmentPlan("explain " + sql);
+                for (String prefix : List.of("", "explain analyze ")) {
+                    StatementBase stmt = UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(prefix + sql, connectContext);
+                    try (PlannerMetaLocker locker = new PlannerMetaLocker(connectContext, stmt)) {
+                        SemanticException error = assertThrows(SemanticException.class,
+                                () -> StatementPlanner.analyzeStatement(stmt, connectContext, locker));
+                        assertEquals("Nested GEOGRAPHY/GEOMETRY query results are not supported; "
+                                + "use ST_AsText or ST_AsBinary on geo elements", error.getDetailMsg());
+                    }
+                }
+            }
+            StatementBase consumer = UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(
+                    "with c as (select [" + geo + "] a) select ST_AsText(a[1]) from c", connectContext);
+            assertNotNull(StatementPlanner.plan(consumer, connectContext));
+            StatementBase stmt = UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(
+                    "insert into blackhole() select [" + geo + "]", connectContext);
+            try (PlannerMetaLocker locker = new PlannerMetaLocker(connectContext, stmt)) {
+                StatementPlanner.analyzeStatement(stmt, connectContext, locker);
+            }
+        }
+    }
+
+    @Test
+    public void testAIFunctionAuthorizationPrecedesProviderResolution() throws Exception {
         boolean oldBypassAuthorizerCheck = connectContext.isBypassAuthorizerCheck();
         connectContext.setBypassAuthorizerCheck(false);
         RuntimeException denied = new RuntimeException("authorization-order-sentinel");
         try (MockedStatic<Authorizer> authorizer = mockStatic(Authorizer.class)) {
-            authorizer.when(() -> Authorizer.check(Mockito.any(), Mockito.same(connectContext))).thenThrow(denied);
-            StatementBase statement = UtFrameUtils.parseStmtWithNewParser(
-                    "select ai_custom_query('missing_authorization_order_provider', 'prompt')", connectContext);
+            authorizer.when(() -> Authorizer.checkAIFunctionUsage(Mockito.same(connectContext), Mockito.any()))
+                    .thenThrow(denied);
+            StatementBase statement = UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(
+                    "select ai_complete(prompt => 'prompt', provider => 'missing_authorization_order_provider', "
+                            + "model => 'explicit-model')", connectContext);
 
             Assertions.assertSame(denied,
                     Assertions.assertThrows(RuntimeException.class,
@@ -96,28 +162,32 @@ class StatementPlannerTest extends PlanTestBase {
 
     @Test
     public void testDeferLock() throws Exception {
+        // Not deferred means analyzeStatement took the lock and left it to the caller: close every locker.
         {
             FeConstants.runningUnitTest = true;
             String sql = "insert into t0 select * from t0";
             StatementBase stmt = UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
-            PlannerMetaLocker locker = new PlannerMetaLocker(connectContext, stmt);
-            assertTrue(StatementPlanner.analyzeStatement(stmt, connectContext, locker));
+            try (PlannerMetaLocker locker = new PlannerMetaLocker(connectContext, stmt)) {
+                assertTrue(StatementPlanner.analyzeStatement(stmt, connectContext, locker));
+            }
         }
 
         {
             FeConstants.runningUnitTest = false;
             String sql = "insert into t0 select * from t0";
             StatementBase stmt = UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
-            PlannerMetaLocker locker = new PlannerMetaLocker(connectContext, stmt);
-            assertFalse(StatementPlanner.analyzeStatement(stmt, connectContext, locker));
+            try (PlannerMetaLocker locker = new PlannerMetaLocker(connectContext, stmt)) {
+                assertFalse(StatementPlanner.analyzeStatement(stmt, connectContext, locker));
+            }
         }
 
         {
             FeConstants.runningUnitTest = true;
             String sql = "submit task as insert into t0 select * from t0";
             StatementBase stmt = UtFrameUtils.parseStmtWithNewParser(sql, connectContext);
-            PlannerMetaLocker locker = new PlannerMetaLocker(connectContext, stmt);
-            assertTrue(StatementPlanner.analyzeStatement(stmt, connectContext, locker));
+            try (PlannerMetaLocker locker = new PlannerMetaLocker(connectContext, stmt)) {
+                assertTrue(StatementPlanner.analyzeStatement(stmt, connectContext, locker));
+            }
         }
     }
 
@@ -145,8 +215,10 @@ class StatementPlannerTest extends PlanTestBase {
                 }
             });
 
-            boolean deferred = StatementPlanner.analyzeStatement(stmt, connectContext, locker);
-            assertFalse(deferred);
+            // Not deferred: analyzeStatement leaves the lock it took to the caller.
+            try (PlannerMetaLocker ignored = locker) {
+                assertFalse(StatementPlanner.analyzeStatement(stmt, connectContext, locker));
+            }
 
             List<FileTableFunctionRelation> relations =
                     AnalyzerUtils.collectFileTableFunctionRelation(((InsertStmt) stmt).getQueryStatement());
@@ -423,6 +495,65 @@ class StatementPlannerTest extends PlanTestBase {
         assertFilesResolvedBeforeLock(sql);
     }
 
+    /**
+     * The lock collection walks the select list before analysis and locks t0 there, so files() there has to be
+     * found and resolved before the lock as well.
+     */
+    @Test
+    public void testQueryFilesInSelectListSubqueryResolvedBeforeLock() throws Exception {
+        assertFilesResolvedBeforeLock("select (select count(*) from t0), "
+                + "(select count(*) from files(\"path\"=\"fake://select_list\", \"format\"=\"csv\"))");
+    }
+
+    @Test
+    public void testQueryFilesInGroupBySubqueryResolvedBeforeLock() throws Exception {
+        assertFilesResolvedBeforeLock("select count(*) from t0 "
+                + "group by (select count(*) from files(\"path\"=\"fake://group_by\", \"format\"=\"csv\"))");
+    }
+
+    /**
+     * The parser moves the FROM clause of a PIVOT under it, and a files() there has to be resolved before the lock like
+     * any other: the t0 branch is what the statement locks. The files() relation is taken from under the PIVOT
+     * directly rather than from the collector the planner uses, so that the test does not rest on the walk it checks.
+     */
+    @Test
+    public void testQueryFilesUnderPivotResolvedBeforeLock() throws Exception {
+        String sql = "select v1 from t0 union all "
+                + "select a from files(\"path\"=\"fake://pivot\", \"format\"=\"csv\") f "
+                + "pivot (count(*) for col_int in (1 as a))";
+        QueryStatement stmt =
+                (QueryStatement) UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(sql, connectContext);
+        SelectRelation pivotBranch =
+                (SelectRelation) ((SetOperationRelation) stmt.getQueryRelation()).getRelations().get(1);
+        Relation underPivot = ((PivotRelation) pivotBranch.getRelation()).getQuery();
+        assertFilesResolvedBeforeLock(stmt, List.of((FileTableFunctionRelation) underPivot), sql);
+    }
+
+    @Test
+    public void testQueryFilesInWhereSubqueryResolvedBeforeLock() throws Exception {
+        assertFilesResolvedBeforeLock("select v1 from t0 where v1 in "
+                + "(select col_int from files(\"path\"=\"fake://where\", \"format\"=\"csv\"))");
+    }
+
+    @Test
+    public void testQueryFilesInJoinOnSubqueryResolvedBeforeLock() throws Exception {
+        assertFilesResolvedBeforeLock("select t0.v1 from t0 join t1 on t0.v1 = t1.v4 and t0.v2 in "
+                + "(select col_int from files(\"path\"=\"fake://join_on\", \"format\"=\"csv\"))");
+    }
+
+    @Test
+    public void testInsertFilesInSelectListSubqueryResolvedBeforeLock() throws Exception {
+        boolean originalRunningUnitTest = FeConstants.runningUnitTest;
+        try {
+            FeConstants.runningUnitTest = false;
+            assertFilesResolvedBeforeLock("insert into t0 select "
+                    + "(select count(*) from files(\"path\"=\"fake://insert_select_list\", \"format\"=\"csv\")), "
+                    + "v2, v3 from t0");
+        } finally {
+            FeConstants.runningUnitTest = originalRunningUnitTest;
+        }
+    }
+
     @Test
     public void testCreatePipeFilesResolvedBeforeLock() throws Exception {
         // CREATE PIPE analyzes its INSERT from inside PipeAnalyzer, i.e. after the lock of the outer
@@ -459,7 +590,12 @@ class StatementPlannerTest extends PlanTestBase {
         // parseStmtWithNewParser() analyzes as well, which would resolve files() up front and make the
         // assertion below vacuous. Parse only, so analyzeStatement() sees a pristine AST.
         StatementBase stmt = UtFrameUtils.parseStmtWithNewParserNotIncludeAnalyzer(sql, connectContext);
-        List<FileTableFunctionRelation> fileRelations = AnalyzerUtils.collectFileTableFunctionRelation(stmt);
+        assertFilesResolvedBeforeLock(stmt, AnalyzerUtils.collectFileTableFunctionRelation(stmt), sql);
+    }
+
+    /** The same, for the files() relations given: those the collector the planner uses would not find too. */
+    private void assertFilesResolvedBeforeLock(StatementBase stmt, List<FileTableFunctionRelation> fileRelations,
+                                               String sql) throws Exception {
         assertFalse(fileRelations.isEmpty(), "no files() relation found in: " + sql);
         fileRelations.forEach(relation -> assertNull(relation.getTable(),
                 "files() must be unresolved right after parsing: " + sql));
@@ -540,6 +676,20 @@ class StatementPlannerTest extends PlanTestBase {
         connectContext.getSessionVariable().setOptimizerExecuteTimeout(oldValue);
     }
 
+    /**
+     * collectOriginalOlapTables is for a caller that still holds the locker, as StatementPlanner does when it hands
+     * the snapshot to createQueryPlanWithReTry; copying without it trips snapshot_copy_without_lock.
+     */
+    private static Set<OlapTable> collectOriginalOlapTablesUnderLock(QueryStatement queryStmt,
+                                                                     PlannerMetaLocker plannerMetaLocker) {
+        StatementPlanner.lock(plannerMetaLocker);
+        try {
+            return StatementPlanner.collectOriginalOlapTables(connectContext, queryStmt, plannerMetaLocker);
+        } finally {
+            StatementPlanner.unLock(plannerMetaLocker);
+        }
+    }
+
     @Test
     public void testPlanExceptionWithoutSchemaChange() throws Exception {
         // Exception occurs in plan builder, schema is valid, exception should be re-thrown
@@ -549,6 +699,7 @@ class StatementPlannerTest extends PlanTestBase {
         QueryStatement queryStmt = (QueryStatement) stmt;
         Analyzer.analyze(queryStmt, connectContext);
         PlannerMetaLocker plannerMetaLocker = new PlannerMetaLocker(connectContext, queryStmt);
+        Set<OlapTable> originalOlapTables = collectOriginalOlapTablesUnderLock(queryStmt, plannerMetaLocker);
         try (MockedStatic<PlanFragmentBuilder> mockedPlanFragmentBuilder = mockStatic(PlanFragmentBuilder.class);
                 MockedStatic<OptimisticVersion> mockedOptimisticVersion =
                         mockStatic(OptimisticVersion.class)) {
@@ -567,15 +718,14 @@ class StatementPlannerTest extends PlanTestBase {
             RuntimeException thrownException = assertThrows(RuntimeException.class, () ->
                     StatementPlanner.createQueryPlanWithReTry(
                             queryStmt, connectContext, TResultSinkType.MYSQL_PROTOCAL,
-                            plannerMetaLocker, planStartTime));
+                            plannerMetaLocker, planStartTime, originalOlapTables));
 
             assertEquals("Test exception during ExecPlanBuild", thrownException.getMessage());
 
             // Verify that OptimisticVersion.validateTableUpdate was called in the catch block
-            Set<OlapTable> olapTables = StatementPlanner.collectOriginalOlapTables(connectContext, queryStmt);
-            if (!olapTables.isEmpty()) {
+            if (!originalOlapTables.isEmpty()) {
                 mockedOptimisticVersion.verify(() -> OptimisticVersion.validateTableUpdate(
-                        any(OlapTable.class), eq(planStartTime)), times(olapTables.size()));
+                        any(OlapTable.class), eq(planStartTime)), times(originalOlapTables.size()));
             }
         }
     }
@@ -591,7 +741,7 @@ class StatementPlannerTest extends PlanTestBase {
         PlannerMetaLocker plannerMetaLocker = new PlannerMetaLocker(connectContext, queryStmt);
 
         // Collect olap tables before mocking
-        Set<OlapTable> olapTables = StatementPlanner.collectOriginalOlapTables(connectContext, queryStmt);
+        Set<OlapTable> olapTables = collectOriginalOlapTablesUnderLock(queryStmt, plannerMetaLocker);
         int tableCount = olapTables.size();
         try (MockedStatic<PlanFragmentBuilder> mockedPlanFragmentBuilder = mockStatic(PlanFragmentBuilder.class);
                 MockedStatic<com.starrocks.sql.OptimisticVersion> mockedOptimisticVersion =
@@ -630,7 +780,7 @@ class StatementPlannerTest extends PlanTestBase {
             long planStartTime = OptimisticVersion.generate();
             ExecPlan result = StatementPlanner.createQueryPlanWithReTry(
                     queryStmt, connectContext, TResultSinkType.MYSQL_PROTOCAL,
-                    plannerMetaLocker, planStartTime);
+                    plannerMetaLocker, planStartTime, olapTables);
 
             // Verify that a plan was returned (retry succeeded)
             assertNotNull(result);

@@ -172,7 +172,8 @@ class ParserTest {
     @Test
     void testNonReservedWords_1() {
         String sql = "select anti, authentication, auto_increment, cancel, distributed, enclose, escape, export," +
-                "host, incremental, minus, nodes, optimizer, privileges, qualify, skip_header, semi, trace, trim_space "
+                "host, incremental, minus, nodes, on_change, optimizer, privileges, qualify, skip_header, " +
+                "semi, trace, trim_space "
                 +
                 "from tbl left anti join t1 on ture left semi join t2 on false full join t3 on true minus select * from tbl";
         SessionVariable sessionVariable = new SessionVariable();
@@ -992,5 +993,14 @@ class ParserTest {
         // a genuine function call of the same shape still parses
         SqlParser.parse("CREATE TABLE t(id bigint, d datetime) PARTITION BY days_add(d, 1)", new SessionVariable());
         SqlParser.parse("CREATE TABLE t(id bigint, d date) PARTITION BY years_add(d, 1)", new SessionVariable());
+    }
+
+    @Test
+    void testIntervalArithmeticRejectsUnsupportedOperator() {
+        String sql = "select date '2026-06-26' + interval 1 day % 2";
+        ParsingException exception = Assertions.assertThrows(ParsingException.class,
+                () -> SqlParser.parse(sql, new SessionVariable()), sql);
+        Assertions.assertTrue(exception.getMessage().contains("Interval arithmetic only supports + and -"),
+                exception.getMessage());
     }
 }

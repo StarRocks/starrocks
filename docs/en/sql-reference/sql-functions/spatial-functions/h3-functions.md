@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "Indexes native GEOGRAPHY with the seven H3 cell and polygon functions."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # H3 functions
@@ -20,10 +21,6 @@ These functions use H3 4.5.0 cells with native XY CRS84 `GEOGRAPHY` (longitude, 
 Any `NULL` argument gives `NULL`. Array elements are unique valid cell indexes, but their order is unspecified; use `array_sort` for stable display. An invalid cell (including 0, negative values, edge or vertex indexes), resolution, topology, CRS, dimension, or geometry family raises an error. Invalid numeric arguments remain errors even for an `EMPTY` geography.
 
 `H3_PolygonToCells` selects cells using H3's standard center-fill (`flags = 0`), rather than exact spherical `ST_Contains`/`ST_Covers`. A nonempty polygon may return `[]`; the result is neither conservative coverage nor a safe replacement for exact spatial predicates. H3's longitude/latitude fill model has limitations near the antimeridian, poles, and for large polygons. A center on a boundary follows H3 4.5.0 rules. The array can be used as an approximate index, followed by the appropriate exact predicate when correctness needs it.
-
-The `WITH_H3` BE build option is enabled by default. A BE built with `WITH_H3=OFF` returns a controlled unsupported error for these functions.
-
-The `WITH_H3` BE build option is enabled by default. A BE built with `WITH_H3=OFF` returns a controlled unsupported error for these functions.
 
 ## Examples
 

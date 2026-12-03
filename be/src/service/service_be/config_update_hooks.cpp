@@ -14,6 +14,7 @@
 
 #include "service/service_be/config_update_hooks.h"
 
+#include <fmt/format.h>
 #include <gflags/gflags_declare.h>
 
 #include <algorithm>
@@ -22,6 +23,7 @@
 
 #include "agent/agent_common.h"
 #include "agent/agent_server.h"
+#include "base/container/lru_cache.h"
 #include "base/statusor.h"
 #include "base/string/parse_util.h"
 #include "cache/datacache.h"
@@ -53,6 +55,7 @@
 #include "common/thread/priority_thread_pool.hpp"
 #include "common/util/bthreads/executor.h"
 #include "compute_env/ai/ai_executor.h"
+#include "compute_env/arrow_io_thread_pool.h"
 #include "compute_env/compute_env.h"
 #include "compute_env/load_spill/load_spill_block_merge_executor.h"
 #include "compute_env/workgroup/scan_executor.h"
@@ -60,6 +63,7 @@
 #include "data_workflows/load/batch_write/batch_write_mgr.h"
 #include "data_workflows/load/tablet_writer/load_channel_mgr.h"
 #include "exec/exec_env.h"
+#include "fs/remote_read_context.h"
 #include "runtime/memory/jemalloc_conf_updater.h"
 #include "runtime/runtime_env.h"
 #include "service/core_dump_resource_releaser.h"
@@ -67,6 +71,7 @@
 #include "storage/index/vector/vector_index_cache.h"
 #include "storage/lake/compaction_scheduler.h"
 #include "storage/lake/lake_persistent_index_parallel_compact_mgr.h"
+#include "storage/lake/metacache.h"
 #include "storage/lake/primary_key_manager.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/memtable_flush_executor.h"
@@ -288,6 +293,22 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
         }
         return cache->update_inline_cache_count_limit(config::datacache_inline_item_count_limit);
     });
+    auto update_lru_shard_refill = []() -> Status {
+        LocalDiskCacheEngine* cache = DataCache::GetInstance()->local_disk_cache();
+        if (cache == nullptr || !cache->is_initialized()) {
+            return Status::InternalError("Local cache is not initialized");
+        }
+        int32_t low = config::datacache_lru_shard_refill_low_watermark_percent;
+        int32_t high = config::datacache_lru_shard_refill_high_watermark_percent;
+        if (low < 0 || low > high || high > 100) {
+            return Status::InvalidArgument(fmt::format(
+                    "invalid lru shard refill watermarks: low={}, high={}, expect 0 <= low <= high <= 100", low, high));
+        }
+        return cache->update_lru_shard_refill(config::datacache_lru_shard_evict_fallback_enable, low, high);
+    };
+    registry->register_callback("datacache_lru_shard_evict_fallback_enable", update_lru_shard_refill);
+    registry->register_callback("datacache_lru_shard_refill_low_watermark_percent", update_lru_shard_refill);
+    registry->register_callback("datacache_lru_shard_refill_high_watermark_percent", update_lru_shard_refill);
 #endif
     registry->register_callback("max_compaction_concurrency", [=]() -> Status {
         if (!config::enable_event_based_compaction_framework) {
@@ -331,18 +352,49 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
         return StorageEngine::instance()->update_manager()->get_pindex_load_executor()->refresh_max_thread_num();
     });
     registry->register_callback("update_memory_limit_percent", [=]() -> Status {
-        Status st = StorageEngine::instance()->update_manager()->update_primary_index_memory_limit(
-                config::update_memory_limit_percent);
-#if defined(USE_STAROS) && !defined(BE_TEST)
-        st = StorageEnv::GetInstance()->lake_primary_key_manager()->update_primary_index_memory_limit(
-                config::update_memory_limit_percent);
-#endif
-        return st;
+        runtime_env_ptr->refresh_update_mem_limit();
+        StorageEngine::instance()->update_manager()->refresh_mem_limits();
+        auto* primary_key_mgr = StorageEnv::GetInstance()->lake_primary_key_manager();
+        if (primary_key_mgr != nullptr) {
+            primary_key_mgr->refresh_mem_limits();
+        }
+        LOG(INFO) << "Set update_memory_limit_percent: " << config::update_memory_limit_percent
+                  << ", update mem limit: " << runtime_env_ptr->update_mem_tracker()->limit();
+        return Status::OK();
+    });
+    registry->register_callback("lake_pk_preload_memory_limit_percent", [=]() -> Status {
+        auto* primary_key_mgr = StorageEnv::GetInstance()->lake_primary_key_manager();
+        if (primary_key_mgr != nullptr) {
+            primary_key_mgr->refresh_preload_mem_limit();
+            LOG(INFO) << "Set lake_pk_preload_memory_limit_percent: " << config::lake_pk_preload_memory_limit_percent
+                      << ", preload mem limit: " << primary_key_mgr->update_state_mem_tracker()->limit();
+        }
+        return Status::OK();
+    });
+    registry->register_callback("lake_pk_index_block_cache_limit_percent", [=]() -> Status {
+        auto* primary_key_mgr = StorageEnv::GetInstance()->lake_primary_key_manager();
+        if (primary_key_mgr != nullptr) {
+            primary_key_mgr->refresh_block_cache_mem_limit();
+            LOG(INFO) << "Set lake_pk_index_block_cache_limit_percent: "
+                      << config::lake_pk_index_block_cache_limit_percent
+                      << ", block cache capacity: " << primary_key_mgr->block_cache()->cache()->get_capacity();
+        }
+        return Status::OK();
     });
     registry->register_callback("dictionary_cache_refresh_threadpool_size", [=]() -> Status {
         auto* thread_pool = runtime_env_ptr->dictionary_cache_pool();
         if (thread_pool != nullptr) {
             return thread_pool->update_max_threads(config::dictionary_cache_refresh_threadpool_size);
+        }
+        return Status::OK();
+    });
+    registry->register_callback("load_sink_close_thread_pool_num_max", [=]() -> Status {
+        if (config::load_sink_close_thread_pool_num_max <= 0) {
+            return Status::InvalidArgument("load_sink_close_thread_pool_num_max must be greater than 0");
+        }
+        auto* thread_pool = runtime_env_ptr->load_sink_close_thread_pool();
+        if (thread_pool != nullptr) {
+            return thread_pool->update_max_threads(config::load_sink_close_thread_pool_num_max);
         }
         return Status::OK();
     });
@@ -368,6 +420,13 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
         auto* thread_pool = runtime_env_ptr->lake_metadata_fetch_thread_pool();
         if (thread_pool != nullptr) {
             return thread_pool->update_max_threads(std::max(1, config::lake_metadata_fetch_thread_count));
+        }
+        return Status::OK();
+    });
+    registry->register_callback("put_combined_txn_log_thread_pool_num_max", [=]() -> Status {
+        auto* thread_pool = runtime_env_ptr->put_combined_txn_log_thread_pool();
+        if (thread_pool != nullptr) {
+            return thread_pool->update_max_threads(std::max(1, config::put_combined_txn_log_thread_pool_num_max));
         }
         return Status::OK();
     });
@@ -415,9 +474,28 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
                                                             std::max(1, config::update_tablet_meta_info_worker_count));
         return Status::OK();
     });
-    registry->register_callback("lake_metadata_cache_limit", [=]() -> Status {
+    registry->register_callback("lake_tablet_metadata_cache_limit_percent", [=]() -> Status {
         auto tablet_mgr = StorageEnv::GetInstance()->lake_tablet_manager();
-        if (tablet_mgr != nullptr) tablet_mgr->update_metacache_limit(config::lake_metadata_cache_limit);
+        if (tablet_mgr != nullptr) {
+            auto* metacache = tablet_mgr->metacache();
+            metacache->update_tablet_metadata_capacity(lake::metacache_capacity(
+                    runtime_env_ptr->process_mem_limit(), config::lake_tablet_metadata_cache_limit_percent));
+            LOG(INFO) << "Set lake_tablet_metadata_cache_limit_percent: "
+                      << config::lake_tablet_metadata_cache_limit_percent
+                      << ", tablet metadata cache capacity: " << metacache->tablet_metadata_capacity();
+        }
+        return Status::OK();
+    });
+    registry->register_callback("lake_segment_metadata_cache_limit_percent", [=]() -> Status {
+        auto tablet_mgr = StorageEnv::GetInstance()->lake_tablet_manager();
+        if (tablet_mgr != nullptr) {
+            auto* metacache = tablet_mgr->metacache();
+            metacache->update_segment_metadata_capacity(lake::metacache_capacity(
+                    runtime_env_ptr->process_mem_limit(), config::lake_segment_metadata_cache_limit_percent));
+            LOG(INFO) << "Set lake_segment_metadata_cache_limit_percent: "
+                      << config::lake_segment_metadata_cache_limit_percent
+                      << ", segment metadata cache capacity: " << metacache->segment_metadata_capacity();
+        }
         return Status::OK();
     });
     registry->register_callback("pk_index_parallel_execution_threadpool_max_threads", [=]() -> Status {
@@ -458,7 +536,27 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
     });
 #ifdef USE_STAROS
     registry->register_callback("starlet_use_star_cache", [=]() -> Status {
+        if (remote_io_scheduler_enabled() && !config::starlet_use_star_cache) {
+            return Status::NotSupported(
+                    "starlet_use_star_cache cannot be turned off while the remote I/O scheduler is enabled; restart "
+                    "the node with remote_io_scheduler_enable=false first");
+        }
         update_staros_starcache();
+        return Status::OK();
+    });
+    for (const char* name :
+         {"remote_read_io_threads", "remote_read_adaptive_limit", "remote_read_adaptive_min_inflight",
+          "remote_read_weight_decay_ios", "remote_read_weight_decay_min", "remote_read_query_weight",
+          "remote_read_load_weight", "remote_read_compaction_weight", "remote_read_background_weight",
+          "remote_read_prefetch_weight", "remote_read_max_queued"}) {
+        registry->register_callback(name, []() -> Status { return apply_remote_io_scheduler_config_update(); });
+    }
+    registry->register_callback("io_coalesce_lake_read_enable", [=]() -> Status {
+        if (remote_io_scheduler_enabled() && config::io_coalesce_lake_read_enable) {
+            return Status::NotSupported(
+                    "io_coalesce_lake_read_enable stays off while the remote I/O scheduler is enabled; restart the "
+                    "node with remote_io_scheduler_enable=false to use it");
+        }
         return Status::OK();
     });
     registry->register_callback("starlet_star_cache_mem_size_percent", [=]() -> Status {
@@ -511,11 +609,25 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
     registry->register_callback("pipeline_connector_scan_thread_num_per_cpu", [=]() -> Status {
         LOG(INFO) << "set pipeline_connector_scan_thread_num_per_cpu:"
                   << config::pipeline_connector_scan_thread_num_per_cpu;
+        // remote_read_io_threads = 0 sizes a running remote I/O scheduler as the lake scan threads: keep it in step.
+        // First, so that a refused update leaves the scan threads as they were too. A value that leaves no scan thread
+        // is refused then: the scan threads would keep their size while the scheduler went down to one thread.
+        if (config::remote_read_io_threads == 0 && remote_io_scheduler_enabled()) {
+            if (config::pipeline_connector_scan_thread_num_per_cpu * CpuInfo::num_cores() < 1) {
+                return Status::InvalidArgument(
+                        "pipeline_connector_scan_thread_num_per_cpu sizes the remote I/O scheduler "
+                        "(remote_read_io_threads = 0) and must leave it at least one thread");
+            }
+            RETURN_IF_ERROR(apply_remote_io_scheduler_config_update());
+        }
         if (config::pipeline_connector_scan_thread_num_per_cpu > 0) {
             ExecEnv::GetInstance()->workgroup_manager()->change_num_connector_scan_threads(
                     config::pipeline_connector_scan_thread_num_per_cpu * CpuInfo::num_cores());
         }
         return Status::OK();
+    });
+    registry->register_callback("arrow_io_thread_pool_size", [=]() -> Status {
+        return apply_arrow_io_thread_pool_size(config::arrow_io_thread_pool_size);
     });
     registry->register_callback("enable_resource_group_cpu_borrowing", [=]() -> Status {
         LOG(INFO) << "set enable_resource_group_cpu_borrowing:" << config::enable_resource_group_cpu_borrowing;
@@ -600,7 +712,19 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
 
     UPDATE_STARLET_CONFIG(starlet_cache_thread_num, cachemgr_threadpool_size);
     UPDATE_STARLET_CONFIG(starlet_fs_stream_buffer_size_bytes, fs_stream_buffer_size_bytes);
-    UPDATE_STARLET_CONFIG(starlet_fs_read_prefetch_enable, fs_enable_buffer_prefetch);
+    registry->register_callback("starlet_fs_read_prefetch_enable", [=]() -> Status {
+        if (remote_io_scheduler_enabled() && config::starlet_fs_read_prefetch_enable) {
+            return Status::NotSupported(
+                    "starlet_fs_read_prefetch_enable stays off while the remote I/O scheduler is enabled; restart the "
+                    "node with remote_io_scheduler_enable=false to use it");
+        }
+        auto val = std::to_string(config::starlet_fs_read_prefetch_enable && !remote_io_scheduler_enabled());
+        if (staros::starlet::common::GFlagsUtils::UpdateFlagValue("fs_enable_buffer_prefetch", val).empty()) {
+            LOG(WARNING) << "Failed to update fs_enable_buffer_prefetch";
+            return Status::InvalidArgument("Failed to update starlet_fs_read_prefetch_enable.");
+        }
+        return Status::OK();
+    });
     UPDATE_STARLET_CONFIG(starlet_fs_read_prefetch_threadpool_size, fs_buffer_prefetch_threadpool_size);
     UPDATE_STARLET_CONFIG(starlet_fslib_s3client_nonread_max_retries, fslib_s3client_nonread_max_retries);
     UPDATE_STARLET_CONFIG(starlet_fslib_s3client_nonread_retry_scale_factor, fslib_s3client_nonread_retry_scale_factor);
@@ -626,7 +750,10 @@ void register_config_update_hooks(ExecEnv* exec_env, const RuntimeEnv& runtime_e
     UPDATE_STARLET_CONFIG(starlet_fslib_azure_storage_max_single_part_size, fslib_azure_storage_max_single_part_size);
     UPDATE_STARLET_CONFIG(starlet_fslib_azure_storage_min_upload_part_size, fslib_azure_storage_min_upload_part_size);
     UPDATE_STARLET_CONFIG(s3_multipart_equal_part_size, fslib_s3_multipart_equal_part_size);
+    UPDATE_STARLET_CONFIG(remote_read_skip_contended_cache_writes, remote_read_skip_contended_cache_writes);
+    UPDATE_STARLET_CONFIG(starlet_star_cache_write_overwrite, star_cache_write_overwrite);
 #undef UPDATE_STARLET_CONFIG
+    registry->register_callback("remote_read_retain_prefetched_bytes", update_remote_read_retain_prefetched_bytes);
 
     // Registered by hand rather than through UPDATE_STARLET_CONFIG, which stringifies a numeric config.
     // The value reaching here already passed the config's enum check, so the update can only fail if

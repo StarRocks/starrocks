@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 sidebar_label: "Query and Loading"
 description: "BE configuration parameters for query execution and data loading."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import BEConfigMethod from '../../../_assets/commonMarkdown/BE_config_method.mdx'
@@ -147,7 +148,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Requests per second
 - Valid values: Positive integers
 - Is mutable: Yes
-- Description: Per-BE admission rate for each text-embedding HTTP-attempt bucket, keyed by endpoint, credential, and capability. Applies to SYSTEM and AI provider-selected embedding calls, including retries. This limit is independent of `ai_function_rate_limit_qps_chat`; the process-wide `ai_function_max_inflight` limit still applies. Lower it for provider quotas or outbound-load control; raise it only when the provider and BE have capacity. Runtime updates take effect live and require no BE restart.
+- Description: Per-BE admission rate for each text-embedding HTTP-attempt bucket, keyed by endpoint, credential, and capability. This limit is independent of `ai_function_rate_limit_qps_chat`; the process-wide `ai_function_max_inflight` limit still applies. Lower it for provider quotas or outbound-load control; raise it only when the provider and BE have capacity. Runtime updates take effect live and require no BE restart.
 - Introduced in: -
 
 ### ai_function_max_inflight
@@ -176,6 +177,15 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Gates aggregation hash-table software prefetch on L2 residency. Prefetch is enabled only once the bucket array spills L2, that is, when `bucket_count * slot_bytes >= L2_size * agg_prefetch_l2_ratio`, where the L2 size is detected at runtime (falling back to 1 MiB if detection fails). Below this point the table is L2-resident and prefetching is a net loss. Lower the ratio on contended deployments that run many drivers per core, where the effective per-table share of L2 is smaller than the nominal per-core size; raising it above 1.0 delays prefetch until the table is well past L2. See also `agg_hash_map_prefetch_dist`.
+- Introduced in: -
+
+### arrow_io_thread_pool_size
+
+- Default: 0
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The number of threads in the process-wide I/O thread pool of Apache Arrow, which runs Arrow's asynchronous I/O tasks. `0` keeps the size Arrow chooses at startup: the value of the environment variable `ARROW_IO_THREADS` if it is a positive integer, and 8 otherwise. A value greater than `0` overrides `ARROW_IO_THREADS`. Valid range: [0, 32768]. A change takes effect immediately without a restart: growing the pool starts threads for queued tasks at once, and shrinking it lets each excess thread exit after it finishes its current task. Setting the value back to `0` restores the size Arrow chose at startup. If the value in the configuration file is out of range, the BE logs a warning and keeps the size Arrow chose.
 - Introduced in: -
 
 ### clear_udf_cache_when_start
@@ -226,6 +236,24 @@ This topic introduces the following types of BE configurations:
 - Is mutable: Yes
 - Description: Whether to enable compaction for Flat JSON data.
 - Introduced in: v3.3.3
+
+### enable_compaction_flat_json_mixed_inputs
+
+- Default: True
+- Type: Boolean
+- Unit:
+- Is mutable: Yes
+- Description: Whether a compaction whose input segments store a JSON column partly as Flat JSON and partly as whole JSON reads the whole-JSON segments into the Flat JSON layout of the other segments, with every sub-column typed JSON. The output is then written while it is read instead of being held in memory as a whole segment. The JSON-typed sub-columns record the types and ranges of their values, so a later compaction can store them with the type that holds every value exactly. It takes effect only when `enable_compaction_flat_json` is `true` and the table flattens JSON.
+- Introduced in: -
+
+### enable_compaction_flat_json_partial_paths
+
+- Default: True
+- Type: Boolean
+- Unit:
+- Is mutable: Yes
+- Description: Whether a compaction of Flat JSON segments keeps a sub-column that only some input segments have, when enough rows hold it (`json_flat_sparsity_factor`). Segments without the sub-column contribute the values in their remaining JSON, and the sub-column is typed JSON when such a segment may hold values there. When disabled, a compaction keeps only the sub-columns that every input segment has, and a key that any input segment does not flatten is stored in the remaining JSON. It takes effect only when `enable_compaction_flat_json` is `true`.
+- Introduced in: -
 
 ### enable_default_value_column_zonemap_filter
 
@@ -289,6 +317,15 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to enable memory cache for zonemap index. Memory cache is recommended if you want to use zonemap indexes to accelerate scan.
+- Introduced in: -
+
+### exchange_sink_buffer_flush_threshold_bytes
+
+- Default: 67108864
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: The maximum memory that each exchange sink driver can use to buffer rows for a shuffle before they are sent. During a shuffle, the exchange sink keeps one partial chunk for each destination pipeline driver and sends it only when the chunk is full. When the total size of these partial chunks exceeds this limit, all of them are sent immediately and cleared; if the memory they still hold exceeds half of the limit, partial chunks are released until it no longer does. A value of `0` or less disables the limit.
 - Introduced in: -
 
 ### exchg_node_buffer_size_bytes
@@ -381,6 +418,15 @@ This topic introduces the following types of BE configurations:
 - Description: Specifies the number of milliseconds to wait before starting up a hedged read. For example, you have set this parameter to `30`. In this situation, if a read from a block has not returned within 30 milliseconds, your HDFS client immediately starts up a new read against a different block replica. It is equivalent to the `dfs.client.hedged.read.threshold.millis` parameter in the **hdfs-site.xml** file of your HDFS cluster.
 - Introduced in: v3.0
 
+### iceberg_metadata_table_cache_capacity
+
+- Default: 128
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of idle Iceberg tables that the JNI scanner of Iceberg metadata tables (such as `t$files` and `t$partitions`) keeps deserialized on a BE or CN node. All scan tasks of one query share one deserialized table instead of each deserializing its own copy, which keeps the JVM heap usage independent of the number of concurrent scan tasks. A table unused for 60 seconds is released. A value less than or equal to `0` turns the sharing off for scans that start afterwards.
+- Introduced in: -
+
 ### io_coalesce_adaptive_lazy_active
 
 - Default: true
@@ -434,6 +480,15 @@ This topic introduces the following types of BE configurations:
 - Is mutable: Yes
 - Description: The proportion of columns with the same name for Flat JSON. Extraction is not performed if the proportion of columns with the same name is lower than this value. This parameter takes effect only when `enable_json_flat` is set to `true`.
 - Introduced in: v3.3.0
+
+### json_max_parse_nesting_depth
+
+- Default: 1024
+- Type: Int
+- Unit:
+- Is mutable: Yes
+- Description: The maximum object/array nesting depth accepted when parsing JSON (for example `parse_json`, `CAST AS JSON`, and JSON column ingestion). The parser recurses once per nesting level, so an unbounded depth allows a deeply nested document to overflow the thread stack and crash the BE. Input nested deeper than this value fails with a data quality error instead. A positive value sets the cap; a value of `0` or below keeps the built-in default (1024) rather than disabling the check.
+- Introduced in: v4.2.0
 
 ### lake_tablet_ignore_invalid_delete_predicate
 
@@ -551,6 +606,96 @@ This topic introduces the following types of BE configurations:
 - Is mutable: Yes
 - Description: How long a request to object storage may stay stalled before the client aborts and retries. This is not a deadline on the request: for the curl client it is the low speed time, the time a transfer may stay below 1 byte/s, and for the Poco client it is the socket send/receive timeout. A transfer that keeps making progress is never cut off, however long it runs. `0` disables the check; a negative value leaves the client on its own default, which on the Poco path is 60 seconds.
 - Introduced in: v3.0.9
+
+### enable_object_storage_fast_retry
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to resend slow small requests to shared-data object storage at once. When `true`, the SDK's first attempt of a PutObject whose body is at most `object_storage_fast_retry_put_max_bytes`, and of a HeadObject, that starlet sends carries a short timeout over the whole request (`object_storage_fast_retry_put_timeout_ms`, `object_storage_fast_retry_head_timeout_ms`). A ranged GetObject of at most `object_storage_fast_retry_get_max_bytes` gets a limit on the time it may go without receiving a byte (`object_storage_fast_retry_get_idle_ms`) instead, so that a transfer that is slow but still receiving data is never cut. When a send with the short timeout times out, it is aborted and the same signed request is sent again at once on a new connection, without the SDK's retry back-off. At most `object_storage_fast_retry_put_short_attempts` or `object_storage_fast_retry_head_short_attempts` sends of a request carry the short timeout, and each needs a token from the budget (`object_storage_fast_retry_budget_percent`). Once they are used up or no token is left, the next send uses the usual timeouts. Each timeout adds at most one short timeout to the time of the request; the time of the next send and any wait for a free connection come on top. The SDK's own retries, multipart uploads, and the object storage clients that BE creates for external tables, unload, and backup are not affected. The object storage may still carry out an aborted PutObject after the resend. On a bucket with versioning enabled, an aborted PutObject that the object storage carried out leaves an extra version of the object with the same content; use a lifecycle rule to remove noncurrent versions. The setting has no effect when `enable_poco_client_for_aws_sdk` is `true`. A change applies to the requests sent after it, without a restart. The metric `object_storage_fast_retry_total` shows whether it takes effect.
+- Introduced in: -
+
+### object_storage_fast_retry_put_timeout_ms
+
+- Default: 300
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The short timeout of a PutObject that fast retry covers (see `enable_object_storage_fast_retry`). It covers the whole request: connection setup, TLS handshake, waiting for `100 Continue`, sending the body, and waiting for the response. `0` turns fast retry off for PutObject.
+- Introduced in: -
+
+### object_storage_fast_retry_put_short_attempts
+
+- Default: 1
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The largest number of sends of a PutObject that carry the short timeout. Valid values: 1 to 3. Once these sends are used up or no token is left in the budget (`object_storage_fast_retry_budget_percent`), the next send uses the usual timeouts. Each timeout adds at most one short timeout to the time of the request; the time of the next send and any wait for a free connection come on top.
+- Introduced in: -
+
+### object_storage_fast_retry_put_max_bytes
+
+- Default: 1048576
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: The largest PutObject body that fast retry covers. Larger uploads are sent unchanged.
+- Introduced in: -
+
+### object_storage_fast_retry_head_timeout_ms
+
+- Default: 300
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The short timeout of a HeadObject that fast retry covers (see `enable_object_storage_fast_retry`). `0` turns fast retry off for HeadObject.
+- Introduced in: -
+
+### object_storage_fast_retry_head_short_attempts
+
+- Default: 1
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The largest number of sends of a HeadObject that carry the short timeout. Valid values: 1 to 3. Once these sends are used up or no token is left in the budget (`object_storage_fast_retry_budget_percent`), the next send uses the usual timeouts.
+- Introduced in: -
+
+### object_storage_fast_retry_get_idle_ms
+
+- Default: 2000
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The longest time a ranged GetObject that fast retry covers (see `enable_object_storage_fast_retry`) may go without receiving a byte, counted from the start of the send. A send that goes longer is aborted, and the same signed request is sent again at once on a new connection. A transfer that keeps receiving bytes is never aborted, however long it takes. The check runs about once per second while no data arrives, so the abort can come up to a second later. `0` turns fast retry off for GetObject.
+- Introduced in: -
+
+### object_storage_fast_retry_get_short_attempts
+
+- Default: 1
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The largest number of sends of a GetObject that carry the idle limit (`object_storage_fast_retry_get_idle_ms`). Valid values: 1 to 3. Once these sends are used up or no token is left in the budget (`object_storage_fast_retry_budget_percent`), the next send uses the usual timeouts.
+- Introduced in: -
+
+### object_storage_fast_retry_get_max_bytes
+
+- Default: 1048576
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: The largest byte range of a GetObject that fast retry covers. A resend reads the whole range again from its first byte, so a larger range costs more to resend. A GetObject without a closed byte range (`bytes=first-last`) is never covered.
+- Introduced in: -
+
+### object_storage_fast_retry_budget_percent
+
+- Default: 2
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The upper bound of the extra requests that fast retry sends, as a percentage of the requests of each kind (PutObject, HeadObject, GetObject) on each object storage client. When sends that time out use up this budget, requests are sent without the short timeout until enough requests complete normally, so fast retry stops by itself when the object storage is slow as a whole. Each client starts with 100 tokens for each kind of request and never holds more than 100. A request takes a token before it is sent with the short timeout and gives it back if that send does not time out, so concurrent requests cannot exceed the budget; a request that finds no token left is sent without the short timeout. A GetObject takes its token only when its idle limit runs out, to abort the send, so it holds none while it runs; without a token it is not aborted. Valid values: 0 to 100. `0` turns fast retry off.
+- Introduced in: -
 
 ### parquet_late_materialization_enable
 
@@ -759,6 +904,15 @@ This topic introduces the following types of BE configurations:
 - Description: The wait time before BufferControlBlock releases data.
 - Introduced in: -
 
+### runtime_filter_worker_thread_num
+
+- Default: 4
+- Type: Int
+- Unit: -
+- Is mutable: No
+- Description: The number of threads on each BE that merge and deliver global runtime filters. All events of one runtime filter are handled by the same thread, and different runtime filters are spread over the threads. A value less than or equal to `1` uses a single thread.
+- Introduced in: -
+
 ### scan_context_gc_interval_min
 
 - Default: 5
@@ -766,6 +920,15 @@ This topic introduces the following types of BE configurations:
 - Unit: Minutes
 - Is mutable: Yes
 - Description: The time interval at which to clean the Scan Context.
+- Introduced in: -
+
+### scan_credential_refresh_rpc_timeout_ms
+
+- Default: 10000
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The timeout of the RPC with which a scan asks its coordinator FE for renewed credentials once the credentials vended for it (Iceberg REST catalog vended credentials) are about to expire. The RPC is not retried: when it fails or times out, the scan keeps its current credentials and asks again a minute later. A value less than or equal to `0` turns the renewal off for scans that start afterwards, which then keep the credentials they were deployed with.
 - Introduced in: -
 
 ### scanner_row_num
@@ -836,8 +999,8 @@ This topic introduces the following types of BE configurations:
 - Default: 60
 - Type: Int
 - Unit: Percent
-- Is mutable: No
-- Description: Fraction of the BE process memory reserved for update-related memory and caches. During startup `RuntimeEnv` computes the `MemTracker` for updates as process_mem_limit * clamp(update_memory_limit_percent, 0, 100) / 100. `UpdateManager` also uses this percentage to size its primary-index/index-cache capacity (index cache capacity = RuntimeEnv::process_mem_limit * update_memory_limit_percent / 100). The HTTP config update logic registers a callback that calls `update_primary_index_memory_limit` on the update managers, so changes would be applied to the update subsystem if the config were changed. Increasing this value gives more memory to update/primary-index paths (reducing memory available for other pools); decreasing it reduces update memory and cache capacity. Values are clamped to the range 0–100.
+- Is mutable: Yes
+- Description: Fraction of the BE process memory reserved for update-related memory and caches. During startup `RuntimeEnv` computes the `MemTracker` for updates as process_mem_limit * clamp(update_memory_limit_percent, 0, 100) / 100. `UpdateManager` also uses this percentage to size its primary-index/index-cache capacity (index cache capacity = RuntimeEnv::process_mem_limit * update_memory_limit_percent / 100). When this value is changed at runtime, the update `MemTracker` limit, the primary index cache capacity, and the derived limits of the update state, compaction state, and primary index block caches are recalculated. Decreasing this value evicts unused primary index cache entries immediately, but memory that is in use is released only after the running loads and compactions finish. Increasing this value gives more memory to update/primary-index paths (reducing memory available for other pools); decreasing it reduces update memory and cache capacity. Values are clamped to the range 0–100.
 - Introduced in: v3.2.0
 
 ### enable_vector_index_block_cache
@@ -1030,6 +1193,24 @@ This topic introduces the following types of BE configurations:
 - Description: Maximum memory per worker thread for partial update operations. Controls the memory footprint of individual worker threads when processing partial updates.
 - Introduced in: -
 
+### lake_pk_column_mode_spill_min_source_segments
+
+- Default: 32
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The minimum number of source segments that the update files of a column-mode partial update on a shared-data Primary Key table must each have rows of, on average weighted by their rows, before the update rows are partitioned by source segment into local spill files under `spill_local_storage_dir` and then applied. All such updates running at the same time may take at most half of the space that is left in the directory with the least space left, counting both its quota and the free space of its disk. An update that does not fit, or that fails while it is spilled or read back, is applied without spilling. When the update is spilled, each update file is read from object storage once per column batch and every source segment reads only its own rows from local disk. Below this number, or when the value is 0 or negative, every source segment re-reads every update file it has rows in, which is slow when the rows of an update file are spread over many segments. Below the default, spilling costs more than the reads from object storage it saves. Update files that each fall into a single source segment are never spilled by default, because the re-read already reads them once. The number counts source segments, not the ranges a segment is applied in: a large source segment is applied in several ranges bounded by `partial_update_memory_limit_per_worker`, and each range re-reads the update files. Set this item to a smaller value, down to 1 to always spill, to cover that case as well. The rows buffered by the partition pass are bounded by `lake_pk_column_mode_spill_buffer_bytes`.
+- Introduced in: -
+
+### lake_pk_column_mode_spill_buffer_bytes
+
+- Default: 67108864
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: Maximum size of the rows the partition pass of a column-mode partial update buffers before flushing them to the spill file. A value smaller than 1 MB is treated as 1 MB, and a value larger than 1 GB as 1 GB. The buffered rows are flushed as soon as they exceed this value, also in the middle of a batch read from an update file, so they exceed it by at most one row plus the spare capacity of the buffers. During a flush the pass also holds the serialized copy of the buffer, so its peak memory is about twice the buffered bytes, which can themselves reach twice this value while a large buffer grows, plus the batch of rows being read from the update file and the routing entries of that update file (12 bytes per row). When the rows are read back, each source segment task holds one flushed record both as read and as decoded, up to about twice this value when a single source segment takes most of a flush, plus the rows of one update file that belong to that segment and their sorted copy, and these tasks run in parallel. See `lake_pk_column_mode_spill_min_source_segments`.
+- Introduced in: -
+
 ### enable_load_spill_parallel_merge
 
 - Default: true
@@ -1102,6 +1283,33 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Unit: Hours
 - Is mutable: Yes
 - Description: The time for which data loading logs are reserved.
+- Introduced in: -
+
+### load_sink_close_thread_pool_num_max
+
+- Default: 64
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of threads that run the final close of load sinks. In a shared-data cluster this close writes the combined transaction log to object storage; running it in this pool keeps a slow write from blocking the pipeline poller and the pipeline execution threads. When all threads are busy, further closes wait in the queue of the pool, which has no size limit, so no close is dropped. Values must be greater than 0. This limit can be changed at runtime without restarting the BE or CN. Lowering the limit does not interrupt closes already running. One worker is prestarted and retained while idle; additional workers can exit after 500 ms of idle time.
+- Introduced in: -
+
+### enable_put_combinded_txn_log_parallel
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to write the combined transaction logs of a load in parallel in a shared-data cluster. When the load sink closes, it writes one combined transaction log for each partition the load touched to object storage. When this item is set to `true`, these writes run concurrently in a dedicated thread pool, whose size is capped by `put_combined_txn_log_thread_pool_num_max` (default `64`). When it is set to `false`, the partitions are written one after another. In both cases the load waits for all writes to finish, and fails if any write fails.
+- Introduced in: -
+
+### put_combined_txn_log_thread_pool_num_max
+
+- Default: 64
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of threads in the thread pool that writes combined transaction logs to object storage in a shared-data cluster. When `enable_put_combinded_txn_log_parallel` is set to `true`, the combined transaction logs of the partitions that a load touched are written concurrently in this pool. When all threads are busy, further writes wait in the queue of the pool, which has no size limit. This limit can be changed at runtime without restarting the BE or CN. A value less than or equal to `0` is treated as `1`. Lowering the limit does not interrupt writes already running. Idle threads exit after 500 ms.
 - Introduced in: -
 
 ### enable_rejected_record_sync
@@ -1490,6 +1698,24 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Is mutable: No
 - Description: Filesystem path where the BE stores data and working files for "pull load" tasks (downloaded source files, task state, temporary output, etc.). The directory must be writable by the BE process and have sufficient disk space for incoming loads. The default is relative to STARROCKS_HOME; tests create and expect this directory to exist (see test configuration).
 - Introduced in: v3.2.0
+
+### routine_load_kafka_consumer_pool_size
+
+- Default: 64
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of idle consumers that a BE keeps for routine load, so that the next task or round of a job reuses their connections instead of creating new ones. Kafka and Pulsar consumers share this pool and this limit. When the pool is full, the consumer that has been idle longest is closed. Consumers idle for more than 10 minutes are also closed. The default value covers 16 routine load tasks per BE (`max_routine_load_task_num_per_be`) with up to 3 consumers each (`max_consumer_num_per_group`).
+- Introduced in: -
+
+### routine_load_kafka_fetch_queue_backoff_ms
+
+- Default: 10
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: How long a Kafka consumer of routine load waits before it fetches a partition again once its local message queue exceeds the queue thresholds of librdkafka (`queued.min.messages` or `queued.max.messages.kbytes`). The value is passed to librdkafka as `fetch.queue.backoff.ms`, whose own default is 1000 ms. librdkafka does not fetch earlier when the queue is drained, so with a long backoff a consumer that reads its queue quickly waits idle for the rest of it, which lowers the throughput of routine load. The `property.fetch.queue.backoff.ms` property of a routine load job overrides this item. A negative value keeps the default of librdkafka, and a value greater than 300000 is treated as 300000. Do not set it to `0`: the librdkafka broker thread then polls in a busy loop while the queue stays over the thresholds, which consumes CPU. After this item is changed, routine load tasks use new consumers that are created with the new value.
+- Introduced in: -
 
 ### routine_load_kafka_timeout_second
 

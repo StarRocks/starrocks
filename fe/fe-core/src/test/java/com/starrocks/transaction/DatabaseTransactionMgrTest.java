@@ -66,11 +66,16 @@ import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.StringUtils;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.lake.compaction.CompactionMgr;
+import com.starrocks.load.loadv2.ManualLoadTxnCommitAttachment;
+import com.starrocks.load.routineload.KafkaProgress;
+import com.starrocks.load.routineload.KafkaRoutineLoadJob;
+import com.starrocks.load.routineload.KafkaTaskInfo;
 import com.starrocks.load.routineload.RLTaskTxnCommitAttachment;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.persist.EditLog;
@@ -82,9 +87,15 @@ import com.starrocks.sql.OptimisticVersion;
 import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.KeysType;
+import com.starrocks.statistic.AnalyzeMgr;
 import com.starrocks.system.ComputeNode;
+import com.starrocks.thrift.TKafkaRLTaskProgress;
+import com.starrocks.thrift.TLoadSourceType;
+import com.starrocks.thrift.TPulsarRLTaskProgress;
+import com.starrocks.thrift.TRLTaskTxnCommitAttachment;
 import com.starrocks.thrift.TStorageMedium;
 import com.starrocks.thrift.TStorageType;
+import com.starrocks.thrift.TUniqueId;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
 import mockit.Invocation;
@@ -94,6 +105,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -102,20 +114,25 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 
@@ -429,7 +446,11 @@ public class DatabaseTransactionMgrTest {
         OlapTable table = hasDeleteTable();
         long planStart = OptimisticVersion.generate();
         OlapTable snapshot = new OlapTable();
-        table.copyOnlyForQuery(snapshot);
+        // Under the read lock, as the planner copies a published table.
+        try (AutoCloseableLock ignored = new AutoCloseableLock(GlobalStateMgrTestUtil.testDbId1, table.getId(),
+                LockType.READ)) {
+            table.copyOnlyForQuery(snapshot);
+        }
         table.setHasDelete();
         Assertions.assertFalse(snapshot.hasDelete());
         assertTrue(table.hasDelete());
@@ -788,6 +809,152 @@ public class DatabaseTransactionMgrTest {
             masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, shadowTxnId,
                     Lists.newArrayList(), Lists.newArrayList(), null);
             assertEquals(TransactionStatus.COMMITTED, masterDbTransMgr.getTxnState(shadowTxnId).getStatus());
+        } finally {
+            Config.empty_load_as_error = savedEmptyLoadAsError;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {0, 10})
+    public void testEmptyKafkaRoutineLoadTxnCommitsAndBecomesVisible(long unselectedRows) throws StarRocksException {
+        boolean savedEmptyLoadAsError = Config.empty_load_as_error;
+        Config.empty_load_as_error = true;
+        try {
+            DatabaseTransactionMgr masterDbTransMgr =
+                    masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+            long jobId = 20000;
+            KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(jobId, "empty_kafka_job",
+                    GlobalStateMgrTestUtil.testDbId1, GlobalStateMgrTestUtil.testTableId1, "broker:9092", "topic");
+            masterTransMgr.getCallbackFactory().addCallback(job);
+            long txnId = masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                    Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), "empty_kafka_label", null,
+                    transactionSource, TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK, jobId,
+                    Config.stream_load_default_timeout_second);
+            UUID taskId = UUID.randomUUID();
+            KafkaTaskInfo task = new KafkaTaskInfo(taskId, job, 10000, 0, Map.of(0, 100L), 60000);
+            Deencapsulation.setField(task, "txnId", txnId);
+            Deencapsulation.setField(job, "routineLoadTaskInfoList", Lists.newArrayList(task));
+            RLTaskTxnCommitAttachment attachment = new RLTaskTxnCommitAttachment(
+                    emptyKafkaRoutineLoadAttachment(jobId, taskId, unselectedRows));
+
+            // Both WHERE-only filtering and a control-record-only batch must commit their consumed positions.
+            masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, txnId,
+                    Lists.newArrayList(), Lists.newArrayList(), attachment);
+            assertEquals(TransactionStatus.COMMITTED, masterDbTransMgr.getTxnState(txnId).getStatus());
+            assertEquals(110L, ((KafkaProgress) job.getProgress()).getOffsetByPartition(0));
+            masterDbTransMgr.finishTransaction(txnId, Sets.newHashSet(), 0);
+            assertEquals(TransactionStatus.VISIBLE, masterDbTransMgr.getTxnState(txnId).getStatus());
+        } finally {
+            Config.empty_load_as_error = savedEmptyLoadAsError;
+        }
+    }
+
+    private static TRLTaskTxnCommitAttachment emptyKafkaRoutineLoadAttachment(long jobId, UUID taskId,
+                                                                              long unselectedRows) {
+        TKafkaRLTaskProgress progress = new TKafkaRLTaskProgress();
+        progress.setPartitionCmtOffset(Map.of(0, 109L));
+        progress.setPartitionCmtOffsetTimestamp(Map.of(0, 1000L));
+        TRLTaskTxnCommitAttachment attachment = new TRLTaskTxnCommitAttachment();
+        attachment.setJobId(jobId);
+        attachment.setId(new TUniqueId(taskId.getMostSignificantBits(), taskId.getLeastSignificantBits()));
+        attachment.setLoadSourceType(TLoadSourceType.KAFKA);
+        attachment.setKafkaRLTaskProgress(progress);
+        attachment.setUnselectedRows(unselectedRows);
+        return attachment;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"BACKEND_STREAMING", "BATCH_LOAD_JOB", "FRONTEND"})
+    public void testEmptyNonRoutineLoadTxnStillRejected(String sourceName) throws StarRocksException {
+        boolean savedEmptyLoadAsError = Config.empty_load_as_error;
+        Config.empty_load_as_error = true;
+        try {
+            long txnId = masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                    Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), "empty_non_routine_label", transactionSource,
+                    TransactionState.LoadJobSourceType.valueOf(sourceName), Config.stream_load_default_timeout_second);
+            RLTaskTxnCommitAttachment attachment = new RLTaskTxnCommitAttachment(
+                    emptyKafkaRoutineLoadAttachment(20000, UUID.randomUUID(), 0));
+            TransactionCommitFailedException exception = assertThrows(TransactionCommitFailedException.class, () ->
+                    masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, txnId,
+                            Lists.newArrayList(), Lists.newArrayList(), attachment));
+            assertThat(exception.getMessage(), containsString("No rows were imported from upstream"));
+        } finally {
+            Config.empty_load_as_error = savedEmptyLoadAsError;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing_attachment", "manual_attachment", "missing_progress", "pulsar",
+            "non_retryable", "loaded_rows"})
+    public void testEmptyRoutineLoadTxnRequiresSuccessfulKafkaProgress(String condition) throws StarRocksException {
+        boolean savedEmptyLoadAsError = Config.empty_load_as_error;
+        Config.empty_load_as_error = true;
+        try {
+            long txnId = masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                    Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), "empty_routine_invalid_label", transactionSource,
+                    TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK, Config.stream_load_default_timeout_second);
+            TRLTaskTxnCommitAttachment thriftAttachment = emptyKafkaRoutineLoadAttachment(20000, UUID.randomUUID(), 0);
+            TxnCommitAttachment attachment;
+            switch (condition) {
+                case "missing_attachment":
+                    attachment = null;
+                    break;
+                case "manual_attachment":
+                    attachment = new ManualLoadTxnCommitAttachment();
+                    break;
+                case "missing_progress":
+                    attachment = new RLTaskTxnCommitAttachment();
+                    break;
+                case "pulsar":
+                    thriftAttachment.setLoadSourceType(TLoadSourceType.PULSAR);
+                    thriftAttachment.setPulsarRLTaskProgress(new TPulsarRLTaskProgress());
+                    attachment = new RLTaskTxnCommitAttachment(thriftAttachment);
+                    break;
+                case "non_retryable":
+                    thriftAttachment.setNonRetryable(true);
+                    attachment = new RLTaskTxnCommitAttachment(thriftAttachment);
+                    break;
+                case "loaded_rows":
+                    thriftAttachment.setLoadedRows(1);
+                    attachment = new RLTaskTxnCommitAttachment(thriftAttachment);
+                    break;
+                default:
+                    throw new AssertionError(condition);
+            }
+            TransactionCommitFailedException exception = assertThrows(TransactionCommitFailedException.class, () ->
+                    masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, txnId,
+                            Lists.newArrayList(), Lists.newArrayList(), attachment));
+            assertThat(exception.getMessage(), containsString("No rows were imported from upstream"));
+        } finally {
+            Config.empty_load_as_error = savedEmptyLoadAsError;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testEmptyKafkaRoutineLoadTxnStillRequiresActiveTask(boolean registerJob) throws StarRocksException {
+        boolean savedEmptyLoadAsError = Config.empty_load_as_error;
+        Config.empty_load_as_error = true;
+        try {
+            long jobId = 20000;
+            KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(jobId, "empty_kafka_inactive_job",
+                    GlobalStateMgrTestUtil.testDbId1, GlobalStateMgrTestUtil.testTableId1, "broker:9092", "topic");
+            if (registerJob) {
+                masterTransMgr.getCallbackFactory().addCallback(job);
+            }
+            long txnId = masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                    Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), "empty_kafka_inactive_label", null,
+                    transactionSource, TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK, jobId,
+                    Config.stream_load_default_timeout_second);
+            RLTaskTxnCommitAttachment attachment = new RLTaskTxnCommitAttachment(
+                    emptyKafkaRoutineLoadAttachment(jobId, UUID.randomUUID(), 0));
+            assertThrows(TransactionException.class, () ->
+                    masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, txnId,
+                            Lists.newArrayList(), Lists.newArrayList(), attachment));
+            assertEquals(TransactionStatus.PREPARED,
+                    masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1)
+                            .getTxnState(txnId).getStatus());
+            assertFalse(((KafkaProgress) job.getProgress()).hasPartition());
         } finally {
             Config.empty_load_as_error = savedEmptyLoadAsError;
         }
@@ -1258,6 +1425,14 @@ public class DatabaseTransactionMgrTest {
             }
         };
 
+        List<Long> loadRowsTxnIds = new ArrayList<>();
+        new MockUp<AnalyzeMgr>() {
+            @Mock
+            public void updateLoadRows(TransactionState transactionState) {
+                loadRowsTxnIds.add(transactionState.getTransactionId());
+            }
+        };
+
         TransactionStateBatch stateBatch = new TransactionStateBatch(states);
         masterTransMgr.finishTransactionBatch(GlobalStateMgrTestUtil.testDbId1, stateBatch, null);
 
@@ -1266,14 +1441,102 @@ public class DatabaseTransactionMgrTest {
         assertEquals(TransactionStatus.VISIBLE, masterDbTransMgr.getTransactionState(txnId6).getTransactionStatus());
         assertEquals(TransactionStatus.VISIBLE, masterDbTransMgr.getTransactionState(txnId7).getTransactionStatus());
         assertEquals(TransactionStatus.VISIBLE, masterDbTransMgr.getTransactionState(txnId8).getTransactionStatus());
+        // every txn of the batch updates load rows, as an individually published txn does
+        assertEquals(Lists.newArrayList(txnId6, txnId7, txnId8), loadRowsTxnIds);
 
         FakeGlobalStateMgr.setGlobalStateMgr(slaveGlobalStateMgr);
         TransactionStateBatch replayStateBatch = new TransactionStateBatch(List.of(
                 fakeEditLog.getTransaction(txnId6),
                 fakeEditLog.getTransaction(txnId7),
                 fakeEditLog.getTransaction(txnId8)));
+        loadRowsTxnIds.clear();
         slaveTransMgr.replayUpsertTransactionStateBatch(replayStateBatch);
         assertEquals(4, masterDbTransMgr.getFinishedTxnNums());
+        // the follower counts them too when replaying the batch
+        assertEquals(Lists.newArrayList(txnId6, txnId7, txnId8), loadRowsTxnIds);
+    }
+
+    // The committed txns 6, 7 and 8 of the fixture, alone in a fresh graph, so that the next publish batch
+    // from txn 6 is [6, 7, 8].
+    private DatabaseTransactionMgr dbTransMgrWithThreeBatchableTxns() throws AnalysisException {
+        DatabaseTransactionMgr masterDbTransMgr =
+                masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        TransactionGraph graph = new TransactionGraph();
+        for (String label : List.of(GlobalStateMgrTestUtil.testTxnLable6, GlobalStateMgrTestUtil.testTxnLable7,
+                GlobalStateMgrTestUtil.testTxnLable8)) {
+            graph.add(lableToTxnId.get(label), Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1));
+        }
+        Deencapsulation.setField(masterDbTransMgr, "transactionGraph", graph);
+        return masterDbTransMgr;
+    }
+
+    // As the publish daemon does when it sends a publish attempt for these txns.
+    private static void markSent(DatabaseTransactionMgr mgr, long... txnIds) {
+        for (long txnId : txnIds) {
+            mgr.getTransactionState(txnId).setHasSendTask(true);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testRetryBatchTakesOnlyTheTxnsOfTheLastAttempt(boolean multiTable) throws AnalysisException {
+        boolean oldMultiTable = Config.lake_enable_batch_publish_multi_table;
+        Config.lake_enable_batch_publish_multi_table = multiTable;
+        try {
+            DatabaseTransactionMgr masterDbTransMgr = dbTransMgrWithThreeBatchableTxns();
+            long txnId6 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable6);
+            long txnId7 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable7);
+            long txnId8 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable8);
+            List<TransactionStateBatch> batches = masterDbTransMgr.getReadyToPublishTxnListBatch();
+            assertEquals(1, batches.size());
+            assertEquals(List.of(txnId6, txnId7, txnId8), batches.get(0).getTxnIds());
+
+            // An attempt [6, 7] did not finish and txn 8 committed after it: the retry must leave txn 8 out.
+            markSent(masterDbTransMgr, txnId6, txnId7);
+            for (int round = 0; round < 2; round++) {
+                batches = masterDbTransMgr.getReadyToPublishTxnListBatch();
+                assertEquals(1, batches.size());
+                assertEquals(List.of(txnId6, txnId7), batches.get(0).getTxnIds());
+            }
+        } finally {
+            Config.lake_enable_batch_publish_multi_table = oldMultiTable;
+        }
+    }
+
+    @Test
+    public void testRetryOfAOneTxnBatchStaysAlone() throws AnalysisException {
+        int oldMinVersionNum = Config.lake_batch_publish_min_version_num;
+        Config.lake_batch_publish_min_version_num = 3;
+        try {
+            DatabaseTransactionMgr masterDbTransMgr = dbTransMgrWithThreeBatchableTxns();
+            long txnId6 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable6);
+            // Txn 6 was sent alone: its retry stays alone even though 7 and 8 are ready to join it, and even
+            // though a fresh batch would need three txns.
+            markSent(masterDbTransMgr, txnId6);
+            List<TransactionStateBatch> batches = masterDbTransMgr.getReadyToPublishTxnListBatch();
+            assertEquals(1, batches.size());
+            assertEquals(List.of(txnId6), batches.get(0).getTxnIds());
+        } finally {
+            Config.lake_batch_publish_min_version_num = oldMinVersionNum;
+        }
+    }
+
+    @Test
+    public void testRetryTakesInNewTxnsWhenRetryFreezeIsOff() throws AnalysisException {
+        boolean oldRetryFreeze = Config.lake_enable_batch_publish_retry_freeze;
+        Config.lake_enable_batch_publish_retry_freeze = false;
+        try {
+            DatabaseTransactionMgr masterDbTransMgr = dbTransMgrWithThreeBatchableTxns();
+            long txnId6 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable6);
+            long txnId7 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable7);
+            long txnId8 = lableToTxnId.get(GlobalStateMgrTestUtil.testTxnLable8);
+            markSent(masterDbTransMgr, txnId6, txnId7);
+            List<TransactionStateBatch> batches = masterDbTransMgr.getReadyToPublishTxnListBatch();
+            assertEquals(1, batches.size());
+            assertEquals(List.of(txnId6, txnId7, txnId8), batches.get(0).getTxnIds());
+        } finally {
+            Config.lake_enable_batch_publish_retry_freeze = oldRetryFreeze;
+        }
     }
 
     private static TransactionState makeVisibleBatchTxn(long txnId, List<Long> tableIds) {
@@ -1361,12 +1624,21 @@ public class DatabaseTransactionMgrTest {
                 return true;
             }
         };
+        List<Long> loadRowsTxnIds = new ArrayList<>();
+        new MockUp<AnalyzeMgr>() {
+            @Mock
+            public void updateLoadRows(TransactionState transactionState) {
+                loadRowsTxnIds.add(transactionState.getTransactionId());
+            }
+        };
 
         slaveTransMgr.replayUpsertTransactionStateBatch(stateBatch);
 
         // both tables' visible versions advanced; table2 only by the two txns that write it
         assertEquals(t1BaseVersion + 3, slaveT1Partition.getVisibleVersion());
         assertEquals(t2BaseVersion + 2, slaveT2Partition.getVisibleVersion());
+        // every txn of the batch updates load rows, as an individually published txn does
+        assertEquals(Lists.newArrayList(9001L, 9002L, 9003L), loadRowsTxnIds);
         assertEquals(deleteOnlySubset, slaveTable1.hasDelete());
         Assertions.assertFalse(table2.hasDelete(), "the DELETE does not write table2");
 
@@ -1375,6 +1647,106 @@ public class DatabaseTransactionMgrTest {
         assertEquals(TransactionStatus.VISIBLE, slaveDbTransMgr.getTransactionState(9001L).getTransactionStatus());
         assertEquals(TransactionStatus.VISIBLE, slaveDbTransMgr.getTransactionState(9002L).getTransactionStatus());
         assertEquals(TransactionStatus.VISIBLE, slaveDbTransMgr.getTransactionState(9003L).getTransactionStatus());
+    }
+
+    /**
+     * StarRocksTest#12648: a follower replays one VISIBLE record of a transaction that wrote two partitions of a
+     * table. The leader moved both partitions' visible versions under the table WRITE lock; the replay has to as
+     * well, or a reader holding the table lock -- a query planning on the follower -- sees the transaction in one
+     * partition and not in the other.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testReplayVisibleTransactionHoldsTableWriteLock(boolean lake) throws Exception {
+        FakeGlobalStateMgr.setGlobalStateMgr(slaveGlobalStateMgr);
+        long dbId = GlobalStateMgrTestUtil.testDbId1;
+        OlapTable table = (OlapTable) slaveGlobalStateMgr.getLocalMetastore()
+                .getTable(dbId, GlobalStateMgrTestUtil.testTableId1);
+        PhysicalPartition first = table.getPartition(GlobalStateMgrTestUtil.testPartition1)
+                .getDefaultPhysicalPartition();
+        long base = first.getVisibleVersion();
+
+        // A second partition of the same table, at the same version.
+        long partition2Id = 30001L;
+        Partition partition2 = new Partition(partition2Id, partition2Id + 100, "p2",
+                new MaterializedIndex(GlobalStateMgrTestUtil.testIndexId1, IndexState.NORMAL),
+                new RandomDistributionInfo(10));
+        PhysicalPartition second = partition2.getDefaultPhysicalPartition();
+        second.updateVisibleVersion(base);
+        second.setNextVersion(base + 1);
+        table.getPartitionInfo().setDataProperty(partition2Id, DataProperty.DEFAULT_DATA_PROPERTY);
+        table.getPartitionInfo().setReplicationNum(partition2Id, (short) 3);
+        table.addPartition(partition2);
+
+        TransactionState txn = new TransactionState(dbId, List.of(table.getId()), 97001L, "replay_two_partitions",
+                null, TransactionState.LoadJobSourceType.FRONTEND, transactionSource, -1, 60_000);
+        long now = System.currentTimeMillis();
+        txn.setPrepareTime(now);
+        txn.setCommitTime(now);
+        txn.setFinishTime(now);
+        txn.setTransactionStatus(TransactionStatus.VISIBLE);
+        txn.setFinishState(new TxnFinishState());
+        addCommitInfo(txn, table.getId(), first.getId(), base + 1, now);
+        addCommitInfo(txn, table.getId(), second.getId(), base + 1, now);
+        // What the follower reads back from the journal.
+        TransactionState replayed = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(txn), TransactionState.class);
+
+        if (lake) {
+            new MockUp<Table>() {
+                @Mock
+                public boolean isCloudNativeTableOrMaterializedView() {
+                    return true;
+                }
+            };
+        }
+        // Stop the replayer right after it has published the first of the two partitions.
+        String replayerName = "follower-replayer";
+        CountDownLatch onePublished = new CountDownLatch(1);
+        CountDownLatch allowRest = new CountDownLatch(1);
+        AtomicBoolean paused = new AtomicBoolean(false);
+        new MockUp<PhysicalPartition>() {
+            @Mock
+            public void setVisibleVersion(Invocation invocation, long version, long time) throws InterruptedException {
+                invocation.proceed(version, time);
+                if (Thread.currentThread().getName().equals(replayerName) && paused.compareAndSet(false, true)) {
+                    onePublished.countDown();
+                    assertTrue(allowRest.await(10, TimeUnit.SECONDS));
+                }
+            }
+        };
+
+        DatabaseTransactionMgr mgr = slaveTransMgr.getDatabaseTransactionMgr(dbId);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread replayer = new Thread(() -> {
+            try {
+                mgr.replayUpsertTransactionState(replayed);
+            } catch (Throwable t) {
+                failure.set(t);
+            }
+        }, replayerName);
+        replayer.start();
+        try {
+            assertTrue(onePublished.await(10, TimeUnit.SECONDS));
+            // A query planning on the follower now asks for the table READ lock.
+            Locker locker = new Locker();
+            boolean locked = locker.tryLockTablesWithIntensiveDbLock(dbId, List.of(table.getId()), LockType.READ,
+                    200, TimeUnit.MILLISECONDS);
+            long seenFirst = first.getVisibleVersion();
+            long seenSecond = second.getVisibleVersion();
+            if (locked) {
+                locker.unLockTablesWithIntensiveDbLock(dbId, List.of(table.getId()), LockType.READ);
+            }
+            Assertions.assertFalse(locked, "a reader holding the table lock got in between the partitions of one "
+                    + "transaction and saw versions " + seenFirst + " and " + seenSecond);
+        } finally {
+            allowRest.countDown();
+            replayer.join(10_000);
+        }
+        Assertions.assertFalse(replayer.isAlive());
+        assertNull(failure.get());
+        assertEquals(base + 1, first.getVisibleVersion());
+        assertEquals(base + 1, second.getVisibleVersion());
+        assertEquals(TransactionStatus.VISIBLE, mgr.getTransactionState(97001L).getTransactionStatus());
     }
 
     @Test
@@ -1678,6 +2050,556 @@ public class DatabaseTransactionMgrTest {
             // Ensure no thread is left waiting on the latch if the test errored.
             commitCompleted.countDown();
             abortThread.join(5_000);
+        }
+    }
+
+    // The other order of the race above (StarRocksTest#12666): COMMIT and ROLLBACK sent together to a PREPARED
+    // transaction, and the rollback takes the transaction lock first, after the commit has looked the transaction
+    // up. The commit must fail on the ABORTED state. It used to check and copy the PREPARED object it had looked
+    // up and store a COMMITTED state over the abort, while the abort had already told the backends to delete the
+    // load's txn logs and segments: publish never finished, or the data became visible without its files.
+    @Test
+    public void testCommitPreparedLosingRaceToRollbackKeepsTxnAborted() throws Exception {
+        Database db = masterGlobalStateMgr.getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDbId1);
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        int runningTxnNumsBefore = dbTxnMgr.getRunningTxnNums();
+        long nextVersionBefore = racePartition().getNextVersion();
+
+        long txnId = beginStreamLoadTxn("test_commit_rollback_race_");
+        masterTransMgr.prepareTransaction(GlobalStateMgrTestUtil.testDbId1, txnId, -1,
+                buildTabletCommitInfoList(), Lists.newArrayList(), null);
+        assertEquals(TransactionStatus.PREPARED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+
+        Throwable[] errors = raceWithRollback(dbTxnMgr, txnId, () -> {
+            masterTransMgr.commitPreparedTransaction(db, txnId, 1000L);
+            return null;
+        });
+
+        assertTxnStaysAborted(dbTxnMgr, txnId, runningTxnNumsBefore, nextVersionBefore);
+        assertNull(errors[1], "the rollback must succeed");
+        assertTrue(errors[0] instanceof TransactionCommitFailedException, "the commit must fail, got " + errors[0]);
+    }
+
+    // The same race one step earlier: the rollback lands after prepare has looked the transaction up. Prepare must
+    // fail on the ABORTED state; storing PREPARED over the abort would let a later commit publish a load whose files
+    // the abort has removed.
+    @Test
+    public void testPrepareLosingRaceToRollbackKeepsTxnAborted() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        int runningTxnNumsBefore = dbTxnMgr.getRunningTxnNums();
+        long nextVersionBefore = racePartition().getNextVersion();
+
+        long txnId = beginStreamLoadTxn("test_prepare_rollback_race_");
+
+        Throwable[] errors = raceWithRollback(dbTxnMgr, txnId, () -> {
+            masterTransMgr.prepareTransaction(GlobalStateMgrTestUtil.testDbId1, txnId, -1,
+                    buildTabletCommitInfoList(), Lists.newArrayList(), null);
+            return null;
+        });
+
+        assertTxnStaysAborted(dbTxnMgr, txnId, runningTxnNumsBefore, nextVersionBefore);
+        assertNull(errors[1], "the rollback must succeed");
+        assertTrue(errors[0] instanceof TransactionCommitFailedException, "the prepare must fail, got " + errors[0]);
+    }
+
+    // A one-step commit (prepare and commit in one call, as a plain load does) racing an abort, such as the one the
+    // timeout checker or a cancel sends. Checking the latest state in the commit step alone is not enough: the
+    // prepare step would store PREPARED over the abort, and the commit step would then commit that PREPARED state.
+    @Test
+    public void testOneStepCommitLosingRaceToAbortKeepsTxnAborted() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        int runningTxnNumsBefore = dbTxnMgr.getRunningTxnNums();
+        long nextVersionBefore = racePartition().getNextVersion();
+
+        long txnId = beginStreamLoadTxn("test_one_step_commit_abort_race_");
+
+        Throwable[] errors = raceWithRollback(dbTxnMgr, txnId, () -> masterTransMgr.commitTransaction(
+                GlobalStateMgrTestUtil.testDbId1, txnId, buildTabletCommitInfoList(), Lists.newArrayList(), null));
+
+        assertTxnStaysAborted(dbTxnMgr, txnId, runningTxnNumsBefore, nextVersionBefore);
+        assertNull(errors[1], "the abort must succeed");
+        assertTrue(errors[0] instanceof TransactionCommitFailedException, "the commit must fail, got " + errors[0]);
+    }
+
+    // The rollback aborts the transaction and the label cleaner then drops it, both after the commit has looked it
+    // up. The commit must report the transaction as not found: falling back to the PREPARED copy it looked up would
+    // bring back, as COMMITTED, a load whose files the abort has already removed.
+    @Test
+    public void testCommitPreparedLosingRaceToAbortAndLabelCleanupReportsNotFound() throws Exception {
+        Database db = masterGlobalStateMgr.getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDbId1);
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        int runningTxnNumsBefore = dbTxnMgr.getRunningTxnNums();
+        long nextVersionBefore = racePartition().getNextVersion();
+
+        long txnId = beginStreamLoadTxn("test_commit_rollback_cleanup_race_");
+        masterTransMgr.prepareTransaction(GlobalStateMgrTestUtil.testDbId1, txnId, -1,
+                buildTabletCommitInfoList(), Lists.newArrayList(), null);
+
+        // An hour from now every finished transaction has outlived label_keep_max_second, so the cleaner drops them all.
+        Throwable[] errors = raceWithRollback(dbTxnMgr, txnId, () -> {
+            masterTransMgr.commitPreparedTransaction(db, txnId, 1000L);
+            return null;
+        }, () -> dbTxnMgr.removeExpiredTxns(System.currentTimeMillis() + 3_600_000L));
+
+        assertNull(errors[1], "the rollback must succeed");
+        assertTrue(errors[0] instanceof TransactionNotFoundException, "the commit must fail, got " + errors[0]);
+        assertNull(dbTxnMgr.getTransactionState(txnId), "the dropped transaction must not come back");
+        assertEquals(runningTxnNumsBefore, dbTxnMgr.getRunningTxnNums(),
+                "the dropped transaction must not be back among the running ones");
+        assertEquals(nextVersionBefore, racePartition().getNextVersion(),
+                "no partition version may be handed to the dropped transaction");
+    }
+
+    private long beginStreamLoadTxn(String labelPrefix) throws Exception {
+        return masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), labelPrefix + System.nanoTime(),
+                transactionSource, TransactionState.LoadJobSourceType.BACKEND_STREAMING,
+                Config.stream_load_default_timeout_second);
+    }
+
+    private PhysicalPartition racePartition() {
+        OlapTable table = (OlapTable) masterGlobalStateMgr.getLocalMetastore().getTable(
+                GlobalStateMgrTestUtil.testDbId1, GlobalStateMgrTestUtil.testTableId1);
+        return table.getPartition(GlobalStateMgrTestUtil.testPartition1).getDefaultPhysicalPartition();
+    }
+
+    // Runs stateChange on its own thread and parks it at its first write lock on txnId, that is after it has looked
+    // the transaction up and before it holds the transaction lock. A rollback then aborts the transaction from a
+    // third thread, and the parked thread goes on once the ABORTED state is stored. The rollback cannot run on the
+    // test thread: OlapTable's postAbort takes a table read lock, which a parked prepare or commit holds in write
+    // mode until it returns.
+    // Returns {error of stateChange, error of the rollback}, null where the call succeeded.
+    private Throwable[] raceWithRollback(DatabaseTransactionMgr dbTxnMgr, long txnId, Callable<?> stateChange)
+            throws InterruptedException {
+        return raceWithRollback(dbTxnMgr, txnId, stateChange, () -> {});
+    }
+
+    // Same, and the parked thread runs beforeRelease once the ABORTED state is stored, before it goes on.
+    private Throwable[] raceWithRollback(DatabaseTransactionMgr dbTxnMgr, long txnId, Callable<?> stateChange,
+                                         Runnable beforeRelease) throws InterruptedException {
+        AtomicReference<Thread> racerRef = new AtomicReference<>();
+        AtomicBoolean parked = new AtomicBoolean(false);
+        CountDownLatch racerLookedUpTxn = new CountDownLatch(1);
+        // The mock acts only on the racing thread, which is dead once this method returns, so it does not affect
+        // the tests that run after this one.
+        new MockUp<TransactionState>() {
+            @Mock
+            public void writeLock(Invocation inv) {
+                TransactionState ts = inv.getInvokedInstance();
+                if (Thread.currentThread() == racerRef.get() && ts.getTransactionId() == txnId
+                        && parked.compareAndSet(false, true)) {
+                    racerLookedUpTxn.countDown();
+                    awaitTxnStatus(dbTxnMgr, txnId, TransactionStatus.ABORTED);
+                    beforeRelease.run();
+                }
+                inv.proceed();
+            }
+        };
+
+        Throwable[] errors = new Throwable[2];
+        Thread racer = new Thread(() -> {
+            try {
+                stateChange.call();
+            } catch (Throwable t) {
+                errors[0] = t;
+            }
+        }, "txn-race-state-change");
+        Thread rollback = new Thread(() -> {
+            try {
+                dbTxnMgr.abortTransaction(txnId, true, "User Aborted", null,
+                        Lists.newArrayList(), Lists.newArrayList());
+            } catch (Throwable t) {
+                errors[1] = t;
+            }
+        }, "txn-race-rollback");
+        racerRef.set(racer);
+        racer.start();
+        assertTrue(racerLookedUpTxn.await(10, TimeUnit.SECONDS), "the racing thread did not reach the txn lock");
+        rollback.start();
+        racer.join(30_000);
+        rollback.join(30_000);
+        assertFalse(racer.isAlive(), "the racing thread did not finish");
+        assertFalse(rollback.isAlive(), "the rollback did not finish");
+        return errors;
+    }
+
+    private static void awaitTxnStatus(DatabaseTransactionMgr dbTxnMgr, long txnId, TransactionStatus status) {
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (dbTxnMgr.getTransactionState(txnId).getTransactionStatus() != status) {
+            if (System.currentTimeMillis() > deadline) {
+                throw new IllegalStateException("transaction " + txnId + " did not reach " + status);
+            }
+            try {
+                Thread.sleep(5);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        }
+    }
+
+    private void assertTxnStaysAborted(DatabaseTransactionMgr dbTxnMgr, long txnId, int runningTxnNumsBefore,
+                                       long nextVersionBefore) {
+        TransactionState state = dbTxnMgr.getTransactionState(txnId);
+        assertEquals(TransactionStatus.ABORTED, state.getTransactionStatus(), "the abort must stand");
+        assertEquals("User Aborted", state.getReason());
+        assertTrue(dbTxnMgr.getCommittedTxnList().stream().noneMatch(txn -> txn.getTransactionId() == txnId),
+                "an aborted transaction must not be queued for publish");
+        assertEquals(runningTxnNumsBefore, dbTxnMgr.getRunningTxnNums(),
+                "the aborted transaction must not be back among the running ones");
+        assertEquals(nextVersionBefore, racePartition().getNextVersion(),
+                "no partition version may be handed to the aborted transaction");
+    }
+
+    // StarRocksTest#12762: the commit of a routine load task reached COMMITTED but its reply was lost, so the backend
+    // rolls the transaction back. The refused abort must not keep the job's write lock: the publish of this
+    // transaction and the commit of the job's next task wait for that lock while holding the table lock.
+    @Test
+    public void testRefusedAbortOfCommittedRoutineLoadTxnReleasesJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20100);
+        UUID taskId = UUID.randomUUID();
+        long txnId = beginRoutineLoadTaskTxn(job, taskId);
+        masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, txnId, buildTabletCommitInfoList(),
+                Lists.newArrayList(), routineLoadAttachment(job, taskId));
+        assertEquals(TransactionStatus.COMMITTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+
+        assertThrows(TransactionAlreadyCommitException.class,
+                () -> dbTxnMgr.abortTransaction(txnId, "commit reply lost", null));
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.COMMITTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "abortedTaskNum"), "no task was aborted");
+    }
+
+    // A rollback from the backend and the timeout checker abort the same transaction. The one that gets the
+    // transaction lock second finds it ABORTED, which is not an error, and must not keep the job's write lock.
+    @Test
+    public void testSecondOfTwoConcurrentRoutineLoadAbortsReleasesJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20101);
+        long txnId = beginRoutineLoadTaskTxn(job, UUID.randomUUID());
+
+        Throwable[] errors = raceWithRollback(dbTxnMgr, txnId, () -> {
+            dbTxnMgr.abortTransaction(txnId, "transaction timeout", null);
+            return null;
+        });
+
+        assertNull(errors[0], "the abort that finds the transaction ABORTED must return normally");
+        assertNull(errors[1], "the first abort must succeed");
+        assertEquals(TransactionStatus.ABORTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+        assertEquals(1L, routineLoadTaskCount(job, "abortedTaskNum"), "only the abort that took effect counts");
+    }
+
+    // An abort with abortPrepared=false leaves a PREPARED transaction alone. Routine load does not take this path
+    // today: its only caller, abortTxnWhenCoordinateBeDown, picks transactions coordinated by a BE, and routine load
+    // transactions are coordinated by the FE. The declined abort must still not keep the job's write lock.
+    @Test
+    public void testDeclinedAbortOfPreparedRoutineLoadTxnReleasesJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20102);
+        UUID taskId = UUID.randomUUID();
+        long txnId = beginRoutineLoadTaskTxn(job, taskId);
+        masterTransMgr.prepareTransaction(GlobalStateMgrTestUtil.testDbId1, txnId, -1, buildTabletCommitInfoList(),
+                Lists.newArrayList(), routineLoadAttachment(job, taskId));
+
+        dbTxnMgr.abortTransaction(txnId, false, "coordinate BE is down", null,
+                Lists.newArrayList(), Lists.newArrayList());
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.PREPARED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "abortedTaskNum"), "no task was aborted");
+    }
+
+    // The abort passed beforeAborted and failed to write the edit log, so afterAborted does not run.
+    @Test
+    public void testRoutineLoadAbortEditLogFailureReleasesJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20103);
+        long txnId = beginRoutineLoadTaskTxn(job, UUID.randomUUID());
+
+        assertFailsOnTxnEditLogWrite(dbTxnMgr, () -> dbTxnMgr.abortTransaction(txnId, "rollback", null));
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.PREPARE, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "abortedTaskNum"), "the failed abort must not count");
+
+        // A retry takes the lock again and releases it through afterAborted.
+        dbTxnMgr.abortTransaction(txnId, "rollback", null);
+        assertEquals(TransactionStatus.ABORTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+        assertEquals(1L, routineLoadTaskCount(job, "abortedTaskNum"));
+    }
+
+    // The commit passed beforeCommitted and failed to write the edit log, so afterCommitted does not run.
+    @Test
+    public void testRoutineLoadCommitEditLogFailureReleasesJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20104);
+        UUID taskId = UUID.randomUUID();
+        long txnId = beginRoutineLoadTaskTxn(job, taskId);
+
+        assertFailsOnTxnEditLogWrite(dbTxnMgr, () -> masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1,
+                txnId, buildTabletCommitInfoList(), Lists.newArrayList(), routineLoadAttachment(job, taskId)));
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.PREPARED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "committedTaskNum"), "the failed commit must not count");
+
+        // A retry takes the lock again and releases it through afterCommitted.
+        masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, txnId, buildTabletCommitInfoList(),
+                Lists.newArrayList(), routineLoadAttachment(job, taskId));
+        assertEquals(TransactionStatus.COMMITTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+        assertEquals(1L, routineLoadTaskCount(job, "committedTaskNum"));
+    }
+
+    // The commit of a transaction that was never prepared passes beforeCommitted and then leaves the transaction as it
+    // was, so afterCommitted does not run.
+    @Test
+    public void testRoutineLoadCommitThatDoesNotMoveTxnReleasesJobLock() throws Exception {
+        Database db = masterGlobalStateMgr.getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDbId1);
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20105);
+        long txnId = beginRoutineLoadTaskTxn(job, UUID.randomUUID());
+
+        assertThrows(TransactionCommitFailedException.class,
+                () -> masterTransMgr.commitPreparedTransaction(db, txnId, 1000L));
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.PREPARE, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "committedTaskNum"), "the commit did not happen");
+    }
+
+    // A callback that fails while it is told about the abandoned change must not replace the error that stopped the
+    // change, and the transaction lock must still be released.
+    @Test
+    public void testFailingCallbackOnAbandonedTransformKeepsErrorAndReleasesTxnLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long txnId = beginStreamLoadTxn("test_abandon_failing_callback_");
+        long callbackId = 20106;
+        dbTxnMgr.getTransactionState(txnId).addCallbackId(callbackId);
+        AtomicInteger abandonedCalls = new AtomicInteger(0);
+        masterTransMgr.getCallbackFactory().addCallback(new AbstractTxnStateChangeCallback() {
+            @Override
+            public long getId() {
+                return callbackId;
+            }
+
+            @Override
+            public void onStateTransformAbandoned(TransactionState txnState, TransactionStatus targetStatus) {
+                abandonedCalls.incrementAndGet();
+                throw new IllegalStateException("callback failed");
+            }
+        });
+
+        assertFailsOnTxnEditLogWrite(dbTxnMgr, () -> dbTxnMgr.abortTransaction(txnId, "rollback", null));
+
+        assertEquals(1, abandonedCalls.get());
+        ReentrantReadWriteLock txnLock = Deencapsulation.getField(dbTxnMgr.getTransactionState(txnId), "txnLock");
+        assertFalse(txnLock.isWriteLocked(), "the transaction lock must not stay held");
+    }
+
+    // STOP ROUTINE LOAD unregisters the job while it holds the job's write lock, and a rollback of one of the job's
+    // transactions waits in beforeAborted for that lock. The abort then goes through for a job that is no longer
+    // registered, and the lock that its beforeAborted took must still be released.
+    @Test
+    public void testAbortReleasesLockOfRoutineLoadJobUnregisteredMeanwhile() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20107);
+        long txnId = beginRoutineLoadTaskTxn(job, UUID.randomUUID());
+        ReentrantReadWriteLock jobLock = Deencapsulation.getField(job, "lock");
+        AtomicReference<Throwable> abortError = new AtomicReference<>();
+        Thread rollback = new Thread(() -> {
+            try {
+                dbTxnMgr.abortTransaction(txnId, "rollback", null);
+            } catch (Throwable t) {
+                abortError.set(t);
+            }
+        }, "rollback-of-stopping-job");
+
+        jobLock.writeLock().lock();
+        try {
+            rollback.start();
+            long deadline = System.currentTimeMillis() + 10_000L;
+            while (!jobLock.hasQueuedThread(rollback)) {
+                assertTrue(System.currentTimeMillis() < deadline, "the rollback must wait for the job's lock");
+                Thread.sleep(10);
+            }
+            // what STOP ROUTINE LOAD does under the job's lock when the job reaches a final state
+            masterTransMgr.getCallbackFactory().removeCallback(job.getId());
+        } finally {
+            jobLock.writeLock().unlock();
+        }
+        rollback.join(10_000L);
+
+        assertFalse(rollback.isAlive(), "the rollback must finish");
+        assertNull(abortError.get(), "the abort must go through");
+        assertEquals(TransactionStatus.ABORTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+        assertEquals(0L, routineLoadTaskCount(job, "abortedTaskNum"), "afterAborted does not run for an unregistered job");
+    }
+
+    // The job's beforeAborted locks the job, then another callback of the same transaction refuses the abort in its
+    // beforeAborted. The abort fails before afterAborted, so the job's lock must already be released, and the
+    // transaction, which stays as it was, must not be counted as failed.
+    @Test
+    public void testRefusingBeforeOfAnotherCallbackReleasesRoutineLoadJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20108);
+        long txnId = beginRoutineLoadTaskTxn(job, UUID.randomUUID());
+        long refusingCallbackId = 20109;
+        dbTxnMgr.getTransactionState(txnId).addCallbackId(refusingCallbackId);
+        masterTransMgr.getCallbackFactory().addCallback(new AbstractTxnStateChangeCallback() {
+            @Override
+            public long getId() {
+                return refusingCallbackId;
+            }
+
+            @Override
+            public void beforeAborted(TransactionState txnState) throws TransactionException {
+                throw new TransactionException("abort refused");
+            }
+        });
+
+        long failedTxns = MetricRepo.COUNTER_TXN_FAILED.getValueLeader();
+
+        assertThrows(TransactionException.class, () -> dbTxnMgr.abortTransaction(txnId, "rollback", null));
+
+        assertJobLockFree(job);
+        assertEquals(TransactionStatus.PREPARE, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(0L, routineLoadTaskCount(job, "abortedTaskNum"), "the abort did not happen");
+        assertEquals(failedTxns, MetricRepo.COUNTER_TXN_FAILED.getValueLeader().longValue(),
+                "a refused abort does not count a failed transaction");
+    }
+
+    // Two other callbacks of the same transaction fail in afterAborted, with the same exception, before the job's turn
+    // comes. The job's afterAborted must still run and release the job's lock.
+    @Test
+    public void testFailingAfterOfOtherCallbacksStillReleasesRoutineLoadJobLock() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        KafkaRoutineLoadJob job = addRoutineLoadJob(20110);
+        IllegalStateException sharedFailure = new IllegalStateException("callback failed");
+        long firstFailingCallbackId = 20111;
+        long secondFailingCallbackId = 20113;
+        addCallbackFailingInAfterAborted(firstFailingCallbackId, sharedFailure);
+        addCallbackFailingInAfterAborted(secondFailingCallbackId, sharedFailure);
+        // The transaction is begun with the failing callbacks first, so the job's callback comes after them.
+        long txnId = masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), "job_lock_label_" + job.getId(), null,
+                transactionSource, TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK, firstFailingCallbackId,
+                Config.stream_load_default_timeout_second);
+        dbTxnMgr.getTransactionState(txnId).addCallbackId(secondFailingCallbackId);
+        dbTxnMgr.getTransactionState(txnId).addCallbackId(job.getId());
+        KafkaTaskInfo task = new KafkaTaskInfo(UUID.randomUUID(), job, 10000, 0, Map.of(0, 100L), 60000);
+        Deencapsulation.setField(task, "txnId", txnId);
+        Deencapsulation.setField(job, "routineLoadTaskInfoList", Lists.newArrayList(task));
+
+        dbTxnMgr.abortTransaction(txnId, "rollback", null);
+
+        assertEquals(TransactionStatus.ABORTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertJobLockFree(job);
+        assertEquals(1L, routineLoadTaskCount(job, "abortedTaskNum"), "the job's afterAborted ran");
+    }
+
+    // A stream load begins its transaction before it registers its task as the transaction's callback, so a rollback
+    // by label can look for the callback before it exists. A callback registered while the abort is written to the
+    // edit log must still get afterAborted, as it did when the callbacks were looked up by id.
+    @Test
+    public void testCallbackRegisteredDuringAbortGetsAfterAborted() throws Exception {
+        DatabaseTransactionMgr dbTxnMgr = masterTransMgr.getDatabaseTransactionMgr(GlobalStateMgrTestUtil.testDbId1);
+        long lateCallbackId = 20112;
+        long txnId = masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), "late_callback_label", null,
+                transactionSource, TransactionState.LoadJobSourceType.FRONTEND_STREAMING, lateCallbackId,
+                Config.stream_load_default_timeout_second);
+        AtomicInteger afterAbortedCalls = new AtomicInteger(0);
+        TxnStateChangeCallback lateCallback = new AbstractTxnStateChangeCallback() {
+            @Override
+            public long getId() {
+                return lateCallbackId;
+            }
+
+            @Override
+            public void afterAborted(TransactionState txnState, String txnStatusChangeReason) {
+                afterAbortedCalls.incrementAndGet();
+            }
+        };
+        EditLog spyEditLog = spy(masterGlobalStateMgr.getEditLog());
+        doAnswer(invocation -> {
+            masterTransMgr.getCallbackFactory().addCallback(lateCallback);
+            return invocation.callRealMethod();
+        }).when(spyEditLog).logInsertTransactionState(any(TransactionState.class), any());
+        EditLog originalEditLog = replaceDatabaseTransactionMgrEditLog(dbTxnMgr, spyEditLog);
+        try {
+            dbTxnMgr.abortTransaction(txnId, "cancelled by label", null);
+        } finally {
+            replaceDatabaseTransactionMgrEditLog(dbTxnMgr, originalEditLog);
+        }
+
+        assertEquals(TransactionStatus.ABORTED, dbTxnMgr.getTransactionState(txnId).getTransactionStatus());
+        assertEquals(1, afterAbortedCalls.get(), "the callback registered during the abort gets afterAborted");
+    }
+
+    private void addCallbackFailingInAfterAborted(long callbackId, RuntimeException failure) {
+        masterTransMgr.getCallbackFactory().addCallback(new AbstractTxnStateChangeCallback() {
+            @Override
+            public long getId() {
+                return callbackId;
+            }
+
+            @Override
+            public void afterAborted(TransactionState txnState, String txnStatusChangeReason) {
+                throw failure;
+            }
+        });
+    }
+
+    private KafkaRoutineLoadJob addRoutineLoadJob(long jobId) {
+        KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(jobId, "job_lock_" + jobId, GlobalStateMgrTestUtil.testDbId1,
+                GlobalStateMgrTestUtil.testTableId1, "broker:9092", "topic");
+        masterTransMgr.getCallbackFactory().addCallback(job);
+        return job;
+    }
+
+    // Begins a transaction for the job and gives the job one task on it, as the task scheduler does.
+    private long beginRoutineLoadTaskTxn(KafkaRoutineLoadJob job, UUID taskId) throws Exception {
+        long txnId = masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), "job_lock_label_" + job.getId(), null,
+                transactionSource, TransactionState.LoadJobSourceType.ROUTINE_LOAD_TASK, job.getId(),
+                Config.stream_load_default_timeout_second);
+        KafkaTaskInfo task = new KafkaTaskInfo(taskId, job, 10000, 0, Map.of(0, 100L), 60000);
+        Deencapsulation.setField(task, "txnId", txnId);
+        Deencapsulation.setField(job, "routineLoadTaskInfoList", Lists.newArrayList(task));
+        return txnId;
+    }
+
+    private static RLTaskTxnCommitAttachment routineLoadAttachment(KafkaRoutineLoadJob job, UUID taskId) {
+        return new RLTaskTxnCommitAttachment(emptyKafkaRoutineLoadAttachment(job.getId(), taskId, 0));
+    }
+
+    private static void assertJobLockFree(KafkaRoutineLoadJob job) {
+        ReentrantReadWriteLock lock = Deencapsulation.getField(job, "lock");
+        assertFalse(lock.isWriteLocked(), "the routine load job's write lock must not stay held");
+    }
+
+    private static long routineLoadTaskCount(KafkaRoutineLoadJob job, String counterField) {
+        Long count = Deencapsulation.getField(job, counterField);
+        return count;
+    }
+
+    // Runs action while writing a transaction state to the edit log fails, and checks that it fails with that error.
+    private void assertFailsOnTxnEditLogWrite(DatabaseTransactionMgr dbTxnMgr, Executable action) {
+        EditLog spyEditLog = spy(masterGlobalStateMgr.getEditLog());
+        doThrow(new RuntimeException("EditLog write failed"))
+                .when(spyEditLog).logInsertTransactionState(any(TransactionState.class), any());
+        EditLog originalEditLog = replaceDatabaseTransactionMgrEditLog(dbTxnMgr, spyEditLog);
+        try {
+            assertEditLogWriteFailed(assertThrows(RuntimeException.class, action));
+        } finally {
+            replaceDatabaseTransactionMgrEditLog(dbTxnMgr, originalEditLog);
         }
     }
 

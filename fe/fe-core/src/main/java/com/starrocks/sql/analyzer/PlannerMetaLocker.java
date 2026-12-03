@@ -15,7 +15,10 @@ package com.starrocks.sql.analyzer;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.InternalCatalog;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.View;
@@ -35,15 +38,20 @@ import com.starrocks.sql.ast.DeleteStmt;
 import com.starrocks.sql.ast.InsertStmt;
 import com.starrocks.sql.ast.MergeIntoStmt;
 import com.starrocks.sql.ast.ParseNode;
+import com.starrocks.sql.ast.QueryRelation;
+import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.Relation;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.SetOperationRelation;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.SubqueryRelation;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.TableRelation;
+import com.starrocks.sql.ast.UnionRelation;
 import com.starrocks.sql.ast.UpdateStmt;
 import com.starrocks.sql.ast.ViewRelation;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -55,6 +63,7 @@ import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -109,6 +118,22 @@ public class PlannerMetaLocker implements AutoCloseable {
      */
     private final Deque<List<Map.Entry<Long, Set<Long>>>> heldStack = new ArrayDeque<>();
 
+    /** A view whose body was walked for the lock set, as it was when walked. */
+    private record WalkedView(TableName name, View view, String inlineViewDef, long sqlMode) {
+    }
+
+    /** A [_SYNC_MV_] relation, with the ids of the tables its index name resolved to for the lock set. */
+    private record WalkedSyncMV(TableName indexName, Set<Long> baseTableIds) {
+    }
+
+    // The session the views were resolved in; null for a locker built by forAllTablesOf, which walks no view body.
+    private final ConnectContext session;
+    private final List<WalkedView> walkedViews;
+    private final List<WalkedSyncMV> walkedSyncMVs;
+    private boolean walkedViewsChecked = false;
+    // Whether the statement reads an external table a policy may apply to; see mayReachExternalTablePolicy.
+    private boolean mayReachExternalTablePolicy = false;
+
     public PlannerMetaLocker(ConnectContext session, StatementBase statementBase) {
         TableCollector collector = new TableCollector(session, dbs, tables);
         collector.visit(statementBase);
@@ -116,11 +141,68 @@ public class PlannerMetaLocker implements AutoCloseable {
         // (resource groups and the like) and stay what the user wrote.
         session.setCurrentSqlDbIds(new HashSet<>(collector.statementDbIds));
         this.queryId = session.getQueryId();
+        this.session = session;
+        this.walkedViews = collector.walkedViews;
+        this.walkedSyncMVs = collector.walkedSyncMVs;
+        this.mayReachExternalTablePolicy = collector.mayReachExternalTablePolicy;
+    }
+
+    /**
+     * Whether the statement reads, directly or through a view, an external table a row access or column masking
+     * policy may apply to. Such a policy may read internal tables, and only resolving the external table -- the
+     * unlocked pre-pass does that -- tells which: see {@link #addTablesReadByExternalTablePolicies}. So the pre-pass
+     * has to run for it even when the statement has no internal table of its own to lock.
+     */
+    public boolean mayReachExternalTablePolicy() {
+        return mayReachExternalTablePolicy;
     }
 
     private PlannerMetaLocker(UUID queryId, long acquireTimeoutMs) {
         this.queryId = queryId;
         this.acquireTimeoutMs = acquireTimeoutMs;
+        this.session = null;
+        this.walkedViews = List.of();
+        this.walkedSyncMVs = List.of();
+    }
+
+    /**
+     * Fail when a view whose body was walked for the lock set has changed since: its name now stands for another
+     * view, or it is defined differently. The bodies are walked before the lock is taken, so a view redefined in
+     * between would be expanded by the analyzer to tables this lock does not hold, and read without it.
+     *
+     * <p>Run once, right after the first acquisition: the views are locked from then on and cannot change any more.
+     * A later acquisition -- {@code InsertPlanner} taking the lock back, {@code StatementPlanner#reAnalyzeStmt} --
+     * happens after analysis, and whatever it finds is the planner's to validate. Here it fails the statement, which
+     * is the caller's to retry: for every user of this class, not only {@code StatementPlanner}, the alternative is
+     * planning off tables nobody locked.
+     */
+    private void checkWalkedViewsOnFirstLock() {
+        if (walkedViewsChecked) {
+            return;
+        }
+        walkedViewsChecked = true;
+        for (WalkedView walked : walkedViews) {
+            Pair<Database, Table> current = resolveTable(session, walked.name());
+            View view = walked.view();
+            if (current == null || current.second != view || view.getSqlMode() != walked.sqlMode()
+                    || !Objects.equals(view.getInlineViewDef(), walked.inlineViewDef())) {
+                unlock();
+                throw new StarRocksPlannerException(String.format("View %s was changed while the statement was "
+                        + "being planned, please retry", walked.name()), ErrorType.INTERNAL_ERROR);
+            }
+        }
+        // The analyzer copies the base table of a [_SYNC_MV_] read while analyzing, before the coverage check of
+        // StatementPlanner#copyOlapTablesAndUnlock can see it. A base table dropped and recreated, or an index of that
+        // name added or dropped, between the walk and this lock would leave it copying a table this lock does not
+        // hold. With those locked, their indexes stay as they are.
+        for (WalkedSyncMV walked : walkedSyncMVs) {
+            if (!walked.baseTableIds().equals(tableIdsOf(resolveSyncMVBaseTables(session, walked.indexName())))) {
+                unlock();
+                throw new StarRocksPlannerException(String.format("The base table of %s [_SYNC_MV_] was changed "
+                        + "while the statement was being planned, please retry", walked.indexName()),
+                        ErrorType.INTERNAL_ERROR);
+            }
+        }
     }
 
     /**
@@ -133,7 +215,9 @@ public class PlannerMetaLocker implements AutoCloseable {
      */
     public PlannerMetaLocker forAllTablesOf(ConnectContext session, StatementBase analyzedStatement) {
         PlannerMetaLocker all = new PlannerMetaLocker(queryId, acquireTimeoutMs);
-        new TableCollector(session, all.dbs, all.tables).visit(analyzedStatement);
+        TableCollector collector = new TableCollector(session, all.dbs, all.tables);
+        collector.analyzed = true;
+        collector.visit(analyzedStatement);
         return all;
     }
 
@@ -152,6 +236,19 @@ public class PlannerMetaLocker implements AutoCloseable {
             }
         }
         return missing;
+    }
+
+    /**
+     * Add the tables read by the policies of the external tables the unlocked analysis pre-pass resolved: the
+     * constructor cannot see those, since finding an external table's policies takes the table, i.e. the connector,
+     * which it keeps off. The pre-pass has resolved them by now -- outside the lock, on the relations themselves --
+     * and stashed what the policy lookups need, so this asks the catalog nothing. Call it before the first
+     * acquisition.
+     */
+    public void addTablesReadByExternalTablePolicies(ConnectContext session, StatementBase statement) {
+        TableCollector collector = new TableCollector(session, dbs, tables);
+        collector.externalPoliciesOnly = true;
+        collector.visit(statement);
     }
 
     /** Whether every one of {@code boundTables} is among the tables this locker locks, by id. */
@@ -205,6 +302,7 @@ public class PlannerMetaLocker implements AutoCloseable {
                 }
             }
         }
+        checkWalkedViewsOnFirstLock();
         return true;
     }
 
@@ -214,6 +312,11 @@ public class PlannerMetaLocker implements AutoCloseable {
 
     public void setAcquireTimeoutMs(long acquireTimeoutMs) {
         this.acquireTimeoutMs = acquireTimeoutMs;
+    }
+
+    /** The bound {@link #setAcquireTimeoutMs} set, or negative for none. */
+    public long getAcquireTimeoutMs() {
+        return acquireTimeoutMs;
     }
 
     /**
@@ -267,6 +370,8 @@ public class PlannerMetaLocker implements AutoCloseable {
             }
             throw t;
         }
+        // Outside the rollback above: a failed check releases what this acquisition took itself.
+        checkWalkedViewsOnFirstLock();
     }
 
     public void unlock() {
@@ -318,9 +423,8 @@ public class PlannerMetaLocker implements AutoCloseable {
         new TableCollector(session, dbs, tables).visit(statement);
     }
 
-    private static Pair<Database, Table> resolveTable(ConnectContext session, TableName tableName) {
-        MetadataMgr metadataMgr = GlobalStateMgr.getCurrentState().getMetadataMgr();
-
+    /** {@code tableName} with the session's catalog and database filled in, or null when it stays partial. */
+    private static TableName qualify(ConnectContext session, TableName tableName) {
         String catalogName = tableName.getCatalog();
         String dbName = tableName.getDb();
         String tbName = tableName.getTbl();
@@ -340,6 +444,19 @@ public class PlannerMetaLocker implements AutoCloseable {
         if (catalogName == null || dbName == null || tbName == null) {
             return null;
         }
+        return new TableName(catalogName, dbName, tbName);
+    }
+
+    private static Pair<Database, Table> resolveTable(ConnectContext session, TableName tableName) {
+        MetadataMgr metadataMgr = GlobalStateMgr.getCurrentState().getMetadataMgr();
+
+        TableName qualified = qualify(session, tableName);
+        if (qualified == null) {
+            return null;
+        }
+        String catalogName = qualified.getCatalog();
+        String dbName = qualified.getDb();
+        String tbName = qualified.getTbl();
 
         // Judged on the catalog *name*, because that is what the database is about to be resolved through:
         // any other catalog, resource-mapping included, routes getDb to the connector and yields a
@@ -376,6 +493,51 @@ public class PlannerMetaLocker implements AutoCloseable {
         return new Pair<>(db, table);
     }
 
+    /**
+     * The tables that may be behind a {@code [_SYNC_MV_]} relation: every olap table of the database with a rollup or
+     * synchronous materialized view of that name. As in {@code Database#getMaterializedViewIndexes}, which the analyzer
+     * reads it with, the base index of a table, named after the table, is not one, and the temporary tables of other
+     * sessions are left out. The analyzer picks the one whose index is visible; locking every table that has one,
+     * visible or not, covers it. Empty when nothing matches -- the analyzer reports that.
+     *
+     * <p>Run before the lock is taken, and again under it by {@link #checkWalkedViewsOnFirstLock} and the slow path of
+     * {@code StatementPlanner#copyOlapTablesAndUnlock}, holding the locks of other tables only. So it reads nothing a
+     * concurrent DDL on another table mutates in place: the database's table map is concurrent, and an index name is
+     * looked up in its table rather than found by iterating its indexes ({@code Database#getMaterializedViewIndexes}
+     * does that, and a rollup change on any table of the database can make it throw). Nor does it take a lock: under
+     * the lock it would take one out of order.
+     */
+    private static List<Pair<Database, Table>> resolveSyncMVBaseTables(ConnectContext session, TableName indexName) {
+        TableName qualified = qualify(session, indexName);
+        if (qualified == null || !CatalogMgr.isInternalCatalog(qualified.getCatalog())) {
+            return List.of();
+        }
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(qualified.getDb());
+        if (db == null) {
+            return List.of();
+        }
+        List<Pair<Database, Table>> baseTables = new ArrayList<>();
+        for (Table table : db.getTables()) {
+            if (!(table instanceof OlapTable olapTable) || !olapTable.isMetaLockTarget()) {
+                continue;
+            }
+            if (olapTable.isTemporaryTable() && !olapTable.getSessionId().equals(session.getSessionId())) {
+                continue;
+            }
+            Long indexMetaId = olapTable.getIndexMetaIdByName(qualified.getTbl());
+            if (indexMetaId != null && indexMetaId != olapTable.getBaseIndexMetaId()) {
+                baseTables.add(new Pair<>(db, olapTable));
+            }
+        }
+        return baseTables;
+    }
+
+    private static Set<Long> tableIdsOf(List<Pair<Database, Table>> dbAndTables) {
+        Set<Long> tableIds = new HashSet<>();
+        dbAndTables.forEach(dbAndTable -> tableIds.add(dbAndTable.second.getId()));
+        return tableIds;
+    }
+
     private static class TableCollector extends AstTraverser<Void, Void> {
         private final ConnectContext session;
 
@@ -389,6 +551,21 @@ public class PlannerMetaLocker implements AutoCloseable {
         // The CTE names of the with clauses in scope, innermost first. A table of the same name stays unlocked only
         // where the analyzer would read the CTE instead, never more: that would leave a table it reads unlocked.
         private final Deque<Set<String>> cteNames = new ArrayDeque<>();
+        // Whether the with clause whose CTEs are being walked is WITH RECURSIVE; see visitCTE.
+        private boolean inRecursiveWithClause = false;
+        private final List<WalkedView> walkedViews = new ArrayList<>();
+        private final List<WalkedSyncMV> walkedSyncMVs = new ArrayList<>();
+        // Whether the relations being walked get a policy injected by the analyzer, besides the ones the statement
+        // flags itself: everything in the body of a view so flagged (see QueryAnalyzer#inheritPolicyRewriteFlag).
+        private boolean inBodyRewrittenByPolicy = false;
+        // Collect nothing but what the policies of already resolved external tables read.
+        private boolean externalPoliciesOnly = false;
+        // Walking an analyzed statement: every policy the analyzer applied is in it already, as the subquery it was
+        // rewritten to (QueryAnalyzer clears the relation's policy flag then), and the tables it reads are walked as
+        // any other. A relation still flagged had no policy when analyzed, so looking its policies up again -- per
+        // column, through Ranger -- would only find what the statement does not read.
+        private boolean analyzed = false;
+        private boolean mayReachExternalTablePolicy = false;
 
         public TableCollector(ConnectContext session, Map<Long, Database> dbs, Map<Long, Set<Long>> tables) {
             this.session = session;
@@ -442,7 +619,7 @@ public class PlannerMetaLocker implements AutoCloseable {
          */
         private void visitRawDmlClauses(List<CTERelation> cteRelations, List<Relation> relations,
                                         Expr wherePredicate) {
-            withCtes(cteRelations, () -> {
+            withCtes(cteRelations, false, () -> {
                 if (cteRelations != null) {
                     cteRelations.forEach(this::visitIfPresent);
                 }
@@ -503,41 +680,91 @@ public class PlannerMetaLocker implements AutoCloseable {
 
         @Override
         public Void visitSelect(SelectRelation node, Void context) {
-            withCtes(node.getCteRelations(), () -> super.visitSelect(node, context));
+            withCtes(node.getCteRelations(), node.isHasRecursiveCTE(), () -> super.visitSelect(node, context));
             return null;
         }
 
         @Override
         public Void visitSetOp(SetOperationRelation node, Void context) {
-            withCtes(node.getCteRelations(), () -> super.visitSetOp(node, context));
+            withCtes(node.getCteRelations(), node.isHasRecursiveCTE(), () -> super.visitSetOp(node, context));
             return null;
         }
 
-        /** Run {@code body} in a new with-clause scope, which {@link #visitCTE} fills as the CTEs are walked. */
-        private void withCtes(List<CTERelation> cteRelations, Runnable body) {
-            if (cteRelations == null || cteRelations.isEmpty()) {
-                body.run();
-                return;
+        /**
+         * In {@code WITH x AS (...) (SELECT ...)} the parser puts the with clause on the parenthesized query, a
+         * subquery, and the analyzer reads it there as on any query. {@link AstTraverser} walks only the subquery's
+         * query, so walk its CTEs here: their tables are read whether or not the query uses them, and a name the
+         * query reads that they define is a CTE, not a table.
+         */
+        @Override
+        public Void visitSubqueryRelation(SubqueryRelation node, Void context) {
+            withCtes(node.getCteRelations(), node.isHasRecursiveCTE(), () -> {
+                node.getCteRelations().forEach(cte -> visit(cte, context));
+                super.visitSubqueryRelation(node, context);
+            });
+            return null;
+        }
+
+        /**
+         * Run {@code body} in a new with-clause scope, which {@link #visitCTE} fills as the CTEs are walked.
+         * {@code recursive}: whether the clause is WITH RECURSIVE.
+         */
+        private void withCtes(List<CTERelation> cteRelations, boolean recursive, Runnable body) {
+            boolean scoped = cteRelations != null && !cteRelations.isEmpty();
+            boolean enclosingRecursive = inRecursiveWithClause;
+            if (scoped) {
+                cteNames.push(new HashSet<>());
             }
-            cteNames.push(new HashSet<>());
+            inRecursiveWithClause = recursive;
             try {
                 body.run();
             } finally {
-                cteNames.pop();
+                inRecursiveWithClause = enclosingRecursive;
+                if (scoped) {
+                    cteNames.pop();
+                }
             }
         }
 
         /**
-         * A CTE's name is in scope only after its own definition, as the analyzer has it: in
-         * {@code WITH t0 AS (SELECT * FROM t0)} the inner {@code t0} is the table.
+         * A CTE's name comes into scope where the analyzer brings it in: after its own definition, so in
+         * {@code WITH t0 AS (SELECT * FROM t0)} the inner {@code t0} is the table, but before the recursive
+         * members of a recursive one, where a self-reference is the CTE.
          */
         @Override
         public Void visitCTE(CTERelation node, Void context) {
-            super.visitCTE(node, context);
-            if (!cteNames.isEmpty() && node.getName() != null) {
-                cteNames.peek().add(node.getName());
+            if (node.isRecursive() && !node.isAnchor()) {
+                // A reference to a recursive CTE, in an analyzed statement: it shares the definition's query, which
+                // contains it. AstTraverser#visitCTE stops here too; walking on would go round the cycle for good.
+                return null;
+            }
+            UnionRelation union = AnalyzerUtils.recursiveCteUnion(node, inRecursiveWithClause);
+            if (union == null) {
+                super.visitCTE(node, context);
+                declareCte(node);
+                return null;
+            }
+            if (union.hasWithClause()) {
+                // The union's own with clause is not in scope for its operands here, but the analyzer reads its
+                // CTEs when it falls back to a CTE that is not recursive. Walk them in a scope of their own.
+                withCtes(union.getCteRelations(), union.isHasRecursiveCTE(),
+                        () -> union.getCteRelations().forEach(cte -> visit(cte, context)));
+            }
+            // The anchor, the first operand, comes before the name; the recursive members after it.
+            List<QueryRelation> operands = union.getRelations();
+            visit(operands.get(0), context);
+            declareCte(node);
+            for (QueryRelation member : operands.subList(1, operands.size())) {
+                visit(member, context);
             }
             return null;
+        }
+
+        /** Bring the name of {@code cte} into scope in the with clause being walked. */
+        private void declareCte(CTERelation cte) {
+            if (!cteNames.isEmpty() && cte.getName() != null) {
+                cteNames.peek().add(cte.getName());
+            }
         }
 
         /** An unqualified name a with clause in scope declares: the analyzer reads the CTE, not a table. */
@@ -548,13 +775,38 @@ public class PlannerMetaLocker implements AutoCloseable {
 
         @Override
         public Void visitTable(TableRelation node, Void context) {
+            if (externalPoliciesOnly) {
+                visitExternalTablePolicies(node);
+                return null;
+            }
             if (isCteReference(node.getName())) {
+                return null;
+            }
+            noteExternalTablePolicy(node);
+            if (node.isSyncMVQuery()) {
+                // [_SYNC_MV_] names a materialized index, not a table: resolving it as a table finds nothing, which
+                // left the base table the analyzer copies out of the lock set -- copied unlocked on the fast path,
+                // and failing the coverage check in StatementPlanner#copyOlapTablesAndUnlock on the slow one.
+                // A base table is never a view, and policies are not applied to a [_SYNC_MV_] read.
+                List<Pair<Database, Table>> baseTables = resolveSyncMVBaseTables(session, node.getName());
+                baseTables.forEach(this::put);
+                walkedSyncMVs.add(new WalkedSyncMV(node.getName(), tableIdsOf(baseTables)));
                 return null;
             }
             Pair<Database, Table> dbAndTable = resolveTable(session, node.getName());
             put(dbAndTable);
-            if (dbAndTable != null && dbAndTable.second instanceof View view) {
-                visitViewBody(view);
+            if (dbAndTable == null) {
+                return null;
+            }
+            boolean rewrittenByPolicy = (inBodyRewrittenByPolicy || node.isNeedRewrittenByPolicy())
+                    && !node.isSyncMVQuery() && !node.isCacheStatsQuery();
+            if (rewrittenByPolicy && !analyzed) {
+                visitPolicyBodies(new TableName(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME,
+                        dbAndTable.first.getFullName(), dbAndTable.second.getName()), dbAndTable.second);
+            }
+            if (dbAndTable.second instanceof View view) {
+                walkedViews.add(new WalkedView(node.getName(), view, view.getInlineViewDef(), view.getSqlMode()));
+                visitViewBody(view, rewrittenByPolicy);
             }
             return null;
         }
@@ -563,21 +815,134 @@ public class PlannerMetaLocker implements AutoCloseable {
          * Before analysis a view is a name and nothing more, yet planning reads the tables behind it -- and copies
          * them, when it runs off copies. Lock those too, by walking the body here.
          */
-        private void visitViewBody(View view) {
+        private void visitViewBody(View view, boolean rewrittenByPolicy) {
             if (!expandingViews.add(view.getId())) {
                 return;
             }
-            // A view body is its own name scope: a CTE of the enclosing statement does not shadow a table in it.
+            // The name scope and resolvedDepth are visitOutsideTheStatement's.
+            try {
+                visitOutsideTheStatement(rewrittenByPolicy, () -> visit(view.getQueryStatement()));
+            } finally {
+                expandingViews.remove(view.getId());
+            }
+        }
+
+        /**
+         * The analyzer applies a row access or column masking policy by injecting it as a subquery over the relation
+         * it guards (SecurityPolicyRewriteRule), and a policy may read other tables -- a mapping table, say. Before
+         * analysis nothing of that is in the statement; lock those tables too, by walking the policy expressions here.
+         * The analyzer does not apply policies to what a policy reads, so neither does this.
+         */
+        private void visitPolicyBodies(TableName name, Table table) {
+            List<Expr> bodies = new ArrayList<>();
+            try {
+                // The analyzer's own lookup is the one that counts (and, under Ranger, the one audited).
+                Expr rowAccess = Authorizer.getRowAccessPolicyWithoutAudit(session, name);
+                if (rowAccess != null) {
+                    bodies.add(rowAccess);
+                }
+                // The columns SecurityPolicyRewriteRule#buildView masks.
+                List<Column> columns = table.getBaseSchema().stream()
+                        .filter(c -> !c.getType().isUnknown()).filter(Column::isVisible).toList();
+                Map<String, Expr> masking = Authorizer.getColumnMaskingPolicyWithoutAudit(session, name, columns);
+                if (masking != null) {
+                    bodies.addAll(masking.values());
+                }
+            } catch (RuntimeException e) {
+                // The analyzer looks the policies up again, and reports what fails.
+                return;
+            }
+            if (!bodies.isEmpty()) {
+                boolean enclosingExternalPoliciesOnly = externalPoliciesOnly;
+                externalPoliciesOnly = false;
+                try {
+                    visitOutsideTheStatement(false, () -> bodies.forEach(this::visit));
+                } finally {
+                    externalPoliciesOnly = enclosingExternalPoliciesOnly;
+                }
+            }
+        }
+
+        /** Asks the access controller only, by name: resolving the external table is the pre-pass's to do. */
+        private void noteExternalTablePolicy(TableRelation node) {
+            if (mayReachExternalTablePolicy || node.getName() == null
+                    || !(inBodyRewrittenByPolicy || node.isNeedRewrittenByPolicy())) {
+                return;
+            }
+            TableName name = qualify(session, node.getName());
+            if (name != null && !CatalogMgr.isInternalCatalog(name.getCatalog())) {
+                try {
+                    mayReachExternalTablePolicy = Authorizer.mayHavePolicy(session, name);
+                } catch (RuntimeException e) {
+                    // A catalog the access controllers do not know: the analyzer reports it.
+                }
+            }
+        }
+
+        /**
+         * An external table the pre-pass resolved carries its table, and is named the way the pre-pass keyed what it
+         * stashed for the policy lookups (see Authorizer#preResolvePolicyTarget). An internal view is followed into
+         * the bodies the pre-pass resolved for it (PreResolvedViewBodies), where its external tables are resolved the
+         * same way; the view inherits the policy rewrite to its body, as in QueryAnalyzer#inheritPolicyRewriteFlag.
+         * What the pre-pass did not resolve is left to the analyzer, as before.
+         */
+        private void visitExternalTablePolicies(TableRelation node) {
+            if (isCteReference(node.getName()) || node.isSyncMVQuery() || node.isCacheStatsQuery()) {
+                return;
+            }
+            TableName name = node.getName() == null ? null : qualify(session, node.getName());
+            if (name == null) {
+                return;
+            }
+            boolean rewrittenByPolicy = inBodyRewrittenByPolicy || node.isNeedRewrittenByPolicy();
+            if (!CatalogMgr.isInternalCatalog(name.getCatalog())) {
+                if (rewrittenByPolicy && node.getTable() != null) {
+                    visitPolicyBodies(name, node.getTable());
+                }
+                return;
+            }
+            Pair<Database, Table> dbAndTable = resolveTable(session, name);
+            if (node.isCreateByPolicyRewritten()) {
+                // Already analyzed -- the deferred-lock INSERT analyzes its SELECT before taking the lock -- so a
+                // policy is in the statement as the subquery it was rewritten to, and this table is what it reads.
+                resolvedDepth++;
+                try {
+                    put(dbAndTable);
+                } finally {
+                    resolvedDepth--;
+                }
+                return;
+            }
+            if (dbAndTable == null || !(dbAndTable.second instanceof View view) || !expandingViews.add(view.getId())) {
+                return;
+            }
+            try {
+                // The bodies the pre-pass parsed for this view, which expansion will take.
+                List<QueryStatement> bodies = session.getPreResolvedState().viewBodies().peek(view);
+                visitOutsideTheStatement(rewrittenByPolicy, () -> bodies.forEach(this::visit));
+            } finally {
+                expandingViews.remove(view.getId());
+            }
+        }
+
+        /**
+         * Walk what the analyzer will bring into the statement: tables locked, but not counted among the databases
+         * the statement names. It is its own name scope -- a CTE of the enclosing statement does not shadow a table
+         * in it.
+         */
+        private void visitOutsideTheStatement(boolean rewrittenByPolicy, Runnable walk) {
             Deque<Set<String>> enclosingCtes = new ArrayDeque<>(cteNames);
+            boolean enclosingRewrittenByPolicy = inBodyRewrittenByPolicy;
             cteNames.clear();
+            inBodyRewrittenByPolicy = rewrittenByPolicy;
             resolvedDepth++;
             try {
-                visit(view.getQueryStatement());
+                walk.run();
             } catch (StarRocksPlannerException e) {
                 // A definition that does not parse is the analyzer's to report.
             } finally {
                 resolvedDepth--;
-                expandingViews.remove(view.getId());
+                inBodyRewrittenByPolicy = enclosingRewrittenByPolicy;
                 cteNames.clear();
                 cteNames.addAll(enclosingCtes);
             }

@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "使用七个 H3 网格和多边形函数为原生 GEOGRAPHY 建立索引。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # H3 函数
@@ -20,8 +21,6 @@ description: "使用七个 H3 网格和多边形函数为原生 GEOGRAPHY 建立
 任一参数为 `NULL` 时返回 `NULL`。数组中的网格索引有效且不重复，但顺序不保证；稳定显示可使用 `array_sort`。无效网格（包括 0、负数、边或顶点索引）、分辨率、拓扑、CRS、维度或几何类型都会报错。即使输入为 `EMPTY`，错误的数值参数仍会报错。
 
 `H3_PolygonToCells` 使用 H3 标准中心填充（`flags = 0`），并不等价于精确球面 `ST_Contains`/`ST_Covers`。非空多边形也可能返回 `[]`，结果不是保守覆盖范围，不能代替精确空间谓词。H3 的经纬度填充模型在反经线、极区和大型多边形附近存在限制；中心位于边界时遵循 H3 4.5.0 的规则。需要精确判断时，请在近似索引后使用适当的精确谓词。
-
-BE 构建选项 `WITH_H3` 默认开启。使用 `WITH_H3=OFF` 构建的 BE 对这些函数返回受控的不支持错误。
 
 ## 示例
 

@@ -89,6 +89,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class DeltaLakeMetadataTest {
     private HiveMetaClient client;
@@ -143,7 +145,9 @@ public class DeltaLakeMetadataTest {
             @Mock
             public DeltaLakeTable convertDeltaSnapshotToSRTable(String catalog, DeltaLakeSnapshot deltaLakeSnapshot) {
                 return new DeltaLakeTable(1, "delta0", "db1", "table1",
-                        Lists.newArrayList(), Lists.newArrayList("ts"), snapshot, null,
+                        Lists.newArrayList(), Lists.newArrayList("ts"), snapshot,
+                        DeltaLakeEngine.create(new Configuration(false),
+                                new DeltaLakeCatalogProperties(Maps.newHashMap()), null, null),
                         new MetastoreTable("db1", "table1", "s3://bucket/path/to/table",
                                 123));
             }
@@ -338,14 +342,16 @@ public class DeltaLakeMetadataTest {
             }
         };
         DeltaLakeTable table = new DeltaLakeTable(1, "delta0", "db1", "table1", Lists.newArrayList(),
-                Lists.newArrayList(), snapshot, null, new MetastoreTable("db1", "table1", "path/to/table", 123));
+                Lists.newArrayList(), snapshot, newEngine(), new MetastoreTable("db1", "table1", "path/to/table", 123));
 
         TvrVersionRange versionRange = deltaLakeMetadata.getTableVersionRange("db1", table, Optional.empty(),
                 Optional.empty());
         Assertions.assertFalse(versionRange.end().isEmpty(), "ordinary scan must resolve to a real version");
 
         MetaPreparationItem item = new MetaPreparationItem(table, null, -1, versionRange);
-        boolean result = deltaLakeMetadata.prepareMetadata(item, null, null);
+        ConnectContext context = new ConnectContext();
+        context.getSessionVariable().setEnableConnectorIncrementalScanRanges(false);
+        boolean result = deltaLakeMetadata.prepareMetadata(item, null, context);
         Assertions.assertTrue(result);
 
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder().setTableVersionRange(versionRange).build();
@@ -434,6 +440,8 @@ public class DeltaLakeMetadataTest {
     public void testTriggerPlanFilesDelegatesAndSkipsScannedTable() {
         PredicateSearchKey key = newSearchKey();
         Deencapsulation.<Set<PredicateSearchKey>>getField(deltaLakeMetadata, "scannedTables").add(key);
+        Deencapsulation.<Map<PredicateSearchKey, List<FileScanTask>>>getField(deltaLakeMetadata, "splitTasks")
+                .put(key, List.of());
         ColumnRefOperator columnRef = new ColumnRefOperator(1, com.starrocks.type.IntegerType.INT, "id", true);
 
         Deencapsulation.invoke(deltaLakeMetadata, "triggerDeltaLakePlanFilesIfNeeded", key, newTable(),
@@ -445,14 +453,16 @@ public class DeltaLakeMetadataTest {
     }
 
     @Test
-    public void testFailedPrecollectionFutureDoesNotPropagateToOtherCallers() {
+    public void testFailedPrecollectionSurfacesToListingButAllowsAsyncFallback() {
         PredicateSearchKey key = newSearchKey();
         CompletableFuture<Void> failedFuture = new CompletableFuture<>();
         failedFuture.completeExceptionally(new RuntimeException("expected failure"));
         scanTaskFutures().put(key, failedFuture);
 
-        Deencapsulation.invoke(deltaLakeMetadata, "triggerDeltaLakePlanFilesIfNeeded", key, newTable(),
-                ConstantOperator.TRUE, new ConnectContext(), List.of(), Tracers.get());
+        StarRocksConnectorException exception = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> Deencapsulation.invoke(deltaLakeMetadata, "triggerDeltaLakePlanFilesIfNeeded", key, newTable(),
+                        ConstantOperator.TRUE, new ConnectContext(), List.of(), Tracers.get(), true));
+        Assertions.assertEquals("expected failure", exception.getCause().getMessage());
 
         Assertions.assertNull(Deencapsulation.invoke(deltaLakeMetadata, "getPreparedScanTasks", key));
     }
@@ -467,7 +477,7 @@ public class DeltaLakeMetadataTest {
                 .put(key, List.of(task));
 
         Deencapsulation.invoke(deltaLakeMetadata, "triggerDeltaLakePlanFilesIfNeeded", key, newTable(),
-                ConstantOperator.TRUE, new ConnectContext(), List.of(), Tracers.get());
+                ConstantOperator.TRUE, new ConnectContext(), List.of(), Tracers.get(), true);
 
         List<FileScanTask> prepared = Deencapsulation.invoke(deltaLakeMetadata, "getPreparedScanTasks", key);
         Assertions.assertEquals(List.of(task), prepared);
@@ -500,11 +510,11 @@ public class DeltaLakeMetadataTest {
     @Test
     public void testCollectPlanFilesUpdatesStatisticsForEachFile(@Mocked SnapshotImpl snapshot,
                                                                  @Mocked Metadata metadata,
-                                                                 @Mocked Engine engine,
                                                                  @Mocked ScanBuilderImpl scanBuilder,
                                                                  @Mocked ScanImpl scan,
                                                                  @Mocked FilteredColumnarBatch batch) {
         StructType schema = new StructType().add("id", io.delta.kernel.types.IntegerType.INTEGER);
+        DeltaLakeEngine engine = newEngine();
         CloseableIterator<FilteredColumnarBatch> batches = singleElementIterator(batch);
         CloseableIterator<Row> rows = singleElementIterator(scanFileRow());
         new Expectations() {
@@ -542,7 +552,7 @@ public class DeltaLakeMetadataTest {
                 new MetastoreTable("db1", "table1", "path/to/table", 123));
 
         Deencapsulation.invoke(deltaLakeMetadata, "collectDeltaLakePlanFiles", newSearchKey(), table,
-                ConstantOperator.TRUE, new ConnectContext(), List.of("id"), Tracers.get());
+                ConstantOperator.TRUE, new ConnectContext(), List.of("id"), Tracers.get(), true, true);
     }
 
     @Test
@@ -565,6 +575,10 @@ public class DeltaLakeMetadataTest {
     private static DeltaLakeTable newTable() {
         return new DeltaLakeTable(1, "delta0", "db1", "table1", Lists.newArrayList(), Lists.newArrayList(),
                 null, null, new MetastoreTable("db1", "table1", "path/to/table", 123));
+    }
+
+    private static DeltaLakeEngine newEngine() {
+        return new DeltaLakeEngine(new Configuration(), new DeltaLakeCatalogProperties(Map.of()), null, null);
     }
 
     private static PredicateSearchKey newSearchKey() {
@@ -624,5 +638,45 @@ public class DeltaLakeMetadataTest {
             scannedTables.add(key);
             return super.putIfAbsent(key, future);
         }
+    }
+
+    @Test
+    public void testInvalidateTableForReadDoesNoRemoteLoad() {
+        AtomicInteger snapshotLoads = new AtomicInteger();
+        new MockUp<DeltaLakeMetastore>() {
+            @Mock
+            public DeltaLakeSnapshot getLatestSnapshot(String dbName, String tableName) {
+                snapshotLoads.incrementAndGet();
+                return new DeltaLakeSnapshot(dbName, tableName, null, null,
+                        new MetastoreTable(dbName, tableName, "s3://bucket/path/to/table", 123));
+            }
+        };
+        new MockUp<DeltaUtils>() {
+            @Mock
+            public DeltaLakeTable convertDeltaSnapshotToSRTable(String catalog, DeltaLakeSnapshot snapshot) {
+                return new DeltaLakeTable(1, "delta0", "db1", "table1", Lists.newArrayList(), Lists.newArrayList(),
+                        null, null, new MetastoreTable("db1", "table1", "s3://bucket/path/to/table", 123));
+            }
+        };
+        HMSBackedDeltaMetastore hmsBackedDeltaMetastore = new HMSBackedDeltaMetastore("delta0",
+                new HiveMetastore(client, "delta0", MetastoreType.HMS), new Configuration(),
+                new DeltaLakeCatalogProperties(Maps.newHashMap()));
+        CachingDeltaLakeMetastore catalogLevel = CachingDeltaLakeMetastore.createCatalogLevelInstance(
+                hmsBackedDeltaMetastore, Executors.newSingleThreadExecutor(), 3600, -1, 100);
+        DeltaMetastoreOperations deltaOps = new DeltaMetastoreOperations(
+                CachingDeltaLakeMetastore.createQueryLevelInstance(catalogLevel, 100), true, MetastoreType.HMS);
+        DeltaLakeMetadata metadata = new DeltaLakeMetadata(new HdfsEnvironment(Maps.newHashMap()), "delta0",
+                deltaOps, new DeltaLakeCacheUpdateProcessor(catalogLevel), new ConnectorProperties(ConnectorType.DELTALAKE));
+
+        Table table = metadata.getTable(new ConnectContext(), "db1", "table1");
+        Assertions.assertEquals(1, snapshotLoads.get());
+
+        // Invalidating for a read only drops the cached snapshot, at both cache levels; it does not read the log.
+        metadata.invalidateTableForRead("db1", table);
+        Assertions.assertEquals(1, snapshotLoads.get());
+
+        // The next read loads the latest snapshot, past the query-level cache too.
+        metadata.getTable(new ConnectContext(), "db1", "table1");
+        Assertions.assertEquals(2, snapshotLoads.get());
     }
 }

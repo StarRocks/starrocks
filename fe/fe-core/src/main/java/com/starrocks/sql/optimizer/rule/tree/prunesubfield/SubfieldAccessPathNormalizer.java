@@ -22,6 +22,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CollectionElementOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
@@ -45,8 +46,11 @@ import java.util.stream.Collectors;
  * normalize expression to ColumnAccessPath
  */
 public class SubfieldAccessPathNormalizer {
-    // simple json patten, same as BE's JsonPathPiece, match: abc[1][2], group: (abc)([1][2])
-    private static final Pattern JSON_ARRAY_PATTEN = Pattern.compile("^([\\w#.]+)((?:\\[[\\d:*]+])*)");
+    // simple json patten, match: abc[1][2], group: (abc)([1][2]). BE's JsonPathPiece takes any key character but
+    // quotes and brackets; '-' is common in key names (counter names such as pmEbsnMacDrbThpUlDistr_Qos6-129) and
+    // is accepted here too, as JsonPathRewriteRule does: a key that fails the pattern turns its path into the whole
+    // column, which drops the pruning of every other path read from that column.
+    private static final Pattern JSON_ARRAY_PATTEN = Pattern.compile("^([\\w#.-]+)((?:\\[[\\d:*]+])*)");
 
     private final Deque<AccessPath> allAccessPaths = Lists.newLinkedList();
 
@@ -117,6 +121,13 @@ public class SubfieldAccessPathNormalizer {
                     parentPath = childPath;
                 }
             }
+            if (parentPath.hasChildPath() && parentPath.getValueType() != InvalidType.INVALID) {
+                // This path is read whole, and longer paths below it were read too: the node now serves those reads
+                // as well, so it is read as the column's own type, not as the scalar type its own read asked for.
+                // Otherwise get_json_int(j, '$.q') with get_json_int(j, '$.q.6') reads q as BIGINT, and q.6 comes
+                // out NULL. A variant column keeps its type, as deriveCompatibleValueType() does.
+                parentPath.setValueType(root.getType().isVariantType() ? root.getType() : JsonType.JSON);
+            }
             parentPath.clearChildPath();
         }
         rootPath.clearUnusedValueType();
@@ -182,6 +193,19 @@ public class SubfieldAccessPathNormalizer {
         public Optional<AccessPath> visitSubfield(SubfieldOperator subfieldOperator,
                                                   List<Optional<AccessPath>> childAccessPaths) {
             return childAccessPaths.get(0).map(parent -> parent.appendFieldNames(subfieldOperator.getFieldNames()));
+        }
+
+        // `variant_col IS [NOT] NULL` only needs the outer null mask of the column. Like array_length, it
+        // reads the structure and not the data, so it reuses the OFFSET path type: /v/OFFSET. Any other use
+        // of the column adds the bare column path, which clears this child and falls back to a full read.
+        @Override
+        public Optional<AccessPath> visitIsNullPredicate(IsNullPredicateOperator predicate,
+                                                         List<Optional<AccessPath>> childrenAccessPaths) {
+            if (!SubfieldExpressionCollector.isVariantColumnNullCheck(predicate)) {
+                return Optional.empty();
+            }
+            return childrenAccessPaths.get(0)
+                    .map(p -> p.appendPath(ColumnAccessPath.PATH_PLACEHOLDER, TAccessPathType.OFFSET));
         }
 
         @Override

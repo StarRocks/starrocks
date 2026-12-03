@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.operator.scalar;
 
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.common.ErrorType;
@@ -416,7 +417,9 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
 
     @Override
     public int hashCodeSelf() {
-        return Objects.hash(value, type.getPrimitiveType(), isNull);
+        // equalsSelf matches CHAR and VARCHAR through matchesType(), so both hash as VARCHAR
+        PrimitiveType hashType = type.isStringType() ? PrimitiveType.VARCHAR : type.getPrimitiveType();
+        return Objects.hash(value, hashType, isNull);
     }
 
     @Override
@@ -474,9 +477,9 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         } else if (t == PrimitiveType.LARGEINT) {
             return getLargeInt().compareTo(o.getLargeInt());
         } else if (t == PrimitiveType.FLOAT || t == PrimitiveType.TIME) {
-            return Double.compare(getDouble(), o.getDouble());
+            return compareDouble(getDouble(), o.getDouble());
         } else if (t == PrimitiveType.DOUBLE) {
-            return Double.compare(getDouble(), o.getDouble());
+            return compareDouble(getDouble(), o.getDouble());
         } else if (t == PrimitiveType.DATE || t == PrimitiveType.DATETIME) {
             return getDatetime().compareTo(o.getDatetime());
         } else if (t.isDecimalOfAnyVersion()) {
@@ -486,6 +489,20 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         }
 
         return -1;
+    }
+
+    // Compare two IEEE-754 values the way the BE does at runtime. Double.compare orders -0.0
+    // strictly below +0.0 and reports the two unequal, which makes the FE fold "-0.0 = 0.0" to
+    // false and "-0.0 < 0" to true -- the opposite of how the same value read from a column is
+    // evaluated (issue #80066). Treat any IEEE-equal pair (including -0.0 vs +0.0) as equal, and
+    // defer to Double.compare for everything else so NaN keeps a consistent total order. Like
+    // BigDecimal, this ordering is intentionally inconsistent with equals() for the -0.0/+0.0 pair.
+    private static int compareDouble(double left, double right) {
+        if (left == right) {
+            // true for -0.0 == +0.0 (and every other IEEE-equal pair); false when either is NaN.
+            return 0;
+        }
+        return Double.compare(left, right);
     }
 
     @Override
@@ -596,6 +613,15 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
                     res = ConstantOperator.createDatetime(dateTime, desc);
                 } else {
                     String dateStr = StringUtils.strip(childString, "\r\n\t ");
+                    if (type.isNumericType() && !isNumericDateLiteral(dateStr)) {
+                        // The BE casts numbers with its numeric date rules, not the string parser
+                        // (e.g. 11111 -> 2001-11-11); fold only YYYYMMDD and YYYYMMDDHHMMSS, where both agree.
+                        return Optional.empty();
+                    }
+                    if (type.isStringType() && DateUtils.isDateWithBadTimeSeparatorLikeBE(childString)) {
+                        // The BE casts it to NULL; the zone-aware parsers below would accept e.g. a lowercase 't'.
+                        return Optional.empty();
+                    }
                     LocalDateTime dateTime = DateUtils.parseStrictDateTime(dateStr);
                     if (DateType.DATE.equals(desc)) {
                         dateTime = dateTime.truncatedTo(ChronoUnit.DAYS);
@@ -630,6 +656,10 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         }
 
         return Optional.ofNullable(res);
+    }
+
+    private static boolean isNumericDateLiteral(String str) {
+        return (str.length() == 8 || str.length() == 14) && str.chars().allMatch(c -> c >= '0' && c <= '9');
     }
 
     /**
@@ -676,6 +706,13 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         if (isNull()) {
             return Optional.of(ConstantOperator.createNull(desc));
         }
+        // The BE casts these strings to NULL. Fold only explicit casts: an implicit cast may be the
+        // sink adaptation of an INSERT, where the BE must see the failed cast to apply strict mode.
+        // Keep the cast when the SQL mode turns a failed date cast into an error.
+        if ((desc.isDate() || desc.isDatetime()) && type.isStringType() && !failedDateCastMustError()
+                && DateUtils.isDateWithBadTimeSeparatorLikeBE(getVarchar())) {
+            return Optional.of(ConstantOperator.createNull(desc));
+        }
         Optional<ConstantOperator> result = castTo(desc);
         if (!desc.isChar() || ((ScalarType) desc).getLength() < 0) {
             return result;
@@ -683,6 +720,12 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         int maxChars = ((ScalarType) desc).getLength();
         return result.map(value -> value.isNull() ? value :
                 ConstantOperator.createChar(truncateToCodePoints(value.getVarchar(), maxChars), desc));
+    }
+
+    private static boolean failedDateCastMustError() {
+        ConnectContext ctx = ConnectContext.get();
+        return ctx != null && (ctx.getSessionVariable().getSqlMode()
+                & (SqlModeHelper.MODE_ALLOW_THROW_EXCEPTION | SqlModeHelper.MODE_FORBID_INVALID_DATE)) != 0;
     }
 
     // Truncate to the first maxChars Unicode code points (MySQL CHAR(N) semantics). ASCII fast paths first.

@@ -135,9 +135,19 @@ private:
 
 class StructColumnReader final : public ColumnReader {
 public:
+    // default_columns: one-row columns with the initial-default of subfields the file lacks (absent = NULL).
+    // level_source_reader: when no used subfield is in the file, a reader of an unused stored subfield of type
+    // level_source_type (which the reader points to), read only for the struct's levels.
     explicit StructColumnReader(const ParquetField* parquet_field,
-                                std::map<std::string, std::unique_ptr<ColumnReader>>&& child_readers)
-            : ColumnReader(parquet_field), _child_readers(std::move(child_readers)) {}
+                                std::map<std::string, std::unique_ptr<ColumnReader>>&& child_readers,
+                                std::map<std::string, ColumnPtr>&& default_columns = {},
+                                ColumnReaderPtr level_source_reader = nullptr,
+                                std::unique_ptr<TypeDescriptor> level_source_type = nullptr)
+            : ColumnReader(parquet_field),
+              _child_readers(std::move(child_readers)),
+              _default_columns(std::move(default_columns)),
+              _level_source_type(std::move(level_source_type)),
+              _level_source_reader(std::move(level_source_reader)) {}
     ~StructColumnReader() override = default;
 
     Status prepare() override {
@@ -149,6 +159,9 @@ public:
             if (child.second != nullptr) {
                 RETURN_IF_ERROR(child.second->prepare());
             }
+        }
+        if (_level_source_reader != nullptr) {
+            RETURN_IF_ERROR(_level_source_reader->prepare());
         }
 
         // Pick the level source once. Any present child carries the struct's def levels; prefer the one with the
@@ -168,6 +181,9 @@ public:
                 _def_rep_level_child_reader = &(pair.second);
                 source_rep_level = rep_level;
             }
+        }
+        if (_def_rep_level_child_reader == nullptr && _level_source_reader != nullptr) {
+            _def_rep_level_child_reader = &_level_source_reader;
         }
         if (_def_rep_level_child_reader != nullptr) {
             return Status::OK();
@@ -201,6 +217,9 @@ public:
                 pair.second->set_need_parse_levels(need_parse_levels);
             }
         }
+        if (_level_source_reader != nullptr) {
+            _level_source_reader->set_need_parse_levels(need_parse_levels);
+        }
     }
 
     bool try_to_use_dict_filter(ExprContext* ctx, bool is_decode_needed, const SlotId slotId,
@@ -227,6 +246,9 @@ public:
                 pair.second->collect_column_io_range(ranges, end_offset, types, active);
             }
         }
+        if (_level_source_reader != nullptr) {
+            _level_source_reader->collect_column_io_range(ranges, end_offset, types, active);
+        }
     }
 
     void select_offset_index(const SparseRange<uint64_t>& range, const uint64_t rg_first_row) override {
@@ -234,6 +256,9 @@ public:
             if (pair.second != nullptr) {
                 pair.second->select_offset_index(range, rg_first_row);
             }
+        }
+        if (_level_source_reader != nullptr) {
+            _level_source_reader->select_offset_index(range, rg_first_row);
         }
     }
 
@@ -265,6 +290,10 @@ private:
 
     // _children_readers order is the same as TypeDescriptor children order.
     std::map<std::string, ColumnReaderPtr> _child_readers;
+    std::map<std::string, ColumnPtr> _default_columns;
+    // _level_source_reader keeps a pointer to _level_source_type, so the type is declared first.
+    std::unique_ptr<TypeDescriptor> _level_source_type;
+    ColumnReaderPtr _level_source_reader;
     // Child ColumnReader whose levels give this struct's def & rep levels, picked in prepare().
     const std::unique_ptr<ColumnReader>* _def_rep_level_child_reader = nullptr;
 };
@@ -285,6 +314,34 @@ private:
 //   so pointers remain valid after moves. However, the _shredded_fields vector must NOT
 //   be resized after any reader is constructed. Fill the vector fully before calling
 //   any reader construction that captures these addresses.
+// Tells which rows hold an object `typed_value` group, even when every field below it is NULL (an empty object).
+// A group has no column of its own, so its presence is read from the definition levels of one scalar leaf below it:
+// a level at or above the group's own level means the group is present.
+struct ObjectPresenceSource {
+    // Reads the leaf, only for its levels.
+    ColumnReaderPtr reader;
+    // Heap-owned: the reader keeps a pointer to it.
+    std::unique_ptr<TypeDescriptor> read_type;
+    int16_t group_def_level = 0;
+    // batch-local, one flag per row, reset each read_range call. Empty when presence was not read.
+    std::vector<uint8_t> present;
+
+    bool is_present(size_t row) const { return row < present.size() && present[row] != 0; }
+};
+
+// A typed_value that is read as the raw file value, because the variant type it becomes depends on the Parquet logical
+// type and the usual column types lose it: a timestamp is shifted to a time zone and cut to microseconds, a UUID is a
+// plain binary. The node is bound as a VARIANT and encoded as the matching variant primitive.
+enum class ShreddedRawEncoding : uint8_t {
+    NONE = 0,
+    TIMESTAMP_TZ_MICROS,
+    TIMESTAMP_NTZ_MICROS,
+    TIMESTAMP_TZ_NANOS,
+    TIMESTAMP_NTZ_NANOS,
+    TIME_NTZ_MICROS,
+    UUID,
+};
+
 struct ShreddedFieldNode {
     enum class Kind : uint8_t { NONE = 0, SCALAR = 1, ARRAY = 2 };
 
@@ -301,6 +358,12 @@ struct ShreddedFieldNode {
     // In this mode, we read element.value as an additional per-element fallback source.
     bool scalar_array_layout = false;
     std::unique_ptr<ColumnReader> array_element_value_reader;
+    // Set for object nodes (typed_value is a group) outside arrays, when a leaf below it can give the levels.
+    std::unique_ptr<ObjectPresenceSource> presence;
+    // Non-empty when the typed_value type is not allowed in shredded variants. It fails the read of this node, not the
+    // creation of the reader: nodes exist for every field of the schema, whether the query uses it or not.
+    std::string unsupported_reason;
+    ShreddedRawEncoding raw_encoding = ShreddedRawEncoding::NONE;
 
     // batch-local columns filled during read_range, reset each call.
     ColumnPtr value_column;
@@ -357,6 +420,15 @@ private:
         ColumnReaderPtr root_typed_value_reader;
         std::unique_ptr<TypeDescriptor> root_typed_value_type;
         ColumnPtr root_typed_value_column;
+        // Presence of the root typed_value group when it is an object; set by the factory.
+        std::unique_ptr<ObjectPresenceSource> root_presence;
+        // Like ShreddedFieldNode::unsupported_reason, for a scalar root typed_value.
+        std::string root_unsupported_reason;
+        // Like ShreddedFieldNode::raw_encoding, for a scalar root typed_value.
+        ShreddedRawEncoding root_raw_encoding = ShreddedRawEncoding::NONE;
+        // The root typed_value when it is an array: read and rebuilt like an array field, whose elements are
+        // {value, typed_value} groups. Set by the factory instead of root_typed_value_reader.
+        std::unique_ptr<ShreddedFieldNode> root_array_node;
     };
 
 public:
@@ -395,12 +467,23 @@ public:
                          std::move(root_typed_value_type)),
               _shredded_fields(std::move(shredded_fields)),
               _requested_shredded_paths(std::move(parsed_shredded_paths)) {
-        // Both readers must be non-null for VariantColumnReader to function correctly
+        // The value reader is null when the file has no top-level `value` column: the row is then rebuilt from
+        // typed_value alone.
         DCHECK(_top_level.metadata_reader != nullptr) << "VariantColumnReader: metadata reader cannot be null";
-        DCHECK(_top_level.value_reader != nullptr) << "VariantColumnReader: value reader cannot be null";
     }
 
     ~VariantColumnReader() override = default;
+
+    void set_root_presence(std::unique_ptr<ObjectPresenceSource> presence) {
+        _top_level.root_presence = std::move(presence);
+    }
+    void set_root_unsupported_reason(std::string reason) { _top_level.root_unsupported_reason = std::move(reason); }
+    void set_root_raw_encoding(ShreddedRawEncoding encoding) { _top_level.root_raw_encoding = encoding; }
+    void set_root_array_node(std::unique_ptr<ShreddedFieldNode> node) { _top_level.root_array_node = std::move(node); }
+    // Only the outer null mask is used (`v IS [NOT] NULL`): read_range fills it from the metadata column and
+    // appends placeholder rows to the data column, and no other column of the variant group is read.
+    void set_null_only(bool null_only) { _null_only = null_only; }
+    bool null_only() const { return _null_only; }
 
     Status prepare() override;
 
@@ -453,6 +536,9 @@ private:
     StatusOr<bool> _read_range_skip_base_payload(const Range<uint64_t>& range, const Filter* filter,
                                                  VariantColumn* variant_column, NullableColumn* nullable_column);
 
+    Status _read_range_null_only(const Range<uint64_t>& range, const Filter* filter, VariantColumn* variant_column,
+                                 NullableColumn* nullable_column);
+
     VariantTopLevelReaders _top_level;
     std::vector<ShreddedFieldNode> _shredded_fields;
     std::vector<VariantPath> _requested_shredded_paths;
@@ -460,6 +546,7 @@ private:
     // In that case metadata/value base payload columns are never needed and can be skipped
     // entirely (IO range, offset-index selection, and data read).
     bool _skip_base_payload = false;
+    bool _null_only = false;
 };
 
 // A thin, read-only wrapper ColumnReader that exposes zone-map filtering for a specific

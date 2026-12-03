@@ -1,0 +1,240 @@
+-- name: test_iceberg_runtime_filter_scan_range_pruning
+create external catalog iceberg_rf_prune_${uuid0} PROPERTIES ("type"="iceberg",
+    "iceberg.catalog.type"="hive",
+    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "aws.s3.endpoint" = "${oss_endpoint}"
+);
+-- result:
+-- !result
+create database iceberg_rf_prune_${uuid0}.db_${uuid0} properties (
+    "location" = "oss://${oss_bucket}/test_iceberg_runtime_filter_scan_range_pruning/${uuid0}/db_${uuid0}"
+);
+-- result:
+-- !result
+set catalog iceberg_rf_prune_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+create table f_${uuid0} (k int, d date, ts datetime, v int);
+-- result:
+-- !result
+insert into f_${uuid0} values (1, '2024-01-01', '2024-01-01 01:00:00', 10), (2, '2024-01-01', '2024-01-01 12:00:00', 20);
+-- result:
+-- !result
+insert into f_${uuid0} values (3, '2024-01-02', '2024-01-02 03:00:00', 30), (4, '2024-01-02', '2024-01-02 14:00:00', 40);
+-- result:
+-- !result
+insert into f_${uuid0} values (5, '2024-01-03', '2024-01-03 05:00:00', 50), (6, '2024-01-03', '2024-01-03 16:00:00', 60);
+-- result:
+-- !result
+insert into f_${uuid0} values (7, '2024-01-04', '2024-01-04 07:00:00', 70), (8, '2024-01-04', '2024-01-04 18:00:00', 80);
+-- result:
+-- !result
+insert into f_${uuid0} values (9, '2024-01-05', '2024-01-05 09:00:00', 90), (10, '2024-01-05', '2024-01-05 10:00:00', 100);
+-- result:
+-- !result
+insert into f_${uuid0} values (11, '2024-01-06', '2024-01-06 01:00:00', 110), (12, '2024-01-06', '2024-01-06 12:00:00', 120);
+-- result:
+-- !result
+insert into f_${uuid0} values (13, '2024-01-07', '2024-01-07 03:00:00', 130), (14, '2024-01-07', '2024-01-07 14:00:00', 140);
+-- result:
+-- !result
+insert into f_${uuid0} values (15, '2024-01-08', '2024-01-08 05:00:00', 150), (16, '2024-01-08', '2024-01-08 16:00:00', 160);
+-- result:
+-- !result
+insert into f_${uuid0} values (17, '2024-01-09', '2024-01-09 07:00:00', 170), (18, '2024-01-09', '2024-01-09 18:00:00', 180);
+-- result:
+-- !result
+insert into f_${uuid0} values (19, '2024-01-10', '2024-01-10 09:00:00', 190), (20, '2024-01-10', '2024-01-10 10:00:00', 200);
+-- result:
+-- !result
+insert into f_${uuid0} values (21, '2024-01-11', '2024-01-11 01:00:00', 210), (22, '2024-01-11', '2024-01-11 12:00:00', 220);
+-- result:
+-- !result
+insert into f_${uuid0} values (23, '2024-01-12', '2024-01-12 03:00:00', 230), (24, '2024-01-12', '2024-01-12 14:00:00', 240);
+-- result:
+-- !result
+insert into f_${uuid0} values (null, null, null, 1000), (25, '2024-02-01', '2024-02-01 00:00:00', 250);
+-- result:
+-- !result
+create table b_${uuid0} (k int, d date, ts datetime);
+-- result:
+-- !result
+insert into b_${uuid0} values (5, '2024-01-03', '2024-01-03 05:00:00'), (6, '2024-01-03', '2024-01-03 16:00:00'), (null, null, null);
+-- result:
+-- !result
+create table s_${uuid0} (name string, v int);
+-- result:
+-- !result
+insert into s_${uuid0} values ('apple', 1), ('avocado', 2);
+-- result:
+-- !result
+insert into s_${uuid0} values ('banana', 3), ('blueberry', 4);
+-- result:
+-- !result
+insert into s_${uuid0} values ('cherry', 5), ('coconut', 6);
+-- result:
+-- !result
+insert into s_${uuid0} values ('date', 7), ('durian', 8);
+-- result:
+-- !result
+insert into s_${uuid0} values ('elderberry', 9), ('fig', 10);
+-- result:
+-- !result
+insert into s_${uuid0} values ('grape', 11), ('guava', 12);
+-- result:
+-- !result
+insert into s_${uuid0} values (null, 100), ('kiwi', 13);
+-- result:
+-- !result
+insert into s_${uuid0} values ('lemon', 14), ('lime', 15);
+-- result:
+-- !result
+create table p_${uuid0} (v int, tenant string) partition by (tenant);
+-- result:
+-- !result
+insert into p_${uuid0} values (1, 't_a'), (2, 't_a');
+-- result:
+-- !result
+insert into p_${uuid0} values (3, 't_b'), (4, 't_b');
+-- result:
+-- !result
+insert into p_${uuid0} values (5, 't_c'), (6, 't_c');
+-- result:
+-- !result
+insert into p_${uuid0} values (7, 't_d'), (8, 't_d');
+-- result:
+-- !result
+insert into p_${uuid0} values (9, 't_e'), (10, 't_e');
+-- result:
+-- !result
+insert into p_${uuid0} values (11, 't_f'), (12, 't_f');
+-- result:
+-- !result
+insert into p_${uuid0} values (100, null), (13, 't_g');
+-- result:
+-- !result
+create table bs_${uuid0} (name string);
+-- result:
+-- !result
+insert into bs_${uuid0} values ('cherry'), ('t_c'), (null);
+-- result:
+-- !result
+set connector_incremental_scan_ranges_size = 1;
+-- result:
+-- !result
+set enable_runtime_filter_scan_range_pruning = true;
+-- result:
+-- !result
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.k = b.k;
+-- result:
+2	110
+-- !result
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.k <=> b.k;
+-- result:
+3	1110
+-- !result
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] (select * from b_${uuid0} where k > 1000) e on f.k = e.k;
+-- result:
+0	None
+-- !result
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] (select * from b_${uuid0} where k is null) e on f.k <=> e.k;
+-- result:
+1	1000
+-- !result
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.d = b.d;
+-- result:
+4	220
+-- !result
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.ts = b.ts;
+-- result:
+2	110
+-- !result
+select count(*), sum(v) from f_${uuid0} where k = (select max(k) from b_${uuid0});
+-- result:
+1	60
+-- !result
+select count(*), sum(v) from f_${uuid0} where k in (select k from b_${uuid0});
+-- result:
+2	110
+-- !result
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] (select 1 as lo union all select 25) e on f.k = e.lo;
+-- result:
+2	260
+-- !result
+select count(*), sum(f.v) from f_${uuid0} f join [shuffle] b_${uuid0} b on f.k = b.k;
+-- result:
+2	110
+-- !result
+select count(*), sum(s.v) from s_${uuid0} s join [broadcast] bs_${uuid0} b on s.name = b.name;
+-- result:
+1	5
+-- !result
+select count(*), sum(s.v) from s_${uuid0} s join [broadcast] (select name from bs_${uuid0} where concat(name, '') = 'cherry') b on s.name = b.name;
+-- result:
+1	5
+-- !result
+select count(*), sum(s.v) from s_${uuid0} s join [broadcast] bs_${uuid0} b on s.name <=> b.name;
+-- result:
+2	105
+-- !result
+select count(*), sum(p.v) from p_${uuid0} p join [broadcast] bs_${uuid0} b on p.tenant = b.name;
+-- result:
+2	11
+-- !result
+select count(*), sum(p.v) from p_${uuid0} p join [broadcast] bs_${uuid0} b on p.tenant <=> b.name;
+-- result:
+3	111
+-- !result
+select count(*), sum(v) from p_${uuid0} where tenant = (select max(tenant) from p_${uuid0} where v < 13);
+-- result:
+2	23
+-- !result
+set enable_runtime_filter_scan_range_pruning = false;
+-- result:
+-- !result
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.k = b.k;
+-- result:
+2	110
+-- !result
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.k <=> b.k;
+-- result:
+3	1110
+-- !result
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.ts = b.ts;
+-- result:
+2	110
+-- !result
+select count(*), sum(s.v) from s_${uuid0} s join [broadcast] bs_${uuid0} b on s.name <=> b.name;
+-- result:
+2	105
+-- !result
+select count(*), sum(p.v) from p_${uuid0} p join [broadcast] bs_${uuid0} b on p.tenant <=> b.name;
+-- result:
+3	111
+-- !result
+drop table f_${uuid0} force;
+-- result:
+-- !result
+drop table s_${uuid0} force;
+-- result:
+-- !result
+drop table p_${uuid0} force;
+-- result:
+-- !result
+drop table bs_${uuid0} force;
+-- result:
+-- !result
+drop table b_${uuid0} force;
+-- result:
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result
+drop catalog iceberg_rf_prune_${uuid0};
+-- result:
+-- !result

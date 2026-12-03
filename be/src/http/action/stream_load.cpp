@@ -299,10 +299,10 @@ int StreamLoadAction::on_header(HttpRequest* req) {
 }
 
 Status StreamLoadAction::_on_header(HttpRequest* http_req, StreamLoadContext* ctx) {
-    // auth information
-    if (!parse_basic_auth(*http_req, &ctx->auth)) {
-        LOG(WARNING) << "parse basic authorization failed." << ctx->brief();
-        return Status::InternalError("no valid Basic authorization");
+    // auth information (Basic or Bearer)
+    if (!parse_auth(*http_req, &ctx->auth)) {
+        LOG(WARNING) << "parse authorization failed." << ctx->brief();
+        return Status::InternalError("no valid authorization");
     }
 
     if (!http_req->header(HTTP_ENABLE_MERGE_COMMIT).empty()) {
@@ -372,7 +372,9 @@ Status StreamLoadAction::_on_header(HttpRequest* http_req, StreamLoadContext* ct
     }
 
     if (ctx->enable_batch_write) {
-        return Status::OK();
+        // Refused here already, before the body is received.
+        RETURN_IF_ERROR(check_merge_commit_format(http_req->header(HTTP_FORMAT_KEY)));
+        return check_merge_commit_skip_header(http_req->header(HTTP_FORMAT_KEY), http_req->header(HTTP_SKIP_HEADER));
     }
 
     // Check if the process is going to quit before beginning the transaction, to avoid

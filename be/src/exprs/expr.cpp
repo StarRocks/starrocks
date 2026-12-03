@@ -43,6 +43,7 @@
 
 #include "base/failpoint/fail_point.h"
 #include "exprs/expr_context.h"
+#include "runtime/current_thread.h"
 
 #pragma clang diagnostic push
 #pragma ide diagnostic ignored "EndlessLoop"
@@ -127,11 +128,17 @@ Expr::Expr(TypeDescriptor type, bool is_slotref)
         case TYPE_DECIMAL256:
             _node_type = TExprNodeType::DECIMAL_LITERAL;
             break;
+        // Complex types have no literal node type to map to, so _node_type keeps its default.
+        // TYPE_VARIANT belongs here with the rest of them: leaving it out made every expression
+        // built from a VARIANT TypeDescriptor hit the DCHECK below, which is LOG(FATAL) in a
+        // DEBUG/ASAN build - so it aborted the whole test binary rather than failing one case,
+        // while being invisible in release where DCHECK compiles out.
         case TYPE_UNKNOWN:
         case TYPE_STRUCT:
         case TYPE_MAP:
         case TYPE_JSON:
         case TYPE_VARIANT:
+        case TYPE_FILE:
         case TYPE_GEOGRAPHY:
         case TYPE_GEOMETRY:
             break;
@@ -355,8 +362,17 @@ StatusOr<ColumnPtr> Expr::evaluate_const(ExprContext* context) {
     }
 
     // prevent _constant_column from being assigned by multiple threads in pipeline engine.
-    std::call_once(_constant_column_evaluate_once,
-                   [this, context] { this->_constant_column = context->evaluate(this, nullptr); });
+    std::call_once(_constant_column_evaluate_once, [this, context] {
+        // Constants are folded from prepare / open paths (scan conjuncts, function prepare) that run outside every
+        // TRY_CATCH_ALLOC_SCOPE, where the memory hook does not check the query / process limit.
+        Status st = [&]() -> Status {
+            TRY_CATCH_BAD_ALLOC(this->_constant_column = context->evaluate(this, nullptr));
+            return Status::OK();
+        }();
+        if (!st.ok()) {
+            this->_constant_column = std::move(st);
+        }
+    });
     return _constant_column;
 }
 

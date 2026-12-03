@@ -30,6 +30,7 @@
 #include "column/schema.h"
 #include "common/config_rowset_fwd.h"
 #include "common/thread/threadpool.h"
+#include "fs/bundle_file.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
 #include "fs/fs_util.h"
@@ -42,6 +43,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/lake/delta_writer.h"
 #include "storage/lake/fixed_location_provider.h"
+#include "storage/lake/general_tablet_writer.h"
 #include "storage/lake/index_delta_group.h"
 #include "storage/lake/index_delta_group_loader.h"
 #include "storage/lake/index_file_writer.h"
@@ -56,6 +58,7 @@
 #include "storage/rowset/bloom_filter_index_writer.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment.h"
+#include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
 #include "storage/types.h"
 #include "storage_primitive/column_predicate.h"
@@ -75,7 +78,8 @@ public:
         _mem_tracker = std::make_unique<MemTracker>(1024 * 1024);
         _location_provider = std::make_unique<FixedLocationProvider>(kTestGroupPath);
         _primary_key_manager = std::make_unique<PrimaryKeyManager>(_location_provider, _mem_tracker.get());
-        _tablet_manager = std::make_unique<TabletManager>(_location_provider, _primary_key_manager.get(), 1024 * 1024);
+        _tablet_manager = std::make_unique<TabletManager>(_location_provider, _primary_key_manager.get(), 1024 * 1024,
+                                                          1024 * 1024);
     }
 
 protected:
@@ -195,6 +199,55 @@ protected:
         delta_writer->close();
         CHECK_OK(TEST_publish_single_version(_tablet_manager.get(), base_tablet_id, version + 1, txn_id).status());
         return version + 1;
+    }
+
+    std::shared_ptr<TabletMetadata> create_pk_tablet_metadata() {
+        auto metadata = create_base_tablet_metadata();
+        auto* schema = metadata->mutable_schema();
+        schema->set_keys_type(PRIMARY_KEYS);
+        schema->mutable_column()->DeleteSubrange(2, schema->column_size() - 2);
+        schema->mutable_column(1)->set_aggregation("REPLACE");
+        return metadata;
+    }
+
+    // DELETE-only writes leave an empty segment whose physical schema contains
+    // only the PK. Write that shape through a real tablet/segment writer, while
+    // retaining the full logical schema in tablet metadata.
+    SegmentPtr append_pk_rowset(TabletMetadata* metadata, bool key_only, int nrows, bool bundled) {
+        auto full_schema = TabletSchema::create(metadata->schema());
+        std::vector<ColumnUID> column_uids{_c0_uid};
+        if (!key_only) column_uids.push_back(_c1_uid);
+        auto write_schema = TabletSchema::create_with_uid(full_schema, column_uids);
+        Columns columns;
+        for (size_t c = 0; c < write_schema->num_columns(); ++c) {
+            auto column = Int32Column::create();
+            for (int i = 0; i < nrows; ++i) column->append_datum(Datum(i + 1));
+            columns.push_back(std::move(column));
+        }
+        Chunk chunk(std::move(columns), std::make_shared<Schema>(ChunkHelper::convert_schema(write_schema)));
+        BundleWritableFileContext bundle_context;
+        if (bundled) bundle_context.increase_active_writers();
+        HorizontalGeneralTabletWriter writer(_tablet_manager.get(), metadata->id(), write_schema, next_id(),
+                                             /*is_compaction=*/false, /*flush_pool=*/nullptr,
+                                             bundled ? &bundle_context : nullptr);
+        CHECK_OK(writer.open());
+        CHECK_OK(writer.write(chunk, /*segment=*/nullptr, /*eos=*/true));
+        CHECK_OK(writer.finish());
+        if (bundled) CHECK_OK(bundle_context.decrease_active_writers());
+        CHECK_EQ(1, writer.segments().size());
+
+        auto* rowset = metadata->add_rowsets();
+        rowset->set_id(metadata->rowsets_size());
+        rowset->set_num_rows(writer.num_rows());
+        const auto& segment_info = writer.segments().front();
+        CHECK_EQ(bundled, segment_info.bundle_file_offset.has_value());
+        segment_info.to_proto(/*segment_idx=*/0, rowset->add_segment_metas());
+        FileInfo file_info = segment_info;
+        file_info.path = _tablet_manager->segment_location(metadata->id(), segment_info.path);
+        writer.close();
+        ASSIGN_OR_ABORT(auto segment, _tablet_manager->load_segment(file_info, /*segment_id=*/0, LakeIOOptions{},
+                                                                    /*fill_meta_cache=*/false, full_schema));
+        return segment;
     }
 
     // Construct a single-column TabletIndexPB.
@@ -492,8 +545,146 @@ TEST_F(AddIndexSchemaChangeTest, run_empty_tablet_noop) {
     EXPECT_EQ(IndexType::BITMAP, op.new_indexes(0).index_type());
 }
 
-// GIN -> NotSupported. Triggers cleanup_written_idx_files via the run()
-// failure path.
+TEST_F(AddIndexSchemaChangeTest, run_empty_pk_segment_skips_indexes_without_default) {
+    for (bool bundled : {false, true}) {
+        for (bool record_num_rows : {false, true}) {
+            auto metadata = create_pk_tablet_metadata();
+            auto segment = append_pk_rowset(metadata.get(), /*key_only=*/true, /*nrows=*/0, bundled);
+            ASSERT_EQ(0, segment->num_rows());
+            ASSERT_NE(nullptr, segment->column_with_uid(_c0_uid));
+            ASSERT_EQ(nullptr, segment->column_with_uid(_c1_uid));
+            if (!record_num_rows) metadata->mutable_rowsets(0)->mutable_segment_metas(0)->clear_num_rows();
+
+            VersionedTablet vt(_tablet_manager.get(), metadata);
+            ASSERT_FALSE(vt.get_schema()->column(1).is_nullable());
+            ASSERT_FALSE(vt.get_schema()->column(1).has_default_value());
+            for (auto type : {IndexType::BITMAP, IndexType::BLOOM_FILTER}) {
+                SCOPED_TRACE(::testing::Message() << "bundled=" << bundled << " record_num_rows=" << record_num_rows
+                                                  << " index_type=" << type);
+                AddIndexSchemaChange sc(_tablet_manager.get(), next_id(), vt, vt, {make_index(type, _c1_uid)},
+                                        vt.version(), vt.get_schema());
+                TxnLogPB_OpAddIndex op;
+                ASSERT_OK(sc.run(&op));
+                EXPECT_EQ(0, op.segment_entries_size());
+                ASSERT_EQ(1, op.new_indexes_size());
+                EXPECT_EQ(type, op.new_indexes(0).index_type());
+                EXPECT_EQ(0, count_idx_files());
+            }
+        }
+    }
+}
+
+TEST_F(AddIndexSchemaChangeTest, run_mixed_empty_and_nonempty_pk_segments_uses_physical_row_count) {
+    auto metadata = create_pk_tablet_metadata();
+    auto empty = append_pk_rowset(metadata.get(), /*key_only=*/true, /*nrows=*/0, /*bundled=*/false);
+    auto nonempty = append_pk_rowset(metadata.get(), /*key_only=*/false, /*nrows=*/3, /*bundled=*/true);
+    ASSERT_EQ(0, empty->num_rows());
+    ASSERT_EQ(3, nonempty->num_rows());
+    // A split can apportion the rowset count to zero while its segment still
+    // holds rows. Legacy metadata can also omit the per-segment row count.
+    auto* nonempty_rowset = metadata->mutable_rowsets(1);
+    nonempty_rowset->set_num_rows(0);
+    nonempty_rowset->mutable_segment_metas(0)->clear_num_rows();
+    VersionedTablet vt(_tablet_manager.get(), metadata);
+    for (auto type : {IndexType::BITMAP, IndexType::BLOOM_FILTER}) {
+        SCOPED_TRACE(::testing::Message() << "index_type=" << type);
+        const auto idx_before = count_idx_files();
+        AddIndexSchemaChange sc(_tablet_manager.get(), next_id(), vt, vt, {make_index(type, _c1_uid)}, vt.version(),
+                                vt.get_schema());
+        TxnLogPB_OpAddIndex op;
+        ASSERT_OK(sc.run(&op));
+        ASSERT_EQ(1, op.segment_entries_size());
+        EXPECT_EQ(nonempty_rowset->id(), op.segment_entries(0).segment_id());
+        const auto& entry = op.segment_entries(0).entry();
+        ASSERT_EQ(1, entry.keys_size());
+        EXPECT_EQ(_c1_uid, entry.keys(0).col_unique_id());
+        EXPECT_EQ(type, entry.keys(0).index_type());
+        EXPECT_GT(entry.file_size(), 0);
+        EXPECT_EQ(idx_before + 1, count_idx_files());
+    }
+}
+
+TEST_F(AddIndexSchemaChangeTest, run_empty_pk_segment_still_validates_index_definition) {
+    auto metadata = create_pk_tablet_metadata();
+    auto segment = append_pk_rowset(metadata.get(), /*key_only=*/true, /*nrows=*/0, /*bundled=*/false);
+    ASSERT_EQ(0, segment->num_rows());
+    VersionedTablet vt(_tablet_manager.get(), metadata);
+    auto expect_op_untouched = [](const TxnLogPB_OpAddIndex& op) {
+        EXPECT_FALSE(op.has_alter_version());
+        EXPECT_EQ(0, op.segment_entries_size());
+        EXPECT_EQ(0, op.new_indexes_size());
+    };
+
+    for (auto type : {IndexType::GIN, IndexType::VECTOR}) {
+        SCOPED_TRACE(::testing::Message() << "index_type=" << type);
+        AddIndexSchemaChange sc(_tablet_manager.get(), next_id(), vt, vt, {make_index(type, _c1_uid)}, vt.version(),
+                                vt.get_schema());
+        TxnLogPB_OpAddIndex op;
+        auto st = sc.run(&op);
+        EXPECT_TRUE(st.is_not_supported()) << st;
+        expect_op_untouched(op);
+        EXPECT_EQ(0, count_idx_files());
+    }
+
+    {
+        auto valid = make_index(IndexType::BITMAP, _c1_uid);
+        auto unsupported = make_index(IndexType::GIN, _c1_uid);
+        AddIndexSchemaChange sc(_tablet_manager.get(), next_id(), vt, vt, {valid, unsupported}, vt.version(),
+                                vt.get_schema());
+        TxnLogPB_OpAddIndex op;
+        auto st = sc.run(&op);
+        EXPECT_TRUE(st.is_not_supported()) << st;
+        expect_op_untouched(op);
+        EXPECT_EQ(0, count_idx_files());
+    }
+
+    {
+        AddIndexSchemaChange sc(_tablet_manager.get(), next_id(), vt, vt,
+                                {make_index(IndexType::BITMAP, /*col_uid=*/999999)}, vt.version(), vt.get_schema());
+        TxnLogPB_OpAddIndex op;
+        auto st = sc.run(&op);
+        EXPECT_TRUE(st.is_internal_error()) << st;
+        expect_op_untouched(op);
+        EXPECT_EQ(0, count_idx_files());
+    }
+    {
+        TabletIndexPB no_columns;
+        no_columns.set_index_id(next_id());
+        no_columns.set_index_name("ix_no_columns");
+        no_columns.set_index_type(IndexType::BITMAP);
+        AddIndexSchemaChange sc(_tablet_manager.get(), next_id(), vt, vt, {no_columns}, vt.version(), vt.get_schema());
+        TxnLogPB_OpAddIndex op;
+        auto st = sc.run(&op);
+        EXPECT_TRUE(st.is_internal_error()) << st;
+        expect_op_untouched(op);
+        EXPECT_EQ(0, count_idx_files());
+    }
+    {
+        TabletIndexPB no_type;
+        no_type.set_index_id(next_id());
+        no_type.set_index_name("ix_no_type");
+        no_type.add_col_unique_id(_c1_uid);
+        AddIndexSchemaChange sc(_tablet_manager.get(), next_id(), vt, vt, {no_type}, vt.version(), vt.get_schema());
+        TxnLogPB_OpAddIndex op;
+        auto st = sc.run(&op);
+        EXPECT_TRUE(st.is_internal_error()) << st;
+        expect_op_untouched(op);
+        EXPECT_EQ(0, count_idx_files());
+    }
+    {
+        auto multi_column = make_index(IndexType::BITMAP, _c0_uid);
+        multi_column.add_col_unique_id(_c1_uid);
+        AddIndexSchemaChange sc(_tablet_manager.get(), next_id(), vt, vt, {multi_column}, vt.version(),
+                                vt.get_schema());
+        TxnLogPB_OpAddIndex op;
+        auto st = sc.run(&op);
+        EXPECT_TRUE(st.is_not_supported()) << st;
+        expect_op_untouched(op);
+        EXPECT_EQ(0, count_idx_files());
+    }
+}
+
+// GIN -> NotSupported in run() preflight, before any segment task is submitted.
 TEST_F(AddIndexSchemaChangeTest, run_gin_returns_not_supported) {
     auto base_metadata = create_base_tablet_metadata();
     auto base_tablet_id = base_metadata->id();
@@ -512,8 +703,8 @@ TEST_F(AddIndexSchemaChangeTest, run_gin_returns_not_supported) {
     // a non-OK status is the contract.
 }
 
-// Unknown column unique_id -> InternalError ("column with unique_id ... not
-// found in schema"). Cleanup runs.
+// Unknown column unique_id -> InternalError in run() preflight, before the
+// output operation is modified or any segment task is submitted.
 TEST_F(AddIndexSchemaChangeTest, run_unknown_column_unique_id) {
     auto base_metadata = create_base_tablet_metadata();
     auto base_tablet_id = base_metadata->id();
@@ -989,6 +1180,80 @@ TEST_F(AddIndexSchemaChangeTest, idg_backed_bloom_filter_smoke) {
     SparseRange<> empty_ranges;
     auto* reader = const_cast<ColumnReader*>(reader_const);
     ASSERT_OK(reader->ngram_bloom_filter(empty_predicates, &empty_ranges, ix_opts));
+}
+
+// A .idx file that tablet metadata still references can be gone: a vacuum racing
+// a query on an old version, or a downgrade and re-upgrade that reclaimed it. An
+// IDG index only accelerates the scan, so both read paths must take the missing
+// file as "no IDG index" for the segment -- no bitmap iterator, no bloom-filter
+// pruning -- instead of failing the query.
+TEST_F(AddIndexSchemaChangeTest, idg_missing_index_file_reads_as_no_index) {
+    auto base_metadata = create_base_tablet_metadata();
+    auto base_tablet_id = base_metadata->id();
+    CHECK_OK(_tablet_manager->put_tablet_metadata(*base_metadata));
+    auto base_schema = TabletSchema::create(base_metadata->schema());
+    const int nrows = 5;
+    int64_t version = write_one_rowset(base_tablet_id, /*version=*/1, base_schema, nrows);
+
+    auto meta = versioned_at(base_tablet_id, version).metadata();
+    ASSERT_TRUE(meta != nullptr && meta->rowsets_size() > 0);
+    ASSERT_GT(meta->rowsets(0).segment_metas_size(), 0);
+    const auto& segment_meta = meta->rowsets(0).segment_metas(0);
+    FileInfo seg_fi{.path = _tablet_manager->segment_location(base_tablet_id, segment_meta.filename())};
+    if (segment_meta.has_size()) {
+        seg_fi.size = segment_meta.size();
+    }
+    if (segment_meta.has_encryption_meta()) {
+        seg_fi.encryption_meta = segment_meta.encryption_meta();
+    }
+    if (segment_meta.has_bundle_file_offset()) {
+        seg_fi.bundle_file_offset = segment_meta.bundle_file_offset();
+    }
+    size_t footer_hint = 16 * 1024;
+    ASSIGN_OR_ABORT(auto segment, _tablet_manager->load_segment(seg_fi, /*segment_id=*/0, &footer_hint,
+                                                                LakeIOOptions{.fill_data_cache = false},
+                                                                /*fill_meta_cache=*/true, base_schema));
+
+    // An IDG entry for both flavors whose .idx file does not exist.
+    IndexDeltaGroupEntry entry;
+    entry.index_file = "missing_" + std::to_string(next_id()) + ".idx";
+    entry.version = version;
+    entry.keys.push_back({_c1_uid, IndexType::BITMAP});
+    entry.keys.push_back({_c2_uid, IndexType::NGRAMBF});
+    auto loader = std::make_shared<StubIdgLoaderForReadPath>(IndexDeltaGroupList{entry});
+
+    OlapReaderStatistics stats;
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(seg_fi.path));
+    ASSIGN_OR_ABORT(auto rfile, fs->new_random_access_file(seg_fi));
+    IndexReadOptions ix_opts;
+    ix_opts.read_file = rfile->stream().get();
+    ix_opts.stats = &stats;
+    ix_opts.use_page_cache = false;
+    ix_opts.idg_loader = loader;
+    ix_opts.tablet_id = base_tablet_id;
+    ix_opts.segment_id = 0;
+    ix_opts.query_version = version;
+    const int64_t missing_before = StorageMetrics::instance()->lake_idg_files_missing_total.value();
+
+    // Bitmap: no iterator, as for a column that has no bitmap index.
+    ix_opts.col_unique_id = _c1_uid;
+    auto* c1_reader = const_cast<ColumnReader*>(segment->column_with_uid(_c1_uid));
+    ASSERT_TRUE(c1_reader != nullptr);
+    BitmapIndexIterator* iter = nullptr;
+    ASSERT_OK(c1_reader->new_bitmap_index_iterator(ix_opts, &iter));
+    ASSERT_TRUE(iter == nullptr);
+
+    // Bloom filter: nothing to prune with, so every row range survives. With no
+    // predicate a bloom filter that was read would have pruned every page.
+    ix_opts.col_unique_id = _c2_uid;
+    auto* c2_reader = const_cast<ColumnReader*>(segment->column_with_uid(_c2_uid));
+    ASSERT_TRUE(c2_reader != nullptr);
+    std::vector<const ColumnPredicate*> no_predicates;
+    SparseRange<> ranges(0, nrows);
+    ASSERT_OK(c2_reader->ngram_bloom_filter(no_predicates, &ranges, ix_opts));
+    ASSERT_EQ(nrows, static_cast<int>(ranges.span_size()));
+
+    ASSERT_EQ(missing_before + 2, StorageMetrics::instance()->lake_idg_files_missing_total.value());
 }
 
 // Regression for the IDG bloom-filter build-vs-read granularity mismatch.
@@ -1730,7 +1995,8 @@ TEST_F(AddIndexSchemaChangeTest, run_does_not_seed_metacache_with_alter_schema) 
         seg_fi.bundle_file_offset = segment_meta.bundle_file_offset();
     }
     const std::string cache_key = seg_fi.cache_key();
-    ASSERT_TRUE(_tablet_manager->metacache()->lookup_segment(cache_key) == nullptr) << "precondition: not cached";
+    ASSERT_TRUE(_tablet_manager->metacache()->lookup_segment(MetacacheKey::TEST_from_string(cache_key)) == nullptr)
+            << "precondition: not cached";
 
     std::vector<TabletIndexPB> indexes{make_index(IndexType::BITMAP, _c1_uid)};
     AddIndexSchemaChange sc(_tablet_manager.get(), next_id(), vt, vt, indexes, version, authoritative);
@@ -1739,7 +2005,7 @@ TEST_F(AddIndexSchemaChangeTest, run_does_not_seed_metacache_with_alter_schema) 
     ASSERT_EQ(1, op.segment_entries_size()) << "c1 is present, so its index must be built";
 
     // The alter's narrower Segment must not have been published to the cache.
-    EXPECT_TRUE(_tablet_manager->metacache()->lookup_segment(cache_key) == nullptr)
+    EXPECT_TRUE(_tablet_manager->metacache()->lookup_segment(MetacacheKey::TEST_from_string(cache_key)) == nullptr)
             << "builder seeded the shared metacache with a Segment opened under a schema lacking c3; "
                "a reader of c3 sharing it would get defaults instead of the segment's real values";
 
@@ -1755,7 +2021,7 @@ TEST_F(AddIndexSchemaChangeTest, run_does_not_seed_metacache_with_alter_schema) 
     AddIndexSchemaChange sc2(_tablet_manager.get(), next_id(), vt, vt, indexes, version, authoritative);
     TxnLogPB_OpAddIndex op2;
     ASSERT_OK(sc2.run(&op2));
-    auto cached = _tablet_manager->metacache()->lookup_segment(cache_key);
+    auto cached = _tablet_manager->metacache()->lookup_segment(MetacacheKey::TEST_from_string(cache_key));
     ASSERT_TRUE(cached != nullptr);
     EXPECT_TRUE(cached->column_with_uid(_c3_uid) != nullptr)
             << "the alter replaced or narrowed the Segment a reader had cached with c3";

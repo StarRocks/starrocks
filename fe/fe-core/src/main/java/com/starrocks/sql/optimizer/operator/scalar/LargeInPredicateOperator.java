@@ -56,6 +56,11 @@ public class LargeInPredicateOperator extends InPredicateOperator {
     }
 
     @Override
+    public InPredicateOperator withArguments(boolean isNotIn, List<ScalarOperator> arguments) {
+        return new LargeInPredicateOperator(rawText, rawConstantList, constantCount, isNotIn, constantType, arguments);
+    }
+
+    @Override
     public String toString() {
         String inClause = isNotIn() ? " NOT IN " : " IN ";
         if (constantCount > 100) {

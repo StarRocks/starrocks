@@ -1,10 +1,13 @@
--- test_tablet_internal_parallel_profile @sequential
+-- name: test_tablet_internal_parallel_profile @sequential @native @slow
 
 -- setup be config to minimize the split size.
 function: update_be_config("tablet_internal_parallel_min_splitted_scan_rows", "1")
 function: update_be_config("tablet_internal_parallel_max_splitted_scan_rows", "1")
 function: update_be_config("tablet_internal_parallel_max_splitted_scan_bytes", "1")
 function: update_be_config("tablet_internal_parallel_min_scan_dop", "1")
+-- The expected ShortKeyFilterRows / SegmentZoneMapFilterRows split depends on segment-level zone map
+-- pruning; pin it so a config leaked by an earlier sequential case cannot flip the counters.
+function: update_be_config("enable_index_segment_level_zonemap_filter", "true")
 
 -- config.
 set enable_async_profile=false;
@@ -251,5 +254,6 @@ CLEANUP {
     function: update_be_config("tablet_internal_parallel_max_splitted_scan_rows", "1048576")
     function: update_be_config("tablet_internal_parallel_max_splitted_scan_bytes", "536870912")
     function: update_be_config("tablet_internal_parallel_min_scan_dop", "4")
+    function: update_be_config("enable_index_segment_level_zonemap_filter", "true")
 } END CLEANUP
 

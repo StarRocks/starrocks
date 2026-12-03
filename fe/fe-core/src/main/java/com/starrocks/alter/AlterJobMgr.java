@@ -34,6 +34,7 @@
 
 package com.starrocks.alter;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.authentication.AuthenticationMgr;
@@ -265,16 +266,25 @@ public class AlterJobMgr {
         } else if (AlterMaterializedViewStatusClause.INACTIVE.equalsIgnoreCase(status)) {
             TaskManager taskManager = GlobalStateMgr.getCurrentState().getTaskManager();
             Task currentTask = taskManager.getTask(TaskBuilder.getMvTaskName(materializedView.getId()));
-            if (currentTask != null) {
+            // Killing the running refresh is best effort: the inactivation must go on (and be journaled) even when
+            // the task run lock is busy, because callers inactivate after journaling the base table change that
+            // caused it. A refresh left running cannot publish versions past an inactivation that cleared the
+            // version map (see MaterializedView#resetVisibleVersionMap), and its task is suspended by the apply.
+            // A replaying FE runs no refresh, so there is nothing to kill.
+            if (currentTask != null && !isReplay) {
                 TaskRunManager taskRunManager = taskManager.getTaskRunManager();
-                if (!taskRunManager.tryTaskRunLock()) {
-                    throw new SemanticException("Failed to acquire task run lock when altering " +
-                            "mv status:" + materializedView.getName());
-                }
-                try {
-                    taskRunManager.killTaskRun(currentTask.getId(), true, "killed by ALTER MATERIALIZED VIEW");
-                } finally {
-                    taskRunManager.taskRunUnlock();
+                if (taskRunManager.tryTaskRunLock()) {
+                    try {
+                        taskRunManager.killTaskRun(currentTask.getId(), true, "killed by ALTER MATERIALIZED VIEW");
+                    } finally {
+                        taskRunManager.taskRunUnlock();
+                    }
+                } else {
+                    LOG.warn("Failed to acquire the task run lock to kill the running refresh of materialized view {}, "
+                            + "inactivating it anyway", materializedView.getName());
+                    // The suspension leaves the runs alone, not to wait for the lock once more: a run left over
+                    // cannot publish versions past an inactivation that cleared the version map.
+                    return new AlterMaterializedViewStatusContext(status, reason, null, currentTask, false);
                 }
             }
             return new AlterMaterializedViewStatusContext(status, reason, null, currentTask);
@@ -304,9 +314,13 @@ public class AlterJobMgr {
             mvQueryStatement = recreateMVQuery(materializedView, context, createMvSql);
         } catch (Exception e) {
             LOG.warn("alter mv {} to active failed", materializedView.getName(), e);
-            throw new SemanticException(String.format("Can not active materialized view [%s]" +
+            // Suppressed, not the cause: DDLStmtExecutor reports the cause's message instead of this one when a
+            // RuntimeException has a cause. applyActivateFailure looks at the suppressed ones too.
+            SemanticException failure = new SemanticException(String.format("Can not active materialized view [%s]" +
                     " because analyze materialized view define sql: \n\n%s" +
-                    "\n\nCause an error: %s", materializedView.getName(), createMvSql, e.getMessage()), e);
+                    "\n\nCause an error: %s", materializedView.getName(), createMvSql, e.getMessage()));
+            failure.addSuppressed(e);
+            throw failure;
         }
 
         Map<TableName, Table> tableNameTableMap =
@@ -333,12 +347,25 @@ public class AlterJobMgr {
      * cannot be activated. Must run under the MV write lock.
      */
     public static void applyActivateFailure(MaterializedView materializedView, Throwable failure) {
+        IncompatibleSchemaException incompatible = findIncompatibleSchema(failure);
+        if (incompatible != null) {
+            materializedView.setInactiveAndReason(incompatible.inactiveReason);
+        }
+    }
+
+    private static IncompatibleSchemaException findIncompatibleSchema(Throwable failure) {
         for (Throwable t = failure; t != null; t = t.getCause()) {
             if (t instanceof IncompatibleSchemaException) {
-                materializedView.setInactiveAndReason(((IncompatibleSchemaException) t).inactiveReason);
-                return;
+                return (IncompatibleSchemaException) t;
+            }
+            for (Throwable suppressed : t.getSuppressed()) {
+                IncompatibleSchemaException found = findIncompatibleSchema(suppressed);
+                if (found != null) {
+                    return found;
+                }
             }
         }
+        return null;
     }
 
     /**
@@ -353,27 +380,62 @@ public class AlterJobMgr {
         }
     }
 
+    /**
+     * The fallible half of an ACTIVE transition: install the freshly resolved base tables and rebuild the
+     * MV's relationship. This re-analyses partition exprs and re-checks every base table, so it can leave
+     * the MV inactive in two different shapes -- by throwing (getBaseTablePartitionColumnMapImpl), or by
+     * reporting a clean negative verdict without throwing at all (checkIsActiveOnLoadBlocking). Callers
+     * must therefore judge the outcome by {@link MaterializedView#isActive()}, never by the absence of an
+     * exception.
+     *
+     * <p>The leader runs this BEFORE journaling. {@link com.starrocks.persist.WALApplier}'s contract is
+     * "apply can not fail", and a journal entry is durable and unrevocable: recording the activation first
+     * would leave the log claiming active while memory says inactive, and a permanently broken MV would
+     * add one such entry per MVActiveChecker round, without bound.
+     */
+    public void rebuildRelationshipForActivate(
+            MaterializedView materializedView, AlterMaterializedViewStatusContext context) {
+        materializedView.setBaseTableInfos(context.baseTableInfos());
+        materializedView.fixRelationship();
+    }
+
+    /**
+     * The pure in-memory half of an ACTIVE transition: resume the MV's refresh scheduler. Safe to run
+     * inside a WAL applier, unlike {@link #rebuildRelationshipForActivate}.
+     */
+    public void resumeTaskForActivate(AlterMaterializedViewStatusContext context, boolean isReplay) {
+        // resume the mv scheduler
+        TaskManager taskManager = GlobalStateMgr.getCurrentState().getTaskManager();
+        taskManager.resumeTask(context.task(), isReplay);
+    }
+
     public void applyAlterMaterializedViewStatus(
             MaterializedView materializedView, AlterMaterializedViewStatusContext context, boolean isReplay) {
         if (AlterMaterializedViewStatusClause.ACTIVE.equalsIgnoreCase(context.status())) {
-            materializedView.setBaseTableInfos(context.baseTableInfos());
-            materializedView.fixRelationship();
-            // resume the mv scheduler
-            TaskManager taskManager = GlobalStateMgr.getCurrentState().getTaskManager();
-            taskManager.resumeTask(context.task(), isReplay);
+            rebuildRelationshipForActivate(materializedView, context);
+            resumeTaskForActivate(context, isReplay);
         } else if (AlterMaterializedViewStatusClause.INACTIVE.equalsIgnoreCase(context.status())) {
             materializedView.setInactiveAndReason(context.reason());
             TaskManager taskManager = GlobalStateMgr.getCurrentState().getTaskManager();
             // suspend the inactive mv's task
             if (context.task() != null) {
                 // suspend the task to avoid scheduling new task runs
-                taskManager.suspendTask(context.task(), isReplay);
+                if (!isReplay && !context.killTaskRuns()) {
+                    taskManager.suspendTaskLeavingRuns(context.task());
+                } else {
+                    taskManager.suspendTask(context.task(), isReplay);
+                }
             }
         }
     }
 
+    // killTaskRuns: INACTIVE only, whether suspending the task also kills its runs.
     public record AlterMaterializedViewStatusContext(
-            String status, String reason, List<BaseTableInfo> baseTableInfos, Task task) {
+            String status, String reason, List<BaseTableInfo> baseTableInfos, Task task, boolean killTaskRuns) {
+        public AlterMaterializedViewStatusContext(String status, String reason, List<BaseTableInfo> baseTableInfos,
+                                                  Task task) {
+            this(status, reason, baseTableInfos, task, true);
+        }
     }
 
     /*
@@ -399,7 +461,7 @@ public class AlterJobMgr {
         if (materializedView.getDefaultDistributionInfo() instanceof RangeDistributionInfo) {
             createStmt.setDistributionDesc(new RangeDistributionDesc());
         }
-        Analyzer.analyze(createStmt, context);
+        MaterializedViewAnalyzer.reanalyzeExistingMv(() -> Analyzer.analyze(createStmt, context));
 
         // validate the schema
         List<Column> newColumns = createStmt.getMvColumnItems().stream()
@@ -506,6 +568,10 @@ public class AlterJobMgr {
         long dbId = log.getDbId();
         long tableId = log.getTableId();
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
+        // An entry journaled for an MV dropped with its database meanwhile has nothing to apply to.
+        if (db == null) {
+            return;
+        }
         MaterializedView mv = (MaterializedView) GlobalStateMgr.getCurrentState().getLocalMetastore()
                     .getTable(db.getId(), tableId);
         if (mv == null) {
@@ -532,15 +598,44 @@ public class AlterJobMgr {
                 GlobalStateMgr.getCurrentState().getTaskManager().resumeTask(task, true);
                 return;
             }
+            // The clear goes first, so that a failure below cannot skip it.
+            if (AlterMaterializedViewStatusClause.INACTIVE.equalsIgnoreCase(log.getStatus())
+                    && clearsOnInactivation(log, reason)) {
+                mv.getRefreshScheme().clearVersionState();
+            }
             AlterMaterializedViewStatusContext context =
                     prepareAlterMaterializedViewStatus(mv, log.getStatus(), reason, true);
+            if (log.isKeepTaskScheduled()) {
+                // Inactivated by a refresh, which left the task scheduled: see AlterMVJobExecutor#inactiveMvFromRefresh.
+                context = new AlterMaterializedViewStatusContext(context.status(), context.reason(),
+                        context.baseTableInfos(), null);
+            }
             applyAlterMaterializedViewStatus(mv, context, true);
+            if (AlterMaterializedViewStatusClause.ACTIVE.equalsIgnoreCase(log.getStatus()) && !mv.isActive()) {
+                // The leader journals ACTIVE only once the activation actually succeeded, so failing to
+                // reproduce it here is a real divergence between this FE and the leader, not the expected
+                // outcome of replaying a doomed retry. Loud and searchable on purpose.
+                LOG.error("replayed ACTIVE for materialized view {} but could not rebuild its base-table "
+                                + "relationship, so this FE's metadata has diverged from the leader's: {}",
+                        mv.getName(), mv.getInactiveReason());
+            }
         } catch (Throwable e) {
-            LOG.warn("replay alter materialized-view status failed: {}", mv.getName(), e);
+            LOG.error("replay alter materialized-view status failed: {}", mv.getName(), e);
             mv.setInactiveAndReason("replay alter status failed: " + e.getMessage());
         } finally {
             locker.unLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(mv.getId()), LockType.WRITE);
         }
+    }
+
+    // Whether replaying an INACTIVE entry clears the version map. An entry written before the clear was journaled
+    // carries no flag, although that leader cleared the map in memory on every inactivation but a manual one:
+    // replay does the same, so that no FE keeps serving the versions it cleared.
+    @VisibleForTesting
+    static boolean clearsOnInactivation(AlterMaterializedViewStatusLog log, String reason) {
+        if (log.isClearVersionMapUnset()) {
+            return !MANUAL_INACTIVE_MV_REASON.equals(reason);
+        }
+        return log.isClearVersionMap();
     }
 
     public void replayRenameMaterializedView(RenameMaterializedViewLog log) {
@@ -610,19 +705,29 @@ public class AlterJobMgr {
             newMvRefreshScheme.setAsyncRefreshContext(asyncRefreshContext);
             newMvRefreshScheme.setMoment(moment);
 
-            long maxChangedTableRefreshTime =
-                    MvUtils.getMaxTablePartitionInfoRefreshTime(
-                            log.getAsyncRefreshContext().getBaseTableVisibleVersionMap().values());
-            newMvRefreshScheme.setLastRefreshTime(maxChangedTableRefreshTime);
+            if (log.getLastRefreshTime() != null) {
+                newMvRefreshScheme.setLastRefreshTime(log.getLastRefreshTime());
+            } else {
+                // Both maps, the way the leader maxes over every refreshed base table. Max with the current
+                // value too: the maps get cleared and pruned, so a derivation alone can regress.
+                long derived = Math.max(
+                        MvUtils.getMaxTablePartitionInfoRefreshTime(
+                                asyncRefreshContext.getBaseTableVisibleVersionMap().values()),
+                        MvUtils.getMaxTablePartitionInfoRefreshTime(
+                                asyncRefreshContext.getBaseTableInfoVisibleVersionMap().values()));
+                newMvRefreshScheme.setLastRefreshTime(
+                        Math.max(oldRefreshScheme.getLastRefreshTime(), derived));
+            }
             newMvRefreshScheme.setLastFreshnessConfirmedAt(log.getLastFreshnessConfirmedAt());
 
             oldMaterializedView.setRefreshScheme(newMvRefreshScheme);
             LOG.info(
                     "Replay materialized view [{}]'s refresh type to {}, start time to {}, " +
-                            "interval step to {}, timeunit to {}, id: {}, maxChangedTableRefreshTime:{}",
+                            "interval step to {}, timeunit to {}, id: {}, lastRefreshTime:{}",
                     oldMaterializedView.getName(), refreshType.name(), asyncRefreshContext.getStartTime(),
                     asyncRefreshContext.getStep(),
-                    asyncRefreshContext.getTimeUnit(), oldMaterializedView.getId(), maxChangedTableRefreshTime);
+                    asyncRefreshContext.getTimeUnit(), oldMaterializedView.getId(),
+                    newMvRefreshScheme.getLastRefreshTime());
 
             // trigger timeless info event since mv refresh scheme has changed
             GlobalStateMgr.getCurrentState().getMaterializedViewMgr()
@@ -739,8 +844,14 @@ public class AlterJobMgr {
 
     public void alterView(AlterViewInfo alterViewInfo) {
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(alterViewInfo.getDbId());
+        if (db == null) {
+            throw new AlterJobException("database " + alterViewInfo.getDbId() + " was dropped concurrently");
+        }
         View view = (View) GlobalStateMgr.getCurrentState()
                 .getLocalMetastore().getTable(db.getId(), alterViewInfo.getTableId());
+        if (view == null) {
+            throw new AlterJobException("view " + alterViewInfo.getTableId() + " was dropped concurrently");
+        }
         String inlineViewDef = alterViewInfo.getInlineViewDef();
         long sqlMode = alterViewInfo.getSqlMode();
         String originalViewDef = alterViewInfo.getOriginalViewDef();
@@ -748,6 +859,11 @@ public class AlterJobMgr {
         Locker locker = new Locker();
         locker.lockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(view.getId()), LockType.WRITE);
         try {
+            // The view was looked up before the lock: a DROP VIEW in between leaves it detached from the db, and
+            // altering it would write a MODIFY entry for a view that no longer exists.
+            if (!db.isExist() || db.getTable(view.getId()) != view) {
+                throw new AlterJobException("view " + view.getName() + " was dropped concurrently");
+            }
             try {
                 view.checkInlineViewDef(inlineViewDef, sqlMode);
             } catch (StarRocksException e) {
@@ -774,8 +890,15 @@ public class AlterJobMgr {
 
     public void replayAlterView(AlterViewInfo alterViewInfo) {
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(alterViewInfo.getDbId());
-        View view = (View) GlobalStateMgr.getCurrentState()
+        View view = db == null ? null : (View) GlobalStateMgr.getCurrentState()
                 .getLocalMetastore().getTable(db.getId(), alterViewInfo.getTableId());
+        if (view == null) {
+            // Journals written before the alter path rechecked the view under its lock can carry a MODIFY
+            // after the DROP of the same view.
+            LOG.warn("skip replaying alter of view {} in db {}: it no longer exists",
+                    alterViewInfo.getTableId(), alterViewInfo.getDbId());
+            return;
+        }
 
         Locker locker = new Locker();
         locker.lockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(view.getId()), LockType.WRITE);

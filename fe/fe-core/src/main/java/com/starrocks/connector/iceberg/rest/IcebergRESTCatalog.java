@@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Database;
 import com.starrocks.common.MetaNotFoundException;
+import com.starrocks.common.Version;
 import com.starrocks.common.util.concurrent.lock.BlockingCallValidator;
 import com.starrocks.connector.ConnectorViewDefinition;
 import com.starrocks.connector.exception.StarRocksConnectorException;
@@ -30,7 +31,6 @@ import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.connector.iceberg.io.IcebergCachingFileIO;
 import com.starrocks.connector.share.iceberg.IcebergAwsClientFactory;
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.server.GlobalStateMgr;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
@@ -44,6 +44,7 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SessionCatalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.BadRequestException;
+import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NotAuthorizedException;
 import org.apache.iceberg.exceptions.RESTException;
 import org.apache.iceberg.rest.RESTSessionCatalog;
@@ -63,9 +64,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.starrocks.connector.ConnectorTableId.CONNECTOR_ID_GENERATOR;
 import static com.starrocks.connector.iceberg.IcebergApiConverter.convertDbNameToNamespace;
 import static com.starrocks.connector.iceberg.IcebergCatalogProperties.ICEBERG_CUSTOM_PROPERTIES_PREFIX;
@@ -128,7 +127,7 @@ public class IcebergRESTCatalog implements IcebergCatalog {
         }
         restCatalogProperties.put(AwsProperties.CLIENT_FACTORY, IcebergAwsClientFactory.class.getName());
         restCatalogProperties.put(USER_AGENT, "StarRocks-Iceberg-Connector/" +
-                GlobalStateMgr.getCurrentState().getNodeMgr().getMySelf().getFeVersion());
+                Version.STARROCKS_VERSION + "-" + Version.STARROCKS_COMMIT_HASH);
 
         nestedNamespaceEnabled = PropertyUtil.propertyAsBoolean(restCatalogProperties, KEY_NESTED_NAMESPACE_ENABLED, false);
         viewEndpointsEnabled = PropertyUtil.propertyAsBoolean(restCatalogProperties, KEY_VIEW_ENDPOINTS_ENABLED, true);
@@ -241,19 +240,30 @@ public class IcebergRESTCatalog implements IcebergCatalog {
     }
 
     private List<String> listNamespaces(SessionCatalog.SessionContext sessionContext, Namespace parent) {
-        return delegate.get().listNamespaces(sessionContext, parent).stream().
-                flatMap(child -> Stream.concat(Stream.of(child.toString()),
-                        listNamespaces(sessionContext, child).stream()))
-                .collect(toImmutableList());
+        ImmutableList.Builder<String> namespaces = ImmutableList.builder();
+        for (Namespace child : delegate.get().listNamespaces(sessionContext, parent)) {
+            namespaces.add(child.toString());
+            try {
+                namespaces.addAll(listNamespaces(sessionContext, child));
+            } catch (NoSuchNamespaceException e) {
+                LOG.info("Namespace {} was dropped while listing nested namespaces, skip its children", child);
+            }
+        }
+        return namespaces.build();
     }
 
     @Override
     public void createDB(ConnectContext context, String dbName, Map<String, String> properties) {
         properties = properties == null ? new HashMap<>() : properties;
+        // The door sits inside the location branch and before the try: a property map with nothing but
+        // an unrecognized key waits on nothing and must not be reported, and in error mode the catch
+        // below would rewrite the refusal into "Invalid location URI". Everything else about this loop is
+        // as it was -- which value wins and which exception a mixed map raises must not change here.
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey();
             String value = entry.getValue();
             if (key.equalsIgnoreCase(LOCATION_PROPERTY)) {
+                BlockingCallValidator.validateNotUnderLock("remote-storage");
                 try {
                     URI uri = new Path(value).toUri();
                     FileSystem fileSystem = FileSystem.get(uri, conf);
@@ -458,6 +468,9 @@ public class IcebergRESTCatalog implements IcebergCatalog {
             return;
         }
 
+        // Storage, not the REST service: deleting the files a failed commit left behind. Outside the try,
+        // whose catch only logs -- an error-mode refusal swallowed there would be invisible.
+        BlockingCallValidator.validateNotUnderLock("remote-storage");
         URI uri = new Path(fileLocations.get(0)).toUri();
         try {
             FileSystem fileSystem = FileSystem.get(uri, conf);
@@ -558,13 +571,17 @@ public class IcebergRESTCatalog implements IcebergCatalog {
         }
     }
 
+    // The user's auth token is only passed to the REST Catalog when the security mode is JWT, so only then
+    // can the loaded objects differ per user.
+    public boolean forwardsSessionToken(ConnectContext context) {
+        return Security.JWT.name().equalsIgnoreCase(restCatalogProperties.getOrDefault(ICEBERG_CATALOG_SECURITY, "NONE"))
+                && !Strings.isNullOrEmpty(context.getAuthToken());
+    }
+
     private SessionCatalog.SessionContext buildContext(ConnectContext context) {
         String sessionId = format("%s-%s", context.getQualifiedUser(), context.getSessionId());
 
-        // only pass user's auth token to REST Catalog when security mode is JWT
-        boolean isJwtSecurity = Security.JWT.name().equalsIgnoreCase(
-                restCatalogProperties.getOrDefault(ICEBERG_CATALOG_SECURITY, "NONE"));
-        if (!isJwtSecurity || Strings.isNullOrEmpty(context.getAuthToken())) {
+        if (!forwardsSessionToken(context)) {
             return SessionCatalog.SessionContext.createEmpty();
         }
 

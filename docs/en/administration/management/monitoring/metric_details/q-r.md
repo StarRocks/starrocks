@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical q - r"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # Metrics q through r
@@ -97,6 +98,12 @@ description: "Alphabetical q - r"
 - Labels: `storage_type`
 - Description: Cumulative wall-clock time spent in read-side spill IO (block reads during restore), broken down by storage backend. Useful for tracking read-side spill performance.
 
+## `ranger_audit_init_failed`
+
+- Unit: -
+- Type: Gauge
+- Description: Whether this FE failed to initialize Ranger audit. `1` means authorization still works but this FE writes no Ranger audit event until it is restarted with a fixed audit configuration; the FE log names the destination that failed. `0` otherwise. A common cause is an audit destination that the FE does not ship: only the `file` and `solr` Ranger audit destinations are available.
+
 ## `readable_blocks_total (Deprecated)`
 
 ## `recycle_bin_database_num`
@@ -139,6 +146,21 @@ description: "Alphabetical q - r"
 - Unit: -
 - Description: Ratio of pipeline thread time slices used by each resource group to the total used by all resource groups. This is an average value over the time interval between two metric retrievals.
 
+## `resource_group_driver_queue_level_accu_time_ns`
+
+- Unit: ns
+- Description: Execution time accumulated by each level of the pipeline driver queue of each resource group, divided by the factor of the level. The `level` label is the level, from 0 to 7, and a driver moves to a higher level as it runs longer. The next driver is taken from the non-empty level with the smallest value. When a level turns from empty to non-empty, its value is raised to at least the value of the level scheduled last. To keep values within the numeric range, all levels and the scheduling watermark occasionally subtract a common time origin. This gauge can decrease during that rebase; the cumulative ready-wait and schedule-count counters are preserved.
+
+## `resource_group_driver_queue_level_schedule_count`
+
+- Unit: Count
+- Description: Cumulative number of drivers taken from each level of the pipeline driver queue of each resource group. This counter includes draining resource-group versions and retains their final totals after removal. Updating, deleting, or recreating a group with the same name preserves the total within the BE/CN process.
+
+## `resource_group_driver_queue_level_wait_time_ns`
+
+- Unit: ns
+- Description: Cumulative time that the drivers taken from each level of the pipeline driver queue of each resource group waited in the ready queue. Like the schedule-count counter, it includes draining versions and preserves totals across group updates, deletion, and recreation with the same name within the BE/CN process. Divide its increase by the increase of `resource_group_driver_queue_level_schedule_count` to get the average wait of the level.
+
 ## `resource_group_inuse_cpu_cores`
 
 - Unit: Count
@@ -179,10 +201,22 @@ description: "Alphabetical q - r"
 - Unit: Count
 - Description: Number of blocks in the result buffer.
 
+## `routine_load_round_backoffs`
+
+- Unit: Count
+- Type: Counter
+- Description: Total number of failed rounds of Routine Load jobs in the `coordinated` execution mode that wait for a backoff before they retry. FE metric.
+
+## `routine_load_rounds`
+
+- Unit: Count
+- Type: Counter
+- Description: Total number of rounds (tasks) of Routine Load jobs that started, by the way they ran. Label `execution_path`: `coordinated` or `classic`. Its rate is the round frequency of the cluster. FE metric.
+
 ## `routine_load_task_count`
 
 - Unit: Count
-- Description: Number of currently running Routine Load tasks.
+- Description: Number of Routine Load tasks that are queued or running on the BE. In the `coordinated` execution mode, each instance of a round on the BE counts as one task until it finishes consuming from Kafka.
 
 ## `rowset_count_generated_and_in_use`
 

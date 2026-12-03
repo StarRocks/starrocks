@@ -501,6 +501,17 @@ if [[ -d $TP_SOURCE_DIR/$RE2_SOURCE ]] ; then
     echo "Finished patching $RE2_SOURCE"
 fi
 
+# grpc patch to release cancelled reclaimers without memory pressure
+if [[ -d "$TP_SOURCE_DIR/$GRPC_SOURCE" ]] ; then
+    cd "$TP_SOURCE_DIR/$GRPC_SOURCE" || exit 1
+    if [ ! -f "$PATCHED_MARK.reclaimer_queue_leak" ] && [ "$GRPC_SOURCE" = "grpc-1.43.0" ]; then
+        apply_patch -p1 "$TP_PATCH_DIR/grpc-1.43.0-reclaimer-queue-leak.patch"
+        touch "$PATCHED_MARK.reclaimer_queue_leak"
+    fi
+    cd -
+    echo "Finished patching $GRPC_SOURCE"
+fi
+
 # libevent patch
 if [[ -d $TP_SOURCE_DIR/$LIBEVENT_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$LIBEVENT_SOURCE
@@ -716,16 +727,6 @@ if [[ -d $TP_SOURCE_DIR/$STREAMVBYTE_SOURCE ]] ; then
     echo "Finished patching $STREAMVBYTE_SOURCE"
 fi
 
-# patch hyperscan
-if [[ -d $TP_SOURCE_DIR/$HYPERSCAN_SOURCE ]] ; then
-    cd $TP_SOURCE_DIR/$HYPERSCAN_SOURCE
-    if [ ! -f $PATCHED_MARK ] && [ $HYPERSCAN_SOURCE = "hyperscan-5.4.0" ]; then
-        apply_patch -p1 $TP_PATCH_DIR/hyperscan-5.4.0.patch
-        touch $PATCHED_MARK
-    fi
-    cd -
-    echo "Finished patching $HYPERSCAN_SOURCE"
-fi
 
 # patch vpack
 if [[ -d $TP_SOURCE_DIR/$VPACK_SOURCE ]] ; then
@@ -737,6 +738,14 @@ if [[ -d $TP_SOURCE_DIR/$VPACK_SOURCE ]] ; then
         # cap parser nesting depth so deeply nested JSON fails instead of overflowing the stack
         apply_patch -p1 $TP_PATCH_DIR/velocypack-XYZ1.0-nesting-depth.patch
         touch $PATCHED_MARK
+    fi
+    # Keep this fix independent of the mark on previously patched sources.
+    if [ ! -f $PATCHED_MARK.append_double_buffer ] && [ $VPACK_SOURCE = "velocypack-XYZ1.0" ]; then
+        # Earlier revisions included this fix in velocypack-XYZ1.0.patch.
+        if ! patch --dry-run --force --reverse -p1 < "$TP_PATCH_DIR/velocypack-XYZ1.0-append-double-buffer.patch" >/dev/null 2>&1; then
+            apply_patch -p1 $TP_PATCH_DIR/velocypack-XYZ1.0-append-double-buffer.patch
+        fi
+        touch $PATCHED_MARK.append_double_buffer
     fi
     cd -
     echo "Finished patching $VPACK_SOURCE"
@@ -813,11 +822,16 @@ if [[ -d $TP_SOURCE_DIR/$ARROW_SOURCE ]] ; then
     cd $TP_SOURCE_DIR/$ARROW_SOURCE
     if [ ! -f $PATCHED_MARK ] && [ $ARROW_SOURCE = "arrow-apache-arrow-24.0.0" ] ; then
         # Allow reading parquet files with Hive-style optional MAP keys.
-        # The other arrow-19.0.1 patches are obsolete on 24.0.0: zstd 1.5.7 is
-        # already upstream; thrift is provided via the system build (-DThrift_SOURCE=SYSTEM);
-        # the flight-types reorder and the macOS libtool-version check are fixed upstream.
+        # The remaining arrow-19.0.1 patches are obsolete on 24.0.0: thrift is provided
+        # via the system build (-DThrift_SOURCE=SYSTEM); the flight-types reorder and
+        # the macOS libtool-version check are fixed upstream.
         apply_patch -p1 $TP_PATCH_DIR/arrow-24.0.0-parquet-map-key.patch
         touch $PATCHED_MARK
+    fi
+    if [ ! -f $PATCHED_MARK.zstd_1_6_0 ] && [ $ARROW_SOURCE = "arrow-apache-arrow-24.0.0" ] ; then
+        # Bump Arrow's bundled zstd from 1.5.7 to 1.6.0 (CVE-2026-124851).
+        apply_patch -p1 $TP_PATCH_DIR/arrow-24.0.0-use-zstd-1.6.0.patch
+        touch $PATCHED_MARK.zstd_1_6_0
     fi
     cd -
     echo "Finished patching $ARROW_SOURCE"

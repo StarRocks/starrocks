@@ -23,6 +23,7 @@
 #include "column/column_builder.h"
 #include "column/column_helper.h"
 #include "column/column_viewer.h"
+#include "column/flat_json/flat_json_internal.h"
 #include "column/json_column.h"
 #include "column/json_converter.h"
 #include "column/nullable_column.h"
@@ -469,7 +470,21 @@ static StatusOr<ColumnPtr> _extract_from_flat_json(FunctionContext* context, con
     }
 
     if (config::enable_lazy_dynamic_flat_json) {
-        return _extract_with_hyper<TargetType>(state, path, json_column);
+        ASSIGN_OR_RETURN(auto result, _extract_with_hyper<TargetType>(state, path, json_column));
+        // Only a JSON root is rebuilt by merging; a scalar root is never built and stays NULL.
+        constexpr bool rebuilds_json_root = TargetType == TYPE_JSON || TargetType == TYPE_UNKNOWN;
+        if (rebuilds_json_root && state->flat_path.empty() && result->is_nullable()) {
+            // The root is the document itself, NULL exactly where the input row is. The merger marks an object
+            // with no flat values NULL, but here it is a document that none of the read paths occur in.
+            const auto& data = down_cast<const NullableColumn*>(result.get())->data_column();
+            if (columns[0]->is_nullable()) {
+                // a copy: the input column belongs to the chunk, and the result may be mutated in place
+                return NullableColumn::create(
+                        data, down_cast<const NullableColumn*>(columns[0].get())->null_column()->clone());
+            }
+            return NullableColumn::create(data, NullColumn::create(data->size(), 0));
+        }
+        return result;
     } else {
         return _extract_with_cast<TargetType>(context, state, path, json_column);
     }
@@ -517,7 +532,12 @@ StatusOr<ColumnPtr> JsonFunctions::_flat_json_query_impl(FunctionContext* contex
             result.append_nulls(num_rows);
             return result.build(ColumnHelper::is_all_const(columns));
         }
-        if (ResultType != state->flat_column_type) {
+        if (ResultType == TYPE_JSON && ResultType != state->flat_column_type &&
+            flat_json::JSON_MERGE_FUNC.contains(state->flat_column_type)) {
+            // The flat sub-column holds JSON values of its type (a VARCHAR one holds JSON strings). Rebuild
+            // them as JSON instead of casting: a cast parses a string that reads like JSON text.
+            ret = flat_json::flat_column_to_json(flat_column, state->flat_column_type);
+        } else if (ResultType != state->flat_column_type) {
             DCHECK(state->cast_expr != nullptr);
             Chunk chunk;
             chunk.append_column(flat_column, 0);

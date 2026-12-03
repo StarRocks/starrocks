@@ -198,6 +198,19 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
         }
     }
 
+    /**
+     * Runs {@code task} on the threads that run the routine load tasks and coordinated rounds; returns false when the
+     * scheduler is stopped.
+     */
+    boolean tryExecute(Runnable task) {
+        try {
+            threadPool.execute(task);
+            return true;
+        } catch (RejectedExecutionException e) {
+            return false;
+        }
+    }
+
     private synchronized void delayPutToQueue(RoutineLoadTaskInfo routineLoadTaskInfo, String msg) {
         if (msg != null) {
             routineLoadTaskInfo.setMsg(msg, true);
