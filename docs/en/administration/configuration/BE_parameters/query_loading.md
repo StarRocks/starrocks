@@ -49,7 +49,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: Non-negative integers
 - Is mutable: Yes
 - Description: Maximum independent lifetime of one AI task, covering admission, the initial HTTP attempt, all retries and backoff, and completion classification. These stages share one absolute request deadline; the timeout does not restart for each attempt. At each asynchronous boundary, the effective deadline is the earlier of this immutable request deadline and the query's current deadline. Query cancellation and deadline updates remain live for the lifetime of the task. `0` disables the independent request limit, so only the live query lifecycle applies. Reduce the value to fail slow model calls sooner. A newly opened AI fragment/operator captures this value as part of one complete immutable runtime snapshot; an already-open fragment keeps its existing snapshot. Changes require no BE restart.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### ai_function_connect_timeout_ms
 
@@ -59,7 +59,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: Non-negative integers
 - Is mutable: Yes
 - Description: Maximum time allowed to establish the connection for an AI HTTP attempt. When the independent request deadline is enabled, the transport also bounds connection establishment by the remaining request lifetime without extending that deadline. `0` disables the independent connection limit. If both independent limits are `0`, the transport installs no static connection or request timeout; live query cancellation and deadline checks still apply. Reduce the value to detect unreachable model endpoints sooner, or increase it for networks with slow connection establishment. A newly opened AI fragment/operator captures this value as part of one complete immutable runtime snapshot; an already-open fragment keeps its existing snapshot. Changes require no BE restart.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### ai_function_max_response_bytes
 
@@ -69,7 +69,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: Positive integers
 - Is mutable: Yes
 - Description: Maximum response-body size accepted from one AI HTTP attempt. Responses larger than this limit are rejected before provider parsing to bound BE memory consumption. Increase it only when a model legitimately returns larger responses. A newly opened AI fragment/operator captures this value as part of one complete immutable runtime snapshot; an already-open fragment keeps its existing snapshot. Changes require no BE restart.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### ai_function_max_input_file_bytes
 
@@ -79,7 +79,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: Positive integers
 - Is mutable: Yes
 - Description: Maximum raw byte size of each inline FILE passed to `ai_complete` or `ai_embed`, checked before AI-owned payload copying and Base64 encoding. The default is 10 MiB. Increase it only when the selected provider and model accept larger inputs. This limit does not control scan or chunk materialization; query memory tracking still applies to those allocations and to AI payloads. Invalid or oversized inline inputs follow `ai_function_on_error`. A newly opened AI fragment/operator captures this value in its immutable runtime snapshot; an already-open fragment retains its snapshot. Changes require no BE restart.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### ai_function_worker_thread_num
 
@@ -89,7 +89,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: Positive integers
 - Is mutable: Yes
 - Description: Number of workers that process AI HTTP completions and response classification. Increase it when completion processing is backlogged; decrease it to limit CPU and memory overhead. This does not change the fixed AI completion-queue capacity established at BE startup. Runtime updates take effect live by resizing the worker pool and require no BE restart.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### ai_function_sub_chunk_size
 
@@ -99,7 +99,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: Positive integers
 - Is mutable: Yes
 - Description: Maximum number of rows grouped into an AI execution sub-chunk. Smaller values provide finer scheduling and cancellation granularity but add scheduling overhead; larger values reduce that overhead but retain more rows per task. A newly opened AI fragment/operator captures this value as part of one complete immutable runtime snapshot; an already-open fragment keeps its existing snapshot. Changes require no BE restart.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### ai_function_max_retries
 
@@ -109,7 +109,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: Non-negative integers
 - Is mutable: Yes
 - Description: Maximum shared retry ordinal allowed when the latest failure is a retryable transport or provider failure. The initial HTTP attempt is excluded. Ordinary and throttle retries consume the same retry ordinal; this limit is not added to the throttle limit. Set it to `0` to disable retries after ordinary retryable failures. A newly opened AI fragment/operator captures this value as part of one complete immutable runtime snapshot; an already-open fragment keeps its existing snapshot. Changes require no BE restart.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### ai_function_max_retries_on_throttle
 
@@ -119,7 +119,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: Non-negative integers
 - Is mutable: Yes
 - Description: Maximum shared retry ordinal allowed when the latest failure is provider throttling, such as an HTTP 429 response. The initial HTTP attempt is excluded. Ordinary and throttle retries consume the same retry ordinal, so this is a different ceiling for the current failure class, not an independent retry budget. Set it to `0` to disable retries after throttling. A newly opened AI fragment/operator captures this value as part of one complete immutable runtime snapshot; an already-open fragment keeps its existing snapshot. Changes require no BE restart.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### ai_function_on_error
 
@@ -129,7 +129,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: `ignore`, `fail`
 - Is mutable: Yes
 - Description: Controls row-level AI function failures. `ignore` returns NULL for a failed row and continues the query, while `fail` aborts the query. A newly opened AI fragment/operator captures this value as part of one complete immutable runtime snapshot; an already-open fragment keeps its existing snapshot. Changes require no BE restart.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### ai_function_rate_limit_qps_chat
 
@@ -139,7 +139,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: Positive integers
 - Is mutable: Yes
 - Description: Per-BE request admission rate for each chat/text bucket, keyed by endpoint, credential, and capability. Lower it to comply with provider quotas or reduce outbound load; increase it only when the provider and BE have sufficient capacity. Runtime updates take effect live, wake queued admissions, and require no BE restart.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### ai_function_rate_limit_qps_embedding
 
@@ -149,7 +149,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: Positive integers
 - Is mutable: Yes
 - Description: Per-BE admission rate for each text-embedding HTTP-attempt bucket, keyed by endpoint, credential, and capability. This limit is independent of `ai_function_rate_limit_qps_chat`; the process-wide `ai_function_max_inflight` limit still applies. Lower it for provider quotas or outbound-load control; raise it only when the provider and BE have capacity. Runtime updates take effect live and require no BE restart.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### ai_function_max_inflight
 
@@ -159,7 +159,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: Positive integers
 - Is mutable: Yes
 - Description: Process-wide maximum number of AI HTTP attempts that can concurrently hold an in-flight admission permit. Lower it to bound HTTP and response-memory pressure. This is an admission limit, not a per-query quota. Runtime updates take effect live, wake queued admissions, and require no BE restart; the fixed completion-queue capacity established at startup does not change.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### agg_hash_map_prefetch_dist
 
@@ -244,7 +244,7 @@ This topic introduces the following types of BE configurations:
 - Unit:
 - Is mutable: Yes
 - Description: Whether a compaction whose input segments store a JSON column partly as Flat JSON and partly as whole JSON reads the whole-JSON segments into the Flat JSON layout of the other segments, with every sub-column typed JSON. The output is then written while it is read instead of being held in memory as a whole segment. The JSON-typed sub-columns record the types and ranges of their values, so a later compaction can store them with the type that holds every value exactly. It takes effect only when `enable_compaction_flat_json` is `true` and the table flattens JSON.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### enable_compaction_flat_json_partial_paths
 
@@ -253,7 +253,7 @@ This topic introduces the following types of BE configurations:
 - Unit:
 - Is mutable: Yes
 - Description: Whether a compaction of Flat JSON segments keeps a sub-column that only some input segments have, when enough rows hold it (`json_flat_sparsity_factor`). Segments without the sub-column contribute the values in their remaining JSON, and the sub-column is typed JSON when such a segment may hold values there. When disabled, a compaction keeps only the sub-columns that every input segment has, and a key that any input segment does not flatten is stored in the remaining JSON. It takes effect only when `enable_compaction_flat_json` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### enable_default_value_column_zonemap_filter
 
@@ -263,7 +263,7 @@ This topic introduces the following types of BE configurations:
 - Valid values: `true`, `false`
 - Is mutable: Yes
 - Description: Whether to prune data by constant-folding the value of a column that is physically absent from a segment. A column added by fast schema evolution (`ALTER TABLE ... ADD COLUMN`) is not written into pre-existing segments, so every row of it holds the column default (or `NULL`). When this is `true`, a predicate on such a column is evaluated against that constant and the segment is skipped entirely when nothing can match. When set to `false`, those segments are read in full and every batch is re-checked against the delete condition, which is the behavior before this option existed. Set it to `false` to roll back if a query returns unexpected results on a table that has had columns added. This option is deliberately separate from `enable_index_page_level_zonemap_filter`, which does not cover the runtime filter path.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### enable_json_flat
 
@@ -299,7 +299,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Enables the pipeline event scheduler for the spilling sort operators instead of poll-spinning.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### enable_string_prefix_zonemap
 
@@ -326,7 +326,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The maximum memory that each exchange sink driver can use to buffer rows for a shuffle before they are sent. During a shuffle, the exchange sink keeps one partial chunk for each destination pipeline driver and sends it only when the chunk is full. When the total size of these partial chunks exceeds this limit, all of them are sent immediately and cleared; if the memory they still hold exceeds half of the limit, partial chunks are released until it no longer does. A value of `0` or less disables the limit.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### exchg_node_buffer_size_bytes
 
@@ -722,7 +722,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: A boolean value to control whether to evaluate join runtime filters against decoded rows inside the Parquet reader, so that non-matching rows are dropped before lazy columns are materialized. `true` indicates enabling this row-level pushdown, and `false` indicates disabling it, in which case runtime filters are only used for row group and page statistics pruning, and the row-level probe happens in the downstream scan operator instead.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### path_gc_check_step
 
@@ -830,16 +830,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Controls whether `ScanExecutor` uses `LockFreeWorkGroupScanTaskQueue` for OLAP scan and connector scan task scheduling. When enabled, scan tasks are scheduled through a lock-free per-workgroup queue plus a workgroup-level coordinator, which reduces contention compared with the legacy mutex-based `WorkGroupScanTaskQueue`. Set this item to `false` to fall back to the legacy scan task queue implementation during troubleshooting or rollback.
-- Introduced in: v4.1.0
-
-### pk_index_parallel_get_threadpool_size
-
-- Default: 1048576
-- Type: Int
-- Unit: -
-- Is mutable: Yes
-- Description: Sets the maximum queue size (number of pending tasks) for the "cloud_native_pk_index_get" thread pool used by PK index parallel get operations in shared-data (cloud-native/lake) mode. The actual thread count for that pool is controlled by `pk_index_parallel_get_threadpool_max_threads`; this setting only limits how many tasks may be queued awaiting execution. The very large default (2^20) effectively makes the queue unbounded; lowering it prevents excessive memory growth from queued tasks but may cause task submissions to block or fail when the queue is full. Tune together with `pk_index_parallel_get_threadpool_max_threads` based on workload concurrency and memory constraints.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### priority_exec_state_report_max_threads
 
@@ -902,7 +893,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The number of threads on each BE that merge and deliver global runtime filters. All events of one runtime filter are handled by the same thread, and different runtime filters are spread over the threads. A value less than or equal to `1` uses a single thread.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### scan_context_gc_interval_min
 
@@ -974,7 +965,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Threads
 - Is mutable: No
 - Description: Sets the size of the JVM call PriorityThreadPool used for internal JNI work that must run on pthreads, such as HDFS/libhdfs close and stat operations and JNI global reference cleanup. This pool is separate from `udf_thread_pool_size` so generic JVM work does not compete with Java UDF execution.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### udf_thread_pool_size
 
@@ -1028,7 +1019,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Ratio
 - Is mutable: Yes
 - Description: Target fraction of BE/CN CPU cores available to asynchronous vector index builds. The build CPU budget is `max(2, floor(cpu_cores * value))`, and the build pool size is derived from this budget and `config_vector_index_build_concurrency`. Because the minimum budget is `2`, small machines or small ratios can exceed the configured fraction.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### enable_vector_adaptive_search
 
@@ -1037,7 +1028,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Master switch for adaptive `ef_search` scaling on HNSW vector indexes. When enabled, BE scales the effective `ef_search` per segment based on its row count, so recall is preserved when compaction enlarges segments without forcing manual `ef_search` retuning. Set to `false` to disable scaling and use the user-supplied `ef_search` literally.
-- Introduced in: -
+- Introduced in: v4.2.0
 ### vector_query_cache_capacity
 
 - Default: `20%`
@@ -1099,7 +1090,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Growth slope for adaptive `ef_search`. The scaling factor is `1 + alpha * log2(segment_rows / vector_adaptive_ef_baseline_rows)`. Higher values raise recall more aggressively at the cost of higher CPU per query; lower values trim CPU at the cost of recall on large segments. Effective only when `enable_vector_adaptive_search` is true and `segment_rows > vector_adaptive_ef_baseline_rows`.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### vector_adaptive_ef_baseline_rows
 
@@ -1108,7 +1099,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Rows
 - Is mutable: Yes
 - Description: Segment row count below which adaptive `ef_search` does not scale. Segments with fewer rows than this threshold use the user-supplied `ef_search` directly; segments above this threshold receive a higher effective `ef_search` to compensate for the larger HNSW graph. Effective only when `enable_vector_adaptive_search` is true.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### vector_adaptive_ef_cap
 
@@ -1117,7 +1108,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Upper bound on the adaptive `ef_search` multiplier. Caps the worst-case CPU and latency cost of the scaling formula even on extremely large segments. Effective only when `enable_vector_adaptive_search` is true.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### vector_index_brute_selectivity_threshold
 
@@ -1126,7 +1117,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Ratio
 - Is mutable: Yes
 - Description: Selectivity threshold for routing a vector query with residual scalar filters to exact scoring instead of a filtered HNSW traversal. If the matched rows are no more than this fraction of the Segment, StarRocks scores the filtered candidates directly. Set to `0` to disable this ratio check. The separate short circuit for a candidate count no greater than the query `k` remains enabled.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### enable_vector_index_topk_underfill_fallback
 
@@ -1135,7 +1126,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to use exact brute-force scoring to protect top-k vector searches from underfilled results. When this parameter is `true`, StarRocks routes a query to exact scoring if a predicate or runtime filter is evaluated after the per-Segment ANN search, and rescans matched candidates exactly if a pre-filtered ANN search returns fewer rows than `min(k, matched candidate count)`. When it is `false`, StarRocks keeps the ANN physical plan even when some predicates or runtime filters must be evaluated later, and returns pre-filtered ANN results without the count-based fallback; either case can return fewer than `k` rows. The count-based fallback applies only to top-k searches, not to range searches, where fewer results can legitimately mean that no more candidates satisfy the requested radius.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### vector_index_build_flush_threshold_rows
 
@@ -1144,7 +1135,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Rows
 - Is mutable: Yes
 - Description: Maximum rows held in each vector index builder's staging buffer before the rows are added to the in-memory index. This bounds the staging-buffer memory used when building HNSW Flat indexes, but does not limit the trained index itself. Set to `0` to disable intermediate flushing and buffer the whole Segment.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### vector_chunk_size
 
@@ -1310,7 +1301,7 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Unit: -
 - Is mutable: Yes
 - Description: Feature flag for the rejected records sync daemon. When true, the BE-resident `RejectedRecordSyncDaemon` scans per-fragment JSON Lines files produced by `RejectedRecordWriter` and batch-ships them to the `_statistics_.rejected_records` system table via merge-commit Stream Load. Defaults to false during the phased rollout so a cluster upgrading to a binary that contains the daemon does not start writing to the new system table until the operator explicitly opts in.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### rejected_record_sync_interval_sec
 
@@ -1319,7 +1310,7 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Unit: Seconds
 - Is mutable: Yes
 - Description: How often the `RejectedRecordSyncDaemon` wakes to scan local JSON Lines files. A tick with no new files is a no-op. Smaller values reduce the latency with which rejected rows become queryable in `_statistics_.rejected_records`; larger values reduce filesystem pressure.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### rejected_record_sync_max_batch_rows
 
@@ -1328,7 +1319,7 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Unit: Rows
 - Is mutable: Yes
 - Description: Row cap on a single merge-commit Stream Load batch. Enforced per-line while the daemon concatenates files, so a single giant file still obeys the cap; larger backlogs are split across consecutive ticks. The cap bounds Stream Load transaction size so one oversized flush cannot back-pressure unrelated loads.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### rejected_record_sync_max_batch_bytes
 
@@ -1337,7 +1328,7 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Unit: Bytes
 - Is mutable: Yes
 - Description: Byte cap on the Stream Load payload the daemon assembles per post. Enforced together with `rejected_record_sync_max_batch_rows` so loads with very wide rows or very long error messages cannot build a multi-gigabyte payload in memory. When the cap is hit mid-file the daemon commits the current batch and starts a fresh payload; the file is retained until all of its rows have shipped. Keep at or below the FE's `streaming_load_max_mb` to avoid FE-side rejection.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### rejected_record_sync_max_backoff_sec
 
@@ -1346,7 +1337,7 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Unit: Seconds
 - Is mutable: Yes
 - Description: Upper bound on the tick interval when `post_to_stream_load` has been failing persistently. The daemon doubles its sleep after every failed tick (`rejected_record_sync_interval_sec << consecutive_failures`) until this cap is reached, then holds there until a tick succeeds. Prevents a multi-hour FE outage from producing one log line + one `_sync_failures` increment every `rejected_record_sync_interval_sec` seconds. A `Uninitialized` status ("master FE not yet known") never advances the backoff counter.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### rejected_record_local_retention_hours
 
@@ -1355,7 +1346,7 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Unit: Hours
 - Is mutable: Yes
 - Description: Maximum age for per-fragment JSON Lines files before the daemon garbage-collects them. Intended as a last-resort cap: sync failures normally retry on every tick, but a misconfigured cluster (FE unreachable, system table dropped, auth broken) cannot slowly fill the store path when this setting is in effect.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### rejected_record_sync_post_timeout_sec
 
@@ -1364,7 +1355,7 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Unit: Seconds
 - Is mutable: Yes
 - Description: Per-request timeout for the daemon's Stream Load PUT to the FE. Merge-commit batches can briefly sit in the FE-side commit queue while other BEs' concurrent posts coalesce into the same transaction, so this is intentionally set looser than the default query timeout.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### load_process_max_memory_limit_bytes
 

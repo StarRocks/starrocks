@@ -50,7 +50,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 0 以上の整数
 - 変更可能: はい
 - 説明: admission、最初の HTTP attempt、すべての retry と backoff、および completion の分類を含む、1 つの AI task の独立した最大存続時間です。これらの段階は 1 つの絶対 request deadline を共有し、attempt ごとにタイムアウトが再開されることはありません。各非同期境界では、この不変の request deadline とクエリの現在の deadline のうち早い方が実際の deadline になります。クエリのキャンセルと deadline の更新は task の存続期間中、常にリアルタイムで反映されます。`0` を指定すると独立した request 上限が無効になり、動的なクエリ lifecycle のみが適用されます。遅いモデル呼び出しを早く失敗させるには値を小さくします。新しく開かれた AI fragment/operator は、この値を完全な immutable runtime snapshot の一部として取得し、すでに開かれている fragment は既存の snapshot を使い続けます。変更に BE の再起動は不要です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### ai_function_connect_timeout_ms
 
@@ -60,7 +60,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 0 以上の整数
 - 変更可能: はい
 - 説明: AI HTTP attempt が接続を確立するまでの最大時間です。独立した request deadline が有効な場合、transport は残りの request 存続時間でも接続確立を制限し、その deadline 自体は延長しません。`0` を指定すると独立した接続上限が無効になります。両方の独立した上限が `0` の場合、transport は静的な connection timeout と request timeout を設定しませんが、クエリのキャンセルと deadline は引き続きリアルタイムで確認されます。到達不能なモデル endpoint を早く検出するには値を小さくし、接続確立が遅いネットワークでは値を大きくします。新しく開かれた AI fragment/operator は、この値を完全な immutable runtime snapshot の一部として取得し、すでに開かれている fragment は既存の snapshot を使い続けます。変更に BE の再起動は不要です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### ai_function_max_response_bytes
 
@@ -70,7 +70,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 正の整数
 - 変更可能: はい
 - 説明: 1 回の AI HTTP attempt から受け付ける response body の最大サイズです。この上限を超えたレスポンスは Provider による解析前に拒否され、BE のメモリ消費を制限します。モデルが正当に大きなレスポンスを返す場合にのみ値を増やしてください。新しく開かれた AI fragment/operator は、この値を完全な immutable runtime snapshot の一部として取得し、すでに開かれている fragment は既存の snapshot を使い続けます。変更に BE の再起動は不要です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### ai_function_max_input_file_bytes
 
@@ -80,7 +80,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 正の整数
 - 変更可能: はい
 - 説明: `ai_complete` または `ai_embed` に渡す各 inline FILE の生バイト数の上限です。AI が保持するペイロードのコピーと Base64 エンコードの前に検査します。デフォルトは 10 MiB です。選択したプロバイダーとモデルが大きな入力に対応する場合にのみ増やしてください。この上限はスキャンや Chunk の実体化を制御しません。これらのメモリ割り当てと AI ペイロードには、引き続きクエリのメモリ追跡が適用されます。不正または上限超過の inline 入力は `ai_function_on_error` に従います。新しく開かれた AI fragment/operator は不可変のランタイムスナップショットにこの値を取り込み、すでに開かれた fragment は既存のスナップショットを保持します。変更に BE の再起動は不要です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### ai_function_worker_thread_num
 
@@ -90,7 +90,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 正の整数
 - 変更可能: はい
 - 説明: AI HTTP completion とレスポンス分類を処理する worker の数です。completion 処理が滞留する場合は増やし、CPU とメモリのオーバーヘッドを抑える場合は減らします。この値を変更しても、BE 起動時に確定した AI completion queue の固定容量は変わりません。実行時の変更は worker pool のリサイズとして即時反映され、BE の再起動は不要です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### ai_function_sub_chunk_size
 
@@ -100,7 +100,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 正の整数
 - 変更可能: はい
 - 説明: AI 実行の sub-chunk にまとめる最大行数です。小さい値はスケジューリングとキャンセルの粒度を細かくしますが、スケジューリングのオーバーヘッドが増えます。大きい値はそのオーバーヘッドを減らしますが、タスクごとに保持する行数が増えます。新しく開かれた AI fragment/operator は、この値を完全な immutable runtime snapshot の一部として取得し、すでに開かれている fragment は既存の snapshot を使い続けます。変更に BE の再起動は不要です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### ai_function_max_retries
 
@@ -110,7 +110,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 0 以上の整数
 - 変更可能: はい
 - 説明: 直前の失敗が再試行可能な転送エラーまたは Provider エラーの場合に許可される、共有 retry ordinal の上限です。最初の HTTP attempt は含みません。通常の retry と throttle retry は同じ retry ordinal を消費し、この上限が throttle の上限に加算されることはありません。`0` を指定すると通常の再試行可能エラー後の retry が無効になります。新しく開かれた AI fragment/operator は、この値を完全な immutable runtime snapshot の一部として取得し、すでに開かれている fragment は既存の snapshot を使い続けます。変更に BE の再起動は不要です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### ai_function_max_retries_on_throttle
 
@@ -120,7 +120,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 0 以上の整数
 - 変更可能: はい
 - 説明: 直前の失敗が HTTP 429 などの Provider スロットリングの場合に許可される、共有 retry ordinal の上限です。最初の HTTP attempt は含みません。通常の retry と throttle retry は同じ retry ordinal を消費するため、これは現在の失敗種別に適用する別の上限であり、独立した retry budget ではありません。`0` を指定するとスロットリング後の retry が無効になります。新しく開かれた AI fragment/operator は、この値を完全な immutable runtime snapshot の一部として取得し、すでに開かれている fragment は既存の snapshot を使い続けます。変更に BE の再起動は不要です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### ai_function_on_error
 
@@ -130,7 +130,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: `ignore`、`fail`
 - 変更可能: はい
 - 説明: AI 関数の行単位エラー処理を制御します。`ignore` は失敗した行に NULL を返してクエリを続行し、`fail` はクエリを中止します。新しく開かれた AI fragment/operator は、この値を完全な immutable runtime snapshot の一部として取得し、すでに開かれている fragment は既存の snapshot を使い続けます。変更に BE の再起動は不要です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### ai_function_rate_limit_qps_chat
 
@@ -140,7 +140,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 正の整数
 - 変更可能: はい
 - 説明: endpoint、credential、capability ごとに分けられた chat/text bucket に対する、BE 単位のリクエスト admission rate です。Provider のクォータに合わせる、または送信負荷を抑える場合は値を小さくし、Provider と BE の両方に十分な容量がある場合にのみ増やします。実行時の変更は即時反映され、待機中の admission を起動します。BE の再起動は不要です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### ai_function_rate_limit_qps_embedding
 
@@ -150,7 +150,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 正の整数
 - 変更可能: はい
 - 説明: 各 BE でエンドポイント、認証情報、capability ごとに分けるテキスト埋め込み HTTP attempt bucket の admission rate です。`ai_function_rate_limit_qps_chat` とは独立していますが、プロセス全体の `ai_function_max_inflight` 制限も適用されます。プロバイダーのクォータや送信負荷に合わせて値を下げ、プロバイダーと BE の両方に容量がある場合のみ上げてください。実行時の変更は即時反映され、BE の再起動は不要です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### ai_function_max_inflight
 
@@ -160,7 +160,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: 正の整数
 - 変更可能: はい
 - 説明: プロセス全体で同時に in-flight admission permit を保持できる AI HTTP attempt の上限です。値を小さくすると HTTP と response memory の負荷を制限できます。これはグローバルな admission 制限であり、クエリごとのクォータではありません。実行時の変更は即時反映され、待機中の admission を起動します。BE の再起動は不要です。BE 起動時に確定した completion queue の固定容量は変わりません。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### agg_hash_map_prefetch_dist
 
@@ -237,7 +237,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 有効な値: `true`、`false`
 - 変更可能: はい
 - 説明: セグメントに物理的に存在しない列の値を定数畳み込みしてデータをプルーニングするかどうか。fast schema evolution (`ALTER TABLE ... ADD COLUMN`) で追加された列は既存のセグメントには書き込まれないため、その列の各行は列のデフォルト値 (または `NULL`) になります。`true` の場合、その列に対する述語はこの定数に対して評価され、一致する可能性がなければセグメント全体がスキップされます。`false` の場合、それらのセグメントは全体が読み取られ、各バッチが削除条件に対して再チェックされます。これはこのオプションが導入される前の動作です。列を追加したテーブルでクエリ結果が想定と異なる場合は、`false` に設定してロールバックできます。このオプションは `enable_index_page_level_zonemap_filter` とは独立しています。後者はランタイムフィルターの経路をカバーしないためです。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### フラットJSON圧縮有効化
 
@@ -300,7 +300,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: バイト
 - 変更可能: はい
 - 説明: シャッフル時に各 Exchange Sink ドライバーが送信前の行をバッファリングするために使用できる最大メモリ。シャッフル中、Exchange Sink は宛先のパイプラインドライバーごとに未満のチャンクを 1 つ保持し、チャンクが満杯になった時点でのみ送信します。これらのチャンクの合計サイズがこの上限を超えると、すべて直ちに送信されてクリアされます。クリア後もなお上限の半分を超えるメモリを保持している場合は、上限の半分以下になるまでチャンクが順に解放されます。`0` 以下の値を設定すると上限は無効になります。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### exchg_node_buffer_size_bytes
 
@@ -696,7 +696,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: Parquetリーダー内でデコード済みの行に対してJoin Runtime Filterを評価し、Lazy列がマテリアライズされる前に一致しない行を除外するかどうかを制御するブール値です。`true` はこの行レベルのプッシュダウンを有効にすることを示し、`false` は無効にすることを示します。無効にした場合、Runtime Filterはrow groupおよびpageの統計情報による絞り込みにのみ使用され、行レベルのフィルタリングは下流のScanオペレーターで行われます。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### path_gc_check_step
 
@@ -795,16 +795,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: `ScanExecutor` が OLAP スキャンおよびコネクタスキャンタスクのスケジューリングに `LockFreeWorkGroupScanTaskQueue` を使用するかどうかを制御します。有効にすると、スキャンタスクはロックフリーのワークグループごとのキューとワークグループレベルのコーディネーターを介してスケジュールされ、従来のミューテックスベースの `WorkGroupScanTaskQueue` と比較して競合が減少します。トラブルシューティングまたはロールバック中に従来のスキャンタスクキュー実装に戻すには、この項目を `false` に設定します。
-- 導入バージョン: v4.1.0
-
-### pk_index_parallel_get_threadpool_size
-
-- デフォルト: 1048576
-- タイプ: Int
-- 単位: -
-- 変更可能: はい
-- 説明: 共有データ (クラウドネイティブ/レイク) モードでの PK インデックス並列取得操作で使用される「cloud_native_pk_index_get」スレッドプールの最大キューサイズ (保留中のタスク数) を設定します。このプールの実際のスレッド数は `pk_index_parallel_get_threadpool_max_threads` によって制御されます。この設定は、実行を待機しているタスクの数を制限するだけです。非常に大きなデフォルト値 (2^20) は、キューを実質的に無制限にします。これを下げると、キューに入れられたタスクによる過剰なメモリ増加を防ぎますが、キューが満杯のときにタスクの送信がブロックされたり失敗したりする可能性があります。ワークロードの同時実行性とメモリ制約に基づいて `pk_index_parallel_get_threadpool_max_threads` とともに調整してください。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### priority_exec_state_report_max_threads
 
@@ -867,7 +858,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: いいえ
 - 説明: 各 BE でグローバル Runtime Filter のマージと配信を行うスレッドの数。1 つの Runtime Filter のすべてのイベントは同じスレッドで処理され、異なる Runtime Filter は複数のスレッドに分散されます。`1` 以下の値を指定すると、単一のスレッドを使用します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### scan_context_gc_interval_min
 
@@ -939,7 +930,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: スレッド
 - 変更可能: いいえ
 - 説明: pthread上で実行する必要がある内部JNI処理（HDFS/libhdfsのcloseおよびstat操作、JNIグローバル参照の解放など）に使用されるJVM呼び出しPriorityThreadPoolのサイズを設定します。このプールは`udf_thread_pool_size`とは独立しており、一般的なJVM処理がJava UDFの実行と競合しないようにします。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### udf_thread_pool_size
 
@@ -993,7 +984,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 比率
 - 変更可能: はい
 - 説明: 非同期ベクターインデックス構築で使用できる BE/CN CPU コアの目標比率です。構築 CPU 予算は `max(2, floor(cpu_cores * value))` で、構築プールのサイズはこの予算と `config_vector_index_build_concurrency` から決まります。最小予算が `2` のため、小規模なマシンや小さい比率では実効値が設定比率を超える場合があります。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### enable_vector_adaptive_search
 
@@ -1002,7 +993,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: HNSW ベクターインデックスの適応型 `ef_search` スケーリングを有効にするマスタースイッチです。有効にすると、BE は Segment の行数に基づいて実効 `ef_search` を調整し、Compaction により Segment が大きくなった場合の再現率低下を抑えます。`false` にすると、ユーザーが指定した `ef_search` をそのまま使用します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### vector_query_cache_capacity
 
@@ -1065,7 +1056,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 適応型 `ef_search` の増加率です。スケーリング係数は `1 + alpha * log2(segment_rows / vector_adaptive_ef_baseline_rows)` です。値を大きくすると再現率をより積極的に高めますが、クエリごとの CPU コストが増加します。`enable_vector_adaptive_search=true` かつ `segment_rows > vector_adaptive_ef_baseline_rows` の場合のみ有効です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### vector_adaptive_ef_baseline_rows
 
@@ -1074,7 +1065,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 行
 - 変更可能: はい
 - 説明: 適応型 `ef_search` を拡大しない Segment 行数の基準値です。この値以下の Segment は指定された `ef_search` を使用し、この値を超える Segment は大きな HNSW グラフを補うため実効 `ef_search` が増加します。`enable_vector_adaptive_search=true` の場合のみ有効です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### vector_adaptive_ef_cap
 
@@ -1083,7 +1074,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 適応型 `ef_search` の倍率上限です。非常に大きな Segment でもスケーリング係数をこの値以下に抑え、CPU とレイテンシーの増加を制限します。`enable_vector_adaptive_search=true` の場合のみ有効です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### vector_index_brute_selectivity_threshold
 
@@ -1092,7 +1083,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 比率
 - 変更可能: はい
 - 説明: 残余スカラーフィルターを持つベクタークエリを、フィルター付き HNSW 探索から正確なスコア計算へ切り替える選択率しきい値です。一致行数が Segment 全体のこの割合以下の場合、StarRocks はフィルター後の候補を直接スコアリングします。`0` に設定すると比率判定を無効にします。候補数がクエリの `k` 以下の場合の独立したショートサーキットは引き続き有効です。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### enable_vector_index_topk_underfill_fallback
 
@@ -1101,7 +1092,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: top-k ベクター検索で結果件数が不足することを防ぐために、正確なブルートフォース計算を使用するかどうかを指定します。`true` の場合、述語またはランタイムフィルターが Segment 単位の ANN 検索後に評価されるクエリを正確な計算へ切り替え、事前フィルター付き ANN 検索の返却行数が `min(k, 一致候補数)` より少ない場合は一致候補を正確に再計算します。`false` の場合、一部の述語またはランタイムフィルターを ANN 候補生成後に評価する必要があっても ANN の物理実行プランを維持し、件数ベースの正確な再計算も行わないため、最終結果が `k` 件未満になる可能性があります。件数ベースのフォールバックは top-k 検索にのみ適用されます。範囲検索では、指定した半径を満たす候補がそれ以上存在しないことで結果が少なくなる場合があるため、適用されません。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### vector_index_build_flush_threshold_rows
 
@@ -1110,7 +1101,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 行
 - 変更可能: はい
 - 説明: 各ベクターインデックスビルダーのステージングバッファが、行をメモリ内インデックスへ追加する前に保持する最大行数です。HNSW Flat 構築時のステージングバッファメモリを制限しますが、トレーニング済みインデックス自体のサイズは制限しません。`0` に設定すると中間 Flush を無効にし、Segment 全体をバッファします。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### vector_chunk_size
 
@@ -1202,7 +1193,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: スピルするソートオペレーターを、ポーリングスピンの代わりにパイプラインイベントスケジューラーで駆動します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### enable_stream_load_verbose_log
 
