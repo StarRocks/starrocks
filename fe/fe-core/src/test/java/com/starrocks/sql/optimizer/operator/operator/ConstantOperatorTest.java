@@ -31,6 +31,7 @@ import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.Optional;
 
@@ -190,6 +191,7 @@ public class ConstantOperatorTest {
     }
 
     @Test
+<<<<<<< HEAD
     public void testCastDateWithBadTimeSeparatorKeptWhenSqlModeErrors() {
         // These SQL modes turn the failed cast into an error, so the cast must stay in the plan.
         ConstantOperator in = ConstantOperator.createVarchar("2026-11-18X12:00:00");
@@ -203,6 +205,50 @@ public class ConstantOperatorTest {
             } finally {
                 ConnectContext.remove();
             }
+=======
+    public void testCastDateOnlyUtcUsesMidnightWallClock() {
+        for (String date : List.of("0001-01-01", "1600-02-29", "1900-02-28", "1969-12-31", "1970-01-01",
+                "2000-02-29", "2026-01-31", "2026-10-27", "2026-11-03", "9999-12-31")) {
+            LocalDateTime expected = LocalDate.parse(date).atStartOfDay();
+            for (String value : List.of(date + " UTC", " \t" + date + " UTC\r\n")) {
+                ConstantOperator input = ConstantOperator.createVarchar(value);
+                Assertions.assertEquals(expected, input.castTo(DateType.DATETIME).orElseThrow().getDatetime(), value);
+                Assertions.assertEquals(expected, input.castToExplicitly(DateType.DATETIME)
+                        .orElseThrow().getDatetime(), value);
+                Assertions.assertEquals(expected, input.castTo(DateType.DATE).orElseThrow().getDate(), value);
+            }
+        }
+    }
+
+    @Test
+    public void testUnsupportedDateOnlyUtcRemainsRuntimeEvaluation() {
+        for (String value : List.of("0000-01-01 UTC", "0000-02-29 UTC", "1900-02-29 UTC", "2026-02-29 UTC",
+                "2026-02-30 UTC", "2026-04-31 UTC", "2026-00-10 UTC", "2026-13-01 UTC", "2026-01-00 UTC",
+                "+2026-10-27 UTC", "02026-10-27 UTC", "10000-01-01 UTC", "2026-1-27 UTC", "2026-10-7 UTC",
+                "2026/10/27 UTC", "2026-10-27 utc", "2026-10-27 GMT", "2026-10-27 Asia/Kolkata",
+                "2026-10-27  UTC", "2026-10-27\tUTC", "2026-10-27UTC", "2026-10-27 UTCjunk",
+                "2026-10-27 UTC+00:00", "2026-10-27 UTC trailing", "2026-10-27+00:00")) {
+            ConstantOperator input = ConstantOperator.createVarchar(value);
+            Assertions.assertTrue(input.castTo(DateType.DATETIME).isEmpty(), value);
+            Assertions.assertTrue(input.castToExplicitly(DateType.DATETIME).isEmpty(), value);
+            Assertions.assertTrue(input.castTo(DateType.DATE).isEmpty(), value);
+        }
+    }
+
+    @Test
+    public void testCastUnsupportedUtcTimestampKeepsRuntimeEvaluation() {
+        for (String value : List.of("2026-02-29 08:42:44 UTC", "1900-02-29 08:42:44 UTC",
+                "2026-10-20 24:00:00 UTC", "2026-10-20 08:60:00 UTC", "2026-10-20 08:42:60 UTC",
+                "2026-10-20 08:42:44.2052601 UTC", "2026-10-20 08:42 UTC",
+                "2026-10-20 08:42:44 UTC trailing", "2026-10-20 08:42:44 UTC+01:00",
+                "2026-10-20 08:42:44 utc", "2026-10-20 08:42:44 GMT", "2026-10-20 08:42:44 Asia/Kolkata",
+                "2026-10-20T08:42:44 UTC", "0000-01-01 00:00:00 UTC", "0000-02-29 00:00:00 UTC",
+                "+02026-10-20 08:42:44 UTC", "02026-10-20 08:42:44 UTC", "+10000-01-01 00:00:00 UTC")) {
+            ConstantOperator input = ConstantOperator.createVarchar(value);
+            Assertions.assertTrue(input.castTo(DateType.DATETIME).isEmpty(), value);
+            Assertions.assertTrue(input.castToExplicitly(DateType.DATETIME).isEmpty(), value);
+            Assertions.assertTrue(input.castTo(DateType.DATE).isEmpty(), value);
+>>>>>>> c949c469143... [BugFix][RB-1651] Fold date-only UTC cast constants for Iceberg pruning (#69805)
         }
     }
 
