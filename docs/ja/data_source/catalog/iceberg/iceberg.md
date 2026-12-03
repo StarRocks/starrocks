@@ -344,40 +344,8 @@ REST catalog 用の `MetastoreParams`:
   - 必須: いいえ
   - 説明: ビュー関連の操作をサポートするためにビューエンドポイントを有効にするかどうか。`false`に設定すると、`getView`などのビュー操作が無効になります。デフォルト：`true`。
 
-<<<<<<< StarRocks
-=======
 SELECT クエリの計画時には、同じクエリの ConnectorMetadata に読み込み済みの SDK ビューメタデータを、Iceberg ビューの繰り返し参照で再利用します。各参照は独立した StarRocks ビューを作成し、解析と意味解析も個別に実行します。この再利用はネイティブテーブルのメタデータと同じクエリ単位のライフサイクルに従い、後続のクエリでは Catalog のメタデータを再度読み込みます。同時にキャッシュミスした場合、ビューを複数回読み込むことがあります。リモートで DDL 変更が同時に行われる場合、このキャッシュは単一のビューバージョンの使用を保証しません。
 
-**Azure ワークロード ID による Databricks Unity Catalog へのアクセス**
-
-Kubernetes Service Account の issuer、subject、および audience を信頼するフェデレーション ID 資格情報を構成し、対応する ID に Databricks ワークスペースと Unity Catalog オブジェクトへのアクセス権を付与します。Catalog を作成する前に、すべての FE で投射トークンファイルをマウントしてください。Catalog 認証には以下の明示的なプロパティのみが使用されます。環境変数や `azure.adls2.*` は使用されず、IMDS マネージド ID エンドポイントへのフォールバックも行われません。
-
-ワークロード ID では、空でない `client-id`、`token-file`、`server-uri`、および `scope` が必要です。FE は自身の ID のトークンを送信するため、`iceberg.catalog.uri` は Azure Databricks ワークスペースの Unity Catalog Iceberg REST エンドポイント `https://adb-<workspace_id>.<n>.azuredatabricks.net/api/2.1/unity-catalog/iceberg-rest`（または対応する `databricks.azure.us`、`databricks.azure.cn` のアドレス）である必要があり、`scope` は `2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default` である必要があります。`iceberg.catalog.oauth2.token`、`.credential`、または `.audience` を同時に設定することはできません。`iceberg.catalog.oauth2.token-refresh-enabled` は未設定のままにするか、`true` に設定します。競合する生の OAuth プロパティ、`rest.auth.type`、`rest.sigv4-enabled`、および `Authorization` ヘッダーは、`iceberg.catalog.` プレフィックス付きの形式も含めて拒否されます。
-
-FE は Catalog Access Token をキャッシュし、有効期限が近づくと後続のリクエストで更新します。トークン交換のたびに投射トークンファイルを開き直すため、Kubernetes によるファイルのローテーションに伴って Catalog DDL を更新する必要はありません。Catalog Token と ADLS アクセス用の Token は独立しています。
-
-以下の例は、Catalog と ADLS の両方でワークロード ID を構成します。プレースホルダーをデプロイ環境の値に置き換えてください。Databricks サービスプリンシパルの構成から移行する場合は、`oauth2.credential` を削除し、`server-uri` をワークスペースの `/oidc/v1/token` エンドポイントからテナントの Microsoft Entra トークンエンドポイントに、`scope` を `all-apis` から `2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default` に変更し、3 つの新しいプロパティを追加して、`iceberg.catalog.warehouse` とストレージプロパティは維持します。デフォルトの `vended-credentials-enabled=true` は維持されます。ストレージアクセスには REST catalog が返す使用可能な資格情報が優先され、構成した ADLS 資格情報はフォールバックとして使用されます。ストレージパスで ADLS ワークロード ID を使用する場合、関連する FE および BE/CN プロセスにもストレージトークンファイルをマウントする必要があります。
-
-```sql
-CREATE EXTERNAL CATALOG unity_catalog_wi
-PROPERTIES (
-    "type" = "iceberg",
-    "iceberg.catalog.type" = "rest",
-    "iceberg.catalog.uri" = "https://adb-<workspace_id>.<n>.azuredatabricks.net/api/2.1/unity-catalog/iceberg-rest",
-    "iceberg.catalog.warehouse" = "<catalog_name>",
-    "iceberg.catalog.security" = "oauth2",
-    "iceberg.catalog.oauth2.server-uri" = "https://login.microsoftonline.com/<tenant_id>/oauth2/v2.0/token",
-    "iceberg.catalog.oauth2.scope" = "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default",
-    "iceberg.catalog.oauth2.credential-type" = "azure_workload_identity",
-    "iceberg.catalog.oauth2.client-id" = "<client_id>",
-    "iceberg.catalog.oauth2.token-file" = "/var/run/secrets/azure/tokens/azure-identity-token",
-    "azure.adls2.oauth2_token_file" = "/var/run/secrets/azure/tokens/azure-identity-token",
-    "azure.adls2.oauth2_tenant_id" = "<tenant_id>",
-    "azure.adls2.oauth2_client_id" = "<client_id>"
-);
-```
-
->>>>>>> celerdata-enterprise
 次の例は、Tabular をメタストアとして使用する Iceberg catalog `tabular` を作成します。
 
 ```SQL
