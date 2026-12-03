@@ -1544,6 +1544,9 @@ TEST_F(ColumnReaderWriterTest, test_zstd_compression_dict_roundtrip) {
     {
         auto segment = create_dummy_segment(fname);
         ASSIGN_OR_ABORT(auto reader, ColumnReader::create(&meta, segment.get(), nullptr));
+        // The dummy segment never takes the reader, so its total of column reader memory holds exactly the
+        // changes the reader reports after it was created.
+        const auto created_mem_usage = static_cast<int64_t>(reader->mem_usage());
         ASSIGN_OR_ABORT(auto iter, reader->new_iterator());
         ASSIGN_OR_ABORT(auto read_file, _fs->new_random_access_file(fname));
         ColumnIteratorOptions iter_opts;
@@ -1569,6 +1572,12 @@ TEST_F(ColumnReaderWriterTest, test_zstd_compression_dict_roundtrip) {
         for (int i = 0; i < N; i++) {
             ASSERT_EQ(0, type_info->cmp(col->get(i), dst->get(i))) << " row " << i;
         }
+
+        // (3) the dictionary the first read loaded is reported to the segment, like the ordinal index the iterator
+        // init loaded, so the segment's mem_usage() includes it without walking its column readers.
+        ASSERT_TRUE(reader->_zstd_compression_ddict != nullptr);
+        EXPECT_EQ(static_cast<int64_t>(reader->mem_usage()) - created_mem_usage,
+                  segment->_column_readers_mem_usage.load());
     }
 }
 

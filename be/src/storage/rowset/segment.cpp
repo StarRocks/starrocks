@@ -519,7 +519,12 @@ Status Segment::_create_column_readers(SegmentFooterPB* footer) {
         if (!res.ok()) {
             return res.status();
         }
-        _column_readers.emplace(column.unique_id(), std::move(res).value());
+        auto [it, inserted] = _column_readers.emplace(column.unique_id(), std::move(res).value());
+        if (inserted) {
+            // From here on the reader reports every change of its mem_usage() through
+            // add_column_reader_mem_usage(), so this is the only time it is measured whole.
+            add_column_reader_mem_usage(static_cast<int64_t>(it->second->mem_usage()));
+        }
     }
     return Status::OK();
 }
@@ -767,12 +772,11 @@ Status Segment::get_short_key_index(std::vector<std::string>* sk_index_values) {
 }
 
 size_t Segment::_column_index_mem_usage() const {
-    size_t size = 0;
-    for (auto& r : _column_readers) {
-        auto& reader = r.second;
-        size += reader->mem_usage();
-    }
-    return size;
+    // Kept current by the column readers instead of walked: a walk costs one call per column, and
+    // mem_usage() runs every time an iterator init loads an index of this segment (in a vertical
+    // compaction, once per column group and segment) and every time a compaction re-measures its held
+    // input segments.
+    return static_cast<size_t>(std::max<int64_t>(0, _column_readers_mem_usage.load(std::memory_order_relaxed)));
 }
 
 void Segment::turn_off_batch_update_cache_size() {

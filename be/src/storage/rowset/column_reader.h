@@ -282,6 +282,11 @@ private:
     Status _load_bitmap_index(const IndexReadOptions& opts);
     Status _load_bloom_filter_index(const IndexReadOptions& opts);
 
+    // After a lazy load (an index replacing its meta, a compression dictionary) this reader's mem_usage()
+    // drops |released| bytes and gains |added| bytes. Reports the change to the segment, which keeps the
+    // total of its column readers, and updates the segment's cache charge.
+    void _update_mem_usage_after_load(size_t released, size_t added);
+
     // true when this column carries a compression-dictionary page.
     bool has_zstd_compression_dict() const { return _zstd_compression_dict_page_pointer.size > 0; }
     // build the shared DDict once (per segment, per column) by bootstrap
@@ -396,6 +401,8 @@ private:
 
     uint8_t _flags = 0;
     // counter to record the reader's mem usage, sub readers excluded.
+    // Once the segment holds this reader, change it only through _update_mem_usage_after_load(): the
+    // segment's total of its column readers misses any change made directly.
     std::atomic<size_t> _meta_mem_usage = 0;
 
     // only for json flat column
