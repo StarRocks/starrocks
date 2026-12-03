@@ -874,11 +874,6 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         List<List<String>> partitionNames = getAllCachedPartitionNames();
         counter.put("Database", databases.estimatedSize());
         counter.put("Table", tables.estimatedSize());
-<<<<<<< HEAD
-        counter.put("TableSnapshot", tables.asMap().values()
-                .stream()
-                .mapToLong(this::countSnapshotsSafe)
-                .sum());
         counter.put("PartitionNames", partitionNames
                 .stream()
                 .mapToLong(List::size)
@@ -891,11 +886,6 @@ public class CachingIcebergCatalog implements IcebergCatalog {
                 .stream()
                 .mapToLong(Set::size)
                 .sum());
-=======
-        counter.put("PartitionNames", stats(partitionStore, Kind.PARTITIONS).items());
-        counter.put("ManifestOfDataFile", stats(dataFileStore, Kind.DATA_FILES).items());
-        counter.put("ManifestOfDeleteFile", stats(deleteFileStore, Kind.DELETE_FILES).items());
->>>>>>> 0d9a260 ([BugFix] Stop planning an Iceberg table as empty after a failed lazy snapshot load (#85401))
         return counter;
     }
 
@@ -924,25 +914,10 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         }
         return size;
     }
-<<<<<<< HEAD
 
     private static long weightedSize(com.github.benmanes.caffeine.cache.Cache<?, ?> cache) {
         // Weights are applied by Caffeine's maintenance, which may still be queued on the executor.
         cache.cleanUp();
         return cache.policy().eviction().map(e -> e.weightedSize().orElse(0L)).orElse(0L);
     }
-
-    private long countSnapshotsSafe(Table table) {
-        if (!(table instanceof BaseTable)) {
-            return 0;
-        }
-        BaseTable baseTable = (BaseTable) table;
-        TableOperations ops = baseTable.operations();
-        if (ops == null || ops.current() == null || ops.current().snapshots() == null) {
-            return 0;
-        }
-        return ops.current().snapshots().size();
-    }
-=======
->>>>>>> 0d9a260 ([BugFix] Stop planning an Iceberg table as empty after a failed lazy snapshot load (#85401))
 }
