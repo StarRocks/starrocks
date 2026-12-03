@@ -57,17 +57,8 @@ StatusOr<ColumnPtr> CastMapExpr::evaluate_checked(ExprContext* context, Chunk* p
     auto casted_map = MapColumn::create(casted_key_column, casted_value_column,
                                         ColumnHelper::as_column<UInt32Column>(std::move(*src_offsets_column).mutate()));
     RETURN_IF_ERROR(down_cast<MapColumn*>(casted_map->as_mutable_raw_ptr())->unfold_const_children(_type));
-<<<<<<< HEAD
     if (orig_column->is_constant()) {
         return ConstColumn::create(std::move(casted_map), orig_column->size());
-=======
-    // ColumnViewer unpacked the constant input down to a single physical row, so casted_map only
-    // holds one row. Wrap it back into a ConstColumn of the original size, the way CastArrayExpr
-    // does, otherwise consumers such as MapElementExpr index a one row map with chunk sized row
-    // numbers and read past its offsets.
-    if (orig_column->is_constant()) {
-        return ConstColumn::create(casted_map, orig_column->size());
->>>>>>> 31830600584... [BugFix] Keep a constant MAP or STRUCT constant across a second cast (#62645)
     }
     if (!orig_column->is_nullable()) {
         return casted_map;
@@ -105,15 +96,8 @@ StatusOr<ColumnPtr> CastStructExpr::evaluate_checked(ExprContext* context, Chunk
 
     auto casted_struct = StructColumn::create(std::move(casted_fields), _type.field_names);
     RETURN_IF_ERROR(down_cast<StructColumn*>(casted_struct.get())->unfold_const_children(_type));
-<<<<<<< HEAD
     if (orig_column->is_constant()) {
         return ConstColumn::create(std::move(casted_struct), orig_column->size());
-=======
-    // Same as above: keep the constant wrapper so every row of the chunk still resolves to the
-    // single row that was actually cast.
-    if (orig_column->is_constant()) {
-        return ConstColumn::create(casted_struct, orig_column->size());
->>>>>>> 31830600584... [BugFix] Keep a constant MAP or STRUCT constant across a second cast (#62645)
     }
     if (!orig_column->is_nullable()) {
         return std::move(casted_struct);

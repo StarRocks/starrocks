@@ -18,6 +18,7 @@
 
 #include "column/array_column.h"
 #include "column/column_helper.h"
+#include "column/const_column.h"
 #include "column/struct_column.h"
 #include "exprs/mock_vectorized_expr.h"
 
@@ -228,9 +229,7 @@ TEST_F(SubfieldExprTest, subfield_multi_level_test) {
     expr->add_child(new_fake_const_expr(std::move(column), struct_type));
     auto result = expr->evaluate(nullptr, nullptr);
     EXPECT_TRUE(result->is_nullable());
-<<<<<<< HEAD
     EXPECT_EQ("['smith', NULL, 'cruise']", result->debug_string());
-=======
     EXPECT_EQ(3, result->size());
     EXPECT_EQ("'smith'", result->debug_item(0));
     EXPECT_EQ("NULL", result->debug_item(1));
@@ -384,6 +383,6 @@ TEST_F(SubfieldExprTest, subfield_const_column_null_field_is_null_on_every_row) 
             EXPECT_EQ("hello", result->get(i).get_slice().to_string()) << "row " << i;
         }
     }
->>>>>>> 31830600584... [BugFix] Keep a constant MAP or STRUCT constant across a second cast (#62645)
 }
+
 } // namespace starrocks

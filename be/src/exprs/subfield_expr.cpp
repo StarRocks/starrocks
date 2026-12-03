@@ -47,9 +47,6 @@ public:
             return ColumnHelper::create_const_null_column(num_rows);
         }
 
-<<<<<<< HEAD
-        NullColumnPtr union_null_column = NullColumn::create(num_rows, false);
-=======
         // A constant column reports `num_rows` logical rows but only keeps a single physical row.
         // Walk into that single row and hand the selected subfield back as a constant of the same
         // logical size. Unfolding the whole struct up front instead copies every field `num_rows`
@@ -66,7 +63,6 @@ public:
         }
 
         NullColumnPtr union_null_column = NullColumn::create(col->size(), false);
->>>>>>> 31830600584... [BugFix] Keep a constant MAP or STRUCT constant across a second cast (#62645)
 
         for (size_t i = 0; i < _used_subfield_names.size(); i++) {
             const std::string& fieldname = _used_subfield_names[i];
