@@ -98,15 +98,12 @@ private:
     Expr* _cast_expr{nullptr};
     // Chunk for holding data read from the source column iterator
     Chunk _source_chunk;
-<<<<<<< HEAD
     // Rebuild the flat JSON sub-column values as JSON (flat_json::flat_column_to_json) instead of casting.
     bool _flat_json_to_json{false};
     LogicalType _source_type{TYPE_UNKNOWN};
-=======
     // Whether the source column's zone map can be parsed as the target type without changing the
     // value or the ordering. Computed once from the two types by the constructor.
     bool _zone_map_forwardable{false};
->>>>>>> 28936269d62... [BugFix] Stop a cast column iterator from pruning pages with a zone map of another type (#62010)
 };
 
 } // namespace starrocks

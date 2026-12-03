@@ -31,16 +31,13 @@
 #include "storage/rowset/default_value_column_iterator.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/series_column_iterator.h"
-<<<<<<< HEAD
-#include "types/json_value.h"
-=======
 #include "storage/tablet_schema_helper.h"
 #include "storage/types.h"
 #include "storage_primitive/column_predicate_factory.h"
 #include "testutil/schema_test_helper.h"
 #include "types/date_value.h"
+#include "types/json_value.h"
 #include "types/timestamp_value.h"
->>>>>>> 28936269d62... [BugFix] Stop a cast column iterator from pruning pages with a zone map of another type (#62010)
 
 namespace starrocks {
 
