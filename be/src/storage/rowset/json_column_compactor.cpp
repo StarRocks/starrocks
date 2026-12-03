@@ -290,6 +290,7 @@ Status FlatJsonColumnCompactor::_compact_columns(MutableColumns& json_datas) {
     _flat_paths.clear();
     _flat_types.clear();
     _flat_columns.clear();
+    _value_stats.clear();
     _subcolumn_dict_valid.clear();
     _has_remain = false;
     _remain_filter.reset();

@@ -2370,7 +2370,6 @@ TEST_F(FlatJsonColumnCompactTest, CompactJsonNullableToNonNullableOutputErrorWit
         EXPECT_TRUE(st.is_internal_error()) << "mode=" << static_cast<int>(mode) << " " << st.to_string();
     }
 }
-<<<<<<< HEAD
 // Compaction reads flat inputs through a layout derived from their sub-columns' metadata, casting each source
 // sub-column to the derived type. Segments that flattened the same path to different types must still come out
 // of compaction with every value unchanged: past INT64_MAX, negative next to unsigned, past 2^53 next to doubles,
@@ -3011,7 +3010,7 @@ TEST_F(FlatJsonColumnCompactTest, testReadKeyWithPathsBelowAndValuesInRemain) {
         EXPECT_EQ("{q: 0}", col->debug_item(2)) << "mode=" << static_cast<int>(mode);
         EXPECT_EQ("{q: 7}", col->debug_item(3)) << "mode=" << static_cast<int>(mode);
     }
-=======
+}
 
 TEST_F(FlatJsonColumnCompactTest, testCompactFallsBackWhenSubfieldExceedsStringLimit) {
     // A subfield longer than config::olap_string_max_length is survivable at load time --
@@ -3227,7 +3226,6 @@ TEST_F(FlatJsonColumnCompactTest, testCompactFallsBackOnAnyWriteFailure) {
     EXPECT_EQ(R"({"a": 1, "b": 21})", read_col->debug_item(0));
     EXPECT_EQ(R"({"a": 2, "b": 22})", read_col->debug_item(1));
     EXPECT_EQ(R"({"a": 3, "b": 23})", read_col->debug_item(2));
->>>>>>> d47284c91f1... [BugFix] Fall back to plain JSON when compaction cannot flatten a column (#61647)
 }
 
 } // namespace starrocks
