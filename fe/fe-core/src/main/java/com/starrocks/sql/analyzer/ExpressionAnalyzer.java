@@ -1047,6 +1047,13 @@ public class ExpressionAnalyzer {
                 castType = cast.getTargetTypeDef().getType();
             }
             Type fromType = cast.getChild(0).getType();
+            if (cast.isTrinoStringFormat() && castType.isStringType()) {
+                Expr formatted = formatForTrinoStringCast(cast.getChild(0), cast, context);
+                if (formatted != null) {
+                    cast.setChild(0, formatted);
+                    fromType = formatted.getType();
+                }
+            }
             if (!TypeManager.canCastTo(fromType, castType)) {
                 throw new SemanticException("Invalid type cast from " + fromType.toSql() + " to "
                         + castType.toSql() + " in sql `" +
@@ -1056,6 +1063,24 @@ public class ExpressionAnalyzer {
 
             cast.setType(castType);
             return null;
+        }
+
+        // A Trino dialect CAST to a string type writes DOUBLE and REAL in Trino's scientific notation (2.99E2, 1.0E-1)
+        // and BOOLEAN as true / false, where the StarRocks cast writes 299, 0.1 and 1. Other types keep the cast.
+        private Expr formatForTrinoStringCast(Expr value, CastExpr cast, Scope scope) {
+            Type type = value.getType();
+            FunctionCallExpr formatted;
+            if (type.isFloatingPointType()) {
+                formatted = new FunctionCallExpr(FunctionSet.TRINO_DOUBLE_TO_VARCHAR, Lists.newArrayList(value),
+                        cast.getPos());
+            } else if (type.isBoolean()) {
+                formatted = new FunctionCallExpr(FunctionSet.IF,
+                        Lists.newArrayList(value, new StringLiteral("true"), new StringLiteral("false")), cast.getPos());
+            } else {
+                return null;
+            }
+            visitFunctionCall(formatted, scope);
+            return formatted;
         }
 
         @Override
