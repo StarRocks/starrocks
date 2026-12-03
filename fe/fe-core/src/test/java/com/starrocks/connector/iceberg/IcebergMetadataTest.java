@@ -133,6 +133,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
@@ -171,6 +172,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.starrocks.catalog.Table.TableType.ICEBERG;
 import static com.starrocks.catalog.Type.DATE;
@@ -227,6 +229,88 @@ public class IcebergMetadataTest extends TableTestBase {
                 Executors.newSingleThreadExecutor(), Executors.newSingleThreadExecutor(), null);
         List<String> expectResult = Lists.newArrayList("db1", "db2");
         Assertions.assertEquals(expectResult, metadata.listDbNames(connectContext));
+    }
+
+    @Test
+    public void testTableVersionRangeRejectsLostCurrentSnapshot(@Mocked IcebergCatalog icebergCatalog) {
+        org.apache.iceberg.Table nativeTable = CachingIcebergCatalogTest.createTableWithBrokenLazySnapshots();
+        IcebergTable table = IcebergTable.builder()
+                .setSrTableName("t")
+                .setCatalogName(CATALOG_NAME)
+                .setCatalogDBName("db")
+                .setCatalogTableName("t")
+                .setFullSchema(IcebergApiConverter.toFullSchemas(nativeTable.schema()))
+                .setNativeTable(nativeTable)
+                .build();
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergCatalog,
+                Executors.newSingleThreadExecutor(), Executors.newSingleThreadExecutor(), null);
+        long current = nativeTable.currentSnapshot().snapshotId();
+        Assertions.assertEquals(TableVersionRange.withEnd(Optional.of(current)),
+                metadata.getTableVersionRange("db", table, Optional.empty(), Optional.empty()));
+
+        Assertions.assertThrows(IllegalArgumentException.class, nativeTable::snapshots);
+        // A lost current snapshot must fail the query, not plan the table as empty.
+        StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> metadata.getTableVersionRange("db", table, Optional.empty(), Optional.empty()));
+        Assertions.assertTrue(e.getMessage().contains("lost its current snapshot"), e.getMessage());
+    }
+
+    @Test
+    public void testTableVersionRangeReadsCurrentSnapshotOnce(@Mocked IcebergCatalog icebergCatalog) {
+        // Another query's failed lazy snapshot load lands right after the first read of the shared metadata.
+        TableMetadata lazy = CachingIcebergCatalogTest.createBrokenLazyMetadata();
+        long current = lazy.currentSnapshot().snapshotId();
+        // Armed only for the call under test, not for building the table.
+        AtomicInteger reads = new AtomicInteger(Integer.MIN_VALUE / 2);
+        TableOperations ops = Mockito.mock(TableOperations.class);
+        Mockito.when(ops.current()).thenAnswer(invocation -> {
+            if (reads.incrementAndGet() == 2) {
+                Assertions.assertThrows(IllegalArgumentException.class, lazy::snapshots);
+            }
+            return lazy;
+        });
+        org.apache.iceberg.Table nativeTable = new BaseTable(ops, "db.t");
+        IcebergTable table = IcebergTable.builder()
+                .setSrTableName("t")
+                .setCatalogName(CATALOG_NAME)
+                .setCatalogDBName("db")
+                .setCatalogTableName("t")
+                .setFullSchema(IcebergApiConverter.toFullSchemas(lazy.schema()))
+                .setNativeTable(nativeTable)
+                .build();
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergCatalog,
+                Executors.newSingleThreadExecutor(), Executors.newSingleThreadExecutor(), null);
+        reads.set(0);
+        Assertions.assertEquals(TableVersionRange.withEnd(Optional.of(current)),
+                metadata.getTableVersionRange("db", table, Optional.empty(), Optional.empty()));
+    }
+
+    @Test
+    public void testMetadataTableScanRejectsLostCurrentSnapshot(@Mocked IcebergCatalog icebergCatalog) {
+        org.apache.iceberg.Table nativeTable = CachingIcebergCatalogTest.createTableWithBrokenLazySnapshots();
+        IcebergTable table = IcebergTable.builder()
+                .setSrTableName("t")
+                .setCatalogName(CATALOG_NAME)
+                .setCatalogDBName("db")
+                .setCatalogTableName("t")
+                .setFullSchema(IcebergApiConverter.toFullSchemas(nativeTable.schema()))
+                .setNativeTable(nativeTable)
+                .build();
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergCatalog,
+                Executors.newSingleThreadExecutor(), Executors.newSingleThreadExecutor(), null);
+        new MockUp<IcebergMetadata>() {
+            @Mock
+            public com.starrocks.catalog.Table getTable(ConnectContext context, String dbName, String tblName) {
+                return table;
+            }
+        };
+        ConnectContext.set(connectContext);
+
+        Assertions.assertThrows(IllegalArgumentException.class, nativeTable::snapshots);
+        // An unversioned metadata table scan must not read a lost current snapshot as a table without snapshots.
+        StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> metadata.getSerializedMetaSpec("db", "t", -1, null, MetadataTableType.FILES));
+        Assertions.assertTrue(e.getMessage().contains("lost its current snapshot"), e.getMessage());
     }
 
     @Test

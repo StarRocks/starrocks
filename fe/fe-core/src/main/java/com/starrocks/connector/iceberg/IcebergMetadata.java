@@ -95,6 +95,7 @@ import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.HistoryEntry;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Metrics;
@@ -113,6 +114,7 @@ import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StarRocksIcebergTableScan;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -585,13 +587,29 @@ public class IcebergMetadata implements ConnectorMetadata {
 
         if (endVersion.isEmpty()) {
             IcebergTable icebergTable = (IcebergTable) table;
-            Optional<Long> snapshotId = Optional.ofNullable(icebergTable.getNativeTable().currentSnapshot())
+            Optional<Long> snapshotId = Optional.ofNullable(currentSnapshotOrFail(icebergTable))
                     .map(Snapshot::snapshotId);
             return TableVersionRange.withEnd(snapshotId);
         } else {
             Long snapshotId = getSnapshotIdFromVersion(((IcebergTable) table).getNativeTable(), endVersion.get());
             return TableVersionRange.withEnd(Optional.of(snapshotId));
         }
+    }
+
+    // The current snapshot, or null for a table without one. Read it once and check that same read: a failed lazy
+    // snapshot load in another query can lose it between two reads of the shared table, and treating a lost current
+    // snapshot as an empty table returns wrong results without an error.
+    private static Snapshot currentSnapshotOrFail(IcebergTable icebergTable) {
+        org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
+        TableMetadata metadata = nativeTable instanceof HasTableOperations hasOps && hasOps.operations() != null
+                ? hasOps.operations().current() : null;
+        Snapshot current = metadata != null ? metadata.currentSnapshot() : nativeTable.currentSnapshot();
+        if (current == null && metadata != null && metadata.ref(SnapshotRef.MAIN_BRANCH) != null) {
+            throw new StarRocksConnectorException("Iceberg table %s.%s.%s lost its current snapshot after a " +
+                    "failed snapshot load, please retry", icebergTable.getCatalogName(),
+                    icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName());
+        }
+        return current;
     }
 
     @Override
@@ -682,11 +700,11 @@ public class IcebergMetadata implements ConnectorMetadata {
         IcebergTable icebergTable = (IcebergTable) getTable(new ConnectContext(), dbName, tableName);
         org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
         if (snapshotId == -1) {
-            Snapshot currentSnapshot = nativeTable.currentSnapshot();
+            Snapshot currentSnapshot = currentSnapshotOrFail(icebergTable);
             if (currentSnapshot == null) {
                 return IcebergMetaSpec.EMPTY;
             } else {
-                snapshotId = nativeTable.currentSnapshot().snapshotId();
+                snapshotId = currentSnapshot.snapshotId();
             }
         }
         Snapshot snapshot = nativeTable.snapshot(snapshotId);

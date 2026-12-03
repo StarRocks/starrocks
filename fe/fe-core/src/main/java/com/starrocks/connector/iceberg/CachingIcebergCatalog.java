@@ -36,11 +36,13 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StarRocksIcebergTableScan;
@@ -271,6 +273,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         if (ConnectContext.get() == null || ConnectContext.get().getCommand() == MysqlCommand.COM_QUERY) {
             tableLatestAccessTime.put(icebergTableName, System.currentTimeMillis());
         }
+        evictIfCurrentSnapshotLost(icebergTableName);
         try {
             TABLE_LOAD_CONTEXT.set(connectContext);
             return tables.get(icebergTableName);
@@ -284,6 +287,26 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         } finally {
             TABLE_LOAD_CONTEXT.remove();
         }
+    }
+
+    // Drop a cached table whose current snapshot was lost (see hasLostCurrentSnapshot) so it is loaded again.
+    private void evictIfCurrentSnapshotLost(IcebergTableName key) {
+        Table cachedTable = tables.getIfPresent(key);
+        if (hasLostCurrentSnapshot(cachedTable) && tables.asMap().remove(key, cachedTable)) {
+            LOG.warn("Evicted cached iceberg table {}.{}.{}: its current snapshot is gone after a failed lazy " +
+                    "snapshot load", catalogName, key.dbName, key.tableName);
+        }
+    }
+
+    // A REST catalog in snapshot-loading-mode=refs loads the snapshot history on first use. When that load
+    // returns a list without the current snapshot, Iceberg has already replaced the snapshot map before its
+    // validation throws, so the shared metadata keeps a main branch whose snapshot it can no longer resolve.
+    static boolean hasLostCurrentSnapshot(Table table) {
+        if (!(table instanceof HasTableOperations hasOps) || hasOps.operations() == null) {
+            return false;
+        }
+        TableMetadata metadata = hasOps.operations().current();
+        return metadata != null && metadata.ref(SnapshotRef.MAIN_BRANCH) != null && metadata.currentSnapshot() == null;
     }
 
     @Override
@@ -719,10 +742,6 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         List<List<String>> partitionNames = getAllCachedPartitionNames();
         counter.put("Database", databases.estimatedSize());
         counter.put("Table", tables.estimatedSize());
-        counter.put("TableSnapshot", tables.asMap().values()
-                .stream()
-                .mapToLong(this::countSnapshotsSafe)
-                .sum());
         counter.put("PartitionNames", partitionNames
                 .stream()
                 .mapToLong(List::size)
@@ -767,17 +786,5 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         // Weights are applied by Caffeine's maintenance, which may still be queued on the executor.
         cache.cleanUp();
         return cache.policy().eviction().map(e -> e.weightedSize().orElse(0L)).orElse(0L);
-    }
-
-    private long countSnapshotsSafe(Table table) {
-        if (!(table instanceof BaseTable)) {
-            return 0;
-        }
-        BaseTable baseTable = (BaseTable) table;
-        TableOperations ops = baseTable.operations();
-        if (ops == null || ops.current() == null || ops.current().snapshots() == null) {
-            return 0;
-        }
-        return ops.current().snapshots().size();
     }
 }
