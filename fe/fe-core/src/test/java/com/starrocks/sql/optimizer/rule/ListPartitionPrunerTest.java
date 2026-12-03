@@ -204,6 +204,7 @@ public class ListPartitionPrunerTest {
     }
 
     @Test
+<<<<<<< HEAD
     public void testUnconvertedPartitionKeepsPredicateForExecution() throws AnalysisException {
         // Partition 1 ('hello') cannot be converted to INT, so it is kept. Its rows have not been checked, so the
         // predicate must stay in noEvalConjuncts; external scans only evaluate those at runtime.
@@ -245,6 +246,8 @@ public class ListPartitionPrunerTest {
     }
 
     @Test
+=======
+>>>>>>> b686a6c87a8... [BugFix][RB-1188] Do not prune a LIST partitioned table to its NULL partitions for CAST(col) IS NULL (#70760)
     public void testEmptyConjunctsOrPartitionColumns() throws AnalysisException {
         conjuncts.clear();
         Assertions.assertEquals(null, pruner.prune());
