@@ -377,6 +377,18 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Type: Average
 - Description: Number of jobs in schema change.
 
+## `flat_json_compaction_fallback_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Number of fallback attempts to plain JSON after flattening fails during compaction. This excludes normal plain-JSON merges and memory-budget fallbacks counted by `flat_json_compaction_plain_fallback_total`.
+
+## `flat_json_write_fallback_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Number of fallback attempts to plain JSON after flattening fails during ingestion. Columns with no paths worth flattening are excluded.
+
 ## `float_column_pool_bytes`
 
 - Unit: Bytes

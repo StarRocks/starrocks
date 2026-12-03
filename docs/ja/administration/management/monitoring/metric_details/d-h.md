@@ -377,6 +377,18 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - タイプ: 平均
 - 説明: スキーマ変更中のジョブの数。
 
+## `flat_json_compaction_fallback_total`
+
+- 単位: カウント
+- タイプ: 累積値
+- 説明: コンパクション中のフラット化失敗により、通常の JSON へのフォールバックを試みた回数。通常の JSON マージおよび `flat_json_compaction_plain_fallback_total` が計測するメモリしきい値によるフォールバックは含みません。
+
+## `flat_json_write_fallback_total`
+
+- 単位: カウント
+- タイプ: 累積値
+- 説明: 取り込み中のフラット化失敗により、通常の JSON へのフォールバックを試みた回数。抽出に適したパスがない列は含みません。
+
 ## `float_column_pool_bytes`
 
 - 単位: バイト
