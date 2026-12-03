@@ -934,13 +934,14 @@ public class EditLog {
                 }
                 case OperationType.OP_ADD_BASIC_STATS_META: {
                     BasicStatsMeta basicStatsMeta = (BasicStatsMeta) journal.data();
+                    List<Long> partitions = basicStatsMeta.takeRowCountRefreshPartitions();
                     globalStateMgr.getAnalyzeMgr().replayAddBasicStatsMeta(basicStatsMeta);
                     // The follower replays the stats meta log, indicating that the master has re-completed
                     // statistic, and the follower's should refresh cache here.
                     // We don't need to refresh statistics when checkpointing
                     if (!GlobalStateMgr.isCheckpointThread()) {
                         globalStateMgr.getAnalyzeMgr().refreshBasicStatisticsCache(basicStatsMeta.getDbId(),
-                                basicStatsMeta.getTableId(), basicStatsMeta.getColumns(), true);
+                                basicStatsMeta.getTableId(), basicStatsMeta.getColumns(), true, partitions);
                     }
                     break;
                 }
@@ -2232,6 +2233,16 @@ public class EditLog {
 
     public void logAddBasicStatsMeta(BasicStatsMeta meta, WALApplier walApplier) {
         logJsonObject(OperationType.OP_ADD_BASIC_STATS_META, meta, walApplier);
+    }
+
+    public void logAddBasicStatsMeta(BasicStatsMeta meta, List<Long> partitions, WALApplier applier) {
+        if (partitions == null) {
+            logAddBasicStatsMeta(meta, applier);
+            return;
+        }
+        // Keep the same opcode and WAL gate. The applier sees the original metadata, not the JSON event.
+        logJsonObject(OperationType.OP_ADD_BASIC_STATS_META, meta.toRowCountRefreshJournal(partitions),
+                applier == null ? null : ignored -> applier.apply(meta));
     }
 
     public void logRemoveBasicStatsMeta(BasicStatsMeta meta, WALApplier walApplier) {

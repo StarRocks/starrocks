@@ -23,6 +23,7 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
@@ -171,6 +172,24 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
             statsCacheKeyList.add(new TableStatsCacheKey(table.getId(), partition.getId()));
         }
 
+        refreshTableStatisticKeys(statsCacheKeyList, isSync);
+    }
+
+    @Override
+    public void refreshTableStatistic(Table table, List<Long> partitions, boolean isSync) {
+        List<TableStatsCacheKey> keys = new ArrayList<>(partitions.size());
+        for (long id : partitions) {
+            if (table.getPartition(id) != null && !(table instanceof OlapTable olap && olap.isTempPartition(id))) {
+                keys.add(new TableStatsCacheKey(table.getId(), id));
+            }
+        }
+        refreshTableStatisticKeys(keys, isSync);
+    }
+
+    private void refreshTableStatisticKeys(List<TableStatsCacheKey> statsCacheKeyList, boolean isSync) {
+        if (statsCacheKeyList.isEmpty()) {
+            return;
+        }
         try {
             TableStatsCacheLoader loader = new TableStatsCacheLoader();
             CompletableFuture<Map<TableStatsCacheKey, Optional<Long>>> future = loader.asyncLoadAll(statsCacheKeyList,
