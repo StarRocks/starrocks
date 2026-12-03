@@ -1988,12 +1988,8 @@ public class GlobalStateMgr {
 
         // domain resolver
         domainResolver.start();
-<<<<<<< HEAD
-=======
         // keeps the IPs of all nodes resolved, so request paths never wait on DNS
         nodeAddressRefresher.start();
-        ldapGroupCacheMgr.start();
->>>>>>> 60fe9f7b0c8... [BugFix][RB-2057] Fix DNS stalls holding the table lock in load planning (#71400)
         if (RunMode.isSharedDataMode()) {
             compactionMgr.start();
             StarMgrServer.getCurrentState().startCheckpointWorker();
