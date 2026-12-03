@@ -369,7 +369,7 @@ public class ScalarOperatorToIcebergExpr {
                     }
                     // A complex LIKE only implies startsWith: retain the complete row predicate and use
                     // this superset for inclusive pruning, never under NOT or for strict conversion.
-                    if (firstWildcard > 0 && usePreimage(context)
+                    if (firstWildcard > 0 && !context.isStrict() && !context.isInsideNot()
                             && operator.getChild(0) instanceof ColumnRefOperator
                             && operator.getChild(0).getType().isVarchar()
                             && getResultType(columnName, context).typeId() == Type.TypeID.STRING) {

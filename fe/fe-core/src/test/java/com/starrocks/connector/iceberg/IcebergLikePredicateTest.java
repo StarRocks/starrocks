@@ -113,16 +113,11 @@ public class IcebergLikePredicateTest {
     }
 
     @Test
-    public void testPruningSwitchAndStrictConversion() {
+    public void testStrictAndNotConversionKeepFallback() {
         ScalarOperator complex = like(S, "abc%tail%");
         Assertions.assertNull(converter.convertStrict(List.of(complex), context));
         Assertions.assertEquals(Expressions.alwaysTrue(), converter.convert(List.of(complex),
                 new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct(), true, false)));
-        ConnectContext.get().getSessionVariable().setEnableIcebergFunctionPredicatePruning(false);
-        Assertions.assertEquals(Expressions.alwaysTrue(), convert(complex));
-        Assertions.assertEquals(Expressions.startsWith("s", "abc").toString(), convert(like(S, "abc%")).toString());
-        ConnectContext.remove();
-        Assertions.assertEquals(Expressions.alwaysTrue(), convert(complex));
     }
 
     @Test

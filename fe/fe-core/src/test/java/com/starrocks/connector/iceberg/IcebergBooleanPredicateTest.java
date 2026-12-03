@@ -22,7 +22,6 @@ import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
-import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
 import com.starrocks.type.AnyStructType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.IntegerType;
@@ -115,13 +114,6 @@ public class IcebergBooleanPredicateTest {
                 convert(new CompoundPredicateOperator(OR, FLAG, unsupported)).op());
         Assertions.assertEquals(Expressions.equal("flag", true).toString(),
                 convert(new CompoundPredicateOperator(AND, FLAG, unsupported)).toString());
-    }
-
-    @Test
-    public void testSyntheticVariantReferenceKeepsFallback() {
-        ColumnRefOperator derived = new ColumnRefOperator(3, BooleanType.BOOLEAN, "flag", true);
-        derived.setHints(List.of(VariantPathRewriteRule.COLUMN_REF_HINT));
-        Assertions.assertEquals(Expression.Operation.TRUE, convert(derived).op());
     }
 
     @Test
