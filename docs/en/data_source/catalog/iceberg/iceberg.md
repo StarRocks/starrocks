@@ -348,6 +348,8 @@ If you use REST as metastore, you must specify the metastore type as REST (`"ice
   - Required: No
   - Description: Whether to enable view endpoints for view-related operations. If set to `false`, view operations like `getView` will be disabled. Default: `true`.
 
+During SELECT query planning, repeated references to an Iceberg view reuse the SDK view metadata already loaded in that query's connector metadata. Each reference still creates its own StarRocks view and is parsed and analyzed separately. This reuse follows the query-level lifecycle of native table metadata; a subsequent query loads catalog metadata again. Concurrent cache misses may load the view more than once. This cache does not guarantee a single view revision across concurrent remote DDL changes.
+
 
 The following example creates an Iceberg catalog named `tabular` that uses Tabular as metastore:
 
