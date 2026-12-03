@@ -34,6 +34,7 @@
 
 package com.starrocks.mysql.nio;
 
+import com.starrocks.common.ErrorCode;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.mysql.MysqlProto;
@@ -109,9 +110,23 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
                             throw new AfterConnectedException(registerResult.second);
                         }
 
+                        String loginUser = context.getQualifiedUser();
                         result = MysqlProto.authenticate(context, result.authPacket());
                         if (result.state() != NegotiateState.OK) {
                             throw new AfterConnectedException(result.state().getMsg());
+                        }
+
+                        // The connection was counted under the login name, but authentication may match an
+                        // account with another name. Move the count so that closing releases the right one.
+                        Pair<Boolean, String> userChangeResult =
+                                connectScheduler.onUserChanged(context, loginUser, context.getQualifiedUser());
+                        if (!userChangeResult.first) {
+                            // keep the login name so that cleanup releases the count it was registered with
+                            context.setQualifiedUser(loginUser);
+                            context.getState().setErrorCode(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS);
+                            context.getState().setError(userChangeResult.second);
+                            MysqlProto.sendResponsePacket(context);
+                            throw new AfterConnectedException(userChangeResult.second);
                         }
 
                         MysqlProto.sendResponsePacket(context);
