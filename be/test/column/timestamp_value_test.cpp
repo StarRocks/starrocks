@@ -117,6 +117,38 @@ TEST(TimestampValueTest, cast) {
     ASSERT_EQ(1078012800000, date.to_unixtime());
 }
 
+TEST(TimestampValueTest, from_string_rejects_bad_char_after_date) {
+    // Only 'T' or spaces may follow the date; anything else must not silently drop the time part.
+    for (const std::string s :
+         {"2026-11-18X12:00:00", "2026-11-18--12::00::00", "2026-11-18abc", "2026-11-18-", "2026-11-18.123"}) {
+        TimestampValue ts;
+        ASSERT_FALSE(ts.from_string(s.data(), s.size())) << s;
+        DateValue d;
+        ASSERT_FALSE(d.from_string(s.data(), s.size())) << s;
+    }
+
+    // Forms that keep their meaning.
+    std::vector<std::pair<std::string, std::string>> cases = {
+            {"2026-11-18", "2026-11-18 00:00:00"},
+            {"2026-11-18T", "2026-11-18 00:00:00"},
+            {"2026-11-18 ", "2026-11-18 00:00:00"},
+            {"  2026-11-18  ", "2026-11-18 00:00:00"},
+            {"2026-11-18 12:00:00", "2026-11-18 12:00:00"},
+            {"2026-11-18T12:00:00", "2026-11-18 12:00:00"},
+            {"2026-11-18   12:00:00", "2026-11-18 12:00:00"},
+            {"2026-11-18 12:00", "2026-11-18 12:00:00"},
+            {"20261118120000", "2026-11-18 12:00:00"},
+    };
+    for (const auto& [in, expected] : cases) {
+        TimestampValue ts;
+        ASSERT_TRUE(ts.from_string(in.data(), in.size())) << in;
+        ASSERT_EQ(expected, ts.to_string()) << in;
+        DateValue d;
+        ASSERT_TRUE(d.from_string(in.data(), in.size())) << in;
+        ASSERT_EQ(expected.substr(0, 10), d.to_string()) << in;
+    }
+}
+
 TEST(TimestampValueTest, unixTime) {
     auto v = TimestampValue::create(2004, 2, 29, 23, 30, 30);
     ASSERT_EQ(1078097430000, v.to_unixtime());

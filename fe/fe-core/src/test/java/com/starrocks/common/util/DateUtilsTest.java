@@ -138,6 +138,19 @@ public class DateUtilsTest {
     }
 
     @Test
+    public void testIsDateWithBadTimeSeparatorLikeBE() {
+        for (String str : new String[] {"2026-11-18abc", "2026-11-18X12:00:00", "2026-11-18--12::00::00",
+                "2026-11-18-", "2026-11-18.123", "  2026-11-18X  "}) {
+            Assertions.assertTrue(DateUtils.isDateWithBadTimeSeparatorLikeBE(str), str);
+        }
+        for (String str : new String[] {"2026-11-18", "2026-11-18 ", "2026-11-18T", "2026-11-18 12:00:00",
+                "2026-11-18T12:00:00", "2026-11-18\t12:00:00", "2026-11-31X", "2026/11/18 12:00:00",
+                "26-11-18X", "20261118120000", "2026-11-18é", "2026年11月18", "2026－11－18X", "abc", ""}) {
+            Assertions.assertFalse(DateUtils.isDateWithBadTimeSeparatorLikeBE(str), str);
+        }
+    }
+
+    @Test
     public void testProbeFormat() {
         try {
             String datetime = "20250225112345";
