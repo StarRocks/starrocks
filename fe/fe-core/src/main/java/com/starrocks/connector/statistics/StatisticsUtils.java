@@ -17,9 +17,11 @@ package com.starrocks.connector.statistics;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
+import com.starrocks.catalog.Catalog;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
+import com.starrocks.connector.ConnectorType;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.SemanticException;
@@ -49,6 +51,7 @@ public class StatisticsUtils {
     private static final Logger LOG = LogManager.getLogger(StatisticsUtils.class);
 
     public static Table getTableByUUID(ConnectContext context, String tableUUID) {
+<<<<<<< HEAD
         String[] splits = tableUUID.split("\\.");
 
         Preconditions.checkState(splits.length == 4);
@@ -61,31 +64,70 @@ public class StatisticsUtils {
         } else {
             throw new SemanticException("Table [%s.%s.%s] does not exist", splits[0], splits[1], splits[2]);
         }
+=======
+        return resolveStatisticsTable(context, parseStatisticsTableName(tableUUID), tableUUID);
+>>>>>>> f34f343b26f... [BugFix] Resolve Iceberg ANALYZE statistics for nested namespaces (#71917)
     }
 
     public static Triple<String, Database, Table> getTableTripleByUUID(ConnectContext context, String tableUUID) {
-        String[] splits = tableUUID.split("\\.");
-
-        Preconditions.checkState(splits.length == 4);
-        Database db = GlobalStateMgr.getCurrentState().getMetadataMgr().getDb(context, splits[0], splits[1]);
+        StatisticsTableName name = parseStatisticsTableName(tableUUID);
+        Database db = GlobalStateMgr.getCurrentState().getMetadataMgr().getDb(context, name.catalog(), name.database());
         if (db == null) {
-            throw new SemanticException("Database [%s.%s] does not exist", splits[0], splits[1]);
+            throw new SemanticException("Database [%s.%s] does not exist", name.catalog(), name.database());
         }
 
+<<<<<<< HEAD
         Table table = GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(context, splits[0], splits[1], splits[2]);
         if (table == null) {
             throw new SemanticException("Table [%s.%s.%s] does not exist", splits[0], splits[1], splits[2]);
+=======
+        return ImmutableTriple.of(name.catalog(), db, resolveStatisticsTable(context, name, tableUUID));
+    }
+
+    private static Table resolveStatisticsTable(ConnectContext context, StatisticsTableName name, String tableUUID) {
+        Table table = GlobalStateMgr.getCurrentState().getStatisticStorage()
+                .resolveConnectorTableForStatistics(context, name.catalog(), name.database(), name.table());
+        if (table == null || !table.getUUID().equals(tableUUID)) {
+            throw new SemanticException("Table [%s.%s.%s] does not exist", name.catalog(), name.database(), name.table());
+>>>>>>> f34f343b26f... [BugFix] Resolve Iceberg ANALYZE statistics for nested namespaces (#71917)
         }
-        if (!table.getUUID().equals(tableUUID)) {
-            throw new SemanticException("Table [%s.%s.%s] does not exist", splits[0], splits[1], splits[2]);
+        return table;
+    }
+
+    private static StatisticsTableName parseStatisticsTableName(String tableUUID) {
+        int catalogEnd = tableUUID.indexOf('.');
+        int tableEnd = tableUUID.lastIndexOf('.');
+        int databaseEnd = tableUUID.lastIndexOf('.', tableEnd - 1);
+        Preconditions.checkState(catalogEnd > 0 && databaseEnd > catalogEnd + 1 &&
+                tableEnd > databaseEnd + 1 && tableEnd < tableUUID.length() - 1,
+                "Invalid connector statistics table UUID");
+
+        String catalogName = tableUUID.substring(0, catalogEnd);
+        // Iceberg namespaces can contain dots. Decode them without changing the persisted UUID.
+        if (tableUUID.indexOf('.', catalogEnd + 1) != databaseEnd) {
+            Catalog catalog = GlobalStateMgr.getCurrentState().getCatalogMgr().getCatalogByName(catalogName);
+            Preconditions.checkState(catalog != null && ConnectorType.ICEBERG.getName().equalsIgnoreCase(catalog.getType()),
+                    "Invalid connector statistics table UUID");
         }
 
-        return ImmutableTriple.of(splits[0], db, table);
+        return new StatisticsTableName(catalogName, tableUUID.substring(catalogEnd + 1, databaseEnd),
+                tableUUID.substring(databaseEnd + 1, tableEnd));
+    }
+
+    private record StatisticsTableName(String catalog, String database, String table) {
     }
 
     public static List<String> getTableNameByUUID(String tableUUID) {
-        String[] splits = tableUUID.split("\\.");
-        Preconditions.checkState(splits.length >= 3);
+        String[] splits = tableUUID.split("\\.", -1);
+        if (splits.length > 4) {
+            StatisticsTableName name = parseStatisticsTableName(tableUUID);
+            // Check the UUID before callers use the decoded name to build statistics SQL.
+            try (ConnectContext.ContextScope scope = ConnectContext.enterOnlyReadIcebergCacheScope(ConnectContext.get())) {
+                resolveStatisticsTable(scope.getContext(), name, tableUUID);
+            }
+            return ImmutableList.of(name.catalog(), name.database(), name.table());
+        }
+        Preconditions.checkState(splits.length >= 3 && !splits[2].isEmpty());
         return ImmutableList.of(splits[0], splits[1], splits[2]);
     }
 
