@@ -640,8 +640,7 @@ Status ColumnReader::_ensure_zstd_compression_ddict(const ColumnIteratorOptions&
                        // sizes itself against a number that leaves these dictionaries out.
                        const size_t ddict_bytes = _zstd_compression_ddict->mem_usage();
                        MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->column_metadata_mem_tracker(), ddict_bytes);
-                       _meta_mem_usage.fetch_add(ddict_bytes, std::memory_order_relaxed);
-                       _segment->update_cache_size();
+                       _update_mem_usage_after_load(/*released=*/0, ddict_bytes);
                        return Status::OK();
                    })
             .status();
@@ -871,12 +870,10 @@ Status ColumnReader::load_ordinal_index(const IndexReadOptions& opts) {
     auto meta = _ordinal_index_meta.get();
     ASSIGN_OR_RETURN(auto first_load, _ordinal_index->load(opts, *meta, num_rows()));
     if (UNLIKELY(first_load)) {
-        MEM_TRACKER_SAFE_RELEASE(RuntimeEnv::GetInstance()->ordinal_index_mem_tracker(),
-                                 _ordinal_index_meta->SpaceUsedLong());
-        _meta_mem_usage.fetch_sub(_ordinal_index_meta->SpaceUsedLong(), std::memory_order_relaxed);
-        _meta_mem_usage.fetch_add(_ordinal_index->mem_usage(), std::memory_order_relaxed);
+        const size_t meta_bytes = _ordinal_index_meta->SpaceUsedLong();
+        MEM_TRACKER_SAFE_RELEASE(RuntimeEnv::GetInstance()->ordinal_index_mem_tracker(), meta_bytes);
         _ordinal_index_meta.reset();
-        _segment->update_cache_size();
+        _update_mem_usage_after_load(meta_bytes, _ordinal_index->mem_usage());
     }
     return Status::OK();
 }
@@ -887,12 +884,10 @@ Status ColumnReader::_load_zonemap_index(const IndexReadOptions& opts) {
     auto meta = _zonemap_index_meta.get();
     ASSIGN_OR_RETURN(auto first_load, _zonemap_index->load(opts, *meta));
     if (UNLIKELY(first_load)) {
-        MEM_TRACKER_SAFE_RELEASE(RuntimeEnv::GetInstance()->column_zonemap_index_mem_tracker(),
-                                 _zonemap_index_meta->SpaceUsedLong());
-        _meta_mem_usage.fetch_sub(_zonemap_index_meta->SpaceUsedLong(), std::memory_order_relaxed);
-        _meta_mem_usage.fetch_add(_zonemap_index->mem_usage());
+        const size_t meta_bytes = _zonemap_index_meta->SpaceUsedLong();
+        MEM_TRACKER_SAFE_RELEASE(RuntimeEnv::GetInstance()->column_zonemap_index_mem_tracker(), meta_bytes);
         _zonemap_index_meta.reset();
-        _segment->update_cache_size();
+        _update_mem_usage_after_load(meta_bytes, _zonemap_index->mem_usage());
     }
     return Status::OK();
 }
@@ -903,12 +898,10 @@ Status ColumnReader::_load_bitmap_index(const IndexReadOptions& opts) {
     auto meta = _bitmap_index_meta.get();
     ASSIGN_OR_RETURN(auto first_load, _bitmap_index->load(opts, *meta));
     if (UNLIKELY(first_load)) {
-        MEM_TRACKER_SAFE_RELEASE(RuntimeEnv::GetInstance()->bitmap_index_mem_tracker(),
-                                 _bitmap_index_meta->SpaceUsedLong());
-        _meta_mem_usage.fetch_sub(_bitmap_index_meta->SpaceUsedLong(), std::memory_order_relaxed);
-        _meta_mem_usage.fetch_add(_bitmap_index->mem_usage(), std::memory_order_relaxed);
+        const size_t meta_bytes = _bitmap_index_meta->SpaceUsedLong();
+        MEM_TRACKER_SAFE_RELEASE(RuntimeEnv::GetInstance()->bitmap_index_mem_tracker(), meta_bytes);
         _bitmap_index_meta.reset();
-        _segment->update_cache_size();
+        _update_mem_usage_after_load(meta_bytes, _bitmap_index->mem_usage());
     }
     return Status::OK();
 }
@@ -919,12 +912,10 @@ Status ColumnReader::_load_bloom_filter_index(const IndexReadOptions& opts) {
     auto meta = _bloom_filter_index_meta.get();
     ASSIGN_OR_RETURN(auto first_load, _bloom_filter_index->load(opts, *meta));
     if (UNLIKELY(first_load)) {
-        MEM_TRACKER_SAFE_RELEASE(RuntimeEnv::GetInstance()->bloom_filter_index_mem_tracker(),
-                                 _bloom_filter_index_meta->SpaceUsedLong());
-        _meta_mem_usage.fetch_sub(_bloom_filter_index_meta->SpaceUsedLong(), std::memory_order_relaxed);
-        _meta_mem_usage.fetch_add(_bloom_filter_index->mem_usage(), std::memory_order_relaxed);
+        const size_t meta_bytes = _bloom_filter_index_meta->SpaceUsedLong();
+        MEM_TRACKER_SAFE_RELEASE(RuntimeEnv::GetInstance()->bloom_filter_index_mem_tracker(), meta_bytes);
         _bloom_filter_index_meta.reset();
-        _segment->update_cache_size();
+        _update_mem_usage_after_load(meta_bytes, _bloom_filter_index->mem_usage());
     }
     return Status::OK();
 }
@@ -961,13 +952,11 @@ Status ColumnReader::_load_inverted_index(const std::shared_ptr<TabletIndex>& in
                            RETURN_IF(builtin_inverted_index == nullptr,
                                      Status::Corruption("Inverted index reader type mismatch"));
 
+                           const size_t meta_bytes = _builtin_inverted_index_meta->SpaceUsedLong();
                            MEM_TRACKER_SAFE_RELEASE(RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker(),
-                                                    _builtin_inverted_index_meta->SpaceUsedLong());
-                           _meta_mem_usage.fetch_sub(_builtin_inverted_index_meta->SpaceUsedLong(),
-                                                     std::memory_order_relaxed);
-                           _meta_mem_usage.fetch_add(builtin_inverted_index->mem_usage(), std::memory_order_relaxed);
+                                                    meta_bytes);
                            _builtin_inverted_index_meta.reset();
-                           _segment->update_cache_size();
+                           _update_mem_usage_after_load(meta_bytes, builtin_inverted_index->mem_usage());
                        }
                        return Status::OK();
                    })
@@ -1411,6 +1400,13 @@ StatusOr<std::unique_ptr<ColumnIterator>> ColumnReader::_new_json_iterator(Colum
 
     return create_json_flat_iterator(this, std::move(null_iter), std::move(all_iters), target_paths, target_types,
                                      source_paths, source_types);
+}
+
+void ColumnReader::_update_mem_usage_after_load(size_t released, size_t added) {
+    _meta_mem_usage.fetch_sub(released, std::memory_order_relaxed);
+    _meta_mem_usage.fetch_add(added, std::memory_order_relaxed);
+    _segment->add_column_reader_mem_usage(static_cast<int64_t>(added) - static_cast<int64_t>(released));
+    _segment->update_cache_size();
 }
 
 size_t ColumnReader::mem_usage() const {
