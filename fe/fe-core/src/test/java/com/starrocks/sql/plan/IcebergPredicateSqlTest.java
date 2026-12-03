@@ -26,40 +26,10 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
-public class IcebergPredicateSqlTest extends PlanTestBase {
-    @Test
-<<<<<<< HEAD
-=======
-    public void testComplexLikePrefixReachesIcebergWithoutReplacingResidual() throws Exception {
-        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
-        boolean previousPruning = connectContext.getSessionVariable().isEnableIcebergFunctionPredicatePruning();
-        starRocksAssert.withTable("CREATE TABLE complex_like_predicate (s VARCHAR(512)) "
-                + "DUPLICATE KEY(s) DISTRIBUTED BY HASH(s) BUCKETS 1 PROPERTIES ('replication_num'='1')");
-        try {
-            connectContext.getSessionVariable().setSqlDialect("trino");
-            connectContext.getSessionVariable().setEnableIcebergFunctionPredicatePruning(true);
-            Schema schema = new Schema(Types.NestedField.optional(1, "s", Types.StringType.get()));
-            String[][] cases = { {"www.example.test/travel/link?ref=%target=%", "www.example.test/travel/link?ref="},
-                    {"Mozilla/%ScriptShell/%", "Mozilla/"}, {"verify-account-%.test", "verify-account-"},
-                    {"中文😀%后缀%", "中文😀"}, {"abc%%tail%", "abc"}};
-            for (String[] entry : cases) {
-                ScalarOperator predicate = scanPredicate(getExecPlan("SELECT * FROM complex_like_predicate WHERE s LIKE '"
-                        + entry[0] + "'").getPhysicalPlan());
-                Assertions.assertNotNull(predicate);
-                Assertions.assertTrue(predicate.toString().contains(entry[0]), predicate.toString());
-                String before = predicate.toString();
-                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
-                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
-                Assertions.assertEquals(Expressions.startsWith("s", entry[1]).toString(), actual.toString());
-                Assertions.assertEquals(before, predicate.toString(), "Preserve the full residual after simplification");
-            }
-        } finally {
-            connectContext.getSessionVariable().setSqlDialect(previousDialect);
-            connectContext.getSessionVariable().setEnableIcebergFunctionPredicatePruning(previousPruning);
-            starRocksAssert.dropTable("complex_like_predicate");
-        }
-    }
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 
+public class IcebergPredicateSqlTest extends PlanTestBase {
     @Test
     public void testTrinoTimestampCastBoundsReachIceberg() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();
@@ -140,7 +110,37 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
     }
 
     @Test
->>>>>>> 15028665176... [Enhancement][RB-1583] Prune complex Iceberg LIKE predicates with safe prefixes (#69597)
+    public void testComplexLikePrefixReachesIcebergWithoutReplacingResidual() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        boolean previousPruning = connectContext.getSessionVariable().isEnableIcebergFunctionPredicatePruning();
+        starRocksAssert.withTable("CREATE TABLE complex_like_predicate (s VARCHAR(512)) "
+                + "DUPLICATE KEY(s) DISTRIBUTED BY HASH(s) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            connectContext.getSessionVariable().setEnableIcebergFunctionPredicatePruning(true);
+            Schema schema = new Schema(Types.NestedField.optional(1, "s", Types.StringType.get()));
+            String[][] cases = { {"www.example.test/travel/link?ref=%target=%", "www.example.test/travel/link?ref="},
+                    {"Mozilla/%ScriptShell/%", "Mozilla/"}, {"verify-account-%.test", "verify-account-"},
+                    {"中文😀%后缀%", "中文😀"}, {"abc%%tail%", "abc"}};
+            for (String[] entry : cases) {
+                ScalarOperator predicate = scanPredicate(getExecPlan("SELECT * FROM complex_like_predicate WHERE s LIKE '"
+                        + entry[0] + "'").getPhysicalPlan());
+                Assertions.assertNotNull(predicate);
+                Assertions.assertTrue(predicate.toString().contains(entry[0]), predicate.toString());
+                String before = predicate.toString();
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                Assertions.assertEquals(Expressions.startsWith("s", entry[1]).toString(), actual.toString());
+                Assertions.assertEquals(before, predicate.toString(), "Preserve the full residual after simplification");
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            connectContext.getSessionVariable().setEnableIcebergFunctionPredicatePruning(previousPruning);
+            starRocksAssert.dropTable("complex_like_predicate");
+        }
+    }
+
+    @Test
     public void testTrinoIntegralScientificPredicatesReachIceberg() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();
         try {
