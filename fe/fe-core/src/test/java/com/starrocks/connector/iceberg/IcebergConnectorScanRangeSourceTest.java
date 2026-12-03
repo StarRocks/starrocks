@@ -23,6 +23,7 @@ import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.BucketProperty;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoDefaultSource;
+import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.planner.PartitionIdGenerator;
 import com.starrocks.planner.SlotDescriptor;
@@ -67,6 +68,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.starrocks.type.IntegerType.BIGINT;
 import static com.starrocks.type.IntegerType.INT;
@@ -209,6 +213,105 @@ public class IcebergConnectorScanRangeSourceTest extends TableTestBase {
                 Assertions.assertEquals(2, mappingId);
             }
         }
+    }
+
+    // Planning ahead runs the first pull of the source on another thread; the scan ranges are the same.
+    @Test
+    public void testPlanningAheadKeepsTheScanRanges() throws Exception {
+        TestTables.TestTable table = create(SCHEMA_A, SPEC_A, "ta_planning_ahead", 2);
+        table.newFastAppend().appendFile(FILE_A).appendFile(FILE_A_2).commit();
+        IcebergTable icebergTable = new IcebergTable(1, "iceberg_table", "iceberg_catalog", "resource", "db",
+                "table", "", Lists.newArrayList(new Column("id", INT), new Column("data", VARCHAR)), table,
+                Maps.newHashMap());
+        List<RemoteFileInfo> infos = new ArrayList<>();
+        table.newScan().planFiles().forEach(task -> infos.add(new IcebergRemoteFileInfo(task)));
+        List<Thread> firstPullThread = new ArrayList<>();
+        CountDownLatch firstPulled = new CountDownLatch(1);
+        RemoteFileInfoSource remote = new RemoteFileInfoDefaultSource(infos) {
+            @Override
+            public boolean hasMoreOutput() {
+                if (firstPullThread.isEmpty()) {
+                    firstPullThread.add(Thread.currentThread());
+                    firstPulled.countDown();
+                }
+                return super.hasMoreOutput();
+            }
+        };
+        IcebergConnectorScanRangeSource source = new IcebergConnectorScanRangeSource(icebergTable, remote,
+                IcebergMORParams.EMPTY, tupleDescriptor, Optional.empty(), PartitionIdGenerator.of(), false, false,
+                false);
+
+        source.startPlanningAhead();
+        // pull only after the pool started the task; earlier, the owner takes it back and pulls itself
+        Assertions.assertTrue(firstPulled.await(10, TimeUnit.SECONDS));
+        List<String> paths = new ArrayList<>();
+        for (TScanRangeLocations locations : source.getSourceOutputs(100)) {
+            paths.add(locations.getScan_range().getHdfs_scan_range().getFull_path());
+        }
+        paths.sort(String::compareTo);
+
+        Assertions.assertEquals(List.of(FILE_A.location(), FILE_A_2.location()), paths);
+        Assertions.assertEquals(1, firstPullThread.size());
+        Assertions.assertNotSame(Thread.currentThread(), firstPullThread.get(0));
+        source.close();
+    }
+
+    // Query cancellation can close the source while the query thread waits for the pull ahead: the close must wait
+    // for the pull too, not close the source under it.
+    @Test
+    public void testCloseWaitsForThePullAheadAnotherCallerWaitsFor() throws Exception {
+        TestTables.TestTable table = create(SCHEMA_A, SPEC_A, "ta_planning_ahead_close", 2);
+        table.newFastAppend().appendFile(FILE_A).commit();
+        IcebergTable icebergTable = new IcebergTable(1, "iceberg_table", "iceberg_catalog", "resource", "db",
+                "table", "", Lists.newArrayList(new Column("id", INT), new Column("data", VARCHAR)), table,
+                Maps.newHashMap());
+        List<RemoteFileInfo> infos = new ArrayList<>();
+        table.newScan().planFiles().forEach(task -> infos.add(new IcebergRemoteFileInfo(task)));
+        CountDownLatch pulling = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean inPull = new AtomicBoolean(false);
+        AtomicBoolean closedDuringPull = new AtomicBoolean(false);
+        RemoteFileInfoSource remote = new RemoteFileInfoDefaultSource(infos) {
+            @Override
+            public boolean hasMoreOutput() {
+                if (pulling.getCount() > 0) {
+                    inPull.set(true);
+                    pulling.countDown();
+                    try {
+                        release.await(10, TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    inPull.set(false);
+                }
+                return super.hasMoreOutput();
+            }
+
+            @Override
+            public void close() {
+                closedDuringPull.compareAndSet(false, inPull.get());
+            }
+        };
+        IcebergConnectorScanRangeSource source = new IcebergConnectorScanRangeSource(icebergTable, remote,
+                IcebergMORParams.EMPTY, tupleDescriptor, Optional.empty(), PartitionIdGenerator.of(), false, false,
+                false);
+
+        source.startPlanningAhead();
+        Assertions.assertTrue(pulling.await(10, TimeUnit.SECONDS));
+        Thread query = new Thread(source::sourceHasMoreOutput);
+        query.start();
+        for (int i = 0; i < 1000 && query.getState() != Thread.State.WAITING; i++) {
+            Thread.sleep(5);
+        }
+        Thread cleanup = new Thread(source::close);
+        cleanup.start();
+        cleanup.join(200);
+        Assertions.assertTrue(cleanup.isAlive(), "close returned while the pull ahead was running");
+        release.countDown();
+        query.join(10000);
+        cleanup.join(10000);
+
+        Assertions.assertFalse(closedDuringPull.get());
     }
 
     // A position delete file is sent with its own format, which may differ from its data file's.
