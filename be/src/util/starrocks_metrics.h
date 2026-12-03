@@ -455,6 +455,13 @@ public:
     METRIC_DEFINE_INT_COUNTER(flat_json_compaction_mixed_inputs_total, MetricUnit::OPERATIONS);
     // Flat JSON compactions that outgrew their buffer without a flat layout and wrote the segment as whole JSON.
     METRIC_DEFINE_INT_COUNTER(flat_json_compaction_plain_fallback_total, MetricUnit::OPERATIONS);
+    // Compactions that could not flatten and wrote the column as plain JSON instead. Without this the
+    // fallback is invisible: the compaction succeeds and the column silently changes shape with nothing
+    // to see.
+    METRIC_DEFINE_INT_COUNTER(flat_json_compaction_fallback_total, MetricUnit::OPERATIONS);
+    // Loads that could not flatten and wrote the column as plain JSON instead. Counts only genuine
+    // failures -- a column with nothing worth flattening is not a fallback.
+    METRIC_DEFINE_INT_COUNTER(flat_json_write_fallback_total, MetricUnit::OPERATIONS);
 
     // data cache metrics
     METRIC_DEFINE_INT_GAUGE(datacache_mem_quota_bytes, MetricUnit::BYTES);
