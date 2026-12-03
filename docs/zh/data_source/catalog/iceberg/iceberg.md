@@ -374,6 +374,40 @@ REST catalog 的 `MetastoreParams`：
 
 描述：是否启用视图端点以支持视图相关操作。如果设置为 `false`，将禁用视图操作（如 `getView`）。默认值：`true`。
 
+<<<<<<< StarRocks
+=======
+规划 SELECT 查询时，同一查询中对 Iceberg 视图的重复引用会复用该查询的 ConnectorMetadata 已加载的 SDK 视图元数据。每次引用仍创建独立的 StarRocks 视图，并独立解析和分析。该复用遵循原生表元数据的查询级生命周期，后续查询会重新加载 Catalog 元数据。并发缓存未命中时可能重复加载视图；该缓存不保证在远端并发 DDL 变更期间始终使用同一个视图版本。
+
+**使用 Azure Workload Identity 访问 Databricks Unity Catalog**
+
+配置联合身份凭证，信任 Kubernetes Service Account 的 issuer、subject 和 audience，并授予对应身份访问 Databricks 工作空间及 Unity Catalog 对象的权限。创建 Catalog 前，必须在所有 FE 上配置投射令牌文件挂载。Catalog 认证只使用下面显式指定的属性，不读取环境变量，不继承 `azure.adls2.*`，也不回退到 IMDS Managed Identity 端点。
+
+Workload Identity 模式要求 `client-id`、`token-file`、`server-uri` 和 `scope` 均非空。由于 FE 会发送代表其自身身份的令牌，`iceberg.catalog.uri` 必须是 Azure Databricks 工作区的 Unity Catalog Iceberg REST 端点 `https://adb-<workspace_id>.<n>.azuredatabricks.net/api/2.1/unity-catalog/iceberg-rest`（或对应的 `databricks.azure.us`、`databricks.azure.cn` 地址），`scope` 必须为 `2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default`。不能同时配置 `iceberg.catalog.oauth2.token`、`.credential` 或 `.audience`。`iceberg.catalog.oauth2.token-refresh-enabled` 应保持未配置或设置为 `true`。冲突的原始 OAuth 属性、`rest.auth.type`、`rest.sigv4-enabled` 或 `Authorization` header 会被拒绝，包括带 `iceberg.catalog.` 前缀的形式。
+
+FE 缓存 Catalog Access Token，临近过期时由后续请求触发刷新。每次交换令牌时都会重新打开投射令牌文件，因此 Kubernetes 轮换该文件不需要修改 Catalog DDL。Catalog Token 与访问 ADLS 使用的 Token 独立。
+
+以下示例同时配置 Catalog 和 ADLS Workload Identity。请按部署环境替换占位符。从 Databricks Service Principal 配置迁移时，删除 `oauth2.credential`，将 `server-uri` 从工作区的 `/oidc/v1/token` 端点改为所在租户的 Microsoft Entra 令牌端点，将 `scope` 从 `all-apis` 改为 `2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default`，添加三个新属性，并保留 `iceberg.catalog.warehouse` 和存储属性。示例保留 `vended-credentials-enabled=true` 的默认行为：存储访问优先使用 REST catalog 返回的可用凭证，配置的 ADLS 凭证作为回退。若存储路径使用 ADLS Workload Identity，相关 FE 和 BE/CN 进程也需要挂载存储令牌文件。
+
+```sql
+CREATE EXTERNAL CATALOG unity_catalog_wi
+PROPERTIES (
+    "type" = "iceberg",
+    "iceberg.catalog.type" = "rest",
+    "iceberg.catalog.uri" = "https://adb-<workspace_id>.<n>.azuredatabricks.net/api/2.1/unity-catalog/iceberg-rest",
+    "iceberg.catalog.warehouse" = "<catalog_name>",
+    "iceberg.catalog.security" = "oauth2",
+    "iceberg.catalog.oauth2.server-uri" = "https://login.microsoftonline.com/<tenant_id>/oauth2/v2.0/token",
+    "iceberg.catalog.oauth2.scope" = "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d/.default",
+    "iceberg.catalog.oauth2.credential-type" = "azure_workload_identity",
+    "iceberg.catalog.oauth2.client-id" = "<client_id>",
+    "iceberg.catalog.oauth2.token-file" = "/var/run/secrets/azure/tokens/azure-identity-token",
+    "azure.adls2.oauth2_token_file" = "/var/run/secrets/azure/tokens/azure-identity-token",
+    "azure.adls2.oauth2_tenant_id" = "<tenant_id>",
+    "azure.adls2.oauth2_client_id" = "<client_id>"
+);
+```
+
+>>>>>>> celerdata-enterprise
 以下示例创建了一个名为 `tabular` 的 Iceberg catalog，使用 Tabular 作为元存储：
 
 ```SQL
