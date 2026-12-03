@@ -39,4 +39,44 @@ public class PermutationGeneratorTest {
         }
         Assertions.assertEquals(100000, count);
     }
+
+    @Test
+    public void testOrderAndEmptyList() {
+        PermutationGenerator<String> generator = new PermutationGenerator<>(
+                List.of(List.of("a", "b"), List.of("c", "d"), List.of("e")));
+        List<List<String>> all = Lists.newArrayList();
+        while (generator.hasNext()) {
+            all.add(generator.next());
+        }
+        Assertions.assertEquals(List.of(List.of("a", "c", "e"), List.of("a", "d", "e"), List.of("b", "c", "e"),
+                List.of("b", "d", "e")), all);
+        Assertions.assertFalse(new PermutationGenerator<>(List.of(List.of("a"), List.of())).hasNext());
+        PermutationGenerator<String> empty = new PermutationGenerator<>(List.of());
+        Assertions.assertTrue(empty.hasNext());
+        Assertions.assertEquals(List.of(), empty.next());
+        Assertions.assertFalse(empty.hasNext());
+    }
+
+    @Test
+    public void testManyListsDoNotOverflow() {
+        // 17 lists of 17 candidates are 17^17 permutations, more than a long holds: the product used to wrap to a
+        // negative count and yield nothing, or at 20 lists to a count that made a step size 0 ("/ by zero") (RB-1175)
+        for (int n : new int[] {16, 17, 20}) {
+            List<List<Integer>> lists = Lists.newArrayList();
+            for (int i = 0; i < n; i++) {
+                List<Integer> candidates = Lists.newArrayList();
+                for (int j = 0; j < n; j++) {
+                    candidates.add(j);
+                }
+                lists.add(candidates);
+            }
+            PermutationGenerator<Integer> generator = new PermutationGenerator<>(lists);
+            for (int k = 0; k < 8; k++) {
+                Assertions.assertTrue(generator.hasNext());
+                List<Integer> permutation = generator.next();
+                Assertions.assertEquals(n, permutation.size());
+                Assertions.assertEquals(k, permutation.get(n - 1));
+            }
+        }
+    }
 }
