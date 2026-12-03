@@ -21,10 +21,10 @@ import org.junit.jupiter.api.Test;
 import java.util.HashMap;
 import java.util.Map;
 
-public class PipeBatchSizeReplayTest {
+class PipeBatchSizeReplayTest {
 
     @Test
-    public void testImageRestoreKeepsDeserializedBatchSizeWhenStoredStringOverflows() {
+    void testImageRestoreKeepsDeserializedBatchSizeWhenStoredStringOverflows() {
         FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
         source.setBatchSize(0L);
         Pipe pipe = newPipe(source);
@@ -38,7 +38,7 @@ public class PipeBatchSizeReplayTest {
     }
 
     @Test
-    public void testAlterReplayAppliesTheWrappedValueInsteadOfThePreviousBatchSize() {
+    void testAlterReplayAppliesTheWrappedValueInsteadOfThePreviousBatchSize() {
         FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
         source.setBatchSize(Pipe.DEFAULT_BATCH_SIZE);
         Pipe pipe = newPipe(source);
@@ -51,7 +51,7 @@ public class PipeBatchSizeReplayTest {
     }
 
     @Test
-    public void testStatementPathStillRejectsAnOverflowingBatchSize() {
+    void testStatementPathStillRejectsAnOverflowingBatchSize() {
         FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
         source.setBatchSize(Pipe.DEFAULT_BATCH_SIZE);
         Pipe pipe = newPipe(source);
@@ -63,7 +63,7 @@ public class PipeBatchSizeReplayTest {
     }
 
     @Test
-    public void testReplayStillAppliesABatchSizeThatFits() {
+    void testReplayStillAppliesABatchSizeThatFits() {
         FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
         source.setBatchSize(1L);
         Pipe pipe = newPipe(source);
@@ -76,7 +76,20 @@ public class PipeBatchSizeReplayTest {
     }
 
     @Test
-    public void testReplayStillRejectsAMalformedBatchSize() {
+    void testImageRestoreRejectsAUnitWhoseTextMentionsOverflow() {
+        FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
+        source.setBatchSize(5L);
+        Pipe pipe = newPipe(source);
+
+        Map<String, String> properties = new HashMap<>();
+        properties.put("batch_size", "1data volume overflow");
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> pipe.restorePersistedProperties(properties));
+        Assertions.assertEquals(5L, source.getBatchSize());
+    }
+
+    @Test
+    void testReplayStillRejectsAMalformedBatchSize() {
         FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
         source.setBatchSize(1L);
         Pipe pipe = newPipe(source);

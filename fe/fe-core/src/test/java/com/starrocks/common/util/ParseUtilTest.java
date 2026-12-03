@@ -66,13 +66,9 @@ public class ParseUtilTest {
         // overflows a long (into negative, 0, or an unrelated positive value).
         // They must all be rejected at analysis time.
         for (String s : new String[] {"8589934592G", "17179869184G", "17179869185G", "9223372036854775807G"}) {
-            try {
-                ParseUtil.analyzeDataVolume(s);
-                Assertions.fail("expected AnalysisException for overflow input: " + s);
-            } catch (AnalysisException e) {
-                Assertions.assertTrue(e.getMessage().contains("overflow"),
-                        "unexpected message for " + s + ": " + e.getMessage());
-            }
+            AnalysisException e = assertThrows(AnalysisException.class, () -> ParseUtil.analyzeDataVolume(s));
+            Assertions.assertTrue(e.getMessage().contains("overflow"),
+                    "unexpected message for " + s + ": " + e.getMessage());
         }
     }
 
@@ -95,13 +91,16 @@ public class ParseUtilTest {
 
     @Test
     public void testAnalyzeDataVolumeInvalidInput() {
-        for (String s : new String[] {"0G", "-1G", "abc", "", "1XB"}) {
-            try {
-                ParseUtil.analyzeDataVolume(s);
-                Assertions.fail("expected AnalysisException for invalid input: '" + s + "'");
-            } catch (AnalysisException e) {
-                // expected
-            }
+        for (String s : new String[] {"0G", "-1G", "abc", "", "1XB", "1data volume overflow"}) {
+            assertThrows(AnalysisException.class, () -> ParseUtil.analyzeDataVolume(s));
         }
+    }
+
+    @Test
+    public void testUnitTextThatMentionsOverflowIsNotAnOverflow() {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                () -> ParseUtil.parseDataVolumeBytes("1data volume overflow"));
+        Assertions.assertTrue(e.getMessage().contains("invalid unit"));
+        assertThrows(ArithmeticException.class, () -> ParseUtil.parseDataVolumeBytes("17179869184G"));
     }
 }

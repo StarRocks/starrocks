@@ -18,7 +18,6 @@ import com.google.common.base.Preconditions;
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.TableName;
-import com.starrocks.common.AnalysisException;
 import com.starrocks.common.CloseableLock;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
@@ -232,33 +231,23 @@ public class Pipe implements GsonPostProcessable {
         }
     }
 
-    private void applyBatchSize(String value, BatchSizeOnOverflow batchSizeOnOverflow) {
-        if (batchSizeOnOverflow == BatchSizeOnOverflow.LEGACY_WRAP) {
-            long wrapped = ParseUtil.parseDataVolumeStrWithWrap(value);
-            if (overflows(value)) {
-                LOG.warn("pipe {} replays batch_size '{}' as wrapped value {}", name, value, wrapped);
-            }
-            pipeSource.setBatchSize(wrapped);
+    private void applyBatchSize(String value, BatchSizeOnOverflow mode) {
+        if (mode == BatchSizeOnOverflow.REJECT) {
+            pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
             return;
         }
         try {
-            pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
-        } catch (RuntimeException e) {
-            if (batchSizeOnOverflow != BatchSizeOnOverflow.KEEP_DESERIALIZED || !isDataVolumeOverflow(e)) {
-                throw e;
+            pipeSource.setBatchSize(ParseUtil.parseDataVolumeBytes(value));
+        } catch (ArithmeticException e) {
+            if (mode == BatchSizeOnOverflow.LEGACY_WRAP) {
+                long wrapped = ParseUtil.parseDataVolumeStrWithWrap(value);
+                LOG.warn("pipe {} replays batch_size '{}' as wrapped value {}", name, value, wrapped);
+                pipeSource.setBatchSize(wrapped);
+            } else {
+                LOG.warn("pipe {} keeps deserialized batch_size {} because '{}' overflows a long and was "
+                                + "stored by an older version",
+                        name, pipeSource.getBatchSize(), value);
             }
-            LOG.warn("pipe {} keeps deserialized batch_size {} because '{}' overflows a long and was "
-                            + "stored by an older version: {}",
-                    name, pipeSource.getBatchSize(), value, e.getMessage());
-        }
-    }
-
-    private static boolean overflows(String value) {
-        try {
-            ParseUtil.parseDataVolumeStr(value);
-            return false;
-        } catch (RuntimeException e) {
-            return isDataVolumeOverflow(e);
         }
     }
 
@@ -419,13 +408,6 @@ public class Pipe implements GsonPostProcessable {
 
     public void setLoadStatus(LoadStatus loadStatus) {
         this.loadStatus = loadStatus;
-    }
-
-    private static boolean isDataVolumeOverflow(RuntimeException e) {
-        Throwable cause = e.getCause();
-        return cause instanceof AnalysisException
-                && cause.getMessage() != null
-                && cause.getMessage().contains("data volume overflow");
     }
 
     @Override

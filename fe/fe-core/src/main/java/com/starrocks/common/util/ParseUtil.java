@@ -56,58 +56,60 @@ public class ParseUtil {
     }
 
     /**
+     * Parsed byte size. Malformed input throws {@link IllegalArgumentException}.
+     * A product that does not fit in a long throws {@link ArithmeticException}.
+     */
+    public static long parseDataVolumeBytes(String dataVolumeStr) {
+        return parseDataVolumeBytes(dataVolumeStr, false);
+    }
+
+    /**
      * Byte size an older FE stored. The unit conversion multiplies with Java long
      * wraparound, which is what ALTER PIPE replay must reproduce so a follower
      * matches a leader that accepted the value.
      */
     public static long parseDataVolumeStrWithWrap(String dataVolumeStr) {
-        try {
-            return analyzeDataVolume(dataVolumeStr, true);
-        } catch (AnalysisException e) {
-            throw new RuntimeException(e);
-        }
+        return parseDataVolumeBytes(dataVolumeStr, true);
     }
 
     public static long analyzeDataVolume(String dataVolumeStr) throws AnalysisException {
-        return analyzeDataVolume(dataVolumeStr, false);
+        try {
+            return parseDataVolumeBytes(dataVolumeStr);
+        } catch (ArithmeticException e) {
+            throw new AnalysisException("data volume overflow: " + dataVolumeStr);
+        } catch (IllegalArgumentException e) {
+            throw new AnalysisException(e.getMessage());
+        }
     }
 
-    private static long analyzeDataVolume(String dataVolumeStr, boolean wrapOnOverflow) throws AnalysisException {
-        long dataVolumn = 0;
+    private static long parseDataVolumeBytes(String dataVolumeStr, boolean wrapOnOverflow) {
         Matcher m = dataVolumnPattern.matcher(dataVolumeStr);
-        if (m.matches()) {
-            try {
-                dataVolumn = Long.parseLong(m.group(1));
-            } catch (NumberFormatException nfe) {
-                throw new AnalysisException("invalid data volume:" + m.group(1));
-            }
-            if (dataVolumn <= 0L) {
-                throw new AnalysisException("Data volume must larger than 0");
-            }
-
-            String unit = "B";
-            String tmpUnit = m.group(2);
-            if (!Strings.isNullOrEmpty(tmpUnit)) {
-                unit = tmpUnit.toUpperCase();
-            }
-            if (validDataVolumnUnitMultiplier.containsKey(unit)) {
-                long multiplier = validDataVolumnUnitMultiplier.get(unit);
-                if (wrapOnOverflow) {
-                    dataVolumn = dataVolumn * multiplier;
-                } else {
-                    try {
-                        dataVolumn = Math.multiplyExact(dataVolumn, multiplier);
-                    } catch (ArithmeticException e) {
-                        throw new AnalysisException("data volume overflow: " + dataVolumeStr);
-                    }
-                }
-            } else {
-                throw new AnalysisException("invalid unit:" + tmpUnit);
-            }
-        } else {
-            throw new AnalysisException("invalid data volume expression:" + dataVolumeStr);
+        if (!m.matches()) {
+            throw new IllegalArgumentException("invalid data volume expression:" + dataVolumeStr);
         }
-        return dataVolumn;
+        final long dataVolumn;
+        try {
+            dataVolumn = Long.parseLong(m.group(1));
+        } catch (NumberFormatException nfe) {
+            throw new IllegalArgumentException("invalid data volume:" + m.group(1));
+        }
+        if (dataVolumn <= 0L) {
+            throw new IllegalArgumentException("Data volume must larger than 0");
+        }
+
+        String unit = "B";
+        String tmpUnit = m.group(2);
+        if (!Strings.isNullOrEmpty(tmpUnit)) {
+            unit = tmpUnit.toUpperCase();
+        }
+        if (!validDataVolumnUnitMultiplier.containsKey(unit)) {
+            throw new IllegalArgumentException("invalid unit:" + tmpUnit);
+        }
+        long multiplier = validDataVolumnUnitMultiplier.get(unit);
+        if (wrapOnOverflow) {
+            return dataVolumn * multiplier;
+        }
+        return Math.multiplyExact(dataVolumn, multiplier);
     }
 
     public static long analyzeReplicaNumber(String replicaNumberStr) throws AnalysisException {
