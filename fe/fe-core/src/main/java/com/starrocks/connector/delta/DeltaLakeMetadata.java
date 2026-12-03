@@ -187,6 +187,11 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
             return true;
         }
 
+        if (!properties.enableGetTableStatsFromExternalMetadata() && isIncrementalScanRanges(connectContext)) {
+            // No need to prefetch.
+            return true;
+        }
+
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) item.getTable();
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
                 .setTableVersionRange(item.getVersion())
@@ -197,7 +202,6 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                 deltaLakeTable.getCatalogTableName(), params);
         List<String> fieldNames = deltaLakeTable.getColumns().stream().map(Column::getName).collect(Collectors.toList());
         tracers = tracers == null ? Tracers.get() : tracers;
-        connectContext = connectContext == null ? ConnectContext.get() : connectContext;
         try (Timer ignored = Tracers.watchScope(tracers, EXTERNAL, "DELTA_LAKE.prepareMetadata")) {
             triggerDeltaLakePlanFilesIfNeeded(key, deltaLakeTable, item.getPredicate(), connectContext, fieldNames,
                     tracers);
