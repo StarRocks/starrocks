@@ -1449,6 +1449,92 @@ INSTANTIATE_TEST_SUITE_P(FlatJsonLengthTest, FlatJsonLengthTestFixture,
                         ));
 // clang-format on
 
+class FlatJsonLengthMissingPrefixTest : public ::testing::TestWithParam<std::tuple<bool, bool>> {};
+
+TEST_P(FlatJsonLengthMissingPrefixTest, PreserveInputNullsAcrossChunks) {
+    const auto [lazy, nullable] = GetParam();
+    const bool saved_lazy = config::enable_lazy_dynamic_flat_json;
+    config::enable_lazy_dynamic_flat_json = lazy;
+    DeferOp restore_config([&] { config::enable_lazy_dynamic_flat_json = saved_lazy; });
+
+    const std::vector<std::string> documents = {R"({"k":1})",    R"({"a":[{"x":1,"y":2},7]})",
+                                                R"({"a":[]})",   R"({"a":[null]})",
+                                                R"({"a":null})", R"({"a":3})",
+                                                R"({"a":[[]]})", R"({})"};
+    const std::vector<std::string> paths = {"$.a[0]", "$.a[1]", "$.a[0].missing", "$.missing"};
+    const std::vector<std::vector<int>> expected = {
+            {0, 2, 0, 1, 0, 0, 0, 0}, {0, 1, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
+
+    for (size_t path_index = 0; path_index < paths.size(); ++path_index) {
+        SCOPED_TRACE(paths[path_index]);
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+        auto path_data = BinaryColumn::create();
+        path_data->append(paths[path_index]);
+        auto path_column = ConstColumn::create(path_data, documents.size() + nullable);
+        ctx->set_constant_columns({nullptr, path_column});
+        ASSERT_OK(JsonFunctions::native_json_path_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        DeferOp close_context(
+                [&] { EXPECT_OK(JsonFunctions::native_json_path_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL)); });
+
+        // Reuse the function state with a second chunk whose NULL/missing rows have moved.
+        for (size_t chunk = 0; chunk < 2; ++chunk) {
+            auto data = JsonColumn::create();
+            auto plain_nulls = NullColumn::create();
+            auto flat_nulls = NullColumn::create();
+            const size_t rows = documents.size() + nullable;
+            for (size_t row = 0; row < rows; ++row) {
+                const size_t index = (row + chunk) % rows;
+                if (index == documents.size()) {
+                    // Nullable columns may carry an arbitrary non-NULL payload under the null bit.
+                    ASSIGN_OR_ABORT(auto placeholder, JsonValue::parse(R"({"a":[{"hidden":1}]})"));
+                    data->append(&placeholder);
+                    plain_nulls->append(1);
+                    flat_nulls->append(1);
+                } else {
+                    ASSIGN_OR_ABORT(auto json, JsonValue::parse(documents[index]));
+                    data->append(&json);
+                    plain_nulls->append(0);
+                    flat_nulls->append(0);
+                }
+            }
+            JsonFlattener flattener({"a", "missing"}, {TYPE_JSON, TYPE_JSON}, false);
+            flattener.flatten(data.get());
+            auto flat_data = JsonColumn::create();
+            flat_data->set_flat_columns({"a", "missing"}, {TYPE_JSON, TYPE_JSON}, flattener.mutable_result());
+
+            ColumnPtr input;
+            ColumnPtr flat_input;
+            if (nullable) {
+                input = NullableColumn::create(std::move(data), std::move(plain_nulls));
+                flat_input = NullableColumn::create(std::move(flat_data), std::move(flat_nulls));
+            } else {
+                input = std::move(data);
+                flat_input = std::move(flat_data);
+            }
+
+            ASSIGN_OR_ABORT(auto plain_result, JsonFunctions::json_length(ctx.get(), {input, path_column}));
+            ASSIGN_OR_ABORT(auto result, JsonFunctions::json_length(ctx.get(), {flat_input, path_column}));
+            ASSERT_EQ(input->size(), result->size());
+            for (size_t row = 0; row < rows; ++row) {
+                SCOPED_TRACE(row);
+                const size_t index = (row + chunk) % rows;
+                if (index == documents.size()) {
+                    EXPECT_TRUE(plain_result->is_null(row));
+                    EXPECT_TRUE(result->is_null(row));
+                } else {
+                    ASSERT_FALSE(plain_result->is_null(row));
+                    EXPECT_EQ(expected[path_index][index], plain_result->get(row).get_int32());
+                    ASSERT_FALSE(result->is_null(row));
+                    EXPECT_EQ(expected[path_index][index], result->get(row).get_int32());
+                }
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(FlatJsonLength, FlatJsonLengthMissingPrefixTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+
 class JsonKeysTestFixture : public ::testing::TestWithParam<std::tuple<std::string, std::string, std::string>> {};
 
 TEST_P(JsonKeysTestFixture, json_keys) {
