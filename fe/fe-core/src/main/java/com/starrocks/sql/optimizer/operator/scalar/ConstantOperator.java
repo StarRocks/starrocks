@@ -658,8 +658,29 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         return Optional.ofNullable(res);
     }
 
+<<<<<<< HEAD
     private static boolean isNumericDateLiteral(String str) {
         return (str.length() == 8 || str.length() == 14) && str.chars().allMatch(c -> c >= '0' && c <= '9');
+=======
+    private static LocalDateTime parseDateTimeForCast(String dateStr) {
+        try {
+            return DateUtils.parseStrictDateTime(dateStr);
+        } catch (DateTimeParseException e) {
+            // The BE string cast preserves wall-clock fields and ignores the numeric offset. Only add
+            // SQL space-separated numeric-offset and UTC forms here; retain the existing ISO/T behavior.
+            // Limit fractions to microseconds so folding cannot introduce precision the BE does not keep.
+            // UTC is a fixed zero offset. The formatter still validates the entire date/time prefix;
+            // do not broaden this fallback to other named zones or inherit JVM zone rules.
+            String value = dateStr.endsWith(" UTC")
+                    ? dateStr.substring(0, dateStr.length() - " UTC".length()) + "+00:00" : dateStr;
+            OffsetDateTime dateTime = OffsetDateTime.parse(value, SQL_DATETIME_WITH_OFFSET_FORMATTER);
+            // Java treats year zero as a leap year, while the BE parser does not. Leave it to the BE.
+            if (dateTime.getYear() < 1 || dateTime.getYear() > 9999) {
+                throw new DateTimeParseException("Year outside supported cast range", dateStr, 0);
+            }
+            return dateTime.toLocalDateTime();
+        }
+>>>>>>> 56c22662955... [BugFix][RB-1579] Fold timestamp casts with a UTC suffix (#69576)
     }
 
     /**

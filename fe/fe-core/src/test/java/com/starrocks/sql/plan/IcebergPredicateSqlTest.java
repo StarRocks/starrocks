@@ -28,6 +28,88 @@ import org.junit.jupiter.api.Test;
 
 public class IcebergPredicateSqlTest extends PlanTestBase {
     @Test
+<<<<<<< HEAD
+=======
+    public void testTrinoTimestampCastBoundsReachIceberg() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE timestamp_cast_predicate (ts DATETIME) "
+                + "DUPLICATE KEY(ts) DISTRIBUTED BY HASH(ts) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "ts", Types.TimestampType.withoutZone()));
+            LocalDateTime lower = LocalDateTime.of(2026, 10, 20, 8, 42, 44, 205260000);
+            long lowerMicros = lower.toEpochSecond(ZoneOffset.UTC) * 1_000_000L + lower.getNano() / 1000;
+            long upperMicros = lowerMicros + 14L * 24 * 60 * 60 * 1_000_000;
+            for (String offset : new String[] {"+00:00", "+05:30", "-07:00"}) {
+                String sql = "SELECT * FROM timestamp_cast_predicate WHERE ts BETWEEN "
+                        + "CAST('2026-10-20 08:42:44.205260" + offset + "' AS TIMESTAMP) AND "
+                        + "CAST('2026-11-03 08:42:44.205260" + offset + "' AS TIMESTAMP)";
+                ScalarOperator predicate = scanPredicate(getExecPlan("EXPLAIN " + sql).getPhysicalPlan());
+                Assertions.assertNotNull(predicate);
+                Assertions.assertFalse(predicate.toString().contains("cast"), predicate.toString());
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                Assertions.assertEquals(Expression.Operation.AND, actual.op(), offset);
+                String filter = actual.toString();
+                Assertions.assertTrue(filter.contains(Expressions.greaterThanOrEqual("ts", lowerMicros).toString()), filter);
+                Assertions.assertTrue(filter.contains(Expressions.lessThanOrEqual("ts", upperMicros).toString()), filter);
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("timestamp_cast_predicate");
+        }
+    }
+
+    @Test
+    public void testTrinoUtcTimestampComparisonsReachIceberg() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE utc_timestamp_cast_predicate (ts DATETIME) "
+                + "DUPLICATE KEY(ts) DISTRIBUTED BY HASH(ts) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "ts", Types.TimestampType.withoutZone()));
+            for (String targetType : new String[] {"TIMESTAMP", "TIMESTAMP(6)"}) {
+                LocalDateTime lower = LocalDateTime.of(2026, 10, 22, 12, 0, 5,
+                        targetType.equals("TIMESTAMP") ? 0 : 205260000);
+                long lowerMicros = lower.toEpochSecond(ZoneOffset.UTC) * 1_000_000L + lower.getNano() / 1000;
+                long upperMicros = lowerMicros + 2_000_000L;
+                String lowerCast = "CAST('" + lower.toString().replace('T', ' ') + " UTC' AS " + targetType + ")";
+                String upperCast = "CAST('" + lower.plusSeconds(2).toString().replace('T', ' ')
+                        + " UTC' AS " + targetType + ")";
+                String[] predicates = {"ts < " + lowerCast, "ts <= " + lowerCast, "ts > " + lowerCast,
+                        "ts >= " + lowerCast, "ts = " + lowerCast, "ts BETWEEN " + lowerCast + " AND " + upperCast};
+                Expression[] expected = {Expressions.lessThan("ts", lowerMicros),
+                        Expressions.lessThanOrEqual("ts", lowerMicros), Expressions.greaterThan("ts", lowerMicros),
+                        Expressions.greaterThanOrEqual("ts", lowerMicros), Expressions.equal("ts", lowerMicros),
+                        Expressions.and(Expressions.greaterThanOrEqual("ts", lowerMicros),
+                                Expressions.lessThanOrEqual("ts", upperMicros))};
+                for (int i = 0; i < predicates.length; i++) {
+                    ScalarOperator predicate = scanPredicate(getExecPlan(
+                            "EXPLAIN SELECT * FROM utc_timestamp_cast_predicate WHERE " + predicates[i]).getPhysicalPlan());
+                    Assertions.assertNotNull(predicate);
+                    Assertions.assertFalse(predicate.toString().contains("cast"), predicate.toString());
+                    Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                            new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                    // AND predicates may be reordered by the optimizer, so compare each conjunct independently.
+                    String filter = actual.toString();
+                    if (i == predicates.length - 1) {
+                        Assertions.assertTrue(filter.contains(Expressions.greaterThanOrEqual("ts", lowerMicros).toString()),
+                                filter);
+                        Assertions.assertTrue(filter.contains(Expressions.lessThanOrEqual("ts", upperMicros).toString()),
+                                filter);
+                    } else {
+                        Assertions.assertTrue(filter.contains(expected[i].toString()), filter);
+                    }
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("utc_timestamp_cast_predicate");
+        }
+    }
+
+    @Test
+>>>>>>> 56c22662955... [BugFix][RB-1579] Fold timestamp casts with a UTC suffix (#69576)
     public void testTrinoIntegralScientificPredicatesReachIceberg() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();
         try {
