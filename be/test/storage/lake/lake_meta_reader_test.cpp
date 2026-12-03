@@ -16,17 +16,11 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
-=======
 #include <limits>
 #include <map>
 #include <string>
 #include <vector>
 
-#include "base/testutil/assert.h"
-#include "base/testutil/id_generator.h"
-#include "base/utility/defer_op.h"
->>>>>>> 5b13bca ([BugFix] Let a meta scan inherit a JSON column's default into its subfield column (#85358))
 #include "column/chunk.h"
 #include "column/fixed_length_column.h"
 #include "column/schema.h"
@@ -235,31 +229,6 @@ TEST_F(LakeMetaReaderTest, test_get_segments_rowset_ids) {
             << "Expected different rowset ids for different rowsets";
 }
 
-<<<<<<< HEAD
-=======
-// experimental_lake_ignore_lost_segment: _init_seg_meta_collecters must skip a lost segment (the
-// nullptr placeholder from load_segments) instead of building a SegmentMetaCollecter for it, so a
-// metadata scan over a tablet with a physically-missing segment file does not crash.
-TEST_F(LakeMetaReaderTest, test_init_seg_meta_collecters_ignore_lost_segment) {
-    ASSIGN_OR_ABORT(auto tablet_id, create_tablet_with_data(PRIMARY_KEYS, 1, 1));
-
-    ASSIGN_OR_ABORT(auto meta, _tablet_mgr->get_tablet_metadata(tablet_id, 2));
-    ASSERT_GT(meta->rowsets_size(), 0);
-    ASSERT_GT(meta->rowsets(0).segment_metas_size(), 0);
-    auto seg_name = meta->rowsets(0).segment_metas(0).filename();
-    _tablet_mgr->metacache()->prune();
-    ASSERT_OK(FileSystem::Default()->delete_file(_tablet_mgr->segment_location(tablet_id, seg_name)));
-
-    config::experimental_lake_ignore_lost_segment = true;
-    DeferOp reset([] { config::experimental_lake_ignore_lost_segment = false; });
-
-    ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(tablet_id, 2));
-    LakeMetaReader reader;
-    LakeMetaReaderParams params;
-    // The sole segment is lost, so the collector loop must skip the null slot without crashing.
-    ASSERT_OK(reader.TEST_init_seg_meta_collecters(tablet, params));
-}
-
 // Builds the access path the FE emits for get_json_string(j, '$.f2'): a ROOT node named after the
 // JSON column carrying `extended`, with one FIELD child per subfield.
 static ColumnAccessPathPtr make_extended_json_path(const std::string& root_column, const std::string& field,
@@ -387,5 +356,4 @@ TEST_F(LakeMetaReaderTest, test_extended_json_subfield_without_root_default_valu
     EXPECT_FALSE(schema->column(static_cast<size_t>(cid)).has_default_value());
 }
 
->>>>>>> 5b13bca ([BugFix] Let a meta scan inherit a JSON column's default into its subfield column (#85358))
 } // namespace starrocks::lake

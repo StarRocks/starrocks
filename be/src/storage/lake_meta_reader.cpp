@@ -19,13 +19,10 @@
 #include "column/chunk.h"
 #include "column/column_helper.h"
 #include "common/status.h"
-<<<<<<< HEAD
 #include "exec/pipeline/fragment_context.h"
 #include "runtime/exec_env.h"
 #include "runtime/global_dict/config.h"
-=======
 #include "storage/extends_column_utils.h"
->>>>>>> 5b13bca ([BugFix] Let a meta scan inherit a JSON column's default into its subfield column (#85358))
 #include "storage/lake/column_mode_partial_update_handler.h"
 #include "storage/lake/meta_file.h"
 #include "storage/lake/rowset.h"

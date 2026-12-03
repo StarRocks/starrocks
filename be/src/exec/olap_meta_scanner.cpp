@@ -17,11 +17,7 @@
 #include <memory>
 
 #include "exec/olap_meta_scan_node.h"
-<<<<<<< HEAD
-=======
-#include "runtime/runtime_state.h"
 #include "storage/extends_column_utils.h"
->>>>>>> 5b13bca ([BugFix] Let a meta scan inherit a JSON column's default into its subfield column (#85358))
 #include "storage/metadata_util.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet.h"
