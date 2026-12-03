@@ -47,7 +47,8 @@ public class IcebergVariantSubfieldPrunePlanTest extends ConnectorPlanTestBase {
         Assertions.assertNotNull(scanNode.getColumnAccessPaths());
         Assertions.assertFalse(scanNode.getColumnAccessPaths().isEmpty());
         Assertions.assertTrue(scanNode.getColumnAccessPaths().stream()
-                .anyMatch(path -> ("/v/a/b(bigint(20)), /v/profile/department(varchar(" + MAX_LEN + "))").equals(path.explain())));
+                .anyMatch(path -> ("/v/a/b(bigint(20)), /v/profile/department(varchar(" + MAX_LEN + "))")
+                        .equals(path.explain())));
 
         TPlan thrift = scanNode.treeToThrift();
         Assertions.assertTrue(thrift.getNodes().get(0).getHdfs_scan_node().isSetColumn_access_paths());
