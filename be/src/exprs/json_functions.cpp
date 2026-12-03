@@ -828,8 +828,13 @@ StatusOr<ColumnPtr> JsonFunctions::_flat_json_length(FunctionContext* context, c
 
         JsonPath stored_path;
         for (size_t row = 0; row < rows; row++) {
-            if (json_viewer.is_null(row)) {
+            if (columns[0]->is_null(row)) {
                 result.append_null();
+                continue;
+            }
+            if (json_viewer.is_null(row)) {
+                // A missing prefix is an absent path, not a SQL NULL input document.
+                result.append(0);
                 continue;
             }
 
