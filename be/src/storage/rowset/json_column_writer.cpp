@@ -43,6 +43,7 @@
 #include "types/logical_type.h"
 #include "util/failpoint/fail_point.h"
 #include "util/json_flattener.h"
+#include "util/starrocks_metrics.h"
 #include "velocypack/vpack.h"
 
 namespace starrocks {
@@ -314,7 +315,7 @@ Status FlatJsonColumnWriter::finish() {
             // Everything below silently undoes the flattening, so without this the column just changes
             // shape with nothing left to see: the segment is written as plain JSON, later reads take the
             // slow path, and no log, metric or piece of metadata records that it was meant to be flat.
-            FlatJsonMetrics::instance()->flat_json_write_fallback_total.increment(1);
+            StarRocksMetrics::instance()->flat_json_write_fallback_total.increment(1);
             size_t num_rows = 0;
             for (const auto& col : _json_datas) {
                 num_rows += col->size();
