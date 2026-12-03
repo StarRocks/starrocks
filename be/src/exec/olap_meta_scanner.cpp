@@ -72,7 +72,7 @@ Status OlapMetaScanner::_init_meta_reader_params() {
                              << preprocess_status.to_string();
             }
 
-            _reader_params.tablet_schema = TabletSchema::copy(*_tablet->tablet_schema(), columns_copy);
+            ASSIGN_OR_RETURN(_reader_params.tablet_schema, TabletSchema::copy(*_tablet->tablet_schema(), columns_copy));
         } else {
             _reader_params.tablet_schema = _tablet->tablet_schema();
         }
