@@ -41,6 +41,7 @@ import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.rewrite.FunctionPreimage;
 import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
+import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.PrimitiveType;
@@ -300,6 +301,10 @@ public class ScalarOperatorToIcebergExpr {
         public Expression visitBinaryPredicate(BinaryPredicateOperator operator, IcebergContext context) {
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null) {
+                Expression unixTime = convertFromUnixTimeComparison(operator, context);
+                if (unixTime != null) {
+                    return unixTime;
+                }
                 return derivePreimage(operator.getChild(0), operator.getBinaryType(),
                         List.of(operator.getChild(1)), context);
             }
@@ -437,8 +442,6 @@ public class ScalarOperatorToIcebergExpr {
         }
 
         /**
-<<<<<<< HEAD
-=======
          * FROM_UNIXTIME returns a second-resolution string in the session time zone. Only its DATETIME cast over a
          * bare INT/INTEGER or BIGINT/LONG column is inverted here, for file pruning; the original BE predicate is
          * retained. A zone with transitions is deliberately left residual: local time is not monotone across an
@@ -508,7 +511,6 @@ public class ScalarOperatorToIcebergExpr {
         }
 
         /**
->>>>>>> 631f72f16f6... [Enhancement][RB-2195] Prune Iceberg files for FROM_UNIXTIME on INT columns (#71968)
          * A function of a column compared with constants: prune on the preimage of the comparison on the column.
          */
         private Expression derivePreimage(ScalarOperator call, BinaryType op, List<ScalarOperator> values,
