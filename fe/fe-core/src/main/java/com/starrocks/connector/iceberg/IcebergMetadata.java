@@ -498,10 +498,12 @@ public class IcebergMetadata implements ConnectorMetadata {
         try {
             resultSet = executor.execute();
         } catch (Exception e) {
-            // The change may have been applied although the statement fails, as in truncateTable. indexOfType,
-            // unlike Throwables.getCausalChain, does not throw on a cause loop and replace e.
-            if (ExceptionUtils.indexOfType(e, CommitStateUnknownException.class) >= 0) {
-                LOG.warn("Commit state of ALTER TABLE {}.{}.{} is unknown, dropping the cached table",
+            // The change may have been applied although the statement fails: when the commit state is unknown, as in
+            // truncateTable, and after any failed rename, which is no commit and is never reported as unknown (a REST
+            // catalog that applied it and answered 5xx fails the call with a RESTException). indexOfType, unlike
+            // Throwables.getCausalChain, does not throw on a cause loop and replace e.
+            if (newTableName.isPresent() || ExceptionUtils.indexOfType(e, CommitStateUnknownException.class) >= 0) {
+                LOG.warn("ALTER TABLE {}.{}.{} failed but may have been applied, dropping the cached table",
                         catalogName, dbName, tableName, e);
                 invalidateCachedTableEverywhere(dbName, tableName);
                 newTableName.ifPresent(name -> invalidateCachedTableEverywhere(dbName, name));

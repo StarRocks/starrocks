@@ -212,6 +212,7 @@ import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NotFoundException;
+import org.apache.iceberg.exceptions.RESTException;
 import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.iceberg.hive.HiveTableOperations;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
@@ -2356,33 +2357,43 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     @Test
-    public void testAlterTableRenameWithAnUnknownCommitStateDropsBothNames(
-            @Mocked IcebergHiveCatalog icebergHiveCatalog) throws Exception {
+    public void testAlterTableRenameThatFailsDropsBothNames(@Mocked IcebergHiveCatalog icebergHiveCatalog)
+            throws Exception {
         // The rename may have landed although the statement fails: what this FE or a peer caches under either name
-        // can be stale
+        // can be stale. A rename is no commit, so nothing reports that as an unknown state: a REST catalog that
+        // applied it and answered 5xx fails the call with a RESTException, wrapped as IcebergRESTCatalog does
+        AtomicReference<RuntimeException> failure = new AtomicReference<>();
         new MockUp<ConnectorAlterTableExecutor>() {
             @Mock
             public ShowResultSet execute() {
-                throw new CommitStateUnknownException(new RuntimeException("503 from the catalog"));
+                throw failure.get();
             }
         };
         IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
                 Executors.newSingleThreadExecutor(), null);
         Map<TableIdentifier, org.apache.iceberg.Table> cached = cachedNativeTables(metadata);
-        cached.put(TableIdentifier.of("db", "tbl"), mockedNativeTableA);
-        cached.put(TableIdentifier.of("db", "newTbl"), mockedNativeTableA);
         List<String> requests = recordOtherFeRequests();
+        AlterTableStmt rename = new AlterTableStmt(createTableRef(new TableName("db", "tbl")),
+                Lists.newArrayList(new TableRenameClause("newTbl")));
 
-        Assertions.assertThrows(CommitStateUnknownException.class,
-                () -> metadata.alterTable(new ConnectContext(), new AlterTableStmt(
-                        createTableRef(new TableName("db", "tbl")),
-                        Lists.newArrayList(new TableRenameClause("newTbl")))));
+        for (RuntimeException renameFailure : List.of(
+                new CommitStateUnknownException(new RuntimeException("503 from the catalog")),
+                new StarRocksConnectorException("Failed to rename table using REST Catalog",
+                        new RESTException("Server error: %s", "503 Service Unavailable")))) {
+            failure.set(renameFailure);
+            requests.clear();
+            cached.put(TableIdentifier.of("db", "tbl"), mockedNativeTableA);
+            cached.put(TableIdentifier.of("db", "newTbl"), mockedNativeTableA);
 
-        Assertions.assertAll(
-                () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "tbl"))),
-                () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "newTbl"))),
-                () -> Assertions.assertEquals(List.of(refreshOf("db", "tbl"), invalidationOf("db", "tbl"),
-                        refreshOf("db", "newTbl"), invalidationOf("db", "newTbl")), requests));
+            Assertions.assertSame(renameFailure, Assertions.assertThrows(RuntimeException.class,
+                    () -> metadata.alterTable(new ConnectContext(), rename)));
+
+            Assertions.assertAll(renameFailure.toString(),
+                    () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "tbl"))),
+                    () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "newTbl"))),
+                    () -> Assertions.assertEquals(List.of(refreshOf("db", "tbl"), invalidationOf("db", "tbl"),
+                            refreshOf("db", "newTbl"), invalidationOf("db", "newTbl")), requests));
+        }
     }
 
     @Test
