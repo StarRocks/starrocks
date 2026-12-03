@@ -497,7 +497,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 控制新的存算分离 Compaction 作业是否可以调度。有效值为 `NORMAL` 和 `ALLOWLIST`（区分大小写）。`NORMAL` 忽略 `lake_compaction_allow_table_ids`，保持原有调度行为；`ALLOWLIST` 仅允许名单中的表。非法模式会阻止新作业并输出日志警告。配置刷新后生效，无需重启，不取消或等待已运行的作业。两种模式下，原有黑名单和任务数量限制均有效，手动 Compaction 也受此策略限制。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `lake_compaction_allow_table_ids`
 
@@ -506,7 +506,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 分号分隔的正整数**表 ID**，例如 `12345;98765`。仅在 `ALLOWLIST` 模式下生效，空名单不放行任何表。不支持分区 ID 或 `*`。表 ID 放行该表所有物理分区，包括未来新增的分区。非法名单在 `ALLOWLIST` 模式下阻止新作业并输出警告，但不影响 `NORMAL` 模式。`lake_compaction_disable_ids` 的表级或分区级黑名单优先，`lake_compaction_max_tasks = 0` 仍禁止所有新作业。配置刷新后生效，无需重启。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 用于 replication 迁移时，先保持 `lake_compaction_max_tasks = 0`，清空白名单并切换到 `ALLOWLIST`；开始 replication 前等待已有 Compaction 作业结束。确认模式生效后，再恢复非零任务上限。名单由用户手动维护，无需修改迁移工具，也不自动维护。
 
@@ -699,7 +699,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 存算分离集群中，FE 内的 StarMgr 向 CN 发起的 gRPC 连接，以及 FE 向 StarMgr 发起的 gRPC 连接，是否经过 HTTP 代理。FE 从 JVM 代理设置（例如 `-Dhttps.proxyHost`）获取代理，而不是直接读取 `http_proxy` 或 `https_proxy` 环境变量。默认值 `false` 表示这些连接忽略 JVM 代理设置，直接建立连接，因此为 FE 其他对外访问配置的代理不会转发集群节点之间的流量。仅当这些连接必须经过代理时才需要设为 `true`，即沿用早期版本的行为。该项不影响 FE 的其他对外访问。FE 仅在启动时读取该项，修改后需重启 FE 才能生效。CN 侧的对应配置参见 BE 参数 `starlet_grpc_client_enable_http_proxy`。
-- 引入版本: v26.3
+- 引入版本: v4.2.1
 
 ### `star_client_get_shard_info_batch_size`
 
@@ -864,7 +864,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 存算分离表的批量发布（Batch Publish）没有完成时，重试是否只包含上一次尝试中的事务，只包含一个事务的批次同样适用，这样重试不会把之后提交的事务加进来。不开启时，重试会重新攒批，把这些事务也加进来，各分区的新版本号随之改变，上一次尝试在旧版本号上已经完成的工作也就无法复用。设为 `false` 可恢复原来的攒批方式，从下一轮发布起生效。仅当 `lake_enable_batch_publish_version` 为 `true` 时生效。
-- 引入版本: v26.2
+- 引入版本: v4.2.1
 
 ### `lake_enable_tablet_creation_optimization`
 
@@ -945,7 +945,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: Iceberg `rewrite_data_files` 提交时，如果 Iceberg 自身的提交重试（表属性 `commit.retry.num-retries`）全部输给其他写入方的并发提交（例如持续向表中追加数据的流式作业），在重新加载的表上再重试的次数。重试间隔从 1 秒开始指数退避，最长 30 秒。存在冲突的修改（例如对正在重写的文件的并发删除）不会重试。设置为 `0` 关闭此重试。整个提交仍需在 `iceberg_commit_queue_timeout_seconds` 内完成。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `iceberg_commit_queue_max_size`
 
@@ -963,7 +963,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: FE 向 BE 和 CN 下发 Iceberg 元数据表查询（例如 `$files`、`$snapshots`、`$partitions`）所需的表和谓词时采用的方式。FE 总是以 Java 序列化对象的形式下发；当 BE 与 FE 不是同一个构建、并且使用不同的 Iceberg 版本时（例如滚动升级期间），BE 可能无法读取。`0`：只下发 Java 序列化形式。`1`：当存在与 FE 构建不同的存活 BE 或 CN 时，FE 额外下发任何构建都能读取的 JSON 形式，这些节点改为读取 JSON 形式。`2`：FE 总是下发 JSON 形式，所有 BE 和 CN 都读取 JSON 形式，仅用于测试。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `iceberg_remove_orphan_files_min_retention_seconds`
 
@@ -1369,7 +1369,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 向 Hive metastore 请求分区列统计信息时，单次请求包含的最大分区数。一次请求的分区过多时可能很慢（例如 AWS Glue 会逐个分区处理），而超时的请求不会返回任何结果。因此 StarRocks 按该大小分批获取分区列统计信息。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `hive_partition_stats_rpc_max_split_depth`
 
@@ -1378,7 +1378,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 分区列统计信息请求中的某一批因传输错误（例如读超时）失败后，将其对半拆分并重试的最大次数。只重试失败的那一批。如果仍然失败，StarRocks 不再获取该请求剩余的批次，未获取到的分区没有列统计信息；后台刷新时会保留这些分区已缓存的列统计信息。设置为 `0` 表示不重试。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `jdbc_connection_idle_timeout_ms`
 
@@ -1639,7 +1639,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: 物化视图增量刷新在规划前，等待该物化视图上已提交的事务变为可见的最长时间。超时仍有事务未可见时，本次刷新失败且不写入数据，下一次刷新会再次等待。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `mv_plan_cache_max_size`
 

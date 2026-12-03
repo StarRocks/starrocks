@@ -44,6 +44,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 - 单位: 计数
 - 描述: 本 BE 上执行 tablet 合并时丢弃源 tablet 全部主键索引 SST 的累计次数。出现这种情况时，合并后的 tablet 会在首次加载时根据 rowset 重建主键索引。合并通常会直接沿用源 tablet 的 SST，只有这些 SST 无法转换到合并后的 tablet 时才会丢弃并重建，此时 BE 会输出一条 INFO 日志，写明对应的源 tablet、出问题的 SST（如有）以及原因。publish 重试时如果重新执行了这次合并，会再计一次。
+- 引入版本：v4.2.1
 
 ## `tablet_reshard_merge_rejected_total`
 

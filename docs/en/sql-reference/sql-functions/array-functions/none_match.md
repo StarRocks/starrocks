@@ -9,6 +9,8 @@ description: "Returns whether no elements of an array match the given predicate.
 
 Returns whether no elements of an array match the given predicate.
 
+This function is supported from v4.2.1 onwards.
+
 - Returns `true` (1) if none of the elements matches the predicate (a special case is when the array is empty).
 
 - Returns `false` (0) if one or more elements match the predicate.
