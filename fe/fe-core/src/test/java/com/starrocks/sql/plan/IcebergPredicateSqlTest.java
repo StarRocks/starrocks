@@ -26,10 +26,11 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+
 public class IcebergPredicateSqlTest extends PlanTestBase {
     @Test
-<<<<<<< HEAD
-=======
     public void testTrinoTimestampCastBoundsReachIceberg() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();
         starRocksAssert.withTable("CREATE TABLE timestamp_cast_predicate (ts DATETIME) "
@@ -109,7 +110,6 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
     }
 
     @Test
->>>>>>> 56c22662955... [BugFix][RB-1579] Fold timestamp casts with a UTC suffix (#69576)
     public void testTrinoIntegralScientificPredicatesReachIceberg() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();
         try {

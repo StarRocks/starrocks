@@ -203,8 +203,6 @@ public class FoldConstantsRuleTest {
     }
 
     @Test
-<<<<<<< HEAD
-=======
     public void foldSpaceSeparatedTimestampWithOffsetPreservesWallClock() {
         for (String offset : List.of("+00:00", "+05:30", "-07:00")) {
             for (boolean implicit : new boolean[] {false, true}) {
@@ -260,7 +258,6 @@ public class FoldConstantsRuleTest {
     }
 
     @Test
->>>>>>> 56c22662955... [BugFix][RB-1579] Fold timestamp casts with a UTC suffix (#69576)
     public void explicitCharCastTruncatesButAssignmentCastPreservesValue() {
         ConstantOperator value = ConstantOperator.createBigint(1775580223839L);
         CharType target = new CharType(10);
