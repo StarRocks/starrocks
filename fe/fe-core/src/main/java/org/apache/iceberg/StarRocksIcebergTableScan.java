@@ -19,6 +19,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.common.Pair;
+import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.PlanMode;
 import com.starrocks.connector.exception.StarRocksConnectorException;
@@ -63,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -72,6 +74,19 @@ import static com.starrocks.connector.iceberg.IcebergApiConverter.mayHaveEqualit
 public class StarRocksIcebergTableScan
         extends DataScan<TableScan, FileScanTask, CombinedScanTask> implements TableScan {
     private static final Logger LOG = LogManager.getLogger(StarRocksIcebergTableScan.class);
+
+    // Filtering the entries of cached manifests is CPU only. It runs on its own pool, not the catalog planning
+    // pool, so a scan whose manifests are cached does not queue behind other scans' manifest reads there.
+    private static final class CachedManifestFilterPool {
+        private static final String NAME = "iceberg-cached-manifest-filter";
+        private static final ThreadPoolExecutor INSTANCE = ThreadPoolManager.newDaemonFixedThreadPoolWithUnboundedQueue(
+                Runtime.getRuntime().availableProcessors(), NAME, false);
+
+        static {
+            // created on first use, after the FE start registered the pool metrics
+            ThreadPoolManager.registerLazyThreadPoolMetric(NAME, INSTANCE);
+        }
+    }
 
     private final String catalogName;
     private final String dbName;
@@ -476,7 +491,7 @@ public class StarRocksIcebergTableScan
         Iterable<CloseableIterable<FileScanTask>> tasks =
                 CloseableIterable.transform(CloseableIterable.withNoopClose(dataManifestWithCache), this::filterDataFiles);
 
-        CloseableIterable<FileScanTask> tasksWithCache = new ParallelIterable<>(tasks, planExecutor());
+        CloseableIterable<FileScanTask> tasksWithCache = new ParallelIterable<>(tasks, CachedManifestFilterPool.INSTANCE);
         if (dataManifestWithoutCache.isEmpty()) {
             return tasksWithCache;
         } else {
