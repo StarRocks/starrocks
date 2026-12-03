@@ -240,9 +240,6 @@ Status FlatJsonColumnCompactor::_compact_columns(MutableColumns& json_datas) {
         // write json directly
         return _merge_columns(json_datas);
     }
-<<<<<<< HEAD
-    return _flatten_columns(json_datas);
-=======
 
     auto st = _flatten_columns(json_datas);
     if (st.ok()) {
@@ -289,6 +286,7 @@ Status FlatJsonColumnCompactor::_compact_columns(MutableColumns& json_datas) {
     _flat_paths.clear();
     _flat_types.clear();
     _flat_columns.clear();
+    _value_stats.clear();
     _subcolumn_dict_valid.clear();
     _has_remain = false;
     _remain_filter.reset();
@@ -296,7 +294,6 @@ Status FlatJsonColumnCompactor::_compact_columns(MutableColumns& json_datas) {
     _json_meta->mutable_json_meta()->clear_remain_filter();
     // _merge_columns() itself resets is_flat and has_remain on the meta.
     return _merge_columns(json_datas);
->>>>>>> e440faea9fa... [BugFix] Make a flat JSON write fallback visible, and stop miscounting schema changes (#61692)
 }
 
 bool check_is_same_schema(const JsonColumn* one, const JsonColumn* two) {
@@ -421,9 +418,15 @@ Status FlatJsonColumnCompactor::_flatten_columns(MutableColumns& json_datas) {
 
         RETURN_IF_ERROR(_write_flat_column());
         _flat_columns.clear();
-        col->resize_uninitialized(0); // release after write
     }
 
+    // Release only once every column has been written. Releasing inside the loop leaves the caller's
+    // fallback with nothing to fall back to: a failure at column k has already destroyed columns
+    // 0..k-1, so re-writing what is left would silently drop their rows. FlatJsonColumnWriter's
+    // _flat_column() is structured the same way, for the same reason.
+    for (auto& col : json_datas) {
+        col->resize_uninitialized(0);
+    }
     return Status::OK();
 }
 
