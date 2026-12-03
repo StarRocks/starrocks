@@ -672,6 +672,10 @@ public class AstBuilder extends AstVisitor<ParseNode, ParseTreeContext> {
 
     private boolean getNullOrderingType(boolean isAsc, SortItem.NullOrdering nullOrdering) {
         if (nullOrdering == SortItem.NullOrdering.UNDEFINED) {
+            if (SqlModeHelper.check(sqlMode, SqlModeHelper.MODE_SORT_NULLS_TRINO)) {
+                // Trino places NULLs last for both ASC and DESC
+                return false;
+            }
             return (!SqlModeHelper.check(sqlMode, SqlModeHelper.MODE_SORT_NULLS_LAST)) == isAsc;
         }
 
