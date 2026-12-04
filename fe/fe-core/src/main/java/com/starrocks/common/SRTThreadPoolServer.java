@@ -180,7 +180,9 @@ public class SRTThreadPoolServer extends TServer {
 
     protected void execute() {
         while (!stopped_) {
+            TTransport client = null;
             try {
+<<<<<<< HEAD
                 TTransport client = serverTransport_.accept();
                 SRTThreadPoolServer.WorkerProcess wp = new SRTThreadPoolServer.WorkerProcess(client);
 
@@ -223,14 +225,237 @@ public class SRTThreadPoolServer extends TServer {
                         }
                     }
                 }
+=======
+                // Deliberately not stamped before accept(): a failing accept() (EMFILE, a closed
+                // server socket) spins this loop, and stamping here would report a healthy acceptor
+                // through exactly the outage the heartbeat exists to expose.
+                client = serverTransport_.accept();
+                markAcceptorProgress();
+                reportRejectedConnections(false);
+                TTransport accepted = client;
+                client = null;
+                submitClient(accepted);
+>>>>>>> 25fc31c ([BugFix] Prevent FE zombie state when MySQL NIO threads exit on OOM (#85297))
             } catch (TTransportException ttx) {
+                closeQuietly(client);
                 if (!stopped_) {
-                    LOG.warn("Transport error occurred during acceptance of message.", ttx);
+                    warnSafely("Transport error occurred during acceptance of message.", ttx);
                 }
             } catch (Throwable t) {
-                LOG.warn("Error occurred during acceptance of message.", t);
+                closeQuietly(client);
+                warnSafely("Error occurred during acceptance of message.", t);
+                if (t instanceof OutOfMemoryError && !stopped_) {
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    } catch (OutOfMemoryError ignored) {
+                        // Ignore secondary OOM while backing off.
+                    }
+                }
             }
         }
+<<<<<<< HEAD
+=======
+        // The acceptor is the only reporter, so flush what the open window still holds.
+        // Unreachable outside tests -- see serve().
+        reportRejectedConnections(true);
+    }
+
+    private static void closeQuietly(TTransport client) {
+        if (client == null) {
+            return;
+        }
+        try {
+            client.close();
+        } catch (Throwable ignored) {
+            // Best-effort close.
+        }
+    }
+
+    private static void warnSafely(String msg, Throwable t) {
+        try {
+            LOG.warn(msg, t);
+        } catch (OutOfMemoryError ignored) {
+            // Keep the thrift accept loop alive when logging itself runs out of heap.
+        }
+    }
+
+    @VisibleForTesting
+    void submitClient(TTransport client) {
+        try {
+            SRTThreadPoolServer.WorkerProcess worker = new SRTThreadPoolServer.WorkerProcess(client);
+            executorService.execute(worker);
+        } catch (RejectedExecutionException e) {
+            try {
+                recordRejectedConnection(client);
+            } finally {
+                closeQuietly(client);
+            }
+        } catch (Throwable t) {
+            closeQuietly(client);
+            try {
+                LOG.error("ExecutorService threw error: {}", t.getMessage(), t);
+            } catch (OutOfMemoryError ignored) {
+                // Keep the thrift accept loop alive when logging itself runs out of heap.
+            }
+        }
+    }
+
+    /**
+     * The peer of a transport, or null when it cannot report one. TSocket implements
+     * {@link SocketAddressProvider}, and going through the interface keeps this working for any other
+     * transport that does - a TLS wrapper, say - instead of degrading to an unknown peer.
+     */
+    private SocketAddress getPeerAddress(TTransport client) {
+        if (client instanceof SocketAddressProvider) {
+            return ((SocketAddressProvider) client).getRemoteSocketAddress();
+        }
+        return null;
+    }
+
+    @VisibleForTesting
+    void markAcceptorProgress() {
+        acceptorHeartbeatNanos = nanoTime.getAsLong();
+    }
+
+    /**
+     * Milliseconds since the accept loop last returned a connection. This rises while the acceptor is
+     * wedged, but also on an FE that simply has no thrift traffic, so it only means "stalled" when read
+     * together with the connection arrival rate.
+     */
+    long getAcceptorStallTimeMs() {
+        long elapsedNanos = nanoTime.getAsLong() - acceptorHeartbeatNanos;
+        return elapsedNanos <= 0 ? 0 : TimeUnit.NANOSECONDS.toMillis(elapsedNanos);
+    }
+
+    /**
+     * Counts one rejected connection, into the metric and into the window the accept loop reports
+     * from. Every rejection is counted, so the counter and the eventual warning agree on the
+     * magnitude even though at most one warning is emitted per window.
+     */
+    @VisibleForTesting
+    void recordRejectedConnection(TTransport client) {
+        if (MetricRepo.hasInit) {
+            MetricRepo.COUNTER_THRIFT_SERVER_REJECTED_CONNECTIONS.increase(1L);
+        }
+        long nowNanos = nanoTime.getAsLong();
+        if (!rejectionWindowOpen) {
+            rejectionWindowOpen = true;
+            rejectionWindowStartNanos = nowNanos;
+        }
+        lastRejectionNanos = nowNanos;
+        rejectedSinceLastReport++;
+        lastRejectedPeer = getPeerAddress(client);
+    }
+
+    /**
+     * Emits one warning covering every rejection counted in the open window, once that window has
+     * closed. The accept loop drives this, so the report waits on the next accepted connection, or on
+     * the loop exiting, rather than on another rejection. The span it reports runs from the first to
+     * the last rejection in the window, not to whenever the report happened to fire, so a burst that
+     * is flushed long after it ended still states its own duration.
+     *
+     * @param force report a still-open window, for the accept loop to flush on its way out
+     * @return how many rejections were reported, 0 if none were
+     */
+    @VisibleForTesting
+    long reportRejectedConnections(boolean force) {
+        if (!rejectionWindowOpen) {
+            return 0;
+        }
+        if (!force && nanoTime.getAsLong() - rejectionWindowStartNanos < WARNING_LOG_INTERVAL_NANOS) {
+            return 0;
+        }
+        long reported = rejectedSinceLastReport;
+        lastReportedSpanMs = TimeUnit.NANOSECONDS.toMillis(lastRejectionNanos - rejectionWindowStartNanos);
+        LOG.warn("Rejected {} thrift connection(s) within {} ms because the server worker pool is "
+                        + "saturated, most recent peer {}",
+                reported, lastReportedSpanMs, lastRejectedPeer == null ? "unknown" : lastRejectedPeer);
+        rejectedSinceLastReport = 0;
+        rejectionWindowOpen = false;
+        lastRejectedPeer = null;
+        return reported;
+    }
+
+    /** The span of the burst covered by the last emitted warning. */
+    @VisibleForTesting
+    long getLastReportedSpanMs() {
+        return lastReportedSpanMs;
+    }
+
+    /**
+     * Counts one expired connection into the open window, opening it if this is the first. The
+     * synchronized counterpart of {@link #recordRejectedConnection}: expiries arrive from whichever
+     * worker dequeued the connection, so unlike rejections they have no single-threaded owner.
+     * <p>
+     * The peer and the applied timeout are captured here rather than read back at report time, so a
+     * warning emitted later cannot name a limit that was never applied, or a socket already closed.
+     */
+    @VisibleForTesting
+    void recordExpiredConnection(TTransport client, long queueWaitMs, long queueTimeoutMs) {
+        if (MetricRepo.hasInit) {
+            MetricRepo.COUNTER_THRIFT_SERVER_EXPIRED_CONNECTIONS.increase(1L);
+        }
+        long nowNanos = nanoTime.getAsLong();
+        SocketAddress peerAddress = getPeerAddress(client);
+        synchronized (expiryLock) {
+            if (!expiryWindowOpen) {
+                expiryWindowStartNanos = nowNanos;
+                expiryWindowOpen = true;
+            }
+            lastExpiryNanos = nowNanos;
+            expiredSinceLastReport++;
+            lastExpiredPeer = peerAddress;
+            lastExpiredWaitMs = queueWaitMs;
+            lastExpiredTimeoutMs = queueTimeoutMs;
+        }
+    }
+
+    /**
+     * Emits one warning covering every expiry counted in the open window, once that window has
+     * closed. Every dequeued connection drives this, which is the worker-side counterpart of the
+     * accept loop driving the rejection report: a burst that has ended is reported by the next
+     * connection served rather than waiting for another expiry that may never come, and shutdown
+     * flushes whatever is still open once the workers have stopped. The span reported runs from the
+     * first to the last expiry in the window, not to whenever the report fired.
+     *
+     * @param force report a still-open window, for shutdown to flush
+     * @return how many expiries were reported, 0 if none were
+     */
+    @VisibleForTesting
+    long reportExpiredConnections(boolean force) {
+        // One volatile read on the path of every dequeued connection; the lock is only worth taking
+        // once something has actually expired, which with the check disarmed is never.
+        if (!expiryWindowOpen) {
+            return 0;
+        }
+        long reported;
+        long spanMs;
+        SocketAddress peerAddress;
+        long waitMs;
+        long timeoutMs;
+        synchronized (expiryLock) {
+            if (!expiryWindowOpen) {
+                return 0;
+            }
+            if (!force && nanoTime.getAsLong() - expiryWindowStartNanos < WARNING_LOG_INTERVAL_NANOS) {
+                return 0;
+            }
+            reported = expiredSinceLastReport;
+            spanMs = TimeUnit.NANOSECONDS.toMillis(lastExpiryNanos - expiryWindowStartNanos);
+            peerAddress = lastExpiredPeer;
+            waitMs = lastExpiredWaitMs;
+            timeoutMs = lastExpiredTimeoutMs;
+            expiredSinceLastReport = 0;
+            expiryWindowOpen = false;
+            lastExpiredPeer = null;
+        }
+        LOG.warn("Closed {} queued thrift connection(s) within {} ms unserved because they waited "
+                        + "longer than thrift_server_queue_timeout_ms={}, most recent peer {} waited {}ms",
+                reported, spanMs, timeoutMs, peerAddress == null ? "unknown" : peerAddress, waitMs);
+        return reported;
+>>>>>>> 25fc31c ([BugFix] Prevent FE zombie state when MySQL NIO threads exit on OOM (#85297))
     }
 
     protected void waitForShutdown() {
