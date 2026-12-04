@@ -475,4 +475,35 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
             starRocksAssert.dropTable("underscore_like_predicate");
         }
     }
+    @Test
+    public void testTrinoOrNotEqualRangesPreserveBranchesAndResidual() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE or_ne_iceberg_predicate (id INT, s VARCHAR(100), n BIGINT) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                    Types.NestedField.optional(2, "s", Types.StringType.get()),
+                    Types.NestedField.optional(3, "n", Types.LongType.get()));
+            String[] predicates = {"s <> 'None' OR s IS NULL", "s != 'None' OR id = 7",
+                    "s NOT IN ('None') OR id = 7", "'None' <> s OR id = 7", "s NOT LIKE 'None' OR id = 7",
+                    "id != 2 OR s = 'ok'", "n <> 9007199254740993 OR n IS NULL",
+                    "(s <> 'None' OR id = 7) AND (n <> 9 OR n IS NULL)"};
+            for (String sqlPredicate : predicates) {
+                ScalarOperator predicate = scanPredicate(getExecPlan("SELECT * FROM or_ne_iceberg_predicate WHERE "
+                        + sqlPredicate).getPhysicalPlan());
+                Assertions.assertNotNull(predicate);
+                String before = predicate.toString();
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                Assertions.assertTrue(countComparisons(actual, Expression.Operation.LT) > 0,
+                        sqlPredicate + ": " + actual);
+                Assertions.assertEquals(before, predicate.toString(), "Preserve the CN predicate: " + sqlPredicate);
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("or_ne_iceberg_predicate");
+        }
+    }
+
 }
