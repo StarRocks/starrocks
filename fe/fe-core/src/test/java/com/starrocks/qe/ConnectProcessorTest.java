@@ -2766,7 +2766,7 @@ public class ConnectProcessorTest extends DDLTestBase {
                 ConnectProcessor.class, StmtExecutor.class);
         // the failure type stays, the message does not
         Assertions.assertTrue(lines.stream().anyMatch(l -> l.matches(
-                "(?s)execute Exception, sql: SELECT \\? REGEXP \\?.*, error: [\\w.$]+(\\(\\w+\\))?: <desensitized>")),
+                        "(?s)execute Exception, error: [\\w.$]+(\\(\\w+\\))?: <desensitized>, sql: SELECT \\? REGEXP \\?.*")),
                 lines.toString());
         for (String line : lines) {
             Assertions.assertFalse(line.contains("SECRET_EXEC"), line);
