@@ -6,8 +6,8 @@
 -- `v > 2^127`. A bound is not greater than itself, so exactly 2^63 reached static_cast<int64_t> and
 -- exactly 2^127 reached static_cast<int128_t>, which is undefined for a value the type cannot hold
 -- and produced the type minimum. Powers of two are exact in a double, so the guard now rejects
--- everything at or above 2^(N-1) as well. The newer narrow-integer behavior follows the ordinary
--- CAST interval and truncation contract; the second table checks both conversions together.
+-- everything at or above 2^(N-1) as well. The second table pins the narrow JSON interval and
+-- truncation contract directly, then checks it against independent expected integers keyed by k.
 create table t1_${uuid0} (k int, j json) duplicate key(k)
   distributed by hash(k) buckets 1 properties("replication_num"="1","flat_json.enable"="false");
 -- Every value here is a JSON double except k=11, a vpack integer that stands for the branch this
@@ -48,9 +48,9 @@ select k, cast(j->'$.v' as largeint) as v from t1_${uuid0} order by k;
 create table t2_${uuid0} (k int, j json) duplicate key(k)
   distributed by hash(k) buckets 1 properties("replication_num"="1","flat_json.enable"="false");
 -- Keep pruning off so the narrow JSON casts reach their own guards, rather than a BIGINT scan read.
--- Match ordinary CAST on the exact interval [-2^(N-1), 2^(N-1)): positive fractions just above the
--- integer maximum truncate towards zero, while the exclusive upper bound and values below the
--- inclusive lower bound are rejected. Keep every original boundary and compare both paths below.
+-- Pin the JSON interval [-2^(N-1), 2^(N-1)): positive fractions above the integer maximum truncate
+-- towards zero; the upper bound and values below the lower bound are rejected. Keep every
+-- original boundary. The later CASE oracle is independent of JSON and of floating-to-integer casts.
 insert into t2_${uuid0} values
   (1, parse_json('{"v":127.0}')),
   (2, parse_json('{"v":127.5}')),
@@ -68,12 +68,36 @@ insert into t2_${uuid0} values
 select k, cast(j->'$.v' as tinyint) as t, cast(j->'$.v' as smallint) as s,
        cast(j->'$.v' as int) as i, cast(j->'$.v' as bigint) as b
   from t2_${uuid0} order by k;
--- NULL-safe equality pins overflow NULLs as well as the exact truncated values.
+-- CASE depends only on the stored key k; the tested cast depends on j. Keep the RHS as CASE,
+-- without a same-type outer CAST: same-cast equality may otherwise be simplified to TRUE.
+-- All oracle literals are exact integers; NULL-safe equality also checks overflow NULLs.
+-- wrong_t has the same inferred type but expects 126 instead of 127 only at k=2. Its result
+-- must be 0 there and 1 elsewhere, so an all-TRUE simplification cannot silently pass this oracle.
 select k,
-       cast(j->'$.v' as tinyint) <=> cast(get_json_double(j, '$.v') as tinyint) as same_t,
-       cast(j->'$.v' as smallint) <=> cast(get_json_double(j, '$.v') as smallint) as same_s,
-       cast(j->'$.v' as int) <=> cast(get_json_double(j, '$.v') as int) as same_i,
-       cast(j->'$.v' as bigint) <=> cast(get_json_double(j, '$.v') as bigint) as same_b
+       cast(j->'$.v' as tinyint) <=> case k
+           when 1 then 127 when 2 then 127 when 4 then -128
+           else NULL end as same_t,
+       cast(j->'$.v' as smallint) <=> case k
+           when 1 then 127 when 2 then 127 when 3 then 128
+           when 4 then -128 when 5 then -128 when 6 then 32767
+           when 7 then 32767 when 9 then -32768
+           else NULL end as same_s,
+       cast(j->'$.v' as int) <=> case k
+           when 1 then 127 when 2 then 127 when 3 then 128
+           when 4 then -128 when 5 then -128 when 6 then 32767
+           when 7 then 32767 when 8 then 32768 when 9 then -32768
+           when 10 then 2147483647 when 11 then 2147483647 when 13 then -2147483648
+           else NULL end as same_i,
+       cast(j->'$.v' as bigint) <=> case k
+           when 1 then 127 when 2 then 127 when 3 then 128
+           when 4 then -128 when 5 then -128 when 6 then 32767
+           when 7 then 32767 when 8 then 32768 when 9 then -32768
+           when 10 then 2147483647 when 11 then 2147483647 when 12 then 2147483648
+           when 13 then -2147483648
+           else NULL end as same_b,
+       cast(j->'$.v' as tinyint) <=> case k
+           when 1 then 127 when 2 then 126 when 4 then -128
+           else NULL end as wrong_t
   from t2_${uuid0} order by k;
 set cbo_prune_json_subfield = true;
 create table t3_${uuid0} (k int, j json) duplicate key(k)
