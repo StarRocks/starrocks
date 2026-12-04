@@ -180,7 +180,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Double
 - 是否可变: Yes
 - 描述: 一列的统计信息被记录下来所需的最低覆盖率——即本次外部表统计收集请求的分区中，实际采集成功的比例下限。被中断的收集（部分查询被容忍跳过，或任务中途失败）仍会把已读取分区的行写入并记录请求了多少个分区，读路径据此正确放大。但覆盖率低到一定程度就不值得了：行数可以按采集到的分区外推，NDV 不能，而 NDV 恰恰是 join 基数估算最敏感的输入。一列只采到二十分之一的分区，就会给优化器一个偏低约 20 倍、却被当作事实的 NDV。低于该比例的列不写元数据，优化器退回 connector 自身的表元数据：行数准确、没有 NDV，用默认选择率总好过一个自信的错误值。该比例以本次收集"请求了多少分区"为分母，而不是整表分区数，因此采样不会仅仅因为是采样就被判为覆盖不足。取值 `0` 或更小表示采到多少就记多少。
-- 引入版本: v4.1
+- 引入版本: v4.2.0
 
 ### `connector_table_analyze_dropped_partition_stats_cleanup_interval_second`
 
@@ -207,7 +207,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 秒
 - 是否可变: Yes
 - 描述: 单个外部表统计信息收集任务用于等待 BE 释放内存的总时长上限。当 BE 因为整个进程内存超限而拒绝一条收集查询时，该查询会在等待一段时间后重试，而不是被计入失败分区——因为内存是被其他负载占用的，过一会就会恢复。但这只对短暂的内存尖峰成立：在持续的内存紧张下每条查询都会被拒绝，若没有该上限，任务会把 `statistic_collect_query_timeout` 的整个预算都花在 sleep 上，同时一直占用 `connector_table_query_trigger_analyze_max_running_task_num` 个并发槽之一——既没采到统计，也让其他表无法被采集。预算用尽后任务不再等待，其失败按 `statistic_full_statistics_failure_tolerance_ratio` 正常计数（即退回引入重试之前的行为），任务也能尽早结束，等集群恢复后重新触发。取值 `0` 或更小表示不限制等待时长，仅受 `statistic_collect_query_timeout` 约束。
-- 引入版本: v4.1
+- 引入版本: v4.2.0
 
 ### `connector_table_query_trigger_analyze_failure_backoff_max_second`
 
@@ -216,7 +216,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 秒
 - 是否可变: Yes
 - 描述: 查询触发的 analyze 持续失败时，该表在被再次尝试之前最多被跳过多久。失败的收集不会提交任何元数据，因此它要采的统计仍然缺失，下一条查询会再次请求采集，调度器在下一个 tick（即每 `connector_table_query_trigger_task_schedule_interval` 秒）就会再跑一遍同样的任务，只要失败一直存在就会一直循环。上面的 interval 配置拦不住它，因为那些判据比较的是失败任务从未写入的元数据。每连续失败一次，跳过时长翻倍，从 1 分钟起，上限为该值；一次成功的收集即清零。手工 `ANALYZE` 不受影响。取值 `0` 或更小表示关闭退避，恢复成每个调度 tick 都重试。
-- 引入版本: v4.1
+- 引入版本: v4.2.0
 
 ### `connector_table_query_trigger_analyze_large_table_interval`
 
@@ -590,7 +590,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位：毫秒
 - 是否可变：Yes
 - 描述：同步等待统计信息的超时时间（当 `enable_sync_statistics_load` 启用时）。若在此时间内统计信息不可用，查询将在没有统计信息的情况下继续执行，这可能导致次优执行计划。请根据集群性能和工作负载特性将此值设置为合理的时间。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### `sync_statistics_load_per_query_budget_ms`
 
@@ -599,7 +599,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位：毫秒
 - 是否可变：Yes
 - 描述：当 `enable_sync_statistics_load` 启用时，单个查询同步等待统计信息的总预算。`-1` 表示使用 `sync_statistics_load_timeout_ms` 作为总预算。`0` 表示禁用统计信息同步等待。正数表示显式设置总预算。单次统计信息等待仍受 `sync_statistics_load_timeout_ms` 限制；预算耗尽后，查询将在缺少不可用统计信息的情况下继续执行。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### `enable_udf`
 
@@ -617,7 +617,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 是否在内表上提供 `_tablet_id_` 等虚拟列。虚拟列是在查询时计算生成的只读元数据列，不会存储。当该参数设置为 `false` 时，查询中引用虚拟列会因无法解析该列而报错。更多信息，参见 [虚拟列](../../../table_design/virtual_columns.md)。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `expr_children_limit`
 
@@ -635,7 +635,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 字节
 - 是否可变: Yes
 - 描述: 直方图统计信息批量插入时缓冲的 SQL 语句最大大小。此参数同时适用于 StarRocks 表和外部表。当缓冲大小将超过此值时，StarRocks 会将多列插入拆分为多个语句。单行大小超过此限制时，该行会单独插入。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `histogram_buckets_size`
 
@@ -734,7 +734,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 当设置为 `true` 时，对非主键 OLAP 表（明细表、聚合表、更新表）执行成功的 `DELETE` 后，StarRocks 会在 MySQL OK 包的 `info` 字段中返回一条提示，提醒用户 `DELETE` 会写入删除谓词、在 base compaction 完成前每次查询都需要 merge-on-read，并建议批量按分区删除时改用 `ALTER TABLE ... TRUNCATE PARTITION`。设置为 `false` 可关闭此提示。该提示不会改变 DELETE 的语义或执行流程，只是额外向客户端返回一段 info 字符串。详见 [DELETE](../../../sql-reference/sql-statements/table_bucket_part_index/DELETE.md)。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `max_create_table_timeout_second`
 
@@ -990,7 +990,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 是否为 `CachedStatisticStorage` 持有的统计信息缓存（列、表、分区、直方图、外部表以及多列统计信息缓存）启用统计记录。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `statistic_collect_interval_sec`
 
@@ -1129,7 +1129,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: Routine Load 任务是否在 Pipeline 引擎上执行。启用后，每个任务在其分配的 BE 上本地执行（由该 BE 从 Kafka/Pulsar 消费数据），而非使用旧版非 Pipeline 引擎。设置为 `false`（默认）时，Routine Load 使用旧版执行路径，行为与之前完全一致。请在所有 BE 节点都升级到支持 Pipeline Load 的版本之后再开启;若部分 BE 仍为旧版本,开启后可能导致导入静默提交 0 行(旧版 BE 会忽略 Pipeline 扫描分片)。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `enable_pipeline_stream_load`
 
@@ -1138,7 +1138,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 经典同步 Stream Load 是否在 Pipeline 引擎上执行，而非使用旧版非 Pipeline 引擎。设置为 `false`（默认）时，Stream Load 使用旧版执行路径，行为与之前完全一致。（Routine Load 请使用 `enable_pipeline_routine_load`。）请在所有 BE 节点都升级到支持 Pipeline Load 的版本之后再开启;若部分 BE 仍为旧版本,开启后可能导致导入静默提交 0 行(旧版 BE 会忽略 Pipeline 扫描分片)。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `enable_routine_load_lag_metrics`
 
@@ -1474,7 +1474,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 天
 - 是否可变: Yes
 - 描述: 内部系统表 `_statistics_.rejected_records` 保留的每日分区数。该值会被传递给 `TableKeeper`（下限为 1），并在每次 keeper 调度时被反写到目标表的 `partition_live_number` 属性。当需要将拒绝行历史保留更久（用于审计或更长时间窗口的回放）或存储预算紧张时，可调整此值。该值只影响新建的每日分区及 keeper 的 TTL 对齐，不会使已被清理的分区恢复。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `routine_load_max_backoff_interval_second`
 

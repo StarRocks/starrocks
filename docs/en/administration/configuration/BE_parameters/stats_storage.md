@@ -132,7 +132,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Maximum number of segment-level sub-tasks executed in parallel within a single lake schema-change task (per tablet). Currently only the ADD INDEX fast path submits sub-tasks to the dedicated `lake_schema_change` thread pool; other schema-change paths (Linked / Direct / Sorted) and the DROP INDEX fast path remain single-threaded and are unaffected. The dedicated thread pool capacity is auto-derived as `alter_tablet_worker_count * lake_schema_change_per_tablet_parallelism`, which keeps the outer alter pool and inner segment pool physically isolated and deadlock-free.
-- Introduced in: v4.0
+- Introduced in: v4.2.0
 
 ### automatic_partition_thread_pool_thread_num
 
@@ -1220,7 +1220,7 @@ This parameter predates v4.1; its existence does not imply support for shared-da
 - Unit: -
 - Is mutable: Yes
 - Description: The number of threads used to clean up storage files. `0` indicates half of the CPU cores in the node.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### storage_flood_stage_left_capacity_bytes
 
@@ -1385,7 +1385,7 @@ This parameter predates v4.1; its existence does not imply support for shared-da
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Total lock-wait budget on a secondary BE for receiving replicated segments in shared-nothing clusters. A value less than or equal to `0` uses `be_exit_after_disk_write_hang_second` converted to milliseconds; a positive value overrides that budget. The LoadChannel mutex and LocalTabletsChannel shared lock use one deadline, calculated once at the start of the BRPC request handler. If either lock times out, the RPC returns a timeout error before submitting the segment for writing. This budget is independent of the RPC timeout and does not limit subsequent segment flush or commit work. It applies only to segment replication reception. The writer hang exit timer has a separate starting point, so this budget does not guarantee that lock timeout precedes a BE exit.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### tablet_writer_open_rpc_timeout_sec
 

@@ -136,7 +136,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Bytes
 - 是否动态：是
 - 描述：CN 同步处理单个 `/api/cloudnative/dump_tablet_metadata` 请求时的受跟踪内存预算。该预算使用标准 MemTracker 统计粒度，并非精确到字节的硬上限。该限制覆盖元数据检查、敏感字段脱敏和 JSON 序列化，但不包含 CN 元数据缓存中已存在的元数据，也不包含异步 HTTP 输出缓冲区。每个请求使用其被接纳时读取到的配置值。如果该值小于或等于 `0`，新请求将以 fail-closed 方式被拒绝。
-- 引入版本：v4.2
+- 引入版本：v4.1.7
 
 ### lake_dump_tablet_metadata_per_request_json_size_limit_bytes
 
@@ -145,7 +145,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Bytes
 - 是否动态：是
 - 描述：单个 `/api/cloudnative/dump_tablet_metadata` 请求完整 JSON 响应的最大字节数。响应交给 HTTP 输出缓冲区之前会检查该限制。每个请求使用其被接纳时读取到的配置值。如果该值小于或等于 `0`，新请求将以 fail-closed 方式被拒绝。
-- 引入版本：v4.2
+- 引入版本：v4.1.7
 
 ### lake_dump_tablet_metadata_max_concurrency
 
@@ -154,7 +154,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：请求
 - 是否动态：是
 - 描述：单个 CN 上可同时接纳的 `/api/cloudnative/dump_tablet_metadata` 请求数上限。请求在其 HTTP request 被释放之前一直占用一个并发名额。调大配置会立即影响新请求；调小配置不会取消已接纳的请求，在活跃请求数降到新上限以下之前会拒绝新请求。如果该值小于或等于 `0`，新请求将以 fail-closed 方式被拒绝。
-- 引入版本：v4.2
+- 引入版本：v4.1.7
 
 ### lake_enable_del_file_crc_check
 
@@ -163,7 +163,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：存算分离集群下，在事务 Publish 或主键索引重建过程中读取主键表删除文件（`.del`）时，是否根据其元数据中记录的 CRC32C 进行校验。校验不通过时，该操作会返回文件损坏错误并失败，而不是删除错误的主键。在该校验和引入之前写入的删除文件不带校验和，会被始终接受，因此该配置项不会影响旧版本写入的数据。该配置项不控制校验和的写入，仅控制读取时是否校验。
-- 引入版本：v4.2
+- 引入版本：v4.1.5
 
 ### lake_enable_pk_preserve_txn_delete_order
 
@@ -181,7 +181,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：是否在写入存算分离集群的 Tablet 元数据和事务日志文件时附加 Adler-32 校验和，以便在读取时检测这些文件是否损坏。无论该配置项如何设置，读取端在文件包含校验和时都会自动识别并校验；该配置项仅控制写入格式。仅当集群仍可能降级到不支持该校验和格式的版本时，才将该配置项设置为 `false`。在滚动升级或降级期间，旧版本的 BE 或 CN 使用旧的读取逻辑，无法解析新格式写入的文件。
-- 引入版本：v4.2
+- 引入版本：v4.1.3
 
 ### lake_replication_enable_light_schema_change
 
@@ -243,7 +243,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：是否允许存算分离主键表的自动 Compaction 在删除比例或删除行数达到阈值时选择 Base Compaction。此项只控制按删除量自动触发 Base Compaction，不影响普通 Cumulative Compaction。默认关闭，因为持续更新或删除的大 Tablet 可能频繁达到绝对删除行数阈值，导致反复重写数据。手动 `ALTER TABLE ... COMPACT` 不受此开关和两个删除阈值限制；没有删除行时回退到普通 Compaction 选取。自动和手动请求都不保证一次合完整个 Tablet。详见[主键表 Base Compaction](../../management/compaction.md#primary-key-base-compaction)。
-- 引入版本：v4.1.7, v26.2.1
+- 引入版本：v4.1.7
 
 ### lake_pk_compaction_base_delete_ratio_threshold
 
@@ -429,7 +429,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：秒
 - 是否动态：是
 - 描述：存算分离集群下，BE 或 CN 保留不归自己持有的 tablet 的存储位置的时长。在此期间再次访问该 tablet，不必向 StarMgr 查询。节点保留两类存储位置。第一类是节点自己向 StarMgr 查询得到的：节点读写分配给其他节点的 tablet 的文件时需要查询，查询计入 `starrocks_be_staros_shard_info_fallback_total`，例如一次导入由多个节点同时写同一个 tablet，或者 Vacuum 读取一个分区内所有 tablet 的元数据；由这类位置直接应答的查询计入 `staros_shard_info_fallback_cache_hits_total`。第二类是持有 tablet 的节点交来的：向开启了 `file_bundling` 的表导入时，持有节点在回传事务日志时附带存储位置，负责该导入的协调节点据此写各分区的 combined txn log，无需查询；由这类位置直接应答的查询计入 `lake_tablet_location_handoff_hits_total`。持有 tablet 的节点会收到 StarMgr 推送的存储卷变更，而保留的存储位置要到过期后才会更新，因此该配置项同时限定了这类节点最多还会使用多久过时的存储卷配置，例如已轮换的访问凭证。保留的存储位置包含存储卷的访问凭证。设为 `0` 表示两类都关闭：既不交接也不保留，每次都向 StarMgr 查询。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### lake_tablet_metadata_cache_limit_percent
 
@@ -490,7 +490,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位: Bytes
 - 是否动态配置: 是
 - 描述: Paimon native reader 将两个必需的 Parquet 读取范围合并为一次读取时允许的最大间隔。值越大，请求次数越少，但读放大越多。默认值与 StarRocks 原生 Parquet reader 使用的 `io_coalesce_read_max_distance_size` 一致；paimon-cpp 自身的默认值远小于此，会在对象存储上产生大量小请求。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### primary_key_index_memory_high_percent
 
@@ -679,7 +679,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：向 S3 或兼容 S3 的对象存储进行分片上传（Multipart Upload）时，是否让除最后一个分片以外的所有分片大小完全一致。部分兼容 S3 的对象存储（如 Cloudflare R2）要求非末尾分片大小相同，否则会拒绝整次分片上传，并报错 `InvalidPart: All non-trailing parts must have the same length`。使用此类对象存储时需开启该参数。开启后，除最后一个分片外，每个分片都严格等于配置的分片大小：存算分离集群中的 starlet 上传按 `starlet_fslib_s3_min_upload_part_size` 切分，BE 其他带缓冲的 S3 上传按 `experimental_s3_min_upload_part_size` 切分。默认值 `false` 保持原有行为：缓冲数据一旦达到分片大小，就把整个缓冲区作为一个分片上传，因此各分片大小不一。Parquet、ORC、CSV 文件写入器写出的文件（例如 `INSERT INTO FILES` 导出的文件，以及 Hive、Iceberg Sink 写出的文件）边生成边上传分片，不受该参数影响。修改后仅对之后开始的上传生效。S3 单次分片上传最多允许 10000 个分片，因此按等大分片上传的对象不能超过分片大小的 10000 倍；以 starlet 默认的 5 MiB 分片计算，上限约为 48.8 GiB。如需写入更大的对象，请调大分片大小。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### starlet_filesystem_instance_cache_capacity
 
@@ -996,7 +996,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：是否允许自动清理外表文件（例如 Hive 表、Iceberg 表）损坏的数据缓存。扫描文件时，如果从数据缓存读到的内容解析失败，系统会删除本次读到的缓存块，下次读取该文件时从远端存储重新读取。对于 Parquet 文件，如果出错前还未返回任何行，系统会先绕过数据缓存重新读取该文件，读取成功后才删除缓存块。该参数不影响存算分离集群的内表，内表由 `lake_clear_corrupted_cache_data` 控制。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### jdbc_connection_idle_timeout_ms
 

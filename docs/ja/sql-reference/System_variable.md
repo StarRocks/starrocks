@@ -188,6 +188,7 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **データ型**: long
 * **範囲**: [0, 9223372036854775807]
 * **スコープ**: Session、Global
+* **導入バージョン**: v4.2.0
 
 `SET`、`SET GLOBAL`、ステートメント単位の `SET_VAR` ヒントで設定でき、再起動は不要です。戦略の説明と例については、[AI 入力行数の削減](sql-functions/ai-functions/ai_functions.mdx#reducing-ai-input-rows) を参照してください。
 
@@ -264,6 +265,7 @@ MySQL クライアント互換性のために使用されます。実際の用�
 * **デフォルト**: `1000.0`
 * **データ型**: Double
 * **有効な値**: `[1.0, 1000000.0]` の範囲内の有限数値。この範囲外の値、数値でない値、`NaN`、無限大は拒否されます。
+* **導入バージョン**: v4.2.0
 
 `SET`、`SET GLOBAL`、ステートメント単位の `SET_VAR` ヒントで設定できます。例：
 
@@ -280,6 +282,7 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **単位**: バイト
 * **データ型**: long
 * **有効な値**: [0, 9223372036854775807]
+* **導入バージョン**: v4.2.0
 
 ### catalog
 
@@ -364,6 +367,7 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **スコープ**: Session
 * **デフォルト**: `true`
 * **データタイプ**: boolean
+* **導入バージョン**: v4.2.0
 
 ### cbo_use_correlated_predicate_estimate
 
@@ -507,7 +511,7 @@ FROM test;
 * **デフォルト**: `NONE`
 * **データタイプ**: String
 * **有効な値**: `NONE`, `INVOKER`
-* **導入バージョン**: v4.1.1
+* **導入バージョン**: v4.2.0
 
 ### disable_colocate_join
 
@@ -633,7 +637,7 @@ MySQL クライアント互換性のために使用されます。実際の用�
 
 * **説明**: Exchange Sink がシャッフル時に送信前の行をバッファリングするために使用するメモリを制限するかどうか。Exchange Sink は宛先のパイプラインドライバーごとに未満のチャンクを 1 つ保持し、通常はチャンクが満杯になった時点でのみ送信します。この変数が `true` で、1 つのドライバーのこれらのチャンクが BE 設定項目 `exchange_sink_buffer_flush_threshold_bytes` を超えるメモリを保持している場合、直ちに送信されます。`false` に設定すると、そのセッションでは以前の動作に戻ります。
 * **デフォルト**: true
-* **導入バージョン**: -
+* **導入バージョン**: v4.2.0
 
 ### enable_force_rule_based_mv_rewrite
 
@@ -689,7 +693,7 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 
 * **説明**: Runtime Filter で Iceberg テーブルの Equality Delete ファイルをスキップできるかどうか。テーブルのパーティション仕様（Partition Spec）が一度も変更されておらず、すべてのパーティションフィールドがクエリで読み取る INT、DATE、または STRING 列の identity 変換である場合に適用されます。この場合、Join がこれらの列に対して生成する Runtime Filter は、除外したパーティションの Equality Delete ファイルをスキップします。`false` に設定すると、すべての Equality Delete ファイルを適用します。たとえば、この変数名を含むエラーでクエリが失敗した場合に使用します。
 * **デフォルト**: true
-* **導入バージョン**: v26.2
+* **導入バージョン**: v4.1.8
 
 ### enable_iceberg_function_predicate_pruning
 
@@ -1093,6 +1097,7 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **デフォルト**: `false`
 * **データ型**: Boolean
 * **スコープ**: Session
+* **導入バージョン**: v4.2.0
 
 ### enable_view_based_mv_rewrite
 
