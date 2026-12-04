@@ -20,6 +20,7 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.planner.OlapScanNode;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.dump.QueryDumpSerializer;
@@ -41,6 +42,8 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class LowCardinalityTest2 extends PlanTestBase {
     @BeforeAll
@@ -3638,5 +3641,138 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  3:SELECT\n" +
                 "  |  predicates: DictDecode(16: c_user, [<place-holder> = 'str'])\n" +
                 "  |  cardinality: 1", plan);
+    }
+
+    @Test
+    public void testCteProducerCarriesOnlyItsOwnDictExprs() throws Exception {
+        // RB-1203: both branches compare with the same scalar subquery, so it becomes a CTE producer. The producer
+        // only reads S_COMMENT, but it inherited the dict column S_ADDRESS of the fragment holding the CTE anchor:
+        // its fragment carried DictDefine(S_ADDRESS) without that dict, which fails as "Global dict expression
+        // error!" once the fragment has no dict of its own.
+        SessionVariable sv = connectContext.getSessionVariable();
+        boolean cteReuse = sv.isCboCteReuse();
+        boolean extractCommonPlan = sv.isCboExtractCommonPlan();
+        int aggStage = sv.getNewPlannerAggStage();
+        sv.setCboCteReuse(true);
+        sv.setCboExtractCommonPlan(true);
+        // Two phases put an exchange into the producer, as on a cluster.
+        sv.setNewPlanerAggStage(2);
+        try {
+            for (String op : List.of("=", "in")) {
+                String sql = "select S_ADDRESS from supplier where S_COMMENT " + op +
+                        " (select max(S_COMMENT) from supplier t2) union all " +
+                        "select S_ADDRESS from supplier where S_COMMENT " + op +
+                        " (select max(S_COMMENT) from supplier t2)";
+                String plan = getVerboseExplain(sql);
+                int producer = plan.indexOf("MultiCastDataSinks");
+                Assertions.assertTrue(producer > 0, plan);
+                int next = plan.indexOf("PLAN FRAGMENT", producer);
+                String producerFragment = plan.substring(producer, next < 0 ? plan.length() : next);
+                assertNotContains(producerFragment, "S_ADDRESS");
+                getThriftPlan(sql);
+            }
+        } finally {
+            sv.setCboCteReuse(cteReuse);
+            sv.setCboExtractCommonPlan(extractCommonPlan);
+            sv.setNewPlanerAggStage(aggStage);
+        }
+    }
+
+    // Every column a dict expression of a CTE producer's fragment refers to must be read or computed in that fragment;
+    // otherwise it was inherited from the fragment holding the CTE anchor (RB-1203). The FE check in
+    // PlanFragment.toThrift only rejects dict expressions in a fragment without any dict, so a producer with dicts of
+    // its own hides such a leak; check the plan text instead. Returns the number of CTE producers.
+    private static int assertCteProducersOnlyCarryTheirOwnDictExprs(String plan) {
+        int producers = 0;
+        for (String fragment : plan.split("(?=PLAN FRAGMENT )")) {
+            if (!fragment.contains("MultiCastDataSinks")) {
+                continue;
+            }
+            producers++;
+            int start = fragment.indexOf("Global Dict Exprs:");
+            if (start < 0) {
+                continue;
+            }
+            int end = fragment.indexOf("\n\n", start);
+            String exprs = fragment.substring(start, end < 0 ? fragment.length() : end);
+            String rest = fragment.substring(0, start) + (end < 0 ? "" : fragment.substring(end));
+            // "<id>: DictDefine(<column id>: <column>, ...)": the fragment uses the expression if it reads the column or
+            // refers to the expression's own id, e.g. in a Decode node ("<dict id <id>>") or as a slot ("[<id>: ")
+            Matcher matcher = Pattern.compile("(\\d+): Dict\\w+\\((?:\\d+: )?(\\w+)").matcher(exprs);
+            while (matcher.find()) {
+                String id = matcher.group(1);
+                String column = matcher.group(2);
+                Assertions.assertTrue(Pattern.compile("\\b" + column + "\\b|dict id " + id + ">|\\[" + id + ": ")
+                                .matcher(rest).find(),
+                        "CTE producer carries a dict expression on " + column + " that it does not use:\n" + fragment);
+            }
+        }
+        return producers;
+    }
+
+    // Both UNION ALL branches compare with the same scalar subquery, which common-plan extraction turns into a CTE
+    private static String scalarSubqueryUnion(String subquery) {
+        return "select S_ADDRESS from supplier where S_COMMENT = " + subquery +
+                " union all select S_ADDRESS from supplier where S_COMMENT = " + subquery;
+    }
+
+    @Test
+    public void testCteProducersOnlyCarryTheirOwnDictExprs() throws Exception {
+        // RB-1203 / RB-1286: the shapes that make a CTE producer, with and without a dict of the producer's own (which
+        // hides a leaked dict expression from the FE check), in one- and two-phase aggregation.
+        String scalarUnion = scalarSubqueryUnion("(select max(S_COMMENT) from supplier t2)");
+        List<String> sqls = List.of(
+                scalarUnion,
+                scalarSubqueryUnion("(select max(S_COMMENT) from supplier t2 group by S_NAME order by 1 limit 1)"),
+                scalarSubqueryUnion("(select any_value(S_COMMENT) from supplier t2 group by S_NAME " +
+                        "having count(*) > 1 limit 1)"),
+                scalarSubqueryUnion("(select max(upper(S_COMMENT)) from supplier t2)"),
+                // the producer reads a dict column of its own
+                "select S_ADDRESS from supplier where S_COMMENT in " +
+                        "(select S_COMMENT from supplier t2 where S_SUPPKEY > 2 group by S_COMMENT) union all " +
+                        "select S_ADDRESS from supplier where S_COMMENT in " +
+                        "(select S_COMMENT from supplier t2 where S_SUPPKEY > 2 group by S_COMMENT)",
+                // aggregation on a dict column above the anchor
+                "select S_ADDRESS, count(*) from (" + scalarUnion + ") t group by S_ADDRESS",
+                // an explicit WITH referenced twice
+                "with c as (select S_COMMENT, max(S_NAME) n from supplier group by S_COMMENT) " +
+                        "select upper(S_ADDRESS) from supplier join c on supplier.S_COMMENT = c.S_COMMENT union all " +
+                        "select lower(S_ADDRESS) from supplier join c on supplier.S_NAME = c.n",
+                // nested CTEs: the inner producer must not inherit the outer producer's dict columns either
+                "with a as (select S_COMMENT, S_NAME from supplier where S_SUPPKEY > 1), " +
+                        "b as (select max(S_COMMENT) m from a union all select min(S_NAME) from a) " +
+                        "select S_ADDRESS from supplier where S_COMMENT in (select m from b) union all " +
+                        "select S_PHONE from supplier where S_NAME in (select m from b)",
+                // NOT IN builds its CTE by itself
+                "select S_ADDRESS not in (select S_COMMENT from supplier group by S_COMMENT), " +
+                        "S_ADDRESS = (select max(S_COMMENT) from supplier) from supplier",
+                // the producer outputs dict columns that the consumers compute on
+                "with c as (select S_ADDRESS, S_COMMENT from supplier where S_SUPPKEY > 1) " +
+                        "select upper(S_ADDRESS) from c where S_COMMENT = 'a' union all select lower(S_COMMENT) from c");
+        SessionVariable sv = connectContext.getSessionVariable();
+        boolean cteReuse = sv.isCboCteReuse();
+        boolean extractCommonPlan = sv.isCboExtractCommonPlan();
+        double cteReuseRatio = sv.getCboCTERuseRatio();
+        int aggStage = sv.getNewPlannerAggStage();
+        sv.setCboCteReuse(true);
+        sv.setCboExtractCommonPlan(true);
+        sv.setCboCTERuseRatio(0);
+        try {
+            for (int stage : List.of(1, 2)) {
+                sv.setNewPlanerAggStage(stage);
+                for (String sql : sqls) {
+                    String plan = getVerboseExplain(sql);
+                    Assertions.assertTrue(assertCteProducersOnlyCarryTheirOwnDictExprs(plan) > 0,
+                            "no CTE producer for " + sql + "\n" + plan);
+                    Assertions.assertTrue(plan.contains("Dict"), "no dict optimization for " + sql + "\n" + plan);
+                    getThriftPlan(sql);
+                }
+            }
+        } finally {
+            sv.setCboCteReuse(cteReuse);
+            sv.setCboExtractCommonPlan(extractCommonPlan);
+            sv.setCboCTERuseRatio(cteReuseRatio);
+            sv.setNewPlanerAggStage(aggStage);
+        }
     }
 }

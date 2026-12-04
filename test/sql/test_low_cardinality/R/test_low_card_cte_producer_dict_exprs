@@ -1,0 +1,100 @@
+-- name: test_low_card_cte_producer_dict_exprs
+create table t_d (k int, v varchar(50), w varchar(50)) duplicate key(k) distributed by hash(k) buckets 3 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_d values (1, 'n0', 'a'), (2, 'n1', 'b'), (3, 'n2', 'a'), (4, 'n0', 'c'), (5, NULL, 'b'), (6, 'n1', 'a');
+-- result:
+-- !result
+analyze full table t_d with sync mode;
+select w from t_d where v = (select max(v) from t_d t2) union all select w from t_d where v = (select max(v) from t_d t2) order by w;
+-- result:
+a
+a
+-- !result
+function: wait_global_dict_ready('w', 't_d')
+-- result:
+
+-- !result
+select w from t_d where v = (select max(v) from t_d t2) union all select w from t_d where v = (select max(v) from t_d t2) order by w;
+-- result:
+a
+a
+-- !result
+select w from t_d where v in (select max(v) from t_d t2) union all select w from t_d where v in (select max(v) from t_d t2) order by w;
+-- result:
+a
+a
+-- !result
+select w from t_d where v = (select min(v) from t_d t2) union all select w from t_d where v = (select min(v) from t_d t2) order by w;
+-- result:
+a
+a
+c
+c
+-- !result
+select w, count(*) from (select w from t_d where v = (select max(v) from t_d t2) union all select w from t_d where v = (select max(v) from t_d t2)) t group by w order by w;
+-- result:
+a	2
+-- !result
+function: wait_global_dict_ready('v', 't_d')
+-- result:
+
+-- !result
+select w from t_d where v = (select max(v) from t_d t2 group by w order by 1 limit 1) union all select w from t_d where v = (select max(v) from t_d t2 group by w order by 1 limit 1) order by w;
+-- result:
+a
+a
+c
+c
+-- !result
+select w from t_d where v = (select max(v) from t_d t2 group by w having count(*) > 1 order by 1 limit 1) union all select w from t_d where v = (select max(v) from t_d t2 group by w having count(*) > 1 order by 1 limit 1) order by w;
+-- result:
+a
+a
+b
+b
+-- !result
+select w from t_d where v = lower((select max(upper(v)) from t_d t2)) union all select w from t_d where v = lower((select max(upper(v)) from t_d t2)) order by w;
+-- result:
+a
+a
+-- !result
+set cbo_cte_reuse_rate = 0;
+-- result:
+-- !result
+with c as (select v, max(w) mw from t_d group by v) select upper(t_d.w) from t_d join c on t_d.v = c.v union all select lower(t_d.w) from t_d join c on t_d.w = c.mw order by 1;
+-- result:
+A
+A
+A
+B
+C
+a
+a
+a
+b
+b
+b
+b
+c
+-- !result
+with a as (select v, w from t_d where k > 1), b as (select max(v) m from a union all select min(w) from a) select w from t_d where v in (select m from b) union all select v from t_d where w in (select m from b) order by 1;
+-- result:
+a
+n0
+n1
+n2
+-- !result
+with c as (select v, w from t_d where k > 1) select upper(v) from c where w = 'a' union all select lower(w) from c order by 1;
+-- result:
+N1
+N2
+a
+a
+b
+b
+c
+-- !result
+set cbo_cte_reuse_rate = 1.15;
+-- result:
+-- !result
