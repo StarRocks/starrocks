@@ -24,6 +24,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriteContext;
+import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -113,6 +114,24 @@ public class SimplifiedScanColumnRuleTest {
                     rule.visitBinaryPredicate(new BinaryPredicateOperator(BinaryType.EQ, col, col), context));
             assertEquals(ConstantOperator.createBoolean(false),
                     rule.visitBinaryPredicate(new BinaryPredicateOperator(BinaryType.NE, col, col), context));
+        }
+    }
+
+    @Test
+    public void testScanPipelinePreservesJsonNullChecksAndScalarFolding() {
+        for (boolean nullable : new boolean[] {false, true}) {
+            for (boolean isNotNull : new boolean[] {false, true}) {
+                IsNullPredicateOperator jsonPredicate =
+                        new IsNullPredicateOperator(isNotNull, column(Type.JSON, nullable));
+                assertEquals(jsonPredicate, new ScalarOperatorRewriter().rewrite(jsonPredicate,
+                        ScalarOperatorRewriter.DEFAULT_REWRITE_SCAN_PREDICATE_RULES));
+
+                IsNullPredicateOperator integerPredicate =
+                        new IsNullPredicateOperator(isNotNull, column(Type.INT, nullable));
+                ScalarOperator expected = nullable ? integerPredicate : ConstantOperator.createBoolean(isNotNull);
+                assertEquals(expected, new ScalarOperatorRewriter().rewrite(integerPredicate,
+                        ScalarOperatorRewriter.DEFAULT_REWRITE_SCAN_PREDICATE_RULES));
+            }
         }
     }
 }
