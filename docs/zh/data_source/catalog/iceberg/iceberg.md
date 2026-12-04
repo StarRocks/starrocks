@@ -374,6 +374,8 @@ REST catalog 的 `MetastoreParams`：
 
 描述：是否启用视图端点以支持视图相关操作。如果设置为 `false`，将禁用视图操作（如 `getView`）。默认值：`true`。
 
+规划 SELECT 查询时，同一查询中对 Iceberg 视图的重复引用会复用该查询的 ConnectorMetadata 已加载的 SDK 视图元数据。每次引用仍创建独立的 StarRocks 视图，并独立解析和分析。该复用遵循原生表元数据的查询级生命周期，后续查询会重新加载 Catalog 元数据。并发缓存未命中时可能重复加载视图；该缓存不保证在远端并发 DDL 变更期间始终使用同一个视图版本。
+
 以下示例创建了一个名为 `tabular` 的 Iceberg catalog，使用 Tabular 作为元存储：
 
 ```SQL

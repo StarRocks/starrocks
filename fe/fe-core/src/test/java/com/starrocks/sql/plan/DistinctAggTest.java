@@ -111,13 +111,15 @@ public class DistinctAggTest extends PlanTestBase {
         String plan = getFragmentPlan(sql);
         assertContains(plan, "1:AGGREGATE (update serialize)\n" +
                 "  |  STREAMING\n" +
-                "  |  output: multi_distinct_count(1, 2, 3, 4), multi_distinct_sum(1), avg(1), " +
+                // A count distinct of constants only is rewritten to one argument: multi_distinct_count reads
+                // only its first one (RB-1124).
+                "  |  output: multi_distinct_count(if(((1 IS NULL) OR (2 IS NULL)) OR ((3 IS NULL) OR (4 IS NULL)), " +
+                "NULL, 1)), multi_distinct_sum(1), avg(1), " +
                 "group_concat(DISTINCT '1', '2', ','), array_agg_distinct(1)");
         sql = "select count(distinct 1, 2, 3, 4) from t0 group by v2";
         plan = getFragmentPlan(sql);
         assertContains(plan, "3:AGGREGATE (merge finalize)\n" +
-                // The aggregated value (the leading constant 1) is not re-appended to the merge args.
-                "  |  output: multi_distinct_count(4: count, 2, 3, 4)");
+                "  |  output: multi_distinct_count(4: count)");
 
         sql = "select count(distinct v3, 1) from t0 group by v2";
         plan = getFragmentPlan(sql);
