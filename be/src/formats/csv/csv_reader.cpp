@@ -747,13 +747,27 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
                 }
             };
             const char* scan = record.data;
-            for (; static_cast<size_t>(end - scan) >= SIMD::kByteMatchMaskWidth; scan += SIMD::kByteMatchMaskWidth) {
-                if (SIMD::byte_eq_any_in_block(scan, delimiter)) {
-                    add_fields(scan, SIMD::byte_eq_mask(scan, SIMD::kByteMatchMaskWidth, delimiter));
+            if (size >= SIMD::kByteMatchMaskWidth) {
+                for (; static_cast<size_t>(end - scan) >= SIMD::kByteMatchMaskWidth;
+                     scan += SIMD::kByteMatchMaskWidth) {
+                    if (SIMD::byte_eq_any_in_block(scan, delimiter)) {
+                        add_fields(scan, SIMD::byte_eq_mask(scan, SIMD::kByteMatchMaskWidth, delimiter));
+                    }
                 }
+                if (scan < end) {
+                    // Fewer bytes than a block are left, and a partial block is costlier to
+                    // compare than a whole one. Take the whole block that ends with the record
+                    // instead. The first bytes of that block were handled above: clear their bits.
+                    const char* last_block = end - SIMD::kByteMatchMaskWidth;
+                    if (SIMD::byte_eq_any_in_block(last_block, delimiter)) {
+                        const size_t handled = scan - last_block;
+                        add_fields(last_block, SIMD::byte_eq_mask(last_block, SIMD::kByteMatchMaskWidth, delimiter) >>
+                                                       handled << handled);
+                    }
+                }
+            } else {
+                add_fields(scan, SIMD::byte_eq_mask(scan, size, delimiter));
             }
-            // The last bytes, fewer than one block.
-            add_fields(scan, SIMD::byte_eq_mask(scan, end - scan, delimiter));
         } else {
             while (ptr < end) {
                 const char* next_delimiter = static_cast<const char*>(memchr(ptr, delimiter, end - ptr));
