@@ -18,6 +18,12 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.Maps;
 import com.starrocks.common.Config;
 import com.starrocks.common.ThreadPoolManager;
+<<<<<<< HEAD
+=======
+import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.statistic.AnalyzeStatus;
+import com.starrocks.statistic.StatsConstants;
+>>>>>>> 09f20e8 ([BugFix] Start the next triggered analyze when one finishes (#85813))
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -167,6 +173,11 @@ public class ConnectorAnalyzeTaskQueue {
                             LOG.warn("[ExternalStats] trigger fail | table_uuid={} error={}", tableUUID, e.getMessage(), e);
                         }
                         runningTasks.remove(tableUUID, task);
+                        // Start the next pending task as soon as a slot frees up. The periodic schedule runs every
+                        // connector_table_query_trigger_task_schedule_interval seconds; waiting for it left the
+                        // slots idle for the rest of the tick after a collection that took far less than that, so
+                        // the queue drained at max_running tasks per tick however fast the collections were.
+                        scheduleNextPendingTask();
                     });
                 } catch (RejectedExecutionException e) {
                     // keep the task pending and retry in the next round
@@ -182,4 +193,107 @@ public class ConnectorAnalyzeTaskQueue {
         }
 
     }
+<<<<<<< HEAD
+=======
+
+    // Dispatch from a finishing task: any failure here is retried by the periodic schedule. A task that completes
+    // inline (the pool runs it on the submitting thread) must not re-enter the schedule loop that is still holding
+    // the lock and iterating pendingTasks; that loop itself dispatches the next task once the slot is free.
+    private void scheduleNextPendingTask() {
+        if (wLock.isHeldByCurrentThread()) {
+            return;
+        }
+        // A collection that finishes after this FE was demoted must not start the remaining pending tasks. The
+        // periodic path in ConnectorTableTriggerAnalyzeMgr dispatches only on the leader; here a follower would
+        // consume each trigger with a journal write that the closed WAL rejects, and record a failure backoff.
+        // Leave the tasks pending, so the leader (this FE again after re-election) picks them up on its next tick.
+        if (!GlobalStateMgr.getCurrentState().isLeader()) {
+            return;
+        }
+        try {
+            schedulePendingTask();
+        } catch (Exception e) {
+            LOG.warn("[ExternalStats] schedule next pending task failed", e);
+        }
+    }
+
+    // How long this table is still barred from being re-triggered, <= 0 when it is free to run.
+    @VisibleForTesting
+    long cooldownRemainingMs(String tableUUID) {
+        if (Config.connector_table_query_trigger_analyze_failure_backoff_max_second <= 0) {
+            return 0;
+        }
+        FailureBackoff backoff = failureBackoffs.get(tableUUID);
+        return backoff == null ? 0 : backoff.retryAfterMs - System.currentTimeMillis();
+    }
+
+    // Lengthens this table's cooldown after a failed attempt, or clears it after one that worked. An
+    // attempt that decided there was nothing to do (empty result, e.g. another analyze already running)
+    // is neither: it says nothing about whether collection works.
+    @VisibleForTesting
+    void recordOutcome(String tableUUID, Optional<AnalyzeStatus> result, Throwable thrown) {
+        boolean failed = thrown != null
+                || (result != null && result.isPresent()
+                    && result.get().getStatus() == StatsConstants.ScheduleStatus.FAILED);
+        if (failed) {
+            FailureBackoff backoff = failureBackoffs.computeIfAbsent(tableUUID, k -> new FailureBackoff());
+            backoff.recordFailure();
+            LOG.warn("[ExternalStats] trigger backoff | table_uuid={} consecutive_failures={} next_attempt_in_ms={}",
+                    tableUUID, backoff.consecutiveFailures, backoff.retryAfterMs - System.currentTimeMillis());
+        } else if (result != null && result.isPresent()) {
+            failureBackoffs.remove(tableUUID);
+        }
+    }
+
+    // How long a table's check is used instead of a new one: the shorter analyze interval, so no column is
+    // held longer than its own interval would allow. <= 0 disables the hold.
+    private static long upToDateHoldMs() {
+        return Math.min(Config.connector_table_query_trigger_analyze_small_table_interval,
+                Config.connector_table_query_trigger_analyze_large_table_interval) * 1000L;
+    }
+
+    @VisibleForTesting
+    void recordCheck(String tableUUID, ConnectorAnalyzeTask task) {
+        if (task.getCheckedTableUpdateTime() == null || upToDateHoldMs() <= 0) {
+            return;
+        }
+        lastChecks.put(tableUUID, new TableCheck(task.getCheckedAtMs(), task.getCheckedTableUpdateTime()));
+    }
+
+    // Drops from the task the columns the table's last check already shows to be up to date.
+    @VisibleForTesting
+    void holdOffUpToDateColumns(String tableUUID, ConnectorAnalyzeTask task) {
+        TableCheck check = lastChecks.getIfPresent(tableUUID);
+        if (check == null) {
+            return;
+        }
+        long holdMs = upToDateHoldMs();
+        if (holdMs <= 0 || System.currentTimeMillis() - check.checkedAtMs >= holdMs) {
+            lastChecks.asMap().remove(tableUUID, check);
+            return;
+        }
+        task.getColumns().removeIf(column -> task.isColumnUpToDate(column, check.tableUpdateTime));
+    }
+
+    private record TableCheck(long checkedAtMs, LocalDateTime tableUpdateTime) {
+    }
+
+    /** One table's consecutive-failure count and the instant it may be tried again. */
+    private static final class FailureBackoff {
+        private static final long BASE_DELAY_MS = 60_000L;
+
+        private int consecutiveFailures;
+        private long retryAfterMs;
+
+        private void recordFailure() {
+            consecutiveFailures++;
+            // Doubling from a minute, capped: long enough that a cluster-wide problem is not hammered,
+            // short enough that a table which failed once is collected again within the hour. Shifting is
+            // bounded at 20 so the doubling cannot overflow however long the failures go on.
+            long capMs = Config.connector_table_query_trigger_analyze_failure_backoff_max_second * 1000L;
+            long delayMs = Math.min(capMs, BASE_DELAY_MS << Math.min(consecutiveFailures - 1, 20));
+            retryAfterMs = System.currentTimeMillis() + delayMs;
+        }
+    }
+>>>>>>> 09f20e8 ([BugFix] Start the next triggered analyze when one finishes (#85813))
 }
