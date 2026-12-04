@@ -236,10 +236,6 @@ TEST_F(SubfieldExprTest, subfield_multi_level_test) {
     expr->add_child(new_fake_const_expr(std::move(column), struct_type));
     auto result = expr->evaluate(nullptr, nullptr);
     EXPECT_TRUE(result->is_nullable());
-<<<<<<< HEAD
-=======
-    EXPECT_EQ("['smith', NULL, 'cruise']", result->debug_string());
->>>>>>> 9b22830 ([BugFix] Keep a constant MAP or STRUCT constant across a second cast (#85374))
     EXPECT_EQ(3, result->size());
     EXPECT_EQ("'smith'", result->debug_item(0));
     EXPECT_EQ("NULL", result->debug_item(1));
