@@ -76,6 +76,7 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
 import com.starrocks.connector.iceberg.io.IcebergCachingFileIO;
+import com.starrocks.connector.iceberg.io.IcebergFairPlanningExecutor;
 import com.starrocks.connector.iceberg.io.IcebergPlanningIoStats;
 import com.starrocks.connector.iceberg.procedure.IcebergProcedureRegistry;
 import com.starrocks.connector.iceberg.procedure.RewriteDataFilesProcedure;
@@ -2103,7 +2104,9 @@ public class IcebergMetadata implements ConnectorMetadata {
         // The references are kept here: the planning can outlive the query metadata, cleared when the plan is done.
         ScanIo scanIo = scanNodeId >= 0 ? claimScanIo(dbName, tableName, scanNodeId) : null;
         IcebergPlanningIoStats ioStats = scanIo != null ? scanIo.planning : tableIo(dbName, tableName, IO_PHASE_OPTIMIZER);
-        ExecutorService planningExecutor = ioStats.wrap(jobPlanningExecutor);
+        ExecutorService planningExecutor = ioStats.wrap(jobPlanningExecutor,
+                connectContext != null ? IcebergFairPlanningExecutor.keyOf(connectContext)
+                        : IcebergFairPlanningExecutor.currentKey());
         IcebergMetricsReporter metricsReporter = icebergTable.getIcebergMetricsReporter();
         if (metricsReporter == null) {
             throw new StarRocksConnectorException("IcebergMetricsReporter is null for table: " +
@@ -2373,18 +2376,19 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     private void recordScanMetrics(Scan tableScan, String dbName, String tableName, int scanNodeId) {
-        if (!(tableScan instanceof StarRocksIcebergTableScan)) {
+        if (!(tableScan instanceof StarRocksIcebergTableScan icebergScan)) {
             return;
         }
 
-        IcebergMetricsReporter metricsReporter = ((StarRocksIcebergTableScan) tableScan).getMetricsReporter();
+        IcebergMetricsReporter metricsReporter = icebergScan.getMetricsReporter();
         if (metricsReporter.getScanReport() == null) {
             return;
         }
 
         // One group per scan, a field per line, under the same group name as PlanningIO.
         String prefix = "ICEBERG.ScanMetrics." + scanProfileGroup(catalogName, dbName, tableName, scanNodeId) + ".";
-        scanMetricsFields(metricsReporter.getScanReport())
+        scanMetricsFields(metricsReporter.getScanReport(), icebergScan.getCachedDataManifests(),
+                icebergScan.getCachedDataFileEntries())
                 .forEach((field, value) -> Tracers.record(EXTERNAL, prefix + field, value));
     }
 
@@ -2399,7 +2403,8 @@ public class IcebergMetadata implements ConnectorMetadata {
 
     // An Iceberg scan report as profile fields, in reading order. Counters the scan did not report are left out.
     @VisibleForTesting
-    static Map<String, String> scanMetricsFields(ScanReport report) {
+    static Map<String, String> scanMetricsFields(
+            ScanReport report, int cachedDataManifests, long cachedDataFileEntries) {
         Map<String, String> fields = new LinkedHashMap<>();
         fields.put("Table", report.tableName());
         fields.put("SnapshotId", String.valueOf(report.snapshotId()));
@@ -2418,6 +2423,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         putCounter(fields, "TotalDataManifests", metrics.totalDataManifests());
         putCounter(fields, "ScannedDataManifests", metrics.scannedDataManifests());
         putCounter(fields, "SkippedDataManifests", metrics.skippedDataManifests());
+        fields.put("CachedDataManifests", String.valueOf(cachedDataManifests));
+        fields.put("CachedDataFileEntries", String.valueOf(cachedDataFileEntries));
         putCounter(fields, "TotalDeleteManifests", metrics.totalDeleteManifests());
         putCounter(fields, "ScannedDeleteManifests", metrics.scannedDeleteManifests());
         putCounter(fields, "SkippedDeleteManifests", metrics.skippedDeleteManifests());

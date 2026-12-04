@@ -102,6 +102,7 @@ set(EXPR_TEST_FILES
     string_fn_substr_test.cpp
     string_fn_test.cpp
     string_fn_trim_test.cpp
+    string_fn_url_decode_test.cpp
     string_fn_url_extract_parameter_test.cpp
     file_functions_test.cpp
     struct_functions_test.cpp

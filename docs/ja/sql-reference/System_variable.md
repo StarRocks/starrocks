@@ -198,6 +198,13 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **データ型**: String
 * **スコープ**: Session
 
+### array_agg_low_cardinality_optimize
+
+* **説明**: 低カーディナリティの文字列カラムに対する [`array_agg`](sql-functions/array-functions/array_agg.md) に、低カーディナリティ（辞書ベース）最適化を適用するかどうか。`array_low_cardinality_optimize` と `struct_low_cardinality_optimize` も `true` の場合にのみ有効です。
+* **デフォルト**: true
+* **データ型**: Boolean
+* **導入バージョン**: v4.2.0
+
 ### array_low_cardinality_optimize
 
 * **スコープ**: Session
@@ -251,8 +258,8 @@ MySQL クライアント互換性のために使用されます。実際の用�
 ### blacklist_backup_routing
 
 * **スコープ**: Session
-* **説明**: 共有データ（shared-data）モードでは、スキャンに対してプランが優先する compute node が、現在のクエリで利用可能なワーカーに含まれない場合（例：ノードがダウンしている、またはホストの blocklist に載っているなど）、プランナーはバックアップ用の compute node を選ぶ必要があります。この変数は、（プライマリ以外の）候補ノードのうち、バックアップをどのように選ぶかを設定します。`RANDOM` は候補集合から一様乱択でサンプリングします。`CIRCULAR` はプライマリからソート済みの compute node ID のリング上を走査し、最初に見つかった候補ノードを選びます（決定的）。`TABLET_HASH` は tablet とノードのハッシュ（rendezvous hashing）が最大となる候補ノードを選びます。利用できないノードの tablet は他のノードに均等に分散され、同じ tablet はクエリをまたいで常に同じバックアップに送られるため、そのデータは 1 つのバックアップノードにだけキャッシュされます。Colocate スキャンでは、tablet の代わりに Colocation Group とバケットでハッシュを計算するため、グループ内のすべてのテーブルで同じバケットが同じバックアップに送られます。FE 間でも、候補ノードの集合が同じであれば同じ tablet に対して同じバックアップが選ばれます。ロード（例：`INSERT`）が書き込む tablet の compute node が利用できない場合にも、この変数に従ってバックアップが選ばれます。バックアップとして選べるノードは `skip_black_list` にも依存します。デフォルトではホスト blocklist 上のノードは除外されます。`skip_black_list` が `true` の場合、blocklist に載っていても、（例：生存しておりウェアハウスで利用可能など）他の条件を満たせばバックアップとして選ばれることがあります。
-* **デフォルト**: `TABLET_HASH`
+* **説明**: 共有データ（shared-data）モードでは、スキャンに対してプランが優先する compute node が、現在のクエリで利用可能なワーカーに含まれない場合（例：ノードがダウンしている、またはホストの blocklist に載っているなど）、プランナーはバックアップ用の compute node を選ぶ必要があります。この変数は、（プライマリ以外の）候補ノードのうち、バックアップをどのように選ぶかを設定します。`RANDOM` は候補集合から一様乱択でサンプリングします。`CIRCULAR` はプライマリからソート済みの compute node ID のリング上を走査し、最初に見つかった候補ノードを選びます（決定的）。`TABLET_HASH` は tablet とノードのハッシュ（rendezvous hashing）が最大となる候補ノードを選びます。利用できないノードの tablet は他のノードに均等に分散され、同じ tablet はクエリをまたいで常に同じバックアップに送られるため、そのデータは 1 つのバックアップノードにだけキャッシュされます。Colocate スキャンでは、tablet の代わりに Colocation Group とバケットでハッシュを計算するため、グループ内のすべてのテーブルで同じバケットが同じバックアップに送られます。FE 間でも、候補ノードの集合が同じであれば同じ tablet に対して同じバックアップが選ばれます。ロード（例：`INSERT`）が書き込む tablet の compute node が利用できない場合にも、この変数に従ってバックアップが選ばれます。バックアップとして選べるノードは `skip_black_list` にも依存します。デフォルトではホスト blocklist 上のノードは除外されます。`skip_black_list` が `true` の場合、blocklist に載っていても、（例：生存しておりウェアハウスで利用可能など）他の条件を満たせばバックアップとして選ばれることがあります。v4.2.0 以降、デフォルト値は `CIRCULAR` から `TABLET_HASH` に変更されました。
+* **デフォルト**: `TABLET_HASH`（v4.2.0 より前のバージョン: `CIRCULAR`）
 * **データ型**: String
 * **有効な値**: `CIRCULAR`, `RANDOM`, `TABLET_HASH`
 * **導入バージョン**: v4.1.1
@@ -373,6 +380,13 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **タイプ**: boolean
 * **導入バージョン**: v3.5.0
 
+### cbo_variant_path_rewrite
+
+* **説明**: Iceberg テーブルへのクエリで、オプティマイザーが定数パスを使う VARIANT パス関数（例: `get_variant_int(v, '$.a.b')`）を、サブフィールドの直接読み取り（`v.a.b`）に書き換えるかどうか。書き換えにより、shredded VARIANT カラムのサブフィールドプルーニングと述語プッシュダウンを利用できます。オブジェクトのフィールド名のみで構成されるパスだけが書き換えられます。
+* **デフォルト**: false
+* **データ型**: Boolean
+* **導入バージョン**: v4.2.0
+
 ### character_set_database (global)
 
 * **データ型**: 文字列 StarRocks がサポートする文字セット。UTF8 (`utf8`) のみがサポートされています。
@@ -415,6 +429,16 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **デフォルト**: uncompressed
 * **データ型**: 文字列
 * **導入バージョン**: v3.2.3
+
+### connector_sink_shuffle_mode
+
+* **説明**: パーティション化された Iceberg テーブルまたは Hive テーブルにデータを書き込む前に、パーティションカラムでデータをシャッフルするかどうか。シャッフルすると、各パーティションのデータが 1 つのノードで書き込まれるため、生成されるファイルの数が減り、サイズが大きくなります。v4.2.0 以降、この変数は Hive テーブルにも適用されます。有効な値:
+  * `force`: 常にシャッフルします。
+  * `auto`: 書き込むパーティション数の推定値が 500 以上、または BE ノードと CN ノードの数の 2 倍以上の場合にシャッフルします。
+  * `never`: シャッフルしません。
+* **デフォルト**: auto
+* **データ型**: String
+* **導入バージョン**: v4.0.5
 
 ### connector_sink_target_max_file_size
 
@@ -542,6 +566,13 @@ MySQL クライアント互換性のために使用されます。実際の用�
 * **デフォルト**: false
 * **導入バージョン**: v3.4.0
 
+### dynamic_partition_prune_limit
+
+* **説明**: BE 側の動的パーティションプルーニングで、1 つのパーティションが持つパーティションキーの値の数の上限。FE は各パーティションのパーティションカラムの値の範囲を BE に送信し、BE は実行中にパーティションをプルーニングできます。パーティションキーの値の数がこの上限を超えるパーティションについては、FE は範囲を送信せず、BE はそのパーティションを動的にプルーニングしません。
+* **デフォルト**: 4096
+* **データ型**: Int
+* **導入バージョン**: v4.1.1
+
 ### enable_adaptive_sink_dop
 
 * **説明**: データロードの適応並行性を有効にするかどうかを指定します。この機能を有効にすると、システムは INSERT INTO および Broker Load ジョブのロード並行性を自動的に設定し、`pipeline_dop` のメカニズムと同等になります。デフォルトの動作はバージョンによって異なります：
@@ -652,6 +683,20 @@ MySQL クライアント互換性のために使用されます。実際の用�
 * **説明**: クエリ中に[全文逆インデックス](../table_design/indexes/inverted_index.md)を利用するかどうか。
 * **デフォルト**: true
 * **導入バージョン**: v3.3.0
+
+### enable_global_late_materialization
+
+* **説明**: グローバル遅延マテリアライゼーションを有効にするかどうか。有効にすると、LIMIT を含むクエリ（例: `ORDER BY ... LIMIT`）では、StarRocks はまず結果行の生成に必要なカラムのみを読み取り、LIMIT の適用後に残った行についてのみ他のカラムを読み取ります。大きなテーブルから少数の行を返すクエリで、読み取るデータ量を削減できます。v4.2.0 以降、デフォルト値は `false` から `true` に変更されました。
+* **デフォルト**: true（v4.2.0 より前のバージョン: false）
+* **データ型**: Boolean
+* **導入バージョン**: v4.1.0
+
+### enable_global_late_materialization_cost_based
+
+* **説明**: グローバル遅延マテリアライゼーションを適用するかどうかを、コストに基づいて判断するかどうか。有効にすると、`ORDER BY ... LIMIT` を含むクエリ、または Join の上に LIMIT があるクエリにのみ適用され、さらに遅延するカラムの推定サイズが追加される行 ID カラムより大きいスキャンにのみ適用されます。無効にすると、LIMIT を含むすべてのクエリに適用される可能性があります。`enable_global_late_materialization` が `true` の場合にのみ有効です。
+* **デフォルト**: true
+* **データ型**: Boolean
+* **導入バージョン**: v4.2.0
 
 ### enable_global_runtime_filter
 
@@ -791,6 +836,13 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **デフォルト**: `true`
 * **データ型**: boolean
 * **導入バージョン**: v3.2.0
+
+### enable_low_cardinality_optimize_for_union_all
+
+* **説明**: UNION ALL に低カーディナリティ最適化を適用するかどうか。有効にすると、StarRocks は UNION ALL の各入力にある低カーディナリティの文字列カラムのグローバル辞書をマージし、UNION ALL の出力カラムを辞書エンコードのまま保持します。マージ後の辞書が FE 設定項目 `low_cardinality_threshold` で設定されたしきい値を超える場合、マージは行われません。
+* **デフォルト**: true
+* **データ型**: Boolean
+* **導入バージョン**: v4.2.0
 
 ### enable_materialized_view_agg_pushdown_rewrite
 
@@ -1140,6 +1192,20 @@ SHOW FRONTENDS、SHOW BACKENDS、および SHOW COMPUTE NODES は、この変数
 
 * Show PROC: リーダー FE に転送すると、ユーザーはメタデータに保存されている PROC 情報を表示できます。これは主にメタデータの比較に使用されます。一部の PROC パス（`/transactions` や `/routine_loads` など）は、この変数に関係なく常にリーダー FE に転送されます。
 
+### global_late_materialization_max_fetch_ops
+
+* **説明**: グローバル遅延マテリアライゼーションがクエリプランに追加できる Fetch オペレーターの最大数。Fetch オペレーターは、遅延したカラムを行 ID で読み取ります。この上限に達すると、残りの遅延カラムはスキャンで直接読み取られます。
+* **デフォルト**: 4
+* **データ型**: Int
+* **導入バージョン**: v4.2.0
+
+### global_late_materialization_max_limit
+
+* **説明**: グローバル遅延マテリアライゼーションの LIMIT のしきい値。遅延したカラムは、LIMIT がこの値より小さいオペレーターの上でのみ読み取られるため、読み取る行数は最大でもこの値になります。クエリにこの値より小さい LIMIT を持つオペレーターがない場合、カラムは遅延されません。
+* **デフォルト**: 4096
+* **データ型**: Int
+* **導入バージョン**: v4.2.0
+
 ### group_concat_max_len
 
 * **説明**: [group_concat](sql-functions/string-functions/group_concat.md) 関数によって返される文字列の最大長。
@@ -1366,6 +1432,13 @@ MySQL クライアント互換性のために使用されます。実際の用�
 * **デフォルト**: 3000
 * **単位**: ms
 
+### ngram_search_support_utf8
+
+* **説明**: [`ngram_search`](sql-functions/string-functions/ngram_search.md) および `ngram_search_case_insensitive` が、バイトではなく UTF-8 文字単位で n-gram を計算するかどうか。中国語やキリル文字などの非 ASCII テキストの類似度を正しく計算するには、`true` に設定します。
+* **デフォルト**: false
+* **データ型**: Boolean
+* **導入バージョン**: v4.2.0
+
 ### one_tablet_opt_max_tablet_rows
 
 * **説明**: Tablet のサイズに基づいて単一 Tablet 最適化を制御します。クエリが単一の Tablet に絞り込まれると、StarRocks は集計を 1 フェーズで実行し、結果を単一ノードに集約して Shuffle を省略できます。小さな Tablet には効率的ですが、Tablet が大きい場合はクエリ全体を単一ノードで直列化します。選択された単一 Tablet の行数がこのしきい値を超える場合、この最適化は無効になり、通常の分散（Shuffle）プランが使用されます。`-1` に設定すると、このゲートが無効になり、Tablet のサイズに関係なく常に単一 Tablet 最適化が適用されます。
@@ -1490,7 +1563,7 @@ MySQL JDBC バージョン 8.0.16 以降との互換性のために使用され�
   * `auto`: システムが自動的に取得プランを選択します。
   * `local`: FE がローカルで Iceberg manifest ファイルを解析し、解析しながら scan range を段階的に BE に配信します。すべての manifest の解析完了を待つ必要がなく、メモリ使用量と初回レイテンシを削減できます。
   * `distributed`: manifest の解析を複数の BE に分散して並列処理しますが、FE はすべての BE の結果が揃うまで scan range を配信できません。manifest ファイルが多い大規模テーブルでは、メモリ使用量の増大と待ち時間の長期化を招く可能性があります。FE の CPU がボトルネックになっている場合にのみ推奨します。
-* **デフォルト**: local（v3.5 より `auto` から変更。v3.5 以降、増分 scan range 配信がデフォルトで有効になったため、`local` モードはほとんどのワークロードで `distributed` より低メモリ・低レイテンシで動作します）
+* **デフォルト**: local（v4.2.0 より `auto` から変更。v3.5 以降、増分 scan range 配信がデフォルトで有効になったため、`local` モードはほとんどのワークロードで `distributed` より低メモリ・低レイテンシで動作します）
 * **導入バージョン**: v3.3.3
 
 ### populate_datacache_mode
@@ -1779,6 +1852,13 @@ GROUP BY の最初のフェーズの事前集計モードを指定するため�
 * `auto`: システムは最初にローカル事前集計を試みます。効果が満足できない場合、ストリーミングモードに切り替えます。これはデフォルト値です。
 * `force_preaggregation`: システムは直接ローカル事前集計を行います。
 * `force_streaming`: システムは直接ストリーミングを行います。
+
+### struct_low_cardinality_optimize
+
+* **説明**: STRUCT カラムの STRING 型および `ARRAY<STRING>` 型のフィールドに、低カーディナリティ（辞書ベース）最適化を適用するかどうか。ネストされた STRUCT のフィールドはサポートされません。`array_agg_low_cardinality_optimize` を有効にするには、この変数も `true` である必要があります。
+* **デフォルト**: true
+* **データ型**: Boolean
+* **導入バージョン**: v4.2.0
 
 ### system_time_zone
 
