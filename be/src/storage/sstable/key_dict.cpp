@@ -71,8 +71,34 @@ void put_code(std::string* dst, uint32_t code, uint32_t width) {
 
 uint64_t prefix_of(const char* p, size_t n) {
     uint64_t v = 0;
-    memcpy(&v, p, std::min<size_t>(n, sizeof(v)));
+    if (n >= sizeof(v)) {
+        memcpy(&v, p, sizeof(v));
+    } else {
+        memcpy(&v, p, n);
+    }
     return BigEndian::FromHost64(v);
+}
+
+// Whether two byte strings of the same prefix (see prefix_of) are equal.
+bool same_bytes_after_prefix(const Slice& a, const Slice& b) {
+    if (a.size != b.size) {
+        return false;
+    }
+    if (a.size <= 8) {
+        return true;
+    }
+    if (a.size <= 16) {
+        uint64_t x;
+        uint64_t y;
+        memcpy(&x, a.data + a.size - 8, sizeof(x));
+        memcpy(&y, b.data + b.size - 8, sizeof(y));
+        return x == y;
+    }
+    return memcmp(a.data + 8, b.data + 8, a.size - 8) == 0;
+}
+
+size_t slot_hash(uint64_t prefix, size_t length) {
+    return static_cast<size_t>(((prefix ^ (length * 0x9e3779b97f4a7c15ULL)) * 0xff51afd7ed558ccdULL) >> 32);
 }
 
 bool same_layout(const KeyLayout& a, const KeyLayout& b) {
@@ -97,6 +123,7 @@ Status KeyDict::_init() {
     }
     _dict_of_column.assign(_layout.size(), -1);
     _value_prefixes.resize(_columns.size());
+    _value_slots.resize(_columns.size());
     _memory_usage = sizeof(KeyDict) + _layout.size() * (sizeof(KeyColumnLayout) + sizeof(int32_t));
     for (size_t i = 0; i < _columns.size(); ++i) {
         const auto& column = _columns[i];
@@ -123,6 +150,21 @@ Status KeyDict::_init() {
             _value_prefixes[i].push_back(prefix_of(value.data(), value.size()));
         }
         _memory_usage += _value_prefixes[i].capacity() * sizeof(uint64_t);
+        // At most half full, so that a probe for a segment that is not a value ends soon.
+        size_t num_slots = 4;
+        while (num_slots < 2 * column.values.size()) {
+            num_slots *= 2;
+        }
+        auto& slots = _value_slots[i];
+        slots.assign(num_slots, -1);
+        for (size_t j = 0; j < column.values.size(); ++j) {
+            size_t slot = slot_hash(_value_prefixes[i][j], column.values[j].size()) & (num_slots - 1);
+            while (slots[slot] >= 0) {
+                slot = (slot + 1) & (num_slots - 1);
+            }
+            slots[slot] = static_cast<int32_t>(j);
+        }
+        _memory_usage += slots.capacity() * sizeof(int32_t);
         _dict_of_column[column.column] = static_cast<int32_t>(i);
         _parsed_columns = column.column + 1;
     }
@@ -235,6 +277,20 @@ StatusOr<std::shared_ptr<const KeyDict>> KeyDict::deserialize(const Slice& data)
     return create(std::move(layout), std::move(columns));
 }
 
+int32_t KeyDict::_find(size_t d, const Slice& segment, uint64_t prefix) const {
+    const auto& slots = _value_slots[d];
+    const size_t mask = slots.size() - 1;
+    for (size_t slot = slot_hash(prefix, segment.size) & mask;; slot = (slot + 1) & mask) {
+        const int32_t i = slots[slot];
+        if (i < 0) {
+            return -1;
+        }
+        if (_value_prefixes[d][i] == prefix && same_bytes_after_prefix(Slice(_columns[d].values[i]), segment)) {
+            return i;
+        }
+    }
+}
+
 size_t KeyDict::_lower_bound(size_t d, const Slice& segment, uint64_t prefix) const {
     const auto& values = _columns[d].values;
     const auto& prefixes = _value_prefixes[d];
@@ -265,13 +321,13 @@ void KeyDict::encode(const Slice& key, std::string* dst) const {
             const uint32_t width = code_width(values.size());
             const Slice segment(p, len);
             const uint64_t prefix = prefix_of(p, len);
-            const auto index = static_cast<uint32_t>(_lower_bound(d, segment, prefix));
-            if (complete && index < values.size() && _value_prefixes[d][index] == prefix &&
-                Slice(values[index]) == segment) {
-                put_code(dst, 2 * index + 1, width);
+            const int32_t found = complete ? _find(d, segment, prefix) : -1;
+            if (found >= 0) {
+                put_code(dst, 2 * static_cast<uint32_t>(found) + 1, width);
             } else {
                 // Not in the dictionary, or cut short: escape, then the raw bytes. All the values between
                 // values[index - 1] and values[index] share this code and are ordered by their raw bytes.
+                const auto index = static_cast<uint32_t>(_lower_bound(d, segment, prefix));
                 put_code(dst, 2 * index, width);
                 dst->append(p, len);
             }

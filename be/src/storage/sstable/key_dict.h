@@ -93,6 +93,8 @@ private:
     Status _init();
     // std::lower_bound of |segment| among the values of _columns[d].
     size_t _lower_bound(size_t d, const Slice& segment, uint64_t prefix) const;
+    // Index of |segment| among the values of dictionary |d|, or -1 when it is not one of them.
+    int32_t _find(size_t d, const Slice& segment, uint64_t prefix) const;
 
     KeyLayout _layout;
     std::vector<ColumnDict> _columns;
@@ -101,6 +103,10 @@ private:
     // The first 8 bytes of each value as a big-endian integer, zero padded: comparing them orders two values the
     // way their bytes do unless they are equal, so a lookup mostly compares integers instead of calling memcmp.
     std::vector<std::vector<uint64_t>> _value_prefixes;
+    // Per dictionary, an open-addressing hash table of value indexes (-1 when empty), keyed by prefix and length.
+    // Most segments a lookup encodes are dictionary values: finding them by hash avoids the binary search, whose
+    // branches are unpredictable, and leaves _lower_bound to the segments that need an escape.
+    std::vector<std::vector<int32_t>> _value_slots;
     // Number of leading layout columns that have to be parsed: up to and including the last dictionary column.
     size_t _parsed_columns = 0;
     size_t _memory_usage = 0;

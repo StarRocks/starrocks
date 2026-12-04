@@ -180,7 +180,9 @@ TEST(KeyDictTest, test_values_sharing_long_prefixes) {
                                           "abcdefgg",
                                           "abcdefgi",
                                           "",
-                                          std::string("abcdefgh\0", 9)};
+                                          std::string("abcdefgh\0", 9),
+                                          "abcdefghijklmnopqrt",
+                                          "abcdefghijklmnopqrs"};
     std::vector<std::string> values;
     for (size_t i = 0; i < raw.size(); i += 2) {
         values.push_back(enc_middle(raw[i]));
