@@ -206,12 +206,14 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 类型：Counter
 - 描述：`coordinated` 执行方式的 Routine Load 作业中，失败后等待退避再重试的轮数累计值。FE 指标。
+- 引入版本：v4.2.1
 
 ## `routine_load_rounds`
 
 - 单位：计数
 - 类型：Counter
 - 描述：Routine Load 作业已开始的轮（任务）数累计值，按实际执行方式区分。标签 `execution_path`：`coordinated` 或 `classic`。其增长速率即集群的轮次频率。FE 指标。
+- 引入版本：v4.2.1
 
 ## `routine_load_task_count`
 

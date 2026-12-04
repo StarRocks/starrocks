@@ -25,7 +25,7 @@ Paimon クラスターで SQL ワークロードを成功させるには、StarR
 
 ## 使用上の注意
 
-Paimon catalog では、データのクエリ、Paimon データベースとテーブルの作成・削除、および INSERT INTO、INSERT OVERWRITE、CREATE TABLE AS SELECT による書き込みができます。UPDATE、DELETE、CREATE TABLE LIKE はサポートされていません。
+Paimon catalog では、データをクエリできます。v4.2.1 以降は、Paimon データベースとテーブルの作成・削除、および INSERT INTO、INSERT OVERWRITE、CREATE TABLE AS SELECT による書き込みもできます。UPDATE、DELETE、CREATE TABLE LIKE はサポートされていません。
 
 ## Paimon to StarRocks data types
 
@@ -703,6 +703,8 @@ DROP Catalog paimon_catalog_fs;
 
 ## Paimon データベースとテーブルの作成・削除
 
+この機能は v4.2.1 以降でサポートされています。
+
 これらの操作は Paimon のネイティブオブジェクトを作成または削除します。例では、warehouse とストレージ認証情報を設定済みの `paimon_catalog_fs` catalog を使用します。
 
 ### CREATE DATABASE
@@ -845,6 +847,8 @@ DROP DATABASE IF EXISTS paimon_catalog_fs.ddl_demo;
 
 ## Paimon へのデータ書き込み
 
+この機能は v4.2.1 以降でサポートされています。
+
 `INSERT INTO ... VALUES` または `INSERT INTO ... SELECT` を使用して、Paimon catalog のネイティブ file-store テーブルに書き込めます。Append-only テーブルは `bucket = -1` または正の固定バケット数をサポートします。主キーテーブルでは正の固定バケット数と `deduplicate` マージエンジンが必要です。既存の主キーへの書き込みは行全体の upsert になり、部分更新ではありません。
 
 ```sql
@@ -928,6 +932,8 @@ Paimon テーブルのスキーマを表示するには、次のいずれかの�
 
 ### 計画されたスキャンサイズの確認
 
+この機能は v4.2.1 以降でサポートされています。
+
 `EXPLAIN VERBOSE` と `EXPLAIN COSTS` は、各 Paimon スキャンノードの候補ファイルのメトリクスを表示します。通常の `EXPLAIN` では、このブロックは表示されません。
 
 ```text
@@ -961,6 +967,8 @@ Paimon テーブルのスキーマを表示するには、次のいずれかの�
 スキャンサイズの目安であり、実測 I/O、出力サイズ、実行制限ではありません。そのため、小さな `LIMIT` でも大きなファイルが選択される場合があります。
 
 ### グローバルインデックスの適用状況の確認
+
+この機能は v4.2.1 以降でサポートされています。
 
 物理 `EXPLAIN` は、Paimon のデータスキャンごとにグローバルインデックスの設定モード、選択された経路、計画結果を表示します。
 分散インデックスを適用した場合は、`EXPLAIN VERBOSE` と `EXPLAIN COSTS` でインデックスの詳細も確認できます。
