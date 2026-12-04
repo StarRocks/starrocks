@@ -101,12 +101,9 @@ public class StatisticsCalcUtils {
             }
             builder.addColumnStatistic(requiredColumnRefs.get(i), columnStatistic);
             if (optimizerContext != null && optimizerContext.getDumpInfo() != null) {
-<<<<<<< HEAD
-=======
                 // Dump the histogram-merged statistic so it can be replayed. See QueryDumpSerializer.
->>>>>>> 53d0dc7 ([BugFix] Keep table-column statistics for JSON path scans (#85371))
                 optimizerContext.getDumpInfo()
-                        .addTableStatistics(table, requiredColumnRefs.get(i).getName(), columnStatisticList.get(i));
+                        .addTableStatistics(table, requiredColumnRefs.get(i).getName(), columnStatistic);
             }
         }
         return builder;

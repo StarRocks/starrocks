@@ -79,6 +79,17 @@ Example:
     Reason:
 ```
 
+Iceberg クエリの場合、`Planner` セクションの各 `ICEBERG.ScanMetrics` は 1 回のスキャンに対応し、そのスキャンの Iceberg スキャンレポート（scan report）の後に `CachedDataManifests` と `CachedDataFileEntries` が続きます。マニフェストキャッシュに関するフィールドは以下のとおりです。
+
+| フィールド | 説明 |
+|------------|------|
+| `scannedDataManifests` | スキャンしたデータマニフェストの数。キャッシュにヒットしたマニフェストも含みます。 |
+| `CachedDataManifests` | FE のマニフェストエントリキャッシュから取得したデータマニフェストの数。 |
+| `CachedDataFileEntries` | これらのキャッシュ済みマニフェストに含まれる、ファイル単位のプルーニング前のデータファイルメタデータエントリ数。 |
+| `resultDataFiles` | ファイル単位のプルーニング後にスキャン対象となったデータファイルの数。 |
+
+同じマニフェストやファイルを複数回スキャンする場合は、スキャンごとにカウントします。
+
 ### Execution Overview Metrics
 
 高レベルの実行統計:

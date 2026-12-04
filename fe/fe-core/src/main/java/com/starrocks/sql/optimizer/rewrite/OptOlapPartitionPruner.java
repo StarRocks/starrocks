@@ -213,7 +213,14 @@ public class OptOlapPartitionPruner {
                         return lower.successor();
                     }
                 }).collect(Collectors.toList()));
-        PartitionKey maxRange =
+        // A DATETIME has microseconds, but PartitionKey.predecessor() steps back a whole second, so for an
+        // open upper bound [.., u) keep u itself: a predicate covers the partition only when it lets every value
+        // below u through, i.e. its upper bound is at least u.
+        Range<PartitionKey> maxUpperRange = Collections.max(partitionRanges,
+                (r1, r2) -> r1.upperEndpoint().compareTo(r2.upperEndpoint()));
+        boolean maxRangeExclusive = column.getType().isDatetime() &&
+                !maxUpperRange.contains(maxUpperRange.upperEndpoint());
+        PartitionKey maxRange = maxRangeExclusive ? maxUpperRange.upperEndpoint() :
                 Collections.max(partitionRanges.stream().map(range -> {
                     PartitionKey upper = range.upperEndpoint();
                     if (range.contains(upper)) {
@@ -287,7 +294,7 @@ public class OptOlapPartitionPruner {
                         upperBound.getType().matchesType(maxRange.getKeys().get(0).getType())) {
                     max.pushColumn(upperBound, upperBound.getType().getPrimitiveType());
                     int cmp = maxRange.compareTo(max);
-                    if (cmp < 0 || (0 == cmp && pcf.upperBoundInclusive)) {
+                    if (maxRangeExclusive ? cmp <= 0 : (cmp < 0 || (0 == cmp && pcf.upperBoundInclusive))) {
                         upperBind = true;
                     }
                 }
