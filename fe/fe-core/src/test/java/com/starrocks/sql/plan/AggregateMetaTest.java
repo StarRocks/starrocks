@@ -27,17 +27,12 @@ import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
-import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
-import com.starrocks.sql.optimizer.dump.QueryDumpSerializer;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.rule.transformation.RewriteSimpleAggToMetaScanRule;
->>>>>>> b13dd6a ([BugFix] Do not fold COUNT(*) to the table row count when TABLET or an unpruned PARTITION clause narrows the scan (#85750))
 import com.starrocks.sql.optimizer.statistics.ColumnMinMaxMgr;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
 import com.starrocks.sql.optimizer.statistics.StatsVersion;
@@ -314,7 +309,7 @@ public class AggregateMetaTest extends PlanTestBase {
             setDataVersion(table, "p1");
             setDataVersion(table, "p2");
             long tabletId = table.getPartition("p1").getDefaultPhysicalPartition()
-                    .getQueryableBaseIndex().getTablets().get(0).getId();
+                    .getLatestBaseIndex().getTablets().get(0).getId();
 
             String plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_case PARTITION (P1)");
             assertContains(plan, "MetaScan", "Partitions: [p1]\n");
@@ -467,7 +462,7 @@ public class AggregateMetaTest extends PlanTestBase {
 
     private static long firstTabletId(OlapTable table) {
         return table.getPartitions().iterator().next().getDefaultPhysicalPartition()
-                .getQueryableBaseIndex().getTablets().get(0).getId();
+                .getLatestBaseIndex().getTablets().get(0).getId();
     }
 
     private static long provenRows(OlapTable table) {
@@ -475,7 +470,7 @@ public class AggregateMetaTest extends PlanTestBase {
         for (Partition partition : table.getVisiblePartitions()) {
             PhysicalPartition physical = partition.getDefaultPhysicalPartition();
             if (physical.getVisibleVersion() > 1) {
-                total += physical.getQueryableBaseIndex().getTablets().size();
+                total += physical.getLatestBaseIndex().getTablets().size();
             }
         }
         return total;
