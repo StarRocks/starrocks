@@ -20,6 +20,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/del_vector.h"
 #include "storage/delta_column_group.h"
+#include "storage/flat_json_config.h"
 #include "storage/lake/column_mode_partial_update_handler.h"
 #include "storage/lake/lake_local_persistent_index.h"
 #include "storage/lake/lake_persistent_index.h"
@@ -902,6 +903,11 @@ Status UpdateManager::_handle_column_upsert_mode(const TxnLogPB_OpWrite& op_writ
                 static_cast<size_t>(std::max<int32_t>(1, config::column_mode_partial_update_insert_batch_size));
 
         SegmentWriterOptions wopts;
+        // Full-schema inserted rows must use the same pinned table config as this publish.
+        if (metadata->has_flat_json_config()) {
+            wopts.flat_json_config = std::make_shared<FlatJsonConfig>();
+            wopts.flat_json_config->update(metadata->flat_json_config());
+        }
         WritableFileOptions fopts{.sync_on_close = true, .mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
         if (config::enable_transparent_data_encryption) {
             ASSIGN_OR_RETURN(auto pair, KeyCache::instance().create_encryption_meta_pair_using_current_kek());
