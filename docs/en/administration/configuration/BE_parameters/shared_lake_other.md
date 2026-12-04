@@ -138,8 +138,8 @@ This topic introduces the following types of BE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Master switch for the BE-side autonomous compaction scheduler. When `false`, BE behavior is unchanged: every compaction is initiated by FE through the existing `compact()` RPC. When `true`, the BE's `LakeCompactionManager` runs an event-driven dispatch loop that picks high-score tablets, executes compaction internally, and persists results locally as `CompactionResultPB` files for a later FE-driven `COLLECT_AND_PUBLISH` to assemble into a single OpParallelCompaction transaction. Must be paired with FE-side `enable_lake_autonomous_compaction = true`.
-- Introduced in: v3.6.0
+- Description: Master switch for the BE-side autonomous compaction scheduler. When `false`, BE behavior is unchanged: every compaction is initiated by FE through the existing `compact()` RPC. When `true`, the BE's `LakeCompactionManager` runs an event-driven dispatch loop that picks high-score tablets, executes compaction internally, and persists results locally as `CompactionResultPB` files for a later FE-driven `COLLECT_AND_PUBLISH` to assemble into a single OpParallelCompaction transaction. Must be paired with FE-side `enable_lake_autonomous_compaction = true`. Set it in `be.conf` as well: a value changed at runtime is lost when the BE or CN restarts.
+- Introduced in: -
 
 ### lake_autonomous_compaction_max_concurrent_tasks
 
@@ -148,7 +148,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Global upper bound on simultaneously in-flight autonomous compaction tasks across the BE. The dispatch loop refuses to pop more tablets from the queue once `running_tasks` reaches this value. Only effective when `enable_lake_autonomous_compaction` is `true`.
-- Introduced in: v3.6.0
+- Introduced in: -
 
 ### lake_autonomous_compaction_max_tasks_per_tablet
 
@@ -157,7 +157,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Per-tablet upper bound on simultaneously in-flight autonomous compaction tasks. When a tablet hits this cap it is temporarily evicted from the dispatch queue and re-considered after one of its in-flight tasks finishes. Only effective when `enable_lake_autonomous_compaction` is `true`.
-- Introduced in: v3.6.0
+- Introduced in: -
 
 ### lake_autonomous_compaction_score_threshold
 
@@ -166,7 +166,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Minimum compaction score required for a tablet to enter the autonomous dispatch queue. Lower values keep more low-score tablets in the queue; higher values reduce dispatch frequency at the cost of letting some tablets accumulate more rowsets. Only effective when `enable_lake_autonomous_compaction` is `true`.
-- Introduced in: v3.6.0
+- Introduced in: -
 
 ### lake_autonomous_compaction_local_result_dir_max_bytes
 
@@ -174,8 +174,8 @@ This topic introduces the following types of BE configurations:
 - Type: Long
 - Unit: Bytes
 - Is mutable: Yes
-- Description: Hard upper bound on the on-disk footprint of locally-cached `CompactionResultPB` files (across all BE store paths combined). Once reached, `append_result` is rejected with `ResourceBusy`, suspending new autonomous compactions until a `COLLECT_AND_PUBLISH` drains some results. Default is 1 GiB. Only effective when `enable_lake_autonomous_compaction` is `true`.
-- Introduced in: v3.6.0
+- Description: Hard upper bound on the on-disk footprint of locally-cached `CompactionResultPB` files (across all BE store paths combined). Once reached, the BE stops starting autonomous compactions until a `COLLECT_AND_PUBLISH` drains some results. A result that no `COLLECT_AND_PUBLISH` takes within 6 hours (its tablet was dropped or moved to another node) is deleted. Default is 1 GiB. Only effective when `enable_lake_autonomous_compaction` is `true`.
+- Introduced in: -
 
 ### lake_dump_tablet_metadata_per_request_memory_limit_bytes
 

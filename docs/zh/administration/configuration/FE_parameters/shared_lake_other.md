@@ -497,8 +497,8 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: BE 自驱动 compaction 的总开关。开启后，FE 会按 partition 周期性地发起 PUBLISH_ONLY 事务，让每个持有 tablet 的 BE 把本地缓存的 compaction 结果并入一个 OpParallelCompaction TxnLog 发表，并以 `force_publish=true` 推动没有本地结果的 tablet 走空 compaction 路径完成版本对齐。关闭时行为与现有 partition 级调度完全一致。
-- 引入版本: v3.6.0
+- 描述: BE 自驱动 compaction 的总开关。开启后，FE 会按 partition 周期性地发起 PUBLISH_ONLY 事务，让每个持有 tablet 的 BE 把本地缓存的 compaction 结果并入一个 OpParallelCompaction TxnLog 发表，并以 `force_publish=true` 推动没有本地结果的 tablet 走空 compaction 路径完成版本对齐。开启期间，FE 只为 `ALTER TABLE ... COMPACT`、tablet 拆分所等待的 UNSHARE compaction，以及 compaction score 达到导入降速阈值（`lake_ingest_slowdown_threshold`）的 partition 发起由 FE 驱动的 compaction 任务。需与 BE 参数 `enable_lake_autonomous_compaction = true` 同时开启，并同时写入 `fe.conf` 和 `be.conf`：运行时修改的值在重启后失效。关闭时行为与现有 partition 级调度完全一致。
+- 引入版本: -
 
 ### `lake_compaction_version_delta_threshold`
 
@@ -507,7 +507,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 当 partition 的 `version - last_publish_version` 累积到该值时触发一次自治 PUBLISH_ONLY 事务。仅在 `enable_lake_autonomous_compaction` 为 `true` 时生效。
-- 引入版本: v3.6.0
+- 引入版本: -
 
 ### `lake_compaction_high_score_threshold`
 
@@ -515,8 +515,8 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Double
 - 单位: -
 - 是否可变: Yes
-- 描述: 当 partition 上次记录的 compaction score 严格大于该阈值时，使用 `lake_compaction_min_version_delta_for_high_score` 这个较小的 version_delta 触发 PUBLISH_ONLY 事务。仅在 `enable_lake_autonomous_compaction` 为 `true` 时生效。
-- 引入版本: v3.6.0
+- 描述: 当 partition 当前的 compaction score 严格大于该阈值时，使用 `lake_compaction_min_version_delta_for_high_score` 这个较小的 version_delta 触发 PUBLISH_ONLY 事务。仅在 `enable_lake_autonomous_compaction` 为 `true` 时生效。
+- 引入版本: -
 
 ### `lake_compaction_min_version_delta_for_high_score`
 
@@ -525,7 +525,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 与 `lake_compaction_high_score_threshold` 配合使用，针对高分区使用更小的 version-delta 阈值。仅在 `enable_lake_autonomous_compaction` 为 `true` 时生效。
-- 引入版本: v3.6.0
+- 引入版本: -
 
 ### `lake_compaction_max_interval_ms`
 
@@ -533,8 +533,8 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: 兜底时间。在 partition 完成过至少一次 PUBLISH_ONLY 之后，距离上次成功 publish 超过该值时即使没有命中 version-delta / high-score 触发器，下一轮也会强制 publish 一次。功能首次开启时 `lastPublishTimeMs == 0`，故意跳过该检查以避免所有 partition 同时撞触发。仅在 `enable_lake_autonomous_compaction` 为 `true` 时生效。
-- 引入版本: v3.6.0
+- 描述: 兜底时间。距离 partition 上一个 PUBLISH_ONLY 事务结束超过该值时，即使没有命中 version-delta / high-score 触发器，只要该 partition 有新版本，或其 compaction score 不低于 `lake_compaction_score_selector_min_score`，下一轮也会发起一次 publish。后一种情况用于发布 partition 停止导入之后 BE 才完成的结果。计时从 FE 第一次评估该 partition 时开始，因此开启功能时不会让所有 partition 同时触发。仅在 `enable_lake_autonomous_compaction` 为 `true` 时生效。
+- 引入版本: -
 
 ### `lake_compaction_publish_timeout_seconds`
 
@@ -543,7 +543,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 秒
 - 是否可变: Yes
 - 描述: 自治 compaction 路径下 FE 到 BE 的 `COLLECT_AND_PUBLISH` 请求 RPC 超时时间。仅在 `enable_lake_autonomous_compaction` 为 `true` 时生效。
-- 引入版本: v3.6.0
+- 引入版本: -
 
 ### `lake_compaction_admission_mode`
 

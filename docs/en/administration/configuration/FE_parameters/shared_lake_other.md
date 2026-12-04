@@ -496,8 +496,8 @@ This topic introduces the following types of FE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Master switch for the BE-driven autonomous compaction flow. When enabled, FE periodically issues PUBLISH_ONLY transactions per partition that ask each owning BE to drain locally-cached compaction results and bump every tablet to the next visible version (using `force_publish=true` so tablets without local results take the empty-compaction path). When disabled, behavior is identical to the existing partition-level scheduling.
-- Introduced in: v3.6.0
+- Description: Master switch for the BE-driven autonomous compaction flow. When enabled, FE periodically issues PUBLISH_ONLY transactions per partition that ask each owning BE to drain locally-cached compaction results and bump every tablet to the next visible version (using `force_publish=true` so tablets without local results take the empty-compaction path). While it is enabled, FE starts FE-driven compaction jobs only for `ALTER TABLE ... COMPACT`, for the UNSHARE compaction that a tablet split waits for, and for partitions whose compaction score reaches the ingestion slowdown threshold (`lake_ingest_slowdown_threshold`). Must be paired with the BE parameter `enable_lake_autonomous_compaction = true`, set in `fe.conf` and `be.conf` as well, because a value changed at runtime is lost on restart. When disabled, behavior is identical to the existing partition-level scheduling.
+- Introduced in: -
 
 ### `lake_compaction_version_delta_threshold`
 
@@ -506,7 +506,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Triggers an autonomous PUBLISH_ONLY transaction when a partition's `version - last_publish_version` reaches this value. Only effective when `enable_lake_autonomous_compaction` is `true`.
-- Introduced in: v3.6.0
+- Introduced in: -
 
 ### `lake_compaction_high_score_threshold`
 
@@ -514,8 +514,8 @@ This topic introduces the following types of FE configurations:
 - Type: Double
 - Unit: -
 - Is mutable: Yes
-- Description: When the partition's last compaction score is strictly greater than this threshold, the smaller delta `lake_compaction_min_version_delta_for_high_score` is enough to trigger a PUBLISH_ONLY transaction. Only effective when `enable_lake_autonomous_compaction` is `true`.
-- Introduced in: v3.6.0
+- Description: When the partition's current compaction score is strictly greater than this threshold, the smaller delta `lake_compaction_min_version_delta_for_high_score` is enough to trigger a PUBLISH_ONLY transaction. Only effective when `enable_lake_autonomous_compaction` is `true`.
+- Introduced in: -
 
 ### `lake_compaction_min_version_delta_for_high_score`
 
@@ -524,7 +524,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: The reduced version-delta threshold used in conjunction with `lake_compaction_high_score_threshold` for high-score partitions. Only effective when `enable_lake_autonomous_compaction` is `true`.
-- Introduced in: v3.6.0
+- Introduced in: -
 
 ### `lake_compaction_max_interval_ms`
 
@@ -532,8 +532,8 @@ This topic introduces the following types of FE configurations:
 - Type: Long
 - Unit: Milliseconds
 - Is mutable: Yes
-- Description: Safety-net interval. If `lake_compaction_max_interval_ms` has elapsed since the partition's last successful PUBLISH_ONLY (and a previous publish has already happened), the next round dispatches a publish even when neither version-delta nor high-score thresholds were met. The check is intentionally skipped until the first publish completes so the trigger does not burst on every partition the moment the feature is enabled. Only effective when `enable_lake_autonomous_compaction` is `true`.
-- Introduced in: v3.6.0
+- Description: Safety-net interval. If `lake_compaction_max_interval_ms` has elapsed since the partition's last PUBLISH_ONLY transaction finished, the next round dispatches one even when neither version-delta nor high-score thresholds were met, provided that the partition has new versions or its compaction score is at least `lake_compaction_score_selector_min_score`. The latter publishes the results that BE finished after the last publish of a partition that then stopped loading. The interval of a partition starts when FE first evaluates it, so enabling the feature does not trigger every partition at once. Only effective when `enable_lake_autonomous_compaction` is `true`.
+- Introduced in: -
 
 ### `lake_compaction_publish_timeout_seconds`
 
@@ -542,7 +542,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Seconds
 - Is mutable: Yes
 - Description: RPC timeout for the autonomous-compaction `COLLECT_AND_PUBLISH` request from FE to BE. Only effective when `enable_lake_autonomous_compaction` is `true`.
-- Introduced in: v3.6.0
+- Introduced in: -
 
 ### `lake_compaction_admission_mode`
 
