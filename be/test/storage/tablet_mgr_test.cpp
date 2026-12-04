@@ -163,6 +163,30 @@ TEST_F(TabletMgrTest, CreateTablet) {
     ASSERT_TRUE(create_st.ok());
 }
 
+// The reason a tablet cannot be created (here, a schema that cannot be persisted) must reach the
+// caller instead of a generic error.
+TEST_F(TabletMgrTest, CreateTabletPropagatesError) {
+    TCreateTabletReq create_tablet_req = get_create_tablet_request(112, 3333);
+    TScalarType scalar_type;
+    scalar_type.__set_type(TPrimitiveType::FILE);
+    TTypeNode node;
+    node.__set_type(TTypeNodeType::SCALAR);
+    node.__set_scalar_type(scalar_type);
+    TTypeDesc type_desc;
+    type_desc.__set_types({node});
+    TColumn file_col;
+    file_col.__set_column_name("file_col");
+    file_col.__set_type_desc(type_desc);
+    file_col.__set_is_key(false);
+    file_col.__set_aggregation_type(TAggregationType::REPLACE);
+    create_tablet_req.tablet_schema.columns.push_back(file_col);
+
+    Status create_st = _tablet_mgr->create_tablet(create_tablet_req, _data_dirs);
+    ASSERT_TRUE(create_st.is_not_supported()) << create_st;
+    ASSERT_NE(std::string_view::npos, create_st.message().find("FILE")) << create_st;
+    ASSERT_EQ(nullptr, _tablet_mgr->get_tablet(112));
+}
+
 // The reported stats must say which tablet version they were computed from: without it the FE
 // cannot tell a fresh snapshot from one this cache served from before the caller's load, and an
 // exact COUNT(*) folded from those numbers goes stale (StarRocks issue #72271).
