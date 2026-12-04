@@ -39,6 +39,7 @@ import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.Projection;
 import com.starrocks.sql.optimizer.operator.logical.LogicalTopNOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
+import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEProduceOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDecodeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalDistributionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
@@ -124,6 +125,11 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
     // fragmentUseDictExprs: record the dict columns used in this fragment, to
     // compute which expressions & dict should save in the fragment
     private OptExpression rewriteImpl(OptExpression optExpression, ColumnRefSet fragmentUsedDictExprs) {
+        if (optExpression.getOp() instanceof PhysicalCTEProduceOperator) {
+            // A CTE producer is the root of its own fragment, like the child of an exchange: it must not inherit the
+            // dict columns of the fragment that holds the CTE anchor, whose dicts it does not carry (RB-1203).
+            fragmentUsedDictExprs = new ColumnRefSet();
+        }
         // should get DecodeInfo before rewrite operator
         DecodeInfo decodeInfo = context.operatorDecodeInfo.get(optExpression.getOp());
         if (decodeInfo == null) {
