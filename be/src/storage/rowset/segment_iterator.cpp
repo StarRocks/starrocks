@@ -2441,9 +2441,6 @@ Status SegmentIterator::_init_column_iterators(const Schema& schema) {
                 RETURN_IF_ERROR(_init_column_iterator_by_cid(cid, f->uid(), check_dict_enc));
             }
         }
-        if (!open_iterator && !init_decoder) {
-            continue;
-        }
 
         bool all_page_dict_encoded = _column_iterators[cid]->all_page_dict_encoded();
         FAIL_POINT_TRIGGER_EXECUTE(segment_iterator_force_global_dict_encode, { all_page_dict_encoded = false; });
@@ -2459,10 +2456,9 @@ Status SegmentIterator::_init_column_iterators(const Schema& schema) {
             }
         }
 
-        if (open_iterator) {
-            // turn off low cardinality if not all data pages are dict-encoded.
-            _predicate_need_rewrite[cid] &= all_page_dict_encoded;
-        }
+        // turn off low cardinality if not all data pages are dict-encoded. A column opened by an earlier scan is checked
+        // again: a reused iterator whose last scan ended after the key lookup sets the flags again.
+        _predicate_need_rewrite[cid] &= all_page_dict_encoded;
     }
     VLOG(2) << fmt::format("init_column_iterators schema={}", schema.to_string());
     VLOG(2) << fmt::format("init_column_iterators predicate_need_rewrite: {}", fmt::join(_predicate_need_rewrite, ","));

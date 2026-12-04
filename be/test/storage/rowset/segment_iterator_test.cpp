@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <memory>
 #include <set>
 #include <string>
@@ -970,6 +971,92 @@ TEST_F(SegmentIteratorTest, KeyRangesKeepDictCodePredicates) {
     ASSERT_EQ(expected, rows);
     // The predicate column is read as dict codes and decoded for the output.
     ASSERT_GT(stats.decode_dict_count, 0);
+}
+
+// An iterator reused after a lookup by key that found no rows checks again that its open key column is not dict
+// encoded, so a predicate on that column is not read as dict codes.
+TEST_F(SegmentIteratorTest, ReusedIteratorRechecksDictEncodingOfKeyColumn) {
+    using namespace starrocks::test;
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema =
+            builder.create(1, false, TYPE_VARCHAR, true).create(2, false, TYPE_INT).build();
+    // Distinct keys are written in plain encoding.
+    const int32_t num_rows = 400;
+    auto key_of = [](int32_t i) { return fmt::format("key-{:05d}", i); };
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        const std::string key = key_of(2 * i);
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(Slice(key)));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(i));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/reused_plain_key", tablet_schema, *chunk, 32);
+    ASSERT_FALSE(segment->column(0)->all_dict_encoded());
+
+    auto key_field = std::make_shared<Field>(0, "c0", TYPE_VARCHAR, -1, -1, false);
+    key_field->set_uid(0);
+    key_field->set_is_key(true);
+    key_field->set_short_key_length(16);
+    Schema key_schema({key_field});
+    std::deque<std::string> seek_keys; // the seek tuples point into these
+    auto point_ranges = [&](const std::vector<int32_t>& keys) {
+        std::vector<SeekRange> ranges;
+        for (int32_t k : keys) {
+            const std::string& key = seek_keys.emplace_back(key_of(k));
+            ranges.emplace_back(SeekTuple(key_schema, {Datum(Slice(key))}), SeekTuple(key_schema, {Datum(Slice(key))}));
+            ranges.back().set_inclusive_lower(true);
+            ranges.back().set_inclusive_upper(true);
+        }
+        return ranges;
+    };
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_VARCHAR).add(1, "c1", TYPE_INT);
+    auto vec_schema = schema_builder.build();
+    std::unique_ptr<ColumnPredicate> predicate(new_column_ge_predicate(get_type_info(TYPE_VARCHAR), 0, "key-"));
+    OlapReaderStatistics stats;
+    auto make_opts = [&](const std::vector<SeekRange>& ranges) {
+        PredicateAndNode pred_root;
+        pred_root.add_child(PredicateColumnNode{predicate.get()});
+        SegmentReadOptions o;
+        o.fs = _fs;
+        o.stats = &stats;
+        o.tablet_schema = tablet_schema;
+        o.ranges = ranges;
+        o.pred_tree = PredicateTree::create(std::move(pred_root));
+        return o;
+    };
+    auto drain = [&](const ChunkIteratorPtr& it) {
+        std::vector<std::pair<std::string, int32_t>> rows;
+        auto res = ChunkFactory::new_chunk(it->output_schema(), config::vector_chunk_size);
+        while (true) {
+            res->reset();
+            auto st = it->get_next(res.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < res->num_rows(); ++i) {
+                rows.emplace_back(res->get_column_by_id(0)->get(i).get_slice().to_string(),
+                                  res->get_column_by_id(1)->get(i).get_int32());
+            }
+        }
+        return rows;
+    };
+
+    ChunkIteratorPtr reusable_slot;
+    // Odd keys are absent.
+    ASSIGN_OR_ABORT(auto iter1, segment->new_reusable_iterator(vec_schema, vec_schema, make_opts(point_ranges({51})),
+                                                               &reusable_slot));
+    ASSERT_TRUE(drain(iter1).empty());
+    iter1->close();
+    void* underlying = reusable_slot.get();
+    ASSIGN_OR_ABORT(auto iter2, segment->new_reusable_iterator(vec_schema, vec_schema,
+                                                               make_opts(point_ranges({10, 22})), &reusable_slot));
+    ASSERT_EQ(underlying, reusable_slot.get());
+    const std::vector<std::pair<std::string, int32_t>> expected{{key_of(10), 5}, {key_of(22), 11}};
+    ASSERT_EQ(expected, drain(iter2));
+    iter2->close();
 }
 
 // Verify `_only_output_one_predicate_col_with_filter_push_down` fast path.
