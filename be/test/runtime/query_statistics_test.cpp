@@ -16,6 +16,9 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <thread>
+
 #include "gen_cpp/data.pb.h"
 
 namespace starrocks {
@@ -79,6 +82,49 @@ TEST_F(QueryStatisticsTest, basic) {
     ASSERT_EQ(s2.get_cpu_ns(), 0);
     ASSERT_EQ(s2.get_read_local_cnt(), 0);
     ASSERT_EQ(s2.get_read_remote_cnt(), 0);
+}
+
+// add_exec_stats_item, to_pb and merge run on different threads for the same statistics (RB-1284). Without
+// _lock around the node exec stats map, concurrent inserts and iteration corrupt it.
+TEST_F(QueryStatisticsTest, ExecStatsConcurrentAddMergeAndReadDoNotLoseRows) {
+    QueryStatistics source;
+    QueryStatistics destination;
+    constexpr int kNodes = 64;
+    constexpr int kRounds = 200;
+    std::atomic<bool> done{false};
+    std::thread producer([&] {
+        for (int round = 0; round < kRounds; ++round) {
+            for (int node = 0; node < kNodes; ++node) {
+                source.add_exec_stats_item(round * kNodes + node, 1, 2, 0, 0, 0);
+                destination.add_exec_stats_item(node, 1, 0, 0, 0, 0);
+            }
+        }
+        done = true;
+    });
+    std::thread reader([&] {
+        while (!done) {
+            PQueryStatistics pb;
+            destination.to_pb(&pb);
+            source.to_pb(&pb);
+        }
+    });
+    while (!done) {
+        destination.merge(0, source);
+    }
+    producer.join();
+    reader.join();
+    destination.merge(0, source);
+
+    PQueryStatistics pb;
+    destination.to_pb(&pb);
+    int64_t push_rows = 0;
+    int64_t pull_rows = 0;
+    for (const auto& item : pb.node_exec_stats_items()) {
+        push_rows += item.push_rows();
+        pull_rows += item.pull_rows();
+    }
+    EXPECT_EQ(2 * kNodes * kRounds, push_rows);
+    EXPECT_EQ(2 * kNodes * kRounds, pull_rows);
 }
 
 } // namespace starrocks
