@@ -18,6 +18,7 @@ import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.MetaNotFoundException;
@@ -27,6 +28,7 @@ import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.CachingIcebergCatalog.IcebergTableName;
 import com.starrocks.connector.iceberg.rest.IcebergRESTCatalog;
+import com.starrocks.mysql.MysqlCommand;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.utframe.UtFrameUtils;
@@ -853,6 +855,73 @@ public class CachingIcebergCatalogTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    // A table read only through server-side prepared statements must count as accessed, otherwise every
+    // background refresh round invalidates it (and the next query loads it again).
+    @Test
+    public void testPreparedStatementMarksTableAccessed(@Mocked IcebergCatalog delegate) throws Exception {
+        Table t = createBaseTableWithManifests(1, 1);
+        new Expectations() {
+            {
+                delegate.getTable((ConnectContext) any, "db1", "t1");
+                result = t;
+            }
+        };
+        ConnectContext ctx = new ConnectContext();
+        ctx.setCommand(MysqlCommand.COM_STMT_EXECUTE);
+        ctx.setThreadLocalInfo();
+        ExecutorService es = Executors.newFixedThreadPool(2);
+        try {
+            CachingIcebergCatalog catalog = new CachingIcebergCatalog(CATALOG_NAME, delegate,
+                    DEFAULT_CATALOG_PROPERTIES, es);
+            catalog.getTable(ctx, "db1", "t1");
+            Map<IcebergTableName, Long> accessTimes = Deencapsulation.getField(catalog, "tableLatestAccessTime");
+            Assertions.assertTrue(accessTimes.containsKey(new IcebergTableName("db1", "t1")),
+                    "COM_STMT_EXECUTE did not record the table access");
+        } finally {
+            ConnectContext.remove();
+            es.shutdownNow();
+        }
+    }
+
+    // The background refresh reads the cached table past its refreshAfterWrite interval. That read must not start
+    // Caffeine's own reload: the reload would replace the entry under the refresh, which then loses its
+    // compare-and-replace and drops the table from the cache (and from the next background round).
+    @Test
+    public void testRefreshTableKeepsEntryPastRefreshInterval(@Mocked IcebergCatalog delegate) throws Exception {
+        ConnectContext ctx = new ConnectContext();
+        String sharedLocation = "s3://bucket/metadata/v1.metadata.json";
+        AtomicInteger calls = new AtomicInteger();
+        new Expectations() {
+            {
+                delegate.getTable((ConnectContext) any, "db1", "t1");
+                result = new Delegate<Table>() {
+                    Table get(ConnectContext c, String db, String tbl) {
+                        calls.incrementAndGet();
+                        Table t = createBaseTableWithManifests(1, 1);
+                        Mockito.when(((BaseTable) t).operations().current().metadataFileLocation())
+                                .thenReturn(sharedLocation);
+                        return t;
+                    }
+                };
+            }
+        };
+
+        Map<String, String> config = new HashMap<>(DEFAULT_CONFIG);
+        config.put(IcebergCatalogProperties.ICEBERG_TABLE_CACHE_REFRESH_INVERVAL_SEC, "1");
+        // run Caffeine's reload inline, so a reload started by a read has replaced the entry before the read returns
+        ExecutorService direct = MoreExecutors.newDirectExecutorService();
+        CachingIcebergCatalog catalog = new CachingIcebergCatalog(CATALOG_NAME, delegate,
+                new IcebergCatalogProperties(config), direct);
+        LoadingCache<IcebergTableName, Table> tableCache = Deencapsulation.getField(catalog, "tables");
+        IcebergTableName key = new IcebergTableName("db1", "t1");
+
+        catalog.getTable(ctx, "db1", "t1");
+        Thread.sleep(1200);
+        catalog.refreshTable("db1", "t1", ctx, direct);
+        Assertions.assertNotNull(tableCache.policy().getIfPresentQuietly(key),
+                "refresh dropped the table, delegate calls: " + calls.get());
     }
 
     @Test

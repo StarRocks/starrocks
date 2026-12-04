@@ -20,6 +20,7 @@ import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.Maps;
 import com.starrocks.common.Config;
 import com.starrocks.common.ThreadPoolManager;
+import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.statistic.AnalyzeStatus;
 import com.starrocks.statistic.StatsConstants;
 import org.apache.logging.log4j.LogManager;
@@ -228,6 +229,11 @@ public class ConnectorAnalyzeTaskQueue {
                             recordCheck(tableUUID, task);
                         }
                         runningTasks.remove(tableUUID, task);
+                        // Start the next pending task as soon as a slot frees up. The periodic schedule runs every
+                        // connector_table_query_trigger_task_schedule_interval seconds; waiting for it left the
+                        // slots idle for the rest of the tick after a collection that took far less than that, so
+                        // the queue drained at max_running tasks per tick however fast the collections were.
+                        scheduleNextPendingTask();
                     });
                 } catch (RejectedExecutionException e) {
                     // keep the task pending and retry in the next round
@@ -242,6 +248,27 @@ public class ConnectorAnalyzeTaskQueue {
             wLock.unlock();
         }
 
+    }
+
+    // Dispatch from a finishing task: any failure here is retried by the periodic schedule. A task that completes
+    // inline (the pool runs it on the submitting thread) must not re-enter the schedule loop that is still holding
+    // the lock and iterating pendingTasks; that loop itself dispatches the next task once the slot is free.
+    private void scheduleNextPendingTask() {
+        if (wLock.isHeldByCurrentThread()) {
+            return;
+        }
+        // A collection that finishes after this FE was demoted must not start the remaining pending tasks. The
+        // periodic path in ConnectorTableTriggerAnalyzeMgr dispatches only on the leader; here a follower would
+        // consume each trigger with a journal write that the closed WAL rejects, and record a failure backoff.
+        // Leave the tasks pending, so the leader (this FE again after re-election) picks them up on its next tick.
+        if (!GlobalStateMgr.getCurrentState().isLeader()) {
+            return;
+        }
+        try {
+            schedulePendingTask();
+        } catch (Exception e) {
+            LOG.warn("[ExternalStats] schedule next pending task failed", e);
+        }
     }
 
     // How long this table is still barred from being re-triggered, <= 0 when it is free to run.

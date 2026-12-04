@@ -1,4 +1,5 @@
--- name: test_join_predicate_reuse_feedback
+-- name: test_join_predicate_reuse_feedback @sequential
+-- Plan Advisor state is shared by sessions on the same FE.
 -- Regression for: JoinTuningGuide must keep predicateCommonOperators when it rebuilds a join.
 -- A join whose post-join predicate reuses a common sub expression carries predicateCommonOperators
 -- (shown as "common sub expr" in the plan). When a plan-advisor join tuning guide rebuilds the join,

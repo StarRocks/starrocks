@@ -58,13 +58,13 @@ select id, _row_id from rowid_multi_rg where id in (0, 99, 100, 101, 1499, 1500,
 1600	1600
 2999	2999
 -- !result
+drop table rowid_multi_rg force;
+-- result:
+-- !result
 shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_row_id_multi_row_group/${uuid0}/ > /dev/null
 -- result:
 0
 
--- !result
-drop table rowid_multi_rg force;
--- result:
 -- !result
 set catalog default_catalog;
 -- result:
