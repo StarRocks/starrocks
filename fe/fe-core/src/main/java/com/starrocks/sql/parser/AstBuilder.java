@@ -7743,14 +7743,26 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
             return new IsNullPredicate(params.get(0), true, pos);
         }
 
+<<<<<<< HEAD
         if (ArithmeticExpr.isArithmeticExpr(fnName.getFunction())) {
             if (context.expression().size() < 1) {
+=======
+        if (ArithmeticExpr.isArithmeticExpr(functionName)) {
+            // Every function here is a binary operator: with any other number of arguments the extra ones would be
+            // dropped, or the missing operand left null.
+            if (context.expression().size() != 2) {
+>>>>>>> 0bf6b22 ([BugFix] Reject the function form of a binary operator unless it has two arguments (#85720))
                 throw new ParsingException(PARSER_ERROR_MSG.wrongNumOfArgs(functionName), pos);
             }
 
             Expr e1 = (Expr) visit(context.expression(0));
+<<<<<<< HEAD
             Expr e2 = context.expression().size() > 1 ? (Expr) visit(context.expression(1)) : null;
             return new ArithmeticExpr(ArithmeticExpr.getArithmeticOperator(fnName.getFunction()), e1, e2, pos);
+=======
+            Expr e2 = (Expr) visit(context.expression(1));
+            return new ArithmeticExpr(ArithmeticExpr.getArithmeticOperator(functionName), e1, e2, pos);
+>>>>>>> 0bf6b22 ([BugFix] Reject the function form of a binary operator unless it has two arguments (#85720))
         }
 
         // add default delimiters and rewrite str_to_map(str, del1, del2) to str_to_map(split(str, del1),del2)
