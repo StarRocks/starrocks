@@ -34,6 +34,7 @@ public class AutonomousPublishTriggerTest {
     private double savedHighScore;
     private int savedMinDeltaForHighScore;
     private long savedMaxIntervalMs;
+    private double savedMinScore;
 
     @BeforeEach
     public void saveConfig() {
@@ -41,6 +42,7 @@ public class AutonomousPublishTriggerTest {
         savedHighScore = Config.lake_compaction_high_score_threshold;
         savedMinDeltaForHighScore = Config.lake_compaction_min_version_delta_for_high_score;
         savedMaxIntervalMs = Config.lake_compaction_max_interval_ms;
+        savedMinScore = Config.lake_compaction_score_selector_min_score;
     }
 
     @AfterEach
@@ -49,6 +51,7 @@ public class AutonomousPublishTriggerTest {
         Config.lake_compaction_high_score_threshold = savedHighScore;
         Config.lake_compaction_min_version_delta_for_high_score = savedMinDeltaForHighScore;
         Config.lake_compaction_max_interval_ms = savedMaxIntervalMs;
+        Config.lake_compaction_score_selector_min_score = savedMinScore;
     }
 
     /**
@@ -66,8 +69,13 @@ public class AutonomousPublishTriggerTest {
     }
 
     @Test
-    public void noVersionDeltaNeverTriggers() {
-        assertFalse(shouldTrigger(0, 100.0, Long.MAX_VALUE / 2));
+    public void noVersionDeltaTriggersOnlyWithPendingScore() {
+        Config.lake_compaction_score_selector_min_score = 10.0;
+        Config.lake_compaction_max_interval_ms = 1_000;
+        assertFalse(shouldTrigger(0, 9.0, Long.MAX_VALUE / 2));
+        assertTrue(shouldTrigger(0, 100.0, Long.MAX_VALUE / 2));
+        // Neither the version delta nor the high score trigger fires without new versions.
+        assertFalse(shouldTrigger(0, 100.0, 999));
     }
 
     @Test
@@ -152,7 +160,8 @@ public class AutonomousPublishTriggerTest {
     }
 
     @Test
-    public void zeroAndNegativeVersionDeltaNeverTrigger() {
+    public void zeroAndNegativeVersionDeltaNeverTriggerBeforeMaxInterval() {
+        Config.lake_compaction_max_interval_ms = 2_000_000;
         assertFalse(shouldTrigger(0, 1000.0, 1_000_000));
         assertFalse(shouldTrigger(-5, 1000.0, 1_000_000));
     }
@@ -192,6 +201,25 @@ public class AutonomousPublishTriggerTest {
         // versionDelta=1; lastPublishTimeMs=10, now=10+200=210 -> elapsed 200 > 100
         String reason = CompactionScheduler.evaluatePublishTrigger(1, 0.0, 10L, 210L);
         assertTrue(reason != null && reason.contains("max_interval"));
+    }
+
+    // A CN can finish a compaction after the last collect of a partition that then stops loading. No version
+    // follows to announce the result, but the partition keeps a high score until the result is published, so the
+    // max interval still collects it.
+    @Test
+    public void idlePartitionWithPendingScoreTriggersAtMaxInterval() {
+        Config.lake_compaction_version_delta_threshold = 10;
+        Config.lake_compaction_max_interval_ms = 1_000;
+        Config.lake_compaction_score_selector_min_score = 10.0;
+        long lastPublish = 12345L;
+        assertTrue(CompactionScheduler.evaluatePublishTrigger(0, 10.0, lastPublish, lastPublish + 1_001) != null);
+        assertTrue(CompactionScheduler.evaluatePublishTrigger(0, 25.0, lastPublish, lastPublish + 1_001) != null);
+        // Not before the interval.
+        assertEquals(null, CompactionScheduler.evaluatePublishTrigger(0, 25.0, lastPublish, lastPublish + 999));
+        // A low score means nothing waits for a publish.
+        assertEquals(null, CompactionScheduler.evaluatePublishTrigger(0, 9.9, lastPublish, lastPublish + 1_001));
+        // The clock has not started yet.
+        assertEquals(null, CompactionScheduler.evaluatePublishTrigger(0, 25.0, 0L, 999_999_999L));
     }
 
     @Test

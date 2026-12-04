@@ -4505,7 +4505,8 @@ public class Config extends ConfigBase {
     public static int lake_compaction_version_delta_threshold = 10;
 
     @ConfField(mutable = true, comment =
-            "If last_score above this threshold, lower version_delta is enough to trigger publish.")
+            "If the partition's current compaction score is above this threshold, " +
+                    "lower version_delta is enough to trigger publish.")
     public static double lake_compaction_high_score_threshold = 50.0;
 
     @ConfField(mutable = true, comment =

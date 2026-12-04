@@ -21,7 +21,6 @@ import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
-import com.starrocks.catalog.Table;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
@@ -138,37 +137,38 @@ public class CompactionScheduler extends Daemon {
      * Pure decision function for the autonomous publish trigger. Extracted so unit tests
      * can exercise every branch without spinning up FE state.
      *
+     * @param versionDelta      versions the partition gained since the last collect
+     * @param currentScore      the partition's current max compaction score
+     * @param lastPublishTimeMs when the last collect finished; 0 if the clock has not started yet
      * @return null if no trigger fires; otherwise a short reason string for logging.
      */
-    static String evaluatePublishTrigger(long versionDelta, double lastScore,
-                                          long lastPublishTimeMs, long nowMs) {
-        if (versionDelta <= 0) {
-            return null;
+    static String evaluatePublishTrigger(long versionDelta, double currentScore, long lastPublishTimeMs, long nowMs) {
+        if (versionDelta > 0) {
+            if (versionDelta >= Config.lake_compaction_version_delta_threshold) {
+                return "version_delta>=" + Config.lake_compaction_version_delta_threshold;
+            }
+            if (currentScore > Config.lake_compaction_high_score_threshold &&
+                    versionDelta >= Config.lake_compaction_min_version_delta_for_high_score) {
+                return "high_score(" + currentScore + ")&&version_delta>="
+                        + Config.lake_compaction_min_version_delta_for_high_score;
+            }
         }
-        if (versionDelta >= Config.lake_compaction_version_delta_threshold) {
-            return "version_delta>=" + Config.lake_compaction_version_delta_threshold;
-        }
-        if (lastScore > Config.lake_compaction_high_score_threshold &&
-                versionDelta >= Config.lake_compaction_min_version_delta_for_high_score) {
-            return "high_score(" + lastScore + ")&&version_delta>="
-                    + Config.lake_compaction_min_version_delta_for_high_score;
-        }
-        // Skip max-interval check until the first successful publish records a
-        // timestamp; otherwise lastPublishTimeMs == 0 makes "now - 0" always
-        // exceed the interval and bursts trigger on every partition the
-        // moment the feature is enabled.
-        if (lastPublishTimeMs > 0 && (nowMs - lastPublishTimeMs) > Config.lake_compaction_max_interval_ms) {
+        // Safety net. A CN can finish a compaction after the last collect of a partition that then
+        // stops loading: no new version announces that result, but the partition keeps the high
+        // score of the rowsets the result has not replaced yet. Without the score check an idle
+        // partition would keep its last results unpublished until its next load.
+        boolean hasWork = versionDelta > 0 || currentScore >= Config.lake_compaction_score_selector_min_score;
+        if (hasWork && lastPublishTimeMs > 0 && (nowMs - lastPublishTimeMs) > Config.lake_compaction_max_interval_ms) {
             return "max_interval_ms exceeded";
         }
         return null;
     }
 
     /**
-     * For each partition not currently busy with a COMPACT_AND_PUBLISH job, evaluate the
-     * three autonomous-compaction trigger strategies. If any matches, build and dispatch
-     * a PUBLISH_ONLY job that asks every owning BE to drain its local CompactionResultPB
-     * cache for this partition and publish_version with force_publish=true so all tablets
-     * reach the same new_version even when some have no local results.
+     * For each partition not currently busy with another compaction job, evaluate the
+     * autonomous-compaction publish triggers. If any matches, build and dispatch a PUBLISH_ONLY
+     * job that asks every owning CN to merge its local CompactionResultPB files for this
+     * partition into one txn log per tablet; the job then force-commits and publishes it.
      */
     private void schedulePartitionPublish() {
         // Respect the SAME per-warehouse concurrency limit as scheduleNewCompaction.
@@ -177,28 +177,36 @@ public class CompactionScheduler extends Daemon {
         // i.e. a txn / RPC storm proportional to the number of partitions. We seed
         // the running counts from jobs already in flight (legacy + PUBLISH_ONLY) and
         // increment as we start new ones, so the two schedulers share one budget.
+        long now = System.currentTimeMillis();
         Map<ComputeResource, Integer> runningTaskInfo = getRunningTaskInfo();
         Map<ComputeResource, Integer> limitCache = new HashMap<>();
+        // Like choosePartitionsToCompact, leave alone a table whose compaction txn began under the previous
+        // leader: it may still be publishing, and a collect now could merge results over its inputs.
+        Set<Long> tablesWithStartupCompaction =
+                new HashSet<>(compactionManager.getRemainedActiveCompactionTxnWhenStart().values());
         for (PartitionIdentifier partition : compactionManager.getAllPartitions()) {
             if (runningCompactions.containsKey(partition)) {
                 continue; // partition is busy with COMPACT_AND_PUBLISH or an earlier PUBLISH_ONLY
             }
-            if (disabledIds.contains(partition.getTableId())) {
+            if (!isCompactionAllowed(partition) || tablesWithStartupCompaction.contains(partition.getTableId())) {
                 continue;
             }
-            // Per-table file-bundling is no longer a skip — startPublishOnly
-            // routes bundled tables to an aggregate-based path (Level 2) so the
-            // combined_txn_log layout the publish side expects is produced by
-            // one aggregator BE rather than per-tablet by each BE.
             PartitionStatistics stats = compactionManager.getStatistics(partition);
-            if (stats == null) {
+            // nextCompactionTime holds back a partition whose last collect failed or found nothing, and one
+            // whose table is under an alter.
+            if (stats == null || stats.getNextCompactionTime() > now) {
                 continue;
             }
-            PartitionStatisticsSnapshot snapshot = stats.getSnapshot();
+            if (stats.getLastPublishTimeMs() <= 0) {
+                // Start the max-interval clock the first time this leader sees the partition, so enabling the
+                // feature does not fire every partition at once and an idle partition is still collected later.
+                stats.setLastPublishTimeMs(now);
+            }
             long currentVersion = stats.getCurrentVersion() == null ? 0L : stats.getCurrentVersion().getVersion();
             long versionDelta = currentVersion - stats.getLastPublishVisibleVersion();
-            String reason = evaluatePublishTrigger(versionDelta, stats.getLastPublishScore(),
-                    stats.getLastPublishTimeMs(), System.currentTimeMillis());
+            Quantiles score = stats.getCompactionScore();
+            String reason = evaluatePublishTrigger(versionDelta, score == null ? 0.0 : score.getMax(),
+                    stats.getLastPublishTimeMs(), now);
             if (reason == null) {
                 continue;
             }
@@ -219,13 +227,13 @@ public class CompactionScheduler extends Daemon {
                 continue; // warehouse saturated this tick; retry on a later tick
             }
 
-            CompactionJob job = startPublishOnly(snapshot, currentVersion, reason);
+            CompactionJob job = startPublishOnly(partition, reason);
             if (job != null) {
                 // NOTE: lastPublish* markers are intentionally NOT updated here. Updating
                 // before the txn becomes VISIBLE leaves stale state if commit/publish
                 // fails: version_delta would compute as 0 and the partition would never
                 // be retried until a new visible version appears. The completion handler
-                // in scheduleNewCompaction updates these once the txn reaches VISIBLE.
+                // in scheduleNewCompaction updates these once the job finishes.
                 runningCompactions.put(partition, job);
                 runningTaskInfo.put(computeResource, running + Math.max(1, job.getNumTabletCompactionTasks()));
             }
@@ -237,15 +245,18 @@ public class CompactionScheduler extends Daemon {
      * CompactRequest in COLLECT_AND_PUBLISH mode, dispatch them. Returns null on failure;
      * caller must NOT register a null result.
      */
-    private CompactionJob startPublishOnly(PartitionStatisticsSnapshot snapshot, long visibleVersion, String reason) {
-        PartitionIdentifier partitionIdentifier = snapshot.getPartition();
+    private CompactionJob startPublishOnly(PartitionIdentifier partitionIdentifier, String reason) {
+        // Recheck because the policy may have changed since the trigger was evaluated.
+        if (!isCompactionAllowed(partitionIdentifier)) {
+            return null;
+        }
         Database db = stateMgr.getLocalMetastore().getDb(partitionIdentifier.getDbId());
         if (db == null) {
             compactionManager.removePartition(partitionIdentifier);
             return null;
         }
         long txnId;
-        long newVersion;
+        long visibleVersion;
         OlapTable table;
         PhysicalPartition partition;
         Map<Long, List<Long>> beToTablets;
@@ -261,14 +272,19 @@ public class CompactionScheduler extends Daemon {
             return null;
         }
 
+        // Intensive path, as in startCompaction: IS on DB + READ on this one table.
         Locker locker = new Locker();
-        locker.lockDatabase(db.getId(), LockType.READ);
+        long tableId = partitionIdentifier.getTableId();
+        locker.lockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
         try {
-            table = (OlapTable) stateMgr.getLocalMetastore()
-                    .getTable(db.getId(), partitionIdentifier.getTableId());
-            if (table != null && table.getState() == OlapTable.OlapTableState.SCHEMA_CHANGE) {
-                // Don't autonomous-publish during schema change; cross-version apply with
-                // alter_metadata is unsupported and FE-side schema change uses its own version sequence.
+            table = (OlapTable) stateMgr.getLocalMetastore().getTable(db.getId(), tableId);
+            // Same deferral as startCompaction: results collected during SCHEMA_CHANGE are discarded with the old
+            // tablets, and a compaction version during ROLLUP has no rollup txn vlog, which fails the rollup
+            // publish on every retry (RB-320).
+            if (table != null && (table.getState() == OlapTable.OlapTableState.SCHEMA_CHANGE
+                    || table.getState() == OlapTable.OlapTableState.ROLLUP)) {
+                compactionManager.deferCompactionForAlter(partitionIdentifier,
+                        Config.lake_compaction_interval_ms_on_failure);
                 return null;
             }
             partition = (table != null) ? table.getPhysicalPartition(partitionIdentifier.getPartitionId()) : null;
@@ -276,18 +292,27 @@ public class CompactionScheduler extends Daemon {
                 compactionManager.removePartition(partitionIdentifier);
                 return null;
             }
+            // A split replaces the tablets of a resharding partition; results of the old tablets are dropped.
+            if (table.getState() == OlapTable.OlapTableState.TABLET_RESHARD
+                    && stateMgr.getTabletReshardJobMgr().isPhysicalPartitionReshardingLocked(table, partition.getId())) {
+                compactionManager.enableCompactionAfter(partitionIdentifier,
+                        Config.lake_compaction_interval_ms_on_failure);
+                return null;
+            }
+            // The CNs drop a local result whose input rowsets are no longer in this version, so it has to be the
+            // partition's real visible version: no other compaction of the partition runs until this job is done.
+            visibleVersion = partition.getVisibleVersion();
             beToTablets = collectPartitionTablets(partition, computeResource);
             if (beToTablets.isEmpty()) {
+                compactionManager.enableCompactionAfter(partitionIdentifier,
+                        Config.lake_compaction_interval_ms_on_failure);
                 return null;
             }
             txnId = beginTransaction(partitionIdentifier, partition, computeResource);
-            // Existing flow: visible_version moves forward by exactly one per transaction.
-            // The FE transaction manager assigns the actual commit version internally;
-            // BE only needs to know base_version (visible) and new_version for publish_version.
-            newVersion = visibleVersion + 1;
             partition.setMinRetainVersion(visibleVersion);
         } catch (RunningTxnExceedException | AnalysisException | LabelAlreadyUsedException
                 | DuplicatedRequestException e) {
+            compactionManager.enableCompactionAfter(partitionIdentifier, Config.lake_compaction_interval_ms_on_failure);
             LOG.warn("Fail to begin txn for autonomous publish partition={} reason={} err={}",
                     partitionIdentifier, reason, e.getMessage());
             return null;
@@ -296,17 +321,19 @@ public class CompactionScheduler extends Daemon {
                     e.getMessage());
             return null;
         } finally {
-            locker.unLockDatabase(db.getId(), LockType.READ);
+            locker.unLockTableWithIntensiveDbLock(db.getId(), tableId, LockType.READ);
         }
+        // The FE transaction manager assigns the actual commit version; the CNs only check that it is set.
+        long newVersion = visibleVersion + 1;
 
         // A publish-only job carries no compaction score of its own: the score is tracked by the BE-side
         // autonomous compaction that produced the local results being published.
         CompactionJob job = new CompactionJob(db, table, partition, txnId, /*allowPartialSuccess=*/true,
                 computeResource, warehouse.getName(), /*scoreBefore=*/null);
         job.setJobType(CompactionJob.JobType.PUBLISH_ONLY);
+        job.setPublishBaseVersion(visibleVersion);
         try {
-            // File-bundling tables write a CombinedTxnLogPB at publish time
-            // (transactions.cpp:160 reads combined_txn_log_location). For those,
+            // File-bundling tables publish from one CombinedTxnLogPB per partition. For those,
             // pick an aggregator BE that owns one of the partition's tablets and
             // submit a single AggregateCompactRequest whose sub-requests carry
             // mode=COLLECT_AND_PUBLISH + skip_write_txnlog=true. The aggregator
@@ -326,9 +353,8 @@ public class CompactionScheduler extends Daemon {
                 }
                 job.setTasks(tasks);
             }
-            LOG.debug("Started PUBLISH_ONLY job partition={} reason={} visible={} new={} txn={} bundling={}",
-                    partitionIdentifier, reason, visibleVersion, newVersion, txnId,
-                    Boolean.TRUE.equals(table.isFileBundling()));
+            LOG.debug("Started PUBLISH_ONLY job partition={} reason={} visible={} txn={} bundling={}",
+                    partitionIdentifier, reason, visibleVersion, txnId, Boolean.TRUE.equals(table.isFileBundling()));
             return job;
         } catch (Exception e) {
             LOG.warn("Fail to dispatch PUBLISH_ONLY tasks partition={} err={}", partitionIdentifier, e.getMessage());
@@ -338,22 +364,36 @@ public class CompactionScheduler extends Daemon {
             // partition's version GC/vacuum stays pinned at visibleVersion indefinitely.
             partition.setMinRetainVersion(0);
             abortTransactionIgnoreError(job, e.getMessage());
+            job.finish();
+            history.offer(CompactionRecord.build(job, e.getMessage()));
+            compactionManager.enableCompactionAfter(partitionIdentifier, Config.lake_compaction_interval_ms_on_failure);
             return null;
         }
     }
 
-    /**
-     * Resolve whether the partition's owning table has file-bundling enabled.
-     * Returns false when the database or table no longer exists (it will be cleaned
-     * up by the next removePartition call).
-     */
-    private boolean isPartitionTableFileBundling(PartitionIdentifier partition) {
-        Database db = stateMgr.getLocalMetastore().getDb(partition.getDbId());
-        if (db == null) {
-            return false;
+    // A PUBLISH_ONLY job that merged no local result has nothing to publish: committing it would only bump the
+    // version of every tablet. A CN reports each tablet it merged results for in compact_stats. Older CNs fail an
+    // aggregate request without logs with "empty CombinedTxnLogPB".
+    private static boolean isEmptyPublishOnly(CompactionJob job, CompactionTask.TaskResult taskResult) {
+        if (taskResult == CompactionTask.TaskResult.NONE_SUCCESS) {
+            String failMsg = job.getFailMessage();
+            return failMsg != null && failMsg.contains("empty CombinedTxnLogPB");
         }
-        Table table = stateMgr.getLocalMetastore().getTable(db.getId(), partition.getTableId());
-        return (table instanceof OlapTable) && Boolean.TRUE.equals(((OlapTable) table).isFileBundling());
+        return !job.hasCollectedResults();
+    }
+
+    // Record the outcome of a PUBLISH_ONLY job that is done: the next trigger counts new versions from the version
+    // it checked or published, and the max interval from now.
+    private static void recordPublishOnlyDone(PartitionStatistics statistics, long publishedVersion) {
+        if (statistics == null) {
+            return;
+        }
+        statistics.setLastPublishVisibleVersion(publishedVersion);
+        statistics.setLastPublishTimeMs(System.currentTimeMillis());
+        Quantiles score = statistics.getCompactionScore();
+        if (score != null) {
+            statistics.setLastPublishScore(score.getMax());
+        }
     }
 
     private void scheduleNewCompaction() {
@@ -374,6 +414,24 @@ public class CompactionScheduler extends Daemon {
                 String errorMsg = null;
 
                 CompactionTask.TaskResult taskResult = job.getResult();
+                if (job.getJobType() == CompactionJob.JobType.PUBLISH_ONLY
+                        && taskResult != CompactionTask.TaskResult.NOT_FINISHED
+                        && isEmptyPublishOnly(job, taskResult)) {
+                    // Nothing to publish this round. FE's version_delta trigger can run ahead of the CNs, which
+                    // only compact a tablet once its own score is high enough. Drop the txn instead of committing
+                    // a version bump of every tablet, and retry once versions accumulate again or, on an idle
+                    // partition, at the max interval.
+                    job.getPartition().setMinRetainVersion(0);
+                    iterator.remove();
+                    job.finish();
+                    abortTransactionIgnoreException(job, "autonomous publish: nothing to publish this round");
+                    recordPublishOnlyDone(statistics, job.getPublishBaseVersion());
+                    compactionManager.enableCompactionAfter(partition, Config.lake_compaction_interval_ms_on_success);
+                    if (LOG.isDebugEnabled()) {
+                        LOG.debug("PUBLISH_ONLY no-op (nothing to publish) partition={}", partition);
+                    }
+                    continue;
+                }
                 if (taskResult == CompactionTask.TaskResult.ALL_SUCCESS ||
                         (Config.lake_compaction_allow_partial_success &&
                         job.getAllowPartialSuccess() &&
@@ -398,25 +456,7 @@ public class CompactionScheduler extends Daemon {
                 } else if (taskResult == CompactionTask.TaskResult.PARTIAL_SUCCESS ||
                            taskResult == CompactionTask.TaskResult.NONE_SUCCESS) {
                     job.getPartition().setMinRetainVersion(0);
-                    String failMsg = Objects.requireNonNull(job.getFailMessage(), "getFailMessage() is null");
-                    // Benign no-op: an autonomous PUBLISH_ONLY that found nothing to publish.
-                    // FE's version_delta publish trigger is more eager than the BE's EXECUTE
-                    // score threshold (and can race ahead of it), so a partition may be asked
-                    // to publish before any local compaction result exists. The aggregator
-                    // rejects an empty CombinedTxnLogPB — that is NOT a real failure. Quietly
-                    // drop the job and retry on the next trigger once results accumulate,
-                    // instead of ERROR-spamming and churning the failure history/penalty.
-                    if (job.getJobType() == CompactionJob.JobType.PUBLISH_ONLY
-                            && failMsg.contains("empty CombinedTxnLogPB")) {
-                        iterator.remove();
-                        job.finish();
-                        abortTransactionIgnoreException(job, "autonomous publish: nothing to publish this round");
-                        if (LOG.isDebugEnabled()) {
-                            LOG.debug("PUBLISH_ONLY no-op (nothing to publish) partition={}", partition);
-                        }
-                        continue;
-                    }
-                    errorMsg = failMsg;
+                    errorMsg = Objects.requireNonNull(job.getFailMessage(), "getFailMessage() is null");
                     LOG.error("Compaction job {} failed: {}", job.getDebugString(), errorMsg);
                     job.abort(); // Abort any executing task, if present.
                 } else if (taskResult == CompactionTask.TaskResult.NOT_FINISHED && job.isAborted()
@@ -455,14 +495,10 @@ public class CompactionScheduler extends Daemon {
                 // the txn has reached VISIBLE. If we updated them at dispatch time and
                 // the publish later failed, version_delta would compute as 0 and the
                 // partition would never be retried until a new version appeared.
-                if (job.getJobType() == CompactionJob.JobType.PUBLISH_ONLY && statistics != null) {
-                    long publishedVersion = job.getPartition().getVisibleVersion();
-                    statistics.setLastPublishVisibleVersion(publishedVersion);
-                    statistics.setLastPublishTimeMs(System.currentTimeMillis());
-                    Quantiles score = statistics.getCompactionScore();
-                    if (score != null) {
-                        statistics.setLastPublishScore(score.getMax());
-                    }
+                // Count from the version the CNs collected at: versions committed while
+                // the job ran may carry rowsets that no collected result covers yet.
+                if (job.getJobType() == CompactionJob.JobType.PUBLISH_ONLY) {
+                    recordPublishOnlyDone(statistics, job.getPublishBaseVersion());
                 }
                 iterator.remove();
                 job.finish();
@@ -490,21 +526,25 @@ public class CompactionScheduler extends Daemon {
             }
         }
 
-        // When autonomous compaction is enabled, the BE drives compaction and FE only
-        // publishes via schedulePartitionPublish(). Starting NEW legacy FE-driven
-        // compaction jobs here would race autonomous on the same tablets: legacy could
-        // compact+publish first and orphan an autonomous pending local result (whose
-        // input rowsets then no longer exist), and legacy aggregate jobs would abort
-        // with "empty CombinedTxnLogPB" once autonomous already drained the work. So
-        // we stop scheduling new legacy jobs — but only AFTER the loop above, which
-        // still drives the lifecycle of in-flight legacy jobs and of PUBLISH_ONLY jobs
-        // (both live in runningCompactions).
-        if (Config.enable_lake_autonomous_compaction) {
-            return;
-        }
-
         List<PartitionStatisticsSnapshot> partitions = compactionManager.choosePartitionsToCompact(
                 runningCompactions.keySet(), disabledIds.get());
+        // When autonomous compaction is enabled, the CNs compact on their own and FE only
+        // publishes their results via schedulePartitionPublish(). Score-driven legacy jobs
+        // would redo the same work and leave the pending local results stale. An explicit
+        // request still runs here: ALTER TABLE COMPACT (MANUAL_COMPACT) and the UNSHARE
+        // compaction a tablet split waits for. So does a partition whose score reaches the
+        // ingestion slowdown threshold: autonomous compaction is not keeping up with it, e.g.
+        // its CN has the BE switch off (a runtime setting is lost on restart). A partition never
+        // runs both kinds at once (runningCompactions), and a collect drops the results whose
+        // inputs a legacy job replaced.
+        if (Config.enable_lake_autonomous_compaction) {
+            double fallbackScore = Math.max(Config.lake_ingest_slowdown_threshold,
+                    Config.lake_compaction_score_selector_min_score);
+            partitions = partitions.stream()
+                    .filter(p -> p.getPriority() != PartitionStatistics.CompactionPriority.DEFAULT
+                            || p.getCompactionScore().getMax() >= fallbackScore)
+                    .collect(Collectors.toList());
+        }
 
         WarehouseManager warehouseManager = GlobalStateMgr.getCurrentState().getWarehouseMgr();
         int limitReachCnt = 0;
@@ -921,7 +961,8 @@ public class CompactionScheduler extends Daemon {
             candidateAggregatorNodes.add(node);
 
             ComputeNodePB nodePB = new ComputeNodePB();
-            nodePB.setHost(node.getHost());
+            // Resolved IP, as in createAggregateCompactionTask: the aggregator looks it up in its stub cache.
+            nodePB.setHost(node.getIP());
             nodePB.setBrpcPort(node.getBrpcPort());
             nodePB.setId(entry.getKey());
 

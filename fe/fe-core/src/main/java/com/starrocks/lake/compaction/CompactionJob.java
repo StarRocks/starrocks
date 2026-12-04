@@ -67,6 +67,8 @@ public class CompactionJob {
     private final ComputeResource computeResource;
     private String warehouse;
     private JobType jobType = JobType.COMPACT_AND_PUBLISH;
+    // PUBLISH_ONLY: the visible version the CNs collected their local results at.
+    private long publishBaseVersion = 0L;
     private final Quantiles scoreBefore;
     private final boolean unshare;
     private Quantiles scoreAfter;
@@ -105,6 +107,34 @@ public class CompactionJob {
 
     public void setJobType(JobType jobType) {
         this.jobType = Objects.requireNonNull(jobType, "jobType is null");
+    }
+
+    public long getPublishBaseVersion() {
+        return publishBaseVersion;
+    }
+
+    public void setPublishBaseVersion(long publishBaseVersion) {
+        this.publishBaseVersion = publishBaseVersion;
+    }
+
+    /**
+     * Whether a finished PUBLISH_ONLY job merged any local compaction result. A CN reports each
+     * tablet whose results it merged as a compact stat with a positive sub_task_count (the number
+     * of results), so a job without one has nothing to publish.
+     */
+    public boolean hasCollectedResults() {
+        for (CompactionTask task : tasks) {
+            List<CompactStat> stats = task.getCompactStats();
+            if (stats == null) {
+                continue;
+            }
+            for (CompactStat stat : stats) {
+                if (stat.subTaskCount != null && stat.subTaskCount > 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     Database getDb() {
