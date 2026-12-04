@@ -22,6 +22,7 @@ import com.starrocks.alter.AlterJobV2.JobState;
 import com.starrocks.catalog.CatalogRecycleBin;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.GlobalStateMgrTestUtil;
+import com.starrocks.catalog.HashDistributionInfo;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedIndex.IndexExtState;
@@ -54,7 +55,9 @@ import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.analyzer.DDLTestBase;
+import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.AlterTableStmt;
+import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.PublishVersionDaemon;
 import com.starrocks.transaction.TabletCommitInfo;
@@ -790,6 +793,33 @@ public class OptimizeJobV2Test extends DDLTestBase {
 
         // finish alter tasks
         Assertions.assertEquals(JobState.CANCELLED, optimizeJob.getJobState());
+    }
+
+    @Test
+    public void testColumnChangeCancelledByPartitionCreatedDuringJob() throws Exception {
+        // A partition created while the job runs, as a load creates one by expression, keeps the old distribution
+        // columns: the job must not give the table new ones, or no load could write that partition with the others.
+        OlapTable table = createPartitionedTable("t_optimize_column_change_new_partition");
+        OptimizeJobV2 job = submitOptimize(table, "DISTRIBUTED BY HASH(v1) BUCKETS 2");
+        runToRunning(job);
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
+        AlterTableStmt addPartition = (AlterTableStmt) UtFrameUtils.parseStmtWithNewParser(
+                "ALTER TABLE " + table.getName() + " ADD PARTITION p3 VALUES LESS THAN ('30')", starRocksAssert.getCtx());
+        GlobalStateMgr.getCurrentState().getLocalMetastore().addPartitions(starRocksAssert.getCtx(), db,
+                table.getName(), (AddPartitionClause) addPartition.getAlterClauseList().get(0));
+
+        for (OptimizeTask task : job.getOptimizeTasks()) {
+            task.setOptimizeTaskState(Constants.TaskRunState.SUCCESS);
+        }
+        job.run();
+
+        Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
+        Assertions.assertTrue(job.errMsg.contains("can not change distribution columns") && job.errMsg.contains("p3"),
+                job.errMsg);
+        Assertions.assertEquals(OlapTableState.NORMAL, table.getState());
+        Assertions.assertTrue(table.getTempPartitions().isEmpty());
+        Assertions.assertEquals(List.of("k1"), MetaUtils.getColumnNamesByColumnIds(table.getIdToColumn(),
+                ((HashDistributionInfo) table.getDefaultDistributionInfo()).getDistributionColumns()));
     }
 
     @Test
