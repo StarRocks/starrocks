@@ -41,6 +41,7 @@ import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.rewrite.FunctionPreimage;
 import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
+import com.starrocks.thrift.TFunctionBinaryType;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.PrimitiveType;
@@ -911,6 +912,10 @@ public class ScalarOperatorToIcebergExpr {
             }
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null) {
+                Expression unixTime = convertFromUnixTimeComparison(operator, context);
+                if (unixTime != null) {
+                    return unixTime;
+                }
                 return derivePreimage(operator.getChild(0), operator.getBinaryType(),
                         List.of(operator.getChild(1)), context);
             }
@@ -1092,6 +1097,64 @@ public class ScalarOperatorToIcebergExpr {
         @Override
         public Expression visit(ScalarOperator scalarOperator, IcebergContext context) {
             return null;
+        }
+
+        /**
+         * FROM_UNIXTIME returns a second-resolution string in the session time zone. Only its DATETIME cast over a
+         * bare BIGINT/LONG column is inverted here, for file pruning; the original BE predicate is retained. A zone
+         * with transitions is deliberately left residual: local time is not monotone across an overlap.
+         */
+        private Expression convertFromUnixTimeComparison(BinaryPredicateOperator predicate, IcebergContext context) {
+            ScalarOperator operand = predicate.getChild(0);
+            ScalarOperator value = predicate.getChild(1);
+            BinaryType op = predicate.getBinaryType();
+            if (operand instanceof ConstantOperator) {
+                operand = predicate.getChild(1);
+                value = predicate.getChild(0);
+                op = op.commutative();
+            }
+            if (!(operand instanceof CastOperator cast) || !cast.getType().isDatetime()
+                    || !(cast.getChild(0) instanceof CallOperator call)
+                    || !FunctionSet.FROM_UNIXTIME.equalsIgnoreCase(call.getFnName())
+                    || !call.getType().isVarchar() || call.getChildren().size() != 1
+                    || !(call.getChild(0) instanceof ColumnRefOperator column) || !column.getType().isBigint()
+                    || !(value instanceof ConstantOperator constant) || constant.isNull()
+                    || !constant.getType().isDatetime() || !usePreimage(context)
+                    || call.getFunction() == null || call.getFunction().getBinaryType() != TFunctionBinaryType.BUILTIN) {
+                return null;
+            }
+            String name = getColumnName(column);
+            Type type = name == null ? null : getResultType(name, context);
+            if (type == null || type.typeId() != Type.TypeID.LONG) {
+                return null;
+            }
+            ZoneId zone = TimeUtils.getTimeZone().toZoneId();
+            if (!zone.getRules().isFixedOffset()) {
+                return null;
+            }
+            LocalDateTime boundary = constant.getDatetime();
+            // DateLiteral truncates nanos to micros when serializing the BE residual.
+            if (boundary.getNano() % 1000 != 0) {
+                return null;
+            }
+            long seconds = boundary.atZone(zone).toEpochSecond();
+            boolean fractional = boundary.getNano() != 0;
+            // Invalid input epochs produce NULL in the BE. Leaving them in this pruning-only superset is safe.
+            // Round in the integer-seconds domain without adding one (which would need overflow handling).
+            switch (op) {
+                case GE:
+                    return fractional ? greaterThan(name, seconds) : greaterThanOrEqual(name, seconds);
+                case GT:
+                    return greaterThan(name, seconds);
+                case LT:
+                    return fractional ? lessThanOrEqual(name, seconds) : lessThan(name, seconds);
+                case LE:
+                    return lessThanOrEqual(name, seconds);
+                case EQ:
+                    return fractional ? null : equal(name, seconds);
+                default:
+                    return null;
+            }
         }
 
         /**
