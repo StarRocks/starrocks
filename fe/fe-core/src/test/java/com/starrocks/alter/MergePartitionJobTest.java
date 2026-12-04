@@ -32,16 +32,23 @@ import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.RangePartitionInfo;
 import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.util.RangeUtils;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.persist.AddPartitionsInfoV2;
+import com.starrocks.persist.OperationType;
+import com.starrocks.persist.PartitionPersistInfoV2;
+import com.starrocks.persist.metablock.SRMetaBlockReader;
+import com.starrocks.persist.metablock.SRMetaBlockReaderV2;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.TaskRunManager;
 import com.starrocks.scheduler.TaskRunScheduler;
 import com.starrocks.scheduler.history.TaskRunHistory;
 import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.service.ExecuteEnv;
 import com.starrocks.service.FrontendServiceImpl;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
@@ -71,10 +78,12 @@ import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 public class MergePartitionJobTest extends DDLTestBase {
@@ -348,6 +357,48 @@ public class MergePartitionJobTest extends DDLTestBase {
         Assertions.assertSame(mergedMonth, table.getPartition("p202002"));
     }
 
+    // ---- replaying a cancelled merge on a follower ------------------------------------------------
+
+    @Test
+    public void testReplayCancelledBeforeWaitingTxnDropsTempPartition() throws Exception {
+        OlapTable table = createTwoMonthDailyPartitionedTable("t_merge_follower_cancelled_pending");
+        UtFrameUtils.PseudoImage initialImage = saveMetastore();
+        MergePartitionJob job = submitMerge(table);
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
+        List<Long> januarySourceIds = List.of(table.getPartition("p20240130").getId(), table.getPartition("p20240131").getId());
+        job.createMergedTempPartitionsFromPartitions(db, table, null, januarySourceIds, null, job.getWarehouseId());
+        Assertions.assertEquals(List.of("p202401"), tempPartitionNames(table));
+        Assertions.assertEquals(JobState.PENDING, job.getJobState());
+        String cancelReason = "create second temp partition failed";
+        Assertions.assertTrue(job.cancel(cancelReason));
+
+        LocalMetastore followerMetastore = loadMetastore(initialImage);
+        OlapTable followerTable = tableIn(followerMetastore, table);
+        SchemaChangeHandler followerHandler = new SchemaChangeHandler();
+        AlterJobV2 pendingEntry = nextJobEntry(job.getJobId());
+        Assertions.assertEquals(JobState.PENDING, pendingEntry.getJobState());
+        replayOn(followerMetastore, followerHandler, pendingEntry);
+        replayTempPartitionAdd(followerMetastore);
+        Assertions.assertEquals(List.of("p202401"), tempPartitionNames(followerTable));
+        List<Long> tempTabletIds = tabletIds(followerTable.getTempPartitions());
+        assertInInvertedIndex(tempTabletIds);
+
+        AlterJobV2 cancelledEntry = nextJobEntry(job.getJobId());
+        Assertions.assertEquals(JobState.CANCELLED, cancelledEntry.getJobState());
+        AlterJobV2 retained = followerHandler.getAlterJobsV2().get(job.getJobId());
+        Assertions.assertEquals(JobState.PENDING, retained.getJobState());
+
+        for (int replay = 0; replay < 2; replay++) {
+            replayOn(followerMetastore, followerHandler, cancelledEntry);
+            Assertions.assertNull(followerTable.getPartition("p202401", true), "cancelled temp partition p202401");
+            assertTempPartitionsDropped(followerTable, tempTabletIds);
+            Assertions.assertSame(retained, followerHandler.getAlterJobsV2().get(job.getJobId()));
+            Assertions.assertEquals(JobState.CANCELLED, retained.getJobState());
+            Assertions.assertEquals(cancelReason, retained.errMsg);
+            Assertions.assertEquals(catalogSnapshot(table), catalogSnapshot(followerTable));
+        }
+    }
+
     /**
      * Creates a table with three daily partitions, which a merge into monthly partitions turns into one.
      */
@@ -434,6 +485,96 @@ public class MergePartitionJobTest extends DDLTestBase {
         }
         job.run();
         Assertions.assertEquals(JobState.FINISHED, job.getJobState(), job.errMsg);
+    }
+
+    private static AlterJobV2 nextJobEntry(long jobId) throws Exception {
+        AlterJobV2 entry =
+                (AlterJobV2) UtFrameUtils.PseudoJournalReplayer.replayNextJournal(OperationType.OP_ALTER_JOB_V2);
+        Assertions.assertEquals(jobId, entry.getJobId());
+        return entry;
+    }
+
+    private static void replayTempPartitionAdd(LocalMetastore metastore) throws Exception {
+        AddPartitionsInfoV2 tempPartitions = (AddPartitionsInfoV2) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_ADD_PARTITIONS_V2);
+        for (PartitionPersistInfoV2 info : tempPartitions.getAddPartitionInfos()) {
+            Assertions.assertTrue(info.isTempPartition());
+            metastore.replayAddPartition(info);
+        }
+    }
+
+    /**
+     * Replays the journal entry into the handler against the given catalog, as a follower does.
+     */
+    private static void replayOn(LocalMetastore metastore, SchemaChangeHandler handler, AlterJobV2 entry) {
+        LocalMetastore leaderMetastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        GlobalStateMgr.getCurrentState().setLocalMetastore(metastore);
+        try {
+            handler.replayAlterJobV2(entry);
+        } finally {
+            GlobalStateMgr.getCurrentState().setLocalMetastore(leaderMetastore);
+        }
+    }
+
+    private static UtFrameUtils.PseudoImage saveMetastore() throws Exception {
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        GlobalStateMgr.getCurrentState().getLocalMetastore().save(image.getImageWriter());
+        return image;
+    }
+
+    private static LocalMetastore loadMetastore(UtFrameUtils.PseudoImage image) throws Exception {
+        LocalMetastore metastore = new LocalMetastore(GlobalStateMgr.getCurrentState(), null, null);
+        SRMetaBlockReader reader = new SRMetaBlockReaderV2(image.getJsonReader());
+        metastore.load(reader);
+        reader.close();
+        return metastore;
+    }
+
+    private static OlapTable tableIn(LocalMetastore metastore, OlapTable table) {
+        return (OlapTable) metastore.getTable(GlobalStateMgrTestUtil.testDb1, table.getName());
+    }
+
+    /**
+     * What the job changes in the catalog: the table state, its partitions and temp partitions.
+     */
+    private static List<Object> catalogSnapshot(OlapTable olapTable) {
+        Map<String, Long> partitions = new TreeMap<>();
+        for (Partition partition : olapTable.getPartitions()) {
+            partitions.put(partition.getName(), partition.getId());
+        }
+        return List.of(olapTable.getState(), partitions, partitionIds(olapTable.getTempPartitions()));
+    }
+
+    private static Set<Long> partitionIds(Collection<Partition> partitions) {
+        return partitions.stream().map(Partition::getId).collect(Collectors.toSet());
+    }
+
+    private static List<Long> tabletIds(Collection<Partition> partitions) {
+        List<Long> tabletIds = new ArrayList<>();
+        for (Partition partition : partitions) {
+            for (MaterializedIndex index : partition.getDefaultPhysicalPartition()
+                    .getAllMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
+                index.getTablets().forEach(tablet -> tabletIds.add(tablet.getId()));
+            }
+        }
+        return tabletIds;
+    }
+
+    private static void assertInInvertedIndex(List<Long> tabletIds) {
+        Assertions.assertFalse(tabletIds.isEmpty());
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        for (long tabletId : tabletIds) {
+            Assertions.assertNotNull(invertedIndex.getTabletMeta(tabletId), "tablet " + tabletId);
+        }
+    }
+
+    private static void assertTempPartitionsDropped(OlapTable olapTable, List<Long> tempTabletIds) {
+        Assertions.assertTrue(olapTable.getTempPartitions().isEmpty());
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        for (long tabletId : tempTabletIds) {
+            Assertions.assertNull(invertedIndex.getTabletMeta(tabletId), "tablet " + tabletId);
+        }
+        Assertions.assertEquals(OlapTableState.NORMAL, olapTable.getState());
     }
 
     // ---- dynamic overwrite into a merged table --------------------------------------------------
