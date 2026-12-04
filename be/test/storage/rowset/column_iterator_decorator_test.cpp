@@ -21,11 +21,8 @@
 #include "storage/rowset/cast_column_iterator.h"
 #include "storage/rowset/default_value_column_iterator.h"
 #include "storage/rowset/series_column_iterator.h"
-<<<<<<< HEAD
-#include "testutil/assert.h"
-=======
 #include "storage/types.h"
->>>>>>> 4f29c86 ([BugFix] Answer nullptr instead of aborting when a column iterator has no reader (#85357))
+#include "testutil/assert.h"
 
 namespace starrocks {
 
