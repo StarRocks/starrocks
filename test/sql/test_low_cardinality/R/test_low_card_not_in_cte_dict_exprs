@@ -1,0 +1,97 @@
+-- name: test_low_card_not_in_cte_dict_exprs
+create table t_product (product_id int not null, product_name varchar(50) null, category varchar(20) null, brand varchar(20) null, unit_cost decimal(10,2) null) duplicate key(product_id) distributed by hash(product_id) buckets 3 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_product values (4,'saw','tool',NULL,0.00),(5,'robot','toy','brand_c',99999999.99),(6,'ball','toy','brand_b',NULL),(7,'mystery',NULL,'brand_c',-1.00),(2,'bread','food','brand_b',2.00),(1,'apple','food','brand_a',3.50),(3,'hammer','tool','brand_a',15.00),(8,'apple','food','brand_a',7.25);
+-- result:
+-- !result
+create materialized view mv_product_detail distributed by hash(product_id) buckets 3 refresh deferred manual properties ("replication_num" = "1") as select product_id, product_name, category, brand, unit_cost from t_product;
+-- result:
+-- !result
+refresh materialized view mv_product_detail with sync mode;
+[UC]analyze full table t_product with sync mode;
+[UC]analyze full table mv_product_detail with sync mode;
+set enable_materialized_view_rewrite = false;
+-- result:
+-- !result
+function: wait_global_dict_ready('product_name', 't_product')
+-- result:
+
+-- !result
+set enable_materialized_view_rewrite = true;
+-- result:
+-- !result
+function: wait_global_dict_ready('product_name', 'mv_product_detail')
+-- result:
+
+-- !result
+select product_id, product_name not in (select count(product_name) from t_product group by product_name) a, (product_name = (select count(*) from t_product)) b from t_product order by product_id;
+-- result:
+1	None	None
+2	None	None
+3	None	None
+4	None	None
+5	None	None
+6	None	None
+7	None	None
+8	None	None
+-- !result
+set cbo_extract_common_plan = false;
+-- result:
+-- !result
+select product_id, product_name not in (select count(product_name) from t_product group by product_name) a, (product_name = (select count(*) from t_product)) b from t_product order by product_id;
+-- result:
+1	None	None
+2	None	None
+3	None	None
+4	None	None
+5	None	None
+6	None	None
+7	None	None
+8	None	None
+-- !result
+set cbo_extract_common_plan = true;
+-- result:
+-- !result
+select product_id, product_name not in (select count(product_name) from t_product group by product_name) from t_product order by product_id;
+-- result:
+1	None
+2	None
+3	None
+4	None
+5	None
+6	None
+7	None
+8	None
+-- !result
+select product_id, product_name not in (select product_name from t_product where product_id > 6) from t_product order by product_id;
+-- result:
+1	0
+2	1
+3	1
+4	1
+5	1
+6	1
+7	0
+8	0
+-- !result
+set enable_materialized_view_rewrite = false;
+-- result:
+-- !result
+select product_id, product_name not in (select count(product_name) from t_product group by product_name) a, (product_name = (select count(*) from t_product)) b from t_product order by product_id;
+-- result:
+1	None	None
+2	None	None
+3	None	None
+4	None	None
+5	None	None
+6	None	None
+7	None	None
+8	None	None
+-- !result
+set enable_materialized_view_rewrite = true;
+-- result:
+-- !result
+drop materialized view mv_product_detail;
+-- result:
+-- !result
