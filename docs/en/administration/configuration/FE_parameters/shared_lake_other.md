@@ -398,7 +398,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Connect timeout for a File Group Provider whose `group_file_url` is an `http://` or `https://` URL. Must be positive. If the server does not accept the connection within this time, the CREATE or ALTER GROUP PROVIDER statement fails and the group provider keeps its previous configuration. Without a bound, a server that never answers would block not only the statement but also journal replay on every FE.
-- Introduced in: v4.2
+- Introduced in: v4.1.7
 
 ### `group_provider_http_read_timeout_ms`
 
@@ -407,7 +407,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Read timeout for a File Group Provider whose `group_file_url` is an `http://` or `https://` URL. Must be positive. Bounds how long a connected server may stay silent before the fetch fails; see `group_provider_http_connect_timeout_ms` for the failure behavior.
-- Introduced in: v4.2
+- Introduced in: v4.1.7
 
 ### `hdfs_file_system_expire_seconds`
 
@@ -425,6 +425,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to route ADD INDEX and DROP INDEX alters on shared-data tables through the metadata-only fast path, which creates no shadow index. Set this item to `false` to fall back to the regular schema change path. This item is intended as a safety valve; the fast path is the supported default.
+- Introduced in: v4.2.0
 
 ### `lake_autovacuum_grace_period_minutes`
 
@@ -442,7 +443,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Per-round work cap for the incremental (bounded, resumable) AutoVacuum in a shared-data cluster: the maximum number of metadata versions a single AutoVacuum round may commit and propose for a partition. The incremental protocol is always on and cannot be disabled, because the legacy one-shot path cannot safely resume after it (it would stop at the chain holes a bounded round leaves and miss the garbage below them). This value only bounds how much work each round does, so that a large backlog of historical versions drains across many rounds instead of repeatedly timing out a single RPC. Values below `100` are clamped up to `100` (a smaller per-round budget would need too many rounds to drain a backlog). It does not change tablet-to-node routing.
-- Introduced in: v4.1.0
+- Introduced in: v4.2.0
 
 ### `lake_autovacuum_parallel_partitions`
 
@@ -478,7 +479,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: A recovery escape hatch for a wedged incremental AutoVacuum in a shared-data cluster: a semicolon-separated list of physical partition IDs (format `id1;id2`) whose incremental vacuum state should be force-reset. When the AutoVacuum daemon next processes a listed partition it discards the in-flight proposal, resume cursor, and tablet generation (while preserving the already-vacuumed retain floor, so the fresh pass does not re-read already-deleted versions), skips that round, and starts a clean pass on the next round. Each ID is consumed exactly once — the daemon removes it from the list immediately after resetting — so a stuck pass is nudged once rather than reset every round. Only the serving leader acts on this item: `ADMIN SET FRONTEND CONFIG` broadcasts the value to every FE, and each FE discards whatever it inherited at the moment it becomes leader, so a request issued shortly before a failover is lost and must be re-issued against the new leader. Leave it empty in normal operation.
-- Introduced in: v26.2.0
+- Introduced in: v4.2.0
 
 ### `lake_compaction_allow_partial_success`
 
@@ -496,7 +497,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Controls admission of new shared-data Compaction jobs. Valid values are `NORMAL` and `ALLOWLIST` (case-sensitive). `NORMAL` ignores `lake_compaction_allow_table_ids` and preserves existing scheduling. `ALLOWLIST` only permits tables listed in `lake_compaction_allow_table_ids`. An invalid mode blocks new jobs and logs a warning. Changes take effect on configuration refresh without a restart and do not cancel or drain running jobs. The existing denylist and task limits apply in both modes, including to manual Compaction.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `lake_compaction_allow_table_ids`
 
@@ -505,7 +506,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Semicolon-separated positive **table IDs**, for example `12345;98765`. Used only in `ALLOWLIST` mode; an empty list permits no tables. Partition IDs and `*` are not supported. A table entry covers all its physical partitions, including future partitions. Invalid input blocks new jobs in `ALLOWLIST` mode and logs a warning; it does not affect `NORMAL` mode. `lake_compaction_disable_ids` takes precedence for both tables and partitions, and `lake_compaction_max_tasks = 0` still disables all new jobs. Changes take effect on configuration refresh without a restart.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 For a replication migration, keep `lake_compaction_max_tasks = 0` while setting an empty allowlist and switching to `ALLOWLIST`; wait for existing Compaction jobs to finish before starting replication. Restore a nonzero task limit only after the mode has taken effect. Users manage the list manually; no migration-tool changes or automatic list maintenance are required.
 
@@ -533,11 +534,11 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 
 ### `lake_compaction_max_parallel_default`
 
-- Default: 5
+- Default: 5 (v4.2.0 and earlier: 3)
 - Type: Int
 - Unit: -
 - Is mutable: Yes
-- Description: Default max parallel compaction subtasks per tablet when `lake_compaction_max_parallel` is not specified in table properties. `0` means disable parallel compaction. This config is used as the default value for the table property `lake_compaction_max_parallel`.
+- Description: Default max parallel compaction subtasks per tablet when `lake_compaction_max_parallel` is not specified in table properties. `0` means disable parallel compaction. This config is used as the default value for the table property `lake_compaction_max_parallel`. From v4.2.1 onwards, the default value is changed from `3` to `5`.
 
 ### `lake_compaction_max_tasks`
 
@@ -618,7 +619,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: The timeout of the Version Publish RPC of a transaction in a shared-data cluster. It bounds both how long the FE waits for the compute node to answer and the deadline the compute node applies to the publish task itself, so the two always move together. Raise it when a publish legitimately needs longer than the default, for example when a single transaction publishes a large number of tablets and the transaction fails with a publish timeout.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.8
 
 ### `slow_publish_partition_log_threshold_ms`
 
@@ -627,7 +628,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: The threshold above which `PublishVersionDaemon` logs a per-phase breakdown (`executor_queue` + `db_lock_wait` + `fe_prep` + `rpc`) of a slow partition publish at the WARN level. Lower this value to capture sub-second jitter when investigating publish latency on a live cluster; raise it to silence routine slow-but-acceptable publishes. There is no behavior change at the default value.
-- Introduced in: v4.2
+- Introduced in: v4.1.2
 
 ### `meta_sync_force_delete_shard_meta`
 
@@ -698,7 +699,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: No
 - Description: In a shared-data cluster, whether the gRPC connections that StarMgr in the FE opens to the CNs, and that the FE opens to StarMgr, go through an HTTP proxy. The FE takes the proxy from the JVM proxy settings, such as `-Dhttps.proxyHost`, not directly from the `http_proxy` or `https_proxy` environment variables. The default value `false` makes these connections ignore the JVM proxy settings and connect directly, so a proxy configured for other outbound traffic of the FE cannot capture the traffic between cluster nodes. Set this item to `true` only if these connections must go through the proxy, as they did in earlier versions. This item does not affect other outbound traffic of the FE. The FE reads this item once at startup, so a change takes effect only after the FE restarts. For the connections that CNs open, see the BE parameter `starlet_grpc_client_enable_http_proxy`.
-- Introduced in: v26.3
+- Introduced in: v4.2.1
 
 ### `star_client_get_shard_info_batch_size`
 
@@ -707,7 +708,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: The maximum number of tablets that the FE looks up in one StarMgr request when it resolves the Compute Nodes of many tablets at once in a shared-data cluster, for example when it plans a query or a load on a large table, or when AutoVacuum cleans up a partition or the FE deletes tablets. A larger lookup is split into consecutive requests of at most this many tablets. StarMgr holds a lock on its tablet metadata while it answers one request, which blocks StarMgr metadata changes and, on Follower FEs, the replay of StarMgr metadata. A request for all tablets of a large table can therefore stall them for seconds. A smaller value shortens each stall at the cost of more requests. Values less than `1` are treated as `1`.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.8
 
 ### `lake_scheduler_enable_colocate_group_sample`
 
@@ -752,6 +753,15 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: Whether StarMgr journals a replica-only tablet change as a replica delta instead of a full tablet snapshot. Adding, removing, or transitioning a single replica otherwise re-serializes the entire tablet metadata entry, including its file path, storage credentials, properties, and every replica, of which roughly 95% describes state that no replica operation can change. On a cluster that schedules tablets heavily, those snapshots dominate the metadata journal. Every FE that offers this item understands the delta entry on replay, and only the writer is gated by it, so a cluster becomes able to replay the entry by first deploying a version that offers this item with the item left as `false`, and only then setting it to `true`. Do not enable it while any FE in the cluster still runs an earlier version: such an FE skips every replica update rather than one, and writes the resulting divergence into its own checkpoint without reporting a failure. To roll back, set this item to `false`, force a metadata checkpoint so that the image absorbs the entries already written, and only then downgrade, because setting it to `false` does not retract what is already in the journal. Only the Leader FE's value has any effect, and changing it at runtime is safe, because a journal that carries both entry kinds replays correctly.
+- Introduced in: v4.2.0
+
+### `lake_enable_light_weight_tablet_creation`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to enable light-weight tablet creation by default for newly created cloud-native tables. This item is used as the value of the table property `light_weight_tablet_creation` when the property is not specified at table creation. When light-weight tablet creation is enabled, creating tablets for new partitions, schema changes, and rollups skips writing the initial tablet metadata to object storage, and the metadata is fetched from FE when it is first needed.
 - Introduced in: v4.2.0
 
 ### `lake_enable_worker_shard_reverse_index`
@@ -827,7 +837,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Minimum interval before PublishVersionDaemon retries a partition whose last publish attempt failed, in shared-data (lake) mode. It applies to both the single-transaction and the batch publish path. Only a partition that actually failed waits: a partition that publishes on its first attempt is never delayed, and a partition that is merely waiting for an earlier version to become visible is not treated as a failure. Raising this value reduces the load a persistently failing publish puts on the leader and on object storage, at the cost of a slower recovery once the underlying problem clears. Setting it to `0` retries on every daemon tick, which is the behavior from before the backoff existed. A negative value is treated as `0`.
-- Introduced in: v4.1
+- Introduced in: v4.2.0
 
 ### `lake_enable_batch_publish_version`
 
@@ -840,11 +850,11 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 
 ### `lake_enable_batch_publish_multi_table`
 
-- Default: true
+- Default: true (v4.2.0 and earlier: false)
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether to allow batch publish to group consecutive multi-table transactions into one publish operation. This benefits workloads that commit small atomic transactions spanning the same group of tables at a high rate (for example, CDC pipelines fanning out to multiple tables), where per-transaction publishing serializes on the shared table dependency chain and inflates the commit-to-visible latency. Effective only when `lake_enable_batch_publish_version` is `true`. From v26.3 onwards, the default value is changed from `false` to `true`. FE nodes running a version earlier than v4.1.5 do not support this feature: when such an FE replays a multi-table transaction batch, it applies the visible log of the first table only. Therefore, when you upgrade the cluster from such a version, set this parameter to `false` in **fe.conf** of each upgraded FE node until all FE nodes are upgraded, because a Leader FE failover during the upgrade can make an upgraded FE node the Leader while older FE nodes are still running. When you downgrade the cluster to such a version, set this parameter to `false`, wait until all transactions committed before the change have become visible, and then create the metadata snapshot.
+- Description: Whether to allow batch publish to group consecutive multi-table transactions into one publish operation. This benefits workloads that commit small atomic transactions spanning the same group of tables at a high rate (for example, CDC pipelines fanning out to multiple tables), where per-transaction publishing serializes on the shared table dependency chain and inflates the commit-to-visible latency. Effective only when `lake_enable_batch_publish_version` is `true`. From v4.2.1 onwards, the default value is changed from `false` to `true`. FE nodes running a version earlier than v4.1.5 do not support this feature: when such an FE replays a multi-table transaction batch, it applies the visible log of the first table only. Therefore, when you upgrade the cluster from such a version, set this parameter to `false` in **fe.conf** of each upgraded FE node until all FE nodes are upgraded, because a Leader FE failover during the upgrade can make an upgraded FE node the Leader while older FE nodes are still running. When you downgrade the cluster to such a version, set this parameter to `false`, wait until all transactions committed before the change have become visible, and then create the metadata snapshot.
 - Introduced in: v4.1.5
 
 ### `lake_enable_batch_publish_retry_freeze`
@@ -854,7 +864,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to retry a batch publish of a shared-data table that did not finish with only the transactions of that attempt, including a batch of one transaction, so that the retry does not take in the transactions committed since. Without it, the retry batch is rebuilt from scratch and takes in those transactions, so the new version of every partition changes and the work the earlier attempt finished at the old version cannot be reused. Set it to `false` to rebuild retry batches as before, from the next publish round. Effective only when `lake_enable_batch_publish_version` is `true`.
-- Introduced in: v26.2
+- Introduced in: v4.2.1
 
 ### `lake_enable_tablet_creation_optimization`
 
@@ -945,7 +955,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: How many more times the commit of an Iceberg `rewrite_data_files` is retried on a freshly loaded table after Iceberg's own commit retries (table property `commit.retry.num-retries`) all lose to concurrent commits from other writers, for example a streaming job that keeps appending to the table. The retries back off exponentially from 1 second up to 30 seconds. Conflicting changes, such as a concurrent delete on a file being rewritten, are never retried. `0` disables these retries. The whole commit must still finish within `iceberg_commit_queue_timeout_seconds`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `iceberg_commit_queue_max_size`
 
@@ -1008,7 +1018,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: How the FE sends the Iceberg table and predicate of a metadata table query (such as `$files`, `$snapshots`, and `$partitions`) to the BEs and CNs. The FE always sends them as Java-serialized objects, which a BE can fail to read when it runs another build than the FE with another Iceberg version, as during a rolling upgrade. `0`: only the Java-serialized form. `1`: while some alive BE or CN reports another build than the FE, the FE also sends a JSON form that any build can read, and those nodes read it. `2`: the FE always sends the JSON form and every BE and CN reads it. Use `2` for testing only.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `iceberg_remove_orphan_files_min_retention_seconds`
 
@@ -1017,7 +1027,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: Seconds
 - Is mutable: Yes
 - Description: The `older_than` argument of the `remove_orphan_files` procedure must be earlier than `current time - this value`. A later `older_than` is rejected, because deleting files that recent can remove data that a concurrent write has not committed yet and leave the table unreadable. Only an explicit `older_than` is bounded; omitting it keeps the procedure's own 7-day default. Lower this value only when nothing writes to the table while the procedure runs.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.5
 
 ##### lake_balance_tablets_threshold
 
@@ -1091,7 +1101,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: Whether the StarRocks-side matching of an LDAP/AD user name is relaxed to ignore case. When this item is set to `true`, a login whose name differs only in case from a user created with `AUTHENTICATION_LDAP_SIMPLE` still resolves to that user, so its per-user DN and the roles granted to it apply; and a login authenticated by an LDAP security integration takes its session identity from the name held by the directory rather than the one typed by the client. Because this both widens which stored user a login may resolve to and changes the value reported by `current_user()` and `SHOW PROCESSLIST`, it is disabled by default. Users authenticated by native password, JWT, or OAuth2 are never affected. If two users created with `AUTHENTICATION_LDAP_SIMPLE` have names that differ only in case, a login matching both of them is refused rather than resolved to either. Group names are matched without regard to case independently of this item.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.7
 
 ### `authentication_ldap_simple_bind_base_dn`
 
@@ -1153,7 +1163,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: Cluster-wide default for where the groups of an LDAP-authenticated user come from. Valid values: `group_provider` (only the configured group providers, the behavior of earlier versions), `memberof` (only the group membership attribute of the user's own LDAP entry), `both` (the union of the two). A security integration property of the same name overrides this value. An illegal value is treated as `group_provider` and logged at ERROR level, so that a typo cannot lock every LDAP user out.
-- Introduced in: v4.2
+- Introduced in: v4.1.6
 
 ### `authentication_ldap_simple_memberof_attr`
 
@@ -1162,7 +1172,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: Cluster-wide default for the name of the attribute on the user entry that carries its group membership, used when `authentication_ldap_simple_group_source` is `memberof` or `both`. `memberOf` fits Active Directory and OpenLDAP with the `memberof` overlay installed; Oracle Directory Server and 389 Directory Server use `isMemberOf`. A security integration property of the same name overrides this value.
-- Introduced in: v4.2
+- Introduced in: v4.1.6
 
 ### `authentication_ldap_simple_server_host`
 
@@ -1387,7 +1397,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: The maximum number of partitions in one partition column statistics request to the Hive metastore. A request for many partitions can be slow, for example when the metastore is backed by AWS Glue, which serves it one partition at a time, and a request that times out returns nothing. StarRocks therefore fetches the partition column statistics in batches of this size.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `hive_partition_stats_rpc_max_split_depth`
 
@@ -1396,7 +1406,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: The number of times a batch of the partition column statistics request is split in half and retried after it fails with a transport error, such as a read timeout. Only the failed batch is retried. If the batch still fails, StarRocks stops fetching the remaining batches of the request, and the partitions that were not fetched have no column statistics; a background refresh keeps their cached column statistics. `0` disables the retry.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `jdbc_connection_idle_timeout_ms`
 
@@ -1693,7 +1703,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: How long an incremental refresh of a materialized view waits, before it plans, for the committed transactions on the materialized view to become visible. If one is still not visible by then, the refresh fails without writing data, and the next refresh waits again.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `mv_plan_cache_max_size`
 

@@ -344,6 +344,8 @@ REST catalog 用の `MetastoreParams`:
   - 必須: いいえ
   - 説明: ビュー関連の操作をサポートするためにビューエンドポイントを有効にするかどうか。`false`に設定すると、`getView`などのビュー操作が無効になります。デフォルト：`true`。
 
+SELECT クエリの計画時には、同じクエリの ConnectorMetadata に読み込み済みの SDK ビューメタデータを、Iceberg ビューの繰り返し参照で再利用します。各参照は独立した StarRocks ビューを作成し、解析と意味解析も個別に実行します。この再利用はネイティブテーブルのメタデータと同じクエリ単位のライフサイクルに従い、後続のクエリでは Catalog のメタデータを再度読み込みます。同時にキャッシュミスした場合、ビューを複数回読み込むことがあります。リモートで DDL 変更が同時に行われる場合、このキャッシュは単一のビューバージョンの使用を保証しません。
+
 次の例は、Tabular をメタストアとして使用する Iceberg catalog `tabular` を作成します。
 
 ```SQL
@@ -852,7 +854,7 @@ v3.3.3 以降、StarRocks は [定期的なメタデータリフレッシュ戦�
 | :-------------------------------------------- | :-------------------- | :----------------------------------------------------------- |
 | enable_iceberg_metadata_cache                 | true                  | Iceberg 関連のメタデータ（Table Cache、Partition Name Cache、Manifest 内の Data File Cache および Delete Data File Cache を含む）をキャッシュするかどうか。 |
 | iceberg_manifest_cache_with_column_statistics | true                  | 列の統計をキャッシュするかどうか。有効にすると、パーティションソース列、ソートキー列、identifier 列の統計は常にキャッシュされ、その他の列も合計 `iceberg_manifest_cache_statistics_max_columns` 列までキャッシュされます。これにより、キャッシュがウォームな状態でもファイルレベルの min/max プルーニングが機能します。 |
-| iceberg_manifest_cache_statistics_max_columns | 100                   | `iceberg_manifest_cache_with_column_statistics` が有効な場合に、Manifest ごとに統計をキャッシュする列の最大数。パーティションソース列、ソートキー列、identifier 列は常にキャッシュされ、残りの枠は、まずメトリクスモードが min/max の上限・下限を書き込む列（`truncate(N)` または `full`）に割り当てられ、その中でも `write.metadata.metrics.column.<col>` で明示的に設定された列が優先されます。その後に `counts` のみの列に割り当てられます。各グループ内では、トップレベルのプリミティブ列にフィールド ID 順に割り当てられ、次に struct 内のプリミティブフィールドに割り当てられます。配列や map 内のフィールドはプルーニングに使えないため、キャッシュされません。統計は列ごとに格納され、データファイル 1 つあたり 1 列につき約 25 バイトです。STRING 列と BINARY 列の 16 文字（バイト）を超える上限・下限は、Iceberg のデフォルトの `truncate(16)` メトリクスモードと同様にキャッシュ内で切り詰められます。プルーニング結果が誤ることはなく、まれにプルーニングされるファイルが少なくなるだけです。`0` に設定するとパーティションソース列、ソートキー列、identifier 列のみをキャッシュします。負の値は `0` として扱われます。 |
+| iceberg_manifest_cache_statistics_max_columns | 100                   | `iceberg_manifest_cache_with_column_statistics` が有効な場合に、Manifest ごとに統計をキャッシュする列の最大数。パーティションソース列、ソートキー列、identifier 列は常にキャッシュされ、残りの枠は、まずメトリクスモードが min/max の上限・下限を書き込む列（`truncate(N)` または `full`）に割り当てられ、その中でも `write.metadata.metrics.column.<col>` で明示的に設定された列が優先されます。その後に `counts` のみの列に割り当てられます。各グループ内では、トップレベルのプリミティブ列にフィールド ID 順に割り当てられ、次に struct 内のプリミティブフィールドに割り当てられます。配列や map 内のフィールドはプルーニングに使えないため、キャッシュされません。統計は列ごとに格納され、データファイル 1 つあたり 1 列につき約 25 バイトです。STRING 列と BINARY 列の 16 文字（バイト）を超える上限・下限は、Iceberg のデフォルトの `truncate(16)` メトリクスモードと同様にキャッシュ内で切り詰められます。プルーニング結果が誤ることはなく、まれにプルーニングされるファイルが少なくなるだけです。`0` に設定するとパーティションソース列、ソートキー列、identifier 列のみをキャッシュします。負の値は `0` として扱われます。v4.2.1 以降でサポートされています。 |
 | refresh_iceberg_manifest_min_length           | 2 * 1024 * 1024       | Data File Cache のリフレッシュをトリガーする最小の Manifest ファイル長。 |
 | iceberg_data_file_cache_memory_usage_ratio    | 0.1                   | Data File Manifest キャッシュの最大メモリ使用率。FE 設定項目 `iceberg_data_file_cache_global_memory_ratio` が `0` より大きい場合は無視されます。v3.5.6 以降でサポートされています。 |
 | iceberg_delete_file_cache_memory_usage_ratio  | 0.1                   | Delete File Manifest キャッシュの最大メモリ使用率。FE 設定項目 `iceberg_delete_file_cache_global_memory_ratio` が `0` より大きい場合は無視されます。v3.5.6 以降でサポートされています。 |

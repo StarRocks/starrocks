@@ -32,6 +32,7 @@
 #include "column/datum_tuple.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/config_exec_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "compute_env/load/load_stream_mgr.h"
 #include "compute_env/load/stream_load_pipe.h"
 #include "compute_env/load_path/base_load_path_mgr.h"
@@ -50,11 +51,11 @@ namespace starrocks {
 
 class JsonScannerTest : public ::testing::Test {
 protected:
-    std::unique_ptr<JsonScanner> create_json_scanner(const std::vector<TypeDescriptor>& types,
-                                                     const std::vector<TBrokerRangeDesc>& ranges,
-                                                     const std::vector<std::string>& col_names,
-                                                     size_t file_size_limit = 1024 * 1024,
-                                                     const std::vector<TRoutineLoadMetaColumn>& meta_cols = {}) {
+    std::unique_ptr<JsonScanner> create_json_scanner(
+            const std::vector<TypeDescriptor>& types, const std::vector<TBrokerRangeDesc>& ranges,
+            const std::vector<std::string>& col_names, size_t file_size_limit = 1024 * 1024,
+            const std::vector<TRoutineLoadMetaColumn>& meta_cols = {}, int64_t flexible_partial_update_txn_id = -1,
+            const std::vector<std::string>& dest_col_names = {}, const std::vector<bool>& dest_nullables = {}) {
         /// Init DescriptorTable
         TDescriptorTableBuilder desc_tbl_builder;
         TTupleDescriptorBuilder tuple_desc_builder;
@@ -64,6 +65,22 @@ protected:
             tuple_desc_builder.add_slot(slot_desc_builder.build());
         }
         tuple_desc_builder.build(&desc_tbl_builder);
+        // With dest_col_names, the destination is a separate tuple (id 1, slot ids n + i) whose slot i copies
+        // source slot i, as in a load plan, so the two names of a column can differ, and so can its nullability
+        // (dest_nullables, nullable when empty), as for a NOT NULL column. Otherwise the source tuple is also
+        // the destination.
+        const bool separate_dest = !dest_col_names.empty();
+        const int dest_slot_id_base = separate_dest ? static_cast<int>(types.size()) : 0;
+        if (separate_dest) {
+            TTupleDescriptorBuilder dest_tuple_desc_builder;
+            for (int i = 0; i < types.size(); ++i) {
+                TSlotDescriptorBuilder slot_desc_builder;
+                const bool nullable = dest_nullables.empty() || dest_nullables[i];
+                slot_desc_builder.type(types[i]).column_name(dest_col_names[i]).length(types[i].len).nullable(nullable);
+                dest_tuple_desc_builder.add_slot(slot_desc_builder.build());
+            }
+            dest_tuple_desc_builder.build(&desc_tbl_builder);
+        }
 
         DescriptorTbl* desc_tbl = nullptr;
         Status st = DescriptorTbl::create(_state.get(), &_pool, desc_tbl_builder.desc_tbl(), &desc_tbl,
@@ -77,18 +94,20 @@ protected:
         /// TBrokerScanRangeParams
         TBrokerScanRangeParams* params = _pool.add(new TBrokerScanRangeParams());
         params->strict_mode = true;
-        params->dest_tuple_id = 0;
+        params->dest_tuple_id = separate_dest ? 1 : 0;
         params->src_tuple_id = 0;
         params->json_file_size_limit = file_size_limit;
         for (int i = 0; i < types.size(); i++) {
-            params->expr_of_dest_slot[i] = TExpr();
-            params->expr_of_dest_slot[i].nodes.emplace_back(TExprNode());
-            params->expr_of_dest_slot[i].nodes[0].__set_type(types[i].to_thrift());
-            params->expr_of_dest_slot[i].nodes[0].__set_node_type(TExprNodeType::SLOT_REF);
-            params->expr_of_dest_slot[i].nodes[0].__set_is_nullable(true);
-            params->expr_of_dest_slot[i].nodes[0].__set_slot_ref(TSlotRef());
-            params->expr_of_dest_slot[i].nodes[0].slot_ref.__set_slot_id(i);
-            params->expr_of_dest_slot[i].nodes[0].__set_type(types[i].to_thrift());
+            const int dest_slot_id = dest_slot_id_base + i;
+            auto& dest_expr = params->expr_of_dest_slot[dest_slot_id];
+            dest_expr = TExpr();
+            dest_expr.nodes.emplace_back(TExprNode());
+            dest_expr.nodes[0].__set_type(types[i].to_thrift());
+            dest_expr.nodes[0].__set_node_type(TExprNodeType::SLOT_REF);
+            dest_expr.nodes[0].__set_is_nullable(true);
+            dest_expr.nodes[0].__set_slot_ref(TSlotRef());
+            dest_expr.nodes[0].slot_ref.__set_slot_id(i);
+            dest_expr.nodes[0].__set_type(types[i].to_thrift());
         }
 
         for (int i = 0; i < types.size(); i++) {
@@ -97,6 +116,18 @@ protected:
 
         if (!meta_cols.empty()) {
             params->__set_stream_source_meta_columns(meta_cols);
+        }
+        if (flexible_partial_update_txn_id >= 0) {
+            // A flexible partial update: the plan carries the hidden "__cset__" slot (in col_names) and the
+            // readers intern the per-row column sets into the registry entry of this txn. Every destination
+            // slot is a plain copy of its source slot, listed in the slot map as FE does.
+            params->__set_flexible_partial_update(true);
+            params->__set_txn_id(flexible_partial_update_txn_id);
+            std::map<TSlotId, TSlotId> dest_sid_to_src_sid;
+            for (int i = 0; i < types.size(); i++) {
+                dest_sid_to_src_sid[dest_slot_id_base + i] = i;
+            }
+            params->__set_dest_sid_to_src_sid_without_trans(dest_sid_to_src_sid);
         }
 
         TBrokerScanRange* broker_scan_range = _pool.add(new TBrokerScanRange());
@@ -367,6 +398,171 @@ TEST_F(JsonScannerTest, test_json_without_path) {
     EXPECT_EQ("['reference', 'NigelRees', 'SayingsoftheCentury', 8.95]", chunk->debug_row(0));
     EXPECT_EQ("['fiction', 'EvelynWaugh', 'SwordofHonour', 12.99]", chunk->debug_row(1));
     ASSERT_EQ(ranges.size(), scanner->TEST_scanner_counter()->num_files_read);
+}
+
+// Flexible partial update: the reader interns the set of columns present in each row (an explicit null
+// keeps the column in the set, "__op" is never a member) and writes the set-id into the hidden "__cset__"
+// slot. A payload field named "__cset__" is ignored: parsed into the slot it would give the column a second
+// value for the row and shift the set-ids of every later row of the chunk.
+TEST_F(JsonScannerTest, test_flexible_partial_update_column_sets) {
+    std::string filename = "./be/test/exec/test_data/json_scanner/flexible_partial_update_test.json";
+    std::string json_data = R"(
+        {"k": 1, "c1": 10}
+        {"k": 2, "c2": null, "__cset__": 7, "c1": 20}
+        {"k": 3, "c1": 30}
+        {"k": 4, "__op": 1}
+    )";
+    write_json_to_file(filename, json_data);
+    DeferOp defer([&] { std::remove(filename.c_str()); });
+
+    std::vector<TypeDescriptor> types;
+    types.emplace_back(TYPE_INT);      // k
+    types.emplace_back(TYPE_INT);      // c1
+    types.emplace_back(TYPE_INT);      // c2
+    types.emplace_back(TYPE_SMALLINT); // __cset__
+    types.emplace_back(TYPE_TINYINT);  // __op
+
+    std::vector<TBrokerRangeDesc> ranges;
+    TBrokerRangeDesc range;
+    range.format_type = TFileFormatType::FORMAT_JSON;
+    range.file_type = TFileType::FILE_LOCAL;
+    range.__set_path(filename);
+    ranges.emplace_back(range);
+
+    const int64_t txn_id = 987654321;
+    auto scanner =
+            create_json_scanner(types, ranges, {"k", "c1", "c2", LOAD_CSET_COLUMN, "__op"}, 1024 * 1024, {}, txn_id);
+    ASSERT_OK(scanner->open());
+
+    auto st = scanner->get_next();
+    ASSERT_OK(st);
+    ChunkPtr chunk = st.value();
+    ASSERT_EQ(5, chunk->num_columns());
+    ASSERT_EQ(4, chunk->num_rows());
+    for (size_t i = 0; i < chunk->num_columns(); ++i) {
+        EXPECT_EQ(4, chunk->get_column_by_index(i)->size()) << "column " << i;
+    }
+    // Set 0 = {c1, k}, set 1 = {c1, c2, k} (c2 present with null), set 2 = {k}.
+    EXPECT_EQ("[1, 10, NULL, 0, 0]", chunk->debug_row(0));
+    EXPECT_EQ("[2, 20, NULL, 1, 0]", chunk->debug_row(1));
+    EXPECT_EQ("[3, 30, NULL, 0, 0]", chunk->debug_row(2));
+    EXPECT_EQ("[4, NULL, NULL, 2, 1]", chunk->debug_row(3));
+
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(txn_id);
+    ASSERT_TRUE(dict != nullptr);
+    const std::vector<std::vector<std::string>> expected_sets = {{"c1", "k"}, {"c1", "c2", "k"}, {"k"}};
+    EXPECT_EQ(expected_sets, dict->snapshot());
+
+    // The readers give their reference back when the scanner goes away.
+    scanner.reset();
+    FlexiblePartialUpdateRegistry::instance()->erase(txn_id);
+}
+
+// Flexible partial update after RENAME COLUMN: the source slots carry the columns' current names (the JSON
+// keys), the destination slots their FE ColumnIds, which are the tablet-schema names the writers resolve a
+// set against. Here c1 was renamed to c1_new, and c2 and c3 swapped names. The sets must name the
+// destination columns, or the writer would drop c1_new and, for c2 and c3, update the other column of the
+// pair (to its null placeholder) instead of the one the row carries.
+TEST_F(JsonScannerTest, test_flexible_partial_update_column_sets_name_destination_columns) {
+    std::string filename = "./be/test/exec/test_data/json_scanner/flexible_partial_update_rename_test.json";
+    std::string json_data = R"(
+        {"k": 1, "c1_new": 10}
+        {"k": 2, "c2": 20}
+        {"k": 3, "c3": 30, "c1_new": null}
+    )";
+    write_json_to_file(filename, json_data);
+    DeferOp defer([&] { std::remove(filename.c_str()); });
+
+    std::vector<TypeDescriptor> types;
+    types.emplace_back(TYPE_INT);      // k
+    types.emplace_back(TYPE_INT);      // c1_new -> c1
+    types.emplace_back(TYPE_INT);      // c2 -> c3
+    types.emplace_back(TYPE_INT);      // c3 -> c2
+    types.emplace_back(TYPE_SMALLINT); // __cset__
+    types.emplace_back(TYPE_TINYINT);  // __op
+
+    std::vector<TBrokerRangeDesc> ranges;
+    TBrokerRangeDesc range;
+    range.format_type = TFileFormatType::FORMAT_JSON;
+    range.file_type = TFileType::FILE_LOCAL;
+    range.__set_path(filename);
+    ranges.emplace_back(range);
+
+    const int64_t txn_id = 987654322;
+    auto scanner = create_json_scanner(types, ranges, {"k", "c1_new", "c2", "c3", LOAD_CSET_COLUMN, "__op"},
+                                       1024 * 1024, {}, txn_id, {"k", "c1", "c3", "c2", LOAD_CSET_COLUMN, "__op"});
+    ASSERT_OK(scanner->open());
+
+    auto st = scanner->get_next();
+    ASSERT_OK(st);
+    ChunkPtr chunk = st.value();
+    ASSERT_EQ(6, chunk->num_columns());
+    ASSERT_EQ(3, chunk->num_rows());
+    // Set 0 = {c1, k}, set 1 = {c3, k}, set 2 = {c1, c2, k} (c1 present with null).
+    EXPECT_EQ("[1, 10, NULL, NULL, 0, 0]", chunk->debug_row(0));
+    EXPECT_EQ("[2, NULL, 20, NULL, 1, 0]", chunk->debug_row(1));
+    EXPECT_EQ("[3, NULL, NULL, 30, 2, 0]", chunk->debug_row(2));
+
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(txn_id);
+    ASSERT_TRUE(dict != nullptr);
+    const std::vector<std::vector<std::string>> expected_sets = {{"c1", "k"}, {"c3", "k"}, {"c1", "c2", "k"}};
+    EXPECT_EQ(expected_sets, dict->snapshot());
+
+    scanner.reset();
+    FlexiblePartialUpdateRegistry::instance()->erase(txn_id);
+}
+
+// Flexible partial update into NOT NULL columns, in strict mode: the reader fills an omitted column with the
+// same NULL placeholder as a nullable one and leaves it out of the row's set, and an explicit null stays NULL
+// with the column in the set. Neither filters the row here: OlapTableSink::_validate_data tells them apart by
+// the set, letting the placeholder through and rejecting the explicit null.
+TEST_F(JsonScannerTest, test_flexible_partial_update_not_null_columns) {
+    std::string filename = "./be/test/exec/test_data/json_scanner/flexible_partial_update_not_null_test.json";
+    std::string json_data = R"(
+        {"k": 1, "c2": 5}
+        {"k": 2, "c1": null}
+        {"k": 3, "__op": 1}
+    )";
+    write_json_to_file(filename, json_data);
+    DeferOp defer([&] { std::remove(filename.c_str()); });
+
+    std::vector<TypeDescriptor> types;
+    types.emplace_back(TYPE_INT);      // k, NOT NULL
+    types.emplace_back(TYPE_INT);      // c1, NOT NULL
+    types.emplace_back(TYPE_INT);      // c2, NOT NULL
+    types.emplace_back(TYPE_SMALLINT); // __cset__
+    types.emplace_back(TYPE_TINYINT);  // __op
+
+    std::vector<TBrokerRangeDesc> ranges;
+    TBrokerRangeDesc range;
+    range.format_type = TFileFormatType::FORMAT_JSON;
+    range.file_type = TFileType::FILE_LOCAL;
+    range.__set_path(filename);
+    ranges.emplace_back(range);
+
+    const int64_t txn_id = 987654323;
+    const std::vector<std::string> col_names = {"k", "c1", "c2", LOAD_CSET_COLUMN, "__op"};
+    auto scanner = create_json_scanner(types, ranges, col_names, 1024 * 1024, {}, txn_id, col_names,
+                                       {false, false, false, false, false});
+    ASSERT_OK(scanner->open());
+
+    auto st = scanner->get_next();
+    ASSERT_OK(st);
+    ChunkPtr chunk = st.value();
+    ASSERT_EQ(3, chunk->num_rows());
+    EXPECT_EQ(0, scanner->TEST_scanner_counter()->num_rows_filtered);
+    // Set 0 = {c2, k} (c1 omitted), set 1 = {c1, k} (c1 present with null), set 2 = {k} (a delete).
+    EXPECT_EQ("[1, NULL, 5, 0, 0]", chunk->debug_row(0));
+    EXPECT_EQ("[2, NULL, NULL, 1, 0]", chunk->debug_row(1));
+    EXPECT_EQ("[3, NULL, NULL, 2, 1]", chunk->debug_row(2));
+
+    auto dict = FlexiblePartialUpdateRegistry::instance()->get(txn_id);
+    ASSERT_TRUE(dict != nullptr);
+    const std::vector<std::vector<std::string>> expected_sets = {{"c2", "k"}, {"c1", "k"}, {"k"}};
+    EXPECT_EQ(expected_sets, dict->snapshot());
+
+    scanner.reset();
+    FlexiblePartialUpdateRegistry::instance()->erase(txn_id);
 }
 
 TEST_F(JsonScannerTest, test_debezium_json_load) {

@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include <random>
 
 #include "base/logging.h"
 #include "column/chunk_factory.h"
@@ -257,6 +258,38 @@ TEST_F(RlePageTest, TestRleBoolBlockEncoderSize) {
     // 2 bytes indicate_value(): 0x64 << 1 | 1 = 201
     // 1 bytes values
     ASSERT_EQ(7, s.slice().size);
+}
+
+// Skewed booleans encode to a few bytes per thousand values, so without a cap on the value count one page
+// holds over a million of them and a seek walks all the runs before the target.
+TEST_F(RlePageTest, TestRleBoolPageValueCap) {
+    PageBuilderOptions builder_options;
+    builder_options.data_page_size = 64 * 1024;
+    const size_t cap = builder_options.data_page_size / sizeof(bool);
+    std::mt19937 rng(7);
+    std::unique_ptr<bool[]> bools(new bool[cap * 3]);
+    for (size_t i = 0; i < cap * 3; i++) {
+        bools[i] = rng() % 100 == 0;
+    }
+
+    RlePageBuilder<TYPE_BOOLEAN> rle_page_builder(builder_options);
+    ASSERT_EQ(cap, rle_page_builder.add(reinterpret_cast<const uint8_t*>(bools.get()), cap * 3));
+    ASSERT_TRUE(rle_page_builder.is_page_full());
+    ASSERT_EQ(0, rle_page_builder.add(reinterpret_cast<const uint8_t*>(bools.get() + cap), 1));
+    OwnedSlice s = rle_page_builder.finish()->build();
+    // the value cap closed the page long before its bytes reached data_page_size
+    ASSERT_LT(s.slice().size, builder_options.data_page_size / 8);
+
+    RlePageDecoder<TYPE_BOOLEAN> rle_page_decoder(s.slice());
+    ASSERT_TRUE(rle_page_decoder.init().ok());
+    ASSERT_EQ(cap, rle_page_decoder.count());
+    for (int i = 0; i < 200; i++) {
+        uint32_t pos = rng() % cap;
+        ASSERT_TRUE(rle_page_decoder.seek_to_position_in_page(pos).ok());
+        bool got = false;
+        copy_one<TYPE_BOOLEAN, RlePageDecoder<TYPE_BOOLEAN>>(&rle_page_decoder, &got);
+        ASSERT_EQ(bools[pos], got) << "pos " << pos;
+    }
 }
 
 } // namespace starrocks
