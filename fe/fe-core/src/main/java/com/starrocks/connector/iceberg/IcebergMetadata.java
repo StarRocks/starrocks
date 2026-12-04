@@ -76,6 +76,7 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.connector.iceberg.cost.IcebergStatisticProvider;
 import com.starrocks.connector.iceberg.io.IcebergCachingFileIO;
+import com.starrocks.connector.iceberg.io.IcebergFairPlanningExecutor;
 import com.starrocks.connector.iceberg.io.IcebergPlanningIoStats;
 import com.starrocks.connector.iceberg.procedure.IcebergProcedureRegistry;
 import com.starrocks.connector.iceberg.procedure.RewriteDataFilesProcedure;
@@ -2116,7 +2117,9 @@ public class IcebergMetadata implements ConnectorMetadata {
         // The references are kept here: the planning can outlive the query metadata, cleared when the plan is done.
         ScanIo scanIo = scanNodeId >= 0 ? claimScanIo(dbName, tableName, scanNodeId) : null;
         IcebergPlanningIoStats ioStats = scanIo != null ? scanIo.planning : tableIo(dbName, tableName, IO_PHASE_OPTIMIZER);
-        ExecutorService planningExecutor = ioStats.wrap(jobPlanningExecutor);
+        ExecutorService planningExecutor = ioStats.wrap(jobPlanningExecutor,
+                connectContext != null ? IcebergFairPlanningExecutor.keyOf(connectContext)
+                        : IcebergFairPlanningExecutor.currentKey());
         IcebergMetricsReporter metricsReporter = icebergTable.getIcebergMetricsReporter();
         if (metricsReporter == null) {
             throw new StarRocksConnectorException("IcebergMetricsReporter is null for table: " +
