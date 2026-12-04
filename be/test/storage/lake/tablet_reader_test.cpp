@@ -5181,6 +5181,8 @@ TEST_F(LakeTabletReaderSpit, test_split_skips_segments_the_scan_reads_nothing_fr
         std::set<int> indexed;
         int64_t metadata_pruned = 0;
         int64_t zone_map_pruned = 0;
+        // The planner's own SegmentsMetadataFiltered.
+        int64_t planner_metadata_filtered = 0;
         std::multiset<Row> rows;
     };
     auto run = [&](Mode mode, ColumnId cid, const std::string& value, Result* result) {
@@ -5222,6 +5224,7 @@ TEST_F(LakeTabletReaderSpit, test_split_skips_segments_the_scan_reads_nothing_fr
         }
         result->metadata_pruned = planner->stats().lake_prepared_tablet_warm_index_pruned_segments;
         result->zone_map_pruned = planner->stats().lake_prepared_tablet_zone_map_pruned_segments;
+        result->planner_metadata_filtered = planner->stats().segments_metadata_filtered;
         planner->close();
 
         // Read every split, and the splits a prepared seed appends, the way the connector does.
@@ -5271,6 +5274,9 @@ TEST_F(LakeTabletReaderSpit, test_split_skips_segments_the_scan_reads_nothing_fr
             EXPECT_EQ(std::set<int>{1}, result.indexed);
             EXPECT_EQ(physical ? 2 : 0, result.metadata_pruned);
             EXPECT_EQ(0, result.zone_map_pruned);
+            // A prepared split reads only its own segment, so the planner reports the segments it did not open.
+            // A CLASSIC split reads whole rowsets and reports them itself.
+            EXPECT_EQ(mode == Mode::PREPARED ? 2 : 0, result.planner_metadata_filtered);
         }
         {
             // c1 = 410, on a column the metadata has no bounds of: every segment is opened, and the segment zone maps
@@ -5305,6 +5311,32 @@ TEST_F(LakeTabletReaderSpit, test_split_skips_segments_the_scan_reads_nothing_fr
             EXPECT_EQ((std::set<int>{0, 1, 2}), result.indexed);
             EXPECT_EQ(0, result.zone_map_pruned);
         }
+    }
+
+    // A prepared plan whose segments are all ruled out by their zone maps has no split; the unsplit read it falls
+    // back to prunes them again, and the rows they hold are counted once.
+    {
+        ParallelSegmentOpenScope scope(/*scheduler=*/false, /*parallel_open=*/false);
+        std::unique_ptr<ColumnPredicate> pred(new_column_eq_predicate(get_type_info(TYPE_INT), 1, "999"));
+        auto params = generate_tablet_reader_params(&scan_range);
+        params.reader_type = READER_QUERY;
+        params.enable_prepared_physical_split_scan = true;
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode(pred.get()));
+        params.pred_tree = PredicateTree::create(std::move(root));
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                     /*need_split=*/true, /*could_split_physically=*/true);
+        ASSERT_OK(reader->prepare());
+        ASSERT_OK(reader->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> tasks;
+        reader->get_split_tasks(&tasks);
+        EXPECT_TRUE(tasks.empty());
+        std::multiset<Row> rows;
+        collect(reader.get(), &rows);
+        EXPECT_TRUE(rows.empty());
+        EXPECT_EQ(3, reader->stats().lake_prepared_tablet_zone_map_pruned_segments);
+        EXPECT_EQ(66, reader->stats().segment_stats_filtered);
+        reader->close();
     }
 }
 

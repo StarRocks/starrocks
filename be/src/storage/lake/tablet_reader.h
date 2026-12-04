@@ -166,6 +166,9 @@ private:
                                             OlapReaderStatistics* prepare_stats);
     // Whether a physical split plan can skip |segment| of |rowset|: its segment zone maps rule out every row the scan
     // with |options| reads, so the segment iterator would read nothing. Counts the skipped segment and its rows.
+    // Counts in SegmentsMetadataFiltered and SegmentMetadataFilterRows the segments of |state| that were not opened
+    // because SegmentMetadataFilter excludes them by |prune_tree|, for a split plan none of whose splits reports them.
+    void count_metadata_filtered_segments(const PreparedTabletReadState& state, const PredicateTree* prune_tree);
     bool split_pruned_by_segment_zone_map(const Rowset& rowset, Segment* segment, const RowsetReadOptions& options,
                                           const LakeIOOptions& lake_io_opts, bool count);
     Status refine_initial_coarse_split_and_append_refined_tasks(const TabletReaderParams& params,
