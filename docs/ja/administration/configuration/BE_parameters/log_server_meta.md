@@ -3,6 +3,7 @@ sidebar_position: 10
 displayed_sidebar: docs
 description: "BE 設定パラメーター：ログ、サーバー設定、メタデータ管理に関連する設定項目。"
 sidebar_label: "ログ、サーバー、およびメタデータ"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import BEConfigMethod from '../../../_assets/commonMarkdown/BE_config_method.mdx'
@@ -58,7 +59,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: Milliseconds
 - 変更可能: はい
 - 説明: Lake Compaction の詳細な Profile スローログを出力するための実行時間しきい値です。通常の Compaction Attempt または並列 Compaction Subtask の完了後、その Attempt または Subtask の実行時間がこの値以上の場合にのみ、StarRocks はタスク識別子、ステータス、完全な JSON Profile を含む INFO ログを出力します。`0` に設定すると、完了したすべての Attempt または Subtask が記録されます。INFO ログの量を減らすには、この値を大きくします。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### log_buffer_level
 
@@ -84,7 +85,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: String
 - 単位: -
 - 変更可能: はい (v3.3.0、v3.2.7、v3.1.12 から)
-- 説明: システムログエントリが分類される重大度レベル。 有効な値: INFO、WARNING、ERROR、FATAL。起動時に設定ファイルの値がこれらのいずれでもない場合、その値がログに報告され INFO が使用されるため、無効な値によって BE のログ機能が失われることはありません。実行時に無効な値を設定した場合は拒否されてエラーが返り、現在有効なレベルは変更されません。この項目は v3.3.0、v3.2.7、v3.1.12 以降、動的設定に変更されました。
+- 説明: システムログエントリが分類される重大度レベル。 有効な値: INFO、WARNING、ERROR、FATAL。起動時に設定ファイルの値がこれらのいずれでもない場合、その値がログに報告され INFO が使用されるため、無効な値によって BE のログ機能が失われることはありません。実行時に無効な値を設定した場合は拒否されてエラーが返り、現在有効なレベルは変更されません。この項目は v3.3.0、v3.2.7、v3.1.12 以降、動的設定に変更されました。ただし、実行時の変更によって有効なログレベルが変わるのは、v3.1.12 から v3.1.13、v3.2.7 から v3.2.8、v3.3.0、および v4.0.16 と v4.1.6 以降のみです。その他のバージョンでは、この項目を実行時に変更できますが、有効なログレベルは変わりません。
 - 導入バージョン: -
 
 ### sys_log_roll_mode
@@ -185,7 +186,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Boolean
 - 単位: -
 - 変更可能: いいえ
-- 導入時期: v4.2.0
+- 導入時期: v4.1.3
 - 説明: true の場合、ほとんどの外部 BE HTTP エンドポイントで HTTP Basic 認証が必要になります。資格情報は Thrift `checkAuth` RPC で FE Leader に転送されて検証され、ユーザー名/パスワードは FE 側の認証システム（LDAP / security integration を含む）を正としています。次のエンドポイントは常に除外されます：
   - トークン認証の内部転送（FE/BE 間の tablet clone と load エラーファイル取得に使用）: `/api/_tablet/_download`、`/api/_download_load`。これらは各自の token チェックで保護されており、`enable_http_auth=true` を有効にしても `enable_token_check=false` の影響を補うことはできません。
   - ハンドラ内でロードラベル + テーブル権限から認証する Stream Load / transaction エンドポイント: `/api/{db}/{table}/_stream_load`、`/api/transaction/{txn_op}`、`/api/transaction/load`。
@@ -198,7 +199,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Boolean
 - 単位: -
 - 変更可能: いいえ
-- 導入時期: -
+- 導入時期: v4.2.0
 - 説明: BE プロセスをシャットダウンする BE `/api/_stop_be` HTTP エンドポイントを有効にするかどうか。`false` の場合、このエンドポイントへのリクエストは HTTP 403 で拒否され、BE プロセスは終了しません。このパラメータを反映するには BE の再起動が必要です。
 
 ### be_port
@@ -217,7 +218,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 秒
 - 変更可能: はい
 - 説明: BE がキャッシュされた bRPC stub を確認し、接続が失敗した stub をリセットする間隔。bRPC は失敗した接続が解放されるまで数秒ごとにヘルスチェックを行い、到達不能なアドレス（Kubernetes で再起動された BE Pod の古い IP アドレスなど）に対しては、チェックのたびに `Fail to wait EPOLLOUT` をログに出力します。stub をリセットすると失敗した接続が解放され、stub は次の RPC で新しい接続を確立します。`0` 以下の値を指定すると、このチェックは無効になります。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### brpc_max_body_size
 
@@ -359,9 +360,9 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - デフォルト: `percpu_arena:percpu,oversize_threshold:134217728,muzzy_decay_ms:5000,dirty_decay_ms:5000,metadata_thp:auto,background_thread:true,prof:true,prof_active:false`
 - タイプ: string
 - 単位: -
-- 変更可能: はい (一部のオプションのみ)
+- 変更可能: はい (一部のオプションのみ。v4.0.16 および v4.1.6 以降。v4.1.3 および v4.1.4 ではいいえ)
 - 説明: BE が通常モードで起動する際に `bin/start_backend.sh` が `JEMALLOC_CONF` 環境変数としてエクスポートする jemalloc のランタイムオプションです。環境変数 `JEMALLOC_CONF` が既に設定されている場合、および BE が `--jemalloc_debug` または `--check_mem_leak` で起動された場合 (これらのモードは独自のオプションを強制します) は、この項目は無視されます。jemalloc は BE が設定を解析する前に `JEMALLOC_CONF` を読み込むため、この項目を実行時に変更しても、jemalloc 自身が初期化後の変更を許可しているオプション、すなわち `dirty_decay_ms`、`muzzy_decay_ms`、`prof_active` のみが再適用されます。それ以外のオプションの追加、削除、変更はエラーになり設定値はロールバックされるため、それらのオプションを変更するには BE の再起動が必要です。`prof_active` は BE が `prof:true` で起動されている場合にのみ変更できます。`dirty_decay_ms` または `muzzy_decay_ms` に `0` を設定すると未使用のページがすべて同期的にパージされるため変更に時間がかかることがあり、`-1` を設定するとパージが無効になります。
-- 導入バージョン: v4.0.15, v4.1.3
+- 導入バージョン: v4.0.16, v4.1.3
 
 ### large_memory_alloc_report_threshold
 
@@ -387,7 +388,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: String
 - 単位: -
 - 変更可能: いいえ
-- 説明: BE プロセスのメモリ上限。パーセンテージ ("80%") または物理的な制限 ("100G") として設定できます。デフォルトのハードリミットはサーバーのメモリサイズの 90% で、ソフトリミットは 80% です。同じサーバーで他のメモリ集約型サービスと一緒に StarRocks をデプロイしたい場合、このパラメータを設定する必要があります。
+- 説明: BE プロセスのメモリ上限。パーセンテージ ("80%") または物理的な制限 ("100G") として設定できます。デフォルト値はサーバーのメモリサイズの 90% です。BE は `mem_limit` の 90% をプロセスメモリトラッカーのメモリ制限として使用するため、デフォルトではサーバーのメモリサイズの 81% になります。同じサーバーで他のメモリ集約型サービスと一緒に StarRocks をデプロイしたい場合、このパラメータを設定する必要があります。
 - 導入バージョン: -
 
 ### memory_urgent_level
@@ -396,7 +397,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: long
 - 単位: Percentage (0-100)
 - 変更可能: はい
-- 説明: プロセスのメモリ上限に対するパーセンテージで表現される緊急メモリ水位。プロセスのメモリ使用量が `(limit * memory_urgent_level / 100)` を超えると、BE は即時のメモリ回収をトリガーします。これによりデータキャッシュの縮小、update キャッシュの追い出しが行われ、persistent/lake の MemTable は「満杯」と見なされて早期にフラッシュ／コンパクションされます。コードではこの設定が `memory_high_level` より大きく、`memory_high_level` は `1` 以上かつ `100` 以下であることを検証します。値を低くするとより積極的で早期の回収（頻繁なキャッシュ追い出しとフラッシュ）を招きます。値を高くすると回収が遅れ、100 に近すぎると OOM のリスクが高まります。`memory_high_level` および Data Cache 関連の自動調整設定と合わせてチューニングしてください。
+- 説明: プロセスのメモリ上限に対するパーセンテージで表現される緊急メモリ水位。プロセスのメモリ使用量が `(limit * memory_urgent_level / 100)` を超えると、BE は即時のメモリ回収をトリガーします。これによりデータキャッシュと共有データのメタデータキャッシュの縮小、update キャッシュの追い出しが行われ、persistent/lake の MemTable は「満杯」と見なされて早期にフラッシュ／コンパクションされます。コードではこの設定が `memory_high_level` より大きく、`memory_high_level` は `1` 以上かつ `100` 以下であることを検証します。値を低くするとより積極的で早期の回収（頻繁なキャッシュ追い出しとフラッシュ）を招きます。値を高くすると回収が遅れ、100 に近すぎると OOM のリスクが高まります。`memory_high_level` および Data Cache 関連の自動調整設定と合わせてチューニングしてください。
 - 導入バージョン: v3.2.0
 
 ### net_use_ipv6_when_priority_networks_empty
@@ -414,7 +415,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: Int
 - 単位: Cores
 - 変更可能: No
-- 説明: StarRocks が CPU に依存する判断（スレッドプールのサイズ設定やランタイムスケジューリングなど）で使用する CPU コア数を制御します。値が 0 の場合は自動検出が有効になり、StarRocks は /proc/cpuinfo を読み取り、利用可能な全コアを使用します。正の整数 (> 0) に設定すると、その値が CpuInfo::init 内で検出されたコア数を上書きして有効なコア数になります。コンテナ内で実行している場合、cgroup の cpuset や CPU クォータ設定によって使用可能なコアがさらに制限されることがあり、CpuInfo はそれらの cgroup 制限も尊重します。この設定は起動時にのみ適用され、変更するにはサーバーの再起動が必要です。
+- 説明: StarRocks が CPU に依存する判断（スレッドプールのサイズ設定やランタイムスケジューリングなど）で使用する CPU コア数を制御します。値が 0 の場合は自動検出が有効になり、StarRocks は /proc/cpuinfo を読み取り、利用可能な全コアを使用します。正の整数 (> 0) に設定すると、その値が CpuInfo::init 内で検出されたコア数を上書きして有効なコア数になります。Docker コンテナ内で実行している場合 (つまり、ファイル `/.dockerenv` が存在する場合)、自動検出されたコア数は cgroup の cpuset や CPU クォータ設定によってさらに制限されます。そのようなコンテナ外では、cgroup 制限は読み取られません。この設定は起動時にのみ適用され、変更するにはサーバーの再起動が必要です。
 - 導入バージョン: v3.2.0
 
 ### plugin_path
@@ -451,7 +452,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: シリアライズされた chunk のサイズが圧縮コーデックの最大入力サイズを超えた場合の動作を制御します。`true`（デフォルト）に設定すると、StarRocks は警告ログを記録して圧縮をスキップし、非圧縮のままデータを送信します。`false` に設定すると、StarRocks は `InternalError` を返して RPC を中断します。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### enable_threadpool_catch_task_exception
 
@@ -460,7 +461,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 動的に変更可能: はい
 - 説明: ThreadPool のワーカースレッドが、タスクがスローした例外を飲み込んで次のタスクの実行を続けるかどうかを指定します。`false`（デフォルト）に設定すると、タスク本体を囲む catch 句が存在しないため、タスクからエスケープした例外はハンドラーを見つけられず、スローされた地点で BE プロセスを終了させます。`true` に設定すると、例外は ERROR レベルでログに記録され、プロセス全体のメトリクス [`threadpool_task_exception_total`](../../management/monitoring/metric_details/t-z.md#threadpool_task_exception_total) が加算され、ワーカースレッドは次のタスクに進むため、プロセスは存続します。ただし、ワーカースレッドが存続することはタスクが例外安全であることを意味しません。タスクが `DeferOp` またはデストラクターから完了を通知し、結果を記録する文がスキップされた場合、未設定の `Status` は OK として読み取られるため、待機側はそのタスクを成功と見なします。この場合、障害はエラーではなく誤った結果を生成します。クラッシュループを緩和する必要がある場合にのみ `true` に設定し、該当する障害がサイレントになることを想定してください。
-- 導入バージョン: v4.2.0
+- 導入バージョン: v4.1.6
 
 ### ssl_private_key_path
 

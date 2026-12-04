@@ -19,6 +19,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.planner.OlapScanNode;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.ScanNode;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
@@ -33,6 +34,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 import static com.starrocks.server.WarehouseManager.DEFAULT_WAREHOUSE_ID;
 import static org.hamcrest.CoreMatchers.containsString;
@@ -411,6 +413,66 @@ public class AggregateTest extends PlanTestBase {
                 "  |  STREAMING\n" +
                 "  |  group by: 1: L_ORDERKEY, 2: L_PARTKEY, 15: L_SHIPMODE");
         connectContext.getSessionVariable().setNewPlanerAggStage(0);
+    }
+
+    @Test
+    public void testCountDistinctWithMultiArgsOnOneColumn() throws Exception {
+        // count(distinct t1b, NULL) reads one column but has two arguments. multi_distinct_count reads only its
+        // first argument, so it must not be used for it, or the NULL argument is lost and the count is not 0
+        // (RB-1124). count(distinct t1c) may still use it.
+        String[] sqls = {
+                "select count(distinct t1b, NULL) from test_all_type",
+                "select t1d, count(distinct t1b, NULL) from test_all_type group by t1d",
+                "select count(distinct t1b, NULL), count(distinct t1b) from test_all_type",
+                "select count(distinct t1b, NULL), count(distinct t1c) from test_all_type",
+                "select t1d, count(distinct t1b, NULL), count(distinct t1c) from test_all_type group by t1d",
+        };
+        for (int stage : new int[] {0, 2}) {
+            connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+            try {
+                for (String sql : sqls) {
+                    String plan = getFragmentPlan(sql);
+                    Assertions.assertFalse(Pattern.compile("multi_distinct_count\\(\\d+: t1b").matcher(plan).find(),
+                            plan);
+                }
+            } finally {
+                connectContext.getSessionVariable().setNewPlanerAggStage(0);
+            }
+        }
+        // a single argument still uses multi_distinct_count in the two stage aggregate
+        connectContext.getSessionVariable().setNewPlanerAggStage(2);
+        try {
+            assertContains(getFragmentPlan("select count(distinct t1b) from test_all_type"), "multi_distinct_count");
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(0);
+        }
+    }
+
+    @Test
+    public void testCountDistinctWithMultiConstantArgs() throws Exception {
+        // count(distinct 1, NULL) has no distinct column, so the split rules planned it like a single-argument
+        // distinct and multi_distinct_count read only the 1: it returned 1 instead of 0. It is rewritten to the
+        // single argument if(1 IS NULL OR NULL IS NULL, NULL, 1).
+        String[] sqls = {
+                "select count(distinct 1, NULL) from test_all_type",
+                "select count(distinct 1, 2) from test_all_type",
+                "select t1d, count(distinct 1, NULL) from test_all_type group by t1d",
+                "select count(distinct 1, NULL), sum(t1c) from test_all_type",
+        };
+        for (int stage = 0; stage <= 4; stage++) {
+            connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+            try {
+                for (String sql : sqls) {
+                    String plan = getFragmentPlan(sql);
+                    Assertions.assertFalse(Pattern.compile("count\\((1, |NULL, )").matcher(plan).find(), plan);
+                    assertContains(plan, "IS NULL");
+                }
+            } finally {
+                connectContext.getSessionVariable().setNewPlanerAggStage(0);
+            }
+        }
+        // a single constant argument is left alone
+        assertContains(getFragmentPlan("select count(distinct 1) from test_all_type"), "count(1)");
     }
 
     @Test
@@ -1962,6 +2024,25 @@ public class AggregateTest extends PlanTestBase {
                 "  |  group by: \n" +
                 "  |  \n" +
                 "  0:OlapScanNode");
+        // count of a column-free expression that is not a literal can be NULL on every row, so it is not
+        // the row count (RB-1129)
+        sql = "select count(nullif(upper('a'), 'A')) from test_all_type_not_null";
+        plan = getFragmentPlan(sql);
+        assertNotContains(plan, "MetaScan");
+        assertContains(plan, "0:OlapScanNode");
+        // the same for an argument that is NULL on every row after constant folding (RB-1439) or after the
+        // projection of a derived table is merged into it (RB-1438)
+        for (String nullArgSql : new String[] {
+                "select count(false + interval 1 day) from test_all_type_not_null",
+                "select count(case when c is null then 1 end) from " +
+                        "(select trim(false) c from test_all_type_not_null) s"}) {
+            plan = getFragmentPlan(nullArgSql);
+            assertNotContains(plan, "MetaScan");
+            assertContains(plan, "0:OlapScanNode");
+        }
+        sql = "select count(1) from test_all_type_not_null";
+        plan = getFragmentPlan(sql);
+        assertContains(plan, "0:MetaScan");
         // with count distinct, shouldn't apply RewriteSimpleAggToMetaScanRule
         sql = "select count(distinct t1b) from test_all_type_not_null";
         plan = getFragmentPlan(sql);
@@ -3644,5 +3725,54 @@ public class AggregateTest extends PlanTestBase {
         String plan = getFragmentPlan("select v1, named_struct('a', sum(v2), 'b', max(v3)).a from t0 group by v1");
         assertContains(plan, "output: sum(2: v2), max(3: v3)");
         assertContains(plan, "named_struct('a', 4: sum, 'b', 5: max).a");
+    }
+
+    // count(v) on a VARIANT counts it as VARIANT. Counting cast(v as VARCHAR) instead turned a variant null into a SQL
+    // NULL and dropped it from the count, although `v IS NULL` is false.
+    @Test
+    public void testCountVariantDoesNotCastToVarchar() throws Exception {
+        int oldStage = connectContext.getSessionVariable().getNewPlannerAggStage();
+        try {
+            for (int stage : new int[] {0, 1, 2}) {
+                connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+                String plan = getVerboseExplain(
+                        "select t1b, count(cast(t1a as variant)) from test_all_type group by t1b");
+                assertContains(plan, "count[([11: cast, VARIANT, true]); args: VARIANT; result: BIGINT");
+                assertNotContains(plan, "as VARCHAR");
+            }
+            // There is no distinct aggregate over VARIANT: count distinct still casts its argument to VARCHAR, so
+            // the multi-phase split never hands a VARIANT column to a VARCHAR distinct state.
+            for (int stage : new int[] {0, 1, 2, 3, 4}) {
+                connectContext.getSessionVariable().setNewPlanerAggStage(stage);
+                String plan = getVerboseExplain(
+                        "select count(distinct cast(t1a as variant)) from test_all_type");
+                assertContains(plan, "VARIANT, true] as VARCHAR)");
+                assertNotContains(plan, "as VARIANT)); args: CHAR");
+                assertNotContains(plan, "VARIANT, true]); args: CHAR");
+            }
+        } finally {
+            connectContext.getSessionVariable().setNewPlanerAggStage(oldStage);
+        }
+    }
+
+    @Test
+    public void testNoRuntimeAdaptiveDopWithSpill() throws Exception {
+        String sql = "select t0.v1, t0.v2 from t1 cross join t0 group by t0.v1, t0.v2";
+        SessionVariable sv = connectContext.getSessionVariable();
+        boolean oldAdaptive = sv.isEnableRuntimeAdaptiveDop();
+        boolean oldSpill = sv.isEnableSpill();
+        try {
+            sv.setEnableRuntimeAdaptiveDop(true);
+            sv.setEnableSpill(false);
+            ExecPlan plan = getExecPlan(sql);
+            Assertions.assertTrue(plan.getFragments().stream().anyMatch(PlanFragment::isUseRuntimeAdaptiveDop));
+
+            sv.setEnableSpill(true);
+            plan = getExecPlan(sql);
+            Assertions.assertTrue(plan.getFragments().stream().noneMatch(PlanFragment::isUseRuntimeAdaptiveDop));
+        } finally {
+            sv.setEnableRuntimeAdaptiveDop(oldAdaptive);
+            sv.setEnableSpill(oldSpill);
+        }
     }
 }

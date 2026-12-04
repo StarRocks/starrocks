@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 sidebar_label: "Logging, Server, and Metadata"
 description: "BE configuration parameters for logging, server settings, and metadata management."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 import BEConfigMethod from '../../../_assets/commonMarkdown/BE_config_method.mdx'
@@ -57,7 +58,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Threshold for emitting detailed lake compaction profile logs. After a regular compaction attempt or parallel compaction subtask finishes, StarRocks writes an INFO log containing the task identifiers, status, and full JSON profile only when the elapsed time of that attempt or subtask is greater than or equal to this value. Set this parameter to `0` to log every completed attempt or subtask. Increase it to reduce INFO log volume.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### lake_replication_slow_log_ms
 
@@ -110,7 +111,7 @@ This topic introduces the following types of BE configurations:
 - Type: String
 - Unit: -
 - Is mutable: Yes (from v3.3.0, v3.2.7, and v3.1.12)
-- Description: The severity levels into which system log entries are classified. Valid values: INFO, WARNING, ERROR, and FATAL. At startup, if the value in the configuration file is none of these, it is reported in the log and INFO is used, so an invalid value cannot leave the BE without working logging. At runtime, an invalid value is instead rejected with an error and the level in effect is left unchanged. This item was changed to a dynamic configuration from v3.3.0, v3.2.7, and v3.1.12 onwards.
+- Description: The severity levels into which system log entries are classified. Valid values: INFO, WARNING, ERROR, and FATAL. At startup, if the value in the configuration file is none of these, it is reported in the log and INFO is used, so an invalid value cannot leave the BE without working logging. At runtime, an invalid value is instead rejected with an error and the level in effect is left unchanged. This item was changed to a dynamic configuration from v3.3.0, v3.2.7, and v3.1.12 onwards. However, a runtime modification changes the log level in effect only in v3.1.12 to v3.1.13, v3.2.7 to v3.2.8, v3.3.0, and from v4.0.16 and v4.1.6 onwards. In other versions, the item can be modified at runtime, but the log level in effect does not change.
 - Introduced in: -
 
 ### sys_log_roll_mode
@@ -211,7 +212,7 @@ This topic introduces the following types of BE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: No
-- Introduced in: v4.2.0
+- Introduced in: v4.1.3
 - Description: When true, most external BE HTTP endpoints require HTTP Basic Auth. Credentials are verified by RPC to the FE leader using the `checkAuth` Thrift method, so the user/password store on the FE side (including LDAP / security-integration) is the source of truth. The following are exempt:
   - Token-gated internal transport (used by FE/BE for tablet clone and load-error file fetch): `/api/_tablet/_download`, `/api/_download_load`. These remain protected by their own token check; setting `enable_http_auth=true` does **not** compensate for `enable_token_check=false`.
   - Stream Load and transaction endpoints that authenticate inside the handler using the load label + table grants: `/api/{db}/{table}/_stream_load`, `/api/transaction/{txn_op}`, `/api/transaction/load`.
@@ -224,7 +225,7 @@ This topic introduces the following types of BE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: No
-- Introduced in: -
+- Introduced in: v4.2.0
 - Description: Whether to enable the BE `/api/_stop_be` HTTP endpoint, which shuts the BE process down. When `false`, requests to the endpoint are rejected with HTTP 403 and the BE process is not exited. This parameter requires a BE restart to take effect.
 
 ### be_port
@@ -265,7 +266,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Seconds
 - Is mutable: Yes
 - Description: The interval at which the BE checks its cached bRPC stubs and resets the stubs whose connection has failed. bRPC health-checks a failed connection every few seconds until the connection is released, and logs `Fail to wait EPOLLOUT` on every check against an unreachable address, such as the old IP address of a restarted BE pod in Kubernetes. Resetting a stub releases the failed connection, and the stub opens a new connection for its next RPC. A value less than or equal to `0` disables the check.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### brpc_max_body_size
 
@@ -434,9 +435,9 @@ This topic introduces the following types of BE configurations:
 - Default: `percpu_arena:percpu,oversize_threshold:134217728,muzzy_decay_ms:5000,dirty_decay_ms:5000,metadata_thp:auto,background_thread:true,prof:true,prof_active:false`
 - Type: string
 - Unit: -
-- Is mutable: Yes (only some options)
+- Is mutable: Yes (only some options; from v4.0.16 and v4.1.6 onwards. Not mutable in v4.1.3 and v4.1.4)
 - Description: The jemalloc runtime options that `bin/start_backend.sh` exports as the `JEMALLOC_CONF` environment variable when the BE is started in the normal mode. This item is ignored if `JEMALLOC_CONF` is already set in the environment, and if the BE is started with `--jemalloc_debug` or `--check_mem_leak`, because those modes force their own option string. jemalloc reads `JEMALLOC_CONF` before the BE parses its configuration, so modifying this item at runtime only re-applies the options that jemalloc itself allows to be changed after initialization: `dirty_decay_ms`, `muzzy_decay_ms`, and `prof_active`. Adding, removing, or changing any other option is rejected with an error and the configuration value is rolled back, which means those options require restarting the BE. `prof_active` can only be changed if the BE was started with `prof:true`. Setting `dirty_decay_ms` or `muzzy_decay_ms` to `0` purges all unused pages synchronously and can therefore make the modification take a while, and setting it to `-1` disables purging.
-- Introduced in: v4.0.15, v4.1.3
+- Introduced in: v4.0.16, v4.1.3
 
 ### large_memory_alloc_report_threshold
 
@@ -471,7 +472,7 @@ This topic introduces the following types of BE configurations:
 - Type: String
 - Unit: -
 - Is mutable: No
-- Description: BE process memory upper limit. You can set it as a percentage ("80%") or a physical limit ("100G"). The default hard limit is 90% of the server's memory size, and the soft limit is 80%. You need to configure this parameter if you want to deploy StarRocks with other memory-intensive services on a same server.
+- Description: BE process memory upper limit. You can set it as a percentage ("80%") or a physical limit ("100G"). The default value is 90% of the server's memory size. The BE uses 90% of `mem_limit` as the memory limit of the process memory tracker, which is 81% of the server's memory size by default. You need to configure this parameter if you want to deploy StarRocks with other memory-intensive services on a same server.
 - Introduced in: -
 
 ### memory_max_alignment
@@ -489,7 +490,7 @@ This topic introduces the following types of BE configurations:
 - Type: long
 - Unit: Percentage (0-100)
 - Is mutable: Yes
-- Description: The emergency memory water‑level expressed as a percentage of the process memory limit. When process memory consumption exceeds `(limit * memory_urgent_level / 100)`, BE triggers immediate memory reclamation, which forces data cache shrinkage, evicts update caches, and causes persistent/lake MemTables to be treated as "full" so they will be flushed/compacted soon. The code validates that this setting must be greater than `memory_high_level`, and `memory_high_level` must be greater or equal to `1`, and less thant or equal to `100`). A lower value causes more aggressive, earlier reclamation, that is, more frequent cache evictions and flushes. A higher value delays reclamation and risks OOM if too close to 100. Tune this item together with `memory_high_level` and Data Cache-related auto‑adjust settings.
+- Description: The emergency memory water‑level expressed as a percentage of the process memory limit. When process memory consumption exceeds `(limit * memory_urgent_level / 100)`, BE triggers immediate memory reclamation, which forces data cache and shared-data metadata cache shrinkage, evicts update caches, and causes persistent/lake MemTables to be treated as "full" so they will be flushed/compacted soon. The code validates that this setting must be greater than `memory_high_level`, and `memory_high_level` must be greater or equal to `1`, and less thant or equal to `100`). A lower value causes more aggressive, earlier reclamation, that is, more frequent cache evictions and flushes. A higher value delays reclamation and risks OOM if too close to 100. Tune this item together with `memory_high_level` and Data Cache-related auto‑adjust settings.
 - Introduced in: v3.2.0
 
 ### net_use_ipv6_when_priority_networks_empty
@@ -507,7 +508,7 @@ This topic introduces the following types of BE configurations:
 - Type: Int
 - Unit: Cores
 - Is mutable: No
-- Description: Controls the number of CPU cores the system will use for CPU-aware decisions (for example, thread-pool sizing and runtime scheduling). A value of 0 enables auto-detection: the system reads `/proc/cpuinfo` and uses all available cores. If set to a positive integer, that value overrides the detected core count and becomes the effective core count. When running inside containers, cgroup cpuset or cpu quota settings can further restrict usable cores; `CpuInfo` also respects those cgroup limits.
+- Description: Controls the number of CPU cores the system will use for CPU-aware decisions (for example, thread-pool sizing and runtime scheduling). A value of 0 enables auto-detection: the system reads `/proc/cpuinfo` and uses all available cores. If set to a positive integer, that value overrides the detected core count and becomes the effective core count. When running inside a Docker container (that is, when the file `/.dockerenv` exists), the auto-detected core count is further restricted by the cgroup cpuset or cpu quota settings. Outside of such containers, cgroup limits are not read.
 - Introduced in: v3.2.0
 
 ### plugin_path
@@ -553,7 +554,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Controls the behavior when the serialized chunk size exceeds the compression codec's maximum allowed input size. When set to `true` (default), StarRocks logs a warning and skips compression, sending the data uncompressed instead. When set to `false`, StarRocks returns an `InternalError` and aborts the RPC.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### enable_threadpool_catch_task_exception
 
@@ -562,7 +563,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether a ThreadPool worker swallows an exception thrown by a task and continues with the next task. When set to `false` (default), there is no catch clause enclosing the task body, so an exception that escapes the task finds no handler and terminates the BE process at the throw point. When set to `true`, the exception is logged at the ERROR level, the process-wide metric [`threadpool_task_exception_total`](../../management/monitoring/metric_details/t-z.md#threadpool_task_exception_total) is incremented, and the worker proceeds to the next task, which keeps the process alive. Note that keeping the worker alive does not make the task exception-safe: if a task signals its completion from a `DeferOp` or from its destructor while the statements that record its result are skipped, the waiter reads the task as successful, because an unset `Status` reads as OK. The failure then produces wrong results instead of an error. Set this item to `true` only to mitigate a crash loop, and expect the affected failures to become silent.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.6
 
 ### ssl_private_key_path
 

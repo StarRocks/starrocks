@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 #include <velocypack/vpack.h>
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -122,6 +123,26 @@ TEST_F(JsonFunctionsTest, get_json_string_casting) {
     ASSERT_TRUE(JsonFunctions::native_json_path_close(
                         ctx.get(), FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
+}
+
+TEST_F(JsonFunctionsTest, get_json_string_large_negative_double) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    auto json = BinaryColumn::create();
+    json->append(R"({"value": -1.1126569627700335e23})");
+    auto path = BinaryColumn::create();
+    path->append("$.value");
+    Columns columns{json, path};
+
+    ctx->set_constant_columns(columns);
+    ASSERT_TRUE(JsonFunctions::native_json_path_prepare(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
+                        .ok());
+
+    auto result = JsonFunctions::get_json_string(ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    auto output = ColumnHelper::cast_to<TYPE_VARCHAR>(result.value());
+    EXPECT_EQ("-111265696277003350000000", output->get_slice(0).to_string());
+    ASSERT_TRUE(
+            JsonFunctions::native_json_path_close(ctx.get(), FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 }
 
 TEST_F(JsonFunctionsTest, get_json_string_scalar) {
@@ -902,6 +923,86 @@ INSTANTIATE_TEST_SUITE_P(FlatJsonExistsTest, FlatJsonExistsTestFixture,
                         ));
 // clang-format on
 
+// json_query over a flat column must return the JSON value the path holds, whatever its sub-column type, with
+// both the lazy (hyper) and the cast extraction: a VARCHAR sub-column holds JSON strings, so a JSON-looking
+// string stays a string instead of being parsed; BIGINT, LARGEINT (above INT64_MAX) and DOUBLE keep their exact
+// numbers; a row without the path reads NULL.
+TEST_F(JsonFunctionsTest, flat_json_query_string_subcolumn_stays_string) {
+    const std::string text = R"({"a":true,"b":"p01"})";
+    const uint64_t big = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 5;
+    auto json_col = JsonColumn::create();
+    {
+        vpack::Builder doc;
+        doc.openObject();
+        doc.add("k1", vpack::Value(text));
+        doc.add("k2", vpack::Value(1));
+        doc.add("k3", vpack::Value(big));
+        doc.add("k4", vpack::Value(0.25));
+        doc.close();
+        JsonValue json(doc.slice());
+        json_col->append(&json);
+    }
+    {
+        vpack::Builder doc;
+        doc.openObject();
+        doc.add("k2", vpack::Value(-2));
+        doc.add("k3", vpack::Value(big));
+        doc.add("k4", vpack::Value(0.5));
+        doc.close();
+        JsonValue json(doc.slice());
+        json_col->append(&json);
+    }
+
+    std::vector<std::string> flat_paths{"k1", "k2", "k3", "k4"};
+    std::vector<LogicalType> flat_types{TYPE_VARCHAR, TYPE_BIGINT, TYPE_LARGEINT, TYPE_DOUBLE};
+
+    for (bool lazy : {true, false}) {
+        SCOPED_TRACE(lazy ? "lazy_dynamic_flat_json" : "cast_extraction");
+        config::enable_lazy_dynamic_flat_json = lazy;
+        DeferOp reset([] { config::enable_lazy_dynamic_flat_json = true; });
+
+        JsonFlattener jf(flat_paths, flat_types, false);
+        jf.flatten(json_col.get());
+        auto flat_json = JsonColumn::create();
+        flat_json->set_flat_columns(flat_paths, flat_types, jf.mutable_result());
+
+        auto query = [&](const std::string& path) -> ColumnPtr {
+            std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+            auto path_column = BinaryColumn::create();
+            path_column->append(path);
+            Columns columns{flat_json, ConstColumn::create(std::move(path_column), 2)};
+            ctx->set_constant_columns(columns);
+            CHECK_OK(JsonFunctions::native_json_path_prepare(ctx.get(),
+                                                             FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+            auto result = JsonFunctions::json_query(ctx.get(), columns);
+            CHECK_OK(JsonFunctions::native_json_path_close(ctx.get(),
+                                                           FunctionContext::FunctionStateScope::FRAGMENT_LOCAL));
+            CHECK_OK(result.status());
+            return std::move(result).value();
+        };
+        auto slice_at = [](const ColumnPtr& column, size_t row) { return column->get(row).get_json()->to_vslice(); };
+
+        auto k1 = query("$.k1");
+        ASSERT_FALSE(k1->is_null(0));
+        ASSERT_TRUE(slice_at(k1, 0).isString()) << k1->get(0).get_json()->to_string_uncheck();
+        ASSERT_EQ(text, slice_at(k1, 0).copyString());
+        ASSERT_TRUE(k1->is_null(1));
+
+        auto k2 = query("$.k2");
+        ASSERT_EQ(1, slice_at(k2, 0).getInt());
+        ASSERT_EQ(-2, slice_at(k2, 1).getInt());
+
+        auto k3 = query("$.k3");
+        ASSERT_TRUE(slice_at(k3, 0).isUInt()) << k3->get(0).get_json()->to_string_uncheck();
+        ASSERT_EQ(big, slice_at(k3, 0).getUInt());
+
+        auto k4 = query("$.k4");
+        ASSERT_TRUE(slice_at(k4, 0).isDouble());
+        ASSERT_EQ(0.25, slice_at(k4, 0).getDouble());
+        ASSERT_EQ(0.5, slice_at(k4, 1).getDouble());
+    }
+}
+
 TEST_F(JsonFunctionsTest, flat_json_invalid_path_test) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     auto json_col = JsonColumn::create();
@@ -1467,6 +1568,92 @@ INSTANTIATE_TEST_SUITE_P(FlatJsonLengthTest, FlatJsonLengthTestFixture,
                         ));
 // clang-format on
 
+class FlatJsonLengthMissingPrefixTest : public ::testing::TestWithParam<std::tuple<bool, bool>> {};
+
+TEST_P(FlatJsonLengthMissingPrefixTest, PreserveInputNullsAcrossChunks) {
+    const auto [lazy, nullable] = GetParam();
+    const bool saved_lazy = config::enable_lazy_dynamic_flat_json;
+    config::enable_lazy_dynamic_flat_json = lazy;
+    DeferOp restore_config([&] { config::enable_lazy_dynamic_flat_json = saved_lazy; });
+
+    const std::vector<std::string> documents = {R"({"k":1})",    R"({"a":[{"x":1,"y":2},7]})",
+                                                R"({"a":[]})",   R"({"a":[null]})",
+                                                R"({"a":null})", R"({"a":3})",
+                                                R"({"a":[[]]})", R"({})"};
+    const std::vector<std::string> paths = {"$.a[0]", "$.a[1]", "$.a[0].missing", "$.missing"};
+    const std::vector<std::vector<int>> expected = {
+            {0, 2, 0, 1, 0, 0, 0, 0}, {0, 1, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
+
+    for (size_t path_index = 0; path_index < paths.size(); ++path_index) {
+        SCOPED_TRACE(paths[path_index]);
+        std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+        auto path_data = BinaryColumn::create();
+        path_data->append(paths[path_index]);
+        auto path_column = ConstColumn::create(path_data, documents.size() + nullable);
+        ctx->set_constant_columns({nullptr, path_column});
+        ASSERT_OK(JsonFunctions::native_json_path_prepare(ctx.get(), FunctionContext::FRAGMENT_LOCAL));
+        DeferOp close_context(
+                [&] { EXPECT_OK(JsonFunctions::native_json_path_close(ctx.get(), FunctionContext::FRAGMENT_LOCAL)); });
+
+        // Reuse the function state with a second chunk whose NULL/missing rows have moved.
+        for (size_t chunk = 0; chunk < 2; ++chunk) {
+            auto data = JsonColumn::create();
+            auto plain_nulls = NullColumn::create();
+            auto flat_nulls = NullColumn::create();
+            const size_t rows = documents.size() + nullable;
+            for (size_t row = 0; row < rows; ++row) {
+                const size_t index = (row + chunk) % rows;
+                if (index == documents.size()) {
+                    // Nullable columns may carry an arbitrary non-NULL payload under the null bit.
+                    ASSIGN_OR_ABORT(auto placeholder, JsonValue::parse(R"({"a":[{"hidden":1}]})"));
+                    data->append(&placeholder);
+                    plain_nulls->append(1);
+                    flat_nulls->append(1);
+                } else {
+                    ASSIGN_OR_ABORT(auto json, JsonValue::parse(documents[index]));
+                    data->append(&json);
+                    plain_nulls->append(0);
+                    flat_nulls->append(0);
+                }
+            }
+            JsonFlattener flattener({"a", "missing"}, {TYPE_JSON, TYPE_JSON}, false);
+            flattener.flatten(data.get());
+            auto flat_data = JsonColumn::create();
+            flat_data->set_flat_columns({"a", "missing"}, {TYPE_JSON, TYPE_JSON}, flattener.mutable_result());
+
+            ColumnPtr input;
+            ColumnPtr flat_input;
+            if (nullable) {
+                input = NullableColumn::create(std::move(data), std::move(plain_nulls));
+                flat_input = NullableColumn::create(std::move(flat_data), std::move(flat_nulls));
+            } else {
+                input = std::move(data);
+                flat_input = std::move(flat_data);
+            }
+
+            ASSIGN_OR_ABORT(auto plain_result, JsonFunctions::json_length(ctx.get(), {input, path_column}));
+            ASSIGN_OR_ABORT(auto result, JsonFunctions::json_length(ctx.get(), {flat_input, path_column}));
+            ASSERT_EQ(input->size(), result->size());
+            for (size_t row = 0; row < rows; ++row) {
+                SCOPED_TRACE(row);
+                const size_t index = (row + chunk) % rows;
+                if (index == documents.size()) {
+                    EXPECT_TRUE(plain_result->is_null(row));
+                    EXPECT_TRUE(result->is_null(row));
+                } else {
+                    ASSERT_FALSE(plain_result->is_null(row));
+                    EXPECT_EQ(expected[path_index][index], plain_result->get(row).get_int32());
+                    ASSERT_FALSE(result->is_null(row));
+                    EXPECT_EQ(expected[path_index][index], result->get(row).get_int32());
+                }
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(FlatJsonLength, FlatJsonLengthMissingPrefixTest,
+                         ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+
 class JsonKeysTestFixture : public ::testing::TestWithParam<std::tuple<std::string, std::string, std::string>> {};
 
 TEST_P(JsonKeysTestFixture, json_keys) {
@@ -1808,9 +1995,8 @@ struct JsonRemoveTestParam {
 
 class JsonRemoveTestFixture : public ::testing::TestWithParam<JsonRemoveTestParam> {};
 
-TEST_P(JsonRemoveTestFixture, json_remove) {
+static void test_json_remove(const JsonRemoveTestParam& param, bool constant_paths) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
-    auto param = GetParam();
 
     // Create JSON column
     auto json_column = ColumnHelper::cast_to_nullable_column(JsonColumn::create());
@@ -1831,7 +2017,11 @@ TEST_P(JsonRemoveTestFixture, json_remove) {
         } else {
             path_column->append_datum(Datum(Slice(path)));
         }
-        columns.emplace_back(path_column);
+        if (constant_paths && path != "null") {
+            columns.emplace_back(ConstColumn::create(path_column, 1));
+        } else {
+            columns.emplace_back(path_column);
+        }
     }
 
     // Prepare JSON path context
@@ -1870,6 +2060,13 @@ TEST_P(JsonRemoveTestFixture, json_remove) {
     ASSERT_TRUE(JsonFunctions::native_json_path_close(
                         ctx.get(), FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
+}
+
+TEST_P(JsonRemoveTestFixture, json_remove) {
+    for (bool constant_paths : {false, true}) {
+        SCOPED_TRACE(constant_paths ? "constant paths" : "column paths");
+        test_json_remove(GetParam(), constant_paths);
+    }
 }
 
 // clang-format off
@@ -1977,7 +2174,67 @@ INSTANTIATE_TEST_SUITE_P(
                         R"({"outer": {"a.b": {"x": 10, "y": 20}}, "other": 5})",
                         {"$.outer.\"a.b\".y"},
                         R"({"outer": {"a.b": {"x": 10}}, "other": 5})", // Expected result
-                        "Remove nested key where intermediate path contains a dot character"}
+                        "Remove nested key where intermediate path contains a dot character"},
+                JsonRemoveTestParam{
+                        R"({"a.b": 1, "keep": 2})",
+                        {"$.a.b"},
+                        R"({"a.b": 1, "keep": 2})",
+                        "A missing nested path must not remove a literal dotted key"},
+                JsonRemoveTestParam{
+                        R"({"a.b": {"x": 1}, "a": {"b": {"y": 2}}, "keep": 9})",
+                        {"$.a.b"},
+                        R"({"a.b": {"x": 1}, "a": {}, "keep": 9})",
+                        "Remove only the nested path when a literal dotted key also exists"},
+                JsonRemoveTestParam{
+                        R"({"a.b": {"x": 1}, "a": {"b": {"y": 2}}, "keep": 9})",
+                        {R"($."a.b")"},
+                        R"({"a": {"b": {"y": 2}}, "keep": 9})",
+                        "Remove only the literal dotted key when a nested path also exists"},
+                JsonRemoveTestParam{
+                        R"({"a.b": {"x": 1, "keep": 2}, "a": {"b": {"x": 3}}})",
+                        {R"($."a.b".x)"},
+                        R"({"a.b": {"keep": 2}, "a": {"b": {"x": 3}}})",
+                        "Recursion prefixes must distinguish literal dotted keys from nested paths"},
+                JsonRemoveTestParam{
+                        R"({"a.b": [1, 2], "a": {"b": [3, 4]}})",
+                        {R"($."a.b"[0])"},
+                        R"({"a.b": [2], "a": {"b": [3, 4]}})",
+                        "An array below a literal dotted key has its own path identity"},
+                JsonRemoveTestParam{
+                        R"({"a[0]": 1, "a": [2, 3]})",
+                        {"$.a[0]"},
+                        R"({"a[0]": 1, "a": [3]})",
+                        "An array selector must not remove a literal bracketed key"},
+                JsonRemoveTestParam{
+                        R"({"a[0]": {"x": 1}, "a": [{"x": 2, "keep": 3}]})",
+                        {"$.a[0].x"},
+                        R"({"a[0]": {"x": 1}, "a": [{"keep": 3}]})",
+                        "Array recursion prefixes must not descend into a bracketed key"},
+                JsonRemoveTestParam{
+                        R"([{"a.b": 1, "a": {"b": 2}}, {"a.b": 3}])",
+                        {"$[0].a.b", "$[1].a.b"},
+                        R"([{"a.b": 1, "a": {}}, {"a.b": 3}])",
+                        "Nested paths below array elements must preserve dotted keys"},
+                JsonRemoveTestParam{
+                        R"({"a.b": 1, "a": {"b": 2}, "arr": [0, 1, 2, 3]})",
+                        {R"($."a.b")", "$.a.b", "$.arr[0]", "$.arr[1]", "$.a.b"},
+                        R"({"a": {}, "arr": [2, 3]})",
+                        "Multiple and duplicate paths keep original simultaneous array indices"},
+                JsonRemoveTestParam{
+                        R"({"a/1:b": 1, "a": {"b": 2}, "3:x.y": 3, "中文.键": 4})",
+                        {"$.a.b", R"($."3:x.y")", R"($."中文.键")"},
+                        R"({"a/1:b": 1, "a": {}})",
+                        "Lookup encoding must handle delimiters and multi-byte keys"},
+                JsonRemoveTestParam{
+                        R"({"a": 1, "": 2, "$": 3})",
+                        {"$", "$.", R"($."")", R"($."$")", "$.missing"},
+                        R"({"a": 1, "": 2, "$": 3})",
+                        "Do not change existing root and empty-key path handling"},
+                JsonRemoveTestParam{
+                        R"({"a": [1, 2], "a[*]": 3, "a[0:1]": 4})",
+                        {"$.a[*]", "$.a[0:1]"},
+                        R"({"a": [1, 2], "a[*]": 3, "a[0:1]": 4})",
+                        "Unsupported selectors must not accidentally remove bracketed keys"}
         ));
 // clang-format on
 
@@ -2209,6 +2466,67 @@ INSTANTIATE_TEST_SUITE_P(
                                  {{"$[0]", "1"}},
                                  R"({"a": 1})",
                                  "Root array selector on object (should ignore)"}));
+
+TEST_F(JsonFunctionsTest, json_set_array_path_keys) {
+    struct TestCase {
+        std::string input;
+        std::vector<std::string> paths;
+        std::string expected;
+    };
+    const std::vector<TestCase> cases = {
+            {"[1,2,3]", {"$.arr[0]"}, "[1,2,3]"},
+            {"[1,2,3]", {"$.other[0]"}, "[1,2,3]"},
+            {"[1,2,3]", {"$.arr[9]"}, "[1,2,3]"},
+            {"[]", {"$.arr[0]"}, "[]"},
+            {R"({"outer":[1,2,3],"keep":9})", {"$.outer.arr[0]"}, R"({"outer":[1,2,3],"keep":9})"},
+            {"[[1,2],[3,4]]", {"$[0].arr[0]"}, "[[1,2],[3,4]]"},
+            {R"({"outer":[[1,2],[3,4]]})", {"$.outer[0].arr[0]"}, R"({"outer":[[1,2],[3,4]]})"},
+            {"[1,2,3]", {"$[0]"}, "[777,2,3]"},
+            {"[1,2,3]", {"$[9]"}, "[1,2,3,777]"},
+            {"[]", {"$[0]"}, "[777]"},
+            {R"({"arr":[1,2,3]})", {"$.arr[0]"}, R"({"arr":[777,2,3]})"},
+            {"[[1,2],[3,4]]", {"$[0][1]"}, "[[1,777],[3,4]]"},
+            {R"({"arr":[[1,2],[3,4]]})", {"$.arr[0][1]"}, R"({"arr":[[1,777],[3,4]]})"},
+            {"[1,2,3]", {"$.arr[0]", "$[1]"}, "[1,777,3]"},
+            {"[1,2,3]", {"$[1]", "$.arr[0]"}, "[1,777,3]"},
+    };
+    for (const auto& test : cases) {
+        for (bool constant : {false, true}) {
+            SCOPED_TRACE(test.input + " " + test.paths.front() + (constant ? " constant" : " column"));
+            std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+            auto input = JsonValue::parse(test.input);
+            ASSERT_TRUE(input.ok());
+            auto input_column = JsonColumn::create();
+            input_column->append(&input.value());
+            Columns columns{input_column};
+            for (const auto& path : test.paths) {
+                auto path_value = JsonValue::from_string(path);
+                auto path_column = JsonColumn::create();
+                path_column->append(&path_value);
+                columns.emplace_back(path_column);
+                auto new_value = JsonValue::from_int(777);
+                auto value_column = JsonColumn::create();
+                value_column->append(&new_value);
+                columns.emplace_back(value_column);
+            }
+            if (constant) {
+                for (auto& column : columns) {
+                    column = ConstColumn::create(column, 3);
+                }
+            }
+            auto result = JsonFunctions::json_set(ctx.get(), columns);
+            ASSERT_TRUE(result.ok()) << result.status();
+            ASSERT_EQ(constant ? 3 : 1, result.value()->size());
+            auto expected = JsonValue::parse(test.expected);
+            ASSERT_TRUE(expected.ok());
+            for (size_t row = 0; row < result.value()->size(); ++row) {
+                auto actual = result.value()->get(row);
+                ASSERT_FALSE(actual.is_null());
+                EXPECT_EQ(0, JsonValue::compare(expected->to_vslice(), actual.get_json()->to_vslice()));
+            }
+        }
+    }
+}
 
 struct JsonPrettyTestParam {
     std::string input_json;

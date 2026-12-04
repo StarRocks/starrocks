@@ -74,6 +74,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.function.LongPredicate;
 import java.util.stream.Collectors;
 
 public class RangePartitionInfo extends PartitionInfo {
@@ -94,8 +95,8 @@ public class RangePartitionInfo extends PartitionInfo {
     // Orders ranges by lower endpoint, putting an empty range before a non-empty one that starts at the same key.
     // That tie only happens for an automatic partition table's shadow range [k, k): it does not overlap [k, x), so
     // both may exist, and VALUES LESS THAN derives its lower bound from the shadow's upper endpoint. Two non-empty
-    // ranges cannot share a lower endpoint (they would intersect), and a map holds at most one shadow, so this
-    // orders every pair of distinct ranges strictly.
+    // formal ranges cannot share a lower endpoint (they would intersect), and a map holds at most one shadow, so this
+    // orders every pair of distinct formal ranges strictly. Temporary ranges may repeat, see tempRangeIndex.
     private static final Comparator<Range<PartitionKey>> BY_LOWER_THEN_EMPTY =
             Comparator.comparing((Range<PartitionKey> range) -> range.lowerEndpoint())
                     .thenComparing(Range::isEmpty, Comparator.reverseOrder());
@@ -103,8 +104,13 @@ public class RangePartitionInfo extends PartitionInfo {
     // Sorted views of idToRange / idToTempRange. Not serialized: rebuilt after load and restore.
     private transient ConcurrentSkipListMap<Range<PartitionKey>, Map.Entry<Long, Range<PartitionKey>>> rangeIndex =
             new ConcurrentSkipListMap<>(BY_LOWER_THEN_EMPTY);
-    private transient ConcurrentSkipListMap<Range<PartitionKey>, Map.Entry<Long, Range<PartitionKey>>> tempRangeIndex =
-            new ConcurrentSkipListMap<>(BY_LOWER_THEN_EMPTY);
+    // Unlike formal partitions, several temporary partitions may hold one range: concurrent INSERT OVERWRITE of a
+    // partition each load their own and swap it in when they commit, the last commit winning (see
+    // InsertOverwriteJobRunner). So a key maps to all the temporary partitions starting there, ordered by id. Their
+    // ranges are equal unless a job added one without a range check (static overwrite copies its source partition's
+    // range); the key is then the widest of them, the one a range check must not cross.
+    private transient ConcurrentSkipListMap<Range<PartitionKey>, List<Map.Entry<Long, Range<PartitionKey>>>>
+            tempRangeIndex = new ConcurrentSkipListMap<>(BY_LOWER_THEN_EMPTY);
 
     // partitionId -> serialized Range<PartitionKey>
     // because Range<PartitionKey> and PartitionKey can not be serialized by gson
@@ -171,23 +177,73 @@ public class RangePartitionInfo extends PartitionInfo {
 
     public Range<PartitionKey> checkAndCreateRange(Map<ColumnId, Column> schema, SingleRangePartitionDesc desc, boolean isTemp)
             throws DdlException {
-        Range<PartitionKey> newRange = null;
-        PartitionKeyDesc partitionKeyDesc = desc.getPartitionKeyDesc();
-        // check range
-        try {
-            newRange = createAndCheckNewRange(schema, partitionKeyDesc, rangeIndex(isTemp));
-        } catch (AnalysisException e) {
-            throw new DdlException("Invalid range value format: " + e.getMessage());
-        }
-
+        Range<PartitionKey> newRange = isTemp
+                ? checkAndCreateTempRange(schema, desc, tempRangeIndex)
+                : checkAndCreateRange(schema, desc, rangeIndex);
         Preconditions.checkNotNull(newRange);
         return newRange;
     }
 
-    // create a new range and check it.
+    /**
+     * Checks the range of a new temporary partition against ranges, keyed like tempRangeIndex, and returns it.
+     *
+     * <p>A dynamic overwrite's temporary partition may hold exactly the range of an existing temporary partition:
+     * concurrent INSERT OVERWRITE of one partition each load their own, and the last commit wins. That is a desc the
+     * FE generates for the overwrite (a system desc) named txn&lt;txn_id&gt;_&lt;name&gt;. A temporary partition added
+     * by hand never shares a range, whatever its name: a non-strict REPLACE PARTITION checks the incoming ranges only
+     * against the remaining formal partitions. Any other overlap still fails, since a temporary partition with other
+     * bounds belongs to a job that changes the partition boundaries, such as a partition merge, which an overwrite
+     * swapping its partitions in by name must not race. Which overwrite holds a range is not checked here: the analyzer
+     * hands an overwrite the temporary partition it already holds for a range (AlterTableClauseAnalyzer), and the
+     * commit refuses to swap in two that overlap (OlapTable.checkReplaceMatchPartitions).
+     */
+    private Range<PartitionKey> checkAndCreateTempRange(Map<ColumnId, Column> schema, SingleRangePartitionDesc desc,
+                                                        NavigableMap<Range<PartitionKey>, ?> ranges)
+            throws DdlException {
+        if (desc.isSystem() && CatalogUtils.extractTxnPrefix(desc.getPartitionName()) != null) {
+            Range<PartitionKey> newRange = toClosedOpenRange(schema, desc.getPartitionKeyDesc());
+            Range<PartitionKey> sameStart = newRange == null ? null : ranges.ceilingKey(newRange);
+            if (sameStart != null && sameStart.equals(newRange)) {
+                // As in createAndCheckNewRange, only the neighbours of a range can overlap it.
+                Range<PartitionKey> before = ranges.lowerKey(sameStart);
+                if (before != null) {
+                    RangeUtils.checkRangeIntersect(newRange, before);
+                }
+                Range<PartitionKey> after = ranges.higherKey(sameStart);
+                if (after != null) {
+                    RangeUtils.checkRangeIntersect(newRange, after);
+                }
+                return newRange;
+            }
+        }
+        return checkAndCreateRange(schema, desc, ranges);
+    }
+
+    // [lower, upper) of partKeyDesc, or null when it has no lower values (VALUES LESS THAN).
+    private Range<PartitionKey> toClosedOpenRange(Map<ColumnId, Column> schema, PartitionKeyDesc partKeyDesc)
+            throws DdlException {
+        if (!partKeyDesc.hasLowerValues()) {
+            return null;
+        }
+        try {
+            List<Column> partitionColumns = getPartitionColumns(schema);
+            PartitionKey lowKey = PartitionKey.createPartitionKey(partKeyDesc.getLowerValues(), partitionColumns);
+            PartitionKey upperKey;
+            if (partKeyDesc.isMax()) {
+                upperKey = PartitionKey.createInfinityPartitionKey(partitionColumns, true);
+            } else {
+                upperKey = PartitionKey.createPartitionKey(partKeyDesc.getUpperValues(), partitionColumns);
+            }
+            return Range.closedOpen(lowKey, upperKey);
+        } catch (AnalysisException e) {
+            throw new DdlException("Invalid range value format: " + e.getMessage());
+        }
+    }
+
+    // create a new range and check it. Only the keys of sortedRanges are read.
     private Range<PartitionKey> createAndCheckNewRange(
             Map<ColumnId, Column> schema, PartitionKeyDesc partKeyDesc,
-            NavigableMap<Range<PartitionKey>, Map.Entry<Long, Range<PartitionKey>>> sortedRanges)
+            NavigableMap<Range<PartitionKey>, ?> sortedRanges)
             throws AnalysisException, DdlException {
         List<Column> partitionColumns = getPartitionColumns(schema);
         // create upper values for new range
@@ -222,8 +278,7 @@ public class RangePartitionInfo extends PartitionInfo {
         return checkNewRange(partitionColumns, partKeyDesc, newRangeUpper, lastRange, currentRange);
     }
 
-    private static Range<PartitionKey> rangeOf(
-            Map.Entry<Range<PartitionKey>, Map.Entry<Long, Range<PartitionKey>>> entry) {
+    private static Range<PartitionKey> rangeOf(Map.Entry<Range<PartitionKey>, ?> entry) {
         return entry == null ? null : entry.getKey();
     }
 
@@ -296,17 +351,24 @@ public class RangePartitionInfo extends PartitionInfo {
                                              List<Pair<Partition, PartitionDesc>> partitionList,
                                              boolean isTemp) throws DdlException {
         Map<Long, Range<PartitionKey>> newRanges = Maps.newHashMap();
-        // linear copy; later descs in the batch must see the earlier ones
-        TreeMap<Range<PartitionKey>, Map.Entry<Long, Range<PartitionKey>>> tmpRanges =
-                new TreeMap<>(rangeIndex(isTemp));
+        // linear copy; later descs in the batch must see the earlier ones. The checks read only the keys.
+        TreeMap<Range<PartitionKey>, Object> tmpRanges;
+        if (isTemp) {
+            tmpRanges = new TreeMap<>(tempRangeIndex);
+        } else {
+            tmpRanges = new TreeMap<>(rangeIndex);
+        }
         for (Pair<Partition, PartitionDesc> entry : partitionList) {
             Partition partition = entry.first;
             long partitionId = partition.getId();
             try {
-                Range<PartitionKey> range =
-                        checkAndCreateRange(schema, (SingleRangePartitionDesc) entry.second, tmpRanges);
+                SingleRangePartitionDesc desc = (SingleRangePartitionDesc) entry.second;
+                Range<PartitionKey> range = isTemp
+                        ? checkAndCreateTempRange(schema, desc, tmpRanges)
+                        : checkAndCreateRange(schema, desc, tmpRanges);
                 newRanges.put(partitionId, range);
-                tmpRanges.put(range, Maps.immutableEntry(partitionId, range));
+                // a temporary range may equal one already there, which then keeps its key
+                tmpRanges.putIfAbsent(range, partitionId);
             } catch (IllegalArgumentException e) {
                 // Range.closedOpen may throw this if (lower > upper)
                 throw new DdlException("Invalid key range: " + e.getMessage());
@@ -316,8 +378,7 @@ public class RangePartitionInfo extends PartitionInfo {
     }
 
     private Range<PartitionKey> checkAndCreateRange(
-            Map<ColumnId, Column> schema, SingleRangePartitionDesc desc,
-            NavigableMap<Range<PartitionKey>, Map.Entry<Long, Range<PartitionKey>>> ranges)
+            Map<ColumnId, Column> schema, SingleRangePartitionDesc desc, NavigableMap<Range<PartitionKey>, ?> ranges)
             throws DdlException {
         PartitionKeyDesc partitionKeyDesc = desc.getPartitionKeyDesc();
         try {
@@ -394,7 +455,12 @@ public class RangePartitionInfo extends PartitionInfo {
     }
 
     public List<Map.Entry<Long, Range<PartitionKey>>> getSortedRangeMap(boolean isTemp) {
-        return Lists.newArrayList(rangeIndex(isTemp).values());
+        if (isTemp) {
+            List<Map.Entry<Long, Range<PartitionKey>>> entries = Lists.newArrayList();
+            tempRangeIndex.values().forEach(entries::addAll);
+            return entries;
+        }
+        return Lists.newArrayList(rangeIndex.values());
     }
 
     public List<Map.Entry<Long, Range<PartitionKey>>> getSortedRangeMap(Set<Long> partitionIds)
@@ -467,52 +533,112 @@ public class RangePartitionInfo extends PartitionInfo {
     public long getEnclosingPartitionId(Map<ColumnId, Column> schema,
                                         SingleRangePartitionDesc desc,
                                         boolean isTemp) throws DdlException {
-        PartitionKeyDesc partKeyDesc = desc.getPartitionKeyDesc();
-        if (!partKeyDesc.hasLowerValues()) {
+        return getEnclosingPartitionId(schema, desc, isTemp, partitionId -> true);
+    }
+
+    // The id of a partition whose range encloses desc's and that passes accepts, or -1 if there is none.
+    public long getEnclosingPartitionId(Map<ColumnId, Column> schema,
+                                        SingleRangePartitionDesc desc,
+                                        boolean isTemp,
+                                        LongPredicate accepts) throws DdlException {
+        Range<PartitionKey> newRange = toClosedOpenRange(schema, desc.getPartitionKeyDesc());
+        if (newRange == null) {
             return -1;
         }
-        try {
-            List<Column> partitionColumns = getPartitionColumns(schema);
-            PartitionKey lowKey = PartitionKey.createPartitionKey(partKeyDesc.getLowerValues(), partitionColumns);
-            PartitionKey upperKey;
-            if (partKeyDesc.isMax()) {
-                upperKey = PartitionKey.createInfinityPartitionKey(partitionColumns, true);
-            } else {
-                upperKey = PartitionKey.createPartitionKey(partKeyDesc.getUpperValues(), partitionColumns);
+        Map<Long, Range<PartitionKey>> tmpMap = isTemp ? idToTempRange : idToRange;
+        for (Map.Entry<Long, Range<PartitionKey>> entry : tmpMap.entrySet()) {
+            if (entry.getValue().encloses(newRange) && accepts.test(entry.getKey())) {
+                return entry.getKey();
             }
-            Range<PartitionKey> newRange = Range.closedOpen(lowKey, upperKey);
-
-            Map<Long, Range<PartitionKey>> tmpMap = isTemp ? idToTempRange : idToRange;
-            for (Map.Entry<Long, Range<PartitionKey>> entry : tmpMap.entrySet()) {
-                if (entry.getValue().encloses(newRange)) {
-                    return entry.getKey();
-                }
-            }
-        } catch (AnalysisException e) {
-            throw new DdlException("Invalid range value format: " + e.getMessage());
         }
         return -1;
     }
 
-    private NavigableMap<Range<PartitionKey>, Map.Entry<Long, Range<PartitionKey>>> rangeIndex(boolean isTemp) {
-        return isTemp ? tempRangeIndex : rangeIndex;
+    /**
+     * The formal partition whose range contains {@code key}, as (partition id, its range), or null when no formal
+     * partition contains it. O(log n) on the concurrent range index, so it may run without the table lock, where it
+     * can miss a partition that changes meanwhile.
+     */
+    public Map.Entry<Long, Range<PartitionKey>> getFormalPartitionContaining(PartitionKey key) {
+        // Ranges never overlap, so only the range starting at or right below the key can contain it. The probe
+        // [key, key] sorts with a non-empty range that starts at the key, and after an empty (shadow) one there.
+        Map.Entry<Range<PartitionKey>, Map.Entry<Long, Range<PartitionKey>>> floor =
+                rangeIndex.floorEntry(Range.closed(key, key));
+        // Check the entry's own range: on a table whose ranges already overlap, two of them can share a lower
+        // endpoint, and then the index keeps the key of one and the entry of the other.
+        while (floor != null && floor.getValue().getValue().isEmpty()) {
+            floor = rangeIndex.lowerEntry(floor.getKey());
+        }
+        return floor != null && floor.getValue().getValue().contains(key) ? floor.getValue() : null;
     }
 
     private void rebuildRangeIndexes() {
         rangeIndex.clear();
         tempRangeIndex.clear();
         idToRange.forEach((id, range) -> rangeIndex.put(range, Maps.immutableEntry(id, range)));
-        idToTempRange.forEach((id, range) -> tempRangeIndex.put(range, Maps.immutableEntry(id, range)));
+        idToTempRange.forEach(this::indexTempRange);
+    }
+
+    private void indexTempRange(long partitionId, Range<PartitionKey> range) {
+        List<Map.Entry<Long, Range<PartitionKey>>> entries = Lists.newArrayList();
+        List<Map.Entry<Long, Range<PartitionKey>>> holders = tempRangeIndex.get(range);
+        if (holders != null) {
+            entries.addAll(holders);
+        }
+        entries.add(Maps.immutableEntry(partitionId, range));
+        putTempRanges(range, entries);
+    }
+
+    private void unindexTempRange(long partitionId, Range<PartitionKey> range) {
+        List<Map.Entry<Long, Range<PartitionKey>>> holders = tempRangeIndex.get(range);
+        if (holders == null) {
+            return;
+        }
+        List<Map.Entry<Long, Range<PartitionKey>>> entries = Lists.newArrayList();
+        for (Map.Entry<Long, Range<PartitionKey>> entry : holders) {
+            if (entry.getKey() != partitionId) {
+                entries.add(entry);
+            }
+        }
+        if (entries.isEmpty()) {
+            tempRangeIndex.remove(range);
+        } else {
+            putTempRanges(range, entries);
+        }
+    }
+
+    // Stores entries, which start where range starts, under the widest of their ranges (see tempRangeIndex).
+    private void putTempRanges(Range<PartitionKey> range, List<Map.Entry<Long, Range<PartitionKey>>> entries) {
+        entries.sort(Map.Entry.comparingByKey());
+        Range<PartitionKey> widest = entries.get(0).getValue();
+        for (Map.Entry<Long, Range<PartitionKey>> entry : entries) {
+            if (reachesFurther(entry.getValue(), widest)) {
+                widest = entry.getValue();
+            }
+        }
+        // A put under an equal key keeps the key already there, so drop that key first when it is not the widest.
+        Range<PartitionKey> key = tempRangeIndex.ceilingKey(range);
+        if (key != null && BY_LOWER_THEN_EMPTY.compare(key, range) == 0 && !key.equals(widest)) {
+            tempRangeIndex.remove(key);
+        }
+        tempRangeIndex.put(widest, Collections.unmodifiableList(entries));
+    }
+
+    private static boolean reachesFurther(Range<PartitionKey> range, Range<PartitionKey> than) {
+        if (!than.hasUpperBound()) {
+            return false;
+        }
+        return !range.hasUpperBound() || range.upperEndpoint().compareTo(than.upperEndpoint()) > 0;
     }
 
     private void setRangeInternal(long partitionId, boolean isTemp, Range<PartitionKey> range) {
         if (isTemp) {
-            // re-setting an existing partition moves it: drop the entry under its old lower endpoint
+            // re-setting an existing partition moves it: drop the entry under its old range
             Range<PartitionKey> previous = idToTempRange.put(partitionId, range);
             if (previous != null) {
-                tempRangeIndex.remove(previous);
+                unindexTempRange(partitionId, previous);
             }
-            tempRangeIndex.put(range, Maps.immutableEntry(partitionId, range));
+            indexTempRange(partitionId, range);
         } else {
             Range<PartitionKey> previous = idToRange.put(partitionId, range);
             if (previous != null) {
@@ -526,7 +652,7 @@ public class RangePartitionInfo extends PartitionInfo {
         if (isTemp) {
             Range<PartitionKey> removed = idToTempRange.remove(partitionId);
             if (removed != null) {
-                tempRangeIndex.remove(removed);
+                unindexTempRange(partitionId, removed);
             }
         } else {
             Range<PartitionKey> removed = idToRange.remove(partitionId);
@@ -539,7 +665,7 @@ public class RangePartitionInfo extends PartitionInfo {
     public void moveRangeFromTempToFormal(long tempPartitionId) {
         Range<PartitionKey> range = idToTempRange.remove(tempPartitionId);
         if (range != null) {
-            tempRangeIndex.remove(range);
+            unindexTempRange(tempPartitionId, range);
             idToRange.put(tempPartitionId, range);
             rangeIndex.put(range, Maps.immutableEntry(tempPartitionId, range));
         }

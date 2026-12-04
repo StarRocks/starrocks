@@ -25,9 +25,13 @@ import com.starrocks.common.io.Writable;
 import com.starrocks.common.util.DnsCache;
 import com.starrocks.datacache.DataCacheMetrics;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.ComputeNodeCorePB;
+import com.starrocks.persist.proto.ComputeNodePB;
 import com.starrocks.qe.CoordinatorMonitor;
 import com.starrocks.qe.GlobalVariable;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LeaderLease;
 import com.starrocks.server.RunMode;
 import com.starrocks.server.WarehouseManager;
 import com.starrocks.thrift.TNetworkAddress;
@@ -119,6 +123,26 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
     @SerializedName("isSetStoragePath")
     private volatile boolean isSetStoragePath = false;
 
+    // Whether the node can consume Kafka scan ranges of routine load rounds, from its last successful heartbeat. Not
+    // persisted: until the first heartbeat after a restart, the rounds that would use the node run in the classic way.
+    // Unlike the lake fast path below, a failed heartbeat keeps it, or every heartbeat that fails once would send the
+    // next round back to the classic way. That leaves a short window: a node that exits abnormally and is back on an
+    // older version before its next successful heartbeat fails the rounds planned on it meanwhile, which abort and are
+    // retried after a backoff, in the classic way once that heartbeat arrives, and does not commit the consumer group
+    // offsets sent to it, which only the lag the group shows depends on; no data is lost.
+    private volatile boolean kafkaScanRangeSupported = false;
+
+    // Whether the node reported in its last heartbeat that it handles the lake ADD/DROP INDEX fast path.
+    // Persisted for admission checks, but dispatch still requires a live heartbeat of the current leader session.
+    @SerializedName("supportLakeIndexFastPath")
+    private volatile boolean supportLakeIndexFastPath = false;
+
+    // Only a live heartbeat can certify the capability in a leader session. Images and replayed heartbeat
+    // timestamps belong to another FE's wall clock and must never certify the current leader's session.
+    // A failed heartbeat withdraws it: the node may come back on another binary, and only its next successful
+    // heartbeat says which.
+    private transient volatile LeaderLease lakeIndexFastPathHeartbeatLease = LeaderLease.INVALID;
+
     // Tracking the heartbeat status, CONNECTING/ALIVE/SHUTDOWN/DISCONNECTED
     @SerializedName("status")
     private Status status;
@@ -209,6 +233,28 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
     // for test only
     public void setIsStoragePath(boolean isSetStoragePath) {
         this.isSetStoragePath = isSetStoragePath;
+    }
+
+    public boolean isKafkaScanRangeSupported() {
+        return kafkaScanRangeSupported;
+    }
+
+    // for test only
+    public void setKafkaScanRangeSupported(boolean kafkaScanRangeSupported) {
+        this.kafkaScanRangeSupported = kafkaScanRangeSupported;
+    }
+
+    public boolean isSupportLakeIndexFastPath() {
+        return supportLakeIndexFastPath;
+    }
+
+    public boolean hasLakeIndexFastPathHeartbeat(LeaderLease leaderLease) {
+        return leaderLease != null && leaderLease.isValid() && leaderLease.equals(lakeIndexFastPathHeartbeatLease);
+    }
+
+    // for test only
+    public void setSupportLakeIndexFastPath(boolean supportLakeIndexFastPath) {
+        this.supportLakeIndexFastPath = supportLakeIndexFastPath;
     }
 
     public long getId() {
@@ -586,6 +632,17 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
                 isChanged = true;
                 this.isSetStoragePath = hbResponse.isSetStoragePath();
             }
+            // runtime only, so a change needs no journal
+            this.kafkaScanRangeSupported = hbResponse.isKafkaScanRangeSupported();
+
+            if (this.supportLakeIndexFastPath != hbResponse.isSupportLakeIndexFastPath()) {
+                isChanged = true;
+                this.supportLakeIndexFastPath = hbResponse.isSupportLakeIndexFastPath();
+            }
+            if (!isReplay) {
+                // Publish the session after the flag so a reader that observes this lease sees its capability.
+                this.lakeIndexFastPathHeartbeatLease = GlobalStateMgr.getCurrentState().captureLeaderLease();
+            }
 
             this.lastUpdateMs = hbResponse.getHbTime();
             // NOTE: remove the compatibility where the reboot time is not set.
@@ -631,6 +688,12 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
             heartbeatErrMsg = "";
             this.heartbeatRetryTimes = 0;
         } else {
+            if (!isReplay) {
+                // The node may be down, restarting or shutting down. It is not marked dead until several heartbeats
+                // fail, so without this a node restarted on an older binary within that time would still pass for
+                // a node with the fast path until its next successful heartbeat.
+                this.lakeIndexFastPathHeartbeatLease = LeaderLease.INVALID;
+            }
             boolean isShutdown = (hbResponse.getStatusCode() == TStatusCode.SHUTDOWN);
             String deadMessage = "";
             boolean needSetAlive = false;
@@ -863,6 +926,166 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
 
         public boolean isSharedMemPool() {
             return memPool != null && !ResourceGroup.DEFAULT_MEM_POOL.equals(memPool);
+        }
+    }
+
+
+    // ---- image v3 -------------------------------------------------------------------------------
+
+    /**
+     * Named after the message rather than {@code toProto()} on purpose: Backend extends this class and
+     * has its own message, and an overriding {@code toProto()} would need a common return type.
+     */
+    public ComputeNodePB toComputeNodeProto() {
+        return ComputeNodePB.newBuilder().setCore(toCoreProto()).build();
+    }
+
+    public static ComputeNode fromProto(ComputeNodePB pb) {
+        ComputeNode node = new ComputeNode();
+        if (pb.hasCore()) {
+            node.fillFromCoreProto(pb.getCore());
+        } else {
+            LOG.warn("Missing compute node core in image");
+        }
+        return node;
+    }
+
+    /** The fields declared on this class; shared by the ComputeNode and Backend messages. */
+    protected ComputeNodeCorePB toCoreProto() {
+        ComputeNodeCorePB.Builder builder = ComputeNodeCorePB.newBuilder()
+                .setId(id)
+                .setHeartbeatPort(heartbeatPort)
+                .setBePort(bePort)
+                .setHttpPort(httpPort)
+                .setBeRpcPort(beRpcPort)
+                .setBrpcPort(brpcPort)
+                .setArrowFlightPort(arrowFlightPort)
+                .setCpuCores(cpuCores)
+                .setMemLimitBytes(memLimitBytes)
+                .setLastUpdateMs(lastUpdateMs)
+                .setLastStartTime(lastStartTime)
+                .setDecommissionType(decommissionType)
+                .setBackendState(backendState)
+                .setLastMissingHeartbeatTime(lastMissingHeartbeatTime)
+                .setHeartbeatRetryTimes(heartbeatRetryTimes)
+                .setStarletPort(starletPort)
+                .setLastWriteFail(lastWriteFail)
+                .setWorkerGroupId(workerGroupId)
+                .setWarehouseId(warehouseId)
+                .setIsSetStoragePath(isSetStoragePath)
+                .setSupportLakeIndexFastPath(supportLakeIndexFastPath);
+        if (isAlive != null) {
+            builder.setIsAlive(isAlive.get());
+        }
+        if (isDecommissioned != null) {
+            builder.setIsDecommissioned(isDecommissioned.get());
+        }
+        if (status != null) {
+            builder.setStatus(ProtoEnums.toProto(status, ComputeNodeCorePB.Status.class));
+        }
+        if (host != null) {
+            builder.setHost(host);
+        }
+        if (version != null) {
+            builder.setVersion(version);
+        }
+        if (heartbeatErrMsg != null) {
+            builder.setHeartbeatErrMsg(heartbeatErrMsg);
+        }
+        return builder.build();
+    }
+
+    /**
+     * Counterpart of {@link #toCoreProto()}. Unlike GSON loading this runs no compatibility fix-up
+     * ({@link #gsonPostProcess()} repairs images written before {@code status} existed).
+     */
+    protected void fillFromCoreProto(ComputeNodeCorePB pb) {
+        id = pb.getId();
+        host = pb.getHost();
+        if (pb.hasVersion()) {
+            version = pb.getVersion();
+        }
+        if (pb.hasHeartbeatPort()) {
+            heartbeatPort = pb.getHeartbeatPort();
+        }
+        if (pb.hasBePort()) {
+            bePort = pb.getBePort();
+        }
+        if (pb.hasHttpPort()) {
+            httpPort = pb.getHttpPort();
+        }
+        if (pb.hasBeRpcPort()) {
+            beRpcPort = pb.getBeRpcPort();
+        }
+        if (pb.hasBrpcPort()) {
+            brpcPort = pb.getBrpcPort();
+        }
+        if (pb.hasArrowFlightPort()) {
+            arrowFlightPort = pb.getArrowFlightPort();
+        }
+        if (pb.hasCpuCores()) {
+            cpuCores = pb.getCpuCores();
+        }
+        if (pb.hasMemLimitBytes()) {
+            memLimitBytes = pb.getMemLimitBytes();
+        }
+        if (pb.hasLastUpdateMs()) {
+            lastUpdateMs = pb.getLastUpdateMs();
+        }
+        if (pb.hasLastStartTime()) {
+            lastStartTime = pb.getLastStartTime();
+        }
+        if (pb.hasIsAlive()) {
+            isAlive.set(pb.getIsAlive());
+        }
+        if (pb.hasIsDecommissioned()) {
+            isDecommissioned.set(pb.getIsDecommissioned());
+        }
+        if (pb.hasDecommissionType()) {
+            int ordinal = pb.getDecommissionType();
+            if (ordinal >= 0 && ordinal < DecommissionType.values().length) {
+                decommissionType = ordinal;
+            } else {
+                LOG.warn("Unknown decommissionType {} for image node {}", ordinal, id);
+            }
+        }
+        if (pb.hasBackendState()) {
+            int ordinal = pb.getBackendState();
+            if (ordinal >= 0 && ordinal < Backend.BackendState.values().length) {
+                backendState = ordinal;
+            } else {
+                LOG.warn("Unknown backendState {} for image node {}", ordinal, id);
+            }
+        }
+        if (pb.hasHeartbeatErrMsg()) {
+            heartbeatErrMsg = pb.getHeartbeatErrMsg();
+        }
+        if (pb.hasLastMissingHeartbeatTime()) {
+            lastMissingHeartbeatTime = pb.getLastMissingHeartbeatTime();
+        }
+        if (pb.hasHeartbeatRetryTimes()) {
+            heartbeatRetryTimes = pb.getHeartbeatRetryTimes();
+        }
+        if (pb.hasStarletPort()) {
+            starletPort = pb.getStarletPort();
+        }
+        if (pb.hasLastWriteFail()) {
+            lastWriteFail = pb.getLastWriteFail();
+        }
+        if (pb.hasWorkerGroupId()) {
+            workerGroupId = pb.getWorkerGroupId();
+        }
+        if (pb.hasWarehouseId()) {
+            warehouseId = pb.getWarehouseId();
+        }
+        if (pb.hasIsSetStoragePath()) {
+            isSetStoragePath = pb.getIsSetStoragePath();
+        }
+        if (pb.hasSupportLakeIndexFastPath()) {
+            supportLakeIndexFastPath = pb.getSupportLakeIndexFastPath();
+        }
+        if (pb.hasStatus()) {
+            status = ProtoEnums.fromProto(pb.getStatus(), pb.getStatusValue(), Status.class, status);
         }
     }
 }

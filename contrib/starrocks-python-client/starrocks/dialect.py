@@ -64,6 +64,7 @@ from starrocks.common.params import (
 )
 from starrocks.common.types import ColumnAggType, SystemRunMode, TableEngine, TableType
 from starrocks.common.utils import TableAttributeNormalizer
+from starrocks.schema_change import SchemaChangeJob
 from starrocks.sql.schema import View
 
 from . import reflection as _reflection
@@ -311,20 +312,51 @@ class StarRocksSQLCompiler(MySQLCompiler):
             f" {self.process(insert_into.from_, **kw)}"
         )
 
-    def visit_files_target(self, files, **kw):
-        target_items = []
-        target_items.append(self.process(files.storage, **kw))
-        target_items.append(self.process(files.format, **kw))
+    def visit_files_target(self, files: Any, **kw: Any) -> str:
+        return self._files_table_function(files, **kw)
+
+    def _files_table_function(self, files: Any, **kw: Any) -> str:
+        """Render ``FILES(<storage>, <format>, <options>)``, leaving out a section with no properties, such as an
+        empty ``FilesTargetOptions()``, rather than writing the trailing comma StarRocks rejects."""
+        sections = [self.process(files.storage, **kw), self.process(files.format, **kw)]
         if files.options is not None:
-            target_items.append(self.process(files.options, **kw))
-        files_str = ",\n".join(target_items)
+            sections.append(self.process(files.options, **kw))
+        files_str = ",\n".join(section for section in sections if section)
         return f"FILES(\n{files_str}\n)"
 
-    def _key_value_format(self, items: dict):
-        return ',\n'.join([
-            f'{repr(k)} = {repr(v)}'
+    def _key_value_format(self, items: dict[str, Any]) -> str:
+        """Render FILES() properties as ``'key' = 'value'`` pairs.
+
+        A ``%`` is doubled for the driver's paramstyle, as SQLAlchemy does for text, so values such as SAS tokens
+        (``se=...%3A...&sig=...%3D``) reach StarRocks intact instead of breaking the driver's parameter formatting.
+        """
+        return self.post_process_text(',\n'.join([
+            f'{repr(k)} = {repr(self._files_property_text(k, v))}'
             for k, v in items.items()
-        ])
+        ]))
+
+    @staticmethod
+    def _files_property_text(key: str, value: Any) -> str:
+        """Return a FILES() property value as the string StarRocks' grammar requires.
+
+        A bool is written ``true`` or ``false``, the form StarRocks parses, and a string or number with ``str``, so
+        ``trim_space=True`` or a size of ``1024`` is quoted rather than rejected as a syntax error. Any other value,
+        ``None``, bytes or an enum among them, is refused rather than written as a string StarRocks would misread.
+        That includes an enum that subclasses ``str`` or ``int``, whose ``str`` can be its member's name. The error
+        names the value's type, not the value, which may be a credential.
+        """
+        from enum import Enum
+
+        if value is None:
+            raise exc.CompileError(f"FILES() property {key!r} has no value; StarRocks properties are strings")
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, (str, int, float)) and not isinstance(value, Enum):
+            return str(value)
+        raise exc.CompileError(
+            f"FILES() property {key!r} is a {type(value).__name__}; StarRocks properties are strings, numbers or "
+            "booleans"
+        )
 
     def visit_cloud_storage(self, storage, **kw):
         return self._key_value_format(storage.options)
@@ -358,14 +390,8 @@ class StarRocksSQLCompiler(MySQLCompiler):
             f" FROM {self.process(insert_from.from_, **kw)}"
         )
 
-    def visit_files_source(self, files, **kw):
-        source_items = []
-        source_items.append(self.process(files.storage, **kw))
-        source_items.append(self.process(files.format, **kw))
-        if files.options is not None:
-            source_items.append(self.process(files.options, **kw))
-        files_str = ",\n".join(source_items)
-        return f"FILES(\n{files_str}\n)"
+    def visit_files_source(self, files: Any, **kw: Any) -> str:
+        return self._files_table_function(files, **kw)
 
 class StarRocksDDLCompiler(MySQLDDLCompiler):
     def __init__(self, *args, **kwargs):
@@ -547,6 +573,19 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
                     f"key column '{col_list[last_key_col_index].name}'."
                 )
 
+    def _refresh_clause_for_server(self, refresh: str, object_name: str) -> str:
+        rendered = utils.render_refresh_for_server(refresh, self.dialect.server_version_info or ())
+        if rendered != refresh and utils.is_untimed_async_refresh(refresh):
+            import warnings
+
+            warnings.warn(
+                f"REFRESH ASYNC without EVERY is rejected from StarRocks 26.2 on; it was sent as "
+                f"REFRESH ON_CHANGE for '{object_name}'. Declare ON_CHANGE in the metadata instead.",
+                DeprecationWarning,
+                stacklevel=4,
+            )
+        return rendered
+
     def post_create_table(self, table: sa_schema.Table, **kw: Any) -> str:
         """
         Appends StarRocks-specific clauses to a CREATE TABLE or CREATE MATERIALIZED VIEW statement.
@@ -623,6 +662,19 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
                 )
                 distributed_by = starrocks_distribution
 
+        if distributed_by and utils.is_range_distribution(distributed_by):
+            # Range distribution has no DISTRIBUTED BY syntax: StarRocks applies it when the clause
+            # is omitted from a table that declares a key type or ORDER BY.
+            parsed_distribution = StarRocksTableDefinitionParser.parse_distribution(distributed_by)
+            if parsed_distribution and parsed_distribution.buckets is not None:
+                logger.warning(
+                    "Table %r: BUCKETS is ignored for RANGE distribution, which has no bucket count.", table.name)
+            if not key_desc and not opts.get(TableInfoKey.ORDER_BY) and not opts.get(TableInfoKey.REFRESH):
+                logger.warning(
+                    "Table %r: RANGE distribution requires a key type or ORDER BY; without one, "
+                    "StarRocks creates the table with RANDOM distribution.", table.name)
+            distributed_by = None
+
         if distributed_by:
             table_opts.append(f'DISTRIBUTED BY {distributed_by}')
 
@@ -633,7 +685,7 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
 
         # Handle MV-specific REFRESH clause
         if refresh := opts.get(TableInfoKey.REFRESH):
-            table_opts.append(f"REFRESH {str(refresh)}")
+            table_opts.append(f"REFRESH {self._refresh_clause_for_server(str(refresh), table.name)}")
 
         # Properties
         properties = opts.get(TableInfoKey.PROPERTIES)
@@ -1073,7 +1125,8 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
 
         # ALTER REFRESH
         if alter.refresh is not None:
-            statements.append(f"ALTER MATERIALIZED VIEW {mv_name} REFRESH {alter.refresh}")
+            refresh = self._refresh_clause_for_server(str(alter.refresh), alter.mv_name)
+            statements.append(f"ALTER MATERIALIZED VIEW {mv_name} REFRESH {refresh}")
 
         # ALTER PROPERTIES
         if alter.properties is not None:
@@ -1201,6 +1254,10 @@ class StarRocksDDLCompiler(MySQLDDLCompiler):
         """Compile ALTER TABLE DISTRIBUTED BY DDL for StarRocks."""
         # TODO:
         table_name = format_table_name(self, alter.table_name, alter.schema)
+        if utils.is_range_distribution(alter.distribution_method):
+            raise exc.CompileError(
+                f"Cannot ALTER table {table_name} to RANGE distribution: StarRocks has no "
+                "DISTRIBUTED BY RANGE syntax. Range distribution can only be set when the table is created.")
         distribution_clause = f"DISTRIBUTED BY {alter.distribution_method}"
         if alter.buckets is not None:
             distribution_clause += f" BUCKETS {alter.buckets}"
@@ -1714,6 +1771,22 @@ class StarRocksDialect(MySQLDialect_pymysql):
                 f"WHERE TableName={table_predicate}{state_clause}{order_by_clause}{limit_clause}")
         # logger.debug("generate show alter table statement: %s", stmt)
         return stmt
+
+    @staticmethod
+    def get_newest_schema_change_job(
+        connection: Connection, table_name: str, alter_type: str, schema: Optional[str] = None
+    ) -> Optional[SchemaChangeJob]:
+        """Return the table's newest job that ``SHOW ALTER TABLE <alter_type>`` lists, in any state, or None.
+
+        The newest job has the highest JobId, a unique counter that the FE increases, not the latest CreateTime:
+        CreateTime has second granularity, so jobs submitted back to back on a table share it, and ordering by it
+        returns an arbitrary one of them (observed: the oldest).
+        """
+        query = StarRocksDialect.gen_show_alter_table_statement(
+            table_name, alter_type, schema=schema, state=None, order_by="JobId DESC", limit=1, bind_table_name=True
+        )
+        row = connection.execute(text(query), {"table_name": table_name}).mappings().first()
+        return SchemaChangeJob.from_row(row)
 
     @staticmethod
     def get_show_alter_table(connection: Connection, table_name: str, alter_type: str,

@@ -68,6 +68,7 @@ import com.starrocks.sql.optimizer.rule.transformation.MergeProjectWithChildRule
 import com.starrocks.sql.optimizer.rule.transformation.MergeTwoAggRule;
 import com.starrocks.sql.optimizer.rule.transformation.MergeTwoProjectRule;
 import com.starrocks.sql.optimizer.rule.transformation.OnPredicateMoveAroundRule;
+import com.starrocks.sql.optimizer.rule.transformation.OuterJoinSemiJoinReductionRule;
 import com.starrocks.sql.optimizer.rule.transformation.PartitionColumnMinMaxRewriteRule;
 import com.starrocks.sql.optimizer.rule.transformation.PartitionColumnValueOnlyOnScanRule;
 import com.starrocks.sql.optimizer.rule.transformation.PruneEmptyWindowRule;
@@ -390,7 +391,12 @@ public class QueryOptimizer extends Optimizer {
             scheduler.rewriteIterative(tree, rootTaskContext, new MergeProjectWithChildRule(false));
             CTEUtils.collectForceCteStatisticsOutsideMemo(tree, context);
             deriveLogicalProperty(tree);
-            scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule());
+            // Same condition under which the memo optimization registers the join commutativity rules.
+            SessionVariable sessionVariable = rootTaskContext.getOptimizerContext().getSessionVariable();
+            boolean canCommuteInnerJoin = !sessionVariable.isDisableJoinReorder() &&
+                    Utils.countJoinNodeSize(tree, JoinOperator.innerCrossJoinSet()) <
+                            sessionVariable.getCboMaxReorderNode();
+            scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule(canCommuteInnerJoin));
             tree = new SeparateProjectRule().rewrite(tree, rootTaskContext);
             tree.clearStatsAndInitOutputInfo();
             deriveLogicalProperty(tree);
@@ -655,6 +661,11 @@ public class QueryOptimizer extends Optimizer {
 
         scheduler.rewriteOnce(tree, rootTaskContext, new PushDownLimitRankingWindowRule());
         rewriteGroupingSets(tree, rootTaskContext, sessionVariable);
+        if (sessionVariable.isEnableOuterJoinSemiJoinReduction()) {
+            // After predicate pushdown and column pruning, before the CTE phase re-collects the CTEs it adds.
+            deriveLogicalProperty(tree);
+            scheduler.rewriteOnce(tree, rootTaskContext, new OuterJoinSemiJoinReductionRule());
+        }
 
         // No heavy metadata operation before external table partition prune
         prepareMetaOnlyOnce(tree, rootTaskContext);

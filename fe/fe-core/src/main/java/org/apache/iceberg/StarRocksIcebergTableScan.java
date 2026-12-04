@@ -19,11 +19,13 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.common.Pair;
+import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.PlanMode;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.AsyncIterable;
 import com.starrocks.connector.iceberg.CachingIcebergCatalog.IcebergTableName;
+import com.starrocks.connector.iceberg.DataFileWrapper;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.StarRocksIcebergTableScanContext;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
@@ -44,6 +46,9 @@ import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.metrics.MetricsReporter;
 import org.apache.iceberg.metrics.ScanMetricsUtil;
+import org.apache.iceberg.types.Type;
+import org.apache.iceberg.types.TypeUtil;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ParallelIterable;
 import org.apache.iceberg.util.SerializationUtil;
 import org.apache.iceberg.util.TableScanUtil;
@@ -53,20 +58,37 @@ import org.apache.logging.log4j.Logger;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import static com.starrocks.connector.ConnectorMetadataCache.invalidateIfSame;
+import static com.starrocks.connector.ConnectorMetadataCache.putIfAbsent;
 import static com.starrocks.connector.PartitionUtil.executeInNewThread;
 import static com.starrocks.connector.iceberg.IcebergApiConverter.mayHaveEqualityDeletes;
 
 public class StarRocksIcebergTableScan
         extends DataScan<TableScan, FileScanTask, CombinedScanTask> implements TableScan {
     private static final Logger LOG = LogManager.getLogger(StarRocksIcebergTableScan.class);
+
+    // Filtering the entries of cached manifests is CPU only. It runs on its own pool, not the catalog planning
+    // pool, so a scan whose manifests are cached does not queue behind other scans' manifest reads there.
+    private static final class CachedManifestFilterPool {
+        private static final String NAME = "iceberg-cached-manifest-filter";
+        private static final ThreadPoolExecutor INSTANCE = ThreadPoolManager.newDaemonFixedThreadPoolWithUnboundedQueue(
+                Runtime.getRuntime().availableProcessors(), NAME, false);
+
+        static {
+            // created on first use, after the FE start registered the pool metrics
+            ThreadPoolManager.registerLazyThreadPoolMetric(NAME, INSTANCE);
+        }
+    }
 
     private final String catalogName;
     private final String dbName;
@@ -84,6 +106,8 @@ public class StarRocksIcebergTableScan
     private final String schemaString;
     private DeleteFileIndex deleteFileIndex;
     private boolean dataFileCacheWithMetrics;
+    // Set only when the catalog caches column statistics; identifier-only caching keeps per-file copies.
+    private final int cacheStatsColumnLimit;
     private boolean enableCacheDataFileIdentifierColumnMetrics;
     private final StarRocksIcebergTableScanContext scanContext;
     private final boolean onlyReadCache;
@@ -92,6 +116,8 @@ public class StarRocksIcebergTableScan
     private ConnectContext connectContext;
     private final IcebergTableName icebergTableName;
     private IcebergMetricsReporter metricsReporter;
+    private int cachedDataManifests;
+    private long cachedDataFileEntries;
     private static final String READ_SPLIT_TARGET_SIZE = "read.split.target-size";
 
     public static TableScanContext newTableScanContext(Table table, StarRocksIcebergTableScanContext scanContext) {
@@ -134,6 +160,10 @@ public class StarRocksIcebergTableScan
         this.deleteFileIndexCache = scanContext.getDeleteFileIndexCache();
         this.metaFileCacheMap = scanContext.getMetaFileCacheMap();
         this.dataFileCacheWithMetrics = scanContext.isDataFileCacheWithMetrics();
+        // without cached column statistics, only the identifier columns may be cached (equality deletes), so no
+        // column beyond the keep-set
+        this.cacheStatsColumnLimit =
+                dataFileCacheWithMetrics ? Math.max(scanContext.getDataFileCacheStatsColumnLimit(), 0) : 0;
         this.enableCacheDataFileIdentifierColumnMetrics = scanContext.isEnableCacheDataFileIdentifierColumnMetrics();
         this.onlyReadCache = scanContext.isOnlyReadCache();
         this.localParallelism = scanContext.getLocalParallelism();
@@ -183,11 +213,15 @@ public class StarRocksIcebergTableScan
 
     @Override
     protected CloseableIterable<FileScanTask> doPlanFiles() {
+        cachedDataManifests = 0;
+        cachedDataFileEntries = 0;
         List<ManifestFile> dataManifests = findMatchingDataManifests(snapshot());
         List<ManifestFile> deleteManifests = findMatchingDeleteManifests(snapshot());
 
         boolean mayHaveEqualityDeletes = !deleteManifests.isEmpty() && mayHaveEqualityDeletes(snapshot());
-        boolean loadColumnStats = mayHaveEqualityDeletes || shouldReturnColumnStats();
+        // optional statistics are served by the local (cached) planning when it runs, but never force it
+        boolean loadColumnStats = mayHaveEqualityDeletes ||
+                (shouldReturnColumnStats() && !scanContext.isOptionalColumnStats());
 
         if (shouldPlanLocally(dataManifests, loadColumnStats)) {
             return planFileTasksLocally(dataManifests, deleteManifests);
@@ -213,7 +247,7 @@ public class StarRocksIcebergTableScan
         MetadataCollectJob metadataCollectJob = new IcebergMetadataCollectJob(
                 catalogName, dbName, tableName, TResultSinkType.METADATA_ICEBERG, snapshotId(), icebergSerializedPredicate);
 
-        metadataCollectJob.init(connectContext.getSessionVariable());
+        metadataCollectJob.init(connectContext);
 
         long currentTimestamp = System.currentTimeMillis();
         String threadNamePrefix = String.format("%s-%s-%s-%d", catalogName, dbName, tableName, currentTimestamp);
@@ -228,7 +262,7 @@ public class StarRocksIcebergTableScan
     }
 
     private DeleteFileIndex planDeletesLocally(List<ManifestFile> deleteManifests, Set<DeleteFile> cachedDeleteFiles) {
-        DeleteFileIndex.Builder builder = DeleteFileIndex.builderFor(io(), deleteManifests);
+        DeleteFileIndex.Builder builder = DeleteFileIndex.builderFor(fileIO().get(), deleteManifests);
         if (cachedDeleteFiles != null && !cachedDeleteFiles.isEmpty()) {
             builder.cachedDeleteFiles(cachedDeleteFiles);
         }
@@ -248,7 +282,7 @@ public class StarRocksIcebergTableScan
     }
 
     private List<ManifestFile> findMatchingDataManifests(Snapshot snapshot) {
-        List<ManifestFile> dataManifests = snapshot.dataManifests(io());
+        List<ManifestFile> dataManifests = snapshot.dataManifests(fileIO().get());
         scanMetrics().totalDataManifests().increment(dataManifests.size());
 
         List<ManifestFile> matchingDataManifests =
@@ -260,7 +294,7 @@ public class StarRocksIcebergTableScan
     }
 
     private List<ManifestFile> findMatchingDeleteManifests(Snapshot snapshot) {
-        List<ManifestFile> deleteManifests = snapshot.deleteManifests(io());
+        List<ManifestFile> deleteManifests = snapshot.deleteManifests(fileIO().get());
         List<ManifestFile> matchingDeleteManifests =
                 IcebergApiConverter.filterManifests(deleteManifests, scanSpecsById, filter());
 
@@ -282,9 +316,75 @@ public class StarRocksIcebergTableScan
     }
 
     private boolean useCache() {
-        // A scan that needs full per-column statistics must not reuse the manifest cache, which
-        // may hold selectively-pruned entries; it reads full stats fresh via the non-cache path.
-        return dataFileCache != null && !shouldReturnColumnStats();
+        if (dataFileCache == null) {
+            return false;
+        }
+        // A scan that returns column statistics reuses the manifest cache only when the cache keeps every
+        // requested column; otherwise it reads the statistics fresh via the non-cache path.
+        if (!shouldReturnColumnStats()) {
+            return true;
+        }
+        boolean covered = cacheKeepsStatsColumns(columnsToKeepStats());
+        Tracers.record(Tracers.Module.EXTERNAL, "ICEBERG.STATS_FROM_MANIFEST_CACHE." + dbName + "." + tableName,
+                String.valueOf(covered));
+        return covered;
+    }
+
+    /**
+     * Whether this scan, which returns column statistics, will be served from the manifest cache, i.e. the cache
+     * keeps the statistics of every requested column. Planning nothing, it lets a caller decide which statistics
+     * to request before planning.
+     */
+    public boolean statsServedFromCache() {
+        return dataFileCache != null && shouldReturnColumnStats() && cacheKeepsStatsColumns(columnsToKeepStats());
+    }
+
+    // Whether every manifest cache entry keeps the statistics of `columnIds`: the cache always keeps the keep-set
+    // (statsKeepColumnIds) and fills the rest of the cacheStatsColumnLimit budget, which the keep-set columns with
+    // statistics count against, with the lowest ranked other columns that have statistics in the manifest. So a
+    // column ranked within the budget left after the whole keep-set can never be crowded out: it is kept in every
+    // manifest where it has statistics. All statistics (null) are never kept. An entry cached under an older metrics
+    // config may rank columns differently and lack one; min/max then skips that column for the file (slower, not
+    // wrong).
+    private boolean cacheKeepsStatsColumns(Set<Integer> columnIds) {
+        if (columnIds == null || columnIds.isEmpty() || !scanContext.isDataFileCacheWithMetrics()) {
+            return false;
+        }
+        return statsColumnIdsKeptByCache(table(), tableSchema(), cacheStatsColumnLimit, columnIds).size() ==
+                columnIds.size();
+    }
+
+    // The columns of `columnIds` whose statistics every manifest cache entry keeps, for a cache that keeps the
+    // statistics of `cacheStatsColumnLimit` columns (see cacheKeepsStatsColumns).
+    public static Set<Integer> statsColumnIdsKeptByCache(Table table, Schema schema, int cacheStatsColumnLimit,
+                                                         Set<Integer> columnIds) {
+        Set<Integer> keepColumnIds = statsKeepColumnIds(table, schema);
+        Set<Integer> topRankedColumnIds = null;
+        Set<Integer> kept = new HashSet<>();
+        for (Integer id : columnIds) {
+            if (!keepColumnIds.contains(id)) {
+                if (topRankedColumnIds == null) {
+                    int budget = cacheStatsColumnLimit - keepColumnIds.size();
+                    topRankedColumnIds = budget > 0 ?
+                            topRankedStatsColumnIds(statsCandidateRanks(table), keepColumnIds, budget) : Set.of();
+                }
+                if (!topRankedColumnIds.contains(id)) {
+                    continue;
+                }
+            }
+            kept.add(id);
+        }
+        return kept;
+    }
+
+    // The `limit` lowest ranked columns outside the keep-set.
+    static Set<Integer> topRankedStatsColumnIds(Map<Integer, Long> ranks, Set<Integer> keepColumnIds, int limit) {
+        return ranks.entrySet().stream()
+                .filter(e -> !keepColumnIds.contains(e.getKey()))
+                .sorted(Map.Entry.comparingByValue())
+                .limit(limit)
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toSet());
     }
 
     private void planDeletesLocallyWithCache(List<ManifestFile> deleteManifests) {
@@ -313,9 +413,9 @@ public class StarRocksIcebergTableScan
                     }
                     matchingCachedDeleteFiles.addAll(deleteFiles);
                 } else {
-                    deleteFileCache.put(manifestFile.path(), ConcurrentHashMap.newKeySet());
+                    putIfAbsent(deleteFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
                     metaFileCacheMap.computeIfAbsent(icebergTableName,
-                            t -> ConcurrentHashMap.newKeySet()).add(manifestFile.path());
+                            t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
                     deleteManifestWithoutCache.add(manifestFile);
                 }
             }
@@ -354,7 +454,7 @@ public class StarRocksIcebergTableScan
                 deleteFiles.add(files);
             }
 
-            index = DeleteFileIndex.builderFor(io(), Collections.emptyList())
+            index = DeleteFileIndex.builderFor(fileIO().get(), Collections.emptyList())
                     .cachedDeleteFiles(Iterables.concat(deleteFiles))
                     .specsById(scanSpecsById)
                     .schemasById(table().schemas())
@@ -377,27 +477,36 @@ public class StarRocksIcebergTableScan
     private CloseableIterable<FileScanTask> planTaskWithCache(List<ManifestFile> dataManifests) {
         List<Pair<ManifestFile, Set<DataFile>>> dataManifestWithCache = new ArrayList<>();
         List<ManifestFile> dataManifestWithoutCache = new ArrayList<>();
+        long fileEntriesFromCache = 0;
         for (ManifestFile manifestFile : dataManifests) {
             Set<DataFile> dataFiles = getCompleteCachedFiles(dataFileCache, manifestFile);
             if (dataFiles != null) {
                 scanMetrics().scannedDataManifests().increment();
-                if (!dataFiles.isEmpty()) {
+                int fileCount = dataFiles.size();
+                fileEntriesFromCache += fileCount;
+                if (fileCount > 0) {
                     dataManifestWithCache.add(new Pair(manifestFile, dataFiles));
                 }
             } else {
                 if (!onlyReadCache) {
-                    dataFileCache.put(manifestFile.path(), ConcurrentHashMap.newKeySet());
+                    putIfAbsent(dataFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
                     metaFileCacheMap.computeIfAbsent(icebergTableName,
-                            t -> ConcurrentHashMap.newKeySet()).add(manifestFile.path());
+                            t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
                 }
                 dataManifestWithoutCache.add(manifestFile);
             }
+        }
+        cachedDataManifests = dataManifests.size() - dataManifestWithoutCache.size();
+        cachedDataFileEntries = fileEntriesFromCache;
+
+        if (dataManifests.size() == 1 && dataManifestWithCache.size() == 1) {
+            return filterDataFiles(dataManifestWithCache.get(0));
         }
 
         Iterable<CloseableIterable<FileScanTask>> tasks =
                 CloseableIterable.transform(CloseableIterable.withNoopClose(dataManifestWithCache), this::filterDataFiles);
 
-        CloseableIterable<FileScanTask> tasksWithCache = new ParallelIterable<>(tasks, planExecutor());
+        CloseableIterable<FileScanTask> tasksWithCache = new ParallelIterable<>(tasks, CachedManifestFilterPool.INSTANCE);
         if (dataManifestWithoutCache.isEmpty()) {
             return tasksWithCache;
         } else {
@@ -433,7 +542,7 @@ public class StarRocksIcebergTableScan
         LOG.info("Planning file tasks locally for table {}", table().name());
 
         ManifestGroup manifestGroup =
-                new ManifestGroup(io(), dataManifests, deleteManifests)
+                new ManifestGroup(fileIO().get(), dataManifests, deleteManifests)
                         .caseSensitive(isCaseSensitive())
                         .select(shouldReturnColumnStats() ? SCAN_WITH_STATS_COLUMNS : SCAN_COLUMNS)
                         .filterData(filter())
@@ -443,8 +552,12 @@ public class StarRocksIcebergTableScan
                         .ignoreDeleted()
                         .withDataFileCache(dataFileCache)
                         .preparedDeleteFileIndex(deleteFileIndex)
+                        .columnsToKeepStats(columnsToKeepStats())
                         .identifierFieldIds(getIdentifierFieldIds())
-                        .cacheWithMetrics(dataFileCacheWithMetrics);
+                        .cacheWithMetrics(dataFileCacheWithMetrics)
+                        .cacheStatsColumnLimit(cacheStatsColumnLimit)
+                        .cacheStatsCandidateRanks(cacheStatsColumnLimit > 0 ? statsCandidateRanks(table()) : null)
+                        .cacheStatsTruncatedTypes(statsTruncatedTypes(table()));
 
         if (shouldIgnoreResiduals()) {
             manifestGroup = manifestGroup.ignoreResiduals();
@@ -463,9 +576,10 @@ public class StarRocksIcebergTableScan
         }
 
         if (dataFileCacheWithMetrics) {
-            // Cache statistics only for the prune-effective keep-set; an empty keep set caches all
-            // columns. Scans that need full column stats never reach here -- useCache() routes them
-            // to the non-cache path.
+            // The keep-set is always cached; other columns are cached too (ManifestColumnStats), up to the
+            // column limit in total, so file-level min/max still prunes on columns that correlate with the
+            // file layout without being partition or sort keys. Scans that need the stats of other columns
+            // never reach here -- useCache() routes them to the non-cache path.
             Set<Integer> keepColumnIds = statsKeepColumnIds(table(), tableSchema());
             if (!keepColumnIds.isEmpty()) {
                 return keepColumnIds;
@@ -484,7 +598,7 @@ public class StarRocksIcebergTableScan
 
     // Columns where file-level min/max actually prunes: partition source columns and sort-order
     // source columns -- unioned across all specs and sort orders so partition/sort evolution stays
-    // covered -- plus identifier columns (equality-delete correctness). Empty result caches all.
+    // covered -- plus identifier columns (equality-delete correctness).
     static Set<Integer> statsKeepColumnIds(Table table, Schema schema) {
         Set<Integer> ids = new HashSet<>(schema.identifierFieldIds());
         table.specs().values().forEach(spec -> spec.fields().forEach(field -> ids.add(field.sourceId())));
@@ -492,11 +606,82 @@ public class StarRocksIcebergTableScan
         return ids;
     }
 
+    // Columns whose file-level min/max can prune, in every schema of the table, ranked for the cached statistics
+    // column limit. Tiers by the table's current metrics config, which only orders the columns (files may have been
+    // written under another config; what is kept still comes from the manifest): columns with an explicit
+    // write.metadata.metrics.column.<col> mode that writes bounds, then the other columns whose mode writes bounds,
+    // then the rest (counts or none, or no longer in the current schema). Inside a tier, top-level primitive columns
+    // first, then primitive fields inside structs, each in field id order. Predicates cannot reference fields inside
+    // lists or maps, so their statistics are not cached.
+    static Map<Integer, Long> statsCandidateRanks(Table table) {
+        Map<Integer, Long> ranks = new HashMap<>();
+        table.schemas().values().forEach(schema -> collectPrunableFields(schema.asStruct(), true, ranks));
+        Map<Integer, Long> tiers = statsMetricsTiers(table, ranks.keySet());
+        if (tiers != null) {
+            ranks.replaceAll((id, rank) -> (tiers.get(id) << 34) + rank);
+        }
+        return ranks;
+    }
+
+    private static final long TIER_EXPLICIT_BOUNDS = 0;
+    private static final long TIER_BOUNDS = 1;
+    private static final long TIER_OTHER = 2;
+
+    // Null when the metrics config cannot be read: the columns then keep the untiered order.
+    private static Map<Integer, Long> statsMetricsTiers(Table table, Set<Integer> fieldIds) {
+        try {
+            Schema schema = table.schema();
+            Map<String, String> properties = table.properties();
+            MetricsConfig config = MetricsConfig.forTable(table);
+            Map<Integer, Long> tiers = new HashMap<>();
+            for (Integer id : fieldIds) {
+                String name = schema.findColumnName(id);
+                long tier = TIER_OTHER;
+                if (name != null) {
+                    MetricsModes.MetricsMode mode = config.columnMode(name);
+                    if (mode instanceof MetricsModes.Truncate || mode instanceof MetricsModes.Full) {
+                        tier = properties.containsKey(TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX + name) ?
+                                TIER_EXPLICIT_BOUNDS : TIER_BOUNDS;
+                    }
+                }
+                tiers.put(id, tier);
+            }
+            return tiers;
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to read the metrics config of table {}, cached statistics columns are not tiered by it",
+                    table.name(), e);
+            return null;
+        }
+    }
+
+    // STRING and BINARY fields of every schema of the table: the cached statistics truncate their long bounds.
+    static Map<Integer, Type.TypeID> statsTruncatedTypes(Table table) {
+        Map<Integer, Type.TypeID> types = new HashMap<>();
+        table.schemas().values().forEach(schema -> TypeUtil.indexById(schema.asStruct()).forEach((id, field) -> {
+            Type.TypeID type = field.type().typeId();
+            if (type == Type.TypeID.STRING || type == Type.TypeID.BINARY) {
+                types.put(id, type);
+            }
+        }));
+        return types;
+    }
+
+    private static void collectPrunableFields(Types.StructType struct, boolean topLevel, Map<Integer, Long> ranks) {
+        for (Types.NestedField field : struct.fields()) {
+            if (field.type().isPrimitiveType()) {
+                long rank = (topLevel ? 0L : 1L << 32) + Integer.toUnsignedLong(field.fieldId());
+                ranks.merge(field.fieldId(), rank, Math::min);
+            } else if (field.type().isStructType()) {
+                collectPrunableFields(field.type().asStructType(), false, ranks);
+            }
+        }
+    }
+
     public void refreshDataFileCache(List<ManifestFile> manifestFiles) {
         manifestFiles.forEach(manifestFile -> {
-            dataFileCache.put(manifestFile.path(), Sets.newHashSet());
+            putIfAbsent(dataFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
             metaFileCacheMap.computeIfAbsent(icebergTableName,
-                    t -> ConcurrentHashMap.newKeySet()).add(manifestFile.path());
+                    t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
         });
         this.deleteFileIndex = DeleteFileIndex.builderFor(new ArrayList<>()).build();
 
@@ -539,9 +724,9 @@ public class StarRocksIcebergTableScan
 
                     matchingCachedDeleteFiles.addAll(deleteFiles);
                 } else {
-                    deleteFileCache.put(manifestFile.path(), ConcurrentHashMap.newKeySet());
+                    putIfAbsent(deleteFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
                     metaFileCacheMap.computeIfAbsent(icebergTableName,
-                            t -> ConcurrentHashMap.newKeySet()).add(manifestFile.path());
+                            t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
                     deleteManifestWithoutCache.add(manifestFile);
                 }
             }
@@ -551,7 +736,7 @@ public class StarRocksIcebergTableScan
 
         Set<DeleteFile> fetchedDeleteFiles = new HashSet<>();
         if (!deleteManifestWithoutCache.isEmpty()) {
-            DeleteFileIndex.Builder builder = DeleteFileIndex.builderFor(io(), deleteManifestWithoutCache);
+            DeleteFileIndex.Builder builder = DeleteFileIndex.builderFor(fileIO().get(), deleteManifestWithoutCache);
             if (shouldPlanWithExecutor() && deleteManifests.size() > 1) {
                 builder.planWith(planExecutor());
             }
@@ -580,8 +765,16 @@ public class StarRocksIcebergTableScan
 
         ScanMetricsUtil.fileTask(scanMetrics(), dataFile, deleteFiles);
 
+        // Pruning and delete matching are done; the task keeps only the statistics the scan asked for, which
+        // useCache() checked the cache keeps.
+        DataFile taskFile = dataFile;
+        if (dataFile instanceof DataFileWrapper) {
+            DataFileWrapper wrapper = (DataFileWrapper) dataFile;
+            taskFile = shouldReturnColumnStats() ? wrapper.withStats(columnsToKeepStats()) :
+                    wrapper.withoutSharedStats();
+        }
         return new BaseFileScanTask(
-                dataFile,
+                taskFile,
                 deleteFiles,
                 schemaString,
                 specString,
@@ -705,6 +898,14 @@ public class StarRocksIcebergTableScan
         return metricsReporter;
     }
 
+    public int getCachedDataManifests() {
+        return cachedDataManifests;
+    }
+
+    public long getCachedDataFileEntries() {
+        return cachedDataFileEntries;
+    }
+
     static Integer expectedLiveFilesCount(ManifestFile manifest) {
         Integer existingFilesCount = manifest.existingFilesCount();
         Integer addedFilesCount = manifest.addedFilesCount();
@@ -729,8 +930,18 @@ public class StarRocksIcebergTableScan
         return files.size() == expectedLiveFilesCount;
     }
 
+    // Key of a manifest's entries in the data/delete file caches. It has the first_row_id: an upgrade to V3 gives
+    // existing manifests one without rewriting them, so entries cached before the upgrade have no row ids.
+    public static String manifestEntriesCacheKey(ManifestFile manifest) {
+        return manifestEntriesCacheKey(manifest.path(), manifest.firstRowId());
+    }
+
+    public static String manifestEntriesCacheKey(String path, Long firstRowId) {
+        return firstRowId == null ? path : path + "#first_row_id=" + firstRowId;
+    }
+
     static <F> Set<F> getCompleteCachedFiles(Cache<String, Set<F>> cache, ManifestFile manifest) {
-        Set<F> files = cache.getIfPresent(manifest.path());
+        Set<F> files = cache.getIfPresent(manifestEntriesCacheKey(manifest));
         if (isCompleteCachedFiles(manifest, files)) {
             return files;
         }
@@ -739,10 +950,10 @@ public class StarRocksIcebergTableScan
             if (!files.isEmpty()) {
                 // A non-empty entry that fails the count check is a corrupted/incomplete cache write, not a
                 // normal empty placeholder; log it so this failure path is no longer silent.
-                LOG.warn("Dropping incomplete Iceberg manifest cache entry {}: cached {} files, manifest expects {}",
+                LOG.warn("Found incomplete Iceberg manifest cache entry {}: cached {} files, manifest expects {}",
                         manifest.path(), files.size(), expectedLiveFilesCount(manifest));
             }
-            cache.invalidate(manifest.path());
+            invalidateIfSame(cache, manifestEntriesCacheKey(manifest), files);
         }
         return null;
     }

@@ -14,13 +14,17 @@
 
 #include "storage/lake/add_index_schema_change.h"
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <set>
+#include <span>
 #include <string>
 
 #include "base/testutil/assert.h"
 #include "base/testutil/id_generator.h"
+#include "base/testutil/sync_point.h"
 #include "base/utility/defer_op.h"
 #include "column/binary_column.h"
 #include "column/chunk.h"
@@ -38,10 +42,12 @@
 #include "gen_cpp/lake_types.pb.h"
 #include "gen_cpp/tablet_schema.pb.h"
 #include "gen_cpp/types.pb.h"
+#include "gutil/strings/util.h"
 #include "runtime/current_thread.h"
 #include "runtime/mem_tracker.h"
 #include "storage/chunk_helper.h"
 #include "storage/lake/delta_writer.h"
+#include "storage/lake/filenames.h"
 #include "storage/lake/fixed_location_provider.h"
 #include "storage/lake/general_tablet_writer.h"
 #include "storage/lake/index_delta_group.h"
@@ -53,11 +59,15 @@
 #include "storage/lake/schema_change.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/lake/test_util.h"
+#include "storage/lake/transactions.h"
+#include "storage/lake/txn_log.h"
 #include "storage/lake/versioned_tablet.h"
 #include "storage/rowset/bitmap_index_reader.h"
 #include "storage/rowset/bloom_filter_index_writer.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment.h"
+#include "storage/storage_engine.h"
+#include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
 #include "storage/types.h"
 #include "storage_primitive/column_predicate.h"
@@ -77,7 +87,8 @@ public:
         _mem_tracker = std::make_unique<MemTracker>(1024 * 1024);
         _location_provider = std::make_unique<FixedLocationProvider>(kTestGroupPath);
         _primary_key_manager = std::make_unique<PrimaryKeyManager>(_location_provider, _mem_tracker.get());
-        _tablet_manager = std::make_unique<TabletManager>(_location_provider, _primary_key_manager.get(), 1024 * 1024);
+        _tablet_manager = std::make_unique<TabletManager>(_location_provider, _primary_key_manager.get(), 1024 * 1024,
+                                                          1024 * 1024);
     }
 
 protected:
@@ -1002,6 +1013,212 @@ TEST_F(AddIndexSchemaChangeTest, do_process_add_index_only_unknown_column) {
     EXPECT_TRUE(st.is_internal_error()) << st.to_string();
 }
 
+// ---------------------------------------------------------------------------
+// Reclaiming what an ADD INDEX that never publishes wrote.
+//
+// Until publish, nothing but the alter's txn log references the .idx files the fast path wrote. FE aborts the txn of
+// a cancelled alter on every tablet of the job, and abort_txn deletes the files that log references; without that
+// they stay on object storage, since only full vacuum (off by default) would list them.
+
+// The request FE sends one tablet of an ADD INDEX fast path: a bitmap index on `column`.
+static TAlterTabletReqV2 add_index_request(int64_t tablet_id, int64_t alter_version, int64_t txn_id,
+                                           const std::string& column) {
+    TAlterTabletReqV2 request;
+    request.__set_base_tablet_id(tablet_id);
+    request.__set_new_tablet_id(tablet_id);
+    request.__set_alter_version(alter_version);
+    request.__set_txn_id(txn_id);
+    request.__set_only_add_index(true);
+    TOlapTableIndex ix;
+    ix.__set_index_id(next_id());
+    ix.__set_index_type(TIndexType::BITMAP);
+    ix.__set_columns({column});
+    request.__set_indexes_to_add({ix});
+    return request;
+}
+
+// The .idx files in `data_dir` written by transaction `txn_id`, found by the txn id their names start with.
+static std::set<std::string> idx_files_of_txn(const std::string& data_dir, int64_t txn_id) {
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(data_dir));
+    const auto prefix = fmt::format("{:016x}_", txn_id);
+    std::set<std::string> files;
+    CHECK_OK(fs->iterate_dir(data_dir, [&](std::string_view name) {
+        if (is_idx(name) && HasPrefixString(name, prefix)) {
+            files.emplace(name);
+        }
+        return true;
+    }));
+    return files;
+}
+
+// What FE sends a tablet when it cancels the alter: abort the txn with cleanup. Waits for the async deletes.
+static void abort_alter_txn(TabletManager* tablet_mgr, int64_t tablet_id, int64_t txn_id) {
+    TxnInfoPB txn_info;
+    txn_info.set_txn_id(txn_id);
+    txn_info.set_txn_type(TXN_NORMAL);
+    txn_info.set_combined_txn_log(false);
+    abort_txn(tablet_mgr, tablet_id, std::span<const TxnInfoPB>(&txn_info, 1));
+    StorageEngine::instance()->wait_storage_cleanup_tasks();
+}
+
+// The tablet's task finished and wrote its txn log, then FE cancelled the alter: the abort deletes the log and the
+// .idx files it references, and leaves alone those of an earlier ADD INDEX that published.
+TEST_F(AddIndexSchemaChangeTest, abort_txn_deletes_files_of_unpublished_add_index) {
+    const std::string data_dir = lake::join_path(kTestGroupPath, lake::kSegmentDirectoryName);
+    auto base_metadata = create_base_tablet_metadata();
+    auto tablet_id = base_metadata->id();
+    CHECK_OK(_tablet_manager->put_tablet_metadata(*base_metadata));
+    auto base_schema = TabletSchema::create(base_metadata->schema());
+    int64_t version = write_one_rowset(tablet_id, /*version=*/1, base_schema, /*nrows=*/3);
+    version = write_one_rowset(tablet_id, version, base_schema, /*nrows=*/3);
+
+    SchemaChangeHandler handler(_tablet_manager.get());
+    const int64_t published_txn = next_id();
+    ASSERT_OK(handler.process_alter_tablet(add_index_request(tablet_id, version, published_txn, "c1")));
+    ASSIGN_OR_ABORT(auto published,
+                    TEST_publish_single_version(_tablet_manager.get(), tablet_id, version + 1, published_txn));
+    ++version;
+    const auto published_files = idx_files_of_txn(data_dir, published_txn);
+    ASSERT_EQ(2, published_files.size());
+    std::set<std::string> referenced;
+    for (const auto& segment_idgs : published->idg_meta().idgs()) {
+        for (const auto& entry : segment_idgs.second.entries()) {
+            referenced.insert(entry.index_file());
+        }
+    }
+    ASSERT_EQ(published_files, referenced);
+
+    const int64_t cancelled_txn = next_id();
+    ASSERT_OK(handler.process_alter_tablet(add_index_request(tablet_id, version, cancelled_txn, "c3")));
+    const auto log_path = _tablet_manager->txn_log_location(tablet_id, cancelled_txn);
+    ASSERT_TRUE(fs::path_exist(log_path));
+    ASSERT_EQ(2, idx_files_of_txn(data_dir, cancelled_txn).size());
+
+    abort_alter_txn(_tablet_manager.get(), tablet_id, cancelled_txn);
+
+    EXPECT_FALSE(fs::path_exist(log_path));
+    EXPECT_TRUE(idx_files_of_txn(data_dir, cancelled_txn).empty());
+    EXPECT_EQ(published_files, idx_files_of_txn(data_dir, published_txn));
+}
+
+// A file marked shared is referenced by other tablets as well (a split cross-publish marks the files of the logs it
+// applies to every child), so aborting the txn on one tablet must not delete it.
+TEST_F(AddIndexSchemaChangeTest, abort_txn_keeps_shared_add_index_file) {
+    const int64_t tablet_id = next_id();
+    const int64_t txn_id = next_id();
+    const std::string own_file = gen_idx_filename(txn_id);
+    const std::string shared_file = gen_idx_filename(txn_id);
+    for (const auto& name : {own_file, shared_file}) {
+        ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(_tablet_manager->segment_location(tablet_id, name)));
+        ASSERT_OK(wf->append("idx"));
+        ASSERT_OK(wf->close());
+    }
+    TxnLog log;
+    log.set_tablet_id(tablet_id);
+    log.set_txn_id(txn_id);
+    auto* op = log.mutable_op_add_index();
+    op->set_alter_version(1);
+    auto* own_entry = op->add_segment_entries();
+    own_entry->set_segment_id(0);
+    own_entry->mutable_entry()->set_index_file(own_file);
+    auto* shared_entry = op->add_segment_entries();
+    shared_entry->set_segment_id(1);
+    shared_entry->mutable_entry()->set_index_file(shared_file);
+    shared_entry->mutable_entry()->set_shared_file(true);
+    ASSERT_OK(_tablet_manager->put_txn_log(log));
+
+    abort_alter_txn(_tablet_manager.get(), tablet_id, txn_id);
+
+    EXPECT_FALSE(fs::path_exist(_tablet_manager->segment_location(tablet_id, own_file)));
+    EXPECT_TRUE(fs::path_exist(_tablet_manager->segment_location(tablet_id, shared_file)));
+    EXPECT_FALSE(fs::path_exist(_tablet_manager->txn_log_location(tablet_id, txn_id)));
+}
+
+// One tablet of the alter finished and wrote its txn log, another failed building its index, and FE cancelled the
+// job. FE aborts the txn on every tablet the job dispatched to: the failed tablet has no log and the abort finds
+// nothing there, while the finished tablet's files go.
+TEST_F(AddIndexSchemaChangeTest, abort_txn_after_partly_failed_alter_deletes_finished_tablet_files) {
+    const std::string data_dir = lake::join_path(kTestGroupPath, lake::kSegmentDirectoryName);
+    SchemaChangeHandler handler(_tablet_manager.get());
+    const int64_t txn_id = next_id();
+    std::vector<int64_t> tablet_ids;
+    std::vector<TAlterTabletReqV2> requests;
+    for (int i = 0; i < 2; ++i) {
+        auto metadata = create_base_tablet_metadata();
+        CHECK_OK(_tablet_manager->put_tablet_metadata(*metadata));
+        int64_t version = write_one_rowset(metadata->id(), /*version=*/1, TabletSchema::create(metadata->schema()),
+                                           /*nrows=*/100);
+        tablet_ids.push_back(metadata->id());
+        requests.push_back(add_index_request(metadata->id(), version, txn_id, "c1"));
+    }
+
+    ASSERT_OK(handler.process_alter_tablet(requests[0]));
+    ASSERT_EQ(1, idx_files_of_txn(data_dir, txn_id).size());
+    {
+        // With the alter's mem tracker over its limit the build stops with MemoryLimitExceeded and deletes what it
+        // wrote itself (see run_bitmap_trips_clean_mem_limit_exceeded).
+        MemTracker sc_tracker(MemTrackerType::SCHEMA_CHANGE_TASK, /*byte_limit=*/1024, "sc_test", nullptr);
+        sc_tracker.consume(sc_tracker.limit() + 1);
+        Status st;
+        {
+            SCOPED_THREAD_LOCAL_MEM_TRACKER_SETTER(&sc_tracker);
+            st = handler.process_alter_tablet(requests[1]);
+        }
+        sc_tracker.release(sc_tracker.consumption());
+        ASSERT_TRUE(st.is_mem_limit_exceeded()) << st.to_string();
+    }
+    ASSERT_FALSE(fs::path_exist(_tablet_manager->txn_log_location(tablet_ids[1], txn_id)));
+    ASSERT_EQ(1, idx_files_of_txn(data_dir, txn_id).size());
+
+    for (auto tablet_id : tablet_ids) {
+        abort_alter_txn(_tablet_manager.get(), tablet_id, txn_id);
+    }
+
+    EXPECT_TRUE(idx_files_of_txn(data_dir, txn_id).empty());
+    EXPECT_FALSE(fs::path_exist(_tablet_manager->txn_log_location(tablet_ids[0], txn_id)));
+}
+
+// The txn log landed but put_txn_log still reported an error, as when the request times out after the store kept
+// the object. The tablet keeps the files: the stored log can still be the one a publish reads, if another run of the
+// task reports success. FE's abort of the cancelled alter is what deletes them.
+TEST_F(AddIndexSchemaChangeTest, put_txn_log_error_keeps_files_of_a_stored_log_for_abort) {
+    const std::string data_dir = lake::join_path(kTestGroupPath, lake::kSegmentDirectoryName);
+    auto base_metadata = create_base_tablet_metadata();
+    auto tablet_id = base_metadata->id();
+    CHECK_OK(_tablet_manager->put_tablet_metadata(*base_metadata));
+    int64_t version =
+            write_one_rowset(tablet_id, /*version=*/1, TabletSchema::create(base_metadata->schema()), /*nrows=*/3);
+
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp restore([] {
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    SyncPoint::GetInstance()->SetCallBack("SchemaChangeHandler::do_process_add_index_only:put_txn_log", [](void* arg) {
+        auto* st = static_cast<Status*>(arg);
+        if (st->ok()) {
+            *st = Status::IOError("injected: no response after the put");
+        }
+    });
+
+    const int64_t txn_id = next_id();
+    SchemaChangeHandler handler(_tablet_manager.get());
+    Status st = handler.process_alter_tablet(add_index_request(tablet_id, version, txn_id, "c1"));
+    ASSERT_TRUE(st.is_io_error()) << st.to_string();
+
+    const auto log_path = _tablet_manager->txn_log_location(tablet_id, txn_id);
+    ASSIGN_OR_ABORT(auto log, _tablet_manager->load_txn_log(log_path, /*fill_cache=*/false));
+    ASSERT_EQ(1, log->op_add_index().segment_entries_size());
+    const auto& idx_file = log->op_add_index().segment_entries(0).entry().index_file();
+    EXPECT_TRUE(fs::path_exist(_tablet_manager->segment_location(tablet_id, idx_file)));
+    EXPECT_EQ(std::set<std::string>{idx_file}, idx_files_of_txn(data_dir, txn_id));
+
+    abort_alter_txn(_tablet_manager.get(), tablet_id, txn_id);
+
+    EXPECT_FALSE(fs::path_exist(log_path));
+    EXPECT_TRUE(idx_files_of_txn(data_dir, txn_id).empty());
+}
+
 // Stub IDG loader returning a caller-provided list. Used by the read-side
 // tests below to point ColumnReader::new_bitmap_index_iterator at the
 // .idx file produced by AddIndexSchemaChange.
@@ -1178,6 +1395,80 @@ TEST_F(AddIndexSchemaChangeTest, idg_backed_bloom_filter_smoke) {
     SparseRange<> empty_ranges;
     auto* reader = const_cast<ColumnReader*>(reader_const);
     ASSERT_OK(reader->ngram_bloom_filter(empty_predicates, &empty_ranges, ix_opts));
+}
+
+// A .idx file that tablet metadata still references can be gone: a vacuum racing
+// a query on an old version, or a downgrade and re-upgrade that reclaimed it. An
+// IDG index only accelerates the scan, so both read paths must take the missing
+// file as "no IDG index" for the segment -- no bitmap iterator, no bloom-filter
+// pruning -- instead of failing the query.
+TEST_F(AddIndexSchemaChangeTest, idg_missing_index_file_reads_as_no_index) {
+    auto base_metadata = create_base_tablet_metadata();
+    auto base_tablet_id = base_metadata->id();
+    CHECK_OK(_tablet_manager->put_tablet_metadata(*base_metadata));
+    auto base_schema = TabletSchema::create(base_metadata->schema());
+    const int nrows = 5;
+    int64_t version = write_one_rowset(base_tablet_id, /*version=*/1, base_schema, nrows);
+
+    auto meta = versioned_at(base_tablet_id, version).metadata();
+    ASSERT_TRUE(meta != nullptr && meta->rowsets_size() > 0);
+    ASSERT_GT(meta->rowsets(0).segment_metas_size(), 0);
+    const auto& segment_meta = meta->rowsets(0).segment_metas(0);
+    FileInfo seg_fi{.path = _tablet_manager->segment_location(base_tablet_id, segment_meta.filename())};
+    if (segment_meta.has_size()) {
+        seg_fi.size = segment_meta.size();
+    }
+    if (segment_meta.has_encryption_meta()) {
+        seg_fi.encryption_meta = segment_meta.encryption_meta();
+    }
+    if (segment_meta.has_bundle_file_offset()) {
+        seg_fi.bundle_file_offset = segment_meta.bundle_file_offset();
+    }
+    size_t footer_hint = 16 * 1024;
+    ASSIGN_OR_ABORT(auto segment, _tablet_manager->load_segment(seg_fi, /*segment_id=*/0, &footer_hint,
+                                                                LakeIOOptions{.fill_data_cache = false},
+                                                                /*fill_meta_cache=*/true, base_schema));
+
+    // An IDG entry for both flavors whose .idx file does not exist.
+    IndexDeltaGroupEntry entry;
+    entry.index_file = "missing_" + std::to_string(next_id()) + ".idx";
+    entry.version = version;
+    entry.keys.push_back({_c1_uid, IndexType::BITMAP});
+    entry.keys.push_back({_c2_uid, IndexType::NGRAMBF});
+    auto loader = std::make_shared<StubIdgLoaderForReadPath>(IndexDeltaGroupList{entry});
+
+    OlapReaderStatistics stats;
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString(seg_fi.path));
+    ASSIGN_OR_ABORT(auto rfile, fs->new_random_access_file(seg_fi));
+    IndexReadOptions ix_opts;
+    ix_opts.read_file = rfile->stream().get();
+    ix_opts.stats = &stats;
+    ix_opts.use_page_cache = false;
+    ix_opts.idg_loader = loader;
+    ix_opts.tablet_id = base_tablet_id;
+    ix_opts.segment_id = 0;
+    ix_opts.query_version = version;
+    const int64_t missing_before = StorageMetrics::instance()->lake_idg_files_missing_total.value();
+
+    // Bitmap: no iterator, as for a column that has no bitmap index.
+    ix_opts.col_unique_id = _c1_uid;
+    auto* c1_reader = const_cast<ColumnReader*>(segment->column_with_uid(_c1_uid));
+    ASSERT_TRUE(c1_reader != nullptr);
+    BitmapIndexIterator* iter = nullptr;
+    ASSERT_OK(c1_reader->new_bitmap_index_iterator(ix_opts, &iter));
+    ASSERT_TRUE(iter == nullptr);
+
+    // Bloom filter: nothing to prune with, so every row range survives. With no
+    // predicate a bloom filter that was read would have pruned every page.
+    ix_opts.col_unique_id = _c2_uid;
+    auto* c2_reader = const_cast<ColumnReader*>(segment->column_with_uid(_c2_uid));
+    ASSERT_TRUE(c2_reader != nullptr);
+    std::vector<const ColumnPredicate*> no_predicates;
+    SparseRange<> ranges(0, nrows);
+    ASSERT_OK(c2_reader->ngram_bloom_filter(no_predicates, &ranges, ix_opts));
+    ASSERT_EQ(nrows, static_cast<int>(ranges.span_size()));
+
+    ASSERT_EQ(missing_before + 2, StorageMetrics::instance()->lake_idg_files_missing_total.value());
 }
 
 // Regression for the IDG bloom-filter build-vs-read granularity mismatch.
@@ -1919,7 +2210,8 @@ TEST_F(AddIndexSchemaChangeTest, run_does_not_seed_metacache_with_alter_schema) 
         seg_fi.bundle_file_offset = segment_meta.bundle_file_offset();
     }
     const std::string cache_key = seg_fi.cache_key();
-    ASSERT_TRUE(_tablet_manager->metacache()->lookup_segment(cache_key) == nullptr) << "precondition: not cached";
+    ASSERT_TRUE(_tablet_manager->metacache()->lookup_segment(MetacacheKey::TEST_from_string(cache_key)) == nullptr)
+            << "precondition: not cached";
 
     std::vector<TabletIndexPB> indexes{make_index(IndexType::BITMAP, _c1_uid)};
     AddIndexSchemaChange sc(_tablet_manager.get(), next_id(), vt, vt, indexes, version, authoritative);
@@ -1928,7 +2220,7 @@ TEST_F(AddIndexSchemaChangeTest, run_does_not_seed_metacache_with_alter_schema) 
     ASSERT_EQ(1, op.segment_entries_size()) << "c1 is present, so its index must be built";
 
     // The alter's narrower Segment must not have been published to the cache.
-    EXPECT_TRUE(_tablet_manager->metacache()->lookup_segment(cache_key) == nullptr)
+    EXPECT_TRUE(_tablet_manager->metacache()->lookup_segment(MetacacheKey::TEST_from_string(cache_key)) == nullptr)
             << "builder seeded the shared metacache with a Segment opened under a schema lacking c3; "
                "a reader of c3 sharing it would get defaults instead of the segment's real values";
 
@@ -1944,7 +2236,7 @@ TEST_F(AddIndexSchemaChangeTest, run_does_not_seed_metacache_with_alter_schema) 
     AddIndexSchemaChange sc2(_tablet_manager.get(), next_id(), vt, vt, indexes, version, authoritative);
     TxnLogPB_OpAddIndex op2;
     ASSERT_OK(sc2.run(&op2));
-    auto cached = _tablet_manager->metacache()->lookup_segment(cache_key);
+    auto cached = _tablet_manager->metacache()->lookup_segment(MetacacheKey::TEST_from_string(cache_key));
     ASSERT_TRUE(cached != nullptr);
     EXPECT_TRUE(cached->column_with_uid(_c3_uid) != nullptr)
             << "the alter replaced or narrowed the Segment a reader had cached with c3";

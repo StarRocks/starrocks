@@ -54,6 +54,8 @@ import com.starrocks.load.EtlJobType;
 import com.starrocks.load.FailMsg;
 import com.starrocks.load.FailMsg.CancelType;
 import com.starrocks.load.Load;
+import com.starrocks.load.LoadJobRedaction;
+import com.starrocks.load.LoadJobVisibility;
 import com.starrocks.memory.MemoryTrackable;
 import com.starrocks.memory.estimate.Estimator;
 import com.starrocks.persist.AlterLoadJobOperationLog;
@@ -94,6 +96,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 
@@ -116,6 +119,10 @@ public class LoadMgr implements MemoryTrackable {
 
     protected final WarehouseLoadInfoBuilder warehouseLoadInfoBuilder =
             new WarehouseLoadInfoBuilder();
+
+    // Every listed job that finished before this time is in loads_history. Long.MAX_VALUE while this FE does not sync
+    // loads_history, so removeOldLoadJob keeps nothing for it.
+    private volatile long loadsHistorySyncedBeforeMs = Long.MAX_VALUE;
 
     public LoadMgr(LoadJobScheduler loadJobScheduler) {
         this.loadJobScheduler = loadJobScheduler;
@@ -202,16 +209,25 @@ public class LoadMgr implements MemoryTrackable {
     }
 
     protected void addLoadJob(LoadJob loadJob) {
-        idToLoadJob.put(loadJob.getId(), loadJob);
-        long dbId = loadJob.getDbId();
-        if (!dbIdToLabelToLoadJobs.containsKey(dbId)) {
-            dbIdToLabelToLoadJobs.put(loadJob.getDbId(), new ConcurrentHashMap<>());
-        }
-        Map<String, List<LoadJob>> labelToLoadJobs = dbIdToLabelToLoadJobs.get(dbId);
-        if (!labelToLoadJobs.containsKey(loadJob.getLabel())) {
-            labelToLoadJobs.put(loadJob.getLabel(), new ArrayList<>());
-        }
-        labelToLoadJobs.get(loadJob.getLabel()).add(loadJob);
+        addLoadJobs(loadJob.getDbId(), loadJob.getLabel(), List.of(loadJob));
+    }
+
+    // Adds jobs that all have this database and label. INSERT registration and journal replay get here without the
+    // write lock, while readers scan the lists under the read lock. Every change to a database's labels runs inside
+    // compute on its entry, and the lists are copy-on-write, so a scan works on a snapshot of each list.
+    private void addLoadJobs(long dbId, String label, List<LoadJob> loadJobs) {
+        dbIdToLabelToLoadJobs.compute(dbId, (id, labelToLoadJobs) -> {
+            // The jobs go into idToLoadJob first, inside this compute, so a scan that lists a job under its label also
+            // finds it by its id. The cleanup finds the jobs to remove in idToLoadJob and removes their label entries
+            // in a computeIfPresent on this database, which waits for this compute, so no label entry stays behind.
+            for (LoadJob loadJob : loadJobs) {
+                idToLoadJob.put(loadJob.getId(), loadJob);
+            }
+            Map<String, List<LoadJob>> labels = labelToLoadJobs != null ? labelToLoadJobs : new ConcurrentHashMap<>();
+            // one copy of the label's list for all the jobs
+            labels.computeIfAbsent(label, k -> new CopyOnWriteArrayList<>()).addAll(loadJobs);
+            return labels;
+        });
     }
 
     public void recordFinishedOrCancelledLoadJob(long jobId, EtlJobType jobType, String failMsg, String trackingUrl)
@@ -393,9 +409,8 @@ public class LoadMgr implements MemoryTrackable {
         // 1. remove from idToLoadJob
         idToLoadJob.remove(job.getId());
 
-        // 2. remove from dbIdToLabelToLoadJobs
-        Map<String, List<LoadJob>> labelToLoadJobs = dbIdToLabelToLoadJobs.get(dbId);
-        if (labelToLoadJobs != null) {
+        // 2. remove from dbIdToLabelToLoadJobs, atomically with addLoadJob on this database's entry
+        dbIdToLabelToLoadJobs.computeIfPresent(dbId, (id, labelToLoadJobs) -> {
             List<LoadJob> sameLabelJobs = labelToLoadJobs.get(label);
             if (sameLabelJobs != null) {
                 sameLabelJobs.remove(job);
@@ -403,10 +418,8 @@ public class LoadMgr implements MemoryTrackable {
                     labelToLoadJobs.remove(label);
                 }
             }
-            if (labelToLoadJobs.isEmpty()) {
-                dbIdToLabelToLoadJobs.remove(dbId);
-            }
-        }
+            return labelToLoadJobs.isEmpty() ? null : labelToLoadJobs;
+        });
         // 3. remove spark launcher log
         if (job instanceof SparkLoadJob) {
             ((SparkLoadJob) job).clearSparkLauncherLog();
@@ -523,16 +536,39 @@ public class LoadMgr implements MemoryTrackable {
             int numJobsToRemove = idToLoadJob.size() - Config.label_keep_max_num;
             if (numJobsToRemove > 0) {
                 LOG.debug("remove {} jobs from {}", numJobsToRemove, jobs.size());
+                // A job loads_history does not have yet stays for a later cleanup, unless that leaves more than
+                // twice LABEL_KEEP_MAX_NUM jobs. The jobs come in finish time order, so the rest are not synced either.
+                long syncedBeforeMs = loadsHistorySyncedBeforeMs;
+                long numUnsyncedJobsToRemove = idToLoadJob.size() - 2L * Config.label_keep_max_num;
+                int removed = 0;
+                int removedUnsynced = 0;
                 Iterator<LoadJob> iterator = jobs.iterator();
-                for (int i = 0; i != numJobsToRemove && iterator.hasNext(); ++i) {
+                while (removed != numJobsToRemove && iterator.hasNext()) {
                     LoadJob job = iterator.next();
+                    if (job.getFinishTimestamp() >= syncedBeforeMs) {
+                        if (removed >= numUnsyncedJobsToRemove) {
+                            break;
+                        }
+                        removedUnsynced++;
+                    }
                     LOG.debug("remove redundant job: {}", job.getLabel());
                     unprotectedRemoveJobReleatedMeta(job);
+                    removed++;
+                }
+                if (removedUnsynced > 0) {
+                    LOG.warn("loads_history misses {} load jobs: more than twice label_keep_max_num ({}) jobs " +
+                            "finished before the loads history sync copied them", removedUnsynced,
+                            Config.label_keep_max_num);
                 }
             }
         } finally {
             writeUnlock();
         }
+    }
+
+    // Called by LoadsHistorySyncer, as StreamLoadMgr#setLoadsHistorySyncedBeforeMs.
+    public void setLoadsHistorySyncedBeforeMs(long syncedBeforeMs) {
+        loadsHistorySyncedBeforeMs = syncedBeforeMs;
     }
 
     public void removeLoadJobsByDb(long dbId) {
@@ -603,12 +639,13 @@ public class LoadMgr implements MemoryTrackable {
      * @param labelValue    used to filter jobs which's label is or like labelValue.
      * @param accurateMatch true: filter jobs which's label is labelValue. false: filter jobs which's label like itself.
      * @param statesValue   used to filter jobs which's state within the statesValue set.
+     * @param caller        the user to show the jobs to: each job is shown as {@link LoadJobVisibility} allows.
      * @return The result is the list of jobInfo.
      * JobInfo is a List<Comparable> which includes the comparable object: jobId, label, state etc.
      * The result is unordered.
      */
-    public List<List<Comparable>> getLoadJobInfosByDb(long dbId, String labelValue,
-                                                      boolean accurateMatch, Set<String> statesValue) {
+    public List<List<Comparable>> getLoadJobInfosByDb(long dbId, String labelValue, boolean accurateMatch,
+                                                      Set<String> statesValue, ConnectContext caller) {
 
         LinkedList<List<Comparable>> loadJobInfos = new LinkedList<>();
 
@@ -632,8 +669,16 @@ public class LoadMgr implements MemoryTrackable {
                 if (!states.contains(loadJob.getAcutalState())) {
                     continue;
                 }
+                // With the rule off SHOW LOAD and SHOW PROC check nothing, as before it.
+                LoadJobVisibility.Access access = LoadJobVisibility.isEnabled()
+                        ? LoadJobVisibility.accessOf(caller, loadJob) : LoadJobVisibility.Access.FULL;
+                if (access == LoadJobVisibility.Access.NONE) {
+                    continue;
+                }
                 // add load job info
-                loadJobInfos.add(loadJob.getShowInfo());
+                List<Comparable> jobInfo = loadJob.getShowInfo();
+                loadJobInfos.add(access == LoadJobVisibility.Access.FULL ? jobInfo
+                        : LoadJobRedaction.redactShowLoad(jobInfo, loadJob.getFailMsg()));
             } catch (DdlException ignored) {
                 // ignored
             }
@@ -720,7 +765,10 @@ public class LoadMgr implements MemoryTrackable {
         }
     }
 
-    public void getLoadJobInfo(Load.JobInfo info) throws DdlException {
+    /**
+     * Fills {@code info} from the latest load job with its label, and returns that job.
+     */
+    public LoadJob getLoadJobInfo(Load.JobInfo info) throws DdlException {
         Database database = checkDb(info.dbName);
         readLock();
         try {
@@ -736,6 +784,7 @@ public class LoadMgr implements MemoryTrackable {
 
             LoadJob loadJob = loadJobList.get(loadJobList.size() - 1);
             loadJob.getJobInfo(info);
+            return loadJob;
         } finally {
             readUnlock();
         }
@@ -849,6 +898,9 @@ public class LoadMgr implements MemoryTrackable {
     public void loadLoadJobsV2JsonFormat(SRMetaBlockReader reader)
             throws IOException, SRMetaBlockException, SRMetaBlockEOFException {
         long now = System.currentTimeMillis();
+        // Adding a job copies its label's list, so the jobs of each label are collected first, in image order, and go
+        // into the list together.
+        Map<Long, Map<String, List<LoadJob>>> dbIdToLabelToImageJobs = new HashMap<>();
         reader.readCollection(LoadJob.class, loadJob -> {
             // discard expired job right away
             if (isJobExpired(loadJob, now)) {
@@ -856,8 +908,11 @@ public class LoadMgr implements MemoryTrackable {
                 return;
             }
 
-            putLoadJob(loadJob);
+            dbIdToLabelToImageJobs.computeIfAbsent(loadJob.getDbId(), k -> new HashMap<>())
+                    .computeIfAbsent(loadJob.getLabel(), k -> new ArrayList<>()).add(loadJob);
         });
+        dbIdToLabelToImageJobs.forEach((dbId, labelToJobs) -> labelToJobs.forEach(
+                (label, jobs) -> putLoadJobs(dbId, label, jobs)));
     }
 
     public Map<Long, WarehouseLoadStatusInfo> getWarehouseLoadInfo() {
@@ -869,18 +924,15 @@ public class LoadMgr implements MemoryTrackable {
         }
     }
 
-    private void putLoadJob(LoadJob loadJob) {
-        idToLoadJob.put(loadJob.getId(), loadJob);
-        Map<String, List<LoadJob>> map =
-                dbIdToLabelToLoadJobs.computeIfAbsent(loadJob.getDbId(), k -> Maps.newConcurrentMap());
-
-        List<LoadJob> jobs = map.computeIfAbsent(loadJob.getLabel(), k -> Lists.newArrayList());
-        jobs.add(loadJob);
-        // The callback of load job which is replayed by image need to be registered in callback factory.
-        // The commit and visible txn will callback the unfinished load job.
-        // Otherwise, the load job always does not be completed while the txn is visible.
-        if (!loadJob.isCompleted()) {
-            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().addCallback(loadJob);
+    private void putLoadJobs(long dbId, String label, List<LoadJob> loadJobs) {
+        addLoadJobs(dbId, label, loadJobs);
+        for (LoadJob loadJob : loadJobs) {
+            // The callback of load job which is replayed by image need to be registered in callback factory.
+            // The commit and visible txn will callback the unfinished load job.
+            // Otherwise, the load job always does not be completed while the txn is visible.
+            if (!loadJob.isCompleted()) {
+                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().addCallback(loadJob);
+            }
         }
     }
 

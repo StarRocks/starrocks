@@ -1,0 +1,112 @@
+-- name: test_flat_json_root_null
+-- A real JSON null, unlike SQL NULL or an internal None placeholder, must survive flattening.
+-- Extract it from an object: parse_json('null') constructs a string in StarRocks.
+-- Populate both controls independently from the original expression, never from a flattened table.
+create table flat_${uuid0} (id int, j json, nn json not null) duplicate key(id)
+distributed by hash(id) buckets 1 properties("replication_num"="1", "flat_json.enable"="true");
+create table plain_${uuid0} (id int, j json, nn json not null) duplicate key(id)
+distributed by hash(id) buckets 1 properties("replication_num"="1", "flat_json.enable"="false");
+insert into flat_${uuid0}
+select n, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"a":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+insert into plain_${uuid0}
+select n, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"a":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+select flat_json_meta(j), flat_json_meta(nn) from flat_${uuid0} [_META_];
+select flat_json_meta(j), flat_json_meta(nn) from plain_${uuid0} [_META_];
+set cbo_json_v2_rewrite = true;
+set cbo_prune_json_subfield = true;
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id>=9 order by id;
+select id, j, nn, j is null, nn is null from plain_${uuid0} where id>=9 order by id;
+select count(*), count(j), count(nn), count(get_json_int(j,'$.a')) from flat_${uuid0};
+select count(*) from flat_${uuid0} where j is null;
+select count(*) from flat_${uuid0} where nn is null;
+set cbo_prune_json_subfield = false;
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id>=9 order by id;
+select count(*) from flat_${uuid0} where j is null;
+set cbo_json_v2_rewrite = false;
+set cbo_prune_json_subfield = true;
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id>=9 order by id;
+select count(*) from flat_${uuid0} where j is null;
+set cbo_prune_json_subfield = false;
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id>=9 order by id;
+select count(*) from flat_${uuid0} where j is null;
+-- Write with both FE optimizations off too. First compact matching flat schemas: the deriver must
+-- retain JSON null even when it sees already-flat input and inspects the remain column.
+insert into flat_${uuid0}
+select n+10, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"a":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+insert into plain_${uuid0}
+select n+10, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"a":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+alter table flat_${uuid0} compact;
+function: wait_compaction_finish("flat_${uuid0}", 1)
+select flat_json_meta(j), flat_json_meta(nn) from flat_${uuid0} [_META_];
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id in (9,10,19,20) order by id;
+-- Now change the segment schema. Compaction must rebuild/transform JSON rather than merely
+-- concatenate matching child columns.
+insert into flat_${uuid0}
+select n+20, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"b":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+insert into plain_${uuid0}
+select n+20, v, v from (select n, parse_json(if(n<=8, concat('{"payload":{"b":',n,'}}'), '{"payload":null}'))->'$.payload' v
+from table(generate_series(1,10)) g(n)) s;
+select count(*) from flat_${uuid0} f join plain_${uuid0} p on f.id=p.id
+where not (json_string(f.j) <=> json_string(p.j)) or not (json_string(f.nn) <=> json_string(p.nn));
+alter table flat_${uuid0} compact;
+function: wait_compaction_finish("flat_${uuid0}", 1)
+select count(*), count(j), count(nn) from flat_${uuid0};
+select id, j, nn, j is null, nn is null from flat_${uuid0} where id in (9,10,19,20,29,30) order by id;
+select count(*) from flat_${uuid0} f join plain_${uuid0} p on f.id=p.id
+where not (json_string(f.j) <=> json_string(p.j)) or not (json_string(f.nn) <=> json_string(p.nn));
+set cbo_json_v2_rewrite = true;
+set cbo_prune_json_subfield = true;
+select count(*) from flat_${uuid0} where j is null;
+select count(*) from flat_${uuid0} where nn is null;
+select count(get_json_int(j,'$.a')), count(get_json_int(j,'$.b')) from flat_${uuid0};
+drop table flat_${uuid0};
+drop table plain_${uuid0};
+
+-- name: test_flat_json_root_null_controls
+-- Keep SQL NULL, a missing extraction, empty objects, the string "null", arrays and scalars distinct.
+-- The extra shapes already require remain: this catches a flattener-only loss even if derivation
+-- independently decided to keep remain for another row.
+create table flat_${uuid0} (id int, j json) duplicate key(id)
+distributed by hash(id) buckets 1 properties("replication_num"="1", "flat_json.enable"="true");
+create table plain_${uuid0} (id int, j json) duplicate key(id)
+distributed by hash(id) buckets 1 properties("replication_num"="1", "flat_json.enable"="false");
+insert into flat_${uuid0}
+select n, case n
+when 13 then parse_json('{"v":null}')->'$.v'
+when 14 then NULL
+when 15 then parse_json('{"other":1}')->'$.missing'
+when 16 then parse_json('{}')
+when 17 then parse_json('{"v":"null"}')->'$.v'
+when 18 then parse_json('[1,null]')
+when 19 then parse_json('{"v":7}')->'$.v'
+when 20 then parse_json('{"other":20}')
+else parse_json(concat('{"a":',n,'}')) end
+from table(generate_series(1,20)) g(n);
+insert into plain_${uuid0}
+select n, case n
+when 13 then parse_json('{"v":null}')->'$.v'
+when 14 then NULL
+when 15 then parse_json('{"other":1}')->'$.missing'
+when 16 then parse_json('{}')
+when 17 then parse_json('{"v":"null"}')->'$.v'
+when 18 then parse_json('[1,null]')
+when 19 then parse_json('{"v":7}')->'$.v'
+when 20 then parse_json('{"other":20}')
+else parse_json(concat('{"a":',n,'}')) end
+from table(generate_series(1,20)) g(n);
+select flat_json_meta(j) from flat_${uuid0} [_META_];
+select id, json_string(j), j is null, j->'$.a' from flat_${uuid0} where id>=13 order by id;
+select id, json_string(j), j is null, j->'$.a' from plain_${uuid0} where id>=13 order by id;
+select count(*), count(j), count(get_json_int(j,'$.a')) from flat_${uuid0};
+select count(*), count(j), count(get_json_int(j,'$.a')) from plain_${uuid0};
+select count(*) from flat_${uuid0} where j is null;
+select count(*) from plain_${uuid0} where j is null;
+select count(*) from flat_${uuid0} f join plain_${uuid0} p on f.id=p.id
+where not (json_string(f.j) <=> json_string(p.j));
+drop table flat_${uuid0};
+drop table plain_${uuid0};

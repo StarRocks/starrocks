@@ -26,6 +26,7 @@ set(COMMON_FILES
   config_update_registry.cpp
   config.cpp
   crash_watchdog.cpp
+  flexible_partial_update.cpp
   glog_init.cpp
   greplog.cpp
   memory/column_allocator.cpp
@@ -60,13 +61,28 @@ set(COMMON_FILES
 )
 
 if (APPLE)
-    list(APPEND COMMON_FILES tracer_mac_shim.cpp)
+    list(APPEND COMMON_FILES
+        tracer_mac_shim.cpp
+        system/cpu_info_darwin.cpp
+    )
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND COMMON_FILES
+        tracer.cpp
+        system/cpu_info_linux.cpp
+    )
 else()
-    list(APPEND COMMON_FILES tracer.cpp)
+    message(FATAL_ERROR "CpuInfo supports only Linux and Darwin")
 endif()
 
 if ("${CMAKE_BUILD_TARGET_ARCH}" STREQUAL "x86" OR "${CMAKE_BUILD_TARGET_ARCH}" STREQUAL "x86_64")
-    list(APPEND COMMON_FILES util/minidump.cpp)
+    list(APPEND COMMON_FILES
+        util/minidump.cpp
+        system/cpu_info_x86.cpp
+    )
+elseif ("${CMAKE_BUILD_TARGET_ARCH}" STREQUAL "aarch64")
+    list(APPEND COMMON_FILES system/cpu_info_arm64.cpp)
+else()
+    message(FATAL_ERROR "CpuInfo supports only x86 and aarch64")
 endif()
 
 ADD_BE_LIB(Common

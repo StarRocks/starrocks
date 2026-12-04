@@ -198,6 +198,10 @@ message PTabletWriterOpenRequest {
         // `txn_log_location(tablet_id, txn_id)`: publish looks that key up first and would
         // short-circuit on the partial log, silently dropping the other nodes' data.
         optional bool multi_node_write = 5;
+        // The destination table's flat_json.* properties; absent when the table sets none. Decides
+        // the physical shape of JSON columns the delta writer produces, replacing the lookup in the
+        // tablet metadata cache (empty before a tablet's first publish under light_weight_tablet_creation).
+        optional FlatJsonConfigPB flat_json_config = 6;
     };
 
     required PUniqueId id = 1;
@@ -234,6 +238,13 @@ message PTabletWriterOpenRequest {
     // for multi olap table sink
     optional int64 sink_id = 36 [default = 0];
     optional bytes encryption_meta = 37;
+
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // Flexible partial update: the incoming chunks carry the hidden per-row column-set id column
+    // "__cset__" (immediately before "__op"), and the writer must record the per-load column-set
+    // dictionary in the rowset. Mirrors TOlapTableSink.flexible_partial_update.
+    optional bool flexible_partial_update = 300;
 };
 
 message PTabletWriterOpenResult {
@@ -271,6 +282,23 @@ message PTabletWriterAddBatchRequest {
     repeated int64 partition_ids = 8;
 };
 
+// Flexible partial update: entries of the per-load column-set dictionary. Each row of a flexible load
+// declares its own subset of columns; the distinct subsets are interned into a dense set-id space by the
+// JSON scanner, and the set-id of each row travels in the hidden "__cset__" column. The dictionary maps a
+// set-id to the sorted column NAMES of that set. The sender ships the entries a channel has not sent yet
+// with the add-chunk request whose rows need them, because the tablet writers decode the set-ids when
+// their memtables flush.
+// Declared before PTabletWriterAddChunkRequest so jprotobuf resolves the type in its top-down parse.
+message PColumnSetPB {
+    repeated string column_names = 1;
+}
+
+message PColumnSetDictPB {
+    // The entry of set-id first_set_id + i.
+    repeated PColumnSetPB sets = 1;
+    optional int32 first_set_id = 2;
+}
+
 message PTabletWriterAddChunkRequest {
     optional PUniqueId id = 1;
     optional int64 index_id = 2;
@@ -293,6 +321,12 @@ message PTabletWriterAddChunkRequest {
     optional bool wait_all_sender_close = 11 [default = false];
     // for multi olap table sink
     optional int64 sink_id = 12 [default = 0];
+
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // Flexible partial update: the entries of the per-load column-set dictionary that the sender has not
+    // sent to this node yet. Set only on the requests of a flexible load whose rows use new set-ids.
+    optional PColumnSetDictPB column_set_dict = 300;
 };
 
 message PTabletWriterAddChunksRequest {
@@ -476,6 +510,21 @@ message PExecPlanFragmentResult {
     // short circuit optimization on `select limit`
     // scan nodes that don't need any scan ranges.
     repeated int32 closed_scan_nodes = 2;
+    // complete runtime filters that have arrived at the scan nodes of this request
+    repeated PScanRuntimeFilterSummary runtime_filter_summaries = 3;
+};
+
+// See TScanRuntimeFilterSummary.
+message PScanRuntimeFilterSummary {
+    optional int32 node_id = 1;
+    optional int32 filter_id = 2;
+    optional int32 slot_id = 3;
+    optional bool has_null = 4;
+    optional bool empty = 5;
+    optional int64 min_value = 6;
+    optional int64 max_value = 7;
+    optional bytes min_string_value = 8;
+    optional bytes max_string_value = 9;
 };
 
 message PExecBatchPlanFragmentsRequest {
@@ -586,11 +635,22 @@ message PKafkaOffsetBatchProxyRequest {
     repeated PKafkaOffsetProxyRequest requests = 1;
 };
 
+// Commits the consumer group offsets of a routine load round; offsets[i] is the last consumed offset of
+// partition_ids[i]
+message PKafkaCommitOffsetProxyRequest {
+    optional PKafkaLoadInfo kafka_info = 1;
+    repeated int32 partition_ids = 2;
+    repeated int64 offsets = 3;
+};
+
 message PProxyRequest {
     optional PKafkaMetaProxyRequest kafka_meta_request = 1;
     optional PKafkaOffsetProxyRequest kafka_offset_request = 101;
     optional PKafkaOffsetBatchProxyRequest kafka_offset_batch_request = 102;
     optional int64 timeout = 103;
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    optional PKafkaCommitOffsetProxyRequest kafka_commit_offset_request = 300;
 };
 
 message PKafkaMetaProxyResult {

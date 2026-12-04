@@ -26,6 +26,7 @@
 #include "storage/lake/delta_writer_finish_mode.h"
 #include "storage/memtable_flush_executor.h"
 #include "storage/rowset/segment_file_info.h"
+#include "storage_primitive/flat_json_config.h"
 
 namespace starrocks {
 class MemTracker;
@@ -278,6 +279,14 @@ public:
         return *this;
     }
 
+    // Flexible partial update: the explicit PTabletWriterOpenRequest.flexible_partial_update flag (set by
+    // the sink from TOlapTableSink.flexible_partial_update). The writer never infers it from the slot
+    // names.
+    DeltaWriterBuilder& set_flexible_partial_update(bool flexible_partial_update) {
+        _flexible_partial_update = flexible_partial_update;
+        return *this;
+    }
+
     DeltaWriterBuilder& set_column_to_expr_value(const std::map<std::string, std::string>* column_to_expr_value) {
         _column_to_expr_value = column_to_expr_value;
         return *this;
@@ -323,6 +332,15 @@ public:
         return *this;
     }
 
+    // The destination table's flat_json.* properties carried by the load request. Decides the shape
+    // of the JSON columns this writer produces. Without it (a table that sets none, or a request from
+    // a sender that predates the field) the writer consults the tablet metadata cache and, on a miss,
+    // follows the be.conf globals.
+    DeltaWriterBuilder& set_flat_json_config(std::shared_ptr<FlatJsonConfig> flat_json_config) {
+        _flat_json_config = std::move(flat_json_config);
+        return *this;
+    }
+
     StatusOr<DeltaWriterPtr> build();
 
 private:
@@ -340,6 +358,7 @@ private:
     int64_t _max_buffer_size{0};
     bool _miss_auto_increment_column{false};
     PartialUpdateMode _partial_update_mode{PartialUpdateMode::ROW_MODE};
+    bool _flexible_partial_update{false};
     const std::map<std::string, std::string>* _column_to_expr_value{nullptr};
     PUniqueId _load_id;
     RuntimeProfile* _profile{nullptr};
@@ -349,6 +368,7 @@ private:
     bool _multi_node_write = false;
     std::shared_ptr<const TabletSchema> _tablet_schema;
     bool _force_build_vector_index_inline = false;
+    std::shared_ptr<FlatJsonConfig> _flat_json_config;
 };
 
 } // namespace starrocks::lake

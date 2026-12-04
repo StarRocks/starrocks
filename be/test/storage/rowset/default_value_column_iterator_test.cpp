@@ -16,6 +16,8 @@
 
 #include "base/utility/defer_op.h"
 #include "column/column_helper.h"
+#include "column/geo_column.h"
+#include "column/nullable_column.h"
 #include "common/config_rowset_fwd.h"
 #include "gtest/gtest.h"
 #include "storage/rowset/column_iterator.h"
@@ -23,6 +25,8 @@
 #include "storage/types.h"
 #include "storage_primitive/column_or_predicate.h"
 #include "storage_primitive/column_predicate_factory.h"
+#include "types/geo_type_info.h"
+#include "types/type_descriptor.h"
 
 namespace starrocks {
 class DefaultValueColumnIteratorTest : public testing::Test {
@@ -49,8 +53,7 @@ TEST_F(DefaultValueColumnIteratorTest, delete_after_column) {
     ASSERT_EQ(1u, row_ranges.size());
     ASSERT_EQ(10u, row_ranges.span_size());
 
-    TypeDescriptor type_desc(LogicalType::TYPE_INT);
-    MutableColumnPtr column = ColumnHelper::create_column(type_desc, true);
+    MutableColumnPtr column = ColumnHelper::create_column(TYPE_INT_DESC, true);
 
     size_t num_rows = 10;
     st = iter.next_batch(&num_rows, column.get());
@@ -61,6 +64,34 @@ TEST_F(DefaultValueColumnIteratorTest, delete_after_column) {
     for (size_t i = 0; i < 10; i++) {
         ASSERT_TRUE(column->is_null(i));
     }
+}
+
+// A GEO column added by schema change can be read back as NULL. A non-NULL default has no row
+// conversion (GeoTypeInfo::from_string is NotSupported), so init() reports it instead of materializing it.
+TEST_F(DefaultValueColumnIteratorTest, geo_default_value) {
+    const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOGRAPHY, GEO_EDGE_ALGORITHM_SPHERICAL, "OGC:CRS84",
+                                       std::nullopt};
+    TypeInfoPtr type_info = get_geo_type_info(TypeDescriptor::create_geo_type(TYPE_GEOGRAPHY, descriptor)).value();
+
+    for (bool has_default_value : {true, false}) {
+        SCOPED_TRACE(has_default_value);
+        DefaultValueColumnIterator iter(has_default_value, has_default_value ? "NULL" : "", true, type_info, 0, 4);
+        ColumnIteratorOptions opts;
+        ASSERT_TRUE(iter.init(opts).ok());
+
+        auto column = NullableColumn::create(GeoColumn::create(GeoColumnDescriptor{descriptor}), NullColumn::create());
+        size_t num_rows = 4;
+        ASSERT_TRUE(iter.next_batch(&num_rows, column.get()).ok());
+        ASSERT_EQ(4, column->size());
+        for (size_t i = 0; i < 4; i++) {
+            ASSERT_TRUE(column->is_null(i));
+        }
+    }
+
+    DefaultValueColumnIterator iter(true, "POINT(1 2)", true, type_info, 0, 4);
+    ColumnIteratorOptions opts;
+    Status st = iter.init(opts);
+    ASSERT_TRUE(st.is_not_supported()) << st;
 }
 
 // Test that DefaultValueColumnIterator properly destroys placement-new'd Datum
@@ -644,6 +675,58 @@ TEST_F(DefaultValueColumnIteratorTest, config_off_restores_legacy_behaviour) {
     SparseRange<> bounded = zone_map_ranges(bounded_iter.get(), {miss2.get()}, nullptr, CompoundNodeType::AND, &src);
     ASSERT_EQ(1u, bounded.size());
     ASSERT_EQ(4u, bounded.span_size());
+}
+
+// A CHAR default value whose column declares no width.
+//
+// The width handed to this iterator is TabletColumn::length(), an int32_t. A materialized CHAR
+// column always declares one in [1, 255], but an extended JSON subfield column does not: it is
+// minted per scan from the query's cast target type, and `CAST(j->'$.x' AS char)` declares no
+// length, so the frontend sends -1. The constructor takes the width as size_t, so that -1 arrived
+// as ~SIZE_MAX and cast back to a negative int32_t inside init(): _pool.allocate() handed back a
+// non-null pointer for a nonsensical size, the null check did not fire, and the memset walked off
+// the end of the pool -- SIGSEGV, taking the whole BE down.
+TEST_F(DefaultValueColumnIteratorTest, char_default_value_without_declared_length) {
+    // Mint the width through TabletColumn, the way the extended-column producers do, so the
+    // int32_t -> size_t conversion under test is the production one.
+    TabletColumn column;
+    column.set_unique_id(0);
+    column.set_name("j.f2");
+    column.set_type(TYPE_CHAR);
+    column.set_is_nullable(true);
+    column.set_length(-1);
+    ASSERT_EQ(-1, column.length());
+
+    DefaultValueColumnIterator iter(true, "hello", true, get_type_info(TYPE_CHAR), column.length(), 3);
+    ColumnIteratorOptions opts;
+    ASSERT_TRUE(iter.init(opts).ok());
+
+    MutableColumnPtr dst = ColumnHelper::create_column(TypeDescriptor::create_char_type(-1), true);
+    size_t num_rows = 3;
+    ASSERT_TRUE(iter.next_batch(&num_rows, dst.get()).ok());
+    ASSERT_EQ(3, dst->size());
+    for (size_t i = 0; i < dst->size(); i++) {
+        ASSERT_FALSE(dst->is_null(i));
+        // No declared width means nothing to pad out to, so the value comes back as it is -- which is
+        // also what the same subfield reads back out of a segment that does store it.
+        ASSERT_EQ("hello", dst->get(i).get_slice().to_string());
+    }
+}
+
+// The other side of the guard above: a CHAR column that does declare a width still pads the default
+// value out to it, because that is how a materialized CHAR column is stored.
+TEST_F(DefaultValueColumnIteratorTest, char_default_value_keeps_declared_padding) {
+    DefaultValueColumnIterator iter(true, "hello", true, get_type_info(TYPE_CHAR), 20, 2);
+    ColumnIteratorOptions opts;
+    ASSERT_TRUE(iter.init(opts).ok());
+
+    MutableColumnPtr dst = ColumnHelper::create_column(TypeDescriptor::create_char_type(20), true);
+    size_t num_rows = 2;
+    ASSERT_TRUE(iter.next_batch(&num_rows, dst.get()).ok());
+    ASSERT_EQ(2, dst->size());
+    for (size_t i = 0; i < dst->size(); i++) {
+        ASSERT_EQ(std::string("hello") + std::string(15, '\0'), dst->get(i).get_slice().to_string());
+    }
 }
 
 } // namespace starrocks

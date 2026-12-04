@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "column/column_helper.h"
+#include "column/const_column.h"
 #include "column/struct_column.h"
 #include "exprs/mock_vectorized_expr.h"
 
@@ -79,7 +80,7 @@ TEST_F(SubfieldExprTest, subfield_test) {
     column->append_datum(datum_struct_2);
 
     {
-        std::unique_ptr<Expr> expr = create_subfield_expr(TypeDescriptor(LogicalType::TYPE_INT), {"id"});
+        std::unique_ptr<Expr> expr = create_subfield_expr(TYPE_INT_DESC, {"id"});
         expr->add_child(new_fake_const_expr(column->clone(), struct_type));
         auto result = expr->evaluate(nullptr, nullptr);
         EXPECT_TRUE(result->is_nullable());
@@ -89,7 +90,7 @@ TEST_F(SubfieldExprTest, subfield_test) {
     }
 
     {
-        std::unique_ptr<Expr> expr = create_subfield_expr(TypeDescriptor(LogicalType::TYPE_INT), {"name"});
+        std::unique_ptr<Expr> expr = create_subfield_expr(TYPE_INT_DESC, {"name"});
         expr->add_child(new_fake_const_expr(column->clone(), struct_type));
         auto result = expr->evaluate(nullptr, nullptr);
         EXPECT_TRUE(result->is_nullable());
@@ -121,7 +122,7 @@ TEST_F(SubfieldExprTest, subfield_null_test) {
         datum_struct_3.push_back("cruise");
         column->append_datum(datum_struct_3);
 
-        std::unique_ptr<Expr> expr = create_subfield_expr(TypeDescriptor(LogicalType::TYPE_INT), {"id"});
+        std::unique_ptr<Expr> expr = create_subfield_expr(TYPE_INT_DESC, {"id"});
         expr->add_child(new_fake_const_expr(std::move(column), struct_type));
         auto result = expr->evaluate(nullptr, nullptr);
         EXPECT_TRUE(result->is_nullable());
@@ -148,7 +149,7 @@ TEST_F(SubfieldExprTest, subfield_null_test) {
         datum_struct_3.push_back("cruise");
         column->append_datum(datum_struct_3);
 
-        std::unique_ptr<Expr> expr = create_subfield_expr(TypeDescriptor(LogicalType::TYPE_INT), {"id"});
+        std::unique_ptr<Expr> expr = create_subfield_expr(TYPE_INT_DESC, {"id"});
         expr->add_child(new_fake_const_expr(std::move(column), struct_type));
         auto result = expr->evaluate(nullptr, nullptr);
         EXPECT_TRUE(result->is_nullable());
@@ -179,7 +180,7 @@ TEST_F(SubfieldExprTest, subfield_clone_test) {
     datum_struct_3.push_back("cruise");
     column->append_datum(datum_struct_3);
 
-    std::unique_ptr<Expr> expr = create_subfield_expr(TypeDescriptor(LogicalType::TYPE_INT), {"id"});
+    std::unique_ptr<Expr> expr = create_subfield_expr(TYPE_INT_DESC, {"id"});
     expr->add_child(new_fake_const_expr(column->clone(), struct_type));
     auto result = expr->evaluate(nullptr, nullptr);
     EXPECT_TRUE(result->is_nullable());
@@ -223,10 +224,60 @@ TEST_F(SubfieldExprTest, subfield_multi_level_test) {
     datum_struct_3_level1.push_back(datum_struct_3_level2);
     column->append_datum(datum_struct_3_level1);
 
-    std::unique_ptr<Expr> expr = create_subfield_expr(TypeDescriptor(LogicalType::TYPE_INT), {"level1", "level2"});
+    std::unique_ptr<Expr> expr = create_subfield_expr(TYPE_INT_DESC, {"level1", "level2"});
     expr->add_child(new_fake_const_expr(std::move(column), struct_type));
     auto result = expr->evaluate(nullptr, nullptr);
     EXPECT_TRUE(result->is_nullable());
     EXPECT_EQ("['smith', NULL, 'cruise']", result->debug_string());
+}
+
+// A constant struct column, such as the one CAST(<constant json> AS STRUCT<...>) returns, reports
+// `kNumRows` logical rows but keeps a single physical row. SubfieldExpr used to walk straight into
+// that single row and pair the resulting one-row field column with a `kNumRows`-sized null column,
+// so every row past the first read uninitialized heap memory (an int field) or walked off the end
+// of the offsets (a varchar field, a BE SIGSEGV).
+TEST_F(SubfieldExprTest, subfield_const_column_test) {
+    constexpr size_t kNumRows = 10;
+
+    TypeDescriptor struct_type;
+    struct_type.type = LogicalType::TYPE_STRUCT;
+    struct_type.children.emplace_back(LogicalType::TYPE_INT);
+    struct_type.field_names.emplace_back("id");
+    struct_type.children.emplace_back(LogicalType::TYPE_VARCHAR);
+    struct_type.field_names.emplace_back("name");
+
+    auto one_row = ColumnHelper::create_column(struct_type, false);
+    DatumStruct datum_struct;
+    datum_struct.push_back(7);
+    datum_struct.push_back("hello");
+    one_row->append_datum(datum_struct);
+    auto const_column = ConstColumn::create(std::move(one_row), kNumRows);
+    ASSERT_EQ(kNumRows, const_column->size());
+
+    {
+        std::unique_ptr<Expr> expr = create_subfield_expr(TypeDescriptor(LogicalType::TYPE_INT), {"id"});
+        expr->add_child(new_fake_const_expr(const_column->clone(), struct_type));
+        auto result = expr->evaluate(nullptr, nullptr);
+        ASSERT_EQ(kNumRows, result->size());
+        const auto* subfield_column = ColumnHelper::get_data_column(result.get());
+        ASSERT_EQ(kNumRows, subfield_column->size());
+        for (size_t i = 0; i < kNumRows; i++) {
+            EXPECT_FALSE(result->is_null(i)) << "row " << i;
+            EXPECT_EQ("7", subfield_column->debug_item(i)) << "row " << i;
+        }
+    }
+
+    {
+        std::unique_ptr<Expr> expr = create_subfield_expr(TypeDescriptor(LogicalType::TYPE_VARCHAR), {"name"});
+        expr->add_child(new_fake_const_expr(const_column->clone(), struct_type));
+        auto result = expr->evaluate(nullptr, nullptr);
+        ASSERT_EQ(kNumRows, result->size());
+        const auto* subfield_column = ColumnHelper::get_data_column(result.get());
+        ASSERT_EQ(kNumRows, subfield_column->size());
+        for (size_t i = 0; i < kNumRows; i++) {
+            EXPECT_FALSE(result->is_null(i)) << "row " << i;
+            EXPECT_EQ("'hello'", subfield_column->debug_item(i)) << "row " << i;
+        }
+    }
 }
 } // namespace starrocks

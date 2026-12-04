@@ -62,6 +62,7 @@
 namespace starrocks {
 
 class DescriptorTbl;
+class KafkaScanRangeReport;
 class ObjectPool;
 class Status;
 class Expr;
@@ -351,6 +352,11 @@ public:
 
     void update_num_bytes_scan_from_source(int64_t scan_bytes) { _num_bytes_scan_from_source.fetch_add(scan_bytes); }
 
+    // The bytes the load received from its clients through stream load pipes, as they were sent.
+    int64_t num_bytes_received_from_stream() const noexcept { return _num_bytes_received_from_stream.load(); }
+
+    void update_num_bytes_received_from_stream(int64_t bytes) { _num_bytes_received_from_stream.fetch_add(bytes); }
+
     void update_num_datacache_read_bytes(const int64_t read_bytes) {
         _num_datacache_read_bytes.fetch_add(read_bytes, std::memory_order_relaxed);
     }
@@ -560,6 +566,19 @@ public:
         _sink_commit_infos.emplace_back(sink_commit_info);
     }
 
+    // Set when the fragment instance consumes Kafka scan ranges, before any of them starts; the final exec status
+    // report carries what they consumed.
+    void set_kafka_scan_range_report(std::shared_ptr<KafkaScanRangeReport> report) {
+        _kafka_scan_range_report = std::move(report);
+    }
+    const std::shared_ptr<KafkaScanRangeReport>& kafka_scan_range_report() const { return _kafka_scan_range_report; }
+
+    // The source that a routine load names for its rejected records, see LoadPathStateHelper. A fragment instance that
+    // consumes Kafka scan ranges sets it before any of them starts.
+    void set_routine_load_source_info(std::string source_info) {
+        _query_options.__set_routine_load_source_info(std::move(source_info));
+    }
+
     // get mem limit for load channel
     // if load mem limit is not set, or is zero, using query mem limit instead.
     int64_t get_load_mem_limit() const;
@@ -757,6 +776,8 @@ private:
     std::atomic<int64_t> _num_rows_load_filtered{0};     // unqualified rows
     std::atomic<int64_t> _num_rows_load_unselected{0};   // rows filtered by predicates
     std::atomic<int64_t> _num_bytes_scan_from_source{0}; // total bytes scan from source node
+    // bytes received through stream load pipes
+    std::atomic<int64_t> _num_bytes_received_from_stream{0};
 
     // datacache select metrics
     std::atomic<int64_t> _num_datacache_read_bytes{0};
@@ -783,6 +804,8 @@ private:
 
     std::mutex _sink_commit_infos_lock;
     std::vector<TSinkCommitInfo> _sink_commit_infos;
+
+    std::shared_ptr<KafkaScanRangeReport> _kafka_scan_range_report;
 
     RuntimeFilterPort* _runtime_filter_port = nullptr;
     RuntimeFilterRegistry* _runtime_filter_registry = nullptr;

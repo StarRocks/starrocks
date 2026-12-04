@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <roaring/roaring.hh>
@@ -45,6 +46,9 @@ StatusOr<ChunkIteratorPtr> new_reusable_segment_iterator(const std::shared_ptr<S
                                                          const Schema& iterator_schema, const Schema& output_schema,
                                                          const SegmentReadOptions& options,
                                                          ChunkIteratorPtr* reusable_slot);
+// Adds to its stats what a segment iterator (a reusable slot) has read since the last flush; a no-op for any
+// other iterator.
+void flush_segment_iterator_io_stats(ChunkIterator* iter);
 StatusOr<SparseRange<>> get_prepared_pruned_row_ranges(const std::shared_ptr<Segment>& segment, const Schema& schema,
                                                        const SegmentReadOptions& options);
 
@@ -58,9 +62,11 @@ StatusOr<SparseRange<>> block_aligned_rowid_range_from_seek_ranges(Segment* segm
 // path can precompute rowid windows and reuse them later.
 // Each result is std::nullopt when the corresponding range is empty on this segment.
 // If |stats| is not null, the reads made to resolve the ranges are added to it.
+// Optional scan controls preserve the caller's page-cache policy and cancellation.
 StatusOr<std::vector<std::optional<Range<rowid_t>>>> segment_seek_ranges_to_rowid_ranges(
         const std::shared_ptr<Segment>& segment, const std::vector<SeekRange>& ranges,
-        const LakeIOOptions& lake_io_opts, OlapReaderStatistics* stats = nullptr);
+        const LakeIOOptions& lake_io_opts, OlapReaderStatistics* stats = nullptr, bool use_page_cache = false,
+        const std::atomic<bool>* is_cancelled = nullptr);
 // Convenience wrapper for a single SeekRange.
 StatusOr<std::optional<Range<rowid_t>>> segment_seek_range_to_rowid_range(const std::shared_ptr<Segment>& segment,
                                                                           const SeekRange& range,
@@ -106,5 +112,11 @@ StatusOr<roaring::Roaring> evaluate_pred_tree_to_bitmap(
 StatusOr<roaring::Roaring> evaluate_delete_survivors_to_bitmap(
         const DisjunctivePredicates& delete_predicates, const Schema& schema,
         const std::vector<std::unique_ptr<ColumnIterator>>& column_iterators_by_cid, const roaring::Roaring& candidate);
+
+// Sorting key of a predicate column when predicate late materialization reorders the columns: the evaluate time
+// per filtered-out row, evaluate_ns / (1 - selectivity). Lower goes first. A cheap predicate that filters a bit less
+// thus goes before an expensive one that filters a bit more, since the first column is evaluated on every row.
+// A predicate that filters nothing goes last.
+double predicate_column_order_score(double evaluate_ns, double selectivity);
 
 } // namespace starrocks

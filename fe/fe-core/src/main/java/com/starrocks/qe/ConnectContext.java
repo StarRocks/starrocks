@@ -79,6 +79,7 @@ import com.starrocks.service.arrow.flight.sql.ArrowFlightSqlConnectContext;
 import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.analyzer.PreResolvedState;
 import com.starrocks.sql.analyzer.SemanticException;
+import com.starrocks.sql.ast.CTERelation;
 import com.starrocks.sql.ast.CleanTemporaryTableStmt;
 import com.starrocks.sql.ast.ExecuteStmt;
 import com.starrocks.sql.ast.OriginStatement;
@@ -96,6 +97,7 @@ import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.statistics.StatisticsLoadBudget;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.spm.SQLPlanStorage;
+import com.starrocks.system.SystemInfoService;
 import com.starrocks.thrift.TPipelineProfileLevel;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.thrift.TWorkGroup;
@@ -247,6 +249,9 @@ public class ConnectContext {
     private ConnectContext parent;
 
     private boolean relationAliasCaseInsensitive = false;
+    // Alias mode of the query outside the outermost connector view being expanded; null when no connector
+    // view is being expanded. A native view nested in a connector view switches back to it.
+    private Boolean relationAliasCaseInsensitiveOutsideConnectorView = null;
 
     // Keys of the views currently being expanded on the analysis path, used to detect cyclic view
     // definitions. It lives on the session (not on a single QueryAnalyzer.Visitor) so the path is
@@ -254,12 +259,13 @@ public class ConnectContext {
     // cycle routed through a subquery would otherwise reset the per-Visitor set on every hop.
     private final Set<String> viewExpansionPath = Sets.newHashSet();
 
-    // Names of the recursive CTEs whose recursive member is currently being analyzed. Like
+    // The recursive CTE definitions whose recursive member is currently being analyzed, matched by identity
+    // so a same-named CTE that shadows one is not taken for it. Like
     // viewExpansionPath it lives on the session (not on a single QueryAnalyzer.Visitor) so it is
     // shared across the fresh QueryAnalyzer instances spawned for scalar/IN/EXISTS subqueries; a
     // recursive reference routed through such a subquery would otherwise not see the enclosing
     // recursive CTE, fall through to the optimizer and expand without end (StackOverflowError).
-    private final Set<String> recursiveCteAnalysisPath = Sets.newHashSet();
+    private final Set<CTERelation> recursiveCteAnalysisPath = Sets.newIdentityHashSet();
 
     private final Map<String, PrepareStmtContext> preparedStmtCtxs = Maps.newHashMap();
 
@@ -346,6 +352,18 @@ public class ConnectContext {
 
     public Map<Long, Long> getScanVersionOverride() {
         return scanVersionOverride;
+    }
+
+    // Start task run id of the incremental MV refresh whose staged TVR window this connection's insert commits;
+    // see IVMInsertLoadTxnCallback.
+    private String tvrStagingOwner = null;
+
+    public void setTvrStagingOwner(String tvrStagingOwner) {
+        this.tvrStagingOwner = tvrStagingOwner;
+    }
+
+    public String getTvrStagingOwner() {
+        return tvrStagingOwner;
     }
 
     public void setOptimizeRewrite(boolean optimizeRewrite) {
@@ -1408,11 +1426,19 @@ public class ConnectContext {
         return relationAliasCaseInsensitive;
     }
 
+    public Boolean getRelationAliasCaseInsensitiveOutsideConnectorView() {
+        return relationAliasCaseInsensitiveOutsideConnectorView;
+    }
+
+    public void setRelationAliasCaseInsensitiveOutsideConnectorView(Boolean value) {
+        this.relationAliasCaseInsensitiveOutsideConnectorView = value;
+    }
+
     public Set<String> getViewExpansionPath() {
         return viewExpansionPath;
     }
 
-    public Set<String> getRecursiveCteAnalysisPath() {
+    public Set<CTERelation> getRecursiveCteAnalysisPath() {
         return recursiveCteAnalysisPath;
     }
 
@@ -1709,6 +1735,48 @@ public class ConnectContext {
 
     public int getAliveComputeNumber() {
         return globalStateMgr.getNodeMgr().getClusterInfo().getAliveComputeNodeNumber();
+    }
+
+    /**
+     * Whether the planner counts the alive execution nodes of the query's warehouse
+     * ({@link #getQueryExecNodeNumber()}) instead of the alive backends. It only applies in shared-data mode, where a
+     * cluster usually has no backends at all, and session variable enable_cbo_warehouse_exec_nodes can turn it off.
+     */
+    public boolean isUseWarehouseExecNodes() {
+        return RunMode.isSharedDataMode() && sessionVariable.isEnableCboWarehouseExecNodes();
+    }
+
+    /**
+     * The number of alive execution nodes that can run the current query. In shared-data mode these are the alive
+     * backends and compute nodes of the session's warehouse, whatever compute node groups it has. In shared-nothing mode
+     * these are the alive backends. A positive cbo_debug_alive_backend_number replaces the result.
+     *
+     * <p>It only reads node states kept in FE memory and never calls StarMgr, because the optimizer asks for it while
+     * it costs every join.
+     */
+    public int getQueryExecNodeNumber() {
+        int debugNodeNumber = sessionVariable.getCboDebugAliveBackendNumber();
+        if (debugNodeNumber > 0) {
+            return debugNodeNumber;
+        }
+        SystemInfoService clusterInfo = globalStateMgr.getNodeMgr().getClusterInfo();
+        if (!RunMode.isSharedDataMode()) {
+            return Math.max(1, clusterInfo.getAliveBackendNumber());
+        }
+
+        long nodeNumber = 0;
+        Long warehouseId = getCurrentWarehouseIdAllowNull();
+        if (warehouseId != null) {
+            long warehouse = warehouseId;
+            nodeNumber = clusterInfo.backendAndComputeNodeStream()
+                    .filter(node -> node.isAlive() && node.getWarehouseId() == warehouse)
+                    .count();
+        }
+        if (nodeNumber == 0) {
+            // The warehouse has no alive node this FE knows of; fall back to every alive compute node.
+            nodeNumber = clusterInfo.getAliveComputeNodeNumber() + clusterInfo.getAliveBackendNumber();
+        }
+        return (int) Math.max(1, nodeNumber);
     }
 
     /**

@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical d - h"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # 指标 d 到 h
@@ -13,7 +14,7 @@ description: "Alphabetical d - h"
 - [异步物化视图指标](../metrics-materialized_view.md)
 - [存算分离仪表盘指标和 Starlet 仪表盘指标](../metrics-shared-data.md)
 
-有关如何为 StarRocks 集群构建监控服务的更多信息，请参阅[监控和告警](../monitoring.md)。
+有关如何为 StarRocks 集群构建监控服务的更多信息，请参阅[监控和告警](../prometheus_grafana.md)。
 
 :::
 
@@ -412,6 +413,24 @@ description: "Alphabetical d - h"
 - 类型: 平均值
 - 描述: 模式变更中的作业数量。
 
+## `flat_json_compaction_fallback_total`
+
+- 单位：计数
+- 类型：累积值
+- 描述：Compaction 中扁平化失败后回退为普通 JSON 的尝试次数。不包括普通 JSON 合并，以及由 `flat_json_compaction_plain_fallback_total` 统计的内存阈值触发的回退。
+
+## `flat_json_write_declined_total`
+
+- 单位：计数
+- 类型：累积值
+- 描述：Segment 写入时，NULL 行比例超过配置阈值而放弃 JSON 扁平化的次数。全为 NULL 的列以及普通的无可提取路径情况不计入。
+
+## `flat_json_write_fallback_total`
+
+- 单位：计数
+- 类型：累积值
+- 描述：导入时扁平化失败后回退为普通 JSON 的尝试次数。不包括没有值得提取的路径的列。
+
 ## `float_column_pool_bytes`
 
 - 单位: 字节
@@ -445,6 +464,13 @@ description: "Alphabetical d - h"
 - 类型：计数器
 - 标签：`fstype`（`cachefs`）
 - 描述：存算分离集群读取云原生表文件时 Data Cache 的累计未命中次数。每次读取最多涉及一个缓存块。按字节统计的指标参见 `default_cache_miss_bytes`。
+
+## `gtid_timestamp_ahead_of_clock_ms`
+
+- 单位: 毫秒
+- 类型: 瞬时
+- 标签: `is_leader`
+- 描述: Leader FE 上 gtid 发号器最近一条时间戳相对本机墙上时钟快多少（`max(0, lastTimestamp - now)`）。正值表示发号器快于本机时钟。切主后通常不超过 `gtid_batch_window_ms`，墙上时钟追上后回到 `0`。若长期远大于该窗口，说明曾经发出的时间戳已远快于本机时钟并已写入元数据。仅 Leader FE 上报（`is_leader="true"`）。尚未发过号，或墙上时钟已经追上时，均为 `0`。
 
 ## `hive_write_bytes`
 

@@ -18,6 +18,7 @@
 #include <chrono>
 #include <future>
 #include <new>
+#include <numeric>
 #include <optional>
 #include <thread>
 #include <unordered_set>
@@ -29,6 +30,7 @@
 #include "column/binary_column.h"
 #include "column/chunk.h"
 #include "column/chunk_factory.h"
+#include "column/datum_tuple.h"
 #include "column/fixed_length_column.h"
 #include "column/schema.h"
 #include "column/vectorized_fwd.h"
@@ -36,6 +38,7 @@
 #include "common/config_ingest_fwd.h"
 #include "common/config_lake_fwd.h"
 #include "common/config_rowset_fwd.h"
+#include "common/constexpr.h"
 #include "common/logging.h"
 #include "fs/fs.h"
 #include "fs/fs_factory.h"
@@ -55,8 +58,10 @@
 #include "storage/rowset/options.h"
 #include "storage/rowset/rowset_options.h"
 #include "storage/rowset/segment_options.h"
+#include "storage/sort_key_bounds.h"
 #include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
+#include "storage/tablet_schema_map.h"
 #include "storage_primitive/column_predicate_factory.h"
 #include "storage_primitive/disjunctive_predicates.h"
 #include "storage_primitive/predicate_tree/predicate_tree.hpp"
@@ -229,6 +234,40 @@ TEST_F(LakeRowsetTest, test_data_size_after_deletion_scales_by_live_fraction) {
     EXPECT_EQ(600, rs.data_size_after_deletion());
 }
 
+// A segment written by the tablet writer records its sort key bounds in the encoded form only.
+TEST_F(LakeRowsetTest, WriterStoresEncodedSortKeyBounds) {
+    ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(_tablet_metadata->id()));
+    ASSIGN_OR_ABORT(auto writer, tablet.new_writer(kHorizontal, next_id()));
+    ASSERT_OK(writer->open());
+    auto c0 = Int32Column::create();
+    auto c1 = Int32Column::create();
+    for (int key : {3, 7, 11, 42}) {
+        c0->append(key);
+        c1->append(key * 2);
+    }
+    Chunk chunk({c0, c1}, _schema);
+    ASSERT_OK(writer->write(chunk));
+    ASSERT_OK(writer->finish());
+    ASSERT_EQ(1, writer->segments().size());
+
+    SegmentMetadataPB meta;
+    writer->segments()[0].to_proto(0, &meta);
+    writer->close();
+
+    EXPECT_FALSE(meta.has_deprecated_sort_key_min());
+    EXPECT_FALSE(meta.has_deprecated_sort_key_max());
+    EXPECT_TRUE(meta.has_sort_key_min_encoded());
+    EXPECT_TRUE(meta.has_sort_key_max_encoded());
+    EXPECT_TRUE(has_segment_sort_key_bounds(meta));
+
+    VariantTuple min, max;
+    ASSERT_OK(decode_segment_sort_key_bounds(meta, &min, &max));
+    ASSERT_EQ(1, min.size());
+    ASSERT_EQ(1, max.size());
+    EXPECT_EQ(3, min[0].value().get_int32());
+    EXPECT_EQ(42, max[0].value().get_int32());
+}
+
 TEST_F(LakeRowsetTest, test_load_segments) {
     create_rowsets_for_testing();
 
@@ -243,7 +282,7 @@ TEST_F(LakeRowsetTest, test_load_segments) {
     ASSIGN_OR_ABORT(auto segments1, rowset->segments(false));
     ASSERT_EQ(3, segments1.size());
     for (const auto& seg : segments1) {
-        auto segment = cache->lookup_segment(seg->file_name());
+        auto segment = cache->lookup_segment(MetacacheKey::TEST_from_string(seg->file_name()));
         ASSERT_TRUE(segment == nullptr);
     }
 
@@ -252,7 +291,7 @@ TEST_F(LakeRowsetTest, test_load_segments) {
     ASSIGN_OR_ABORT(auto segments2, rowset->segments(lake_io_opts));
     ASSERT_EQ(3, segments2.size());
     for (const auto& seg : segments2) {
-        auto segment = cache->lookup_segment(seg->file_name());
+        auto segment = cache->lookup_segment(MetacacheKey::TEST_from_string(seg->file_name()));
         ASSERT_TRUE(segment != nullptr);
     }
 }
@@ -277,7 +316,7 @@ TEST_F(LakeRowsetTest, test_hold_segments_reuses_and_skips_metacache) {
     ASSIGN_OR_ABORT(auto first, rowset->segments(lake_io_opts));
     ASSERT_EQ(3, first.size());
     for (const auto& seg : first) {
-        EXPECT_TRUE(cache->lookup_segment(seg->file_name()) == nullptr);
+        EXPECT_TRUE(cache->lookup_segment(MetacacheKey::TEST_from_string(seg->file_name())) == nullptr);
     }
 
     // Second call: the very same Segment instances, no reload.
@@ -294,7 +333,7 @@ TEST_F(LakeRowsetTest, test_hold_segments_reuses_and_skips_metacache) {
         EXPECT_EQ(first[i].get(), via_get_segments[i].get());
     }
     for (const auto& seg : first) {
-        EXPECT_TRUE(cache->lookup_segment(seg->file_name()) == nullptr);
+        EXPECT_TRUE(cache->lookup_segment(MetacacheKey::TEST_from_string(seg->file_name())) == nullptr);
     }
 }
 
@@ -321,7 +360,7 @@ TEST_F(LakeRowsetTest, test_hold_segments_falls_back_for_segment_range_rowset) {
     ASSERT_EQ(2, first.size());
     // The fallback keeps filling the shared metadata cache, which is what the read pass relies on.
     for (const auto& seg : first) {
-        EXPECT_TRUE(cache->lookup_segment(seg->file_name()) != nullptr);
+        EXPECT_TRUE(cache->lookup_segment(MetacacheKey::TEST_from_string(seg->file_name())) != nullptr);
     }
     // And the reuse still works, through the cache rather than through a held set.
     ASSIGN_OR_ABORT(auto second, rowset->segments(lake_io_opts));
@@ -951,7 +990,8 @@ TEST_F(LakeRowsetTest, test_chunk_size_falls_back_when_held_segments_do_not_fit)
     // ... and the downgrade turned the metadata cache back on for it, so the reuse mechanism the
     // fallback restores is actually in place.
     for (const auto& seg : sibling_segments) {
-        EXPECT_TRUE(_tablet_mgr->metacache()->lookup_segment(seg->file_name()) != nullptr);
+        EXPECT_TRUE(_tablet_mgr->metacache()->lookup_segment(MetacacheKey::TEST_from_string(seg->file_name())) !=
+                    nullptr);
     }
 }
 
@@ -1060,6 +1100,37 @@ TEST_F(LakeRowsetTest, test_chunk_size_charges_stream_buffers) {
               task.chunk_size_with_held_segments(kLimit / 8, kRows, kFootprint, kSources, kLimit / 2));
 }
 
+#ifdef USE_STAROS
+TEST_F(LakeRowsetTest, compaction_prefetch_divides_budget_across_physical_segments) {
+    create_rowsets_for_testing();
+    auto rs = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0);
+    ASSERT_EQ(3, rs->num_segments());
+    CompactionTaskContext context(next_id(), _tablet_metadata->id(), 456, false, false, nullptr);
+    VersionedTablet vt(nullptr, _tablet_metadata);
+    VerticalCompactionTask task(vt, {rs}, &context, _tablet_schema);
+    const auto saved_window = config::lake_compaction_prefetch_window_blocks;
+    const auto saved_limit = config::compaction_memory_limit_per_worker;
+    DeferOp restore([&] {
+        config::lake_compaction_prefetch_window_blocks = saved_window;
+        config::compaction_memory_limit_per_worker = saved_limit;
+    });
+
+    config::compaction_memory_limit_per_worker = 0;
+    config::lake_compaction_prefetch_window_blocks = 0;
+    EXPECT_EQ(0, task.prefetch_blocks_per_segment());
+    // A budget smaller than the segment count still keeps one block ahead per segment.
+    config::lake_compaction_prefetch_window_blocks = 1;
+    EXPECT_EQ(1, task.prefetch_blocks_per_segment());
+    config::lake_compaction_prefetch_window_blocks = 9;
+    EXPECT_EQ(3, task.prefetch_blocks_per_segment());
+    config::compaction_memory_limit_per_worker = 8LL * 6 * config::starlet_star_cache_block_size_bytes;
+    EXPECT_EQ(2, task.prefetch_blocks_per_segment());
+    // A memory limit below one block turns the read-ahead off.
+    config::compaction_memory_limit_per_worker = 8LL * config::starlet_star_cache_block_size_bytes - 1;
+    EXPECT_EQ(0, task.prefetch_blocks_per_segment());
+}
+#endif
+
 // A pass over a large fan-in picks the shrunk buffer for both its own segment loads and the reader it
 // feeds, and counts itself in the task stats.
 TEST_F(LakeRowsetTest, test_vertical_pass_shrinks_stream_buffer) {
@@ -1117,16 +1188,16 @@ TEST_F(LakeRowsetTest, test_segment_update_cache_size) {
         //create the dummy segment and put it into metacache
         auto dummy_segment =
                 std::make_shared<Segment>(fs, FileInfo{path}, sample_segment->id(), schema, _tablet_mgr.get());
-        cache->cache_segment(path, dummy_segment);
-        EXPECT_EQ(dummy_segment, cache->lookup_segment(path));
-        auto sz1 = cache->memory_usage();
+        cache->cache_segment(MetacacheKey::TEST_from_string(path), dummy_segment);
+        EXPECT_EQ(dummy_segment, cache->lookup_segment(MetacacheKey::TEST_from_string(path)));
+        auto sz1 = cache->segment_metadata_memory_usage();
 
         auto mirror_segment =
                 std::make_shared<Segment>(fs, FileInfo{path}, sample_segment->id(), schema, _tablet_mgr.get());
         LakeIOOptions lake_io_opts{.fill_data_cache = true};
         auto st = mirror_segment->open(nullptr, nullptr, lake_io_opts);
         EXPECT_TRUE(st.ok());
-        auto sz2 = cache->memory_usage();
+        auto sz2 = cache->segment_metadata_memory_usage();
         // no memory_usage change, because the instance in metacache is different from this mirror_segment
         EXPECT_EQ(sz1, sz2);
     }
@@ -1138,14 +1209,14 @@ TEST_F(LakeRowsetTest, test_segment_update_cache_size) {
         //create the dummy segment and put it into metacache
         auto mirror_segment =
                 std::make_shared<Segment>(fs, FileInfo{path}, sample_segment->id(), schema, _tablet_mgr.get());
-        cache->cache_segment(path, mirror_segment);
-        auto sz1 = cache->memory_usage();
+        cache->cache_segment(MetacacheKey::TEST_from_string(path), mirror_segment);
+        auto sz1 = cache->segment_metadata_memory_usage();
         auto ssz1 = mirror_segment->mem_usage();
 
         LakeIOOptions lake_io_opts{.fill_data_cache = true};
         auto st = mirror_segment->open(nullptr, nullptr, lake_io_opts);
         EXPECT_TRUE(st.ok());
-        auto sz2 = cache->memory_usage();
+        auto sz2 = cache->segment_metadata_memory_usage();
         auto ssz2 = mirror_segment->mem_usage();
         // mem usage updated after the segment is opened.
         EXPECT_LT(sz1, sz2);
@@ -1292,8 +1363,7 @@ namespace {
 
 static VariantPB make_int_variant_pb(int32_t v) {
     VariantPB var;
-    TypeDescriptor td(TYPE_INT);
-    *var.mutable_type() = td.to_protobuf();
+    *var.mutable_type() = TYPE_INT_DESC.to_protobuf();
     var.set_value(std::to_string(v));
     return var;
 }
@@ -1445,6 +1515,56 @@ TEST_F(LakeRowsetTest, test_tablet_range_pruning_only_for_shared_segments) {
     ASSERT_EQ(count_rows_from_iters(iters2), 3 * 2);
 }
 
+// union_segments = false: a non-overlapped rowset returns one iterator per segment, in segment order, instead of a
+// union of them, so that the caller's union reads the next segments ahead within the rowset too. The rows are the same.
+TEST_F(LakeRowsetTest, test_non_overlapped_rowset_without_segment_union) {
+    ASSERT_NO_FATAL_FAILURE(
+            add_rowset_with_segment_keys({{1, 2, 3}, {10, 11}, {20, 21, 22, 23}}, {false, false, false}));
+    const int rowset_index = _tablet_metadata->rowsets_size() - 1;
+    _tablet_metadata->mutable_rowsets(rowset_index)->set_overlapped(false);
+    CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+
+    auto read_keys = [&](bool union_segments, size_t* num_iters) {
+        auto rowset = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, rowset_index,
+                                                     0 /* compaction_segment_limit */);
+        RowsetReadOptions rs_opts;
+        OlapReaderStatistics stats;
+        rs_opts.stats = &stats;
+        rs_opts.tablet_schema = std::make_shared<const TabletSchema>(_tablet_metadata->schema());
+        rs_opts.union_segments = union_segments;
+        auto input_schema = ChunkHelper::convert_schema(_tablet_schema, std::vector<ColumnId>{0});
+        std::vector<int32_t> keys;
+        auto iters_or = rowset->read(input_schema, rs_opts);
+        CHECK(iters_or.ok()) << iters_or.status();
+        *num_iters = iters_or.value().size();
+        for (const auto& it : iters_or.value()) {
+            CHECK(it->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS).ok());
+            CHECK(it->init_output_schema(std::unordered_set<uint32_t>()).ok());
+            auto chunk = ChunkFactory::new_chunk(it->schema(), 1024);
+            while (true) {
+                chunk->reset();
+                auto st = it->get_next(chunk.get());
+                if (st.is_end_of_file()) {
+                    break;
+                }
+                CHECK(st.ok()) << st.to_string();
+                for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                    keys.push_back(chunk->get(i)[0].get_int32());
+                }
+            }
+            it->close();
+        }
+        return keys;
+    };
+    const std::vector<int32_t> expected{1, 2, 3, 10, 11, 20, 21, 22, 23};
+    size_t unioned = 0;
+    size_t separate = 0;
+    EXPECT_EQ(expected, read_keys(true, &unioned));
+    EXPECT_EQ(expected, read_keys(false, &separate));
+    EXPECT_EQ(1, unioned);
+    EXPECT_EQ(3, separate);
+}
+
 TEST_F(LakeRowsetTest, test_tablet_range_pruning_inclusive_exclusive) {
     create_rowsets_for_testing();
     auto* rs_meta = _tablet_metadata->mutable_rowsets(0);
@@ -1518,8 +1638,8 @@ TEST_F(LakeRowsetTest, test_read_fills_metadata_cache_for_unholdable_rowset) {
     // The read went through the per-read load path with the downgrade applied: segments cached.
     const auto& rs_meta = _tablet_metadata->rowsets(0);
     for (int i = 1; i < 3; i++) {
-        EXPECT_TRUE(cache->lookup_segment(_tablet_mgr->segment_location(
-                            _tablet_metadata->id(), rs_meta.segment_metas(i).filename())) != nullptr);
+        EXPECT_TRUE(cache->lookup_segment(MetacacheKey::TEST_from_string(_tablet_mgr->segment_location(
+                            _tablet_metadata->id(), rs_meta.segment_metas(i).filename()))) != nullptr);
     }
 }
 
@@ -1712,6 +1832,311 @@ TEST_F(LakeRowsetTest, test_rowset_range_decodes_with_rowset_schema_not_current)
     EXPECT_TRUE(seek_range->inclusive_upper());
 }
 
+// After a metadata-only trailing sort-key add on a range-distributed tablet, old rowsets keep their archived (arity-1)
+// schema while the tablet range is in the current (arity-2) sort key, so every read of them decodes a wider bound and
+// needs the current schema. The Rowsets of one get_rowsets() call must look that schema up in GlobalTabletSchemaMap
+// once in all, not once per rowset or per read: the map picks its lock by schema id, so every tablet of the table
+// shares the lock, and each lookup compares the unique ids of all columns. A conflicting cache entry makes every
+// lookup build a new TabletSchema, so the rowsets share one current schema only if it was looked up once.
+TEST_F(LakeRowsetTest, test_seek_range_looks_up_current_schema_once) {
+    auto add_int_col = [](TabletSchemaPB* s, int uid, const std::string& name, bool is_key, bool nullable) {
+        auto* c = s->add_column();
+        c->set_unique_id(uid);
+        c->set_name(name);
+        c->set_type("INT");
+        c->set_is_nullable(nullable);
+        c->set_is_key(is_key);
+        if (!is_key) {
+            c->set_aggregation("NONE");
+        }
+    };
+
+    auto metadata = std::make_shared<TabletMetadata>();
+    metadata->set_id(next_id());
+    metadata->set_version(1);
+    metadata->set_next_rowset_id(1);
+
+    // Current schema: sort key (k1, k2), k2 the trailing added key (nullable, no default) + value v.
+    auto* schema = metadata->mutable_schema();
+    schema->set_id(next_id());
+    schema->set_keys_type(DUP_KEYS);
+    schema->set_num_short_key_columns(1);
+    schema->set_num_rows_per_row_block(65535);
+    add_int_col(schema, 1, "k1", true, false);
+    add_int_col(schema, 2, "k2", true, true);
+    add_int_col(schema, 3, "v", false, true);
+    schema->add_sort_key_idxes(0);
+    schema->add_sort_key_idxes(1);
+
+    // Archived pre-add schema: sort key (k1) + value v.
+    const int64_t archived_id = next_id();
+    auto& archived = (*metadata->mutable_historical_schemas())[archived_id];
+    archived.set_id(archived_id);
+    archived.set_keys_type(DUP_KEYS);
+    archived.set_num_short_key_columns(1);
+    archived.set_num_rows_per_row_block(65535);
+    add_int_col(&archived, 1, "k1", true, false);
+    add_int_col(&archived, 3, "v", false, true);
+    archived.add_sort_key_idxes(0);
+
+    // Three old rowsets without a range of their own, so reads use the tablet range.
+    for (uint32_t id = 10; id < 13; ++id) {
+        auto* rs = metadata->add_rowsets();
+        rs->set_id(id);
+        rs->set_overlapped(false);
+        rs->set_num_rows(0);
+        rs->set_data_size(0);
+        (*metadata->mutable_rowset_to_schema())[id] = archived_id;
+    }
+    {
+        auto* range = metadata->mutable_range();
+        auto* lo = range->mutable_lower_bound();
+        *lo->add_values() = make_int_variant_pb(1);
+        *lo->add_values() = make_int_variant_pb(10);
+        range->set_lower_bound_included(true);
+        auto* hi = range->mutable_upper_bound();
+        *hi->add_values() = make_int_variant_pb(100);
+        *hi->add_values() = make_int_variant_pb(20);
+        range->set_upper_bound_included(false);
+    }
+
+    // Same id as the current schema, another unique id for k2. While it is alive, GlobalTabletSchemaMap keeps this
+    // entry, and every lookup of the current schema builds a new TabletSchema.
+    auto conflicting_pb = metadata->schema();
+    conflicting_pb.mutable_column(1)->set_unique_id(5);
+    auto [conflicting, inserted] = GlobalTabletSchemaMap::Instance()->emplace(conflicting_pb);
+    ASSERT_TRUE(inserted);
+    auto lookup_1 = GlobalTabletSchemaMap::Instance()->emplace(metadata->schema()).first;
+    auto lookup_2 = GlobalTabletSchemaMap::Instance()->emplace(metadata->schema()).first;
+    ASSERT_NE(lookup_1.get(), lookup_2.get());
+
+    std::atomic<int> lookups{0};
+    SyncPoint::GetInstance()->SetCallBack("CurrentTabletSchemaHolder::get::lookup", [&](void*) { lookups++; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("CurrentTabletSchemaHolder::get::enter");
+        SyncPoint::GetInstance()->ClearCallBack("CurrentTabletSchemaHolder::get::lookup");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    // The bound projected onto k1 with D(k2)=NULL, which is below the trailing values 10/20: lower exclusive,
+    // upper inclusive (as in test_rowset_range_larger_arity_decodes_with_rowset_schema_prefix).
+    auto is_projected_range = [](const StatusOr<std::optional<SeekRange>>& seek_range) {
+        return seek_range.ok() && seek_range->has_value() && (*seek_range)->lower().columns() == 1 &&
+               !(*seek_range)->inclusive_lower() && (*seek_range)->inclusive_upper();
+    };
+
+    RowsetReadOptions rs_opts;
+    OlapReaderStatistics stats;
+    rs_opts.stats = &stats;
+    rs_opts.tablet_schema = TabletSchema::create(metadata->schema());
+    auto input_schema = ChunkHelper::convert_schema(rs_opts.tablet_schema, std::vector<ColumnId>{0});
+
+    auto rowsets = Rowset::get_rowsets(_tablet_mgr.get(), metadata);
+    ASSERT_EQ(3, rowsets.size());
+    for (const auto& rowset : rowsets) {
+        for (int i = 0; i < 2; i++) {
+            EXPECT_TRUE(is_projected_range(rowset->get_seek_range()));
+        }
+        // Rowset::read() decodes the same range. It fails without the current schema, so success shows it was used.
+        ASSIGN_OR_ABORT(auto iters, rowset->read(input_schema, rs_opts));
+        EXPECT_TRUE(iters.empty()); // the rowset has no segments
+    }
+    EXPECT_EQ(1, lookups.load());
+    // -fno-access-control: all three Rowsets hold the one schema that lookup returned. It was built from the tablet's
+    // schema, not taken from the conflicting entry.
+    const TabletSchema* current = rowsets[0]->_current_tablet_schema->get().get();
+    ASSERT_NE(nullptr, current);
+    for (const auto& rowset : rowsets) {
+        EXPECT_EQ(current, rowset->_current_tablet_schema->get().get());
+    }
+    EXPECT_NE(conflicting.get(), current);
+    EXPECT_EQ(metadata->schema().id(), current->id());
+    EXPECT_EQ(2, current->column(1).unique_id());
+    EXPECT_EQ(1, lookups.load());
+
+    // A Rowset built on its own has a holder of its own: its first wider decode is a lookup more, and returns
+    // another object.
+    auto standalone = std::make_shared<lake::Rowset>(_tablet_mgr.get(), metadata, 0, 0 /* compaction_segment_limit */);
+    EXPECT_TRUE(is_projected_range(standalone->get_seek_range()));
+    EXPECT_EQ(2, lookups.load());
+    EXPECT_NE(current, standalone->_current_tablet_schema->get().get());
+
+    // Split readers share Rowsets: concurrent first reads of the Rowsets of a new get_rowsets() call still look the
+    // schema up once. The lookup waits until every reader has entered the shared holder, so all of them call it while
+    // the first one is still initializing it.
+    constexpr int kReaders = 8;
+    auto shared_rowsets = Rowset::get_rowsets(_tablet_mgr.get(), metadata);
+    const CurrentTabletSchemaHolder* shared_holder = shared_rowsets[0]->_current_tablet_schema.get();
+    ASSERT_NE(nullptr, shared_holder);
+    for (const auto& rowset : shared_rowsets) {
+        ASSERT_EQ(shared_holder, rowset->_current_tablet_schema.get());
+    }
+    lookups = 0;
+    std::atomic<int> entered{0};
+    std::atomic<bool> all_entered_during_lookup{false};
+    SyncPoint::GetInstance()->SetCallBack("CurrentTabletSchemaHolder::get::enter", [&](void* holder) {
+        if (holder == shared_holder) {
+            entered++;
+        }
+    });
+    SyncPoint::GetInstance()->SetCallBack("CurrentTabletSchemaHolder::get::lookup", [&](void*) {
+        lookups++;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (entered.load() < kReaders && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        all_entered_during_lookup = entered.load() == kReaders;
+    });
+    std::atomic<int> wrong_ranges{0};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < kReaders; i++) {
+        readers.emplace_back([&, i]() {
+            if (!is_projected_range(shared_rowsets[i % shared_rowsets.size()]->get_seek_range())) {
+                wrong_ranges++;
+            }
+        });
+    }
+    for (auto& reader : readers) {
+        reader.join();
+    }
+    // The callbacks refer to locals of this block; drop them before they go away.
+    SyncPoint::GetInstance()->ClearCallBack("CurrentTabletSchemaHolder::get::enter");
+    SyncPoint::GetInstance()->ClearCallBack("CurrentTabletSchemaHolder::get::lookup");
+    EXPECT_TRUE(all_entered_during_lookup.load());
+    EXPECT_EQ(0, wrong_ranges.load());
+    EXPECT_EQ(1, lookups.load());
+}
+
+// A rowset written with the current sort key decodes the tablet range exactly, which never reads the current
+// schema, so its reads must not look the current schema up at all: neither through the holder nor in
+// GlobalTabletSchemaMap directly.
+TEST_F(LakeRowsetTest, test_seek_range_exact_arity_skips_current_schema_lookup) {
+    create_rowsets_for_testing();
+    set_tablet_range_int(_tablet_metadata.get(), 10, true, 12, false);
+    set_rowset_shared_segments(_tablet_metadata->mutable_rowsets(0), true);
+
+    std::atomic<int> lookups{0};
+    std::atomic<int> map_lookups{0};
+    SyncPoint::GetInstance()->SetCallBack("CurrentTabletSchemaHolder::get::lookup", [&](void*) { lookups++; });
+    // Runs for every lookup that finds the schema id in the map.
+    SyncPoint::GetInstance()->SetCallBack("TabletSchemaMap::emplace:check_unique_id", [&](void*) { map_lookups++; });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([]() {
+        SyncPoint::GetInstance()->ClearCallBack("CurrentTabletSchemaHolder::get::lookup");
+        SyncPoint::GetInstance()->ClearCallBack("TabletSchemaMap::emplace:check_unique_id");
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+
+    auto rowset =
+            std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0 /* compaction_segment_limit */);
+    // The constructor looked the rowset schema up, and the Rowset now holds that schema, which is the current one: a
+    // lookup of the current schema while decoding would find it in the map and be counted.
+    map_lookups = 0;
+    for (int i = 0; i < 2; i++) {
+        ASSIGN_OR_ABORT(auto seek_range, rowset->get_seek_range(nullptr));
+        ASSERT_TRUE(seek_range.has_value());
+    }
+    EXPECT_EQ(0, map_lookups.load());
+
+    RowsetReadOptions rs_opts;
+    OlapReaderStatistics stats;
+    rs_opts.stats = &stats;
+    rs_opts.tablet_schema = std::make_shared<const TabletSchema>(_tablet_metadata->schema());
+    auto input_schema = ChunkHelper::convert_schema(_tablet_schema, std::vector<ColumnId>{0});
+    for (int i = 0; i < 2; i++) {
+        ASSIGN_OR_ABORT(auto iters, rowset->read(input_schema, rs_opts));
+        // The tablet range [10, 12) still prunes: each of the 3 segments keeps keys {10, 11}.
+        EXPECT_EQ(3 * 2, count_rows_from_iters(iters));
+    }
+    EXPECT_EQ(0, lookups.load());
+}
+
+// get_seek_range() returns before it needs the current schema when neither a rowset nor its tablet has a range (every
+// hash-distributed tablet), so no Rowset of such a rowset may allocate a CurrentTabletSchemaHolder, however it is
+// built. A Rowset that can decode a range has one, and the Rowsets of one get_rowsets() call share it.
+TEST_F(LakeRowsetTest, test_current_schema_holder_only_where_a_range_can_be_decoded) {
+    create_rowsets_for_testing();
+    // Rowsets 1 and 2 reuse rowset 0's segments, so that one get_rowsets() call can build Rowsets with and without a
+    // range. They are added before any Rowset exists, since a Rowset points into the metadata's rowset list.
+    for (uint32_t id = 2; id <= 3; ++id) {
+        auto* rowset = _tablet_metadata->add_rowsets();
+        rowset->CopyFrom(_tablet_metadata->rowsets(0));
+        rowset->set_id(id);
+    }
+    ASSERT_FALSE(_tablet_metadata->has_range());
+
+    // [0, 3): get_rowsets(); then, for each rowset i, the standalone Rowset at 3 + 2 * i and the segment-range Rowset
+    // at 4 + 2 * i.
+    auto build_all = [&]() {
+        std::vector<RowsetPtr> rowsets = Rowset::get_rowsets(_tablet_mgr.get(), _tablet_metadata);
+        for (int i = 0; i < 3; ++i) {
+            rowsets.emplace_back(std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, i,
+                                                                0 /* compaction_segment_limit */));
+            rowsets.emplace_back(std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, i,
+                                                                0 /* segment_start */, 1 /* segment_end */));
+        }
+        return rowsets;
+    };
+
+    // No range anywhere: no holder, and no seek range to decode.
+    {
+        auto rowsets = build_all();
+        ASSERT_EQ(9, rowsets.size());
+        for (const auto& rowset : rowsets) {
+            EXPECT_EQ(nullptr, rowset->_current_tablet_schema);
+            ASSIGN_OR_ABORT(auto seek_range, rowset->get_seek_range(nullptr));
+            EXPECT_FALSE(seek_range.has_value());
+        }
+    }
+
+    // Only rowset 1 has a range: only its Rowsets have a holder. get_rowsets() creates the holder at rowset 1, and
+    // rowset 2, built after it, drops it.
+    set_rowset_range_int(_tablet_metadata->mutable_rowsets(1), 10, true, 12, false);
+    {
+        auto rowsets = build_all();
+        for (int i = 0; i < 3; ++i) {
+            SCOPED_TRACE(i);
+            EXPECT_EQ(i == 1, rowsets[i]->_current_tablet_schema != nullptr);
+            EXPECT_EQ(i == 1, rowsets[3 + 2 * i]->_current_tablet_schema != nullptr);
+            EXPECT_EQ(i == 1, rowsets[4 + 2 * i]->_current_tablet_schema != nullptr);
+        }
+        ASSIGN_OR_ABORT(auto seek_range, rowsets[1]->get_seek_range(nullptr));
+        EXPECT_TRUE(seek_range.has_value());
+    }
+
+    // The tablet has a range: every Rowset has a holder, and the Rowsets of one get_rowsets() call share it.
+    _tablet_metadata->mutable_rowsets(1)->clear_range();
+    set_tablet_range_int(_tablet_metadata.get(), 10, true, 12, false);
+    {
+        auto rowsets = build_all();
+        for (const auto& rowset : rowsets) {
+            EXPECT_NE(nullptr, rowset->_current_tablet_schema);
+        }
+        EXPECT_EQ(rowsets[0]->_current_tablet_schema, rowsets[1]->_current_tablet_schema);
+        EXPECT_EQ(rowsets[0]->_current_tablet_schema, rowsets[2]->_current_tablet_schema);
+        EXPECT_NE(rowsets[0]->_current_tablet_schema, rowsets[3]->_current_tablet_schema);
+    }
+
+    // A primary-key tablet whose sort key is not the primary key: get_seek_range() reads it without a seek range, so
+    // even with the tablet range no Rowset has a holder. A new schema id keeps the map from returning the cached
+    // duplicate-key schema, whose column unique ids are the same.
+    auto* pk_schema = _tablet_metadata->mutable_schema();
+    pk_schema->set_id(next_id());
+    pk_schema->set_keys_type(PRIMARY_KEYS);
+    pk_schema->clear_sort_key_idxes();
+    pk_schema->add_sort_key_idxes(1);
+    {
+        auto rowsets = build_all();
+        for (const auto& rowset : rowsets) {
+            ASSERT_TRUE(rowset->tablet_schema()->has_separate_sort_key());
+            EXPECT_EQ(nullptr, rowset->_current_tablet_schema);
+            ASSIGN_OR_ABORT(auto seek_range, rowset->get_seek_range(nullptr));
+            EXPECT_FALSE(seek_range.has_value());
+        }
+    }
+}
+
 TEST_F(LakeRowsetTest, test_tablet_range_pb_invalid_bounds) {
     create_rowsets_for_testing();
     auto* rs_meta = _tablet_metadata->mutable_rowsets(0);
@@ -1743,8 +2168,7 @@ TEST_F(LakeRowsetTest, test_tablet_range_pb_invalid_bounds) {
         range->Clear();
         auto* lb = range->mutable_lower_bound();
         auto* v = lb->add_values();
-        TypeDescriptor td(TYPE_INT);
-        *v->mutable_type() = td.to_protobuf();
+        *v->mutable_type() = TYPE_INT_DESC.to_protobuf();
         auto rowset = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0,
                                                      0 /* compaction_segment_limit */);
         auto res = rowset->read(input_schema, rs_opts);
@@ -2040,6 +2464,50 @@ TEST_F(LakeRowsetTest, test_get_each_segment_iterator_with_delvec_respects_table
     ASSERT_EQ(count_rows_from_iters(seg_iters), 3 * 2);
 }
 
+// Primary key apply passes pk_vector_chunk_size to get_each_segment_iterator: a positive chunk size caps the rows
+// of every get_next(), and 0 keeps the SegmentReadOptions default.
+TEST_F(LakeRowsetTest, test_get_each_segment_iterator_chunk_size) {
+    create_rowsets_for_testing();
+    auto rowset =
+            std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0 /* compaction_segment_limit */);
+    auto input_schema = ChunkHelper::convert_schema(_tablet_schema, std::vector<ColumnId>{0});
+    // Row counts of every get_next() over all segments, in order.
+    auto read_batches = [&](size_t chunk_size, std::vector<size_t>* batches) {
+        OlapReaderStatistics stats;
+        ASSIGN_OR_ABORT(auto iters, rowset->get_each_segment_iterator(input_schema, false, &stats, chunk_size));
+        ASSERT_EQ(3u, iters.size());
+        for (auto& it : iters) {
+            ASSERT_NE(nullptr, it);
+            ASSERT_OK(it->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+            ASSERT_OK(it->init_output_schema(std::unordered_set<uint32_t>()));
+            auto chunk = ChunkFactory::new_chunk(it->schema(), DEFAULT_CHUNK_SIZE);
+            while (true) {
+                chunk->reset();
+                auto st = it->get_next(chunk.get());
+                if (st.is_end_of_file()) {
+                    break;
+                }
+                ASSERT_OK(st);
+                batches->push_back(chunk->num_rows());
+            }
+            it->close();
+        }
+    };
+
+    // Each of the 3 segments holds 22 + 12 = 34 rows, one batch apiece by default.
+    std::vector<size_t> default_batches;
+    read_batches(0, &default_batches);
+    EXPECT_EQ((std::vector<size_t>{34, 34, 34}), default_batches);
+
+    std::vector<size_t> small_batches;
+    read_batches(16, &small_batches);
+    EXPECT_GE(small_batches.size(), 3u * 3);
+    EXPECT_EQ(3u * 34, std::accumulate(small_batches.begin(), small_batches.end(), size_t{0}));
+    for (size_t rows : small_batches) {
+        EXPECT_LE(rows, 16u);
+    }
+}
+
 TEST_F(LakeRowsetTest, test_zero_row_segment_positional_iterator_contracts) {
     ASSIGN_OR_ABORT(auto tablet, _tablet_mgr->get_tablet(_tablet_metadata->id()));
     int64_t txn_id = next_id();
@@ -2099,10 +2567,28 @@ TEST_F(LakeRowsetTest, test_zero_row_segment_positional_iterator_contracts) {
     ASSERT_NE(delvec_iters[1], nullptr);
     EXPECT_EQ(count_rows_from_iters({delvec_iters[1]}), keys.size());
 
+    // The schema-bound overload (flexible partial update reads the reserved-uid __cset__ column through it)
+    // plain-read contract: the zero-row segment's slot is a non-null EMPTY iterator, not the EndOfFile
+    // hole callers take to mean "this tablet owns no rows of the segment". The sibling segment still
+    // yields its rows through the shared tablet range.
+    ASSIGN_OR_ABORT(auto schema_iters,
+                    rowset->get_each_segment_iterator_with_schema(input_schema, _tablet_schema, false, &stats));
+    ASSERT_EQ(schema_iters.size(), 2);
+    ASSERT_NE(schema_iters[0], nullptr);
+    ASSERT_NE(schema_iters[1], nullptr);
+    ASSERT_OK(schema_iters[0]->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+    ASSERT_OK(schema_iters[0]->init_output_schema(std::unordered_set<uint32_t>()));
+    auto schema_empty_result = ChunkFactory::new_chunk(schema_iters[0]->schema(), 1024);
+    EXPECT_TRUE(schema_iters[0]->get_next(schema_empty_result.get()).is_end_of_file());
+    EXPECT_EQ(count_rows_from_iters({schema_iters[1]}), keys.size());
+
     for (auto& iter : plain_iters) {
         iter->close();
     }
     delvec_iters[1]->close();
+    for (auto& iter : schema_iters) {
+        iter->close();
+    }
 }
 
 // Test class for segment metadata filter and parallel load with skip_segment_idxs
@@ -2212,15 +2698,14 @@ public:
         {
             auto* segment_meta = rowset->add_segment_metas();
             segment_meta->set_filename(files[0].path);
-            auto* min_tuple = segment_meta->mutable_sort_key_min();
+            auto* min_tuple = segment_meta->mutable_deprecated_sort_key_min();
             auto* min_var = min_tuple->add_values();
-            TypeDescriptor td(TYPE_INT);
-            *min_var->mutable_type() = td.to_protobuf();
+            *min_var->mutable_type() = TYPE_INT_DESC.to_protobuf();
             min_var->set_value("0");
 
-            auto* max_tuple = segment_meta->mutable_sort_key_max();
+            auto* max_tuple = segment_meta->mutable_deprecated_sort_key_max();
             auto* max_var = max_tuple->add_values();
-            *max_var->mutable_type() = td.to_protobuf();
+            *max_var->mutable_type() = TYPE_INT_DESC.to_protobuf();
             max_var->set_value("10");
 
             segment_meta->set_num_rows(11);
@@ -2230,15 +2715,14 @@ public:
         {
             auto* segment_meta = rowset->add_segment_metas();
             segment_meta->set_filename(files[1].path);
-            auto* min_tuple = segment_meta->mutable_sort_key_min();
+            auto* min_tuple = segment_meta->mutable_deprecated_sort_key_min();
             auto* min_var = min_tuple->add_values();
-            TypeDescriptor td(TYPE_INT);
-            *min_var->mutable_type() = td.to_protobuf();
+            *min_var->mutable_type() = TYPE_INT_DESC.to_protobuf();
             min_var->set_value("20");
 
-            auto* max_tuple = segment_meta->mutable_sort_key_max();
+            auto* max_tuple = segment_meta->mutable_deprecated_sort_key_max();
             auto* max_var = max_tuple->add_values();
-            *max_var->mutable_type() = td.to_protobuf();
+            *max_var->mutable_type() = TYPE_INT_DESC.to_protobuf();
             max_var->set_value("30");
 
             segment_meta->set_num_rows(11);
@@ -2248,15 +2732,14 @@ public:
         {
             auto* segment_meta = rowset->add_segment_metas();
             segment_meta->set_filename(files[2].path);
-            auto* min_tuple = segment_meta->mutable_sort_key_min();
+            auto* min_tuple = segment_meta->mutable_deprecated_sort_key_min();
             auto* min_var = min_tuple->add_values();
-            TypeDescriptor td(TYPE_INT);
-            *min_var->mutable_type() = td.to_protobuf();
+            *min_var->mutable_type() = TYPE_INT_DESC.to_protobuf();
             min_var->set_value("40");
 
-            auto* max_tuple = segment_meta->mutable_sort_key_max();
+            auto* max_tuple = segment_meta->mutable_deprecated_sort_key_max();
             auto* max_var = max_tuple->add_values();
-            *max_var->mutable_type() = td.to_protobuf();
+            *max_var->mutable_type() = TYPE_INT_DESC.to_protobuf();
             max_var->set_value("50");
 
             segment_meta->set_num_rows(11);
@@ -2646,10 +3129,10 @@ TEST_F(LakeRowsetTest, test_read_stops_loading_segments_after_cancel) {
     auto segment_path = [&](int i) {
         return _tablet_mgr->segment_location(_tablet_metadata->id(), rs_meta.segment_metas(i).filename());
     };
-    auto first = cache->lookup_segment(segment_path(0));
+    auto first = cache->lookup_segment(MetacacheKey::TEST_from_string(segment_path(0)));
     ASSERT_NE(nullptr, first);
-    EXPECT_EQ(nullptr, cache->lookup_segment(segment_path(1)));
-    EXPECT_EQ(nullptr, cache->lookup_segment(segment_path(2)));
+    EXPECT_EQ(nullptr, cache->lookup_segment(MetacacheKey::TEST_from_string(segment_path(1))));
+    EXPECT_EQ(nullptr, cache->lookup_segment(MetacacheKey::TEST_from_string(segment_path(2))));
     // Nothing but the cache and this test holds the segment that was loaded before the cancel.
     cache->prune();
     EXPECT_EQ(1, first.use_count());
@@ -2732,13 +3215,45 @@ TEST_F(LakeRowsetTest, test_segments_stops_after_cancel) {
     ASSERT_TRUE(res.status().is_cancelled()) << res.status();
     const auto& rs_meta = _tablet_metadata->rowsets(0);
     for (int i = 0; i < 3; i++) {
-        EXPECT_EQ(nullptr, cache->lookup_segment(_tablet_mgr->segment_location(_tablet_metadata->id(),
-                                                                               rs_meta.segment_metas(i).filename())));
+        EXPECT_EQ(nullptr, cache->lookup_segment(MetacacheKey::TEST_from_string(_tablet_mgr->segment_location(
+                                   _tablet_metadata->id(), rs_meta.segment_metas(i).filename()))));
     }
 
     cancelled.store(false);
     ASSIGN_OR_ABORT(auto segments, rowset->segments(lake_io_opts, nullptr, &cancelled));
     ASSERT_EQ(3, segments.size());
+}
+
+// segments() returns a rowset's segments in metadata order, also when the parallel load runs a refused submit at once,
+// ahead of the earlier segments still queued: a caller indexes them by metadata position.
+TEST_F(LakeRowsetTest, test_segments_keep_metadata_order_after_refused_submit) {
+    create_rowsets_for_testing();
+    ConfigResetGuard<bool> guard(&config::enable_load_segment_parallel, true);
+    _tablet_mgr->metacache()->prune();
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp defer([] {
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    int submits = 0;
+    SyncPoint::GetInstance()->SetCallBack("Rowset::load_segments::submit", [&](void* arg) {
+        if (++submits == 2) {
+            *static_cast<Status*>(arg) = Status::ServiceUnavailable("injected submit refusal");
+        }
+    });
+
+    // Rowset captures _parallel_load in its constructor.
+    auto rowset = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0);
+    LakeIOOptions lake_io_opts{.fill_data_cache = false, .fill_metadata_cache = false};
+    ASSIGN_OR_ABORT(auto segments, rowset->segments(lake_io_opts));
+    ASSERT_EQ(3, submits);
+    const auto& rs_meta = _tablet_metadata->rowsets(0);
+    ASSERT_EQ(rs_meta.segment_metas_size(), segments.size());
+    for (int i = 0; i < rs_meta.segment_metas_size(); i++) {
+        ASSERT_NE(nullptr, segments[i]);
+        EXPECT_EQ(_tablet_mgr->segment_location(_tablet_metadata->id(), rs_meta.segment_metas(i).filename()),
+                  segments[i]->file_name());
+    }
 }
 
 // A query that is not cancelled reads exactly what it read before.
@@ -3301,6 +3816,179 @@ TEST_F(LakeRowsetTest, test_seek_range_same_arity_historical_schema_unchanged) {
     // Range [20, 40) keeps 20 and 30 => 2 rows, identical whether decoded with the archived or the
     // current schema.
     EXPECT_EQ(2, count_rows_from_iters(iters));
+}
+
+// The checked memo is shared with ordinary physical split planning. A query prepass must
+// populate that same memo with its cache policy and account for the actual footer reads.
+TEST_F(LakeRowsetTest, test_checked_segments_preserves_query_options_stats_and_memo) {
+    create_rowsets_for_testing();
+    _tablet_mgr->prune_metacache();
+    auto rowset = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0);
+    LakeIOOptions opts{.fill_data_cache = false, .fill_metadata_cache = false};
+    OlapReaderStatistics stats;
+    std::atomic<bool> cancelled{false};
+    ASSIGN_OR_ABORT(auto segments, rowset->get_segments_checked(opts, &stats, &cancelled));
+    ASSERT_EQ(3, segments.size());
+    EXPECT_EQ(3, stats.segments_opened);
+    EXPECT_GT(stats.io_ns, 0);
+    for (const auto& sm : _tablet_metadata->rowsets(0).segment_metas()) {
+        EXPECT_EQ(nullptr, _tablet_mgr->metacache()->lookup_segment(MetacacheKey::segment(FileInfo{
+                                   .path = _tablet_mgr->segment_location(_tablet_metadata->id(), sm.filename())})));
+    }
+    ASSIGN_OR_ABORT(auto planned_segments, rowset->get_segments_checked());
+    EXPECT_EQ(segments, planned_segments);
+    OlapReaderStatistics reused;
+    ASSIGN_OR_ABORT(auto repeated, rowset->get_segments_checked(opts, &reused, &cancelled));
+    EXPECT_EQ(segments, repeated);
+    EXPECT_EQ(0, reused.segments_opened);
+    EXPECT_EQ(0, reused.io_count);
+}
+
+TEST_F(LakeRowsetTest, test_checked_segments_cancels_cold_and_prewarmed_memo) {
+    create_rowsets_for_testing();
+    _tablet_mgr->prune_metacache();
+    auto rowset = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0);
+    LakeIOOptions opts{.fill_data_cache = false, .fill_metadata_cache = false};
+    OlapReaderStatistics stats;
+    std::atomic<bool> cancelled{true};
+    auto cold = rowset->get_segments_checked(opts, &stats, &cancelled);
+    ASSERT_TRUE(cold.status().is_cancelled()) << cold.status();
+    EXPECT_EQ(0, stats.segments_opened);
+    cancelled.store(false);
+    ASSIGN_OR_ABORT(auto segments, rowset->get_segments_checked(opts, &stats, &cancelled));
+    ASSERT_EQ(3, segments.size());
+    cancelled.store(true);
+    auto warm = rowset->get_segments_checked(opts, &stats, &cancelled);
+    EXPECT_TRUE(warm.status().is_cancelled()) << warm.status();
+    ASSIGN_OR_ABORT(auto legacy, rowset->get_segments_checked());
+    EXPECT_EQ(segments, legacy);
+}
+
+TEST_F(LakeRowsetTest, test_checked_segments_cancel_during_final_footer_does_not_publish_memo) {
+    create_rowsets_for_testing();
+    ConfigResetGuard<bool> guard(&config::enable_load_segment_parallel, false);
+    _tablet_mgr->prune_metacache();
+    auto rowset = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0);
+    std::atomic<bool> cancelled{false};
+    int loaded = 0;
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([] {
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    SyncPoint::GetInstance()->SetCallBack("Rowset::load_segments::serial_loaded", [&](void*) {
+        if (++loaded == 3) cancelled.store(true);
+    });
+    LakeIOOptions opts{.fill_data_cache = false, .fill_metadata_cache = false};
+    OlapReaderStatistics stats;
+    auto result = rowset->get_segments_checked(opts, &stats, &cancelled);
+    EXPECT_TRUE(result.status().is_cancelled()) << result.status();
+    EXPECT_EQ(3, stats.segments_opened);
+    EXPECT_FALSE(rowset->_segments_loaded);
+    cancelled.store(false);
+    ASSIGN_OR_ABORT(auto retried, rowset->get_segments_checked(opts, &stats, &cancelled));
+    EXPECT_EQ(3, retried.size());
+    EXPECT_EQ(6, stats.segments_opened);
+}
+
+TEST_F(LakeRowsetTest, test_checked_segments_cancel_after_first_footer_stops_fanout) {
+    create_rowsets_for_testing();
+    ConfigResetGuard<bool> guard(&config::enable_load_segment_parallel, false);
+    _tablet_mgr->prune_metacache();
+    auto rowset = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0);
+    std::atomic<bool> cancelled{false};
+    int loaded = 0;
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp cleanup([] {
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        SyncPoint::GetInstance()->DisableProcessing();
+    });
+    SyncPoint::GetInstance()->SetCallBack("Rowset::load_segments::serial_loaded", [&](void*) {
+        ++loaded;
+        cancelled.store(true);
+    });
+    LakeIOOptions opts{.fill_data_cache = false, .fill_metadata_cache = false};
+    OlapReaderStatistics stats;
+    auto result = rowset->get_segments_checked(opts, &stats, &cancelled);
+    ASSERT_TRUE(result.status().is_cancelled()) << result.status();
+    EXPECT_EQ(1, loaded);
+    EXPECT_EQ(1, stats.segments_opened);
+    EXPECT_FALSE(rowset->_segments_loaded);
+    SyncPoint::GetInstance()->ClearCallBack("Rowset::load_segments::serial_loaded");
+    cancelled.store(false);
+    ASSIGN_OR_ABORT(auto retried, rowset->get_segments_checked(opts, &stats, &cancelled));
+    EXPECT_EQ(3, retried.size());
+    EXPECT_EQ(4, stats.segments_opened);
+}
+
+// get_rowsets() looks each schema up in GlobalTabletSchemaMap once, not once per rowset: the map takes one lock per
+// schema id, which every tablet of a table shares, so per-rowset lookups made scans of tablets with many rowsets
+// queue up on it. A conflicting cache entry for each schema makes every lookup build a new TabletSchema,
+// so rowsets share one schema object only if it was looked up once.
+TEST_F(LakeRowsetTest, test_get_rowsets_looks_up_each_schema_once) {
+    auto init_schema = [](TabletSchemaPB* schema, int64_t schema_id) {
+        schema->set_id(schema_id);
+        schema->set_keys_type(DUP_KEYS);
+        schema->set_num_short_key_columns(1);
+        schema->set_num_rows_per_row_block(65535);
+        auto* k = schema->add_column();
+        k->set_unique_id(1);
+        k->set_name("k");
+        k->set_type("INT");
+        k->set_is_key(true);
+        k->set_is_nullable(false);
+        auto* v = schema->add_column();
+        v->set_unique_id(2);
+        v->set_name("v");
+        v->set_type("INT");
+        v->set_is_key(false);
+        v->set_is_nullable(true);
+        v->set_aggregation("NONE");
+    };
+
+    auto metadata = std::make_shared<TabletMetadata>();
+    metadata->set_id(next_id());
+    metadata->set_version(1);
+    metadata->set_next_rowset_id(5);
+    init_schema(metadata->mutable_schema(), next_id());
+    const int64_t archived_id = next_id();
+    auto& archived_pb = (*metadata->mutable_historical_schemas())[archived_id];
+    init_schema(&archived_pb, archived_id);
+    archived_pb.mutable_column(1)->set_unique_id(4);
+    for (uint32_t id = 1; id <= 4; ++id) {
+        auto* rowset = metadata->add_rowsets();
+        rowset->set_id(id);
+        rowset->set_overlapped(false);
+        rowset->set_num_rows(0);
+        rowset->set_data_size(0);
+    }
+    // Rowsets 1 and 3 were written with the tablet schema, rowsets 2 and 4 with the archived one.
+    (*metadata->mutable_rowset_to_schema())[2] = archived_id;
+    (*metadata->mutable_rowset_to_schema())[4] = archived_id;
+
+    auto conflicting_pb = metadata->schema();
+    conflicting_pb.mutable_column(1)->set_unique_id(3);
+    auto [conflicting, inserted] = GlobalTabletSchemaMap::Instance()->emplace(conflicting_pb);
+    ASSERT_TRUE(inserted);
+    auto conflicting_archived_pb = archived_pb;
+    conflicting_archived_pb.mutable_column(1)->set_unique_id(5);
+    auto [conflicting_archived, archived_inserted] =
+            GlobalTabletSchemaMap::Instance()->emplace(conflicting_archived_pb);
+    ASSERT_TRUE(archived_inserted);
+    auto lookup_1 = GlobalTabletSchemaMap::Instance()->emplace(metadata->schema()).first;
+    auto lookup_2 = GlobalTabletSchemaMap::Instance()->emplace(metadata->schema()).first;
+    ASSERT_NE(lookup_1.get(), lookup_2.get());
+
+    auto rowsets = Rowset::get_rowsets(_tablet_mgr.get(), metadata);
+    ASSERT_EQ(4, rowsets.size());
+    auto current = rowsets[0]->tablet_schema();
+    auto archived = rowsets[1]->tablet_schema();
+    EXPECT_EQ(metadata->schema().id(), current->id());
+    EXPECT_EQ(2, current->column(1).unique_id());
+    EXPECT_EQ(archived_id, archived->id());
+    EXPECT_EQ(4, archived->column(1).unique_id());
+    EXPECT_EQ(current.get(), rowsets[2]->tablet_schema().get());
+    EXPECT_EQ(archived.get(), rowsets[3]->tablet_schema().get());
 }
 
 } // namespace starrocks::lake
