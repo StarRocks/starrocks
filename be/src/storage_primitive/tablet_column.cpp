@@ -87,10 +87,6 @@ TabletColumn::TabletColumn(const ColumnPB& column) {
     init_from_pb(column);
 }
 
-TabletColumn::TabletColumn(const TColumn& column) {
-    init_from_thrift(column);
-}
-
 TabletColumn::~TabletColumn() {
     delete _extra_fields;
     delete _agg_state_desc;
@@ -191,15 +187,13 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     }
 }
 
-void TabletColumn::init_from_thrift(const TColumn& tcolumn) {
-    _unique_id = tcolumn.col_unique_id;
+Status TabletColumn::init_from_thrift(const TColumn& tcolumn) {
+    auto column_desc = tcolumn;
+    convert_to_new_version(&column_desc);
     ColumnPB column_pb;
-    auto shared_tcolumn_desc = std::make_shared<TColumn>(tcolumn);
-    convert_to_new_version(shared_tcolumn_desc.get());
-
-    WARN_IF_ERROR(t_column_to_pb_column(_unique_id, *shared_tcolumn_desc, &column_pb),
-                  "failed to covert TColumn to ColumnPB");
+    RETURN_IF_ERROR(t_column_to_pb_column(tcolumn.col_unique_id, column_desc, &column_pb));
     init_from_pb(column_pb);
+    return Status::OK();
 }
 
 void TabletColumn::to_schema_pb(ColumnPB* column) const {

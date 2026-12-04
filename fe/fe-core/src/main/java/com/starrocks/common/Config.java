@@ -1090,7 +1090,13 @@ public class Config extends ConfigBase {
      * DNS cache TTL (Time-To-Live) in seconds for successful DNS lookups.
      * This sets the Java security property 'networkaddress.cache.ttl' which controls
      * how long the JVM caches successful DNS lookups.
+     * The FE also keeps the last resolved IP of each node hostname (see DnsCache) and re-resolves it in the
+     * background once it is older than this TTL; a failed re-resolution keeps the last resolved IP.
      * Default is 60 seconds. Set to -1 to cache forever, 0 to disable caching.
+     * With -1, a node whose IP changes keeps being reached at its old IP until the FE restarts.
+     * With 0, every use waits for DNS: a slow or unreachable DNS server delays loads and queries, and a load
+     * that waits while holding a table lock also blocks other operations on that table, such as DDL and
+     * compaction.
      * Note: This is a static configuration and requires FE restart to take effect.
      */
     @ConfField
@@ -3091,9 +3097,6 @@ public class Config extends ConfigBase {
     public static String dict_collect_reject_policy = "ignore";
 
     @ConfField
-    public static int dict_collect_thread_pool_for_lake_size = 4;
-
-    @ConfField
     public static int low_cardinality_threshold = 255;
 
     // Global-dictionary thrash guard.
@@ -4219,6 +4222,17 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true)
     public static boolean enable_experimental_rowstore = false;
+
+    /**
+     * Experimental. Plan JSON stream loads with partial_update_mode=flexible_row as flexible partial updates:
+     * each row updates only the columns present in it and the omitted columns keep their current value.
+     * Shared-data primary key tables only; the BE config of the same name must be enabled too. Enable it only
+     * after every BE/CN of the cluster runs a version that supports it: a node that does not understand the
+     * per-row column sets would apply such a load as a plain partial update and overwrite the omitted columns
+     * with NULL.
+     */
+    @ConfField(mutable = true)
+    public static boolean enable_flexible_partial_update = false;
 
     @ConfField(mutable = true)
     public static boolean enable_experimental_mv = true;

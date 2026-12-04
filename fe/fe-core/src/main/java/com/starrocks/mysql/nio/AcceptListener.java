@@ -65,14 +65,16 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
 
     @Override
     public void handleEvent(AcceptingChannel<StreamConnection> channel) {
+        StreamConnection connection = null;
+        ConnectContext context = null;
         try {
-            StreamConnection connection = channel.accept();
+            connection = channel.accept();
             if (connection == null) {
                 return;
             }
             // connection has been established, so need to call context.cleanup()
             // if exception happens.
-            ConnectContext context = new ConnectContext(connection);
+            context = new ConnectContext(connection);
             context.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
             try {
                 context.setConnectionId(connectScheduler.getNextConnectionId());
@@ -87,94 +89,133 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
             SocketAddress remoteAddr = connection.getPeerAddress();
             LOG.info("Connection established. remote={}, connectionId={}", remoteAddr, connectionId);
 
+            final StreamConnection acceptedConnection = connection;
+            final ConnectContext acceptedContext = context;
             try {
                 channel.getWorker().execute(() -> {
                     MysqlProto.NegotiateResult result = null;
                     try {
                         // Set thread local info
-                        context.setThreadLocalInfo();
+                        acceptedContext.setThreadLocalInfo();
                         LOG.info("Connection scheduled to worker thread {}. remote={}, connectionId={}",
                                 Thread.currentThread().getId(), remoteAddr, connectionId);
 
                         // authenticate check failed.
-                        result = MysqlProto.negotiate(context);
+                        result = MysqlProto.negotiate(acceptedContext);
                         if (result.state() != NegotiateState.OK) {
                             throw new AfterConnectedException(result.state().getMsg());
                         }
-                        Pair<Boolean, String> registerResult = connectScheduler.registerConnection(context);
+                        Pair<Boolean, String> registerResult = connectScheduler.registerConnection(acceptedContext);
                         if (registerResult.first) {
-                            connection.setCloseListener(streamConnection -> connectScheduler.unregisterConnection(context));
+                            acceptedConnection.setCloseListener(
+                                    streamConnection -> connectScheduler.unregisterConnection(acceptedContext));
                         } else {
-                            context.getState().setError(registerResult.second);
-                            MysqlProto.sendResponsePacket(context);
+                            acceptedContext.getState().setError(registerResult.second);
+                            MysqlProto.sendResponsePacket(acceptedContext);
                             throw new AfterConnectedException(registerResult.second);
                         }
 
-                        String loginUser = context.getQualifiedUser();
-                        result = MysqlProto.authenticate(context, result.authPacket());
+                        String loginUser = acceptedContext.getQualifiedUser();
+                        result = MysqlProto.authenticate(acceptedContext, result.authPacket());
                         if (result.state() != NegotiateState.OK) {
                             throw new AfterConnectedException(result.state().getMsg());
                         }
 
                         // The connection was counted under the login name, but authentication may match an
                         // account with another name. Move the count so that closing releases the right one.
-                        Pair<Boolean, String> userChangeResult =
-                                connectScheduler.onUserChanged(context, loginUser, context.getQualifiedUser());
+                        Pair<Boolean, String> userChangeResult = connectScheduler.onUserChanged(
+                                acceptedContext, loginUser, acceptedContext.getQualifiedUser());
                         if (!userChangeResult.first) {
-                            if (connectScheduler.getContext(context.getConnectionId()) != context) {
+                            if (connectScheduler.getContext(acceptedContext.getConnectionId()) != acceptedContext) {
                                 // The connection was already unregistered while authentication was in flight.
                                 throw new AfterConnectedException(userChangeResult.second);
                             }
                             // Keep context aligned with the registered user name until cleanup.
-                            context.setQualifiedUser(loginUser);
-                            context.getState().setErrorCode(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS);
-                            context.getState().setError(userChangeResult.second);
-                            MysqlProto.sendResponsePacket(context);
+                            acceptedContext.setQualifiedUser(loginUser);
+                            acceptedContext.getState().setErrorCode(ErrorCode.ERR_TOO_MANY_USER_CONNECTIONS);
+                            acceptedContext.getState().setError(userChangeResult.second);
+                            MysqlProto.sendResponsePacket(acceptedContext);
                             throw new AfterConnectedException(userChangeResult.second);
                         }
 
-                        MysqlProto.sendResponsePacket(context);
+                        MysqlProto.sendResponsePacket(acceptedContext);
                         // the auth OK goes out uncompressed, everything after it is compressed
-                        context.getMysqlChannel().startCompression();
+                        acceptedContext.getMysqlChannel().startCompression();
 
-                        context.setStartTime();
-                        ConnectProcessor processor = new ConnectProcessor(context);
-                        context.startAcceptQuery(processor);
+                        acceptedContext.setStartTime();
+                        ConnectProcessor processor = new ConnectProcessor(acceptedContext);
+                        acceptedContext.startAcceptQuery(processor);
                     } catch (AfterConnectedException e) {
                         // do not need to print log for this kind of exception.
                         // just clean up the context;
-                        context.cleanup();
-                        context.getState().setError(e.getMessage());
+                        acceptedContext.cleanup();
+                        acceptedContext.getState().setError(e.getMessage());
                     } catch (Throwable e) {
-                        if (e instanceof Error) {
-                            LOG.error("connect processor exception because ", e);
-                        } else {
-                            // should be unexpected exception, so print warn log
-                            LOG.warn("connect processor exception because ", e);
+                        logAcceptFailureSafely(e);
+                        try {
+                            acceptedContext.cleanup();
+                        } catch (Throwable ignored) {
+                            // Best-effort cleanup on OOM/error path.
                         }
-                        context.cleanup();
-                        context.getState().setError(e.getMessage());
+                        try {
+                            acceptedContext.getState().setError(e.getMessage());
+                        } catch (Throwable ignored) {
+                            // Best-effort state update on OOM/error path.
+                        }
                     } finally {
-                        // Ignore the NegotiateState.READ_FIRST_AUTH_PKG_FAILED connections,
-                        // because this maybe caused by port probe.
-                        if (result != null && result.state() != NegotiateState.READ_FIRST_AUTH_PKG_FAILED) {
-                            LogUtil.logConnectionInfoToAuditLogAndQueryQueue(context, result.authPacket());
+                        try {
+                            // Ignore the NegotiateState.READ_FIRST_AUTH_PKG_FAILED connections,
+                            // because this maybe caused by port probe.
+                            if (result != null && result.state() != NegotiateState.READ_FIRST_AUTH_PKG_FAILED) {
+                                LogUtil.logConnectionInfoToAuditLogAndQueryQueue(acceptedContext, result.authPacket());
+                            }
+                        } finally {
                             ConnectContext.remove();
                         }
                     }
                 });
             } catch (Throwable e) {
-                if (e instanceof Error) {
-                    LOG.error("connect processor exception because ", e);
-                } else {
-                    // should be unexpected exception, so print warn log
-                    LOG.warn("connect processor exception because ", e);
-                }
-                context.cleanup();
-                ConnectContext.remove();
+                cleanupAfterAcceptFailure(acceptedConnection, acceptedContext, e);
             }
         } catch (IOException e) {
-            LOG.warn("Connection accept failed.", e);
+            try {
+                LOG.warn("Connection accept failed.", e);
+            } catch (OutOfMemoryError ignored) {
+                // Keep the XNIO I/O thread alive when logging itself runs out of heap.
+            }
+        } catch (Throwable e) {
+            cleanupAfterAcceptFailure(connection, context, e);
+        }
+    }
+
+    private static void logAcceptFailureSafely(Throwable e) {
+        try {
+            if (e instanceof Error) {
+                LOG.error("connect processor exception because ", e);
+            } else {
+                // should be unexpected exception, so print warn log
+                LOG.warn("connect processor exception because ", e);
+            }
+        } catch (OutOfMemoryError ignored) {
+            // Keep the thread alive when logging itself runs out of heap.
+        }
+    }
+
+    private void cleanupAfterAcceptFailure(StreamConnection connection, ConnectContext context, Throwable e) {
+        logAcceptFailureSafely(e);
+        try {
+            if (context != null) {
+                context.cleanup();
+            } else if (connection != null) {
+                connection.close();
+            }
+        } catch (Throwable ignored) {
+            // Best-effort cleanup on OOM/error path.
+        }
+        try {
+            ConnectContext.remove();
+        } catch (Throwable ignored) {
+            // Best-effort thread-local cleanup.
         }
     }
 

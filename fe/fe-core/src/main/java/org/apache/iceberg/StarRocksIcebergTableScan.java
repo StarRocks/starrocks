@@ -19,6 +19,7 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import com.starrocks.common.Pair;
+import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.connector.PlanMode;
 import com.starrocks.connector.exception.StarRocksConnectorException;
@@ -63,15 +64,31 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
+import static com.starrocks.connector.ConnectorMetadataCache.invalidateIfSame;
+import static com.starrocks.connector.ConnectorMetadataCache.putIfAbsent;
 import static com.starrocks.connector.PartitionUtil.executeInNewThread;
 import static com.starrocks.connector.iceberg.IcebergApiConverter.mayHaveEqualityDeletes;
 
 public class StarRocksIcebergTableScan
         extends DataScan<TableScan, FileScanTask, CombinedScanTask> implements TableScan {
     private static final Logger LOG = LogManager.getLogger(StarRocksIcebergTableScan.class);
+
+    // Filtering the entries of cached manifests is CPU only. It runs on its own pool, not the catalog planning
+    // pool, so a scan whose manifests are cached does not queue behind other scans' manifest reads there.
+    private static final class CachedManifestFilterPool {
+        private static final String NAME = "iceberg-cached-manifest-filter";
+        private static final ThreadPoolExecutor INSTANCE = ThreadPoolManager.newDaemonFixedThreadPoolWithUnboundedQueue(
+                Runtime.getRuntime().availableProcessors(), NAME, false);
+
+        static {
+            // created on first use, after the FE start registered the pool metrics
+            ThreadPoolManager.registerLazyThreadPoolMetric(NAME, INSTANCE);
+        }
+    }
 
     private final String catalogName;
     private final String dbName;
@@ -99,6 +116,8 @@ public class StarRocksIcebergTableScan
     private ConnectContext connectContext;
     private final IcebergTableName icebergTableName;
     private IcebergMetricsReporter metricsReporter;
+    private int cachedDataManifests;
+    private long cachedDataFileEntries;
     private static final String READ_SPLIT_TARGET_SIZE = "read.split.target-size";
 
     public static TableScanContext newTableScanContext(Table table, StarRocksIcebergTableScanContext scanContext) {
@@ -194,6 +213,8 @@ public class StarRocksIcebergTableScan
 
     @Override
     protected CloseableIterable<FileScanTask> doPlanFiles() {
+        cachedDataManifests = 0;
+        cachedDataFileEntries = 0;
         List<ManifestFile> dataManifests = findMatchingDataManifests(snapshot());
         List<ManifestFile> deleteManifests = findMatchingDeleteManifests(snapshot());
 
@@ -392,7 +413,7 @@ public class StarRocksIcebergTableScan
                     }
                     matchingCachedDeleteFiles.addAll(deleteFiles);
                 } else {
-                    deleteFileCache.put(manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
+                    putIfAbsent(deleteFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
                     metaFileCacheMap.computeIfAbsent(icebergTableName,
                             t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
                     deleteManifestWithoutCache.add(manifestFile);
@@ -456,27 +477,36 @@ public class StarRocksIcebergTableScan
     private CloseableIterable<FileScanTask> planTaskWithCache(List<ManifestFile> dataManifests) {
         List<Pair<ManifestFile, Set<DataFile>>> dataManifestWithCache = new ArrayList<>();
         List<ManifestFile> dataManifestWithoutCache = new ArrayList<>();
+        long fileEntriesFromCache = 0;
         for (ManifestFile manifestFile : dataManifests) {
             Set<DataFile> dataFiles = getCompleteCachedFiles(dataFileCache, manifestFile);
             if (dataFiles != null) {
                 scanMetrics().scannedDataManifests().increment();
-                if (!dataFiles.isEmpty()) {
+                int fileCount = dataFiles.size();
+                fileEntriesFromCache += fileCount;
+                if (fileCount > 0) {
                     dataManifestWithCache.add(new Pair(manifestFile, dataFiles));
                 }
             } else {
                 if (!onlyReadCache) {
-                    dataFileCache.put(manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
+                    putIfAbsent(dataFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
                     metaFileCacheMap.computeIfAbsent(icebergTableName,
                             t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
                 }
                 dataManifestWithoutCache.add(manifestFile);
             }
         }
+        cachedDataManifests = dataManifests.size() - dataManifestWithoutCache.size();
+        cachedDataFileEntries = fileEntriesFromCache;
+
+        if (dataManifests.size() == 1 && dataManifestWithCache.size() == 1) {
+            return filterDataFiles(dataManifestWithCache.get(0));
+        }
 
         Iterable<CloseableIterable<FileScanTask>> tasks =
                 CloseableIterable.transform(CloseableIterable.withNoopClose(dataManifestWithCache), this::filterDataFiles);
 
-        CloseableIterable<FileScanTask> tasksWithCache = new ParallelIterable<>(tasks, planExecutor());
+        CloseableIterable<FileScanTask> tasksWithCache = new ParallelIterable<>(tasks, CachedManifestFilterPool.INSTANCE);
         if (dataManifestWithoutCache.isEmpty()) {
             return tasksWithCache;
         } else {
@@ -649,7 +679,7 @@ public class StarRocksIcebergTableScan
 
     public void refreshDataFileCache(List<ManifestFile> manifestFiles) {
         manifestFiles.forEach(manifestFile -> {
-            dataFileCache.put(manifestEntriesCacheKey(manifestFile), Sets.newHashSet());
+            putIfAbsent(dataFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
             metaFileCacheMap.computeIfAbsent(icebergTableName,
                     t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
         });
@@ -694,7 +724,7 @@ public class StarRocksIcebergTableScan
 
                     matchingCachedDeleteFiles.addAll(deleteFiles);
                 } else {
-                    deleteFileCache.put(manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
+                    putIfAbsent(deleteFileCache, manifestEntriesCacheKey(manifestFile), ConcurrentHashMap.newKeySet());
                     metaFileCacheMap.computeIfAbsent(icebergTableName,
                             t -> ConcurrentHashMap.newKeySet()).add(manifestEntriesCacheKey(manifestFile));
                     deleteManifestWithoutCache.add(manifestFile);
@@ -868,6 +898,14 @@ public class StarRocksIcebergTableScan
         return metricsReporter;
     }
 
+    public int getCachedDataManifests() {
+        return cachedDataManifests;
+    }
+
+    public long getCachedDataFileEntries() {
+        return cachedDataFileEntries;
+    }
+
     static Integer expectedLiveFilesCount(ManifestFile manifest) {
         Integer existingFilesCount = manifest.existingFilesCount();
         Integer addedFilesCount = manifest.addedFilesCount();
@@ -912,10 +950,10 @@ public class StarRocksIcebergTableScan
             if (!files.isEmpty()) {
                 // A non-empty entry that fails the count check is a corrupted/incomplete cache write, not a
                 // normal empty placeholder; log it so this failure path is no longer silent.
-                LOG.warn("Dropping incomplete Iceberg manifest cache entry {}: cached {} files, manifest expects {}",
+                LOG.warn("Found incomplete Iceberg manifest cache entry {}: cached {} files, manifest expects {}",
                         manifest.path(), files.size(), expectedLiveFilesCount(manifest));
             }
-            cache.invalidate(manifestEntriesCacheKey(manifest));
+            invalidateIfSame(cache, manifestEntriesCacheKey(manifest), files);
         }
         return null;
     }

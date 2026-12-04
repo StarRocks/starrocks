@@ -94,7 +94,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether the merge iterator of a compaction task prefills its inputs in parallel. A merge must read one chunk from every input before it can produce a row; by default those first reads happen one after another, so a task with many inputs pays one read round trip per input before any output. When enabled, the first reads are issued in parallel and committed in the original order, which keeps the merge result identical to the serial path. Recommended for shared-data clusters whose compaction reads reach object storage.
-- Introduced in: v4.2
+- Introduced in: v4.2.1
 
 ### compaction_parallel_merge_init_threads
 
@@ -103,7 +103,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The maximum number of in-flight prefill reads a single compaction merge may issue at a time, capped by compaction_parallel_merge_init_pool_threads. Reads are executed by the shared prefill thread pool (see compaction_parallel_merge_init_pool_threads), and each read also decodes the first chunk of its input there. Takes effect only when enable_compaction_parallel_merge_init is enabled.
-- Introduced in: v4.2
+- Introduced in: v4.2.1
 
 ### compaction_parallel_merge_init_pool_threads
 
@@ -112,15 +112,15 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The thread count of the shared pool that runs parallel merge prefill reads for all concurrent compaction tasks on the node. It also caps compaction_parallel_merge_init_threads. The default is larger than the per-task in-flight limit so that concurrent tasks do not dilute each other; idle threads are reclaimed after 10 seconds, so an idle node pays nothing for the headroom. The reads also decode on this pool, so a larger value increases CPU and memory use as well as IO concurrency.
-- Introduced in: v4.2
+- Introduced in: v4.2.1
 
 ### enable_lake_compaction_range_split
 
-- Default: true
+- Default: true (v4.2.0: false)
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether parallel compaction in a shared-data cluster splits its input by sort key range. When this item is set to `true`, each subtask of a parallel compaction reads the data of all input rowsets within one sort key range, and the subtasks together write one rowset whose segments do not overlap. Range split applies only when every input segment records its sort key bounds. Otherwise, or when this item is set to `false`, parallel compaction groups whole rowsets or splits a large rowset by segment index, and the outputs of the subtasks may overlap. The maximum number of subtasks per tablet is set by the table property `lake_compaction_max_parallel`.
+- Description: Whether parallel compaction in a shared-data cluster splits its input by sort key range. When this item is set to `true`, each subtask of a parallel compaction reads the data of all input rowsets within one sort key range, and the subtasks together write one rowset whose segments do not overlap. Range split applies only when every input segment records its sort key bounds. Otherwise, or when this item is set to `false`, parallel compaction groups whole rowsets or splits a large rowset by segment index, and the outputs of the subtasks may overlap. The maximum number of subtasks per tablet is set by the table property `lake_compaction_max_parallel`. The default value is `false` in v4.2.0 and is changed to `true` from v4.2.1 onwards.
 - Introduced in: v4.2
 
 ### lake_compaction_stream_buffer_size_bytes
@@ -139,7 +139,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The tracked memory budget for synchronous allocations made while processing one `/api/cloudnative/dump_tablet_metadata` request on a CN. It uses the standard MemTracker accounting granularity rather than enforcing a byte-exact ceiling. It covers metadata inspection, sensitive-field redaction, and JSON serialization, but not the metadata already stored in the CN metadata cache or the asynchronous HTTP output buffer. Each request uses the value captured when it is admitted. If this value is less than or equal to `0`, new requests fail closed.
-- Introduced in: v4.2
+- Introduced in: v4.1.7
 
 ### lake_dump_tablet_metadata_per_request_json_size_limit_bytes
 
@@ -148,7 +148,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The maximum size of the complete JSON response for one `/api/cloudnative/dump_tablet_metadata` request. The size is checked before the response is handed to the HTTP output buffer. Each request uses the value captured when it is admitted. If this value is less than or equal to `0`, new requests fail closed.
-- Introduced in: v4.2
+- Introduced in: v4.1.7
 
 ### lake_dump_tablet_metadata_max_concurrency
 
@@ -157,7 +157,7 @@ This topic introduces the following types of BE configurations:
 - Unit: Requests
 - Is mutable: Yes
 - Description: The maximum number of `/api/cloudnative/dump_tablet_metadata` requests admitted concurrently on one CN. A request continues to occupy one slot until its HTTP request is released. Increasing the value applies immediately to new requests. Decreasing it does not cancel admitted requests, and new requests are rejected until the active count is below the new limit. If this value is less than or equal to `0`, new requests fail closed.
-- Introduced in: v4.2
+- Introduced in: v4.1.7
 
 ### lake_enable_del_file_crc_check
 
@@ -166,7 +166,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to verify a Primary Key delete file (`.del`) of a shared-data cluster against the CRC32C recorded in its metadata when the file is read back during transaction publish or Primary Key index rebuild. When a mismatch is detected, the operation fails with a corruption error instead of erasing the wrong primary keys. Delete files written before the checksum existed carry none and are always accepted, so this item has no effect on data written by an earlier version. Writing the checksum is not controlled by this item; this item only controls verification.
-- Introduced in: v4.2
+- Introduced in: v4.1.5
 
 ### lake_enable_pk_preserve_txn_delete_order
 
@@ -184,7 +184,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to write tablet metadata and transaction log files of a shared-data cluster with an Adler-32 checksum, so that corruption of these files can be detected when they are read. Regardless of this item, readers always detect and verify the checksum automatically when it is present; this item only controls the write format. Set it to `false` only while the cluster may still be downgraded to a version that predates the checksummed format. During a rolling upgrade or a downgrade, an earlier BE or CN uses the legacy reader and cannot parse files written in the new format.
-- Introduced in: v4.2
+- Introduced in: v4.1.3
 
 ### lake_replication_enable_light_schema_change
 
@@ -193,7 +193,7 @@ This topic introduces the following types of BE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Allows shared-data replication snapshots with live rowsets from compatible lightweight add/drop column changes. The source and target current schemas must match logically. Added columns must be ordinary scalar value columns with a default value or nullable semantics; key, sort, type, generated-column, nested-UID, external-index, bundled-file, and shared/range-tablet changes are not supported. When disabled, snapshots with live historical rowset schemas are rejected. Validated dropped columns are removed from segment footer metadata; their data pages are not rewritten. The setting is captured when each replication task starts.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 Enable this option only after **all target CNs** support it. A normalized replication transaction records its target schema and fails publish if that schema changes. Disabling this option prevents new admissions but does not change replay of already recorded transactions. Older CNs cannot safely replay these transaction logs; finish or abort pending normalized transactions before any downgrade and do not assume that disabling the option makes a downgrade safe.
 
@@ -204,7 +204,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether a publish of a shared-data table with file bundling keeps the result of each tablet that the aggregator may not have received. A tablet whose publish finishes more than the publish RPC timeout plus 3 seconds after the request arrived, or whose publish is a retry, keeps its result in the local Data Cache of the node, never in object storage. A later retry on that node reads it back instead of applying the transactions again, so tablets that already finished are not redone on every retry of a slow partition. The entries are evicted like any other Data Cache entry. Takes effect only when Data Cache is enabled. Set the same value on all BE and CN nodes.
-- Introduced in: v4.2
+- Introduced in: v4.2.1
 
 ### lake_enable_txn_vlog_group
 
@@ -219,7 +219,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
   Before changing this setting in either direction, pause the relevant schema-change and multi-statement publish work, drain in-flight requests, update all affected CNs consistently, and then resume the work. The setting does not negotiate reader capabilities or provide an atomic cluster-wide switch.
 
   Setting it to `false` only stops subsequent group writes; it does not convert, drain, or remove existing grouped logs. Before downgrading to a version without group readers, list every affected storage root's `txnlog` directory and verify that no `*.group.vlog` files remain, including unused group files next to valid legacy logs: older tablet cleanup also scans these files and cannot decode them. ALTER reaching `FINISHED`, transactions becoming `VISIBLE`, or routine vacuum completing does not establish this. With file bundling, successful replay leaves these logs in place, and routine vacuum does not reclaim version logs. If any remain, keep group-capable readers until safe cleanup has been completed. Disabling this setting alone does not make a downgrade safe.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### lake_pk_compaction_max_input_rowsets
 
@@ -237,7 +237,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The number of rowsets that still need compaction at which a size level of a Primary Key table in a shared-data cluster is merged even if it does not have the highest score. The Size-tiered Compaction policy merges only the level with the highest score in each round. While loads keep arriving, the level of the newest and smallest rowsets has the highest score in every round, so a level of larger rowsets (outputs of earlier compactions and medium-sized loads) keeps growing. This increases the number of segments that queries read, and shows up as a spike in the compaction score right after a compaction finishes. When a level that is not picked holds this many rowsets that still need compaction, and these rowsets fit in the same compaction task as the picked ones, the level is merged in that compaction task. Set it to `0` to disable this behavior.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### lake_pk_compaction_base_enable_delete_trigger
 
@@ -246,7 +246,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether automatic compaction of a shared-data Primary Key tablet can select Base Compaction when its delete ratio or delete-row count reaches a threshold. This switch only controls automatic Base Compaction triggered by deletes and does not affect ordinary Cumulative Compaction. It is disabled by default because large tablets under continuous updates or deletes can frequently reach the absolute delete-row threshold and repeatedly rewrite data. Manual `ALTER TABLE ... COMPACT` requests bypass this switch and both delete thresholds; tablets without deleted rows fall back to ordinary compaction selection. Neither automatic nor manual requests guarantee a full-tablet merge in one execution. See [Base Compaction for Primary Key tables](../../management/compaction.md#primary-key-base-compaction).
-- Introduced in: v4.1.7, v26.2.1
+- Introduced in: v4.1.7
 
 ### lake_pk_compaction_base_delete_ratio_threshold
 
@@ -379,7 +379,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether a query scan in a shared-data cluster opens the segments of all rowsets of a tablet at once, one task per segment on the segment loading thread pool, instead of one rowset after another, and builds the iterators of the rowsets in parallel. It applies only to query scans. Takes effect only when `remote_io_scheduler_enable` is `true`. Loads, compaction, and other reads keep following `enable_load_segment_parallel`. Segments whose footers are already open in the segment metadata cache are used without a task. The query profile reports them in `TabletPrepareCachedSegments`, and the footer reads in the other `TabletPrepare*` counters.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### lake_scan_warm_index
 
@@ -388,6 +388,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether a query scan in a shared-data cluster, split or not, asynchronously warms the index pages it reads next once it has opened the tablet's segments: the short key index of every segment, the zone map, bloom filter, and bitmap index root pages of the predicate columns, and the ordinal index root pages of the read columns. A bitmap index or bloom filter index that ADD INDEX added through the metadata-only fast path is stored in an Index Delta Group (IDG) `.idx` file of its own: for such an index on a predicate column that a predicate can use, the scan warms the footer of the `.idx` file of every segment at once, reads those footers, and then warms the index root pages they point to. In the same way, the bitmap index lookups of equality and `IN` predicates request the dictionary pages of all their values at once, and then the pages of all the bitmaps they select, before reading them. Apart from those `.idx` footers, scans do not wait for the warming, and read as usual if it fails. Segments that the segment metadata filter (`enable_lake_segment_metadata_filter`) excludes from the scan are not warmed. This item takes effect only for queries, and only when the remote I/O scheduler is enabled (`remote_io_scheduler_enable`). It is independent of `lake_scan_parallel_segment_open`. The query profile reports the warming in `TabletPrepareIndexWarmSegments`, `TabletPrepareIndexWarmRanges`, `TabletPrepareIndexWarmBlocks`, `TabletPrepareIndexWarmSkipped`, and `TabletPrepareIndexWarmPrunedSegments`, and the bitmap index page requests in `BitmapIndexPrefetchPages` and `BitmapIndexPrefetchBlocks`.
+- Introduced in: v4.2.1
 
 ### lake_scan_read_ahead_max_blocks
 
@@ -396,7 +397,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The cache blocks that all query scans on a BE/CN together may have asked to fetch ahead of their reads and not yet read. This covers the blocks `remote_prefetch_window_blocks` lets each segment keep ahead and those of the segments that `lake_scan_read_ahead_segments` starts early. The segments that read ahead share the limit equally: each keeps at most the limit divided by their number (at least one block), so a scan that starts later still gets its share, and a segment that holds more than its share asks for no more until its reads have consumed the excess. While the node holds this many, a segment asks for no more blocks ahead and a tablet scan starts no next segment early; their reads fetch the data when they reach it. The blocks a read is about to consume are always fetched. Blocks are reserved atomically, so concurrent scans never take the total past the limit. `0` means no limit. The metrics `lake_scan_read_ahead_blocks`, `lake_scan_read_ahead_windows`, and `lake_scan_read_ahead_capped_total` report the current total, the segments that share the limit, and how often the limit held read-ahead back.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### lake_scan_read_ahead_segments
 
@@ -405,7 +406,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: With the remote I/O scheduler active, a lake query scan that reads a tablet's segments one after another (the tablet is not split across scan tasks) starts fetching the first blocks of the next segments while it is still reading the current one, once the current segment has asked for all of its own blocks. At most this many segments are read ahead. A next segment starts only while the blocks that all of them have asked for and not yet read are fewer than `remote_prefetch_window_blocks` cache blocks, so the segment started last can take that total to about twice the window. `0` disables it: each segment starts its read-ahead only when its turn comes. Once the segment started last finds every page it asks for already cached, no further segment starts early until a segment read later needs a fetch again. Split scans, loads, and compaction are not affected. The query profile reports SegmentReadAheadStarted.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### lake_segment_metadata_cache_limit_percent
 
@@ -414,7 +415,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The capacity of the segment metadata cache in a shared-data cluster, as a percentage of the BE process memory limit. This cache holds opened segments (their footers, indexes, and column readers), delete vectors, and tablet schemas. It is separate from the tablet metadata cache (see `lake_tablet_metadata_cache_limit_percent`), so loading many segments does not evict tablet metadata or transaction logs. Values outside the range 0–100 are treated as 0 or 100. Set this item to `0` to disable the cache. Together with `lake_tablet_metadata_cache_limit_percent`, this item replaces `lake_metadata_cache_limit`. This value is the largest capacity of the cache: the cache shrinks below it when the BE process runs short of memory (see `lake_tablet_metadata_cache_min_limit`).
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### lake_segment_metadata_cache_min_limit
 
@@ -423,7 +424,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The capacity below which the segment metadata cache in a shared-data cluster does not shrink when it gives memory back under memory pressure (see `lake_tablet_metadata_cache_min_limit`). If this value is larger than the capacity set by `lake_segment_metadata_cache_limit_percent`, the cache stays at that capacity.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### lake_shard_info_cache_ttl_sec
 
@@ -432,7 +433,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: Seconds
 - Is mutable: Yes
 - Description: How long a BE or CN in a shared-data cluster keeps the storage location of a tablet it does not own, so that touching the tablet again within this time does not request the location from StarMgr. A node keeps two kinds of locations. The first kind is what it requested from StarMgr, counted in `starrocks_be_staros_shard_info_fallback_total`, when it read or wrote the files of a tablet assigned to another node, for example when several nodes write the same tablet in one load, or when a vacuum reads the metadata of every tablet in a partition; lookups answered by them are counted in `staros_shard_info_fallback_cache_hits_total`. The second kind is what the nodes that own the tablets hand over to the node that coordinates a load into a table with `file_bundling` enabled, together with their transaction logs, so that the coordinating node writes the combined transaction log of each partition without requesting the location; lookups answered by them are counted in `lake_tablet_location_handoff_hits_total`. The node that owns a tablet receives storage volume updates pushed by StarMgr, while a kept location picks them up only after it expires, so this item also bounds how long such a node can keep using outdated storage volume settings, such as rotated credentials. The kept locations include the credentials of the storage volume. `0` disables both kinds: nothing is handed over or kept, and every such lookup requests the location from StarMgr.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### lake_tablet_metadata_cache_limit_percent
 
@@ -441,7 +442,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The capacity of the tablet metadata cache in a shared-data cluster, as a percentage of the BE process memory limit. This cache holds tablet metadata and transaction logs. It is separate from the segment metadata cache (see `lake_segment_metadata_cache_limit_percent`), so loading many segments does not evict them. Values outside the range 0–100 are treated as 0 or 100. Set this item to `0` to disable the cache. Together with `lake_segment_metadata_cache_limit_percent`, this item replaces `lake_metadata_cache_limit`. This value is the largest capacity of the cache: the cache shrinks below it when the BE process runs short of memory (see `lake_tablet_metadata_cache_min_limit`).
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### lake_tablet_metadata_cache_min_limit
 
@@ -450,7 +451,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The capacity below which the tablet metadata cache in a shared-data cluster does not shrink. When the BE process memory usage exceeds `memory_high_level`, the tablet metadata cache and the segment metadata cache lower their capacities below their current usage and evict their least recently used entries. The memory to give back is shared between the two caches in proportion to how far each cache's usage is above its floor (this item and `lake_segment_metadata_cache_min_limit`). The usage above `memory_high_level` is released gradually over about 50 seconds. If the usage also exceeds `memory_urgent_level`, the part above `memory_urgent_level` is released at once. After the usage drops below `memory_high_level`, the capacities grow back over about 200 seconds to the values set by `lake_tablet_metadata_cache_limit_percent` and `lake_segment_metadata_cache_limit_percent`. The check runs every 10 seconds. If this value is larger than the capacity set by `lake_tablet_metadata_cache_limit_percent`, the cache stays at that capacity.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### lake_vacuum_enable_task_timeout
 
@@ -493,7 +494,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The largest gap between two required Parquet ranges that the Paimon native reader still merges into one read. A larger value trades read amplification for fewer requests. The default matches `io_coalesce_read_max_distance_size` used by the StarRocks native Parquet reader; paimon-cpp's own default is far smaller and produces many small requests on object storage.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### primary_key_index_memory_high_percent
 
@@ -529,7 +530,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: No
 - Description: Whether to enable the remote I/O scheduler in a shared-data cluster. When it is enabled, every GET request that a read issues to the object store after a Data Cache miss waits in one scheduler per CN, which grants the requests by weight: queries, loads, compaction, other background tasks, and the read-ahead of query scans share the object store by `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_compaction_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight`, the resource groups of the queries share by their `cpu_weight`, and within a resource group a query's share decreases as it reads more, so that a large scan yields to newer, smaller queries. Query scans also read ahead the cache blocks of the pages they are about to read (see `remote_prefetch_window_blocks`). The scheduler requires `datacache_enable` and `starlet_use_star_cache` to be `true`; otherwise the CN logs a warning and reads as if the scheduler were disabled. While the scheduler is enabled, `io_coalesce_lake_read_enable` is set to `false` at startup, `starlet_fs_read_prefetch_enable` is forced off without changing its value, and dynamically enabling either of them is rejected. The configuration file is not changed, so restarting the CN with the scheduler disabled restores both. If a scheduler parameter has an invalid value, the CN refuses to start. The `remote_read_*` parameters of the scheduler are dynamic: a running scheduler applies a new value at once, and an invalid value is rejected while the previous value stays in effect.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_prefetch_late_read_ahead_ratio
 
@@ -538,7 +539,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: With late materialization, the columns that are read only for the rows passing the predicates are fetched chunk by chunk once those rows are known. From the fourth chunk of a segment reader onwards, once those rows have touched at least this fraction of the pages they span, these columns are read ahead like the predicate columns. A value greater than 1 disables the switch. A change applies to segment readers opened afterwards. Takes effect only when `remote_io_scheduler_enable` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### lake_compaction_prefetch_window_blocks
 
@@ -547,7 +548,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Experimental. Target number of Data Cache blocks a lake compaction task prefetches across its input segments. The budget is capped at one eighth of the configured per-worker memory limit and divided among the physical input segments, rounding down. Each segment still prefetches at least one block, so an input with more segments than the budget prefetches one block per segment and exceeds both the budget and the memory cap. Zero disables prefetch. Requires the remote I/O scheduler, a cache-enabled table, and data cache fills for the compaction mode. Eligible scalar pages use the COMPACTION workload.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_prefetch_window_blocks
 
@@ -556,7 +557,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The maximum number of Data Cache blocks that a query's segment reader requests ahead of what it is consuming, including blocks that are queued, being fetched, or fetched but not read yet. It limits how far a reader runs ahead of itself; when the blocks are fetched is decided by the scheduler. Loads and other background reads do not read ahead; compaction reads ahead under `lake_compaction_prefetch_window_blocks`. A query's segment reader takes the whole segment as cached and does not read ahead when, at its first rows, nothing needs a fetch: neither the blocks it first asks for of the columns it reads ahead, up to this number, nor the page of each column it reads late (each block or page is already cached, or the remote I/O scheduler refuses to read it ahead because its queue is full); the query profile reports these readers in RemotePrefetchIdleWindows. `0` disables the read-ahead. A change applies to segment readers opened afterwards. Takes effect only when `remote_io_scheduler_enable` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_adaptive_limit
 
@@ -565,7 +566,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether the remote I/O scheduler keeps the number of GET requests in flight, below `remote_read_io_threads`, at what the path to the object store can deliver. Requests that do not fit wait in the scheduler, where the weights decide which goes next, instead of in the network. `false` allows up to `remote_read_io_threads` requests in flight. Takes effect only when `remote_io_scheduler_enable` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_adaptive_min_inflight
 
@@ -574,7 +575,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The minimum number of GET requests in flight under the adaptive limit, which is also the limit the scheduler holds briefly to measure the latency of an unloaded request. It must be positive. Takes effect only when `remote_io_scheduler_enable` and `remote_read_adaptive_limit` are both `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_background_weight
 
@@ -583,7 +584,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The share of the object store reads of background tasks other than compaction, relative to `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_compaction_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_compaction_weight
 
@@ -592,7 +593,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The share of the object store reads of compaction relative to `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_io_threads
 
@@ -601,7 +602,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The number of threads that issue the scheduled GET requests. It caps the number of GET requests in flight on the CN. `0` sets it to the number of lake scan threads, that is, `pipeline_connector_scan_thread_num_per_cpu` multiplied by the number of CPU cores. It must not be negative. Takes effect only when `remote_io_scheduler_enable` is `true`. With `0`, the number follows `pipeline_connector_scan_thread_num_per_cpu` when that changes at run time too; while the scheduler runs, a value of it that leaves no thread is rejected. Lowering it does not cancel the GET requests in flight: new requests wait until fewer than the new value are in flight.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_load_weight
 
@@ -610,7 +611,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The share of the object store reads of loads, including publish, primary key indexes, delete files, and the spill of a load, relative to `remote_read_query_weight`, `remote_read_compaction_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_max_queued
 
@@ -619,7 +620,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The maximum number of requests that wait in the remote I/O scheduler of a CN. When this many requests are queued, a new read-ahead request is refused, and the block is read when the reader reaches it. A read that a query or task waits for is never refused. Lowering the value cancels no queued request: new read-ahead is refused until fewer requests are queued. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_prefetch_weight
 
@@ -628,7 +629,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The share of the object store reads that query scans issue ahead of what they read (read-ahead), relative to `remote_read_query_weight`, `remote_read_load_weight`, `remote_read_compaction_weight`, and `remote_read_background_weight` while all of them wait. The read-ahead of a query stays in the resource group of the query, and a block that the query starts to wait for is scheduled with the share of `remote_read_query_weight` again. With the default weights, the read-ahead takes at most 5/14 of the GET requests while queries wait for their reads. The read-ahead of compaction is not included: it shares by `remote_read_compaction_weight`. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_query_weight
 
@@ -637,7 +638,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The share of the object store reads of queries relative to `remote_read_load_weight`, `remote_read_compaction_weight`, `remote_read_background_weight`, and `remote_read_prefetch_weight` while all of them wait. It must be positive. Takes effect only when `remote_io_scheduler_enable` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_retain_prefetched_bytes
 
@@ -646,7 +647,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The maximum total size of finished read-ahead blocks of segment files that a node keeps in memory in a shared-data cluster. When the remote I/O scheduler (`remote_io_scheduler_enable`) reads blocks ahead for a query scan, a finished block stays in memory while the scan still covers it, and the scan copies its pages from memory instead of reading them back from the Data Cache. The block is still written to the Data Cache. Once the blocks kept in memory reach this size, later blocks are not kept. `0` disables this feature. This item has no effect while the remote I/O scheduler is disabled. Only segment files, which are never overwritten, are kept; other files such as metadata are not. The memory is counted toward the process, not toward any query. A raised value applies to the blocks finished afterwards. After the value is lowered, no new blocks are kept until the total falls below it, and a block already kept is released when it is next read while the total is still above the new value, or when the scan no longer covers it. Nothing is evicted in the background. The value must not be negative: with the remote I/O scheduler enabled, the CN refuses to start with a negative value, and a dynamic update to a negative value is rejected.
-- Introduced in: v4.2
+- Introduced in: v4.2.1
 
 ### remote_read_skip_contended_cache_writes
 
@@ -655,7 +656,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether the remote I/O scheduler in a shared-data cluster may skip writing a fetched block to Data Cache while the cache disk is contended, that is, at least 90% busy with reads taking at least 20% of its service time for two consecutive 250 ms samples. Only blocks fetched for the later part of a large query scan qualify, and only after the block is retained in memory under `remote_read_retain_prefetched_bytes`, from which its readers are served. A later read of a skipped block fetches it from object storage again. Enabling this item can help when the cache disk is slower than the network and scans read back blocks that earlier scans have just cached. It has no effect when `remote_io_scheduler_enable` is `false` or `remote_read_retain_prefetched_bytes` is `0`. A change takes effect on blocks fetched afterwards.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_weight_decay_ios
 
@@ -664,7 +665,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: How fast a query's share of its resource group decreases as it reads. The n-th cache block that a query or a background task reads weighs `max(remote_read_weight_decay_min, 2^(-n / remote_read_weight_decay_ios))`, so a large scan yields more and more to newer queries of its resource group. `0` disables the decrease. It must not be negative. Takes effect only when `remote_io_scheduler_enable` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### remote_read_weight_decay_min
 
@@ -673,7 +674,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The lowest weight that `remote_read_weight_decay_ios` can lower a query's share to. It must be greater than 0 and not greater than 1. Takes effect only when `remote_io_scheduler_enable` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### s3_multipart_equal_part_size
 
@@ -682,7 +683,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether every part of a multipart upload to S3 or an S3-compatible object store, except the last one, has exactly the same size. Some S3-compatible object stores, such as Cloudflare R2, reject a multipart upload whose non-trailing parts differ in length with the error `InvalidPart: All non-trailing parts must have the same length`. Enable this item when you use such a store. When it is enabled, every part except the last one is exactly the configured part size: `starlet_fslib_s3_min_upload_part_size` for starlet uploads in a shared-data cluster, and `experimental_s3_min_upload_part_size` for other buffered S3 uploads from BE. The default `false` keeps the existing behavior, which uploads the whole buffer as one part whenever it reaches the part size, so part sizes vary. Files written by the Parquet, ORC, and CSV file writers, for example by `INSERT INTO FILES` or by Hive and Iceberg sinks, are uploaded part by part as they are produced and are not affected by this item. A change takes effect on uploads started afterwards. S3 allows at most 10,000 parts per upload, so an object uploaded in equal parts cannot exceed 10,000 times the part size, about 48.8 GiB with the default 5 MiB starlet part size. Raise the part size to write larger objects.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### starlet_filesystem_instance_cache_capacity
 
@@ -754,7 +755,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: No
 - Description: In a shared-data cluster, whether the gRPC connections that this CN opens to StarMgr and to other CNs go through the HTTP proxy set in the environment of the CN process. These connections carry tablet information lookups (GetShard), the worker heartbeat, tablet replica information updates, and Data Cache replication between CNs. The CN takes the proxy only from the lowercase `grpc_proxy`, `https_proxy`, and `http_proxy` environment variables, and bypasses it only for the hosts listed in the lowercase `no_grpc_proxy` or `no_proxy` environment variables. The default value `false` ignores these variables and connects directly, so a proxy that the CN process inherits for other outbound traffic cannot capture the traffic between cluster nodes, even when its bypass list does not include the cluster addresses. Set this item to `true` only if these connections must go through the proxy, as they did in earlier versions. This item does not affect other outbound traffic of the CN, such as access to object storage. The CN reads this item once at startup, so a change takes effect only after the CN restarts. For the connections that the FE opens, see the FE parameter `starmgr_grpc_client_enable_http_proxy`.
-- Introduced in: v26.3
+- Introduced in: v4.2.1
 
 ### starlet_port
 
@@ -790,7 +791,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: In a shared-data cluster, whether a Data Cache write replaces an object that is already cached under the same key. When this item is `false`, the existing object is kept and the write is reported as successful, which suits the read-through fill path, where the bytes being written are the ones already cached. Set this item to `true` to let a re-read refresh a block that is suspected to be stale or damaged. Data Cache reads this item on every write, so a change takes effect on the next write without re-initializing the cache.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### starlet_starmgr_client_compression_type
 
@@ -850,11 +851,11 @@ Enable this option only after **all target CNs** support it. A normalized replic
 
 ### datacache_disk_idle_seconds_for_expansion
 
-- Default: 180
+- Default: 180 (v4.2.0 and earlier: 7200)
 - Type: Int
 - Unit: Seconds
 - Is mutable: Yes
-- Description: The minimum wait time for Data Cache automatic expansion. Automatic scaling up is triggered only if the disk usage remains below `datacache_disk_low_level` for longer than this duration.
+- Description: The minimum wait time for Data Cache automatic expansion. Automatic scaling up is triggered only if the disk usage remains below `datacache_disk_low_level` for longer than this duration. From v4.2.1 onwards, the default value is changed from `7200` to `180`.
 - Introduced in: v3.3.0
 
 ### datacache_disk_size
@@ -900,7 +901,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether an LRU shard of Data Cache can evict entries from the other shards when it is being refilled or cannot supply the whole charge by itself. `false` restores the behavior that a shard only evicts its own entries, and `datacache_lru_shard_refill_low_watermark_percent` and `datacache_lru_shard_refill_high_watermark_percent` are ignored.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### datacache_lru_shard_refill_low_watermark_percent
 
@@ -909,7 +910,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: An LRU shard of Data Cache is refilled from the largest shards instead of evicting its own entries once its usage drops below this percentage of its capacity, until it reaches `datacache_lru_shard_refill_high_watermark_percent`. The value must not exceed `datacache_lru_shard_refill_high_watermark_percent`. Setting both parameters to `0` disables the refill.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### datacache_lru_shard_refill_high_watermark_percent
 
@@ -918,7 +919,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: The percentage of the shard capacity at which the refill of an LRU shard of Data Cache stops. Valid values: `datacache_lru_shard_refill_low_watermark_percent` to `100`. Setting both parameters to `0` disables the refill.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### datacache_mem_size
 
@@ -999,7 +1000,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to allow the system to clear the corrupted data cache of external table files (for example, Hive and Iceberg tables). When a scan fails to decode a file whose content was read from the data cache, the system drops the cached blocks it read, so that the next read of the file recovers from the remote storage. For Parquet files, if no row has been returned yet, the system first reads the file again bypassing the data cache, and drops the cached blocks only if this read succeeds. This item does not affect the internal tables of shared-data clusters, which are controlled by `lake_clear_corrupted_cache_data`.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### jdbc_connection_idle_timeout_ms
 

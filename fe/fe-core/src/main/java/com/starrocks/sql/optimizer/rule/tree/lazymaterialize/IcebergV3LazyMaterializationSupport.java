@@ -93,12 +93,7 @@ public class IcebergV3LazyMaterializationSupport implements LazyMaterializationS
 
     @Override
     public Pair<Integer, ColumnDict> getGlobalDict(PhysicalScanOperator scan, ColumnRefOperator column) {
-        PhysicalIcebergScanOperator spec = (PhysicalIcebergScanOperator) scan;
-        for (Pair<Integer, ColumnDict> globalDict : spec.getGlobalDicts()) {
-            if (globalDict.first.equals(column.getId())) {
-                return globalDict;
-            }
-        }
+        // Iceberg scans never carry a global dict.
         return null;
     }
 

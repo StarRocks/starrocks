@@ -1346,4 +1346,151 @@ TEST_F(SegmentReaderWriterTest, TestCheckColumnUniqueIdUniqueness) {
             << "Error message should indicate duplicate column id in tablet schema.";
 }
 
+// Sum of mem_usage() over the segment's column readers, computed by walking them, as
+// Segment::_column_index_mem_usage() did before it kept a running total.
+static size_t walk_column_readers_mem_usage(const Segment& segment) {
+    size_t size = 0;
+    for (const auto& [uid, reader] : segment._column_readers) {
+        size += reader->mem_usage();
+    }
+    return size;
+}
+
+// Loads every index of |reader| and of its sub-column readers one at a time, and checks after each load that the
+// segment's running total still equals the walk.
+static void load_indexes_and_check_mem_usage(const Segment& segment, ColumnReader* reader,
+                                             const IndexReadOptions& opts) {
+    const std::vector<std::function<Status()>> loads{
+            [&] { return reader->load_ordinal_index(opts); },
+            [&] { return reader->_load_zonemap_index(opts); },
+            [&] { return reader->_load_bitmap_index(opts); },
+            [&] { return reader->_load_bloom_filter_index(opts); },
+    };
+    for (const auto& load : loads) {
+        ASSERT_OK(load());
+        EXPECT_EQ(walk_column_readers_mem_usage(segment), segment._column_index_mem_usage()) << reader->name();
+    }
+    if (reader->sub_readers() != nullptr) {
+        for (const auto& sub_reader : *reader->sub_readers()) {
+            load_indexes_and_check_mem_usage(segment, sub_reader.get(), opts);
+        }
+    }
+}
+
+// Segment::mem_usage() adds up what its column readers report instead of walking them on every call: the segment
+// counts a reader once when it takes it, and the reader reports each later change of its own mem_usage(). The total
+// must stay equal to the walk after the footer is opened, after a scan loads the ordinal indexes, and after every
+// other kind of index loads, sub-column readers included.
+TEST_F(SegmentReaderWriterTest, TestColumnReadersMemUsageFollowsIndexLoads) {
+    // k: INT key with a zone map, a bloom filter and a bitmap index; v: VARCHAR; a: ARRAY<INT>, whose ordinal
+    // indexes belong to its sub-column readers.
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_num_rows_per_row_block(1024);
+    *schema_pb.add_column() =
+            create_int_key_pb(1, /*is_nullable=*/true, /*is_bf_column=*/true, /*has_bitmap_index=*/true);
+    ColumnPB* v = schema_pb.add_column();
+    v->set_unique_id(2);
+    v->set_name("v");
+    v->set_type("VARCHAR");
+    v->set_is_key(false);
+    v->set_is_nullable(true);
+    v->set_length(64);
+    v->set_aggregation("NONE");
+    ColumnPB* a = schema_pb.add_column();
+    a->set_unique_id(3);
+    a->set_name("a");
+    a->set_type("ARRAY");
+    a->set_is_key(false);
+    a->set_is_nullable(true);
+    a->set_length(24);
+    a->set_aggregation("NONE");
+    ColumnPB* element = a->add_children_columns();
+    element->set_unique_id(4);
+    element->set_name("element");
+    element->set_type("INT");
+    element->set_is_key(false);
+    element->set_is_nullable(true);
+    element->set_length(4);
+    element->set_aggregation("NONE");
+    auto tablet_schema = TabletSchema::create(schema_pb);
+
+    constexpr size_t kRows = 4096;
+    const std::string file_name = kSegmentDir + "/column_readers_mem_usage";
+    {
+        ASSIGN_OR_ABORT(auto wfile, _fs->new_writable_file(file_name));
+        SegmentWriterOptions opts;
+        SegmentWriter writer(std::move(wfile), 0, tablet_schema, opts);
+        ASSERT_OK(writer.init());
+        auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), kRows);
+        auto cols = chunk->columns();
+        for (size_t i = 0; i < kRows; ++i) {
+            const auto row = static_cast<int32_t>(i);
+            cols[0]->as_mutable_ptr()->append_datum(Datum(row));
+            const std::string value = strings::Substitute("value_$0", row % 97);
+            cols[1]->as_mutable_ptr()->append_datum(Datum(Slice(value)));
+            cols[2]->as_mutable_ptr()->append_datum(Datum(DatumArray{Datum(row), Datum(row + 1)}));
+        }
+        ASSERT_OK(writer.append_chunk(*chunk));
+        uint64_t file_size = 0, index_size = 0, footer_position = 0;
+        ASSERT_OK(writer.finalize(&file_size, &index_size, &footer_position));
+    }
+
+    ASSIGN_OR_ABORT(auto segment, Segment::open(_fs, FileInfo{file_name}, 0, tablet_schema));
+    ASSERT_EQ(kRows, segment->num_rows());
+    ASSERT_EQ(3, segment->_column_readers.size());
+    ASSERT_NE(nullptr, segment->column_with_uid(3)->sub_readers());
+
+    const size_t opened = walk_column_readers_mem_usage(*segment);
+    EXPECT_EQ(opened, segment->_column_index_mem_usage());
+    EXPECT_EQ(segment->_basic_info_mem_usage() + segment->_loaded_key_index_mem_usage.load() + opened,
+              segment->mem_usage());
+
+    // A full scan loads the ordinal indexes through the iterator init, with the cache size updated in batch mode.
+    {
+        auto schema = ChunkHelper::convert_schema(tablet_schema);
+        SegmentReadOptions read_opts;
+        read_opts.fs = _fs;
+        OlapReaderStatistics stats;
+        read_opts.stats = &stats;
+        ASSIGN_OR_ABORT(auto iter, segment->new_iterator(schema, read_opts));
+        auto read_chunk = ChunkFactory::new_chunk(schema, 1024);
+        size_t rows = 0;
+        while (true) {
+            read_chunk->reset();
+            auto st = iter->get_next(read_chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            ASSERT_OK(st);
+            rows += read_chunk->num_rows();
+        }
+        ASSERT_EQ(kRows, rows);
+    }
+    EXPECT_TRUE(segment->column_with_uid(1)->has_loaded_ordinal_index());
+    EXPECT_TRUE(segment->column_with_uid(2)->has_loaded_ordinal_index());
+    const size_t scanned = walk_column_readers_mem_usage(*segment);
+    // Otherwise the check below would hold even if no reader reported its load.
+    EXPECT_NE(opened, scanned);
+    EXPECT_EQ(scanned, segment->_column_index_mem_usage());
+
+    // Then every index the scan did not need, such as k's zone map, bitmap index and bloom filter.
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    OlapReaderStatistics index_stats;
+    IndexReadOptions index_opts;
+    index_opts.read_file = rfile.get();
+    index_opts.stats = &index_stats;
+    for (const auto& [uid, reader] : segment->_column_readers) {
+        load_indexes_and_check_mem_usage(*segment, reader.get(), index_opts);
+    }
+    const auto* k = segment->column_with_uid(1);
+    EXPECT_TRUE(k->has_loaded_zone_map_index());
+    EXPECT_TRUE(k->_bitmap_index->loaded());
+    EXPECT_TRUE(k->_bloom_filter_index->loaded());
+    EXPECT_EQ(segment->_basic_info_mem_usage() + segment->_loaded_key_index_mem_usage.load() +
+                      walk_column_readers_mem_usage(*segment),
+              segment->mem_usage());
+}
+
 } // namespace starrocks

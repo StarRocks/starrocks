@@ -15,6 +15,8 @@
 package com.starrocks.connector.statistics;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.Maps;
 import com.starrocks.common.Config;
 import com.starrocks.common.ThreadPoolManager;
@@ -23,6 +25,7 @@ import com.starrocks.statistic.StatsConstants;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.time.LocalDateTime;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Optional;
@@ -58,6 +61,20 @@ public class ConnectorAnalyzeTaskQueue {
     // soon as one attempt succeeds.
     private final Map<String, FailureBackoff> failureBackoffs = Maps.newConcurrentMap();
 
+    // The last freshness check of each table: when it ran, and the table's last update time it read.
+    //
+    // The query side (ConnectorTableTriggerAnalyzeMgr#checkAndUpdateTableStats) raises a column once its
+    // statistics are older than the analyze interval, and only a collection moves that time. A run that finds
+    // the table unchanged since the last collection collects nothing, so the column stays "expired" and the
+    // next query raises it again: the table was re-checked every schedule tick for as long as queries
+    // arrived, and on a partitioned Hive table each check reads every partition from the metastore. So keep
+    // the answer, and for the analyze interval decide from it instead of asking the connector again: a column
+    // whose current statistics are complete and collected after that update time has nothing to collect.
+    // Dropped statistics, or a column never collected, are not held back.
+    private static final long CHECKED_MAX_TABLES = 100_000L;
+    private final Cache<String, TableCheck> lastChecks = CacheBuilder.newBuilder()
+            .maximumSize(CHECKED_MAX_TABLES).build();
+
     // Use abort policy instead of the blocked policy, submitting is done with wLock held and must not block.
     // A rejected task is kept in pendingTasks and retried in the next schedule round.
     private final Executor taskRunPool;
@@ -84,6 +101,12 @@ public class ConnectorAnalyzeTaskQueue {
             LOG.info("[ExternalStats] trigger skip | table_uuid={} reason=failure_backoff remaining_ms={} " +
                     "consecutive_failures={}", tableUUID, cooldownRemainingMs,
                     failureBackoffs.get(tableUUID).consecutiveFailures);
+            return false;
+        }
+
+        holdOffUpToDateColumns(tableUUID, task);
+        if (task.getColumns().isEmpty()) {
+            LOG.debug("[ExternalStats] trigger skip | table_uuid={} reason=recently_uptodate", tableUUID);
             return false;
         }
 
@@ -185,6 +208,14 @@ public class ConnectorAnalyzeTaskQueue {
                     // otherwise the running entry would be overwritten and removed by the running task
                     continue;
                 }
+                // A trigger queued while the table's previous check was still running could not be held off then,
+                // the check had not recorded its result yet. Filter it again now that it has.
+                holdOffUpToDateColumns(tableUUID, task);
+                if (task.getColumns().isEmpty()) {
+                    LOG.debug("[ExternalStats] trigger skip | table_uuid={} reason=recently_uptodate", tableUUID);
+                    iterator.remove();
+                    continue;
+                }
                 // register before submitting, so that a fast finished task can not remove the entry before it is added
                 runningTasks.put(tableUUID, task);
                 try {
@@ -193,6 +224,9 @@ public class ConnectorAnalyzeTaskQueue {
                             LOG.warn("[ExternalStats] trigger fail | table_uuid={} error={}", tableUUID, e.getMessage(), e);
                         }
                         recordOutcome(tableUUID, result, e);
+                        if (e == null) {
+                            recordCheck(tableUUID, task);
+                        }
                         runningTasks.remove(tableUUID, task);
                     });
                 } catch (RejectedExecutionException e) {
@@ -236,6 +270,39 @@ public class ConnectorAnalyzeTaskQueue {
         } else if (result != null && result.isPresent()) {
             failureBackoffs.remove(tableUUID);
         }
+    }
+
+    // How long a table's check is used instead of a new one: the shorter analyze interval, so no column is
+    // held longer than its own interval would allow. <= 0 disables the hold.
+    private static long upToDateHoldMs() {
+        return Math.min(Config.connector_table_query_trigger_analyze_small_table_interval,
+                Config.connector_table_query_trigger_analyze_large_table_interval) * 1000L;
+    }
+
+    @VisibleForTesting
+    void recordCheck(String tableUUID, ConnectorAnalyzeTask task) {
+        if (task.getCheckedTableUpdateTime() == null || upToDateHoldMs() <= 0) {
+            return;
+        }
+        lastChecks.put(tableUUID, new TableCheck(task.getCheckedAtMs(), task.getCheckedTableUpdateTime()));
+    }
+
+    // Drops from the task the columns the table's last check already shows to be up to date.
+    @VisibleForTesting
+    void holdOffUpToDateColumns(String tableUUID, ConnectorAnalyzeTask task) {
+        TableCheck check = lastChecks.getIfPresent(tableUUID);
+        if (check == null) {
+            return;
+        }
+        long holdMs = upToDateHoldMs();
+        if (holdMs <= 0 || System.currentTimeMillis() - check.checkedAtMs >= holdMs) {
+            lastChecks.asMap().remove(tableUUID, check);
+            return;
+        }
+        task.getColumns().removeIf(column -> task.isColumnUpToDate(column, check.tableUpdateTime));
+    }
+
+    private record TableCheck(long checkedAtMs, LocalDateTime tableUpdateTime) {
     }
 
     /** One table's consecutive-failure count and the instant it may be tried again. */

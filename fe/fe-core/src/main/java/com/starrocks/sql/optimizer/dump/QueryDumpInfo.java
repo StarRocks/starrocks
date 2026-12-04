@@ -332,8 +332,8 @@ public class QueryDumpInfo implements DumpInfo {
     // dumped -- gated on a real QueryDumpInfo (also covers the failure/virtual dump), inert otherwise.
     public static void captureColumnMinMax(ConnectContext connectContext, Table table, String column,
                                            IMinMaxStatsMgr.ColumnMinMax minMax) {
-        // Only internal OLAP tables are supported (replay seeds ColumnMinMaxMgr). External/iceberg min/max
-        // (IcebergColumnMinMaxMgr) is not captured, so a non-OlapTable is skipped here rather than dumped.
+        // Only internal OLAP tables are supported (replay seeds ColumnMinMaxMgr), so a non-OlapTable
+        // is skipped here rather than dumped.
         if (table instanceof OlapTable && connectContext != null
                 && connectContext.getDumpInfo() instanceof QueryDumpInfo dumpInfo) {
             dumpInfo.addColumnMinMax(table, column, minMax);

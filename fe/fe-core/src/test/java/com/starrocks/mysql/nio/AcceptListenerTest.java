@@ -35,6 +35,7 @@ import org.xnio.XnioWorker;
 import org.xnio.channels.AcceptingChannel;
 import org.xnio.conduits.ConduitStreamSourceChannel;
 
+import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -44,6 +45,7 @@ import java.util.function.Consumer;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -70,6 +72,115 @@ public class AcceptListenerTest {
         verify(connection).close();
         verify(channel, never()).getWorker();
         verify(scheduler, never()).registerConnection(any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testOutOfMemoryInAcceptPathClosesConnectionAndDoesNotPropagate() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        StreamConnection connection = mock(StreamConnection.class);
+        when(channel.accept()).thenReturn(connection);
+        when(connection.getPeerAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 9030));
+        when(scheduler.getNextConnectionId()).thenThrow(new OutOfMemoryError("injected"));
+
+        Assertions.assertDoesNotThrow(() -> new AcceptListener(scheduler).handleEvent(channel));
+
+        verify(connection).close();
+        verify(channel, never()).getWorker();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testOutOfMemoryInWorkerExecuteClosesConnectionAndDoesNotPropagate() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        StreamConnection connection = mock(StreamConnection.class);
+        XnioWorker worker = mock(XnioWorker.class);
+        when(channel.accept()).thenReturn(connection);
+        when(connection.getPeerAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 9030));
+        when(scheduler.getNextConnectionId()).thenReturn(1);
+        when(channel.getWorker()).thenReturn(worker);
+        doThrow(new OutOfMemoryError("injected")).when(worker).execute(any(Runnable.class));
+
+        Assertions.assertDoesNotThrow(() -> new AcceptListener(scheduler).handleEvent(channel));
+
+        verify(connection).close();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testRuntimeExceptionBeforeContextCreationClosesConnectionSafely() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        StreamConnection connection = mock(StreamConnection.class);
+        when(channel.accept()).thenReturn(connection);
+        when(connection.getPeerAddress()).thenThrow(new RuntimeException("peer boom"));
+        doThrow(new IOException("close boom")).when(connection).close();
+
+        Assertions.assertDoesNotThrow(() -> new AcceptListener(scheduler).handleEvent(channel));
+
+        verify(connection).close();
+        Assertions.assertNull(ConnectContext.get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testWorkerTaskErrorCleansUpContextWithoutPropagating() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        StreamConnection connection = mock(StreamConnection.class);
+        XnioWorker worker = mock(XnioWorker.class);
+        when(channel.accept()).thenReturn(connection);
+        when(connection.getPeerAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 9030));
+        when(scheduler.getNextConnectionId()).thenReturn(1);
+        when(channel.getWorker()).thenReturn(worker);
+        when(connection.getSinkChannel()).thenThrow(new RuntimeException("sink boom"));
+
+        new AcceptListener(scheduler).handleEvent(channel);
+
+        ArgumentCaptor<Runnable> taskCaptor = ArgumentCaptor.forClass(Runnable.class);
+        verify(worker).execute(taskCaptor.capture());
+
+        Assertions.assertDoesNotThrow(() -> taskCaptor.getValue().run());
+        verify(connection).close();
+        Assertions.assertNull(ConnectContext.get());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testAcceptIOExceptionDoesNotPropagateOrScheduleWorker() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        when(channel.accept()).thenThrow(new IOException("accept boom"));
+
+        Assertions.assertDoesNotThrow(() -> new AcceptListener(scheduler).handleEvent(channel));
+
+        verify(channel, never()).getWorker();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testWorkerTaskErrorIgnoresCleanupFailureAndRemovesThreadLocal() throws Exception {
+        ConnectScheduler scheduler = mock(ConnectScheduler.class);
+        AcceptingChannel<StreamConnection> channel = mock(AcceptingChannel.class);
+        StreamConnection connection = mock(StreamConnection.class);
+        XnioWorker worker = mock(XnioWorker.class);
+        when(channel.accept()).thenReturn(connection);
+        when(connection.getPeerAddress()).thenReturn(new InetSocketAddress("127.0.0.1", 9030));
+        when(scheduler.getNextConnectionId()).thenReturn(1);
+        when(channel.getWorker()).thenReturn(worker);
+        when(connection.getSinkChannel()).thenThrow(new OutOfMemoryError("sink oom"));
+        doThrow(new IOException("close boom")).when(connection).close();
+
+        new AcceptListener(scheduler).handleEvent(channel);
+
+        ArgumentCaptor<Runnable> taskCaptor = ArgumentCaptor.forClass(Runnable.class);
+        verify(worker).execute(taskCaptor.capture());
+
+        Assertions.assertDoesNotThrow(() -> taskCaptor.getValue().run());
+        verify(connection).close();
+        Assertions.assertNull(ConnectContext.get());
     }
 
     // Expected values come from issue 83622: a login name can match an account with a different name
