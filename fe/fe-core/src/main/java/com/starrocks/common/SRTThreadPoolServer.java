@@ -17,6 +17,7 @@
 
 package com.starrocks.common;
 
+import com.google.common.annotations.VisibleForTesting;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.thrift.TException;
@@ -180,55 +181,113 @@ public class SRTThreadPoolServer extends TServer {
 
     protected void execute() {
         while (!stopped_) {
+            TTransport client = null;
             try {
-                TTransport client = serverTransport_.accept();
-                SRTThreadPoolServer.WorkerProcess wp = new SRTThreadPoolServer.WorkerProcess(client);
-
-                int retryCount = 0;
-                long remainTimeInMillis = requestTimeoutUnit.toMillis(requestTimeout);
-                while (true) {
-                    try {
-                        executorService.execute(wp);
-                        break;
-                    } catch (Throwable t) {
-                        if (t instanceof RejectedExecutionException) {
-                            retryCount++;
-                            try {
-                                if (remainTimeInMillis > 0) {
-                                    //do a truncated 20 binary exponential backoff sleep
-                                    long sleepTimeInMillis = ((long) (random.nextDouble() *
-                                            (1L << Math.min(retryCount, 20)))) * beBackoffSlotInMillis;
-                                    sleepTimeInMillis = Math.min(sleepTimeInMillis, remainTimeInMillis);
-                                    TimeUnit.MILLISECONDS.sleep(sleepTimeInMillis);
-                                    remainTimeInMillis = remainTimeInMillis - sleepTimeInMillis;
-                                } else {
-                                    client.close();
-                                    wp = null;
-                                    LOG.warn("Task has been rejected by ExecutorService " + retryCount
-                                            + " times till timedout, reason: " + t);
-                                    break;
-                                }
-                            } catch (InterruptedException e) {
-                                client.close();
-                                wp = null;
-                                LOG.warn("Interrupted while waiting to place client on executor queue.");
-                                Thread.currentThread().interrupt();
-                                break;
-                            }
-                        } else {
-                            client.close();
-                            wp = null;
-                            LOG.error("ExecutorService threw error: " + t, t);
-                            break;
-                        }
-                    }
-                }
+                client = serverTransport_.accept();
+                TTransport accepted = client;
+                client = null;
+                submitClient(accepted);
             } catch (TTransportException ttx) {
+                closeQuietly(client);
                 if (!stopped_) {
-                    LOG.warn("Transport error occurred during acceptance of message.", ttx);
+                    warnSafely("Transport error occurred during acceptance of message.", ttx);
                 }
             } catch (Throwable t) {
-                LOG.warn("Error occurred during acceptance of message.", t);
+                closeQuietly(client);
+                warnSafely("Error occurred during acceptance of message.", t);
+                if (t instanceof OutOfMemoryError && !stopped_) {
+                    try {
+                        Thread.sleep(100);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                    } catch (OutOfMemoryError ignored) {
+                        // Ignore secondary OOM while backing off.
+                    }
+                }
+            }
+        }
+    }
+
+    private static void closeQuietly(TTransport client) {
+        if (client == null) {
+            return;
+        }
+        try {
+            client.close();
+        } catch (Throwable ignored) {
+            // Best-effort close.
+        }
+    }
+
+    private static void warnSafely(String msg, Throwable t) {
+        try {
+            LOG.warn(msg, t);
+        } catch (OutOfMemoryError ignored) {
+            // Keep the thrift accept loop alive when logging itself runs out of heap.
+        }
+    }
+
+    @VisibleForTesting
+    void submitClient(TTransport client) {
+        try {
+            SRTThreadPoolServer.WorkerProcess wp = new SRTThreadPoolServer.WorkerProcess(client);
+            int retryCount = 0;
+            long remainTimeInMillis = requestTimeoutUnit.toMillis(requestTimeout);
+            while (true) {
+                try {
+                    executorService.execute(wp);
+                    break;
+                } catch (Throwable t) {
+                    if (t instanceof RejectedExecutionException) {
+                        retryCount++;
+                        try {
+                            if (remainTimeInMillis > 0) {
+                                //do a truncated 20 binary exponential backoff sleep
+                                long sleepTimeInMillis = ((long) (random.nextDouble() *
+                                        (1L << Math.min(retryCount, 20)))) * beBackoffSlotInMillis;
+                                sleepTimeInMillis = Math.min(sleepTimeInMillis, remainTimeInMillis);
+                                TimeUnit.MILLISECONDS.sleep(sleepTimeInMillis);
+                                remainTimeInMillis = remainTimeInMillis - sleepTimeInMillis;
+                            } else {
+                                closeQuietly(client);
+                                wp = null;
+                                try {
+                                    LOG.warn("Task has been rejected by ExecutorService " + retryCount
+                                            + " times till timedout, reason: " + t);
+                                } catch (OutOfMemoryError ignored) {
+                                    // Keep the thrift accept loop alive when logging itself runs out of heap.
+                                }
+                                break;
+                            }
+                        } catch (InterruptedException e) {
+                            closeQuietly(client);
+                            wp = null;
+                            try {
+                                LOG.warn("Interrupted while waiting to place client on executor queue.");
+                            } catch (OutOfMemoryError ignored) {
+                                // Keep the thrift accept loop alive when logging itself runs out of heap.
+                            }
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    } else {
+                        closeQuietly(client);
+                        wp = null;
+                        try {
+                            LOG.error("ExecutorService threw error: {}", t.getMessage(), t);
+                        } catch (OutOfMemoryError ignored) {
+                            // Keep the thrift accept loop alive when logging itself runs out of heap.
+                        }
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            closeQuietly(client);
+            try {
+                LOG.error("ExecutorService threw error: {}", t.getMessage(), t);
+            } catch (OutOfMemoryError ignored) {
+                // Keep the thrift accept loop alive when logging itself runs out of heap.
             }
         }
     }

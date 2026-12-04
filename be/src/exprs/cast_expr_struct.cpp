@@ -16,6 +16,7 @@
 #include "column/column_builder.h"
 #include "column/column_helper.h"
 #include "column/column_viewer.h"
+#include "column/const_column.h"
 #include "column/json_column.h"
 #include "exprs/cast_expr.h"
 #include "exprs/expr_context.h"
@@ -124,7 +125,12 @@ StatusOr<ColumnPtr> CastJsonToStruct::evaluate_checked(ExprContext* context, Chu
 
     // Wrap constant column if source column is constant.
     if (column->is_constant()) {
-        res = ConstColumn::create(std::move(res), column->size());
+        if (!res->empty() && res->is_null(0)) {
+            return ColumnHelper::create_const_null_column(column->size());
+        }
+        // Only a NULL constant may wrap nullable data; keep non-null constants over their data row.
+        auto* nullable = down_cast<NullableColumn*>(res.get());
+        return ConstColumn::create(nullable->data_column(), column->size());
     }
     return res;
 }
