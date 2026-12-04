@@ -23,7 +23,6 @@
 #include <tuple>
 #include <utility>
 
-#include "common/config_network_fwd.h"
 #include "common/config_rpc_client_fwd.h"
 
 namespace starrocks {
@@ -81,7 +80,7 @@ BrpcConnectionLoadRegistry& connection_load_registry() {
 } // namespace
 
 bool brpc_connection_load_accounting_enabled() {
-    return config::brpc_max_connections_per_server > 1 && config::brpc_connection_type == "single";
+    return config::brpc_connection_type == "single";
 }
 
 BrpcConnectionLoadGuard::BrpcConnectionLoadGuard(std::shared_ptr<BrpcConnectionLoad> load, int64_t payload_bytes)

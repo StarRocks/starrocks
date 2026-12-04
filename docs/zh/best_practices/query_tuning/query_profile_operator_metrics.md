@@ -320,7 +320,7 @@ Exchange Operator 负责在 BE 节点之间传输数据。可以有几种交换�
 | SinkBufferMemoryLimit | Sink Buffer 的内存上限。默认为 `sink_buffer_mem_limit_per_driver` 乘以目标数量。达到上限后，Sink 会停止接收数据，直到有请求完成。 |
 | SinkBufferPeakInFlightRpcNum | 同时进行中的 RPC 数量峰值。 |
 | SinkBufferPeakRequestNum | Sink Buffer 中等待发送或正在发送的请求数量峰值。 |
-| RpcOnBusyConnectionCount | 发送时所用 bRPC 连接上已有进行中 RPC 的发送次数，这些 RPC 可能来自当前查询，也可能来自其他查询或导入。仅当 `brpc_connection_type` 为 `single` 且 `brpc_max_connections_per_server` 大于 1 时输出。 |
+| RpcOnBusyConnectionCount | 发送时所用 bRPC 连接上已有进行中 RPC 的发送次数，这些 RPC 可能来自当前查询，也可能来自其他查询或导入。仅当 `brpc_connection_type` 为 `single` 时输出。 |
 | PeakConnectionInFlightRpcNum | 该 Exchange 发送 RPC 时，所用连接上已有进行中 RPC 数量的峰值。输出条件与 `RpcOnBusyConnectionCount` 相同。 |
 | CompressTime | 压缩时间。 |
 | CompressedInputBytes | 实际送入压缩器的序列化数据（压缩前）的大小。被自适应压缩策略跳过的 chunk 不计入其中。`CompressedInputBytes / CompressedBytes` 即为压缩率，`SerializedBytes - CompressedInputBytes` 即为未被压缩的数据大小。 |

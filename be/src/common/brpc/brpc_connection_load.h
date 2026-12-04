@@ -29,8 +29,9 @@ class RpcController;
 
 namespace starrocks {
 
-// Per-connection accounting only matters when a BE keeps more than one single connection to a peer, so that it is
-// meaningful to ask which of them is busy. With the default of one connection, RPCs skip the accounting entirely.
+// Per-connection accounting is only meaningful in `single` mode, where a stub keeps one long-lived connection
+// (brpc_max_connections_per_server of them per peer) that RPCs from all queries and loads share. In `pooled` and
+// `short` modes, each RPC takes a connection from a pool or opens a new one, so RPCs skip the accounting entirely.
 bool brpc_connection_load_accounting_enabled();
 
 class BrpcConnectionLoad;

@@ -332,7 +332,7 @@ Typical scenarios that can make Exchange Operator the bottleneck of a query:
 | SinkBufferMemoryLimit | Memory limit of the sink buffer. By default, it is `sink_buffer_mem_limit_per_driver` multiplied by the number of destinations. When it is reached, the sink stops accepting data until requests complete. |
 | SinkBufferPeakInFlightRpcNum | Peak number of RPCs in flight at the same time. |
 | SinkBufferPeakRequestNum | Peak number of requests waiting to be sent or in flight in the sink buffer. |
-| RpcOnBusyConnectionCount | Number of RPCs sent on a bRPC connection that already had RPCs in flight, from this or any other query or load. Reported only when `brpc_connection_type` is `single` and `brpc_max_connections_per_server` is greater than 1. |
+| RpcOnBusyConnectionCount | Number of RPCs sent on a bRPC connection that already had RPCs in flight, from this or any other query or load. Reported only when `brpc_connection_type` is `single`. |
 | PeakConnectionInFlightRpcNum | Peak number of RPCs already in flight on the connection when this exchange sent an RPC. Reported under the same conditions as `RpcOnBusyConnectionCount`. |
 | CompressTime | Compression time. |
 | CompressedInputBytes | Size of the serialized (pre-compression) data that was actually fed to the compressor. Chunks skipped by the adaptive compression strategy are not counted. `CompressedInputBytes / CompressedBytes` gives the compression ratio, and `SerializedBytes - CompressedInputBytes` is the size of data that was not compressed. |

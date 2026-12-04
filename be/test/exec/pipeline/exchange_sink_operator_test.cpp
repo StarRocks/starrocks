@@ -659,11 +659,15 @@ protected:
     int32_t _saved_max_connections = 0;
 };
 
-// With more than one single connection per server, every RPC on the internal stub is counted as in flight on its
-// connection until it completes, and an exchange reports when it sends behind RPCs that are already in flight.
-TEST_F(SinkBufferConnectionLoadTest, reports_rpcs_sent_on_busy_connection) {
+class SinkBufferSingleConnectionLoadTest : public SinkBufferConnectionLoadTest,
+                                           public testing::WithParamInterface<int32_t> {};
+
+// In single mode, every RPC on the internal stub is counted as in flight on its connection until it completes, and an
+// exchange reports when it sends behind RPCs that are already in flight. This holds with one connection per server
+// (the default) as well as with more.
+TEST_P(SinkBufferSingleConnectionLoadTest, reports_rpcs_sent_on_busy_connection) {
     config::brpc_connection_type = "single";
-    config::brpc_max_connections_per_server = 2;
+    config::brpc_max_connections_per_server = GetParam();
 
     brpc::Server server;
     HangingInternalService service(/*expected_requests*/ 2);
@@ -724,10 +728,11 @@ TEST_F(SinkBufferConnectionLoadTest, reports_rpcs_sent_on_busy_connection) {
     EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
 }
 
-// With the default of one connection per server, RPCs are not accounted and the counters are not reported.
-TEST_F(SinkBufferConnectionLoadTest, no_accounting_with_one_connection) {
-    config::brpc_connection_type = "single";
-    config::brpc_max_connections_per_server = 1;
+INSTANTIATE_TEST_SUITE_P(ConnectionsPerServer, SinkBufferSingleConnectionLoadTest, testing::Values(1, 2));
+
+// With pooled connections, RPCs are not accounted and the counters are not reported.
+TEST_F(SinkBufferConnectionLoadTest, no_accounting_with_pooled_connections) {
+    config::brpc_connection_type = "pooled";
 
     brpc::Server server;
     HangingInternalService service;
