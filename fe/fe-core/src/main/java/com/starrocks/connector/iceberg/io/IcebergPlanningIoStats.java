@@ -219,25 +219,40 @@ public final class IcebergPlanningIoStats {
      * so this view never shuts it down.
      */
     public ExecutorService wrap(ExecutorService pool) {
-        return new PropagatingExecutor(pool, this);
+        return wrap(pool, IcebergFairPlanningExecutor.currentKey());
+    }
+
+    /**
+     * Like {@link #wrap(ExecutorService)}, with the tasks queued as {@code queryKey}'s on a fair pool. The key is taken
+     * here because later pulls of a planning run on threads that have no query context.
+     */
+    public ExecutorService wrap(ExecutorService pool, Object queryKey) {
+        return new PropagatingExecutor(pool, this, queryKey);
     }
 
     private static final class PropagatingExecutor extends AbstractExecutorService {
         private final ExecutorService pool;
         private final IcebergPlanningIoStats stats;
+        private final Object queryKey;
 
-        private PropagatingExecutor(ExecutorService pool, IcebergPlanningIoStats stats) {
+        private PropagatingExecutor(ExecutorService pool, IcebergPlanningIoStats stats, Object queryKey) {
             this.pool = pool;
             this.stats = stats;
+            this.queryKey = queryKey;
         }
 
         @Override
         public void execute(Runnable command) {
-            pool.execute(() -> {
+            Runnable task = () -> {
                 try (Scope ignored = stats.enter()) {
                     command.run();
                 }
-            });
+            };
+            if (pool instanceof IcebergFairPlanningExecutor fair) {
+                fair.execute(queryKey, task);
+            } else {
+                pool.execute(task);
+            }
         }
 
         @Override
