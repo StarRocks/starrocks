@@ -14,6 +14,7 @@
 
 #include "column/column_builder.h"
 #include "column/column_viewer.h"
+#include "column/const_column.h"
 #include "column/map_column.h"
 #include "exprs/cast_expr.h"
 #include "util/variant.h"
