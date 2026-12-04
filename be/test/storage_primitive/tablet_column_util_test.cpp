@@ -18,6 +18,7 @@
 #include "gen_cpp/Types_types.h"
 #include "gen_cpp/tablet_schema.pb.h"
 #include "gtest/gtest.h"
+#include "types/geo_type_descriptor.h"
 
 namespace starrocks {
 
@@ -97,27 +98,82 @@ TEST(TabletColumnUtilTest, ConvertArrayTColumnToColumnPbBuildsChildColumn) {
     EXPECT_TRUE(column_pb.children_columns(0).is_nullable());
 }
 
-TEST(TabletColumnUtilTest, RejectGeoColumnsBeforeWritingStorageType) {
-    for (auto primitive : {TPrimitiveType::GEOGRAPHY, TPrimitiveType::GEOMETRY}) {
-        SCOPED_TRACE(primitive);
-        for (bool with_metadata : {false, true}) {
-            SCOPED_TRACE(with_metadata);
-            auto type_desc = create_scalar_type_desc(primitive);
-            if (with_metadata) {
-                TGeoTypeDesc semantic;
-                semantic.__set_logical_type(primitive == TPrimitiveType::GEOGRAPHY ? TGeoLogicalType::GEOGRAPHY
-                                                                                   : TGeoLogicalType::GEOMETRY);
-                semantic.__set_srid(4326);
-                type_desc.types[0].scalar_type.__set_geo(semantic);
+TEST(TabletColumnUtilTest, ConvertGeoColumnsPreservesExactDescriptor) {
+    for (bool geography : {false, true}) {
+        SCOPED_TRACE(geography);
+        for (bool with_srid : {false, true}) {
+            SCOPED_TRACE(with_srid);
+            const auto primitive = geography ? TPrimitiveType::GEOGRAPHY : TPrimitiveType::GEOMETRY;
+            GeoTypeDescriptor desc{geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY,
+                                   geography ? GEO_EDGE_ALGORITHM_SPHERICAL : GEO_EDGE_ALGORITHM_PLANAR,
+                                   geography ? "OGC:CRS84" : "EPSG:03857", std::nullopt};
+            if (with_srid) {
+                desc.srid = geography ? 4326 : 3857;
             }
             TColumn column;
-            column.__set_type_desc(type_desc);
-            ColumnPB column_pb;
-            auto status = t_column_to_pb_column(1, column, &column_pb);
-            EXPECT_TRUE(status.is_not_supported()) << status;
-            EXPECT_FALSE(column_pb.has_type());
-            EXPECT_FALSE(column_pb.has_length());
+            auto type = create_scalar_type_desc(primitive);
+            type.types.front().scalar_type.__set_geo(desc.to_thrift());
+            column.__set_type_desc(type);
+            ColumnPB pb;
+            const auto status = t_column_to_pb_column(1, column, &pb);
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(geography ? "GEOGRAPHY" : "GEOMETRY", pb.type());
+            ASSERT_TRUE(pb.has_geo());
+            EXPECT_EQ(desc.logical_type, pb.geo().logical_type());
+            EXPECT_EQ(desc.crs, pb.geo().crs());
+            EXPECT_EQ(desc.edge_algorithm, pb.geo().edge_algorithm());
+            EXPECT_EQ(with_srid, pb.geo().has_srid());
+            if (with_srid) {
+                EXPECT_EQ(*desc.srid, pb.geo().srid());
+            }
         }
+    }
+}
+
+TEST(TabletColumnUtilTest, RejectGeoColumnsWithoutDescriptors) {
+    for (auto primitive : {TPrimitiveType::GEOGRAPHY, TPrimitiveType::GEOMETRY}) {
+        SCOPED_TRACE(primitive);
+        TColumn column;
+        column.__set_type_desc(create_scalar_type_desc(primitive));
+        ColumnPB column_pb;
+        auto status = t_column_to_pb_column(1, column, &column_pb);
+        EXPECT_TRUE(status.is_invalid_argument()) << status;
+        EXPECT_EQ("Missing GEO descriptor", status.message());
+        EXPECT_FALSE(column_pb.has_type());
+        EXPECT_FALSE(column_pb.has_geo());
+    }
+}
+
+TEST(TabletColumnUtilTest, RejectInvalidThriftGeoDescriptors) {
+    for (bool geography : {false, true}) {
+        SCOPED_TRACE(geography);
+        const auto primitive = geography ? TPrimitiveType::GEOGRAPHY : TPrimitiveType::GEOMETRY;
+        const GeoTypeDescriptor baseline{geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY,
+                                         geography ? GEO_EDGE_ALGORITHM_SPHERICAL : GEO_EDGE_ALGORITHM_PLANAR,
+                                         geography ? "OGC:CRS84" : "EPSG:3857", geography ? 4326 : 3857};
+        TColumn col;
+        col.__set_type_desc(create_scalar_type_desc(primitive));
+        auto& scalar = col.type_desc.types.front().scalar_type;
+        auto wrong_kind = baseline;
+        wrong_kind.logical_type = geography ? GEO_LOGICAL_TYPE_GEOMETRY : GEO_LOGICAL_TYPE_GEOGRAPHY;
+        auto wrong_edge = baseline;
+        wrong_edge.edge_algorithm = geography ? GEO_EDGE_ALGORITHM_PLANAR : GEO_EDGE_ALGORITHM_SPHERICAL;
+        auto wrong_srid = baseline;
+        wrong_srid.srid = geography ? 3857 : 4326;
+        auto missing_crs = baseline;
+        missing_crs.crs.clear();
+        for (const auto& descriptor : {wrong_kind, wrong_edge, wrong_srid, missing_crs}) {
+            scalar.__set_geo(descriptor.to_thrift());
+            ColumnPB pb;
+            const auto status = t_column_to_pb_column(1, col, &pb);
+            EXPECT_TRUE(status.is_invalid_argument()) << status;
+            EXPECT_FALSE(pb.has_geo());
+        }
+
+        scalar.__set_type(TPrimitiveType::INT);
+        scalar.__set_geo(baseline.to_thrift());
+        ColumnPB pb;
+        EXPECT_TRUE(t_column_to_pb_column(1, col, &pb).is_invalid_argument());
     }
 }
 
@@ -137,7 +193,14 @@ TEST(TabletColumnUtilTest, RejectNestedGeoColumnsWithoutChangingOrdinaryTypes) {
 
     for (auto primitive : {TPrimitiveType::INT, TPrimitiveType::GEOGRAPHY, TPrimitiveType::GEOMETRY}) {
         SCOPED_TRACE(primitive);
-        const auto leaf = create_scalar_type_node(primitive);
+        auto leaf = create_scalar_type_node(primitive);
+        if (primitive != TPrimitiveType::INT) {
+            const bool geography = primitive == TPrimitiveType::GEOGRAPHY;
+            const GeoTypeDescriptor descriptor{geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY,
+                                               geography ? GEO_EDGE_ALGORITHM_SPHERICAL : GEO_EDGE_ALGORITHM_PLANAR,
+                                               geography ? "OGC:CRS84" : "EPSG:3857", geography ? 4326 : 3857};
+            leaf.scalar_type.__set_geo(descriptor.to_thrift());
+        }
         const std::vector<std::vector<TTypeNode>> cases = {
                 {array_type, leaf},
                 {map_type, leaf, int_type},
