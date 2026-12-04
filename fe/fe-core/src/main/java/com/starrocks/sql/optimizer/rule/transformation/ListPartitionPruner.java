@@ -556,6 +556,9 @@ public class ListPartitionPruner implements PartitionPruner {
         String value = literalExpr.getStringValue();
         if (literalExpr.getType().isDate() && type.isNumericType()) {
             value = String.valueOf(literalExpr.getLongValue() / 1000000);
+        } else if (literalExpr.getType().isBoolean()) {
+            // A BOOLEAN casts to 1/0 at run time, to numbers and strings alike; its text is TRUE/FALSE.
+            value = String.valueOf(literalExpr.getLongValue());
         }
         try {
             result = LiteralExprFactory.create(value, type);
