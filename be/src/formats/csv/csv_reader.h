@@ -18,6 +18,7 @@
 #include <unordered_set>
 
 #include "formats/csv/converter.h"
+#include "gutil/port.h"
 
 namespace starrocks {
 class CSVBuffer {
@@ -214,6 +215,10 @@ protected:
     std::vector<CSVColumn> _columns;
 
 private:
+    // more_rows() with (kSimd) or without the SIMD skips compiled in.
+    template <bool kSimd>
+    Status _more_rows();
+
     Status _expand_buffer();
     Status _expand_buffer_loosely();
 
@@ -268,7 +273,9 @@ private:
         return _plain_run_length_slow(in_enclose);
     }
     // The general case of _plain_run_length(): computes windows until one has a special byte.
-    size_t _plain_run_length_slow(bool in_enclose);
+    // Kept out of line: inlined into more_rows() at each place that skips, it would bloat the
+    // state machine.
+    ATTRIBUTE_NOINLINE size_t _plain_run_length_slow(bool in_enclose);
 
     // Also forgets what was derived from the window: _scalar_until and the chain of calls.
     void _invalidate_special_window() {
