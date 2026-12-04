@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.sql.ast.AstTraverser;
 import com.starrocks.sql.ast.CTERelation;
 import com.starrocks.sql.ast.GroupByClause;
@@ -23,6 +24,7 @@ import com.starrocks.sql.ast.OrderByElement;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.PivotRelation;
 import com.starrocks.sql.ast.QueryRelation;
+import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.SetOperationRelation;
 import com.starrocks.sql.ast.TableFunctionRelation;
@@ -35,6 +37,13 @@ import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.IntervalLiteral;
 import com.starrocks.sql.ast.expression.NamedArgument;
 import com.starrocks.sql.ast.expression.Parameter;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.GeoTypeDescriptor;
+import com.starrocks.type.MapType;
+import com.starrocks.type.PrimitiveType;
+import com.starrocks.type.StructType;
+import com.starrocks.type.Type;
 
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -42,14 +51,21 @@ import java.util.List;
 import java.util.Set;
 
 public final class SavedSqlGeoValidator extends AstTraverser<Void, Void> {
+    private static final GeoTypeDescriptor SQL_GEOGRAPHY = GeoTypeDescriptor.geography("OGC:CRS84");
     private final Set<ParseNode> visited = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final boolean allowRenderableNestedGeo;
 
-    private SavedSqlGeoValidator() {
+    private SavedSqlGeoValidator(boolean allowRenderableNestedGeo) {
+        this.allowRenderableNestedGeo = allowRenderableNestedGeo;
     }
 
     // Validate at persistence boundaries because SQL rendering is also used for EXPLAIN, errors and dumps.
     public static void validate(ParseNode definition) {
-        new SavedSqlGeoValidator().visit(definition, null);
+        new SavedSqlGeoValidator(false).visit(definition, null);
+    }
+
+    public static void validateView(QueryStatement definition, boolean internalCatalog) {
+        new SavedSqlGeoValidator(internalCatalog).visit(definition, null);
     }
 
     @Override
@@ -58,8 +74,16 @@ public final class SavedSqlGeoValidator extends AstTraverser<Void, Void> {
             return null;
         }
         if (node instanceof Expr expr && expr.getType() != null && expr.getType().hasNestedGeoType()) {
-            throw new SemanticException(
-                    "Nested GEOGRAPHY/GEOMETRY types are not supported in saved SQL definitions", expr.getPos());
+            if (!allowRenderableNestedGeo) {
+                throw new SemanticException(
+                        "Nested GEOGRAPHY/GEOMETRY types are not supported in saved SQL definitions", expr.getPos());
+            }
+            // The built-in named_struct renders its arguments and rebuilds the field types from them on analysis.
+            boolean inferredNamedStruct = expr instanceof FunctionCallExpr call && call.getFnName().getParts().size() == 1
+                    && FunctionSet.NAMED_STRUCT.equals(call.getFunctionName());
+            if (!inferredNamedStruct && !hasRenderableGeoDescriptors(expr.getType())) {
+                throw new SemanticException("Nested GEO descriptor cannot be preserved in saved VIEW SQL", expr.getPos());
+            }
         }
         if (node instanceof QueryRelation relation && !(relation instanceof SelectRelation)) {
             relation.getCteRelations().forEach(cte -> visit(cte, context));
@@ -68,6 +92,25 @@ public final class SavedSqlGeoValidator extends AstTraverser<Void, Void> {
             }
         }
         return super.visit(node, context);
+    }
+
+    // Compare with the descriptors reconstructed by TypeParser for GEOGRAPHY and GEOMETRY('<CRS>').
+    private static boolean hasRenderableGeoDescriptors(Type type) {
+        if (type instanceof ArrayType array) {
+            return hasRenderableGeoDescriptors(array.getItemType());
+        }
+        if (type instanceof MapType map) {
+            return hasRenderableGeoDescriptors(map.getKeyType()) && hasRenderableGeoDescriptors(map.getValueType());
+        }
+        if (type instanceof StructType struct) {
+            return struct.getFields().stream().allMatch(field -> hasRenderableGeoDescriptors(field.getType()));
+        }
+        if (type instanceof GeoType geo) {
+            GeoTypeDescriptor descriptor = geo.getGeoDescriptor();
+            return descriptor.equals(geo.getPrimitiveType() == PrimitiveType.GEOGRAPHY
+                    ? SQL_GEOGRAPHY : GeoTypeDescriptor.geometry(descriptor.crs()));
+        }
+        return !type.isGeoType();
     }
 
     @Override

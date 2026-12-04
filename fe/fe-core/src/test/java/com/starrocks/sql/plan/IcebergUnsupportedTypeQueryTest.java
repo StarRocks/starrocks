@@ -42,8 +42,11 @@ public class IcebergUnsupportedTypeQueryTest extends ConnectorPlanTestBase {
         SemanticException ex = Assertions.assertThrows(SemanticException.class,
                 () -> getFragmentPlan("SELECT locations FROM " + table));
         assertContains(ex.getMessage(), "Nested GEOGRAPHY/GEOMETRY query results are not supported");
+        starRocksAssert.withView("CREATE VIEW nested_iceberg_geo AS " + sql,
+                () -> assertContains(getFragmentPlan("SELECT * FROM nested_iceberg_geo"), "IcebergScanNode"));
+
         ex = Assertions.assertThrows(SemanticException.class,
-                () -> getFragmentPlan("CREATE VIEW nested_iceberg_geo AS " + sql));
+                () -> getFragmentPlan("CREATE VIEW iceberg0.unpartitioned_db.nested_iceberg_geo AS " + sql));
         assertContains(ex.getMessage(), "Nested GEOGRAPHY/GEOMETRY types are not supported in saved SQL definitions");
     }
 
@@ -78,11 +81,15 @@ public class IcebergUnsupportedTypeQueryTest extends ConnectorPlanTestBase {
                 () -> getFragmentPlan("SELECT geom_struct.shape" + from));
         assertContains(ex.getMessage(), "GEOMETRY query results are not supported");
         ex = Assertions.assertThrows(SemanticException.class,
-                () -> getFragmentPlan("CREATE VIEW nested_iceberg_geometry AS SELECT ST_AsText(geom_array[1])" + from));
-        assertContains(ex.getMessage(), "Nested GEOGRAPHY/GEOMETRY types are not supported in saved SQL definitions");
-        ex = Assertions.assertThrows(SemanticException.class,
                 () -> getFragmentPlan("SELECT ST_AsText(bad_geom_array[1])" + from));
         assertContains(ex.getMessage(), "Datatype of external table column [bad_geom_array] is not supported");
+    }
+
+    @Test
+    public void testNestedGeometryInNativeView() throws Exception {
+        starRocksAssert.withView("CREATE VIEW nested_iceberg_geometry AS SELECT ST_AsText(geom_array[1]) AS wkt "
+                        + "FROM iceberg0.unpartitioned_db.t_unknown_types",
+                () -> assertContains(getFragmentPlan("SELECT wkt FROM nested_iceberg_geometry"), "IcebergScanNode"));
     }
 
     @Test
