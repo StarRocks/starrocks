@@ -1914,6 +1914,8 @@ public class RestoreJob extends AbstractJob {
             // concurrent planners observe a torn map, so the whole walk must hold the exclusive db lock.
             locker.lockDatabase(db.getId(), LockType.WRITE);
             try {
+                // mvs already rebuilt in this walk: a base table also rebuilds its related mvs
+                Set<MvId> rebuiltMvs = Sets.newHashSet();
                 for (BackupTableInfo tblInfo : jobInfo.tables.values()) {
                     Table tbl = globalStateMgr.getLocalMetastore()
                             .getTable(db.getFullName(), jobInfo.getAliasByOriginNameIfSet(tblInfo.name));
@@ -1949,14 +1951,16 @@ public class RestoreJob extends AbstractJob {
                     if (tbl instanceof OlapTable) {
                         OlapTable olapTable = (OlapTable) tbl;
                         try {
-                            olapTable.doAfterRestore(mvRestoreContext);
+                            olapTable.doAfterRestore(mvRestoreContext, rebuiltMvs);
                         } catch (Exception e) {
                             LOG.warn(String.format("rebuild olap table %s failed: ", olapTable.getName()), e);
 
-                            // for mv, set mv to inactive state and drop all partitions to avoid metadata corruption.
-                            // it's safe for mv since users can refresh mv after restore to rebuild mv's data.
+                            // for mv, set mv to inactive state so it is not used before users refresh it.
+                            // Do not drop its partitions here: the drop would not be written to the edit log, so the
+                            // recycle bin erases the tablets on BE while a restarted FE replays the partitions back
+                            // with replicas that no longer exist.
                             if (olapTable.isMaterializedView()) {
-                                LOG.warn("drop materialized view {} partitions because doAfterRestore failed",
+                                LOG.warn("set materialized view {} inactive because doAfterRestore failed",
                                         olapTable.getName());
                                 try {
                                     MaterializedView mv = (MaterializedView) olapTable;
@@ -1964,13 +1968,8 @@ public class RestoreJob extends AbstractJob {
                                             .inactiveReasonForMetadataTableRestoreCorrupted(mv.getName()));
                                     // clear version map so can be refreshed later
                                     mv.resetVisibleVersionMap();
-                                    // drop all partitions
-                                    Set<String> partitionNames = mv.getPartitionNames();
-                                    for (String partitionName : partitionNames) {
-                                        mv.dropPartition(dbId, partitionName, false);
-                                    }
                                 } catch (Exception mvException) {
-                                    LOG.warn("failed to drop partitions of materialized view {}",
+                                    LOG.warn("failed to set materialized view {} inactive",
                                             olapTable.getName(), mvException);
                                 }
                             }
