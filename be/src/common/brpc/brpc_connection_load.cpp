@@ -21,9 +21,8 @@
 namespace starrocks {
 
 BrpcConnectionLoadGuard::BrpcConnectionLoadGuard(std::shared_ptr<BrpcConnectionLoad> load, int64_t payload_bytes)
-        : _load(std::move(load)),
-          _in_flight_before(_load->_num_in_flight_rpcs.fetch_add(1, std::memory_order_relaxed)),
-          _payload_bytes(payload_bytes) {
+        : _load(std::move(load)), _payload_bytes(payload_bytes) {
+    _load->_num_in_flight_rpcs.fetch_add(1, std::memory_order_relaxed);
     _load->_in_flight_payload_bytes.fetch_add(_payload_bytes, std::memory_order_relaxed);
 }
 
@@ -32,19 +31,7 @@ BrpcConnectionLoadGuard::~BrpcConnectionLoadGuard() {
 }
 
 BrpcConnectionLoadGuard::BrpcConnectionLoadGuard(BrpcConnectionLoadGuard&& other) noexcept
-        : _load(std::move(other._load)),
-          _in_flight_before(other._in_flight_before),
-          _payload_bytes(other._payload_bytes) {}
-
-BrpcConnectionLoadGuard& BrpcConnectionLoadGuard::operator=(BrpcConnectionLoadGuard&& other) noexcept {
-    if (this != &other) {
-        reset();
-        _load = std::move(other._load);
-        _in_flight_before = other._in_flight_before;
-        _payload_bytes = other._payload_bytes;
-    }
-    return *this;
-}
+        : _load(std::move(other._load)), _payload_bytes(other._payload_bytes) {}
 
 void BrpcConnectionLoadGuard::reset() {
     if (_load != nullptr) {

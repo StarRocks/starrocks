@@ -36,14 +36,13 @@ public:
     BrpcConnectionLoadGuard() = default;
     ~BrpcConnectionLoadGuard();
 
+    // Movable so the reservation can be handed to the RPC's done closure, but not assignable.
     BrpcConnectionLoadGuard(BrpcConnectionLoadGuard&& other) noexcept;
-    BrpcConnectionLoadGuard& operator=(BrpcConnectionLoadGuard&& other) noexcept;
+    BrpcConnectionLoadGuard& operator=(BrpcConnectionLoadGuard&&) = delete;
 
     BrpcConnectionLoadGuard(const BrpcConnectionLoadGuard&) = delete;
     BrpcConnectionLoadGuard& operator=(const BrpcConnectionLoadGuard&) = delete;
 
-    // Number of RPCs that were already in flight on the connection when this one was counted.
-    int64_t in_flight_before() const { return _in_flight_before; }
     void reset();
 
 private:
@@ -52,7 +51,6 @@ private:
     BrpcConnectionLoadGuard(std::shared_ptr<BrpcConnectionLoad> load, int64_t payload_bytes);
 
     std::shared_ptr<BrpcConnectionLoad> _load;
-    int64_t _in_flight_before{0};
     int64_t _payload_bytes{0};
 };
 

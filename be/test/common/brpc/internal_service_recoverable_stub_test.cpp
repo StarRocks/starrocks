@@ -106,12 +106,10 @@ TEST_F(PInternalService_RecoverableStubTest, connection_load_guard) {
     ASSERT_EQ(0, load->num_in_flight_payload_bytes());
 
     auto first = load->reserve(1024);
-    ASSERT_EQ(0, first.in_flight_before());
     ASSERT_EQ(1, load->num_in_flight_rpcs());
     ASSERT_EQ(1024, load->num_in_flight_payload_bytes());
 
     auto second = load->reserve(512);
-    ASSERT_EQ(1, second.in_flight_before());
     ASSERT_EQ(2, load->num_in_flight_rpcs());
     ASSERT_EQ(1536, load->num_in_flight_payload_bytes());
 
