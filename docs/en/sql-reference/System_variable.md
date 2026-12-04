@@ -1512,16 +1512,6 @@ Specifies the maximum number of unqualified data rows that can be logged. Valid 
 * The value `-1` specifies that all data rows that are filtered out will be logged.
 * A non-zero positive integer such as `n` specifies that up to `n` data rows that are filtered out can be logged on each BE.
 
-### low_cardinality_optimize_on_lake
-
-* **Default**: true
-* **Type**: Boolean
-* **Unit**: -
-* **Description**: Whether to enable low cardinality optimization on data lake queries. Valid values:
-  * `true` (Default): Enable low cardinality optimization on data lake queries.
-  * `false`: Disable low cardinality optimization on data lake queries.
-* **Introduced in**: v3.5.0
-
 ### low_cardinality_optimize_v2
 
 * **Scope**: Session

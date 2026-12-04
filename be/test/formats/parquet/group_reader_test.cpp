@@ -4782,8 +4782,7 @@ TEST_F(GroupReaderTest, MaterializeSlotFinalizesLazyStateBeforeCaching) {
 // Contract test / mock reproducer: MockTempColumnReader's read_range() is
 // append-only (simulating StoredColumnReader).  Without reset, two consecutive
 // reads WITHOUT an intervening finalize accret stale data — this is the
-// production bug that reset_column() in ScalarColumnReader / LowCardColumnReader /
-// LowRowsColumnReader read_range() fixes.
+// production bug that reset_column() in ScalarColumnReader read_range() fixes.
 //
 // This is a contract test; production reset_column() coverage is indirect
 // (integration tests exercise the real reader path).
@@ -4881,12 +4880,12 @@ TEST_F(GroupReaderTest, FinalizeResetsTempPreventingStaleAccretion) {
 
 // ── Logical-column bypass in emit_physical_columns ───────────────────────────
 
-// Mock reader that models LowCardColumnReader's PHYSICAL-vs-LOGICAL identity
+// Mock reader that models ScalarColumnReader's lazy-dict-decode PHYSICAL-vs-LOGICAL identity
 // dispatch in fill_dst_column().  When src is _code_column (PHYSICAL) it
 // decodes; when src is already LOGICAL it swaps directly.
-class MockGlobalDictColumnReader : public ColumnReader {
+class MockDictCodeColumnReader : public ColumnReader {
 public:
-    MockGlobalDictColumnReader() : ColumnReader(nullptr) {}
+    MockDictCodeColumnReader() : ColumnReader(nullptr) {}
     Status prepare() override { return Status::OK(); }
 
     Status read_range(const Range<uint64_t>& range, const Filter*, ColumnPtr& dst) override {
@@ -4935,7 +4934,7 @@ public:
     bool _finalize_called = false;
 };
 
-// Covers: global-dict lazy column triggered by compound predicate must bypass
+// Covers: dict-code lazy column triggered by compound predicate must bypass
 //         fill_dst_column() in emit_physical_columns() because
 //         materialize_slot() already finalized it to LOGICAL form.
 TEST_F(GroupReaderTest, EmitPhysicalColumnsBypassesFillDstForLogicalSlots) {
@@ -4966,7 +4965,7 @@ TEST_F(GroupReaderTest, EmitPhysicalColumnsBypassesFillDstForLogicalSlots) {
     auto bigint_col = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
     bigint_col->append_datum(Datum(int64_t(42)));
     bigint_col->append_datum(Datum(int64_t(99)));
-    auto mock_lazy = std::make_unique<MockGlobalDictColumnReader>();
+    auto mock_lazy = std::make_unique<MockDictCodeColumnReader>();
     auto* mock_lazy_ptr = mock_lazy.get();
     group_reader->_column_readers.emplace(active_slot->id(),
                                           std::make_unique<MockVariantSourceColumnReader>(bigint_col));
@@ -5021,11 +5020,11 @@ TEST_F(GroupReaderTest, EmitPhysicalColumnsBypassesFillDstForLogicalSlots) {
     EXPECT_EQ(2u, dst_col->size()) << "LOGICAL lazy column must be emitted with correct row count";
 }
 
-// Covers: active global-dict columns finalized by compound conjunct path
+// Covers: active dict-code columns finalized by compound conjunct path
 //         must be marked as logical so emit_physical_columns() bypasses
-//         fill_dst_column().  Without the mark, LowCardColumnReader rejects
+//         fill_dst_column().  Without the mark, ScalarColumnReader rejects
 //         an already-finalized logical column in fill_dst_column().
-TEST_F(GroupReaderTest, ActiveGlobalDictEmitBypassesFillDstAfterCompoundFinalize) {
+TEST_F(GroupReaderTest, ActiveDictCodeEmitBypassesFillDstAfterCompoundFinalize) {
     auto* param = _create_group_reader_param();
     FileMetaData* file_meta;
     ASSERT_OK(_create_filemeta(&file_meta, param));
@@ -5053,8 +5052,8 @@ TEST_F(GroupReaderTest, ActiveGlobalDictEmitBypassesFillDstAfterCompoundFinalize
     SkipRowsContextPtr skip_rows_ctx = std::make_shared<SkipRowsContext>();
     auto* group_reader = _pool.add(new GroupReader(*param, 0, skip_rows_ctx, 0));
 
-    auto mock_a = std::make_unique<MockGlobalDictColumnReader>();
-    auto mock_b = std::make_unique<MockGlobalDictColumnReader>();
+    auto mock_a = std::make_unique<MockDictCodeColumnReader>();
+    auto mock_b = std::make_unique<MockDictCodeColumnReader>();
     auto* mock_a_ptr = mock_a.get();
     auto* mock_b_ptr = mock_b.get();
     group_reader->_column_readers.emplace(slot_a->id(), std::move(mock_a));
@@ -5086,7 +5085,7 @@ TEST_F(GroupReaderTest, ActiveGlobalDictEmitBypassesFillDstAfterCompoundFinalize
     EXPECT_TRUE(mock_b_ptr->_finalize_called);
 
     // Build output chunk and emit.  Before the fix, emit_physical_columns
-    // would call fill_dst_column() on the already-logical global-dict columns
+    // would call fill_dst_column() on the already-logical dict-code columns
     // and fail with "not a dictionary code column".
     std::vector<SlotDescriptor*> dst_slots{slot_a, slot_b};
     auto dst_chunk = std::make_shared<Chunk>();

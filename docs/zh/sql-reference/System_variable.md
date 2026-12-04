@@ -1295,16 +1295,6 @@ FROM test;
 * 取值为 `-1` 表示记录所有过滤掉的数据行。
 * 取值为大于 0 的正整数（比如 `n`）表示每个 BE 节点上最多可以记录 `n` 条过滤掉的数据行。
 
-### low_cardinality_optimize_on_lake
-
-* 默认值：true
-* 类型：Boolean
-* 单位：-
-* 描述：是否在数据湖查询中启用低基数优化。有效值：
-  * `true`（默认）：在数据湖查询中启用低基数优化。
-  * `false`: 在数据湖查询中禁用低基数优化。
-* 引入版本：v3.5.0
-
 ### low_cardinality_optimize_v2
 
 * **作用域**: Session

@@ -23,15 +23,11 @@ import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnAccessPath;
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.catalog.HiveTable;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PhysicalPartition;
-import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.UnionFind;
-import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.AggregateType;
@@ -47,16 +43,12 @@ import com.starrocks.sql.optimizer.base.HashDistributionSpec;
 import com.starrocks.sql.optimizer.base.Ordering;
 import com.starrocks.sql.optimizer.operator.Operator;
 import com.starrocks.sql.optimizer.operator.OperatorType;
-import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEConsumeOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalCTEProduceOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashJoinOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalHiveScanOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalJoinOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalSetOperation;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTableFunctionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTopNOperator;
@@ -80,11 +72,9 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.optimizer.rule.tree.JsonPathRewriteRule;
 import com.starrocks.sql.optimizer.statistics.CacheDictManager;
-import com.starrocks.sql.optimizer.statistics.CacheRelaxDictManager;
 import com.starrocks.sql.optimizer.statistics.ColumnDict;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.IDictManager;
-import com.starrocks.sql.optimizer.statistics.IRelaxDictManager;
 import com.starrocks.thrift.TAccessPathType;
 import com.starrocks.type.ArrayType;
 import com.starrocks.type.StructType;
@@ -105,8 +95,6 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
-import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
-import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT_DEFAULT;
 
 /*
  * For compute all string columns that can benefit from low-cardinality optimization by bottom-up
@@ -1339,6 +1327,7 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         return columnMeta != null && columnMeta.getAggregationType() == AggregateType.AGG_STATE_UNION;
     }
 
+<<<<<<< HEAD
     private boolean banArrayColumnWithPredicate(PhysicalScanOperator scan, ColumnRefOperator column) {
         return column.getType().isArrayType() &&
                 scan.getPredicate() != null && scan.getPredicate().getColumnRefs().contains(column);
@@ -1459,6 +1448,23 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         }
 
         return info;
+=======
+    // On an ANN or BM25 scan, the BE pushes array_contains / arrays_overlap / array_contains_all down to the storage
+    // layer, which compares the values it reads: global dict codes in the predicate would not match them.
+    private static boolean isArrayMembershipPushedDown(PhysicalOlapScanOperator scan, ColumnRefOperator column) {
+        boolean topKSearch = (scan.getVectorSearchOptions() != null && scan.getVectorSearchOptions().isEnableUseANN())
+                || (scan.getBm25SearchOptions() != null && scan.getBm25SearchOptions().isEnable());
+        return topKSearch && column.getType().isArrayType() && scan.getPredicate() != null
+                && testsArrayMembership(scan.getPredicate(), column);
+    }
+
+    private static boolean testsArrayMembership(ScalarOperator op, ColumnRefOperator column) {
+        if (op instanceof CallOperator call && PUSHED_DOWN_ARRAY_MEMBERSHIP_FUNCTIONS.contains(call.getFnName())
+                && call.getUsedColumns().contains(column)) {
+            return true;
+        }
+        return op.getChildren().stream().anyMatch(child -> testsArrayMembership(child, column));
+>>>>>>> de856026804... [Refactor][RB-1504] Remove global dict on lake and Iceberg group-by min/max collection (#72284)
     }
 
     private void markedAsGlobalDictOpt(DecodeInfo info, ColumnRefOperator column, ColumnDict dict) {
@@ -1506,21 +1512,10 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         return false;
     }
 
-    private static void addScanConjuncts(List<ScalarOperator> predicates, ScanOperatorPredicates scanPredicates) {
-        predicates.addAll(scanPredicates.getNoEvalPartitionConjuncts());
-        predicates.addAll(scanPredicates.getNonPartitionConjuncts());
-        predicates.addAll(scanPredicates.getMinMaxConjuncts());
-    }
-
     private void collectPredicate(Operator operator, DecodeInfo info) {
         List<ScalarOperator> predicates = Lists.newArrayList();
         if (operator.getPredicate() != null) {
             predicates.add(operator.getPredicate());
-        }
-        if (operator instanceof PhysicalHiveScanOperator hiveScan) {
-            addScanConjuncts(predicates, hiveScan.getScanOperatorPredicates());
-        } else if (operator instanceof PhysicalIcebergScanOperator icebergScan) {
-            addScanConjuncts(predicates, icebergScan.getScanOperatorPredicates());
         }
         if (predicates.isEmpty()) {
             return;
