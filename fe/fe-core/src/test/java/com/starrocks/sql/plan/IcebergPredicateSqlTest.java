@@ -284,7 +284,6 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
     public void testSimplifiedBooleanPredicateReachesIceberg() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();
         starRocksAssert.withTable("CREATE TABLE boolean_iceberg_predicate (id INT, flag BOOLEAN) "
@@ -394,7 +393,8 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
         }
         return expression.op() == operation ? 1 : 0;
     }
-=======
+
+    @Test
     public void testTrinoFromUnixTimeCustomerWindowReachesIceberg() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();
         String previousZone = connectContext.getSessionVariable().getTimeZone();
@@ -440,5 +440,4 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
         }
     }
 
->>>>>>> 59f708e ([Enhancement] Prune Iceberg files for FROM_UNIXTIME time ranges (#85391))
 }

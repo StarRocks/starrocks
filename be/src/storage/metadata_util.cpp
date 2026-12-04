@@ -117,8 +117,7 @@ Status convert_t_schema_to_pb_schema(const TTabletSchema& tablet_schema, uint32_
     std::unordered_map<std::string, ColumnPB*> column_map;
 
     uint32_t max_col_unique_id = 0;
-    for (TColumn tcolumn : tablet_schema.columns) {
-        convert_to_new_version(&tcolumn);
+    for (const TColumn& tcolumn : tablet_schema.columns) {
         uint32_t col_unique_id;
         if (tcolumn.col_unique_id >= 0) {
             col_unique_id = tcolumn.col_unique_id;
