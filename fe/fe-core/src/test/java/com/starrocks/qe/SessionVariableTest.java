@@ -190,7 +190,7 @@ public class SessionVariableTest {
         SessionVariable restored = new SessionVariable();
         restored.replayFromJson(variables.getJsonString());
         Assertions.assertFalse(restored.isEnableUnionChildSubfieldPushdown());
-        Assertions.assertFalse(variables.clone().isEnableUnionChildSubfieldPushdown());
+        Assertions.assertFalse(((SessionVariable) variables.clone()).isEnableUnionChildSubfieldPushdown());
     }
 
 }

@@ -42,7 +42,7 @@ public class UnionChildSubfieldPushdownTest extends PlanTestNoneDBBase {
 
     @BeforeEach
     public void configurePruning() {
-        originalSession = connectContext.getSessionVariable().clone();
+        originalSession = (SessionVariable) connectContext.getSessionVariable().clone();
         SessionVariable session = connectContext.getSessionVariable();
         session.setCboPruneSubfield(true);
         session.setCboPruneJsonSubfield(true);
