@@ -20,6 +20,7 @@
 #include <aws/core/monitoring/HttpClientMetrics.h>
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 #include "common/config_object_storage_fwd.h"
@@ -36,6 +37,10 @@ thread_local ObjectStorageSharedDns::FirstLookup* tls_first_lookup = nullptr;
 // The shared cache of the send in progress on this thread, handed over like tls_first_lookup; nullptr when the send
 // keeps the handle's own cache.
 thread_local CURLSH* tls_share = nullptr;
+// When the send in progress on this thread started a lookup, and whether it opened a socket afterwards. libcurl
+// reports no name lookup time for a send whose lookup failed, so a lookup that ends the send is timed with these.
+thread_local std::optional<std::chrono::steady_clock::time_point> tls_lookup_start;
+thread_local bool tls_opened_socket = false;
 
 class ScopedFirstLookup {
 public:
@@ -64,6 +69,7 @@ private:
 // handle's DNS cache.
 int on_resolver_start(void* /*resolver_state*/, void* /*reserved*/, void* /*user*/) {
     ObjectStorageSharedDns::instance()->on_lookup();
+    tls_lookup_start = std::chrono::steady_clock::now();
     return 0;
 }
 
@@ -71,6 +77,7 @@ int on_resolver_start(void* /*resolver_state*/, void* /*reserved*/, void* /*user
 // is known.
 int on_socket(void* user, curl_socket_t /*fd*/, curlsocktype /*purpose*/) {
     ObjectStorageSharedDns::instance()->on_new_socket();
+    tls_opened_socket = true;
     if (user != nullptr) {
         static_cast<ObjectStorageSharedDns::FirstLookup*>(user)->on_socket();
     }
@@ -259,18 +266,29 @@ std::shared_ptr<Aws::Http::HttpResponse> SharedDnsCurlHttpClient::MakeRequest(
     {
         ScopedFirstLookup scoped_first_lookup(first_lookup.get());
         tls_share = share;
+        tls_lookup_start.reset();
+        tls_opened_socket = false;
         response = CurlHttpClient::MakeRequest(request, readLimiter, writeLimiter);
         scoped_first_lookup.set_succeeded(!response->HasClientError());
     }
 
-    // CurlHttpClient records the name lookup time of the send, 0 when it reused a connection.
+    // CurlHttpClient records the name lookup time of the send, 0 when it reused a connection. It records 0 also when
+    // the lookup failed, so a send that started a lookup and opened no socket counts the time since the lookup began.
+    int64_t lookup_ms = 0;
     const auto& metrics = request->GetRequestMetrics();
     const auto it = metrics.find(
             Aws::Monitoring::GetHttpClientMetricNameByType(Aws::Monitoring::HttpClientMetricsType::DnsLatency));
-    if (it != metrics.end() && it->second >= ObjectStorageSharedDns::kSlowLookupMs) {
+    if (it != metrics.end()) {
+        lookup_ms = it->second;
+    }
+    if (tls_lookup_start.has_value() && !tls_opened_socket) {
+        lookup_ms = std::max(lookup_ms, elapsed_ms(*tls_lookup_start));
+    }
+    tls_lookup_start.reset();
+    if (lookup_ms >= ObjectStorageSharedDns::kSlowLookupMs) {
         dns->on_slow_lookup();
-        LOG(WARNING) << "object storage DNS: looking up " << request->GetUri().GetAuthority() << " took " << it->second
-                     << " ms";
+        LOG(WARNING) << "object storage DNS: looking up " << request->GetUri().GetAuthority() << " took " << lookup_ms
+                     << " ms" << (tls_opened_socket ? "" : " and opened no connection");
     }
     return response;
 }

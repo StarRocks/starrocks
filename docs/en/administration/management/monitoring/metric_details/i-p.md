@@ -777,7 +777,7 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 
 - Unit: Count
 - Type: Cumulative
-- Description: Object storage requests whose DNS lookup took 1 second or longer. Each one is also logged as a warning. Registered when `enable_poco_client_for_aws_sdk` is `false`.
+- Description: Object storage requests whose DNS lookup took 1 second or longer, including lookups that failed after 1 second or more. Each one is also logged as a warning. Registered when `enable_poco_client_for_aws_sdk` is `false`.
 
 ## `object_storage_fast_retry_total`
 

@@ -777,7 +777,7 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 
 - 単位: カウント
 - タイプ: 累積
-- 説明: DNS 解決に 1 秒以上かかったオブジェクトストレージリクエストの数。それぞれ警告ログにも出力されます。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
+- 説明: DNS 解決に 1 秒以上かかったオブジェクトストレージリクエストの数。1 秒以上かかって解決に失敗したものも含みます。それぞれ警告ログにも出力されます。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
 
 ## `object_storage_fast_retry_total`
 

@@ -78,7 +78,7 @@ public:
     size_t next_shard() { return _next_shard.fetch_add(1, std::memory_order_relaxed) % kCacheShards; }
 
     // object_storage_dns_lookup_total: lookups that libcurl started, that is answers not found in a DNS cache.
-    // object_storage_dns_slow_lookup_total: sends whose name lookup took kSlowLookupMs or longer.
+    // object_storage_dns_slow_lookup_total: sends whose name lookup took kSlowLookupMs or longer, also when it failed.
     // object_storage_new_socket_total: sockets opened for new connections, one per address tried, whether the
     // address came from a cache or from a lookup.
     void install(MetricRegistry* registry);

@@ -777,7 +777,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 - 单位：计数
 - 类型：累计
-- 描述：DNS 解析耗时 1 秒及以上的对象存储请求数。每次还会打一条 WARNING 日志。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
+- 描述：DNS 解析耗时 1 秒及以上的对象存储请求数，解析失败但已耗时 1 秒及以上的也计入。每次还会打一条 WARNING 日志。在 `enable_poco_client_for_aws_sdk` 为 `false` 时注册。
 
 ## `object_storage_fast_retry_total`
 
