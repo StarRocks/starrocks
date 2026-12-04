@@ -1318,8 +1318,12 @@ public class OptimizeJobV2Test extends DDLTestBase {
      * job sees every earlier load as finished.
      */
     private static OptimizeJobV2 submitOptimize(OlapTable table) throws Exception {
+        return submitOptimize(table, "DISTRIBUTED BY HASH(k1) BUCKETS 2");
+    }
+
+    private static OptimizeJobV2 submitOptimize(OlapTable table, String clause) throws Exception {
         AlterTableStmt stmt = (AlterTableStmt) UtFrameUtils.parseStmtWithNewParser(
-                "ALTER TABLE " + table.getName() + " DISTRIBUTED BY HASH(k1) BUCKETS 2", starRocksAssert.getCtx());
+                "ALTER TABLE " + table.getName() + " " + clause, starRocksAssert.getCtx());
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
         SchemaChangeHandler handler = new SchemaChangeHandler();
         handler.process(stmt.getAlterClauseList(), db, table);

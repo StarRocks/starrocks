@@ -23,6 +23,7 @@ import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DistributionInfo;
 import com.starrocks.catalog.DistributionInfoBuilder;
+import com.starrocks.catalog.HashDistributionInfo;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedIndex.IndexExtState;
 import com.starrocks.catalog.OlapTable;
@@ -59,6 +60,7 @@ import com.starrocks.sql.analyzer.DistributionDescAnalyzer;
 import com.starrocks.sql.ast.DistributionDesc;
 import com.starrocks.sql.ast.HashDistributionDesc;
 import com.starrocks.sql.ast.OptimizeClause;
+import com.starrocks.sql.common.MetaUtils;
 import io.opentelemetry.api.trace.StatusCode;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -631,53 +633,8 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
                                 + failureDetails + "]");
             }
 
-<<<<<<< HEAD
-            allPartitionOptimized = false;
-            if (!hasFailedTask && optimizeClause.getDistributionDesc() != null) {
-                Set<String> targetPartitionNames = targetTable.getPartitionNames();
-                long targetPartitionNum = targetPartitionNames.size();
-                targetPartitionNames.retainAll(sourcePartitionNames);
-
-                if (optimizeClause.isTableOptimize()) {
-                    if (DistributionDescAnalyzer.isDifferentDistributionType(optimizeClause.getDistributionDesc(),
-                            targetTable.getDefaultDistributionInfo())) {
-                        if (targetPartitionNames.size() != targetPartitionNum
-                                || targetPartitionNum != sourcePartitionNames.size()) {
-                            // partial partitions of target table are optimized
-                            throw new AlterCancelException("can not change distribution type of target table" +
-                                    " since partial partitions are not optimized [" + errMsg + "]");
-                        }
-                    }
-                    allPartitionOptimized = true;
-                }
-            } else {
-                if (optimizeClause.getDistributionDesc() != null) {
-                    // hasFailedTask == true
-                    DistributionDesc optimizeDistributionDesc = optimizeClause.getDistributionDesc();
-                    DistributionDesc tableDistributionDesc = targetTable.getDefaultDistributionInfo().toDistributionDesc(
-                            targetTable.getIdToColumn());
-                    if (DistributionDescAnalyzer.isDifferentDistributionType(optimizeDistributionDesc,
-                            targetTable.getDefaultDistributionInfo())) {
-                        throw new AlterCancelException("can not change distribution type of target table" +
-                                " since some partitions rewrite failed [" + errMsg + "]");
-                    }
-                    if (tableDistributionDesc instanceof HashDistributionDesc) {
-                        HashDistributionDesc tableHashDistributionDesc = (HashDistributionDesc) tableDistributionDesc;
-                        HashDistributionDesc optimizeHashDistributionDesc = (HashDistributionDesc) optimizeDistributionDesc;
-                        if (!tableHashDistributionDesc.getDistributionColumnNames()
-                                .equals(optimizeHashDistributionDesc.getDistributionColumnNames())) {
-                            throw new AlterCancelException("can not change distribution column of target table" +
-                                    " from " + tableHashDistributionDesc.getDistributionColumnNames() + " to " +
-                                    optimizeHashDistributionDesc.getDistributionColumnNames() +
-                                    " since some partitions rewrite failed [" + errMsg + "]");
-                        }
-                    }
-                }
-            }
-=======
             DistributionInfo newDefaultDistribution =
                     prepareDefaultDistribution(targetTable, hasFailedTask, failureDetails);
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
 
             Set<Tablet> sourceTablets = Sets.newHashSet();
             sourcePartitionNames.forEach(name -> {
@@ -793,6 +750,29 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
             return updatedDistribution;
         }
         return hasFailedTask ? null : DistributionInfoBuilder.build(requestedDistribution, table.getColumns());
+    }
+
+    /**
+     * Whether the optimize keeps a hash distribution but on other columns. All the partitions of a table keep the
+     * same distribution columns: a load writes all the partitions it targets with one set of them.
+     */
+    static boolean changesDistributionColumns(OptimizeClause optimizeClause, OlapTable table) {
+        if (!(optimizeClause.getDistributionDesc() instanceof HashDistributionDesc hashDistributionDesc)
+                || !(table.getDefaultDistributionInfo() instanceof HashDistributionInfo hashDistributionInfo)) {
+            return false;
+        }
+        List<String> columns = MetaUtils.getColumnNamesByColumnIds(table.getIdToColumn(),
+                hashDistributionInfo.getDistributionColumns());
+        List<String> newColumns = hashDistributionDesc.getDistributionColumnNames();
+        if (columns.size() != newColumns.size()) {
+            return true;
+        }
+        for (int i = 0; i < columns.size(); i++) {
+            if (!columns.get(i).equalsIgnoreCase(newColumns.get(i))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
