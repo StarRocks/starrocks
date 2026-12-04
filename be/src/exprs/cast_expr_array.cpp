@@ -300,9 +300,8 @@ StatusOr<ColumnPtr> CastJsonToArray::evaluate_checked(ExprContext* context, Chun
 
     // 3. Assemble elements into array column
     MutableColumnPtr res = ArrayColumn::create(std::move(elements)->as_mutable_ptr(), std::move(offsets));
-    if (column->is_nullable()) {
-        res = NullableColumn::create(std::move(res), std::move(null_column));
-    }
+    // Non-array JSON values generate NULL rows even when the input is non-nullable.
+    res = NullableColumn::create(std::move(res), std::move(null_column));
 
     // Wrap constant column if source column is constant.
     if (column->is_constant()) {
