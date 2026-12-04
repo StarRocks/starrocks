@@ -270,7 +270,13 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             return delegate.getTable(connectContext, dbName, tableName);
         }
 
-        if (ConnectContext.get() == null || ConnectContext.get().getCommand() == MysqlCommand.COM_QUERY) {
+        // The background refresh keeps a table in its round only while this time is within
+        // background_refresh_metadata_time_secs_since_last_access_secs, so every user statement that reads the
+        // table has to record it. That includes a server-side prepared statement, which reaches the FE as
+        // COM_STMT_EXECUTE rather than COM_QUERY.
+        ConnectContext context = ConnectContext.get();
+        if (context == null || context.getCommand() == MysqlCommand.COM_QUERY
+                || context.getCommand() == MysqlCommand.COM_STMT_EXECUTE) {
             tableLatestAccessTime.put(icebergTableName, System.currentTimeMillis());
         }
         evictIfCurrentSnapshotLost(icebergTableName);
