@@ -1874,9 +1874,8 @@ struct JsonRemoveTestParam {
 
 class JsonRemoveTestFixture : public ::testing::TestWithParam<JsonRemoveTestParam> {};
 
-TEST_P(JsonRemoveTestFixture, json_remove) {
+static void test_json_remove(const JsonRemoveTestParam& param, bool constant_paths) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
-    auto param = GetParam();
 
     // Create JSON column
     auto json_column = ColumnHelper::cast_to_nullable_column(JsonColumn::create());
@@ -1897,7 +1896,11 @@ TEST_P(JsonRemoveTestFixture, json_remove) {
         } else {
             path_column->append_datum(Datum(Slice(path)));
         }
-        columns.emplace_back(path_column);
+        if (constant_paths && path != "null") {
+            columns.emplace_back(ConstColumn::create(path_column, 1));
+        } else {
+            columns.emplace_back(path_column);
+        }
     }
 
     // Prepare JSON path context
@@ -1936,6 +1939,13 @@ TEST_P(JsonRemoveTestFixture, json_remove) {
     ASSERT_TRUE(JsonFunctions::native_json_path_close(
                         ctx.get(), FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
+}
+
+TEST_P(JsonRemoveTestFixture, json_remove) {
+    for (bool constant_paths : {false, true}) {
+        SCOPED_TRACE(constant_paths ? "constant paths" : "column paths");
+        test_json_remove(GetParam(), constant_paths);
+    }
 }
 
 // clang-format off
@@ -2043,7 +2053,67 @@ INSTANTIATE_TEST_SUITE_P(
                         R"({"outer": {"a.b": {"x": 10, "y": 20}}, "other": 5})",
                         {"$.outer.\"a.b\".y"},
                         R"({"outer": {"a.b": {"x": 10}}, "other": 5})", // Expected result
-                        "Remove nested key where intermediate path contains a dot character"}
+                        "Remove nested key where intermediate path contains a dot character"},
+                JsonRemoveTestParam{
+                        R"({"a.b": 1, "keep": 2})",
+                        {"$.a.b"},
+                        R"({"a.b": 1, "keep": 2})",
+                        "A missing nested path must not remove a literal dotted key"},
+                JsonRemoveTestParam{
+                        R"({"a.b": {"x": 1}, "a": {"b": {"y": 2}}, "keep": 9})",
+                        {"$.a.b"},
+                        R"({"a.b": {"x": 1}, "a": {}, "keep": 9})",
+                        "Remove only the nested path when a literal dotted key also exists"},
+                JsonRemoveTestParam{
+                        R"({"a.b": {"x": 1}, "a": {"b": {"y": 2}}, "keep": 9})",
+                        {R"($."a.b")"},
+                        R"({"a": {"b": {"y": 2}}, "keep": 9})",
+                        "Remove only the literal dotted key when a nested path also exists"},
+                JsonRemoveTestParam{
+                        R"({"a.b": {"x": 1, "keep": 2}, "a": {"b": {"x": 3}}})",
+                        {R"($."a.b".x)"},
+                        R"({"a.b": {"keep": 2}, "a": {"b": {"x": 3}}})",
+                        "Recursion prefixes must distinguish literal dotted keys from nested paths"},
+                JsonRemoveTestParam{
+                        R"({"a.b": [1, 2], "a": {"b": [3, 4]}})",
+                        {R"($."a.b"[0])"},
+                        R"({"a.b": [2], "a": {"b": [3, 4]}})",
+                        "An array below a literal dotted key has its own path identity"},
+                JsonRemoveTestParam{
+                        R"({"a[0]": 1, "a": [2, 3]})",
+                        {"$.a[0]"},
+                        R"({"a[0]": 1, "a": [3]})",
+                        "An array selector must not remove a literal bracketed key"},
+                JsonRemoveTestParam{
+                        R"({"a[0]": {"x": 1}, "a": [{"x": 2, "keep": 3}]})",
+                        {"$.a[0].x"},
+                        R"({"a[0]": {"x": 1}, "a": [{"keep": 3}]})",
+                        "Array recursion prefixes must not descend into a bracketed key"},
+                JsonRemoveTestParam{
+                        R"([{"a.b": 1, "a": {"b": 2}}, {"a.b": 3}])",
+                        {"$[0].a.b", "$[1].a.b"},
+                        R"([{"a.b": 1, "a": {}}, {"a.b": 3}])",
+                        "Nested paths below array elements must preserve dotted keys"},
+                JsonRemoveTestParam{
+                        R"({"a.b": 1, "a": {"b": 2}, "arr": [0, 1, 2, 3]})",
+                        {R"($."a.b")", "$.a.b", "$.arr[0]", "$.arr[1]", "$.a.b"},
+                        R"({"a": {}, "arr": [2, 3]})",
+                        "Multiple and duplicate paths keep original simultaneous array indices"},
+                JsonRemoveTestParam{
+                        R"({"a/1:b": 1, "a": {"b": 2}, "3:x.y": 3, "中文.键": 4})",
+                        {"$.a.b", R"($."3:x.y")", R"($."中文.键")"},
+                        R"({"a/1:b": 1, "a": {}})",
+                        "Lookup encoding must handle delimiters and multi-byte keys"},
+                JsonRemoveTestParam{
+                        R"({"a": 1, "": 2, "$": 3})",
+                        {"$", "$.", R"($."")", R"($."$")", "$.missing"},
+                        R"({"a": 1, "": 2, "$": 3})",
+                        "Do not change existing root and empty-key path handling"},
+                JsonRemoveTestParam{
+                        R"({"a": [1, 2], "a[*]": 3, "a[0:1]": 4})",
+                        {"$.a[*]", "$.a[0:1]"},
+                        R"({"a": [1, 2], "a[*]": 3, "a[0:1]": 4})",
+                        "Unsupported selectors must not accidentally remove bracketed keys"}
         ));
 // clang-format on
 
