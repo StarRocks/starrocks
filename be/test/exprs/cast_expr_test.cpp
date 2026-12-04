@@ -2847,7 +2847,14 @@ TEST_F(VectorizedCastExprTest, complex_cast_preserves_generated_row_nulls) {
                         ObjectPool pool;
                         std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, node));
                         ASSERT_NE(nullptr, expr);
-                        MockExpr child(TypeDescriptor(variant ? TYPE_VARIANT : TYPE_JSON), input);
+                        // Expr(TypeDescriptor) has no literal node type for VARIANT on this branch, so build
+                        // the VARIANT child from a SLOT_REF node, as cast_from_variant() does.
+                        TExprNode variant_node;
+                        variant_node.node_type = TExprNodeType::SLOT_REF;
+                        variant_node.type = gen_type_desc(TPrimitiveType::VARIANT);
+                        variant_node.num_children = 0;
+                        MockExpr child =
+                                variant ? MockExpr(variant_node, input) : MockExpr(TypeDescriptor(TYPE_JSON), input);
                         expr->add_child(&child);
                         auto result = expr->evaluate_checked(nullptr, nullptr);
                         ASSERT_TRUE(result.ok()) << result.status();
