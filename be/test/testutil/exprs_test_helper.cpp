@@ -15,9 +15,14 @@
 #include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
+const TTypeDesc ExprsTestHelper::TinyIntTTypeDesc = ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::TINYINT);
 const TTypeDesc ExprsTestHelper::SmallIntTTypeDesc = ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::SMALLINT);
 const TTypeDesc ExprsTestHelper::IntTTypeDesc = ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT);
 const TTypeDesc ExprsTestHelper::BigIntTTypeDesc = ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::BIGINT);
+const TTypeDesc ExprsTestHelper::LargeIntTTypeDesc = ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::LARGEINT);
+const TTypeDesc ExprsTestHelper::FloatTTypeDesc = ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::FLOAT);
+const TTypeDesc ExprsTestHelper::DoubleTTypeDesc = ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::DOUBLE);
+const TTypeDesc ExprsTestHelper::JsonTTypeDesc = ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::JSON);
 const TTypeDesc ExprsTestHelper::DateTTypeDesc = ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::DATE);
 const TTypeDesc ExprsTestHelper::DateTimeTTypeDesc = ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::DATETIME);
 const TTypeDesc ExprsTestHelper::Decimal128TTypeDesc =

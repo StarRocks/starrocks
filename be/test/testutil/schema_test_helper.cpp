@@ -14,6 +14,8 @@
 
 #include "testutil/schema_test_helper.h"
 
+#include "testutil/exprs_test_helper.h"
+
 namespace starrocks {
 TabletSchemaPB SchemaTestHelper::gen_schema_pb_of_dup(LogicalType type, TabletSchema::SchemaId schema_id,
                                                       size_t num_cols, size_t num_key_cols) {
@@ -75,36 +77,30 @@ TabletSchemaSPtr SchemaTestHelper::gen_varchar_schema_of_dup(TabletSchema::Schem
 }
 
 TColumn SchemaTestHelper::gen_key_column(const std::string& col_name, TPrimitiveType::type type) {
-    TColumnType col_type;
-    col_type.type = type;
-
     TColumn col;
     col.__set_column_name(col_name);
-    col.__set_column_type(col_type);
+    col.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(type));
+    col.__set_index_len(0);
     col.__set_is_key(true);
 
     return col;
 }
 
 TColumn SchemaTestHelper::gen_value_column_for_dup_table(const std::string& col_name, TPrimitiveType::type type) {
-    TColumnType col_type;
-    col_type.type = type;
-
     TColumn col;
     col.__set_column_name(col_name);
-    col.__set_column_type(col_type);
+    col.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(type));
+    col.__set_index_len(0);
     col.__set_is_key(false);
 
     return col;
 }
 
 TColumn SchemaTestHelper::gen_value_column_for_agg_table(const std::string& col_name, TPrimitiveType::type type) {
-    TColumnType col_type;
-    col_type.type = type;
-
     TColumn col;
     col.__set_column_name(col_name);
-    col.__set_column_type(col_type);
+    col.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(type));
+    col.__set_index_len(0);
     col.__set_is_key(false);
     col.__set_aggregation_type(TAggregationType::SUM);
 
