@@ -357,7 +357,7 @@ TEST_F(SubfieldExprTest, subfield_const_column_does_not_copy_unread_fields) {
     ASSERT_EQ(1, child_const->data_column()->size());
     const auto* child_struct =
             down_cast<const StructColumn*>(ColumnHelper::get_data_column(child_const->data_column().get()));
-    const Column* big_field = child_struct->field_column_raw_ptr(1);
+    const Column* big_field = child_struct->fields()[1].get();
     const auto* big_array = down_cast<const ArrayColumn*>(ColumnHelper::get_data_column(big_field));
     EXPECT_EQ(1, big_array->size());
     EXPECT_EQ(kBigElements, big_array->elements().size());

@@ -1373,4 +1373,22 @@ public class MaterializedViewAggPushDownRewriteTest extends MaterializedViewTest
         String plan = getFragmentPlan(sql);
         PlanTestBase.assertContains(plan, "mv_hourly_events");
     }
+
+    @Test
+    public void testAggPushDown_AvgDistinctIsNotSplitIntoSumAndCount() {
+        // RB-1191: the push-down rewrite splits avg into a non-distinct sum / count pair, so answering
+        // avg(DISTINCT x) from an MV that stores sum(x) and count(x) returned avg(x).
+        String mv = "CREATE MATERIALIZED VIEW mv0 REFRESH MANUAL as " +
+                "select LO_ORDERDATE, sum(LO_REVENUE) as s, count(LO_REVENUE) as c\n" +
+                "from lineorder l group by LO_ORDERDATE";
+        starRocksAssert.withMaterializedView(mv, () -> {
+            sql("select avg(LO_REVENUE) from lineorder l join dates d on l.LO_ORDERDATE = d.d_datekey")
+                    .contains("mv0");
+            sql("select avg(distinct LO_REVENUE) from lineorder l join dates d on l.LO_ORDERDATE = d.d_datekey")
+                    .notContain("mv0");
+            sql("select d.d_year, avg(distinct LO_REVENUE) from lineorder l join dates d " +
+                    "on l.LO_ORDERDATE = d.d_datekey group by d.d_year")
+                    .notContain("mv0");
+        });
+    }
 }

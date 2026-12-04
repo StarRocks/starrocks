@@ -102,7 +102,7 @@ public:
             // null subfield has to take the dedicated only-null shape, and a non-null one has to
             // keep the unwrapped, non-nullable data column.
             DCHECK_EQ(1, union_null_column->size());
-            if (union_null_column->immutable_data()[0] != 0) {
+            if (union_null_column->get_data()[0] != 0) {
                 return ColumnHelper::create_const_null_column(num_rows);
             }
             // Always take a private copy of the one row, whatever `_copy_flag` says: a consumer that
