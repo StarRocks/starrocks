@@ -978,7 +978,7 @@ DISTRIBUTED BY HASH(site_id,city_code);
 
 > **注意**
 >
-> StarRocks 存算分离模式暂不支持该特性。
+> 在存算分离模式下，使用 `ALTER TABLE ... DISTRIBUTED BY HASH(...) BUCKETS <num>` 仅修改桶数。按原有顺序指定现有的哈希分桶列。
 
 随着业务场景中查询模式和数据量变化，建表时设置的分桶方式和分桶数量，以及排序键可能不再能适应新的业务场景，导致查询性能下降，此时可以通过 `ALTER TABLE` 调整分桶方式和分桶数量，以及排序键，优化数据分布。比如：
 

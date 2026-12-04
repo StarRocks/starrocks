@@ -14,6 +14,7 @@
 
 package com.starrocks.alter;
 
+import com.google.gson.JsonObject;
 import com.starrocks.alter.AlterJobV2.JobState;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.GlobalStateMgrTestUtil;
@@ -22,13 +23,26 @@ import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.OlapTable.OlapTableState;
 import com.starrocks.catalog.Partition;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Replica;
 import com.starrocks.common.Config;
+import com.starrocks.common.proc.OptimizeProcDir;
 import com.starrocks.common.util.ThreadUtil;
+import com.starrocks.common.util.concurrent.lock.LockType;
+import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.persist.AddPartitionsInfoV2;
+import com.starrocks.persist.EditLog;
+import com.starrocks.persist.OperationType;
+import com.starrocks.persist.PartitionPersistInfoV2;
+import com.starrocks.persist.ReplacePartitionOperationLog;
+import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.persist.metablock.SRMetaBlockReader;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.analyzer.DDLTestBase;
 import com.starrocks.sql.ast.AlterTableStmt;
 import com.starrocks.utframe.UtFrameUtils;
@@ -40,6 +54,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -569,6 +584,166 @@ public class OptimizeJobV2Test extends DDLTestBase {
     }
 
     @Test
+    public void testWholeTableBucketChangeWithConcurrentIngestion() throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_whole_table_ingestion");
+        long p1Id = table.getPartition("p1").getId();
+        long p2Id = table.getPartition("p2").getId();
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        LocalMetastore leader = state.getLocalMetastore();
+        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
+        leader.save(image.getImageWriter());
+
+        EditLog previousEditLog = state.getEditLog();
+        FrontendNodeType previousFrontendType = state.getFeType();
+        UtFrameUtils.setUpForPersistTest();
+        try {
+            UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
+            OptimizeJobV2 job = submitOptimize(table, "DISTRIBUTED BY HASH(k1) BUCKETS 2");
+            EditLog editLog = Mockito.spy(state.getEditLog());
+            Mockito.doAnswer(invocation -> {
+                AlterJobV2 snapshot = invocation.getArgument(0);
+                Assertions.assertNotSame(job, snapshot);
+                Assertions.assertEquals(JobState.FINISHED, snapshot.getJobState());
+                assertBeforeDurableFinish(table, job);
+                invocation.callRealMethod();
+                assertBeforeDurableFinish(table, job);
+                return null;
+            }).when(editLog).logAlterJob(Mockito.any(AlterJobV2.class));
+            state.setEditLog(editLog);
+            runWithConcurrentIngestion(table, job);
+            Mockito.verify(editLog).logAlterJob(Mockito.any(AlterJobV2.class));
+
+            long replacementId = table.getPartition("p1").getId();
+            Assertions.assertNotEquals(p1Id, replacementId);
+            assertPartialBucketChange(table, replacementId, p2Id, 2);
+            String message = "p2 has ingestion during optimize";
+            Assertions.assertEquals(message, optimizeMessage(job));
+
+            LocalMetastore follower = new LocalMetastore(state, null, null);
+            SRMetaBlockReader reader = image.getMetaBlockReader();
+            follower.load(reader);
+            reader.close();
+            OlapTable followerTable = (OlapTable) follower.getTable(job.getDbId(), table.getId());
+            SchemaChangeHandler followerHandler = new SchemaChangeHandler();
+            state.setLocalMetastore(follower);
+            followerHandler.replayAlterJobV2(nextOptimizeEntry(job.getJobId(), JobState.PENDING));
+            AddPartitionsInfoV2 tempPartitions = (AddPartitionsInfoV2) UtFrameUtils.PseudoJournalReplayer
+                    .replayNextJournal(OperationType.OP_ADD_PARTITIONS_V2);
+            for (PartitionPersistInfoV2 partition : tempPartitions.getAddPartitionInfos()) {
+                follower.replayAddPartition(partition);
+            }
+            followerHandler.replayAlterJobV2(nextOptimizeEntry(job.getJobId(), JobState.WAITING_TXN));
+            ReplacePartitionOperationLog swap = (ReplacePartitionOperationLog) UtFrameUtils.PseudoJournalReplayer
+                    .replayNextJournal(OperationType.OP_REPLACE_TEMP_PARTITION);
+            // Allow the follower to recycle the same source partition in the recycle bin shared by the test.
+            state.getRecycleBin().replayErasePartition(p1Id);
+            follower.replayReplaceTempPartition(swap);
+            Assertions.assertEquals(1, followerTable.getDefaultDistributionInfo().getBucketNum());
+            Assertions.assertEquals(OlapTableState.OPTIMIZE, followerTable.getState());
+
+            AlterJobV2 finished = nextOptimizeEntry(job.getJobId(), JobState.FINISHED);
+            JsonObject serialized = GsonUtils.GSON.toJsonTree(finished, OptimizeJobV2.class).getAsJsonObject();
+            Assertions.assertTrue(serialized.get("allPartitionOptimized").getAsBoolean());
+            Assertions.assertEquals(2, serialized.getAsJsonObject("distributionInfo").get("bucketNum").getAsInt());
+            Assertions.assertEquals(message, serialized.get("errMsg").getAsString());
+            followerHandler.replayAlterJobV2(finished);
+
+            assertPartialBucketChange(followerTable, replacementId, p2Id, 2);
+            AlterJobV2 replayed = followerHandler.getAlterJobsV2().get(job.getJobId());
+            Assertions.assertEquals(JobState.FINISHED, replayed.getJobState());
+            Assertions.assertEquals(message, optimizeMessage(replayed));
+        } finally {
+            state.setLocalMetastore(leader);
+            state.setEditLog(previousEditLog);
+            state.setFrontendNodeType(previousFrontendType);
+            UtFrameUtils.tearDownForPersisTest();
+        }
+    }
+
+    @Test
+    public void testExplicitPartitionBucketChangeWithConcurrentIngestion() throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_explicit_partition_ingestion");
+        long p1Id = table.getPartition("p1").getId();
+        long p2Id = table.getPartition("p2").getId();
+        OptimizeJobV2 job = submitOptimize(table, "PARTITIONS (p1, p2) DISTRIBUTED BY HASH(k1) BUCKETS 2");
+        runWithConcurrentIngestion(table, job);
+
+        long replacementId = table.getPartition("p1").getId();
+        Assertions.assertNotEquals(p1Id, replacementId);
+        assertPartialBucketChange(table, replacementId, p2Id, 1);
+        Assertions.assertEquals("p2 has ingestion during optimize", optimizeMessage(job));
+    }
+
+    private static OlapTable createPartitionedTable(String tableName) throws Exception {
+        starRocksAssert.withTable("CREATE TABLE " + tableName + " (k1 INT, v1 INT) DUPLICATE KEY(k1) " +
+                "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN ('10'), PARTITION p2 VALUES LESS THAN ('20')) " +
+                "DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        return (OlapTable) starRocksAssert.getTable(GlobalStateMgrTestUtil.testDb1, tableName);
+    }
+
+    private static OptimizeJobV2 submitOptimize(OlapTable table, String clause) throws Exception {
+        String sql = "ALTER TABLE " + table.getName() + " " + clause;
+        AlterTableStmt stmt = (AlterTableStmt) UtFrameUtils.parseStmtWithNewParser(sql, starRocksAssert.getCtx());
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
+        SchemaChangeHandler handler = new SchemaChangeHandler();
+        handler.process(stmt.getAlterClauseList(), db, table);
+        OptimizeJobV2 job = Mockito.spy((OptimizeJobV2) handler.getAlterJobsV2().values().iterator().next());
+        Mockito.doReturn(true).when(job).isPreviousLoadFinished();
+        job.runPendingJob();
+        Assertions.assertEquals(JobState.WAITING_TXN, job.getJobState());
+        job.runWaitingTxnJob();
+        Assertions.assertEquals(JobState.RUNNING, job.getJobState());
+        return job;
+    }
+
+    private static void runWithConcurrentIngestion(OlapTable table, OptimizeJobV2 job) {
+        PhysicalPartition hotPartition = table.getPartition("p2").getDefaultPhysicalPartition();
+        hotPartition.setVisibleVersion(hotPartition.getVisibleVersion() + 1, 0);
+        Assertions.assertEquals(2, job.getOptimizeTasks().size());
+        for (OptimizeTask task : job.getOptimizeTasks()) {
+            task.setOptimizeTaskState(Constants.TaskRunState.SUCCESS);
+        }
+        job.run();
+
+        Assertions.assertEquals(JobState.FINISHED, job.getJobState());
+    }
+
+    private static void assertBeforeDurableFinish(OlapTable table, OptimizeJobV2 job) {
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        Locker locker = new Locker();
+        if (Config.lock_manager_enabled) {
+            Assertions.assertTrue(state.getLockManager().isOwner(table.getId(), locker, LockType.WRITE));
+        } else {
+            Assertions.assertTrue(locker.isDbWriteLockHeldByCurrentThread(state.getLocalMetastore().getDb(job.getDbId())));
+        }
+        Assertions.assertEquals(JobState.RUNNING, job.getJobState());
+        Assertions.assertEquals(OlapTableState.OPTIMIZE, table.getState());
+        Assertions.assertEquals(1, table.getDefaultDistributionInfo().getBucketNum());
+    }
+
+    private static void assertPartialBucketChange(OlapTable table, long p1Id, long p2Id, int defaultBuckets) {
+        Assertions.assertEquals(p1Id, table.getPartition("p1").getId());
+        Assertions.assertEquals(2, table.getPartition("p1").getDistributionInfo().getBucketNum());
+        Assertions.assertEquals(p2Id, table.getPartition("p2").getId());
+        Assertions.assertEquals(1, table.getPartition("p2").getDistributionInfo().getBucketNum());
+        Assertions.assertEquals(defaultBuckets, table.getDefaultDistributionInfo().getBucketNum());
+        Assertions.assertEquals(OlapTableState.NORMAL, table.getState());
+    }
+
+    private static String optimizeMessage(AlterJobV2 job) {
+        List<List<Comparable>> rows = new ArrayList<>();
+        job.getInfo(rows);
+        return (String) rows.get(0).get(OptimizeProcDir.TITLE_NAMES.indexOf("Msg"));
+    }
+
+    private static AlterJobV2 nextOptimizeEntry(long jobId, JobState expectedState) throws Exception {
+        AlterJobV2 entry = (AlterJobV2) UtFrameUtils.PseudoJournalReplayer.replayNextJournal(OperationType.OP_ALTER_JOB_V2);
+        Assertions.assertEquals(jobId, entry.getJobId());
+        Assertions.assertEquals(expectedState, entry.getJobState());
+        return entry;
+    }
+
+    @Test
     public void testOptimizeDistributionTypeSuccess() throws Exception {
         SchemaChangeHandler schemaChangeHandler = GlobalStateMgr.getCurrentState().getSchemaChangeHandler();
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
@@ -590,7 +765,7 @@ public class OptimizeJobV2Test extends DDLTestBase {
         optimizeJob.runWaitingTxnJob();
         Assertions.assertEquals(JobState.RUNNING, optimizeJob.getJobState());
 
-        // Make all tasks SUCCESS to cover allPartitionOptimized branch
+        // Make all tasks SUCCESS to cover the default distribution update.
         List<OptimizeTask> optimizeTasks = optimizeJob.getOptimizeTasks();
         // Expect 2 tasks (2 partitions in test env)
         Assertions.assertEquals(2, optimizeTasks.size());
@@ -707,14 +882,14 @@ public class OptimizeJobV2Test extends DDLTestBase {
         OptimizeJobV2 badPersistedJob = new OptimizeJobV2(
                 9999L, db.getId(), olapTable.getId(), olapTable.getName(), 1000);
         badPersistedJob.setJobState(JobState.FINISHED);
-        java.lang.reflect.Field allOptField = OptimizeJobV2.class.getDeclaredField("allPartitionOptimized");
-        allOptField.setAccessible(true);
-        allOptField.set(badPersistedJob, true);
-        // distributionInfo stays null - this is the corruption shape
+        JsonObject legacyEntry = GsonUtils.GSON.toJsonTree(badPersistedJob, OptimizeJobV2.class).getAsJsonObject();
+        legacyEntry.addProperty("allPartitionOptimized", true);
+        legacyEntry.remove("distributionInfo");
+        AlterJobV2 finished = GsonUtils.GSON.fromJson(legacyEntry, AlterJobV2.class);
 
         OptimizeJobV2 replayJob = new OptimizeJobV2(
                 9999L, db.getId(), olapTable.getId(), olapTable.getName(), 1000);
-        replayJob.replay(badPersistedJob);
+        replayJob.replay(finished);
 
         Assertions.assertNotNull(olapTable.getDefaultDistributionInfo(),
                 "replay must not null out defaultDistributionInfo when persisted job has null distributionInfo");

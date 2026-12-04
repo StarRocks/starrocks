@@ -1409,7 +1409,7 @@ public class ShowExecutor {
                     rows = ((SchemaChangeProcDir) procNodeI).fetchResultByFilter(statement.getFilterMap(),
                             statement.getOrderPairs(), statement.getLimitElement()).getRows();
                 } else if (procNodeI instanceof OptimizeProcDir) {
-                    rows = ((OptimizeProcDir) procNodeI).fetchResultByFilter(statement.getFilterMap(),
+                    rows = ((OptimizeProcDir) procNodeI).fetchResultByFilter(context, statement.getFilterMap(),
                             statement.getOrderPairs(), statement.getLimitElement()).getRows();
                 } else {
                     rows = procNodeI.fetchResult().getRows();

@@ -397,11 +397,13 @@ INSERT INTO details (event_time, event_type, user_id, device_code, channel) VALU
 >
 > Although only the number of buckets needs to be modified, the bucketing method still needs to be specified in the command, for example, `HASH(user_id)`.
 
-- Modify the number of buckets for all partitions to 10 from being automatically set by StarRocks.
+- Use the existing hash columns in the same order to change the bucket count to 10 for the whole table. The job rewrites existing partitions with 10 buckets. When the job reaches `FINISHED`, it sets the table default to 10. Partitions whose creation starts after the job finishes inherit 10 buckets when they use the table default.
 
   ```SQL
   ALTER TABLE details DISTRIBUTED BY HASH(user_id) BUCKETS 10;
   ```
+
+  An offline bucket-count change can finish after rewriting some partitions and skipping others. Concurrent loads can cause the job to skip a partition. `SHOW ALTER TABLE OPTIMIZE` reports the job as `FINISHED`. Users with any privilege on the table can see each skipped partition and its reason in `Msg`. Skipped partitions retain their data and bucket counts. If no partition can be replaced, the job is `CANCELLED` and the table keeps its previous default.
 
 - Modify the default number of buckets of the table to 10 from being automatically set by StarRocks **without changing that of existing partitions** (supported from v3.5.8 and v4.0.1 onwards).
 
@@ -413,7 +415,7 @@ INSERT INTO details (event_time, event_type, user_id, device_code, channel) VALU
   >
   > You cannot specify both `partition_names` and `DEFAULT`.
 
-- Modify the number of buckets for specified partitions to 15 from being automatically set by StarRocks.
+- Use `PARTITIONS` to change the bucket count to 15 only for the specified partitions. New partitions continue to use the existing table default.
 
   ```SQL
   ALTER TABLE details PARTITIONS (p20231127, p20231128) DISTRIBUTED BY HASH(user_id) BUCKETS 15 ;

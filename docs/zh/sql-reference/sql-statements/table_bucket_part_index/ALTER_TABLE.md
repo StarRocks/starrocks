@@ -399,11 +399,13 @@ INSERT INTO details (event_time, event_type, user_id, device_code, channel) VALU
 >
 > 虽然只需要修改桶的数量，但仍需在命令中指定分桶方法，例如`HASH(user_id)`。
 
-- 将所有分区的桶的数量从StarRocks自动设置修改为10。
+- 使用原有哈希分桶列及其顺序，将整表桶数改为 10。任务按 10 个桶重写现有分区。任务达到 `FINISHED` 状态时，将表的默认桶数设为 10。在任务完成后才开始创建且使用表默认分布的分区采用 10 个桶。
 
   ```SQL
   ALTER TABLE details DISTRIBUTED BY HASH(user_id) BUCKETS 10;
   ```
+
+  离线调桶时，任务可以重写部分分区，跳过其他分区后完成。并发导入可能导致任务跳过分区。`SHOW ALTER TABLE OPTIMIZE` 显示任务状态为 `FINISHED`。对该表拥有任一权限的用户可以在 `Msg` 中查看每个跳过的分区及其原因。跳过的分区保留原有数据和桶数。如果所有分区都无法替换，任务状态为 `CANCELLED`，表保留原有默认桶数。
 
 - 将表的默认桶数从由StarRocks自动设置的值修改为10，**同时保持现有分区的桶数不变**（该功能自v3.5.8及v4.0.1版本起支持）。
 
@@ -415,7 +417,7 @@ INSERT INTO details (event_time, event_type, user_id, device_code, channel) VALU
   >
   > 不能同时指定 `partition_names` 和 `DEFAULT`。
 
-- 将指定分区的桶的数量从StarRocks自动设置修改为15。
+- 使用 `PARTITIONS` 仅将指定分区的桶数改为 15。新建分区继续使用表原有的默认桶数。
 
   ```SQL
   ALTER TABLE details PARTITIONS (p20231127, p20231128) DISTRIBUTED BY HASH(user_id) BUCKETS 15 ;
