@@ -36,6 +36,8 @@
 
 #include <gtest/gtest.h>
 
+#include <string>
+
 #include "cache/mem_cache/lrucache_engine.h"
 #include "cache/mem_cache/page_cache.h"
 #include "common/config.h"
@@ -388,6 +390,27 @@ TEST_F(StarRocksMetricsTest, test_metrics_register) {
     ASSERT_NE(nullptr, instance->get_metric("clone_task_copy_bytes", MetricLabels().add("type", "INTRA_NODE")));
     ASSERT_NE(nullptr, instance->get_metric("clone_task_copy_duration_ms", MetricLabels().add("type", "INTER_NODE")));
     ASSERT_NE(nullptr, instance->get_metric("clone_task_copy_duration_ms", MetricLabels().add("type", "INTRA_NODE")));
+}
+
+TEST_F(StarRocksMetricsTest, FlatJsonWriteFallbackAndDeclineMetricsAreRegistered) {
+    auto* instance = StarRocksMetrics::instance();
+    auto* registry = instance->metrics();
+    auto* fallback = registry->get_metric("flat_json_write_fallback_total");
+    auto* declined = registry->get_metric("flat_json_write_declined_total");
+    ASSERT_NE(nullptr, fallback);
+    ASSERT_NE(nullptr, declined);
+    ASSERT_EQ(&instance->flat_json_write_fallback_total, fallback);
+    ASSERT_EQ(&instance->flat_json_write_declined_total, declined);
+
+    // The release uses process-wide counters rather than the source's isolated metric owner.
+    const auto fallback_before = instance->flat_json_write_fallback_total.value();
+    const auto declined_before = instance->flat_json_write_declined_total.value();
+    instance->flat_json_write_fallback_total.increment(13);
+    ASSERT_EQ(std::to_string(fallback_before + 13), fallback->to_string());
+    ASSERT_EQ(declined_before, instance->flat_json_write_declined_total.value());
+    instance->flat_json_write_declined_total.increment(14);
+    ASSERT_EQ(std::to_string(declined_before + 14), declined->to_string());
+    ASSERT_EQ(fallback_before + 13, instance->flat_json_write_fallback_total.value());
 }
 
 } // namespace starrocks

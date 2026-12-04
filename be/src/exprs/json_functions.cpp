@@ -969,8 +969,13 @@ StatusOr<ColumnPtr> JsonFunctions::_flat_json_length(FunctionContext* context, c
 
         JsonPath stored_path;
         for (size_t row = 0; row < rows; row++) {
-            if (json_viewer.is_null(row)) {
+            if (columns[0]->is_null(row)) {
                 result.append_null();
+                continue;
+            }
+            if (json_viewer.is_null(row)) {
+                // A missing prefix is an absent path, not a SQL NULL input document.
+                result.append(0);
                 continue;
             }
 
@@ -1323,22 +1328,29 @@ StatusOr<ColumnPtr> JsonFunctions::json_remove(FunctionContext* context, const C
 }
 
 // Helper function to build lookup structures for path removal
+// Length-prefix object keys so that a literal key such as "a.b" or "a[0]"
+// cannot collide with multiple path pieces or an array selector. These are
+// internal lookup keys, not JSONPath strings; both writers below use the same
+// encoding. In particular, JsonPath::to_string() loses key boundaries.
+static void append_json_remove_key(std::string& path, const std::string& key) {
+    path.push_back('/');
+    path.append(std::to_string(key.size()));
+    path.push_back(':');
+    path.append(key);
+}
+
 static void build_path_lookup_structures(const std::vector<JsonPath>& valid_paths,
                                          std::unordered_set<std::string>& exact_paths_to_remove,
                                          std::unordered_set<std::string>& prefix_paths_to_remove) {
     for (const auto& remove_path : valid_paths) {
-        std::string path_str = remove_path.to_string();
-        exact_paths_to_remove.insert(path_str);
-
-        // Build prefix paths for quick recursion decision by iterating JsonPath::paths
-        // instead of string operations to handle escaped dots correctly
+        // Build exact and prefix lookups from the same encoded path pieces.
         std::string current_prefix = "$";
         for (size_t i = 0; i < remove_path.paths.size(); i++) {
             const auto& piece = remove_path.paths[i];
 
             // Add the key part (skip the root "$" piece)
             if (!piece.key.empty() && piece.key != "$") {
-                current_prefix += "." + piece.key;
+                append_json_remove_key(current_prefix, piece.key);
             }
 
             // Add the path before array selector
@@ -1350,6 +1362,7 @@ static void build_path_lookup_structures(const std::vector<JsonPath>& valid_path
                 prefix_paths_to_remove.insert(current_prefix);
             }
         }
+        exact_paths_to_remove.insert(std::move(current_prefix));
     }
 }
 
@@ -1369,7 +1382,8 @@ static StatusOr<JsonValue> _remove_json_paths_core(JsonValue* json_value,
     append_object_fields = [&](vpack::Builder* out, vpack::Slice obj_slice, const std::string& current_path) {
         for (auto it : vpack::ObjectIterator(obj_slice)) {
             std::string key = it.key.copyString();
-            std::string child_path = current_path.empty() ? ("$." + key) : (current_path + "." + key);
+            std::string child_path = current_path;
+            append_json_remove_key(child_path, key);
 
             // Exact match: drop the key
             if (exact_paths_to_remove.find(child_path) != exact_paths_to_remove.end()) {

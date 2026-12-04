@@ -23,6 +23,10 @@
 #include "storage/lake/tablet_metadata.h"
 #include "storage/tablet_schema.h"
 
+namespace starrocks {
+class FlatJsonConfig;
+} // namespace starrocks
+
 namespace starrocks::lake {
 
 class RssidFileInfoContainer;
@@ -81,6 +85,10 @@ struct RowsetUpdateStateParams {
     const Tablet* tablet;
     const RssidFileInfoContainer& container;
 };
+
+// Read the flat JSON config from the publish metadata pinned to the rewrite schema.
+// Missing table config means the writer follows the global settings.
+std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params);
 
 class SegmentPKEncodeResult {
 public:

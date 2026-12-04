@@ -29,8 +29,10 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "column/binary_column.h"
 #include "column/column.h"
 #include "column/column_helper.h"
 #include "column/const_column.h"
@@ -1167,6 +1169,128 @@ TEST(JsonMergerTest, EmptyRootPathPreservesWholeDocument) {
     EXPECT_EQ(JsonValue::parse(R"({"o":{"v":10,"s":"x"},"other":[1,2]})").value(), *result->get(0).get_json());
 }
 
+namespace {
+
+// One flat leaf plus the remain sub-column, the shape a flat_json table has for a document like
+// {"o":{"x":N}} once `o.x` has been extracted. Note what the flattener leaves in the remain: it
+// walks the keys the document really has, and re-creates every object level it descends into, so a
+// row that has `o` at all carries the skeleton {"o":{}} even when nothing under `o` stayed behind.
+// A row without `o` carries no `o` in its remain. That asymmetry is the only thing that tells an
+// empty object apart from a missing key once the leaves are gone.
+Columns make_subtree_columns(const std::vector<std::pair<const int64_t*, std::string>>& rows) {
+    auto leaf = NullableColumn::create(Int64Column::create(), NullColumn::create());
+    auto remain = JsonColumn::create();
+    for (const auto& [value, remain_json] : rows) {
+        if (value == nullptr) {
+            leaf->append_nulls(1);
+        } else {
+            leaf->append_datum(Datum(*value));
+        }
+        remain->append(JsonValue::parse(remain_json).value());
+    }
+
+    Columns columns;
+    columns.emplace_back(std::move(leaf));
+    columns.emplace_back(std::move(remain));
+    return columns;
+}
+
+// The value a row holds regardless of its null flag. Reading it through the data column rather than
+// through get() keeps a wrong null flag reportable instead of throwing, and it is what shows that
+// the defect was a null flag alone: the row's data was {} all along, the flag just said NULL.
+const JsonValue& value_at(const ColumnPtr& nullable_result, size_t row) {
+    const auto* nullable = down_cast<const NullableColumn*>(nullable_result.get());
+    return *down_cast<const JsonColumn*>(nullable->data_column().get())->get_object(row);
+}
+
+} // namespace
+
+// A row whose value AT the requested path is {} was reported as SQL NULL. Once `o.x` is a
+// sub-column, the merge of $.o for such a row adds nothing -- o.x is null for it and the remain
+// only holds the skeleton -- and the empty result was read as "this row has no `o`".
+TEST(JsonMergerTest, EmptyObjectAtRootPathIsAValueNotNull) {
+    const int64_t one = 1;
+    // documents, in order: {"o":{"x":1}} / {"o":{}} -- the defect / {"p":1}, no `o` at all, which
+    // must stay NULL / {"o":{"z":9}}, answerable from the remain alone
+    auto columns = make_subtree_columns({
+            {&one, R"({"o":{}})"},
+            {nullptr, R"({"o":{}})"},
+            {nullptr, R"({"p":1})"},
+            {nullptr, R"({"o":{"z":9}})"},
+    });
+
+    JsonMerger merger({"o.x"}, {TYPE_BIGINT}, true);
+    merger.set_root_path("o");
+    merger.set_output_nullable(true);
+
+    auto result = merger.merge(columns);
+
+    ASSERT_TRUE(result->is_nullable());
+    ASSERT_EQ(4, result->size());
+    EXPECT_FALSE(result->is_null(0));
+    EXPECT_EQ(JsonValue::parse(R"({"x": 1})").value(), value_at(result, 0));
+    EXPECT_FALSE(result->is_null(1));
+    EXPECT_EQ(JsonValue::parse("{}").value(), value_at(result, 1));
+    // the guard against over-correcting: no `o` in the remain and no flat value means no `o` at all
+    EXPECT_TRUE(result->is_null(2));
+    EXPECT_FALSE(result->is_null(3));
+    EXPECT_EQ(JsonValue::parse(R"({"z": 9})").value(), value_at(result, 3));
+}
+
+// The same below the first level: the remain has to be descended level by level, and {} found at
+// the end of that descent is just as much a value as one found at the top.
+TEST(JsonMergerTest, EmptyObjectAtNestedRootPathIsAValueNotNull) {
+    const int64_t one = 1;
+    // documents, in order: {"a":{"b":{"y":1}}} / {"a":{"b":{}}} -- the defect / {"a":{"c":1}}, where
+    // `a` is there but `a.b` is not / {"p":1}, where neither is
+    auto columns = make_subtree_columns({
+            {&one, R"({"a":{"b":{}}})"},
+            {nullptr, R"({"a":{"b":{}}})"},
+            {nullptr, R"({"a":{"c":1}})"},
+            {nullptr, R"({"p":1})"},
+    });
+
+    JsonMerger merger({"a.b.y"}, {TYPE_BIGINT}, true);
+    merger.set_root_path("a.b");
+    merger.set_output_nullable(true);
+
+    auto result = merger.merge(columns);
+
+    ASSERT_EQ(4, result->size());
+    EXPECT_FALSE(result->is_null(0));
+    EXPECT_EQ(JsonValue::parse(R"({"y": 1})").value(), value_at(result, 0));
+    EXPECT_FALSE(result->is_null(1));
+    EXPECT_EQ(JsonValue::parse("{}").value(), value_at(result, 1));
+    EXPECT_TRUE(result->is_null(2));
+    EXPECT_TRUE(result->is_null(3));
+}
+
+// Merging the whole column never re-roots the tree, and there is then nothing that says whether a
+// key exists, so an empty merge result still has to be NULL. unflatten(), compaction and the merge
+// iterator all take this path, and none of them may change.
+TEST(JsonMergerTest, WholeColumnMergeStillNullsAnEmptyResult) {
+    const int64_t one = 1;
+    auto columns = make_subtree_columns({
+            {&one, R"({"o":{}})"},
+            {nullptr, R"({"o":{}})"},
+            {nullptr, "{}"},
+    });
+
+    JsonMerger merger({"o.x"}, {TYPE_BIGINT}, true);
+    merger.set_output_nullable(true);
+
+    auto result = merger.merge(columns);
+
+    ASSERT_EQ(3, result->size());
+    EXPECT_FALSE(result->is_null(0));
+    EXPECT_EQ(JsonValue::parse(R"({"o": {"x": 1}})").value(), value_at(result, 0));
+    // the whole document is rebuilt, skeleton included, which is why reading the column always
+    // showed {"o": {}} for the very row the subtree read called NULL
+    EXPECT_FALSE(result->is_null(1));
+    EXPECT_EQ(JsonValue::parse(R"({"o": {}})").value(), value_at(result, 1));
+    EXPECT_TRUE(result->is_null(2));
+}
+
 // Stored JSON keeps repeated keys. Each row must still add one value to every column: the value a read of the
 // whole JSON finds, with or without a remain, and with a remain the rebuilt JSON is the stored one.
 TEST_F(JsonFlattenerTest, testRepeatedKeysFlattenOneValuePerRow) {
@@ -1484,124 +1608,29 @@ TEST_F(JsonFlattenerTest, testLegacyNegativeLargeintSubColumnKeepsSign) {
     }
 }
 
-<<<<<<< HEAD
-=======
-// A key repeated within one row cannot be flattened, an object no more than a leaf: its copies would share one set
-// of sub-columns, and without a remain the copy a row did not pick was lost. The deriver keeps the subtree in the
-// remain, which stores the document as it is.
-TEST_F(JsonFlattenerTest, testDeriverKeepsRepeatedObjectInRemain) {
-    config::json_flat_sparsity_factor = 0.3;
-    std::vector<std::string> inputs;
-    for (int i = 0; i < 20; i++) {
-        inputs.emplace_back(fmt::format(R"({{"id": {}, "x": {{"y": {}, "z": {}}}}})", i, i, i * 2));
-    }
-    inputs.emplace_back(R"({"id": 20, "x": {"y": 5}, "x": {"z": 6}})");
-    auto json_column = JsonColumn::create();
-    for (const auto& json : inputs) {
-        ASSIGN_OR_ABORT(auto jv, JsonValue::parse(json));
-        json_column->append(&jv);
-    }
-    std::vector<const Column*> columns{json_column.get()};
-    JsonPathDeriver jf;
-    jf.derived(columns);
-    EXPECT_EQ(std::vector<std::string>{"id"}, jf.flat_paths());
-    EXPECT_TRUE(jf.has_remain_json());
+// The leaf type reaching the merger is whatever the query asked to read the subfield as, not a type
+// the storage layer promises to hold, and JSON_MERGE_FUNC is keyed by the latter -- it has no entry
+// for TYPE_CHAR (which JSON_EXTRACT_FUNC does accept) nor for TYPE_BOOLEAN. The lookup used to be
+// `JSON_MERGE_FUNC.at(type)` behind a DCHECK, so in a release build an unmapped leaf threw
+// std::out_of_range out of a void function and killed the BE process. Degrade the value instead.
+TEST(JsonMergerTest, UnmappedLeafTypeDegradesToNullInsteadOfCrashing) {
+    auto mapped = NullableColumn::create(Int64Column::create(), NullColumn::create());
+    mapped->append_datum(Datum(int64_t{7}));
+    auto unmapped = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    unmapped->append_datum(Datum(Slice("hello")));
 
-    JsonFlattener flattener(jf.flat_paths(), jf.flat_types(), jf.has_remain_json());
-    flattener.flatten(json_column.get());
-    Columns flat_columns;
-    for (auto& c : flattener.mutable_result()) {
-        flat_columns.emplace_back(std::move(c));
-    }
-    JsonMerger merger(jf.flat_paths(), jf.flat_types(), jf.has_remain_json());
-    auto merged = merger.merge(flat_columns);
-    const auto* merged_json =
-            merged->is_nullable() ? down_cast<const NullableColumn*>(merged.get())->data_column().get() : merged.get();
-    ASSERT_EQ(inputs.size(), merged_json->size());
-    for (size_t row = 0; row + 1 < inputs.size(); row++) {
-        ASSIGN_OR_ABORT(auto want, JsonValue::parse(inputs[row]));
-        const auto* got = down_cast<const JsonColumn*>(merged_json)->get_object(row);
-        EXPECT_EQ(0, want.compare(*got)) << "row " << row << ": " << got->to_string_uncheck();
-    }
-    // The repeated object keeps both copies. JsonValue::compare does not handle repeated keys, so compare the text and
-    // count the copies.
-    const auto* repeated = down_cast<const JsonColumn*>(merged_json)->get_object(inputs.size() - 1);
-    ASSIGN_OR_ABORT(auto want_repeated, JsonValue::parse(inputs.back()));
-    EXPECT_EQ(want_repeated.to_string_uncheck(), repeated->to_string_uncheck());
-    size_t copies = 0;
-    for (vpack::ObjectIterator it(repeated->to_vslice(), true); it.valid(); it.next()) {
-        copies += it.key().stringView() == "x";
-    }
-    EXPECT_EQ(2, copies) << repeated->to_string_uncheck();
+    Columns columns;
+    columns.emplace_back(std::move(mapped));
+    columns.emplace_back(std::move(unmapped));
+
+    JsonMerger merger({"k", "s"}, {TYPE_BIGINT, TYPE_CHAR});
+
+    auto result = merger.merge(columns);
+
+    ASSERT_EQ(1, result->size());
+    EXPECT_EQ(JsonValue::parse(R"({"k": 7, "s": null})").value(), *result->get(0).get_json());
 }
 
-// A compaction that moves a path out of the remain into a sub-column keeps every copy of a repeated key in the
-// remain: the sub-column holds one value, and the rebuilt JSON must still be the stored one.
-TEST_F(JsonFlattenerTest, testCompactionMovingRepeatedKeyOutOfRemainKeepsEveryCopy) {
-    std::vector<std::string> inputs = {
-            R"({"a": 1, "x": {"y": 5}, "x": {"z": "r"}})",
-            R"({"a": 2, "x": {"y": 6}})",
-            R"({"a": 3, "x": 7, "x": 8})",
-            R"({"a": 4})",
-            R"({"a": 5, "x": 9, "y": 1, "y": 2, "z": 3})",
-            R"({"a": 6, "o": {"p": 1, "q": 3}, "o": {"p": 2}})",
-            R"({"a": 7, "o": {"p": 4}})",
-    };
-    // Segment layout: "a" flattened, the other keys in the remain.
-    auto src = test_json(inputs, {"a"}, {TYPE_BIGINT}, true);
-
-    // Output layout: "x", "y", "z" and "o.p" flattened too.
-    std::vector<std::string> paths = {"a", "o.p", "x", "y", "z"};
-    std::vector<LogicalType> types = {TYPE_BIGINT, TYPE_JSON, TYPE_JSON, TYPE_JSON, TYPE_JSON};
-    HyperJsonTransformer transformer(paths, types, true);
-    transformer.init_compaction_task({"a"}, {TYPE_BIGINT}, true);
-    ASSERT_OK(transformer.trans(src));
-    auto dst = ColumnHelper::to_columns(transformer.mutable_result());
-    ASSERT_EQ(6, dst.size());
-
-    for (size_t row = 0; row < inputs.size(); row++) {
-        ASSIGN_OR_ABORT(auto json, JsonValue::parse(inputs[row]));
-        for (size_t k = 1; k < paths.size(); k++) {
-            auto v = json.to_vslice();
-            for (std::string_view rest = paths[k]; !rest.empty();) {
-                auto [key, next] = JsonFlatPath::split_path(rest);
-                v = v.isObject() ? v.get(vpack::StringRef(key.data(), key.size())) : vpack::Slice::noneSlice();
-                rest = next;
-            }
-            EXPECT_EQ(v.isNone() ? "NULL" : JsonValue(v).to_string_uncheck(), dst[k]->debug_item(row))
-                    << "row " << row << " path " << paths[k];
-        }
-    }
-
-    JsonMerger merger(paths, types, true);
-    auto merged = merger.merge(dst);
-    ASSERT_EQ(inputs.size(), merged->size());
-    const auto* merged_json =
-            merged->is_nullable() ? down_cast<const NullableColumn*>(merged.get())->data_column().get() : merged.get();
-    for (size_t row = 0; row < inputs.size(); row++) {
-        ASSIGN_OR_ABORT(auto want, JsonValue::parse(inputs[row]));
-        const auto* got = down_cast<const JsonColumn*>(merged_json)->get_object(row);
-        // Key order may differ after the merge, and JsonValue::compare does not tell repeated keys apart: compare
-        // the keys and values in order of key.
-        auto keys = [](const vpack::Slice& obj) {
-            std::vector<std::string> kv;
-            for (vpack::ObjectIterator it(obj, true); it.valid(); it.next()) {
-                kv.emplace_back(it.key().copyString() + "=" + JsonValue(it.value()).to_string_uncheck());
-            }
-            std::stable_sort(kv.begin(), kv.end(), [](const auto& l, const auto& r) {
-                return l.substr(0, l.find('=')) < r.substr(0, r.find('='));
-            });
-            return kv;
-        };
-        EXPECT_EQ(keys(want.to_vslice()), keys(got->to_vslice()))
-                << "row " << row << ": want " << inputs[row] << ", got " << got->to_string_uncheck();
-    }
-}
-
-// The deriver can stop before it reads a single document, on a rule of its own with a config knob
-// behind it. What it hands back then is an empty path list -- the very same thing it hands back for
-// a column of unstructured documents, which the writer is deliberately silent about. So the reason
-// has to survive the call, or a column the user asked to flatten stays plain with nothing to see.
 TEST_F(JsonFlattenerTest, testDeclinedReasonNullFactor) {
     ASSIGN_OR_ABORT(auto json_value, JsonValue::parse(R"({"a": 1, "b": "x"})"));
     config::json_flat_null_factor = 0.3;
@@ -1685,320 +1714,4 @@ TEST_F(JsonFlattenerTest, testDeclinedReasonNullFactor) {
     }
 }
 
-TEST_F(JsonFlattenerTest, testComplexJsonExtract) {
-    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
-    auto json_column = JsonColumn::create();
-
-    // clang-format off
-    std::vector<std::string> jsons = {
-        R"({"K1": 123, "K2": "some", "K5": {"nf": {"s1": "text",            "subfield2": 123,               "subfield3": ["a", "b", "c"]}}})",
-        R"({"K1": 456, "K2": "anor", "K5": {"nf": {"s1": 789,               "subfield2": ["x", "y", "z"],   "subfield3": 123}}})",
-        R"({"K1": 789, "K2": "yete", "K5": {"nf": {"s1": "text",            "subfield2": ["x", "y", "z"],   "subfield3": 456}}})",
-        R"({"K1": 101, "K2": "onee", "K5": {"nf": {"s1": 101112,            "subfield2": ["x", "y", "z"],   "subfield3": 123}}})",
-        R"({"K1": 131, "K2": "fine", "K5": {"nf": {"s1": ["p", "q", "r"],   "subfield2": ["x", "y", "z"],   "subfield3": "text"}}})",
-    };
-    // clang-format on
-
-    for (auto& str : jsons) {
-        ASSIGN_OR_ABORT(auto json_value, JsonValue::parse(str));
-        json_column->append(&json_value);
-    }
-    std::vector<const Column*> columns{json_column.get()};
-
-    {
-        config::enable_json_flat_complex_type = true;
-        JsonPathDeriver jf;
-        jf.derived(columns);
-        EXPECT_EQ(false, jf.has_remain_json());
-        std::vector<std::string> ep_paths{"K1", "K2", "K5.nf.s1", "K5.nf.subfield2", "K5.nf.subfield3"};
-        std::vector<LogicalType> ep_types{TYPE_BIGINT, TYPE_VARCHAR, TYPE_JSON, TYPE_JSON, TYPE_JSON};
-        EXPECT_EQ(ep_paths, jf.flat_paths());
-        EXPECT_EQ(ep_types, jf.flat_types());
-    }
-    {
-        config::enable_json_flat_complex_type = false;
-        config::json_flat_complex_type_factor = 0.7;
-        JsonPathDeriver jf;
-        jf.derived(columns);
-        EXPECT_EQ(true, jf.has_remain_json());
-
-        std::vector<std::string> ep_paths{"K1", "K2", "K5.nf.s1", "K5.nf.subfield3"};
-        std::vector<LogicalType> ep_types{TYPE_BIGINT, TYPE_VARCHAR, TYPE_JSON, TYPE_JSON};
-        EXPECT_EQ(ep_paths, jf.flat_paths());
-        EXPECT_EQ(ep_types, jf.flat_types());
-    }
-    {
-        config::enable_json_flat_complex_type = false;
-        config::json_flat_complex_type_factor = 0;
-        JsonPathDeriver jf;
-        jf.derived(columns);
-        EXPECT_EQ(true, jf.has_remain_json());
-
-        std::vector<std::string> ep_paths{"K1", "K2"};
-        std::vector<LogicalType> ep_types{TYPE_BIGINT, TYPE_VARCHAR};
-        EXPECT_EQ(ep_paths, jf.flat_paths());
-        EXPECT_EQ(ep_types, jf.flat_types());
-    }
-}
-
-TEST_F(JsonFlattenerTest, testComplexJsonExtract2) {
-    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
-    auto json_column = JsonColumn::create();
-
-    // clang-format off
-    std::vector<std::string> jsons = {
-        R"({"Bool": false, "arr": [10, 20, 30]})",
-    };
-    // clang-format on
-
-    for (auto& str : jsons) {
-        ASSIGN_OR_ABORT(auto json_value, JsonValue::parse(str));
-        json_column->append(&json_value);
-    }
-    std::vector<const Column*> columns{json_column.get()};
-
-    {
-        config::enable_json_flat_complex_type = false;
-        JsonPathDeriver jf;
-        jf.derived(columns);
-        EXPECT_EQ(true, jf.has_remain_json());
-        std::vector<std::string> ep_paths{"Bool"};
-        std::vector<LogicalType> ep_types{TYPE_JSON};
-        EXPECT_EQ(ep_paths, jf.flat_paths());
-        EXPECT_EQ(ep_types, jf.flat_types());
-    }
-}
-
-class JsonBoolExtractionTest : public ::testing::TestWithParam<std::tuple<std::string, bool>> {
-public:
-    void SetUp() override { config::enable_json_flat_complex_type = true; }
-    void TearDown() override { config::enable_json_flat_complex_type = false; }
-
-    Columns test_json(const std::vector<std::string>& inputs, const std::vector<std::string>& paths,
-                      const std::vector<LogicalType>& types, bool has_remain) {
-        MutableColumnPtr input_mut = JsonColumn::create();
-        JsonColumn* json_input = down_cast<JsonColumn*>(input_mut.get());
-        for (const auto& json : inputs) {
-            ASSIGN_OR_ABORT(auto json_value, JsonValue::parse(json));
-            json_input->append(&json_value);
-        }
-
-        ColumnPtr input = ColumnPtr(std::move(input_mut));
-
-        JsonFlattener flattener(paths, types, has_remain);
-        flattener.flatten(input.get());
-        return ColumnHelper::to_columns(flattener.mutable_result());
-    }
-};
-
-TEST_P(JsonBoolExtractionTest, testExtractBoolNullColumnConsistency) {
-    std::string json_input = std::get<0>(GetParam());
-    bool expected_value = std::get<1>(GetParam());
-
-    std::vector<std::string> inputs = {json_input};
-    std::vector<std::string> paths = {"bool_field"};
-    std::vector<LogicalType> types = {TYPE_BOOLEAN};
-
-    auto result_columns = test_json(inputs, paths, types, false);
-    ASSERT_EQ(1, result_columns.size());
-
-    auto* result = down_cast<const NullableColumn*>(result_columns[0].get());
-    result->check_or_die();
-    ASSERT_EQ(1, result->size());
-
-    auto* bool_column = down_cast<const BooleanColumn*>(result->data_column().get());
-    EXPECT_EQ(expected_value, bool_column->get_data()[0]);
-
-    auto* null_column = down_cast<const NullColumn*>(result->null_column().get());
-    EXPECT_EQ(0, null_column->get_data()[0]) << "Null column should contain 0 for non-null values";
-}
-
-INSTANTIATE_TEST_SUITE_P(JsonBoolExtractionCases, JsonBoolExtractionTest,
-                         ::testing::Values(std::make_tuple(R"({"bool_field": true})", true),
-                                           std::make_tuple(R"({"bool_field": false})", false),
-                                           std::make_tuple(R"({"bool_field": 42})", true),
-                                           std::make_tuple(R"({"bool_field": 0})", false),
-                                           std::make_tuple(R"({"bool_field": 1.5})", true),
-                                           std::make_tuple(R"({"bool_field": 0.0})", false),
-                                           std::make_tuple(R"({"bool_field": "true"})", true),
-                                           std::make_tuple(R"({"bool_field": "false"})", false),
-                                           std::make_tuple(R"({"bool_field": "1"})", true),
-                                           std::make_tuple(R"({"bool_field": "0"})", false)));
-
-// A key can hold objects in some rows and other values in others while the paths below it are sub-columns: a
-// compaction flattens the paths of one input's objects and keeps another input's values of the key in the remain.
-// A read of the key itself must give each row's value, from the remain when it is not an object.
-TEST_F(JsonFlattenerTest, testReadKeyHoldingObjectsAndOtherValues) {
-    const std::vector<std::string> inputs = {
-            R"({"id": 1, "q": 0})",         R"({"id": 2, "q": {"6": 15893, "7": 22485}})",
-            R"({"id": 3, "q": {"6": 50}})", R"({"id": 4, "q": 0})",
-            R"({"id": 5, "q": [1, 2]})",    R"({"id": 6})",
-            R"({"id": 7, "q": null})",      R"({"id": 8, "q": {}})"};
-    auto json_column = JsonColumn::create();
-    for (const auto& json : inputs) {
-        ASSIGN_OR_ABORT(auto jv, JsonValue::parse(json));
-        json_column->append(&jv);
-    }
-    JsonFlattener flattener({"id", "q.6"}, {TYPE_BIGINT, TYPE_BIGINT}, true);
-    flattener.flatten(json_column.get());
-    Columns flat_columns;
-    for (auto& c : flattener.mutable_result()) {
-        flat_columns.emplace_back(std::move(c));
-    }
-
-    // q as JSON, the way a JSON-typed access path or json_query reads it ("NULL": no value)
-    const std::vector<std::string> want_json = {
-            "0", R"({"6": 15893, "7": 22485})", R"({"6": 50})", "0", "[1, 2]", "NULL", "null", "{}"};
-    {
-        HyperJsonTransformer transformer({"q"}, {TYPE_JSON}, false);
-        transformer.init_read_task({"id", "q.6"}, {TYPE_BIGINT, TYPE_BIGINT}, true);
-        ASSERT_OK(transformer.trans(flat_columns));
-        auto result = transformer.mutable_result();
-        ASSERT_EQ(1, result.size());
-        ASSERT_EQ(inputs.size(), result[0]->size());
-        const auto* json =
-                down_cast<const JsonColumn*>(down_cast<const NullableColumn*>(result[0].get())->data_column().get());
-        for (size_t row = 0; row < inputs.size(); row++) {
-            if (want_json[row] == "NULL") {
-                EXPECT_TRUE(result[0]->is_null(row)) << "row " << row << ": " << result[0]->debug_item(row);
-                continue;
-            }
-            ASSERT_FALSE(result[0]->is_null(row)) << "row " << row;
-            // JsonValue::parse() reads a text that does not start with {, [ or " as a JSON string, so the
-            // number 0 and the JSON null are built directly.
-            JsonValue want = want_json[row] == "0"
-                                     ? JsonValue::from_int(0)
-                                     : want_json[row] == "null" ? JsonValue::from_null()
-                                                                : JsonValue::parse(want_json[row]).value();
-            EXPECT_EQ(0, want.compare(*json->get_object(row)))
-                    << "row " << row << ": " << json->get_object(row)->to_string_uncheck();
-        }
-    }
-    // q as a number, the way get_json_int(c, '$.q') reads it: the objects read as NULL, the numbers from the remain
-    {
-        HyperJsonTransformer transformer({"q"}, {TYPE_BIGINT}, false);
-        transformer.init_read_task({"id", "q.6"}, {TYPE_BIGINT, TYPE_BIGINT}, true);
-        ASSERT_OK(transformer.trans(flat_columns));
-        auto result = transformer.mutable_result();
-        ASSERT_EQ(1, result.size());
-        EXPECT_EQ("[0, NULL, NULL, 0, NULL, NULL, NULL, NULL]", result[0]->debug_string());
-    }
-}
-
-// flat_column_to_json rebuilds a VARCHAR sub-column as JSON strings -- a JSON-looking value stays a string --
-// keeps NULL rows NULL, unfolds a constant input, and leaves its source (owned by the caller) unchanged.
-TEST_F(JsonFlattenerTest, testFlatColumnToJsonKeepsStringsAndReadsSource) {
-    auto strings = BinaryColumn::create();
-    strings->append(Slice(R"({"a":1})"));
-    strings->append_default();
-    strings->append(Slice("plain"));
-    auto nulls = NullColumn::create();
-    nulls->append(0);
-    nulls->append(1);
-    nulls->append(0);
-    ColumnPtr source = NullableColumn::create(std::move(strings), std::move(nulls));
-    const Column* source_data = down_cast<const NullableColumn*>(source.get())->data_column().get();
-
-    auto result = flat_json::flat_column_to_json(source, TYPE_VARCHAR);
-    ASSERT_EQ(3, result->size());
-    ASSERT_TRUE(result->is_nullable());
-    EXPECT_FALSE(result->is_null(0));
-    EXPECT_TRUE(result->is_null(1));
-    EXPECT_FALSE(result->is_null(2));
-    const auto* json =
-            down_cast<const JsonColumn*>(down_cast<const NullableColumn*>(result.get())->data_column().get());
-    EXPECT_EQ(0, JsonValue::from_string(R"({"a":1})").compare(*json->get_object(0)));
-    EXPECT_TRUE(json->get_object(0)->to_vslice().isString());
-    EXPECT_EQ(0, JsonValue::from_string("plain").compare(*json->get_object(2)));
-    // the source is unchanged
-    EXPECT_EQ(source_data, down_cast<const NullableColumn*>(source.get())->data_column().get());
-    EXPECT_EQ(R"({"a":1})", source_data->get(0).get_slice().to_string());
-
-    // a constant input is unfolded to one value per row
-    auto one = BinaryColumn::create();
-    one->append(Slice("[1]"));
-    ColumnPtr constant = ConstColumn::create(std::move(one), 2);
-    auto from_const = flat_json::flat_column_to_json(constant, TYPE_VARCHAR);
-    ASSERT_EQ(2, from_const->size());
-    const auto* const_json =
-            down_cast<const JsonColumn*>(down_cast<const NullableColumn*>(from_const.get())->data_column().get());
-    for (size_t i = 0; i < 2; i++) {
-        EXPECT_FALSE(from_const->is_null(i));
-        EXPECT_EQ(0, JsonValue::from_string("[1]").compare(*const_json->get_object(i)));
-    }
-}
-
-// flat_column_to_json gives every scalar flat type back the JSON value the whole-document rebuild writes:
-// BIGINT and DOUBLE keep their numbers, LARGEINT goes back to the signed or unsigned 64-bit encoding it was
-// merged from (so a value above INT64_MAX stays exact), a JSON sub-column passes through, and a non-nullable
-// source has no NULL rows.
-TEST_F(JsonFlattenerTest, testFlatColumnToJsonNumericAndJsonSources) {
-    auto values_of = [](const MutableColumnPtr& result) {
-        std::vector<vpack::Slice> slices;
-        const auto* json =
-                down_cast<const JsonColumn*>(down_cast<const NullableColumn*>(result.get())->data_column().get());
-        for (size_t i = 0; i < result->size(); i++) {
-            slices.emplace_back(json->get_object(i)->to_vslice());
-        }
-        return slices;
-    };
-
-    {
-        auto data = Int64Column::create();
-        data->append(-7);
-        data->append(std::numeric_limits<int64_t>::max());
-        auto result = flat_json::flat_column_to_json(std::move(data), TYPE_BIGINT);
-        ASSERT_EQ(2, result->size());
-        EXPECT_FALSE(result->has_null());
-        auto v = values_of(result);
-        EXPECT_EQ(-7, v[0].getInt());
-        EXPECT_EQ(std::numeric_limits<int64_t>::max(), v[1].getInt());
-    }
-    {
-        const auto above_int64 = static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 5;
-        auto data = Int128Column::create();
-        data->append(static_cast<int128_t>(above_int64));
-        data->append(static_cast<int128_t>(-3));
-        auto nulls = NullColumn::create();
-        nulls->append(0);
-        nulls->append(0);
-        ColumnPtr source = NullableColumn::create(std::move(data), std::move(nulls));
-        auto result = flat_json::flat_column_to_json(source, TYPE_LARGEINT);
-        auto v = values_of(result);
-        ASSERT_TRUE(v[0].isUInt());
-        EXPECT_EQ(above_int64, v[0].getUInt());
-        ASSERT_TRUE(v[1].isInt() || v[1].isSmallInt());
-        EXPECT_EQ(-3, v[1].getInt());
-    }
-    {
-        auto data = DoubleColumn::create();
-        data->append(0.1);
-        data->append_default();
-        auto nulls = NullColumn::create();
-        nulls->append(0);
-        nulls->append(1);
-        ColumnPtr source = NullableColumn::create(std::move(data), std::move(nulls));
-        auto result = flat_json::flat_column_to_json(source, TYPE_DOUBLE);
-        ASSERT_EQ(2, result->size());
-        EXPECT_TRUE(result->is_null(1));
-        auto v = values_of(result);
-        ASSERT_TRUE(v[0].isDouble());
-        EXPECT_EQ(0.1, v[0].getDouble());
-    }
-    {
-        auto data = JsonColumn::create();
-        ASSIGN_OR_ABORT(auto object, JsonValue::parse(R"({"k": [1, "x"]})"));
-        data->append(&object);
-        auto text = JsonValue::from_string(R"({"k":1})");
-        data->append(&text);
-        auto result = flat_json::flat_column_to_json(std::move(data), TYPE_JSON);
-        const auto* json =
-                down_cast<const JsonColumn*>(down_cast<const NullableColumn*>(result.get())->data_column().get());
-        EXPECT_EQ(0, object.compare(*json->get_object(0)));
-        EXPECT_EQ(0, text.compare(*json->get_object(1)));
-        EXPECT_TRUE(json->get_object(1)->to_vslice().isString());
-    }
-}
-
->>>>>>> a872ff8 ([BugFix] Report why a JSON column was not flattened instead of staying silent (#85363))
 } // namespace starrocks

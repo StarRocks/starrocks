@@ -121,7 +121,7 @@ Status FlatJsonColumnWriter::_flat_column(Columns& json_datas) {
             // NOT flat_json_write_fallback_total: that counter means flattening was attempted and
             // failed. This is a decision with a config knob behind it, not a failure, and counting
             // it there would cost that counter its meaning.
-            FlatJsonMetrics::instance()->flat_json_write_declined_total.increment(1);
+            StarRocksMetrics::instance()->flat_json_write_declined_total.increment(1);
             size_t num_rows = 0;
             for (const auto& col : json_datas) {
                 num_rows += col->size();

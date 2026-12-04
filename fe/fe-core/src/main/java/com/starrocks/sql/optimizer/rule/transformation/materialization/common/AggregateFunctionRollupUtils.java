@@ -140,6 +140,10 @@ public class AggregateFunctionRollupUtils {
      */
     public static boolean isSupportedAggFunctionPushDown(CallOperator call) {
         String funcName = call.getFnName();
+        // avg is pushed down as a non-distinct sum / count pair, which would turn avg(DISTINCT x) into avg(x).
+        if (call.isDistinct() && FunctionSet.AVG.equalsIgnoreCase(funcName)) {
+            return false;
+        }
         // case1: rollup map functions
         if (REWRITE_ROLLUP_FUNCTION_MAP.containsKey(funcName)) {
             return true;

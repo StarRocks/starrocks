@@ -279,6 +279,7 @@ StarRocksMetrics::StarRocksMetrics() : _metrics(_s_registry_name) {
     REGISTER_STARROCKS_METRIC(flat_json_compaction_plain_fallback_total);
     REGISTER_STARROCKS_METRIC(flat_json_compaction_fallback_total);
     REGISTER_STARROCKS_METRIC(flat_json_write_fallback_total);
+    REGISTER_STARROCKS_METRIC(flat_json_write_declined_total);
 
     // data cache metrics
     REGISTER_STARROCKS_METRIC(datacache_mem_quota_bytes);
