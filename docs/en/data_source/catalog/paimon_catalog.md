@@ -25,7 +25,7 @@ To ensure successful SQL workloads on your Paimon cluster, your StarRocks cluste
 
 ## Usage notes
 
-You can use Paimon catalogs to query data, create or drop Paimon databases and tables, and write data with INSERT INTO, INSERT OVERWRITE, or CREATE TABLE AS SELECT. UPDATE, DELETE, and CREATE TABLE LIKE are not supported.
+You can use Paimon catalogs to query data. From v4.2.1 onwards, you can also create or drop Paimon databases and tables, and write data with INSERT INTO, INSERT OVERWRITE, or CREATE TABLE AS SELECT. UPDATE, DELETE, and CREATE TABLE LIKE are not supported.
 
 ## Paimon to StarRocks data types
 
@@ -703,6 +703,8 @@ DROP Catalog paimon_catalog_fs;
 
 ## Create and drop Paimon databases and tables
 
+This feature is supported from v4.2.1 onwards.
+
 These operations create or drop native Paimon objects. The examples use an existing `paimon_catalog_fs` catalog with its warehouse and storage credentials configured.
 
 ### CREATE DATABASE
@@ -845,6 +847,8 @@ DROP DATABASE IF EXISTS paimon_catalog_fs.ddl_demo;
 
 ## Write data to Paimon
 
+This feature is supported from v4.2.1 onwards.
+
 Use `INSERT INTO ... VALUES` or `INSERT INTO ... SELECT` to write to a native file-store table in a Paimon catalog. Append-only tables support `bucket = -1` or a positive fixed bucket count. Primary-key tables require a positive fixed bucket count and the `deduplicate` merge engine. Inserting an existing primary key performs a full-row upsert; it is not a partial update.
 
 ```sql
@@ -928,6 +932,8 @@ You can use one of the following syntaxes to view the schema of a Paimon table:
 
 ### Inspect the planned scan size
 
+This feature is supported from v4.2.1 onwards.
+
 `EXPLAIN VERBOSE` and `EXPLAIN COSTS` include candidate file metrics for each
 Paimon scan node. Plain `EXPLAIN` omits this block:
 
@@ -971,6 +977,8 @@ I/O, output size, or an execution limit. In particular, a small `LIMIT` can stil
 select large files.
 
 ### Inspect Global Index decisions
+
+This feature is supported from v4.2.1 onwards.
 
 Physical `EXPLAIN` shows the configured Global Index mode, the selected path,
 and the result for each Paimon data scan. For a distributed index that was
