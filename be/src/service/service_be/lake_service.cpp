@@ -1778,6 +1778,27 @@ void LakeServiceImpl::restore_snapshots(::google::protobuf::RpcController* contr
     latch.wait();
 }
 
+// Only a publish enqueues a tablet for autonomous compaction, and an idle tablet gets none: its last compaction may have
+// failed or been skipped, and after a CN restart or a metacache eviction its score cannot be taken from cached
+// metadata. FE collects again on its own schedule, so look at the tablet of |visible_version| again here.
+static void enqueue_for_autonomous_compaction(lake::TabletManager* tablet_mgr, int64_t tablet_id,
+                                              int64_t visible_version) {
+    if (!config::enable_lake_autonomous_compaction) {
+        return;
+    }
+    TabletMetadataPtr metadata;
+    if (tablet_mgr->get_latest_cached_tablet_metadata(tablet_id) == nullptr) {
+        auto metadata_or = tablet_mgr->get_tablet_metadata(tablet_id, visible_version);
+        if (!metadata_or.ok()) {
+            LOG(WARNING) << "Fail to read metadata for autonomous compaction tablet=" << tablet_id
+                         << " version=" << visible_version << ": " << metadata_or.status();
+            return;
+        }
+        metadata = std::move(metadata_or).value();
+    }
+    lake::LakeCompactionManager::instance()->update_tablet_async(tablet_id, metadata.get());
+}
+
 // Loads the local autonomous-compaction results of |tablet_id| that a publish on top of |visible_version| can apply,
 // and drops the ones that it never can: a result whose input rowsets are no longer all in that version (another
 // compaction replaced some of them), whose inputs are no longer adjacent there in a non-primary-key tablet, or whose
@@ -1891,9 +1912,7 @@ void LakeServiceImpl::compact_collect_and_publish(::google::protobuf::RpcControl
             ++failed;
         } else if (results_or.value().empty()) {
             ++without_compaction;
-            // Its autonomous compaction failed, was skipped, or was never dispatched: only a publish enqueues the
-            // tablet, and an idle one gets none. FE collects again on its own schedule, so look at it again here.
-            lake::LakeCompactionManager::instance()->update_tablet_async(tablet_id);
+            enqueue_for_autonomous_compaction(_tablet_mgr, tablet_id, base_version);
         }
         if (!results_or.ok() || results_or.value().empty()) {
             if (skip_write_txnlog) {

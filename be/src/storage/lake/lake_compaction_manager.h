@@ -66,8 +66,10 @@ public:
 
     // Producer entry point. Score-evaluates the tablet asynchronously and
     // enqueues it (or refreshes its priority) if eligible. Idempotent and
-    // safe to call from any thread.
-    void update_tablet_async(int64_t tablet_id);
+    // safe to call from any thread. |metadata|, if given, stands in for the
+    // latest cached metadata while that is not cached: the tablet is then
+    // compacted at its version.
+    void update_tablet_async(int64_t tablet_id, const TabletMetadataPB* metadata = nullptr);
 
     // Notify on task lifecycle so we can decrement counters and trigger
     // self-continuation when a task finishes.
@@ -106,6 +108,8 @@ private:
         int64_t tablet_id = 0;
         double score = 0.0;
         int64_t enqueue_time_ms = 0;
+        // The version to compact at when no metadata of the tablet is cached at dispatch time.
+        int64_t version = 0;
 
         // Min-heap inversion: bigger score floats to top.
         bool operator<(const TabletEntry& other) const {
@@ -121,8 +125,10 @@ private:
     double compute_score_locked(int64_t tablet_id);
 
     // Enqueues the tablet unless it is queued already or its score is below
-    // lake_autonomous_compaction_score_threshold.
-    void enqueue_locked(int64_t tablet_id);
+    // lake_autonomous_compaction_score_threshold. While no metadata of the tablet
+    // is cached, |uncached_score| is its score and it is compacted at
+    // |uncached_version| (0: not at all).
+    void enqueue_locked(int64_t tablet_id, double uncached_score = 0, int64_t uncached_version = 0);
 
     // Try to schedule one task; returns true if one was dispatched OR a queue
     // entry was popped (so the caller's loop should keep going). Releases _mu
@@ -166,7 +172,7 @@ private:
     // running. The next of those tasks to finish enqueues the tablet again: a task
     // that found nothing to compact does not, and the publish that enqueued the
     // tablet may be its last one for a long time.
-    std::unordered_set<int64_t> _deferred;
+    std::unordered_map<int64_t, TabletEntry> _deferred;
     // Per-tablet "running_inputs": rowset_ids currently being compacted by
     // tasks dispatched but not yet finished. Combined with CompactionResultManager's
     // pending_inputs to form the excluded set for pick_rowsets_with_limit.

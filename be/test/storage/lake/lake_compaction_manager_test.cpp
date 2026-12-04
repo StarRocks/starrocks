@@ -306,6 +306,26 @@ TEST_F(LakeCompactionManagerTest, saturated_tablet_is_dispatched_after_a_task_fi
     ASSERT_TRUE(wait_for([&] { return dispatched.load() == 2; }));
     mgr->notify_task_finished(902, {});
     EXPECT_EQ(0, mgr->running_tasks());
+
+    // The same without cached metadata, the tablet enqueued with the metadata of a version: the tablet put back keeps
+    // that version, or it cannot be dispatched.
+    tablet_mgr->erase_latest_cached_tablet_metadata(902);
+    mgr->update_tablet_async(902, metadata.get());
+    ASSERT_TRUE(wait_for([&] { return dispatched.load() == 3; }));
+    mgr->update_tablet_async(902, metadata.get());
+    ASSERT_TRUE(wait_for([&] { return mgr->queue_size() == 0; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(3, dispatched.load());
+    mgr->notify_task_finished(902, {});
+    ASSERT_TRUE(wait_for([&] { return dispatched.load() == 4; }));
+    mgr->notify_task_finished(902, {});
+    EXPECT_EQ(0, mgr->running_tasks());
+
+    // Without cached metadata nor a version, there is nothing to compact at.
+    mgr->update_tablet_async(902);
+    ASSERT_TRUE(wait_for([&] { return mgr->queue_size() == 0; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(4, dispatched.load());
 }
 
 } // namespace starrocks::lake

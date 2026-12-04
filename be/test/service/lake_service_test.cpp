@@ -7261,7 +7261,7 @@ TEST_F(LakeServiceTest, test_compact_collect_and_publish_no_local_results) {
 }
 
 // Only a publish enqueues a tablet for autonomous compaction, so an idle tablet whose compaction failed or was skipped
-// gets no other chance: a collect that finds no result for a tablet enqueues it.
+// gets no other chance: a collect that finds no result for a tablet enqueues it, also when its metadata is not cached.
 TEST_F(LakeServiceTest, test_compact_collect_and_publish_enqueues_tablets_without_results) {
     auto* mgr = lake::LakeCompactionManager::instance();
     mgr->stop();
@@ -7285,20 +7285,33 @@ TEST_F(LakeServiceTest, test_compact_collect_and_publish_enqueues_tablets_withou
         mgr->start(_tablet_mgr, StorageEnv::GetInstance()->lake_compaction_result_manager());
     });
 
-    brpc::Controller cntl;
-    CompactRequest request;
-    CompactResponse response;
-    request.add_tablet_ids(_tablet_id);
-    request.set_txn_id(next_id());
-    request.set_visible_version(1);
-    request.set_new_version(2);
-    _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
-    ASSERT_FALSE(cntl.Failed());
-    ASSERT_EQ(0, response.compact_stats_size());
-    for (int i = 0; i < 500 && dispatched.load() == 0; i++) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    EXPECT_EQ(1, dispatched.load());
+    auto collect = [&] {
+        brpc::Controller cntl;
+        CompactRequest request;
+        CompactResponse response;
+        request.add_tablet_ids(_tablet_id);
+        request.set_txn_id(next_id());
+        request.set_visible_version(1);
+        request.set_new_version(2);
+        _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(0, response.compact_stats_size());
+    };
+    auto wait_dispatched = [&](int n) {
+        for (int i = 0; i < 500 && dispatched.load() < n; i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return dispatched.load();
+    };
+
+    collect();
+    EXPECT_EQ(1, wait_dispatched(1));
+    mgr->notify_task_finished(_tablet_id, {});
+
+    // As after a CN restart: the collect reads the metadata itself.
+    _tablet_mgr->erase_latest_cached_tablet_metadata(_tablet_id);
+    collect();
+    EXPECT_EQ(2, wait_dispatched(2));
     mgr->notify_task_finished(_tablet_id, {});
 }
 

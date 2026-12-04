@@ -70,16 +70,25 @@ void LakeCompactionManager::stop() {
     LOG(INFO) << "LakeCompactionManager stopped";
 }
 
-void LakeCompactionManager::update_tablet_async(int64_t tablet_id) {
+void LakeCompactionManager::update_tablet_async(int64_t tablet_id, const TabletMetadataPB* metadata) {
     if (!config::enable_lake_autonomous_compaction) return;
     std::lock_guard<std::mutex> guard(_mu);
     if (!_started) return;
-    enqueue_locked(tablet_id);
+    if (metadata != nullptr) {
+        enqueue_locked(tablet_id, static_cast<double>(metadata->rowsets_size()), metadata->version());
+    } else {
+        enqueue_locked(tablet_id);
+    }
 }
 
-void LakeCompactionManager::enqueue_locked(int64_t tablet_id) {
+void LakeCompactionManager::enqueue_locked(int64_t tablet_id, double uncached_score, int64_t uncached_version) {
     if (_enqueued.count(tablet_id) > 0) return;
     double score = compute_score_locked(tablet_id);
+    int64_t version = 0;
+    if (score <= 0) {
+        score = uncached_score;
+        version = uncached_version;
+    }
     if (score < config::lake_autonomous_compaction_score_threshold) {
         return;
     }
@@ -87,6 +96,7 @@ void LakeCompactionManager::enqueue_locked(int64_t tablet_id) {
     e.tablet_id = tablet_id;
     e.score = score;
     e.enqueue_time_ms = static_cast<int64_t>(time(nullptr)) * 1000;
+    e.version = version;
     _queue.push(e);
     _enqueued.insert(tablet_id);
     _cv.notify_one();
@@ -127,8 +137,13 @@ void LakeCompactionManager::notify_task_finished(int64_t tablet_id,
         int64_t prev = _running_total.fetch_sub(1, std::memory_order_relaxed);
         DCHECK_GT(prev, 0) << "running_total underflow";
         g_autonomous_completed_tasks << 1;
-        if (_deferred.erase(tablet_id) > 0 && _started && config::enable_lake_autonomous_compaction) {
-            enqueue_locked(tablet_id);
+        auto dit = _deferred.find(tablet_id);
+        if (dit != _deferred.end()) {
+            TabletEntry deferred = dit->second;
+            _deferred.erase(dit);
+            if (_started && config::enable_lake_autonomous_compaction) {
+                enqueue_locked(tablet_id, deferred.score, deferred.version);
+            }
         }
     }
     _cv.notify_one();
@@ -288,7 +303,7 @@ bool LakeCompactionManager::try_dispatch_one_locked(std::unique_lock<std::mutex>
         // queue, and notify_task_finished enqueues it again with a fresh score.
         _queue.pop();
         _enqueued.erase(tablet_id);
-        _deferred.insert(tablet_id);
+        _deferred.insert_or_assign(tablet_id, top);
         g_autonomous_skipped_tasks << 1;
         return true; // we did make progress on the queue
     }
@@ -314,16 +329,17 @@ bool LakeCompactionManager::try_dispatch_one_locked(std::unique_lock<std::mutex>
     }
 
     // Resolve the base_version under the lock so we don't race with a concurrent
-    // notify_task_finished re-evaluating priority. Cold tablets have no cached
-    // metadata; treat that as "skip" rather than dispatch with version=0.
+    // notify_task_finished re-evaluating priority. A cold tablet has no cached
+    // metadata; unless it was enqueued with a version, treat that as "skip" rather
+    // than dispatch with version=0.
     auto metadata = _tablet_mgr->get_latest_cached_tablet_metadata(tablet_id);
-    if (metadata == nullptr) {
+    int64_t base_version = std::max(metadata != nullptr ? metadata->version() : int64_t{0}, top.version);
+    if (base_version <= 0) {
         _queue.pop();
         _enqueued.erase(tablet_id);
         g_autonomous_skipped_tasks << 1;
         return true;
     }
-    int64_t base_version = metadata->version();
 
     _queue.pop();
     _enqueued.erase(tablet_id);
