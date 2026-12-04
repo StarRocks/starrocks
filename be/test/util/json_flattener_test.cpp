@@ -1703,4 +1703,67 @@ TEST(JsonMergerTest, UnmappedLeafTypeDegradesToNullInsteadOfCrashing) {
     EXPECT_EQ(JsonValue::parse(R"({"k": 7, "s": null})").value(), *result->get(0).get_json());
 }
 
+TEST(JsonMergerTest, FlattenPreservesJsonNullSeparatelyFromSqlNullAndNone) {
+    for (bool nullable_input : {false, true}) {
+        auto data = JsonColumn::create();
+        const std::vector<JsonValue> values = {JsonValue::parse(R"({"a":1})").value(),
+                                               JsonValue::from_null(),
+                                               JsonValue::parse("{}").value(),
+                                               JsonValue::parse(R"("null")").value(),
+                                               JsonValue::parse("[1,null]").value(),
+                                               JsonValue::from_int(7),
+                                               JsonValue::from_none()};
+        for (const auto& value : values) {
+            data->append(value);
+        }
+        ColumnPtr input;
+        if (nullable_input) {
+            auto nulls = NullColumn::create();
+            nulls->append_default(values.size());
+            auto nullable = NullableColumn::create(std::move(data), std::move(nulls));
+            nullable->append_nulls(1);
+            input = std::move(nullable);
+        } else {
+            input = std::move(data);
+        }
+
+        JsonFlattener flattener({"a"}, {TYPE_BIGINT}, true);
+        flattener.flatten(input.get());
+        Columns flat;
+        for (auto& column : flattener.mutable_result()) {
+            flat.emplace_back(std::move(column));
+        }
+        const auto* remain = down_cast<const JsonColumn*>(flat.back().get());
+        ASSERT_EQ(input->size(), remain->size());
+        // None and SQL NULL must retain the old empty placeholder; JSON null must not use it.
+        EXPECT_TRUE(remain->get_object(1)->to_vslice().isNull());
+        EXPECT_FALSE(remain->get_object(1)->is_invalid());
+        EXPECT_TRUE(remain->get_object(6)->is_invalid());
+        if (nullable_input) {
+            EXPECT_TRUE(remain->get_object(7)->is_invalid());
+        }
+
+        JsonMerger merger({"a"}, {TYPE_BIGINT}, true);
+        auto merged = merger.merge(flat);
+        for (size_t row = 0; row < 6; ++row) {
+            EXPECT_EQ(values[row], *merged->get(row).get_json()) << "row=" << row;
+        }
+        // Requesting a nullable result must not turn the JSON null payload into a SQL NULL flag.
+        merger.set_output_nullable(true);
+        auto nullable_merged = merger.merge(flat);
+        EXPECT_FALSE(nullable_merged->is_null(1));
+        EXPECT_TRUE(value_at(nullable_merged, 1).to_vslice().isNull());
+
+        // Read-side extraction has no remain output and must still produce null child values.
+        JsonFlattener field_only({"a"}, {TYPE_BIGINT}, false);
+        field_only.flatten(input.get());
+        auto fields = field_only.mutable_result();
+        ASSERT_EQ(1, fields.size());
+        EXPECT_EQ(1, fields[0]->get(0).get_int64());
+        EXPECT_TRUE(fields[0]->is_null(1));
+        EXPECT_TRUE(fields[0]->is_null(6));
+        if (nullable_input) EXPECT_TRUE(fields[0]->is_null(7));
+    }
+}
+
 } // namespace starrocks
