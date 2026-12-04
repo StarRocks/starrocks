@@ -56,6 +56,7 @@
 #include "storage/tablet_manager.h"
 #include "storage/tablet_schema.h"
 #include "testutil/local_snapshot_client.h"
+#include "testutil/schema_test_helper.h"
 
 namespace starrocks {
 
@@ -135,37 +136,36 @@ public:
             TColumn pk1;
             pk1.column_name = "pk1_bigint";
             pk1.__set_is_key(true);
-            pk1.column_type.type = TPrimitiveType::BIGINT;
+            SchemaTestHelper::set_scalar_type(&pk1, TPrimitiveType::BIGINT);
             request.tablet_schema.columns.push_back(pk1);
             TColumn pk2;
             pk2.column_name = "pk2_varchar";
             pk2.__set_is_key(true);
-            pk2.column_type.type = TPrimitiveType::VARCHAR;
-            pk2.column_type.len = 128;
+            SchemaTestHelper::set_scalar_type(&pk2, TPrimitiveType::VARCHAR, 128);
             request.tablet_schema.columns.push_back(pk2);
             TColumn pk3;
             pk3.column_name = "pk3_int";
             pk3.__set_is_key(true);
-            pk3.column_type.type = TPrimitiveType::INT;
+            SchemaTestHelper::set_scalar_type(&pk3, TPrimitiveType::INT);
             request.tablet_schema.columns.push_back(pk3);
         } else {
             TColumn k1;
             k1.column_name = "pk";
             k1.__set_is_key(true);
-            k1.column_type.type = TPrimitiveType::BIGINT;
+            SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::BIGINT);
             request.tablet_schema.columns.push_back(k1);
         }
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::SMALLINT);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        SchemaTestHelper::set_scalar_type(&k3, TPrimitiveType::INT);
         request.tablet_schema.columns.push_back(k3);
         return request;
     }

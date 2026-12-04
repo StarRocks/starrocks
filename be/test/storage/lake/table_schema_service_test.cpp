@@ -41,6 +41,7 @@
 #include "storage/metadata_util.h"
 #include "storage/protobuf_file.h"
 #include "storage/tablet_schema.h"
+#include "testutil/schema_test_helper.h"
 
 namespace starrocks::lake {
 
@@ -159,14 +160,14 @@ protected:
 
         TColumn c0;
         c0.__set_column_name("c0");
-        c0.column_type.__set_type(TPrimitiveType::INT);
+        SchemaTestHelper::set_scalar_type(&c0, TPrimitiveType::INT);
         c0.__set_is_key(true);
         c0.__set_is_allow_null(false);
         schema.columns.push_back(c0);
 
         TColumn c1;
         c1.__set_column_name("c1");
-        c1.column_type.__set_type(TPrimitiveType::INT);
+        SchemaTestHelper::set_scalar_type(&c1, TPrimitiveType::INT);
         c1.__set_is_key(false);
         c1.__set_is_allow_null(false);
         schema.columns.push_back(c1);

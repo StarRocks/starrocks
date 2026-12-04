@@ -52,6 +52,7 @@
 #include "storage_primitive/column_predicate_factory.h"
 #include "storage_primitive/empty_iterator.h"
 #include "storage_primitive/union_iterator.h"
+#include "testutil/schema_test_helper.h"
 #include "types/json_value.h"
 
 namespace starrocks {
@@ -131,19 +132,19 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::BIGINT);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::SMALLINT);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        SchemaTestHelper::set_scalar_type(&k3, TPrimitiveType::INT);
         request.tablet_schema.columns.push_back(k3);
 
         if (add_v3) {
@@ -151,7 +152,7 @@ public:
             k4.column_name = "v3";
             k4.__set_default_value("1");
             k4.__set_is_key(false);
-            k4.column_type.type = TPrimitiveType::INT;
+            SchemaTestHelper::set_scalar_type(&k4, TPrimitiveType::INT);
             request.tablet_schema.columns.push_back(k4);
         }
 
@@ -246,20 +247,19 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::BIGINT);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::SMALLINT);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::VARCHAR;
-        k3.column_type.__set_len(255);
+        SchemaTestHelper::set_scalar_type(&k3, TPrimitiveType::VARCHAR, 255);
         request.tablet_schema.columns.push_back(k3);
 
         TOlapTableIndex gin_index;
@@ -2165,20 +2165,20 @@ static TabletSharedPtr create_json_tablet(std::vector<TabletSharedPtr>* tablets,
     TColumn pk;
     pk.column_name = "pk";
     pk.__set_is_key(true);
-    pk.column_type.type = TPrimitiveType::BIGINT;
+    SchemaTestHelper::set_scalar_type(&pk, TPrimitiveType::BIGINT);
     request.tablet_schema.columns.push_back(pk);
 
     TColumn j;
     j.column_name = "j";
     j.__set_is_key(false);
     j.__set_is_allow_null(true);
-    j.column_type.type = TPrimitiveType::JSON;
+    SchemaTestHelper::set_scalar_type(&j, TPrimitiveType::JSON);
     request.tablet_schema.columns.push_back(j);
 
     TColumn v;
     v.column_name = "v";
     v.__set_is_key(false);
-    v.column_type.type = TPrimitiveType::INT;
+    SchemaTestHelper::set_scalar_type(&v, TPrimitiveType::INT);
     request.tablet_schema.columns.push_back(v);
 
     auto st = StorageEngine::instance()->create_tablet(request);

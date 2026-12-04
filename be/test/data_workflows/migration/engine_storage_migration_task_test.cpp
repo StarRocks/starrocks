@@ -69,6 +69,7 @@
 #include "storage/storage_env.h"
 #include "storage/tablet_meta_manager.h"
 #include "storage/update_manager.h"
+#include "testutil/schema_test_helper.h"
 #include "types/time_types.h"
 
 namespace starrocks {
@@ -92,19 +93,19 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::BIGINT);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::SMALLINT);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        SchemaTestHelper::set_scalar_type(&k3, TPrimitiveType::INT);
         request.tablet_schema.columns.push_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
@@ -246,20 +247,19 @@ public:
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::INT;
+        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::INT);
         request->tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "k2";
         k2.__set_is_key(true);
-        k2.column_type.__set_len(64);
-        k2.column_type.type = TPrimitiveType::VARCHAR;
+        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::VARCHAR, 64);
         request->tablet_schema.columns.push_back(k2);
 
         TColumn v;
         v.column_name = "v1";
         v.__set_is_key(false);
-        v.column_type.type = TPrimitiveType::INT;
+        SchemaTestHelper::set_scalar_type(&v, TPrimitiveType::INT);
         v.__set_aggregation_type(TAggregationType::SUM);
         request->tablet_schema.columns.push_back(v);
     }

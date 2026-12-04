@@ -35,6 +35,7 @@
 #include "storage/tablet_manager.h"
 #include "storage/tablet_updates.h"
 #include "storage/update_manager.h"
+#include "testutil/schema_test_helper.h"
 #include "types/datum.h"
 
 namespace starrocks {
@@ -71,13 +72,13 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::BIGINT);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::BIGINT;
+        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::BIGINT);
         request.tablet_schema.columns.push_back(k2);
 
         auto st = StorageEngine::instance()->create_tablet(request);

@@ -55,6 +55,7 @@
 #include "storage/tablet.h"
 #include "storage/tablet_manager.h"
 #include "storage/tablet_schema.h"
+#include "testutil/schema_test_helper.h"
 
 namespace starrocks {
 
@@ -98,13 +99,13 @@ TabletSharedPtr create_test_tablet(int64_t tablet_id, int32_t schema_hash) {
     TColumn pk1;
     pk1.column_name = "pk1_bigint";
     pk1.__set_is_key(true);
-    pk1.column_type.type = TPrimitiveType::BIGINT;
+    SchemaTestHelper::set_scalar_type(&pk1, TPrimitiveType::BIGINT);
     request.tablet_schema.columns.push_back(pk1);
 
     TColumn v1;
     v1.column_name = "v1";
     v1.__set_is_key(false);
-    v1.column_type.type = TPrimitiveType::INT;
+    SchemaTestHelper::set_scalar_type(&v1, TPrimitiveType::INT);
     request.tablet_schema.columns.push_back(v1);
 
     auto st = StorageEngine::instance()->create_tablet(request);

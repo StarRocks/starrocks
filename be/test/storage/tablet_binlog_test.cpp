@@ -25,6 +25,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet.h"
 #include "storage/tablet_manager.h"
+#include "testutil/schema_test_helper.h"
 
 namespace starrocks {
 
@@ -49,13 +50,13 @@ public:
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::INT;
+        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::INT);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn v1;
         v1.column_name = "v1";
         v1.__set_is_key(false);
-        v1.column_type.type = TPrimitiveType::INT;
+        SchemaTestHelper::set_scalar_type(&v1, TPrimitiveType::INT);
         request.tablet_schema.columns.push_back(v1);
 
         auto st = StorageEngine::instance()->create_tablet(request);

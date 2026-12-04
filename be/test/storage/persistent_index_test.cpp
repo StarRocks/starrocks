@@ -42,6 +42,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet_manager.h"
 #include "storage/update_manager.h"
+#include "testutil/schema_test_helper.h"
 
 namespace starrocks {
 
@@ -1822,23 +1823,20 @@ TabletSharedPtr create_tablet(int64_t tablet_id, int32_t schema_hash, bool varch
     TColumn k1;
     k1.column_name = "pk";
     k1.__set_is_key(true);
-    TColumnType ctype;
-    size_t len = varchar_key ? 128 : 8;
-    ctype.__set_type(varchar_key ? TPrimitiveType::VARCHAR : TPrimitiveType::BIGINT);
-    ctype.__set_len(len);
-    k1.__set_column_type(ctype);
+    int32_t len = varchar_key ? 128 : 8;
+    SchemaTestHelper::set_scalar_type(&k1, varchar_key ? TPrimitiveType::VARCHAR : TPrimitiveType::BIGINT, len);
     request.tablet_schema.columns.push_back(k1);
 
     TColumn k2;
     k2.column_name = "v1";
     k2.__set_is_key(false);
-    k2.column_type.type = TPrimitiveType::SMALLINT;
+    SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::SMALLINT);
     request.tablet_schema.columns.push_back(k2);
 
     TColumn k3;
     k3.column_name = "v2";
     k3.__set_is_key(false);
-    k3.column_type.type = TPrimitiveType::INT;
+    SchemaTestHelper::set_scalar_type(&k3, TPrimitiveType::INT);
     request.tablet_schema.columns.push_back(k3);
     auto st = StorageEngine::instance()->create_tablet(request);
     CHECK(st.ok()) << st.to_string();

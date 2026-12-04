@@ -16,6 +16,7 @@
 
 #include <chrono>
 #include <ctime>
+#include <fmt/format.h>
 #include <memory>
 #include <vector>
 
@@ -36,24 +37,6 @@
 
 namespace starrocks {
 
-// Old version StarRocks use `TColumnType` to save type info, convert it into `TTypeDesc`.
-// NOTE: This is only used for some legacy UT
-void convert_to_new_version(TColumn* tcolumn) {
-    if (!tcolumn->__isset.type_desc) {
-        tcolumn->__set_index_len(tcolumn->column_type.index_len);
-
-        TScalarType scalar_type;
-        scalar_type.__set_type(tcolumn->column_type.type);
-        scalar_type.__set_len(tcolumn->column_type.len);
-        scalar_type.__set_precision(tcolumn->column_type.precision);
-        scalar_type.__set_scale(tcolumn->column_type.scale);
-
-        tcolumn->type_desc.types.resize(1);
-        tcolumn->type_desc.types.back().__set_type(TTypeNodeType::SCALAR);
-        tcolumn->type_desc.types.back().__set_scalar_type(scalar_type);
-        tcolumn->__isset.type_desc = true;
-    }
-}
 static StorageAggregateType t_aggregation_type_to_field_aggregation_method(TAggregationType::type agg_type) {
     switch (agg_type) {
     case TAggregationType::NONE:
@@ -174,7 +157,12 @@ static Status type_desc_to_pb(const std::vector<TTypeNode>& types, int* index, C
 }
 
 Status t_column_to_pb_column(int32_t unique_id, const TColumn& t_column, ColumnPB* column_pb) {
-    DCHECK(t_column.__isset.type_desc);
+    // TColumn.column_type (TColumnType) is deprecated and no longer read; every caller must provide type_desc.
+    if (!t_column.__isset.type_desc || t_column.type_desc.types.empty()) {
+        return Status::InvalidArgument(
+                fmt::format("Column '{}' has no type_desc, the deprecated column_type is not supported",
+                            t_column.column_name));
+    }
     const std::vector<TTypeNode>& types = t_column.type_desc.types;
     int index = 0;
     RETURN_IF_ERROR(type_desc_to_pb(types, &index, column_pb));

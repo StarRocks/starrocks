@@ -62,6 +62,7 @@
 #include "storage/txn_manager.h"
 #include "storage/update_manager.h"
 #include "testutil/local_snapshot_client.h"
+#include "testutil/schema_test_helper.h"
 #include "types/time_types.h"
 
 namespace starrocks {
@@ -133,20 +134,19 @@ public:
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::INT;
+        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::INT);
         request->tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "k2";
         k2.__set_is_key(true);
-        k2.column_type.__set_len(64);
-        k2.column_type.type = TPrimitiveType::VARCHAR;
+        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::VARCHAR, 64);
         request->tablet_schema.columns.push_back(k2);
 
         TColumn v;
         v.column_name = "v1";
         v.__set_is_key(false);
-        v.column_type.type = TPrimitiveType::INT;
+        SchemaTestHelper::set_scalar_type(&v, TPrimitiveType::INT);
         v.__set_aggregation_type(TAggregationType::SUM);
         request->tablet_schema.columns.push_back(v);
     }

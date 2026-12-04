@@ -1142,7 +1142,7 @@ TEST_F(SchemaChangeTest, historical_key_conversion_order) {
         add_key_column(&req, "k2", TPrimitiveType::INT);
         add_value_column(&req, "v", TPrimitiveType::BIGINT, TKeysType::AGG_KEYS);
         if (target) {
-            req.tablet_schema.columns[0].column_type.__set_len(32);
+            SchemaTestHelper::set_scalar_type(&req.tablet_schema.columns[0], TPrimitiveType::VARCHAR, 32);
             req.tablet_schema.__set_short_key_column_count(1);
         }
         ASSERT_OK(_storage_engine->create_tablet(req));
@@ -1295,7 +1295,9 @@ TEST_F(SchemaChangeTest, historical_key_conversion_order_and_aggregation) {
             add_key_column(&req, "k2", TPrimitiveType::INT);
             add_value_column(&req, "v", TPrimitiveType::BIGINT, TKeysType::AGG_KEYS);
             req.tablet_schema.columns[0].__set_is_allow_null(true);
-            if (type == TPrimitiveType::VARCHAR) req.tablet_schema.columns[0].column_type.__set_len(32);
+            if (type == TPrimitiveType::VARCHAR) {
+                SchemaTestHelper::set_scalar_type(&req.tablet_schema.columns[0], TPrimitiveType::VARCHAR, 32);
+            }
             req.tablet_schema.__set_short_key_column_count(1);
             ASSERT_OK(_storage_engine->create_tablet(req));
         }
@@ -1377,7 +1379,9 @@ TEST_F(SchemaChangeTest, sorted_key_conversion_generated_columns) {
                                                                TStorageType::COLUMN);
             if (target) req.__set_base_tablet_id(base_id);
             add_key_column(&req, "k", target ? TPrimitiveType::VARCHAR : TPrimitiveType::BIGINT);
-            if (target) req.tablet_schema.columns[0].column_type.__set_len(32);
+            if (target) {
+                SchemaTestHelper::set_scalar_type(&req.tablet_schema.columns[0], TPrimitiveType::VARCHAR, 32);
+            }
             add_value_column(&req, "v", TPrimitiveType::INT);
             req.tablet_schema.columns.back().__set_is_allow_null(true);
             if (target || mode == 1) {

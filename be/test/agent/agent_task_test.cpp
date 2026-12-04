@@ -42,6 +42,7 @@
 #include "storage/replication_txn_manager.h"
 #include "storage/tablet_manager.h"
 #include "testutil/local_snapshot_client.h"
+#include "testutil/schema_test_helper.h"
 
 namespace starrocks {
 
@@ -81,11 +82,9 @@ public:
     }
 
     TCreateTabletReq get_create_tablet_request(int64_t tablet_id, int schema_hash, int64_t version) {
-        TColumnType col_type;
-        col_type.__set_type(TPrimitiveType::SMALLINT);
         TColumn col1;
         col1.__set_column_name("col1");
-        col1.__set_column_type(col_type);
+        SchemaTestHelper::set_scalar_type(&col1, TPrimitiveType::SMALLINT);
         col1.__set_is_key(true);
         std::vector<TColumn> cols;
         cols.push_back(col1);
@@ -216,9 +215,6 @@ TEST_F(AgentTaskTest, test_update_schema) {
     auto& columns = column_param.columns;
     //auto& sort_key_uid = column_param.sort_key_uid;
     //sort_key_uid.push_back(0);
-    TColumnType col_type;
-    col_type.__set_type(TPrimitiveType::BIGINT);
-
     TScalarType scalar_type;
     scalar_type.__set_type(TPrimitiveType::BIGINT);
     TTypeNode type;
@@ -229,7 +225,6 @@ TEST_F(AgentTaskTest, test_update_schema) {
 
     TColumn tcolumn1;
     tcolumn1.__set_column_name("c1");
-    tcolumn1.__set_column_type(col_type);
     tcolumn1.__set_is_key(true);
     tcolumn1.__set_col_unique_id(0);
     tcolumn1.__set_type_desc(type_desc);
@@ -237,7 +232,6 @@ TEST_F(AgentTaskTest, test_update_schema) {
 
     TColumn tcolumn2;
     tcolumn2.__set_column_name("c2");
-    tcolumn2.__set_column_type(col_type);
     tcolumn2.__set_is_key(false);
     tcolumn2.__set_col_unique_id(1);
     tcolumn2.__set_type_desc(type_desc);
@@ -245,7 +239,6 @@ TEST_F(AgentTaskTest, test_update_schema) {
 
     TColumn tcolumn3;
     tcolumn3.__set_column_name("c3");
-    tcolumn3.__set_column_type(col_type);
     tcolumn3.__set_is_key(false);
     tcolumn3.__set_col_unique_id(2);
     tcolumn3.__set_type_desc(type_desc);

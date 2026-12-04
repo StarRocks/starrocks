@@ -50,6 +50,7 @@
 #include "storage/update_manager.h"
 #include "storage_primitive/empty_iterator.h"
 #include "storage_primitive/union_iterator.h"
+#include "testutil/schema_test_helper.h"
 
 namespace starrocks {
 
@@ -131,19 +132,19 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::BIGINT);
         request.tablet_schema.columns.emplace_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::SMALLINT);
         request.tablet_schema.columns.emplace_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        SchemaTestHelper::set_scalar_type(&k3, TPrimitiveType::INT);
         request.tablet_schema.columns.emplace_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
@@ -200,22 +201,19 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        TColumnType ctype;
-        ctype.__set_type(TPrimitiveType::VARCHAR);
-        ctype.__set_len(64);
-        k1.__set_column_type(ctype);
+        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::VARCHAR, 64);
         request.tablet_schema.columns.emplace_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        k2.column_type.type = TPrimitiveType::SMALLINT;
+        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::SMALLINT);
         request.tablet_schema.columns.emplace_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        k3.column_type.type = TPrimitiveType::INT;
+        SchemaTestHelper::set_scalar_type(&k3, TPrimitiveType::INT);
         request.tablet_schema.columns.emplace_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
