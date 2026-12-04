@@ -658,6 +658,7 @@
         "aws_sdk_enable_compliant_rfc3986_encoding",
         "enable_poco_client_for_aws_sdk",
         "enable_object_storage_fast_retry",
+        "enable_object_storage_shared_dns_cache",
         "object_storage_fast_retry_put_timeout_ms",
         "object_storage_fast_retry_put_short_attempts",
         "object_storage_fast_retry_put_max_bytes",

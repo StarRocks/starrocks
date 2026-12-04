@@ -350,6 +350,7 @@ int64_t ObjectStorageFastRetryMetrics::value(FastRetryRequestClass request_class
 }
 
 void FastRetryCurlHttpClient::OverrideOptionsOnConnectionHandle(CURL* handle) const {
+    SharedDnsCurlHttpClient::OverrideOptionsOnConnectionHandle(handle);
     if (IdleWatch* watch = std::exchange(tls_idle_watch, nullptr); watch != nullptr) {
         // CurlHttpClient installs a progress callback only for an event-stream request with a body, never for a
         // GET; it applies cancellation (ContinueRequest) and the read limiter in its write callback, which stays.
@@ -376,7 +377,7 @@ std::shared_ptr<Aws::Http::HttpResponse> FastRetryCurlHttpClient::MakeRequest(
     // Read for every request, so that turning the switch on or off at runtime also applies to the clients that
     // starlet has created already and keeps reusing.
     if (!config::enable_object_storage_fast_retry) {
-        return CurlHttpClient::MakeRequest(request, readLimiter, writeLimiter);
+        return SharedDnsCurlHttpClient::MakeRequest(request, readLimiter, writeLimiter);
     }
     const std::optional<FastRetryRequestClass> request_class = classify_fast_retry_request(*request);
     if (request_class.has_value()) {
@@ -388,7 +389,7 @@ std::shared_ptr<Aws::Http::HttpResponse> FastRetryCurlHttpClient::MakeRequest(
             return make_request_with_fast_retry(request, *request_class, policy, readLimiter, writeLimiter);
         }
     }
-    return CurlHttpClient::MakeRequest(request, readLimiter, writeLimiter);
+    return SharedDnsCurlHttpClient::MakeRequest(request, readLimiter, writeLimiter);
 }
 
 std::shared_ptr<Aws::Http::HttpResponse> FastRetryCurlHttpClient::make_request_with_fast_retry(
@@ -403,7 +404,7 @@ std::shared_ptr<Aws::Http::HttpResponse> FastRetryCurlHttpClient::make_request_w
     if (const std::shared_ptr<Aws::IOStream>& body = request->GetContentBody(); body != nullptr) {
         body_start = body->tellg();
         if (body_start == std::streampos(-1)) {
-            return CurlHttpClient::MakeRequest(request, read_limiter, write_limiter);
+            return SharedDnsCurlHttpClient::MakeRequest(request, read_limiter, write_limiter);
         }
     }
 
@@ -424,7 +425,7 @@ std::shared_ptr<Aws::Http::HttpResponse> FastRetryCurlHttpClient::make_request_w
         {
             ScopedIdleWatch scoped_idle_watch(watch_idle ? &idle_watch : nullptr);
             ScopedShortTimeout scoped_short_timeout(short_timeout && !watch_idle ? policy.timeout_ms : 0);
-            response = CurlHttpClient::MakeRequest(request, read_limiter, write_limiter);
+            response = SharedDnsCurlHttpClient::MakeRequest(request, read_limiter, write_limiter);
         }
         const int64_t send_ms = elapsed_ms(start);
         if (idle_watch.no_budget && !idle_watch.expired) {
@@ -463,7 +464,7 @@ std::shared_ptr<Aws::Http::HttpResponse> FastRetryCurlHttpClient::make_request_w
 std::shared_ptr<Aws::Http::HttpClient> FastRetryHttpClientFactory::CreateHttpClient(
         const Aws::Client::ClientConfiguration& client_config) const {
     if (fs::ScopedPlainAwsHttpClient::active()) {
-        return std::make_shared<Aws::Http::CurlHttpClient>(client_config);
+        return std::make_shared<SharedDnsCurlHttpClient>(client_config);
     }
     return std::make_shared<FastRetryCurlHttpClient>(client_config);
 }
