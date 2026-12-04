@@ -47,6 +47,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntSupplier;
 
@@ -133,6 +134,120 @@ public class ConnectorAnalyzeTaskQueueTest {
         Assertions.assertEquals(0, queue.getPendingTaskSize());
     }
 
+<<<<<<< HEAD
+=======
+    private static AnalyzeStatus statusWith(StatsConstants.ScheduleStatus scheduleStatus, String tableUUID) {
+        AnalyzeStatus status = new ExternalAnalyzeStatus(1L, "hive0", "partitioned_db", "orders", tableUUID,
+                Lists.newArrayList("o_orderkey"), StatsConstants.AnalyzeType.FULL,
+                StatsConstants.ScheduleType.ONCE, Maps.newHashMap(), LocalDateTime.now());
+        status.setStatus(scheduleStatus);
+        return status;
+    }
+
+    @Test
+    public void testFailedAnalyzeIsNotRetriedOnEveryTick() {
+        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(ctx, "hive0",
+                "partitioned_db", "orders");
+        String tableUUID = table.getUUID();
+        Triple<String, Database, Table> tableTriple = StatisticsUtils.getTableTripleByUUID(ctx, tableUUID);
+
+        ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue();
+        queue.recordOutcome(tableUUID, Optional.of(statusWith(StatsConstants.ScheduleStatus.FAILED, tableUUID)), null);
+
+        // The statistics this job failed to collect are still missing, so the next query asks for them
+        // again right away. Without a cooldown that request would be accepted every schedule tick.
+        Assertions.assertFalse(queue.addPendingTask(tableUUID,
+                new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_orderkey"))));
+        Assertions.assertEquals(0, queue.getPendingTaskSize());
+    }
+
+    @Test
+    public void testCooldownLengthensWhileFailuresContinue() {
+        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(ctx, "hive0",
+                "partitioned_db", "orders");
+        String tableUUID = table.getUUID();
+
+        ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue();
+        queue.recordOutcome(tableUUID, Optional.of(statusWith(StatsConstants.ScheduleStatus.FAILED, tableUUID)), null);
+        long afterFirst = queue.cooldownRemainingMs(tableUUID);
+        queue.recordOutcome(tableUUID, Optional.of(statusWith(StatsConstants.ScheduleStatus.FAILED, tableUUID)), null);
+        long afterSecond = queue.cooldownRemainingMs(tableUUID);
+
+        Assertions.assertTrue(afterFirst > 0);
+        Assertions.assertTrue(afterSecond > afterFirst,
+                "expected the wait to grow, got " + afterFirst + " then " + afterSecond);
+        Assertions.assertTrue(afterSecond <=
+                Config.connector_table_query_trigger_analyze_failure_backoff_max_second * 1000L);
+    }
+
+    @Test
+    public void testSuccessClearsTheCooldown() {
+        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(ctx, "hive0",
+                "partitioned_db", "orders");
+        String tableUUID = table.getUUID();
+        Triple<String, Database, Table> tableTriple = StatisticsUtils.getTableTripleByUUID(ctx, tableUUID);
+
+        ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue();
+        queue.recordOutcome(tableUUID, Optional.of(statusWith(StatsConstants.ScheduleStatus.FAILED, tableUUID)), null);
+        queue.recordOutcome(tableUUID, Optional.of(statusWith(StatsConstants.ScheduleStatus.FINISH, tableUUID)), null);
+
+        Assertions.assertTrue(queue.cooldownRemainingMs(tableUUID) <= 0);
+        Assertions.assertTrue(queue.addPendingTask(tableUUID,
+                new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_orderkey"))));
+    }
+
+    @Test
+    public void testAnAttemptThatFoundNothingToDoIsNeitherFailureNorSuccess() {
+        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(ctx, "hive0",
+                "partitioned_db", "orders");
+        String tableUUID = table.getUUID();
+
+        ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue();
+        queue.recordOutcome(tableUUID, Optional.of(statusWith(StatsConstants.ScheduleStatus.FAILED, tableUUID)), null);
+        long beforeEmpty = queue.cooldownRemainingMs(tableUUID);
+        // An analyze that was skipped because one was already running says nothing either way, so it must
+        // not clear the cooldown a real failure just set.
+        queue.recordOutcome(tableUUID, Optional.empty(), null);
+
+        Assertions.assertTrue(queue.cooldownRemainingMs(tableUUID) > 0);
+        Assertions.assertTrue(queue.cooldownRemainingMs(tableUUID) <= beforeEmpty);
+    }
+
+    @Test
+    public void testCooldownCanBeTurnedOff() {
+        Table table = GlobalStateMgr.getCurrentState().getMetadataMgr().getTable(ctx, "hive0",
+                "partitioned_db", "orders");
+        String tableUUID = table.getUUID();
+        Triple<String, Database, Table> tableTriple = StatisticsUtils.getTableTripleByUUID(ctx, tableUUID);
+
+        ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue();
+        queue.recordOutcome(tableUUID, Optional.of(statusWith(StatsConstants.ScheduleStatus.FAILED, tableUUID)), null);
+        long saved = Config.connector_table_query_trigger_analyze_failure_backoff_max_second;
+        try {
+            Config.connector_table_query_trigger_analyze_failure_backoff_max_second = 0;
+            Assertions.assertTrue(queue.addPendingTask(tableUUID,
+                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_orderkey"))));
+        } finally {
+            Config.connector_table_query_trigger_analyze_failure_backoff_max_second = saved;
+        }
+    }
+
+    private static class InstantTask extends ConnectorAnalyzeTask {
+        private final AtomicInteger runCount;
+
+        InstantTask(Triple<String, Database, Table> tableTriple, Set<String> columns, AtomicInteger runCount) {
+            super(tableTriple, columns);
+            this.runCount = runCount;
+        }
+
+        @Override
+        public Optional<AnalyzeStatus> run() {
+            runCount.incrementAndGet();
+            return Optional.empty();
+        }
+    }
+
+>>>>>>> 0c808aa3123... [BugFix][RB-2184] Start the next triggered analyze when one finishes (#72440)
     private static class BlockingTask extends ConnectorAnalyzeTask {
         private final CountDownLatch latch = new CountDownLatch(1);
         private final AtomicInteger runCount;
@@ -203,15 +318,90 @@ public class ConnectorAnalyzeTaskQueueTest {
             Assertions.assertEquals(1, runCount.get());
 
             task1.finish();
-            waitUntil(queue::getRunningTaskSize, 0);
-
-            queue.schedulePendingTask();
-            Assertions.assertEquals(0, queue.getPendingTaskSize());
+            // the finishing task starts the pending one itself; no new schedule tick is needed
             waitUntil(runCount::get, 2);
+            Assertions.assertEquals(0, queue.getPendingTaskSize());
             Assertions.assertEquals(1, queue.getRunningTaskSize());
 
             task2.finish();
             waitUntil(queue::getRunningTaskSize, 0);
+        } finally {
+            Config.connector_table_query_trigger_analyze_max_running_task_num = oldLimit;
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testNextPendingTaskStartsWhenOneFinishes() {
+        Triple<String, Database, Table> tableTriple = getOrdersTableTriple();
+        int oldLimit = Config.connector_table_query_trigger_analyze_max_running_task_num;
+        Config.connector_table_query_trigger_analyze_max_running_task_num = 2;
+        ExecutorService pool = ThreadPoolManager.newDaemonFixedThreadPoolWithAbortPolicy(2, 2,
+                "connector-trigger-analyze-test-pool", false);
+        try {
+            ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue(pool);
+            AtomicInteger runCount = new AtomicInteger();
+            int tables = 6;
+            for (int i = 0; i < tables; i++) {
+                queue.addPendingTask("uuid-" + i, new InstantTask(tableTriple, Sets.newHashSet("o_orderkey"), runCount));
+            }
+            // one schedule tick only: every task must still run, each one dispatching the next as it finishes
+            queue.schedulePendingTask();
+            waitUntil(runCount::get, tables);
+            waitUntil(queue::getPendingTaskSize, 0);
+            Assertions.assertEquals(tables, runCount.get());
+        } finally {
+            Config.connector_table_query_trigger_analyze_max_running_task_num = oldLimit;
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testNoDispatchFromCompletionAfterLosingLeadership() {
+        Triple<String, Database, Table> tableTriple = getOrdersTableTriple();
+        String tableUUID = tableTriple.getRight().getUUID();
+        int oldLimit = Config.connector_table_query_trigger_analyze_max_running_task_num;
+        Config.connector_table_query_trigger_analyze_max_running_task_num = 2;
+        AtomicBoolean leader = new AtomicBoolean(true);
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public boolean isLeader() {
+                return leader.get();
+            }
+        };
+        ExecutorService pool = ThreadPoolManager.newDaemonFixedThreadPoolWithAbortPolicy(2, 2,
+                "connector-trigger-analyze-test-pool", false);
+        try {
+            ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue(pool);
+            AtomicInteger runCount = new AtomicInteger();
+            BlockingTask task1 = new BlockingTask(tableTriple, Sets.newHashSet("o_orderkey"), runCount);
+            queue.addPendingTask(tableUUID, task1);
+            queue.schedulePendingTask();
+            waitUntil(runCount::get, 1);
+
+            // queued while this FE was still the leader
+            queue.addPendingTask("uuid-after-demotion", new InstantTask(tableTriple,
+                    Sets.newHashSet("o_orderkey"), runCount));
+            Assertions.assertEquals(1, queue.getPendingTaskSize());
+
+            // the running collection finishes after demotion: it must not start the pending task, which a
+            // follower would consume with a journal write that the closed WAL rejects
+            leader.set(false);
+            task1.finish();
+            waitUntil(queue::getRunningTaskSize, 0);
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            Assertions.assertEquals(1, runCount.get());
+            Assertions.assertEquals(1, queue.getPendingTaskSize());
+
+            // the next periodic tick on the leader dispatches it
+            leader.set(true);
+            queue.schedulePendingTask();
+            waitUntil(runCount::get, 2);
+            waitUntil(queue::getPendingTaskSize, 0);
         } finally {
             Config.connector_table_query_trigger_analyze_max_running_task_num = oldLimit;
             pool.shutdownNow();
