@@ -35,11 +35,6 @@ import com.starrocks.planner.IcebergScanNode;
 import com.starrocks.planner.OlapScanNode;
 import com.starrocks.planner.RangeColocateUnalignedException;
 import com.starrocks.planner.ScanNode;
-<<<<<<< HEAD
-import com.starrocks.planner.SlotId;
-=======
-import com.starrocks.planner.StarRocksScanNode;
->>>>>>> de856026804... [Refactor][RB-1504] Remove global dict on lake and Iceberg group-by min/max collection (#72284)
 import com.starrocks.rpc.RpcException;
 import com.starrocks.server.CatalogMgr;
 import com.starrocks.server.GlobalStateMgr;
