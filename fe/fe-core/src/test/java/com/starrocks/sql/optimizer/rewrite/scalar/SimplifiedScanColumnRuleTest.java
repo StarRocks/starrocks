@@ -15,7 +15,8 @@
 package com.starrocks.sql.optimizer.rewrite.scalar;
 
 import com.google.common.collect.ImmutableList;
-import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.analysis.BinaryType;
+import com.starrocks.catalog.Type;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -23,11 +24,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriteContext;
-import com.starrocks.type.IntegerType;
-import com.starrocks.type.JsonType;
-import com.starrocks.type.Type;
-import com.starrocks.type.VarcharType;
-import com.starrocks.type.VariantType;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -52,7 +48,7 @@ public class SimplifiedScanColumnRuleTest {
      */
     @Test
     public void testFoldOnNotNullScalarColumn() {
-        for (Type type : ImmutableList.of(IntegerType.INT, IntegerType.BIGINT, VarcharType.VARCHAR)) {
+        for (Type type : ImmutableList.of(Type.INT, Type.BIGINT, Type.VARCHAR)) {
             assertEquals(ConstantOperator.createBoolean(false), rewriteIsNull(column(type, false), false),
                     "IS NULL on a NOT NULL " + type + " column should fold to false");
             assertEquals(ConstantOperator.createBoolean(true), rewriteIsNull(column(type, false), true),
@@ -69,7 +65,7 @@ public class SimplifiedScanColumnRuleTest {
      */
     @Test
     public void testNoFoldOnNotNullJsonColumn() {
-        ColumnRefOperator json = column(JsonType.JSON, false);
+        ColumnRefOperator json = column(Type.JSON, false);
 
         IsNullPredicateOperator isNull = new IsNullPredicateOperator(false, json);
         assertSame(isNull, rule.visitIsNullPredicate(isNull, context));
@@ -79,24 +75,11 @@ public class SimplifiedScanColumnRuleTest {
     }
 
     /**
-     * The carve-out is deliberately limited to JSON. VARIANT has no such literal-null semantics on
-     * the BE side -- VectorizedIsNullPredicate special-cases `column->is_json()` only -- so folding
-     * a VARIANT column stays consistent with how the predicate would have been evaluated.
-     */
-    @Test
-    public void testFoldStillAppliesToNotNullVariantColumn() {
-        assertEquals(ConstantOperator.createBoolean(false),
-                rewriteIsNull(column(VariantType.VARIANT, false), false));
-        assertEquals(ConstantOperator.createBoolean(true),
-                rewriteIsNull(column(VariantType.VARIANT, false), true));
-    }
-
-    /**
      * A nullable column tells us nothing, so nothing is folded -- JSON included.
      */
     @Test
     public void testNoFoldOnNullableColumn() {
-        for (Type type : ImmutableList.of(IntegerType.INT, VarcharType.VARCHAR, JsonType.JSON)) {
+        for (Type type : ImmutableList.of(Type.INT, Type.VARCHAR, Type.JSON)) {
             IsNullPredicateOperator isNull = new IsNullPredicateOperator(false, column(type, true));
             assertSame(isNull, rule.visitIsNullPredicate(isNull, context));
 
@@ -111,8 +94,8 @@ public class SimplifiedScanColumnRuleTest {
      */
     @Test
     public void testNoFoldOnNonColumnRef() {
-        ScalarOperator call = new CallOperator("abs", IntegerType.INT,
-                ImmutableList.of(column(IntegerType.INT, false)));
+        ScalarOperator call = new CallOperator("abs", Type.INT,
+                ImmutableList.of(column(Type.INT, false)));
         IsNullPredicateOperator isNull = new IsNullPredicateOperator(false, call);
         assertSame(isNull, rule.visitIsNullPredicate(isNull, context));
     }
@@ -124,7 +107,7 @@ public class SimplifiedScanColumnRuleTest {
      */
     @Test
     public void testSelfComparisonFoldingUnchanged() {
-        for (Type type : ImmutableList.of(IntegerType.INT, JsonType.JSON)) {
+        for (Type type : ImmutableList.of(Type.INT, Type.JSON)) {
             ColumnRefOperator col = column(type, false);
             assertEquals(ConstantOperator.createBoolean(true),
                     rule.visitBinaryPredicate(new BinaryPredicateOperator(BinaryType.EQ, col, col), context));
