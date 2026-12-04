@@ -26,6 +26,10 @@
 #include "storage/primary_key_encoding_types.h"
 #include "storage/tablet_schema.h"
 
+namespace starrocks {
+class FlatJsonConfig;
+} // namespace starrocks
+
 namespace starrocks::lake {
 
 class RssidFileInfoContainer;
