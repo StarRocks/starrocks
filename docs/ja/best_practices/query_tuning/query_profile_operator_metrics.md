@@ -79,22 +79,18 @@ Example:
     Reason:
 ```
 
-<<<<<<< HEAD
-### Execution Overview Metrics
-=======
-Iceberg クエリの場合、`Planner` セクションの `ICEBERG.ScanMetrics` に、スキャンごとの以下のフィールドが表示されます。
+Iceberg クエリの場合、`Planner` セクションの各 `ICEBERG.ScanMetrics` は 1 回のスキャンに対応し、そのスキャンの Iceberg スキャンレポート（scan report）の後に `CachedDataManifests` と `CachedDataFileEntries` が続きます。マニフェストキャッシュに関するフィールドは以下のとおりです。
 
 | フィールド | 説明 |
 |------------|------|
-| `ScannedDataManifests` | スキャンしたデータマニフェストの数。キャッシュにヒットしたマニフェストも含みます。 |
+| `scannedDataManifests` | スキャンしたデータマニフェストの数。キャッシュにヒットしたマニフェストも含みます。 |
 | `CachedDataManifests` | FE のマニフェストエントリキャッシュから取得したデータマニフェストの数。 |
 | `CachedDataFileEntries` | これらのキャッシュ済みマニフェストに含まれる、ファイル単位のプルーニング前のデータファイルメタデータエントリ数。 |
-| `ResultDataFiles` | ファイル単位のプルーニング後にスキャン対象となったデータファイルの数。 |
+| `resultDataFiles` | ファイル単位のプルーニング後にスキャン対象となったデータファイルの数。 |
 
 同じマニフェストやファイルを複数回スキャンする場合は、スキャンごとにカウントします。
 
-### 実行概要メトリクス
->>>>>>> c07118e ([Enhancement] Bypass parallel planning for a single cached Iceberg data manifest (#85399))
+### Execution Overview Metrics
 
 高レベルの実行統計:
 
