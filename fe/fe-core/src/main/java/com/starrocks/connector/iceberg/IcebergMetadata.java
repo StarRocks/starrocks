@@ -2373,18 +2373,19 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     private void recordScanMetrics(Scan tableScan, String dbName, String tableName, int scanNodeId) {
-        if (!(tableScan instanceof StarRocksIcebergTableScan)) {
+        if (!(tableScan instanceof StarRocksIcebergTableScan icebergScan)) {
             return;
         }
 
-        IcebergMetricsReporter metricsReporter = ((StarRocksIcebergTableScan) tableScan).getMetricsReporter();
+        IcebergMetricsReporter metricsReporter = icebergScan.getMetricsReporter();
         if (metricsReporter.getScanReport() == null) {
             return;
         }
 
         // One group per scan, a field per line, under the same group name as PlanningIO.
         String prefix = "ICEBERG.ScanMetrics." + scanProfileGroup(catalogName, dbName, tableName, scanNodeId) + ".";
-        scanMetricsFields(metricsReporter.getScanReport())
+        scanMetricsFields(metricsReporter.getScanReport(), icebergScan.getCachedDataManifests(),
+                icebergScan.getCachedDataFileEntries())
                 .forEach((field, value) -> Tracers.record(EXTERNAL, prefix + field, value));
     }
 
@@ -2399,7 +2400,8 @@ public class IcebergMetadata implements ConnectorMetadata {
 
     // An Iceberg scan report as profile fields, in reading order. Counters the scan did not report are left out.
     @VisibleForTesting
-    static Map<String, String> scanMetricsFields(ScanReport report) {
+    static Map<String, String> scanMetricsFields(
+            ScanReport report, int cachedDataManifests, long cachedDataFileEntries) {
         Map<String, String> fields = new LinkedHashMap<>();
         fields.put("Table", report.tableName());
         fields.put("SnapshotId", String.valueOf(report.snapshotId()));
@@ -2418,6 +2420,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         putCounter(fields, "TotalDataManifests", metrics.totalDataManifests());
         putCounter(fields, "ScannedDataManifests", metrics.scannedDataManifests());
         putCounter(fields, "SkippedDataManifests", metrics.skippedDataManifests());
+        fields.put("CachedDataManifests", String.valueOf(cachedDataManifests));
+        fields.put("CachedDataFileEntries", String.valueOf(cachedDataFileEntries));
         putCounter(fields, "TotalDeleteManifests", metrics.totalDeleteManifests());
         putCounter(fields, "ScannedDeleteManifests", metrics.scannedDeleteManifests());
         putCounter(fields, "SkippedDeleteManifests", metrics.skippedDeleteManifests());
