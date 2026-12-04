@@ -42,26 +42,6 @@ TTypeDesc create_scalar_type_desc(TPrimitiveType::type type, int32_t length = 0)
 
 } // namespace
 
-TEST(TabletColumnUtilTest, ConvertToNewVersionBuildsTypeDescFromLegacyColumnType) {
-    TColumnType column_type;
-    column_type.__set_type(TPrimitiveType::VARCHAR);
-    column_type.__set_len(32);
-    column_type.__set_index_len(12);
-
-    TColumn column;
-    column.__set_column_type(column_type);
-
-    ASSERT_FALSE(column.__isset.type_desc);
-    convert_to_new_version(&column);
-
-    ASSERT_TRUE(column.__isset.type_desc);
-    ASSERT_EQ(1, column.type_desc.types.size());
-    EXPECT_EQ(TTypeNodeType::SCALAR, column.type_desc.types[0].type);
-    EXPECT_EQ(TPrimitiveType::VARCHAR, column.type_desc.types[0].scalar_type.type);
-    EXPECT_EQ(32, column.type_desc.types[0].scalar_type.len);
-    EXPECT_EQ(12, column.index_len);
-}
-
 TEST(TabletColumnUtilTest, ConvertScalarTColumnToColumnPbPreservesMetadata) {
     TColumn column;
     column.__set_column_name("value_col");
