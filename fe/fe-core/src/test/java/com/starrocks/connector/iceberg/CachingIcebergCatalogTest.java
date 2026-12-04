@@ -38,18 +38,24 @@ import org.apache.iceberg.BaseMetastoreTableOperations;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.PartitionsTable;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableScan;
+import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -344,6 +350,61 @@ public class CachingIcebergCatalogTest {
 
         // A commit racing an external drop refreshes the shared operations into a table that is not found.
         location.set(null);
+        Assertions.assertSame(reloaded, cachingIcebergCatalog.getTable(connectContext, "test", "table"));
+        Assertions.assertSame(reloaded, cachingIcebergCatalog.getTable(connectContext, "test", "table"));
+    }
+
+    // A table whose metadata loads its snapshot history lazily, as a REST catalog does in snapshot-loading-mode=refs.
+    // Its history load returns a list without the current snapshot.
+    static Table createTableWithBrokenLazySnapshots() {
+        TableOperations ops = Mockito.mock(TableOperations.class);
+        Mockito.when(ops.current()).thenReturn(createBrokenLazyMetadata());
+        return new BaseTable(ops, "db.t");
+    }
+
+    static TableMetadata createBrokenLazyMetadata() {
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("lazy", new HashMap<>());
+        catalog.createNamespace(Namespace.of("db"));
+        Table table = catalog.createTable(TableIdentifier.of("db", "t"),
+                new Schema(Types.NestedField.required(1, "c1", Types.IntegerType.get())), PartitionSpec.unpartitioned());
+        for (String path : List.of("/data/a.parquet", "/data/b.parquet")) {
+            table.newFastAppend().appendFile(DataFiles.builder(PartitionSpec.unpartitioned())
+                    .withPath(path).withFileSizeInBytes(10).withRecordCount(1).build()).commit();
+        }
+        TableMetadata full = ((HasTableOperations) table).operations().current();
+        List<Snapshot> stale = List.of(full.snapshots().get(0));
+        return TableMetadata.buildFrom(full)
+                .setSnapshotsSupplier(() -> stale)
+                .discardChanges()
+                .build();
+    }
+
+    @Test
+    public void testReloadCachedTableThatLostItsCurrentSnapshot(@Mocked IcebergCatalog icebergCatalog) {
+        Table cached = createTableWithBrokenLazySnapshots();
+        Table reloaded = createBaseTableWithManifests(1, 1);
+        new Expectations() {
+            {
+                icebergCatalog.getTable(connectContext, "test", "table");
+                returns(cached, reloaded);
+                times = 2;
+            }
+        };
+        CachingIcebergCatalog cachingIcebergCatalog = new CachingIcebergCatalog(CATALOG_NAME, icebergCatalog,
+                DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
+        Assertions.assertSame(cached, cachingIcebergCatalog.getTable(connectContext, "test", "table"));
+        Assertions.assertFalse(CachingIcebergCatalog.hasLostCurrentSnapshot(cached));
+
+        // The memory tracker must not trigger the lazy history load.
+        cachingIcebergCatalog.estimateCount();
+        Assertions.assertNotNull(cached.currentSnapshot());
+
+        // A failed history load replaces the snapshot map before its validation throws.
+        Assertions.assertThrows(IllegalArgumentException.class, cached::snapshots);
+        Assertions.assertNull(cached.currentSnapshot());
+        Assertions.assertTrue(CachingIcebergCatalog.hasLostCurrentSnapshot(cached));
+
         Assertions.assertSame(reloaded, cachingIcebergCatalog.getTable(connectContext, "test", "table"));
         Assertions.assertSame(reloaded, cachingIcebergCatalog.getTable(connectContext, "test", "table"));
     }

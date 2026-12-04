@@ -22,7 +22,6 @@
 #include <limits>
 #include <numeric>
 #include <span>
-#include <variant>
 #include <vector>
 
 #define BOOST_MATH_DISABLE_FLOAT128
@@ -1106,17 +1105,21 @@ struct Kernel {
 } // namespace
 
 struct GeoCoverageSimplify::Impl : Partition {
-    // Dispatch once,
-    // only after every row and tolerance have contributed to the same bound.
-    std::variant<std::monostate, Kernel<NativeInteger>, Kernel<FixedInteger>, Kernel<DynamicInteger>> kernel;
+    // Dispatch once, only after every row and tolerance have contributed to the same bound.
     void run(double tolerance, bool boundary) {
         arithmetic.include(tolerance);
         if (arithmetic.native(tolerance))
-            kernel.emplace<1>(*this, arithmetic.common_shift).run(tolerance, boundary);
+            run_kernel<NativeInteger>(arithmetic.common_shift, tolerance, boundary);
         else if (arithmetic.fixed())
-            kernel.emplace<2>(*this, arithmetic.common_shift).run(tolerance, boundary);
+            run_kernel<FixedInteger>(arithmetic.common_shift, tolerance, boundary);
         else
-            kernel.emplace<3>(*this, 0).run(tolerance, boundary);
+            run_kernel<DynamicInteger>(0, tolerance, boundary);
+    }
+
+    // The kernel is local so its intermediates are released before the window adapter emits rows.
+    template <class Integer>
+    void run_kernel(unsigned shift, double tolerance, bool boundary) {
+        Kernel<Integer>(*this, shift).run(tolerance, boundary);
     }
 };
 

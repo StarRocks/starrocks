@@ -25,7 +25,7 @@ Paimon catalog 是一种 external catalog，可以让您在不进行数据导入
 
 ## 使用注意事项
 
-Paimon catalog 支持查询数据、创建和删除 Paimon 数据库与表，以及通过 INSERT INTO、INSERT OVERWRITE 和 CREATE TABLE AS SELECT 写入数据。不支持 UPDATE、DELETE 和 CREATE TABLE LIKE。
+Paimon catalog 支持查询数据。自 v4.2.1 起，还支持创建和删除 Paimon 数据库与表，以及通过 INSERT INTO、INSERT OVERWRITE 和 CREATE TABLE AS SELECT 写入数据。不支持 UPDATE、DELETE 和 CREATE TABLE LIKE。
 
 ## Paimon to StarRocks data types
 
@@ -703,6 +703,8 @@ DROP Catalog paimon_catalog_fs;
 
 ## 创建和删除 Paimon 数据库与表
 
+该功能自 v4.2.1 起支持。
+
 以下操作直接创建或删除 Paimon 原生对象。示例使用已有的 `paimon_catalog_fs` catalog，其 warehouse 和存储凭证已配置。
 
 ### CREATE DATABASE
@@ -845,6 +847,8 @@ DROP DATABASE IF EXISTS paimon_catalog_fs.ddl_demo;
 
 ## 向 Paimon 写入数据
 
+该功能自 v4.2.1 起支持。
+
 可以使用 `INSERT INTO ... VALUES` 或 `INSERT INTO ... SELECT` 向 Paimon catalog 中的原生 file-store 表写入数据。Append-only 表支持 `bucket = -1` 或正数固定分桶。主键表要求正数固定分桶和 `deduplicate` 合并引擎。写入已有主键会执行整行 upsert，不是部分列更新。
 
 ```sql
@@ -928,6 +932,8 @@ FE 发布 Paimon 原生快照后，数据才对读取可见。空输入的 INSER
 
 ### 查看计划扫描的数据量
 
+该功能自 v4.2.1 起支持。
+
 `EXPLAIN VERBOSE` 和 `EXPLAIN COSTS` 会为每个 Paimon 扫描节点显示候选文件指标，普通 `EXPLAIN` 不显示该指标块：
 
 ```text
@@ -961,6 +967,8 @@ FE 发布 Paimon 原生快照后，数据才对读取可见。空输入的 INSER
 它反映候选扫描数据量，不表示实际 I/O、输出大小或执行限制。因此，即使 `LIMIT` 很小，仍可能选中很大的文件。
 
 ### 查看全局索引决策
+
+该功能自 v4.2.1 起支持。
 
 物理 `EXPLAIN` 会为每个 Paimon 数据扫描显示全局索引配置模式、所选路径和规划结果。
 分布式索引成功应用后，`EXPLAIN VERBOSE` 和 `EXPLAIN COSTS` 还会显示索引详情。

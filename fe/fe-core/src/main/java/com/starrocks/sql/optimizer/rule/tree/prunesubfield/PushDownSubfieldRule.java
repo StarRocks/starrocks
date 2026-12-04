@@ -61,7 +61,8 @@ public class PushDownSubfieldRule implements TreeRewriteRule {
     @Override
     public OptExpression rewrite(OptExpression root, TaskContext taskContext) {
         factory = taskContext.getOptimizerContext().getColumnRefFactory();
-        return root.getOp().accept(new PushDowner(), root, new Context());
+        return root.getOp().accept(new PushDowner(taskContext.getOptimizerContext().getSessionVariable()
+                .isEnableUnionChildSubfieldPushdown()), root, new Context());
     }
 
     public boolean hasRewrite() {
@@ -90,6 +91,11 @@ public class PushDownSubfieldRule implements TreeRewriteRule {
 
     private class PushDowner extends OptExpressionVisitor<OptExpression, Context> {
         private final Map<Integer, Context> cteContextMap = Maps.newHashMap();
+        private final boolean enableUnionChildSubfieldPushdown;
+
+        private PushDowner(boolean enableUnionChildSubfieldPushdown) {
+            this.enableUnionChildSubfieldPushdown = enableUnionChildSubfieldPushdown;
+        }
 
         private Optional<ScalarOperator> pushDownPredicate(OptExpression optExpression, Context context,
                                                            ColumnRefSet checkColumns) {
@@ -365,6 +371,13 @@ public class PushDownSubfieldRule implements TreeRewriteRule {
             Optional<ScalarOperator> predicate = pushDownPredicate(optExpression, context, EMPTY_COLUMN_SET);
 
             if (context.pushDownExprRefs.isEmpty()) {
+                if (enableUnionChildSubfieldPushdown) {
+                    // Branch-local expressions still need pushdown even if no subfield is requested above UNION.
+                    // A branch may populate its context, so never share it with another branch.
+                    for (int i = 0; i < optExpression.getInputs().size(); i++) {
+                        visitChild(optExpression, i, new Context());
+                    }
+                }
                 return optExpression;
             }
 

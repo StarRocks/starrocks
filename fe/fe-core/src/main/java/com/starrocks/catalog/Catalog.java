@@ -18,6 +18,8 @@ import com.google.common.collect.Lists;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.common.io.Writable;
 import com.starrocks.common.proc.BaseProcResult;
+import com.starrocks.persist.image.ProtoMaps;
+import com.starrocks.persist.proto.CatalogPB;
 import org.apache.commons.lang3.StringUtils;
 
 import java.util.Map;
@@ -88,4 +90,29 @@ public class Catalog implements Writable {
         result.addRow(Lists.newArrayList(this.getName(), StringUtils.capitalize(config.get(CATALOG_TYPE)), this.getComment()));
     }
 
+    public CatalogPB toProto() {
+        CatalogPB.Builder builder = CatalogPB.newBuilder();
+        builder.setId(id);
+        if (name != null) {
+            builder.setName(name);
+        }
+        if (comment != null) {
+            builder.setComment(comment);
+        }
+        if (config != null) {
+            builder.setConfig(ProtoMaps.toStringMapProto(config));
+        }
+        return builder.build();
+    }
+
+    public static Catalog fromProto(CatalogPB pb) {
+        Catalog value = new Catalog(pb.getId(), pb.getName(), null, null);
+        if (pb.hasComment()) {
+            value.comment = pb.getComment();
+        }
+        if (pb.hasConfig()) {
+            value.config = ProtoMaps.fromStringMapProto(pb.getConfig());
+        }
+        return value;
+    }
 }
