@@ -72,9 +72,9 @@ select k, hex(cast(j->'$.f2' as char)) as c from t2_${uuid0} order by k;
 -- !result
 select k, hex(cast(j->'$.f2' as char(20))) as c from t_${uuid0} order by k;
 -- result:
-1	68656C6C6F000000000000000000000000000000
-2	68656C6C6F000000000000000000000000000000
-3	68656C6C6F000000000000000000000000000000
+1	68656C6C6F
+2	68656C6C6F
+3	68656C6C6F
 -- !result
 select k, cast(j->'$.f2' as varchar) as c from t_${uuid0} order by k;
 -- result:

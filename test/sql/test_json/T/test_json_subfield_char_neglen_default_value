@@ -39,7 +39,7 @@ select k, cast(j->'$.f2' as char) as c from t2_${uuid0} order by k;
 -- hex() makes any zero padding visible: 68656C6C6F and nothing more, on both sides.
 select k, hex(cast(j->'$.f2' as char)) as c from t_${uuid0} order by k;
 select k, hex(cast(j->'$.f2' as char)) as c from t2_${uuid0} order by k;
--- A cast that does declare a width keeps padding the default value out to it, unchanged.
+-- A wider explicit CHAR cast preserves the expression value without storage padding.
 select k, hex(cast(j->'$.f2' as char(20))) as c from t_${uuid0} order by k;
 -- The paths that already worked stay as they were.
 select k, cast(j->'$.f2' as varchar) as c from t_${uuid0} order by k;
