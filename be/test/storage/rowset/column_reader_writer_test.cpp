@@ -821,6 +821,39 @@ TEST_F(ColumnReaderWriterTest, parse_one_page_boolean_null_flags) {
         }
     }
     {
+        // Chunks that cross block boundaries, like a scan.
+        std::unique_ptr<ParsedPage> page;
+        ASSERT_OK(parse(nullmap, &page));
+        auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+        for (size_t begin = 0; begin < kRows; begin += 5000) {
+            size_t n = std::min<size_t>(5000, kRows - begin);
+            ASSERT_OK(page->read(dst.get(), &n));
+        }
+        ASSERT_EQ(kRows, dst->size());
+        for (size_t i = 0; i < kRows; ++i) {
+            expect_boolean_row(src, *dst, i, i);
+        }
+    }
+    {
+        // Reads moving backward, which decode blocks again until the page decodes all of them.
+        std::unique_ptr<ParsedPage> page;
+        ASSERT_OK(parse(nullmap, &page));
+        auto dst = ChunkFactory::column_from_field_type(TYPE_BOOLEAN, true);
+        std::vector<size_t> rows;
+        for (size_t b = block_offsets.size(); b-- > 0;) {
+            rows.push_back(std::min(b * kBlockRows + 7, kRows - 1));
+            rows.push_back(b * kBlockRows);
+        }
+        for (size_t r : rows) {
+            ASSERT_OK(page->seek(r));
+            size_t n = 1;
+            ASSERT_OK(page->read(dst.get(), &n));
+        }
+        for (size_t i = 0; i < rows.size(); ++i) {
+            expect_boolean_row(src, *dst, i, rows[i]);
+        }
+    }
+    {
         std::unique_ptr<ParsedPage> page;
         ASSERT_OK(parse(nullmap, &page));
         ASSIGN_OR_ABORT(size_t null_count, page->read_null_count());
