@@ -686,13 +686,16 @@ TEST_P(SinkBufferSingleConnectionLoadTest, reports_rpcs_sent_on_busy_connection)
     auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
     ASSERT_OK(stub->reset_channel());
 
+    // The first exchange sends a 1000-byte chunk, the second a 3000-byte chunk behind it.
+    const std::vector<size_t> attachment_sizes{1000, 3000};
+    int64_t first_rpc_bytes = 0;
     std::vector<std::shared_ptr<SinkBuffer>> buffers;
     for (int i = 0; i < 2; ++i) {
         auto dest_id = make_dest_id(/*lo*/ 3000 + i);
         auto buffer = make_remote_sink_buffer(port, dest_id);
         buffer->incr_sinker(_runtime_state.get());
         auto request = make_request(dest_id, port, stub);
-        request.attachment.append(std::string(1000, 'x'));
+        request.attachment.append(std::string(attachment_sizes[i], 'x'));
         ASSERT_OK(buffer->add_request(request));
         buffers.emplace_back(std::move(buffer));
 
@@ -702,24 +705,34 @@ TEST_P(SinkBufferSingleConnectionLoadTest, reports_rpcs_sent_on_busy_connection)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         ASSERT_EQ(i + 1, stub->num_in_flight_rpcs());
+        if (i == 0) {
+            // Request params plus the attachment.
+            first_rpc_bytes = stub->num_in_flight_payload_bytes();
+            ASSERT_GE(first_rpc_bytes, 1000);
+            ASSERT_LT(first_rpc_bytes, 3000);
+        }
     }
     ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
     EXPECT_EQ(2, stub->num_in_flight_rpcs());
-    EXPECT_GE(stub->num_in_flight_payload_bytes(), 2000);
+    EXPECT_GE(stub->num_in_flight_payload_bytes(), first_rpc_bytes + 3000);
 
     {
         RuntimeProfile profile("first exchange");
         buffers[0]->update_profile(&profile);
         ASSERT_NE(nullptr, profile.get_counter("RpcOnBusyConnectionCount"));
         ASSERT_NE(nullptr, profile.get_counter("PeakConnectionInFlightRpcNum"));
+        ASSERT_NE(nullptr, profile.get_counter("PeakConnectionInFlightBytes"));
         EXPECT_EQ(0, profile.get_counter("RpcOnBusyConnectionCount")->value());
         EXPECT_EQ(0, profile.get_counter("PeakConnectionInFlightRpcNum")->value());
+        EXPECT_EQ(0, profile.get_counter("PeakConnectionInFlightBytes")->value());
     }
     {
         RuntimeProfile profile("second exchange");
         buffers[1]->update_profile(&profile);
         EXPECT_EQ(1, profile.get_counter("RpcOnBusyConnectionCount")->value());
         EXPECT_EQ(1, profile.get_counter("PeakConnectionInFlightRpcNum")->value());
+        // Only the first exchange's RPC was ahead of it, not its own.
+        EXPECT_EQ(first_rpc_bytes, profile.get_counter("PeakConnectionInFlightBytes")->value());
     }
 
     // Cancelling fails the in-flight RPCs on the client side, which releases their accounting.
@@ -762,6 +775,7 @@ TEST_F(SinkBufferConnectionLoadTest, no_accounting_with_pooled_connections) {
     buffer->update_profile(&profile);
     EXPECT_EQ(nullptr, profile.get_counter("RpcOnBusyConnectionCount"));
     EXPECT_EQ(nullptr, profile.get_counter("PeakConnectionInFlightRpcNum"));
+    EXPECT_EQ(nullptr, profile.get_counter("PeakConnectionInFlightBytes"));
 
     cancel_and_wait({buffer});
 }

@@ -322,6 +322,7 @@ Exchange Operator 负责在 BE 节点之间传输数据。可以有几种交换�
 | SinkBufferPeakRequestNum | Sink Buffer 中等待发送或正在发送的请求数量峰值。 |
 | RpcOnBusyConnectionCount | 发送时所用 bRPC 连接上已有进行中 RPC 的发送次数，这些 RPC 可能来自当前查询，也可能来自其他查询或导入。仅当 `brpc_connection_type` 为 `single` 时输出。 |
 | PeakConnectionInFlightRpcNum | 该 Exchange 发送 RPC 时，所用连接上已有进行中 RPC 数量的峰值。输出条件与 `RpcOnBusyConnectionCount` 相同。 |
+| PeakConnectionInFlightBytes | 该 Exchange 发送 RPC 时，所用连接上已有进行中 RPC（请求和 attachment）总大小的峰值。可与 `BytesSent / RequestSent` 和 `PeakRequestBytes` 对比，判断小请求是否排在大得多的请求后面。RPC 在收到响应前都算作进行中，因此该值也包括已到达接收端、但因背压尚未返回响应的数据。输出条件与 `RpcOnBusyConnectionCount` 相同。 |
 | CompressTime | 压缩时间。 |
 | CompressedInputBytes | 实际送入压缩器的序列化数据（压缩前）的大小。被自适应压缩策略跳过的 chunk 不计入其中。`CompressedInputBytes / CompressedBytes` 即为压缩率，`SerializedBytes - CompressedInputBytes` 即为未被压缩的数据大小。 |
 | CompressedBytes | 压缩数据的大小。仅统计实际被压缩的 chunk。 |

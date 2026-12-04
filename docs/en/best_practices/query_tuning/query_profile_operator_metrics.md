@@ -334,6 +334,7 @@ Typical scenarios that can make Exchange Operator the bottleneck of a query:
 | SinkBufferPeakRequestNum | Peak number of requests waiting to be sent or in flight in the sink buffer. |
 | RpcOnBusyConnectionCount | Number of RPCs sent on a bRPC connection that already had RPCs in flight, from this or any other query or load. Reported only when `brpc_connection_type` is `single`. |
 | PeakConnectionInFlightRpcNum | Peak number of RPCs already in flight on the connection when this exchange sent an RPC. Reported under the same conditions as `RpcOnBusyConnectionCount`. |
+| PeakConnectionInFlightBytes | Peak size of the RPCs (request and attachment) already in flight on the connection when this exchange sent an RPC. Compare it with `BytesSent / RequestSent` and `PeakRequestBytes` to see whether small requests waited behind much larger ones. RPCs count as in flight until their responses arrive, so this also includes data that has reached the receiver but is held there by back pressure. Reported under the same conditions as `RpcOnBusyConnectionCount`. |
 | CompressTime | Compression time. |
 | CompressedInputBytes | Size of the serialized (pre-compression) data that was actually fed to the compressor. Chunks skipped by the adaptive compression strategy are not counted. `CompressedInputBytes / CompressedBytes` gives the compression ratio, and `SerializedBytes - CompressedInputBytes` is the size of data that was not compressed. |
 | CompressedBytes | Size of compressed data. Only chunks that were actually compressed are counted. |
