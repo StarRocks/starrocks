@@ -31,16 +31,21 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.RangePartitionInfo;
+import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.util.RangeUtils;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.persist.AddPartitionsInfoV2;
 import com.starrocks.persist.OperationType;
+import com.starrocks.persist.PartitionPersistInfoV2;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.Task;
 import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.TaskManager;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.service.ExecuteEnv;
 import com.starrocks.service.FrontendServiceImpl;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
@@ -310,6 +315,88 @@ public class MergePartitionJobTest extends DDLTestBase {
 
         Assertions.assertEquals(Set.of("p202002"), partitionNames(table));
         Assertions.assertSame(mergedMonth, table.getPartition("p202002"));
+    }
+
+    @Test
+    public void testReplayCancelledBeforeWaitingTxnDropsTempPartition() throws Exception {
+        OlapTable table = createTwoMonthDailyPartitionedTable("t_merge_cancel_pending");
+        LocalMetastore metastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        Database db = metastore.getDb(GlobalStateMgrTestUtil.testDb1);
+        MergePartitionJob job = submitMerge(table);
+        List<Long> januarySourceIds = List.of(
+                table.getPartition("p20240130").getId(), table.getPartition("p20240131").getId());
+        job.createMergedTempPartitionsFromPartitions(db, table, null, januarySourceIds, null, job.getWarehouseId());
+        Assertions.assertEquals(JobState.PENDING, job.getJobState());
+        Assertions.assertEquals(List.of("p202401"), tempPartitionNames(table));
+        String reason = "create second temp partition failed";
+        Assertions.assertTrue(job.cancel(reason));
+        Assertions.assertTrue(table.getTempPartitions().isEmpty());
+
+        // With the table back in its initial state, replay the journal with a fresh handler.
+        SchemaChangeHandler follower = new SchemaChangeHandler();
+        MergePartitionJob pending = (MergePartitionJob) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_ALTER_JOB_V2);
+        Assertions.assertEquals(JobState.PENDING, pending.getJobState());
+        Assertions.assertEquals(job.getJobId(), pending.getJobId());
+        follower.replayAlterJobV2(pending);
+        Assertions.assertTrue(pending.getTmpPartitionIds().isEmpty());
+        Assertions.assertEquals(OlapTableState.OPTIMIZE, table.getState());
+
+        AddPartitionsInfoV2 addPartitions = (AddPartitionsInfoV2) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_ADD_PARTITIONS_V2);
+        for (PartitionPersistInfoV2 info : addPartitions.getAddPartitionInfos()) {
+            Assertions.assertTrue(info.isTempPartition());
+            metastore.replayAddPartition(info);
+        }
+        Assertions.assertEquals(List.of("p202401"), tempPartitionNames(table));
+        Partition temp = table.getPartition("p202401", true);
+        Tablet tablet = temp.getDefaultPhysicalPartition().getBaseIndex().getTablets().get(0);
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        Assertions.assertNotNull(invertedIndex.getTabletMeta(tablet.getId()));
+
+        MergePartitionJob cancelled = (MergePartitionJob) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_ALTER_JOB_V2);
+        Assertions.assertEquals(JobState.CANCELLED, cancelled.getJobState());
+        Assertions.assertEquals(job.getJobId(), cancelled.getJobId());
+        Assertions.assertEquals(List.of(temp.getId()), cancelled.getTmpPartitionIds());
+
+        for (int i = 0; i < 2; i++) {
+            follower.replayAlterJobV2(cancelled);
+            Assertions.assertSame(pending, follower.getAlterJobsV2().get(job.getJobId()));
+            Assertions.assertEquals(JobState.CANCELLED, pending.getJobState());
+            Assertions.assertEquals(reason, pending.errMsg);
+            Assertions.assertEquals(List.of(), tempPartitionNames(table));
+            Assertions.assertNull(invertedIndex.getTabletMeta(tablet.getId()));
+            Assertions.assertEquals(TWO_MONTH_DAILY_PARTITIONS, formalPartitionNames(table));
+            Assertions.assertEquals(OlapTableState.NORMAL, table.getState());
+        }
+    }
+
+    @Test
+    public void testCancelDoesNotForceDeletePromotedTablets() throws Exception {
+        OlapTable table = createTwoMonthDailyPartitionedTable("t_merge_cancel_promoted");
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
+        MergePartitionJob job = submitMerge(table);
+        job.runPendingJob();
+        Assertions.assertEquals(JobState.WAITING_TXN, job.getJobState());
+        Assertions.assertEquals(TWO_MONTH_MERGED_PARTITIONS, tempPartitionNames(table));
+
+        Partition january = table.getPartition("p202401", true);
+        table.replaceTempPartitions(db.getId(), List.of("p20240130", "p20240131"), List.of("p202401"), false, true);
+        Assertions.assertFalse(table.isTempPartition(january.getId()));
+
+        Assertions.assertTrue(job.cancel("remaining partition rewrite failed"));
+        Assertions.assertSame(january, table.getPartition("p202401"));
+        Assertions.assertTrue(table.getTempPartitions().isEmpty());
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        for (Tablet tablet : january.getDefaultPhysicalPartition().getBaseIndex().getTablets()) {
+            Assertions.assertNotNull(invertedIndex.getTabletMeta(tablet.getId()));
+            Set<Long> backendIds = tablet.getBackendIds();
+            Assertions.assertFalse(backendIds.isEmpty());
+            for (long backendId : backendIds) {
+                Assertions.assertFalse(invertedIndex.tabletForceDelete(tablet.getId(), backendId));
+            }
+        }
     }
 
     // ---- expiry of the rewrite tasks registered in TaskManager ------------------------------------
