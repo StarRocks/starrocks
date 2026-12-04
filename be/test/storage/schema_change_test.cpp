@@ -42,6 +42,7 @@
 #include "storage_primitive/schema_helper.h"
 #include "storage_primitive/tablet_column_type_utils.h"
 #include "testutil/column_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 #include "testutil/schema_test_helper.h"
 #include "testutil/tablet_test_helper.h"
 #include "types/type_descriptor.h"
@@ -1142,7 +1143,8 @@ TEST_F(SchemaChangeTest, historical_key_conversion_order) {
         add_key_column(&req, "k2", TPrimitiveType::INT);
         add_value_column(&req, "v", TPrimitiveType::BIGINT, TKeysType::AGG_KEYS);
         if (target) {
-            req.tablet_schema.columns[0].column_type.__set_len(32);
+            req.tablet_schema.columns[0].__set_type_desc(
+                    ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 32));
             req.tablet_schema.__set_short_key_column_count(1);
         }
         ASSERT_OK(_storage_engine->create_tablet(req));
@@ -1295,7 +1297,10 @@ TEST_F(SchemaChangeTest, historical_key_conversion_order_and_aggregation) {
             add_key_column(&req, "k2", TPrimitiveType::INT);
             add_value_column(&req, "v", TPrimitiveType::BIGINT, TKeysType::AGG_KEYS);
             req.tablet_schema.columns[0].__set_is_allow_null(true);
-            if (type == TPrimitiveType::VARCHAR) req.tablet_schema.columns[0].column_type.__set_len(32);
+            if (type == TPrimitiveType::VARCHAR) {
+                req.tablet_schema.columns[0].__set_type_desc(
+                        ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 32));
+            }
             req.tablet_schema.__set_short_key_column_count(1);
             ASSERT_OK(_storage_engine->create_tablet(req));
         }
@@ -1377,7 +1382,10 @@ TEST_F(SchemaChangeTest, sorted_key_conversion_generated_columns) {
                                                                TStorageType::COLUMN);
             if (target) req.__set_base_tablet_id(base_id);
             add_key_column(&req, "k", target ? TPrimitiveType::VARCHAR : TPrimitiveType::BIGINT);
-            if (target) req.tablet_schema.columns[0].column_type.__set_len(32);
+            if (target) {
+                req.tablet_schema.columns[0].__set_type_desc(
+                        ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 32));
+            }
             add_value_column(&req, "v", TPrimitiveType::INT);
             req.tablet_schema.columns.back().__set_is_allow_null(true);
             if (target || mode == 1) {

@@ -39,6 +39,7 @@ import com.starrocks.type.StringType;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.expressions.And;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.types.Types;
@@ -216,6 +217,9 @@ public class IcebergExprVisitorTest {
         expectedExpr = Expressions.notIn("k6", inList);
         Assertions.assertTrue(convertedExpr.toString().contains(expectedExpr.toString()),
                 "Generated notIn expression must retain the native predicate");
+        Assertions.assertTrue(convertedExpr instanceof And);
+        Assertions.assertEquals(expectedExpr.toString(), ((And) convertedExpr).left().toString(),
+                "The supplementary ranges must preserve the original complete native gate");
 
         // like
         value = ConstantOperator.createVarchar("a%");
@@ -619,9 +623,9 @@ public class IcebergExprVisitorTest {
         // 'a_c%' also matches abc1 and axc2, so pushing startsWith("a_c") prunes the data files whose bounds
         // only hold those two and the rows in them go missing
         Assertions.assertEquals(Expression.Operation.TRUE, convertLike(converter, context, K6, "a_c%").op(),
-                "A single-character wildcard has no prefix form");
+                "Without a session, approximate prefix pruning remains disabled");
         Assertions.assertEquals(Expression.Operation.TRUE, convertLike(converter, context, K15, "a_c%").op(),
-                "The same holds for a nested column");
+                "Approximate prefix pruning remains disabled for nested columns");
 
         // '\' escapes the character behind it, so the prefix as written is not what the pattern matches
         Assertions.assertEquals(Expression.Operation.TRUE, convertLike(converter, context, K6, "a\\_c%").op(),

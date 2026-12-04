@@ -78,6 +78,7 @@
 #include "compute_env/staros/staros_worker.h"
 #include "compute_env/staros/staros_worker_runtime.h"
 #include "script/script.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -1141,8 +1142,6 @@ TEST_F(LakeTabletManagerTest, create_tablet_with_duplicate_column_id_or_name) {
     req.tablet_schema.__set_schema_hash(270068375);
     req.tablet_schema.__set_short_key_column_count(2);
     req.tablet_schema.__set_keys_type(TKeysType::DUP_KEYS);
-    TColumnType col_type;
-    col_type.__set_type(TPrimitiveType::SMALLINT);
     req.tablet_schema.columns.resize(2);
     auto& c0 = req.tablet_schema.columns[0];
     c0.__set_is_key(true);
@@ -1150,7 +1149,7 @@ TEST_F(LakeTabletManagerTest, create_tablet_with_duplicate_column_id_or_name) {
     c0.__set_column_name("c0");
     c0.__set_aggregation_type(TAggregationType::NONE);
     c0.__set_col_unique_id(0);
-    c0.__set_column_type(col_type);
+    c0.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
     auto& c1 = req.tablet_schema.columns[1];
     c1 = c0;
     c1.__set_column_name("c1");
@@ -1684,20 +1683,20 @@ TEST_F(LakeTabletManagerTest, create_from_base_tablet) {
         auto& c0 = req.tablet_schema.columns.emplace_back();
         c0.column_name = "c0";
         c0.is_key = true;
-        c0.column_type.type = TPrimitiveType::BIGINT;
+        c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         c0.is_allow_null = false;
 
         auto& c1 = req.tablet_schema.columns.emplace_back();
         c1.column_name = "c1";
         c1.is_key = false;
-        c1.column_type.type = TPrimitiveType::INT;
+        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c1.is_allow_null = false;
         c1.default_value = "10";
 
         auto& c2 = req.tablet_schema.columns.emplace_back();
         c2.column_name = "c2";
         c2.is_key = false;
-        c2.column_type.type = TPrimitiveType::FLOAT;
+        c2.__set_type_desc(ExprsTestHelper::FloatTTypeDesc);
         c2.is_allow_null = false;
         EXPECT_OK(_tablet_manager->create_tablet(req));
 
@@ -1722,26 +1721,26 @@ TEST_F(LakeTabletManagerTest, create_from_base_tablet) {
         auto& c0 = req.tablet_schema.columns.emplace_back();
         c0.column_name = "c0";
         c0.is_key = true;
-        c0.column_type.type = TPrimitiveType::BIGINT;
+        c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         c0.is_allow_null = false;
 
         auto& c3 = req.tablet_schema.columns.emplace_back();
         c3.column_name = "c3";
         c3.is_key = false;
-        c3.column_type.type = TPrimitiveType::DOUBLE;
+        c3.__set_type_desc(ExprsTestHelper::DoubleTTypeDesc);
         c3.is_allow_null = false;
 
         auto& c1 = req.tablet_schema.columns.emplace_back();
         c1.column_name = "c1";
         c1.is_key = false;
-        c1.column_type.type = TPrimitiveType::INT;
+        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c1.is_allow_null = false;
         c1.default_value = "10";
 
         auto& c2 = req.tablet_schema.columns.emplace_back();
         c2.column_name = "c2";
         c2.is_key = false;
-        c2.column_type.type = TPrimitiveType::FLOAT;
+        c2.__set_type_desc(ExprsTestHelper::FloatTTypeDesc);
         c2.is_allow_null = false;
         EXPECT_OK(_tablet_manager->create_tablet(req));
 
@@ -1772,19 +1771,19 @@ TEST_F(LakeTabletManagerTest, create_from_base_tablet) {
         auto& c0 = req.tablet_schema.columns.emplace_back();
         c0.column_name = "c0";
         c0.is_key = true;
-        c0.column_type.type = TPrimitiveType::BIGINT;
+        c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         c0.is_allow_null = false;
 
         auto& c3 = req.tablet_schema.columns.emplace_back();
         c3.column_name = "c3";
         c3.is_key = false;
-        c3.column_type.type = TPrimitiveType::DOUBLE;
+        c3.__set_type_desc(ExprsTestHelper::DoubleTTypeDesc);
         c3.is_allow_null = false;
 
         auto& c2 = req.tablet_schema.columns.emplace_back();
         c2.column_name = "c2";
         c2.is_key = false;
-        c2.column_type.type = TPrimitiveType::FLOAT;
+        c2.__set_type_desc(ExprsTestHelper::FloatTTypeDesc);
         c2.is_allow_null = false;
         EXPECT_OK(_tablet_manager->create_tablet(req));
 
@@ -3137,7 +3136,7 @@ TCreateTabletReq build_create_tablet_request(int64_t tablet_id, int64_t index_id
     auto& c0 = req.tablet_schema.columns.emplace_back();
     c0.column_name = "c0";
     c0.is_key = true;
-    c0.column_type.type = TPrimitiveType::BIGINT;
+    c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
     c0.is_allow_null = false;
 
     return req;

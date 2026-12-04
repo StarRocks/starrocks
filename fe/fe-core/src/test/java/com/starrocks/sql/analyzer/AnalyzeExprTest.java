@@ -661,4 +661,13 @@ public class AnalyzeExprTest {
         analyzeFail("select tokenize(ta, ta) from tall");
     }
 
+    @Test
+    public void testArithmeticFunctionTakesExactlyTwoArguments() {
+        // Each of these is the function form of a binary operator, so a third argument must not be dropped silently
+        for (String fn : List.of("subtract", "multiply", "divide", "int_divide", "bitand", "bitor", "bitxor")) {
+            analyzeSuccess("select " + fn + "(7, 3)");
+            analyzeFail("select " + fn + "(7)", "Incorrect number of arguments in expr '" + fn + "'");
+            analyzeFail("select " + fn + "(7, 3, 1)", "Incorrect number of arguments in expr '" + fn + "'");
+        }
+    }
 }
