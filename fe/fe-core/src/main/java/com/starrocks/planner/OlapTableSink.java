@@ -163,6 +163,9 @@ public class OlapTableSink extends DataSink {
     private int autoIncrementSlotId;
     private boolean enableAutomaticPartition;
     private TPartialUpdateMode partialUpdateMode;
+    // Flexible partial update: set by the planner that put the hidden per-row column-set slot
+    // (Load.LOAD_CSET_COLUMN) right before "__op" in the tuple. The flag, not the slot names, tells BE.
+    private boolean flexiblePartialUpdate = false;
     private ComputeResource computeResource = WarehouseManager.DEFAULT_RESOURCE;
     private long automaticBucketSize = 0;
     private boolean enableDynamicOverwrite = false;
@@ -267,6 +270,13 @@ public class OlapTableSink extends DataSink {
         tSink.setAutomatic_bucket_size(automaticBucketSize);
         tSink.setEncryption_meta(GlobalStateMgr.getCurrentState().getKeyMgr().getCurrentKEKAsEncryptionMeta());
         tSink.setEnable_data_file_bundling(dstTable.isFileBundling());
+        // Shared-data writers decide the physical shape of JSON columns from the table's flat_json.*
+        // properties. Carry them on the sink: the CN otherwise reads them from its tablet metadata cache
+        // and falls back to be.conf on a miss, and under light_weight_tablet_creation nothing is cached
+        // before a tablet's first publish, so every first write would ignore the table's settings.
+        if (writesToCloudNativeTable() && dstTable.getFlatJsonConfig() != null) {
+            tSink.setFlat_json_config(dstTable.getFlatJsonConfig().toTFlatJsonConfig());
+        }
         tSink.setEnable_lake_per_partition_coordinator_txn_log(
                 Config.lake_enable_per_partition_coordinator_txn_log);
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
@@ -292,6 +302,12 @@ public class OlapTableSink extends DataSink {
     // whenever any precondition of the feature is not met.
     private int writerNodeCount(TOlapTableSink tSink, TransactionState txnState) {
         if (!dstTable.isCloudNativeTableOrMaterializedView()) {
+            return NO_MULTI_NODE_WRITE;
+        }
+        // A flexible partial update is a stream load, which never spreads (see isStreamingLoad below). Stated
+        // on its own because its per-row column-set dictionary is delivered on the assumption that one node
+        // writes each tablet.
+        if (flexiblePartialUpdate) {
             return NO_MULTI_NODE_WRITE;
         }
         // Rows sharing a key are not spread: an aggregate, unique or primary key table routes by a
@@ -534,6 +550,15 @@ public class OlapTableSink extends DataSink {
         this.partialUpdateMode = mode;
     }
 
+    // Must be called before complete(), which writes it to the thrift sink.
+    public void setFlexiblePartialUpdate(boolean flexiblePartialUpdate) {
+        this.flexiblePartialUpdate = flexiblePartialUpdate;
+    }
+
+    public boolean isFlexiblePartialUpdate() {
+        return flexiblePartialUpdate;
+    }
+
     public void setDynamicOverwrite(boolean enableDynamicOverwrite) {
         this.enableDynamicOverwrite = enableDynamicOverwrite;
     }
@@ -745,7 +770,11 @@ public class OlapTableSink extends DataSink {
             }
             tSink.setNum_replicas(numReplicas);
             tSink.setNeed_gen_rollup(dstTable.shouldLoadToNewRollup());
-            tSink.setSchema(createSchema(tSink.getDb_id(), dstTable, tupleDescriptor, targetWriteIndexId, true));
+            tSink.setSchema(createSchema(tSink.getDb_id(), dstTable, tupleDescriptor, targetWriteIndexId, true,
+                    flexiblePartialUpdate));
+            if (flexiblePartialUpdate) {
+                tSink.setFlexible_partial_update(true);
+            }
 
             TransactionState txnState = getTransactionState(tSink, dstTable.isOlapExternalTable());
             doubleWritePartitions = doubleWriteRoutes(dbId, dstTable);
@@ -869,6 +898,14 @@ public class OlapTableSink extends DataSink {
     // passes true.
     public static TOlapTableSchemaParam createSchema(long dbId, OlapTable table, TupleDescriptor tupleDescriptor,
                                                      @Nullable Long targetWriteIndexId, boolean emitDistributedExprs) {
+        return createSchema(dbId, table, tupleDescriptor, targetWriteIndexId, emitDistributedExprs, false);
+    }
+
+    // flexiblePartialUpdate: the tuple carries the hidden per-row column-set slot right before "__op" (see
+    // setFlexiblePartialUpdate), and the index column lists name it at the same place.
+    public static TOlapTableSchemaParam createSchema(long dbId, OlapTable table, TupleDescriptor tupleDescriptor,
+                                                     @Nullable Long targetWriteIndexId, boolean emitDistributedExprs,
+                                                     boolean flexiblePartialUpdate) {
         TOlapTableSchemaParam schemaParam = new TOlapTableSchemaParam();
         schemaParam.setDb_id(dbId);
         schemaParam.setTable_id(table.getId());
@@ -911,6 +948,9 @@ public class OlapTableSink extends DataSink {
             }
 
             if (table.getKeysType() == KeysType.PRIMARY_KEYS) {
+                if (flexiblePartialUpdate) {
+                    columns.add(Load.LOAD_CSET_COLUMN);
+                }
                 columns.add(Load.LOAD_OP_COLUMN);
             }
 
@@ -1091,6 +1131,28 @@ public class OlapTableSink extends DataSink {
         return filterTargetWriteIndexes(candidates, physicalPartition, targetWriteIndexId);
     }
 
+    // Returns a copy of the table's partition expr with its slot ref bound to the partition column's slot in
+    // tupleDescriptor. The partition expr is table metadata, shared with the table copies that planners use, and
+    // plans of the same table can be built at the same time (a stream load and an INSERT, for example). Binding
+    // the shared expr in place can put another plan's slot id into this plan, and the BE then fails with
+    // "slot_id N not found" when it evaluates the partition expr.
+    private static Expr bindPartitionExprToTuple(Expr partitionExpr, TupleDescriptor tupleDescriptor) {
+        Expr expr = partitionExpr.clone();
+        List<SlotRef> slotRefs = Lists.newArrayList();
+        expr.collect(SlotRef.class, slotRefs);
+        Preconditions.checkState(slotRefs.size() == 1);
+        // default slot is table column slot, when there are some expr on column
+        // the slot desc will change, so we need to reset the slot desc
+        for (SlotDescriptor slotDesc : tupleDescriptor.getSlots()) {
+            Column column = slotDesc.getColumn();
+            if (column.getName().equalsIgnoreCase(slotRefs.get(0).getColumnName())) {
+                slotRefs.get(0).setDesc(slotDesc);
+                break;
+            }
+        }
+        return expr;
+    }
+
     public static TOlapTablePartitionParam createPartition(long dbId, OlapTable table,
                                                            TupleDescriptor tupleDescriptor,
                                                            boolean enableAutomaticPartition,
@@ -1155,42 +1217,16 @@ public class OlapTableSink extends DataSink {
                     Preconditions.checkArgument(partitionExprs.size() == 1,
                             "Number of partition expr is not 1 for automatic partition table, expr num="
                                     + partitionExprs.size());
-                    Expr expr = partitionExprs.get(0);
-                    List<SlotRef> slotRefs = Lists.newArrayList();
-                    expr.collect(SlotRef.class, slotRefs);
-                    Preconditions.checkState(slotRefs.size() == 1);
-                    // default slot is table column slot, when there are some expr on column
-                    // the slot desc will change, so we need to reset the slot desc
-                    for (SlotDescriptor slotDesc : tupleDescriptor.getSlots()) {
-                        Column column = slotDesc.getColumn();
-                        if (column.getName().equalsIgnoreCase(slotRefs.get(0).getColumnName())) {
-                            slotRefs.get(0).setDesc(slotDesc);
-                            break;
-                        }
-                    }
-                    partitionParam.setPartition_exprs(ExprToThrift.treesToThrift(
-                            exprPartitionInfo.getPartitionExprs(table.getIdToColumn())));
+                    Expr expr = bindPartitionExprToTuple(partitionExprs.get(0), tupleDescriptor);
+                    partitionParam.setPartition_exprs(ExprToThrift.treesToThrift(Lists.newArrayList(expr)));
                 } else if (rangePartitionInfo instanceof ExpressionRangePartitionInfoV2) {
                     ExpressionRangePartitionInfoV2 expressionRangePartitionInfoV2 = (ExpressionRangePartitionInfoV2) rangePartitionInfo;
                     List<Expr> partitionExprs = expressionRangePartitionInfoV2.getPartitionExprs(table.getIdToColumn());
                     Preconditions.checkArgument(partitionExprs.size() == 1,
                             "Number of partition expr is not 1 for expression partition table, expr num="
                                     + partitionExprs.size());
-                    Expr expr = partitionExprs.get(0);
-                    List<SlotRef> slotRefs = Lists.newArrayList();
-                    expr.collect(SlotRef.class, slotRefs);
-                    Preconditions.checkState(slotRefs.size() == 1);
-                    // default slot is table column slot, when there are some expr on column
-                    // the slot desc will change, so we need to reset the slot desc
-                    for (SlotDescriptor slotDesc : tupleDescriptor.getSlots()) {
-                        Column column = slotDesc.getColumn();
-                        if (column.getName().equalsIgnoreCase(slotRefs.get(0).getColumnName())) {
-                            slotRefs.get(0).setDesc(slotDesc);
-                            break;
-                        }
-                    }
-                    partitionParam.setPartition_exprs(ExprToThrift.treesToThrift(
-                            expressionRangePartitionInfoV2.getPartitionExprs(table.getIdToColumn())));
+                    Expr expr = bindPartitionExprToTuple(partitionExprs.get(0), tupleDescriptor);
+                    partitionParam.setPartition_exprs(ExprToThrift.treesToThrift(Lists.newArrayList(expr)));
                 }
                 break;
             }

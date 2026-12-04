@@ -226,6 +226,26 @@ public class TempPartitionTest extends StarRocksTestBase {
     }
 
     @Test
+    public void testAddedTempPartitionNamedLikeOverwriteCannotShareRange() throws Exception {
+        // Only the temporary partition the FE creates for a dynamic overwrite (txn<id>_<name>) may share a range with
+        // another one. One added by hand never does, whatever its name: a non-strict REPLACE PARTITION would promote
+        // both and leave two formal partitions over one range.
+        starRocksAssert.withDatabase("db_txn_name").useDatabase("db_txn_name").withTable(
+                "create table db_txn_name.tbl (k1 int, k2 int)\n" +
+                        "partition by range(k1)\n" +
+                        "(\n" +
+                        "partition p0 values [('10'), ('20'))\n" +
+                        ")\n" +
+                        "distributed by hash(k2) buckets 1\n" +
+                        "properties('replication_num' = '1');");
+        alterTableWithNewAnalyzer(
+                "alter table db_txn_name.tbl add temporary partition tmp_a values [('10'), ('20'));", false);
+        alterTableWithNewAnalyzer(
+                "alter table db_txn_name.tbl add temporary partition txn1002_tmp_b values [('10'), ('20'));", true);
+        checkShowPartitionsResultNum("db_txn_name.tbl", true, 1);
+    }
+
+    @Test
     public void testForSingleListPartitionTable() throws Exception {
         starRocksAssert = new StarRocksAssert();
         starRocksAssert.withDatabase("test").useDatabase("test")
@@ -754,7 +774,7 @@ public class TempPartitionTest extends StarRocksTestBase {
                         "DISTRIBUTED BY HASH(k1) BUCKETS 1\n" +
                         "PROPERTIES('replication_num' = '1');")
                 .withMaterializedView("CREATE MATERIALIZED VIEW db_mv_replace.mv_base\n" +
-                        "REFRESH ASYNC AS\n" +
+                        "REFRESH ON_CHANGE AS\n" +
                         "SELECT k1, v1 FROM db_mv_replace.base_tbl;");
 
         ctx.setDatabase("db_mv_replace");
@@ -794,7 +814,7 @@ public class TempPartitionTest extends StarRocksTestBase {
                         "DISTRIBUTED BY HASH(k1) BUCKETS 1\n" +
                         "PROPERTIES('replication_num' = '1');")
                 .withMaterializedView("CREATE MATERIALIZED VIEW db_mv_exclude.mv_excluded\n" +
-                        "REFRESH ASYNC\n" +
+                        "REFRESH ON_CHANGE\n" +
                         "PROPERTIES (\n" +
                         "\"excluded_trigger_tables\" = \"base_tbl\"\n" +
                         ")\n" +

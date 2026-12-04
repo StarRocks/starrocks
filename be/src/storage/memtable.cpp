@@ -31,6 +31,7 @@
 #include "runtime/descriptors.h"
 #include "runtime/load_fail_point.h"
 #include "storage/chunk_helper.h"
+#include "storage/flexible_row_merger.h"
 #include "storage/memtable_sink.h"
 #include "storage/non_retryable_load_errors.h"
 #include "storage/row_store_encoder.h"
@@ -76,6 +77,24 @@ Schema MemTable::convert_schema(const TabletSchemaCSPtr& tablet_schema,
 }
 
 Status MemTable::prepare(PrimaryKeyEncodingType pk_encoding_type) {
+    if (_slot_descs != nullptr) {
+        // insert() fills memtable column i from the load's slot i, so the load must bring one slot per column
+        // of the write schema, the row-store column aside (insert() encodes that one itself). The FE plans the
+        // slots and the write schema together. Should they still disagree -- one of them read before a schema
+        // change and the other after -- a column without a slot would stay empty while the others fill up, and
+        // sorting the memtable would read rows that column does not have. Fail the load instead.
+        size_t num_slot_fields = _vectorized_schema->num_fields();
+        if (_keys_type == KeysType::PRIMARY_KEYS && num_slot_fields > 0 &&
+            _vectorized_schema->field(num_slot_fields - 1)->name() == Schema::FULL_ROW_COLUMN) {
+            num_slot_fields--;
+        }
+        if (_slot_descs->size() != num_slot_fields) {
+            return Status::InternalError(fmt::format(
+                    "memtable of tablet {}: the load carries {} columns but its write schema has {}, so the load was "
+                    "planned against another version of the table schema. Retry the load",
+                    _tablet_id, _slot_descs->size(), num_slot_fields));
+        }
+    }
     if (_keys_type != KeysType::DUP_KEYS) {
         // The ChunkAggregator used by MemTable may be used to aggregate into a large Chunk,
         // which is not suitable for obtaining Chunk from ColumnPool,
@@ -257,7 +276,9 @@ StatusOr<bool> MemTable::insert(const Chunk& chunk, const uint32_t* indexes, uin
     // The merge will be done during finalize() in the flush thread instead.
     // This avoids redundant merge operations and allows the write thread to return
     // earlier, improving overall throughput by parallelizing write and finalize operations.
-    if (is_full() && !config::enable_parallel_memtable_finalize) {
+    // A flexible partial update merges the rows of a key only once, in finalize(): the aggregator of an
+    // early merge would let the last row of a key replace the rows before it.
+    if (is_full() && !config::enable_parallel_memtable_finalize && _flexible_row_merger == nullptr) {
         size_t orig_bytes = write_buffer_size();
         RETURN_IF_ERROR(_merge());
         size_t new_bytes = write_buffer_size();
@@ -298,7 +319,7 @@ Status MemTable::finalize() {
                 int64_t t1 = MonotonicMicros();
                 RETURN_IF_ERROR(_sort(true));
                 int64_t t2 = MonotonicMicros();
-                _aggregate(true);
+                RETURN_IF_ERROR(_aggregate(true));
                 int64_t t3 = MonotonicMicros();
                 VLOG(2) << strings::Substitute("memtable final sort:$0 agg:$1 total:$2", t2 - t1, t3 - t2, t3 - t1);
             } else {
@@ -430,22 +451,29 @@ Status MemTable::_merge() {
     int64_t t1 = MonotonicMicros();
     RETURN_IF_ERROR(_sort(false));
     int64_t t2 = MonotonicMicros();
-    _aggregate(false);
+    RETURN_IF_ERROR(_aggregate(false));
     int64_t t3 = MonotonicMicros();
     VLOG(2) << strings::Substitute("memtable sort:$0 agg:$1 total:$2", t2 - t1, t3 - t2, t3 - t1);
     ++_merge_count;
     return Status::OK();
 }
 
-void MemTable::_aggregate(bool is_final) {
+Status MemTable::_aggregate(bool is_final) {
     if (_result_chunk == nullptr || _result_chunk->num_rows() <= 0) {
-        return;
+        return Status::OK();
     }
     auto start_time = MonotonicNanos();
     DeferOp defer([&]() { ADD_COUNTER_RELAXED(_stats.agg_time_ns, MonotonicNanos() - start_time); });
     ADD_COUNTER_RELAXED(_stats.agg_count, 1);
     DCHECK(_result_chunk->num_rows() < INT_MAX);
     DCHECK(_aggregator->source_exhausted());
+
+    if (_flexible_row_merger != nullptr) {
+        // insert() skips the early merges, so this is the only aggregation and the keys the aggregator sees
+        // are unique.
+        DCHECK_EQ(0, _merge_count);
+        RETURN_IF_ERROR(_flexible_row_merger->merge(&_result_chunk));
+    }
 
     _aggregator->update_source(_result_chunk);
 
@@ -465,6 +493,7 @@ void MemTable::_aggregate(bool is_final) {
     } else {
         _result_chunk->reset();
     }
+    return Status::OK();
 }
 
 Status MemTable::_sort(bool is_final, bool by_sort_key) {

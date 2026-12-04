@@ -16,7 +16,6 @@
 #include <string>
 #include <vector>
 
-#include "column/global_dict/types.h"
 #include "column/variant_path_parser.h"
 #include "formats/parquet/column_reader.h"
 #include "types/type_descriptor.h"
@@ -32,21 +31,14 @@ struct VariantShreddedReadHints {
     // This is what column readers consume for segment-level path pruning.
     // Empty means no restriction: the reader auto-discovers paths from the shredded schema.
     std::vector<VariantPath> parsed_shredded_paths;
+    // True when the only use of the column is its outer null mask (`v IS [NOT] NULL`, sent by the FE as the
+    // access path /v/OFFSET) and no shredded path is requested. The reader then fills the null mask from the
+    // metadata column and reads nothing else.
+    bool null_only = false;
 
     // Appends a path in both string and parsed form, keeping the two vectors in sync.
     Status add_path(std::string path);
     void clear();
-};
-
-// Which dict-aware wrapper a global-dict-encoded slot ended up with. Reported back
-// by the dict-wrapping create() overload so the GroupReader can attribute the
-// applied slot to the right counter (Parquet has no force-encode fallback like
-// OLAP; the two truthful paths are LowCardColumnReader for all-page-dict columns
-// and LowRowsColumnReader when row count fits the FE dictionary).
-enum class GlobalDictReaderKind {
-    kNone,          // no wrapper selected (factory returned GlobalDictNotMatch)
-    kDictCode,      // LowCardColumnReader: reader consumes Parquet dict codes directly
-    kLowRowsEncode, // LowRowsColumnReader: reader reads strings then encodes per row
 };
 
 // How the children of a struct column type map onto a parquet struct (or variant) group. Indexed by the child
@@ -70,14 +62,6 @@ public:
                                             const TypeDescriptor& col_type,
                                             const TIcebergSchemaField* lake_schema_field);
 
-    // Wrap an already-built scalar reader with a dict-aware reader for the given
-    // FE global dictionary.  If out_kind is non-null, it is set to identify which
-    // wrapper was picked so the caller can publish profile counters for the
-    // dict-code vs. low-rows-encode path.  Out_kind is left at kNone on failure
-    // (the function returns a GlobalDictNotMatch status in that case).
-    static StatusOr<ColumnReaderPtr> create(ColumnReaderPtr raw_reader, const GlobalDictMap* dict, const SlotId slot_id,
-                                            int64_t num_rows, GlobalDictReaderKind* out_kind = nullptr);
-
     static StatusOr<ColumnReaderPtr> create_variant_column_reader(const ColumnReaderOptions& opts,
                                                                   const ParquetField* variant_field,
                                                                   const VariantShreddedReadHints& hints = {});
@@ -94,10 +78,18 @@ public:
                                                           const TIcebergSchemaField* lake_schema_field,
                                                           bool parquet_has_field_id);
 
-    // For an Iceberg struct none of whose used subfields is in the file: a stored scalar column read only for the
-    // struct's levels (a direct subfield, else a leaf under a struct subfield), or nullptr if there is none. The
-    // reader factory and LakeMetaHelper use the same choice.
+    // For an Iceberg struct none of whose used subfields is in the file: a stored field read only for the struct's
+    // levels (a direct scalar subfield, else a leaf under a struct subfield, else a subfield holding a list or map,
+    // read down to one leaf), or nullptr if there is none. The reader factory and LakeMetaHelper use the same choice.
     static const ParquetField* find_struct_level_source(const ParquetField& field);
+
+    // For an array<struct> column whose consumers need only its offsets (access path /<col>/OFFSET, e.g.
+    // cardinality(col)): a list reader whose element struct reads a single stored leaf for the levels and fills
+    // every subfield with NULL, instead of one reader per leaf. Returns nullptr when the column is not an
+    // array<struct> or its element has no such leaf; the caller then builds the full reader.
+    static StatusOr<ColumnReaderPtr> create_array_offsets_only(const ColumnReaderOptions& opts,
+                                                               const ParquetField* field,
+                                                               const TypeDescriptor& col_type);
 };
 
 } // namespace starrocks::parquet

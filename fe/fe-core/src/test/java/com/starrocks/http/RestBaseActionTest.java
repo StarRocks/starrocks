@@ -514,6 +514,7 @@ public class RestBaseActionTest {
         // into the `enable_http_auth` scope at AuthN-only level: Basic identity required
         // when the flag is on, anonymous (backward compatible) when off. None of them
         // declare a privilege requirement, so identity alone is sufficient.
+        Config.allow_anonymous_health_probe = false;
         Config.enable_http_auth = false;
         Assertions.assertFalse(new HealthAction(null).needAuth());
         Assertions.assertFalse(new IdleAction(null).needAuth());
@@ -525,6 +526,22 @@ public class RestBaseActionTest {
         Assertions.assertTrue(new IdleAction(null).needAuth());
         Assertions.assertTrue(new FeatureAction(null).needAuth());
         Assertions.assertTrue(new MetricsAction(null).needAuth());
+    }
+
+    @Test
+    public void testAllowAnonymousHealthProbeExemptsOnlyHealth() {
+        // An orchestrator such as the kubelet probes /api/health without credentials;
+        // `allow_anonymous_health_probe` lets it through while the other probes keep
+        // requiring a login.
+        Config.allow_anonymous_health_probe = true;
+        Config.enable_http_auth = true;
+        Assertions.assertFalse(new HealthAction(null).needAuth());
+        Assertions.assertTrue(new IdleAction(null).needAuth());
+        Assertions.assertTrue(new FeatureAction(null).needAuth());
+        Assertions.assertTrue(new MetricsAction(null).needAuth());
+
+        Config.enable_http_auth = false;
+        Assertions.assertFalse(new HealthAction(null).needAuth());
     }
 
     @Test
@@ -550,17 +567,20 @@ public class RestBaseActionTest {
     // -------- enable_http_auth-gated helpers --------
 
     private boolean savedEnableHttpAuth;
+    private boolean savedAllowAnonymousHealthProbe;
     private ConnectContext savedCtx;
 
     @BeforeEach
     public void saveHttpAuthFlag() {
         savedEnableHttpAuth = Config.enable_http_auth;
+        savedAllowAnonymousHealthProbe = Config.allow_anonymous_health_probe;
         savedCtx = ConnectContext.get();
     }
 
     @AfterEach
     public void restoreHttpAuthFlag() {
         Config.enable_http_auth = savedEnableHttpAuth;
+        Config.allow_anonymous_health_probe = savedAllowAnonymousHealthProbe;
         if (savedCtx == null) {
             ConnectContext.remove();
         } else {

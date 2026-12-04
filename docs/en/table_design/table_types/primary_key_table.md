@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 sidebar_position: 20
 description: "How to create and use Primary Key tables in StarRocks for real-time upsert and delete with strong consistency, supporting efficient ad-hoc queries on the..."
+products: [oss, enterprise, cloud, anywhere]
 ---
 # Primary Key table
 
@@ -161,6 +162,8 @@ Since v3.1.4, Primary Key tables created in StarRocks shared-data clusters suppo
 :::note
 
 In shared-data clusters, Primary Key tables now support only the cloud-native persistent index (`persistent_index_type = CLOUD_NATIVE`). Setting `persistent_index_type` to `LOCAL` is no longer supported when you create or alter a table. Existing tables that were created with a `LOCAL` (or in-memory) persistent index are automatically upgraded to the cloud-native persistent index.
+
+After upgrading a shared-data cluster that used `LOCAL`, you can reclaim disk space by manually removing any legacy `persistent/<tablet_id>` directories from the storage roots of the affected compute nodes.
 
 :::
 

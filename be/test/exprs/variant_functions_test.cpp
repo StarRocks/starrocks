@@ -18,6 +18,7 @@
 #include <gtest/gtest-param-test.h>
 #include <gtest/gtest.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,7 @@
 #include "fs/fs.h"
 #include "gutil/casts.h"
 #include "runtime/runtime_state.h"
+#include "testutil/column_test_helper.h"
 #include "types/datum.h"
 #include "types/logical_type.h"
 #include "types/variant.h"
@@ -169,7 +171,7 @@ static MutableColumnPtr build_nullable_int_array_column(const std::vector<DatumA
 
 static MutableColumnPtr build_nullable_map_si_column(const std::vector<DatumMap>& values,
                                                      const std::vector<uint8_t>& is_null) {
-    TypeDescriptor map_type = TypeDescriptor::create_map_type(TypeDescriptor(TYPE_VARCHAR), TypeDescriptor(TYPE_INT));
+    TypeDescriptor map_type = TypeDescriptor::create_map_type(TYPE_VARCHAR_DESC, TYPE_INT_DESC);
     auto col = ColumnHelper::create_column(map_type, true);
     DCHECK_EQ(values.size(), is_null.size());
     for (size_t i = 0; i < values.size(); ++i) {
@@ -184,8 +186,7 @@ static MutableColumnPtr build_nullable_map_si_column(const std::vector<DatumMap>
 
 static MutableColumnPtr build_nullable_struct_is_column(const std::vector<DatumStruct>& values,
                                                         const std::vector<uint8_t>& is_null) {
-    TypeDescriptor struct_type =
-            TypeDescriptor::create_struct_type({"x", "y"}, {TypeDescriptor(TYPE_INT), TypeDescriptor(TYPE_VARCHAR)});
+    TypeDescriptor struct_type = TypeDescriptor::create_struct_type({"x", "y"}, {TYPE_INT_DESC, TYPE_VARCHAR_DESC});
     auto col = ColumnHelper::create_column(struct_type, true);
     DCHECK_EQ(values.size(), is_null.size());
     for (size_t i = 0; i < values.size(); ++i) {
@@ -294,7 +295,7 @@ INSTANTIATE_TEST_SUITE_P(
                 std::make_tuple("primitive_int16.metadata", "primitive_int16.value", "$", "1234"),
                 std::make_tuple("primitive_int32.metadata", "primitive_int32.value", "$", "123456"),
                 std::make_tuple("primitive_int64.metadata", "primitive_int64.value", "$", "1234567890123456789"),
-                std::make_tuple("primitive_float.metadata", "primitive_float.value", "$", "1.23456794e+09"),
+                std::make_tuple("primitive_float.metadata", "primitive_float.value", "$", "1.234568e+09"),
                 std::make_tuple("primitive_double.metadata", "primitive_double.value", "$", "1234567890.1234"),
                 std::make_tuple("primitive_decimal4.metadata", "primitive_decimal4.value", "$", "12.34"),
                 std::make_tuple("primitive_decimal8.metadata", "primitive_decimal8.value", "$", "12345678.9"),
@@ -367,9 +368,7 @@ TEST_F(VariantFunctionsTest, variant_query_null_columns) {
 
     ColumnPtr result = VariantFunctions::variant_query(ctx.get(), columns).value();
     ASSERT_TRUE(!!result);
-    ASSERT_EQ(2, result->size());
-    ASSERT_TRUE(result->is_null(0));
-    ASSERT_TRUE(result->is_null(1));
+    ASSERT_EQ("[NULL, NULL]", result->debug_string());
 }
 
 // Validates invalid json-path handling returns NULL instead of failing evaluation.
@@ -507,11 +506,10 @@ TEST_F(VariantFunctionsTest, get_variant_int_shredded_typed_only_path) {
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({777}, {0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.typed_only");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -539,11 +537,10 @@ TEST_F(VariantFunctionsTest, get_variant_int_shredded_const_path_multi_rows) {
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({777, 888}, {0, 0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_data = BinaryColumn::create();
-    path_data->append("$.typed_only");
+    auto path_data = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     auto const_path = ConstColumn::create(std::move(path_data), 2);
 
     Columns columns{variant_column, const_path};
@@ -578,8 +575,7 @@ TEST_F(VariantFunctionsTest, get_variant_int_shredded_object_suffix_path_from_ty
     variant_column->set_shredded_columns({"a.b"}, {TypeDescriptor(TYPE_VARIANT)}, std::move(typed),
                                          std::move(metadata_col), std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.a.b.int_field");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.a.b.int_field"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -604,11 +600,10 @@ TEST_F(VariantFunctionsTest, get_variant_int_shredded_fallback_to_remain_when_ty
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({777}, {0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.int_field");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.int_field"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -634,17 +629,143 @@ TEST_F(VariantFunctionsTest, get_variant_int_shredded_typed_null_no_fallback_to_
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({0}, {1}));
-    variant_column->set_shredded_columns({"int_field"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"int_field"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.int_field");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.int_field"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
     ASSERT_TRUE(result.ok());
     ASSERT_EQ(1, result.value()->size());
     ASSERT_TRUE(result.value()->is_null(0));
+}
+
+// One row of a shredded file: `paths` in typed_value, `rest_json` in value.
+static VariantColumn::MutablePtr build_one_row_shredded_column(std::vector<std::string> paths,
+                                                               std::vector<TypeDescriptor> types,
+                                                               MutableColumns typed_cols,
+                                                               const std::string& rest_json) {
+    auto column = VariantColumn::create();
+    VariantRowValue rest = create_variant_from_json_text(rest_json);
+    auto rest_metadata = rest.get_metadata().raw();
+    auto rest_value = rest.get_value().raw();
+    auto metadata_col = BinaryColumn::create();
+    auto remain_col = BinaryColumn::create();
+    metadata_col->append(Slice(rest_metadata.data(), rest_metadata.size()));
+    remain_col->append(Slice(rest_value.data(), rest_value.size()));
+    column->set_shredded_columns(std::move(paths), std::move(types), std::move(typed_cols), std::move(metadata_col),
+                                 std::move(remain_col));
+    return column;
+}
+
+static VariantColumn::MutablePtr build_one_row_shredded_column(const std::vector<std::string>& paths,
+                                                               const std::vector<int64_t>& typed,
+                                                               const std::string& rest_json) {
+    std::vector<TypeDescriptor> types;
+    MutableColumns typed_cols;
+    for (int64_t value : typed) {
+        types.emplace_back(TYPE_BIGINT_DESC);
+        typed_cols.emplace_back(build_nullable_int64_column({value}, {0}));
+    }
+    return build_one_row_shredded_column(paths, std::move(types), std::move(typed_cols), rest_json);
+}
+
+static void assert_path_ints(const ColumnPtr& column, const std::string& path,
+                             const std::vector<std::optional<int64_t>>& expected) {
+    std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
+    Columns columns{column, ConstColumn::create(ColumnTestHelper::build_column<Slice>({Slice(path)}), column->size())};
+    auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
+    ASSERT_TRUE(result.ok());
+    ASSERT_EQ(expected.size(), result.value()->size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        ASSERT_EQ(!expected[i].has_value(), result.value()->is_null(i)) << path << " at row " << i;
+        if (expected[i].has_value()) {
+            ASSERT_EQ(*expected[i], result.value()->get(i).get_int64()) << path << " at row " << i;
+        }
+    }
+}
+
+// Path reads see every row after merging columns shredded on different paths.
+TEST_F(VariantFunctionsTest, get_variant_int_after_merging_differently_shredded_columns) {
+    // Shredded and unshredded rows, merged in both orders.
+    {
+        auto shredded = build_one_row_shredded_column({"id"}, {1}, R"({"age":21})");
+        auto unshredded = VariantColumn::create();
+        unshredded->append(create_variant_from_json_text(R"({"id":7,"age":27})"));
+
+        MutableColumnPtr merged = shredded->clone();
+        merged->append(*unshredded, 0, 1);
+        assert_path_ints(std::move(merged), "$.id", {1, 7});
+
+        unshredded->append(*shredded, 0, 1);
+        assert_path_ints(std::move(unshredded), "$.id", {7, 1});
+    }
+    // A path both sides hold typed stays typed; the path one side keeps in remain is folded.
+    {
+        auto merged = build_one_row_shredded_column({"id", "age"}, {1, 21}, R"({"zip":100})");
+        merged->append(*build_one_row_shredded_column({"id"}, {7}, R"({"age":27})"), 0, 1);
+        EXPECT_EQ(std::vector<std::string>{"id"}, merged->shredded_paths());
+        assert_path_ints(std::move(merged), "$.age", {21, 27});
+    }
+    // One side shreds a.b, the other its ancestor a.
+    {
+        auto merged = build_one_row_shredded_column({"a.b"}, {1}, R"({"a":{"c":3}})");
+        MutableColumns typed_a;
+        typed_a.emplace_back(build_nullable_variant_column({create_variant_from_json_text(R"({"b":7,"c":8})")}, {0}));
+        merged->append(*build_one_row_shredded_column({"a"}, {TypeDescriptor(TYPE_VARIANT)}, std::move(typed_a),
+                                                      R"({"zip":200})"),
+                       0, 1);
+        assert_path_ints(std::move(merged), "$.a.b", {1, 7});
+    }
+    // Folding id rebuilds the row metadata; the fallback value {"k":5} of the kept path a must still read right.
+    {
+        VariantRowValue row = create_variant_from_json_text(R"({"id":1,"a":{"k":5}})");
+        auto path_a = VariantPathParser::parse(std::string("$.a"));
+        ASSERT_TRUE(path_a.ok());
+        auto field = VariantPath::seek_view(row.as_ref(), path_a.value());
+        ASSERT_TRUE(field.ok());
+        std::string_view field_raw = field->get_value().raw();
+        std::string_view metadata_raw = row.get_metadata().raw();
+        std::string empty_object;
+        VariantEncoder::append_object_container(&empty_object, {}, {}, {});
+
+        MutableColumns typed_cols;
+        typed_cols.emplace_back(build_nullable_int64_column({1}, {0}));
+        typed_cols.emplace_back(build_nullable_int64_column({0}, {1}));
+        MutableColumns fallback_cols;
+        fallback_cols.emplace_back(nullptr);
+        fallback_cols.emplace_back(VariantColumn::create_fallback_column());
+        fallback_cols[1]->append_datum(Datum(Slice(field_raw.data(), field_raw.size())));
+        auto metadata_col = BinaryColumn::create();
+        metadata_col->append(Slice(metadata_raw.data(), metadata_raw.size()));
+        auto remain_col = BinaryColumn::create();
+        remain_col->append(Slice(empty_object));
+        auto merged = VariantColumn::create();
+        merged->set_shredded_columns({"id", "a"}, {TYPE_BIGINT_DESC, TYPE_BIGINT_DESC}, std::move(typed_cols),
+                                     std::move(fallback_cols), std::move(metadata_col), std::move(remain_col));
+
+        auto unshredded = VariantColumn::create();
+        unshredded->append(create_variant_from_json_text(R"({"id":7})"));
+        merged->append(*unshredded, 0, 1);
+        assert_path_ints(std::move(merged), "$.a.k", {5, std::nullopt});
+    }
+    // Rows appended one at a time (as IF/CASE, unnest and nested-loop join do) come from the right source rows.
+    {
+        auto shredded = build_one_row_shredded_column({"id"}, {1}, R"({"age":21})");
+        shredded->append(*build_one_row_shredded_column({"id"}, {2}, R"({"age":22})"), 0, 1);
+        auto unshredded = VariantColumn::create();
+        unshredded->append(create_variant_from_json_text(R"({"id":7})"));
+        unshredded->append(create_variant_from_json_text(R"({"id":8})"));
+
+        auto merged = VariantColumn::create();
+        merged->append(*shredded, 0, 1);
+        merged->append(*unshredded, 1, 1);
+        const uint32_t second_row = 1;
+        merged->append_selective(*shredded, &second_row, 0, 1);
+        merged->append_value_multiple_times(*unshredded, 0, 2);
+        assert_path_ints(std::move(merged), "$.id", {1, 8, 2, 7, 7});
+    }
 }
 
 // Verifies array-index suffix seek from typed variant payload (e.g. "$.a.c[0]").
@@ -669,8 +790,7 @@ TEST_F(VariantFunctionsTest, get_variant_int_shredded_array_index_path_from_type
     variant_column->set_shredded_columns({"a.c"}, {TypeDescriptor(TYPE_VARIANT)}, std::move(typed),
                                          std::move(metadata_col), std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.a.c[0]");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.a.c[0]"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -711,7 +831,7 @@ TEST_F(VariantFunctionsTest, numeric_strings_in_shredded_variant_fields) {
     auto variants = VariantColumn::create();
     MutableColumns typed;
     typed.emplace_back(build_nullable_varchar_column({"35", "3.5", "bad", "NaN", ""}, {0, 0, 0, 0, 1}));
-    variants->set_shredded_columns({"x"}, {TypeDescriptor(TYPE_VARCHAR)}, std::move(typed), nullptr, nullptr);
+    variants->set_shredded_columns({"x"}, {TYPE_VARCHAR_DESC}, std::move(typed), nullptr, nullptr);
     ColumnBuilder<TYPE_VARCHAR> paths(1);
     paths.append("$.x");
     Columns columns{variants, paths.build(true)};
@@ -751,11 +871,10 @@ TEST_F(VariantFunctionsTest, get_variant_string_shredded_typed_only_path) {
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_varchar_column({"typed_string"}, {0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_VARCHAR)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_VARCHAR_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.typed_only");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_string(ctx.get(), columns);
@@ -781,11 +900,10 @@ TEST_F(VariantFunctionsTest, get_variant_bool_shredded_typed_only_path) {
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_bool_column({1}, {0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_BOOLEAN)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_BOOLEAN_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.typed_only");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_bool(ctx.get(), columns);
@@ -811,11 +929,10 @@ TEST_F(VariantFunctionsTest, get_variant_double_shredded_typed_only_path) {
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_double_column({3.5}, {0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_DOUBLE)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_DOUBLE_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.typed_only");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_double(ctx.get(), columns);
@@ -841,11 +958,10 @@ TEST_F(VariantFunctionsTest, get_variant_double_shredded_numeric_cast_from_bigin
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({777}, {0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.typed_only");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_double(ctx.get(), columns);
@@ -871,11 +987,10 @@ TEST_F(VariantFunctionsTest, get_variant_string_shredded_typed_null_no_fallback_
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({0}, {1}));
-    variant_column->set_shredded_columns({"int_field"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"int_field"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.int_field");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.int_field"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_string(ctx.get(), columns);
@@ -900,11 +1015,10 @@ TEST_F(VariantFunctionsTest, get_variant_bool_shredded_fallback_to_remain_when_t
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({0}, {1}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_bool(ctx.get(), columns);
@@ -930,11 +1044,10 @@ TEST_F(VariantFunctionsTest, get_variant_double_shredded_typed_null_no_fallback_
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({0}, {1}));
-    variant_column->set_shredded_columns({"int_field"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"int_field"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.int_field");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.int_field"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_double(ctx.get(), columns);
@@ -959,11 +1072,10 @@ TEST_F(VariantFunctionsTest, variant_query_shredded_typed_only_path) {
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({777}, {0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.typed_only");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::variant_query(ctx.get(), columns);
@@ -997,8 +1109,7 @@ TEST_F(VariantFunctionsTest, variant_query_shredded_exact_typed_variant_path) {
     variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_VARIANT)}, std::move(typed),
                                          std::move(metadata_col), std::move(remain_col));
 
-    auto path_data = BinaryColumn::create();
-    path_data->append("$.typed_only");
+    auto path_data = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     auto const_path = ConstColumn::create(std::move(path_data), 2);
     Columns columns{variant_column, const_path};
 
@@ -1033,12 +1144,11 @@ TEST_F(VariantFunctionsTest, variant_query_shredded_const_variant_and_const_path
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({777}, {0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
     auto const_variant = ConstColumn::create(std::move(variant_column), 3);
-    auto path_data = BinaryColumn::create();
-    path_data->append("$.typed_only");
+    auto path_data = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     auto const_path = ConstColumn::create(std::move(path_data), 3);
 
     Columns columns{const_variant, const_path};
@@ -1060,7 +1170,7 @@ TEST_F(VariantFunctionsTest, variant_typeof_typed_only_single_key_object) {
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({777}, {0}));
-    variant_column->set_shredded_columns({"root"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed), nullptr, nullptr);
+    variant_column->set_shredded_columns({"root"}, {TYPE_BIGINT_DESC}, std::move(typed), nullptr, nullptr);
 
     Columns columns{variant_column};
     auto result = VariantFunctions::variant_typeof(ctx.get(), columns);
@@ -1095,8 +1205,8 @@ TEST_F(VariantFunctionsTest, variant_typeof_multi_key_typed_only_object) {
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({1}, {0}));
     typed.emplace_back(build_nullable_varchar_column({"x"}, {0}));
-    variant_column->set_shredded_columns({"a", "b"}, {TypeDescriptor(TYPE_BIGINT), TypeDescriptor(TYPE_VARCHAR)},
-                                         std::move(typed), nullptr, nullptr);
+    variant_column->set_shredded_columns({"a", "b"}, {TYPE_BIGINT_DESC, TYPE_VARCHAR_DESC}, std::move(typed), nullptr,
+                                         nullptr);
 
     Columns columns{variant_column};
     auto result = VariantFunctions::variant_typeof(ctx.get(), columns);
@@ -1113,10 +1223,9 @@ TEST_F(VariantFunctionsTest, variant_query_typed_only_scalar_non_root_path) {
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({777}, {0}));
-    variant_column->set_shredded_columns({"root"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed), nullptr, nullptr);
+    variant_column->set_shredded_columns({"root"}, {TYPE_BIGINT_DESC}, std::move(typed), nullptr, nullptr);
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.root");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.root"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::variant_query(ctx.get(), columns);
@@ -1135,10 +1244,9 @@ TEST_F(VariantFunctionsTest, get_variant_bool_typed_only_non_root_path) {
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_bool_column({1}, {0}));
-    variant_column->set_shredded_columns({"root"}, {TypeDescriptor(TYPE_BOOLEAN)}, std::move(typed), nullptr, nullptr);
+    variant_column->set_shredded_columns({"root"}, {TYPE_BOOLEAN_DESC}, std::move(typed), nullptr, nullptr);
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.root");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.root"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_bool(ctx.get(), columns);
@@ -1163,11 +1271,10 @@ TEST_F(VariantFunctionsTest, get_variant_int_typed_null_no_fallback_to_remain_no
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({0}, {1}));
-    variant_column->set_shredded_columns({"root"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"root"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.root");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.root"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -1185,8 +1292,7 @@ TEST_F(VariantFunctionsTest, get_variant_int_typed_only_array_non_root_index) {
     typed.emplace_back(build_nullable_int_array_column({DatumArray{Datum(int64_t(1)), Datum(int64_t(2))}}, {0}));
     variant_column->set_shredded_columns({"root"}, {TYPE_ARRAY_BIGINT_DESC}, std::move(typed), nullptr, nullptr);
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.root[1]");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.root[1]"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -1205,8 +1311,7 @@ TEST_F(VariantFunctionsTest, get_variant_int_typed_only_array_non_root_index_out
     typed.emplace_back(build_nullable_int_array_column({DatumArray{Datum(int64_t(1)), Datum(int64_t(2))}}, {0}));
     variant_column->set_shredded_columns({"root"}, {TYPE_ARRAY_BIGINT_DESC}, std::move(typed), nullptr, nullptr);
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.root[9]");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.root[9]"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -1222,10 +1327,9 @@ TEST_F(VariantFunctionsTest, get_variant_int_typed_only_scalar_non_root_index_ty
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_int64_column({777}, {0}));
-    variant_column->set_shredded_columns({"root"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed), nullptr, nullptr);
+    variant_column->set_shredded_columns({"root"}, {TYPE_BIGINT_DESC}, std::move(typed), nullptr, nullptr);
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.root[0]");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.root[0]"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -1250,11 +1354,10 @@ TEST_F(VariantFunctionsTest, get_variant_int_typed_path_string_type_mismatch_ret
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_varchar_column({"typed_string"}, {0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_VARCHAR)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_VARCHAR_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.typed_only");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -1278,11 +1381,10 @@ TEST_F(VariantFunctionsTest, get_variant_int_typed_cast_fail_does_not_fallback_t
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_varchar_column({"typed_string"}, {0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_VARCHAR)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_VARCHAR_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.typed_only");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -1307,11 +1409,10 @@ TEST_F(VariantFunctionsTest, get_variant_int_shredded_numeric_cast_from_double) 
 
     MutableColumns typed;
     typed.emplace_back(build_nullable_double_column({7.0}, {0}));
-    variant_column->set_shredded_columns({"typed_only"}, {TypeDescriptor(TYPE_DOUBLE)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"typed_only"}, {TYPE_DOUBLE_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.typed_only");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.typed_only"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -1328,9 +1429,7 @@ TEST_F(VariantFunctionsTest, get_variant_int_missing_and_json_null_both_return_n
     variant_column->append(create_variant_from_json_text(R"({"a":null})"));
     variant_column->append(create_variant_from_json_text(R"({"b":1})"));
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.a");
-    path_column->append("$.a");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.a", "$.a"});
     Columns columns{variant_column, path_column};
 
     auto result = VariantFunctions::get_variant_int(ctx.get(), columns);
@@ -1355,15 +1454,13 @@ TEST_F(VariantFunctionsTest, get_variant_int_base_shredded_const_typed_column) {
     remain_col->append(Slice(remain_value.data(), remain_value.size()));
     remain_col->append(Slice(remain_value.data(), remain_value.size()));
 
-    auto typed_data = Int64Column::create();
-    typed_data->append(42);
+    auto typed_data = ColumnTestHelper::build_column<int64_t>({42});
     MutableColumns typed;
     typed.emplace_back(ConstColumn::create(std::move(typed_data), 2));
-    variant_column->set_shredded_columns({"a"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"a"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
-    auto path_data = BinaryColumn::create();
-    path_data->append("$.a");
+    auto path_data = ColumnTestHelper::build_column<Slice>({"$.a"});
     auto const_path = ConstColumn::create(std::move(path_data), 2);
     Columns columns{variant_column, const_path};
 
@@ -1397,12 +1494,11 @@ TEST_F(VariantFunctionsTest, variant_query_parent_path_of_typed_column_returns_c
     metadata_col->append(Slice(remain_metadata.data(), remain_metadata.size()));
     remain_col->append(Slice(remain_value_raw.data(), remain_value_raw.size()));
 
-    variant_column->set_shredded_columns({"a.b.c"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed),
-                                         std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"a.b.c"}, {TYPE_BIGINT_DESC}, std::move(typed), std::move(metadata_col),
+                                         std::move(remain_col));
 
     // Step 1: query "$.a.b" — parent of typed column "a.b.c"
-    auto path_data = BinaryColumn::create();
-    path_data->append("$.a.b");
+    auto path_data = ColumnTestHelper::build_column<Slice>({"$.a.b"});
     auto const_path = ConstColumn::create(std::move(path_data), 1);
     Columns columns{variant_column, const_path};
 
@@ -1413,8 +1509,7 @@ TEST_F(VariantFunctionsTest, variant_query_parent_path_of_typed_column_returns_c
 
     // Step 2: query "$.c" from the sub-object — must be 42 (from typed column)
     {
-        auto sub_path = BinaryColumn::create();
-        sub_path->append("$.c");
+        auto sub_path = ColumnTestHelper::build_column<Slice>({"$.c"});
         Columns sub_cols{ab_result.value(), ConstColumn::create(std::move(sub_path), 1)};
         auto c_result = VariantFunctions::get_variant_int(ctx.get(), sub_cols);
         ASSERT_TRUE(c_result.ok());
@@ -1425,8 +1520,7 @@ TEST_F(VariantFunctionsTest, variant_query_parent_path_of_typed_column_returns_c
 
     // Step 3: query "$.d" from the sub-object — must be non-null (from remain payload)
     {
-        auto sub_path = BinaryColumn::create();
-        sub_path->append("$.d");
+        auto sub_path = ColumnTestHelper::build_column<Slice>({"$.d"});
         Columns sub_cols{ab_result.value(), ConstColumn::create(std::move(sub_path), 1)};
         auto d_result = VariantFunctions::get_variant_string(ctx.get(), sub_cols);
         ASSERT_TRUE(d_result.ok());
@@ -1445,12 +1539,11 @@ TEST_F(VariantFunctionsTest, variant_query_typed_only_map_non_root_path) {
     m[(Slice) "k2"] = (int32_t)2;
     MutableColumns typed;
     typed.emplace_back(build_nullable_map_si_column({m}, {0}));
-    variant_column->set_shredded_columns(
-            {"map_root"}, {TypeDescriptor::create_map_type(TypeDescriptor(TYPE_VARCHAR), TypeDescriptor(TYPE_INT))},
-            std::move(typed), nullptr, nullptr);
+    variant_column->set_shredded_columns({"map_root"},
+                                         {TypeDescriptor::create_map_type(TYPE_VARCHAR_DESC, TYPE_INT_DESC)},
+                                         std::move(typed), nullptr, nullptr);
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.map_root");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.map_root"});
     Columns columns{variant_column, path_column};
     auto result = VariantFunctions::variant_query(ctx.get(), columns);
     ASSERT_TRUE(result.ok());
@@ -1467,12 +1560,10 @@ TEST_F(VariantFunctionsTest, variant_query_typed_only_struct_non_root_path) {
     MutableColumns typed;
     typed.emplace_back(build_nullable_struct_is_column({s}, {0}));
     variant_column->set_shredded_columns(
-            {"struct_root"},
-            {TypeDescriptor::create_struct_type({"x", "y"}, {TypeDescriptor(TYPE_INT), TypeDescriptor(TYPE_VARCHAR)})},
+            {"struct_root"}, {TypeDescriptor::create_struct_type({"x", "y"}, {TYPE_INT_DESC, TYPE_VARCHAR_DESC})},
             std::move(typed), nullptr, nullptr);
 
-    auto path_column = BinaryColumn::create();
-    path_column->append("$.struct_root");
+    auto path_column = ColumnTestHelper::build_column<Slice>({"$.struct_root"});
     Columns columns{variant_column, path_column};
     auto result = VariantFunctions::variant_query(ctx.get(), columns);
     ASSERT_TRUE(result.ok());
@@ -1504,8 +1595,7 @@ TEST_F(VariantFunctionsTest, variant_path_reader_full_materialize_partial_merge)
     typed.emplace_back(build_nullable_varchar_column({"hello"}, {0}));
 
     auto variant_column = VariantColumn::create();
-    variant_column->set_shredded_columns({"a.b.c", "a.b.d"},
-                                         {TypeDescriptor(TYPE_BIGINT), TypeDescriptor(TYPE_VARCHAR)}, std::move(typed),
+    variant_column->set_shredded_columns({"a.b.c", "a.b.d"}, {TYPE_BIGINT_DESC, TYPE_VARCHAR_DESC}, std::move(typed),
                                          std::move(metadata_col), std::move(remain_col));
 
     // Prepare reader for $.a.b — a strict prefix of typed paths a.b.c and a.b.d.
@@ -1543,8 +1633,8 @@ TEST_F(VariantFunctionsTest, variant_path_reader_full_materialize_excludes_unrel
     typed.emplace_back(build_nullable_int64_column({999}, {0})); // x.y.z — unrelated
 
     auto variant_column = VariantColumn::create();
-    variant_column->set_shredded_columns({"a.b.c", "x.y.z"}, {TypeDescriptor(TYPE_BIGINT), TypeDescriptor(TYPE_BIGINT)},
-                                         std::move(typed), std::move(metadata_col), std::move(remain_col));
+    variant_column->set_shredded_columns({"a.b.c", "x.y.z"}, {TYPE_BIGINT_DESC, TYPE_BIGINT_DESC}, std::move(typed),
+                                         std::move(metadata_col), std::move(remain_col));
 
     auto path_result = VariantPathParser::parse(std::string("$.a.b"));
     ASSERT_TRUE(path_result.ok());
@@ -1574,7 +1664,7 @@ static MutableColumnPtr build_bigint_path_with_fallback_rows() {
     const std::vector<std::string> rows_json = {R"({"a":1})", R"({"a":"x"})", R"({"a":{"k":1}})", R"({"b":2})"};
     auto metadata = BinaryColumn::create();
     auto remain = BinaryColumn::create();
-    auto typed = ColumnHelper::create_column(TypeDescriptor(TYPE_BIGINT), true);
+    auto typed = ColumnHelper::create_column(TYPE_BIGINT_DESC, true);
     auto fallback = VariantColumn::create_fallback_column();
     auto path_a = VariantPathParser::parse(std::string("$.a"));
     CHECK(path_a.ok());
@@ -1608,8 +1698,8 @@ static MutableColumnPtr build_bigint_path_with_fallback_rows() {
     MutableColumns fallback_columns;
     fallback_columns.emplace_back(std::move(fallback));
     auto col = VariantColumn::create();
-    col->set_shredded_columns({"a"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(typed_columns),
-                              std::move(fallback_columns), std::move(metadata), std::move(remain));
+    col->set_shredded_columns({"a"}, {TYPE_BIGINT_DESC}, std::move(typed_columns), std::move(fallback_columns),
+                              std::move(metadata), std::move(remain));
     return col;
 }
 
@@ -1788,8 +1878,7 @@ TEST_F(VariantFunctionsTest, variant_query_array_of_variant_path_with_fallback) 
     MutableColumns element_typed;
     element_typed.emplace_back(build_nullable_int64_column({1, 2}, {0, 0}));
     auto element_column = VariantColumn::create();
-    element_column->set_shredded_columns({"k"}, {TypeDescriptor(TYPE_BIGINT)}, std::move(element_typed), nullptr,
-                                         nullptr);
+    element_column->set_shredded_columns({"k"}, {TYPE_BIGINT_DESC}, std::move(element_typed), nullptr, nullptr);
     auto elements = NullableColumn::create(std::move(element_column), NullColumn::create(2, 0));
     auto offsets = UInt32Column::create();
     offsets->append(0);

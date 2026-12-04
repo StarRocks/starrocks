@@ -59,6 +59,13 @@ size_t LakePersistentIndexParallelCompactTask::input_sstable_file_cnt() const {
 
 void LakePersistentIndexParallelCompactTask::run() {
     DCHECK(_cb != nullptr);
+    bool reported = false;
+    // With enable_threadpool_catch_task_exception the pool catches an exception thrown below and unwinds through
+    // here. The task is counted as done either way, so ~AsyncCompactCB() does not wait for it forever, and marked as
+    // having thrown if it did not report, so wait_for() does not apply a result without its output. This runs while
+    // the exception unwinds, possibly one raised by an allocation, so it must not allocate: wait_for() builds the
+    // error status instead.
+    DeferOp report_done([&]() { _cb->task_done(/*threw=*/!reported); });
     Status status = do_run();
     if (status.is_corruption()) {
         // Corrupted bytes usually come from the local cache copy of an input sstable.
@@ -74,6 +81,7 @@ void LakePersistentIndexParallelCompactTask::run() {
     if (status.ok()) {
         _cb->add_result(_output_sstables);
     }
+    reported = true;
 }
 
 void LakePersistentIndexParallelCompactTask::drop_input_sstable_cache() {
@@ -90,10 +98,15 @@ void LakePersistentIndexParallelCompactTask::drop_input_sstable_cache() {
 void LakePersistentIndexParallelCompactTask::cancel() {
     // When canceling, just update the status to cancelled.
     DCHECK(_cb != nullptr);
+    bool reported = false;
+    // Counted as done even if update_status() throws, which the pool catches; see run().
+    DeferOp report_done([&]() { _cb->task_done(/*threw=*/!reported); });
     _cb->update_status(Status::Cancelled("LakePersistentIndexParallelCompactTask cancelled"));
+    reported = true;
 }
 
 Status LakePersistentIndexParallelCompactTask::do_run() {
+    ScopedRemoteReadContext remote_read_scope(_remote_read);
     Trace* trace = _cb->trace();
     scoped_refptr<Trace> child_trace(new Trace);
     Trace* sub_trace = child_trace.get();
@@ -143,13 +156,15 @@ Status LakePersistentIndexParallelCompactTask::do_run() {
 
             // Open sstable file
             RandomAccessFileOptions opts;
+            opts.remote_read = ScopedRemoteReadContext::current_or_load();
             if (!sstable_pb.encryption_meta().empty()) {
                 ASSIGN_OR_RETURN(auto info, KeyCache::instance().unwrap_encryption_meta(sstable_pb.encryption_meta()));
                 opts.encryption_info = std::move(info);
             }
 
-            ASSIGN_OR_RETURN(auto rf, fs::new_random_access_file(
-                                              opts, _tablet_mgr->sst_location(_metadata->id(), sstable_pb.filename())));
+            ASSIGN_OR_RETURN(auto rf, PersistentIndexSstable::open_sstable_file(
+                                              opts, _tablet_mgr->sst_location(_metadata->id(), sstable_pb.filename()),
+                                              sstable_pb.filesize()));
 
             // Create PersistentIndexSstable
             auto sst = std::make_unique<PersistentIndexSstable>();
@@ -177,24 +192,23 @@ Status LakePersistentIndexParallelCompactTask::do_run() {
         return Status::OK();
     }
 
-    // adjust sst seek range by tablet range
-    if (contain_shared_sstables) {
-        RETURN_IF(!_metadata->has_range(), Status::InternalError("Tablet range is not set"));
+    // adjust sst seek range by tablet range, so keys outside the range a tablet owns never reach its output
+    if (_metadata->has_range()) {
         auto tablet_schema = TabletSchema::create(_metadata->schema());
         ASSIGN_OR_RETURN(auto tablet_range,
                          TabletRangeHelper::create_sst_seek_range_from(_metadata->range(), tablet_schema));
         _seek_range &= tablet_range;
+    } else if (contain_shared_sstables) {
+        return Status::InternalError("Tablet range is not set");
     }
 
+    // Moving keeps the input files byte for byte, so a file shared with a split sibling, without a usable key range or
+    // reaching outside the seek range is always rewritten.
     if (concat_iters.size() == 1) {
         // Only one fileset, only do move.
-        bool full_contain = true;
-        for (const auto& sst : sstables) {
-            if (!_seek_range.full_contains(sst->sstable_pb().range())) {
-                full_contain = false;
-                break;
-            }
-        }
+        const bool full_contain = std::none_of(sstables.begin(), sstables.end(), [&](const auto& sst) {
+            return sstable_needs_rewrite(sst->sstable_pb(), &_seek_range);
+        });
         if (full_contain) {
             for (const auto& sst : sstables) {
                 _output_sstables.push_back(sst->sstable_pb());
@@ -261,8 +275,52 @@ AsyncCompactCB::AsyncCompactCB(std::unique_ptr<ThreadPoolToken> token,
     _create_us = butil::gettimeofday_us();
 }
 
+AsyncCompactCB::~AsyncCompactCB() {
+    // The tasks submitted through the token report into this object (trace(), create_us(), update_status(),
+    // add_result()). Destroying the token cancels the queued tasks and waits for the running ones, so it must run
+    // before the members those tasks touch are destroyed; as the first declared member, the token would otherwise be
+    // destroyed last.
+    _thread_pool_token.reset();
+    // ThreadPool::shutdown() takes queued tasks off the token and only cancels them after its workers exit, so a
+    // cancellation can still be on its way after the token is gone. Wait for it before the members it reports into
+    // are destroyed.
+    std::unique_lock<std::mutex> l(_mutex);
+    _all_done_cv.wait(l, [this]() { return _num_done >= _num_submitted; });
+}
+
 Trace* AsyncCompactCB::trace() {
     return _trace_guard.get();
+}
+
+Status AsyncCompactCB::submit(const std::shared_ptr<LakePersistentIndexParallelCompactTask>& task) {
+    task->set_cb(this);
+    {
+        // Counted before the submit so a worker that finishes the task first cannot make the done count overtake it.
+        std::lock_guard<std::mutex> lg(_mutex);
+        _num_submitted++;
+    }
+    bool accepted = false;
+    // Rolled back unless the token accepted the task, including when submit() throws, or ~AsyncCompactCB() would
+    // wait for a task that never reaches the pool.
+    DeferOp rollback([&]() {
+        if (!accepted) {
+            std::lock_guard<std::mutex> lg(_mutex);
+            _num_submitted--;
+        }
+    });
+    auto st = _thread_pool_token->submit(task);
+    accepted = st.ok();
+    return st;
+}
+
+void AsyncCompactCB::task_done(bool threw) {
+    std::lock_guard<std::mutex> lg(_mutex);
+    _num_done++;
+    if (threw) {
+        _num_threw++;
+    }
+    // Notified under the lock: once the destructor sees the last task done it destroys the condition variable.
+    _all_done_cv.notify_all();
 }
 
 StatusOr<bool> AsyncCompactCB::wait_for(int timeout_ms) {
@@ -277,7 +335,25 @@ StatusOr<bool> AsyncCompactCB::wait_for(int timeout_ms) {
     }
     if (succ) {
         ADOPT_TRACE(_trace_guard.get());
-        RETURN_IF_ERROR(_status);
+        Status status;
+        {
+            std::lock_guard<std::mutex> lg(_mutex);
+            if (_num_threw > 0) {
+                _status.update(Status::InternalError(strings::Substitute(
+                        "$0 of $1 parallel compaction tasks threw an exception", _num_threw, _num_submitted)));
+            }
+            if (_num_done < _num_submitted) {
+                // The token is idle but some tasks neither ran nor were cancelled yet: ThreadPool::shutdown() took
+                // them off the queue, and it wakes this waiter before it cancels them. Their output is missing, so
+                // the result must not be applied.
+                _status.update(Status::Aborted(
+                        strings::Substitute("$0 of $1 parallel compaction tasks did not run, the thread pool was shut "
+                                            "down",
+                                            _num_submitted - _num_done, _num_submitted)));
+            }
+            status = _status;
+        }
+        RETURN_IF_ERROR(status);
         std::sort(_output_sstables.begin(), _output_sstables.end(),
                   [&](const PersistentIndexSstablePB& a, const PersistentIndexSstablePB& b) {
                       return comparator->Compare(Slice(a.range().start_key()), Slice(b.range().start_key())) < 0;
@@ -319,9 +395,12 @@ Status LakePersistentIndexParallelCompactMgr::init() {
 }
 
 void LakePersistentIndexParallelCompactMgr::shutdown() {
+    // The pool is shut down but not destroyed. Lake compaction tasks and publishes can still be running when the
+    // process stops: they call async_compact() after this point, and their AsyncCompactCBs own tokens of this pool.
+    // A shut-down pool still hands out tokens and refuses their tasks, so those callers fail instead of
+    // dereferencing a destroyed pool, and the pool is destroyed with this manager, once they have finished.
     if (_thread_pool) {
         _thread_pool->shutdown();
-        _thread_pool.reset();
     }
 }
 
@@ -352,8 +431,7 @@ StatusOr<AsyncCompactCBPtr> LakePersistentIndexParallelCompactMgr::async_compact
         // run via thread pool
         cb = std::make_unique<AsyncCompactCB>(_thread_pool->new_token(ThreadPool::ExecutionMode::CONCURRENT), callback);
         for (auto& task : tasks) {
-            task->set_cb(cb.get());
-            auto submit_st = cb->thread_pool_token()->submit(task);
+            auto submit_st = cb->submit(task);
             if (!submit_st.ok()) {
                 LOG(ERROR) << "Failed to submit persistent index parallel compaction task to thread pool: "
                            << submit_st;
@@ -421,12 +499,12 @@ void LakePersistentIndexParallelCompactMgr::generate_compaction_tasks(
         return;
     }
 
-    // Check if any sstable has no key range (infinite boundary)
+    // Check if any sstable has no usable key range (infinite boundary, or a missing start or end key)
     // If found, create a single task without parallel splitting
     for (const auto& fileset : candidates) {
         for (const auto& sst : fileset) {
-            if (!sst.has_range()) {
-                // Found an sstable with infinite boundary, no parallel splitting
+            if (!sstable_has_usable_range(sst)) {
+                // This sstable has no usable key range, no parallel splitting
                 tasks->push_back(std::make_shared<LakePersistentIndexParallelCompactTask>(
                         candidates, _tablet_mgr, metadata, merge_base_level, UniqueId::gen_uid(), SstSeekRange()));
                 return;

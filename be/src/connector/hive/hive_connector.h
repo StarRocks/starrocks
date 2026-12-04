@@ -21,10 +21,13 @@
 #include "connector/hive/hive_chunk_sink.h"
 #include "connector/hive/scanner/hdfs_scanner.h"
 #include "connector_primitive/connector.h"
+#include "fs/credential/refreshable_cloud_configuration.h"
 
 namespace starrocks {
+class FragmentDictState;
 class HiveTableDescriptor;
-}
+class TupleDescriptor;
+} // namespace starrocks
 
 namespace starrocks::connector {
 
@@ -61,6 +64,9 @@ public:
 protected:
     int32_t _plan_node_id;
     const THdfsScanNode _hdfs_scan_node;
+    // Read through this, not _hdfs_scan_node.cloud_configuration: vended credentials are refreshed in it while
+    // the query runs, and every scan range of this node on this instance shares one refresh.
+    const RefreshableCloudConfiguration _cloud_configuration;
     int64_t _max_file_length = 0;
     mutable std::atomic<int32_t> _lazy_column_coalesce_counter = 0;
 };
@@ -82,6 +88,7 @@ public:
     int64_t raw_rows_read() const override;
     int64_t num_rows_read() const override;
     int64_t num_bytes_read() const override;
+    ScanAuditCounters scan_audit_counters() const override;
     int64_t cpu_time_spent() const override;
     int64_t io_time_spent() const override;
     int64_t estimated_mem_usage() const override;
@@ -89,6 +96,10 @@ public:
 
     void get_split_tasks(std::vector<pipeline::ScanSplitContextPtr>* split_tasks) override;
     Status _init_chunk_if_needed(ChunkPtr* chunk, size_t n) override;
+
+    // Returns GLOBAL_DICT_NOT_MATCH when the fragment carries a query global dict for a slot of this scan.
+    static Status reject_query_global_dicts(const FragmentDictState* fragment_dict_state,
+                                            const TupleDescriptor* tuple_desc);
 
 private:
     const HiveDataSourceProvider* _provider;
@@ -105,7 +116,6 @@ private:
 
     Status _init_partition_values();
     Status _init_extended_values();
-    Status _init_global_dicts(HdfsScannerContext* ctx);
     Status _init_scanner(RuntimeState* state);
     Status _check_all_slots_nullable();
 
@@ -117,6 +127,8 @@ private:
     RuntimeState* _runtime_state = nullptr;
 
     HdfsScanner* _scanner = nullptr;
+    // What _init_scanner opened the file system with; FSOptions only points at it, so it lives as long as this.
+    std::shared_ptr<const TCloudConfiguration> _cloud_configuration;
 
     // Partition-level predicate evaluation — not passed to scanners.
     struct PartitionFilter {

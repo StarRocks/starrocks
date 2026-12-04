@@ -17,11 +17,16 @@ package com.starrocks.connector.iceberg;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.connector.LocalTimeBounds;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
@@ -33,6 +38,8 @@ import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperatorVisitor;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
+import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
+import com.starrocks.sql.optimizer.rewrite.FunctionPreimage;
 import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
@@ -45,18 +52,23 @@ import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.types.Comparators;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.apache.iceberg.expressions.Expressions.and;
@@ -114,6 +126,7 @@ public class ScalarOperatorToIcebergExpr {
                 ? new IcebergContext(context.getSchema(), context.isInsideNot(), true)
                 : context;
         List<Expression> expressions = Lists.newArrayList();
+        NotInRanges notInRanges = null;
         for (ScalarOperator operator : operators) {
             Expression filterExpr = operator.accept(visitor, effectiveContext);
             if (filterExpr == null) {
@@ -127,6 +140,7 @@ public class ScalarOperatorToIcebergExpr {
             try {
                 Binder.bind(context.getSchema(), filterExpr, false);
                 expressions.add(filterExpr);
+                notInRanges = NotInRanges.collect(notInRanges, operator, effectiveContext);
             } catch (ValidationException e) {
                 if (strict) {
                     LOG.debug("Strict mode: bind failed, {}", operator.debugString());
@@ -136,10 +150,48 @@ public class ScalarOperatorToIcebergExpr {
                         operator.debugString());
             }
         }
+        if (usePreimage(effectiveContext)) {
+            // preimages that need several conjuncts together, e.g. year(c) = 2024 and month(c) = 3
+            for (ScalarOperator derived : FunctionPreimage.deriveConjuncts(operators, resolver(effectiveContext))) {
+                Expression expr = derived.accept(visitor, effectiveContext);
+                if (expr == null) {
+                    continue;
+                }
+                try {
+                    Binder.bind(context.getSchema(), expr, false);
+                    expressions.add(expr);
+                } catch (ValidationException e) {
+                    LOG.debug("binding the conjunct preimage {} failed", expr);
+                }
+            }
+        }
 
         LOG.debug("Number of predicates pushed down / Total number of predicates: {}/{}",
                 expressions.size(), operators.size());
-        return expressions.stream().reduce(Expressions.alwaysTrue(), Expressions::and);
+        Expression result = expressions.stream().reduce(Expressions.alwaysTrue(), Expressions::and);
+        return notInRanges == null ? result : notInRanges.appendTo(result);
+    }
+
+    /**
+     * The columns of {@code schema} a function preimage may be put on, see {@link FunctionPreimage}.
+     */
+    public static FunctionPreimage.ColumnResolver preimageResolver(Types.StructType schema) {
+        return resolver(new IcebergContext(schema));
+    }
+
+    /**
+     * Plain {@code column op constant} predicates implied by the function predicates of an Iceberg scan, for the BE
+     * to prune row groups (Parquet statistics and page index) with: {@code year(c) = 2024} prunes Iceberg files
+     * through the preimage above but no row group inside them, since the BE only prunes on a bare column. Only DATE
+     * and DATETIME columns of the scan are handled; the bounds are local times, which is also how the BE reads a
+     * timestamptz column. See {@link ExternalScanPredicates#forBeConjuncts}.
+     */
+    public static List<ScalarOperator> scanPreimages(List<ScalarOperator> conjuncts, Types.StructType schema,
+                                                     Map<ColumnRefOperator, Column> colRefToColumn) {
+        FunctionPreimage.ColumnResolver scan = ExternalScanPredicates.scanTemporalColumns(colRefToColumn);
+        FunctionPreimage.ColumnResolver iceberg = preimageResolver(schema);
+        return ExternalScanPredicates.forBeConjuncts(ExternalScanPredicates.Connector.ICEBERG, conjuncts,
+                (operand, kind) -> scan.accepts(operand, kind) && iceberg.accepts(operand, kind));
     }
 
     public static class IcebergContext {
@@ -174,8 +226,234 @@ public class ScalarOperatorToIcebergExpr {
         }
     }
 
-    private static class IcebergExprVisitor extends ScalarOperatorVisitor<Expression, IcebergContext> {
+    /**
+     * Bounded SQL NOT IN file-pruning supplements. Native conversion and BE predicates remain intact.
+     * Only a successful positive conjunct can be collected; no collector is allocated for other predicates.
+     */
+    private static final class NotInRanges {
+        private static final int MAX_STRING_VALUES = 16;
+        private static final int MAX_INTEGER_VALUES = 32;
+        private static final int MAX_STRING_LENGTH = 256;
+        private final IcebergContext context;
+        private final List<InPredicateOperator> candidates = Lists.newArrayList();
+        private int remainingValues = 128;
+        private int remainingStringChars = 4096;
 
+        private NotInRanges(IcebergContext context) {
+            this.context = context;
+        }
+
+        private static NotInRanges collect(NotInRanges ranges, ScalarOperator operator, IcebergContext context) {
+            if (context.isStrict() || context.isInsideNot()) {
+                return ranges;
+            }
+            if (operator instanceof CompoundPredicateOperator compound) {
+                if (compound.getCompoundType() == CompoundPredicateOperator.CompoundType.AND) {
+                    ranges = collect(ranges, compound.getChild(0), context);
+                    ranges = collect(ranges, compound.getChild(1), context);
+                }
+            } else if (operator instanceof InPredicateOperator in && eligibleType(in, context) != null) {
+                if (ranges == null) {
+                    ranges = new NotInRanges(context);
+                }
+                ranges.candidates.add(in);
+            }
+            return ranges;
+        }
+
+        private Expression appendTo(Expression base) {
+            if (base.op() == Expression.Operation.FALSE) {
+                return base;
+            }
+            // All native predicates/preimages run first. One gate skips every supplement when they reject a file.
+            List<Expression> supplements = Lists.newArrayList();
+            for (InPredicateOperator candidate : candidates) {
+                Expression range = ranges(candidate);
+                if (range == null) {
+                    continue;
+                }
+                try {
+                    Binder.bind(context.getSchema(), range, false);
+                    supplements.add(range);
+                } catch (ValidationException e) {
+                    // A failed supplement must not discard the already validated native predicate.
+                    LOG.debug("binding supplementary exclusion ranges {} failed", range);
+                }
+            }
+            return supplements.isEmpty() ? base : and(base, conjunction(supplements, 0, supplements.size()));
+        }
+
+        private static Expression conjunction(List<Expression> expressions, int start, int end) {
+            if (end - start == 1) {
+                return expressions.get(start);
+            }
+            int middle = start + (end - start) / 2;
+            return and(conjunction(expressions, start, middle), conjunction(expressions, middle, end));
+        }
+
+        private static Type eligibleType(InPredicateOperator in, IcebergContext context) {
+            if (!in.isNotIn() || in.isSubquery() || !(in.getChild(0) instanceof ColumnRefOperator column)) {
+                return null;
+            }
+            int count = in.getChildren().size() - 1;
+            PrimitiveType primitive = column.getType().getPrimitiveType();
+            int limit = primitive == PrimitiveType.VARCHAR ? MAX_STRING_VALUES
+                    : primitive == PrimitiveType.INT || primitive == PrimitiveType.BIGINT ? MAX_INTEGER_VALUES : 0;
+            // Check the raw length before extracting literals, sorting, or allocating a supplemental tree.
+            if (count < 2 || count > limit) {
+                return null;
+            }
+            String name = getColumnName(column);
+            Type type = name == null ? null : context.getSchema().fieldType(name);
+            if (type == null) {
+                return null;
+            }
+            boolean matches = primitive == PrimitiveType.VARCHAR && type.typeId() == Type.TypeID.STRING
+                    || primitive == PrimitiveType.INT && type.typeId() == Type.TypeID.INTEGER
+                    || primitive == PrimitiveType.BIGINT && type.typeId() == Type.TypeID.LONG;
+            return matches ? type : null;
+        }
+
+        /**
+         * Normalize only exact integer literals for a bounded NOT IN, without changing the generic literal converter.
+         * The SQL column and constants are never modified; out-of-range or incompatible literals retain fallback.
+         */
+        private static Expression nativeIntegerNotIn(InPredicateOperator in, IcebergContext context) {
+            if (context.isStrict() || context.isInsideNot()) {
+                return null;
+            }
+            Type type = eligibleType(in, context);
+            if (type == null || type.typeId() == Type.TypeID.STRING) {
+                return null;
+            }
+            List<Object> values = Lists.newArrayListWithCapacity(in.getChildren().size() - 1);
+            for (ScalarOperator child : in.getListChildren()) {
+                if (!(child instanceof ConstantOperator constant)) {
+                    return null;
+                }
+                Object value = literal(constant, type);
+                if (value == null) {
+                    return null;
+                }
+                values.add(value);
+            }
+            return notIn(getColumnName(in.getChild(0)), values);
+        }
+
+        private static Object literal(ConstantOperator constant, Type type) {
+            if (constant.isNull()) {
+                return null;
+            }
+            if (type.typeId() == Type.TypeID.STRING) {
+                return constant.getType().isVarchar() ? constant.getVarchar() : null;
+            }
+            long value;
+            switch (constant.getType().getPrimitiveType()) {
+                case TINYINT:
+                    value = constant.getTinyInt();
+                    break;
+                case SMALLINT:
+                    value = constant.getSmallint();
+                    break;
+                case INT:
+                    value = constant.getInt();
+                    break;
+                case BIGINT:
+                    value = constant.getBigint();
+                    break;
+                case LARGEINT:
+                    // A signed minimum literal may be parsed as LARGEINT before numeric simplification.
+                    BigInteger large = constant.getLargeInt();
+                    if (type.typeId() == Type.TypeID.INTEGER) {
+                        if (large.compareTo(BigInteger.valueOf(Integer.MIN_VALUE)) < 0
+                                || large.compareTo(BigInteger.valueOf(Integer.MAX_VALUE)) > 0) {
+                            return null;
+                        }
+                        return Integer.valueOf(large.intValue());
+                    }
+                    if (large.compareTo(BigInteger.valueOf(Long.MIN_VALUE)) < 0
+                            || large.compareTo(BigInteger.valueOf(Long.MAX_VALUE)) > 0) {
+                        return null;
+                    }
+                    return Long.valueOf(large.longValue());
+                default:
+                    return null;
+            }
+            if (type.typeId() == Type.TypeID.INTEGER) {
+                if (value < Integer.MIN_VALUE || value > Integer.MAX_VALUE) {
+                    return null;
+                }
+                return Integer.valueOf((int) value);
+            }
+            return Long.valueOf(value);
+        }
+
+        private Expression ranges(InPredicateOperator in) {
+            int count = in.getChildren().size() - 1;
+            if (count > remainingValues) {
+                return null;
+            }
+            Type type = eligibleType(in, context);
+            if (type == null) {
+                return null;
+            }
+            Object[] values = new Object[count];
+            int stringChars = 0;
+            for (int i = 0; i < count; ++i) {
+                if (!(in.getChild(i + 1) instanceof ConstantOperator constant)) {
+                    return null;
+                }
+                Object value = literal(constant, type);
+                if (value == null) {
+                    return null;
+                }
+                if (value instanceof String string) {
+                    if (string.length() > MAX_STRING_LENGTH) {
+                        return null;
+                    }
+                    stringChars += string.length();
+                    if (stringChars > remainingStringChars) {
+                        return null;
+                    }
+                }
+                values[i] = value;
+            }
+            Comparator<Object> comparator = Comparators.forType(type.asPrimitiveType());
+            Arrays.sort(values, comparator);
+            for (int i = 1; i < count; ++i) {
+                if (comparator.compare(values[i - 1], values[i]) == 0) {
+                    return null;
+                }
+            }
+            remainingValues -= count;
+            remainingStringChars -= stringChars;
+            String name = getColumnName(in.getChild(0));
+            Expression ranges;
+            if (count == 2) {
+                // Tiny lists retain the cheap three-gap order for wide or unknown statistics.
+                ranges = or(lessThan(name, values[0]),
+                        or(and(greaterThan(name, values[0]), lessThan(name, values[1])),
+                                greaterThan(name, values[1])));
+            } else {
+                Expression interior = and(greaterThan(name, values[0]), and(lessThan(name, values[count - 1]),
+                        decision(name, values, 1, count - 1)));
+                ranges = or(lessThan(name, values[0]), or(greaterThan(name, values[count - 1]), interior));
+            }
+            // NULL is outside the SQL WHERE matching domain; never rely on SDK LT(NULL, x).
+            return and(notNull(name), ranges);
+        }
+
+        private static Expression decision(String name, Object[] values, int start, int end) {
+            if (start == end) {
+                return Expressions.alwaysTrue();
+            }
+            int middle = start + (end - start) / 2;
+            return or(and(lessThan(name, values[middle]), decision(name, values, start, middle)),
+                    and(greaterThan(name, values[middle]), decision(name, values, middle + 1, end)));
+        }
+    }
+
+    private static class IcebergExprVisitor extends ScalarOperatorVisitor<Expression, IcebergContext> {
         private static Type getResultType(String columnName, IcebergContext context) {
             Preconditions.checkNotNull(context);
             return getColumnType(columnName, context);
@@ -239,6 +517,21 @@ public class ScalarOperatorToIcebergExpr {
         }
 
         @Override
+        public Expression visitVariableReference(ColumnRefOperator operator, IcebergContext context) {
+            if (context.isStrict() || context.isInsideNot() || !operator.getType().isBoolean()) {
+                return null;
+            }
+            // The optimizer simplifies boolean_column = TRUE to the column itself. Only a resolved,
+            // top-level BOOLEAN column is eligible; casts, subfields and other types retain the fallback.
+            String columnName = getColumnName(operator);
+            if (columnName == null) {
+                return null;
+            }
+            Type type = context.getSchema().fieldType(columnName);
+            return type != null && type.typeId() == Type.TypeID.BOOLEAN ? equal(columnName, true) : null;
+        }
+
+        @Override
         public Expression visitIsNullPredicate(IsNullPredicateOperator operator, IcebergContext context) {
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null || getResultType(columnName, context) == null) {
@@ -255,13 +548,20 @@ public class ScalarOperatorToIcebergExpr {
         public Expression visitBinaryPredicate(BinaryPredicateOperator operator, IcebergContext context) {
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null) {
-                return null;
+                return derivePreimage(operator.getChild(0), operator.getBinaryType(),
+                        List.of(operator.getChild(1)), context);
             }
 
             Type icebergType = getResultType(columnName, context);
             if (icebergType == null) {
                 // not a column of the table schema (e.g. the _pos / _file metadata columns): the BE filters it
                 return null;
+            }
+            LocalDateTime local = timestampTzLocalTime(operator.getChild(1), icebergType);
+            if (local != null && LocalTimeBounds.isAmbiguous(local)) {
+                // the superset covers both instants of an overlap; a strict or negated conversion needs a subset
+                return context.isStrict() || context.isInsideNot() ? null
+                        : toExpression(columnName, LocalTimeBounds.superset(operator.getBinaryType(), local));
             }
             Type.TypeID typeID = icebergType.typeId();
             Object literalValue = getLiteralValue(operator.getChild(1), icebergType);
@@ -297,14 +597,36 @@ public class ScalarOperatorToIcebergExpr {
 
         @Override
         public Expression visitInPredicate(InPredicateOperator operator, IcebergContext context) {
+            Expression integerNotIn = NotInRanges.nativeIntegerNotIn(operator, context);
+            if (integerNotIn != null) {
+                return integerNotIn;
+            }
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null) {
-                return null;
+                return operator.isNotIn() ? null : derivePreimage(operator.getChild(0), BinaryType.EQ,
+                        operator.getListChildren(), context);
             }
 
             Type icebergType = getResultType(columnName, context);
             if (icebergType == null) {
                 return null;
+            }
+            if (operator.getListChildren().stream().anyMatch(child -> {
+                LocalDateTime local = timestampTzLocalTime(child, icebergType);
+                return local != null && LocalTimeBounds.isAmbiguous(local);
+            })) {
+                if (operator.isNotIn() || context.isStrict() || context.isInsideNot()) {
+                    return null;
+                }
+                List<Object> instants = Lists.newArrayList();
+                for (ScalarOperator child : operator.getListChildren()) {
+                    LocalDateTime local = timestampTzLocalTime(child, icebergType);
+                    if (local == null) {
+                        return null;
+                    }
+                    instants.addAll(LocalTimeBounds.equalInstants(local));
+                }
+                return in(columnName, instants);
             }
             List<Object> literalValues = operator.getListChildren().stream()
                     .map(childOperator -> {
@@ -343,8 +665,22 @@ public class ScalarOperatorToIcebergExpr {
                     if (literal == null) {
                         return null;
                     }
-                    if (literal.indexOf("%") == literal.length() - 1) {
-                        return startsWith(columnName, literal.substring(0, literal.length() - 1));
+                    // Do not interpret SQL escapes or '_' as literal prefix characters.
+                    int firstWildcard = literal.indexOf('%');
+                    if (firstWildcard < 0 || literal.indexOf('_') >= 0 || literal.indexOf('\\') >= 0) {
+                        return null;
+                    }
+                    if (firstWildcard == literal.length() - 1) {
+                        // A single trailing '%' is exactly startsWith, including the existing '%' case.
+                        return startsWith(columnName, literal.substring(0, firstWildcard));
+                    }
+                    // A complex LIKE only implies startsWith: retain the complete row predicate and use
+                    // this superset for inclusive pruning, never under NOT or for strict conversion.
+                    if (firstWildcard > 0 && usePreimage(context)
+                            && operator.getChild(0) instanceof ColumnRefOperator
+                            && operator.getChild(0).getType().isVarchar()
+                            && getResultType(columnName, context).typeId() == Type.TypeID.STRING) {
+                        return startsWith(columnName, literal.substring(0, firstWildcard));
                     }
                 }
             }
@@ -352,9 +688,106 @@ public class ScalarOperatorToIcebergExpr {
         }
 
         @Override
+        public Expression visitCall(CallOperator call, IcebergContext context) {
+            return usePreimage(context) ? startsWithPredicate(call, context) : null;
+        }
+
+        @Override
         public Expression visit(ScalarOperator scalarOperator, IcebergContext context) {
             return null;
         }
+
+        /**
+         * A function of a column compared with constants: prune on the preimage of the comparison on the column.
+         */
+        private Expression derivePreimage(ScalarOperator call, BinaryType op, List<ScalarOperator> values,
+                                          IcebergContext context) {
+            if (!usePreimage(context)) {
+                return null;
+            }
+            ScalarOperator preimage = FunctionPreimage.deriveComparison(call, op, values, resolver(context));
+            return preimage == null ? null : preimage.accept(this, context);
+        }
+
+        private static Expression toExpression(String columnName, List<LocalTimeBounds.Bound> bounds) {
+            if (bounds == null) {
+                return null;
+            }
+            Expression result = null;
+            for (LocalTimeBounds.Bound bound : bounds) {
+                Expression expr;
+                switch (bound.op()) {
+                    case EQ:
+                        expr = equal(columnName, bound.micros());
+                        break;
+                    case GE:
+                        expr = greaterThanOrEqual(columnName, bound.micros());
+                        break;
+                    case GT:
+                        expr = greaterThan(columnName, bound.micros());
+                        break;
+                    case LT:
+                        expr = lessThan(columnName, bound.micros());
+                        break;
+                    case LE:
+                        expr = lessThanOrEqual(columnName, bound.micros());
+                        break;
+                    default:
+                        return null;
+                }
+                result = result == null ? expr : and(result, expr);
+            }
+            return result;
+        }
+    }
+
+    /**
+     * A preimage is a pruning-only superset, so it is not valid under NOT or for strict conversion.
+     */
+    private static boolean usePreimage(IcebergContext context) {
+        return !context.isStrict() && !context.isInsideNot()
+                && ExternalScanPredicates.isFunctionPruningEnabled(ExternalScanPredicates.Connector.ICEBERG);
+    }
+
+    /**
+     * Function preimages go on columns of the table whose Iceberg type orders like the preimage's bounds.
+     */
+    private static FunctionPreimage.ColumnResolver resolver(IcebergContext context) {
+        return (operand, kind) -> {
+            Type type = columnType(operand, context);
+            if (type == null) {
+                return false;
+            }
+            switch (kind) {
+                case TEMPORAL:
+                    return type.typeId() == Type.TypeID.DATE || type.typeId() == Type.TypeID.TIMESTAMP;
+                case STRING:
+                    return type.typeId() == Type.TypeID.STRING;
+                default:
+                    return false;
+            }
+        };
+    }
+
+    private static Type columnType(ScalarOperator operand, IcebergContext context) {
+        String columnName = getColumnName(operand);
+        return columnName == null ? null : IcebergExprVisitor.getResultType(columnName, context);
+    }
+
+    /**
+     * {@code starts_with(s, 'abc')} on a string column.
+     */
+    private static Expression startsWithPredicate(CallOperator call, IcebergContext context) {
+        if (!FunctionSet.STARTS_WITH.equalsIgnoreCase(call.getFnName()) || call.getChildren().size() != 2) {
+            return null;
+        }
+        Type type = columnType(call.getChild(0), context);
+        ScalarOperator prefix = call.getChild(1);
+        if (type == null || type.typeId() != Type.TypeID.STRING || !(prefix instanceof ConstantOperator constant)
+                || constant.isNull() || !constant.getType().isStringType()) {
+            return null;
+        }
+        return startsWith(getColumnName(call.getChild(0)), constant.getVarchar());
     }
 
     private static Object getLiteralValue(ScalarOperator operator, Type icebergType) {
@@ -363,6 +796,24 @@ public class ScalarOperatorToIcebergExpr {
         }
 
         return operator.accept(new ExtractLiteralValue(), icebergType);
+    }
+
+    /**
+     * The local time a constant compared with a timestamptz column names in the session time zone, or null.
+     */
+    private static LocalDateTime timestampTzLocalTime(ScalarOperator operator, Type icebergType) {
+        if (!Types.TimestampType.withZone().equals(icebergType) || !(operator instanceof ConstantOperator constant)
+                || constant.isNull()) {
+            return null;
+        }
+        if (!constant.getType().isDatetime()) {
+            Optional<ConstantOperator> cast = constant.castTo(DateType.DATETIME);
+            if (cast.isEmpty()) {
+                return null;
+            }
+            constant = cast.get();
+        }
+        return constant.getDatetime();
     }
 
     private static Object convertBoolLiteralValue(Object literalValue) {
@@ -511,9 +962,8 @@ public class ScalarOperatorToIcebergExpr {
                         zoneId = ZoneOffset.UTC;
                     }
 
-                    long value = operator.getDatetime().atZone(zoneId).toEpochSecond() * 1000
-                            * 1000 * 1000 + operator.getDatetime().getNano();
-                    return TimeUnit.MICROSECONDS.convert(value, TimeUnit.NANOSECONDS);
+                    // counting in nanoseconds would overflow before 1677 and after 2262
+                    return LocalTimeBounds.toMicros(operator.getDatetime().atZone(zoneId).toInstant());
                 case VARBINARY:
                 case BINARY:
                     return operator.getBinary();

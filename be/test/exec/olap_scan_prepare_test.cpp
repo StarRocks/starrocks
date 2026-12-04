@@ -14,10 +14,12 @@
 
 #include <gtest/gtest.h>
 
+#include "column/binary_column.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
 #include "compute_env/load/stream_load_pipe.h"
 #include "compute_env/query/scan_conjuncts_manager.h"
 #include "exec/tablet_scanner.h"
+#include "exprs/binary_predicate.h"
 #include "exprs/column_ref.h"
 #include "exprs/in_const_predicate.hpp"
 #include "formats/parquet/parquet_test_util/util.h"
@@ -79,7 +81,7 @@ static TExprNode create_compound_pred_node(TExprOpcode::type opcode) {
     node.__set_num_children(2);
     node.__set_opcode(opcode);
     node.__set_child_type(TPrimitiveType::BOOLEAN);
-    node.__set_type(TypeDescriptor(TYPE_BOOLEAN).to_thrift());
+    node.__set_type(TYPE_BOOLEAN_DESC.to_thrift());
     node.__set_is_nullable(true);
     return node;
 }
@@ -98,6 +100,34 @@ static TExpr create_or_pred_with_false_and_branch(SlotId slot_id) {
     append_int_eq_pred(&texpr.nodes, slot_id, 2);
     texpr.nodes.emplace_back(create_compound_pred_node(TExprOpcode::COMPOUND_AND));
     append_int_eq_pred(&texpr.nodes, slot_id, 1);
+    append_int_eq_pred(&texpr.nodes, slot_id, 2);
+    return texpr;
+}
+
+// Appends `slot IN (NULL, NULL)`.
+static void append_int_in_all_null_pred(std::vector<TExprNode>* nodes, SlotId slot_id) {
+    nodes->emplace_back(ExprsTestHelper::create_in_pred_node<TYPE_INT>(3));
+    nodes->emplace_back(ExprsTestHelper::create_slot_expr_node_t<TYPE_INT>(0, slot_id, true));
+    nodes->emplace_back(ExprsTestHelper::create_null_literal<TYPE_INT>());
+    nodes->emplace_back(ExprsTestHelper::create_null_literal<TYPE_INT>());
+}
+
+// (slot IN (NULL, NULL) AND slot = 1) OR slot = 2
+static TExpr create_or_pred_with_in_all_null_and_branch(SlotId slot_id) {
+    TExpr texpr;
+    texpr.nodes.emplace_back(create_compound_pred_node(TExprOpcode::COMPOUND_OR));
+    texpr.nodes.emplace_back(create_compound_pred_node(TExprOpcode::COMPOUND_AND));
+    append_int_in_all_null_pred(&texpr.nodes, slot_id);
+    append_int_eq_pred(&texpr.nodes, slot_id, 1);
+    append_int_eq_pred(&texpr.nodes, slot_id, 2);
+    return texpr;
+}
+
+// slot IN (NULL, NULL) OR slot = 2
+static TExpr create_or_pred_with_in_all_null_branch(SlotId slot_id) {
+    TExpr texpr;
+    texpr.nodes.emplace_back(create_compound_pred_node(TExprOpcode::COMPOUND_OR));
+    append_int_in_all_null_pred(&texpr.nodes, slot_id);
     append_int_eq_pred(&texpr.nodes, slot_id, 2);
     return texpr;
 }
@@ -415,6 +445,77 @@ TEST_F(ChunkPredicateBuilderTest, normalize_or_with_false_and_branch) {
     ASSERT_EQ(pred.debug_string(), "{\"and\":[]}");
 }
 
+// `c1 IN (NULL, NULL)` is never true, so the scan ends instead of reading every row.
+TEST_F(ChunkPredicateBuilderTest, normalized_in_all_null_is_eof) {
+    SlotId slot_id = 1;
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC, 1}, {"c2", TYPE_INT_DESC, 2}, {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+
+    TExpr texpr;
+    append_int_in_all_null_pred(&texpr.nodes, slot_id);
+    _texprs.emplace_back(std::move(texpr));
+    ASSERT_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&_pool, &_runtime_state, &_texprs, &_expr_ctxs));
+    ASSERT_EQ(_expr_ctxs.size(), 1);
+    _expr_containers.emplace_back(BoxedExprContext(_expr_ctxs[0]));
+
+    ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> builder(_opts, _expr_containers, true);
+    auto ret = builder.parse_conjuncts();
+    ASSERT_TRUE(ret.status().is_end_of_file()) << ret.status();
+}
+
+TEST_F(ChunkPredicateBuilderTest, normalized_in_all_null_date_is_eof) {
+    SlotId slot_id = 1;
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_DATE_DESC, 1}, {"c2", TYPE_DATE_DESC, 2}, {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+
+    _texprs.emplace_back(ExprsTestHelper::create_in_pred_texpr<TYPE_DATE, std::string>(slot_id, {}, true));
+    ASSERT_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&_pool, &_runtime_state, &_texprs, &_expr_ctxs));
+    ASSERT_EQ(_expr_ctxs.size(), 1);
+    _expr_containers.emplace_back(BoxedExprContext(_expr_ctxs[0]));
+
+    ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> builder(_opts, _expr_containers, true);
+    auto ret = builder.parse_conjuncts();
+    ASSERT_TRUE(ret.status().is_end_of_file()) << ret.status();
+}
+
+// Under OR the always-false branch must not end the scan: `(c1 IN (NULL, NULL) AND c1 = 1) OR c1 = 2`
+// keeps the rows where c1 = 2. The OR is left unnormalized and evaluated as an expression.
+TEST_F(ChunkPredicateBuilderTest, normalize_or_with_in_all_null_and_branch) {
+    SlotId slot_id = 1;
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC, 1}, {"c2", TYPE_INT_DESC, 2}, {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+
+    _texprs.emplace_back(create_or_pred_with_in_all_null_and_branch(slot_id));
+    ASSERT_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&_pool, &_runtime_state, &_texprs, &_expr_ctxs));
+    ASSERT_EQ(_expr_ctxs.size(), 1);
+    _expr_containers.emplace_back(BoxedExprContext(_expr_ctxs[0]));
+
+    ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> builder(_opts, _expr_containers, true);
+    ASSIGN_OR_ASSERT_FAIL(auto normalized, builder.parse_conjuncts());
+    ASSERT_TRUE(normalized);
+    ASSERT_FALSE(builder.is_pred_normalized(0));
+
+    ASSIGN_OR_ASSERT_FAIL(auto pred, builder.get_predicate_tree_root(_int_pred_parser, _predicate_free_pool));
+    ASSERT_EQ(pred.debug_string(), "{\"and\":[]}");
+}
+
+// `c1 IN (NULL, NULL) OR c1 = 2`: same, the scan must not end.
+TEST_F(ChunkPredicateBuilderTest, normalize_or_with_in_all_null_branch) {
+    SlotId slot_id = 1;
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC, 1}, {"c2", TYPE_INT_DESC, 2}, {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+
+    _texprs.emplace_back(create_or_pred_with_in_all_null_branch(slot_id));
+    ASSERT_OK(ExprsTestHelper::create_and_open_conjunct_ctxs(&_pool, &_runtime_state, &_texprs, &_expr_ctxs));
+    ASSERT_EQ(_expr_ctxs.size(), 1);
+    _expr_containers.emplace_back(BoxedExprContext(_expr_ctxs[0]));
+
+    ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> builder(_opts, _expr_containers, true);
+    ASSIGN_OR_ASSERT_FAIL(auto normalized, builder.parse_conjuncts());
+    ASSERT_TRUE(normalized);
+    ASSERT_FALSE(builder.is_pred_normalized(0));
+}
+
 TEST_F(ChunkPredicateBuilderTest, rt_has_no_null) {
     SlotId slot_id = 1;
     parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_INT_DESC, 1}, {"c2", TYPE_INT_DESC, 2}, {""}};
@@ -542,6 +643,60 @@ TEST_F(ChunkPredicateBuilderTest, varchar_rt_has_null) {
     ASSERT_EQ(ret3.value().debug_string(),
               "{\"and\":[{\"or\":[{\"pred\":\"(ColumnId(1) IS "
               "NULL)\"},{\"and\":[{\"pred\":\"(columnId(1)>=111)\"},{\"pred\":\"(columnId(1)<=222)\"}]}]}]}");
+}
+
+namespace {
+// A constant expression whose result is a plain one-row column rather than a ConstColumn, the way
+// get_query_profile(last_query_id()) evaluates.
+class PlainColumnConstExpr final : public Expr {
+public:
+    PlainColumnConstExpr(const TypeDescriptor& type, ColumnPtr column) : Expr(type), _column(std::move(column)) {}
+
+    Expr* clone(ObjectPool* pool) const override { return pool->add(new PlainColumnConstExpr(*this)); }
+    StatusOr<ColumnPtr> evaluate_checked(ExprContext*, Chunk*) override { return _column; }
+    bool is_constant() const override { return true; }
+
+private:
+    ColumnPtr _column;
+};
+} // namespace
+
+// `c1 > <constant>` where the constant evaluates to a plain column is still a column range on c1.
+TEST_F(ChunkPredicateBuilderTest, varchar_binary_pred_with_plain_column_constant) {
+    SlotId slot_id = 1;
+    parquet::Utils::SlotDesc slot_descs[] = {{"c1", TYPE_VARCHAR_DESC, 1}, {"c2", TYPE_VARCHAR_DESC, 2}, {""}};
+    _opts.tuple_desc = parquet::Utils::create_tuple_descriptor(&_runtime_state, &_pool, slot_descs);
+
+    auto value = BinaryColumn::create();
+    value->append(Slice("U1"));
+    ASSERT_FALSE(value->is_constant());
+    ASSERT_FALSE(value->is_nullable());
+
+    TExprNode gt_node;
+    gt_node.__set_node_type(TExprNodeType::BINARY_PRED);
+    gt_node.__set_opcode(TExprOpcode::GT);
+    gt_node.__set_num_children(2);
+    gt_node.__set_child_type(TPrimitiveType::VARCHAR);
+    gt_node.__set_type(TYPE_BOOLEAN_DESC.to_thrift());
+    gt_node.__set_is_nullable(true);
+    Expr* gt = _pool.add(VectorizedBinaryPredicateFactory::from_thrift(gt_node));
+    gt->add_child(_pool.add(new ColumnRef(TYPE_VARCHAR_DESC, slot_id)));
+    gt->add_child(_pool.add(new PlainColumnConstExpr(TYPE_VARCHAR_DESC, std::move(value))));
+
+    auto* ctx = _pool.add(new ExprContext(gt));
+    ASSERT_OK(ctx->prepare(&_runtime_state));
+    ASSERT_OK(ctx->open(&_runtime_state));
+    _expr_containers.emplace_back(BoxedExprContext(ctx));
+
+    ChunkPredicateBuilder<BoxedExprContext, CompoundNodeType::AND> builder(_opts, _expr_containers, true);
+    ASSIGN_OR_ASSERT_FAIL(auto normalized, builder.parse_conjuncts());
+    ASSERT_TRUE(normalized);
+    ASSERT_TRUE(builder.is_pred_normalized(0));
+
+    auto varchar_schema = SchemaTestHelper::gen_schema_of_dup(TYPE_VARCHAR, 1, 3, 1);
+    OlapPredicateParser varchar_pred_parser(varchar_schema);
+    ASSIGN_OR_ASSERT_FAIL(auto pred, builder.get_predicate_tree_root(&varchar_pred_parser, _predicate_free_pool));
+    ASSERT_EQ(pred.debug_string(), "{\"and\":[{\"pred\":\"(columnId(1)>U1)\"}]}");
 }
 
 TEST_F(ChunkPredicateBuilderTest, range_rt_has_null_min) {

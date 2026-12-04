@@ -1,6 +1,7 @@
 ---
 displayed_sidebar: docs
 description: "指定されたキーと値の配列からMAP値を作成します。"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # map_from_arrays
@@ -17,7 +18,7 @@ MAP map_from_arrays(ARRAY keys, ARRAY values)
 
 ## Parameters
 
-- `keys`: 結果の MAP のキーを構築するために使用します。キーの要素がユニークであることを確認してください。
+- `keys`: 結果の MAP のキーを構築するために使用します。キーの要素がユニークであることを確認してください。要素は BITMAP、HLL、PERCENTILE 型にすることはできず、これらの型を含むこともできません。
 - `values`: 結果の MAP の値を構築するために使用します。
 
 ## Return value

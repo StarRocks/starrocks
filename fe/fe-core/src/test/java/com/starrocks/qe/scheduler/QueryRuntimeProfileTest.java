@@ -18,12 +18,22 @@ import com.starrocks.common.util.Counter;
 import com.starrocks.common.util.ProfileKeyDictionary;
 import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.datacache.LoadDataCacheMetrics;
+import com.starrocks.load.loadv2.LoadJob;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.scheduler.dag.FragmentInstanceExecState;
 import com.starrocks.qe.scheduler.dag.JobSpec;
+import com.starrocks.task.LoadEtlTask;
 import com.starrocks.thrift.FrontendServiceVersion;
 import com.starrocks.thrift.TCounterAggregateType;
+import com.starrocks.thrift.TKafkaScanRangeReport;
+import com.starrocks.thrift.TLoadDataCacheMetrics;
+import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TReportExecStatusParams;
 import com.starrocks.thrift.TRuntimeProfileTree;
+import com.starrocks.thrift.TSinkCommitInfo;
+import com.starrocks.thrift.TTabletCommitInfo;
+import com.starrocks.thrift.TTabletFailInfo;
 import com.starrocks.thrift.TUnit;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
@@ -32,7 +42,14 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class QueryRuntimeProfileTest {
 
@@ -58,6 +75,99 @@ public class QueryRuntimeProfileTest {
                 minTimes = 0;
             }
         };
+    }
+
+    @Test
+    public void testStatusOnlyReportHasNoLoadUpdates() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        Assertions.assertTrue(profile.buildLoadInformationUpdates(null, new TReportExecStatusParams()).isEmpty());
+    }
+
+    @Test
+    public void testLoadInformationUpdatesAreDeferred() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        FragmentInstanceExecState execState = mock(FragmentInstanceExecState.class);
+        when(execState.getAddress()).thenReturn(new TNetworkAddress("backend", 9060));
+        TTabletCommitInfo commitInfo = new TTabletCommitInfo();
+        TTabletFailInfo failInfo = new TTabletFailInfo();
+        TSinkCommitInfo sinkCommitInfo = new TSinkCommitInfo();
+        Map<String, String> counters = Map.of(LoadEtlTask.DPP_NORMAL_ALL, "7", LoadEtlTask.DPP_ABNORMAL_ALL, "2",
+                LoadJob.UNSELECTED_ROWS, "1", LoadJob.LOADED_BYTES, "100");
+        TReportExecStatusParams params = new TReportExecStatusParams()
+                .setDelta_urls(Collections.singletonList("delta"))
+                .setLoad_counters(counters)
+                .setTracking_url("tracking")
+                .setExport_files(Collections.singletonList("export"))
+                .setCommitInfos(Collections.singletonList(commitInfo))
+                .setFailInfos(Collections.singletonList(failInfo))
+                .setRejected_record_path("rejected")
+                .setSink_commit_infos(Collections.singletonList(sinkCommitInfo))
+                .setBackend_id(10)
+                .setLoad_datacache_metrics(new TLoadDataCacheMetrics().setRead_bytes(100).setWrite_bytes(200).setCount(1));
+
+        List<Runnable> updates = profile.buildLoadInformationUpdates(execState, params);
+        Assertions.assertTrue(profile.getDeltaUrls().isEmpty());
+        Assertions.assertTrue(profile.getLoadCounters().isEmpty());
+        Assertions.assertEquals("", profile.getTrackingUrl());
+        Assertions.assertTrue(profile.getExportFiles().isEmpty());
+        Assertions.assertTrue(profile.getCommitInfos().isEmpty());
+        Assertions.assertTrue(profile.getFailInfos().isEmpty());
+        Assertions.assertTrue(profile.getRejectedRecordPaths().isEmpty());
+        Assertions.assertTrue(profile.getSinkCommitInfos().isEmpty());
+        Assertions.assertTrue(profile.getDataCacheSelectMetrics().getBeMetrics().isEmpty());
+
+        updates.forEach(Runnable::run);
+        Assertions.assertEquals(Collections.singletonList("delta"), profile.getDeltaUrls());
+        Assertions.assertEquals(counters, profile.getLoadCounters());
+        Assertions.assertEquals("tracking", profile.getTrackingUrl());
+        Assertions.assertEquals(Collections.singletonList("export"), profile.getExportFiles());
+        Assertions.assertEquals(Collections.singletonList(commitInfo), profile.getCommitInfos());
+        Assertions.assertEquals(Collections.singletonList(failInfo), profile.getFailInfos());
+        Assertions.assertEquals(Collections.singletonList("backend:rejected"), profile.getRejectedRecordPaths());
+        Assertions.assertEquals(Collections.singletonList(sinkCommitInfo), profile.getSinkCommitInfos());
+        LoadDataCacheMetrics cacheMetrics = profile.getDataCacheSelectMetrics().getBeMetrics().get(10L);
+        Assertions.assertEquals(100, cacheMetrics.getReadBytes().getBytes());
+        Assertions.assertEquals(200, cacheMetrics.getWriteBytes().getBytes());
+        Assertions.assertEquals(1, cacheMetrics.getCount());
+    }
+
+    @Test
+    public void testReceivedBytesAggregateOnlyWhenReported() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        // An instance that reads no stream load pipe, or runs on an older backend, does not report them.
+        profile.buildLoadInformationUpdates(null, new TReportExecStatusParams()
+                .setLoad_counters(Map.of(LoadEtlTask.DPP_NORMAL_ALL, "7", LoadJob.LOADED_BYTES, "100")))
+                .forEach(Runnable::run);
+        Assertions.assertFalse(profile.getLoadCounters().containsKey(LoadJob.RECEIVED_BYTES));
+
+        for (int i = 0; i < 2; i++) {
+            profile.buildLoadInformationUpdates(null, new TReportExecStatusParams()
+                    .setLoad_counters(Map.of(LoadEtlTask.DPP_NORMAL_ALL, "0", LoadJob.RECEIVED_BYTES, "64")))
+                    .forEach(Runnable::run);
+        }
+        Assertions.assertEquals("128", profile.getLoadCounters().get(LoadJob.RECEIVED_BYTES));
+        Assertions.assertEquals("7", profile.getLoadCounters().get(LoadEtlTask.DPP_NORMAL_ALL));
+    }
+
+    @Test
+    public void testLoadCountersAndCacheMetricsAggregateAcrossReports() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        TReportExecStatusParams params = new TReportExecStatusParams()
+                .setBackend_id(10)
+                .setLoad_counters(Map.of(LoadEtlTask.DPP_NORMAL_ALL, "7", LoadEtlTask.DPP_ABNORMAL_ALL, "2",
+                        LoadJob.UNSELECTED_ROWS, "1", LoadJob.LOADED_BYTES, "100"))
+                .setLoad_datacache_metrics(new TLoadDataCacheMetrics().setRead_bytes(100).setWrite_bytes(200).setCount(1));
+        for (int i = 0; i < 2; i++) {
+            profile.buildLoadInformationUpdates(null, params).forEach(Runnable::run);
+        }
+        Assertions.assertEquals("14", profile.getLoadCounters().get(LoadEtlTask.DPP_NORMAL_ALL));
+        Assertions.assertEquals("4", profile.getLoadCounters().get(LoadEtlTask.DPP_ABNORMAL_ALL));
+        Assertions.assertEquals("2", profile.getLoadCounters().get(LoadJob.UNSELECTED_ROWS));
+        Assertions.assertEquals("200", profile.getLoadCounters().get(LoadJob.LOADED_BYTES));
+        LoadDataCacheMetrics cacheMetrics = profile.getDataCacheSelectMetrics().getBeMetrics().get(10L);
+        Assertions.assertEquals(200, cacheMetrics.getReadBytes().getBytes());
+        Assertions.assertEquals(400, cacheMetrics.getWriteBytes().getBytes());
+        Assertions.assertEquals(2, cacheMetrics.getCount());
     }
 
     @Test
@@ -312,6 +422,36 @@ public class QueryRuntimeProfileTest {
         Assertions.assertEquals(3500, queryProfile.getCounter(ProfileKeyDictionary.QUERY_SUM_MEMORY_USAGE).getValue());
     }
 
+    @Test
+    public void testBuildQueryProfileSkipsMissingOperatorTotalTime() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        profile.initFragmentProfiles(1);
+        RuntimeProfile instance = withQueryCounters(buildInstanceProfile("inst-1", "10.0.0.1:9060"), 10, 100, 1000);
+        RuntimeProfile pipeline = instance.getChild("Pipeline (driver_id=0)");
+
+        RuntimeProfile preparedOp = new RuntimeProfile("OLAP_SCAN_OPERATOR (plan_node_id=0)");
+        RuntimeProfile preparedCommon = new RuntimeProfile("CommonMetrics");
+        preparedCommon.addCounter(ProfileKeyDictionary.OPERATOR_TOTAL_TIME, TUnit.TIME_NS, null).setValue(1234L);
+        preparedOp.addChild(preparedCommon);
+        preparedOp.addChild(new RuntimeProfile("UniqueMetrics"));
+        pipeline.addChild(preparedOp);
+
+        RuntimeProfile unpreparedOp = new RuntimeProfile("HASH_JOIN_PROBE (plan_node_id=1)");
+        unpreparedOp.addChild(new RuntimeProfile("CommonMetrics"));
+        unpreparedOp.addChild(new RuntimeProfile("UniqueMetrics"));
+        pipeline.addChild(unpreparedOp);
+
+        profile.getFragmentProfiles().get(0).addChild(instance);
+
+        RuntimeProfile queryProfile = profile.buildQueryProfile(true);
+        Assertions.assertEquals(1234L,
+                queryProfile.getCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_OPERATOR_TIME).getValue());
+        RuntimeProfile mergedFragment = queryProfile.getChildList().get(0).first;
+        RuntimeProfile mergedPipeline = mergedFragment.getChild("Pipeline (driver_id=0)");
+        Assertions.assertNotNull(mergedPipeline);
+        Assertions.assertNotNull(mergedPipeline.getChild("HASH_JOIN_PROBE (plan_node_id=1)"));
+    }
+
     private static RuntimeProfile withQueryCounters(RuntimeProfile instance, long cpuTime, long spillBytes,
                                                     long peakMemory) {
         instance.addCounter(ProfileKeyDictionary.QUERY_CUMULATIVE_CPU_TIME, TUnit.TIME_NS, null).setValue(cpuTime);
@@ -417,6 +557,47 @@ public class QueryRuntimeProfileTest {
         TRuntimeProfileTree profileTree = profile.toThrift();
         params.setLoad_channel_profile(profileTree);
 
+        return params;
+    }
+
+    // The Kafka scan range reports of the instances of a routine load round merge into one: the offsets of their
+    // partitions, the rows and bytes they received, and whether every instance that told reached the end.
+    @Test
+    public void testMergeKafkaScanRangeReports() {
+        QueryRuntimeProfile profile = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        Assertions.assertNull(profile.getKafkaScanRangeReport());
+
+        applyLoadInformation(profile, kafkaScanRangeReport(Map.of(0, 9L), 10, 100, true));
+        applyLoadInformation(profile, kafkaScanRangeReport(Map.of(1, 19L, 2, 4L), 20, 200, false));
+        applyLoadInformation(profile, kafkaScanRangeReport(Map.of(3, 0L), 1, 10, null));
+        TKafkaScanRangeReport merged = profile.getKafkaScanRangeReport();
+        Assertions.assertEquals(Map.of(0, 9L, 1, 19L, 2, 4L, 3, 0L), merged.getPartition_cmt_offset());
+        Assertions.assertEquals(31, merged.getReceived_rows());
+        Assertions.assertEquals(310, merged.getReceived_bytes());
+        Assertions.assertFalse(merged.isReached_end());
+
+        QueryRuntimeProfile allReachedEnd = new QueryRuntimeProfile(connectContext, jobSpec, false);
+        applyLoadInformation(allReachedEnd, kafkaScanRangeReport(Map.of(0, 9L), 10, 100, true));
+        applyLoadInformation(allReachedEnd, kafkaScanRangeReport(Map.of(1, 9L), 10, 100, true));
+        Assertions.assertTrue(allReachedEnd.getKafkaScanRangeReport().isReached_end());
+    }
+
+    private static void applyLoadInformation(QueryRuntimeProfile profile, TReportExecStatusParams params) {
+        profile.buildLoadInformationUpdates(null, params).forEach(Runnable::run);
+    }
+
+    private static TReportExecStatusParams kafkaScanRangeReport(Map<Integer, Long> offsets, long rows, long bytes,
+                                                                Boolean reachedEnd) {
+        TKafkaScanRangeReport report = new TKafkaScanRangeReport();
+        report.setPartition_cmt_offset(new HashMap<>(offsets));
+        report.setPartition_cmt_offset_timestamp(new HashMap<>());
+        report.setReceived_rows(rows);
+        report.setReceived_bytes(bytes);
+        if (reachedEnd != null) {
+            report.setReached_end(reachedEnd);
+        }
+        TReportExecStatusParams params = new TReportExecStatusParams(FrontendServiceVersion.V1);
+        params.setKafka_scan_range_report(report);
         return params;
     }
 }

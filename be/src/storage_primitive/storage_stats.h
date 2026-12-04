@@ -39,6 +39,13 @@ inline bool is_compaction(ReaderType reader_type) {
 
 // ReaderStatistics used to collect statistics when scan data from storage
 struct OlapReaderStatistics {
+    // Bytes read from remote storage, including those a lake reader read while preparing its splits, which are kept
+    // apart from compressed_bytes_read_remote.
+    int64_t remote_bytes_read_with_prepare() const {
+        return compressed_bytes_read_remote + lake_prepared_tablet_bytes_read_remote +
+               lake_prepared_seed_bytes_read_remote;
+    }
+
     int64_t create_segment_iter_ns = 0;
     int64_t io_ns = 0;
     int64_t compressed_bytes_read = 0;
@@ -121,6 +128,8 @@ struct OlapReaderStatistics {
     int64_t rows_vector_index_filtered = 0;
     int64_t rows_bf_filtered = 0;
     int64_t rows_del_filtered = 0;
+    // The part of rows_del_filtered removed after the rows were read, so counted in raw_rows_read.
+    int64_t rows_del_filtered_after_read = 0;
     int64_t del_filter_ns = 0;
     // Rows a vector (ANN) query skipped from the row-level delete-predicate evaluation because their page's
     // zone map proved they match no delete predicate (see SegmentIterator::_apply_del_predicate).
@@ -131,6 +140,10 @@ struct OlapReaderStatistics {
 
     int64_t rows_bitmap_index_filtered = 0;
     int64_t bitmap_index_filter_timer = 0;
+    // lake_scan_warm_index: the bitmap index pages the lookups asked for all at once ahead of reading them, and the
+    // cache blocks those requests newly queued or joined.
+    int64_t bitmap_index_prefetch_pages = 0;
+    int64_t bitmap_index_prefetch_blocks = 0;
     int64_t vector_index_load_ns = 0;
     int64_t get_row_ranges_by_vector_index_timer = 0;
     int64_t vector_index_cache_lookup_ns = 0;
@@ -194,6 +207,33 @@ struct OlapReaderStatistics {
     int64_t prefetch_wait_finish_ns = 0;
     int64_t prefetch_pending_ns = 0;
 
+    // Shared-data remote read scheduler, while it runs: time the reads of this scan waited for their remote reads to be
+    // admitted, time they waited for a cache block fill another read had started, and how many joined such a fill.
+    // The fill wait overlaps the remote read time of the read that started the fill; neither wait is remote IO.
+    int64_t remote_io_queue_wait_ns = 0;
+    int64_t remote_io_fill_wait_ns = 0;
+    int64_t remote_io_fill_joins = 0;
+    // Read-ahead of the segment readers while the remote I/O scheduler is enabled (see SegmentPrefetchWindow): cache
+    // blocks queued for fetching, blocks the scheduler refused because its queue was full, and page ranges handed to
+    // warm_cache_async().
+    int64_t remote_prefetch_blocks = 0;
+    int64_t remote_prefetch_rejected_blocks = 0;
+    int64_t remote_prefetch_ranges = 0;
+    // Pages the read-ahead did not warm because their reads take them from the memory page cache.
+    int64_t remote_prefetch_cached_pages = 0;
+    // Segment readers whose read-ahead stopped at its first page because that page needed no fetch: it was cached, or
+    // the scheduler, its queue full, refused to fetch it.
+    int64_t remote_prefetch_idle_windows = 0;
+    // Segment readers that started to read their late-materialized columns ahead.
+    int64_t remote_prefetch_late_read_ahead = 0;
+    // The first chunk of each segment reader, from its first get_next after it was opened or reused: how many, and
+    // their wall time, so that starting readers cold shows apart from the steady read.
+    int64_t segment_first_chunks = 0;
+    int64_t segment_first_chunk_ns = 0;
+    // Segment readers that started fetching their first blocks while the reader before them was still read
+    // (ChunkIterator::start_read_ahead).
+    int64_t segment_read_ahead_started = 0;
+
     // Segments whose footer was read on behalf of this reader, i.e. that were not already open. Only the
     // callers that pass their statistics to Segment::open count them.
     int64_t segments_opened = 0;
@@ -245,6 +285,22 @@ struct OlapReaderStatistics {
     int64_t lake_prepared_tablet_io_remote_ns = 0;
     int64_t lake_prepared_tablet_io_count_remote = 0;
     int64_t lake_prepared_tablet_bytes_read_remote = 0;
+    // lake_scan_parallel_segment_open: segments whose footer was already open in the metadata cache, so the
+    // tablet preparation took them as they are without a load task.
+    int64_t lake_prepared_tablet_cached_segments = 0;
+    // lake_scan_warm_index, for split and non-split query scans: segments with at least one warmed range, the
+    // block-aligned ranges handed to warm_cache_async(), the cache blocks those calls newly queued or joined, and the
+    // index roots skipped because the segment already holds them in memory.
+    int64_t lake_prepared_tablet_warm_index_segments = 0;
+    int64_t lake_prepared_tablet_warm_index_ranges = 0;
+    int64_t lake_prepared_tablet_warm_index_blocks = 0;
+    int64_t lake_prepared_tablet_warm_index_skipped = 0;
+    // Segments the segment metadata filter excludes from the scan, so they were not warmed, nor, when the non-split
+    // path opened the segments in parallel, opened.
+    int64_t lake_prepared_tablet_warm_index_pruned_segments = 0;
+    // Rowsets of a non-split query scan whose iterators were built inline instead of on the rowset thread pool,
+    // because every segment of the tablet was already open in the metadata cache.
+    int64_t lake_prepared_tablet_inline_rowsets = 0;
     // ------ for lake tablet ------
 
     // ------ for json type, to count flat column ------
@@ -264,6 +320,243 @@ struct OlapReaderStatistics {
     int64_t sample_population_size = 0;       // Records the total number of samples. Granularity can be BLOCK/PAGE
     int64_t sample_build_histogram_count = 0; // Records the number of histogram built for sampling
     int64_t sample_build_histogram_time_ns = 0; // Records the time to build histogram
+
+    // Add only counters produced since the previous snapshot. Parallel merge children keep
+    // cumulative private counters (some readers consult their own totals) and publish snapshots
+    // after each read; the consuming thread alone calls this helper on the shared destination.
+    void add_delta(const OlapReaderStatistics& current, const OlapReaderStatistics& previous) {
+        create_segment_iter_ns += current.create_segment_iter_ns - previous.create_segment_iter_ns;
+        io_ns += current.io_ns - previous.io_ns;
+        compressed_bytes_read += current.compressed_bytes_read - previous.compressed_bytes_read;
+        decompress_ns += current.decompress_ns - previous.decompress_ns;
+        uncompressed_bytes_read += current.uncompressed_bytes_read - previous.uncompressed_bytes_read;
+        bytes_read += current.bytes_read - previous.bytes_read;
+        block_load_ns += current.block_load_ns - previous.block_load_ns;
+        blocks_load += current.blocks_load - previous.blocks_load;
+        block_fetch_ns += current.block_fetch_ns - previous.block_fetch_ns;
+        block_seek_num += current.block_seek_num - previous.block_seek_num;
+        block_seek_ns += current.block_seek_ns - previous.block_seek_ns;
+        decode_dict_ns += current.decode_dict_ns - previous.decode_dict_ns;
+        decode_dict_count += current.decode_dict_count - previous.decode_dict_count;
+        late_materialize_ns += current.late_materialize_ns - previous.late_materialize_ns;
+        late_materialize_rows += current.late_materialize_rows - previous.late_materialize_rows;
+        raw_rows_read += current.raw_rows_read - previous.raw_rows_read;
+        rows_vec_cond_filtered += current.rows_vec_cond_filtered - previous.rows_vec_cond_filtered;
+        vec_cond_ns += current.vec_cond_ns - previous.vec_cond_ns;
+        vec_cond_evaluate_ns += current.vec_cond_evaluate_ns - previous.vec_cond_evaluate_ns;
+        rf_cond_input_rows += current.rf_cond_input_rows - previous.rf_cond_input_rows;
+        rf_cond_output_rows += current.rf_cond_output_rows - previous.rf_cond_output_rows;
+        rf_cond_evaluate_ns += current.rf_cond_evaluate_ns - previous.rf_cond_evaluate_ns;
+        vec_cond_chunk_copy_ns += current.vec_cond_chunk_copy_ns - previous.vec_cond_chunk_copy_ns;
+        branchless_cond_evaluate_ns += current.branchless_cond_evaluate_ns - previous.branchless_cond_evaluate_ns;
+        expr_cond_evaluate_ns += current.expr_cond_evaluate_ns - previous.expr_cond_evaluate_ns;
+        get_rowsets_ns += current.get_rowsets_ns - previous.get_rowsets_ns;
+        get_delvec_ns += current.get_delvec_ns - previous.get_delvec_ns;
+        get_delta_column_group_ns += current.get_delta_column_group_ns - previous.get_delta_column_group_ns;
+        segment_init_ns += current.segment_init_ns - previous.segment_init_ns;
+        column_iterator_init_ns += current.column_iterator_init_ns - previous.column_iterator_init_ns;
+        bitmap_index_iterator_init_ns += current.bitmap_index_iterator_init_ns - previous.bitmap_index_iterator_init_ns;
+        zone_map_filter_ns += current.zone_map_filter_ns - previous.zone_map_filter_ns;
+        rows_key_range_filter_ns += current.rows_key_range_filter_ns - previous.rows_key_range_filter_ns;
+        bf_filter_ns += current.bf_filter_ns - previous.bf_filter_ns;
+        segment_init_prepare_ns += current.segment_init_prepare_ns - previous.segment_init_prepare_ns;
+        rowid_range_filter_ns += current.rowid_range_filter_ns - previous.rowid_range_filter_ns;
+        precomputed_range_filter_ns += current.precomputed_range_filter_ns - previous.precomputed_range_filter_ns;
+        tablet_range_filter_ns += current.tablet_range_filter_ns - previous.tablet_range_filter_ns;
+        del_vector_apply_ns += current.del_vector_apply_ns - previous.del_vector_apply_ns;
+        segment_init_finalize_ns += current.segment_init_finalize_ns - previous.segment_init_finalize_ns;
+        rewrite_predicates_ns += current.rewrite_predicates_ns - previous.rewrite_predicates_ns;
+        init_context_ns += current.init_context_ns - previous.init_context_ns;
+        segment_stats_filtered += current.segment_stats_filtered - previous.segment_stats_filtered;
+        segment_zone_map_filter_ns += current.segment_zone_map_filter_ns - previous.segment_zone_map_filter_ns;
+        rows_key_range_filtered += current.rows_key_range_filtered - previous.rows_key_range_filtered;
+        rows_after_key_range += current.rows_after_key_range - previous.rows_after_key_range;
+        rows_key_range_num += current.rows_key_range_num - previous.rows_key_range_num;
+        rows_stats_filtered += current.rows_stats_filtered - previous.rows_stats_filtered;
+        rows_vector_index_filtered += current.rows_vector_index_filtered - previous.rows_vector_index_filtered;
+        rows_bf_filtered += current.rows_bf_filtered - previous.rows_bf_filtered;
+        rows_del_filtered += current.rows_del_filtered - previous.rows_del_filtered;
+        del_filter_ns += current.del_filter_ns - previous.del_filter_ns;
+        rows_del_predicate_zone_map_pruned +=
+                current.rows_del_predicate_zone_map_pruned - previous.rows_del_predicate_zone_map_pruned;
+        total_pages_num += current.total_pages_num - previous.total_pages_num;
+        cached_pages_num += current.cached_pages_num - previous.cached_pages_num;
+        rows_bitmap_index_filtered += current.rows_bitmap_index_filtered - previous.rows_bitmap_index_filtered;
+        bitmap_index_filter_timer += current.bitmap_index_filter_timer - previous.bitmap_index_filter_timer;
+        vector_index_load_ns += current.vector_index_load_ns - previous.vector_index_load_ns;
+        get_row_ranges_by_vector_index_timer +=
+                current.get_row_ranges_by_vector_index_timer - previous.get_row_ranges_by_vector_index_timer;
+        vector_index_cache_lookup_ns += current.vector_index_cache_lookup_ns - previous.vector_index_cache_lookup_ns;
+        vector_index_file_open_ns += current.vector_index_file_open_ns - previous.vector_index_file_open_ns;
+        vector_index_read_file_ns += current.vector_index_read_file_ns - previous.vector_index_read_file_ns;
+        vector_index_init_index_ns += current.vector_index_init_index_ns - previous.vector_index_init_index_ns;
+        vector_index_searcher_init_ns += current.vector_index_searcher_init_ns - previous.vector_index_searcher_init_ns;
+        vector_index_cache_hit_count += current.vector_index_cache_hit_count - previous.vector_index_cache_hit_count;
+        vector_index_cache_miss_count += current.vector_index_cache_miss_count - previous.vector_index_cache_miss_count;
+        vector_search_timer += current.vector_search_timer - previous.vector_search_timer;
+        process_vector_distance_and_id_timer +=
+                current.process_vector_distance_and_id_timer - previous.process_vector_distance_and_id_timer;
+        rows_del_vec_filtered += current.rows_del_vec_filtered - previous.rows_del_vec_filtered;
+        gin_index_filter_ns += current.gin_index_filter_ns - previous.gin_index_filter_ns;
+        rows_gin_filtered += current.rows_gin_filtered - previous.rows_gin_filtered;
+        gin_prefix_filter_ns += current.gin_prefix_filter_ns - previous.gin_prefix_filter_ns;
+        gin_ngram_filter_dict_ns += current.gin_ngram_filter_dict_ns - previous.gin_ngram_filter_dict_ns;
+        gin_predicate_filter_dict_ns += current.gin_predicate_filter_dict_ns - previous.gin_predicate_filter_dict_ns;
+        gin_dict_count += current.gin_dict_count - previous.gin_dict_count;
+        gin_ngram_dict_count += current.gin_ngram_dict_count - previous.gin_ngram_dict_count;
+        gin_ngram_dict_filtered += current.gin_ngram_dict_filtered - previous.gin_ngram_dict_filtered;
+        gin_predicate_dict_filtered += current.gin_predicate_dict_filtered - previous.gin_predicate_dict_filtered;
+        rowsets_read_count += current.rowsets_read_count - previous.rowsets_read_count;
+        segments_read_count += current.segments_read_count - previous.segments_read_count;
+        phy_rowsets_count += current.phy_rowsets_count - previous.phy_rowsets_count;
+        phy_segments_count += current.phy_segments_count - previous.phy_segments_count;
+        total_columns_data_page_count += current.total_columns_data_page_count - previous.total_columns_data_page_count;
+        runtime_stats_filtered += current.runtime_stats_filtered - previous.runtime_stats_filtered;
+        read_pk_index_ns += current.read_pk_index_ns - previous.read_pk_index_ns;
+        segment_metadata_filtered += current.segment_metadata_filtered - previous.segment_metadata_filtered;
+        segments_metadata_filtered += current.segments_metadata_filtered - previous.segments_metadata_filtered;
+        pages_from_local_disk += current.pages_from_local_disk - previous.pages_from_local_disk;
+        compressed_bytes_read_local_disk +=
+                current.compressed_bytes_read_local_disk - previous.compressed_bytes_read_local_disk;
+        compressed_bytes_write_local_disk +=
+                current.compressed_bytes_write_local_disk - previous.compressed_bytes_write_local_disk;
+        compressed_bytes_read_remote += current.compressed_bytes_read_remote - previous.compressed_bytes_read_remote;
+        compressed_bytes_read_request += current.compressed_bytes_read_request - previous.compressed_bytes_read_request;
+        io_count += current.io_count - previous.io_count;
+        io_count_local_disk += current.io_count_local_disk - previous.io_count_local_disk;
+        io_count_remote += current.io_count_remote - previous.io_count_remote;
+        io_count_request += current.io_count_request - previous.io_count_request;
+        io_ns_read_local_disk += current.io_ns_read_local_disk - previous.io_ns_read_local_disk;
+        io_ns_write_local_disk += current.io_ns_write_local_disk - previous.io_ns_write_local_disk;
+        io_ns_remote += current.io_ns_remote - previous.io_ns_remote;
+        prefetch_hit_count += current.prefetch_hit_count - previous.prefetch_hit_count;
+        prefetch_wait_finish_ns += current.prefetch_wait_finish_ns - previous.prefetch_wait_finish_ns;
+        prefetch_pending_ns += current.prefetch_pending_ns - previous.prefetch_pending_ns;
+        segments_opened += current.segments_opened - previous.segments_opened;
+        lake_prepared_rowsets += current.lake_prepared_rowsets - previous.lake_prepared_rowsets;
+        lake_prepared_segments += current.lake_prepared_segments - previous.lake_prepared_segments;
+        lake_prepared_scan_rows += current.lake_prepared_scan_rows - previous.lake_prepared_scan_rows;
+        lake_prepared_scan_ranges += current.lake_prepared_scan_ranges - previous.lake_prepared_scan_ranges;
+        lake_reusable_segment_iter_created +=
+                current.lake_reusable_segment_iter_created - previous.lake_reusable_segment_iter_created;
+        lake_reusable_segment_iter_reused +=
+                current.lake_reusable_segment_iter_reused - previous.lake_reusable_segment_iter_reused;
+        lake_prepared_seed_ns += current.lake_prepared_seed_ns - previous.lake_prepared_seed_ns;
+        lake_prepared_seed_io_ns += current.lake_prepared_seed_io_ns - previous.lake_prepared_seed_io_ns;
+        lake_prepared_seed_io_count += current.lake_prepared_seed_io_count - previous.lake_prepared_seed_io_count;
+        lake_prepared_seed_io_remote_ns +=
+                current.lake_prepared_seed_io_remote_ns - previous.lake_prepared_seed_io_remote_ns;
+        lake_prepared_seed_io_count_remote +=
+                current.lake_prepared_seed_io_count_remote - previous.lake_prepared_seed_io_count_remote;
+        lake_prepared_seed_bytes_read_remote +=
+                current.lake_prepared_seed_bytes_read_remote - previous.lake_prepared_seed_bytes_read_remote;
+        lake_prepared_seed_segment_init_ns +=
+                current.lake_prepared_seed_segment_init_ns - previous.lake_prepared_seed_segment_init_ns;
+        lake_prepared_seed_vector_index_load_ns +=
+                current.lake_prepared_seed_vector_index_load_ns - previous.lake_prepared_seed_vector_index_load_ns;
+        lake_prepared_seed_get_row_ranges_by_vector_index_ns +=
+                current.lake_prepared_seed_get_row_ranges_by_vector_index_ns -
+                previous.lake_prepared_seed_get_row_ranges_by_vector_index_ns;
+        lake_prepared_seed_vector_index_cache_lookup_ns += current.lake_prepared_seed_vector_index_cache_lookup_ns -
+                                                           previous.lake_prepared_seed_vector_index_cache_lookup_ns;
+        lake_prepared_seed_vector_index_file_open_ns += current.lake_prepared_seed_vector_index_file_open_ns -
+                                                        previous.lake_prepared_seed_vector_index_file_open_ns;
+        lake_prepared_seed_vector_index_read_file_ns += current.lake_prepared_seed_vector_index_read_file_ns -
+                                                        previous.lake_prepared_seed_vector_index_read_file_ns;
+        lake_prepared_seed_vector_index_init_index_ns += current.lake_prepared_seed_vector_index_init_index_ns -
+                                                         previous.lake_prepared_seed_vector_index_init_index_ns;
+        lake_prepared_seed_vector_index_searcher_init_ns += current.lake_prepared_seed_vector_index_searcher_init_ns -
+                                                            previous.lake_prepared_seed_vector_index_searcher_init_ns;
+        lake_prepared_seed_vector_index_cache_hit_count += current.lake_prepared_seed_vector_index_cache_hit_count -
+                                                           previous.lake_prepared_seed_vector_index_cache_hit_count;
+        lake_prepared_seed_vector_index_cache_miss_count += current.lake_prepared_seed_vector_index_cache_miss_count -
+                                                            previous.lake_prepared_seed_vector_index_cache_miss_count;
+        lake_prepared_seed_vector_search_ns +=
+                current.lake_prepared_seed_vector_search_ns - previous.lake_prepared_seed_vector_search_ns;
+        lake_prepared_seed_process_vector_distance_and_id_ns +=
+                current.lake_prepared_seed_process_vector_distance_and_id_ns -
+                previous.lake_prepared_seed_process_vector_distance_and_id_ns;
+        lake_prepared_seed_rows_vector_index_filtered += current.lake_prepared_seed_rows_vector_index_filtered -
+                                                         previous.lake_prepared_seed_rows_vector_index_filtered;
+        lake_prepared_seed_zonemap_ns += current.lake_prepared_seed_zonemap_ns - previous.lake_prepared_seed_zonemap_ns;
+        lake_prepared_seed_zonemap_filtered_rows +=
+                current.lake_prepared_seed_zonemap_filtered_rows - previous.lake_prepared_seed_zonemap_filtered_rows;
+        lake_prepared_seed_bf_ns += current.lake_prepared_seed_bf_ns - previous.lake_prepared_seed_bf_ns;
+        lake_prepared_seed_bf_filtered_rows +=
+                current.lake_prepared_seed_bf_filtered_rows - previous.lake_prepared_seed_bf_filtered_rows;
+        lake_prepared_tablet_prepare_ns +=
+                current.lake_prepared_tablet_prepare_ns - previous.lake_prepared_tablet_prepare_ns;
+        lake_prepared_tablet_segment_open_ns +=
+                current.lake_prepared_tablet_segment_open_ns - previous.lake_prepared_tablet_segment_open_ns;
+        lake_prepared_tablet_segments += current.lake_prepared_tablet_segments - previous.lake_prepared_tablet_segments;
+        lake_prepared_tablet_segments_opened +=
+                current.lake_prepared_tablet_segments_opened - previous.lake_prepared_tablet_segments_opened;
+        lake_prepared_tablet_io_ns += current.lake_prepared_tablet_io_ns - previous.lake_prepared_tablet_io_ns;
+        lake_prepared_tablet_io_count += current.lake_prepared_tablet_io_count - previous.lake_prepared_tablet_io_count;
+        lake_prepared_tablet_io_remote_ns +=
+                current.lake_prepared_tablet_io_remote_ns - previous.lake_prepared_tablet_io_remote_ns;
+        lake_prepared_tablet_io_count_remote +=
+                current.lake_prepared_tablet_io_count_remote - previous.lake_prepared_tablet_io_count_remote;
+        lake_prepared_tablet_bytes_read_remote +=
+                current.lake_prepared_tablet_bytes_read_remote - previous.lake_prepared_tablet_bytes_read_remote;
+        json_flatten_ns += current.json_flatten_ns - previous.json_flatten_ns;
+        json_cast_ns += current.json_cast_ns - previous.json_cast_ns;
+        json_merge_ns += current.json_merge_ns - previous.json_merge_ns;
+        json_init_ns += current.json_init_ns - previous.json_init_ns;
+        sample_time_ns += current.sample_time_ns - previous.sample_time_ns;
+        sample_size += current.sample_size - previous.sample_size;
+        sample_population_size += current.sample_population_size - previous.sample_population_size;
+        sample_build_histogram_count += current.sample_build_histogram_count - previous.sample_build_histogram_count;
+        sample_build_histogram_time_ns +=
+                current.sample_build_histogram_time_ns - previous.sample_build_histogram_time_ns;
+        rows_del_filtered_after_read += current.rows_del_filtered_after_read - previous.rows_del_filtered_after_read;
+        bitmap_index_prefetch_pages += current.bitmap_index_prefetch_pages - previous.bitmap_index_prefetch_pages;
+        bitmap_index_prefetch_blocks += current.bitmap_index_prefetch_blocks - previous.bitmap_index_prefetch_blocks;
+        remote_io_queue_wait_ns += current.remote_io_queue_wait_ns - previous.remote_io_queue_wait_ns;
+        remote_io_fill_wait_ns += current.remote_io_fill_wait_ns - previous.remote_io_fill_wait_ns;
+        remote_io_fill_joins += current.remote_io_fill_joins - previous.remote_io_fill_joins;
+        remote_prefetch_blocks += current.remote_prefetch_blocks - previous.remote_prefetch_blocks;
+        remote_prefetch_rejected_blocks +=
+                current.remote_prefetch_rejected_blocks - previous.remote_prefetch_rejected_blocks;
+        remote_prefetch_ranges += current.remote_prefetch_ranges - previous.remote_prefetch_ranges;
+        remote_prefetch_late_read_ahead +=
+                current.remote_prefetch_late_read_ahead - previous.remote_prefetch_late_read_ahead;
+        segment_first_chunks += current.segment_first_chunks - previous.segment_first_chunks;
+        segment_first_chunk_ns += current.segment_first_chunk_ns - previous.segment_first_chunk_ns;
+        segment_read_ahead_started += current.segment_read_ahead_started - previous.segment_read_ahead_started;
+        lake_prepared_tablet_cached_segments +=
+                current.lake_prepared_tablet_cached_segments - previous.lake_prepared_tablet_cached_segments;
+        lake_prepared_tablet_warm_index_segments +=
+                current.lake_prepared_tablet_warm_index_segments - previous.lake_prepared_tablet_warm_index_segments;
+        lake_prepared_tablet_warm_index_ranges +=
+                current.lake_prepared_tablet_warm_index_ranges - previous.lake_prepared_tablet_warm_index_ranges;
+        lake_prepared_tablet_warm_index_blocks +=
+                current.lake_prepared_tablet_warm_index_blocks - previous.lake_prepared_tablet_warm_index_blocks;
+        lake_prepared_tablet_warm_index_skipped +=
+                current.lake_prepared_tablet_warm_index_skipped - previous.lake_prepared_tablet_warm_index_skipped;
+        lake_prepared_tablet_warm_index_pruned_segments += current.lake_prepared_tablet_warm_index_pruned_segments -
+                                                           previous.lake_prepared_tablet_warm_index_pruned_segments;
+        lake_prepared_tablet_inline_rowsets +=
+                current.lake_prepared_tablet_inline_rowsets - previous.lake_prepared_tablet_inline_rowsets;
+        const auto add_map_delta = [](auto& destination, const auto& now, const auto& before) {
+            for (const auto& [key, value] : now) {
+                const auto it = before.find(key);
+                destination[key] += value - (it == before.end() ? 0 : it->second);
+            }
+        };
+        add_map_delta(flat_json_hits, current.flat_json_hits, previous.flat_json_hits);
+        add_map_delta(merge_json_hits, current.merge_json_hits, previous.merge_json_hits);
+        add_map_delta(dynamic_json_hits, current.dynamic_json_hits, previous.dynamic_json_hits);
+        add_map_delta(extract_json_hits, current.extract_json_hits, previous.extract_json_hits);
+    }
+
+    // Adds the remote read scheduler waits of |other|. Every path that moves the IO of one statistics object into
+    // another adds these as well, or the waits of those reads never reach the profile.
+    void add_remote_io_waits(const OlapReaderStatistics& other) {
+        remote_io_queue_wait_ns += other.remote_io_queue_wait_ns;
+        remote_io_fill_wait_ns += other.remote_io_fill_wait_ns;
+        remote_io_fill_joins += other.remote_io_fill_joins;
+    }
 
     // Merge task-local reader statistics after parallel rowset reads. Include every counter so
     // the existing query and load profiles retain their complete totals.
@@ -319,12 +612,15 @@ struct OlapReaderStatistics {
         rows_vector_index_filtered += other.rows_vector_index_filtered;
         rows_bf_filtered += other.rows_bf_filtered;
         rows_del_filtered += other.rows_del_filtered;
+        rows_del_filtered_after_read += other.rows_del_filtered_after_read;
         del_filter_ns += other.del_filter_ns;
         rows_del_predicate_zone_map_pruned += other.rows_del_predicate_zone_map_pruned;
         total_pages_num += other.total_pages_num;
         cached_pages_num += other.cached_pages_num;
         rows_bitmap_index_filtered += other.rows_bitmap_index_filtered;
         bitmap_index_filter_timer += other.bitmap_index_filter_timer;
+        bitmap_index_prefetch_pages += other.bitmap_index_prefetch_pages;
+        bitmap_index_prefetch_blocks += other.bitmap_index_prefetch_blocks;
         vector_index_load_ns += other.vector_index_load_ns;
         get_row_ranges_by_vector_index_timer += other.get_row_ranges_by_vector_index_timer;
         vector_index_cache_lookup_ns += other.vector_index_cache_lookup_ns;
@@ -370,6 +666,16 @@ struct OlapReaderStatistics {
         prefetch_hit_count += other.prefetch_hit_count;
         prefetch_wait_finish_ns += other.prefetch_wait_finish_ns;
         prefetch_pending_ns += other.prefetch_pending_ns;
+        add_remote_io_waits(other);
+        remote_prefetch_blocks += other.remote_prefetch_blocks;
+        remote_prefetch_rejected_blocks += other.remote_prefetch_rejected_blocks;
+        remote_prefetch_ranges += other.remote_prefetch_ranges;
+        remote_prefetch_cached_pages += other.remote_prefetch_cached_pages;
+        remote_prefetch_idle_windows += other.remote_prefetch_idle_windows;
+        remote_prefetch_late_read_ahead += other.remote_prefetch_late_read_ahead;
+        segment_first_chunks += other.segment_first_chunks;
+        segment_first_chunk_ns += other.segment_first_chunk_ns;
+        segment_read_ahead_started += other.segment_read_ahead_started;
         lake_prepared_rowsets += other.lake_prepared_rowsets;
         lake_prepared_segments += other.lake_prepared_segments;
         lake_prepared_scan_rows += other.lake_prepared_scan_rows;
@@ -391,6 +697,13 @@ struct OlapReaderStatistics {
         lake_prepared_tablet_io_remote_ns += other.lake_prepared_tablet_io_remote_ns;
         lake_prepared_tablet_io_count_remote += other.lake_prepared_tablet_io_count_remote;
         lake_prepared_tablet_bytes_read_remote += other.lake_prepared_tablet_bytes_read_remote;
+        lake_prepared_tablet_cached_segments += other.lake_prepared_tablet_cached_segments;
+        lake_prepared_tablet_warm_index_segments += other.lake_prepared_tablet_warm_index_segments;
+        lake_prepared_tablet_warm_index_ranges += other.lake_prepared_tablet_warm_index_ranges;
+        lake_prepared_tablet_warm_index_blocks += other.lake_prepared_tablet_warm_index_blocks;
+        lake_prepared_tablet_warm_index_skipped += other.lake_prepared_tablet_warm_index_skipped;
+        lake_prepared_tablet_warm_index_pruned_segments += other.lake_prepared_tablet_warm_index_pruned_segments;
+        lake_prepared_tablet_inline_rowsets += other.lake_prepared_tablet_inline_rowsets;
         lake_prepared_seed_segment_init_ns += other.lake_prepared_seed_segment_init_ns;
         lake_prepared_seed_vector_index_load_ns += other.lake_prepared_seed_vector_index_load_ns;
         lake_prepared_seed_get_row_ranges_by_vector_index_ns +=
@@ -451,5 +764,10 @@ const char* const kIONsWriteRemote = "io_ns_write_remote";
 const char* const kPrefetchHitCount = "prefetch_hit_count";
 const char* const kPrefetchWaitFinishNs = "prefetch_wait_finish_ns";
 const char* const kPrefetchPendingNs = "prefetch_pending_ns";
+const char* const kRemoteQueueWaitNs = "remote_queue_wait_ns";
+const char* const kRemoteFillWaitNs = "remote_fill_wait_ns";
+const char* const kRemoteFillJoins = "remote_fill_joins";
+const char* const kPrefetchBlocksSubmitted = "prefetch_blocks_submitted";
+const char* const kPrefetchBlocksRejected = "prefetch_blocks_rejected";
 
 } // namespace starrocks

@@ -2,6 +2,7 @@
 displayed_sidebar: docs
 hide_table_of_contents: true
 description: "Alphabetical d - h"
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # メトリクス d から h
@@ -13,7 +14,7 @@ description: "Alphabetical d - h"
 - [非同期マテリアライズドビューのメトリクス](../metrics-materialized_view.md)
 - [共有データダッシュボードのメトリクス、およびStarletダッシュボードのメトリクス](../metrics-shared-data.md)
 
-StarRocksクラスターの監視サービスを構築する方法の詳細については、以下を参照してください。[監視とアラート](../monitoring.md).
+StarRocksクラスターの監視サービスを構築する方法の詳細については、以下を参照してください。[監視とアラート](../prometheus_grafana.md).
 
 :::
 
@@ -412,6 +413,24 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - タイプ: 平均
 - 説明: スキーマ変更中のジョブの数。
 
+## `flat_json_compaction_fallback_total`
+
+- 単位: カウント
+- タイプ: 累積値
+- 説明: コンパクション中のフラット化失敗により、通常の JSON へのフォールバックを試みた回数。通常の JSON マージおよび `flat_json_compaction_plain_fallback_total` が計測するメモリしきい値によるフォールバックは含みません。
+
+## `flat_json_write_declined_total`
+
+- 単位: カウント
+- タイプ: 累積値
+- 説明: セグメントの列書き込み中に NULL 行の割合が設定しきい値を超えたため、JSON のフラット化を見送った回数。すべての行が NULL の列、および通常の抽出可能なパスがない場合は含みません。
+
+## `flat_json_write_fallback_total`
+
+- 単位: カウント
+- タイプ: 累積値
+- 説明: 取り込み中のフラット化失敗により、通常の JSON へのフォールバックを試みた回数。抽出に適したパスがない列は含みません。
+
 ## `float_column_pool_bytes`
 
 - 単位: バイト
@@ -445,6 +464,13 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - タイプ: カウンター
 - ラベル: `fstype` (`cachefs`)
 - 説明: 共有データクラスタでクラウドネイティブテーブルのファイルを読み取る際の、データキャッシュの累積ミス数。1 回の読み取りは最大で 1 つのキャッシュブロックを対象とします。バイト数ベースのメトリクスについては `default_cache_miss_bytes` を参照してください。
+
+## `gtid_timestamp_ahead_of_clock_ms`
+
+- 単位: ミリ秒
+- タイプ: 瞬間
+- ラベル: `is_leader`
+- 説明: Leader FE 上の gtid ジェネレーターの直近タイムスタンプがローカル壁時計よりどれだけ進んでいるか（`max(0, lastTimestamp - now)`）。正の値はジェネレーターがこの FE の時計より進んでいることを示します。フェイルオーバー直後は通常 `gtid_batch_window_ms` 以下で、壁時計が追いつくと `0` に戻ります。ウィンドウを大きく上回る値が長く続く場合、過去に発行したタイムスタンプがこの FE の時計より大幅に進んでおり、メタデータに永続化済みです。Leader FE のみが報告します（`is_leader="true"`）。まだ gtid を発行していない場合、および壁時計が追いついた場合は `0` です。
 
 ## `hive_write_bytes`
 

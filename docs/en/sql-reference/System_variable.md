@@ -2,12 +2,11 @@
 displayed_sidebar: docs
 keywords: ['session variable']
 description: "StarRocks provides many system variables that can be set and modified to suit your requirements."
+products: [oss, enterprise, cloud, anywhere]
 ---
 
 # System variables
 
-import VariableWarehouse from '../_assets/commonMarkdown/variable_warehouse.mdx'
-import EditionSpecificVariable from '../_assets/commonMarkdown/Edition_Specific_Variable.mdx'
 
 StarRocks provides many system variables that can be set and modified to suit your requirements. This section describes the variables supported by StarRocks. You can view the settings of these variables by running the [SHOW VARIABLES](sql-statements/cluster-management/config_vars/SHOW_VARIABLES.md) command on your MySQL client. You can also use the [SET](sql-statements/cluster-management/config_vars/SET.md) command to dynamically set or modify variables. You can make these variables take effect globally on the entire system, only in the current session, or only in a single query statement.
 
@@ -15,14 +14,7 @@ The variables in StarRocks refer to the variable sets in MySQL, but **some varia
 
 > **NOTE**
 >
-> Any user has the privilege to run SHOW VARIABLES and make a variable take effect at session level. However, only users with the SYSTEM-level OPERATE privilege can make a variable take effect globally. Globally effective variables take effect on all the future sessions (excluding the current session).
->
-> If you want to make a setting change for the current session and also make that setting change apply to all future sessions, you can make the change twice, once without the `GLOBAL` modifier and once with it. For example:
->
-> ```SQL
-> SET query_mem_limit = 137438953472; -- Apply to the current session.
-> SET GLOBAL query_mem_limit = 137438953472; -- Apply to all future sessions.
-> ```
+> Any user has the privilege to run SHOW VARIABLES and make a variable take effect at session level. However, only users with the SYSTEM-level OPERATE privilege can make a variable take effect globally. Globally effective variables take effect on the current session and all the future sessions, but not on other existing sessions.
 
 ## Variable hierarchy and types
 
@@ -48,7 +40,7 @@ SHOW VARIABLES LIKE '%time_zone%';
 
 ### Set variables globally or for a single session
 
-You can set variables to take effect **globally** or **only on the current session**. When set to global, the new value will be used for all the future sessions, while the current session still uses the original value. When set to "current session only", the variable will only take effect on the current session.
+You can set variables to take effect **globally** or **only on the current session**. When set to global, the new value will be used by the current session and all the future sessions, while other existing sessions still use the original value until you run [REFRESH CONNECTIONS](sql-statements/cluster-management/config_vars/REFRESH_CONNECTIONS.md). Variables that only take effect globally (listed below) are an exception: a new value takes effect on all sessions at once. When set to "current session only", the variable will only take effect on the current session.
 
 A variable set by `SET <var_name> = xxx;` only takes effect for the current session. Example:
 
@@ -141,7 +133,7 @@ DELETE /*+ SET_VAR(query_mem_limit = 8589934592) */
 FROM my_table PARTITION p1
 WHERE k1 = 3;
 
-INSERT /*+ SET_VAR(insert_timeout = 10000000) */
+INSERT /*+ SET_VAR(insert_timeout = 86400) */
 INTO insert_wiki_edit
     SELECT * FROM FILES(
         "path" = "s3://inserttest/parquet/insert_wiki_edit_append.parquet",
@@ -157,8 +149,8 @@ You can also set multiple variables in a single statement. Example:
 ```sql
 SELECT /*+ SET_VAR
   (
-  exec_mem_limit = 515396075520,
-  query_timeout=10000000,
+  query_mem_limit = 515396075520,
+  query_timeout=86400,
   batch_size=4096,
   parallel_fragment_exec_instance_num=32
   )
@@ -197,6 +189,7 @@ If you want to activate the roles assigned to you in a session, use the [SET ROL
 * **Data type**: long
 * **Range**: [0, 9223372036854775807]
 * **Scope**: Session, Global
+* **Introduced in**: v4.2.0
 
 Supports `SET`, `SET GLOBAL`, and statement-level `SET_VAR` hints without restarting. For strategy details and examples, see [Reducing AI input rows](sql-functions/ai-functions/ai_functions.mdx#reducing-ai-input-rows).
 
@@ -206,6 +199,13 @@ Supports `SET`, `SET GLOBAL`, and statement-level `SET_VAR` hints without restar
 * **Default**: `""`
 * **Data type**: String
 * **Scope**: Session
+
+### array_agg_low_cardinality_optimize
+
+* **Description**: Whether to apply low-cardinality (dictionary-based) optimization to [`array_agg`](sql-functions/array-functions/array_agg.md) on low-cardinality string columns. Takes effect only when `array_low_cardinality_optimize` and `struct_low_cardinality_optimize` are also `true`.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
 
 ### array_low_cardinality_optimize
 
@@ -260,19 +260,19 @@ Used for MySQL client compatibility. No practical usage.
 * **Description**: Used to set the threshold for big queries. When the session variable `enable_profile` is set to `false` and the amount of time taken by a query exceeds the threshold specified by the variable `big_query_profile_threshold`, a profile is generated for that query.
 
   Note: In versions v3.1.5 to v3.1.7, as well as v3.2.0 to v3.2.2, we introduced the `big_query_profile_second_threshold` for setting the threshold for big queries. In versions v3.1.8, v3.2.3, and subsequent releases, this parameter has been replaced by `big_query_profile_threshold` to offer more flexible configuration options.
-* **Default**: 0
-* **Unit**: Second
+* **Default**: `30s` from v3.3.12, v3.4.2, and v3.5.0 onwards. `0` in earlier versions, which disables this feature.
+* **Unit**: Specified in the value with a time unit, for example, `30s`, `500ms`, or `1m`.
 * **Data type**: String
 * **Introduced in**: v3.1
 
 ### blacklist_backup_routing
 
 * **Scope**: Session
-* **Description**: In shared-data mode, if the compute node the plan prefers for a scan is not among the workers available to the current query (for example, the node is down or appears on the host blocklist), the planner must choose a backup compute node. This variable sets how that backup is chosen among eligible nodes (other than the primary). `RANDOM` samples uniformly at random from the eligible set. `CIRCULAR` walks the sorted compute node id ring from the primary and takes the first eligible node (deterministic). `TABLET_HASH` takes the eligible node with the highest hash of the tablet and the node (rendezvous hashing): the tablets of an unavailable node spread evenly over the other nodes, while each tablet keeps going to the same backup across queries, so its data is cached on only one backup node. For a colocated scan, the hash uses the colocation group and the bucket instead of the tablet, so every table in the group sends the same bucket to the same backup. FEs choose the same backup for a tablet as long as they see the same set of eligible nodes. The variable also applies when a load (for example, `INSERT`) writes to a tablet whose compute node is unavailable. Which nodes are eligible for backup also depends on `skip_black_list`: by default, nodes on the host blocklist are excluded; if `skip_black_list` is `true`, a node that is on the blocklist may still be chosen as a backup when it is otherwise available (for example, alive and in the warehouse).
-* **Default**: `TABLET_HASH`
+* **Description**: In shared-data mode, if the compute node the plan prefers for a scan is not among the workers available to the current query (for example, the node is down or appears on the host blocklist), the planner must choose a backup compute node. This variable sets how that backup is chosen among eligible nodes (other than the primary). `RANDOM` samples uniformly at random from the eligible set. `CIRCULAR` walks the sorted compute node id ring from the primary and takes the first eligible node (deterministic). `TABLET_HASH` takes the eligible node with the highest hash of the tablet and the node (rendezvous hashing): the tablets of an unavailable node spread evenly over the other nodes, while each tablet keeps going to the same backup across queries, so its data is cached on only one backup node. For a colocated scan, the hash uses the colocation group and the bucket instead of the tablet, so every table in the group sends the same bucket to the same backup. FEs choose the same backup for a tablet as long as they see the same set of eligible nodes. The variable also applies when a load (for example, `INSERT`) writes to a tablet whose compute node is unavailable. Which nodes are eligible for backup also depends on `skip_black_list`: by default, nodes on the host blocklist are excluded; if `skip_black_list` is `true`, a node that is on the blocklist may still be chosen as a backup when it is otherwise available (for example, alive and in the warehouse). The default value is changed from `CIRCULAR` to `TABLET_HASH` in v4.2.0.
+* **Default**: `TABLET_HASH` (versions earlier than v4.2.0: `CIRCULAR`)
 * **Data type**: String
 * **Valid values**: `CIRCULAR`, `RANDOM`, `TABLET_HASH`
-* **Introduced in**: -
+* **Introduced in**: v4.1.1
 
 ### broadcast_mem_exceeded_penalty_factor
 
@@ -281,6 +281,7 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: `1000.0`
 * **Data Type**: Double
 * **Valid Values**: Finite numbers in `[1.0, 1000000.0]`. Values outside this range, non-numeric values, `NaN`, and infinity are rejected.
+* **Introduced in**: v4.2.0
 
 You can use `SET`, `SET GLOBAL`, or a statement-level `SET_VAR` hint. For example:
 
@@ -297,6 +298,7 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Unit**: Byte
 * **Data Type**: long
 * **Valid Values**: [0, 9223372036854775807]
+* **Introduced in**: v4.2.0
 
 ### broadcast_row_limit
 
@@ -408,6 +410,7 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Scope**: Session
 * **Default**: `true`
 * **Data Type**: Boolean
+* **Introduced in**: v4.2.0
 
 ### cbo_use_correlated_predicate_estimate
 
@@ -416,6 +419,13 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Default**: `true`
 * **Data Type**: boolean
 * **Introduced in**: v3.5.0
+
+### cbo_variant_path_rewrite
+
+* **Description**: Whether the optimizer rewrites VARIANT path functions that use constant paths, such as `get_variant_int(v, '$.a.b')`, into direct reads of the subfield (`v.a.b`) in queries on Iceberg tables, so that these reads can use subfield pruning and predicate pushdown on shredded VARIANT columns. Only paths made up of object field names are rewritten.
+* **Default**: false
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
 
 ### character_set_database (global)
 
@@ -475,6 +485,16 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Default**: uncompressed
 * **Data type**: String
 * **Introduced in**: v3.2.3
+
+### connector_sink_shuffle_mode
+
+* **Description**: Whether to shuffle data by the partition columns before writing it to a partitioned Iceberg or Hive table. With the shuffle, the data of each partition is written by one node, which produces fewer and larger files. From v4.2.0 onwards, this variable also applies to Hive tables. Valid values:
+  * `force`: Always shuffles.
+  * `auto`: Shuffles when the estimated number of partitions to write is at least 500 or at least twice the number of BE and CN nodes.
+  * `never`: Never shuffles.
+* **Default**: auto
+* **Data type**: String
+* **Introduced in**: v4.0.5
 
 ### connector_sink_target_max_file_size
 
@@ -590,7 +610,7 @@ Used to set the default storage format used by the storage engine of the computi
 * **Default**: `NONE`
 * **Data Type**: String
 * **Valid values**: `NONE`, `INVOKER`
-* **Introduced in**: v4.1.1
+* **Introduced in**: v4.2.0
 
 ### disable_colocate_join
 
@@ -633,10 +653,19 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: false
 * **Introduced in**: v3.4.0
 
+### dynamic_partition_prune_limit
+
+* **Description**: The maximum number of partition key values in a partition for BE-side dynamic partition pruning. FE sends the value range of the partition columns of each partition to BE, so that BE can prune partitions during execution. FE does not send the range of a partition that covers more partition key values than this limit, and BE does not prune that partition dynamically.
+* **Default**: 4096
+* **Data type**: Int
+* **Introduced in**: v4.1.1
+
 ### enable_adaptive_sink_dop
 
-* **Description**: Specifies whether to enable adaptive parallelism for data loading. After this feature is enabled, the system automatically sets load parallelism for INSERT INTO and Broker Load jobs, which is equivalent to the mechanism of `pipeline_dop`. For a newly deployed v2.5 StarRocks cluster, the value is `true` by default. For a v2.5 cluster upgraded from v2.4, the value is `false`.
-* **Default**: false
+* **Description**: Specifies whether to enable adaptive parallelism for data loading. After this feature is enabled, the system automatically sets load parallelism for INSERT INTO and Broker Load jobs, which is equivalent to the mechanism of `pipeline_dop`. The default behavior varies by version:
+  * Versions later than v4.2.0: The default value is `true`. A cluster whose persisted metadata already holds a value for this variable keeps that value. For example, a cluster upgraded from v2.4 or earlier keeps `false`. `SET enable_adaptive_sink_dop = DEFAULT` and `SET GLOBAL enable_adaptive_sink_dop = DEFAULT` set the variable to `true`, even if the cluster currently holds `false`.
+  * v4.2.0 and earlier: The default value is `false`, but a newly deployed cluster sets the global value to `true` at its first startup. A cluster upgraded from v2.4 or earlier keeps `false`.
+* **Default**: true (v4.2.0 and earlier: false)
 * **Introduced in**: v2.5
 
 ### enable_bucket_aware_execution_on_lake
@@ -708,6 +737,12 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: true
 * **Introduced in**: v3.5.1
 
+### enable_delta_lake_function_predicate_pruning
+
+* **Description**: Whether a predicate on a function of a Delta Lake column can skip data files. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that files are skipped through partition values and file column statistics, and Parquet row groups are skipped through their column statistics. It applies to the same functions as `enable_iceberg_function_predicate_pruning`. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Default**: true
+* **Introduced in**: v4.2.1
+
 ### enable_distinct_agg_over_window
 
 * **Description**: Controls the optimizer rewrite that transforms DISTINCT aggregate calls over WINDOW clauses into an equivalent join-based plan. When enabled (`true`, the default) QueryOptimizer.invoke convertDistinctAggOverWindowToNullSafeEqualJoin will:
@@ -744,7 +779,7 @@ Used for MySQL client compatibility. No practical usage.
 
 * **Description**: Whether to limit the memory that an exchange sink uses to buffer rows for a shuffle before they are sent. The exchange sink keeps one partial chunk per destination pipeline driver and normally sends it only when the chunk is full; when this variable is `true` and the partial chunks of a driver retain more memory than the BE configuration item `exchange_sink_buffer_flush_threshold_bytes`, they are sent immediately. Set it to `false` to restore the previous behavior for a session.
 * **Default**: true
-* **Introduced in**: -
+* **Introduced in**: v4.2.0
 
 ### enable_filter_unused_columns_in_scan_stage
 
@@ -772,6 +807,20 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: true
 * **Introduced in**: v3.3.0
 
+### enable_global_late_materialization
+
+* **Description**: Whether to enable global late materialization. When it is enabled, for a query with a LIMIT (for example, `ORDER BY ... LIMIT`), StarRocks first reads only the columns needed to produce the result rows, and reads the other columns only for the rows left after the LIMIT is applied. This reduces the data read when a query returns a few rows from a large table. The default value is changed from `false` to `true` in v4.2.0.
+* **Default**: true (versions earlier than v4.2.0: false)
+* **Data type**: Boolean
+* **Introduced in**: v4.1.0
+
+### enable_global_late_materialization_cost_based
+
+* **Description**: Whether global late materialization decides by cost whether to apply. When it is enabled, global late materialization applies only to a query that has an `ORDER BY ... LIMIT` or a LIMIT above a join, and only to a scan whose deferred columns are estimated to be larger than the row ID columns that it adds. When it is disabled, global late materialization can apply to any query that has a LIMIT. Takes effect only when `enable_global_late_materialization` is `true`.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
+
 ### enable_global_runtime_filter
 
 Whether to enable global runtime filter (RF for short). RF filters data at runtime. Data filtering often occurs in the Join stage. During multi-table joins, optimizations such as predicate pushdown are used to filter data, in order to reduce the number of scanned rows for Join and the I/O in the Shuffle stage, thereby speeding up the query.
@@ -798,11 +847,31 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Default**: false, which means this feature is disabled.
 * **Introduced in**: v3.1.4
 
+### enable_hive_function_predicate_pruning
+
+* **Description**: Whether a predicate on a function of a date or datetime column of a Hive table can prune partitions. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that partitions are pruned on a partition column and row groups are skipped through their column statistics. It applies to the date and time functions listed for `enable_iceberg_function_predicate_pruning`. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Default**: true
+* **Introduced in**: v4.2.1
+
 ### enable_iceberg_eq_delete_runtime_filter_pruning
 
 * **Description**: Whether runtime filters can skip the equality delete files of an Iceberg table. It applies when the table has never changed its partition spec and every partition field is an identity transform of an INT, DATE, or STRING column that the query reads. A runtime filter that a join builds on such a column then skips the equality delete files of the partitions it rejects. Set it to `false` to apply every equality delete file, for example when a query fails with an error that names this variable.
 * **Default**: true
-* **Introduced in**: v26.2
+* **Introduced in**: v4.1.8
+
+### enable_iceberg_function_predicate_pruning
+
+* **Description**: Whether a predicate on a function of an Iceberg column can skip data files. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that files are skipped through any partition transform of the column (`year`, `month`, `day`, `hour`, `truncate`) and through file column statistics. It applies to `year()`, `to_date()`, `date()`, `date_trunc()`, `date_format()` with a zero-padded format such as `'%Y-%m'`, `datediff()`, `weeks_add()`/`hours_add()`/`minutes_add()`/`seconds_add()` and their `_sub` forms, `year() = ... AND month()/quarter() = ...`, `left()`/`substr(s, 1, n)` compared for equality, and `starts_with()`. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
+* **Default**: true
+* **Introduced in**: v4.2.1
+
+### enable_iceberg_parallel_scan_planning
+
+* **Scope**: Session
+* **Description**: Whether a query with more than one Iceberg scan starts the file planning of all its scans at the same time before it sends their first scan ranges to the BEs. When it is disabled, each scan plans its files only when its turn comes, so the planning time of the scans adds up. Scans of tables with equality delete files, and scans that do not send their scan ranges in batches, are not affected.
+* **Default**: `true`
+* **Data Type**: boolean
+* **Introduced in**: -
 
 ### enable_incremental_mv
 
@@ -814,7 +883,7 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 
 ### enable_insert_partial_update
 
-* **Description**: Whether to enable Partial Update for INSERT statements on Primary Key tables. When this item is set to `true` (default), if an INSERT statement specifies only a subset of columns (fewer than the number of all non-generated columns in the table), the system performs a Partial Update to update only the specified columns while preserving existing values in other columns. When set to `false`, the system uses default values for unspecified columns instead of preserving existing values. This feature is particularly useful for updating specific columns in Primary Key tables without affecting other column values. If no transaction has ever committed to the target partitions, there are no existing values to preserve, so the INSERT runs as a plain insert that fills the unspecified columns with default values and skips the Partial Update processing. This applies only when every unspecified column can be filled that way (it is nullable or has a default value, and is not an AUTO_INCREMENT column), and not to INSERT OVERWRITE or to an INSERT inside an explicit transaction (`BEGIN ... COMMIT`), which keep the Partial Update. If another write reaches those partitions first, the INSERT fails with a message asking you to retry it, and the retry runs as a Partial Update.
+* **Description**: Whether to enable Partial Update for INSERT statements on Primary Key tables. When this item is set to `true` (default), if an INSERT statement specifies only a subset of columns (fewer than the number of all non-generated columns in the table), the system performs a Partial Update to update only the specified columns while preserving existing values in other columns. When set to `false`, the system uses default values for unspecified columns instead of preserving existing values. This feature is particularly useful for updating specific columns in Primary Key tables without affecting other column values. From v4.2.1 onwards, if no transaction has ever committed to the target partitions, there are no existing values to preserve, so the INSERT runs as a plain insert that fills the unspecified columns with default values and skips the Partial Update processing. This applies only when every unspecified column can be filled that way (it is nullable or has a default value, and is not an AUTO_INCREMENT column), and not to INSERT OVERWRITE or to an INSERT inside an explicit transaction (`BEGIN ... COMMIT`), which keep the Partial Update. If another write reaches those partitions first, the INSERT is automatically planned and run once more as a Partial Update.
 * **Default**: true
 * **Introduced in**: v3.3.20, v3.4.9, v3.5.8, v4.0.2
 
@@ -906,6 +975,13 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 * **Default**: `true`
 * **Data Type**: boolean
 * **Introduced in**: v3.2.0
+
+### enable_low_cardinality_optimize_for_union_all
+
+* **Description**: Whether to apply low-cardinality optimization through UNION ALL. When it is enabled, StarRocks merges the global dictionaries of the low-cardinality string columns from the inputs of a UNION ALL, so that its output column stays dictionary-encoded. The merge is skipped if the merged dictionary exceeds the threshold set by the FE configuration item `low_cardinality_threshold`.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
 
 ### enable_materialized_view_agg_pushdown_rewrite
 
@@ -1044,7 +1120,7 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 
   By default, a profile is sent to the FE only when a query error occurs in the BE. Profile sending causes network overhead and therefore affects high concurrency.
 
-  If you need to analyze the profile of a query, you can set this variable to `true`. After the query is completed, the profile can be viewed on the web page of the currently connected FE (address: `fe_host:fe_http_port/query`). This page displays the profiles of the latest 100 queries with `enable_profile` turned on.
+  If you need to analyze the profile of a query, you can set this variable to `true`. After the query is completed, the profile can be viewed on the web page of the currently connected FE (address: `fe_host:fe_http_port/query`). This page lists the most recent profiles cached on that FE, up to the number specified by the FE configuration item `profile_info_reserved_num` (default: 500).
 
 * **Default**: false
 
@@ -1064,6 +1140,7 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Default**: -1
 * **Data type**: long
 * **Unit**: Milliseconds
+* **Introduced in**: v4.2
 
 ### enable_query_cache
 
@@ -1130,10 +1207,18 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 ### enable_runtime_adaptive_dop
 
 * **Scope**: Session
-* **Description**: When enabled for a session, the planner and fragment builder will mark pipeline-capable fragments that support runtime adaptive DOP to use adaptive degree-of-parallelism at runtime. This option only takes effect when `enable_pipeline_engine` is true. Enabling it causes fragments to call `enableAdaptiveDop()` during plan construction, and has runtime implications: join probes may wait for all build phases to complete (which conflicts with `group_execution` behavior), and enabling runtime adaptive DOP will disable pipeline-level multi-partitioned runtime filters (the setter clears `enablePipelineLevelMultiPartitionedRf`). The flag is recorded in the query profile and can be toggled per-session.
+* **Description**: When enabled for a session, the planner and fragment builder will mark pipeline-capable fragments that support runtime adaptive DOP to use adaptive degree-of-parallelism at runtime. This option only takes effect when `enable_pipeline_engine` is true and, from v4.2.1 onwards, spill is not enabled: with `enable_spill` set to true, or when a statement turns spill on itself (for example, writing to an Iceberg, Hive or FILES() table with `enable_connector_sink_spill` on), runtime adaptive DOP is not used. Enabling it causes fragments to call `enableAdaptiveDop()` during plan construction, and has runtime implications: join probes may wait for all build phases to complete (which conflicts with `group_execution` behavior), and enabling runtime adaptive DOP will disable pipeline-level multi-partitioned runtime filters (the setter clears `enablePipelineLevelMultiPartitionedRf`). The flag is recorded in the query profile and can be toggled per-session.
 * **Default**: `false`
 * **Data type**: boolean
 * **Introduced in**: v3.2.0
+
+### enable_runtime_filter_scan_range_pruning
+
+* **Scope**: Session
+* **Description**: Whether the FE skips the data files of an external table scan that a join runtime filter rules out, before it sends their scan ranges to the BEs. Scan ranges of an external table are sent in batches. When the runtime filter of a broadcast join arrives at the scan, the BE reports the minimum and maximum value of the filter to the FE with the reply to a batch, and the FE skips the files of the later batches whose values of the column, given by an identity partition value or by the column bounds of the file, do not overlap them. A file with no value that can pass the filter is the only kind skipped, so query results do not change. It applies to integer, DATE, DATETIME, and string (VARCHAR) columns of Iceberg tables. Setting `enable_dynamic_prune_scan_range` to `false` also turns it off.
+* **Default**: `true`
+* **Data Type**: boolean
+* **Introduced in**: v4.2.1
 
 ### enable_scan_datacache
 
@@ -1166,6 +1251,8 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Description**: Whether to enable intermediate result spilling. Default: `false`. If it is set to `true`, StarRocks spills the intermediate results to disk to reduce the memory usage when processing aggregate, sort, or join operators in queries.
 * **Default**: false
 * **Introduced in**: v3.0
+
+From v4.2.1 onwards, when aggregation spilling is enabled, grouping keys that cannot be sorted, such as MAP or ARRAY/STRUCT containing MAP, automatically use hash-partitioned (partitionwise) spilling even if `spill_partitionwise_agg` is `false`. Sortable grouping keys continue to follow that setting.
 
 ### enable_spill_to_remote_storage
 
@@ -1240,7 +1327,7 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 
 * **Description**: Whether a scan self-enables TopN runtime-filter (RF) back-pressure. When a TopN/stream-build RF (from an `ORDER BY ... LIMIT` query, or an aggregate runtime in-filter) targets a scan, back-pressure clamps the scan's read-ahead to a small number of IO tasks until the RF actually arrives. This prevents a burst of concurrent readers from overshooting the (non-concurrency-aware) row budget and flooding the downstream aggregation before the RF can prune. Applies to both shared-nothing (OLAP) and shared-data (lake/connector) scans. When set to `false`, a scan only back-pressures if the FE `topn_filter_back_pressure_mode` is enabled.
 * **Default**: true
-* **Introduced in**: v4.1
+* **Introduced in**: v4.2.0
 
 The following variables tune the back-pressure behavior and only take effect when `enable_topn_filter_back_pressure` is `true`:
 
@@ -1279,12 +1366,20 @@ The following variables tune the back-pressure behavior and only take effect whe
 * **Data Type**: boolean
 * **Introduced in**: v3.2.4
 
+### enable_union_child_subfield_pushdown
+
+* **Description**: Allows the optimizer to visit UNION branches and push down their own JSON or complex-type subfield expressions even when no subfield expression needs to be pushed down from above the UNION. This can expose scan access paths for expressions inside a branch, such as a JSON extraction above a JOIN. Requires the applicable subfield-pruning optimizations to be enabled. Setting this variable to `false` restores the previous behavior for this branch traversal only; it does not disable existing pushdown of subfield expressions from above a UNION or optimization of queries without a UNION. Check `ColumnAccessPath` or `ExtendedColumnAccessPath` in `EXPLAIN VERBOSE` to inspect the selected paths.
+* **Default**: `true`
+* **Data type**: Boolean
+* **Scope**: Session
+
 ### enable_vector_index_refine
 
 * **Description**: Whether to recompute exact distances from the original vectors and rerank candidates returned by a quantized vector index. This variable applies to IVFPQ and HNSW indexes using the `sq4`, `sq8`, or `pq` quantizer. It has no effect on unquantized HNSW indexes (`quantizer = flat`). Enabling it can improve result accuracy but increases I/O and computation. Use `EXPLAIN` and check `Refine: ON/OFF` to confirm whether refinement is active.
 * **Default**: `false`
 * **Data type**: Boolean
 * **Scope**: Session
+* **Introduced in**: v4.2.0
 
 ### enable_view_based_mv_rewrite
 
@@ -1320,23 +1415,39 @@ Used for MySQL client compatibility. No practical usage.
 
 Used to specify whether some commands will be forwarded to the leader FE for execution. Alias: `forward_to_master`. The default value is `false`, meaning not forwarding to the leader FE. There are multiple FEs in a StarRocks cluster, one of which is the leader FE. Normally, users can connect to any FE for full-featured operations. However, some information is only available on the leader FE.
 
-For example, if the SHOW BACKENDS command is not forwarded to the leader FE, only basic information (for example, whether the node is alive) can be viewed. Forwarding to the leader FE can get more detailed information including the node start time and last heartbeat time.
+SHOW FRONTENDS, SHOW BACKENDS, and SHOW COMPUTE NODES are always forwarded to the leader FE, regardless of this variable.
 
 The commands affected by this variable are as follows:
-
-* SHOW FRONTENDS: Forwarding to the leader FE allows users to view the last heartbeat message.
-
-* SHOW BACKENDS: Forwarding to the leader FE allows users to view the boot time, last heartbeat information, and disk capacity information.
 
 * SHOW BROKER: Forwarding to the leader FE allows users to view the boot time and last heartbeat information.
 
 * SHOW TABLET
 
+* SHOW RESOURCES
+
 * ADMIN SHOW REPLICA DISTRIBUTION
 
 * ADMIN SHOW REPLICA STATUS: Forwarding to the leader FE allows users to view the tablet information stored in the metadata of the leader FE. Normally, the tablet information should be the same in the metadata of different FEs. If an error occurs, you can use this method to compare the metadata of the current FE and the leader FE.
 
-* Show PROC: Forwarding to the leader FE allows users to view the PROC information stored in the metadata. This is mainly used for metadata comparison.
+* ADMIN SHOW TABLET STATUS
+
+* ADMIN SHOW AUTOMATED CLUSTER SNAPSHOT
+
+* Show PROC: Forwarding to the leader FE allows users to view the PROC information stored in the metadata. This is mainly used for metadata comparison. Some PROC paths, such as `/transactions` and `/routine_loads`, are always forwarded to the leader FE, regardless of this variable.
+
+### global_late_materialization_max_fetch_ops
+
+* **Description**: The maximum number of Fetch operators that global late materialization can add to a query plan. A Fetch operator reads the deferred columns by row ID. After this limit is reached, the remaining deferred columns are read by the scan instead.
+* **Default**: 4
+* **Data type**: Int
+* **Introduced in**: v4.2.0
+
+### global_late_materialization_max_limit
+
+* **Description**: The LIMIT threshold of global late materialization. The deferred columns are read only above an operator whose LIMIT is smaller than this value, so that they are read for at most this number of rows. If no operator in a query has a LIMIT smaller than this value, the columns are not deferred.
+* **Default**: 4096
+* **Data type**: Int
+* **Introduced in**: v4.2.0
 
 ### group_concat_max_len
 
@@ -1432,7 +1543,7 @@ Used for MySQL client compatibility. No practical usage.
 
 ### lake_bucket_assign_mode
 
-* **Description**: The bucket assignment mode for queries against tables in data lakes. This variable controls how buckets are distributed among worker nodes when bucket-aware execution takes effect during query execution. Valid values:
+* **Description**: The bucket assignment mode for queries against tables in external catalogs (data lakes). It applies only to scans of external catalog tables in colocate or bucket shuffle join fragments, and has no effect on StarRocks internal tables, including cloud-native tables in shared-data clusters. This variable controls how buckets are distributed among worker nodes when bucket-aware execution takes effect during query execution. Valid values:
   * `balance`: Distributes buckets evenly across worker nodes to achieve balanced workload and better performance.
   * `elastic`: Uses consistent hashing to assign buckets to worker nodes, which can provide better load distribution in elastic environments.
 * **Default**: balance
@@ -1458,11 +1569,11 @@ Used for MySQL client compatibility. No practical usage.
 
 ### load_mem_limit
 
-Specifies the memory limit for the import operation. The default value is 0, meaning that this variable is not used and `query_mem_limit` is used instead.
+Specifies the memory limit for the import operation. The default value is 0, meaning that no per-task limit is set and the import is limited only by the memory limit of all load processes on each BE node (BE configuration items `load_process_max_memory_limit_percent` and `load_process_max_memory_limit_bytes`).
 
-This variable is only used for the `INSERT` operation which involves both query and import. If the user does not set this variable, the memory limit for both query and import will be set as `exec_mem_limit`. Otherwise, the memory limit for query will be set as `exec_mem_limit` and the memory limit for import will be as `load_mem_limit`.
+For an `INSERT` operation, which involves both query and import, the memory limit for the query part is set by `query_mem_limit` and the memory limit for the import part is set by `load_mem_limit`.
 
-Other import methods such as `BROKER LOAD`, `STREAM LOAD` still use `exec_mem_limit` for memory limit.
+Broker Load also uses this variable unless the `load_mem_limit` job property is specified. For Broker Load, this value limits both the query part and the import part of the job. Stream Load uses the `load_mem_limit` HTTP header instead. Routine Load does not use this variable.
 
 ### log_rejected_record_num (v3.1 and later)
 
@@ -1471,16 +1582,6 @@ Specifies the maximum number of unqualified data rows that can be logged. Valid 
 * The value `0` specifies that data rows that are filtered out will not be logged.
 * The value `-1` specifies that all data rows that are filtered out will be logged.
 * A non-zero positive integer such as `n` specifies that up to `n` data rows that are filtered out can be logged on each BE.
-
-### low_cardinality_optimize_on_lake
-
-* **Default**: true
-* **Type**: Boolean
-* **Unit**: -
-* **Description**: Whether to enable low cardinality optimization on data lake queries. Valid values:
-  * `true` (Default): Enable low cardinality optimization on data lake queries.
-  * `false`: Disable low cardinality optimization on data lake queries.
-* **Introduced in**: v3.5.0
 
 ### low_cardinality_optimize_v2
 
@@ -1602,6 +1703,13 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: 3000
 * **Unit**: ms
 
+### ngram_search_support_utf8
+
+* **Description**: Whether [`ngram_search`](sql-functions/string-functions/ngram_search.md) and `ngram_search_case_insensitive` compute n-grams by UTF-8 characters instead of bytes. Set it to `true` to compute the similarity of non-ASCII text, such as Chinese or Cyrillic text, correctly.
+* **Default**: false
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
+
 ### one_tablet_opt_max_tablet_rows
 
 * **Description**: Controls the single-tablet optimization by tablet size. When a query is pruned to a single tablet, StarRocks can run the aggregation in a single phase and gather the result on a single node, skipping the shuffle. This is efficient for a small tablet, but will serialize the whole query on one node when the tablet is large. If the row count of the selected single tablet exceeds this threshold, the optimization is disabled and a normal distributed (shuffled) plan is used instead. Set it to `-1` to disable this gate and always apply the single-tablet optimization regardless of tablet size.
@@ -1621,6 +1729,19 @@ Used for MySQL client compatibility. No practical usage.
 * **Description**: Used to specify how columns are matched when StarRocks reads ORC files from Hive. The default value is `false`, which means columns in ORC files are read based on their ordinal positions in the Hive table definition. If this variable is set to `true`, columns are read based on their names.
 * **Default**: false
 * **Introduced in**: v3.1.10
+
+### paimon_global_index_mode
+
+* **Description**: Controls where Paimon Global Index predicates are evaluated during scan planning. Values are case-insensitive:
+  * `off`: Disables Global Index use, including during optimizer statistics collection. Ordinary partition and file pruning remain available.
+  * `local`: Uses the Paimon Java SDK on FE, respecting the table's `global-index.enabled` setting.
+  * `auto`: Sends eligible scalar BTree index file information to BE/CN for evaluation, then passes the returned bitmap to the Java SDK to generate data splits. If distributed evaluation is unavailable or fails, including when applying the bitmap to split planning, plans a fresh data scan with the original predicate and snapshot. Automatic SDK index evaluation is disabled, including during optimizer statistics collection.
+  * `distributed`: Uses the same distributed evaluation path as `auto`, and returns index discovery, validation, execution, collection, or bitmap application errors to the caller. Scans without an eligible indexed predicate use ordinary data planning with automatic SDK index evaluation disabled.
+* **Default**: auto
+* **Data type**: String
+* **Introduced in**: v4.2.1
+* **Limits**: Distributed evaluation applies to snapshot reads of data evolution tables on the main branch with compatible key schemas and complete index coverage. At most 4096 index shards and 1 MiB of serialized bitmap per shard. FE collection sets a budget of one eighth of the query memory limit, capped at 64 MiB, with conservative bounds on serialized bytes and candidate row count. Coverage, budget, row-filtering, and column-masking checks can reject distributed evaluation. In `auto`, these errors trigger ordinary data planning without Global Index pruning. In `distributed`, they are returned to the caller. Query cancellation, an exhausted outer timeout, or a failed fallback scan stops planning.
+* **Diagnostics**: External traces include `PaimonGlobalIndex.Mode`, `PaimonGlobalIndex.Evaluate`, `PaimonGlobalIndex.ValidateCoverage`, `PaimonGlobalIndex.Result` and `PaimonGlobalIndex.Fallback`. With metadata profiling enabled, native scanner profiles include index open, evaluation and serialization times, serialized bytes and filesystem I/O counters.
 
 ### paimon_reader_mode
 
@@ -1645,6 +1766,8 @@ In some aggregation query scenarios where the amount of data decreases drastical
 ### parallel_fragment_exec_instance_num
 
 Used to set the number of instances used to scan nodes on each BE. The default value is 1.
+
+This variable takes effect only when the pipeline engine is disabled (`enable_pipeline_engine` is `false`). When the pipeline engine is enabled (default), StarRocks does not use this variable to set query parallelism. Use [pipeline_dop](#pipeline_dop) instead. The only exception is that, when `enable_adaptive_sink_dop` is `false`, the sink parallelism of INSERT INTO, UPDATE, and DELETE jobs is set to the value of this variable.
 
 A query plan typically produces a set of scan ranges. This data is distributed across multiple BE nodes. A BE node will have one or more scan ranges, and by default, each BE node's set of scan ranges is processed by only one execution instance. When machine resources suffice, you can increase this variable to allow more execution instances to process a scan range simultaneously for efficiency purposes.
 
@@ -1691,9 +1814,10 @@ Used for compatibility with MySQL JDBC versions 8.0.16 and above. No practical u
 
 * **Description**: Controls the level of the query profile. A query profile often has five layers: Fragment, FragmentInstance, Pipeline, PipelineDriver, and Operator. Different levels provide different details of the profile:
 
-  * 0: StarRocks combines metrics of the profile and shows only a few core metrics.
   * 1: default value. StarRocks simplifies the profile and combines metrics of the profile to reduce profile layers.
   * 2: StarRocks retains all the layers of the profile. The profile size is large in this scenario, especially when the SQL query is complex. This value is not recommended.
+
+  From v3.1.3 onwards, level 0 is no longer supported, and any value other than `2` is treated as `1`.
 
 * **Default**: 1
 * **Data type**: Int
@@ -1704,13 +1828,20 @@ Used for compatibility with MySQL JDBC versions 8.0.16 and above. No practical u
 * **Default**: 0
 * **Data type**: Int
 
+### plan_fragment_num_limit
+
+* **Description**: The maximum number of plan fragments of a query. The limit is checked after the query is planned and before its scan ranges are listed and its fragments are deployed; when exceeded, the query returns an error. A very large plan, typically produced by a view that is referenced many times and inlined once per reference, can exhaust the FE memory while it is deployed. When set to `0`, no limit is applied.
+* **Scope**: Session
+* **Default**: `2000`
+* **Data type**: Int
+
 ### plan_mode
 
 * **Description**: The metadata retrieval strategy of Iceberg Catalog. For more information, see [Iceberg Catalog metadata retrieval strategy](../data_source/catalog/iceberg/iceberg.md#appendix-a-periodic-metadata-refresh-strategy). Valid values:
   * `auto`: The system will automatically select the retrieval plan.
   * `local`: The FE parses Iceberg manifest files locally and streams scan ranges to BEs incrementally as manifests are processed. This avoids collecting all splits before execution begins, reducing memory usage and first-byte latency.
   * `distributed`: Manifest parsing is offloaded to multiple BEs in parallel. The FE must wait for all BEs to finish before delivering any scan ranges, which can cause high memory usage and long wait times on large tables with many manifest files. Prefer this only if FE CPU is a bottleneck and the table has a very large number of manifests.
-* **Default**: local (changed from `auto` in v3.5; with incremental scan range delivery enabled by default since v3.5, `local` mode provides lower memory usage and lower latency than `distributed` for most workloads)
+* **Default**: local (changed from `auto` in v4.2.0; with incremental scan range delivery enabled by default since v3.5, `local` mode provides lower memory usage and lower latency than `distributed` for most workloads)
 * **Introduced in**: v3.3.3
 
 #### enable_iceberg_column_statistics
@@ -1734,6 +1865,16 @@ Used for compatibility with MySQL JDBC versions 8.0.16 and above. No practical u
 * **Default**: `1`
 * **Data type**: Double
 * **Scope**: Session
+
+### prefer_compute_node
+
+* **Description**: Specifies whether the FEs distribute query execution plans to CN nodes. This variable takes effect only in shared-nothing clusters. Valid values:
+  * `true`: indicates that the FEs distribute query execution plans to CN nodes.
+  * `false`: indicates that the FEs do not distribute query execution plans to CN nodes.
+
+  Regardless of this variable, scans of external tables run only on CN nodes whenever any CN node is alive.
+* **Default**: false
+* **Introduced in**: v2.4
 
 ### query_cache_agg_cardinality_limit
 
@@ -1771,6 +1912,13 @@ Used for compatibility with JDBC connection pool C3P0. No practical use.
 * **Default**: `300`
 * **Data Type**: int (seconds)
 * **Introduced in**: v3.2.0
+
+### query_history_load_interval_seconds (global)
+
+* **Description**: The interval at which the query history buffered in FE memory is written to the `_statistics_.query_history` table when `enable_query_history` is `true`. There is no background timer: the buffered history is written when a SELECT statement finishes after this interval has elapsed since the last write. On busy clusters, it can also be written before the interval elapses, once the serialized buffer reaches 200 MB.
+* **Default**: 900
+* **Unit**: Second
+* **Introduced in**: v4.0
 
 ### query_mem_limit
 
@@ -1827,11 +1975,20 @@ Used for compatibility with JDBC connection pool C3P0. No practical use.
 * **Scope**: Session
 * **Default**: `colocate`
 * **Data type**: String
-* **Valid values**: `colocate`, `parallel`
+* **Valid values**: `colocate`, `parallel`, `grouped`
+* **Introduced in**: v4.2.1
 
 A nonempty parallel scan must select at least two logical partitions and two real tablets, and the selected compute resource must contain at least two eligible CNs. Among aggregates with the DISTINCT modifier, only `COUNT DISTINCT` is supported. Pipeline execution and `parallel_fragment_exec_instance_num = 1` are required. Parallel mode adds network and aggregate-state transfer costs and can increase non-owner remote reads; it does not guarantee a speedup or use of every compute node. Partition and tablet pruning remain unchanged.
 
 Parallel mode rejects writes/refreshes, joins, set operations, CTEs, subqueries, analytic functions, grouping sets, special/historical/metadata/cache-stat or sampled/hinted scans, MV/rollup source replacement, multiple final scans, Query Cache, phased scheduling, prepared physical split scans, single-node plans, and nonpipeline execution. Fully pruned input retains normal empty-aggregate semantics. Unsupported requests fail explicitly without changing other session settings.
+
+`grouped` is a session-only experimental opt-in. It forms temporary groups from tablet range boundaries and aligns scan tasks for the same key range across selected partitions. All input rows for a SQL aggregation group are processed by one aggregate logical driver on one CN, eliminating key-based shuffles of raw rows between CNs and within a CN. Filters, output aliases, HAVING, and final ORDER BY/LIMIT retain their semantics when the complete grouping proof is preserved. Applicability is checked during planning; requests outside the current experimental implementation fail explicitly.
+
+Grouped execution captures source versions and tablet ranges once, then forms complete key-range groups across all selected physical partitions. It requires at least two selected physical partitions and two nonempty key-range groups. Each group feeds one blocking HASH aggregate and only finalized scalar results are gathered. It requires Pipeline and Group Execution, and `parallel_fragment_exec_instance_num = 1`. The parallel-mode exclusions also apply; forced multi-stage aggregation and incompatible global late materialization are unsupported. Sort aggregation and per-bucket aggregation are disabled for this path. Fully pruned input retains normal empty-input semantics. PREPARE/EXECUTE re-plans aggregates under the current mode instead of reusing a complete physical plan.
+
+Grouped scans support ordinary, nonprepared physical rowid splitting when `enable_lake_tablet_internal_parallel` is enabled. Each complete key group still has one aggregate logical driver on one CN; additional I/O tasks feed that same driver without a key shuffle. Disabling `enable_lake_tablet_internal_parallel` retains the unsplit path. The default 16 I/O slots limit live I/O concurrency, not the number of generated child tasks.
+
+A scan supports at most 1,024 groups and 8,192 root clip tasks; these limits do not cap generated I/O children. Group Execution capacity also applies. EXPLAIN reports grouped execution and unique source/group/root-task counts. `RangeClipTasks` counts successfully opened root clips once and excludes children; `MorselsCount` includes roots and children. Use `PeakIOTasks` with scan time, rows and remote bytes to assess I/O concurrency. Ordinary tablet and segment counters may count repeated task reads and are not global unique-source counts. This mode does not guarantee a speedup or constant-memory DISTINCT aggregation. The default remains `colocate`.
 
 ### resource_group
 
@@ -2013,6 +2170,13 @@ Used to specify the preaggregation mode for the first phase of GROUP BY. If the 
 * `force_preaggregation`: The system directly performs local preaggregation.
 * `force_streaming`: The system directly performs streaming.
 
+### struct_low_cardinality_optimize
+
+* **Description**: Whether to apply low-cardinality (dictionary-based) optimization to the STRING and `ARRAY<STRING>` fields of STRUCT columns. Fields of nested STRUCTs are not supported. `array_agg_low_cardinality_optimize` also requires this variable to be `true`.
+* **Default**: true
+* **Data type**: Boolean
+* **Introduced in**: v4.2.0
+
 ### system_time_zone
 
 Used to display the time zone of the current system. Cannot be changed.
@@ -2086,6 +2250,16 @@ Used for MySQL client compatibility. No practical usage. The alias is `transacti
 * **Data Type**: long
 * **Introduced in**: v3.2.0
 
+### use_compute_nodes
+
+* **Description**: The maximum number of CN nodes that can be used. This variable takes effect only in shared-nothing clusters. It limits the CN nodes used when `prefer_compute_node` is `true` and the CN nodes used to scan external tables. Valid values:
+
+  * A value less than or equal to `0` (for example, `-1`): indicates that all CN nodes are used.
+  * A positive integer: indicates that at most this number of CN nodes are used.
+* **Default**: -1
+* **Data type**: Int
+* **Introduced in**: v2.4
+
 ### use_page_cache
 
 * **Description**: Session-scoped boolean that controls whether a query should use the backend page cache. If not explicitly set by FE, the query follows the BE's page-cache policy; if set in the session, FE enforces the session value. The session variable is propagated to the execution layer (e.g., `tResult.setUse_page_cache`) so BE execution honors the decision. Commonly disabled (`false`) for internal/background jobs (statistics collection, hyper queries, online optimize) to avoid polluting the shared page cache with non-user data — see usages in `StatisticsCollectJob`, `HyperQueryJob`, and `OnlineOptimizeJobV2`.
@@ -2104,11 +2278,8 @@ The StarRocks version. Cannot be changed.
 
 ### wait_timeout
 
-* **Description**: The number of seconds the server waits for activity on a non-interactive connection before closing it. If a client does not interact with StarRocks for this length of time, StarRocks will actively close the connection.
+* **Description**: The number of seconds the server waits for activity on an idle connection before closing it. It applies to all connections, interactive or not. `interactive_timeout` is not used. If a client does not interact with StarRocks for this length of time, StarRocks will actively close the connection.
 * **Default**: 28800 (8 hours).
 * **Unit**: Second
 * **Data type**: Int
 
-<EditionSpecificVariable />
-
-<VariableWarehouse />

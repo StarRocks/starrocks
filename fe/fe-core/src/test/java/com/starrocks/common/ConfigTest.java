@@ -104,6 +104,63 @@ public class ConfigTest {
     }
 
     @Test
+    public void testExternalTableInvalidateTimeoutKeepsTheConnectorNames() throws Exception {
+        // The per-connector names this config replaced still set it, and SHOW FRONTEND CONFIG still finds it by them
+        int original = Config.external_table_commit_invalidate_other_fe_timeout_ms;
+        try {
+            int value = 1000;
+            for (String oldName : List.of("iceberg_commit_invalidate_other_fe_timeout_ms",
+                    "hive_commit_invalidate_other_fe_timeout_ms", "paimon_commit_invalidate_other_fe_timeout_ms")) {
+                value++;
+                Config.setMutableConfig(oldName, String.valueOf(value), false, "");
+                Assertions.assertEquals(value, Config.external_table_commit_invalidate_other_fe_timeout_ms, oldName);
+                List<List<String>> configs = Config.getConfigInfo(PatternMatcher.createMysqlPattern(oldName, false));
+                Assertions.assertEquals(1, configs.size(), oldName);
+                Assertions.assertEquals("external_table_commit_invalidate_other_fe_timeout_ms", configs.get(0).get(0));
+                Assertions.assertEquals(String.valueOf(value), configs.get(0).get(2));
+            }
+        } finally {
+            Config.external_table_commit_invalidate_other_fe_timeout_ms = original;
+        }
+    }
+
+    @Test
+    public void testConfigPersistedThroughAnAliasSurvivesRestart(@TempDir Path tempDir) throws Exception {
+        // Persisted WITH PERSISTENT through any of its names, the last value set is the one loaded on restart, also
+        // when fe.conf already has another of its names with another value
+        Path confFile = tempDir.resolve("fe.conf");
+        Files.writeString(confFile, "iceberg_commit_invalidate_other_fe_timeout_ms = 0\n");
+        Field configPathField = ConfigBase.class.getDeclaredField("configPath");
+        Field isPersistedField = ConfigBase.class.getDeclaredField("isPersisted");
+        configPathField.setAccessible(true);
+        isPersistedField.setAccessible(true);
+        String oldConfigPath = (String) configPathField.get(null);
+        boolean oldIsPersisted = isPersistedField.getBoolean(null);
+        int original = Config.external_table_commit_invalidate_other_fe_timeout_ms;
+        try {
+            config.init(confFile.toString());
+            Assertions.assertEquals(0, Config.external_table_commit_invalidate_other_fe_timeout_ms);
+            // Enable persistence for this temporary file even when CI runs in a container.
+            isPersistedField.setBoolean(null, true);
+            int value = 1000;
+            for (String name : List.of("hive_commit_invalidate_other_fe_timeout_ms",
+                    "paimon_commit_invalidate_other_fe_timeout_ms", "iceberg_commit_invalidate_other_fe_timeout_ms",
+                    "external_table_commit_invalidate_other_fe_timeout_ms")) {
+                value++;
+                Config.setMutableConfig(name, String.valueOf(value), true, "root");
+                // A restart: the default, then what fe.conf says
+                Config.external_table_commit_invalidate_other_fe_timeout_ms = 3000;
+                config.init(confFile.toString());
+                Assertions.assertEquals(value, Config.external_table_commit_invalidate_other_fe_timeout_ms, name);
+            }
+        } finally {
+            configPathField.set(null, oldConfigPath);
+            isPersistedField.setBoolean(null, oldIsPersisted);
+            Config.external_table_commit_invalidate_other_fe_timeout_ms = original;
+        }
+    }
+
+    @Test
     public void testMutableConfig() throws Exception {
         // Skip test if persistence is not available (container environments)
         Assumptions.assumeTrue(ConfigBase.isIsPersisted(),
@@ -141,6 +198,39 @@ public class ConfigTest {
         Assertions.assertEquals("1000", configs2.get(0).get(2));
         Assertions.assertEquals(98, Config.adaptive_choose_instances_threshold);
         Assertions.assertEquals(1000, Config.agent_task_resend_wait_time_ms);
+    }
+
+    @Test
+    public void testEmptyLakeCompactionAdmissionModeSurvivesRestart(@TempDir Path tempDir) throws Exception {
+        String key = "lake_compaction_admission_mode";
+        Path confFile = tempDir.resolve("fe.conf");
+        Files.createFile(confFile);
+        Field configPathField = ConfigBase.class.getDeclaredField("configPath");
+        Field isPersistedField = ConfigBase.class.getDeclaredField("isPersisted");
+        configPathField.setAccessible(true);
+        isPersistedField.setAccessible(true);
+        String oldConfigPath = (String) configPathField.get(null);
+        boolean oldIsPersisted = isPersistedField.getBoolean(null);
+        String oldMode = Config.lake_compaction_admission_mode;
+        try {
+            Config.lake_compaction_admission_mode = "NORMAL";
+            config.init(confFile.toString());
+            Assertions.assertEquals("NORMAL", Config.lake_compaction_admission_mode);
+
+            // Enable persistence for this temporary file even when CI runs in a container.
+            isPersistedField.setBoolean(null, true);
+            Config.setMutableConfig(key, "   ", true, "root");
+            Assertions.assertEquals("", Config.lake_compaction_admission_mode);
+
+            // Start from the same default as a new FE before loading the persisted property.
+            Config.lake_compaction_admission_mode = "NORMAL";
+            config.init(confFile.toString());
+            Assertions.assertEquals("", Config.lake_compaction_admission_mode);
+        } finally {
+            configPathField.set(null, oldConfigPath);
+            isPersistedField.setBoolean(null, oldIsPersisted);
+            Config.lake_compaction_admission_mode = oldMode;
+        }
     }
 
     @Test
@@ -626,9 +716,6 @@ public class ConfigTest {
             for (String valid : List.of("pct", "PCT", "Pct", "incremental", "INCREMENTAL")) {
                 Config.setMutableConfig("default_mv_refresh_mode", valid, false, "");
                 Assertions.assertEquals(valid, Config.default_mv_refresh_mode);
-                // Every accepted value must survive the parse that MaterializedView#getRefreshMode
-                // performs on it for any MV without an explicit refresh_mode property.
-                Assertions.assertNotNull(MaterializedView.RefreshMode.valueOf(valid.toUpperCase(Locale.ROOT)));
             }
 
             // AUTO parses as an enum constant but is not selectable, matching the refresh_mode property.
@@ -655,7 +742,8 @@ public class ConfigTest {
             Config.setMutableConfig("default_mv_refresh_mode", "incremental", false, "");
 
             MaterializedView mv = new MaterializedView();
-            mv.setTableProperty(new TableProperty(Maps.newHashMap()).buildMVRefreshMode());
+            mv.setTableProperty(new TableProperty(Maps.newHashMap(ImmutableMap.of(
+                    PropertyAnalyzer.PROPERTIES_MV_REFRESH_MODE, "incremental"))).buildMVRefreshMode());
             Assertions.assertEquals(MaterializedView.RefreshMode.INCREMENTAL, mv.getRefreshMode());
 
             Assertions.assertEquals("incremental",

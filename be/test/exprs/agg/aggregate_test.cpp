@@ -16,10 +16,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <memory>
+#include <optional>
+#include <random>
+#include <string>
+#include <vector>
 
 #include "common/config_exec_fwd.h"
 #include "exprs/agg/base_aggregate_test.h"
+#include "testutil/column_test_helper.h"
 
 namespace starrocks {
 // adaptor to TypeDescriptor
@@ -805,6 +811,23 @@ TEST_F(AggregateTest, test_sum_distinct) {
                                                       DecimalV2Value(21));
 }
 
+// multi_distinct_count/sum have a single implementation registered under their own names: every func_version
+// resolves to it, and the old "..._count2/_sum2" aliases are gone.
+TEST_F(AggregateTest, test_multi_distinct_resolves_to_v2_for_every_func_version) {
+    auto* count = get_aggregate_function("multi_distinct_count", TYPE_INT, TYPE_BIGINT, false);
+    auto* sum = get_aggregate_function("multi_distinct_sum", TYPE_INT, TYPE_BIGINT, false);
+    ASSERT_NE(nullptr, count);
+    ASSERT_NE(nullptr, sum);
+    for (int func_version : {0, 1, 7, 8}) {
+        EXPECT_EQ(count, get_aggregate_function("multi_distinct_count", TYPE_INT, TYPE_BIGINT, false,
+                                                TFunctionBinaryType::BUILTIN, func_version));
+        EXPECT_EQ(sum, get_aggregate_function("multi_distinct_sum", TYPE_INT, TYPE_BIGINT, false,
+                                              TFunctionBinaryType::BUILTIN, func_version));
+    }
+    EXPECT_EQ(nullptr, get_aggregate_function("multi_distinct_count2", TYPE_INT, TYPE_BIGINT, false));
+    EXPECT_EQ(nullptr, get_aggregate_function("multi_distinct_sum2", TYPE_INT, TYPE_BIGINT, false));
+}
+
 TEST_F(AggregateTest, test_decimal_multi_distinct_sum) {
     int64_t mem_usage;
     {
@@ -843,11 +866,10 @@ TEST_F(AggregateTest, test_decimal_multi_distinct_sum) {
 }
 
 TEST_F(AggregateTest, test_window_funnel) {
-    std::vector<TypeDescriptor> arg_types = {
-            TypeDescriptor::from_logical_type(TYPE_BIGINT), TypeDescriptor::from_logical_type(TYPE_DATETIME),
-            TypeDescriptor::from_logical_type(TYPE_INT), TypeDescriptor::from_logical_type(TYPE_ARRAY)};
+    std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_DATETIME_DESC, TYPE_INT_DESC,
+                                             TypeDescriptor::from_logical_type(TYPE_ARRAY)};
 
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_INT);
+    auto return_type = TYPE_INT_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     const AggregateFunction* func = get_aggregate_function("window_funnel", TYPE_DATETIME, TYPE_INT, false);
@@ -1081,10 +1103,9 @@ TEST_F(AggregateTest, test_group_concat) {
 }
 
 TEST_F(AggregateTest, test_group_concat_const_seperator) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR),
-                                             TypeDescriptor::from_logical_type(TYPE_VARCHAR)};
+    std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_VARCHAR_DESC};
 
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_VARCHAR);
+    auto return_type = TYPE_VARCHAR_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     const AggregateFunction* group_concat_function =
@@ -1126,9 +1147,8 @@ TEST_F(AggregateTest, test_group_concat_const_seperator) {
 }
 
 TEST_F(AggregateTest, test_percentile_cont) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_DOUBLE),
-                                             TypeDescriptor::from_logical_type(TYPE_DOUBLE)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_DOUBLE);
+    std::vector<TypeDescriptor> arg_types = {TYPE_DOUBLE_DESC, TYPE_DOUBLE_DESC};
+    auto return_type = TYPE_DOUBLE_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     const AggregateFunction* func = get_aggregate_function("percentile_cont", TYPE_DOUBLE, TYPE_DOUBLE, false);
@@ -1180,9 +1200,8 @@ TEST_F(AggregateTest, test_percentile_cont) {
 }
 
 TEST_F(AggregateTest, test_percentile_cont_1) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_DOUBLE),
-                                             TypeDescriptor::from_logical_type(TYPE_DOUBLE)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_DOUBLE);
+    std::vector<TypeDescriptor> arg_types = {TYPE_DOUBLE_DESC, TYPE_DOUBLE_DESC};
+    auto return_type = TYPE_DOUBLE_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     const AggregateFunction* func = get_aggregate_function("percentile_cont", TYPE_DOUBLE, TYPE_DOUBLE, false);
@@ -1234,9 +1253,8 @@ TEST_F(AggregateTest, test_percentile_cont_1) {
 }
 
 TEST_F(AggregateTest, test_percentile_cont_2) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_DOUBLE),
-                                             TypeDescriptor::from_logical_type(TYPE_DOUBLE)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_DOUBLE);
+    std::vector<TypeDescriptor> arg_types = {TYPE_DOUBLE_DESC, TYPE_DOUBLE_DESC};
+    auto return_type = TYPE_DOUBLE_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     const AggregateFunction* func = get_aggregate_function("percentile_cont", TYPE_DOUBLE, TYPE_DOUBLE, false);
@@ -1291,9 +1309,8 @@ static void merge_date_percentile_partial(const AggregateFunction* func, Functio
 // of nothing but those two sentinels. Before the fix each of the cases below made ls[0] hold the
 // virtual leaf k, and the merge loop then read grid[k]/mp[k], one past the end of both vectors.
 TEST_F(AggregateTest, test_percentile_cont_date_merge_sentinel_values) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_DATE),
-                                             TypeDescriptor::from_logical_type(TYPE_DOUBLE)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_DATE);
+    std::vector<TypeDescriptor> arg_types = {TYPE_DATE_DESC, TYPE_DOUBLE_DESC};
+    auto return_type = TYPE_DATE_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
     const AggregateFunction* func = get_aggregate_function("percentile_cont", TYPE_DATE, TYPE_DATE, false);
     const DateValue kMax = DateValue::MAX_DATE_VALUE; // '9999-12-31', == RunTimeTypeLimits<TYPE_DATE>::max_value()
@@ -1332,9 +1349,8 @@ TEST_F(AggregateTest, test_percentile_cont_date_merge_sentinel_values) {
 // A local aggregation instance that received no input row still emits one partial state, so the
 // merge phase can see a grid row with an empty payload next to non-empty ones.
 TEST_F(AggregateTest, test_percentile_cont_date_merge_empty_partial) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_DATE),
-                                             TypeDescriptor::from_logical_type(TYPE_DOUBLE)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_DATE);
+    std::vector<TypeDescriptor> arg_types = {TYPE_DATE_DESC, TYPE_DOUBLE_DESC};
+    auto return_type = TYPE_DATE_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
     const AggregateFunction* func = get_aggregate_function("percentile_cont", TYPE_DATE, TYPE_DATE, false);
 
@@ -1357,9 +1373,8 @@ TEST_F(AggregateTest, test_percentile_cont_date_merge_empty_partial) {
 }
 
 TEST_F(AggregateTest, test_percentile_disc) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_DOUBLE),
-                                             TypeDescriptor::from_logical_type(TYPE_DOUBLE)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_DOUBLE);
+    std::vector<TypeDescriptor> arg_types = {TYPE_DOUBLE_DESC, TYPE_DOUBLE_DESC};
+    auto return_type = TYPE_DOUBLE_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     const AggregateFunction* func = get_aggregate_function("percentile_disc", TYPE_DOUBLE, TYPE_DOUBLE, false);
@@ -1508,10 +1523,8 @@ MutableColumnPtr gen_histogram_column() {
 }
 
 TEST_F(AggregateTest, test_histogram_none) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_BIGINT),
-                                             TypeDescriptor::from_logical_type(TYPE_INT),
-                                             TypeDescriptor::from_logical_type(TYPE_DOUBLE)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_VARCHAR);
+    std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_INT_DESC, TYPE_DOUBLE_DESC};
+    auto return_type = TYPE_VARCHAR_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     const AggregateFunction* histogram_function = get_aggregate_function("histogram", TYPE_BIGINT, TYPE_VARCHAR, true);
@@ -1548,10 +1561,8 @@ TEST_F(AggregateTest, test_histogram_none) {
 TEST_F(AggregateTest, test_histogram_sample) {
     std::vector<std::string> estimators = {"DUJ1", "LINEAR", "POLYNOMIAL", "GEE"};
     for (const std::string& estimator : estimators) {
-        std::vector<TypeDescriptor> arg_types = {
-                TypeDescriptor::from_logical_type(TYPE_BIGINT), TypeDescriptor::from_logical_type(TYPE_INT),
-                TypeDescriptor::from_logical_type(TYPE_DOUBLE), TypeDescriptor::from_logical_type(TYPE_VARCHAR)};
-        auto return_type = TypeDescriptor::from_logical_type(TYPE_VARCHAR);
+        std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_INT_DESC, TYPE_DOUBLE_DESC, TYPE_VARCHAR_DESC};
+        auto return_type = TYPE_VARCHAR_DESC;
         std::unique_ptr<FunctionContext> local_ctx(
                 FunctionContext::create_test_context(std::move(arg_types), return_type));
 
@@ -1593,9 +1604,8 @@ TEST_F(AggregateTest, test_histogram_sample) {
 }
 
 TEST_F(AggregateTest, test_histogram_hll_ndv) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_BIGINT),
-                                             TypeDescriptor::from_logical_type(TYPE_VARCHAR)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_VARCHAR);
+    std::vector<TypeDescriptor> arg_types = {TYPE_BIGINT_DESC, TYPE_VARCHAR_DESC};
+    auto return_type = TYPE_VARCHAR_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     const AggregateFunction* histogram_hll_ndv_function =
@@ -1668,9 +1678,8 @@ MutableColumnPtr gen_histogram_string_column() {
 }
 
 TEST_F(AggregateTest, test_histogram_hll_ndv_with_strings) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR),
-                                             TypeDescriptor::from_logical_type(TYPE_VARCHAR)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_VARCHAR);
+    std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_VARCHAR_DESC};
+    auto return_type = TYPE_VARCHAR_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     const AggregateFunction* histogram_hll_ndv_function =
@@ -1818,10 +1827,9 @@ TEST_F(AggregateTest, test_any_value) {
 }
 
 TEST_F(AggregateTest, test_exchange_bytes) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR),
-                                             TypeDescriptor::from_logical_type(TYPE_BIGINT)};
+    std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_BIGINT_DESC};
 
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_BIGINT);
+    auto return_type = TYPE_BIGINT_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     const AggregateFunction* exchange_bytes_function =
@@ -1855,8 +1863,7 @@ TEST_F(AggregateTest, test_exchange_bytes) {
 }
 
 TEST_F(AggregateTest, test_array_aggV2) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR),
-                                             TypeDescriptor::from_logical_type(TYPE_INT)};
+    std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_INT_DESC};
     auto return_type = TypeDescriptor::from_logical_type(TYPE_ARRAY);
     std::unique_ptr<RuntimeState> runtime_state = std::make_unique<RuntimeState>();
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
@@ -1871,20 +1878,10 @@ TEST_F(AggregateTest, test_array_aggV2) {
 
     // nullable columns input
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum(Datum());
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum(Datum());
-        char_column->append_datum("esfg");
+        auto char_column =
+                ColumnTestHelper::build_nullable_column<Slice>({"", "bcd", "cdrdfe", "", "esfg"}, {1, 0, 0, 1, 0});
 
-        auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(Datum());
-        int_column->append_datum(9);
-        int_column->append_datum(Datum());
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({0, 9, 0, 7, 6}, {1, 0, 1, 0, 0});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -1941,20 +1938,9 @@ TEST_F(AggregateTest, test_array_aggV2) {
     // not nullable columns input
     state = ManagedAggrState::create(local_ctx.get(), array_agg_func);
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, false);
-        char_column->append_datum("");
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum("Datum()");
-        char_column->append_datum("esfg");
+        auto char_column = ColumnTestHelper::build_column<Slice>({"", "bcd", "cdrdfe", "Datum()", "esfg"});
 
-        auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, false);
-        int_column->append_datum(2);
-        int_column->append_datum(9);
-        int_column->append_datum(5);
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_column<int32_t>({2, 9, 5, 7, 6});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2117,20 +2103,10 @@ TEST_F(AggregateTest, test_array_aggV2) {
 
     // append nullable columns input
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum(Datum());
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum(Datum());
-        char_column->append_datum("esfg");
+        auto char_column =
+                ColumnTestHelper::build_nullable_column<Slice>({"", "bcd", "cdrdfe", "", "esfg"}, {1, 0, 0, 1, 0});
 
-        auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(Datum());
-        int_column->append_datum(9);
-        int_column->append_datum(Datum());
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({0, 9, 0, 7, 6}, {1, 0, 1, 0, 0});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2193,20 +2169,10 @@ TEST_F(AggregateTest, test_array_aggV2) {
     // nullable columns input with cancelled
     {
         auto state = ManagedAggrState::create(local_ctx.get(), array_agg_func);
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum(Datum());
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum(Datum());
-        char_column->append_datum("esfg");
+        auto char_column =
+                ColumnTestHelper::build_nullable_column<Slice>({"", "bcd", "cdrdfe", "", "esfg"}, {1, 0, 0, 1, 0});
 
-        auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(Datum());
-        int_column->append_datum(9);
-        int_column->append_datum(Datum());
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({0, 9, 0, 7, 6}, {1, 0, 1, 0, 0});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2266,8 +2232,7 @@ TEST_F(AggregateTest, test_array_aggV2) {
 // cancellation detected while sorting the order-by columns used to leave the nullable result column
 // with one more null flag than array rows, and the error placeholder appended on top of it.
 TEST_F(AggregateTest, test_array_aggV2_cancelled_keeps_nullable_result_consistent) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR),
-                                             TypeDescriptor::from_logical_type(TYPE_INT)};
+    std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_INT_DESC};
     auto return_type = TypeDescriptor::from_logical_type(TYPE_ARRAY);
     std::unique_ptr<RuntimeState> runtime_state = std::make_unique<RuntimeState>();
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
@@ -2280,13 +2245,8 @@ TEST_F(AggregateTest, test_array_aggV2_cancelled_keeps_nullable_result_consisten
     const AggregateFunction* array_agg_func = get_aggregate_function("array_agg2", TYPE_BIGINT, TYPE_ARRAY, false);
     auto state = ManagedAggrState::create(local_ctx.get(), array_agg_func);
 
-    MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-    char_column->append_datum("a");
-    char_column->append_datum("b");
-
-    MutableColumnPtr int_column = ColumnHelper::create_column(TypeDescriptor::from_logical_type(TYPE_INT), true);
-    int_column->append_datum(2);
-    int_column->append_datum(1);
+    auto char_column = ColumnTestHelper::build_nullable_column<Slice>({"a", "b"});
+    auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({2, 1});
 
     std::vector<const Column*> raw_columns{char_column.get(), int_column.get()};
     array_agg_func->update_batch_single_state(local_ctx.get(), int_column->size(), raw_columns.data(), state->state());
@@ -2313,9 +2273,7 @@ TEST_F(AggregateTest, test_array_aggV2_cancelled_keeps_nullable_result_consisten
 TEST_F(AggregateTest, test_array_aggV2_multi_order_by) {
     // Test array_agg2 with multiple ORDER BY columns
     // array_agg(varchar_col order by int_col, varchar_col2)
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR),
-                                             TypeDescriptor::from_logical_type(TYPE_INT),
-                                             TypeDescriptor::from_logical_type(TYPE_VARCHAR)};
+    std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_INT_DESC, TYPE_VARCHAR_DESC};
     auto return_type = TypeDescriptor::from_logical_type(TYPE_ARRAY);
     std::unique_ptr<RuntimeState> runtime_state = std::make_unique<RuntimeState>();
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
@@ -2340,27 +2298,10 @@ TEST_F(AggregateTest, test_array_aggV2_multi_order_by) {
         // - Then by varchar_col2 ASC (for same int_col):
         //   * NULL("w") -> 20("x") -> 20("z") -> 10("x") -> 10("y")
         // Result: ["e", "c", "d", "a", "b"]
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum("a");
-        char_column->append_datum("b");
-        char_column->append_datum("c");
-        char_column->append_datum("d");
-        char_column->append_datum("e");
+        auto char_column = ColumnTestHelper::build_nullable_column<Slice>({"a", "b", "c", "d", "e"});
 
-        auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(10);
-        int_column->append_datum(10);
-        int_column->append_datum(20);
-        int_column->append_datum(20);
-        int_column->append_datum(Datum());
-
-        MutableColumnPtr char_column2 = ColumnHelper::create_column(TYPE_VARCHAR_DESC, false);
-        char_column2->append_datum("x");
-        char_column2->append_datum("y");
-        char_column2->append_datum("x");
-        char_column2->append_datum("z");
-        char_column2->append_datum("w");
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({10, 10, 20, 20, 0}, {0, 0, 0, 0, 1});
+        auto char_column2 = ColumnTestHelper::build_column<Slice>({"x", "y", "x", "z", "w"});
 
         std::vector<const Column*> raw_columns;
         std::vector<ColumnPtr> columns;
@@ -2458,7 +2399,7 @@ TEST_F(AggregateTest, test_array_aggV2_multi_order_by) {
         char_column->append_datum("d");
         char_column->append_datum("d"); // duplicate
 
-        auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
+        auto int_type = TYPE_INT_DESC;
         MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
         int_column->append_datum(10);
         int_column->append_datum(20); // different order by value for duplicate "a"
@@ -2468,14 +2409,7 @@ TEST_F(AggregateTest, test_array_aggV2_multi_order_by) {
         int_column->append_datum(10);
         int_column->append_datum(15); // same order by value for duplicate "d"
 
-        MutableColumnPtr char_column2 = ColumnHelper::create_column(TYPE_VARCHAR_DESC, false);
-        char_column2->append_datum("xx");
-        char_column2->append_datum("yy");
-        char_column2->append_datum("zz");
-        char_column2->append_datum("xy");
-        char_column2->append_datum("xz");
-        char_column2->append_datum("zy");
-        char_column2->append_datum("zx");
+        auto char_column2 = ColumnTestHelper::build_column<Slice>({"xx", "yy", "zz", "xy", "xz", "zy", "zx"});
 
         std::vector<const Column*> raw_columns;
         std::vector<ColumnPtr> columns;
@@ -2543,11 +2477,9 @@ TEST_F(AggregateTest, test_array_aggV2_multi_order_by) {
 }
 
 TEST_F(AggregateTest, test_group_concatV2) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR),
-                                             TypeDescriptor::from_logical_type(TYPE_VARCHAR),
-                                             TypeDescriptor::from_logical_type(TYPE_INT)};
+    std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_VARCHAR_DESC, TYPE_INT_DESC};
 
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_VARCHAR);
+    auto return_type = TYPE_VARCHAR_DESC;
     std::unique_ptr<RuntimeState> runtime_state = std::make_unique<RuntimeState>();
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
     std::vector<bool> is_asc_order{false};
@@ -2561,22 +2493,12 @@ TEST_F(AggregateTest, test_group_concatV2) {
 
     // nullable columns input
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum(Datum());
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum(Datum());
-        char_column->append_datum("esfg");
+        auto char_column =
+                ColumnTestHelper::build_nullable_column<Slice>({"", "bcd", "cdrdfe", "", "esfg"}, {1, 0, 0, 1, 0});
 
         auto sep_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(",", 5);
 
-        auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(Datum());
-        int_column->append_datum(9);
-        int_column->append_datum(Datum());
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({0, 9, 0, 7, 6}, {1, 0, 1, 0, 0});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2635,22 +2557,11 @@ TEST_F(AggregateTest, test_group_concatV2) {
     gc_func = get_aggregate_function("group_concat2", TYPE_BIGINT, TYPE_VARCHAR, false);
     state = ManagedAggrState::create(local_ctx.get(), gc_func);
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, false);
-        char_column->append_datum("");
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum("Datum()");
-        char_column->append_datum("esfg");
+        auto char_column = ColumnTestHelper::build_column<Slice>({"", "bcd", "cdrdfe", "Datum()", "esfg"});
 
         auto sep_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(",", 5);
 
-        auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, false);
-        int_column->append_datum(2);
-        int_column->append_datum(9);
-        int_column->append_datum(5);
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_column<int32_t>({2, 9, 5, 7, 6});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2758,7 +2669,7 @@ TEST_F(AggregateTest, test_group_concatV2) {
         gc_func->convert_to_serialize_format(local_ctx.get(), columns, int_column->size(), res_struct_col);
         ASSERT_EQ(res_struct_col->debug_string(), "[NULL, NULL]");
 
-        auto res_col = ColumnHelper::create_column(TypeDescriptor(LogicalType::TYPE_VARCHAR), true);
+        auto res_col = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
         gc_func->finalize_to_column(local_ctx.get(), state->state(), res_col.get());
         ASSERT_EQ(res_col->debug_string(), "[NULL]");
     }
@@ -2768,22 +2679,12 @@ TEST_F(AggregateTest, test_group_concatV2) {
 
     // nullable columns input with cancelled
     {
-        MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-        char_column->append_datum(Datum());
-        char_column->append_datum("bcd");
-        char_column->append_datum("cdrdfe");
-        char_column->append_datum(Datum());
-        char_column->append_datum("esfg");
+        auto char_column =
+                ColumnTestHelper::build_nullable_column<Slice>({"", "bcd", "cdrdfe", "", "esfg"}, {1, 0, 0, 1, 0});
 
         auto sep_column = ColumnHelper::create_const_column<TYPE_VARCHAR>(",", 5);
 
-        auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
-        MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-        int_column->append_datum(Datum());
-        int_column->append_datum(9);
-        int_column->append_datum(Datum());
-        int_column->append_datum(7);
-        int_column->append_datum(6);
+        auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({0, 9, 0, 7, 6}, {1, 0, 1, 0, 0});
 
         std::vector<const Column*> raw_columns;
         Columns columns;
@@ -2992,8 +2893,7 @@ TEST_F(AggregateTest, test_array_agg_max_array_length_distinct) {
 
 TEST_F(AggregateTest, test_array_aggV2_max_array_length) {
     auto build_context = [](RuntimeState* runtime_state, ssize_t max_size) {
-        std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR),
-                                                 TypeDescriptor::from_logical_type(TYPE_INT)};
+        std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_INT_DESC};
         auto return_type = TypeDescriptor::from_logical_type(TYPE_ARRAY);
         std::unique_ptr<FunctionContext> fn_ctx(
                 FunctionContext::create_test_context(std::move(arg_types), return_type));
@@ -3006,18 +2906,9 @@ TEST_F(AggregateTest, test_array_aggV2_max_array_length) {
 
     const AggregateFunction* array_agg_func = get_aggregate_function("array_agg2", TYPE_BIGINT, TYPE_ARRAY, false);
 
-    MutableColumnPtr char_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-    char_column->append_datum("bcd");
-    char_column->append_datum(Datum());
-    char_column->append_datum("esfg");
-    char_column->append_datum("cdrdfe");
+    auto char_column = ColumnTestHelper::build_nullable_column<Slice>({"bcd", "", "esfg", "cdrdfe"}, {0, 1, 0, 0});
 
-    auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
-    MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-    int_column->append_datum(9);
-    int_column->append_datum(Datum());
-    int_column->append_datum(7);
-    int_column->append_datum(6);
+    auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({9, 0, 7, 6}, {0, 1, 0, 0});
 
     std::vector<const Column*> raw_columns{char_column.get(), int_column.get()};
 
@@ -3048,8 +2939,7 @@ TEST_F(AggregateTest, test_array_aggV2_max_array_length) {
 
 TEST_F(AggregateTest, test_array_aggV2_max_array_length_distinct) {
     auto build_context = [](RuntimeState* runtime_state, ssize_t max_size) {
-        std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR),
-                                                 TypeDescriptor::from_logical_type(TYPE_INT)};
+        std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_INT_DESC};
         auto return_type = TypeDescriptor::from_logical_type(TYPE_ARRAY);
         std::unique_ptr<FunctionContext> fn_ctx(
                 FunctionContext::create_test_context(std::move(arg_types), return_type));
@@ -3072,14 +2962,7 @@ TEST_F(AggregateTest, test_array_aggV2_max_array_length_distinct) {
     char_column->append_datum("b");
     char_column->append_datum("b");
 
-    auto int_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_INT);
-    MutableColumnPtr int_column = ColumnHelper::create_column(int_type, true);
-    int_column->append_datum(1);
-    int_column->append_datum(2);
-    int_column->append_datum(3);
-    int_column->append_datum(4);
-    int_column->append_datum(5);
-    int_column->append_datum(6);
+    auto int_column = ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3, 4, 5, 6});
 
     std::vector<const Column*> raw_columns{char_column.get(), int_column.get()};
 
@@ -3194,46 +3077,43 @@ TEST_F(AggregateTest, test_array_agg_nullable_distinct) {
 
 TEST_F(AggregateTest, test_get_aggregate_function_by_type) {
     {
-        std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR),
-                                                 TypeDescriptor::from_logical_type(TYPE_INT)};
+        std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC, TYPE_INT_DESC};
         auto return_type = TypeDescriptor::from_logical_type(TYPE_ARRAY);
         auto* array_agg_func =
                 get_aggregate_function("array_agg2", return_type, arg_types, true, TFunctionBinaryType::BUILTIN);
         ASSERT_TRUE(array_agg_func != nullptr);
     }
     {
-        std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR)};
-        auto return_type = TypeDescriptor::from_logical_type(TYPE_VARCHAR);
+        std::vector<TypeDescriptor> arg_types = {TYPE_VARCHAR_DESC};
+        auto return_type = TYPE_VARCHAR_DESC;
         auto* agg_func =
                 get_aggregate_function("group_concat", return_type, arg_types, true, TFunctionBinaryType::BUILTIN);
         ASSERT_TRUE(agg_func != nullptr);
     }
     {
-        std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_SMALLINT)};
-        auto return_type = TypeDescriptor::from_logical_type(TYPE_DOUBLE);
+        std::vector<TypeDescriptor> arg_types = {TYPE_SMALLINT_DESC};
+        auto return_type = TYPE_DOUBLE_DESC;
         auto* agg_func = get_aggregate_function("avg", return_type, arg_types, true, TFunctionBinaryType::BUILTIN);
         ASSERT_TRUE(agg_func != nullptr);
     }
 }
 
 TEST_F(AggregateTest, test_ds_theta_count_distinct) {
-    std::vector<TypeDescriptor> arg_types = {TypeDescriptor::from_logical_type(TYPE_DOUBLE)};
-    auto return_type = TypeDescriptor::from_logical_type(TYPE_BIGINT);
+    std::vector<TypeDescriptor> arg_types = {TYPE_DOUBLE_DESC};
+    auto return_type = TYPE_BIGINT_DESC;
     std::unique_ptr<FunctionContext> local_ctx(FunctionContext::create_test_context(std::move(arg_types), return_type));
 
     const AggregateFunction* func = get_aggregate_function("ds_theta_count_distinct", TYPE_DOUBLE, TYPE_BIGINT, false);
     ASSERT_EQ("ds_theta_count_distinct", func->get_name());
     auto reset_state = ManagedAggrState::create(ctx, func);
     func->reset(local_ctx.get(), Columns{}, reset_state->state());
-    auto convert_data_column = DoubleColumn::create();
-    convert_data_column->append(1.0);
-    convert_data_column->append(2.0);
+    auto convert_data_column = ColumnTestHelper::build_column<double>({1.0, 2.0});
     MutableColumnPtr convert_result_column = BinaryColumn::create();
     func->convert_to_serialize_format(local_ctx.get(), Columns{convert_data_column}, 2, convert_result_column);
     const AggregateFunction* str_arg_func =
             get_aggregate_function("ds_theta_count_distinct", TYPE_VARCHAR, TYPE_BIGINT, false);
     auto ubswf_state = ManagedAggrState::create(ctx, str_arg_func);
-    std::vector<TypeDescriptor> str_arg_types = {TypeDescriptor::from_logical_type(TYPE_VARCHAR)};
+    std::vector<TypeDescriptor> str_arg_types = {TYPE_VARCHAR_DESC};
     std::unique_ptr<FunctionContext> str_local_ctx(
             FunctionContext::create_test_context(std::move(str_arg_types), return_type));
     auto ubswf_data_column = BinaryColumn::create();
@@ -3277,6 +3157,229 @@ TEST_F(AggregateTest, test_ds_theta_count_distinct) {
 
     func->finalize_to_column(local_ctx.get(), state3->state(), result_column.get());
     ASSERT_EQ(5, result_column->get_data()[0]);
+}
+
+namespace {
+
+// One serialized approx_top_k(BIGINT) state, as ApproxTopKAggregateFunction::serialize_state lays it out:
+// null count (int64), effective counter number (int32), then (value, count) for each non-empty counter.
+struct ApproxTopKBigintState {
+    int64_t null_count = 0;
+    std::vector<std::pair<int64_t, int64_t>> counters;
+};
+
+ApproxTopKBigintState decode_approx_top_k_bigint_state(const Slice& bytes) {
+    ApproxTopKBigintState state;
+    size_t pos = 0;
+    std::memcpy(&state.null_count, bytes.data + pos, sizeof(int64_t));
+    pos += sizeof(int64_t);
+    int32_t effective_counter_num = 0;
+    std::memcpy(&effective_counter_num, bytes.data + pos, sizeof(int32_t));
+    pos += sizeof(int32_t);
+    for (int32_t i = 0; i < effective_counter_num; ++i) {
+        int64_t value = 0;
+        int64_t count = 0;
+        std::memcpy(&value, bytes.data + pos, sizeof(int64_t));
+        pos += sizeof(int64_t);
+        std::memcpy(&count, bytes.data + pos, sizeof(int64_t));
+        pos += sizeof(int64_t);
+        state.counters.emplace_back(value, count);
+    }
+    EXPECT_EQ(bytes.size, pos);
+    return state;
+}
+
+// Reads the single row of an approx_top_k(BIGINT) result as "item:count" strings, "NULL" standing for a NULL item.
+std::vector<std::string> approx_top_k_bigint_result(const Column& result) {
+    const auto& array = down_cast<const ArrayColumn&>(result);
+    EXPECT_EQ(1, array.size());
+    const auto [offset, size] = array.get_element_offset_size(0);
+    const auto* fields = down_cast<const StructColumn*>(ColumnHelper::get_data_column(&array.elements()));
+    std::vector<std::string> items;
+    for (size_t i = offset; i < offset + size; ++i) {
+        const Datum item = fields->field_column_raw_ptr(0)->get(i);
+        const Datum count = fields->field_column_raw_ptr(1)->get(i);
+        items.emplace_back((item.is_null() ? std::string("NULL") : std::to_string(item.get_int64())) + ":" +
+                           std::to_string(count.get_int64()));
+    }
+    return items;
+}
+
+MutableColumnPtr create_approx_top_k_bigint_result_column() {
+    const auto result_type = TypeDescriptor::create_array_type(TypeDescriptor::create_struct_type(
+            {"item", "count"}, {TypeDescriptor(TYPE_BIGINT), TypeDescriptor(TYPE_BIGINT)}));
+    return ColumnHelper::create_column(result_type, false);
+}
+
+// Value v (0..36) appears (v + 1) * 5 times, 3515 rows in all, shuffled. The 37 distinct values fit in the default
+// 100 counters, so the sketch is exact and the top 5 are 36..32 with distinct counts.
+std::vector<int64_t> gen_approx_top_k_input() {
+    std::vector<int64_t> values;
+    for (int64_t v = 0; v < 37; ++v) {
+        values.insert(values.end(), (v + 1) * 5, v);
+    }
+    std::mt19937 rng(20261020);
+    std::shuffle(values.begin(), values.end(), rng);
+    return values;
+}
+
+} // namespace
+
+// ApproxTopKState::reset() must leave exactly counter_num empty counters. It used to append counter_num more on every
+// call and keep the old ones with their values and counts.
+TEST_F(AggregateTest, test_approx_top_k_reset_drops_previous_counters) {
+    {
+        ApproxTopKState<TYPE_BIGINT> state;
+        for (int round = 0; round < 8; ++round) {
+            state.reset(5, 100);
+            ASSERT_EQ(100, state.counters.size());
+            ASSERT_EQ(0, state.unused_idx);
+            ASSERT_EQ(0, state.null_counter.count);
+            ASSERT_TRUE(state.table.empty());
+            for (size_t i = 0; i < state.counters.size(); ++i) {
+                ASSERT_EQ(i, state.counters[i]._index);
+                ASSERT_EQ(0, state.counters[i].count);
+            }
+            // Fill every counter (and evict some) so that the next reset has something to drop.
+            for (int64_t v = 0; v < 150; ++v) {
+                state.process<false>(nullptr, v, v + 1, false);
+            }
+            state.process_null(3);
+        }
+    }
+
+    // A state reset through the aggregate function must serialize as empty instead of carrying the counters it had
+    // before the reset.
+    const AggregateFunction* func = get_aggregate_function("approx_top_k", TYPE_BIGINT, TYPE_ARRAY, false);
+    ASSERT_NE(nullptr, func);
+    auto input = Int64Column::create();
+    for (int64_t v : gen_approx_top_k_input()) {
+        input->append(v);
+    }
+    auto state = ManagedAggrState::create(ctx, func);
+    const Column* row_column = input.get();
+    func->update_batch_single_state(ctx, input->size(), &row_column, state->state());
+    func->reset(ctx, Columns{}, state->state());
+
+    auto serialized = BinaryColumn::create();
+    func->serialize_to_column(ctx, state->state(), serialized.get());
+    const auto decoded = decode_approx_top_k_bigint_state(serialized->get_slice(0));
+    ASSERT_EQ(0, decoded.null_count);
+    ASSERT_TRUE(decoded.counters.empty());
+}
+
+// The streaming (pass-through) path turns every input row into its own one-row state. Each must hold exactly that row,
+// and merging them all must give what aggregating the rows directly gives.
+TEST_F(AggregateTest, test_approx_top_k_convert_to_serialize_format) {
+    const AggregateFunction* func = get_aggregate_function("approx_top_k", TYPE_BIGINT, TYPE_ARRAY, false);
+    ASSERT_NE(nullptr, func);
+
+    const std::vector<int64_t> values = gen_approx_top_k_input();
+    auto input = Int64Column::create();
+    for (int64_t v : values) {
+        input->append(v);
+    }
+
+    Columns src = {input};
+    MutableColumnPtr serialized = BinaryColumn::create();
+    func->convert_to_serialize_format(ctx, src, input->size(), serialized);
+    const auto* binary = down_cast<const BinaryColumn*>(serialized.get());
+    ASSERT_EQ(values.size(), binary->size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        const auto row = decode_approx_top_k_bigint_state(binary->get_slice(i));
+        ASSERT_EQ(0, row.null_count) << "row " << i;
+        ASSERT_EQ(1, row.counters.size()) << "row " << i;
+        ASSERT_EQ(values[i], row.counters[0].first) << "row " << i;
+        ASSERT_EQ(1, row.counters[0].second) << "row " << i;
+    }
+
+    auto merged = ManagedAggrState::create(ctx, func);
+    for (size_t i = 0; i < binary->size(); ++i) {
+        func->merge(ctx, binary, merged->state(), i);
+    }
+    auto updated = ManagedAggrState::create(ctx, func);
+    const Column* row_column = input.get();
+    func->update_batch_single_state(ctx, input->size(), &row_column, updated->state());
+
+    auto merged_result = create_approx_top_k_bigint_result_column();
+    func->finalize_to_column(ctx, merged->state(), merged_result.get());
+    auto updated_result = create_approx_top_k_bigint_result_column();
+    func->finalize_to_column(ctx, updated->state(), updated_result.get());
+
+    const std::vector<std::string> expected = {"36:185", "35:180", "34:175", "33:170", "32:165"};
+    ASSERT_EQ(expected, approx_top_k_bigint_result(*updated_result));
+    ASSERT_EQ(expected, approx_top_k_bigint_result(*merged_result));
+}
+
+// Same as above with NULLs in the input.
+TEST_F(AggregateTest, test_approx_top_k_convert_to_serialize_format_nullable) {
+    auto data_column = Int64Column::create();
+    auto null_column = NullColumn::create();
+    std::vector<std::optional<int64_t>> rows;
+    for (int64_t v : gen_approx_top_k_input()) {
+        if (rows.size() % 7 == 6) {
+            rows.emplace_back(std::nullopt);
+            data_column->append_default();
+            null_column->append(1);
+        }
+        rows.emplace_back(v);
+        data_column->append(v);
+        null_column->append(0);
+    }
+    auto input = NullableColumn::create(std::move(data_column), std::move(null_column));
+    ASSERT_EQ(585, input->null_count());
+    Columns src = {input};
+
+    // The nullable wrapper passes the nullable column on to the nested function and masks the NULL rows of the
+    // output with the null flags, but each row's state must still hold only that row. A NULL row's state used to
+    // also carry the previous row's value, left in counters[0] by reset().
+    {
+        const AggregateFunction* nested = get_aggregate_function("approx_top_k", TYPE_BIGINT, TYPE_ARRAY, false);
+        ASSERT_NE(nullptr, nested);
+        MutableColumnPtr serialized = BinaryColumn::create();
+        nested->convert_to_serialize_format(ctx, src, input->size(), serialized);
+        const auto* binary = down_cast<const BinaryColumn*>(serialized.get());
+        ASSERT_EQ(rows.size(), binary->size());
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto row = decode_approx_top_k_bigint_state(binary->get_slice(i));
+            if (rows[i].has_value()) {
+                ASSERT_EQ(0, row.null_count) << "row " << i;
+                ASSERT_EQ(1, row.counters.size()) << "row " << i;
+                ASSERT_EQ(*rows[i], row.counters[0].first) << "row " << i;
+                ASSERT_EQ(1, row.counters[0].second) << "row " << i;
+            } else {
+                ASSERT_EQ(1, row.null_count) << "row " << i;
+                ASSERT_TRUE(row.counters.empty()) << "row " << i;
+            }
+        }
+    }
+
+    // Through the nullable wrapper: merging the per-row states must give what aggregating the rows directly gives.
+    const AggregateFunction* func = get_aggregate_function("approx_top_k", TYPE_BIGINT, TYPE_ARRAY, true);
+    ASSERT_NE(nullptr, func);
+    MutableColumnPtr serialized = ColumnHelper::create_column(TypeDescriptor(TYPE_VARBINARY), true);
+    func->convert_to_serialize_format(ctx, src, input->size(), serialized);
+    ASSERT_EQ(rows.size(), serialized->size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        ASSERT_EQ(!rows[i].has_value(), serialized->is_null(i)) << "row " << i;
+    }
+
+    auto merged = ManagedAggrState::create(ctx, func);
+    for (size_t i = 0; i < serialized->size(); ++i) {
+        func->merge(ctx, serialized.get(), merged->state(), i);
+    }
+    auto updated = ManagedAggrState::create(ctx, func);
+    const Column* row_column = input.get();
+    func->update_batch_single_state(ctx, input->size(), &row_column, updated->state());
+
+    auto merged_result = create_approx_top_k_bigint_result_column();
+    func->finalize_to_column(ctx, merged->state(), merged_result.get());
+    auto updated_result = create_approx_top_k_bigint_result_column();
+    func->finalize_to_column(ctx, updated->state(), updated_result.get());
+
+    const std::vector<std::string> expected = {"NULL:585", "36:185", "35:180", "34:175", "33:170"};
+    ASSERT_EQ(expected, approx_top_k_bigint_result(*updated_result));
+    ASSERT_EQ(expected, approx_top_k_bigint_result(*merged_result));
 }
 
 } // namespace starrocks

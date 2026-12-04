@@ -104,6 +104,10 @@ import static com.starrocks.load.InsertOverwriteJobState.OVERWRITE_FAILED;
 //     partitions are matched by NAME in doCommit(), so the later swap replaces the
 //     earlier job's just-committed partitions, equivalent to running the two
 //     statements serially in commit order.
+// A dynamic overwrite finds its source partitions by name at commit and loads into
+// temporary partitions of its own (txn<txn_id>_<name>), which may hold the same range
+// as another job's (see RangePartitionInfo.tempRangeIndex), so concurrent dynamic
+// overwrites of one partition both succeed too, the last commit winning.
 // No interleaving corrupts metadata: the swap always runs under the table WRITE lock
 // and re-resolves partitions at commit time.
 public class InsertOverwriteJobRunner {
@@ -947,6 +951,9 @@ public class InsertOverwriteJobRunner {
                         stats.setSourceRows(sumSourceRows);
                     }
                     LOG.info("dynamic overwrite job {} replace tmpPartitionNames:{}", job.getJobId(), tmpPartitionNames);
+                    // replaceMatchPartitions swaps by name only; refuse a swap that would leave two formal
+                    // partitions with overlapping ranges, which reads and later loads cannot tell apart
+                    targetTable.checkReplaceMatchPartitions(tmpPartitionNames);
                     ensureTempPartitionsVisible(targetTable, tmpPartitionIds);
                 } else {
                     ensureTempPartitionsVisible(targetTable, tmpPartitionIds);

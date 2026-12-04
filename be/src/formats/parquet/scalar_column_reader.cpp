@@ -14,10 +14,10 @@
 
 #include "formats/parquet/scalar_column_reader.h"
 
+#include "base/coding.h"
 #include "base/simd/gather.h"
 #include "base/simd/simd.h"
 #include "cache/scan/shared_buffered_input_stream.h"
-#include "column/global_dict/dict_column.h"
 #include "common/compiler_util.h"
 #include "formats/parquet/column_reader.h"
 #include "formats/parquet/parquet_block_split_bloom_filter.h"
@@ -105,6 +105,10 @@ void RawColumnReader::collect_column_io_range(std::vector<SharedBufferedInputStr
 }
 
 void RawColumnReader::select_offset_index(const SparseRange<uint64_t>& range, const uint64_t rg_first_row) {
+    if (_offset_index_unusable) {
+        // Read every page through the plain reader, which follows the page headers.
+        return;
+    }
     if (_offset_index_ctx == nullptr) {
         if (!get_chunk_metadata()->__isset.offset_index_offset) {
             return;
@@ -116,6 +120,10 @@ void RawColumnReader::select_offset_index(const SparseRange<uint64_t>& range, co
     }
     size_t page_num = _offset_index_ctx->offset_index.page_locations.size();
     size_t range_size = range.size();
+    if (page_num == 0 || range_size == 0) {
+        // Nothing to map the range onto; keep reading every page through the plain reader.
+        return;
+    }
 
     size_t range_idx = 0;
     Range<uint64_t> r = range[range_idx++];
@@ -190,7 +198,8 @@ bool RawColumnReader::column_all_pages_dict_encoded() const {
                 has_dict_encoding = true;
             }
 
-            // RLE and BIT_PACKED are used for repetition/definition levels
+            // RLE and BIT_PACKED are level encodings. RLE is also the value encoding of v2 boolean
+            // columns, but this check only serves string columns, so it is treated as a level encoding here.
             if (encoding != tparquet::Encoding::PLAIN_DICTIONARY && encoding != tparquet::Encoding::RLE_DICTIONARY &&
                 encoding != tparquet::Encoding::RLE && encoding != tparquet::Encoding::BIT_PACKED) {
                 has_nondict_encoding = true;
@@ -214,8 +223,8 @@ StatusOr<bool> RawColumnReader::_row_group_zone_map_filter(const std::vector<con
                                                            const TypeDescriptor& col_type, const uint64_t rg_first_row,
                                                            const uint64_t rg_num_rows) const {
     bool filtered = false;
-    if (!get_chunk_metadata()->meta_data.__isset.statistics || get_column_parquet_field() == nullptr ||
-        has_geo_annotation(get_column_parquet_field()->schema_element)) {
+    if (col_type.is_geo_type() || !get_chunk_metadata()->meta_data.__isset.statistics ||
+        get_column_parquet_field() == nullptr || has_geo_annotation(get_column_parquet_field()->schema_element)) {
         // Missing statistics or undefined GEO sort order cannot filter this row group.
         return filtered;
     }
@@ -270,9 +279,14 @@ StatusOr<bool> RawColumnReader::_page_index_zone_map_filter(const std::vector<co
                                                             CompoundNodeType pred_relation,
                                                             const TypeDescriptor& col_type, const uint64_t rg_first_row,
                                                             const uint64_t rg_num_rows) {
+    // On a Parquet Modular Encryption file the ColumnIndex and OffsetIndex are encrypted as their own
+    // modules (kColumnIndex / kOffsetIndex). Both are decrypted below, under the module AAD for this row
+    // group and column, before the thrift parser sees them, so encrypted scans prune pages like
+    // plaintext ones.
     const tparquet::ColumnChunk* chunk_meta = get_chunk_metadata();
     // ColumnIndex min/max is undefined for GEO too; do not read or prune from it.
-    if (get_column_parquet_field() != nullptr && has_geo_annotation(get_column_parquet_field()->schema_element)) {
+    if (col_type.is_geo_type() ||
+        (get_column_parquet_field() != nullptr && has_geo_annotation(get_column_parquet_field()->schema_element))) {
         return false;
     }
     if (!chunk_meta->__isset.column_index_offset || !chunk_meta->__isset.offset_index_offset ||
@@ -286,8 +300,20 @@ StatusOr<bool> RawColumnReader::_page_index_zone_map_filter(const std::vector<co
     uint32_t column_index_length = chunk_meta->column_index_length;
 
     std::vector<uint8_t> page_index_data;
-    page_index_data.reserve(column_index_length);
+    page_index_data.resize(column_index_length);
     RETURN_IF_ERROR(_opts.file->read_at_fully(column_index_offset, page_index_data.data(), column_index_length));
+
+    // PME encrypts the column index as its own module, so decrypt before parsing on an encrypted
+    // file. The plaintext replaces the buffer so the deserialization below is shared.
+    if (_opts.file_meta_data != nullptr && _opts.file_meta_data->is_encrypted()) {
+        std::string plaintext;
+        RETURN_IF_ERROR(decrypt_metadata_module(*_opts.file_meta_data, _opts.parquet_encryption_info,
+                                                kPmeModuleColumnIndex, _opts.row_group_ordinal,
+                                                static_cast<int16_t>(get_column_parquet_field()->physical_column_index),
+                                                page_index_data.data(), column_index_length, &plaintext));
+        page_index_data.assign(plaintext.begin(), plaintext.end());
+        column_index_length = static_cast<uint32_t>(page_index_data.size());
+    }
 
     tparquet::ColumnIndex column_index;
     RETURN_IF_ERROR(deserialize_thrift_msg(page_index_data.data(), &column_index_length, TProtocolType::COMPACT,
@@ -297,6 +323,19 @@ StatusOr<bool> RawColumnReader::_page_index_zone_map_filter(const std::vector<co
 
     const size_t page_num = column_index.min_values.size();
     const std::vector<bool> null_pages = column_index.null_pages;
+    // The loops below index all of these by page. A file whose ColumnIndex and OffsetIndex disagree on the
+    // page count cannot be pruned safely, so read it without page filtering. Neither index can be trusted
+    // then, so keep the OffsetIndex out of the read path too (see select_offset_index()).
+    if (offset_index->page_locations.size() != page_num) {
+        _offset_index_unusable = true;
+    }
+    if (page_num == 0 || offset_index->page_locations.size() != page_num || null_pages.size() != page_num ||
+        column_index.max_values.size() != page_num) {
+        LOG(INFO) << "Skip page index filtering, inconsistent page index: column index pages " << page_num
+                  << ", max values " << column_index.max_values.size() << ", null pages " << null_pages.size()
+                  << ", offset index pages " << offset_index->page_locations.size();
+        return false;
+    }
 
     MutableColumnPtr min_column = ColumnHelper::create_column(col_type, true);
     MutableColumnPtr max_column = ColumnHelper::create_column(col_type, true);
@@ -351,7 +390,31 @@ StatusOr<bool> RawColumnReader::_page_index_zone_map_filter(const std::vector<co
     return true;
 }
 
+Status RawColumnReader::_init_encrypted_column_bloom_filter(int offset, BloomFilter& bloom_filter) const {
+    // The work lives in metadata.cpp as a free function so it can be tested without a column reader:
+    // StarRocks' writer emits no bloom filters, so this path is only reachable on a file another
+    // engine wrote and a writer round trip cannot reach it at all.
+    return read_encrypted_bloom_filter(_opts.file, offset, *_opts.file_meta_data, _opts.parquet_encryption_info,
+                                       _opts.row_group_ordinal,
+                                       static_cast<int16_t>(get_column_parquet_field()->physical_column_index),
+                                       _bloom_filter_has_null_byte(), &bloom_filter);
+}
+
+// Whether to tell the bloom filter this column may contain nulls, so that `col IS NULL` is not
+// filtered away. Shared by the plaintext and encrypted paths.
+char RawColumnReader::_bloom_filter_has_null_byte() const {
+    if (get_chunk_metadata()->meta_data.__isset.statistics &&
+        get_chunk_metadata()->meta_data.statistics.__isset.null_count) {
+        return get_chunk_metadata()->meta_data.statistics.null_count > 0 ? 1 : 0;
+    }
+    // Default to "has null" so a nullable column is not wrongly pruned.
+    return get_column_parquet_field()->is_nullable ? 1 : 0;
+}
+
 Status RawColumnReader::_init_column_bloom_filter(int offset, int length, BloomFilter& bloom_filter) const {
+    if (_opts.file_meta_data != nullptr && _opts.file_meta_data->is_encrypted()) {
+        return _init_encrypted_column_bloom_filter(offset, bloom_filter);
+    }
     std::vector<char> bloom_filter_data;
     tparquet::BloomFilterHeader header;
     uint32_t header_len = SBBF_HEADER_SIZE_ESTIMATE;
@@ -371,18 +434,7 @@ Status RawColumnReader::_init_column_bloom_filter(int offset, int length, BloomF
         RETURN_IF_ERROR(
                 _opts.file->read_at_fully(offset + header_len, bloom_filter_data.data() + header_len, header.numBytes));
     }
-    if (get_chunk_metadata()->meta_data.__isset.statistics &&
-        get_chunk_metadata()->meta_data.statistics.__isset.null_count) {
-        if (get_chunk_metadata()->meta_data.statistics.null_count > 0) {
-            bloom_filter_data.back() = 1;
-        } else {
-            bloom_filter_data.back() = 0;
-        }
-    } else if (get_column_parquet_field()->is_nullable) {
-        bloom_filter_data.back() = 1; //set has null as default, to avoid `column is null` to filter the group.
-    } else {
-        bloom_filter_data.back() = 0;
-    }
+    bloom_filter_data.back() = _bloom_filter_has_null_byte();
 
     return bloom_filter.init(bloom_filter_data.data() + header_len, header.numBytes + 1, Hasher::HashStrategy::XXHASH64,
                              0);
@@ -687,251 +739,6 @@ void ScalarColumnReader::collect_column_io_range(std::vector<SharedBufferedInput
     if ((types & ColumnIOType::BLOOM_FILTER) != 0) {
         if (column.meta_data.__isset.bloom_filter_offset && column.meta_data.__isset.bloom_filter_length && active) {
             if (check_type_can_apply_bloom_filter(*_col_type, *get_column_parquet_field())) {
-                auto r = SharedBufferedInputStream::IORange(column.meta_data.bloom_filter_offset,
-                                                            column.meta_data.bloom_filter_length);
-                ranges->emplace_back(r);
-            }
-        }
-    }
-}
-
-// LowCardColumnReader
-
-Status LowCardColumnReader::read_range(const Range<uint64_t>& range, const Filter* filter, ColumnPtr& dst) {
-    DCHECK(get_column_parquet_field()->is_nullable ? dst->is_nullable() : true);
-    RETURN_IF_ERROR(_restore_physical_column(dst));
-    ColumnContentType content_type = ColumnContentType::DICT_CODE;
-
-    if (_code_column == nullptr) {
-        _code_column = ColumnHelper::create_column(
-                TypeDescriptor::from_logical_type(ColumnDictFilterContext::kDictCodePrimitiveType), true);
-    }
-    _code_column->as_mutable_raw_ptr()->reset_column();
-    _logical_dst = dst;
-    dst = _code_column;
-    dst->as_mutable_raw_ptr()->reserve(range.span_size());
-
-    {
-        SCOPED_RAW_TIMER(&_opts.stats->column_read_ns);
-        return _reader->read_range(range, filter, content_type, dst->as_mutable_raw_ptr());
-    }
-}
-
-bool LowCardColumnReader::try_to_use_dict_filter(ExprContext* ctx, bool is_decode_needed, const SlotId slotId,
-                                                 const std::vector<std::string>& sub_field_path, const size_t& layer) {
-    if (sub_field_path.size() != layer) {
-        return false;
-    }
-
-    if (column_all_pages_dict_encoded()) {
-        if (_dict_filter_ctx == nullptr) {
-            _dict_filter_ctx = std::make_unique<ColumnDictFilterContext>();
-            _dict_filter_ctx->is_decode_needed = is_decode_needed;
-            _dict_filter_ctx->sub_field_path = sub_field_path;
-            _dict_filter_ctx->slot_id = slotId;
-        }
-        _dict_filter_ctx->conjunct_ctxs.push_back(ctx);
-        return true;
-    } else {
-        return false;
-    }
-}
-
-Status LowCardColumnReader::fill_dst_column(ColumnPtr& dst, ColumnPtr& src) {
-    if (UNLIKELY(!_is_dict_code_column(src))) {
-        // src is already LOGICAL (e.g. finalized by compound conjuncts).
-        // Swap directly — no dict-code decoding needed.
-        dst->as_mutable_raw_ptr()->swap_column(*(src->as_mutable_raw_ptr()));
-        return Status::OK();
-    }
-    size_t num_rows = src->size();
-    if (!_code_convert_map.has_value()) {
-        RETURN_IF_ERROR(_check_current_dict());
-    }
-
-    dst->as_mutable_raw_ptr()->resize(src->size());
-
-    const ColumnPtr& dict_codes = src;
-    auto* codes_nullable_column = ColumnHelper::as_raw_column<NullableColumn>(dict_codes->as_mutable_raw_ptr());
-    auto* codes_column =
-            ColumnHelper::as_raw_column<FixedLengthColumn<int32_t>>(codes_nullable_column->data_column_raw_ptr());
-    const auto* null_data_ptr = codes_nullable_column->immutable_null_column_data().data();
-
-    auto& codes = codes_column->get_data();
-    if (codes_nullable_column->has_null()) {
-        for (size_t i = 0; i < num_rows; i++) {
-            // if null, we assign dict code 0
-            // null = 0, mask = 0xffffffff
-            // null = 1, mask = 0x00000000
-            uint32_t mask = ~(static_cast<uint32_t>(-null_data_ptr[i]));
-            codes[i] = mask & codes[i];
-        }
-    }
-
-    auto* dst_data_column = down_cast<LowCardDictColumn*>(ColumnHelper::get_data_column(dst->as_mutable_raw_ptr()));
-    SIMDGather::gather(dst_data_column->get_data().data(), _code_convert_map->data(), codes.data(),
-                       _code_convert_map->size(), num_rows);
-
-    if (dst->is_nullable()) {
-        auto* nullable_dst = down_cast<NullableColumn*>(dst->as_mutable_raw_ptr());
-        nullable_dst->swap_null_column(*codes_nullable_column);
-    }
-
-    src->as_mutable_raw_ptr()->reset_column();
-    src = _logical_dst;
-    _logical_dst = nullptr;
-
-    return Status::OK();
-}
-
-Status LowCardColumnReader::finalize_lazy_state(ColumnPtr& col) {
-    if (_logical_dst != nullptr && col.get() == _code_column.get()) {
-        auto saved = std::move(_logical_dst);
-        _logical_dst = nullptr;
-        RETURN_IF_ERROR(fill_dst_column(saved, col));
-        col = std::move(saved);
-    }
-    return Status::OK();
-}
-
-bool LowCardColumnReader::_is_dict_code_column(const ColumnPtr& column) const {
-    return _code_column != nullptr && column.get() == _code_column.get();
-}
-
-Status LowCardColumnReader::_check_current_dict() {
-    std::vector<int16_t> code_convert_map;
-
-    // create dict value chunk for evaluation.
-    auto dict_value_column = ColumnHelper::create_column(TypeDescriptor(TYPE_VARCHAR), true);
-    RETURN_IF_ERROR(_reader->get_dict_values(dict_value_column.get()));
-
-    size_t dict_size = dict_value_column->size();
-
-    code_convert_map.resize(dict_size + 2);
-    std::fill(code_convert_map.begin(), code_convert_map.end(), 0);
-    auto* local_to_global = code_convert_map.data();
-
-    auto viewer = ColumnViewer<TYPE_VARCHAR>(dict_value_column);
-
-    for (int i = 0; i < dict_size; ++i) {
-        auto slice = viewer.value(i);
-        auto res = _dict->find(slice);
-        if (res == _dict->end()) {
-            // error message format used to extract info, carefully
-            return Status::GlobalDictNotMatch(fmt::format("SlotId: {}, FileName: {} , file doesn't match global dict. ",
-                                                          _slot_id, _opts.file->filename()));
-        } else {
-            local_to_global[i] = res->second;
-        }
-    }
-
-#ifdef DEBUG
-    std::stringstream ss;
-    ss << "dict mapping: ";
-    for (int i = 0; i < dict_size; ++i) {
-        ss << code_convert_map[i] << " ";
-    }
-    LOG(INFO) << ss.str();
-#endif
-
-    _code_convert_map = std::move(code_convert_map);
-
-    return Status::OK();
-}
-
-void LowCardColumnReader::collect_column_io_range(std::vector<SharedBufferedInputStream::IORange>* ranges,
-                                                  int64_t* end_offset, ColumnIOTypeFlags types, bool active) {
-    RawColumnReader::collect_column_io_range(ranges, end_offset, types, active);
-    const auto& column = *get_chunk_metadata();
-    if ((types & ColumnIOType::BLOOM_FILTER) != 0) {
-        if (column.meta_data.__isset.bloom_filter_offset && column.meta_data.__isset.bloom_filter_length && active) {
-            if (check_type_can_apply_bloom_filter(TypeDescriptor(TYPE_VARCHAR), *get_column_parquet_field())) {
-                auto r = SharedBufferedInputStream::IORange(column.meta_data.bloom_filter_offset,
-                                                            column.meta_data.bloom_filter_length);
-                ranges->emplace_back(r);
-            }
-        }
-    }
-}
-
-// LowRowsColumnReader
-
-Status LowRowsColumnReader::read_range(const Range<uint64_t>& range, const Filter* filter, ColumnPtr& dst) {
-    DCHECK(get_column_parquet_field()->is_nullable ? dst->is_nullable() : true);
-    RETURN_IF_ERROR(_restore_physical_column(dst));
-    ColumnContentType content_type = ColumnContentType::VALUE;
-
-    if (_raw_string_column == nullptr) {
-        _raw_string_column = ColumnHelper::create_column(TYPE_VARCHAR_DESC, true);
-    }
-    _raw_string_column->as_mutable_raw_ptr()->reset_column();
-    _logical_dst = dst;
-    dst = _raw_string_column;
-    dst->as_mutable_raw_ptr()->reserve(range.span_size());
-
-    {
-        SCOPED_RAW_TIMER(&_opts.stats->column_read_ns);
-        return _reader->read_range(range, filter, content_type, dst->as_mutable_raw_ptr());
-    }
-}
-
-Status LowRowsColumnReader::fill_dst_column(ColumnPtr& dst, ColumnPtr& src) {
-    if (UNLIKELY(!_is_physical_column(src))) {
-        // src is already LOGICAL — swap directly
-        dst->as_mutable_raw_ptr()->swap_column(*(src->as_mutable_raw_ptr()));
-        return Status::OK();
-    }
-    dst->as_mutable_raw_ptr()->resize(src->size());
-
-    const ColumnPtr& readed_column = src;
-    auto* nullable_string_column = ColumnHelper::as_raw_column<NullableColumn>(readed_column);
-    auto* binary_column = ColumnHelper::as_raw_column<BinaryColumn>(nullable_string_column->data_column_raw_ptr());
-    auto* dst_data_column = down_cast<LowCardDictColumn*>(ColumnHelper::get_data_column(dst->as_mutable_raw_ptr()));
-    for (size_t i = 0; i < src->size(); i++) {
-        if (src->is_null(i)) {
-            dst_data_column->get_data()[i] = 1;
-            continue;
-        }
-        const auto& slice = binary_column->get_slice(i);
-        auto res = _dict->find(slice);
-        if (res == _dict->end()) {
-            // error message format used to extract info, carefully
-            return Status::GlobalDictNotMatch(fmt::format("SlotId: {}, FileName: {} , file doesn't match global dict. ",
-                                                          _slot_id, _opts.file->filename()));
-        } else {
-            dst_data_column->get_data()[i] = res->second;
-        }
-    }
-
-    if (dst->is_nullable()) {
-        auto* nullable_dst = down_cast<NullableColumn*>(dst->as_mutable_raw_ptr());
-        nullable_dst->swap_null_column(*(nullable_string_column->as_mutable_raw_ptr()));
-    }
-
-    src->as_mutable_raw_ptr()->reset_column();
-    src = _logical_dst;
-    _logical_dst = nullptr;
-
-    return Status::OK();
-}
-
-Status LowRowsColumnReader::finalize_lazy_state(ColumnPtr& col) {
-    if (_logical_dst != nullptr && col.get() == _raw_string_column.get()) {
-        auto saved = std::move(_logical_dst);
-        _logical_dst = nullptr;
-        RETURN_IF_ERROR(fill_dst_column(saved, col));
-        col = std::move(saved);
-    }
-    return Status::OK();
-}
-
-void LowRowsColumnReader::collect_column_io_range(std::vector<SharedBufferedInputStream::IORange>* ranges,
-                                                  int64_t* end_offset, ColumnIOTypeFlags types, bool active) {
-    RawColumnReader::collect_column_io_range(ranges, end_offset, types, active);
-    const auto& column = *get_chunk_metadata();
-    if ((types & ColumnIOType::BLOOM_FILTER) != 0) {
-        if (column.meta_data.__isset.bloom_filter_offset && column.meta_data.__isset.bloom_filter_length && active) {
-            if (check_type_can_apply_bloom_filter(TypeDescriptor(TYPE_VARCHAR), *get_column_parquet_field())) {
                 auto r = SharedBufferedInputStream::IORange(column.meta_data.bloom_filter_offset,
                                                             column.meta_data.bloom_filter_length);
                 ranges->emplace_back(r);
