@@ -78,6 +78,8 @@ public class InsertLoadJob extends LoadJob {
     private TLoadJobType loadType;
     private Coordinator coordinator;
     private InsertLoadTxnCallback txnCallback;
+    // Not persisted, like the coordinator: only the FE that runs the explicit transaction needs it.
+    private volatile boolean ofExplicitTransaction = false;
 
     // only for log replay
     public InsertLoadJob() {
@@ -146,9 +148,44 @@ public class InsertLoadJob extends LoadJob {
         }
     }
 
+<<<<<<< HEAD
+=======
+    // Marks a job whose statement of an explicit transaction (BEGIN ... COMMIT) has returned. A statement that succeeds
+    // keeps the coordinator set: the COMMIT or ROLLBACK of its transaction records the final state, through the
+    // transaction's explicit state. A statement that fails records the final state itself before it returns.
+    public void markOfExplicitTransaction() {
+        ofExplicitTransaction = true;
+    }
+
+    boolean isOfExplicitTransaction() {
+        return ofExplicitTransaction;
+    }
+
+    @Override
+    public boolean isInternalJob() {
+        return isStatisticsJob;
+    }
+
+>>>>>>> fdd4d1cdaf5... [BugFix][RB-1604] End the load jobs of an aborted explicit transaction and report the abort on COMMIT or ROLLBACK (#70725)
     public void setLoadFinishOrCancel(String failMsg, String trackingUrl) {
+        endLoad(failMsg, trackingUrl, false);
+    }
+
+    // Records the final state like setLoadFinishOrCancel, unless the job has already ended. The check is made under the
+    // write lock, which a caller holds until its final state is applied, so of two callers that end the job at the same
+    // time, such as a ROLLBACK and LoadMgr.endResidualInsertJobs, only the first records it. Returns whether this call
+    // recorded the final state.
+    boolean trySetLoadFinishOrCancel(String failMsg, String trackingUrl) {
+        return endLoad(failMsg, trackingUrl, true);
+    }
+
+    private boolean endLoad(String failMsg, String trackingUrl, boolean unlessEnded) {
         writeLock();
         try {
+            // The states in which LoadMgr.recordFinishedOrCancelledLoadJob refuses to end the job.
+            if (unlessEnded && (isCompleted() || (isTxnDone() && !Strings.isNullOrEmpty(failMsg)))) {
+                return false;
+            }
             this.finishTimestamp = System.currentTimeMillis();
             JobState finalState;
             if (Strings.isNullOrEmpty(failMsg)) {
@@ -168,6 +205,7 @@ public class InsertLoadJob extends LoadJob {
                     wal -> {
                         this.state = finalState;
                     });
+            return true;
         } finally {
             writeUnlock();
             GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().removeCallback(this.id);
