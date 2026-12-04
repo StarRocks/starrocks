@@ -17,17 +17,29 @@ package com.starrocks.common.proc;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.starrocks.alter.AlterJobV2;
+import com.starrocks.alter.OptimizeJobV2;
 import com.starrocks.alter.SchemaChangeHandler;
 import com.starrocks.analysis.BinaryPredicate;
 import com.starrocks.analysis.BinaryType;
 import com.starrocks.analysis.Expr;
 import com.starrocks.analysis.LimitElement;
 import com.starrocks.analysis.StringLiteral;
+import com.starrocks.authorization.AccessDeniedException;
+import com.starrocks.catalog.BasicTable;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.OrderByPair;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.ShowExecutor;
+import com.starrocks.sql.analyzer.Authorizer;
+import com.starrocks.sql.ast.ShowAlterStmt;
 import mockit.Expectations;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -84,6 +96,56 @@ public class OptimizeProcDirTest {
                 result = infos;
             }
         };
+    }
+
+    @Test
+    public void testShowOptimizeMessageRequiresTableAccess() {
+        OlapTable table = new OlapTable();
+        table.setId(10001L);
+        table.setName("table_with_optimize_job");
+        Assertions.assertTrue(db.registerTableUnlocked(table));
+        SchemaChangeHandler handler = new SchemaChangeHandler();
+        OptimizeJobV2 job = new OptimizeJobV2(1L, db.getId(), table.getId(), table.getName(), 10000);
+        String message = "partition skipped";
+        Deencapsulation.setField(job, "errMsg", message);
+        handler.getAlterJobsV2().put(job.getJobId(), job);
+
+        ShowAlterStmt stmt = new ShowAlterStmt(ShowAlterStmt.AlterType.OPTIMIZE, db.getFullName(),
+                null, null, null);
+        stmt.setNode(new OptimizeProcDir(handler, db));
+        ConnectContext allowedContext = new ConnectContext(null);
+        ConnectContext deniedContext = new ConnectContext(null);
+        new MockUp<Authorizer>() {
+            @Mock
+            public void checkAnyActionOnTableLikeObject(ConnectContext context, String dbName, BasicTable target)
+                    throws AccessDeniedException {
+                Assertions.assertEquals(db.getFullName(), dbName);
+                Assertions.assertSame(table, target);
+                if (context == deniedContext) {
+                    throw new AccessDeniedException();
+                }
+            }
+        };
+
+        int msgColumn = OptimizeProcDir.TITLE_NAMES.indexOf("Msg");
+        int stateColumn = OptimizeProcDir.TITLE_NAMES.indexOf("State");
+        for (AlterJobV2.JobState state : List.of(
+                AlterJobV2.JobState.RUNNING, AlterJobV2.JobState.FINISHED, AlterJobV2.JobState.CANCELLED)) {
+            job.setJobState(state);
+            List<List<String>> deniedRows = ShowExecutor.execute(stmt, deniedContext).getResultRows();
+            Assertions.assertEquals(1, deniedRows.size());
+            Assertions.assertEquals("1", deniedRows.get(0).get(0));
+            Assertions.assertEquals(state.name(), deniedRows.get(0).get(stateColumn));
+            Assertions.assertEquals("", deniedRows.get(0).get(msgColumn));
+            Assertions.assertEquals(message, ShowExecutor.execute(stmt, allowedContext).getResultRows().get(0).get(msgColumn));
+        }
+
+        db.unRegisterTableUnlocked(table);
+        OlapTable replacement = new OlapTable();
+        replacement.setId(10002L);
+        replacement.setName(table.getName());
+        Assertions.assertTrue(db.registerTableUnlocked(replacement));
+        Assertions.assertEquals("", ShowExecutor.execute(stmt, allowedContext).getResultRows().get(0).get(msgColumn));
     }
 
     @Test
@@ -158,7 +220,8 @@ public class OptimizeProcDirTest {
 
     @Test
     public void testFetchResultByFilterNull() throws AnalysisException {
-        BaseProcResult result = (BaseProcResult) optimizeProcDir.fetchResultByFilter(null, null, null);
+        BaseProcResult result = (BaseProcResult) optimizeProcDir.fetchResultByFilter(
+                new ConnectContext(null), null, null, null);
         List<List<String>> rows = result.getRows();
         List<String> list1 = rows.get(0);
         Assertions.assertEquals(list1.size(), OptimizeProcDir.TITLE_NAMES.size());
@@ -219,7 +282,7 @@ public class OptimizeProcDirTest {
         LimitElement limitElement = new LimitElement(0, 1);
 
         BaseProcResult result = (BaseProcResult) optimizeProcDir.fetchResultByFilter(
-                filter, orderByPairs, limitElement);
+                new ConnectContext(null), filter, orderByPairs, limitElement);
 
         List<List<String>> rows = result.getRows();
         List<String> list1 = rows.get(0);
