@@ -351,8 +351,8 @@ TEST_F(SegmentRewriterTest, rewrite_partial_update_honors_table_flat_json_config
     json_pb.set_aggregation("REPLACE");
     auto key_pb = create_int_key_pb(1, false);
     auto value_pb = create_int_value_pb(4, "REPLACE", false);
-    auto partial_tablet_schema = TabletSchemaHelper::create_tablet_schema({key_pb, value_pb});
-    auto tablet_schema = TabletSchemaHelper::create_tablet_schema({key_pb, json_pb, value_pb});
+    std::shared_ptr<TabletSchema> partial_tablet_schema = TabletSchemaHelper::create_tablet_schema({key_pb, value_pb});
+    std::shared_ptr<TabletSchema> tablet_schema = TabletSchemaHelper::create_tablet_schema({key_pb, json_pb, value_pb});
     constexpr int kRows = 8;
     const std::string src_name = kSegmentDir + "/json_config_src";
     ASSIGN_OR_ABORT(
