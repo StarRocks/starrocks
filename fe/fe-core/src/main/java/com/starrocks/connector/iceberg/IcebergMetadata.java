@@ -163,6 +163,7 @@ import org.apache.iceberg.expressions.StrictMetricsEvaluator;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.metrics.ScanReport;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
@@ -2024,18 +2025,26 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     private void recordScanMetrics(Scan tableScan) {
-        if (!(tableScan instanceof StarRocksIcebergTableScan)) {
+        if (!(tableScan instanceof StarRocksIcebergTableScan icebergScan)) {
             return;
         }
 
-        IcebergMetricsReporter metricsReporter = ((StarRocksIcebergTableScan) tableScan).getMetricsReporter();
+        IcebergMetricsReporter metricsReporter = icebergScan.getMetricsReporter();
         if (metricsReporter.getScanReport() == null) {
             return;
         }
 
-        String name = "ICEBERG.ScanMetrics." + ((StarRocksIcebergTableScan) tableScan).getIcebergTableName();
-        String value = metricsReporter.getScanReport().toString();
+        String name = "ICEBERG.ScanMetrics." + icebergScan.getIcebergTableName();
+        String value = scanMetricsValue(metricsReporter.getScanReport(), icebergScan.getCachedDataManifests(),
+                icebergScan.getCachedDataFileEntries());
         Tracers.record(EXTERNAL, name, value);
+    }
+
+    // An Iceberg scan report as one profile value, followed by the manifest entry cache counters of the scan.
+    @VisibleForTesting
+    static String scanMetricsValue(ScanReport report, int cachedDataManifests, long cachedDataFileEntries) {
+        return report + ", CachedDataManifests=" + cachedDataManifests +
+                ", CachedDataFileEntries=" + cachedDataFileEntries;
     }
 
     private void closeUnchecked(AutoCloseable closeable, String closeableName, String dbName, String tableName,
