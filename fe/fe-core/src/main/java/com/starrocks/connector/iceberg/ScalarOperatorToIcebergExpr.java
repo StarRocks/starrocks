@@ -1102,8 +1102,9 @@ public class ScalarOperatorToIcebergExpr {
 
         /**
          * FROM_UNIXTIME returns a second-resolution string in the session time zone. Only its DATETIME cast over a
-         * bare BIGINT/LONG column is inverted here, for file pruning; the original BE predicate is retained. A zone
-         * with transitions is deliberately left residual: local time is not monotone across an overlap.
+         * bare INT/INTEGER or BIGINT/LONG column is inverted here, for file pruning; the original BE predicate is
+         * retained. A zone with transitions is deliberately left residual: local time is not monotone across an
+         * overlap. An INT bound outside the int range is left residual as well.
          */
         private Expression convertFromUnixTimeComparison(BinaryPredicateOperator predicate, IcebergContext context) {
             ScalarOperator operand = predicate.getChild(0);
@@ -1118,15 +1119,17 @@ public class ScalarOperatorToIcebergExpr {
                     || !(cast.getChild(0) instanceof CallOperator call)
                     || !FunctionSet.FROM_UNIXTIME.equalsIgnoreCase(call.getFnName())
                     || !call.getType().isVarchar() || call.getChildren().size() != 1
-                    || !(call.getChild(0) instanceof ColumnRefOperator column) || !column.getType().isBigint()
+                    || !(call.getChild(0) instanceof ColumnRefOperator column)
+                    || !(column.getType().isBigint() || column.getType().isInt())
                     || !(value instanceof ConstantOperator constant) || constant.isNull()
                     || !constant.getType().isDatetime() || !usePreimage(context)
                     || call.getFunction() == null || call.getFunction().getBinaryType() != TFunctionBinaryType.BUILTIN) {
                 return null;
             }
+            boolean isInt = column.getType().isInt();
             String name = getColumnName(column);
             Type type = name == null ? null : getResultType(name, context);
-            if (type == null || type.typeId() != Type.TypeID.LONG) {
+            if (type == null || type.typeId() != (isInt ? Type.TypeID.INTEGER : Type.TypeID.LONG)) {
                 return null;
             }
             ZoneId zone = TimeUtils.getTimeZone().toZoneId();
@@ -1140,19 +1143,27 @@ public class ScalarOperatorToIcebergExpr {
             }
             long seconds = boundary.atZone(zone).toEpochSecond();
             boolean fractional = boundary.getNano() != 0;
+            // The literal matches the Iceberg column type, so binding never clamps an out-of-range value.
+            Object literal = seconds;
+            if (isInt) {
+                if (seconds < Integer.MIN_VALUE || seconds > Integer.MAX_VALUE) {
+                    return null;
+                }
+                literal = (int) seconds;
+            }
             // Invalid input epochs produce NULL in the BE. Leaving them in this pruning-only superset is safe.
             // Round in the integer-seconds domain without adding one (which would need overflow handling).
             switch (op) {
                 case GE:
-                    return fractional ? greaterThan(name, seconds) : greaterThanOrEqual(name, seconds);
+                    return fractional ? greaterThan(name, literal) : greaterThanOrEqual(name, literal);
                 case GT:
-                    return greaterThan(name, seconds);
+                    return greaterThan(name, literal);
                 case LT:
-                    return fractional ? lessThanOrEqual(name, seconds) : lessThan(name, seconds);
+                    return fractional ? lessThanOrEqual(name, literal) : lessThan(name, literal);
                 case LE:
-                    return lessThanOrEqual(name, seconds);
+                    return lessThanOrEqual(name, literal);
                 case EQ:
-                    return fractional ? null : equal(name, seconds);
+                    return fractional ? null : equal(name, literal);
                 default:
                     return null;
             }
