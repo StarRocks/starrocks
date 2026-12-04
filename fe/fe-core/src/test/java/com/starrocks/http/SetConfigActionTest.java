@@ -14,7 +14,7 @@
 package com.starrocks.http;
 
 import com.starrocks.common.Config;
-import com.starrocks.common.ConfigBase;
+import com.starrocks.common.util.CredentialMask;
 import com.starrocks.http.rest.RestBaseAction;
 import com.starrocks.http.rest.SetConfigAction;
 import okhttp3.Request;
@@ -147,15 +147,15 @@ public class SetConfigActionTest extends StarRocksHttpTestCase {
 
         Map<?, ?> set = (Map<?, ?>) body.get().get("set");
         Map<?, ?> err = (Map<?, ?>) body.get().get("err");
-        assertEquals(ConfigBase.SENSITIVE_CONFIG_MASK, set.get("authentication_ldap_simple_bind_root_pwd"),
+        assertEquals(CredentialMask.LONG, set.get("authentication_ldap_simple_bind_root_pwd"),
                 body.get().toString());
         assertEquals("5001", set.get("qe_slow_log_ms"), body.get().toString());
-        assertEquals("[" + ConfigBase.SENSITIVE_CONFIG_MASK + "]", err.get("aws_s3_secret_key"), body.get().toString());
+        assertEquals("[" + CredentialMask.LONG + "]", err.get("aws_s3_secret_key"), body.get().toString());
         assertNoCredential(body.get().toString());
 
         // HttpServerHandler logs the request uri, SetConfigAction the parameters.
         assertTrue(messages.stream().anyMatch(m -> m.startsWith("request: url:[/api/_set_config?")
-                && m.contains("authentication_ldap_simple_bind_root_pwd=" + ConfigBase.SENSITIVE_CONFIG_MASK)
+                && m.contains("authentication_ldap_simple_bind_root_pwd=" + CredentialMask.LONG)
                 && m.contains("qe_slow_log_ms=5001")), messages.toString());
         assertTrue(messages.stream().anyMatch(m -> m.startsWith("get config from url: ")
                 && m.contains("qe_slow_log_ms=[5001]")), messages.toString());
@@ -168,10 +168,10 @@ public class SetConfigActionTest extends StarRocksHttpTestCase {
         // The actions read ';' as a separator too, and skip a leading '=' in a name, so the last two pass
         // aws_s3_secret_key=TopSecret as well. Masking follows the same parsing.
         Map<String, String> maskedParams = Map.of(
-                SET_CONFIG_URL, "authentication_ldap_simple_bind_root_pwd=" + ConfigBase.SENSITIVE_CONFIG_MASK,
+                SET_CONFIG_URL, "authentication_ldap_simple_bind_root_pwd=" + CredentialMask.LONG,
                 "/api/_set_config?qe_slow_log_ms=1;aws_s3_secret_key=TopSecret",
-                "qe_slow_log_ms=1&aws_s3_secret_key=" + ConfigBase.SENSITIVE_CONFIG_MASK,
-                "/api/_set_config?=aws_s3_secret_key=TopSecret", "?aws_s3_secret_key=" + ConfigBase.SENSITIVE_CONFIG_MASK);
+                "qe_slow_log_ms=1&aws_s3_secret_key=" + CredentialMask.LONG,
+                "/api/_set_config?=aws_s3_secret_key=TopSecret", "?aws_s3_secret_key=" + CredentialMask.LONG);
         for (Map.Entry<String, String> entry : maskedParams.entrySet()) {
             // No auth information: HttpServerHandler, BaseAction and RestBaseAction log the uri, and the request
             // is rejected.
@@ -200,16 +200,16 @@ public class SetConfigActionTest extends StarRocksHttpTestCase {
         // FRONTEND CONFIG. The other parameters keep their order, and are encoded again.
         String sanitized = WebUtils.sanitizeHttpReqUri(SET_CONFIG_URL
                 + "&authentication_ldap_simple_ssl_conn_trust_store_pwd=&label=a%20b&flag");
-        assertEquals("/api/_set_config?authentication_ldap_simple_bind_root_pwd=" + ConfigBase.SENSITIVE_CONFIG_MASK
-                + "&aws_s3_secret_key=" + ConfigBase.SENSITIVE_CONFIG_MASK + "&qe_slow_log_ms=5001"
+        assertEquals("/api/_set_config?authentication_ldap_simple_bind_root_pwd=" + CredentialMask.LONG
+                + "&aws_s3_secret_key=" + CredentialMask.LONG + "&qe_slow_log_ms=5001"
                 + "&authentication_ldap_simple_ssl_conn_trust_store_pwd=&label=a+b&flag=", sanitized);
 
         // However the query is written, a value read as a credential config is masked.
-        assertEquals("/api/_set_config?qe_slow_log_ms=1&aws_s3_secret_key=" + ConfigBase.SENSITIVE_CONFIG_MASK,
+        assertEquals("/api/_set_config?qe_slow_log_ms=1&aws_s3_secret_key=" + CredentialMask.LONG,
                 WebUtils.sanitizeHttpReqUri("/api/_set_config?qe_slow_log_ms=1;aws_s3_secret_key=TopSecret"));
-        assertEquals("/api/_set_config?aws_s3_secret_key=" + ConfigBase.SENSITIVE_CONFIG_MASK,
+        assertEquals("/api/_set_config?aws_s3_secret_key=" + CredentialMask.LONG,
                 WebUtils.sanitizeHttpReqUri("/api/_set_config?=aws_s3_secret_key=TopSecret"));
-        assertEquals("/api/_set_config?aws_s3_secret_key=" + ConfigBase.SENSITIVE_CONFIG_MASK,
+        assertEquals("/api/_set_config?aws_s3_secret_key=" + CredentialMask.LONG,
                 WebUtils.sanitizeHttpReqUri("/api/_set_config?aws_s3_secret%5Fkey=FakeS3Secret"));
 
         // Config names are only masked for /api/_set_config. What is not parsed as a parameter, like the fragment,

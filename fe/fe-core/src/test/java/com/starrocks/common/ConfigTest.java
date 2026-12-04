@@ -18,6 +18,7 @@
 package com.starrocks.common;
 
 import com.google.common.collect.Maps;
+import com.starrocks.common.util.CredentialMask;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -229,7 +230,7 @@ public class ConfigTest {
         Assertions.assertEquals("[1.5, 2.5]", dumped.get("dump_array_double"));
         Assertions.assertEquals("[true, false]", dumped.get("dump_array_boolean"));
         Assertions.assertEquals("[a, b]", dumped.get("dump_array_string"));
-        Assertions.assertEquals(ConfigBase.SENSITIVE_CONFIG_MASK, dumped.get("dump_array_secret"));
+        Assertions.assertEquals(CredentialMask.LONG, dumped.get("dump_array_secret"));
     }
 
     private static class ConfigForSensitive extends ConfigBase {
@@ -253,14 +254,14 @@ public class ConfigTest {
         for (List<String> row : ConfigForSensitive.getConfigInfo(null)) {
             shown.put(row.get(0), row.get(2));
         }
-        Assertions.assertEquals(ConfigBase.SENSITIVE_CONFIG_MASK, shown.get("prop_secret"));
+        Assertions.assertEquals(CredentialMask.LONG, shown.get("prop_secret"));
         // An unset credential stays empty, so it is still visible that none is configured.
         Assertions.assertEquals("", shown.get("prop_unset_secret"));
         Assertions.assertEquals("http://127.0.0.1:9000", shown.get("prop_endpoint"));
 
         // The /variable page
         Map<String, String> dumped = ConfigForSensitive.dump();
-        Assertions.assertEquals(ConfigBase.SENSITIVE_CONFIG_MASK, dumped.get("prop_secret"));
+        Assertions.assertEquals(CredentialMask.LONG, dumped.get("prop_secret"));
         Assertions.assertEquals("", dumped.get("prop_unset_secret"));
         Assertions.assertEquals("http://127.0.0.1:9000", dumped.get("prop_endpoint"));
 
@@ -324,7 +325,7 @@ public class ConfigTest {
         }
 
         List<String> setConfigMessages = messages.stream().filter(m -> m.startsWith("set config ")).toList();
-        Assertions.assertEquals(List.of("set config " + key + " to " + ConfigBase.SENSITIVE_CONFIG_MASK,
+        Assertions.assertEquals(List.of("set config " + key + " to " + CredentialMask.LONG,
                 "set config " + key + " to ",
                 "set config adaptive_choose_instances_threshold to 97"), setConfigMessages);
     }
@@ -367,10 +368,10 @@ public class ConfigTest {
         // The comments are masked, the value itself is kept so that it is loaded on restart.
         List<String> lines = Files.readAllLines(confFile);
         Assertions.assertTrue(lines.stream().anyMatch(l -> l.startsWith(
-                "# The user root added " + key + "=" + ConfigBase.SENSITIVE_CONFIG_MASK + " at ")), lines.toString());
+                "# The user root added " + key + "=" + CredentialMask.LONG + " at ")), lines.toString());
         Assertions.assertTrue(lines.stream().anyMatch(l -> l.startsWith(
-                "# The user root changed " + ConfigBase.SENSITIVE_CONFIG_MASK + " to "
-                        + ConfigBase.SENSITIVE_CONFIG_MASK + " at ")),
+                "# The user root changed " + CredentialMask.LONG + " to "
+                        + CredentialMask.LONG + " at ")),
                 lines.toString());
         Assertions.assertTrue(lines.contains(key + " = FakeLdapPwd2"), lines.toString());
         Assertions.assertEquals(1, lines.stream().filter(l -> l.contains("FakeLdapPwd")).count(), lines.toString());
@@ -381,10 +382,10 @@ public class ConfigTest {
 
     @Test
     public void testMaskIfSensitiveByKey() throws Exception {
-        Assertions.assertEquals(ConfigBase.SENSITIVE_CONFIG_MASK,
+        Assertions.assertEquals(CredentialMask.LONG,
                 ConfigBase.maskIfSensitive("authentication_ldap_simple_bind_root_pwd", "FakeLdapPwd"));
         // Any credential config is masked, mutable or not.
-        Assertions.assertEquals(ConfigBase.SENSITIVE_CONFIG_MASK,
+        Assertions.assertEquals(CredentialMask.LONG,
                 ConfigBase.maskIfSensitive("aws_s3_secret_key", "FakeS3Secret"));
         Assertions.assertEquals("", ConfigBase.maskIfSensitive("aws_s3_secret_key", ""));
         Assertions.assertEquals("97", ConfigBase.maskIfSensitive("adaptive_choose_instances_threshold", "97"));
@@ -404,8 +405,8 @@ public class ConfigTest {
         configForSensitiveAlias.init(Paths.get(resource.toURI()).toFile().getAbsolutePath());
 
         // A credential config is found by its alias as well as by its name.
-        Assertions.assertEquals(ConfigBase.SENSITIVE_CONFIG_MASK, ConfigBase.maskIfSensitive("old_prop_secret", "FakeSecret"));
-        Assertions.assertEquals(ConfigBase.SENSITIVE_CONFIG_MASK, ConfigBase.maskIfSensitive("prop_secret", "FakeSecret"));
+        Assertions.assertEquals(CredentialMask.LONG, ConfigBase.maskIfSensitive("old_prop_secret", "FakeSecret"));
+        Assertions.assertEquals(CredentialMask.LONG, ConfigBase.maskIfSensitive("prop_secret", "FakeSecret"));
         Assertions.assertEquals("", ConfigBase.maskIfSensitive("old_prop_secret", ""));
     }
 
