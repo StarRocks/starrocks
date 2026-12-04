@@ -506,6 +506,10 @@ vectorized_functions = [
     [30603, 'from_binary', True, True, 'VARCHAR', ['VARBINARY'], 'BinaryFunctions::from_binary',
      'BinaryFunctions::from_binary_prepare', 'BinaryFunctions::from_binary_close'],
 
+    # Trino-compatible UTF-8 replacement overloads (single-argument mapping remains from_binary).
+    [30604, 'from_utf8', True, True, 'VARCHAR', ['VARBINARY', 'BIGINT'], 'BinaryFunctions::from_utf8_codepoint'],
+    [30605, 'from_utf8', True, True, 'VARCHAR', ['VARBINARY', 'VARCHAR'], 'BinaryFunctions::from_utf8_string'],
+
     # dict_encode(value, dict_slot_id): translate a constant to its global dictionary code (resolved
     # once from BE runtime state), so a dict-aware comparison can run on codes. BE-only.
     [30700, 'dict_encode', True, False, 'INT', ['VARCHAR', 'INT'], 'DictFunctions::dict_encode',
