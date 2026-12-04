@@ -39,7 +39,7 @@
 #include "storage/tablet_schema.h"
 #include "storage/tablet_schema_helper.h"
 #include "testutil/assert.h"
-#include "types/json_value.h"
+#include "util/json.h"
 
 namespace starrocks {
 
