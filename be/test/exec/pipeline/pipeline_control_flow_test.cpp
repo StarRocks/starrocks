@@ -854,8 +854,7 @@ TEST(PipelineDriverFragmentRuntimeStateTest, test_cancelled_state_uses_fragment_
     Operators operators{source_factory.create(1, 0), operator_factory.create(1, 0)};
 
     auto& fragment_runtime_state = harness.fragment_ctx.fragment_runtime_state();
-    fragment_runtime_state._s_status = Status::Cancelled("cancelled by test");
-    fragment_runtime_state._final_status.store(&fragment_runtime_state._s_status);
+    ASSERT_NE(nullptr, fragment_runtime_state.try_publish_final_status(Status::Cancelled("cancelled by test")));
 
     TestPipelineDriver driver(operators, &harness.query_ctx.query_runtime_state(), &fragment_runtime_state,
                               harness.pipeline.pipeline_event(), &harness.pipeline, nullptr, -1);
