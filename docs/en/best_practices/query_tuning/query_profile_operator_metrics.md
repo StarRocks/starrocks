@@ -84,6 +84,17 @@ Example:
 
 
 
+For Iceberg queries, `ICEBERG.ScanMetrics` in the `Planner` section includes these fields for each scan.
+
+| Field | Description |
+|-------|-------------|
+| `ScannedDataManifests` | Number of data manifests scanned, including cached manifests. |
+| `CachedDataManifests` | Number of data manifests served by the FE manifest entry cache. |
+| `CachedDataFileEntries` | Number of data file metadata entries supplied by those cached manifests before file-level pruning. |
+| `ResultDataFiles` | Number of data files selected for scanning after file-level pruning. |
+
+Repeated scans of the same manifest or file are counted separately.
+
 ### Execution Overview Metrics
 
 High-level execution statistics:
@@ -246,7 +257,7 @@ It's similar to OLAP_SCAN operator but used for scan external tables like Iceber
 | Table | Table name. | 
 | TabletCount | Number of tablets. | 
 | MorselsCount | Number of morsels, including root clip tasks and generated I/O children for grouped lake scans. |
-| RangeClipTasks | Number of grouped lake root range-clip tasks successfully opened, reported under `DataSource`. Counted once per validated root, including roots that return no rows or only publish physical rowid children. Children, segment reads and reader reopens do not add to this count. |
+| RangeClipTasks | Number of grouped lake root range-clip tasks successfully opened, reported under `DataSource`. Counted once per validated root, including roots that return no rows or only publish physical rowid children. Children, segment reads and reader reopens do not add to this count. Supported from v4.2.1 onwards. |
 | Predicates | Predicate expression. | 
 | PredicatesPartition | Predicate expression applied to partitions. | 
 | SharedScan | Whether the `enable_shared_scan` Session variable is enabled. | 
@@ -266,7 +277,7 @@ It's similar to OLAP_SCAN operator but used for scan external tables like Iceber
 | RuntimeFilterInputRows | Number of rows fed into the Parquet reader's join runtime filter evaluation. | 
 | RuntimeFilterOutputRows | Number of rows surviving the Parquet reader's join runtime filter evaluation. A large gap from `RuntimeFilterInputRows` means the filter dropped rows before lazy columns were materialized. | 
 | ScanRangesPrunedByPartitionValue | Number of scan ranges skipped before they are read because a predicate or an arrived join runtime filter rejects their identity partition values. |
-| ScanRangesPrunedByFileStats | Number of scan ranges skipped before their data file is opened because the file-level min/max values from the Iceberg manifest show that no row can satisfy a predicate or an arrived runtime filter (join or Top-N). Parquet and ORC files only. |
+| ScanRangesPrunedByFileStats | Number of scan ranges skipped before their data file is opened because the file-level min/max values from the Iceberg manifest show that no row can satisfy a predicate or an arrived runtime filter (join or Top-N). Parquet and ORC files only. Supported from v4.2.1 onwards. |
 | PaimonFSAppIOCount | Number of valid read attempts received by the Paimon file-system adapter. It is the sum of sequential, positional, and asynchronous reads. |
 | PaimonFSAppIOBytes | Bytes returned successfully by reads at the Paimon file-system adapter boundary. |
 | PaimonFSAppIOTime | End-to-end time of reads at the Paimon file-system adapter boundary. |
@@ -316,7 +327,7 @@ Typical scenarios that can make Exchange Operator the bottleneck of a query:
 | ShuffleBufferFlushRows | Number of rows sent by these early flushes. |
 | ShuffleBufferReleasedChunks | Number of partial chunks released after an early flush because the memory they still held exceeded half of `exchange_sink_buffer_flush_threshold_bytes`. |
 | PeakSerializedChunkBytes | Size of the largest serialized chunk before compression. |
-| PeakRequestBytes | Size of the largest request sent over the network, after compression if it applies. `BytesSent / RequestSent` gives the average request size. Passthrough data is not counted. |
+| PeakRequestBytes | Size of the largest request sent over the network, after compression if it applies. `BytesSent / RequestSent` gives the average request size. Passthrough data is not counted. Supported from v4.2.1 onwards. |
 | SinkBufferPeakMemoryUsage | Peak memory of the requests waiting to be sent or in flight in the sink buffer. |
 | SinkBufferMemoryLimit | Memory limit of the sink buffer. By default, it is `sink_buffer_mem_limit_per_driver` multiplied by the number of destinations. When it is reached, the sink stops accepting data until requests complete. |
 | SinkBufferPeakInFlightRpcNum | Peak number of RPCs in flight at the same time. |

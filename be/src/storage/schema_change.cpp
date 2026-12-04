@@ -749,7 +749,7 @@ Status SchemaChangeHandler::_do_process_alter_tablet(const TAlterTabletReqV2& re
             LOG(WARNING) << "Failed to preprocess default_expr in SchemaChange: " << preprocess_status.to_string();
         }
 
-        base_tablet_schema = TabletSchema::copy(*base_tablet->tablet_schema(), columns_copy);
+        ASSIGN_OR_RETURN(base_tablet_schema, TabletSchema::copy(*base_tablet->tablet_schema(), columns_copy));
     } else {
         base_tablet_schema = base_tablet->tablet_schema();
     }
