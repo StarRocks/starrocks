@@ -1,0 +1,815 @@
+-- name: test_lake_autonomous_compaction_bundled_partial @cloud @sequential
+create database test_lac_bundled_${uuid0};
+-- result:
+-- !result
+use test_lac_bundled_${uuid0};
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "true");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "2");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "1");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "2000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'true' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '2' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+CREATE TABLE t (
+    k1 INT NOT NULL,
+    v1 INT
+)
+DUPLICATE KEY(k1)
+DISTRIBUTED BY HASH(k1) BUCKETS 4
+PROPERTIES ("file_bundling" = "true");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 1);
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 2);
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 3);
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 4);
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 5);
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 6);
+-- result:
+-- !result
+function: wait_lake_rowsets_at_most("t", 2)
+-- result:
+None
+-- !result
+INSERT INTO t VALUES (2, 7);
+-- result:
+-- !result
+SELECT k1, COUNT(*), SUM(v1) FROM t GROUP BY k1 ORDER BY k1;
+-- result:
+1	6	21
+2	1	7
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "false");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1800000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "10000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'false' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '10' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+DROP DATABASE test_lac_bundled_${uuid0} FORCE;
+-- result:
+-- !result
+-- name: test_lake_autonomous_compaction_key_types @cloud @sequential
+create database test_lac_keys_${uuid0};
+-- result:
+-- !result
+use test_lac_keys_${uuid0};
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "true");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "2");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "1");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "2000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'true' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '2' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+CREATE TABLE dup_t (k1 INT NOT NULL, v1 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1
+PROPERTIES ("file_bundling" = "false");
+-- result:
+-- !result
+CREATE TABLE agg_t (
+    k1 INT NOT NULL,
+    v_sum BIGINT SUM,
+    v_max INT MAX,
+    v_replace INT REPLACE,
+    v_rinn INT REPLACE_IF_NOT_NULL
+) AGGREGATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1;
+-- result:
+-- !result
+CREATE TABLE uniq_t (k1 INT NOT NULL, v1 INT, v2 VARCHAR(16)) UNIQUE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1
+PROPERTIES ("file_bundling" = "false");
+-- result:
+-- !result
+CREATE TABLE pk_t (k1 INT NOT NULL, v1 INT, v2 VARCHAR(16)) PRIMARY KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1;
+-- result:
+-- !result
+INSERT INTO dup_t VALUES (1, 1), (2, 2);
+-- result:
+-- !result
+INSERT INTO dup_t VALUES (1, 3), (3, 3);
+-- result:
+-- !result
+INSERT INTO dup_t VALUES (2, 4);
+-- result:
+-- !result
+INSERT INTO dup_t VALUES (3, 5);
+-- result:
+-- !result
+INSERT INTO dup_t VALUES (1, 6);
+-- result:
+-- !result
+INSERT INTO dup_t VALUES (4, 7);
+-- result:
+-- !result
+INSERT INTO agg_t VALUES (1, 1, 1, 1, 1), (2, 1, 1, 1, 1);
+-- result:
+-- !result
+INSERT INTO agg_t VALUES (1, 2, 5, 2, NULL);
+-- result:
+-- !result
+INSERT INTO agg_t VALUES (1, 3, 2, 3, 3), (2, 4, 9, 4, NULL);
+-- result:
+-- !result
+INSERT INTO agg_t VALUES (2, 5, 3, 5, 5);
+-- result:
+-- !result
+INSERT INTO agg_t VALUES (1, 6, 4, 6, NULL);
+-- result:
+-- !result
+INSERT INTO agg_t VALUES (3, 7, 7, 7, 7);
+-- result:
+-- !result
+INSERT INTO uniq_t VALUES (1, 1, 'a1'), (2, 1, 'b1');
+-- result:
+-- !result
+INSERT INTO uniq_t VALUES (1, 2, 'a2');
+-- result:
+-- !result
+INSERT INTO uniq_t VALUES (2, 2, 'b2'), (3, 2, 'c2');
+-- result:
+-- !result
+INSERT INTO uniq_t VALUES (1, 3, 'a3');
+-- result:
+-- !result
+INSERT INTO uniq_t VALUES (3, 3, 'c3');
+-- result:
+-- !result
+INSERT INTO uniq_t VALUES (1, 4, 'a4');
+-- result:
+-- !result
+INSERT INTO pk_t VALUES (1, 1, 'a1'), (2, 1, 'b1'), (3, 1, 'c1');
+-- result:
+-- !result
+INSERT INTO pk_t VALUES (1, 2, 'a2');
+-- result:
+-- !result
+INSERT INTO pk_t VALUES (4, 2, 'd2');
+-- result:
+-- !result
+DELETE FROM pk_t WHERE k1 = 2;
+-- result:
+-- !result
+UPDATE pk_t SET v1 = 30 WHERE k1 = 3;
+-- result:
+-- !result
+INSERT INTO pk_t VALUES (2, 3, 'b3');
+-- result:
+-- !result
+INSERT INTO pk_t VALUES (1, 4, 'a4');
+-- result:
+-- !result
+UPDATE pk_t SET v2 = 'x' WHERE k1 >= 3;
+-- result:
+-- !result
+function: wait_lake_rowsets_at_most("dup_t", 2)
+-- result:
+None
+-- !result
+function: wait_lake_rowsets_at_most("agg_t", 2)
+-- result:
+None
+-- !result
+function: wait_lake_rowsets_at_most("uniq_t", 2)
+-- result:
+None
+-- !result
+function: wait_lake_rowsets_at_most("pk_t", 7)
+-- result:
+None
+-- !result
+SELECT * FROM dup_t ORDER BY k1, v1;
+-- result:
+1	1
+1	3
+1	6
+2	2
+2	4
+3	3
+3	5
+4	7
+-- !result
+SELECT * FROM agg_t ORDER BY k1;
+-- result:
+1	12	5	6	3
+2	10	9	5	5
+3	7	7	7	7
+-- !result
+SELECT * FROM uniq_t ORDER BY k1;
+-- result:
+1	4	a4
+2	2	b2
+3	3	c3
+-- !result
+SELECT * FROM pk_t ORDER BY k1;
+-- result:
+1	4	a4
+2	3	b3
+3	30	x
+4	2	x
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "false");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1800000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "10000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'false' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '10' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+DROP DATABASE test_lac_keys_${uuid0} FORCE;
+-- result:
+-- !result
+-- name: test_lake_autonomous_compaction_idle_partition @cloud @sequential
+create database test_lac_idle_${uuid0};
+-- result:
+-- !result
+use test_lac_idle_${uuid0};
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "true");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "100");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "1");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "2000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'true' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '2' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+CREATE TABLE t (k1 INT NOT NULL, v1 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1;
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 1);
+-- result:
+-- !result
+INSERT INTO t VALUES (2, 2);
+-- result:
+-- !result
+INSERT INTO t VALUES (3, 3);
+-- result:
+-- !result
+INSERT INTO t VALUES (4, 4);
+-- result:
+-- !result
+INSERT INTO t VALUES (5, 5);
+-- result:
+-- !result
+function: wait_lake_rowsets_at_most("t", 1)
+-- result:
+None
+-- !result
+SELECT COUNT(*), SUM(v1) FROM t;
+-- result:
+5	15
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "false");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1800000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "10000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'false' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '10' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+DROP DATABASE test_lac_idle_${uuid0} FORCE;
+-- result:
+-- !result
+-- name: test_lake_autonomous_compaction_manual_compact @cloud @sequential
+create database test_lac_manual_${uuid0};
+-- result:
+-- !result
+use test_lac_manual_${uuid0};
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "true");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'true' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '1000' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+CREATE TABLE t (k1 INT NOT NULL, v1 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1;
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 1);
+-- result:
+-- !result
+INSERT INTO t VALUES (2, 2);
+-- result:
+-- !result
+INSERT INTO t VALUES (3, 3);
+-- result:
+-- !result
+INSERT INTO t VALUES (4, 4);
+-- result:
+-- !result
+INSERT INTO t VALUES (5, 5);
+-- result:
+-- !result
+SELECT SUM(b.NUM_ROWSET) FROM information_schema.be_tablets b, information_schema.tables_config c WHERE b.TABLE_ID = c.TABLE_ID AND c.TABLE_NAME = 't' AND c.TABLE_SCHEMA = 'test_lac_manual_${uuid0}';
+-- result:
+5
+-- !result
+ALTER TABLE t COMPACT;
+-- result:
+-- !result
+function: wait_lake_rowsets_at_most("t", 1)
+-- result:
+None
+-- !result
+SELECT COUNT(*), SUM(v1) FROM t;
+-- result:
+5	15
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "false");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'false' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '10' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+DROP DATABASE test_lac_manual_${uuid0} FORCE;
+-- result:
+-- !result
+-- name: test_lake_autonomous_compaction_allowlist @cloud @sequential
+create database test_lac_allowlist_${uuid0};
+-- result:
+-- !result
+use test_lac_allowlist_${uuid0};
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "true");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "2");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "1");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "2000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_admission_mode" = "ALLOWLIST");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'true' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '2' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+SELECT sleep(11);
+-- result:
+1
+-- !result
+CREATE TABLE t (k1 INT NOT NULL, v1 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1;
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 1);
+-- result:
+-- !result
+INSERT INTO t VALUES (2, 2);
+-- result:
+-- !result
+INSERT INTO t VALUES (3, 3);
+-- result:
+-- !result
+INSERT INTO t VALUES (4, 4);
+-- result:
+-- !result
+INSERT INTO t VALUES (5, 5);
+-- result:
+-- !result
+SELECT sleep(20);
+-- result:
+1
+-- !result
+SELECT SUM(b.NUM_ROWSET) FROM information_schema.be_tablets b, information_schema.tables_config c WHERE b.TABLE_ID = c.TABLE_ID AND c.TABLE_NAME = 't' AND c.TABLE_SCHEMA = 'test_lac_allowlist_${uuid0}';
+-- result:
+5
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_admission_mode" = "NORMAL");
+-- result:
+-- !result
+function: wait_lake_rowsets_at_most("t", 1)
+-- result:
+None
+-- !result
+SELECT COUNT(*), SUM(v1) FROM t;
+-- result:
+5	15
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "false");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1800000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "10000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_admission_mode" = "NORMAL");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'false' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '10' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+DROP DATABASE test_lac_allowlist_${uuid0} FORCE;
+-- result:
+-- !result
+-- name: test_lake_autonomous_compaction_rollup @cloud @sequential
+create database test_lac_rollup_${uuid0};
+-- result:
+-- !result
+use test_lac_rollup_${uuid0};
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "true");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "2");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "1");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "2000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'true' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '2' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+CREATE TABLE t (k1 INT NOT NULL, k2 INT NOT NULL, v1 INT SUM) AGGREGATE KEY(k1, k2) DISTRIBUTED BY HASH(k1) BUCKETS 2;
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 1, 1), (2, 1, 1);
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 2, 2), (3, 1, 3);
+-- result:
+-- !result
+INSERT INTO t VALUES (2, 2, 4);
+-- result:
+-- !result
+ALTER TABLE t ADD ROLLUP r1 (k1, v1);
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 1, 5);
+-- result:
+-- !result
+INSERT INTO t VALUES (3, 2, 6);
+-- result:
+-- !result
+INSERT INTO t VALUES (2, 1, 7);
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 3, 8);
+-- result:
+-- !result
+function: wait_alter_table_finish("ROLLUP", 8)
+-- result:
+None
+-- !result
+INSERT INTO t VALUES (4, 1, 9);
+-- result:
+-- !result
+SELECT k1, SUM(v1) FROM t GROUP BY k1 ORDER BY k1;
+-- result:
+1	16
+2	12
+3	9
+4	9
+-- !result
+SELECT * FROM t ORDER BY k1, k2;
+-- result:
+1	1	6
+1	2	2
+1	3	8
+2	1	8
+2	2	4
+3	1	3
+3	2	6
+4	1	9
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "false");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1800000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "10000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'false' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '10' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+DROP DATABASE test_lac_rollup_${uuid0} FORCE;
+-- result:
+-- !result
+-- name: test_lake_autonomous_compaction_schema_and_delete @cloud @sequential
+create database test_lac_schema_${uuid0};
+-- result:
+-- !result
+use test_lac_schema_${uuid0};
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "true");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "2");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "1");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "2000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'true' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '2' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+CREATE TABLE t (k1 INT NOT NULL, v1 INT) DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1;
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 1), (2, 2);
+-- result:
+-- !result
+INSERT INTO t VALUES (3, 3);
+-- result:
+-- !result
+DELETE FROM t WHERE k1 = 2;
+-- result:
+-- !result
+ALTER TABLE t ADD COLUMN c1 INT DEFAULT "7";
+-- result:
+-- !result
+function: wait_alter_table_finish()
+-- result:
+None
+-- !result
+INSERT INTO t VALUES (4, 4, 40);
+-- result:
+-- !result
+INSERT INTO t VALUES (2, 5, 50);
+-- result:
+-- !result
+INSERT INTO t VALUES (5, 6, 60);
+-- result:
+-- !result
+function: wait_lake_rowsets_at_most("t", 3)
+-- result:
+None
+-- !result
+SELECT * FROM t ORDER BY k1, v1;
+-- result:
+1	1	7
+2	5	50
+3	3	7
+4	4	40
+5	6	60
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "false");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1800000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_score_selector_min_score" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "10000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'false' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '10' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+DROP DATABASE test_lac_schema_${uuid0} FORCE;
+-- result:
+-- !result
+-- name: test_lake_autonomous_compaction_split_unshare @cloud @sequential
+set enable_range_distribution = true;
+-- result:
+-- !result
+create database test_lac_split_${uuid0};
+-- result:
+-- !result
+use test_lac_split_${uuid0};
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "true");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "2");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "2000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'true' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '2' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+create table t (
+    k1 int not null,
+    k2 int not null,
+    v1 int not null,
+    v2 varchar(256) not null
+)
+primary key(k1, k2)
+order by(v1, v2)
+properties('replication_num' = '1');
+-- result:
+-- !result
+insert into t
+select x, x % 7, 100000 - x, repeat(md5(cast(x as varchar)), 6)
+from table(generate_series(1, 20000)) as g(x);
+-- result:
+-- !result
+select count(*), sum(v1), min(v1), max(v1) from t;
+-- result:
+20000	1799990000	80000	99999
+-- !result
+[UC]alter table t split tablet properties('tablet_reshard_target_size' = '1024');
+shell: n=1; for i in $(seq 1 90); do n=$(${mysql_cmd} -Ne "select count(1) from information_schema.tablet_reshard_jobs where db_name='test_lac_split_${uuid0}' and job_state not in ('FINISHED','ABORTED')" 2>/dev/null); [ "$n" = "0" ] && break; sleep 2; done; echo "pending=$n"
+-- result:
+0
+pending=0
+-- !result
+select buckets > 1 as did_split from information_schema.partitions_meta
+    where db_name = 'test_lac_split_${uuid0}' and table_name = 't';
+-- result:
+1
+-- !result
+select count(*), sum(v1), min(v1), max(v1) from t;
+-- result:
+20000	1799990000	80000	99999
+-- !result
+insert into t values (999999, 1, 1, 'tail');
+-- result:
+-- !result
+insert into t values (12345, 12345 % 7, 42, 'moved');
+-- result:
+-- !result
+select count(*), sum(v1) from t;
+-- result:
+20001	1799902388
+-- !result
+ADMIN SET FRONTEND CONFIG ("enable_lake_autonomous_compaction" = "false");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_version_delta_threshold" = "10");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_max_interval_ms" = "1800000");
+-- result:
+-- !result
+ADMIN SET FRONTEND CONFIG ("lake_compaction_interval_ms_on_success" = "10000");
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = 'false' WHERE name = 'enable_lake_autonomous_compaction';
+-- result:
+-- !result
+UPDATE information_schema.be_configs SET VALUE = '10' WHERE name = 'lake_autonomous_compaction_score_threshold';
+-- result:
+-- !result
+drop database test_lac_split_${uuid0} force;
+-- result:
+-- !result
