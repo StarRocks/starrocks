@@ -15,7 +15,10 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.StatisticStorage;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -23,6 +26,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static java.util.stream.Stream.of;
@@ -770,6 +778,47 @@ public class JsonPathRewriteTest extends PlanTestBase {
             Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
         } finally {
             starRocksAssert.dropTable("json_dotted_name");
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testScanColumnStatisticsSurviveJsonPath() throws Exception {
+        // GIVEN
+        // A statistics storage that, like the statistics cache, returns UNKNOWN for the whole batch when one of the
+        // requested names is not a column of the table, and has statistics for c1.
+        StatisticStorage original = connectContext.getGlobalStateMgr().getStatisticStorage();
+        List<List<String>> requested = new ArrayList<>();
+        StatisticStorage storage = (StatisticStorage) Proxy.newProxyInstance(StatisticStorage.class.getClassLoader(),
+                new Class<?>[] {StatisticStorage.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("getColumnStatistics") && args != null && args.length == 2) {
+                        Table table = (Table) args[0];
+                        List<String> names = (List<String>) args[1];
+                        requested.add(names);
+                        boolean resolvable = names.stream().allMatch(name -> table.getColumn(name) != null);
+                        return names.stream()
+                                .map(name -> resolvable && name.equalsIgnoreCase("c1") ?
+                                        new ColumnStatistic(1, 100, 0, 4, 50) : ColumnStatistic.unknown())
+                                .collect(Collectors.toList());
+                    }
+                    return method.invoke(original, args);
+                });
+        connectContext.getGlobalStateMgr().setStatisticStorage(storage);
+        try {
+            // WHEN
+            String plan = getCostExplain("select /*+ SET_VAR(cbo_json_v2_rewrite=true) */ c1 from extend_predicate " +
+                    "where get_json_string(c2, 'f2') = 'x'");
+
+            // THEN
+            // The scan reads the JSON path as its own column, which is never asked for, so c1 keeps its statistics.
+            assertContains(plan, "c2.f2");
+            List<String> c1Statistics = Arrays.stream(plan.split("\n")).map(String::trim)
+                    .filter(line -> line.startsWith("* c1-->")).collect(Collectors.toList());
+            Assertions.assertFalse(c1Statistics.isEmpty(), plan);
+            Assertions.assertTrue(c1Statistics.stream().allMatch(line -> line.endsWith("ESTIMATE")), plan);
+            Assertions.assertTrue(requested.stream().noneMatch(names -> names.contains("c2.f2")), requested.toString());
+        } finally {
+            connectContext.getGlobalStateMgr().setStatisticStorage(original);
         }
     }
 
