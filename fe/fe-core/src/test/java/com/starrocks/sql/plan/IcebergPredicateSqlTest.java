@@ -384,16 +384,6 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
         }
     }
 
-    private static int countComparisons(Expression expression, Expression.Operation operation) {
-        if (expression instanceof org.apache.iceberg.expressions.And and) {
-            return countComparisons(and.left(), operation) + countComparisons(and.right(), operation);
-        }
-        if (expression instanceof org.apache.iceberg.expressions.Or or) {
-            return countComparisons(or.left(), operation) + countComparisons(or.right(), operation);
-        }
-        return expression.op() == operation ? 1 : 0;
-    }
-
     @Test
     public void testTrinoSingletonNotInAndNotEqualReachIceberg() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();
@@ -425,6 +415,16 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
             connectContext.getSessionVariable().setSqlDialect(previousDialect);
             starRocksAssert.dropTable("singleton_exclusion_predicate");
         }
+    }
+
+    private static int countComparisons(Expression expression, Expression.Operation operation) {
+        if (expression instanceof org.apache.iceberg.expressions.And and) {
+            return countComparisons(and.left(), operation) + countComparisons(and.right(), operation);
+        }
+        if (expression instanceof org.apache.iceberg.expressions.Or or) {
+            return countComparisons(or.left(), operation) + countComparisons(or.right(), operation);
+        }
+        return expression.op() == operation ? 1 : 0;
     }
 
     @Test

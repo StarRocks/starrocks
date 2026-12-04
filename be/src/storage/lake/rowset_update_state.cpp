@@ -572,7 +572,7 @@ static const Filter kNoRowSelector;
 // version-pinned publish metadata, not from TabletManager's metadata cache: a cache miss there would
 // silently fall back to the be.conf globals and undo the table's own flat_json properties. Returns
 // nullptr for a table that carries no config, which is what SegmentWriter reads as "use the globals".
-static std::shared_ptr<FlatJsonConfig> rewrite_flat_json_config(const RowsetUpdateStateParams& params) {
+std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params) {
     if (params.metadata == nullptr || !params.metadata->has_flat_json_config()) {
         return nullptr;
     }
@@ -809,7 +809,7 @@ Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, c
     const Filter& owned = narrowed_emit ? narrowed_owned : reported_owned;
     const bool filter_unowned_rows = narrowed_emit || !reported_owned.empty();
 
-    auto flat_json_config = rewrite_flat_json_config(params);
+    auto flat_json_config = publish_flat_json_config(params);
     int64_t t_rewrite_start = MonotonicMillis();
     if (flexible_partial_update_enabled(params.op_write)) {
         // FE keeps flexible loads off range-distributed tables, so this segment holds only this tablet's
