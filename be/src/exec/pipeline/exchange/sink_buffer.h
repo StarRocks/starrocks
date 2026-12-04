@@ -211,8 +211,8 @@ private:
 
     std::atomic<int64_t> _rpc_count = 0;
     std::atomic<int64_t> _rpc_cumulative_time = 0;
-    // RPCs sent on a connection that already had RPCs in flight, and the largest such in-flight RPC count and
-    // payload bytes. Only collected when brpc_connection_load_accounting_enabled().
+    // RPCs sent while the stub already had RPCs in flight, and the largest such in-flight RPC count and payload
+    // bytes.
     std::atomic<int64_t> _rpc_on_busy_connection_count = 0;
     std::atomic<int64_t> _peak_connection_in_flight_rpc = 0;
     std::atomic<int64_t> _peak_connection_in_flight_bytes = 0;

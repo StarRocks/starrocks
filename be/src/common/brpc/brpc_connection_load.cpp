@@ -23,7 +23,6 @@
 #include <tuple>
 #include <utility>
 
-#include "common/config_rpc_client_fwd.h"
 
 namespace starrocks {
 
@@ -79,10 +78,6 @@ BrpcConnectionLoadRegistry& connection_load_registry() {
 
 } // namespace
 
-bool brpc_connection_load_accounting_enabled() {
-    return config::brpc_connection_type == "single" || config::brpc_connection_type == "pooled";
-}
-
 BrpcConnectionLoadGuard::BrpcConnectionLoadGuard(std::shared_ptr<BrpcConnectionLoad> load, int64_t payload_bytes)
         : _load(std::move(load)),
           _in_flight_before(_load->_num_in_flight_rpcs.fetch_add(1, std::memory_order_relaxed)),
@@ -120,9 +115,6 @@ void BrpcConnectionLoadGuard::reset() {
 std::shared_ptr<BrpcConnectionLoad> get_brpc_connection_load(const butil::EndPoint& endpoint,
                                                              const std::string& protocol,
                                                              int64_t connection_group_seed) {
-    if (!brpc_connection_load_accounting_enabled()) {
-        return std::make_shared<BrpcConnectionLoad>();
-    }
     return connection_load_registry().get(endpoint, protocol, connection_group_seed);
 }
 

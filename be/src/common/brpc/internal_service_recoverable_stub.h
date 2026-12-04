@@ -43,8 +43,8 @@ public:
 
     int64_t connection_group() const { return _connection_group.load(); }
 
-    // In-flight RPCs and payload bytes on this stub's connection, counting RPCs issued through any stub that shares
-    // the connection. Always 0 unless brpc_connection_load_accounting_enabled().
+    // In-flight RPCs and payload bytes through this stub, counting RPCs issued through any stub for the same
+    // endpoint, protocol and connection group seed. See BrpcConnectionLoad.
     int64_t num_in_flight_rpcs() const { return _connection_load->num_in_flight_rpcs(); }
     int64_t num_in_flight_payload_bytes() const { return _connection_load->num_in_flight_payload_bytes(); }
 

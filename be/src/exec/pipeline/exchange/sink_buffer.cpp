@@ -26,7 +26,6 @@
 #include "base/time/time.h"
 #include "base/uid_util.h"
 #include "base/utility/defer_op.h"
-#include "common/brpc/brpc_connection_load.h"
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc_helper.h"
 #include "common/config_exec_flow_fwd.h"
@@ -226,22 +225,19 @@ void SinkBuffer::update_profile(RuntimeProfile* profile) {
     COUNTER_SET(network_timer, _network_time());
     COUNTER_SET(overall_timer, _last_receive_time - _first_send_time);
 
-    if (brpc_connection_load_accounting_enabled()) {
-        // How often this exchange queued behind other RPCs on the same bRPC connection, from this or any other
-        // query or load, and how many RPCs and bytes were ahead of it at most.
-        RuntimeProfile::Counter* busy_connection_counter =
-                ADD_COUNTER(profile, "RpcOnBusyConnectionCount", TUnit::UNIT);
-        RuntimeProfile::Counter* peak_connection_in_flight_counter =
-                ADD_COUNTER(profile, "PeakConnectionInFlightRpcNum", TUnit::UNIT);
-        // A peak, so merge it like PeakRequestBytes rather than summing it across instances.
-        RuntimeProfile::Counter* peak_connection_in_flight_bytes_counter =
-                profile->add_counter("PeakConnectionInFlightBytes", TUnit::BYTES,
-                                     RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
-        COUNTER_SET(busy_connection_counter, _rpc_on_busy_connection_count.load(std::memory_order_relaxed));
-        COUNTER_SET(peak_connection_in_flight_counter, _peak_connection_in_flight_rpc.load(std::memory_order_relaxed));
-        COUNTER_SET(peak_connection_in_flight_bytes_counter,
-                    _peak_connection_in_flight_bytes.load(std::memory_order_relaxed));
-    }
+    // How often this exchange sent while other RPCs, from this or any other query or load, were in flight on its
+    // bRPC stub, and how many RPCs and bytes there were at most.
+    RuntimeProfile::Counter* busy_connection_counter = ADD_COUNTER(profile, "RpcOnBusyConnectionCount", TUnit::UNIT);
+    RuntimeProfile::Counter* peak_connection_in_flight_counter =
+            ADD_COUNTER(profile, "PeakConnectionInFlightRpcNum", TUnit::UNIT);
+    // A peak, so merge it like PeakRequestBytes rather than summing it across instances.
+    RuntimeProfile::Counter* peak_connection_in_flight_bytes_counter =
+            profile->add_counter("PeakConnectionInFlightBytes", TUnit::BYTES,
+                                 RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    COUNTER_SET(busy_connection_counter, _rpc_on_busy_connection_count.load(std::memory_order_relaxed));
+    COUNTER_SET(peak_connection_in_flight_counter, _peak_connection_in_flight_rpc.load(std::memory_order_relaxed));
+    COUNTER_SET(peak_connection_in_flight_bytes_counter,
+                _peak_connection_in_flight_bytes.load(std::memory_order_relaxed));
 
     const int64_t buffer_full_time = _full_time.load();
     const int64_t pending_finish_time = MonotonicNanos() - _pending_timestamp;
@@ -596,10 +592,8 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
-        if (brpc_connection_load_accounting_enabled()) {
-            _record_connection_load(request.brpc_stub->num_in_flight_rpcs(),
-                                    request.brpc_stub->num_in_flight_payload_bytes());
-        }
+        _record_connection_load(request.brpc_stub->num_in_flight_rpcs(),
+                                request.brpc_stub->num_in_flight_payload_bytes());
         request.brpc_stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
     }
     return Status::OK();

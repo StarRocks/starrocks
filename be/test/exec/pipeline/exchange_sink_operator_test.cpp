@@ -660,13 +660,12 @@ protected:
     int32_t _saved_max_connections = 0;
 };
 
-class SinkBufferAccountedConnectionLoadTest : public SinkBufferConnectionLoadTest,
-                                              public testing::WithParamInterface<std::tuple<const char*, int32_t>> {};
+class SinkBufferStubLoadTest : public SinkBufferConnectionLoadTest,
+                               public testing::WithParamInterface<std::tuple<const char*, int32_t>> {};
 
-// In single and pooled modes, every RPC on the internal stub is counted as in flight on the stub until it completes,
-// and an exchange reports the RPCs already in flight when it sends. This holds with one connection per server (the
-// default) as well as with more.
-TEST_P(SinkBufferAccountedConnectionLoadTest, reports_rpcs_sent_on_busy_connection) {
+// Every RPC on the internal stub is counted as in flight on the stub until it completes, and an exchange reports the
+// RPCs already in flight when it sends, whatever the connection type and the number of connections per server.
+TEST_P(SinkBufferStubLoadTest, reports_rpcs_sent_on_busy_connection) {
     config::brpc_connection_type = std::get<0>(GetParam());
     config::brpc_max_connections_per_server = std::get<1>(GetParam());
 
@@ -742,45 +741,8 @@ TEST_P(SinkBufferAccountedConnectionLoadTest, reports_rpcs_sent_on_busy_connecti
     EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
 }
 
-INSTANTIATE_TEST_SUITE_P(ConnectionTypes, SinkBufferAccountedConnectionLoadTest,
-                         testing::Combine(testing::Values("single", "pooled"), testing::Values(1, 2)));
-
-// With short connections, RPCs are not accounted and the counters are not reported.
-TEST_F(SinkBufferConnectionLoadTest, no_accounting_with_short_connections) {
-    config::brpc_connection_type = "short";
-
-    brpc::Server server;
-    HangingInternalService service;
-    brpc::ServerOptions options;
-    options.num_threads = 2;
-    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
-    ASSERT_EQ(server.Start(0, &options), 0);
-    const int port = server.listen_address().port;
-    DeferOp stop_server([&] {
-        service.release.count_down();
-        server.Stop(0);
-        server.Join();
-    });
-
-    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
-    ASSERT_OK(stub->reset_channel());
-
-    auto dest_id = make_dest_id(/*lo*/ 4000);
-    auto buffer = make_remote_sink_buffer(port, dest_id);
-    buffer->incr_sinker(_runtime_state.get());
-    auto request = make_request(dest_id, port, stub);
-    ASSERT_OK(buffer->add_request(request));
-    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
-    EXPECT_EQ(0, stub->num_in_flight_rpcs());
-
-    RuntimeProfile profile("exchange");
-    buffer->update_profile(&profile);
-    EXPECT_EQ(nullptr, profile.get_counter("RpcOnBusyConnectionCount"));
-    EXPECT_EQ(nullptr, profile.get_counter("PeakConnectionInFlightRpcNum"));
-    EXPECT_EQ(nullptr, profile.get_counter("PeakConnectionInFlightBytes"));
-
-    cancel_and_wait({buffer});
-}
+INSTANTIATE_TEST_SUITE_P(ConnectionTypes, SinkBufferStubLoadTest,
+                         testing::Combine(testing::Values("single", "pooled", "short"), testing::Values(1, 2)));
 
 // cancel_one_sinker() must be safe when there are no in-flight RPCs registered (the swap-and-reset
 // runs against a freshly initialized, empty bthread_id_list).

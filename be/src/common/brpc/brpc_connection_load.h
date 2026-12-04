@@ -29,13 +29,6 @@ class RpcController;
 
 namespace starrocks {
 
-// Accounts the RPCs in flight through each stub. In `single` mode, a stub owns one long-lived connection
-// (brpc_max_connections_per_server of them per peer) that RPCs from all queries and loads share, so the numbers are
-// the load on that connection. In `pooled` mode, each RPC borrows a connection of the stub's pool for itself, so the
-// numbers are the load the stub puts on the peer rather than RPCs queued on one connection. `short` mode opens a new
-// connection per RPC and skips the accounting.
-bool brpc_connection_load_accounting_enabled();
-
 class BrpcConnectionLoad;
 
 // Counts one RPC (and its payload bytes) as in flight on a connection until it is reset or destroyed.
@@ -64,8 +57,12 @@ private:
     int64_t _payload_bytes{0};
 };
 
-// In-flight RPCs and payload bytes on one single connection. An RPC counts as in flight from the moment it is issued
-// until its response (or failure) is delivered, so this also covers time spent on the server side.
+// In-flight RPCs and payload bytes through one stub. An RPC counts as in flight from the moment it is issued until its
+// response (or failure) is delivered, so this also covers time spent on the server side.
+//
+// With brpc_connection_type=single, a stub owns one long-lived connection (brpc_max_connections_per_server of them
+// per peer) that RPCs from all queries and loads share, so these are the RPCs queued on that connection. With pooled
+// or short connections, each RPC uses a connection of its own, so these show the load the stub puts on its peer.
 class BrpcConnectionLoad : public std::enable_shared_from_this<BrpcConnectionLoad> {
 public:
     BrpcConnectionLoadGuard reserve(int64_t payload_bytes) {
@@ -102,7 +99,7 @@ private:
 // Returns the accounting state shared by all stubs that map to the same single connection, i.e. the same endpoint,
 // protocol and connection group seed. This keeps the numbers right when a cached stub is evicted and recreated
 // while RPCs issued through the old stub are still in flight. The registry only keeps weak references, so it does
-// not extend the lifetime of any stub. When accounting is disabled, returns a private, unused instance.
+// not extend the lifetime of any stub.
 std::shared_ptr<BrpcConnectionLoad> get_brpc_connection_load(const butil::EndPoint& endpoint,
                                                              const std::string& protocol,
                                                              int64_t connection_group_seed);

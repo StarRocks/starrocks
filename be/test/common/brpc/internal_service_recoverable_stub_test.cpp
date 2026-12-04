@@ -17,10 +17,7 @@
 #include <gtest/gtest.h>
 
 #include "base/brpc/ref_count_closure.h"
-#include "base/utility/defer_op.h"
 #include "common/brpc/brpc_connection_load.h"
-#include "common/config_network_fwd.h"
-#include "common/config_rpc_client_fwd.h"
 
 using namespace starrocks;
 
@@ -158,31 +155,9 @@ TEST_F(PInternalService_RecoverableStubTest, in_flight_closure_releases_before_d
 }
 
 TEST_F(PInternalService_RecoverableStubTest, connection_load_registry) {
-    const std::string saved_connection_type = config::brpc_connection_type;
-    const int32_t saved_max_connections = config::brpc_max_connections_per_server;
-    DeferOp restore([&] {
-        config::brpc_connection_type = saved_connection_type;
-        config::brpc_max_connections_per_server = saved_max_connections;
-    });
-
     butil::EndPoint point;
     ASSERT_EQ(0, butil::str2endpoint("127.0.0.1", 18000, &point));
 
-    // Pooled and short connections: no accounting, every caller gets a private instance.
-    // Short connections: no accounting, every caller gets a private instance.
-    config::brpc_connection_type = "short";
-    ASSERT_FALSE(brpc_connection_load_accounting_enabled());
-    ASSERT_NE(get_brpc_connection_load(point, "", 0), get_brpc_connection_load(point, "", 0));
-
-    // Single and pooled connections are accounted whatever the number of connections per server, including the
-    // default of 1.
-    for (const char* connection_type : {"pooled", "single"}) {
-        config::brpc_connection_type = connection_type;
-        config::brpc_max_connections_per_server = 1;
-        ASSERT_TRUE(brpc_connection_load_accounting_enabled());
-        config::brpc_max_connections_per_server = 2;
-        ASSERT_TRUE(brpc_connection_load_accounting_enabled());
-    }
     auto load = get_brpc_connection_load(point, "", 0);
     // Stubs that map to the same connection share one accounting state.
     ASSERT_EQ(load, get_brpc_connection_load(point, "", 0));

@@ -320,9 +320,9 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | SinkBufferMemoryLimit | Sink Buffer のメモリ上限。デフォルトは `sink_buffer_mem_limit_per_driver` × 宛先の数です。上限に達すると、リクエストが完了するまで Sink はデータの受け入れを停止します。 |
 | SinkBufferPeakInFlightRpcNum | 同時に実行中の RPC 数のピーク値。 |
 | SinkBufferPeakRequestNum | Sink Buffer で送信待ちまたは送信中のリクエスト数のピーク値。 |
-| RpcOnBusyConnectionCount | 実行中の RPC がすでにある bRPC 接続で送信された RPC の数。実行中の RPC は、このクエリのものか、他のクエリまたはロードのものです。`brpc_connection_type` が `single` または `pooled` の場合にのみ出力されます。`pooled` モードでは、各 RPC が接続プールから接続を借りて単独で使用するため、カウントされた RPC がこの送信の前に並ぶことはありません。この値は、同じ stub を通じた宛先への負荷を示します。 |
-| PeakConnectionInFlightRpcNum | この Exchange が RPC を送信した時点で、その接続上ですでに実行中だった RPC 数のピーク値。`RpcOnBusyConnectionCount` と同じ条件で出力されます。 |
-| PeakConnectionInFlightBytes | この Exchange が RPC を送信した時点で、その接続上ですでに実行中だった RPC（リクエストと attachment）の合計サイズのピーク値。`BytesSent / RequestSent` や `PeakRequestBytes` と比較すると、小さいリクエストがはるかに大きいリクエストの後ろで待たされたかどうかを判断できます。RPC はレスポンスを受け取るまで実行中と見なされるため、受信側に到達したもののバックプレッシャーによりレスポンスが保留されているデータも含まれます。`RpcOnBusyConnectionCount` と同じ条件で出力されます。 |
+| RpcOnBusyConnectionCount | 実行中の RPC がすでにある bRPC 接続で送信された RPC の数。実行中の RPC は、このクエリのものか、他のクエリまたはロードのものです。`brpc_connection_type` が `single`（デフォルト）の場合、これらの RPC はこの送信と同じ接続を共有するため、送信を遅らせることがあります。`pooled` または `short` モードでは、各 RPC がそれぞれの接続を使用するため、この値は前に並んでいる RPC ではなく、宛先の負荷を示します。以下の 2 つのメトリックも同様です。 |
+| PeakConnectionInFlightRpcNum | この Exchange が RPC を送信した時点で、その接続上ですでに実行中だった RPC 数のピーク値。 |
+| PeakConnectionInFlightBytes | この Exchange が RPC を送信した時点で、その接続上ですでに実行中だった RPC（リクエストと attachment）の合計サイズのピーク値。`BytesSent / RequestSent` や `PeakRequestBytes` と比較すると、小さいリクエストがはるかに大きいリクエストの後ろで待たされたかどうかを判断できます。RPC はレスポンスを受け取るまで実行中と見なされるため、受信側に到達したもののバックプレッシャーによりレスポンスが保留されているデータも含まれます。 |
 | CompressTime | 圧縮時間。 |
 | CompressedInputBytes | 実際に圧縮器へ入力されたシリアライズ済み（圧縮前）データのサイズ。アダプティブ圧縮戦略によってスキップされた chunk は含まれません。`CompressedInputBytes / CompressedBytes` が圧縮率であり、`SerializedBytes - CompressedInputBytes` が圧縮されなかったデータのサイズです。 |
 | CompressedBytes | 圧縮データのサイズ。実際に圧縮された chunk のみが対象です。 |

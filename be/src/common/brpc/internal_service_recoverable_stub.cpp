@@ -32,13 +32,11 @@ public:
                     google::protobuf::Closure* done) override {
         // For a synchronous call (done == nullptr), the reservation is released when this function returns, which
         // is after the call has completed.
-        BrpcConnectionLoadGuard reservation;
+        BrpcConnectionLoadGuard reservation =
+                _owner->_connection_load->reserve(brpc_request_payload_bytes(request, controller));
         google::protobuf::Closure* closure = done;
-        if (brpc_connection_load_accounting_enabled()) {
-            reservation = _owner->_connection_load->reserve(brpc_request_payload_bytes(request, controller));
-            if (done != nullptr) {
-                closure = new BrpcInFlightClosure(std::move(reservation), done);
-            }
+        if (done != nullptr) {
+            closure = new BrpcInFlightClosure(std::move(reservation), done);
         }
 
         if (done != nullptr) {
