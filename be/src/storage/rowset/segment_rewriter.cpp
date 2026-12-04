@@ -74,6 +74,7 @@ static void record_rewrite_vector_index_ids(const SegmentWriter& writer, std::ve
 
 Status SegmentRewriter::rewrite_partial_update(const FileInfo& src, FileInfo* dest,
                                                const std::shared_ptr<const TabletSchema>& tschema,
+                                               const std::shared_ptr<FlatJsonConfig>& flat_json_config,
                                                std::vector<uint32_t>& column_ids, MutableColumns& columns,
                                                uint32_t segment_id, const FooterPointerPB& partial_rowset_footer,
                                                SegmentFileMark segment_file_mark,
@@ -117,6 +118,7 @@ Status SegmentRewriter::rewrite_partial_update(const FileInfo& src, FileInfo* de
     RETURN_IF_ERROR(copy_segment_bytes(rfile.get(), wfile.get(), 0, remaining));
 
     SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
     opts.segment_file_mark = std::move(segment_file_mark);
     // Direct how vector indexes on the rewritten columns are produced. Shared-data sync mode
     // passes location-provider-resolved .vi paths so the SegmentWriter writes them at the
@@ -174,10 +176,10 @@ Filter SegmentRewriter::build_owned_selection(size_t source_row_base, size_t num
 
 Status SegmentRewriter::rewrite_partial_update_owned_only(
         const FileInfo& src, SegmentFileInfo* dest, const std::shared_ptr<const TabletSchema>& tschema,
-        const std::vector<uint32_t>& resolved_column_ids, MutableColumns& resolved_columns, const Filter& owned,
-        uint32_t emitted_rowid_base, uint32_t segment_id, const FooterPointerPB& partial_rowset_footer,
-        SegmentFileMark segment_file_mark, RewriteVectorIndexOptions vector_index_opts,
-        std::vector<int64_t>* out_vector_index_ids) {
+        const std::shared_ptr<FlatJsonConfig>& flat_json_config, const std::vector<uint32_t>& resolved_column_ids,
+        MutableColumns& resolved_columns, const Filter& owned, uint32_t emitted_rowid_base, uint32_t segment_id,
+        const FooterPointerPB& partial_rowset_footer, SegmentFileMark segment_file_mark,
+        RewriteVectorIndexOptions vector_index_opts, std::vector<int64_t>* out_vector_index_ids) {
     RETURN_ERROR_IF_FALSE(resolved_column_ids.size() == resolved_columns.size(),
                           "resolved column ids and columns disagree");
     // An empty mask is legitimate and means the iterator emitted nothing: every row of the source
@@ -274,6 +276,7 @@ Status SegmentRewriter::rewrite_partial_update_owned_only(
 
     ASSIGN_OR_RETURN(auto wfile, fs->new_writable_file(wopts, dest->path));
     SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
     opts.segment_file_mark = std::move(segment_file_mark);
     opts.vector_index_file_paths = std::move(vector_index_opts.file_paths);
     opts.defer_vector_index_build = vector_index_opts.defer_build;
@@ -305,6 +308,7 @@ Status SegmentRewriter::rewrite_partial_update_owned_only(
 
 Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, const std::string& dest_path,
                                                const TabletSchemaCSPtr& tschema,
+                                               const std::shared_ptr<FlatJsonConfig>& flat_json_config,
                                                AutoIncrementPartialUpdateState& auto_increment_partial_update_state,
                                                std::vector<uint32_t>& column_ids, MutableColumns* columns,
                                                SegmentFileMark segment_file_mark) {
@@ -390,6 +394,7 @@ Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, cons
     }
 
     SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
     opts.segment_file_mark = std::move(segment_file_mark);
     SegmentWriter writer(std::move(wfile), segment_id, tschema, opts);
     RETURN_IF_ERROR(writer.init(full_column_ids, true));
@@ -409,6 +414,7 @@ Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, cons
 // increment column, and rewrite the full segment file through SegmentWriter.
 Status SegmentRewriter::rewrite_auto_increment_lake(
         const FileInfo& src, SegmentFileInfo* dest, const TabletSchemaCSPtr& tschema,
+        const std::shared_ptr<FlatJsonConfig>& flat_json_config,
         starrocks::lake::AutoIncrementPartialUpdateState& auto_increment_partial_update_state,
         const std::vector<uint32_t>& unmodified_column_ids, MutableColumns* unmodified_column_data,
         const starrocks::lake::Tablet* tablet, RewriteVectorIndexOptions vector_index_opts,
@@ -528,6 +534,7 @@ Status SegmentRewriter::rewrite_auto_increment_lake(
     // column writers here, so unlike rewrite_partial_update the inline (sync) vector index build
     // covers the whole schema; see RewriteVectorIndexOptions for the shared-data/-nothing split.
     SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
     opts.vector_index_file_paths = std::move(vector_index_opts.file_paths);
     opts.defer_vector_index_build = vector_index_opts.defer_build;
     opts.vector_index_build_threshold = vector_index_opts.build_threshold;
