@@ -123,9 +123,10 @@ public class IcebergExclusionRangeTest {
     public void testNotEqualKeepsNativePredicate() {
         ScalarOperator scalar = new BinaryPredicateOperator(BinaryType.NE, S, ConstantOperator.createVarchar("a"));
         Expression actual = convert(scalar);
-        Assertions.assertEquals(Expressions.notEqual("s", "a").toString(), actual.toString());
-        // This revision deliberately leaves the nullable-file gap of <> outside its scope.
-        Assertions.assertTrue(new InclusiveMetricsEvaluator(SCHEMA, actual)
+        Assertions.assertTrue(actual.toString().contains(Expressions.notEqual("s", "a").toString()));
+        Assertions.assertEquals(1, count(actual, Expression.Operation.LT));
+        Assertions.assertEquals(1, count(actual, Expression.Operation.GT));
+        Assertions.assertFalse(new InclusiveMetricsEvaluator(SCHEMA, actual)
                 .eval(stringFile("a-and-null", "a", "a", 10L, 2L, true)));
     }
 
@@ -152,8 +153,8 @@ public class IcebergExclusionRangeTest {
             Assertions.assertTrue(evaluator.eval(numberFile(column, -1L, 1L, 10, 0L, true)));
             Assertions.assertTrue(evaluator.eval(numberFile(column, null, null, 10, null, false)));
             ConstantOperator zero = column == I ? ConstantOperator.createInt(0) : ConstantOperator.createBigint(0);
-            Assertions.assertEquals(Expressions.notEqual(column.getName(), integerValue(column, 0)).toString(),
-                    convert(new BinaryPredicateOperator(BinaryType.NE, column, zero)).toString());
+            Assertions.assertTrue(convert(new BinaryPredicateOperator(BinaryType.NE, column, zero)).toString()
+                    .contains(Expressions.notEqual(column.getName(), integerValue(column, 0)).toString()));
         }
     }
 
@@ -166,11 +167,11 @@ public class IcebergExclusionRangeTest {
                     values[i] = i * 2L;
                 }
                 Expression actual = convert(numberNotIn(column, values));
-                Assertions.assertEquals(size >= 2 && size <= 32 ? size : 0,
+                Assertions.assertEquals(size <= 32 ? size : 0,
                         count(actual, Expression.Operation.LT), column + ": " + size);
-                Assertions.assertEquals(size >= 2 && size <= 32 ? size : 0,
+                Assertions.assertEquals(size <= 32 ? size : 0,
                         count(actual, Expression.Operation.GT), column + ": " + size);
-                if (size >= 2 && size <= 32) {
+                if (size <= 32) {
                     Assertions.assertTrue(depth(actual) <= 18);
                 }
             }
@@ -422,7 +423,7 @@ public class IcebergExclusionRangeTest {
                 values[i] = String.format("value%02d", i);
             }
             Expression actual = convert(notIn(S, values));
-            if (size == 1 || size > 16) {
+            if (size > 16) {
                 Assertions.assertEquals(Expressions.notIn("s", values).toString(), actual.toString());
             } else {
                 Assertions.assertEquals(size, count(actual, Expression.Operation.LT));
@@ -605,9 +606,9 @@ public class IcebergExclusionRangeTest {
                     new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
             Assertions.assertEquals(Expression.Operation.NOT_IN, actual.op(), feTypes.get(i).toString());
         }
-        // These incompatible literals already fail native conversion. Preserve that fallback.
+        // A singleton now shares exact integer normalization with bounded multi-value NOT IN.
         Expression widened = convert(new InPredicateOperator(true, List.of(I, ConstantOperator.createBigint(1))));
-        Assertions.assertEquals(Expression.Operation.TRUE, widened.op());
+        Assertions.assertEquals(1, count(widened, Expression.Operation.LT));
         ColumnRefOperator stringOnInt = new ColumnRefOperator(2, VarcharType.VARCHAR, "i", true);
         Expression incompatible = convert(notIn(stringOnInt, "1", "2"));
         Assertions.assertEquals(Expression.Operation.TRUE, incompatible.op());
