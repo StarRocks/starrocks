@@ -51,6 +51,8 @@ import org.apache.arrow.flight.FlightConstants;
 import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightEndpoint;
 import org.apache.arrow.flight.FlightInfo;
+import org.apache.arrow.flight.FlightRuntimeException;
+import org.apache.arrow.flight.FlightStatusCode;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.NoOpSessionOptionValueVisitor;
@@ -588,17 +590,25 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
                                                 String bearerToken,
                                                 String targetType,
                                                 ServerStreamListener listener) {
+        FlightClient client = null;
         FlightStream stream = null;
         String nodeKey = host + ":" + port;
 
         try {
-            FlightClient client = getOrCreateClient(nodeKey, host, port);
+            client = getOrCreateClient(nodeKey, host, port);
             FlightSql.TicketStatementQuery ticketStatement = FlightSql.TicketStatementQuery.newBuilder()
                     .setStatementHandle(ticketHandle)
                     .build();
             Ticket ticket = new Ticket(Any.pack(ticketStatement).toByteArray());
 
-            stream = getStreamWithRetry(client, ticket, nodeKey, host, port, bearerToken);
+            try {
+                stream = getRemoteStream(client, ticket, bearerToken);
+            } catch (Exception e) {
+                LOG.warn("[ARROW] Failed to get stream from {}:{}, retrying with new client", host, port, e);
+                clientCache.invalidate(nodeKey);
+                client = getOrCreateClient(nodeKey, host, port);
+                stream = getRemoteStream(client, ticket, bearerToken);
+            }
             final FlightStream streamToCancel = stream;
 
             listener.setOnCancelHandler(() -> {
@@ -624,6 +634,11 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
                 } catch (Exception cancelStreamEx) {
                     LOG.warn("[ARROW] Error cancelling {} stream", targetType, cancelStreamEx);
                 }
+                // A transport failure may surface after getStream returns, or after rows were sent.
+                if (e instanceof FlightRuntimeException flightError &&
+                        flightError.status().code() == FlightStatusCode.UNAVAILABLE) {
+                    clientCache.asMap().remove(nodeKey, client);
+                }
             }
 
             listener.error(CallStatus.INTERNAL
@@ -647,26 +662,12 @@ public class ArrowFlightSqlServiceImpl implements FlightSqlProducer, AutoCloseab
         });
     }
 
-    private FlightStream getStreamWithRetry(FlightClient client, Ticket ticket,
-                                            String key, String host, int port,
-                                            String bearerToken) throws Exception {
-        try {
-            if (bearerToken != null) {
-                CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(bearerToken));
-                return client.getStream(ticket, authOption);
-            }
-            return client.getStream(ticket);
-        } catch (Exception e) {
-            LOG.warn("[ARROW] Failed to get stream from {}:{}, retrying with new client", host, port, e);
-
-            clientCache.invalidate(key);
-            FlightClient freshClient = getOrCreateClient(key, host, port);
-            if (bearerToken != null) {
-                CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(bearerToken));
-                return freshClient.getStream(ticket, authOption);
-            }
-            return freshClient.getStream(ticket);
+    private FlightStream getRemoteStream(FlightClient client, Ticket ticket, String bearerToken) {
+        if (bearerToken != null) {
+            CredentialCallOption authOption = new CredentialCallOption(new BearerCredentialWriter(bearerToken));
+            return client.getStream(ticket, authOption);
         }
+        return client.getStream(ticket);
     }
 
     private void getStreamResultFromFE(String token, String queryId, ServerStreamListener listener) {

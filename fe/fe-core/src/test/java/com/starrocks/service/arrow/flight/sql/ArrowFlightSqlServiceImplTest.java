@@ -35,6 +35,7 @@ import com.starrocks.thrift.TUniqueId;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.apache.arrow.flight.CallHeaders;
+import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.CloseSessionRequest;
 import org.apache.arrow.flight.CloseSessionResult;
 import org.apache.arrow.flight.Criteria;
@@ -91,6 +92,7 @@ import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -462,6 +464,62 @@ public class ArrowFlightSqlServiceImplTest {
 
         // client not removed from cache on error
         assertEquals(service.getClientFromCacheForTesting("127.0.0.1:9400"), mockBeClient);
+    }
+
+    @Test
+    public void testRemoteStreamUnavailableEvictsClient() throws Exception {
+        String nodeKey = "127.0.0.1:9400";
+        FlightClient client = mock(FlightClient.class);
+        FlightStream stream = mock(FlightStream.class);
+        FlightRuntimeException error = CallStatus.UNAVAILABLE.withDescription("Connection timed out").toRuntimeException();
+        service.addToCacheForTesting(nodeKey, client);
+        when(client.getStream(any(Ticket.class))).thenReturn(stream);
+        when(stream.getRoot()).thenThrow(error);
+
+        FlightSql.TicketStatementQuery ticket = FlightSql.TicketStatementQuery.newBuilder()
+                .setStatementHandle(ByteString.copyFromUtf8("queryId|fragmentId|127.0.0.1|9400"))
+                .build();
+        FlightProducer.ServerStreamListener listener = mock(FlightProducer.ServerStreamListener.class);
+
+        service.getStreamStatement(ticket, mockCallContext, listener);
+
+        assertNull(service.getClientFromCacheForTesting(nodeKey));
+        verify(client).close();
+        verify(client).getStream(any(Ticket.class));
+        verify(stream).close();
+        verify(listener).error(any(FlightRuntimeException.class));
+        verify(listener, never()).start(any());
+    }
+
+    @Test
+    public void testFailedRemoteStreamKeepsConcurrentReplacement() throws Exception {
+        String nodeKey = "127.0.0.1:9400";
+        FlightClient client = mock(FlightClient.class);
+        FlightClient replacement = mock(FlightClient.class);
+        FlightStream stream = mock(FlightStream.class);
+        VectorSchemaRoot root = mock(VectorSchemaRoot.class);
+        service.addToCacheForTesting(nodeKey, client);
+        when(client.getStream(any(Ticket.class))).thenReturn(stream);
+        when(stream.getRoot()).thenReturn(root);
+        when(stream.next()).thenReturn(true).thenAnswer(invocation -> {
+            service.addToCacheForTesting(nodeKey, replacement);
+            throw CallStatus.UNAVAILABLE.withDescription("Connection lost").toRuntimeException();
+        });
+
+        FlightSql.TicketStatementQuery ticket = FlightSql.TicketStatementQuery.newBuilder()
+                .setStatementHandle(ByteString.copyFromUtf8("queryId|fragmentId|127.0.0.1|9400"))
+                .build();
+        FlightProducer.ServerStreamListener listener = mock(FlightProducer.ServerStreamListener.class);
+
+        service.getStreamStatement(ticket, mockCallContext, listener);
+
+        assertSame(replacement, service.getClientFromCacheForTesting(nodeKey));
+        verify(replacement, never()).close();
+        verify(replacement, never()).getStream(any(Ticket.class));
+        verify(listener).start(root);
+        verify(listener).putNext();
+        verify(listener).error(any(FlightRuntimeException.class));
+        verify(listener, never()).completed();
     }
 
     @Test
