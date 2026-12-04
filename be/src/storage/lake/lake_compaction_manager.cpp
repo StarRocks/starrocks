@@ -19,6 +19,7 @@
 
 #include <algorithm>
 
+#include "base/testutil/sync_point.h"
 #include "common/config_lake_fwd.h"
 #include "common/logging.h"
 #include "gen_cpp/lake_service.pb.h"
@@ -73,6 +74,10 @@ void LakeCompactionManager::update_tablet_async(int64_t tablet_id) {
     if (!config::enable_lake_autonomous_compaction) return;
     std::lock_guard<std::mutex> guard(_mu);
     if (!_started) return;
+    enqueue_locked(tablet_id);
+}
+
+void LakeCompactionManager::enqueue_locked(int64_t tablet_id) {
     if (_enqueued.count(tablet_id) > 0) return;
     double score = compute_score_locked(tablet_id);
     if (score < config::lake_autonomous_compaction_score_threshold) {
@@ -122,6 +127,9 @@ void LakeCompactionManager::notify_task_finished(int64_t tablet_id,
         int64_t prev = _running_total.fetch_sub(1, std::memory_order_relaxed);
         DCHECK_GT(prev, 0) << "running_total underflow";
         g_autonomous_completed_tasks << 1;
+        if (_deferred.erase(tablet_id) > 0 && _started && config::enable_lake_autonomous_compaction) {
+            enqueue_locked(tablet_id);
+        }
     }
     _cv.notify_one();
 }
@@ -276,11 +284,11 @@ bool LakeCompactionManager::try_dispatch_one_locked(std::unique_lock<std::mutex>
     auto perTabletIt = _running_per_tablet.find(tablet_id);
     int64_t per_tablet_running = (perTabletIt == _running_per_tablet.end()) ? 0 : perTabletIt->second;
     if (per_tablet_running >= config::lake_autonomous_compaction_max_tasks_per_tablet) {
-        // This tablet is saturated; pop and re-enqueue later. To avoid head-of-line
-        // blocking we drop it from the queue here (and from _enqueued), so a future
-        // notify_task_finished + update_tablet_async can re-enqueue with fresh score.
+        // This tablet is saturated. To avoid head-of-line blocking we take it off the
+        // queue, and notify_task_finished enqueues it again with a fresh score.
         _queue.pop();
         _enqueued.erase(tablet_id);
+        _deferred.insert(tablet_id);
         g_autonomous_skipped_tasks << 1;
         return true; // we did make progress on the queue
     }
@@ -343,9 +351,16 @@ bool LakeCompactionManager::try_dispatch_one_locked(std::unique_lock<std::mutex>
     LOG(INFO) << "LakeCompactionManager dispatching tablet=" << tablet_id << " score=" << top.score
               << " base_version=" << base_version << " txn=" << txn_id;
     g_autonomous_dispatched_tasks << 1;
-    // Pass nullptr controller: CompactionScheduler::compact only touches the
-    // controller in reject_request, which itself does not dereference it.
-    scheduler->compact(/*controller=*/nullptr, done->request(), done->response(), done);
+    // A test can take the place of the scheduler, and then finishes the task itself.
+    bool taken_by_test = false;
+    TEST_SYNC_POINT_CALLBACK("LakeCompactionManager::try_dispatch_one_locked:compact", &taken_by_test);
+    if (taken_by_test) {
+        done->Run();
+    } else {
+        // Pass nullptr controller: CompactionScheduler::compact only touches the
+        // controller in reject_request, which itself does not dereference it.
+        scheduler->compact(/*controller=*/nullptr, done->request(), done->response(), done);
+    }
 
     lock.lock();
     return true;

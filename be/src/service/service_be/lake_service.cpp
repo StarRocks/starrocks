@@ -52,6 +52,7 @@
 #include "storage/lake/compaction_result_manager.h"
 #include "storage/lake/compaction_scheduler.h"
 #include "storage/lake/compaction_task.h"
+#include "storage/lake/lake_compaction_manager.h"
 #include "storage/lake/lake_proto_normalizer.h"
 #include "storage/lake/metacache.h"
 #include "storage/lake/options.h"
@@ -1890,6 +1891,9 @@ void LakeServiceImpl::compact_collect_and_publish(::google::protobuf::RpcControl
             ++failed;
         } else if (results_or.value().empty()) {
             ++without_compaction;
+            // Its autonomous compaction failed, was skipped, or was never dispatched: only a publish enqueues the
+            // tablet, and an idle one gets none. FE collects again on its own schedule, so look at it again here.
+            lake::LakeCompactionManager::instance()->update_tablet_async(tablet_id);
         }
         if (!results_or.ok() || results_or.value().empty()) {
             if (skip_write_txnlog) {

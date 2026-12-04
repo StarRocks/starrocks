@@ -59,6 +59,7 @@
 #include "storage/lake/filenames.h"
 #include "storage/lake/fixed_location_provider.h"
 #include "storage/lake/join_path.h"
+#include "storage/lake/lake_compaction_manager.h"
 #include "storage/lake/meta_file.h"
 #include "storage/lake/metacache.h"
 #include "storage/lake/schema_change.h"
@@ -7257,6 +7258,48 @@ TEST_F(LakeServiceTest, test_compact_collect_and_publish_no_local_results) {
     ASSERT_EQ(0, response.failed_tablets_size());
     ASSERT_TRUE(response.has_status());
     ASSERT_EQ(0, response.status().status_code());
+}
+
+// Only a publish enqueues a tablet for autonomous compaction, so an idle tablet whose compaction failed or was skipped
+// gets no other chance: a collect that finds no result for a tablet enqueues it.
+TEST_F(LakeServiceTest, test_compact_collect_and_publish_enqueues_tablets_without_results) {
+    auto* mgr = lake::LakeCompactionManager::instance();
+    mgr->stop();
+    mgr->start(_tablet_mgr, nullptr);
+    const bool saved_enabled = config::enable_lake_autonomous_compaction;
+    const double saved_threshold = config::lake_autonomous_compaction_score_threshold;
+    config::enable_lake_autonomous_compaction = true;
+    config::lake_autonomous_compaction_score_threshold = 0;
+    std::atomic<int> dispatched{0};
+    SyncPoint::GetInstance()->SetCallBack("LakeCompactionManager::try_dispatch_one_locked:compact", [&](void* arg) {
+        *static_cast<bool*>(arg) = true;
+        dispatched.fetch_add(1);
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp restore([&] {
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+        config::enable_lake_autonomous_compaction = saved_enabled;
+        config::lake_autonomous_compaction_score_threshold = saved_threshold;
+        mgr->stop();
+        mgr->start(_tablet_mgr, StorageEnv::GetInstance()->lake_compaction_result_manager());
+    });
+
+    brpc::Controller cntl;
+    CompactRequest request;
+    CompactResponse response;
+    request.add_tablet_ids(_tablet_id);
+    request.set_txn_id(next_id());
+    request.set_visible_version(1);
+    request.set_new_version(2);
+    _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+    ASSERT_FALSE(cntl.Failed());
+    ASSERT_EQ(0, response.compact_stats_size());
+    for (int i = 0; i < 500 && dispatched.load() == 0; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(1, dispatched.load());
+    mgr->notify_task_finished(_tablet_id, {});
 }
 
 TEST_F(LakeServiceTest, test_compact_collect_and_publish_with_local_results) {

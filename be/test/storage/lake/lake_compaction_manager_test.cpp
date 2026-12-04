@@ -16,13 +16,19 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
+#include <functional>
 #include <thread>
 
+#include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "common/config_lake_fwd.h"
 #include "storage/lake/compaction_policy.h"
 #include "storage/lake/compaction_task_context.h"
 #include "storage/lake/rowset.h"
+#include "storage/lake/tablet_manager.h"
 #include "storage/storage_env.h"
 
 namespace starrocks::lake {
@@ -244,6 +250,62 @@ TEST_F(LakeCompactionManagerTest, retry_takes_over_its_own_reservation) {
     mgr->notify_task_finished(901, other.autonomous_reserved_inputs);
     mgr->notify_task_finished(901, context.autonomous_reserved_inputs);
     EXPECT_TRUE(mgr->running_inputs(901).empty());
+}
+
+// A tablet whose publish comes while max_tasks_per_tablet of its tasks run is taken off the queue. Those tasks may all
+// find nothing to compact, which does not enqueue the tablet again, and an idle tablet gets no other publish: the next
+// of them to finish has to enqueue it.
+TEST_F(LakeCompactionManagerTest, saturated_tablet_is_dispatched_after_a_task_finishes) {
+    auto* tablet_mgr = StorageEnv::GetInstance()->lake_tablet_manager();
+    ASSERT_NE(nullptr, tablet_mgr);
+    auto metadata = std::make_shared<TabletMetadataPB>();
+    metadata->set_id(902);
+    metadata->set_version(5);
+    for (uint32_t id : {1, 2, 3}) {
+        metadata->add_rowsets()->set_id(id);
+    }
+    ASSERT_OK(tablet_mgr->cache_tablet_metadata(metadata));
+    DeferOp erase_metadata([&] { tablet_mgr->erase_latest_cached_tablet_metadata(902); });
+
+    std::atomic<int> dispatched{0};
+    SyncPoint::GetInstance()->SetCallBack("LakeCompactionManager::try_dispatch_one_locked:compact", [&](void* arg) {
+        *static_cast<bool*>(arg) = true;
+        dispatched.fetch_add(1);
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    DeferOp disable_sync_point([] {
+        SyncPoint::GetInstance()->DisableProcessing();
+        SyncPoint::GetInstance()->ClearAllCallBacks();
+    });
+    const auto saved_cap = config::lake_autonomous_compaction_max_tasks_per_tablet;
+    config::lake_autonomous_compaction_max_tasks_per_tablet = 1;
+    DeferOp restore_cap([&] { config::lake_autonomous_compaction_max_tasks_per_tablet = saved_cap; });
+
+    auto* mgr = LakeCompactionManager::instance();
+    mgr->stop();
+    mgr->start(tablet_mgr, nullptr);
+    auto wait_for = [](const std::function<bool()>& done) {
+        for (int i = 0; i < 500 && !done(); i++) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return done();
+    };
+
+    mgr->update_tablet_async(902);
+    ASSERT_TRUE(wait_for([&] { return dispatched.load() == 1; }));
+    EXPECT_EQ(1, mgr->running_tasks_for_tablet(902));
+
+    // The next publish finds the only slot of the tablet taken.
+    mgr->update_tablet_async(902);
+    ASSERT_TRUE(wait_for([&] { return mgr->queue_size() == 0; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(1, dispatched.load());
+
+    // The running task compacted nothing.
+    mgr->notify_task_finished(902, {});
+    ASSERT_TRUE(wait_for([&] { return dispatched.load() == 2; }));
+    mgr->notify_task_finished(902, {});
+    EXPECT_EQ(0, mgr->running_tasks());
 }
 
 } // namespace starrocks::lake

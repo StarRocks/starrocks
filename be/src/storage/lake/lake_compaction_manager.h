@@ -120,6 +120,10 @@ private:
     // Returns 0 when the metadata is not cached (e.g. tablet not yet hot).
     double compute_score_locked(int64_t tablet_id);
 
+    // Enqueues the tablet unless it is queued already or its score is below
+    // lake_autonomous_compaction_score_threshold.
+    void enqueue_locked(int64_t tablet_id);
+
     // Try to schedule one task; returns true if one was dispatched OR a queue
     // entry was popped (so the caller's loop should keep going). Releases _mu
     // around the actual scheduler->compact() call.
@@ -158,6 +162,11 @@ private:
     // Per-tablet running count; used to enforce max_tasks_per_tablet and to
     // skip tablets that are already saturated.
     std::unordered_map<int64_t, int64_t> _running_per_tablet;
+    // Tablets taken off the queue because max_tasks_per_tablet of their tasks were
+    // running. The next of those tasks to finish enqueues the tablet again: a task
+    // that found nothing to compact does not, and the publish that enqueued the
+    // tablet may be its last one for a long time.
+    std::unordered_set<int64_t> _deferred;
     // Per-tablet "running_inputs": rowset_ids currently being compacted by
     // tasks dispatched but not yet finished. Combined with CompactionResultManager's
     // pending_inputs to form the excluded set for pick_rowsets_with_limit.
