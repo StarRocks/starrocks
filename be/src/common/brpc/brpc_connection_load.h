@@ -37,7 +37,8 @@ public:
     ~BrpcConnectionLoadGuard();
 
     // Movable so the reservation can be handed to the RPC's done closure, but not assignable.
-    BrpcConnectionLoadGuard(BrpcConnectionLoadGuard&& other) noexcept;
+    // A moved-from guard holds no load, so its destructor releases nothing.
+    BrpcConnectionLoadGuard(BrpcConnectionLoadGuard&&) noexcept = default;
     BrpcConnectionLoadGuard& operator=(BrpcConnectionLoadGuard&&) = delete;
 
     BrpcConnectionLoadGuard(const BrpcConnectionLoadGuard&) = delete;
