@@ -428,6 +428,52 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
     }
 
     @Test
+    public void testTrinoFromUnixTimeCustomerWindowReachesIceberg() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        String previousZone = connectContext.getSessionVariable().getTimeZone();
+        starRocksAssert.withTable("CREATE TABLE unix_time_predicate (version BIGINT, cloud VARCHAR(20), company INT) "
+                + "DUPLICATE KEY(version) DISTRIBUTED BY HASH(version) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "version", Types.LongType.get()),
+                    Types.NestedField.optional(2, "cloud", Types.StringType.get()),
+                    Types.NestedField.optional(3, "company", Types.IntegerType.get()));
+            // Freeze only current_timestamp; retain the customer's DATE_TRUNC / AT TIME ZONE / CAST shape.
+            String now = "TIMESTAMP '2026-11-18 07:44:56 UTC'";
+            String lower = "CAST(DATE_TRUNC('DAY', " + now + " AT TIME ZONE 'UTC' - INTERVAL '30' DAY) AS TIMESTAMP)";
+            String upper = "CAST(DATE_TRUNC('DAY', " + now + " AT TIME ZONE 'UTC') AS TIMESTAMP)";
+            for (String sessionZone : List.of("UTC", "+05:30", "-05:30", "America/Los_Angeles")) {
+                connectContext.getSessionVariable().setTimeZone(sessionZone);
+                String sql = "EXPLAIN SELECT MAX(version) FROM unix_time_predicate WHERE from_unixtime(version) >= "
+                        + lower + " AND from_unixtime(version) < " + upper + " AND cloud = 'lab' AND company = 7";
+                ScalarOperator predicate = scanPredicate(getExecPlan(sql).getPhysicalPlan());
+                Assertions.assertNotNull(predicate);
+                String residual = predicate.toString();
+                Assertions.assertTrue(residual.contains("cast(from_unixtime("), residual);
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                String filter = actual.toString();
+                Assertions.assertTrue(filter.contains(Expressions.equal("cloud", "lab").toString()), filter);
+                Assertions.assertTrue(filter.contains(Expressions.equal("company", 7).toString()), filter);
+                if (ZoneId.of(sessionZone).getRules().isFixedOffset()) {
+                    long lowerEpoch = LocalDateTime.of(2026, 10, 19, 0, 0).atZone(ZoneId.of(sessionZone)).toEpochSecond();
+                    long upperEpoch = LocalDateTime.of(2026, 11, 18, 0, 0).atZone(ZoneId.of(sessionZone)).toEpochSecond();
+                    Assertions.assertTrue(filter.contains(Expressions.greaterThanOrEqual("version", lowerEpoch).toString()),
+                            filter);
+                    Assertions.assertTrue(filter.contains(Expressions.lessThan("version", upperEpoch).toString()), filter);
+                } else {
+                    Assertions.assertFalse(filter.contains("version"), filter);
+                }
+                Assertions.assertEquals(residual, predicate.toString(), "Keep FROM_UNIXTIME as the scan residual");
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            connectContext.getSessionVariable().setTimeZone(previousZone);
+            starRocksAssert.dropTable("unix_time_predicate");
+        }
+    }
+
+    @Test
     public void testTrinoUnderscoreOrReachesIcebergWithoutReplacingResidual() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();
         boolean previousPruning = connectContext.getSessionVariable().isEnableIcebergFunctionPredicatePruning();
