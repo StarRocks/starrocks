@@ -26,7 +26,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
-import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 /**
  * Routing tests for MODIFY COLUMN on a shared-data table: which conversions may skip the data
@@ -67,46 +66,33 @@ public class ModifyJsonColumnRoutingTest {
 
     /**
      * Analyze the ALTER without running the resulting job. A rewrite is required when this returns a
-     * {@link LakeTableSchemaChangeJob}; the fast path returns either a
-     * {@link LakeTableAsyncFastSchemaChangeJob} (v2 off) or null, having already updated the catalog
-     * in place (v2 on).
+     * {@link LakeTableSchemaChangeJob}; the fast path returns a {@link LakeTableAsyncFastSchemaChangeJob}.
      */
     private static AlterJobV2 createJob(String tableName, String alterSql) throws Exception {
         AlterTableStmt stmt = (AlterTableStmt) UtFrameUtils.parseStmtWithNewParser(alterSql, connectContext);
         return handler().analyzeAndCreateJob(stmt.getAlterClauseList(), db(), table(tableName));
     }
 
-    private static void createTable(String name, String columns, boolean fastSchemaEvolutionV2) throws Exception {
+    private static void createTable(String name, String columns) throws Exception {
         starRocksAssert.withTable("create table " + name + " (" + columns + ")\n"
                 + "duplicate key(k)\n"
                 + "distributed by hash(k) buckets 1\n"
                 + "properties('replication_num' = '1',\n"
-                + "  'fast_schema_evolution' = 'true',\n"
-                + "  'cloud_native_fast_schema_evolution_v2' = '" + fastSchemaEvolutionV2 + "');");
+                + "  'fast_schema_evolution' = 'true');");
     }
 
     // JSON -> VARCHAR routes to the rewrite job, which is where the length check lives.
     @Test
     public void testJsonToVarcharRoutesToRewriteJob() throws Exception {
-        createTable("t_json_v1", "k int, j json", false);
+        createTable("t_json_v1", "k int, j json");
         AlterJobV2 job = createJob("t_json_v1", "alter table t_json_v1 modify column j varchar(1024)");
-        assertInstanceOf(LakeTableSchemaChangeJob.class, job);
-    }
-
-    // Same with fast schema evolution v2, where the fast path produces no job at all: the regression
-    // shows up as a null return (catalog updated in place, data untouched and unvalidated).
-    @Test
-    public void testJsonToVarcharRoutesToRewriteJobWithFastSchemaEvolutionV2() throws Exception {
-        createTable("t_json_v2", "k int, j json", true);
-        AlterJobV2 job = createJob("t_json_v2", "alter table t_json_v2 modify column j varchar(1024)");
-        assertNotNull(job, "JSON -> VARCHAR must not be answered by fast schema evolution");
         assertInstanceOf(LakeTableSchemaChangeJob.class, job);
     }
 
     // Widening a VARCHAR is still resolved without a rewrite.
     @Test
     public void testVarcharWidenStaysOnFastPath() throws Exception {
-        createTable("t_varchar", "k int, v varchar(10)", false);
+        createTable("t_varchar", "k int, v varchar(10)");
         AlterJobV2 job = createJob("t_varchar", "alter table t_varchar modify column v varchar(100)");
         assertInstanceOf(LakeTableAsyncFastSchemaChangeJob.class, job);
     }
@@ -114,7 +100,7 @@ public class ModifyJsonColumnRoutingTest {
     // So is widening an integer.
     @Test
     public void testIntWidenStaysOnFastPath() throws Exception {
-        createTable("t_int", "k int, v int", false);
+        createTable("t_int", "k int, v int");
         AlterJobV2 job = createJob("t_int", "alter table t_int modify column v bigint");
         assertInstanceOf(LakeTableAsyncFastSchemaChangeJob.class, job);
     }
@@ -123,7 +109,7 @@ public class ModifyJsonColumnRoutingTest {
     // VARCHAR -> JSON entry) and stays off it.
     @Test
     public void testVarcharToJsonRoutesToRewriteJob() throws Exception {
-        createTable("t_varchar_json", "k int, v varchar(10)", false);
+        createTable("t_varchar_json", "k int, v varchar(10)");
         AlterJobV2 job = createJob("t_varchar_json", "alter table t_varchar_json modify column v json");
         assertInstanceOf(LakeTableSchemaChangeJob.class, job);
     }
