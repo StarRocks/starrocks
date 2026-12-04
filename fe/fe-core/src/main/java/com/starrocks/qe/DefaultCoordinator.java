@@ -131,6 +131,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -214,6 +215,12 @@ public class DefaultCoordinator extends Coordinator {
 
     private long estimatedMemCost;
     private ExecutionSchedule scheduler;
+
+    /**
+     * Fragments whose scan nodes reached the pushed-down limit, so only the terminal
+     * has_more=false sentinel still needs to be delivered. Tracked to deliver it exactly once.
+     */
+    private final Set<PlanFragmentId> incrementalTerminalSentinelSentFragments = ConcurrentHashMap.newKeySet();
 
     public static class Factory implements Coordinator.Factory {
 
@@ -884,13 +891,25 @@ public class DefaultCoordinator extends Coordinator {
             Set<PlanFragmentId> updatedPlanFragmentIds = new HashSet<>();
             for (PlanFragmentId fragmentId : planFragmentIds) {
                 boolean hasMoreScanRanges = false;
+                boolean reachLimit = false;
                 ExecutionFragment fragment = executionDAG.getFragment(fragmentId);
                 for (ScanNode scanNode : fragment.getScanNodes()) {
                     if (scanNode.hasMoreScanRanges()) {
                         hasMoreScanRanges = true;
                     }
+                    if (scanNode.reachLimit()) {
+                        reachLimit = true;
+                    }
                 }
                 if (hasMoreScanRanges) {
+                    coordinatorPreprocessor.assignIncrementalScanRangesToFragmentInstances(fragment);
+                    updatedPlanFragmentIds.add(fragmentId);
+                } else if (reachLimit && incrementalTerminalSentinelSentFragments.add(fragmentId)) {
+                    // The scan node reached the pushed-down limit, so the scan range source has nothing
+                    // more to deliver and the deployment loop stops. A terminal has_more=false sentinel
+                    // still must be delivered to every fragment instance, otherwise the scan operators
+                    // which have already consumed all their scan ranges keep waiting for more scan ranges
+                    // and never report EOS, which hangs the query until the timeout.
                     coordinatorPreprocessor.assignIncrementalScanRangesToFragmentInstances(fragment);
                     updatedPlanFragmentIds.add(fragmentId);
                 }
