@@ -255,7 +255,8 @@ size_t CSVReader::_plain_run_length_slow(bool in_enclose) {
         _buff.skip(_plain_run_length(false));                                                  \
     }
 
-Status CSVReader::more_rows() {
+template <bool kSimd>
+Status CSVReader::_more_rows() {
     if (UNLIKELY(_limit > 0 && _parsed_bytes > _limit)) {
         return Status::EndOfFile("Reached limit");
     }
@@ -286,8 +287,7 @@ Status CSVReader::more_rows() {
     // form a "\r\n" sequence. The length accounting in NEWROW must debit
     // one additional byte when this is set. See issue #51725.
     bool enclose_trailing_cr_consumed = false;
-    // A local copy: the compiler cannot tell that the calls in the loop leave the member alone.
-    const bool simd_csv = _simd_csv_enabled;
+    constexpr bool simd_csv = kSimd;
     _columns.clear();
     while (true) {
         // At the end of a row, or the end of a column, no new data is read.
@@ -623,6 +623,14 @@ Status CSVReader::more_rows() {
             return Status::NotSupported("Not supported state when csv parsing");
         }
     }
+}
+
+Status CSVReader::more_rows() {
+    // The state machine is compiled twice. The loop that takes one byte at a time is sensitive to
+    // the code around it: with the SIMD paths compiled into the same function it ran several
+    // percent slower even when they were switched off. The copy without them is the loop as it is
+    // without the SIMD paths.
+    return _simd_csv_enabled ? _more_rows<true>() : _more_rows<false>();
 }
 
 Status CSVReader::next_record(CSVRow& row) {
