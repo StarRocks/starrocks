@@ -116,6 +116,8 @@ public class StarRocksIcebergTableScan
     private ConnectContext connectContext;
     private final IcebergTableName icebergTableName;
     private IcebergMetricsReporter metricsReporter;
+    private int cachedDataManifests;
+    private long cachedDataFileEntries;
     private static final String READ_SPLIT_TARGET_SIZE = "read.split.target-size";
 
     public static TableScanContext newTableScanContext(Table table, StarRocksIcebergTableScanContext scanContext) {
@@ -211,6 +213,8 @@ public class StarRocksIcebergTableScan
 
     @Override
     protected CloseableIterable<FileScanTask> doPlanFiles() {
+        cachedDataManifests = 0;
+        cachedDataFileEntries = 0;
         List<ManifestFile> dataManifests = findMatchingDataManifests(snapshot());
         List<ManifestFile> deleteManifests = findMatchingDeleteManifests(snapshot());
 
@@ -473,11 +477,14 @@ public class StarRocksIcebergTableScan
     private CloseableIterable<FileScanTask> planTaskWithCache(List<ManifestFile> dataManifests) {
         List<Pair<ManifestFile, Set<DataFile>>> dataManifestWithCache = new ArrayList<>();
         List<ManifestFile> dataManifestWithoutCache = new ArrayList<>();
+        long fileEntriesFromCache = 0;
         for (ManifestFile manifestFile : dataManifests) {
             Set<DataFile> dataFiles = getCompleteCachedFiles(dataFileCache, manifestFile);
             if (dataFiles != null) {
                 scanMetrics().scannedDataManifests().increment();
-                if (!dataFiles.isEmpty()) {
+                int fileCount = dataFiles.size();
+                fileEntriesFromCache += fileCount;
+                if (fileCount > 0) {
                     dataManifestWithCache.add(new Pair(manifestFile, dataFiles));
                 }
             } else {
@@ -488,6 +495,12 @@ public class StarRocksIcebergTableScan
                 }
                 dataManifestWithoutCache.add(manifestFile);
             }
+        }
+        cachedDataManifests = dataManifests.size() - dataManifestWithoutCache.size();
+        cachedDataFileEntries = fileEntriesFromCache;
+
+        if (dataManifests.size() == 1 && dataManifestWithCache.size() == 1) {
+            return filterDataFiles(dataManifestWithCache.get(0));
         }
 
         Iterable<CloseableIterable<FileScanTask>> tasks =
@@ -883,6 +896,14 @@ public class StarRocksIcebergTableScan
 
     public IcebergMetricsReporter getMetricsReporter() {
         return metricsReporter;
+    }
+
+    public int getCachedDataManifests() {
+        return cachedDataManifests;
+    }
+
+    public long getCachedDataFileEntries() {
+        return cachedDataFileEntries;
     }
 
     static Integer expectedLiveFilesCount(ManifestFile manifest) {
