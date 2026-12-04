@@ -1461,6 +1461,13 @@ MySQL 服务器的版本，取值等于 FE 参数 `mysql_server_version`。
 * 默认值: true
 * 引入版本: v3.3
 
+### enable_union_child_subfield_pushdown
+
+* **描述**：允许优化器在 UNION 上方没有待下推子字段表达式时，仍遍历各分支并下推分支内部的 JSON 或复杂类型子字段表达式。例如，分支中位于 JOIN 上方的 JSON 提取表达式因此可以形成扫描访问路径。需要启用相应的子字段裁剪优化。设为 `false` 仅恢复此次分支遍历优化之前的行为，不会关闭已有的从 UNION 上方向下推送子字段表达式的优化，也不会影响不含 UNION 的查询。可通过 `EXPLAIN VERBOSE` 中的 `ColumnAccessPath` 或 `ExtendedColumnAccessPath` 查看选中的路径。
+* **默认值**：`true`
+* **数据类型**：Boolean
+* **作用域**：Session
+
 ### enable_partition_hash_join
 
 * 描述: 是否启用自适应 Partition Hash Join。
