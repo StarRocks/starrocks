@@ -383,6 +383,12 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Type: Cumulative
 - Description: Number of fallback attempts to plain JSON after flattening fails during compaction. This excludes normal plain-JSON merges and memory-budget fallbacks counted by `flat_json_compaction_plain_fallback_total`.
 
+## `flat_json_write_declined_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Number of segment-column writes where JSON flattening is declined because the configured NULL-row threshold is exceeded. All-NULL columns and ordinary results with no useful paths are excluded.
+
 ## `flat_json_write_fallback_total`
 
 - Unit: Count
