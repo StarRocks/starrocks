@@ -682,6 +682,51 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 直方图的采样率。
 - 引入版本: -
 
+### `http_request_allow_private_in_allowlist`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: `http_request` 函数是否可以访问白名单（`http_request_ip_allowlist` 或 `http_request_host_allowlist_regexp`）中的内网 IP 地址（例如 `10.0.0.0/8` 或 `192.168.0.0/16` 中的地址）。在安全级别 `2` 和 `3` 下生效。
+- 引入版本: v4.2.0
+
+### `http_request_host_allowlist_regexp`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: `http_request` 函数允许访问的主机名的正则表达式，多个表达式用逗号分隔，例如 `api\.example\.com,.*\.trusted\.org`。在安全级别 `3` 下，函数只能访问与其中任一表达式匹配、或 IP 地址在 `http_request_ip_allowlist` 中的主机。
+- 引入版本: v4.2.0
+
+### `http_request_ip_allowlist`
+
+- 默认值: 空字符串
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: `http_request` 函数允许访问的 IPv4 地址，多个地址用逗号分隔，例如 `203.0.113.1,198.51.100.10`。每一项都必须是合法的 IPv4 地址，否则设置失败。在安全级别 `3` 下，函数只能访问这些地址以及与 `http_request_host_allowlist_regexp` 匹配的主机。
+- 引入版本: v4.2.0
+
+### `http_request_security_level`
+
+- 默认值: 3
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: `http_request` 函数的 SSRF（服务端请求伪造）防护级别。有效值：`1`（TRUSTED）允许所有请求，包括访问内网 IP 地址的请求。`2`（PUBLIC）拦截内网 IP 地址，允许所有公网主机。`3`（RESTRICTED）只允许访问 `http_request_ip_allowlist` 和 `http_request_host_allowlist_regexp` 设置的白名单中的主机。`4`（PARANOID）拦截所有请求。
+- 引入版本: v4.2.0
+
+### `http_request_ssl_verification_required`
+
+- 默认值: true
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否强制 `http_request` 函数校验 SSL 证书和主机名。设为 `true` 时，函数的 `ssl_verify` 参数不生效，用户无法关闭校验。
+- 引入版本: v4.2.0
+
 ### `http_slow_request_threshold_ms`
 
 - 默认值: 5000
@@ -825,6 +870,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: ScalarOperator 优化可以应用的最大深度。
 - 引入版本: -
+
+### `minmax_n_max_size`
+
+- 默认值: 10000
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: [`min_n` 和 `max_n`](../../../sql-reference/sql-functions/aggregate-functions/min_n_max_n.md) 函数中 `n` 的最大值。指定的 `n` 超过该值时，查询报错。
+- 引入版本: v4.2.0
 
 ### `mv_active_checker_interval_seconds`
 
@@ -1092,6 +1146,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 引入版本: -
 
 ## 导入和导出
+
+### `auto_partition_wait_alter_finish_timeout_ms`
+
+- 默认值: 5000
+- 类型: Long
+- 单位: 毫秒
+- 是否可变: Yes
+- 描述: 存算分离集群中，自动创建分区时等待处于 `FINISHED_REWRITING` 状态的 Schema Change 任务完成的最长时间。自动创建分区会取消与其冲突的 Schema Change 任务，但处于 `FINISHED_REWRITING` 状态的任务已完成数据重写，会自行结束，因此自动创建分区会等待其完成。实际等待时间不超过请求超时时间的一半。设为 `0` 表示不等待，自动创建分区会直接失败。
+- 引入版本: v4.2.0
 
 ### `broker_load_default_timeout_second`
 

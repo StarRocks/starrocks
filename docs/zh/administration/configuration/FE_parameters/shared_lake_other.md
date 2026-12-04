@@ -534,11 +534,11 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `lake_compaction_max_parallel_default`
 
-- 默认值: 5
+- 默认值: 5（v4.2.0 及更早版本：3）
 - 类型: Int
 - 单位: -
 - 是否可变: Yes
-- 描述: 当建表时未指定 `lake_compaction_max_parallel` 表属性时，每个 tablet 的默认最大并行 Compaction 子任务数。`0` 表示禁用并行 Compaction。此配置作为表属性 `lake_compaction_max_parallel` 的默认值。
+- 描述: 当建表时未指定 `lake_compaction_max_parallel` 表属性时，每个 tablet 的默认最大并行 Compaction 子任务数。`0` 表示禁用并行 Compaction。此配置作为表属性 `lake_compaction_max_parallel` 的默认值。自 v4.2.1 起，默认值由 `3` 改为 `5`。
 
 ### `lake_compaction_max_tasks`
 
@@ -755,6 +755,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述：StarMgr 是否将仅涉及副本的 Tablet 变更以副本增量的形式记入元数据日志，而非记录完整的 Tablet 快照。否则，新增、删除或变更单个副本都会重新序列化整条 Tablet 元数据，包括文件路径、存储凭证、属性以及全部副本，其中约 95% 的内容描述的是任何副本操作都不会改变的状态。在 Tablet 调度频繁的集群中，这些快照会成为元数据日志的主要来源。所有提供该配置项的 FE 在回放时都能识别该增量日志条目，该配置项仅约束写入方。因此，应先部署提供该配置项的版本并保持其为 `false`，使集群具备回放该条目的能力，之后再将其设置为 `true`。当集群中仍有 FE 运行较早版本时，请勿启用：此类 FE 会跳过所有副本更新（而非单条），并在不报错的情况下将由此产生的元数据分歧写入自身的 Checkpoint。如需回退，请先将该项设置为 `false`，强制触发一次元数据 Checkpoint 以使镜像吸收已写入的日志条目，然后再降级版本，因为将该项设置为 `false` 并不会撤销日志中已有的条目。仅 Leader FE 上的取值生效。运行时修改是安全的，因为同时包含两种条目的日志可以被正确回放。
 - 引入版本：v4.2.0
 
+### `lake_enable_light_weight_tablet_creation`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 新建的存算分离表是否默认开启轻量 Tablet 创建。建表时未指定表属性 `light_weight_tablet_creation` 时，以该配置项作为该属性的值。开启轻量 Tablet 创建后，为新分区、Schema Change 和 Rollup 创建 Tablet 时不再向对象存储写入初始的 Tablet 元数据，元数据在首次需要时从 FE 获取。
+- 引入版本: v4.2.0
+
 ### `lake_enable_worker_shard_reverse_index`
 
 - 默认值：false
@@ -850,11 +859,11 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `lake_enable_batch_publish_multi_table`
 
-- 默认值: true
+- 默认值: true（v4.2.0 及更早版本：false）
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 是否允许批量发布（Batch Publish）将连续的多表事务合并为一次发布操作。该功能适用于以较高频率提交小型原子多表事务的负载（例如同时写入多张表的 CDC 数据管道）。在此类负载下，逐事务发布会在共享表的依赖链上串行执行，从而显著增加事务从提交到可见的延迟。仅当 `lake_enable_batch_publish_version` 为 `true` 时生效。从 v26.3 开始，默认值从 `false` 更改为 `true`。v4.1.5 之前版本的 FE 不支持该功能，回放多表事务批次时只会应用其中第一张表的 Visible Log。因此，从这类版本升级时，请在每个已升级 FE 节点的 **fe.conf** 中将此参数设为 `false`，直到所有 FE 节点升级完成：升级期间一旦发生 Leader 切换，已升级的 FE 节点可能成为 Leader，而其余 FE 节点仍在运行旧版本。将集群降级到这类版本时，请先将此参数设为 `false`，等待修改之前提交的事务全部变为可见，再创建元数据快照。
+- 描述: 是否允许批量发布（Batch Publish）将连续的多表事务合并为一次发布操作。该功能适用于以较高频率提交小型原子多表事务的负载（例如同时写入多张表的 CDC 数据管道）。在此类负载下，逐事务发布会在共享表的依赖链上串行执行，从而显著增加事务从提交到可见的延迟。仅当 `lake_enable_batch_publish_version` 为 `true` 时生效。从 v4.2.1 开始，默认值从 `false` 更改为 `true`。v4.1.5 之前版本的 FE 不支持该功能，回放多表事务批次时只会应用其中第一张表的 Visible Log。因此，从这类版本升级时，请在每个已升级 FE 节点的 **fe.conf** 中将此参数设为 `false`，直到所有 FE 节点升级完成：升级期间一旦发生 Leader 切换，已升级的 FE 节点可能成为 Leader，而其余 FE 节点仍在运行旧版本。将集群降级到这类版本时，请先将此参数设为 `false`，等待修改之前提交的事务全部变为可见，再创建元数据快照。
 - 引入版本: v4.1.5
 
 ### `lake_enable_batch_publish_retry_freeze`

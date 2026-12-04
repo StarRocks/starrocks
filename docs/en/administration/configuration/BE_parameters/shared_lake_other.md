@@ -116,11 +116,11 @@ This topic introduces the following types of BE configurations:
 
 ### enable_lake_compaction_range_split
 
-- Default: true
+- Default: true (v4.2.0: false)
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether parallel compaction in a shared-data cluster splits its input by sort key range. When this item is set to `true`, each subtask of a parallel compaction reads the data of all input rowsets within one sort key range, and the subtasks together write one rowset whose segments do not overlap. Range split applies only when every input segment records its sort key bounds. Otherwise, or when this item is set to `false`, parallel compaction groups whole rowsets or splits a large rowset by segment index, and the outputs of the subtasks may overlap. The maximum number of subtasks per tablet is set by the table property `lake_compaction_max_parallel`.
+- Description: Whether parallel compaction in a shared-data cluster splits its input by sort key range. When this item is set to `true`, each subtask of a parallel compaction reads the data of all input rowsets within one sort key range, and the subtasks together write one rowset whose segments do not overlap. Range split applies only when every input segment records its sort key bounds. Otherwise, or when this item is set to `false`, parallel compaction groups whole rowsets or splits a large rowset by segment index, and the outputs of the subtasks may overlap. The maximum number of subtasks per tablet is set by the table property `lake_compaction_max_parallel`. The default value is `false` in v4.2.0 and is changed to `true` from v4.2.1 onwards.
 - Introduced in: v4.2
 
 ### lake_compaction_stream_buffer_size_bytes
@@ -850,11 +850,11 @@ Enable this option only after **all target CNs** support it. A normalized replic
 
 ### datacache_disk_idle_seconds_for_expansion
 
-- Default: 180
+- Default: 180 (v4.2.0 and earlier: 7200)
 - Type: Int
 - Unit: Seconds
 - Is mutable: Yes
-- Description: The minimum wait time for Data Cache automatic expansion. Automatic scaling up is triggered only if the disk usage remains below `datacache_disk_low_level` for longer than this duration.
+- Description: The minimum wait time for Data Cache automatic expansion. Automatic scaling up is triggered only if the disk usage remains below `datacache_disk_low_level` for longer than this duration. From v4.2.1 onwards, the default value is changed from `7200` to `180`.
 - Introduced in: v3.3.0
 
 ### datacache_disk_size
