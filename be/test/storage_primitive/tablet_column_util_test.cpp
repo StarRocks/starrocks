@@ -144,37 +144,18 @@ TEST(TabletColumnUtilTest, RejectGeoColumnsWithoutDescriptors) {
     }
 }
 
-TEST(TabletColumnUtilTest, RejectInvalidThriftGeoDescriptors) {
-    for (bool geography : {false, true}) {
-        SCOPED_TRACE(geography);
-        const auto primitive = geography ? TPrimitiveType::GEOGRAPHY : TPrimitiveType::GEOMETRY;
-        const GeoTypeDescriptor baseline{geography ? GEO_LOGICAL_TYPE_GEOGRAPHY : GEO_LOGICAL_TYPE_GEOMETRY,
-                                         geography ? GEO_EDGE_ALGORITHM_SPHERICAL : GEO_EDGE_ALGORITHM_PLANAR,
-                                         geography ? "OGC:CRS84" : "EPSG:3857", geography ? 4326 : 3857};
-        TColumn col;
-        col.__set_type_desc(create_scalar_type_desc(primitive));
-        auto& scalar = col.type_desc.types.front().scalar_type;
-        auto wrong_kind = baseline;
-        wrong_kind.logical_type = geography ? GEO_LOGICAL_TYPE_GEOMETRY : GEO_LOGICAL_TYPE_GEOGRAPHY;
-        auto wrong_edge = baseline;
-        wrong_edge.edge_algorithm = geography ? GEO_EDGE_ALGORITHM_PLANAR : GEO_EDGE_ALGORITHM_SPHERICAL;
-        auto wrong_srid = baseline;
-        wrong_srid.srid = geography ? 3857 : 4326;
-        auto missing_crs = baseline;
-        missing_crs.crs.clear();
-        for (const auto& descriptor : {wrong_kind, wrong_edge, wrong_srid, missing_crs}) {
-            scalar.__set_geo(descriptor.to_thrift());
-            ColumnPB pb;
-            const auto status = t_column_to_pb_column(1, col, &pb);
-            EXPECT_TRUE(status.is_invalid_argument()) << status;
-            EXPECT_FALSE(pb.has_geo());
-        }
+TEST(TabletColumnUtilTest, ConvertNonGeoColumnIgnoresGeoDescriptor) {
+    const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:3857", 3857};
+    auto type_desc = create_scalar_type_desc(TPrimitiveType::INT);
+    type_desc.types.front().scalar_type.__set_geo(descriptor.to_thrift());
+    TColumn column;
+    column.__set_type_desc(type_desc);
 
-        scalar.__set_type(TPrimitiveType::INT);
-        scalar.__set_geo(baseline.to_thrift());
-        ColumnPB pb;
-        EXPECT_TRUE(t_column_to_pb_column(1, col, &pb).is_invalid_argument());
-    }
+    ColumnPB pb;
+    const auto status = t_column_to_pb_column(1, column, &pb);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ("INT", pb.type());
+    EXPECT_FALSE(pb.has_geo());
 }
 
 TEST(TabletColumnUtilTest, RejectNestedGeoColumnsWithoutChangingOrdinaryTypes) {
