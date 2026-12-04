@@ -2967,9 +2967,28 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
      * @return : rebuild status, ok if success other error status.
      */
     @Override
-    public Status doAfterRestore(MvRestoreContext mvRestoreContext) throws DdlException {
-        super.doAfterRestore(mvRestoreContext);
+    public Status doAfterRestore(MvRestoreContext mvRestoreContext, Set<MvId> rebuiltMvs) throws DdlException {
+        // The rebuild rewrites the base table infos and version map in place, so it must run once per restore.
+        // Record the mv only when the rebuild does not throw, so a failed rebuild is retried (and the restore job
+        // sets the mv inactive) when the job walks the mv itself.
+        MvId mvId = new MvId(dbId, id);
+        if (rebuiltMvs.contains(mvId)) {
+            return Status.OK;
+        }
+        Status status = rebuildAfterRestore(mvRestoreContext, rebuiltMvs);
+        rebuiltMvs.add(mvId);
+        return status;
+    }
 
+    private Status rebuildAfterRestore(MvRestoreContext mvRestoreContext, Set<MvId> rebuiltMvs) throws DdlException {
+        // Rebuild this mv before the mvs built on it: activating an mv reloads it, which sets it inactive again
+        // when its base mv is still inactive.
+        Status status = rebuildSelfAfterRestore(mvRestoreContext);
+        super.doAfterRestore(mvRestoreContext, rebuiltMvs);
+        return status;
+    }
+
+    private Status rebuildSelfAfterRestore(MvRestoreContext mvRestoreContext) throws DdlException {
         if (baseTableInfos == null) {
             setInactiveAndReason(MaterializedViewExceptions.inactiveReasonForBaseInfoMissed());
             return new Status(Status.ErrCode.NOT_FOUND,

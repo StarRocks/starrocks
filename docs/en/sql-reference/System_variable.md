@@ -1464,6 +1464,13 @@ The StarRocks version. Cannot be changed.
 * **Default**: true
 * **Introduced in**: v3.3
 
+### enable_union_child_subfield_pushdown
+
+* **Description**: Allows the optimizer to visit UNION branches and push down their own JSON or complex-type subfield expressions even when no subfield expression needs to be pushed down from above the UNION. This can expose scan access paths for expressions inside a branch, such as a JSON extraction above a JOIN. Requires the applicable subfield-pruning optimizations to be enabled. Setting this variable to `false` restores the previous behavior for this branch traversal only; it does not disable existing pushdown of subfield expressions from above a UNION or optimization of queries without a UNION. Check `ColumnAccessPath` or `ExtendedColumnAccessPath` in `EXPLAIN VERBOSE` to inspect the selected paths.
+* **Default**: `true`
+* **Data type**: Boolean
+* **Scope**: Session
+
 ### enable_partition_hash_join
 
 * **Description**: Whether to enable adaptive Partition Hash Join.

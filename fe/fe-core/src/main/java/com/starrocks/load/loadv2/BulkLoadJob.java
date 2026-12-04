@@ -272,6 +272,7 @@ public abstract class BulkLoadJob extends LoadJob {
     @Override
     public void onTaskFailed(long taskId, FailMsg failMsg, TaskAttachment attachment) {
         List<TabletFailInfo> lastFailInfos = null;
+        long attemptTxnId;
         writeLock();
         try {
             // check if job has been completed
@@ -283,8 +284,21 @@ public abstract class BulkLoadJob extends LoadJob {
                 return;
             }
 
+            // A task of an attempt that a retry has replaced says nothing about the current attempt. Aborting
+            // the current transaction for it would waste a retry, and cancel the job once retries run out.
+            if (!isTaskOfCurrentAttempt(taskId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", taskId)
+                        .add("txn_id", transactionId)
+                        .add("error_msg", "ignore the failure of a task of a previous attempt: " + failMsg.getMsg())
+                        .build());
+                return;
+            }
+
             updateTabletFailInfos(attachment);
             lastFailInfos = Lists.newArrayList(failInfos);
+            // The abort below runs after the lock is released; abort the transaction of this task's attempt.
+            attemptTxnId = transactionId;
 
             boolean needRetry = isRetryable(failMsg);
             if (!needRetry) {
@@ -301,14 +315,15 @@ public abstract class BulkLoadJob extends LoadJob {
         try {
             LOG.debug("Loading task with retryable failure try to abort transaction, " +
                             "job_id: {}, task_id: {}, txn_id: {}, task fail message: {}",
-                    id, taskId, transactionId, failMsg.getMsg());
+                    id, taskId, attemptTxnId, failMsg.getMsg());
             GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTransaction(
-                    dbId, transactionId, failMsg.getMsg(), lastFailInfos);
+                    dbId, attemptTxnId, failMsg.getMsg(), lastFailInfos);
         } catch (StarRocksException e) {
             LOG.warn("Loading task failed to abort transaction, job_id: {}, task_id: {}, txn_id: {}, " +
-                    "task fail message: {}, abort exception:", id, taskId, transactionId, failMsg.getMsg(), e);
+                    "task fail message: {}, abort exception:", id, taskId, attemptTxnId, failMsg.getMsg(), e);
         }
     }
+
 
     /**
      * If the db or table could not be found, the Broker load job will be cancelled.

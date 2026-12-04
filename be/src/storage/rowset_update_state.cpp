@@ -786,15 +786,16 @@ Status RowsetUpdateState::apply(Tablet* tablet, const TabletSchemaCSPtr& tablet_
     if (txn_meta.has_auto_increment_partial_update_column_id() &&
         !_auto_increment_partial_update_states[segment_id].skip_rewrite) {
         RETURN_IF_ERROR(SegmentRewriter::rewrite_auto_increment(
-                src_path, dest_path, _tablet_schema, _auto_increment_partial_update_states[segment_id], read_column_ids,
+                src_path, dest_path, _tablet_schema, tablet->flat_json_config(),
+                _auto_increment_partial_update_states[segment_id], read_column_ids,
                 _partial_update_states.size() != 0 ? &_partial_update_states[segment_id].write_columns : nullptr));
     } else if (_partial_update_states.size() != 0) {
         FooterPointerPB partial_rowset_footer = txn_meta.partial_rowset_footers(segment_id);
         FileInfo src{.path = src_path};
         FileInfo dest{.path = dest_path};
-        RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update(src, &dest, _tablet_schema, read_column_ids,
-                                                                _partial_update_states[segment_id].write_columns,
-                                                                segment_id, partial_rowset_footer));
+        RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update(
+                src, &dest, _tablet_schema, tablet->flat_json_config(), read_column_ids,
+                _partial_update_states[segment_id].write_columns, segment_id, partial_rowset_footer));
     }
     int64_t t_rewrite_end = MonotonicMillis();
 
