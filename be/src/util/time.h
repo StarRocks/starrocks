@@ -60,6 +60,17 @@ inline int64_t MonotonicNanos() {
     return ts.tv_sec * NANOS_PER_SEC + ts.tv_nsec;
 }
 
+/// Returns the CPU time consumed by the calling thread, in nanoseconds. Unlike MonotonicNanos(), which is wall-clock
+/// time and keeps running while the thread is descheduled (preempted, waiting on a lock or on IO), this only advances
+/// while the thread is actually running. Use it to compare the CPU cost of short pieces of work done on the same
+/// thread, where a scheduling stall would otherwise be charged to whichever piece happened to be running. The values
+/// are only meaningful as differences taken on the same thread.
+inline int64_t ThreadCpuNanos() {
+    timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return ts.tv_sec * NANOS_PER_SEC + ts.tv_nsec;
+}
+
 inline int64_t GetMonoTimeMicros() {
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
