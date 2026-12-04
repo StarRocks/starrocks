@@ -172,6 +172,40 @@ public class ReduceCastRule extends TopDownScalarOperatorRewriteRule {
         return childCompatibleType != InvalidType.INVALID && parentCompatibleType != InvalidType.INVALID;
     }
 
+<<<<<<< HEAD
+=======
+    // float -> integral truncates; integral -> float and double -> float round.
+    // e.g. cast(cast(100 / 3 as bigint) as varchar) must stay '33', not '33.333333333333336'
+    // x -> boolean maps every non-zero value to 1.
+    // e.g. cast(cast(2 as boolean) as int) must stay 1, not 2
+    private static boolean isValueChangingCast(Type from, Type to) {
+        if (to.isBoolean()) {
+            return !from.isBoolean();
+        }
+        if (from.isFloatingPointType()) {
+            return !to.isFloatingPointType() || mantissaBits(from) > mantissaBits(to);
+        }
+        if (to.isFloatingPointType()) {
+            return exactValueBits(from) > mantissaBits(to);
+        }
+        return false;
+    }
+
+    private static int mantissaBits(Type type) {
+        return type.isFloat() ? FLOAT_MANTISSA_BITS : DOUBLE_MANTISSA_BITS;
+    }
+
+    // value bits from the stored width, minus the sign bit: BIGINT is 8 bytes, so 63
+    private static int exactValueBits(Type type) {
+        int slotSize = type.getPrimitiveType().getSlotSize();
+        if (slotSize <= 0) {
+            // no width to compare, assume lossy
+            return Integer.MAX_VALUE;
+        }
+        return (slotSize << 3) - 1;
+    }
+
+>>>>>>> 7b6c886 ([BugFix] Do not reduce a cast to BOOLEAN out of a cast chain (#85732))
     private ScalarOperator inheritVarcharLengthAfterReduceCast(CastOperator operator) {
         ScalarOperator child = operator.getChild(0);
         if (!shouldInheritVarcharLength(operator.getType(), child.getType())) {
