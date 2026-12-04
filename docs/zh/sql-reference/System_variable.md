@@ -192,6 +192,7 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **数据类型**：long
 * **取值范围**：[0, 9223372036854775807]
 * **作用域**：Session、Global
+* **引入版本**：v4.2.0
 
 支持通过 `SET`、`SET GLOBAL` 或语句级 `SET_VAR` Hint 设置，无需重启。策略说明和示例参见 [减少 AI 输入行数](sql-functions/ai-functions/ai_functions.mdx#reducing-ai-input-rows)。
 
@@ -271,6 +272,7 @@ ALTER USER 'jack' SET PROPERTIES ('session.query_timeout' = '600');
 * **默认值**: `1000.0`
 * **数据类型**: Double
 * **有效值**: `[1.0, 1000000.0]` 范围内的有限数值。超出此范围的值、非数值、`NaN` 和无穷大均会被拒绝。
+* **引入版本**：v4.2.0
 
 支持通过 `SET`、`SET GLOBAL` 或语句级 `SET_VAR` Hint 设置。例如：
 
@@ -287,6 +289,7 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **单位**：字节
 * **类型**：long
 * **合法取值**：[0, 9223372036854775807]
+* **引入版本**：v4.2.0
 
 ### catalog（3.2.4 及以后）
 
@@ -371,6 +374,7 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **范围**: Session
 * **默认值**: `true`
 * **数据类型**: boolean
+* **引入版本**：v4.2.0
 
 ### cbo_use_correlated_predicate_estimate
 
@@ -511,7 +515,7 @@ FROM test;
 * **默认值**: `NONE`
 * **类型**: String
 * **取值范围**: `NONE`, `INVOKER`
-* **引入版本**: v4.1.1
+* **引入版本**: v4.2.0
 
 ### disable_colocate_join
 
@@ -649,7 +653,7 @@ FROM test;
 
 * 描述：是否限制 Exchange Sink 在 Shuffle 时用于缓存待发送数据的内存。Exchange Sink 会为每个目标 Pipeline Driver 保留一个未填满的 Chunk，通常在 Chunk 填满后才发送；当该变量为 `true` 且一个 Driver 的这些 Chunk 占用的内存超过 BE 配置项 `exchange_sink_buffer_flush_threshold_bytes` 时，会立即发送。设置为 `false` 可在当前会话中恢复之前的行为。
 * 默认值：true
-* 引入版本：-
+* 引入版本：v4.2.0
 
 ### enable_force_rule_based_mv_rewrite
 
@@ -702,7 +706,7 @@ FROM test;
 
 * 描述：是否允许 Runtime Filter 跳过 Iceberg 表的 Equality Delete 文件。仅当表从未变更过分区规格（Partition Spec），且每个分区字段都是查询所读取的 INT、DATE 或 STRING 列的 identity 转换时生效。此时，Join 在这些列上生成的 Runtime Filter 会跳过被其过滤掉的分区的 Equality Delete 文件。设置为 `false` 时会应用所有 Equality Delete 文件，例如查询报错且错误信息中提到该变量时。
 * 默认值：true
-* 引入版本：v26.2
+* 引入版本：v4.1.8
 
 ### enable_iceberg_function_predicate_pruning
 
@@ -1083,7 +1087,7 @@ FROM test;
 
 * 描述: Scan 是否自动启用 TopN Runtime Filter（RF）背压。当一个 TopN/流式构建的 RF（来自 `ORDER BY ... LIMIT` 查询，或聚合 in-filter）作用于某个 Scan 时,背压会在该 RF 真正到达之前,将 Scan 的预读 IO 任务数钳制到较小的值,避免大量并发读取超出(非并发感知的)行预算、在 RF 生效前就淹没下游聚合。该机制对 shared-nothing（OLAP）和 shared-data（湖仓/connector）Scan 均生效。设为 `false` 时,Scan 仅在 FE 的 `topn_filter_back_pressure_mode` 开启时才启用背压。
 * 默认值: true
-* 引入版本: v4.1
+* 引入版本: v4.2.0
 
 以下变量用于调节背压行为,仅在 `enable_topn_filter_back_pressure` 为 `true` 时生效:
 
@@ -1122,6 +1126,7 @@ FROM test;
 * **默认值**：`false`
 * **数据类型**：Boolean
 * **作用域**：Session
+* **引入版本**：v4.2.0
 
 ### enable_view_based_mv_rewrite
 
