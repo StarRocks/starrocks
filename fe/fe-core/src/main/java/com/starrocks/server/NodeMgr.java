@@ -998,6 +998,9 @@ public class NodeMgr {
     }
 
     protected boolean checkFeExistByIpOrFqdn(String ipOrFqdn) throws UnknownHostException {
+        if (getFeWithHost(ipOrFqdn) != null) {
+            return true;
+        }
         Pair<String, String> targetIpAndFqdn = NetUtils.getIpAndFqdnByHost(ipOrFqdn);
 
         for (Frontend fe : frontends.values()) {
@@ -1027,6 +1030,13 @@ public class NodeMgr {
     }
 
     public Frontend getFeByHost(String ipOrFqdn) {
+        // The FE added with exactly this host is the one meant. Comparing IPs first could return another FE whose
+        // resolved IP is out of date and now belongs to this one, and ALTER SYSTEM MODIFY FRONTEND HOST would then
+        // change that other FE.
+        Frontend exactMatch = getFeWithHost(ipOrFqdn);
+        if (exactMatch != null) {
+            return exactMatch;
+        }
         // This host could be Ip, or fqdn
         Pair<String, String> targetPair;
         try {
@@ -1049,6 +1059,15 @@ public class NodeMgr {
             }
             // target, cur has same fqdn and both of them are not equal ""
             if (targetPair.second.equals(curPair.second) && !curPair.second.equals("")) {
+                return fe;
+            }
+        }
+        return null;
+    }
+
+    private Frontend getFeWithHost(String host) {
+        for (Frontend fe : frontends.values()) {
+            if (fe.getHost().equals(host)) {
                 return fe;
             }
         }

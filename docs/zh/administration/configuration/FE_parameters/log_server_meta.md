@@ -731,7 +731,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 秒
 - 是否可变: No
-- 描述: 成功 DNS 查找的 DNS 缓存 TTL（存活时间，Time-To-Live），单位为秒。这设置了 Java 安全属性 `networkaddress.cache.ttl`，它控制 JVM 缓存成功 DNS 查找的时间。将此项设置为 `-1` 以允许系统始终缓存信息，或设置为 `0` 以禁用缓存。这在 IP 地址经常变化的环境中特别有用，例如 Kubernetes 部署或使用动态 DNS 时。
+- 描述: 成功 DNS 查找的 DNS 缓存 TTL（存活时间，Time-To-Live），单位为秒。这设置了 Java 安全属性 `networkaddress.cache.ttl`，它控制 JVM 缓存成功 DNS 查找的时间。将此项设置为 `-1` 以允许系统始终缓存信息，或设置为 `0` 以禁用缓存。这在 IP 地址经常变化的环境中特别有用，例如 Kubernetes 部署或使用动态 DNS 时。此外，FE 会为每个 BE 和 CN 节点的主机名保存最近一次解析得到的 IP 地址，请求直接使用该地址，无需等待 DNS 解析。地址保存时间超过该 TTL 后，FE 会在后台重新解析主机名；解析失败时，继续使用上一次解析成功的地址。设置为 `-1` 时，每个主机名只解析一次，节点 IP 地址变化后，FE 仍会使用旧地址，直到 FE 重启。设置为 `0` 时，每次使用主机名都要等待 DNS 解析完成：DNS 服务器响应慢或不可达时，导入和查询会随之变慢；导入若在持有表锁期间等待 DNS，还会阻塞该表上的其他操作，例如 DDL 和 Compaction。单次 DNS 查询最长等待多久，由操作系统的 DNS 解析器决定，与本参数无关。在 Linux 上，最长等待时间为解析器选项 `timeout`（默认 5 秒）乘以 `attempts`（默认 2 次）；如果 `/etc/resolv.conf` 中配置了多个域名服务器，或者主机名需要依次拼接多个 `search` 域名进行查询，等待时间还会更长。如需缩短，可以在 FE 所在主机的 `/etc/resolv.conf` 中调小这两个选项；如果只想对 FE 进程生效，可以在 **fe.conf** 中添加一行 `RES_OPTIONS="timeout:1 attempts:2"`，FE 启动脚本会将其作为环境变量传给 FE 进程。注意，超时时间缩短后，如果 DNS 服务器响应较慢，原本能够成功的查询也会失败。
 - 引入版本: v3.5.11, v4.0.4
 
 ### `enable_http_async_handler`

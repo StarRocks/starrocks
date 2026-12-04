@@ -949,8 +949,13 @@ StatusOr<ColumnPtr> JsonFunctions::_flat_json_length(FunctionContext* context, c
 
         JsonPath stored_path;
         for (size_t row = 0; row < rows; row++) {
-            if (json_viewer.is_null(row)) {
+            if (columns[0]->is_null(row)) {
                 result.append_null();
+                continue;
+            }
+            if (json_viewer.is_null(row)) {
+                // A missing prefix is an absent path, not a SQL NULL input document.
+                result.append(0);
                 continue;
             }
 
@@ -1645,6 +1650,14 @@ static bool _json_set_recursive(arangodb::velocypack::Builder& builder, arangodb
         return true;
 
     } else if (slice.isArray()) {
+        // A field selector cannot be applied to an array. In particular, do not
+        // treat $.arr[0] as $[0] when the current value has no object field arr.
+        // The parser keeps "$" on the first root-array selector ($[0]); later
+        // selectors in a multidimensional array path have an empty key.
+        if (!piece.key.empty() && !(depth == 1 && piece.key == "$")) {
+            builder.add(slice);
+            return true;
+        }
         vpack::ArrayBuilder ab(&builder);
         int target_idx = -1;
 
