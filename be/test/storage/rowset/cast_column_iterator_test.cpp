@@ -16,38 +16,29 @@
 
 #include <gtest/gtest.h>
 
-<<<<<<< HEAD
-=======
 #include <limits>
 
-#include "base/testutil/assert.h"
-#include "base/uid_util.h"
-#include "base/utility/defer_op.h"
 #include "column/binary_column.h"
-#include "column/chunk_factory.h"
 #include "column/column_helper.h"
->>>>>>> 52df903 ([BugFix] Stop integer zone maps from hiding cast-generated NULLs (#85370))
 #include "column/fixed_length_column.h"
 #include "column/nullable_column.h"
 #include "fs/fs_memory.h"
 #include "gen_cpp/segment.pb.h"
+#include "storage/chunk_helper.h"
+#include "storage/column_predicate.h"
 #include "storage/rowset/column_reader.h"
 #include "storage/rowset/column_writer.h"
 #include "storage/rowset/default_value_column_iterator.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/series_column_iterator.h"
-<<<<<<< HEAD
-#include "testutil/assert.h"
-#include "util/defer_op.h"
-=======
 #include "storage/tablet_schema_helper.h"
 #include "storage/types.h"
-#include "storage_primitive/column_predicate_factory.h"
+#include "testutil/assert.h"
 #include "testutil/schema_test_helper.h"
 #include "types/date_value.h"
-#include "types/json_value.h"
 #include "types/timestamp_value.h"
->>>>>>> 52df903 ([BugFix] Stop integer zone maps from hiding cast-generated NULLs (#85370))
+#include "util/defer_op.h"
+#include "util/uid_util.h"
 
 namespace starrocks {
 
@@ -269,7 +260,7 @@ protected:
 
     // Ascending integers, so row i holds the value i + 1.
     static MutableColumnPtr ascending_ints() {
-        auto column = ChunkFactory::column_from_field_type(TYPE_INT, false);
+        auto column = ChunkHelper::column_from_field_type(TYPE_INT, false);
         column->reserve(kNumRows);
         for (int32_t i = 1; i <= kNumRows; i++) {
             (void)column->append_numbers(&i, sizeof(i));
@@ -280,7 +271,7 @@ protected:
     // The same numbers spelled out. Unpadded, their lexicographic order is not their numeric one;
     // zero-padded to a fixed width, the two orders agree again.
     static MutableColumnPtr ascending_int_strings(bool zero_padded) {
-        auto column = ChunkFactory::column_from_field_type(TYPE_VARCHAR, false);
+        auto column = ChunkHelper::column_from_field_type(TYPE_VARCHAR, false);
         column->reserve(kNumRows);
         for (int i = 1; i <= kNumRows; i++) {
             std::string s = std::to_string(i);
@@ -294,7 +285,7 @@ protected:
 
     // Consecutive days from 2000-01-02, so a page again holds one ascending run.
     static MutableColumnPtr ascending_dates() {
-        auto column = ChunkFactory::column_from_field_type(TYPE_DATE, false);
+        auto column = ChunkHelper::column_from_field_type(TYPE_DATE, false);
         column->reserve(kNumRows);
         for (int i = 1; i <= kNumRows; i++) {
             column->append_datum(Datum(DateValue::create(2000, 1, 1).add<TimeUnit::DAY>(i)));
@@ -304,7 +295,7 @@ protected:
 
     // The same days at 13:45:00, so the zone map text carries a time of day.
     static MutableColumnPtr ascending_datetimes() {
-        auto column = ChunkFactory::column_from_field_type(TYPE_DATETIME, false);
+        auto column = ChunkHelper::column_from_field_type(TYPE_DATETIME, false);
         column->reserve(kNumRows);
         for (int i = 1; i <= kNumRows; i++) {
             auto ts = TimestampValue::create(2000, 1, 1, 13, 45, 0, 0);
