@@ -105,8 +105,6 @@ public:
     bool need_report_exec_state();
     void report_exec_state_if_necessary();
 
-    void set_final_status(const Status& status);
-
     Status final_status() const { return _fragment_runtime_state.final_status(); }
 
     void cancel(const Status& status);
@@ -197,6 +195,7 @@ public:
     void init_event_scheduler();
 
 private:
+    void set_final_status(const Status& status);
     void _close_fragment_attachments();
 
     bool _enable_group_execution = false;
