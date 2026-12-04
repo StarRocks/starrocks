@@ -3663,7 +3663,9 @@ public class Config extends ConfigBase {
     public static int hive_partition_stats_rpc_batch_size = 100;
 
     @ConfField(mutable = true, comment = "How many times a partition column statistics batch that fails with a " +
-            "transport error (e.g. a read timeout) is split in half and retried. 0 disables the retry.")
+            "transport error (e.g. a read timeout) is split in half and retried. Also applies to fetching " +
+            "partitions by names, which is split at least down to single partitions because it must return all of " +
+            "them. 0 disables the retry for both.")
     public static int hive_partition_stats_rpc_max_split_depth = 3;
 
     /**
