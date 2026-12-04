@@ -335,6 +335,14 @@ void instantiate_test_drivers(FragmentContext* fragment_ctx, QueryRuntimeState* 
     }
 }
 
+Status prepare_test_active_drivers(FragmentContext* fragment_ctx) {
+    // Set up the parent timers that FragmentExecutor::execute() creates before driver preparation.
+    auto* profile = fragment_ctx->runtime_state()->runtime_profile();
+    ADD_TIMER(profile, "FragmentInstancePrepareTime");
+    ADD_CHILD_TIMER_THESHOLD(profile, "prepare-pipeline-driver", "FragmentInstancePrepareTime", 10_ms);
+    return fragment_ctx->prepare_active_drivers();
+}
+
 TEST(FragmentContextExecRuntimeTest, ReportExecStateSkipsUnpublishedAdaptivePipeline) {
     CpuInfo::init();
 
@@ -395,8 +403,12 @@ TEST(FragmentContextExecRuntimeTest, ReportExecStateSkipsUnpublishedAdaptivePipe
     ASSERT_OK(fragment_ctx.prepare_all_pipelines());
     p0->setup_pipeline_profile(state);
     instantiate_test_drivers(&fragment_ctx, &query_runtime_state, p0.get());
+<<<<<<< HEAD
     ADD_TIMER(state->runtime_profile(), "prepare-pipeline-driver");
     ASSERT_OK(fragment_ctx.prepare_active_drivers());
+=======
+    ASSERT_OK(prepare_test_active_drivers(&fragment_ctx));
+>>>>>>> c2ba69b ([UT] Initialize adaptive pipeline test profile timers (#85657))
 
     EXPECT_TRUE(p0->is_drivers_prepared());
     EXPECT_FALSE(p1->is_drivers_prepared());
@@ -508,8 +520,12 @@ TEST(FragmentContextExecRuntimeTest, ConcurrentAdaptivePublishAndProfileReport) 
         ASSERT_OK(fragment_ctx.prepare_all_pipelines());
         p0->setup_pipeline_profile(state);
         instantiate_test_drivers(&fragment_ctx, &query_runtime_state, p0.get());
+<<<<<<< HEAD
         ADD_TIMER(state->runtime_profile(), "prepare-pipeline-driver");
         ASSERT_OK(fragment_ctx.prepare_active_drivers());
+=======
+        ASSERT_OK(prepare_test_active_drivers(&fragment_ctx));
+>>>>>>> c2ba69b ([UT] Initialize adaptive pipeline test profile timers (#85657))
 
         ASSERT_NE(nullptr, recording_executor);
         const int base_merges = recording_executor->merged_profile_count.load(std::memory_order_acquire);
@@ -640,8 +656,12 @@ TEST(FragmentContextExecRuntimeTest, CancelDuringAdaptivePrepareWakesDriverOnBlo
     instantiate_test_drivers(&fragment_ctx, &query_runtime_state, p0.get());
     p0->drivers()[0]->set_observer(fragment_ctx.event_scheduler()->create_driver_observer(p0->drivers()[0].get()));
     p0->drivers()[0]->assign_observer();
+<<<<<<< HEAD
     ADD_TIMER(state->runtime_profile(), "prepare-pipeline-driver");
     ASSERT_OK(fragment_ctx.prepare_active_drivers());
+=======
+    ASSERT_OK(prepare_test_active_drivers(&fragment_ctx));
+>>>>>>> c2ba69b ([UT] Initialize adaptive pipeline test profile timers (#85657))
 
     // Instantiate adaptive pipeline p1 with an observer, then cancel before p1 finishes prepare.
     instantiate_test_drivers(&fragment_ctx, &query_runtime_state, p1.get());
