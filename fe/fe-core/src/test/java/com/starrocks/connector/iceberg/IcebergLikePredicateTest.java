@@ -17,12 +17,15 @@ package com.starrocks.connector.iceberg;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.LikePredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rewrite.BaseScalarOperatorShuttle;
+import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
 import com.starrocks.type.CharType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
@@ -33,9 +36,12 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.Metrics;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.InclusiveMetricsEvaluator;
+import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.AfterEach;
@@ -94,7 +100,7 @@ public class IcebergLikePredicateTest {
                     convert(like(S, pattern)).toString());
             Assertions.assertNotNull(converter.convertStrict(List.of(like(S, pattern)), context));
         }
-        for (String pattern : List.of("", "plain", "%tail", "%%", "a_c%", "a_c%tail", "a\\%b%", "a\\_%")) {
+        for (String pattern : List.of("", "plain", "%tail", "%%", "_abc%", "_%tail", "a\\%b%", "a\\_%")) {
             Assertions.assertEquals(Expressions.alwaysTrue(), convert(like(S, pattern)), pattern);
         }
         Assertions.assertEquals(Expressions.alwaysTrue(), convert(new LikePredicateOperator(
@@ -103,12 +109,17 @@ public class IcebergLikePredicateTest {
 
     @Test
     public void testComplexPrefixRequiresRealVarcharStringColumn() {
-        List<ScalarOperator> columns = List.of(new ColumnRefOperator(3, CharType.CHAR, "s", true, false),
+        ColumnRefOperator derived = new ColumnRefOperator(6, VarcharType.VARCHAR, "s", true, false);
+        derived.setHints(List.of(VariantPathRewriteRule.COLUMN_REF_HINT));
+        List<ScalarOperator> columns = List.of(derived, new CallOperator("lower", VarcharType.VARCHAR, List.of(S)),
+                new ColumnRefOperator(3, CharType.CHAR, "s", true, false),
                 new ColumnRefOperator(4, FloatType.DOUBLE, "s", true, false), N,
                 new CastOperator(VarcharType.VARCHAR, S),
                 new ColumnRefOperator(5, VarcharType.VARCHAR, "missing", true, false));
         for (ScalarOperator column : columns) {
-            Assertions.assertEquals(Expressions.alwaysTrue(), convert(like(column, "abc%tail%")), column.toString());
+            for (String pattern : List.of("abc%tail%", "abc_tail%", "abc_")) {
+                Assertions.assertEquals(Expressions.alwaysTrue(), convert(like(column, pattern)), column.toString());
+            }
         }
     }
 
@@ -171,6 +182,145 @@ public class IcebergLikePredicateTest {
         }
     }
 
+    @Test
+    public void testUnderscorePatternsUsePrefixBeforeEitherWildcard() {
+        String[][] cases = { {"MISCELLANEOUS_%", "MISCELLANEOUS"}, {"NEWLY_%", "NEWLY"},
+                {"a_c%", "a"}, {"abc_", "abc"}, {"abc__tail%", "abc"}, {"abc%_tail", "abc"},
+                {"中文😀_后缀%", "中文😀"}, {"abc_%_tail", "abc"}};
+        for (String[] entry : cases) {
+            ScalarOperator predicate = like(S, entry[0]);
+            String before = predicate.toString();
+            Assertions.assertEquals(Expressions.startsWith("s", entry[1]).toString(), convert(predicate).toString());
+            Assertions.assertEquals(before, predicate.toString(), "Keep the complete row residual");
+            Assertions.assertNull(converter.convertStrict(List.of(predicate), context));
+            Assertions.assertEquals(Expressions.alwaysTrue(), converter.convert(List.of(predicate),
+                    new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct(), true, false)));
+            Assertions.assertEquals(Expressions.alwaysTrue(), convert(new CompoundPredicateOperator(
+                    CompoundPredicateOperator.CompoundType.NOT, predicate)));
+        }
+        ConnectContext.get().getSessionVariable().setEnableIcebergFunctionPredicatePruning(false);
+        Assertions.assertEquals(Expressions.alwaysTrue(), convert(like(S, "abc_%")));
+        Assertions.assertEquals(Expressions.startsWith("s", "abc").toString(), convert(like(S, "abc%")).toString());
+    }
+
+    @Test
+    public void testExplicitEscapeIsNotInterpretedAsDefaultLike() {
+        LikePredicateOperator escaped = new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE, true,
+                S, ConstantOperator.createVarchar("abc#_%"));
+        Assertions.assertEquals(Expressions.alwaysTrue(), convert(escaped));
+        Assertions.assertNull(converter.convertStrict(List.of(escaped), context));
+        Assertions.assertTrue(((LikePredicateOperator) escaped.clone()).hasExplicitEscape());
+        Assertions.assertNotEquals(escaped, like(S, "abc#_%"));
+    }
+
+    @Test
+    public void testConsolidatedLikeProofIsBoundedAndPreserved() {
+        LikePredicateOperator first = (LikePredicateOperator) like(S, "MISCELLANEOUS_%");
+        LikePredicateOperator second = (LikePredicateOperator) like(S, "NEWLY_%");
+        ConstantOperator regex = ConstantOperator.createVarchar("^((MISCELLANEOUS..*)|(NEWLY..*))$");
+        LikePredicateOperator combined = LikePredicateOperator.consolidatedLikes(S, regex, List.of(first, second));
+        Expression expected = Expressions.or(Expressions.startsWith("s", "MISCELLANEOUS"),
+                Expressions.startsWith("s", "NEWLY"));
+        Assertions.assertEquals(expected.toString(), convert(combined).toString());
+        Assertions.assertEquals(expected.toString(), convert(combined.clone()).toString());
+        LikePredicateOperator copy = combined.withChildren(List.of(S.clone(), regex.clone()));
+        Assertions.assertEquals(combined, copy);
+        Assertions.assertEquals(combined.hashCode(), copy.hashCode());
+        copy.setChild(0, S.clone());
+        copy.setChild(1, regex.clone());
+        Assertions.assertEquals(expected.toString(), convert(copy).toString());
+        LikePredicateOperator arbitrary = new LikePredicateOperator(LikePredicateOperator.LikeType.REGEXP, S, regex);
+        Assertions.assertNotEquals(combined, arbitrary);
+        Assertions.assertEquals(Expressions.alwaysTrue(), convert(arbitrary));
+        Assertions.assertEquals(Expressions.alwaysTrue(), convert(combined.withChildren(List.of(S,
+                ConstantOperator.createVarchar(".*")))));
+        Assertions.assertNull(converter.convertStrict(List.of(combined), context));
+        Assertions.assertEquals(Expressions.alwaysTrue(), convert(new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.NOT, combined)));
+        Assertions.assertTrue(LikePredicateOperator.consolidatedLikes(S, regex,
+                java.util.Collections.nCopies(2, first)).getSourceLikePatterns().size() == 2);
+        Assertions.assertTrue(LikePredicateOperator.consolidatedLikes(S, regex,
+                java.util.Collections.nCopies(3, first)).getSourceLikePatterns().isEmpty());
+        Assertions.assertEquals(Expressions.alwaysTrue(), convert(LikePredicateOperator.consolidatedLikes(S, regex,
+                List.of(first, (LikePredicateOperator) like(S, "_%unsafe")))));
+        Assertions.assertTrue(LikePredicateOperator.consolidatedLikes(S, regex,
+                List.of((LikePredicateOperator) like(S, "abc%"), (LikePredicateOperator) like(S, "def%tail%")))
+                .getSourceLikePatterns().isEmpty(), "Keep the legacy percent-only consolidation path");
+        LikePredicateOperator escaped = new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE, true,
+                S, ConstantOperator.createVarchar("abc#_%"));
+        Assertions.assertTrue(LikePredicateOperator.consolidatedLikes(S, regex,
+                List.of(first, escaped)).getSourceLikePatterns().isEmpty());
+    }
+
+    @Test
+    public void testLikeProofAndEscapeSurviveColumnRewrite() {
+        LikePredicateOperator source = (LikePredicateOperator) like(S, "abc_%");
+        ConstantOperator regex = ConstantOperator.createVarchar("^((abc..*))$");
+        LikePredicateOperator combined = LikePredicateOperator.consolidatedLikes(S, regex, List.of(source));
+        BaseScalarOperatorShuttle rename = new BaseScalarOperatorShuttle() {
+            @Override
+            public ScalarOperator visitVariableReference(ColumnRefOperator column, Void ignored) {
+                return new ColumnRefOperator(99, VarcharType.VARCHAR, "s", true, false);
+            }
+        };
+        LikePredicateOperator rewritten = (LikePredicateOperator) combined.accept(rename, null);
+        Assertions.assertEquals(combined.getSourceLikePatterns(), rewritten.getSourceLikePatterns());
+        Assertions.assertEquals(Expressions.startsWith("s", "abc").toString(), convert(rewritten).toString());
+        LikePredicateOperator escaped = new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE, true,
+                S, ConstantOperator.createVarchar("abc#_%"));
+        Assertions.assertTrue(((LikePredicateOperator) escaped.accept(rename, null)).hasExplicitEscape());
+        Assertions.assertEquals(Expressions.alwaysTrue(), convert(escaped.accept(rename, null)));
+    }
+
+    @Test
+    public void testUnderscoreOrAndUnsupportedBranch() {
+        ScalarOperator first = like(S, "MISCELLANEOUS_%");
+        ScalarOperator second = like(S, "NEWLY_%");
+        ScalarOperator both = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.OR, first, second);
+        Assertions.assertEquals(Expressions.or(Expressions.startsWith("s", "MISCELLANEOUS"),
+                Expressions.startsWith("s", "NEWLY")).toString(), convert(both).toString());
+        Assertions.assertEquals(Expressions.alwaysTrue(), convert(new CompoundPredicateOperator(
+                CompoundPredicateOperator.CompoundType.OR, first, like(S, "_%tail"))));
+        Assertions.assertEquals(Expressions.startsWith("s", "MISCELLANEOUS").toString(),
+                convert(new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                        first, like(S, "_%tail"))).toString());
+    }
+
+    @Test
+    public void testUnderscoreNecessaryPrefixRetainsRowsFilesAndPartitions() {
+        String[][] cases = { {"MISCELLANEOUS_%", "MISCELLANEOUSX", "MISCELLANEOUS😀", "MISCELLANEOUS_X"},
+                {"NEWLY_%", "NEWLY_", "NEWLYé", "NEWLY😀tail"},
+                {"中文😀_后缀%", "中文😀中后缀", "中文😀😁后缀余"},
+                {"a__%_", "abcd", "a😀中é"}, {"abc%_tail", "abcXtail", "abc😀tail"}};
+        for (String[] entry : cases) {
+            Expression filter = convert(like(S, entry[0]));
+            InclusiveMetricsEvaluator files = new InclusiveMetricsEvaluator(SCHEMA, filter);
+            Evaluator rows = new Evaluator(SCHEMA.asStruct(), filter);
+            for (int i = 1; i < entry.length; i++) {
+                Assertions.assertTrue(matches(entry[i], entry[0]), entry[i]);
+                GenericRecord row = GenericRecord.create(SCHEMA);
+                row.setField("s", entry[i]);
+                Assertions.assertTrue(rows.eval(row));
+                Assertions.assertTrue(files.eval(file(entry[i])));
+                for (PartitionSpec spec : List.of(PartitionSpec.builderFor(SCHEMA).identity("s").build(),
+                        PartitionSpec.builderFor(SCHEMA).bucket("s", 8).build(),
+                        PartitionSpec.builderFor(SCHEMA).truncate("s", 1).build())) {
+                    org.apache.iceberg.PartitionKey key = new org.apache.iceberg.PartitionKey(spec, SCHEMA);
+                    key.partition(row);
+                    Assertions.assertTrue(new Evaluator(spec.partitionType(),
+                            Projections.inclusive(spec).project(filter)).eval(key), entry[0]);
+                }
+            }
+            Assertions.assertFalse(files.eval(file("zzz")));
+            Assertions.assertTrue(files.eval(DataFiles.builder(PartitionSpec.unpartitioned())
+                    .withPath("/missing.parquet").withFileSizeInBytes(64).withRecordCount(1).build()));
+        }
+        // This deliberate false positive must be removed by the unchanged full LIKE row residual.
+        Assertions.assertFalse(matches("MISCELLANEOUS", "MISCELLANEOUS_%"));
+        Assertions.assertTrue(new InclusiveMetricsEvaluator(SCHEMA, convert(like(S, "MISCELLANEOUS_%")))
+                .eval(file("MISCELLANEOUS")));
+    }
+
     private Expression convert(ScalarOperator predicate) {
         return converter.convert(List.of(predicate), context);
     }
@@ -186,9 +336,11 @@ public class IcebergLikePredicateTest {
                         Map.of(1, Conversions.toByteBuffer(Types.StringType.get(), value)))).build();
     }
 
-    // Independent percent-only SQL LIKE oracle; '?' and Unicode code points are literal characters.
+    // Independent SQL LIKE oracle for patterns without escapes; Java regex '.' consumes one Unicode code point.
     private static boolean matches(String value, String pattern) {
-        return value.matches("(?s)" + String.join(".*", java.util.Arrays.stream(pattern.split("%", -1))
-                .map(Pattern::quote).toList()));
+        StringBuilder regex = new StringBuilder("(?s)");
+        pattern.codePoints().forEach(cp -> regex.append(cp == '%' ? ".*" : cp == '_' ? "."
+                : Pattern.quote(new String(Character.toChars(cp)))));
+        return value.matches(regex.toString());
     }
 }
