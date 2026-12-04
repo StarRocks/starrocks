@@ -190,7 +190,7 @@ http://<fe_host>:<fe_http_port>/api/<database_name>/<table_name>/_stream_load
 
 - Merge Commit 仅支持将**同构** 加载请求合并到单个数据库和表中。「同构」表示 Stream Load 参数完全相同，包括：公共参数、JSON 格式参数、CSV 格式参数、`opt_properties` 以及 Merge Commit 参数。
 - 加载 CSV 格式数据时，必须确保每行以行分隔符结尾。不支持 `skip_header`。
-- 不支持 Arrow 格式。开启 Merge Commit 的 Arrow 格式请求会被拒绝。
+- 不支持 Arrow 格式。自 v4.2.1 起，开启 Merge Commit 的 Arrow 格式请求会被拒绝。
 - 服务器自动为事务生成标签。如果指定了标签，将被忽略。
 - Merge Commit 将多个加载请求合并为单个事务。如果某个请求包含数据质量问题，则事务中的所有请求都将失败。
 

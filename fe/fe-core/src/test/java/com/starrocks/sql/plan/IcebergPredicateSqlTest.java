@@ -20,15 +20,25 @@ import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.Metrics;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.expressions.InclusiveMetricsEvaluator;
+import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -112,6 +122,136 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
         }
     }
 
+    @Test
+    public void testTrinoDateOnlyUtcSqlBoundsPruneFiles() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        String previousZone = connectContext.getSessionVariable().getTimeZone();
+        starRocksAssert.withTable("CREATE TABLE date_only_utc_predicate (ts DATETIME) "
+                + "DUPLICATE KEY(ts) DISTRIBUTED BY HASH(ts) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            for (String sessionZone : List.of("UTC", "Asia/Kolkata", "+08:00", "America/Los_Angeles")) {
+                connectContext.getSessionVariable().setTimeZone(sessionZone);
+                for (String target : List.of("TIMESTAMP", "TIMESTAMP(6)")) {
+                    ScalarOperator predicate = scanPredicate(getExecPlan("EXPLAIN SELECT * FROM date_only_utc_predicate "
+                            + "WHERE ts >= CAST('2026-10-27 UTC' AS " + target + ") "
+                            + "AND ts < CAST('2026-11-03 UTC' AS " + target + ")").getPhysicalPlan());
+                    Assertions.assertNotNull(predicate);
+                    Assertions.assertFalse(predicate.toString().contains("cast"), predicate.toString());
+                    String residual = predicate.toString();
+                    for (Types.TimestampType type : List.of(Types.TimestampType.withoutZone(),
+                            Types.TimestampType.withZone())) {
+                        Schema schema = new Schema(Types.NestedField.optional(1, "ts", type));
+                        ZoneId zone = type.shouldAdjustToUTC() ? ZoneId.of(sessionZone) : ZoneOffset.UTC;
+                        long lower = LocalDateTime.of(2026, 10, 27, 0, 0).atZone(zone).toEpochSecond() * 1_000_000L;
+                        long upper = LocalDateTime.of(2026, 11, 3, 0, 0).atZone(zone).toEpochSecond() * 1_000_000L;
+                        Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                                new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                        String filter = actual.toString();
+                        Assertions.assertTrue(filter.contains(Expressions.greaterThanOrEqual("ts", lower).toString()),
+                                filter);
+                        Assertions.assertTrue(filter.contains(Expressions.lessThan("ts", upper).toString()), filter);
+                        InclusiveMetricsEvaluator evaluator = new InclusiveMetricsEvaluator(schema, actual);
+                        Assertions.assertFalse(evaluator.eval(timestampPointFile(type, lower - 1)));
+                        Assertions.assertTrue(evaluator.eval(timestampPointFile(type, lower)));
+                        Assertions.assertTrue(evaluator.eval(timestampPointFile(type, upper - 1)));
+                        Assertions.assertFalse(evaluator.eval(timestampPointFile(type, upper)));
+                        DataFile missing = DataFiles.builder(PartitionSpec.unpartitioned()).withPath("/missing.parquet")
+                                .withFormat(FileFormat.PARQUET).withFileSizeInBytes(10).withRecordCount(1).build();
+                        Assertions.assertTrue(evaluator.eval(missing));
+                        Assertions.assertEquals(residual, predicate.toString(), "Keep CN comparisons after SDK conversion");
+                    }
+                }
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            connectContext.getSessionVariable().setTimeZone(previousZone);
+            starRocksAssert.dropTable("date_only_utc_predicate");
+        }
+    }
+
+    @Test
+    public void testTrinoDateOnlyUtcBoundsSurviveOtherResidualPredicates() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE date_utc_source (event_timestamp DATETIME, "
+                + "service_hostname VARCHAR(256), flags BIGINT) DUPLICATE KEY(event_timestamp) "
+                + "DISTRIBUTED BY HASH(event_timestamp) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            ScalarOperator predicate = scanPredicate(getExecPlan("EXPLAIN SELECT service_hostname, COUNT(*) txn "
+                    + "FROM date_utc_source WHERE event_timestamp >= CAST('2026-10-27 UTC' AS TIMESTAMP) "
+                    + "AND event_timestamp < CAST('2026-11-03 UTC' AS TIMESTAMP) "
+                    + "AND (service_hostname LIKE '%.example.test' OR service_hostname LIKE 'example.test') "
+                    + "AND bitwise_and(flags,4096)=0 GROUP BY service_hostname ORDER BY txn DESC OFFSET 0 LIMIT 40000")
+                    .getPhysicalPlan());
+            Assertions.assertNotNull(predicate);
+            String residual = predicate.toString();
+            Assertions.assertFalse(residual.contains("cast"), residual);
+            Assertions.assertTrue(residual.contains("service_hostname"), residual);
+            Assertions.assertTrue(residual.contains("flags"), residual);
+            Schema schema = new Schema(Types.NestedField.optional(1, "event_timestamp", Types.TimestampType.withoutZone()),
+                    Types.NestedField.optional(2, "service_hostname", Types.StringType.get()),
+                    Types.NestedField.optional(3, "flags", Types.LongType.get()));
+            Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                    new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+            String filter = actual.toString();
+            Assertions.assertTrue(filter.contains(Expressions.greaterThanOrEqual("event_timestamp",
+                    LocalDateTime.of(2026, 10, 27, 0, 0).toEpochSecond(ZoneOffset.UTC) * 1_000_000L).toString()), filter);
+            Assertions.assertTrue(filter.contains(Expressions.lessThan("event_timestamp",
+                    LocalDateTime.of(2026, 11, 3, 0, 0).toEpochSecond(ZoneOffset.UTC) * 1_000_000L).toString()), filter);
+            Assertions.assertEquals(residual, predicate.toString());
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("date_utc_source");
+        }
+    }
+
+    private static DataFile timestampPointFile(Types.TimestampType type, long value) {
+        return DataFiles.builder(PartitionSpec.unpartitioned()).withPath("/point-" + value + ".parquet")
+                .withFormat(FileFormat.PARQUET).withFileSizeInBytes(10)
+                .withMetrics(new Metrics(1L, null, Map.of(1, 1L), Map.of(1, 0L), null,
+                        Map.of(1, Conversions.toByteBuffer(type, value)), Map.of(1, Conversions.toByteBuffer(type, value))))
+                .build();
+    }
+
+    @Test
+    public void testTrinoIntegralScientificPredicatesReachIceberg() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            // Use the existing BIGINT fixture to exercise parsing and the full scalar rewrite pipeline.
+            // Then convert its optimized scan predicate with the same Iceberg LONG column types.
+            OptExpression plan = getExecPlan("SELECT * FROM t0 WHERE v1 = 8.094E4 "
+                    + "AND v2 IN (2.1E1, 2.3E1, 2.5E1, 3.2E1, 5.9E1) AND v3 > 0E0").getPhysicalPlan();
+            ScalarOperator predicate = scanPredicate(plan);
+            Assertions.assertNotNull(predicate);
+            Assertions.assertFalse(predicate.toString().contains("cast"), predicate.toString());
+            Schema schema = new Schema(Types.NestedField.optional(1, "v1", Types.LongType.get()),
+                    Types.NestedField.optional(2, "v2", Types.LongType.get()),
+                    Types.NestedField.optional(3, "v3", Types.LongType.get()));
+            Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                    new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+            String filter = actual.toString();
+            Assertions.assertTrue(filter.contains(Expressions.equal("v1", 80940L).toString()), filter);
+            Assertions.assertTrue(filter.contains(Expressions.in("v2", 21L, 23L, 25L, 32L, 59L).toString()), filter);
+            Assertions.assertTrue(filter.contains(Expressions.greaterThan("v3", 0L).toString()), filter);
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+        }
+    }
+
+    private static ScalarOperator scanPredicate(OptExpression expression) {
+        if (expression.getOp() instanceof PhysicalScanOperator scan) {
+            return scan.getPredicate();
+        }
+        for (OptExpression input : expression.getInputs()) {
+            ScalarOperator result = scanPredicate(input);
+            if (result != null) {
+                return result;
+            }
+        }
+        return null;
+    }
     @Test
     public void testComplexLikePrefixReachesIcebergWithoutReplacingResidual() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();
@@ -254,42 +394,4 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
         return expression.op() == operation ? 1 : 0;
     }
 
-    @Test
-    public void testTrinoIntegralScientificPredicatesReachIceberg() throws Exception {
-        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
-        try {
-            connectContext.getSessionVariable().setSqlDialect("trino");
-            // Use the existing BIGINT fixture to exercise parsing and the full scalar rewrite pipeline.
-            // Then convert its optimized scan predicate with the same Iceberg LONG column types.
-            OptExpression plan = getExecPlan("SELECT * FROM t0 WHERE v1 = 8.094E4 "
-                    + "AND v2 IN (2.1E1, 2.3E1, 2.5E1, 3.2E1, 5.9E1) AND v3 > 0E0").getPhysicalPlan();
-            ScalarOperator predicate = scanPredicate(plan);
-            Assertions.assertNotNull(predicate);
-            Assertions.assertFalse(predicate.toString().contains("cast"), predicate.toString());
-            Schema schema = new Schema(Types.NestedField.optional(1, "v1", Types.LongType.get()),
-                    Types.NestedField.optional(2, "v2", Types.LongType.get()),
-                    Types.NestedField.optional(3, "v3", Types.LongType.get()));
-            Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
-                    new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
-            String filter = actual.toString();
-            Assertions.assertTrue(filter.contains(Expressions.equal("v1", 80940L).toString()), filter);
-            Assertions.assertTrue(filter.contains(Expressions.in("v2", 21L, 23L, 25L, 32L, 59L).toString()), filter);
-            Assertions.assertTrue(filter.contains(Expressions.greaterThan("v3", 0L).toString()), filter);
-        } finally {
-            connectContext.getSessionVariable().setSqlDialect(previousDialect);
-        }
-    }
-
-    private static ScalarOperator scanPredicate(OptExpression expression) {
-        if (expression.getOp() instanceof PhysicalScanOperator scan) {
-            return scan.getPredicate();
-        }
-        for (OptExpression input : expression.getInputs()) {
-            ScalarOperator result = scanPredicate(input);
-            if (result != null) {
-                return result;
-            }
-        }
-        return null;
-    }
 }

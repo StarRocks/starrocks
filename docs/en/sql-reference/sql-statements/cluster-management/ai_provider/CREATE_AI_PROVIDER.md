@@ -12,6 +12,8 @@ holds providers of different **types** and keeps one default **per type**:
 - `embedding` — supplies an endpoint for [ai_embed](../../../sql-functions/ai-functions/ai_embed.md). The semantic-context module uses an OpenAI-compatible `/v1/embeddings` endpoint for `CONTEXT UPSERT` and `query_text` searches.
 - `chat` — supplies a chat completion endpoint for [ai_complete](../../../sql-functions/ai-functions/ai_complete.md) and other chat functions.
 
+In v4.2.0, [ai_complete](../../../sql-functions/ai-functions/ai_complete.md) and [ai_embed](../../../sql-functions/ai-functions/ai_embed.md) require the `openai` protocol. Other registered protocols are rejected when these functions are planned.
+
 The provider object — including the `api_key` property — is persisted on the FE metadata journal and
 image, so cluster restarts and upgrades retain the credential. There is no `fe.conf` knob for these
 settings.
@@ -60,7 +62,7 @@ PROPERTIES (
 | --------------- | -------------- | -------- | ---------------------------------------------------------------------------------------------------- |
 | `endpoint`      | all            | Yes      | HTTP(S) endpoint URL. Must start with `http://` or `https://`.                                       |
 | `model`         | all            | Yes      | Model name passed in the request `model` field (e.g. `text-embedding-3-small`). |
-| `protocol`      | all            | No       | SQL AI functions support the OpenAI-compatible protocol (`openai`) and the native Alibaba Cloud Model Studio protocol (`dashscope`). The default for `chat` and `embedding` is `openai`. |
+| `protocol`      | all            | No       | SQL AI functions support the OpenAI-compatible protocol (`openai`) and the native Alibaba Cloud Model Studio protocol (`dashscope`). The default for `chat` and `embedding` is `openai`. `dashscope` is supported from v4.2.1 onwards. |
 | `dimensions`    | embedding      | No       | Embedding vector dimension (positive int). Must match the provider output and the vector index dim. |
 | `timeout_ms`    | all            | No       | Per-request HTTP timeout in milliseconds (positive integer). |
 | `api_key`       | all            | No       | Bearer token for the `Authorization` header. Omit for local providers that don't require auth.       |
