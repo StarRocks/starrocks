@@ -31,6 +31,7 @@
 #include <string_view>
 #include <vector>
 
+#include "column/binary_column.h"
 #include "column/column.h"
 #include "column/column_helper.h"
 #include "column/const_column.h"
@@ -1482,6 +1483,29 @@ TEST_F(JsonFlattenerTest, testLegacyNegativeLargeintSubColumnKeepsSign) {
         // Compare the text: JsonValue::compare also tells apart the integer encodings (SmallInt, Int, UInt).
         EXPECT_EQ(expected[row], json_values->get_object(row)->to_string_uncheck()) << "row " << row;
     }
+}
+
+// The leaf type reaching the merger is whatever the query asked to read the subfield as, not a type
+// the storage layer promises to hold, and JSON_MERGE_FUNC is keyed by the latter -- it has no entry
+// for TYPE_CHAR (which JSON_EXTRACT_FUNC does accept) nor for TYPE_BOOLEAN. The lookup used to be
+// `JSON_MERGE_FUNC.at(type)` behind a DCHECK, so in a release build an unmapped leaf threw
+// std::out_of_range out of a void function and killed the BE process. Degrade the value instead.
+TEST(JsonMergerTest, UnmappedLeafTypeDegradesToNullInsteadOfCrashing) {
+    auto mapped = NullableColumn::create(Int64Column::create(), NullColumn::create());
+    mapped->append_datum(Datum(int64_t{7}));
+    auto unmapped = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    unmapped->append_datum(Datum(Slice("hello")));
+
+    Columns columns;
+    columns.emplace_back(std::move(mapped));
+    columns.emplace_back(std::move(unmapped));
+
+    JsonMerger merger({"k", "s"}, {TYPE_BIGINT, TYPE_CHAR});
+
+    auto result = merger.merge(columns);
+
+    ASSERT_EQ(1, result->size());
+    EXPECT_EQ(JsonValue::parse(R"({"k": 7, "s": null})").value(), *result->get(0).get_json());
 }
 
 } // namespace starrocks
