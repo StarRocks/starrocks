@@ -41,12 +41,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.StatisticsCalculator;
-<<<<<<< HEAD
-=======
-import com.starrocks.type.BooleanType;
-import com.starrocks.type.IntegerType;
-import com.starrocks.type.Type;
->>>>>>> 48e5aae ([BugFix] Do not use multi_distinct_count for a distinct count with several arguments on one column (#85416))
 
 import java.util.List;
 import java.util.Map;
@@ -168,13 +162,13 @@ public class RewriteMultiDistinctRule extends TransformationRule {
             }
             ScalarOperator anyNull = Utils.compoundOr(v.getChildren().stream()
                     .map(child -> (ScalarOperator) new IsNullPredicateOperator(child)).collect(Collectors.toList()));
-            Function ifFn = ExprUtils.getBuiltinFunction(FunctionSet.IF,
-                    new Type[] {BooleanType.BOOLEAN, IntegerType.TINYINT, IntegerType.TINYINT},
+            Function ifFn = Expr.getBuiltinFunction(FunctionSet.IF,
+                    new Type[] {Type.BOOLEAN, Type.TINYINT, Type.TINYINT},
                     Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
-            CallOperator argument = new CallOperator(FunctionSet.IF, IntegerType.TINYINT,
-                    Lists.newArrayList(anyNull, ConstantOperator.createNull(IntegerType.TINYINT),
+            CallOperator argument = new CallOperator(FunctionSet.IF, Type.TINYINT,
+                    Lists.newArrayList(anyNull, ConstantOperator.createNull(Type.TINYINT),
                             ConstantOperator.createTinyInt((byte) 1)), ifFn);
-            Function countFn = ExprUtils.getBuiltinFunction(FunctionSet.COUNT, new Type[] {IntegerType.TINYINT},
+            Function countFn = Expr.getBuiltinFunction(FunctionSet.COUNT, new Type[] {Type.TINYINT},
                     Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
             newAggregations.put(k, new CallOperator(FunctionSet.COUNT, v.getType(), Lists.newArrayList(argument),
                     countFn, true));
