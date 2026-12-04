@@ -86,6 +86,23 @@ TEST(ByteMatchMaskTest, any_in_block_every_position) {
     EXPECT_FALSE(SIMD::byte_eq_any_in_block(data.get(), static_cast<char>(0x7F)));
 }
 
+TEST(ByteMatchMaskTest, any_in_two_blocks_every_position) {
+    // An exact-size allocation lets ASAN catch a read past the two blocks.
+    const size_t size = 2 * SIMD::kByteMatchMaskWidth;
+    std::unique_ptr<char[]> data(new char[size]);
+    memset(data.get(), 'x', size);
+    EXPECT_FALSE(SIMD::byte_eq_any_in_two_blocks(data.get(), ','));
+    for (size_t hit = 0; hit < size; ++hit) {
+        data[hit] = ',';
+        ASSERT_TRUE(SIMD::byte_eq_any_in_two_blocks(data.get(), ',')) << hit;
+        ASSERT_FALSE(SIMD::byte_eq_any_in_two_blocks(data.get(), '"')) << hit;
+        data[hit] = 'x';
+    }
+    data[size - 1] = static_cast<char>(0xFF);
+    EXPECT_TRUE(SIMD::byte_eq_any_in_two_blocks(data.get(), static_cast<char>(0xFF)));
+    EXPECT_FALSE(SIMD::byte_eq_any_in_two_blocks(data.get(), static_cast<char>(0x7F)));
+}
+
 TEST(ByteMatchMaskTest, all_and_none) {
     char data[SIMD::kByteMatchMaskWidth];
     memset(data, ',', sizeof(data));
