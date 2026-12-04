@@ -414,7 +414,11 @@ TEST_F(ObjectStorageSharedDnsTest, a_lost_query_holds_the_others_for_one_connect
     // The others got through after about one connect timeout, not after the stall.
     EXPECT_LT(slowest_ok_ms.load(), shared_dns_test::kStallMs - 500);
     // One lookup per shard, plus the one that took over in the stalled shard; the rest came from the shared caches.
-    EXPECT_EQ(static_cast<int>(ObjectStorageSharedDns::kCacheShards) + 1, shared_dns_test::slow_dns_lookups.load());
+    // The request that took over may also have sent on a connection that another shard's request had opened already,
+    // without a lookup.
+    const int lookups = shared_dns_test::slow_dns_lookups.load();
+    EXPECT_GE(lookups, static_cast<int>(ObjectStorageSharedDns::kCacheShards));
+    EXPECT_LE(lookups, static_cast<int>(ObjectStorageSharedDns::kCacheShards) + 1);
 }
 
 TEST_F(ObjectStorageSharedDnsTest, plain_clients_share_the_cache) {
