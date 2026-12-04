@@ -17,6 +17,7 @@
 
 #include "util/json_flattener.h"
 
+#include <glog/logging.h>
 #include <storage/flat_json_config.h>
 #include <sys/types.h>
 #include <velocypack/StringRef.h>
@@ -766,10 +767,12 @@ void JsonPathDeriver::_derived(const Column* col, size_t mark_row) {
         JsonValue* json = json_col->get_object(i);
         auto vslice = json->to_vslice();
 
-        if (vslice.isNull() || vslice.isNone()) {
+        if (vslice.isNone()) {
             continue;
         }
 
+        // A top-level JSON null has no extractable keys, but still needs remain to preserve its
+        // value. SQL NULL rows and internal None placeholders are handled separately above.
         if (vslice.isEmptyObject() || !vslice.isObject()) {
             _has_remain = true;
             continue;
@@ -1310,13 +1313,17 @@ void JsonFlattener::_flatten(const Column* json_column, const JsonColumn* json_d
 
         auto* obj = json_data->get_object(row);
         auto vslice = obj->to_vslice();
-        if (vslice.isNone() || vslice.isNull()) {
+        // Without a remain output (e.g. field extraction), JSON null only contributes null leaves.
+        // Keep that existing fast path; HAS_REMAIN is a compile-time constant.
+        if (vslice.isNone() || (!HAS_REMAIN && vslice.isNull())) {
             for (size_t k = 0; k < _flat_columns.size(); k++) { // all is null
                 _flat_columns[k]->append_default(1);
             }
             continue;
         }
 
+        // JSON null is a real value, unlike SQL NULL or the None placeholder above. Keep it in
+        // remain just like other non-object roots, otherwise merging the empty leaves yields {}.
         if (vslice.isEmptyObject() || !vslice.isObject()) {
             for (size_t k = 0; k < _dst_paths.size(); k++) { // remain push object
                 _flat_columns[k]->append_default(1);
@@ -1427,6 +1434,27 @@ phmap::flat_hash_set<std::string_view> repeated_keys(const vpack::Slice& obj) {
     }
     return repeated;
 }
+
+// JSON_MERGE_FUNC is keyed by the storage types a flat subcolumn can actually hold, while the leaf
+// type reaching the merger comes from the query's ColumnAccessPath and so is whatever the FE asked
+// to read the subfield as. The two key sets have drifted before -- JSON_EXTRACT_FUNC accepts
+// TYPE_CHAR and TYPE_BOOLEAN, JSON_MERGE_FUNC accepts neither -- and a DCHECK is a no-op in
+// release, so `.at()` used to throw std::out_of_range out of a void function and take the whole BE
+// process down with std::terminate. Degrade the one value to JSON null instead: a wrong-typed leaf
+// must not be an availability event, and merging it through the wrong reader would be worse than
+// losing it (merge_json down_casts its column, so a mismatched type there is undefined behaviour).
+void merge_leaf_or_null(vpack::Builder* builder, const std::string_view& name, LogicalType type, const Column* src,
+                        size_t idx) {
+    auto it = flat_json::JSON_MERGE_FUNC.find(type);
+    if (it != flat_json::JSON_MERGE_FUNC.end()) {
+        it->second(builder, name, src, idx);
+        return;
+    }
+    LOG_EVERY_N(WARNING, 100) << "no flat json merge function for leaf type " << type_to_string(type)
+                              << " (path: " << name << "), the value is returned as JSON null";
+    builder->addUnchecked(name.data(), name.size(), vpack::Value(vpack::ValueType::Null));
+}
+
 } // namespace
 
 JsonMerger::JsonMerger(const std::vector<std::string>& paths, const std::vector<LogicalType>& types, bool has_remain)
@@ -1675,9 +1703,7 @@ void JsonMerger::_merge_json_with_remain(const JsonFlatPath* root, const vpack::
             DCHECK(child->op == JsonFlatPath::OP_INCLUDE);
             auto col = _src_columns[child->index];
             if (!col->is_null(index)) {
-                DCHECK(flat_json::JSON_MERGE_FUNC.contains(child->type));
-                auto func = flat_json::JSON_MERGE_FUNC.at(child->type);
-                func(builder, child_name, col, index);
+                merge_leaf_or_null(builder, child_name, child->type, col, index);
             }
             continue;
         }
@@ -1703,9 +1729,7 @@ void JsonMerger::_merge_json(const JsonFlatPath* root, vpack::Builder* builder, 
             DCHECK(child->op == JsonFlatPath::OP_INCLUDE || child->op == JsonFlatPath::OP_ROOT);
             auto col = _src_columns[child->index];
             if (!col->is_null(index)) {
-                DCHECK(flat_json::JSON_MERGE_FUNC.contains(child->type));
-                auto func = flat_json::JSON_MERGE_FUNC.at(child->type);
-                func(builder, child_name, col, index);
+                merge_leaf_or_null(builder, child_name, child->type, col, index);
             }
             continue;
         }

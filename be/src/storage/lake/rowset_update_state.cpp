@@ -22,6 +22,7 @@
 #include "runtime/current_thread.h"
 #include "serde/column_array_serde.h"
 #include "storage/chunk_helper.h"
+#include "storage/flat_json_config.h"
 #include "storage/lake/location_provider.h"
 #include "storage/lake/meta_file.h"
 #include "storage/lake/rowset.h"
@@ -566,6 +567,17 @@ Status RowsetUpdateState::_widen_rewrite_columns_for_cross_publish(const RowsetU
     return Status::OK();
 }
 
+// Use the version-pinned publish metadata, shared with the schema used by this rewrite.
+// A cache lookup here could use a different table-config version from that schema.
+std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params) {
+    if (params.metadata == nullptr || !params.metadata->has_flat_json_config()) {
+        return nullptr;
+    }
+    auto flat_json_config = std::make_shared<FlatJsonConfig>();
+    flat_json_config->update(params.metadata->flat_json_config());
+    return flat_json_config;
+}
+
 Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, const RowsetUpdateStateParams& params,
                                           std::map<int, FileInfo>* replace_segments,
                                           std::vector<FileMetaPB>* orphan_files) {
@@ -644,22 +656,23 @@ Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, c
     MutableColumns* rewrite_write_columns =
             widened_write_columns.empty() ? &_partial_update_states[segment_id].write_columns : &widened_write_columns;
 
+    auto flat_json_config = publish_flat_json_config(params);
     int64_t t_rewrite_start = MonotonicMillis();
     if (has_auto_increment_partial_update_state(params) &&
         !_auto_increment_partial_update_states[segment_id].skip_rewrite) {
         FileInfo file_info{.path = params.tablet->segment_location(dest_path)};
         RETURN_IF_ERROR(SegmentRewriter::rewrite_auto_increment_lake(
-                src, &file_info, params.tablet_schema, _auto_increment_partial_update_states[segment_id],
-                unmodified_column_ids, has_partial_update_state(params) ? rewrite_write_columns : nullptr,
-                params.tablet));
+                src, &file_info, params.tablet_schema, flat_json_config,
+                _auto_increment_partial_update_states[segment_id], unmodified_column_ids,
+                has_partial_update_state(params) ? rewrite_write_columns : nullptr, params.tablet));
         file_info.path = dest_path;
         (*replace_segments)[segment_id] = file_info;
     } else if (has_partial_update_state(params)) {
         const FooterPointerPB& partial_rowset_footer = txn_meta.partial_rowset_footers(segment_id);
         FileInfo file_info{.path = params.tablet->segment_location(dest_path)};
         RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update(
-                src, &file_info, params.tablet_schema, unmodified_column_ids, *rewrite_write_columns, segment_id,
-                partial_rowset_footer, {root_path, std::to_string(rowset_meta.id())}));
+                src, &file_info, params.tablet_schema, flat_json_config, unmodified_column_ids, *rewrite_write_columns,
+                segment_id, partial_rowset_footer, {root_path, std::to_string(rowset_meta.id())}));
         file_info.path = dest_path;
         (*replace_segments)[segment_id] = file_info;
     } else {

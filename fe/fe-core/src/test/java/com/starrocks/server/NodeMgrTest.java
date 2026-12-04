@@ -16,6 +16,7 @@ package com.starrocks.server;
 
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
+import com.starrocks.common.util.NetUtils;
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.ha.HAProtocol;
 import com.starrocks.leader.CheckpointController;
@@ -25,6 +26,8 @@ import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.io.File;
 import java.net.InetSocketAddress;
@@ -69,6 +72,30 @@ public class NodeMgrTest {
         Assertions.assertTrue(nodeMgr.checkFeExistByRPCPort("10.0.0.3", 9020));
         Assertions.assertFalse(nodeMgr.checkFeExistByRPCPort("10.0.0.3", 9030));
         Assertions.assertFalse(nodeMgr.checkFeExistByRPCPort("10.0.0.2", 9020));
+    }
+
+    // An FE given by the host it was added with is that FE, e.g. for ALTER SYSTEM MODIFY FRONTEND HOST, even when
+    // another FE's hostname still resolves to the IP this one has now.
+    @Test
+    public void testGetFeByHostPrefersRegisteredHost() throws UnknownHostException {
+        NodeMgr nodeMgr = new NodeMgr();
+        nodeMgr.replayAddFrontend(new Frontend(FrontendNodeType.FOLLOWER, "fe-a", "fe-a.starrocks.invalid", 9010));
+        nodeMgr.replayAddFrontend(new Frontend(FrontendNodeType.FOLLOWER, "fe-b", "fe-b.starrocks.invalid", 9010));
+
+        try (MockedStatic<NetUtils> netUtils = Mockito.mockStatic(NetUtils.class)) {
+            netUtils.when(() -> NetUtils.isSameIP(Mockito.anyString(), Mockito.anyString())).thenCallRealMethod();
+            netUtils.when(() -> NetUtils.getIpAndFqdnByHost("fe-a.starrocks.invalid"))
+                    .thenReturn(new Pair<>("10.0.0.7", "fe-a.starrocks.invalid"));
+            netUtils.when(() -> NetUtils.getIpAndFqdnByHost("fe-b.starrocks.invalid"))
+                    .thenReturn(new Pair<>("10.0.0.7", "fe-b.starrocks.invalid"));
+            Assertions.assertEquals("fe-a", nodeMgr.getFeByHost("fe-a.starrocks.invalid").getNodeName());
+            Assertions.assertEquals("fe-b", nodeMgr.getFeByHost("fe-b.starrocks.invalid").getNodeName());
+
+            // an FE given by its registered host exists even while DNS cannot resolve it
+            netUtils.when(() -> NetUtils.getIpAndFqdnByHost(Mockito.anyString())).thenThrow(new UnknownHostException());
+            Assertions.assertTrue(nodeMgr.checkFeExistByIpOrFqdn("fe-a.starrocks.invalid"));
+            Assertions.assertEquals("fe-b", nodeMgr.getFeByHost("fe-b.starrocks.invalid").getNodeName());
+        }
     }
 
     @Test

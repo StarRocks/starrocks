@@ -19,6 +19,8 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.Pair;
+import com.starrocks.common.util.DnsCache;
+import com.starrocks.common.util.NetUtils;
 import com.starrocks.lake.StarOSAgent;
 import com.starrocks.persist.DropBackendInfo;
 import com.starrocks.persist.DropComputeNodeLog;
@@ -43,6 +45,8 @@ import mockit.Mocked;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.lang.reflect.Field;
 import java.net.InetAddress;
@@ -112,6 +116,21 @@ public class SystemInfoServiceTest {
         service.modifyBackendHost(clause);
         Backend backend = service.getBackendWithHeartbeatPort("sandbox", 1000);
         Assertions.assertNotNull(backend);
+    }
+
+    // The backend neither restarts nor comes back, so its next heartbeat does not resolve the new hostname again,
+    // and DnsCache may still hold an IP that hostname had for another node: the leader resolves it again.
+    @Test
+    public void testModifyBackendHostResolvesNewHostAgain() throws Exception {
+        mockFunc();
+        Backend be = new Backend(100, "127.0.0.1", 1000);
+        service.addBackend(be);
+        try (MockedStatic<DnsCache> dnsCache = Mockito.mockStatic(DnsCache.class)) {
+            service.modifyBackendHost(new ModifyBackendClause("127.0.0.1", "be-0.starrocks.invalid"));
+            dnsCache.verify(() -> DnsCache.invalidate("be-0.starrocks.invalid"));
+            dnsCache.verifyNoMoreInteractions();
+        }
+        Assertions.assertEquals("be-0.starrocks.invalid", be.getHost());
     }
 
     @Test
@@ -663,6 +682,7 @@ public class SystemInfoServiceTest {
             {
                 addr.getHostAddress();
                 result = "127.0.0.1";
+                minTimes = 0;
             }
         };
     }
@@ -789,6 +809,62 @@ public class SystemInfoServiceTest {
         service.addComputeNode(be3);
         ComputeNode beIP3 = service.getComputeNodeWithBePort("127.0.0.2", 1001);
         Assertions.assertTrue(beIP3 == null);
+    }
+
+    // A node reports the host it was added with, so finishTask and report handling find it without any DNS
+    // lookup, even when DNS cannot resolve that host.
+    @Test
+    public void testNodeWithBePortMatchesItsOwnHostWithoutDns() {
+        ComputeNode cn = new ComputeNode(10001, "cn-0.starrocks.invalid", 1000);
+        cn.setBePort(1001);
+        service.addComputeNode(cn);
+        Backend be = new Backend(10002, "be-0.starrocks.invalid", 1000);
+        be.setBePort(1001);
+        service.addBackend(be);
+
+        try (MockedStatic<NetUtils> netUtils = Mockito.mockStatic(NetUtils.class)) {
+            Assertions.assertSame(cn, service.getComputeNodeWithBePort("cn-0.starrocks.invalid", 1001));
+            Assertions.assertSame(be, service.getBackendWithBePort("be-0.starrocks.invalid", 1001));
+            netUtils.verifyNoInteractions();
+
+            // the same host on another be_port is a different node
+            netUtils.when(() -> NetUtils.getIpAndFqdnByHost(Mockito.anyString())).thenThrow(new UnknownHostException());
+            Assertions.assertNull(service.getComputeNodeWithBePort("cn-0.starrocks.invalid", 1002));
+        }
+    }
+
+    // finishTask and report handling look among BEs before CNs. A CN that reports the host it was added with must be
+    // found as that CN, not as a BE whose out-of-date IP the CN now has and that uses the same be_port.
+    @Test
+    public void testNodeWithBePortPrefersExactNodeOfOtherKind() {
+        Backend be = new Backend(10001, "be-0.starrocks.invalid", 1000);
+        be.setBePort(9060);
+        service.addBackend(be);
+        ComputeNode cn = new ComputeNode(10002, "cn-0.starrocks.invalid", 1000);
+        cn.setBePort(9060);
+        service.addComputeNode(cn);
+
+        try (MockedStatic<NetUtils> netUtils = Mockito.mockStatic(NetUtils.class)) {
+            netUtils.when(() -> NetUtils.isSameIP(Mockito.anyString(), Mockito.anyString())).thenCallRealMethod();
+            // the BE's hostname still resolves to the IP the CN has now
+            netUtils.when(() -> NetUtils.getIpAndFqdnByHost("be-0.starrocks.invalid"))
+                    .thenReturn(new Pair<>("10.0.0.5", "be-0.starrocks.invalid"));
+            netUtils.when(() -> NetUtils.getIpAndFqdnByHost("cn-0.starrocks.invalid"))
+                    .thenReturn(new Pair<>("10.0.0.5", "cn-0.starrocks.invalid"));
+
+            Assertions.assertNull(service.getBackendWithBePort("cn-0.starrocks.invalid", 9060));
+            Assertions.assertSame(cn, service.getComputeNodeWithBePort("cn-0.starrocks.invalid", 9060));
+            Assertions.assertSame(cn, service.getBackendOrComputeNodeWithBePort("cn-0.starrocks.invalid", 9060));
+            // and the other way round
+            Assertions.assertNull(service.getComputeNodeWithBePort("be-0.starrocks.invalid", 9060));
+            Assertions.assertSame(be, service.getBackendWithBePort("be-0.starrocks.invalid", 9060));
+            // a node that reports its IP is still found by comparing IPs
+            netUtils.when(() -> NetUtils.getIpAndFqdnByHost("10.0.0.6"))
+                    .thenReturn(new Pair<>("10.0.0.6", ""));
+            netUtils.when(() -> NetUtils.getIpAndFqdnByHost("cn-0.starrocks.invalid"))
+                    .thenReturn(new Pair<>("10.0.0.6", "cn-0.starrocks.invalid"));
+            Assertions.assertSame(cn, service.getComputeNodeWithBePort("10.0.0.6", 9060));
+        }
     }
 
     @Test

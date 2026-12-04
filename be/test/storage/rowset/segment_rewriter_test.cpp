@@ -20,6 +20,7 @@
 #include <iostream>
 
 #include "column/datum_tuple.h"
+#include "column/json_column.h"
 #include "common/logging.h"
 #include "fs/fs_util.h"
 #include "fs/key_cache.h"
@@ -28,6 +29,7 @@
 #include "runtime/mem_tracker.h"
 #include "storage/chunk_helper.h"
 #include "storage/chunk_iterator.h"
+#include "storage/flat_json_config.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/column_reader.h"
@@ -37,6 +39,7 @@
 #include "storage/tablet_schema.h"
 #include "storage/tablet_schema_helper.h"
 #include "testutil/assert.h"
+#include "util/json.h"
 
 namespace starrocks {
 
@@ -121,8 +124,9 @@ TEST_F(SegmentRewriterTest, rewrite_test) {
     }
 
     FileInfo file_info{.path = dst_file_name};
-    ASSERT_OK(SegmentRewriter::rewrite_partial_update(src_file_info, &file_info, tablet_schema, read_column_ids,
-                                                      write_columns, partial_segment->id(), partial_rowset_footer));
+    ASSERT_OK(SegmentRewriter::rewrite_partial_update(src_file_info, &file_info, tablet_schema,
+                                                      /*flat_json_config=*/nullptr, read_column_ids, write_columns,
+                                                      partial_segment->id(), partial_rowset_footer));
 
     auto segment = *Segment::open(_fs, FileInfo{.path = dst_file_name, .encryption_meta = file_info.encryption_meta}, 0,
                                   tablet_schema);
@@ -212,8 +216,8 @@ TEST_F(SegmentRewriterTest, rewrite_copy_only_copies_just_the_bundled_slice) {
     // No unmodified column left to backfill: the copy-only path.
     std::vector<uint32_t> no_column_ids;
     MutableColumns no_columns;
-    ASSERT_OK(SegmentRewriter::rewrite_partial_update(src, &dest, tablet_schema, no_column_ids, no_columns, 0,
-                                                      FooterPointerPB()));
+    ASSERT_OK(SegmentRewriter::rewrite_partial_update(src, &dest, tablet_schema, /*flat_json_config=*/nullptr,
+                                                      no_column_ids, no_columns, 0, FooterPointerPB()));
 
     // The destination is the slice alone, not the bundle it came out of.
     ASSERT_TRUE(dest.size.has_value());
@@ -297,8 +301,8 @@ TEST_F(SegmentRewriterTest, rewrite_copy_only_keeps_the_source_encryption) {
     // No unmodified column left to backfill: the copy-only path.
     std::vector<uint32_t> no_column_ids;
     MutableColumns no_columns;
-    ASSERT_OK(SegmentRewriter::rewrite_partial_update(src, &dest, tablet_schema, no_column_ids, no_columns, 0,
-                                                      partial_rowset_footer));
+    ASSERT_OK(SegmentRewriter::rewrite_partial_update(src, &dest, tablet_schema, /*flat_json_config=*/nullptr,
+                                                      no_column_ids, no_columns, 0, partial_rowset_footer));
 
     EXPECT_EQ(encryption_pair.encryption_meta, dest.encryption_meta)
             << "the copy is readable only with the source's key, so the meta must travel with it";
@@ -332,6 +336,100 @@ TEST_F(SegmentRewriterTest, rewrite_copy_only_keeps_the_source_encryption) {
         }
     }
     EXPECT_EQ(kNumRows, count);
+}
+
+// This branch uses copy-and-append partial rewrites rather than owned-only rewrites.
+// Make JSON the backfilled column so its physical form is re-derived by the destination writer.
+// Both table choices are checked without changing globals: losing the table config must fail one.
+TEST_F(SegmentRewriterTest, rewrite_partial_update_honors_table_flat_json_config) {
+    ColumnPB json_pb;
+    json_pb.set_unique_id(3);
+    json_pb.set_name("j");
+    json_pb.set_type("JSON");
+    json_pb.set_is_key(false);
+    json_pb.set_is_nullable(false);
+    json_pb.set_aggregation("REPLACE");
+    auto key_pb = create_int_key_pb(1, false);
+    auto value_pb = create_int_value_pb(4, "REPLACE", false);
+    std::shared_ptr<TabletSchema> partial_tablet_schema = TabletSchemaHelper::create_tablet_schema({key_pb, value_pb});
+    std::shared_ptr<TabletSchema> tablet_schema = TabletSchemaHelper::create_tablet_schema({key_pb, json_pb, value_pb});
+    constexpr int kRows = 8;
+    const std::string src_name = kSegmentDir + "/json_config_src";
+    ASSIGN_OR_ABORT(
+            auto wfile,
+            _fs->new_writable_file(WritableFileOptions{.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE}, src_name));
+    SegmentWriterOptions source_options;
+    SegmentWriter writer(std::move(wfile), 0, partial_tablet_schema, source_options);
+    ASSERT_OK(writer.init());
+    auto partial_schema = ChunkHelper::convert_schema(partial_tablet_schema);
+    auto source_chunk = ChunkHelper::new_chunk(partial_schema, kRows);
+    for (int32_t key = 0; key < kRows; ++key) {
+        source_chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(key));
+        source_chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(key * 100));
+    }
+    ASSERT_OK(writer.append_chunk(*source_chunk));
+    uint64_t source_size = 0;
+    uint64_t index_size = 0;
+    uint64_t footer_position = 0;
+    ASSERT_OK(writer.finalize(&source_size, &index_size, &footer_position));
+    FooterPointerPB partial_footer;
+    partial_footer.set_position(footer_position);
+    partial_footer.set_size(source_size - footer_position);
+    FileInfo src{.path = src_name};
+    for (bool table_enabled : {false, true}) {
+        SCOPED_TRACE(table_enabled);
+        auto table_config = std::make_shared<FlatJsonConfig>(table_enabled, 0.3, 0.3, 16);
+        std::vector<uint32_t> resolved_column_ids{1};
+        MutableColumns resolved_columns(1);
+        auto json_values = JsonColumn::create();
+        for (int32_t key = 0; key < kRows; ++key) {
+            json_values->append(JsonValue::parse("{\"v\":" + std::to_string(key) + "}").value());
+        }
+        resolved_columns[0] = std::move(json_values);
+        const std::string dst_name = kSegmentDir + "/json_config_dst_" + std::to_string(table_enabled);
+        FileInfo dest{.path = dst_name};
+        ASSERT_OK(SegmentRewriter::rewrite_partial_update(src, &dest, tablet_schema, table_config, resolved_column_ids,
+                                                          resolved_columns, 0, partial_footer));
+        ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(dst_name));
+        SegmentFooterPB footer;
+        ASSERT_OK(Segment::parse_segment_footer(rfile.get(), &footer, nullptr, nullptr).status());
+        ASSERT_EQ(3, footer.columns_size());
+        const ColumnMetaPB* json_meta = nullptr;
+        for (const auto& column : footer.columns()) {
+            if (column.unique_id() == json_pb.unique_id()) {
+                json_meta = &column;
+            }
+        }
+        ASSERT_NE(nullptr, json_meta);
+        EXPECT_EQ(table_enabled, json_meta->json_meta().is_flat());
+        ASSIGN_OR_ABORT(auto segment, Segment::open(_fs, FileInfo{.path = dst_name}, 0, tablet_schema));
+        ASSERT_EQ(kRows, segment->num_rows());
+        SegmentReadOptions options;
+        options.fs = _fs;
+        OlapReaderStatistics stats;
+        options.stats = &stats;
+        auto schema = ChunkHelper::convert_schema(tablet_schema);
+        ASSIGN_OR_ABORT(auto iter, segment->new_iterator(schema, options));
+        auto chunk = ChunkHelper::new_chunk(schema, kRows);
+        int32_t count = 0;
+        while (true) {
+            chunk->reset();
+            auto st = iter->get_next(chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            ASSERT_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                const int32_t key = chunk->get(i)[0].get_int32();
+                EXPECT_EQ(count++, key);
+                EXPECT_EQ(JsonValue::parse("{\"v\":" + std::to_string(key) + "}").value(),
+                          *chunk->get(i)[1].get_json());
+                EXPECT_EQ(key * 100, chunk->get(i)[2].get_int32());
+            }
+        }
+        iter->close();
+        EXPECT_EQ(kRows, count);
+    }
 }
 
 } // namespace starrocks
