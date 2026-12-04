@@ -28,12 +28,10 @@
 #include <string>
 #include <vector>
 
-#include "column/flat_json/json_flattener.h"
-#include "column/flat_json/json_merger.h"
 #include "column/json_column.h"
-#include "common/config_json_flat_fwd.h"
-#include "storage/json_path_deriver.h"
+#include "common/config.h"
 #include "types/json_value.h"
+#include "util/json_flattener.h"
 
 namespace starrocks {
 namespace {
