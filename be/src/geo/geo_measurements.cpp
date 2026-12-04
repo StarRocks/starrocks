@@ -241,6 +241,11 @@ StatusOr<long double> spherical_measurement_impl(const WkbGeometry& geometry, Ge
         return static_cast<long double>(line.length_meters());
     }
     case WkbGeometryType::POLYGON: {
+        // A polygon has no length (OGC). spherical_measurement has already validated the whole
+        // geometry, so building the polygon could not fail here and would only be thrown away.
+        if (kind == GeoMeasurementKind::LENGTH) {
+            return 0;
+        }
         GeoPolygon polygon;
         if (spherical_polygon(geometry, &polygon) != GEO_PARSE_OK) {
             return Status::InvalidArgument("Invalid GEOGRAPHY POLYGON");
