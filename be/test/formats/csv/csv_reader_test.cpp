@@ -791,6 +791,24 @@ TEST_F(CSVReaderTest, test_split_record_across_simd_blocks) {
                 EXPECT_EQ(expected[i], fields[i].to_string()) << simd << " field " << i;
             }
         }
+        {
+            // 100 bytes: the last block is bytes 36..99 and overlaps the first one. The delimiter
+            // at 63 was handled with the first block and must not be reported again; the ones at
+            // 64 and 99 belong to the bytes that were left.
+            std::string data(100, 'x');
+            for (size_t i : {0, 63, 64, 99}) {
+                data[i] = ',';
+            }
+            starrocks::CSVReader::Record record{data.data(), data.size()};
+            starrocks::CSVReader::Fields fields;
+            reader->split_record(record, &fields);
+            ASSERT_EQ(5u, fields.size()) << simd;
+            EXPECT_EQ(0u, fields[0].size);
+            EXPECT_EQ(std::string(62, 'x'), fields[1].to_string());
+            EXPECT_EQ(0u, fields[2].size);
+            EXPECT_EQ(std::string(34, 'x'), fields[3].to_string());
+            EXPECT_EQ(0u, fields[4].size);
+        }
         // No delimiter at all, in records of a few blocks, of exactly 8, and of more.
         for (size_t size : {size_t{200}, size_t{512}, size_t{513}, size_t{2000}}) {
             std::string data(size, 'x');
