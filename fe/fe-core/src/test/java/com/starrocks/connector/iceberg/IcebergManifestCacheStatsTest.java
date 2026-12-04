@@ -66,8 +66,10 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         return Conversions.toByteBuffer(Types.IntegerType.get(), value);
     }
 
-    // file i holds ids [10 * i, 10 * i + 9]; `id` is neither a partition source (bucket(data)) nor a sort column
+    // file i holds ids [10 * i, 10 * i + 9]. The table is sorted by `id`, so the manifest cache keeps its min/max
+    // and a warm scan prunes the same files as a cold one.
     private void appendFiles(Table table) {
+        table.replaceSortOrder().asc("id").commit();
         appendFiles(table.newAppend(), 0);
     }
 
