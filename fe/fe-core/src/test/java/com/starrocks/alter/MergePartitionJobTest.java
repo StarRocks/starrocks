@@ -521,12 +521,52 @@ public class MergePartitionJobTest extends DDLTestBase {
 
         replayOn(followerMetastore, followerHandler, cancelledEntry);
 
-        // The CANCELLED replay drops the temp partitions the retained job maps; the prune comes after it.
+        // CANCELLED replay drops the temp partitions recorded in its journal entry before pruning the retained job.
         Assertions.assertSame(retained, followerHandler.getAlterJobsV2().get(job.getJobId()));
         Assertions.assertEquals(JobState.CANCELLED, retained.getJobState());
         assertPruned(retained);
         assertTempPartitionsDropped(followerTable, tempTabletIds);
         Assertions.assertEquals(catalogSnapshot(table), catalogSnapshot(followerTable));
+    }
+
+    @Test
+    public void testReplayCancelledBeforeWaitingTxnDropsTempPartition() throws Exception {
+        OlapTable table = createTwoMonthDailyPartitionedTable("t_merge_follower_cancelled_pending");
+        UtFrameUtils.PseudoImage initialImage = saveMetastore();
+        MergePartitionJob job = submitMerge(table);
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
+        List<Long> januarySourceIds = List.of(table.getPartition("p20240130").getId(), table.getPartition("p20240131").getId());
+        job.createMergedTempPartitionsFromPartitions(db, table, null, januarySourceIds, null, job.getWarehouseId());
+        Assertions.assertEquals(List.of("p202401"), tempPartitionNames(table));
+        Assertions.assertEquals(JobState.PENDING, job.getJobState());
+        String cancelReason = "create second temp partition failed";
+        Assertions.assertTrue(job.cancel(cancelReason));
+
+        LocalMetastore followerMetastore = loadMetastore(initialImage);
+        OlapTable followerTable = tableIn(followerMetastore, table);
+        SchemaChangeHandler followerHandler = new SchemaChangeHandler();
+        AlterJobV2 pendingEntry = nextJobEntry(job.getJobId());
+        Assertions.assertEquals(JobState.PENDING, pendingEntry.getJobState());
+        replayOn(followerMetastore, followerHandler, pendingEntry);
+        replayTempPartitionAdd(followerMetastore);
+        Assertions.assertEquals(List.of("p202401"), tempPartitionNames(followerTable));
+        List<Long> tempTabletIds = tabletIds(followerTable.getTempPartitions());
+        assertInInvertedIndex(tempTabletIds);
+
+        AlterJobV2 cancelledEntry = nextJobEntry(job.getJobId());
+        Assertions.assertEquals(JobState.CANCELLED, cancelledEntry.getJobState());
+        AlterJobV2 retained = followerHandler.getAlterJobsV2().get(job.getJobId());
+        Assertions.assertEquals(JobState.PENDING, retained.getJobState());
+
+        for (int replay = 0; replay < 2; replay++) {
+            replayOn(followerMetastore, followerHandler, cancelledEntry);
+            Assertions.assertNull(followerTable.getPartition("p202401", true), "cancelled temp partition p202401");
+            assertTempPartitionsDropped(followerTable, tempTabletIds);
+            Assertions.assertSame(retained, followerHandler.getAlterJobsV2().get(job.getJobId()));
+            Assertions.assertEquals(JobState.CANCELLED, retained.getJobState());
+            Assertions.assertEquals(cancelReason, retained.errMsg);
+            Assertions.assertEquals(catalogSnapshot(table), catalogSnapshot(followerTable));
+        }
     }
 
     @Test
@@ -768,12 +808,7 @@ public class MergePartitionJobTest extends DDLTestBase {
         AlterJobV2 pending = nextJobEntry(jobId);
         Assertions.assertEquals(JobState.PENDING, pending.getJobState());
         replayOn(metastore, handler, pending);
-        AddPartitionsInfoV2 tempPartitions = (AddPartitionsInfoV2) UtFrameUtils.PseudoJournalReplayer
-                .replayNextJournal(OperationType.OP_ADD_PARTITIONS_V2);
-        for (PartitionPersistInfoV2 info : tempPartitions.getAddPartitionInfos()) {
-            Assertions.assertTrue(info.isTempPartition());
-            metastore.replayAddPartition(info);
-        }
+        replayTempPartitionAdd(metastore);
         AlterJobV2 waitingTxn = nextJobEntry(jobId);
         Assertions.assertEquals(JobState.WAITING_TXN, waitingTxn.getJobState());
         replayOn(metastore, handler, waitingTxn);
@@ -786,6 +821,15 @@ public class MergePartitionJobTest extends DDLTestBase {
         AlterJobV2 finalEntry = nextJobEntry(jobId);
         Assertions.assertTrue(finalEntry.isDone());
         return finalEntry;
+    }
+
+    private static void replayTempPartitionAdd(LocalMetastore metastore) throws Exception {
+        AddPartitionsInfoV2 tempPartitions = (AddPartitionsInfoV2) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_ADD_PARTITIONS_V2);
+        for (PartitionPersistInfoV2 info : tempPartitions.getAddPartitionInfos()) {
+            Assertions.assertTrue(info.isTempPartition());
+            metastore.replayAddPartition(info);
+        }
     }
 
     /**

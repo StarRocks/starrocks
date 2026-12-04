@@ -233,6 +233,31 @@ public class FoldConstantsRuleTest {
     }
 
     @Test
+    public void foldUtcTimestampCastsPreservesWallClock() {
+        for (String fraction : List.of("", ".2", ".20", ".205", ".2052", ".20526", ".205260")) {
+            String value = "2026-10-20 08:42:44" + fraction + " UTC";
+            LocalDateTime expected = LocalDateTime.parse("2026-10-20T08:42:44" + fraction);
+            for (boolean implicit : new boolean[] {false, true}) {
+                ScalarOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value), implicit);
+                assertEquals(ConstantOperator.createDatetime(expected), rule.apply(cast, null), value);
+                ScalarOperator dateCast = new CastOperator(DateType.DATE, ConstantOperator.createVarchar(value), implicit);
+                assertEquals(ConstantOperator.createDate(expected.toLocalDate().atStartOfDay()),
+                        rule.apply(dateCast, null), value);
+            }
+        }
+    }
+
+    @Test
+    public void unsupportedUtcTimestampCastsRemainUnfolded() {
+        for (String value : List.of("2026-02-30 08:42:44 UTC", "2026-10-20 24:00:00 UTC",
+                "2026-10-20 08:42:44.2052601 UTC", "2026-10-20 08:42:44 UTCjunk",
+                "0000-01-01 00:00:00 UTC", "2026-10-20 08:42:44 America/Los_Angeles")) {
+            CastOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value));
+            assertEquals(cast, rule.apply(cast, null), value);
+        }
+    }
+
+    @Test
     public void explicitCharCastTruncatesButAssignmentCastPreservesValue() {
         ConstantOperator value = ConstantOperator.createBigint(1775580223839L);
         CharType target = new CharType(10);

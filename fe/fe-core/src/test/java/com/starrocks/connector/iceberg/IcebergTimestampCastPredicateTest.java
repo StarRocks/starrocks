@@ -42,6 +42,7 @@ import org.junit.jupiter.api.Test;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
 
@@ -83,13 +84,77 @@ public class IcebergTimestampCastPredicateTest {
         for (String value : List.of("2026-02-30 08:42:44.205260+00:00",
                 "+02026-10-20 08:42:44.205260+00:00",
                 "2026-10-20 08:42:44.205260+19:00", "2026-10-20 08:42:44.205260+00:00junk",
-                "2026-10-20 08:42:44.2052601+00:00")) {
+                "2026-10-20 08:42:44.2052601+00:00", "2026-02-30 08:42:44 UTC",
+                "2026-10-20 08:42:44.2052601 UTC", "2026-10-20 08:42:44 UTCjunk")) {
             CastOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value));
             ScalarOperator result = fold.apply(cast, null);
             Assertions.assertEquals(cast, result, value);
             Expression actual = converter.convert(List.of(new BinaryPredicateOperator(BinaryType.GE, TS, result)),
                     new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct()));
             Assertions.assertEquals(Expression.Operation.TRUE, actual.op(), value);
+        }
+    }
+
+    @Test
+    public void testUtcTimestampComparisonsReachIceberg() {
+        long value = micros(LocalDateTime.of(2026, 10, 22, 12, 0, 5, 205260000));
+        ScalarOperator constant = foldedTimestamp("2026-10-22 12:00:05.205260 UTC");
+        Assertions.assertInstanceOf(ConstantOperator.class, constant);
+        for (BinaryType comparison : List.of(BinaryType.LT, BinaryType.LE, BinaryType.GT, BinaryType.GE, BinaryType.EQ)) {
+            Expression actual = converter.convert(List.of(new BinaryPredicateOperator(comparison, TS, constant)),
+                    new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct()));
+            Expression expected = switch (comparison) {
+                case LT -> Expressions.lessThan("ts", value);
+                case LE -> Expressions.lessThanOrEqual("ts", value);
+                case GT -> Expressions.greaterThan("ts", value);
+                case GE -> Expressions.greaterThanOrEqual("ts", value);
+                case EQ -> Expressions.equal("ts", value);
+                default -> throw new AssertionError(comparison);
+            };
+            Assertions.assertEquals(expected.toString(), actual.toString(), comparison.toString());
+            Evaluator actualEvaluator = new Evaluator(SCHEMA.asStruct(), actual);
+            Evaluator expectedEvaluator = new Evaluator(SCHEMA.asStruct(), expected);
+            for (long input : new long[] {value - 1, value, value + 1}) {
+                Assertions.assertEquals(expectedEvaluator.eval(row(input)), actualEvaluator.eval(row(input)),
+                        comparison + ": " + input);
+            }
+        }
+    }
+
+    @Test
+    public void testUtcTimestampBoundsPruneAcrossSupportedYears() {
+        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSS");
+        for (LocalDateTime value : List.of(LocalDateTime.of(1, 1, 1, 0, 0),
+                LocalDateTime.of(1600, 2, 29, 0, 0, 0, 123456000),
+                LocalDateTime.of(1677, 9, 21, 0, 12, 43, 145224000),
+                LocalDateTime.of(1678, 1, 1, 0, 0),
+                LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999999000), LocalDateTime.of(1970, 1, 1, 0, 0),
+                LocalDateTime.of(2262, 4, 11, 23, 47, 16, 854775000),
+                LocalDateTime.of(2262, 4, 11, 23, 47, 16, 854776000),
+                LocalDateTime.of(9999, 12, 31, 23, 59, 59, 999999000))) {
+            ScalarOperator constant = foldedTimestamp(value.format(formatter) + " UTC");
+            Assertions.assertEquals(value, ((ConstantOperator) constant).getDatetime());
+            long expectedMicros = micros(value);
+            DataFile before = dataFile("before", Types.TimestampType.withoutZone(), expectedMicros - 1, expectedMicros - 1);
+            DataFile at = dataFile("at", Types.TimestampType.withoutZone(), expectedMicros, expectedMicros);
+            DataFile after = dataFile("after", Types.TimestampType.withoutZone(), expectedMicros + 1, expectedMicros + 1);
+            DataFile withoutStats = DataFiles.builder(PartitionSpec.unpartitioned())
+                    .withPath("/without-stats.parquet").withFormat(FileFormat.PARQUET)
+                    .withFileSizeInBytes(1024).withRecordCount(10).build();
+            Expression lower = converter.convert(List.of(new BinaryPredicateOperator(BinaryType.GE, TS, constant)),
+                    new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct()));
+            Expression upper = converter.convert(List.of(new BinaryPredicateOperator(BinaryType.LE, TS, constant)),
+                    new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct()));
+            InclusiveMetricsEvaluator lowerEvaluator = new InclusiveMetricsEvaluator(SCHEMA, lower);
+            InclusiveMetricsEvaluator upperEvaluator = new InclusiveMetricsEvaluator(SCHEMA, upper);
+            Assertions.assertFalse(lowerEvaluator.eval(before), value.toString());
+            Assertions.assertTrue(lowerEvaluator.eval(at), value.toString());
+            Assertions.assertTrue(lowerEvaluator.eval(after), value.toString());
+            Assertions.assertTrue(upperEvaluator.eval(before), value.toString());
+            Assertions.assertTrue(upperEvaluator.eval(at), value.toString());
+            Assertions.assertFalse(upperEvaluator.eval(after), value.toString());
+            Assertions.assertTrue(lowerEvaluator.eval(withoutStats), value.toString());
+            Assertions.assertTrue(upperEvaluator.eval(withoutStats), value.toString());
         }
     }
 
@@ -111,7 +176,7 @@ public class IcebergTimestampCastPredicateTest {
                     DataFile withoutStats = DataFiles.builder(PartitionSpec.unpartitioned())
                             .withPath("/without-stats.parquet").withFormat(FileFormat.PARQUET)
                             .withFileSizeInBytes(1024).withRecordCount(10).build();
-                    for (String offset : List.of("+00:00", "+05:30", "-07:00")) {
+                    for (String offset : List.of("+00:00", "+05:30", "-07:00", " UTC")) {
                         CastOperator lowerCast = timestampCast("2026-10-20 08:42:44.205260" + offset);
                         CastOperator upperCast = timestampCast("2026-11-03 08:42:44.205260" + offset);
                         ScalarOperatorToIcebergExpr.IcebergContext context =
