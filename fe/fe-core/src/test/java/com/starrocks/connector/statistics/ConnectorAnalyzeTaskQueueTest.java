@@ -26,6 +26,8 @@ import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.statistic.AnalyzeStatus;
 import com.starrocks.utframe.UtFrameUtils;
 import io.trino.hive.$internal.org.apache.commons.lang3.tuple.Triple;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -39,6 +41,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntSupplier;
 
@@ -125,6 +128,21 @@ public class ConnectorAnalyzeTaskQueueTest {
         Assertions.assertEquals(0, queue.getPendingTaskSize());
     }
 
+    private static class InstantTask extends ConnectorAnalyzeTask {
+        private final AtomicInteger runCount;
+
+        InstantTask(Triple<String, Database, Table> tableTriple, Set<String> columns, AtomicInteger runCount) {
+            super(tableTriple, columns);
+            this.runCount = runCount;
+        }
+
+        @Override
+        public Optional<AnalyzeStatus> run() {
+            runCount.incrementAndGet();
+            return Optional.empty();
+        }
+    }
+
     private static class BlockingTask extends ConnectorAnalyzeTask {
         private final CountDownLatch latch = new CountDownLatch(1);
         private final AtomicInteger runCount;
@@ -196,15 +214,92 @@ public class ConnectorAnalyzeTaskQueueTest {
             Assertions.assertEquals(1, runCount.get());
 
             task1.finish();
-            waitUntil(queue::getRunningTaskSize, 0);
-
-            queue.schedulePendingTask();
-            Assertions.assertEquals(0, queue.getPendingTaskSize());
+            // the finishing task starts the pending one itself; no new schedule tick is needed
             waitUntil(runCount::get, 2);
+            Assertions.assertEquals(0, queue.getPendingTaskSize());
             Assertions.assertEquals(1, queue.getRunningTaskSize());
 
             task2.finish();
             waitUntil(queue::getRunningTaskSize, 0);
+        } finally {
+            Config.connector_table_query_trigger_analyze_max_running_task_num = oldLimit;
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testNextPendingTaskStartsWhenOneFinishes() {
+        Triple<String, Database, Table> tableTriple = getOrdersTableTriple();
+        int oldLimit = Config.connector_table_query_trigger_analyze_max_running_task_num;
+        Config.connector_table_query_trigger_analyze_max_running_task_num = 2;
+        ExecutorService pool = ThreadPoolManager.newDaemonThreadPool(2, 2, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(2), new ThreadPoolExecutor.AbortPolicy(),
+                "connector-trigger-analyze-test-pool", false);
+        try {
+            ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue(pool);
+            AtomicInteger runCount = new AtomicInteger();
+            int tables = 6;
+            for (int i = 0; i < tables; i++) {
+                queue.addPendingTask("uuid-" + i, new InstantTask(tableTriple, Sets.newHashSet("o_orderkey"), runCount));
+            }
+            // one schedule tick only: every task must still run, each one dispatching the next as it finishes
+            queue.schedulePendingTask();
+            waitUntil(runCount::get, tables);
+            waitUntil(queue::getPendingTaskSize, 0);
+            Assertions.assertEquals(tables, runCount.get());
+        } finally {
+            Config.connector_table_query_trigger_analyze_max_running_task_num = oldLimit;
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testNoDispatchFromCompletionAfterLosingLeadership() {
+        Triple<String, Database, Table> tableTriple = getOrdersTableTriple();
+        String tableUUID = tableTriple.getRight().getUUID();
+        int oldLimit = Config.connector_table_query_trigger_analyze_max_running_task_num;
+        Config.connector_table_query_trigger_analyze_max_running_task_num = 2;
+        AtomicBoolean leader = new AtomicBoolean(true);
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public boolean isLeader() {
+                return leader.get();
+            }
+        };
+        ExecutorService pool = ThreadPoolManager.newDaemonThreadPool(2, 2, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(2), new ThreadPoolExecutor.AbortPolicy(),
+                "connector-trigger-analyze-test-pool", false);
+        try {
+            ConnectorAnalyzeTaskQueue queue = new ConnectorAnalyzeTaskQueue(pool);
+            AtomicInteger runCount = new AtomicInteger();
+            BlockingTask task1 = new BlockingTask(tableTriple, Sets.newHashSet("o_orderkey"), runCount);
+            queue.addPendingTask(tableUUID, task1);
+            queue.schedulePendingTask();
+            waitUntil(runCount::get, 1);
+
+            // queued while this FE was still the leader
+            queue.addPendingTask("uuid-after-demotion", new InstantTask(tableTriple,
+                    Sets.newHashSet("o_orderkey"), runCount));
+            Assertions.assertEquals(1, queue.getPendingTaskSize());
+
+            // the running collection finishes after demotion: it must not start the pending task, which a
+            // follower would consume with a journal write that the closed WAL rejects
+            leader.set(false);
+            task1.finish();
+            waitUntil(queue::getRunningTaskSize, 0);
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            Assertions.assertEquals(1, runCount.get());
+            Assertions.assertEquals(1, queue.getPendingTaskSize());
+
+            // the next periodic tick on the leader dispatches it
+            leader.set(true);
+            queue.schedulePendingTask();
+            waitUntil(runCount::get, 2);
+            waitUntil(queue::getPendingTaskSize, 0);
         } finally {
             Config.connector_table_query_trigger_analyze_max_running_task_num = oldLimit;
             pool.shutdownNow();
