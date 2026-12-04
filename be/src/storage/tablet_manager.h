@@ -262,8 +262,9 @@ private:
     StatusOr<TabletSharedPtr> _create_tablet_meta_and_dir_unlocked(const TCreateTabletReq& request,
                                                                    bool is_schema_change, const Tablet* base_tablet,
                                                                    const std::vector<DataDir*>& data_dirs);
-    Status _create_tablet_meta_unlocked(const TCreateTabletReq& request, DataDir* store, bool is_schema_change_tablet,
-                                        const Tablet* base_tablet, TabletMetaSharedPtr* tablet_meta);
+    Status _create_tablet_meta_unlocked(const TCreateTabletReq& request, uint64_t shard_id,
+                                        bool is_schema_change_tablet, const Tablet* base_tablet,
+                                        TabletMetaSharedPtr* tablet_meta);
 
     void _build_tablet_stat();
 
