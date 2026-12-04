@@ -1,0 +1,16 @@
+-- name: test_mv_date_trunc_date_bound_in_projection
+-- `sale_date <= DATE '...'` rewritten over a date_trunc('month') MV became `sale_month < DATETIME '...'`; inside a
+-- projection no implicit cast was added and the comparison was false for every row (RB-1416).
+create table t_sales (sale_id int not null, sale_date date not null, channel varchar(20) null) duplicate key(sale_id, sale_date) partition by date_trunc('day', sale_date) distributed by hash(sale_id) buckets 3 properties ("replication_num" = "1");
+insert into t_sales values (1,'2024-01-01','online'),(2,'2024-01-31',''),(3,'2024-02-15','store'),(4,'2024-03-31',null),(5,'2024-06-30','phone'),(6,'2024-07-01','online');
+create materialized view mv_sales_by_month partition by sale_month distributed by hash(sale_month) buckets 3 refresh deferred manual properties ("replication_num" = "1") as select date_trunc('month', sale_date) as sale_month, channel, count(*) as cnt_rows from t_sales group by date_trunc('month', sale_date), channel;
+refresh materialized view mv_sales_by_month with sync mode;
+select min(not ((sale_date between date '2024-01-01' and date '2024-06-30') & (channel regexp 'e$'))) from t_sales;
+select min(distinct not ((sale_date between date '2024-01-01' and date '2024-06-30') & (channel regexp 'e$'))) from t_sales;
+select sale_date between date '2024-01-01' and date '2024-06-30' as in_range, count(*) from t_sales group by 1 order by 1;
+select sale_date <= date '2024-03-31' as until_march, count(*) from t_sales group by 1 order by 1;
+select count(*) from t_sales where sale_date between date '2024-01-01' and date '2024-03-31';
+set enable_materialized_view_rewrite = false;
+select min(not ((sale_date between date '2024-01-01' and date '2024-06-30') & (channel regexp 'e$'))) from t_sales;
+select sale_date between date '2024-01-01' and date '2024-06-30' as in_range, count(*) from t_sales group by 1 order by 1;
+set enable_materialized_view_rewrite = true;
