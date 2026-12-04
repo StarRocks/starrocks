@@ -38,9 +38,13 @@
 #include <gtest/gtest.h>
 #include <pthread.h>
 
+#include <atomic>
 #include <future>
+#include <thread>
+#include <vector>
 
 #include "gen_cpp/InternalService_types.h"
+#include "runtime/query_statistics.h"
 
 namespace starrocks {
 
@@ -96,6 +100,53 @@ TEST_F(BufferControlBlockTest, get_add_after_cancel) {
 
     TFetchDataResult get_result;
     ASSERT_FALSE(control_block.get_batch(&get_result).ok());
+}
+
+// The result sink hands the final statistics to the control block while RPC and timer threads read them under
+// the block lock (RB-1284). Replacing them without that lock races with the readers and with another writer, and a
+// torn shared_ptr assignment releases the statistics twice.
+TEST_F(BufferControlBlockTest, query_statistics_replaced_concurrently) {
+    auto control_block = std::make_shared<BufferControlBlock>(TUniqueId(), 1024);
+    ASSERT_TRUE(control_block->init().ok());
+
+    constexpr int kWriters = 4;
+    constexpr int kRounds = 20000;
+    std::vector<std::shared_ptr<QueryStatistics>> statistics;
+    for (int i = 0; i < kWriters; ++i) {
+        statistics.emplace_back(std::make_shared<QueryStatistics>());
+    }
+    std::atomic<bool> stop{false};
+    std::thread reader([&] {
+        while (!stop) {
+            control_block->update_num_written_rows(1);
+        }
+    });
+    std::vector<std::thread> writers;
+    for (int i = 0; i < kWriters; ++i) {
+        writers.emplace_back([&, i] {
+            for (int round = 0; round < kRounds; ++round) {
+                control_block->set_query_statistics(statistics[i]);
+                control_block->update_num_written_rows(round);
+            }
+        });
+    }
+    for (auto& writer : writers) {
+        writer.join();
+    }
+    stop = true;
+    reader.join();
+
+    // Exactly one of the statistics is still held by the block, each of the others only by the test.
+    long held = 0;
+    for (const auto& s : statistics) {
+        held += s.use_count() - 1;
+    }
+    EXPECT_EQ(1, held);
+    control_block->cancel();
+    control_block.reset();
+    for (const auto& s : statistics) {
+        EXPECT_EQ(1, s.use_count());
+    }
 }
 
 void* cancel_thread(void* param) {
