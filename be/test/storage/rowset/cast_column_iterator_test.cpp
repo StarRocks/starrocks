@@ -34,7 +34,6 @@
 #include "storage/tablet_schema_helper.h"
 #include "storage/types.h"
 #include "testutil/assert.h"
-#include "testutil/schema_test_helper.h"
 #include "types/date_value.h"
 #include "types/timestamp_value.h"
 #include "util/defer_op.h"
@@ -193,8 +192,14 @@ protected:
 
     void SetUp() override {
         TabletSchemaPB schema_pb;
-        SchemaTestHelper::add_column_pb(&schema_pb, "pk", "BIGINT", true);
-        SchemaTestHelper::add_column_pb(&schema_pb, "v1", "INT", false);
+        auto add_column = [&schema_pb](const std::string& name, const std::string& type, bool is_key) {
+            auto* col = schema_pb.add_column();
+            col->set_name(name);
+            col->set_is_key(is_key);
+            col->set_type(type);
+        };
+        add_column("pk", "BIGINT", true);
+        add_column("v1", "INT", false);
         _dummy_segment_schema = TabletSchema::create(schema_pb);
 
         _fs = std::make_shared<MemoryFileSystem>();
