@@ -2296,7 +2296,8 @@ public class CompactionSchedulerTest {
 
     /**
      * With autonomous compaction on, score-driven legacy jobs stop, but an explicit request still runs:
-     * ALTER TABLE COMPACT, and the UNSHARE compaction that a tablet split waits for in CLEANING.
+     * ALTER TABLE COMPACT, and the UNSHARE compaction that a tablet split waits for in CLEANING. So does a
+     * partition whose score reaches the ingestion slowdown threshold (100 by default).
      */
     @Test
     public void testPriorityCompactionStillRunsWithAutonomousCompaction() throws Exception {
@@ -2304,17 +2305,22 @@ public class CompactionSchedulerTest {
         PartitionIdentifier byScore = new PartitionIdentifier(1, 2, 3);
         PartitionIdentifier manual = new PartitionIdentifier(1, 2, 4);
         PartitionIdentifier unshare = new PartitionIdentifier(1, 2, 5);
+        PartitionIdentifier slowingDown = new PartitionIdentifier(1, 2, 6);
         for (PartitionIdentifier p : Lists.newArrayList(byScore, manual, unshare)) {
             compactionManager.handleLoadingFinished(p, 10, System.currentTimeMillis(),
-                    Quantiles.compute(Lists.newArrayList(100d)));
+                    Quantiles.compute(Lists.newArrayList(50d)));
         }
+        compactionManager.handleLoadingFinished(slowingDown, 10, System.currentTimeMillis(),
+                Quantiles.compute(Lists.newArrayList(150d)));
         compactionManager.triggerManualCompaction(manual);
         compactionManager.triggerUnshareCompaction(unshare);
 
         boolean savedAutonomous = Config.enable_lake_autonomous_compaction;
         int savedMaxTasks = Config.lake_compaction_max_tasks;
+        long savedSlowdown = Config.lake_ingest_slowdown_threshold;
         Config.enable_lake_autonomous_compaction = true;
         Config.lake_compaction_max_tasks = 100;
+        Config.lake_ingest_slowdown_threshold = 100;
         try {
             MockedWarehouseManager mockedWarehouseManager = new MockedWarehouseManager();
             mockedWarehouseManager.initDefaultWarehouse();
@@ -2339,10 +2345,11 @@ public class CompactionSchedulerTest {
             method.setAccessible(true);
             method.invoke(compactionScheduler);
 
-            Assertions.assertEquals(Sets.newHashSet(manual, unshare), Sets.newHashSet(started));
+            Assertions.assertEquals(Sets.newHashSet(manual, unshare, slowingDown), Sets.newHashSet(started));
         } finally {
             Config.enable_lake_autonomous_compaction = savedAutonomous;
             Config.lake_compaction_max_tasks = savedMaxTasks;
+            Config.lake_ingest_slowdown_threshold = savedSlowdown;
         }
     }
 
