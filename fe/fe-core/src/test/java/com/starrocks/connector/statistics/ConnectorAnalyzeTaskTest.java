@@ -121,6 +121,9 @@ public class ConnectorAnalyzeTaskTest {
         Assertions.assertTrue(result.get() instanceof ExternalAnalyzeStatus);
         ExternalAnalyzeStatus externalAnalyzeStatusResult = (ExternalAnalyzeStatus) result.get();
         Assertions.assertEquals(List.of("o_orderkey"), externalAnalyzeStatusResult.getColumns());
+        // the run reports its freshness check, for the queue to hold later triggers off
+        Assertions.assertNotNull(task1.getCheckedTableUpdateTime());
+        Assertions.assertTrue(task1.getCheckedAtMs() > 0);
     }
 
     @Test
