@@ -37,6 +37,7 @@
 #include "common/brpc/internal_service_recoverable_stub.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/config_network_fwd.h"
+#include "common/config_rpc_client_fwd.h"
 #include "common/runtime_profile.h"
 #include "common/system/backend_options.h"
 #include "exec/exec_env.h"
@@ -502,6 +503,8 @@ class HangingInternalService : public starrocks::PInternalService {
 public:
     using Latch = CountDownLatch;
 
+    explicit HangingInternalService(int expected_requests = 1) : received(expected_requests) {}
+
     void transmit_chunk(google::protobuf::RpcController* /*controller*/,
                         const starrocks::PTransmitChunkParams* /*request*/, starrocks::PTransmitChunkResult* response,
                         google::protobuf::Closure* done) override {
@@ -514,7 +517,7 @@ public:
         done->Run();
     }
 
-    Latch received{1};
+    Latch received;
     Latch release{1};
 };
 
@@ -623,6 +626,139 @@ TEST_F(SinkBufferCancelTest, cancel_aborts_inflight_rpc) {
     const auto elapsed =
             std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - cancel_start);
     EXPECT_LT(elapsed.count(), 30) << "cancellation did not abort the in-flight RPC promptly";
+}
+
+class SinkBufferConnectionLoadTest : public SinkBufferCancelTest {
+protected:
+    void SetUp() override {
+        SinkBufferCancelTest::SetUp();
+        _saved_connection_type = config::brpc_connection_type;
+        _saved_max_connections = config::brpc_max_connections_per_server;
+    }
+
+    void TearDown() override {
+        config::brpc_connection_type = _saved_connection_type;
+        config::brpc_max_connections_per_server = _saved_max_connections;
+        SinkBufferCancelTest::TearDown();
+    }
+
+    void cancel_and_wait(const std::vector<std::shared_ptr<SinkBuffer>>& buffers) {
+        for (const auto& buffer : buffers) {
+            buffer->cancel_one_sinker(_runtime_state.get());
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        for (const auto& buffer : buffers) {
+            while (!buffer->is_finished() && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            EXPECT_TRUE(buffer->is_finished());
+        }
+    }
+
+    std::string _saved_connection_type;
+    int32_t _saved_max_connections = 0;
+};
+
+// With more than one single connection per server, every RPC on the internal stub is counted as in flight on its
+// connection until it completes, and an exchange reports when it sends behind RPCs that are already in flight.
+TEST_F(SinkBufferConnectionLoadTest, reports_rpcs_sent_on_busy_connection) {
+    config::brpc_connection_type = "single";
+    config::brpc_max_connections_per_server = 2;
+
+    brpc::Server server;
+    HangingInternalService service(/*expected_requests*/ 2);
+    brpc::ServerOptions options;
+    options.num_threads = 4;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    const int port = server.listen_address().port;
+    DeferOp stop_server([&] {
+        service.release.count_down();
+        server.Stop(0);
+        server.Join();
+    });
+
+    // Two exchanges (e.g. two queries) whose channels share one connection.
+    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
+    ASSERT_OK(stub->reset_channel());
+
+    std::vector<std::shared_ptr<SinkBuffer>> buffers;
+    for (int i = 0; i < 2; ++i) {
+        auto dest_id = make_dest_id(/*lo*/ 3000 + i);
+        auto buffer = make_remote_sink_buffer(port, dest_id);
+        buffer->incr_sinker(_runtime_state.get());
+        auto request = make_request(dest_id, port, stub);
+        request.attachment.append(std::string(1000, 'x'));
+        ASSERT_OK(buffer->add_request(request));
+        buffers.emplace_back(std::move(buffer));
+
+        // Make sure the first RPC is in flight before the second exchange sends.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (stub->num_in_flight_rpcs() < i + 1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_EQ(i + 1, stub->num_in_flight_rpcs());
+    }
+    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
+    EXPECT_EQ(2, stub->num_in_flight_rpcs());
+    EXPECT_GE(stub->num_in_flight_payload_bytes(), 2000);
+
+    {
+        RuntimeProfile profile("first exchange");
+        buffers[0]->update_profile(&profile);
+        ASSERT_NE(nullptr, profile.get_counter("RpcOnBusyConnectionCount"));
+        ASSERT_NE(nullptr, profile.get_counter("PeakConnectionInFlightRpcNum"));
+        EXPECT_EQ(0, profile.get_counter("RpcOnBusyConnectionCount")->value());
+        EXPECT_EQ(0, profile.get_counter("PeakConnectionInFlightRpcNum")->value());
+    }
+    {
+        RuntimeProfile profile("second exchange");
+        buffers[1]->update_profile(&profile);
+        EXPECT_EQ(1, profile.get_counter("RpcOnBusyConnectionCount")->value());
+        EXPECT_EQ(1, profile.get_counter("PeakConnectionInFlightRpcNum")->value());
+    }
+
+    // Cancelling fails the in-flight RPCs on the client side, which releases their accounting.
+    cancel_and_wait(buffers);
+    EXPECT_EQ(0, stub->num_in_flight_rpcs());
+    EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
+}
+
+// With the default of one connection per server, RPCs are not accounted and the counters are not reported.
+TEST_F(SinkBufferConnectionLoadTest, no_accounting_with_one_connection) {
+    config::brpc_connection_type = "single";
+    config::brpc_max_connections_per_server = 1;
+
+    brpc::Server server;
+    HangingInternalService service;
+    brpc::ServerOptions options;
+    options.num_threads = 2;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    const int port = server.listen_address().port;
+    DeferOp stop_server([&] {
+        service.release.count_down();
+        server.Stop(0);
+        server.Join();
+    });
+
+    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address(), "");
+    ASSERT_OK(stub->reset_channel());
+
+    auto dest_id = make_dest_id(/*lo*/ 4000);
+    auto buffer = make_remote_sink_buffer(port, dest_id);
+    buffer->incr_sinker(_runtime_state.get());
+    auto request = make_request(dest_id, port, stub);
+    ASSERT_OK(buffer->add_request(request));
+    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
+    EXPECT_EQ(0, stub->num_in_flight_rpcs());
+
+    RuntimeProfile profile("exchange");
+    buffer->update_profile(&profile);
+    EXPECT_EQ(nullptr, profile.get_counter("RpcOnBusyConnectionCount"));
+    EXPECT_EQ(nullptr, profile.get_counter("PeakConnectionInFlightRpcNum"));
+
+    cancel_and_wait({buffer});
 }
 
 // cancel_one_sinker() must be safe when there are no in-flight RPCs registered (the swap-and-reset

@@ -124,6 +124,7 @@ private:
 
     // send by rpc or http
     Status _send_rpc(DisposableClosure<PTransmitChunkResult, ClosureContext>* closure, const TransmitChunkInfo& req);
+    void _record_connection_load(int64_t in_flight_rpcs);
 
     // Roughly estimate network time which is defined as the time between sending a and receiving a packet,
     // and the processing time of both sides are excluded
@@ -210,6 +211,10 @@ private:
 
     std::atomic<int64_t> _rpc_count = 0;
     std::atomic<int64_t> _rpc_cumulative_time = 0;
+    // RPCs sent on a connection that already had RPCs in flight, and the largest such in-flight count. Only
+    // collected when brpc_connection_load_accounting_enabled().
+    std::atomic<int64_t> _rpc_on_busy_connection_count = 0;
+    std::atomic<int64_t> _peak_connection_in_flight_rpc = 0;
 
     std::unique_ptr<MemTracker> _buffered_mem_usage;
     // RuntimeProfile counters

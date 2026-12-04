@@ -26,6 +26,7 @@
 #include "base/time/time.h"
 #include "base/uid_util.h"
 #include "base/utility/defer_op.h"
+#include "common/brpc/brpc_connection_load.h"
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc_helper.h"
 #include "common/config_exec_flow_fwd.h"
@@ -224,6 +225,17 @@ void SinkBuffer::update_profile(RuntimeProfile* profile) {
 
     COUNTER_SET(network_timer, _network_time());
     COUNTER_SET(overall_timer, _last_receive_time - _first_send_time);
+
+    if (brpc_connection_load_accounting_enabled()) {
+        // How often this exchange queued behind other RPCs on the same bRPC connection, from this or any other
+        // query or load, and how deep that queue was.
+        RuntimeProfile::Counter* busy_connection_counter =
+                ADD_COUNTER(profile, "RpcOnBusyConnectionCount", TUnit::UNIT);
+        RuntimeProfile::Counter* peak_connection_in_flight_counter =
+                ADD_COUNTER(profile, "PeakConnectionInFlightRpcNum", TUnit::UNIT);
+        COUNTER_SET(busy_connection_counter, _rpc_on_busy_connection_count.load(std::memory_order_relaxed));
+        COUNTER_SET(peak_connection_in_flight_counter, _peak_connection_in_flight_rpc.load(std::memory_order_relaxed));
+    }
 
     const int64_t buffer_full_time = _full_time.load();
     const int64_t pending_finish_time = MonotonicNanos() - _pending_timestamp;
@@ -578,9 +590,26 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
+        if (brpc_connection_load_accounting_enabled()) {
+            _record_connection_load(request.brpc_stub->num_in_flight_rpcs());
+        }
         request.brpc_stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
     }
     return Status::OK();
+}
+
+void SinkBuffer::_record_connection_load(int64_t in_flight_rpcs) {
+    // A snapshot taken just before the send; other senders on the same connection may change it concurrently,
+    // which is acceptable for a diagnostic counter.
+    if (in_flight_rpcs <= 0) {
+        return;
+    }
+    _rpc_on_busy_connection_count.fetch_add(1, std::memory_order_relaxed);
+    int64_t current_max = _peak_connection_in_flight_rpc.load(std::memory_order_relaxed);
+    while (in_flight_rpcs > current_max &&
+           !_peak_connection_in_flight_rpc.compare_exchange_weak(current_max, in_flight_rpcs,
+                                                                std::memory_order_relaxed)) {
+    }
 }
 
 } // namespace starrocks::pipeline

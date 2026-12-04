@@ -320,6 +320,8 @@ OLAP_SCANオペレーターに似ていますが、Iceberg/Hive/Hudi/Deltaなど
 | SinkBufferMemoryLimit | Sink Buffer のメモリ上限。デフォルトは `sink_buffer_mem_limit_per_driver` × 宛先の数です。上限に達すると、リクエストが完了するまで Sink はデータの受け入れを停止します。 |
 | SinkBufferPeakInFlightRpcNum | 同時に実行中の RPC 数のピーク値。 |
 | SinkBufferPeakRequestNum | Sink Buffer で送信待ちまたは送信中のリクエスト数のピーク値。 |
+| RpcOnBusyConnectionCount | 実行中の RPC がすでにある bRPC 接続で送信された RPC の数。実行中の RPC は、このクエリのものか、他のクエリまたはロードのものです。`brpc_connection_type` が `single` で、`brpc_max_connections_per_server` が 1 より大きい場合にのみ出力されます。 |
+| PeakConnectionInFlightRpcNum | この Exchange が RPC を送信した時点で、その接続上ですでに実行中だった RPC 数のピーク値。`RpcOnBusyConnectionCount` と同じ条件で出力されます。 |
 | CompressTime | 圧縮時間。 |
 | CompressedInputBytes | 実際に圧縮器へ入力されたシリアライズ済み（圧縮前）データのサイズ。アダプティブ圧縮戦略によってスキップされた chunk は含まれません。`CompressedInputBytes / CompressedBytes` が圧縮率であり、`SerializedBytes - CompressedInputBytes` が圧縮されなかったデータのサイズです。 |
 | CompressedBytes | 圧縮データのサイズ。実際に圧縮された chunk のみが対象です。 |
