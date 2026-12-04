@@ -399,7 +399,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：ミリ秒
 - 変更可能：Yes
 - 説明：`group_file_url` が `http://` または `https://` の URL である File Group Provider の接続タイムアウト。正の値でなければなりません。この時間内にサーバーが接続を受け付けない場合、CREATE または ALTER GROUP PROVIDER ステートメントは失敗し、Group Provider は以前の設定を保持します。上限がなければ、応答しないサーバーはステートメントだけでなく、すべての FE のジャーナル再生もブロックします。
-- 導入時期：v4.2
+- 導入時期：v4.1.7
 
 ### `group_provider_http_read_timeout_ms`
 
@@ -408,7 +408,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：ミリ秒
 - 変更可能：Yes
 - 説明：`group_file_url` が `http://` または `https://` の URL である File Group Provider の読み取りタイムアウト。正の値でなければなりません。接続済みのサーバーが応答しないまま待てる時間の上限で、超過すると取得は失敗します。失敗時の動作は `group_provider_http_connect_timeout_ms` を参照してください。
-- 導入時期：v4.2
+- 導入時期：v4.1.7
 
 ### `hdfs_file_system_expire_seconds`
 
@@ -426,6 +426,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：共有データテーブルに対する ADD INDEX および DROP INDEX の変更を、シャドウインデックスを作成しないメタデータのみの高速パスで処理するかどうか。`false` に設定すると、通常のスキーマ変更の経路にフォールバックします。この項目はセーフティバルブとして用意されており、高速パスがサポートされるデフォルトです。
+- 導入バージョン: v4.2.0
 
 ### `lake_autovacuum_grace_period_minutes`
 
@@ -443,7 +444,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：共有データクラスターにおけるインクリメンタル（分割・再開可能）AutoVacuum の 1 ラウンドあたりの作業量上限。1 回の AutoVacuum ラウンドが 1 つのパーティションに対してコミットおよび提案できるメタデータバージョンの最大数です。インクリメンタルプロトコルは常に有効で無効化できません。レガシーの一括走査パスはその後で安全に再開できない（分割ラウンドが残したチェーンの穴で停止し、その下のガベージを取りこぼす）ため、フォールバックは存在しません。この値は各ラウンドの作業量を制限するだけで、大量に蓄積された履歴バージョンが、1 回の RPC でタイムアウトを繰り返すことなく、複数のラウンドにわたって段階的に削除されるようにします。`100` 未満の値は `100` に切り上げられます（1 ラウンドあたりの予算が小さすぎるとバックログの削除に多くのラウンドが必要になるため）。tablet からノードへのルーティングは変更しません。
-- 導入時期：v4.1.0
+- 導入時期：v4.2.0
 
 ### `lake_autovacuum_parallel_partitions`
 
@@ -479,7 +480,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：共有データクラスタで増分 AutoVacuum がスタックした場合の復旧用エスケープハッチ：増分 vacuum 状態を強制リセットする物理パーティション ID のセミコロン区切りリスト（形式 `id1;id2`）。AutoVacuum デーモンが次にリスト内のパーティションを処理する際、進行中の proposal・再開カーソル・tablet 世代を破棄し（回収済みの retain floor は保持するため、新しいパスは削除済みバージョンを再読み込みしません）、そのラウンドをスキップして、次のラウンドでクリーンなパスを開始します。各 ID は一度だけ消費されます（デーモンがリセット後ただちにリストから削除するため）。したがってスタックしたパスは毎ラウンドリセットされるのではなく、一度だけ促されます。この項目を処理するのは現在の Leader FE だけです：`ADMIN SET FRONTEND CONFIG` は値をすべての FE にブロードキャストしますが、各 FE は Leader になった時点で引き継いだ値を破棄します。そのため failover 直前のリクエストは失われ、新しい Leader に対して再度発行する必要があります。通常運用では空のままにしてください。
-- 導入時期：v26.2.0
+- 導入時期：v4.2.0
 
 ### `lake_compaction_allow_partial_success`
 
@@ -619,7 +620,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 単位：ミリ秒
 - 変更可能：Yes
 - 説明：共有データクラスターにおけるトランザクションのバージョン公開（Publish Version）RPC のタイムアウトです。この値は、FE がコンピュートノードの応答を待つ時間と、コンピュートノードが公開タスクに適用する期限の両方を制限するため、両者は常に一致します。1 つのトランザクションが大量の tablet を公開するなど、公開に本当にデフォルトより長い時間が必要で、公開タイムアウトによってトランザクションが失敗する場合は、この値を上げてください。
-- 導入時期：v4.2.0
+- 導入時期：v4.1.8
 
 ### `slow_publish_partition_log_threshold_ms`
 
@@ -628,7 +629,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 単位：ミリ秒
 - 変更可能：Yes
 - 説明：`PublishVersionDaemon` がパーティション公開の所要時間がこの値を超えた場合に、各フェーズの内訳（`executor_queue` + `db_lock_wait` + `fe_prep` + `rpc`）を WARN レベルで出力するしきい値です。稼働中のクラスターで公開レイテンシを調査する際は、この値を下げてサブ秒単位のジッターを捕捉できます。通常の許容範囲内の遅い公開を抑制するには、この値を上げます。デフォルト値では動作に変更はありません。
-- 導入時期：v4.2
+- 導入時期：v4.1.2
 
 ### `meta_sync_force_delete_shard_meta`
 
@@ -708,7 +709,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 単位：-
 - 変更可能：Yes
 - 説明：共有データクラスターで FE が多数の tablet を担当するコンピュートノードを一度に特定する場合（大きなテーブルに対するクエリやロードの計画時、AutoVacuum によるパーティションのクリーンアップ時、FE による tablet の削除時など）に、1 回の StarMgr リクエストで問い合わせる tablet 数の上限。これを超える問い合わせは、この数以下の tablet を含む複数のリクエストに分割され、順に送信されます。StarMgr は 1 回のリクエストに応答する間 tablet メタデータのロックを保持し、その間は StarMgr のメタデータ変更と、Follower FE での StarMgr メタデータのリプレイがブロックされます。そのため、大きなテーブルの全 tablet を 1 回のリクエストで問い合わせると、数秒間ブロックされることがあります。値を小さくすると 1 回あたりのブロック時間は短くなりますが、リクエスト数は増えます。`1` 未満の値は `1` として扱われます。
-- 導入時期：v4.2.0
+- 導入時期：v4.1.8
 
 ### `lake_scheduler_enable_colocate_group_sample`
 
@@ -859,7 +860,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 単位：ミリ秒
 - 変更可能：Yes
 - 説明：共有データ (lake) モードにおいて、直前の公開が失敗したパーティションを PublishVersionDaemon が再試行するまでの最小間隔です。単一トランザクションの公開パスとバッチ公開パスの両方に適用されます。待機するのは実際に失敗したパーティションだけです。最初の試行で公開できたパーティションが遅延することはなく、先行バージョンが可視になるのを待っているだけのパーティションは失敗とはみなされません。この値を大きくすると、公開が失敗し続ける場合に leader とオブジェクトストレージにかかる負荷は減りますが、原因が解消してからの復旧は遅くなります。`0` を指定するとデーモンの実行ごとに再試行し、バックオフ導入前の動作に戻ります。負の値は `0` として扱われます。
-- 導入時期：v4.1
+- 導入時期：v4.2.0
 
 ### `lake_enable_batch_publish_version`
 
@@ -1039,7 +1040,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 単位：Seconds
 - 変更可能：Yes
 - 説明：`remove_orphan_files` プロシージャの `older_than` は `現在時刻 - この値` より前でなければなりません。これより新しい `older_than` は拒否されます。それほど新しいファイルを削除すると、並行する書き込みがまだコミットしていないデータを消してしまい、テーブルが読み取り不能になるためです。制限されるのは明示的に指定した `older_than` のみで、省略した場合はプロシージャ自身の 7 日のデフォルトが使われます。プロシージャの実行中にそのテーブルへの書き込みが一切ない場合にのみ、この値を小さくしてください。
-- 導入時期：v4.2.0
+- 導入時期：v4.1.5
 
 ## その他
 
@@ -1104,7 +1105,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 単位：-
 - 変更可能：Yes
 - 説明：StarRocks 側での LDAP/AD ユーザー名の照合を大文字小文字の区別なしに緩めるかどうか。`true` に設定すると、`AUTHENTICATION_LDAP_SIMPLE` で作成されたユーザーと大文字小文字だけが異なるログイン名でもそのユーザーに解決されるため、ユーザーごとの DN と付与されたロールが有効になります。また LDAP security integration で認証されたログインは、クライアントが入力した表記ではなくディレクトリが保持する名前をセッション ID として使用します。この項目はログインが解決しうる保存済みユーザーの範囲を広げ、さらに `current_user()` と `SHOW PROCESSLIST` が返す値を変えるため、デフォルトでは無効です。ネイティブパスワード、JWT、OAuth2 で認証されたユーザーは影響を受けません。`AUTHENTICATION_LDAP_SIMPLE` で作成された 2 つのユーザーの名前が大文字小文字だけ異なる場合、その両方に一致するログインはどちらかに解決されるのではなく拒否されます。グループ名の照合はこの項目とは独立しています。
-- 導入時期：v4.2.0
+- 導入時期：v4.1.7
 
 ### `jwks_cache_ttl_seconds`
 
@@ -1202,7 +1203,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 単位：-
 - 変更可能：Yes
 - 説明：LDAP で認証されたユーザーのグループの取得元に関するクラスター全体のデフォルト値。有効な値：`group_provider`（設定された Group Provider のみ。以前のバージョンと同じ動作）、`memberof`（ユーザー自身の LDAP エントリーのグループメンバーシップ属性のみ）、`both`（両方の和集合）。同名の security integration プロパティがこの値を上書きします。不正な値は `group_provider` として扱われ、ERROR レベルで記録されます。これにより、入力ミスによってすべての LDAP ユーザーがログインできなくなることを防ぎます。
-- 導入時期：v4.2
+- 導入時期：v4.1.6
 
 ### `authentication_ldap_simple_memberof_attr`
 
@@ -1211,7 +1212,7 @@ replication 移行では、`lake_compaction_max_tasks = 0` を維持したまま
 - 単位：-
 - 変更可能：Yes
 - 説明：`authentication_ldap_simple_group_source` が `memberof` または `both` の場合に使用される、ユーザーエントリー上でグループメンバーシップを保持する属性名のクラスター全体のデフォルト値。`memberOf` は Active Directory および `memberof` overlay を導入した OpenLDAP に適合します。Oracle Directory Server と 389 Directory Server は `isMemberOf` を使用します。同名の security integration プロパティがこの値を上書きします。
-- 導入時期：v4.2
+- 導入時期：v4.1.6
 
 ### `authentication_ldap_simple_server_host`
 

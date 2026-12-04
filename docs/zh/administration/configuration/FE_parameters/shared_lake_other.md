@@ -399,7 +399,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: `group_file_url` 为 `http://` 或 `https://` URL 的 File Group Provider 的连接超时，必须为正数。服务端在该时间内未接受连接时，CREATE 或 ALTER GROUP PROVIDER 语句失败，Group Provider 保持原有配置。若没有上限，一个永不响应的服务端不仅会卡住该语句，还会卡住每台 FE 的日志回放。
-- 引入版本: v4.2
+- 引入版本: v4.1.7
 
 ### `group_provider_http_read_timeout_ms`
 
@@ -408,7 +408,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: `group_file_url` 为 `http://` 或 `https://` URL 的 File Group Provider 的读取超时，必须为正数。限制已建立连接的服务端最多可以静默多久，超时后读取失败；失败后的行为见 `group_provider_http_connect_timeout_ms`。
-- 引入版本: v4.2
+- 引入版本: v4.1.7
 
 ### `hdfs_file_system_expire_seconds`
 
@@ -426,6 +426,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 存算分离表上的 ADD INDEX 和 DROP INDEX 变更是否走仅修改元数据的快速路径（不创建影子索引）。设置为 `false` 时回退到常规的 Schema Change 路径。该项作为安全开关提供，快速路径是受支持的默认行为。
+- 引入版本：v4.2.0
 
 ### `lake_autovacuum_grace_period_minutes`
 
@@ -443,7 +444,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 存算分离集群中增量（分批、可续传）AutoVacuum 的每轮工作量上限：单轮 AutoVacuum 针对一个分区最多可提交并提议的元数据版本数。增量协议恒为开启、无法关闭——legacy 单次遍历路径无法在其之后安全续删（会停在分批轮次留下的链空洞处，漏掉其下的垃圾），因此没有回退。该值仅限制每轮的工作量，从而让积压的大量历史版本在多轮中逐步清理，而不是反复在单次 RPC 中超时。小于 `100` 的取值会被上调为 `100`（每轮预算过小会导致清理积压需要过多轮次）。该参数不改变 tablet 到节点的路由。
-- 引入版本: v4.1.0
+- 引入版本: v4.2.0
 
 ### `lake_autovacuum_parallel_partitions`
 
@@ -479,7 +480,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 存算分离集群中增量 AutoVacuum 卡死时的恢复手段：以分号分隔的物理分区 ID 列表（格式 `id1;id2`），列出的分区其增量 vacuum 状态将被强制重置。AutoVacuum 守护线程下次处理到列表中的分区时，会丢弃其进行中的 proposal、续跑游标和 tablet 代次（但保留已回收的 retain floor，使新一轮不会重新读取已删除的版本），跳过当前轮，并在下一轮开始一次干净的 pass。每个 ID 只消费一次——守护线程在重置后立即将其从列表中移除——因此卡死的 pass 只被推动一次，而非每轮都重置。该项仅在当前服务的 Leader FE 上生效：`ADMIN SET FRONTEND CONFIG` 会将取值广播到所有 FE，而每个 FE 在成为 Leader 的那一刻会丢弃继承到的取值，因此在 failover 前不久下发的请求会丢失，需要对新 Leader 重新下发。正常运行时请保持为空。
-- 引入版本: v26.2.0
+- 引入版本: v4.2.0
 
 ### `lake_compaction_allow_partial_success`
 
@@ -619,7 +620,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: 存算分离集群中事务版本发布（Publish Version）RPC 的超时时间。该值同时限定 FE 等待计算节点响应的时长和计算节点执行发布任务的截止时间，两者始终保持一致。如果单个事务发布的 tablet 数量很多，发布确实需要更长时间，并因此出现发布超时导致事务失败，可以调大该值。
-- 引入版本: v4.2.0
+- 引入版本: v4.1.8
 
 ### `slow_publish_partition_log_threshold_ms`
 
@@ -628,7 +629,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: 该阈值用于控制 `PublishVersionDaemon` 在分区发布耗时超过此值时，以 WARN 级别打印各阶段耗时明细（`executor_queue` + `db_lock_wait` + `fe_prep` + `rpc`）。在线上集群排查发布延迟时，可调小该值以捕获亚秒级抖动；可调大该值以屏蔽常规的、可接受的慢发布。在默认值下行为无变化。
-- 引入版本: v4.2
+- 引入版本: v4.1.2
 
 ### `meta_sync_force_delete_shard_meta`
 
@@ -708,7 +709,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 存算分离集群中，FE 需要一次性确定大量 tablet 所在的计算节点时（例如为大表规划查询或导入、AutoVacuum 清理分区、FE 删除 tablet），单次向 StarMgr 查询的 tablet 数量上限。超出该数量时，FE 会将查询拆分为多次请求依次发送，每次最多包含该数量的 tablet。StarMgr 处理每次请求时都持有 tablet 元数据锁，期间 StarMgr 的元数据变更以及 Follower FE 上的 StarMgr 元数据回放都会被阻塞。如果一次请求就查询大表的全部 tablet，阻塞可能长达数秒。调小该值可以缩短每次阻塞的时间，代价是请求次数增加。小于 `1` 的值按 `1` 处理。
-- 引入版本: v4.2.0
+- 引入版本: v4.1.8
 
 ### `lake_scheduler_enable_colocate_group_sample`
 
@@ -846,7 +847,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: 存算分离（lake）模式下，PublishVersionDaemon 重试上次发布失败的分区之前的最小间隔。单事务发布路径和批量发布路径均适用。只有真正失败的分区才会等待：首次尝试即成功发布的分区不会被延迟，仅在等待前序版本可见的分区不算作失败。增大该值可以降低发布持续失败时 leader 和对象存储的负载，但问题恢复后的追赶速度也会变慢。设置为 `0` 表示每个守护线程周期都重试，即退避机制引入之前的行为。负值按 `0` 处理。
-- 引入版本: v4.1
+- 引入版本: v4.2.0
 
 ### `lake_enable_batch_publish_version`
 
@@ -1026,7 +1027,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 秒
 - 是否可变: Yes
 - 描述: `remove_orphan_files` procedure 的 `older_than` 必须早于 `当前时间 - 该值`，更晚的 `older_than` 会被拒绝 —— 因为删除这么新的文件可能删掉并发写入尚未提交的数据，导致表不可读。此配置仅约束显式传入的 `older_than`；不传该参数时仍使用该 procedure 自身的 7 天默认值。仅当 procedure 运行期间该表没有任何写入时，才降低此值。
-- 引入版本: v4.2.0
+- 引入版本: v4.1.5
 
 ### lake_balance_tablets_threshold
 
@@ -1100,7 +1101,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: StarRocks 侧匹配 LDAP/AD 用户名时是否放宽为忽略大小写。设置为 `true` 时：登录名与使用 `AUTHENTICATION_LDAP_SIMPLE` 创建的用户仅大小写不同时仍能匹配到该用户，从而保证其 per-user DN 和已授予的 Role 生效；通过 LDAP Security Integration 认证成功的登录，其会话身份取自目录中记录的用户名，而不是客户端键入的写法。由于该项同时放宽了登录可匹配到的用户范围、并改变 `current_user()` 与 `SHOW PROCESSLIST` 的返回值，默认关闭。使用原生密码、JWT 或 OAuth2 认证的用户不受影响。如果存在两个仅大小写不同、且均使用 `AUTHENTICATION_LDAP_SIMPLE` 创建的用户，同时匹配到二者的登录会被拒绝，而不会任选其一。组名的大小写匹配与该项无关，独立生效。
-- 引入版本: v4.2.0
+- 引入版本: v4.1.7
 
 ### `jwks_cache_ttl_seconds`
 
@@ -1198,7 +1199,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 经 LDAP 认证的用户，其用户组从哪里来的集群级默认值。取值：`group_provider`（只使用已配置的 Group Provider，与低版本行为一致）、`memberof`（只使用用户自身 LDAP 条目上的组成员属性）、`both`（两者取并集）。Security Integration 上的同名属性会覆盖该值。非法取值按 `group_provider` 处理并打印 ERROR 日志，避免一处笔误导致所有 LDAP 用户无法登录。
-- 引入版本: v4.2
+- 引入版本: v4.1.6
 
 ### `authentication_ldap_simple_memberof_attr`
 
@@ -1207,7 +1208,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 用户条目上承载组成员关系的属性名的集群级默认值，在 `authentication_ldap_simple_group_source` 取 `memberof` 或 `both` 时使用。`memberOf` 适用于 Active Directory 以及安装了 `memberof` overlay 的 OpenLDAP；Oracle Directory Server 与 389 Directory Server 使用 `isMemberOf`。Security Integration 上的同名属性会覆盖该值。
-- 引入版本: v4.2
+- 引入版本: v4.1.6
 
 ### `authentication_ldap_simple_server_host`
 

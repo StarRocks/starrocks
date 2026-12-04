@@ -189,6 +189,7 @@ If you want to activate the roles assigned to you in a session, use the [SET ROL
 * **Data type**: long
 * **Range**: [0, 9223372036854775807]
 * **Scope**: Session, Global
+* **Introduced in**: v4.2.0
 
 Supports `SET`, `SET GLOBAL`, and statement-level `SET_VAR` hints without restarting. For strategy details and examples, see [Reducing AI input rows](sql-functions/ai-functions/ai_functions.mdx#reducing-ai-input-rows).
 
@@ -280,6 +281,7 @@ Used for MySQL client compatibility. No practical usage.
 * **Default**: `1000.0`
 * **Data Type**: Double
 * **Valid Values**: Finite numbers in `[1.0, 1000000.0]`. Values outside this range, non-numeric values, `NaN`, and infinity are rejected.
+* **Introduced in**: v4.2.0
 
 You can use `SET`, `SET GLOBAL`, or a statement-level `SET_VAR` hint. For example:
 
@@ -296,6 +298,7 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Unit**: Byte
 * **Data Type**: long
 * **Valid Values**: [0, 9223372036854775807]
+* **Introduced in**: v4.2.0
 
 ### broadcast_row_limit
 
@@ -407,6 +410,7 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Scope**: Session
 * **Default**: `true`
 * **Data Type**: Boolean
+* **Introduced in**: v4.2.0
 
 ### cbo_use_correlated_predicate_estimate
 
@@ -606,7 +610,7 @@ Used to set the default storage format used by the storage engine of the computi
 * **Default**: `NONE`
 * **Data Type**: String
 * **Valid values**: `NONE`, `INVOKER`
-* **Introduced in**: v4.1.1
+* **Introduced in**: v4.2.0
 
 ### disable_colocate_join
 
@@ -775,7 +779,7 @@ Used for MySQL client compatibility. No practical usage.
 
 * **Description**: Whether to limit the memory that an exchange sink uses to buffer rows for a shuffle before they are sent. The exchange sink keeps one partial chunk per destination pipeline driver and normally sends it only when the chunk is full; when this variable is `true` and the partial chunks of a driver retain more memory than the BE configuration item `exchange_sink_buffer_flush_threshold_bytes`, they are sent immediately. Set it to `false` to restore the previous behavior for a session.
 * **Default**: true
-* **Introduced in**: -
+* **Introduced in**: v4.2.0
 
 ### enable_filter_unused_columns_in_scan_stage
 
@@ -853,7 +857,7 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 
 * **Description**: Whether runtime filters can skip the equality delete files of an Iceberg table. It applies when the table has never changed its partition spec and every partition field is an identity transform of an INT, DATE, or STRING column that the query reads. A runtime filter that a join builds on such a column then skips the equality delete files of the partitions it rejects. Set it to `false` to apply every equality delete file, for example when a query fails with an error that names this variable.
 * **Default**: true
-* **Introduced in**: v26.2
+* **Introduced in**: v4.1.8
 
 ### enable_iceberg_function_predicate_pruning
 
@@ -1323,7 +1327,7 @@ When aggregation spilling is enabled, grouping keys that cannot be sorted, such 
 
 * **Description**: Whether a scan self-enables TopN runtime-filter (RF) back-pressure. When a TopN/stream-build RF (from an `ORDER BY ... LIMIT` query, or an aggregate runtime in-filter) targets a scan, back-pressure clamps the scan's read-ahead to a small number of IO tasks until the RF actually arrives. This prevents a burst of concurrent readers from overshooting the (non-concurrency-aware) row budget and flooding the downstream aggregation before the RF can prune. Applies to both shared-nothing (OLAP) and shared-data (lake/connector) scans. When set to `false`, a scan only back-pressures if the FE `topn_filter_back_pressure_mode` is enabled.
 * **Default**: true
-* **Introduced in**: v4.1
+* **Introduced in**: v4.2.0
 
 The following variables tune the back-pressure behavior and only take effect when `enable_topn_filter_back_pressure` is `true`:
 
@@ -1375,6 +1379,7 @@ The following variables tune the back-pressure behavior and only take effect whe
 * **Default**: `false`
 * **Data type**: Boolean
 * **Scope**: Session
+* **Introduced in**: v4.2.0
 
 ### enable_view_based_mv_rewrite
 

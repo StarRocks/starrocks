@@ -139,7 +139,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: バイト
 - 変更可能: はい
 - 説明: CN が 1 件の `/api/cloudnative/dump_tablet_metadata` リクエストを同期処理するときの追跡対象メモリ予算です。バイト単位の厳密な上限ではなく、標準の MemTracker の集計粒度を使用します。メタデータの検査、機密フィールドのマスキング、JSON シリアライズを対象としますが、CN のメタデータキャッシュに既に格納されているメタデータと非同期 HTTP 出力バッファは対象外です。各リクエストは受付時に取得した値を使用します。この値が `0` 以下の場合、新しいリクエストは fail-closed で拒否されます。
-- 導入バージョン: v4.2
+- 導入バージョン: v4.1.7
 
 ### lake_dump_tablet_metadata_per_request_json_size_limit_bytes
 
@@ -148,7 +148,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: バイト
 - 変更可能: はい
 - 説明: 1 件の `/api/cloudnative/dump_tablet_metadata` リクエストが返す完全な JSON レスポンスの最大バイト数です。HTTP 出力バッファへ渡す前にサイズを検査します。各リクエストは受付時に取得した値を使用します。この値が `0` 以下の場合、新しいリクエストは fail-closed で拒否されます。
-- 導入バージョン: v4.2
+- 導入バージョン: v4.1.7
 
 ### lake_dump_tablet_metadata_max_concurrency
 
@@ -157,7 +157,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: リクエスト
 - 変更可能: はい
 - 説明: 1 台の CN で同時に受け付ける `/api/cloudnative/dump_tablet_metadata` リクエスト数の上限です。各リクエストは HTTP request が解放されるまで 1 スロットを使用します。値を増やすと新しいリクエストに直ちに反映されます。値を減らしても受付済みのリクエストはキャンセルされず、アクティブ数が新しい上限未満になるまで新しいリクエストは拒否されます。この値が `0` 以下の場合、新しいリクエストは fail-closed で拒否されます。
-- 導入バージョン: v4.2
+- 導入バージョン: v4.1.7
 
 ### lake_enable_del_file_crc_check
 
@@ -166,7 +166,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 共有データクラスタの主キーテーブルの削除ファイル (`.del`) を、トランザクションの publish または主キーインデックスの再構築時に読み戻す際、そのメタデータに記録された CRC32C で検証するかどうか。不一致が検出された場合、誤った主キーを削除する代わりに、破損エラーで操作が失敗します。このチェックサムが導入される前に書き込まれた削除ファイルはチェックサムを持たず、常に受け入れられるため、この項目は旧バージョンで書き込まれたデータには影響しません。チェックサムの書き込みはこの項目では制御されず、この項目は検証のみを制御します。
-- 導入バージョン: v4.2
+- 導入バージョン: v4.1.5
 
 ### lake_enable_pk_preserve_txn_delete_order
 
@@ -184,7 +184,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 共有データクラスタの Tablet メタデータおよびトランザクションログファイルを、Adler-32 チェックサム付きで書き込むかどうか。これにより、これらのファイルの破損を読み取り時に検出できます。この項目の設定にかかわらず、読み取り側はチェックサムが存在する場合は常に自動的に検出して検証します。この項目は書き込み形式のみを制御します。クラスタが、チェックサム形式に対応していないバージョンへダウングレードされる可能性がある場合にのみ、この項目を `false` に設定してください。ローリングアップグレードまたはダウングレードの期間中、古い BE または CN は旧来のリーダーを使用するため、新形式で書き込まれたファイルを解析できません。
-- 導入バージョン: v4.2
+- 導入バージョン: v4.1.3
 
 ### lake_replication_enable_light_schema_change
 
@@ -246,7 +246,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 共有データの主キータブレットに対する自動 Compaction で、削除率または削除行数がしきい値に達したときに Base Compaction を選択できるかどうか。このスイッチは削除量による自動 Base Compaction だけを制御し、通常の Cumulative Compaction には影響しません。継続的な更新や削除がある大きなタブレットでは、絶対削除行数のしきい値に頻繁に達し、データが繰り返し書き換えられる可能性があるため、デフォルトでは無効です。手動の `ALTER TABLE ... COMPACT` はこのスイッチと 2 つの削除しきい値を回避します。削除行がなければ通常の Compaction 選択にフォールバックします。自動と手動のいずれも、1 回でタブレット全体がマージされるとは限りません。[主キーテーブルの Base Compaction](../../management/compaction.md#primary-key-base-compaction)を参照してください。
-- 導入バージョン: v4.1.7, v26.2.1
+- 導入バージョン: v4.1.7
 
 ### lake_pk_compaction_base_delete_ratio_threshold
 
@@ -432,7 +432,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: 秒
 - 変更可能: はい
 - 説明: 共有データクラスタで、BE または CN が自身の所有していない tablet のストレージロケーションを保持する時間。保持している間に同じ tablet に再びアクセスしても、StarMgr への問い合わせは発生しません。ノードが保持するロケーションは 2 種類あります。1 つ目は、ノード自身が StarMgr に問い合わせて得たものです。他のノードに割り当てられた tablet のファイルを読み書きするときに問い合わせが発生し、その回数は `starrocks_be_staros_shard_info_fallback_total` に計上されます。たとえば、1 回のロードで複数のノードが同じ tablet に書き込む場合や、Vacuum がパーティション内のすべての tablet のメタデータを読み取る場合です。このロケーションで応答した回数は `staros_shard_info_fallback_cache_hits_total` に計上されます。2 つ目は、tablet を所有するノードから引き渡されたものです。`file_bundling` が有効なテーブルへのロードでは、所有ノードがトランザクションログとともにロケーションを返し、ロードを調整するノードはそれを使って各パーティションの combined txn log を問い合わせなしで書き込みます。このロケーションで応答した回数は `lake_tablet_location_handoff_hits_total` に計上されます。tablet を所有するノードには StarMgr からストレージボリュームの更新がプッシュされますが、保持されたロケーションは期限が切れるまで更新されません。そのため、この項目は、こうしたノードが古いストレージボリューム設定 (ローテーション済みの認証情報など) を使い続ける最長時間も決めます。保持されるロケーションにはストレージボリュームの認証情報が含まれます。`0` に設定すると 2 種類とも無効になり、引き渡しも保持も行われず、毎回 StarMgr に問い合わせます。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### lake_tablet_metadata_cache_limit_percent
 
@@ -484,7 +484,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: Bytes
 - 変更可能: Yes
 - 説明: Paimon native reader が 2 つの必要な Parquet 読み取り範囲を 1 回の読み取りに統合する際に許容する最大の間隔。値を大きくするとリクエスト数は減りますが読み取りの増幅が大きくなります。デフォルト値は StarRocks ネイティブ Parquet reader が使用する `io_coalesce_read_max_distance_size` と同じです。paimon-cpp 自体のデフォルト値はこれよりはるかに小さく、オブジェクトストレージ上で多数の小さなリクエストを発生させます。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### primary_key_index_memory_high_percent
 
@@ -673,7 +673,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: S3 または S3 互換オブジェクトストレージへのマルチパートアップロードで、最後のパートを除くすべてのパートをまったく同じサイズにするかどうか。Cloudflare R2 など一部の S3 互換オブジェクトストレージは、最後以外のパートのサイズが揃っていないマルチパートアップロードを `InvalidPart: All non-trailing parts must have the same length` エラーで拒否します。このようなストレージを使用する場合はこの項目を有効にしてください。有効にすると、最後のパートを除く各パートは設定されたパートサイズと正確に一致します。共有データクラスタの starlet アップロードでは `starlet_fslib_s3_min_upload_part_size`、BE のその他のバッファ付き S3 アップロードでは `experimental_s3_min_upload_part_size` がパートサイズになります。デフォルトの `false` は従来の動作を維持し、バッファがパートサイズに達するたびにバッファ全体を 1 つのパートとしてアップロードするため、パートサイズはばらつきます。Parquet、ORC、CSV のファイルライターが書き込むファイル（`INSERT INTO FILES` や Hive、Iceberg Sink によるファイルなど）は、生成されるたびにパート単位でアップロードされるため、この項目の影響を受けません。変更はその後に開始されたアップロードに反映されます。S3 では 1 回のアップロードあたり最大 10,000 パートまでのため、同じサイズのパートでアップロードするオブジェクトはパートサイズの 10,000 倍を超えられません。starlet のデフォルトの 5 MiB パートでは約 48.8 GiB です。より大きなオブジェクトを書き込む場合はパートサイズを大きくしてください。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### starlet_filesystem_instance_cache_capacity
 
@@ -990,7 +990,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 単位: -
 - 変更可能: はい
 - 説明: 外部テーブルのファイル（例: Hive テーブル、Iceberg テーブル）の破損したデータキャッシュをシステムがクリアすることを許可するかどうか。データキャッシュから読み取った内容のデコードに失敗した場合、システムは読み取ったキャッシュブロックを削除し、次回の読み取りではリモートストレージから読み直します。Parquet ファイルでまだ行が返されていない場合、システムはまずデータキャッシュをバイパスしてファイルを再読み取りし、それが成功した場合にのみキャッシュブロックを削除します。この項目は共有データクラスタの内部テーブルには影響しません。内部テーブルは `lake_clear_corrupted_cache_data` で制御されます。
-- 導入バージョン: -
+- 導入バージョン: v4.2.0
 
 ### jdbc_connection_idle_timeout_ms
 

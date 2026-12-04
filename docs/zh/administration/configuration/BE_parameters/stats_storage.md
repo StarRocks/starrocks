@@ -130,7 +130,7 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 单位：-
 - 是否动态：是
 - 描述：存算分离表单个 schema change 任务（按 tablet 粒度）内部最大并行 segment 子任务数。当前仅对 ADD INDEX 快速路径生效，其它 schema change 路径（Linked / Direct / Sorted）以及 DROP INDEX 快速路径保持单线程，不受该参数影响。专用线程池容量自动推导为 `alter_tablet_worker_count * lake_schema_change_per_tablet_parallelism`，外层 alter 池与内层 segment 池物理隔离，不会相互死锁。
-- 引入版本：v4.0
+- 引入版本：v4.2.0
 
 ### automatic_partition_thread_pool_thread_num
 
@@ -1211,7 +1211,7 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 单位：-
 - 是否动态：是
 - 描述：清理存储文件的线程数。`0` 表示当前节点的 CPU 核数的一半。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### storage_flood_stage_left_capacity_bytes
 
@@ -1376,7 +1376,7 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 单位：毫秒
 - 是否动态：是
 - 描述：存算一体集群中，从副本 BE 接收 segment 复制请求时的总等锁预算。小于或等于 `0` 表示使用 `be_exit_after_disk_write_hang_second` 换算成毫秒后的值；正值直接覆盖该预算。LoadChannel 互斥锁和 LocalTabletsChannel 读锁共用一个截止时间，在 BRPC 请求处理函数入口统一计算一次。任一锁等待超时，RPC 都会在提交本次 segment 写入前返回超时错误。此预算与 RPC 超时独立，不限制后续 segment flush 或 commit 的执行时间，仅作用于 segment 复制接收路径。writer 挂起退出的计时起点不同，因此不能保证等锁超时一定早于 BE 退出。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### tablet_writer_open_rpc_timeout_sec
 
