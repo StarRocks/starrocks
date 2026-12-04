@@ -25,6 +25,7 @@
 #include <optional>
 
 #include "base/metrics.h"
+#include "platform/aws/object_storage_shared_dns.h"
 
 namespace starrocks {
 
@@ -159,10 +160,10 @@ private:
 // enable_object_storage_fast_retry is false, are sent unchanged.
 // A resend takes a new connection: after an error the SDK replaces the handle of the aborted send with a new one
 // on top of its pool, and the resend gets that handle.
-class FastRetryCurlHttpClient : public Aws::Http::CurlHttpClient {
+class FastRetryCurlHttpClient : public SharedDnsCurlHttpClient {
 public:
     explicit FastRetryCurlHttpClient(const Aws::Client::ClientConfiguration& client_config)
-            : Aws::Http::CurlHttpClient(client_config) {}
+            : SharedDnsCurlHttpClient(client_config) {}
 
     std::shared_ptr<Aws::Http::HttpResponse> MakeRequest(
             const std::shared_ptr<Aws::Http::HttpRequest>& request,
@@ -182,7 +183,7 @@ private:
 };
 
 // Gives AWS SDK clients a FastRetryCurlHttpClient, except the clients created in a fs::ScopedPlainAwsHttpClient,
-// which get the SDK's own curl client. It leaves the global state of libcurl alone, like the SDK's default
+// which get a SharedDnsCurlHttpClient: the SDK's own curl client with the shared DNS cache. It leaves the global state of libcurl alone, like the SDK's default
 // factory with initAndCleanupCurl = false: the BE process sets libcurl up itself.
 class FastRetryHttpClientFactory : public Aws::Http::HttpClientFactory {
 public:

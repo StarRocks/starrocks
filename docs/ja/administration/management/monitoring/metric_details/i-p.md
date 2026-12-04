@@ -753,12 +753,30 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: カウント
 - 説明: ネットワーク経由で送信されたパケットの合計数。
 
+## `object_storage_dns_lookup_total`
+
+- 単位: カウント
+- タイプ: 累積
+- 説明: 解決結果が DNS キャッシュになかったために、オブジェクトストレージクライアントが開始した DNS 解決の回数（`enable_object_storage_shared_dns_cache`）。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
+
+## `object_storage_dns_slow_lookup_total`
+
+- 単位: カウント
+- タイプ: 累積
+- 説明: DNS 解決に 1 秒以上かかったオブジェクトストレージリクエストの数。1 秒以上かかって解決に失敗したものも含みます。それぞれ警告ログにも出力されます。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
+
 ## `object_storage_fast_retry_total`
 
 - 単位: カウント
 - タイプ: 累積
 - ラベル: `request` (`put_object`、`head_object`、または `get_object`)、`result` (`expired`、`resend_fast`、`resend_slow`、`resend_error`、または `no_budget`)
 - 説明: 共有データクラスタのオブジェクトストレージへの小さなリクエストに対する高速再送（`enable_object_storage_fast_retry`）のイベント数。`expired`: 短いタイムアウトを設定した送信が時間内に応答を受け取れず、中断されました。`get_object` の場合は、無受信時間の上限を超えてもデータを受信できなかった送信です。`resend_fast`: 再送が短いタイムアウト以内に応答を受け取りました。`resend_slow`: 再送は応答を受け取りましたが、短いタイムアウトより長くかかりました。`resend_error`: 再送がネットワークエラーで終了し、その後は SDK が通常どおりリクエストをリトライします。`no_budget`: 予算（`object_storage_fast_retry_budget_percent`）が尽きたため、短いタイムアウトなしで送信されました。`get_object` の場合は、無受信時間の上限を超えたものの、予算が尽きていたため中断されなかった送信です。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
+
+## `object_storage_new_socket_total`
+
+- 単位: カウント
+- タイプ: 累積
+- 説明: オブジェクトストレージクライアントが新しい接続のために開いたソケットの数。試行したアドレスごとに 1 つ数え、アドレスが DNS キャッシュから得られたか新たな解決から得られたかを問いません。`object_storage_dns_lookup_total` と比べると、キャッシュのアドレスを使った新しい接続の数がわかります。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
 
 ## `ordinal_index_mem_bytes`
 
