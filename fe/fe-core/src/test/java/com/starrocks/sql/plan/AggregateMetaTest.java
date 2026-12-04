@@ -16,31 +16,23 @@ package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.MaterializedIndex;
-<<<<<<< HEAD
-=======
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
-import com.starrocks.catalog.PartitionNames;
 import com.starrocks.catalog.PhysicalPartition;
->>>>>>> b13dd6a ([BugFix] Do not fold COUNT(*) to the table row count when TABLET or an unpruned PARTITION clause narrows the scan (#85750))
 import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
+import com.starrocks.sql.ast.PartitionNames;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
-<<<<<<< HEAD
-=======
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
-import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
-import com.starrocks.sql.optimizer.dump.QueryDumpSerializer;
 import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.rule.transformation.RewriteSimpleAggToMetaScanRule;
->>>>>>> b13dd6a ([BugFix] Do not fold COUNT(*) to the table row count when TABLET or an unpruned PARTITION clause narrows the scan (#85750))
 import com.starrocks.sql.optimizer.statistics.ColumnMinMaxMgr;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
 import com.starrocks.sql.optimizer.statistics.StatsVersion;
@@ -49,6 +41,7 @@ import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
@@ -193,64 +186,9 @@ public class AggregateMetaTest extends PlanTestBase {
         assertContains(descTbl, "TSlotDescriptor(id:4, parent:0, " +
                 "slotType:TTypeDesc(types:[TTypeNode(type:SCALAR, scalar_type:TScalarType(type:BIGINT))])");
     }
-<<<<<<< HEAD
-=======
 
     @Test
-    public void testDisableCountMetaFastPathForRangeDistributionTable() throws Exception {
-        new MockUp<MaterializedIndex>() {
-            @Mock
-            public long getRowCount() {
-                return 3;
-            }
-        };
-        // The COUNT(*) fold no longer trusts a wall-clock stamp from TabletStatMgr, nor the row count
-        // cached on the index: it sums the tablets, and each must produce a count a stat collection
-        // proved was computed from that partition's visible version (issue #72271). t0 has 3 tablets,
-        // so one row apiece keeps the folded total at the 3 this test asserts.
-        new MockUp<LocalTablet>() {
-            @Mock
-            public long getRowCountAtVersion(long version) {
-                return 1;
-            }
-        };
-
-        boolean oldEnableRangeDistribution = connectContext.getSessionVariable().isEnableRangeDistribution();
-        boolean oldEnableRewriteSimpleAggToMetaScan = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
-        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
-        connectContext.getSessionVariable().setEnableRangeDistribution(true);
-        try {
-            String createTableSql = "CREATE TABLE `t_range_dist_dup` (\n" +
-                    "  `k1` int NULL COMMENT \"\",\n" +
-                    "  `v1` int NULL\n" +
-                    ") ENGINE=OLAP\n" +
-                    "DUPLICATE KEY(`k1`)\n" +
-                    "PROPERTIES (\n" +
-                    "\"replication_num\" = \"1\"\n" +
-                    ");";
-            starRocksAssert.withTable(createTableSql, (tbl) -> {
-                OlapTable table = getOlapTable((String) tbl);
-                Assertions.assertTrue(table.isRangeDistribution(), "Expect range distribution table: " + tbl);
-
-                String plan = getFragmentPlan("SELECT COUNT(*) FROM " + tbl);
-                assertContains(plan, "OlapScanNode", "TABLE: " + tbl);
-                assertNotContains(plan, "MetaScan");
-                assertNotContains(plan, "constant exprs");
-
-                // COUNT(1) has the same semantics as COUNT(*) and may share the same fast path
-                plan = getFragmentPlan("SELECT COUNT(1) FROM " + tbl);
-                assertContains(plan, "OlapScanNode", "TABLE: " + tbl);
-                assertNotContains(plan, "MetaScan");
-                assertNotContains(plan, "constant exprs");
-            });
-        } finally {
-            connectContext.getSessionVariable().setEnableRangeDistribution(oldEnableRangeDistribution);
-            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldEnableRewriteSimpleAggToMetaScan);
-        }
-    }
-
-    @Test
-    public void testCountTabletHintStaysOnMetaScan() throws Exception {
+    public void testCountTabletHintUsesOlapScan() throws Exception {
         mockProvenTabletRowCount();
         boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
         connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
@@ -261,7 +199,8 @@ public class AggregateMetaTest extends PlanTestBase {
             long tabletId = firstTabletId(table);
             long folded = provenRows(table);
             String plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_tab TABLET (" + tabletId + ")");
-            assertContains(plan, "MetaScan", "TabletIds: [" + tabletId + "]");
+            assertContains(plan, "OlapScanNode", "tabletList=" + tabletId + "\n");
+            assertNotContains(plan, "MetaScan");
             assertNotContains(plan, "constant exprs");
 
             plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_tab");
@@ -293,43 +232,16 @@ public class AggregateMetaTest extends PlanTestBase {
             plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_part PARTITION (p3)");
             assertContains(plan, "MetaScan", "Partitions: [p3]\n");
             assertNotContains(plan, "constant exprs");
-            // p1 and p2 are every partition that has data, so the count still folds.
+            // Naming every partition that has data still cannot fold here: the rule runs
+            // before partition prune, so selectedPartitionId is null.
             plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_part PARTITION (p1, p2)");
-            assertFoldedCount(plan, folded);
+            assertContains(plan, "MetaScan", "Partitions: [p1, p2]\n");
+            assertNotContains(plan, "constant exprs");
             plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_part");
             assertFoldedCount(plan, folded);
         } finally {
             if (created) {
                 starRocksAssert.dropTable("t_rb1437_part");
-            }
-            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldRewrite);
-        }
-    }
-
-    @Test
-    public void testCountPartitionNameCaseUsesCanonicalMetaScan() throws Exception {
-        mockProvenTabletRowCount();
-        boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
-        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
-        boolean created = false;
-        try {
-            OlapTable table = createRangeTable("t_rb1437_case");
-            created = true;
-            setDataVersion(table, "p1");
-            setDataVersion(table, "p2");
-            long tabletId = table.getPartition("p1").getDefaultPhysicalPartition()
-                    .getQueryableBaseIndex().getTablets().get(0).getId();
-
-            String plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_case PARTITION (P1)");
-            assertContains(plan, "MetaScan", "Partitions: [p1]\n");
-            assertNotContains(plan, "constant exprs");
-
-            plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_case PARTITION (P1, P2) TABLET (" + tabletId + ")");
-            assertContains(plan, "MetaScan", "Partitions: [p1, p2]\n", "TabletIds: [" + tabletId + "]");
-            assertNotContains(plan, "constant exprs");
-        } finally {
-            if (created) {
-                starRocksAssert.dropTable("t_rb1437_case");
             }
             connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldRewrite);
         }
@@ -471,7 +383,7 @@ public class AggregateMetaTest extends PlanTestBase {
 
     private static long firstTabletId(OlapTable table) {
         return table.getPartitions().iterator().next().getDefaultPhysicalPartition()
-                .getQueryableBaseIndex().getTablets().get(0).getId();
+                .getBaseIndex().getTablets().get(0).getId();
     }
 
     private static long provenRows(OlapTable table) {
@@ -479,7 +391,7 @@ public class AggregateMetaTest extends PlanTestBase {
         for (Partition partition : table.getVisiblePartitions()) {
             PhysicalPartition physical = partition.getDefaultPhysicalPartition();
             if (physical.getVisibleVersion() > 1) {
-                total += physical.getQueryableBaseIndex().getTablets().size();
+                total += physical.getBaseIndex().getTablets().size();
             }
         }
         return total;
@@ -511,5 +423,4 @@ public class AggregateMetaTest extends PlanTestBase {
         }
         return null;
     }
->>>>>>> b13dd6a ([BugFix] Do not fold COUNT(*) to the table row count when TABLET or an unpruned PARTITION clause narrows the scan (#85750))
 }

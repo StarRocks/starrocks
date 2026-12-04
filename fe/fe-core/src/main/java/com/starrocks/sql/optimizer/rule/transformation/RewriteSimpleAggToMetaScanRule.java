@@ -202,6 +202,11 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         LogicalAggregationOperator aggregationOperator = (LogicalAggregationOperator) input.getOp();
         LogicalOlapScanOperator scanOperator =
                 (LogicalOlapScanOperator) input.getInputs().get(0).getInputs().get(0).getOp();
+        // MetaScan on this branch reads every tablet of the selected partitions and ignores TABLET(...).
+        List<Long> hintsTabletIds = scanOperator.getHintsTabletIds();
+        if (hintsTabletIds != null && !hintsTabletIds.isEmpty()) {
+            return false;
+        }
         OlapTable table = (OlapTable) scanOperator.getTable();
         // we can only apply this rule to the queries met all the following conditions:
         // 1. query on DUPLICATE_KEY table
