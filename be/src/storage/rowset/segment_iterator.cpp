@@ -390,6 +390,8 @@ private:
     Status _init_internal();
     Status _init_reused_scan();
     Status _init_scan_range_and_context();
+    Status _init_key_scan_range();
+    Status _filter_scan_range_and_init_context();
     Status _try_to_update_ranges_by_runtime_filter();
     Status _do_get_next(Chunk* result, vector<rowid_t>* rowid);
 
@@ -1131,23 +1133,41 @@ Status SegmentIterator::_init_internal() {
     _init_column_access_paths();
     RETURN_IF_ERROR(_init_ann_reader());
     RETURN_IF_ERROR(_check_low_cardinality_optimization());
+    // The rowid and key ranges need only the key columns. A lookup by key finds no rows in most of the segments it
+    // opens, so such a segment ends here, before the iterators of the other columns are opened and the read buffers
+    // are allocated. CACHE SELECT reads a segment even without rows, to warm the primary key index of the tablet,
+    // and a vector search has already set up its index reader above.
+    RETURN_IF_ERROR(_init_key_scan_range());
+    if (_scan_range.empty() && !_opts.lake_io_opts.cache_file_only && _vector_index_ctx == nullptr) {
+        return Status::EndOfFile("no rows in the key ranges");
+    }
     RETURN_IF_ERROR(_init_column_iterators<true>(_schema));
-    RETURN_IF_ERROR(_init_scan_range_and_context());
+    RETURN_IF_ERROR(_filter_scan_range_and_init_context());
 
     _one_time_setup_done = true;
     return Status::OK();
 }
 
 Status SegmentIterator::_init_scan_range_and_context() {
+    RETURN_IF_ERROR(_init_key_scan_range());
+    return _filter_scan_range_and_init_context();
+}
+
+// Narrows the scan range to the rowid range and the key ranges of the read, or to the prepared range.
+Status SegmentIterator::_init_key_scan_range() {
     // Use indexes and predicates to filter some data page.
     RETURN_IF_ERROR(_get_row_ranges_by_rowid_range());
     if (_opts.read_state_cache.scan_range != nullptr) {
         // The seed already folded every page filter into the prepared range; just apply it.
-        RETURN_IF_ERROR(_apply_precomputed_scan_range());
-    } else {
-        RETURN_IF_ERROR(_get_row_ranges_by_keys());
-        RETURN_IF_ERROR(_apply_tablet_range());
-        RETURN_IF_ERROR(_apply_task_range());
+        return _apply_precomputed_scan_range();
+    }
+    RETURN_IF_ERROR(_get_row_ranges_by_keys());
+    RETURN_IF_ERROR(_apply_tablet_range());
+    return _apply_task_range();
+}
+
+Status SegmentIterator::_filter_scan_range_and_init_context() {
+    if (_opts.read_state_cache.scan_range == nullptr) {
         bool apply_del_vec_after_all_index_filter = config::apply_del_vec_after_all_index_filter;
         if (!apply_del_vec_after_all_index_filter) {
             RETURN_IF_ERROR(_apply_del_vector());
@@ -2388,10 +2408,20 @@ Status SegmentIterator::_init_column_iterators(const Schema& schema) {
     }
 
     bool has_predicate = !_opts.pred_tree.empty();
-    _predicate_need_rewrite.resize(n, false);
+    // Never shrink it: the key columns are opened before the other columns, after the low cardinality check has
+    // sized it to the whole schema.
+    if (_predicate_need_rewrite.size() < n) {
+        _predicate_need_rewrite.resize(n, false);
+    }
     for (const FieldPtr& f : schema.fields()) {
         const ColumnId cid = f->id();
-        if (_column_iterators[cid] == nullptr) {
+        const bool open_iterator = _column_iterators[cid] == nullptr;
+        bool init_decoder = false;
+        if constexpr (check_global_dict) {
+            // A key column is already open, without a decoder, once the scan range has been narrowed by keys.
+            init_decoder = !_column_decoders[cid].has_iterator();
+        }
+        if (open_iterator) {
             bool check_dict_enc;
             if (_opts.global_dictmaps->count(cid)) {
                 // if cid has global dict encode
@@ -2410,11 +2440,16 @@ Status SegmentIterator::_init_column_iterators(const Schema& schema) {
             } else {
                 RETURN_IF_ERROR(_init_column_iterator_by_cid(cid, f->uid(), check_dict_enc));
             }
+        }
+        if (!open_iterator && !init_decoder) {
+            continue;
+        }
 
-            bool all_page_dict_encoded = _column_iterators[cid]->all_page_dict_encoded();
-            FAIL_POINT_TRIGGER_EXECUTE(segment_iterator_force_global_dict_encode, { all_page_dict_encoded = false; });
+        bool all_page_dict_encoded = _column_iterators[cid]->all_page_dict_encoded();
+        FAIL_POINT_TRIGGER_EXECUTE(segment_iterator_force_global_dict_encode, { all_page_dict_encoded = false; });
 
-            if constexpr (check_global_dict) {
+        if constexpr (check_global_dict) {
+            if (init_decoder) {
                 _column_decoders[cid].set_iterator(_column_iterators[cid].get());
                 _column_decoders[cid].set_all_page_dict_encoded(all_page_dict_encoded);
                 if (_opts.global_dictmaps->count(cid)) {
@@ -2422,7 +2457,9 @@ Status SegmentIterator::_init_column_iterators(const Schema& schema) {
                     _column_decoders[cid].check_global_dict();
                 }
             }
+        }
 
+        if (open_iterator) {
             // turn off low cardinality if not all data pages are dict-encoded.
             _predicate_need_rewrite[cid] &= all_page_dict_encoded;
         }

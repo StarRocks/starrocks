@@ -17,6 +17,7 @@
 #include <fmt/core.h>
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <set>
 #include <string>
@@ -771,6 +772,204 @@ TEST_F(SegmentIteratorTest, TestPredicateLateMaterializationMaterializesRestColu
 
     res_chunk->reset();
     ASSERT_TRUE(chunk_iter->get_next(res_chunk.get()).is_end_of_file());
+}
+
+// A lookup by key that finds no rows in a segment opens only the key column. When it finds rows, the key column it
+// opened is still read through a decoder by late materialization, also by an iterator reused after a lookup that
+// found none.
+TEST_F(SegmentIteratorTest, KeyRangesWithoutRowsOpenOnlyKeyColumns) {
+    using namespace starrocks::test;
+
+    auto prev_ratio = config::late_materialization_ratio;
+    config::late_materialization_ratio = 1000;
+    DeferOp reset_ratio([&]() { config::late_materialization_ratio = prev_ratio; });
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema = builder.create(1, false, TYPE_INT, true)
+                                                          .create(2, false, TYPE_INT, false)
+                                                          .create(3, false, TYPE_INT, false)
+                                                          .build();
+    const int32_t chunk_size = 64;
+    const int32_t num_rows = 200;
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(2 * i)); // even keys only
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(i % 10));
+        chunk->get_column_by_index(2)->as_mutable_ptr()->append_datum(Datum(1000 + i));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/key_ranges_without_rows", tablet_schema, *chunk, 32);
+    ASSERT_EQ(static_cast<uint32_t>(num_rows), segment->num_rows());
+
+    auto key_field = std::make_shared<Field>(0, "c0", TYPE_INT, -1, -1, false);
+    key_field->set_uid(0);
+    key_field->set_is_key(true);
+    key_field->set_short_key_length(4);
+    Schema key_schema({key_field});
+    auto point_ranges = [&](const std::vector<int32_t>& keys) {
+        std::vector<SeekRange> ranges;
+        for (int32_t k : keys) {
+            ranges.emplace_back(SeekTuple(key_schema, {Datum(k)}), SeekTuple(key_schema, {Datum(k)}));
+            ranges.back().set_inclusive_lower(true);
+            ranges.back().set_inclusive_upper(true);
+        }
+        return ranges;
+    };
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_INT).add(1, "c1", TYPE_INT).add(2, "c2", TYPE_INT);
+    auto vec_schema = schema_builder.build();
+    // The predicate is on c1, so c0 and c2 are late materialized.
+    std::unique_ptr<ColumnPredicate> predicate(new_column_lt_predicate(get_type_info(TYPE_INT), 1, "5"));
+    auto make_opts = [&](const std::vector<SeekRange>& ranges, OlapReaderStatistics* stats) {
+        PredicateAndNode pred_root;
+        pred_root.add_child(PredicateColumnNode{predicate.get()});
+        SegmentReadOptions o;
+        o.fs = _fs;
+        o.stats = stats;
+        o.tablet_schema = tablet_schema;
+        o.chunk_size = chunk_size;
+        o.ranges = ranges;
+        o.enable_predicate_col_late_materialize = true;
+        o.pred_tree = PredicateTree::create(std::move(pred_root));
+        return o;
+    };
+    // Returns the (c0, c1, c2) rows of a scan.
+    auto drain = [&](const ChunkIteratorPtr& it, bool init_schemas) {
+        if (init_schemas) {
+            CHECK_OK(it->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+            CHECK_OK(it->init_output_schema(std::unordered_set<uint32_t>()));
+        }
+        std::vector<std::array<int32_t, 3>> rows;
+        auto chunk = ChunkFactory::new_chunk(it->output_schema(), chunk_size);
+        while (true) {
+            chunk->reset();
+            auto st = it->get_next(chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                std::array<int32_t, 3> row{};
+                for (int32_t c = 0; c < 3; ++c) {
+                    row[c] = chunk->get_column_by_id(c)->get(i).get_int32();
+                }
+                rows.push_back(row);
+            }
+        }
+        return rows;
+    };
+    // Keys 22 and 104 are rows 11 and 52 (c1 = 1, 2); key 10 is row 5 (c1 = 5, filtered out); odd keys are absent.
+    const std::vector<std::array<int32_t, 3>> expected{{22, 1, 1011}, {104, 2, 1052}};
+
+    // No rows: only the key column is opened.
+    {
+        OlapReaderStatistics stats;
+        auto iter = new_segment_iterator(segment, vec_schema, make_opts(point_ranges({51, 99, 301}), &stats));
+        ASSERT_TRUE(drain(iter, true).empty());
+        iter->close();
+        ASSERT_EQ(segment->column(0)->num_data_pages(), stats.total_columns_data_page_count);
+    }
+    // Rows found: every column is opened, and c0 is read through its decoder.
+    {
+        OlapReaderStatistics stats;
+        auto iter = new_segment_iterator(segment, vec_schema, make_opts(point_ranges({10, 22, 51, 104}), &stats));
+        ASSERT_EQ(expected, drain(iter, true));
+        iter->close();
+        int64_t all_pages = 0;
+        for (size_t c = 0; c < 3; ++c) {
+            all_pages += segment->column(c)->num_data_pages();
+        }
+        ASSERT_EQ(all_pages, stats.total_columns_data_page_count);
+    }
+    // A reused iterator whose first lookup found no rows.
+    {
+        OlapReaderStatistics stats;
+        ChunkIteratorPtr reusable_slot;
+        ASSIGN_OR_ABORT(auto iter1,
+                        segment->new_reusable_iterator(vec_schema, vec_schema, make_opts(point_ranges({51}), &stats),
+                                                       &reusable_slot));
+        ASSERT_TRUE(drain(iter1, false).empty());
+        iter1->close();
+        void* underlying = reusable_slot.get();
+        ASSIGN_OR_ABORT(auto iter2,
+                        segment->new_reusable_iterator(vec_schema, vec_schema,
+                                                       make_opts(point_ranges({10, 22, 104}), &stats), &reusable_slot));
+        ASSERT_EQ(underlying, reusable_slot.get());
+        ASSERT_EQ(expected, drain(iter2, false));
+        iter2->close();
+    }
+}
+
+// Opening the key column for the key lookup first keeps the predicate on a low cardinality column rewritten into dict
+// codes.
+TEST_F(SegmentIteratorTest, KeyRangesKeepDictCodePredicates) {
+    using namespace starrocks::test;
+
+    TabletSchemaBuilder builder;
+    std::shared_ptr<TabletSchema> tablet_schema =
+            builder.create(1, false, TYPE_INT, true).create(2, false, TYPE_VARCHAR).build();
+    const int32_t num_rows = 200;
+    std::vector<std::string> values;
+    for (int i = 0; i < 8; ++i) {
+        values.push_back("lowcard-" + std::to_string(i));
+    }
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(2 * i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(Slice(values[i % 8])));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/key_ranges_dict_code", tablet_schema, *chunk, 32);
+
+    auto key_field = std::make_shared<Field>(0, "c0", TYPE_INT, -1, -1, false);
+    key_field->set_uid(0);
+    key_field->set_is_key(true);
+    key_field->set_short_key_length(4);
+    Schema key_schema({key_field});
+    std::vector<SeekRange> ranges;
+    // Keys 6, 22 and 54 are rows 3, 11 and 27, which hold values[3]; key 10 is row 5; key 101 is absent.
+    for (int32_t k : {6, 10, 22, 54, 101}) {
+        ranges.emplace_back(SeekTuple(key_schema, {Datum(k)}), SeekTuple(key_schema, {Datum(k)}));
+        ranges.back().set_inclusive_lower(true);
+        ranges.back().set_inclusive_upper(true);
+    }
+
+    VecSchemaBuilder schema_builder;
+    schema_builder.add(0, "c0", TYPE_INT).add(1, "c1", TYPE_VARCHAR);
+    auto vec_schema = schema_builder.build();
+    std::unique_ptr<ColumnPredicate> predicate(
+            new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 1, Slice(values[3])));
+    PredicateAndNode pred_root;
+    pred_root.add_child(PredicateColumnNode{predicate.get()});
+    OlapReaderStatistics stats;
+    SegmentReadOptions seg_opts;
+    seg_opts.fs = _fs;
+    seg_opts.stats = &stats;
+    seg_opts.tablet_schema = tablet_schema;
+    seg_opts.ranges = ranges;
+    seg_opts.pred_tree = PredicateTree::create(std::move(pred_root));
+
+    auto iter = new_segment_iterator(segment, vec_schema, seg_opts);
+    ASSERT_OK(iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+    ASSERT_OK(iter->init_output_schema(std::unordered_set<uint32_t>()));
+    std::vector<std::pair<int32_t, std::string>> rows;
+    auto res = ChunkFactory::new_chunk(iter->output_schema(), config::vector_chunk_size);
+    while (true) {
+        res->reset();
+        auto st = iter->get_next(res.get());
+        if (st.is_end_of_file()) {
+            break;
+        }
+        ASSERT_OK(st);
+        for (size_t i = 0; i < res->num_rows(); ++i) {
+            rows.emplace_back(res->get_column_by_id(0)->get(i).get_int32(),
+                              res->get_column_by_id(1)->get(i).get_slice().to_string());
+        }
+    }
+    iter->close();
+    const std::vector<std::pair<int32_t, std::string>> expected{{6, values[3]}, {22, values[3]}, {54, values[3]}};
+    ASSERT_EQ(expected, rows);
+    // The predicate column is read as dict codes and decoded for the output.
+    ASSERT_GT(stats.decode_dict_count, 0);
 }
 
 // Verify `_only_output_one_predicate_col_with_filter_push_down` fast path.
