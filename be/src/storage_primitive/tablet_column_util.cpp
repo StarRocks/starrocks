@@ -14,9 +14,10 @@
 
 #include "storage_primitive/tablet_column_util.h"
 
+#include <fmt/format.h>
+
 #include <chrono>
 #include <ctime>
-#include <fmt/format.h>
 #include <memory>
 #include <vector>
 
@@ -159,9 +160,8 @@ static Status type_desc_to_pb(const std::vector<TTypeNode>& types, int* index, C
 Status t_column_to_pb_column(int32_t unique_id, const TColumn& t_column, ColumnPB* column_pb) {
     // TColumn.column_type (TColumnType) is deprecated and no longer read; every caller must provide type_desc.
     if (!t_column.__isset.type_desc || t_column.type_desc.types.empty()) {
-        return Status::InvalidArgument(
-                fmt::format("Column '{}' has no type_desc, the deprecated column_type is not supported",
-                            t_column.column_name));
+        return Status::InvalidArgument(fmt::format(
+                "Column '{}' has no type_desc, the deprecated column_type is not supported", t_column.column_name));
     }
     const std::vector<TTypeNode>& types = t_column.type_desc.types;
     int index = 0;
