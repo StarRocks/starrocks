@@ -751,6 +751,15 @@ This topic introduces the following types of BE configurations:
 - Description: The time interval at which GC cleans expired data.
 - Introduced in: -
 
+### pipeline_analytic_enable_ignore_nulls_streaming
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to evaluate window functions with `IGNORE NULLS` in streaming mode. When it is enabled, rows that are no longer needed are released from the input buffer as the computation progresses, instead of keeping the whole partition in memory. Set it to `false` to fall back to materializing the whole partition.
+- Introduced in: v4.2.0
+
 ### pipeline_connector_scan_thread_num_per_cpu
 
 - Default: 8
@@ -859,6 +868,15 @@ This topic introduces the following types of BE configurations:
 - Description: Controls how often the BlockingPriorityQueue increases ("ages") the priority of all remaining tasks to avoid starvation. Each successful get/pop increments an internal `_upgrade_counter`; when `_upgrade_counter` exceeds `priority_queue_remaining_tasks_increased_frequency`, the queue increments every element's priority, rebuilds the heap, and resets the counter. Lower values cause more frequent priority aging (reducing starvation but increasing CPU cost due to iterating and re-heapifying); higher values reduce that overhead but delay priority adjustments. The value is a simple operation count threshold, not a time duration.
 - Introduced in: v3.2.0
 
+### python_udf_rpc_timeout_ms
+
+- Default: 0
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The timeout for calls to a [Python UDF](../../../sql-reference/sql-functions/Python_UDF.md) worker, either a local worker or an external worker specified by `service_url`. If a worker is unreachable or stuck, the query fails when the timeout is reached instead of hanging. The timeout covers the whole call stream, so set it to a value larger than the duration of the longest UDF query. `0` means no timeout.
+- Introduced in: v4.2.0
+
 ### query_cache_capacity
 
 - Default: 536870912
@@ -949,6 +967,15 @@ This topic introduces the following types of BE configurations:
 - Description: The number of threads which the storage engine used for concurrent storage volume scanning. All threads are managed in the thread pool.
 - Introduced in: -
 
+### shared_scan_output_chunk_batch_size
+
+- Default: 8
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: For shared scans only, the number of consecutive chunks that a scan sends to the same consumer before it moves on to the next consumer. A larger value lets a consumer process several chunks at a time and reduces pipeline scheduling overhead. `1` sends the chunks to the consumers one at a time in turn. The value is read when a query fragment starts, so a change applies only to queries that start afterwards.
+- Introduced in: v4.2.0
+
 ### spill_max_dir_bytes_ratio
 
 - Default: 0.5
@@ -996,11 +1023,11 @@ This topic introduces the following types of BE configurations:
 
 ### enable_vector_index_block_cache
 
-- Default: true
+- Default: false
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
-- Description: Whether to cache IVFPQ indexes by inverted-list block. When enabled, StarRocks loads and caches only the IVFPQ blocks needed by a query. When disabled, it caches the whole IVFPQ index file. This configuration does not change HNSW caching.
+- Description: Whether to cache IVFPQ indexes by inverted-list block. When enabled, StarRocks loads and caches only the IVFPQ blocks needed by a query. When disabled, it caches the whole IVFPQ index file. This configuration does not change HNSW caching. The default value is changed from `true` to `false` in v4.2.0.
 - Introduced in: -
 
 ### config_vector_index_build_concurrency
@@ -1145,6 +1172,15 @@ This topic introduces the following types of BE configurations:
 - Is mutable: Yes
 - Description: Maximum rows held in each vector index builder's staging buffer before the rows are added to the in-memory index. This bounds the staging-buffer memory used when building HNSW Flat indexes, but does not limit the trained index itself. Set to `0` to disable intermediate flushing and buffer the whole Segment.
 - Introduced in: -
+
+### vector_index_cosine_backend
+
+- Default: l2
+- Type: String
+- Unit: -
+- Is mutable: No
+- Description: The implementation used to build HNSW indexes without quantization (Flat) and IVF indexes that use cosine similarity. Valid values: `l2` and `inner_product`. `l2` keeps the index format used before v4.2.0. Quantized HNSW indexes that use cosine similarity always use `inner_product`.
+- Introduced in: v4.2.0
 
 ### vector_chunk_size
 
