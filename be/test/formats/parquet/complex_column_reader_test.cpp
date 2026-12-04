@@ -1063,6 +1063,10 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsByLikePrefix) {
             {"ban\\%%", true},  // an escaped percent sign: the prefix is "ban%", which sorts before "banana"
             {"%ana", false},    // no literal prefix
             {"_anana", false},  // no literal prefix
+            // the LIKE evaluation drops a dangling escape, so "cherry\\" matches "cherry": no range is derived
+            {"cherry\\", false},
+            // a NUL ends the compiled pattern, so "ban\0_%" matches "banana": no range is derived
+            {std::string("ban\0_%", 6), false},
     };
     for (const auto& c : cases) {
         SCOPED_TRACE(c.pattern);

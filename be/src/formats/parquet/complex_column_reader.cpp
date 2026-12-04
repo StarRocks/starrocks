@@ -219,16 +219,26 @@ static bool can_delegate_across_integer_widening(const std::vector<const ColumnP
 // it is restated as that range on the statistics of the leaf. Strings are compared bytewise, as the statistics are.
 
 // The bytes before the first wildcard of `pattern` (`\` escapes the next byte); `exact` tells that there is no wildcard.
+// A pattern with an escape that has no byte after it, or with a NUL byte, gets no prefix: the LIKE evaluation does not
+// treat them as plain bytes (a dangling escape is dropped, a NUL ends the compiled pattern), so no range is derived.
 std::string like_literal_prefix(std::string_view pattern, bool* exact) {
     std::string prefix;
     *exact = true;
+    if (pattern.find('\0') != std::string_view::npos) {
+        *exact = false;
+        return prefix;
+    }
     for (size_t i = 0; i < pattern.size(); ++i) {
         const char c = pattern[i];
         if (c == '%' || c == '_') {
             *exact = false;
             break;
         }
-        if (c == '\\' && i + 1 < pattern.size()) {
+        if (c == '\\') {
+            if (i + 1 >= pattern.size()) {
+                *exact = false;
+                return std::string();
+            }
             ++i;
         }
         prefix.push_back(pattern[i]);
