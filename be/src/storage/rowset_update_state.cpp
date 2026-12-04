@@ -785,14 +785,24 @@ Status RowsetUpdateState::apply(Tablet* tablet, const TabletSchemaCSPtr& tablet_
     // so encryption meta support in segment file rewrite is not supported here
     if (txn_meta.has_auto_increment_partial_update_column_id() &&
         !_auto_increment_partial_update_states[segment_id].skip_rewrite) {
+<<<<<<< HEAD
         RETURN_IF_ERROR(SegmentRewriter::rewrite_auto_increment(
                 src_path, dest_path, _tablet_schema, _auto_increment_partial_update_states[segment_id], read_column_ids,
                 _partial_update_states.size() != 0 ? &_partial_update_states[segment_id].write_columns : nullptr));
+=======
+        MutableColumns* partial_update_columns =
+                _partial_update_states.size() != 0 ? &_partial_update_states[segment_id].write_columns : nullptr;
+        RETURN_IF_ERROR(
+                SegmentRewriter::rewrite_auto_increment(src_path, dest_path, _tablet_schema, tablet->flat_json_config(),
+                                                        _auto_increment_partial_update_states[segment_id],
+                                                        read_column_ids, partial_update_columns, segment_file_mark));
+>>>>>>> e339830 ([BugFix] Carry a table's flat JSON config into every path that rewrites segment data (#85356))
     } else if (_partial_update_states.size() != 0) {
         FooterPointerPB partial_rowset_footer = txn_meta.partial_rowset_footers(segment_id);
         FileInfo src{.path = src_path};
         FileInfo dest{.path = dest_path};
-        RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update(src, &dest, _tablet_schema, read_column_ids,
+        RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update(src, &dest, _tablet_schema, tablet->flat_json_config(),
+                                                                read_column_ids,
                                                                 _partial_update_states[segment_id].write_columns,
                                                                 segment_id, partial_rowset_footer));
     }
