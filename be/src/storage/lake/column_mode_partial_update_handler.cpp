@@ -24,15 +24,9 @@
 #include "storage/lake/column_mode_partial_update_handler.h"
 #include "storage/lake/filenames.h"
 #include "storage/lake/meta_file.h"
-<<<<<<< HEAD
+#include "storage/lake/rowset_update_state.h"
 #include "storage/lake/update_manager.h"
 #include "storage/primary_key_encoder.h"
-=======
-#include "storage/lake/parallel_task_runner.h"
-#include "storage/lake/primary_key_manager.h"
-#include "storage/lake/rowset_update_state.h"
-#include "storage/pk_vector_chunk_size.h"
->>>>>>> f409020 ([BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#85364))
 #include "storage/rowset/column_iterator.h"
 #include "storage/rowset/default_value_column_iterator.h"
 #include "storage/rowset/rowset.h"

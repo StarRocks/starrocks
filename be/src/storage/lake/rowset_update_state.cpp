@@ -479,24 +479,10 @@ StatusOr<bool> RowsetUpdateState::file_exist(const std::string& full_path) {
     }
 }
 
-<<<<<<< HEAD
 // Use the version-pinned publish metadata, shared with the schema used by this rewrite.
 // A cache lookup here could use a different table-config version from that schema.
-static std::shared_ptr<FlatJsonConfig> rewrite_flat_json_config(const RowsetUpdateStateParams& params) {
-    if (!params.metadata->has_flat_json_config()) {
-=======
-// The publish iterator hands out an empty ownership mask when it has no row selector, which is every
-// publish but a split child's cross publish. Named so the rewrite call site can say "no mask" without
-// materializing one per segment.
-static const Filter kNoRowSelector;
-
-// The table-level flat JSON config the rewritten segment must be written with. It is read from the
-// version-pinned publish metadata, not from TabletManager's metadata cache: a cache miss there would
-// silently fall back to the be.conf globals and undo the table's own flat_json properties. Returns
-// nullptr for a table that carries no config, which is what SegmentWriter reads as "use the globals".
 std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params) {
     if (params.metadata == nullptr || !params.metadata->has_flat_json_config()) {
->>>>>>> f409020 ([BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#85364))
         return nullptr;
     }
     auto flat_json_config = std::make_shared<FlatJsonConfig>();

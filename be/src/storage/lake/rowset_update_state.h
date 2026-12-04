@@ -23,6 +23,10 @@
 #include "storage/lake/tablet_metadata.h"
 #include "storage/tablet_schema.h"
 
+namespace starrocks {
+class FlatJsonConfig;
+} // namespace starrocks
+
 namespace starrocks::lake {
 
 class RssidFileInfoContainer;
@@ -82,7 +86,10 @@ struct RowsetUpdateStateParams {
     const RssidFileInfoContainer& container;
 };
 
-<<<<<<< HEAD
+// Read the flat JSON config from the publish metadata pinned to the rewrite schema.
+// Missing table config means the writer follows the global settings.
+std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params);
+
 class SegmentPKEncodeResult {
 public:
     SegmentPKEncodeResult() = default;
@@ -126,13 +133,6 @@ private:
 };
 
 using SegmentPKEncodeResultPtr = std::unique_ptr<SegmentPKEncodeResult>;
-=======
-// The table-level flat JSON config any segment written during this publish must carry. It is read from
-// the version-pinned publish metadata, not from TabletManager's metadata cache: a cache miss there would
-// silently fall back to the be.conf globals and undo the table's own flat_json properties. Returns
-// nullptr for a table that carries no config, which is what SegmentWriter reads as "use the globals".
-std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params);
->>>>>>> f409020 ([BugFix] Read a lake column-mode partial update's flat JSON config from the publish metadata (#85364))
 
 class RowsetUpdateState {
 public:
