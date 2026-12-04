@@ -1,0 +1,281 @@
+-- name: test_json_cast_nested_const_row_count
+CREATE DATABASE test_db_${uuid0};
+-- result:
+-- !result
+USE test_db_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (
+  id int,
+  j json
+) DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1
+PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES
+ (1,  parse_json('{"c":101,"s":"r01"}')),
+ (2,  parse_json('{"c":102,"s":"r02"}')),
+ (3,  parse_json('{"c":103,"s":"r03"}')),
+ (4,  parse_json('{"c":104,"s":"r04"}')),
+ (5,  parse_json('{"c":105,"s":"r05"}')),
+ (6,  parse_json('{"c":106,"s":"r06"}')),
+ (7,  parse_json('{"c":107,"s":"r07"}')),
+ (8,  parse_json('{"c":108,"s":"r08"}')),
+ (9,  parse_json('{"c":109,"s":"r09"}')),
+ (10, parse_json('{"c":110,"s":"r10"}')),
+ (11, parse_json('{"c":111,"s":"r11"}')),
+ (12, parse_json('{"c":112,"s":"r12"}'));
+-- result:
+-- !result
+select cast(cast(parse_json('{"c":7}') as map<varchar, int>) as map<varchar, bigint>)['c'] as v;
+-- result:
+7
+-- !result
+select id, cast(cast(parse_json('{"c":7}') as map<varchar, int>) as map<varchar, bigint>)['c'] as v from t order by id;
+-- result:
+1	7
+2	7
+3	7
+4	7
+5	7
+6	7
+7	7
+8	7
+9	7
+10	7
+11	7
+12	7
+-- !result
+select count(*) as rows_seen, count(distinct v) as distinct_values, min(v) as min_v, max(v) as max_v
+from (select cast(cast(parse_json('{"c":7}') as map<varchar, int>) as map<varchar, bigint>)['c'] as v from t) x;
+-- result:
+12	1	7	7
+-- !result
+select id, cast(cast(parse_json('{"c":"hello"}') as map<varchar, varchar>) as map<varchar, varchar>)['c'] as v from t order by id;
+-- result:
+1	hello
+2	hello
+3	hello
+4	hello
+5	hello
+6	hello
+7	hello
+8	hello
+9	hello
+10	hello
+11	hello
+12	hello
+-- !result
+select to_json(cast(cast(parse_json('{"c":7}') as map<varchar, int>) as map<varchar, bigint>)) as v;
+-- result:
+{"c": 7}
+-- !result
+select id, to_json(cast(cast(parse_json('{"c":7}') as map<varchar, int>) as map<varchar, bigint>)) as v from t order by id;
+-- result:
+1	{"c": 7}
+2	{"c": 7}
+3	{"c": 7}
+4	{"c": 7}
+5	{"c": 7}
+6	{"c": 7}
+7	{"c": 7}
+8	{"c": 7}
+9	{"c": 7}
+10	{"c": 7}
+11	{"c": 7}
+12	{"c": 7}
+-- !result
+select id, cast(cast(map('c', 7) as map<varchar, int>) as map<varchar, bigint>)['c'] as v from t order by id;
+-- result:
+1	7
+2	7
+3	7
+4	7
+5	7
+6	7
+7	7
+8	7
+9	7
+10	7
+11	7
+12	7
+-- !result
+select cast(cast(parse_json('{"c":7}') as struct<c int>) as struct<c bigint>).c as v;
+-- result:
+7
+-- !result
+select id, cast(cast(parse_json('{"c":7}') as struct<c int>) as struct<c bigint>).c as v from t order by id;
+-- result:
+1	7
+2	7
+3	7
+4	7
+5	7
+6	7
+7	7
+8	7
+9	7
+10	7
+11	7
+12	7
+-- !result
+select count(*) as rows_seen, count(distinct v) as distinct_values, min(v) as min_v, max(v) as max_v
+from (select cast(cast(parse_json('{"c":7}') as struct<c int>) as struct<c bigint>).c as v from t) x;
+-- result:
+12	1	7	7
+-- !result
+select id, to_json(cast(cast(parse_json('{"c":7}') as struct<c int>) as struct<c bigint>)) as v from t order by id;
+-- result:
+1	{"c": 7}
+2	{"c": 7}
+3	{"c": 7}
+4	{"c": 7}
+5	{"c": 7}
+6	{"c": 7}
+7	{"c": 7}
+8	{"c": 7}
+9	{"c": 7}
+10	{"c": 7}
+11	{"c": 7}
+12	{"c": 7}
+-- !result
+select id, cast(cast(parse_json('{"c":"hello"}') as struct<c varchar>) as struct<c varchar>).c as v from t order by id;
+-- result:
+1	hello
+2	hello
+3	hello
+4	hello
+5	hello
+6	hello
+7	hello
+8	hello
+9	hello
+10	hello
+11	hello
+12	hello
+-- !result
+select id, cast(cast(named_struct('c', 7) as struct<c int>) as struct<c bigint>).c as v from t order by id;
+-- result:
+1	7
+2	7
+3	7
+4	7
+5	7
+6	7
+7	7
+8	7
+9	7
+10	7
+11	7
+12	7
+-- !result
+select id, cast(cast(parse_json('{"a":{"b":5}}') as struct<a struct<b int>>) as struct<a struct<b bigint>>).a.b as v from t order by id;
+-- result:
+1	5
+2	5
+3	5
+4	5
+5	5
+6	5
+7	5
+8	5
+9	5
+10	5
+11	5
+12	5
+-- !result
+select id, cast(cast(parse_json('[1,2,3]') as array<int>) as array<bigint>)[2] as v from t order by id;
+-- result:
+1	2
+2	2
+3	2
+4	2
+5	2
+6	2
+7	2
+8	2
+9	2
+10	2
+11	2
+12	2
+-- !result
+select id, cast(cast(j as map<varchar, int>) as map<varchar, bigint>)['c'] as v from t order by id;
+-- result:
+1	101
+2	102
+3	103
+4	104
+5	105
+6	106
+7	107
+8	108
+9	109
+10	110
+11	111
+12	112
+-- !result
+select id, cast(cast(j as struct<c int, s varchar>) as struct<c bigint, s varchar>).c as c,
+           cast(cast(j as struct<c int, s varchar>) as struct<c bigint, s varchar>).s as s from t order by id;
+-- result:
+1	101	r01
+2	102	r02
+3	103	r03
+4	104	r04
+5	105	r05
+6	106	r06
+7	107	r07
+8	108	r08
+9	109	r09
+10	110	r10
+11	111	r11
+12	112	r12
+-- !result
+select id, to_json(cast(cast(j as map<varchar, int>) as map<varchar, bigint>)) as v from t order by id;
+-- result:
+1	{"c": 101, "s": null}
+2	{"c": 102, "s": null}
+3	{"c": 103, "s": null}
+4	{"c": 104, "s": null}
+5	{"c": 105, "s": null}
+6	{"c": 106, "s": null}
+7	{"c": 107, "s": null}
+8	{"c": 108, "s": null}
+9	{"c": 109, "s": null}
+10	{"c": 110, "s": null}
+11	{"c": 111, "s": null}
+12	{"c": 112, "s": null}
+-- !result
+select id, cast(cast(cast(NULL as json) as map<varchar, int>) as map<varchar, bigint>)['c'] as v from t order by id;
+-- result:
+1	None
+2	None
+3	None
+4	None
+5	None
+6	None
+7	None
+8	None
+9	None
+10	None
+11	None
+12	None
+-- !result
+select id, cast(cast(cast(NULL as json) as struct<c int>) as struct<c bigint>).c as v from t order by id;
+-- result:
+1	None
+2	None
+3	None
+4	None
+5	None
+6	None
+7	None
+8	None
+9	None
+10	None
+11	None
+12	None
+-- !result
+drop database test_db_${uuid0};
+-- result:
+-- !result
