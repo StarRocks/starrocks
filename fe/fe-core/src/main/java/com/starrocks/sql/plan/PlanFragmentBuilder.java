@@ -795,7 +795,7 @@ public class PlanFragmentBuilder {
             }
             tupleDescriptor.computeMemLayout();
 
-            projectNode.setLimit(inputFragment.getPlanRoot().getLimit());
+            projectNode.setLimit(inputFragment.getPlanRoot().getOutputLimit());
             inputFragment.setPlanRoot(projectNode);
             inputFragment.setShortCircuit(context.isShortCircuit());
             return inputFragment;
@@ -896,7 +896,7 @@ public class PlanFragmentBuilder {
             }
             tupleDescriptor.computeMemLayout();
 
-            projectNode.setLimit(inputFragment.getPlanRoot().getLimit());
+            projectNode.setLimit(inputFragment.getPlanRoot().getOutputLimit());
             inputFragment.setPlanRoot(projectNode);
             currentExecGroup.add(projectNode);
             return inputFragment;
