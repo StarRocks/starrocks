@@ -2064,4 +2064,33 @@ public class SubqueryTest extends PlanTestBase {
                 "  |  \n" +
                 "  3:ASSERT NUMBER OF ROWS");
     }
+
+    @Test
+    public void testCorrelatedSubqueryWithSetOperationIsRejected() throws Exception {
+        // RB-1433: the outer columns referenced in a set-operation branch were dropped from the subquery's
+        // correlation, and the plan failed with "Invalid plan", missing statistics or an empty error.
+        String[] sqls = {
+                // v2 is hidden by the PIVOT, so it resolves to the outer t0
+                "select v1 in (select v4 from t1 union all select v1 from t0 tr2 " +
+                        "pivot (sum(v2) for (v2) in (8, 9)) where v2 + v1) from t0",
+                "select v1 in (select 100 union all select v4 from t1 where t1.v4 = t0.v1) from t0",
+                "select v1 from t0 where v1 in (select 100 union all select v4 from t1 where t1.v4 = t0.v1)",
+                "select v1 from t0 where exists (select v4 from t1 intersect select v7 from t2 where t2.v7 > t0.v2)",
+                "select v1 from t0 where v1 not in (select v4 from t1 except select v7 from t2 where t2.v8 = t0.v3)",
+        };
+        for (String sql : sqls) {
+            Throwable exception = assertThrows(SemanticException.class, () -> getFragmentPlan(sql), sql);
+            assertThat(sql, exception.getMessage(),
+                    containsString("Correlated subquery with UNION, INTERSECT or EXCEPT is not supported"));
+        }
+        Throwable exception = assertThrows(SemanticException.class, () -> getFragmentPlan(sqls[0]));
+        assertThat(exception.getMessage(), containsString(": v2 refers to the outer query"));
+
+        // Not correlated through the set operation: still planned
+        getFragmentPlan("select v1 in (select v4 from t1 union all select v7 from t2) from t0");
+        getFragmentPlan("select v1 from t0 where v1 in (select v4 from t1 union all select v7 from t2)");
+        String plan = getFragmentPlan("select v1 from t0 union all " +
+                "select v4 from t1 where exists (select 1 from t2 where t2.v7 = t1.v4)");
+        assertContains(plan, "LEFT SEMI JOIN");
+    }
 }
