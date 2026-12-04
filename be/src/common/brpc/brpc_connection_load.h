@@ -104,7 +104,7 @@ std::shared_ptr<BrpcConnectionLoad> get_brpc_connection_load(const butil::EndPoi
                                                              const std::string& protocol,
                                                              int64_t connection_group_seed);
 
-// Request size plus attachment size, saturated at INT64_MAX.
+// Request size plus attachment size.
 int64_t brpc_request_payload_bytes(const google::protobuf::Message* request,
                                    google::protobuf::RpcController* controller);
 

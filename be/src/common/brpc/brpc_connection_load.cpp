@@ -16,7 +16,6 @@
 
 #include <google/protobuf/message.h>
 
-#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -122,10 +121,6 @@ int64_t brpc_request_payload_bytes(const google::protobuf::Message* request,
     const size_t request_bytes = request != nullptr ? request->ByteSizeLong() : 0;
     const size_t attachment_bytes =
             controller != nullptr ? static_cast<brpc::Controller*>(controller)->request_attachment().size() : 0;
-    constexpr size_t max_payload_bytes = static_cast<size_t>(std::numeric_limits<int64_t>::max());
-    if (request_bytes > max_payload_bytes || attachment_bytes > max_payload_bytes - request_bytes) {
-        return std::numeric_limits<int64_t>::max();
-    }
     return static_cast<int64_t>(request_bytes + attachment_bytes);
 }
 
