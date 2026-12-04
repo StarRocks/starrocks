@@ -1405,8 +1405,13 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Type: Int
 - Unit: -
 - Is mutable: Yes
+<<<<<<< StarRocks
 - Description: The number of times a batch of the partition column statistics request is split in half and retried after it fails with a transport error, such as a read timeout. Only the failed batch is retried. If the batch still fails, StarRocks stops fetching the remaining batches of the request, and the partitions that were not fetched have no column statistics; a background refresh keeps their cached column statistics. `0` disables the retry.
 - Introduced in: v4.2.1
+=======
+- Description: The number of times a batch of the partition column statistics request is split in half and retried after it fails with a transport error, such as a read timeout. Only the failed batch is retried. If the batch still fails, StarRocks stops fetching the remaining batches of the request, and the partitions that were not fetched have no column statistics; a background refresh keeps their cached column statistics. A request that fetches partitions by names (partition metadata) is split and retried the same way, but always at least down to single partitions, because it must return every partition. `0` disables the retry for both requests.
+- Introduced in: -
+>>>>>>> celerdata-enterprise
 
 ### `jdbc_connection_idle_timeout_ms`
 
