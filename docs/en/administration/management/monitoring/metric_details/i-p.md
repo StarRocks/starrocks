@@ -753,12 +753,30 @@ Latency metrics expose percentile series such as `merge_commit_request_latency_9
 - Unit: Count
 - Description: Total number of packets sent through the network.
 
+## `object_storage_dns_lookup_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: DNS lookups that the object storage clients started because the answer was not in a DNS cache (`enable_object_storage_shared_dns_cache`). Registered when `enable_poco_client_for_aws_sdk` is `false`.
+
+## `object_storage_dns_slow_lookup_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Object storage requests whose DNS lookup took 1 second or longer, including lookups that failed after 1 second or more. Each one is also logged as a warning. Registered when `enable_poco_client_for_aws_sdk` is `false`.
+
 ## `object_storage_fast_retry_total`
 
 - Unit: Count
 - Type: Cumulative
 - Labels: `request` (`put_object`, `head_object`, or `get_object`), `result` (`expired`, `resend_fast`, `resend_slow`, `resend_error`, or `no_budget`)
 - Description: Events of the fast retry for small requests to shared-data object storage (`enable_object_storage_fast_retry`). `expired`: a send that carried the short timeout got no response in time and was aborted; for `get_object`, a send that went longer than the idle limit without receiving a byte. `resend_fast`: a resend got a response within the short timeout. `resend_slow`: a resend got a response but took longer than the short timeout. `resend_error`: a resend ended with a network error, and the SDK retries the request as usual. `no_budget`: a send went without the short timeout because the budget (`object_storage_fast_retry_budget_percent`) had run out; for `get_object`, a send that went past the idle limit was not aborted because the budget had run out. Registered when `enable_poco_client_for_aws_sdk` is `false`.
+
+## `object_storage_new_socket_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Sockets that the object storage clients opened for new connections, one for each address tried, whether the address came from a DNS cache or from a lookup. Compared with `object_storage_dns_lookup_total`, it shows how many new connections took their address from the cache. Registered when `enable_poco_client_for_aws_sdk` is `false`.
 
 ## `ordinal_index_mem_bytes`
 
