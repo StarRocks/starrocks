@@ -23,7 +23,6 @@
 #include <tuple>
 #include <utility>
 
-
 namespace starrocks {
 
 namespace {
