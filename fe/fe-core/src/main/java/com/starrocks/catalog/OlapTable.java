@@ -151,6 +151,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -1068,6 +1069,14 @@ public class OlapTable extends Table {
     }
 
     public Status doAfterRestore(MvRestoreContext mvRestoreContext) throws DdlException {
+        return doAfterRestore(mvRestoreContext, new HashSet<>());
+    }
+
+    /**
+     * @param rebuiltMvs the mvs already rebuilt in this restore. A restore job walks every restored table, and a
+     *                   base table also rebuilds its related mvs, so an mv must be skipped once it is rebuilt.
+     */
+    public Status doAfterRestore(MvRestoreContext mvRestoreContext, Set<MvId> rebuiltMvs) throws DdlException {
         // check table's partition existence, otherwise return error
         for (PhysicalPartition partition : getAllPhysicalPartitions()) {
             long physicalPartitionId = partition.getParentId();
@@ -1091,7 +1100,8 @@ public class OlapTable extends Table {
         }
 
         Map<MvId, MvBackupInfo> mvIdTableNameMap = mvRestoreContext.getMvIdToTableNameMap();
-        for (MvId mvId : relatedMaterializedViews) {
+        // Iterate a copy: rebuilding an mv replaces its remote MvId with the local one in this set.
+        for (MvId mvId : Lists.newArrayList(relatedMaterializedViews)) {
             // Find the associated mv if possible
             MvBackupInfo mvBackupInfo = mvIdTableNameMap.get(mvId);
             if (mvBackupInfo == null) {
@@ -1116,7 +1126,7 @@ public class OlapTable extends Table {
             }
             MaterializedView mv = (MaterializedView) mvTable;
             // Do this no matter whether mv is active or not to restore version map for mv rewrite.
-            mv.doAfterRestore(mvRestoreContext);
+            mv.doAfterRestore(mvRestoreContext, rebuiltMvs);
         }
         return Status.OK;
     }
