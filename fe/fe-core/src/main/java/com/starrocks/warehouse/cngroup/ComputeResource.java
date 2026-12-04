@@ -14,6 +14,10 @@
 
 package com.starrocks.warehouse.cngroup;
 
+import com.starrocks.persist.image.ProtoKinds;
+import com.starrocks.persist.proto.ComputeResourcePB;
+import org.apache.logging.log4j.LogManager;
+
 /**
  * ComputeResource is a resource acquired from warehouse, t can be a warehouse or a cngroup resource of warehouse which is to
  * represent the resource that can be used for compute.
@@ -31,4 +35,23 @@ public interface ComputeResource {
      * @return: the id of the worker group
      */
     long getWorkerGroupId();
+
+    /** Image v3 form. Only the registered implementations can be persisted. */
+    default ComputeResourcePB toProto() {
+        throw new IllegalStateException("compute resource " + getClass().getName() + " cannot be persisted");
+    }
+
+    static ComputeResource fromProto(ComputeResourcePB pb) {
+        ProtoKinds.checkKnown(pb.getKind(), pb.getKindValue());
+        switch (pb.getKind()) {
+            case WAREHOUSE:
+                if (pb.hasWarehouse()) {
+                    return WarehouseComputeResource.fromProto(pb.getWarehouse());
+                }
+                LogManager.getLogger(ComputeResource.class).warn("Missing warehouse compute resource payload in image");
+                return WarehouseComputeResource.DEFAULT;
+            default:
+                throw ProtoKinds.unknown(pb.getKind(), pb.getKindValue());
+        }
+    }
 }

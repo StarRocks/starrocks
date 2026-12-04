@@ -102,7 +102,7 @@ private:
     bool _flat_json_to_json{false};
     LogicalType _source_type{TYPE_UNKNOWN};
     // Whether the source column's zone map can be parsed as the target type without changing the
-    // value or the ordering. Computed once from the two types by the constructor.
+    // value, ordering, or null statistics. Computed once from the two types by the constructor.
     bool _zone_map_forwardable{false};
 };
 

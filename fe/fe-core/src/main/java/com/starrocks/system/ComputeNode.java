@@ -25,6 +25,9 @@ import com.starrocks.common.io.Writable;
 import com.starrocks.common.util.DnsCache;
 import com.starrocks.datacache.DataCacheMetrics;
 import com.starrocks.persist.gson.GsonPostProcessable;
+import com.starrocks.persist.image.ProtoEnums;
+import com.starrocks.persist.proto.ComputeNodeCorePB;
+import com.starrocks.persist.proto.ComputeNodePB;
 import com.starrocks.qe.CoordinatorMonitor;
 import com.starrocks.qe.GlobalVariable;
 import com.starrocks.server.GlobalStateMgr;
@@ -923,6 +926,166 @@ public class ComputeNode implements IComputable, Writable, GsonPostProcessable {
 
         public boolean isSharedMemPool() {
             return memPool != null && !ResourceGroup.DEFAULT_MEM_POOL.equals(memPool);
+        }
+    }
+
+
+    // ---- image v3 -------------------------------------------------------------------------------
+
+    /**
+     * Named after the message rather than {@code toProto()} on purpose: Backend extends this class and
+     * has its own message, and an overriding {@code toProto()} would need a common return type.
+     */
+    public ComputeNodePB toComputeNodeProto() {
+        return ComputeNodePB.newBuilder().setCore(toCoreProto()).build();
+    }
+
+    public static ComputeNode fromProto(ComputeNodePB pb) {
+        ComputeNode node = new ComputeNode();
+        if (pb.hasCore()) {
+            node.fillFromCoreProto(pb.getCore());
+        } else {
+            LOG.warn("Missing compute node core in image");
+        }
+        return node;
+    }
+
+    /** The fields declared on this class; shared by the ComputeNode and Backend messages. */
+    protected ComputeNodeCorePB toCoreProto() {
+        ComputeNodeCorePB.Builder builder = ComputeNodeCorePB.newBuilder()
+                .setId(id)
+                .setHeartbeatPort(heartbeatPort)
+                .setBePort(bePort)
+                .setHttpPort(httpPort)
+                .setBeRpcPort(beRpcPort)
+                .setBrpcPort(brpcPort)
+                .setArrowFlightPort(arrowFlightPort)
+                .setCpuCores(cpuCores)
+                .setMemLimitBytes(memLimitBytes)
+                .setLastUpdateMs(lastUpdateMs)
+                .setLastStartTime(lastStartTime)
+                .setDecommissionType(decommissionType)
+                .setBackendState(backendState)
+                .setLastMissingHeartbeatTime(lastMissingHeartbeatTime)
+                .setHeartbeatRetryTimes(heartbeatRetryTimes)
+                .setStarletPort(starletPort)
+                .setLastWriteFail(lastWriteFail)
+                .setWorkerGroupId(workerGroupId)
+                .setWarehouseId(warehouseId)
+                .setIsSetStoragePath(isSetStoragePath)
+                .setSupportLakeIndexFastPath(supportLakeIndexFastPath);
+        if (isAlive != null) {
+            builder.setIsAlive(isAlive.get());
+        }
+        if (isDecommissioned != null) {
+            builder.setIsDecommissioned(isDecommissioned.get());
+        }
+        if (status != null) {
+            builder.setStatus(ProtoEnums.toProto(status, ComputeNodeCorePB.Status.class));
+        }
+        if (host != null) {
+            builder.setHost(host);
+        }
+        if (version != null) {
+            builder.setVersion(version);
+        }
+        if (heartbeatErrMsg != null) {
+            builder.setHeartbeatErrMsg(heartbeatErrMsg);
+        }
+        return builder.build();
+    }
+
+    /**
+     * Counterpart of {@link #toCoreProto()}. Unlike GSON loading this runs no compatibility fix-up
+     * ({@link #gsonPostProcess()} repairs images written before {@code status} existed).
+     */
+    protected void fillFromCoreProto(ComputeNodeCorePB pb) {
+        id = pb.getId();
+        host = pb.getHost();
+        if (pb.hasVersion()) {
+            version = pb.getVersion();
+        }
+        if (pb.hasHeartbeatPort()) {
+            heartbeatPort = pb.getHeartbeatPort();
+        }
+        if (pb.hasBePort()) {
+            bePort = pb.getBePort();
+        }
+        if (pb.hasHttpPort()) {
+            httpPort = pb.getHttpPort();
+        }
+        if (pb.hasBeRpcPort()) {
+            beRpcPort = pb.getBeRpcPort();
+        }
+        if (pb.hasBrpcPort()) {
+            brpcPort = pb.getBrpcPort();
+        }
+        if (pb.hasArrowFlightPort()) {
+            arrowFlightPort = pb.getArrowFlightPort();
+        }
+        if (pb.hasCpuCores()) {
+            cpuCores = pb.getCpuCores();
+        }
+        if (pb.hasMemLimitBytes()) {
+            memLimitBytes = pb.getMemLimitBytes();
+        }
+        if (pb.hasLastUpdateMs()) {
+            lastUpdateMs = pb.getLastUpdateMs();
+        }
+        if (pb.hasLastStartTime()) {
+            lastStartTime = pb.getLastStartTime();
+        }
+        if (pb.hasIsAlive()) {
+            isAlive.set(pb.getIsAlive());
+        }
+        if (pb.hasIsDecommissioned()) {
+            isDecommissioned.set(pb.getIsDecommissioned());
+        }
+        if (pb.hasDecommissionType()) {
+            int ordinal = pb.getDecommissionType();
+            if (ordinal >= 0 && ordinal < DecommissionType.values().length) {
+                decommissionType = ordinal;
+            } else {
+                LOG.warn("Unknown decommissionType {} for image node {}", ordinal, id);
+            }
+        }
+        if (pb.hasBackendState()) {
+            int ordinal = pb.getBackendState();
+            if (ordinal >= 0 && ordinal < Backend.BackendState.values().length) {
+                backendState = ordinal;
+            } else {
+                LOG.warn("Unknown backendState {} for image node {}", ordinal, id);
+            }
+        }
+        if (pb.hasHeartbeatErrMsg()) {
+            heartbeatErrMsg = pb.getHeartbeatErrMsg();
+        }
+        if (pb.hasLastMissingHeartbeatTime()) {
+            lastMissingHeartbeatTime = pb.getLastMissingHeartbeatTime();
+        }
+        if (pb.hasHeartbeatRetryTimes()) {
+            heartbeatRetryTimes = pb.getHeartbeatRetryTimes();
+        }
+        if (pb.hasStarletPort()) {
+            starletPort = pb.getStarletPort();
+        }
+        if (pb.hasLastWriteFail()) {
+            lastWriteFail = pb.getLastWriteFail();
+        }
+        if (pb.hasWorkerGroupId()) {
+            workerGroupId = pb.getWorkerGroupId();
+        }
+        if (pb.hasWarehouseId()) {
+            warehouseId = pb.getWarehouseId();
+        }
+        if (pb.hasIsSetStoragePath()) {
+            isSetStoragePath = pb.getIsSetStoragePath();
+        }
+        if (pb.hasSupportLakeIndexFastPath()) {
+            supportLakeIndexFastPath = pb.getSupportLakeIndexFastPath();
+        }
+        if (pb.hasStatus()) {
+            status = ProtoEnums.fromProto(pb.getStatus(), pb.getStatusValue(), Status.class, status);
         }
     }
 }

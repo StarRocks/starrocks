@@ -313,14 +313,18 @@ public class NormalizePredicateRule extends BottomUpScalarOperatorRewriteRule {
     @Override
     public ScalarOperator visitIsNullPredicate(IsNullPredicateOperator predicate,
                                                ScalarOperatorRewriteContext context) {
+        // Look the size function up the way the analyzer does (map_size(map{}) works there). map_size / array_length
+        // are polymorphic, and their generated signature turns NULL_TYPE into BOOLEAN (MAP<NULL_TYPE, NULL_TYPE> ->
+        // MAP<BOOLEAN, BOOLEAN>), which the strict IS_SUPERTYPE_OF check rejected: the lookup returned null for
+        // map{} / map{1:NULL}. ImplicitCastRule then casts the argument to the generated type.
         if (predicate.getChild(0).getType().isMapType()) {
             Function fn = ExprUtils.getBuiltinFunction(FunctionSet.MAP_SIZE,
-                    new Type[] {predicate.getChild(0).getType()}, Function.CompareMode.IS_SUPERTYPE_OF);
+                    new Type[] {predicate.getChild(0).getType()}, Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
             CallOperator call = new CallOperator(fn.functionName(), fn.getReturnType(), predicate.getChildren(), fn);
             return new IsNullPredicateOperator(predicate.isNotNull(), call);
         } else if (predicate.getChild(0).getType().isArrayType()) {
             Function fn = ExprUtils.getBuiltinFunction(FunctionSet.ARRAY_LENGTH,
-                    new Type[] {predicate.getChild(0).getType()}, Function.CompareMode.IS_SUPERTYPE_OF);
+                    new Type[] {predicate.getChild(0).getType()}, Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
             CallOperator call = new CallOperator(fn.functionName(), fn.getReturnType(), predicate.getChildren(), fn);
             return new IsNullPredicateOperator(predicate.isNotNull(), call);
         }
