@@ -119,13 +119,7 @@ public class AcceptListener implements ChannelListener<AcceptingChannel<StreamCo
                             throw new AfterConnectedException(result.state().getMsg());
                         }
 
-<<<<<<< HEAD
-                        MysqlProto.sendResponsePacket(context);
-=======
                         MysqlProto.sendResponsePacket(acceptedContext);
-                        // the auth OK goes out uncompressed, everything after it is compressed
-                        acceptedContext.getMysqlChannel().startCompression();
->>>>>>> 25fc31c ([BugFix] Prevent FE zombie state when MySQL NIO threads exit on OOM (#85297))
 
                         acceptedContext.setStartTime();
                         ConnectProcessor processor = new ConnectProcessor(acceptedContext);
