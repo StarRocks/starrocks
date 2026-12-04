@@ -16,6 +16,7 @@ package com.starrocks.statistic;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.gson.JsonObject;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.OlapTable;
@@ -48,6 +49,35 @@ public class BasicStatsMeta implements Writable {
     private static final List<String> STATS_COUNTER_KEYS = List.of(
             SAMPLE_ONCE_TIMES, SAMPLE_SCHEDULE_TIMES, FULL_ONCE_TIMES, FULL_SCHEDULE_TIMES
     );
+
+    // Bounded event payload, not the table's statistics coverage. Old records have no scope.
+    private static final int MAX_ROW_COUNT_REFRESH_PARTITIONS = 64;
+    private static final String ROW_COUNT_SCOPE = "rowCountRefreshPartitionIds";
+    @SerializedName(ROW_COUNT_SCOPE)
+    private List<Long> journalRowCountPartitions;
+
+    static List<Long> boundedRefreshPartitions(List<Long> ids) {
+        if (ids == null || ids.size() > MAX_ROW_COUNT_REFRESH_PARTITIONS || ids.stream().anyMatch(id -> id == null || id <= 0)) {
+            return null;
+        }
+        return List.copyOf(ids);
+    }
+
+    // Serialize a detached event; the Leader's live metadata and checkpoint must never retain the scope.
+    public JsonObject toRowCountRefreshJournal(List<Long> ids) {
+        JsonObject result = GsonUtils.GSON.toJsonTree(this).getAsJsonObject();
+        List<Long> scope = boundedRefreshPartitions(ids);
+        if (scope != null) {
+            result.add(ROW_COUNT_SCOPE, GsonUtils.GSON.toJsonTree(scope));
+        }
+        return result;
+    }
+
+    public List<Long> takeRowCountRefreshPartitions() {
+        List<Long> ids = journalRowCountPartitions;
+        journalRowCountPartitions = null;
+        return boundedRefreshPartitions(ids);
+    }
 
     @SerializedName("dbId")
     private long dbId;

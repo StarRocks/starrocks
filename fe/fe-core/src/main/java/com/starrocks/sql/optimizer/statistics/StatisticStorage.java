@@ -35,6 +35,10 @@ public interface StatisticStorage {
     default void refreshTableStatistic(Table table, boolean isSync) {
     }
 
+    default void refreshTableStatistic(Table table, List<Long> partitions, boolean isSync) {
+        refreshTableStatistic(table, isSync);
+    }
+
     default void refreshColumnStatistics(Table table, List<String> columns, boolean isSync) {
     }
 
