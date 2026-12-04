@@ -725,6 +725,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: GCが期限切れのデータをクリーンアップする時間間隔。
 - 導入バージョン: -
 
+### pipeline_analytic_enable_ignore_nulls_streaming
+
+- デフォルト: true
+- タイプ: Boolean
+- 単位: -
+- 変更可能: はい
+- 説明: `IGNORE NULLS` を指定したウィンドウ関数をストリーミング方式で計算するかどうか。有効にすると、不要になった行は計算の進行に合わせて入力バッファから解放され、パーティション全体をメモリに保持しません。`false` に設定すると、パーティション全体をマテリアライズする従来の方式に戻ります。
+- 導入バージョン: v4.2.0
+
 ### pipeline_connector_scan_thread_num_per_cpu
 
 - デフォルト: 8
@@ -824,6 +833,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: BlockingPriorityQueue が、すべての残りのタスクの優先度を飢餓状態を避けるためにどれくらいの頻度で増加させるか (「エージング」するか) を制御します。get/pop が成功するたびに内部の `_upgrade_counter` がインクリメントされます。`_upgrade_counter` が `priority_queue_remaining_tasks_increased_frequency` を超えると、キューはすべての要素の優先度をインクリメントし、ヒープを再構築し、カウンターをリセットします。値を小さくすると、優先度エージングが頻繁に行われ (飢餓状態を減らすが、反復と再ヒープ化による CPU コストが増加する)、値を大きくすると、そのオーバーヘッドは減少しますが、優先度調整が遅延します。この値は単純な操作回数のしきい値であり、時間期間ではありません。
 - 導入バージョン: v3.2.0
 
+### python_udf_rpc_timeout_ms
+
+- デフォルト: 0
+- タイプ: Int
+- 単位: ミリ秒
+- 変更可能: はい
+- 説明: [Python UDF](../../../sql-reference/sql-functions/Python_UDF.md) ワーカー（ローカルワーカー、または `service_url` で指定した外部ワーカー）の呼び出しのタイムアウト。ワーカーに接続できない、または応答しない場合、クエリはハングせずにタイムアウト時に失敗します。このタイムアウトは呼び出しストリーム全体に適用されるため、最も長い UDF クエリの実行時間より大きい値を設定してください。`0` はタイムアウトしないことを意味します。
+- 導入バージョン: v4.2.0
+
 ### query_cache_capacity
 
 - デフォルト: 536870912
@@ -914,6 +932,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: ストレージエンジンが並行ストレージボリュームスキャンに使用するスレッドの数。すべてのスレッドはスレッドプールで管理されます。
 - 導入バージョン: -
 
+### shared_scan_output_chunk_batch_size
+
+- デフォルト: 8
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: 共有スキャン（shared scan）でのみ使用します。スキャンが次のコンシューマーに切り替える前に、同じコンシューマーに連続して送信するチャンクの数。値を大きくすると、コンシューマーが一度に複数のチャンクを処理できるため、パイプラインのスケジューリングのオーバーヘッドが減ります。`1` を指定すると、チャンクを 1 つずつ順番に各コンシューマーに送信します。この値はクエリフラグメントの開始時に読み取られるため、変更はその後に開始されるクエリにのみ適用されます。
+- 導入バージョン: v4.2.0
+
 ### spill_max_dir_bytes_ratio
 
 - デフォルト: 0.5
@@ -961,11 +988,11 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 
 ### enable_vector_index_block_cache
 
-- デフォルト: true
+- デフォルト: false
 - タイプ: Boolean
 - 単位: -
 - 変更可能: はい
-- 説明: IVFPQ インデックスをインバーテッドリストの Block 単位でキャッシュするかどうかを指定します。有効にすると、StarRocks はクエリに必要な IVFPQ Block のみをロードしてキャッシュします。無効にすると、IVFPQ インデックスファイル全体をキャッシュします。HNSW のキャッシュ方式には影響しません。
+- 説明: IVFPQ インデックスをインバーテッドリストの Block 単位でキャッシュするかどうかを指定します。有効にすると、StarRocks はクエリに必要な IVFPQ Block のみをロードしてキャッシュします。無効にすると、IVFPQ インデックスファイル全体をキャッシュします。HNSW のキャッシュ方式には影響しません。v4.2.0 以降、デフォルト値は `true` から `false` に変更されました。
 - 導入バージョン: -
 
 ### config_vector_index_build_concurrency
@@ -1111,6 +1138,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 変更可能: はい
 - 説明: 各ベクターインデックスビルダーのステージングバッファが、行をメモリ内インデックスへ追加する前に保持する最大行数です。HNSW Flat 構築時のステージングバッファメモリを制限しますが、トレーニング済みインデックス自体のサイズは制限しません。`0` に設定すると中間 Flush を無効にし、Segment 全体をバッファします。
 - 導入バージョン: -
+
+### vector_index_cosine_backend
+
+- デフォルト: l2
+- タイプ: String
+- 単位: -
+- 変更可能: いいえ
+- 説明: コサイン類似度を使用する量子化なし（Flat）の HNSW インデックスおよび IVF インデックスを構築する際に使用する実装。有効な値: `l2` および `inner_product`。`l2` は v4.2.0 より前のインデックス形式を維持します。コサイン類似度を使用する量子化 HNSW インデックスは、常に `inner_product` を使用します。
+- 導入バージョン: v4.2.0
 
 ### vector_chunk_size
 

@@ -113,11 +113,11 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 
 ### enable_lake_compaction_range_split
 
-- 默认值：true
+- 默认值：true（v4.2.0：false）
 - 类型：Boolean
 - 单位：-
 - 是否动态：是
-- 描述：存算分离集群中，并行 Compaction 是否按排序键范围切分输入。设为 `true` 时，并行 Compaction 的每个子任务读取全部输入 Rowset 中落在一个排序键范围内的数据，各子任务共同写出一个 Segment 互不重叠的 Rowset。仅当所有输入 Segment 都记录了排序键上下界时，才按范围切分。否则，或者设为 `false` 时，并行 Compaction 按整个 Rowset 分组，或按 Segment 序号切分大 Rowset，各子任务的输出可能相互重叠。每个 Tablet 的最大子任务数由表属性 `lake_compaction_max_parallel` 设置。
+- 描述：存算分离集群中，并行 Compaction 是否按排序键范围切分输入。设为 `true` 时，并行 Compaction 的每个子任务读取全部输入 Rowset 中落在一个排序键范围内的数据，各子任务共同写出一个 Segment 互不重叠的 Rowset。仅当所有输入 Segment 都记录了排序键上下界时，才按范围切分。否则，或者设为 `false` 时，并行 Compaction 按整个 Rowset 分组，或按 Segment 序号切分大 Rowset，各子任务的输出可能相互重叠。每个 Tablet 的最大子任务数由表属性 `lake_compaction_max_parallel` 设置。v4.2.0 中默认值为 `false`，自 v4.2.1 起改为 `true`。
 - 引入版本：v4.2
 
 ### lake_compaction_stream_buffer_size_bytes
@@ -847,11 +847,11 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 
 ### datacache_disk_idle_seconds_for_expansion
 
-- 默认值：180
+- 默认值：180（v4.2.0 及更早版本：7200）
 - 类型：Int
 - 单位：秒
 - 是否动态：是
-- 描述：Data Cache 自动扩容最小等待时间。只有当磁盘使用率在 `datacache_disk_low_level` 以下持续时间超过该时长，才会触发自动扩容。
+- 描述：Data Cache 自动扩容最小等待时间。只有当磁盘使用率在 `datacache_disk_low_level` 以下持续时间超过该时长，才会触发自动扩容。自 v4.2.1 起，默认值由 `7200` 改为 `180`。
 - 引入版本：v3.3.0
 
 ### datacache_disk_size

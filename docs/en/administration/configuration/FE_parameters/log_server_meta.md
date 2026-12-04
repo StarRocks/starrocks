@@ -1418,6 +1418,15 @@ This topic introduces the following types of FE configurations:
 - Description: Number of background cleaner threads for the Berkeley DB Java Edition (JE) environment used by StarRocks journal. This value is read during environment initialization in `BDBEnvironment.initConfigs` and applied to `EnvironmentConfig.CLEANER_THREADS` using `Config.bdbje_cleaner_threads`. It controls parallelism for JE log cleaning and space reclamation; increasing it can speed up cleaning at the cost of additional CPU and I/O interference with foreground operations. Changes take effect only when the BDB environment is (re)initialized, so a frontend restart is required to apply a new value.
 - Introduced in: v3.2.0
 
+### `bdbje_free_disk_size`
+
+- Default: 5368709120
+- Type: Long
+- Unit: Bytes
+- Is mutable: No
+- Description: The free space that Berkeley DB JE (bdb-je) keeps on the volume of `meta_dir`. The default value is 5 GiB, the same as the bdb-je default. FE also checks this value at startup and refuses to start if the free space on the volume is less than it. If an FE cannot start because the metadata volume is nearly full, you can lower this value temporarily so that bdb-je can open and reclaim its reserved files. bdb-je needs this headroom for housekeeping, so with a value far below the default, FE may start but reject metadata writes. Changes take effect after FE restarts.
+- Introduced in: v4.2.0
+
 ### `bdbje_heartbeat_timeout_second`
 
 - Default: 30

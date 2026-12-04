@@ -116,11 +116,11 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 
 ### enable_lake_compaction_range_split
 
-- デフォルト: true
+- デフォルト: true（v4.2.0: false）
 - タイプ: Boolean
 - 単位: -
 - 変更可能: はい
-- 説明: 共有データクラスタで、並列コンパクションが入力をソートキーの範囲で分割するかどうか。`true` に設定すると、並列コンパクションの各サブタスクは、すべての入力 Rowset のうち 1 つのソートキー範囲に含まれるデータを読み取り、サブタスク全体で Segment が互いに重ならない 1 つの Rowset を書き出します。範囲分割は、すべての入力 Segment がソートキーの上下限を記録している場合にのみ適用されます。それ以外の場合、または `false` に設定した場合、並列コンパクションは Rowset 単位でグループ化するか、大きな Rowset を Segment のインデックスで分割し、サブタスクの出力は互いに重なることがあります。タブレットあたりのサブタスクの最大数は、テーブルプロパティ `lake_compaction_max_parallel` で設定します。
+- 説明: 共有データクラスタで、並列コンパクションが入力をソートキーの範囲で分割するかどうか。`true` に設定すると、並列コンパクションの各サブタスクは、すべての入力 Rowset のうち 1 つのソートキー範囲に含まれるデータを読み取り、サブタスク全体で Segment が互いに重ならない 1 つの Rowset を書き出します。範囲分割は、すべての入力 Segment がソートキーの上下限を記録している場合にのみ適用されます。それ以外の場合、または `false` に設定した場合、並列コンパクションは Rowset 単位でグループ化するか、大きな Rowset を Segment のインデックスで分割し、サブタスクの出力は互いに重なることがあります。タブレットあたりのサブタスクの最大数は、テーブルプロパティ `lake_compaction_max_parallel` で設定します。v4.2.0 ではデフォルト値は `false` で、v4.2.1 以降は `true` に変更されました。
 - 導入バージョン: v4.2
 
 ### lake_compaction_stream_buffer_size_bytes
@@ -841,11 +841,11 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 
 ### datacache_disk_idle_seconds_for_expansion
 
-- デフォルト: 180
+- デフォルト: 180（v4.2.0 以前: 7200）
 - タイプ: Int
 - 単位: 秒
 - 変更可能: はい
-- 説明: Data Cache の自動拡張のための最小待機時間。ディスク使用率がこの期間を超えて `datacache_disk_low_level` を下回る場合にのみ、自動スケーリングがトリガーされます。
+- 説明: Data Cache の自動拡張のための最小待機時間。ディスク使用率がこの期間を超えて `datacache_disk_low_level` を下回る場合にのみ、自動スケーリングがトリガーされます。v4.2.1 以降、デフォルト値は `7200` から `180` に変更されました。
 - 導入バージョン: v3.3.0
 
 ### datacache_disk_size
