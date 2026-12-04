@@ -320,7 +320,7 @@ Exchange Operator 负责在 BE 节点之间传输数据。可以有几种交换�
 | SinkBufferMemoryLimit | Sink Buffer 的内存上限。默认为 `sink_buffer_mem_limit_per_driver` 乘以目标数量。达到上限后，Sink 会停止接收数据，直到有请求完成。 |
 | SinkBufferPeakInFlightRpcNum | 同时进行中的 RPC 数量峰值。 |
 | SinkBufferPeakRequestNum | Sink Buffer 中等待发送或正在发送的请求数量峰值。 |
-| RpcOnBusyConnectionCount | 发送时所用 bRPC 连接上已有进行中 RPC 的发送次数，这些 RPC 可能来自当前查询，也可能来自其他查询或导入。仅当 `brpc_connection_type` 为 `single` 时输出。 |
+| RpcOnBusyConnectionCount | 发送时所用 bRPC 连接上已有进行中 RPC 的发送次数，这些 RPC 可能来自当前查询，也可能来自其他查询或导入。仅当 `brpc_connection_type` 为 `single` 或 `pooled` 时输出。`pooled` 模式下，每个 RPC 从连接池借用一条连接独占使用，统计到的 RPC 不会排在本次发送前面，该值反映的是通过同一个 stub 发往对端的负载。 |
 | PeakConnectionInFlightRpcNum | 该 Exchange 发送 RPC 时，所用连接上已有进行中 RPC 数量的峰值。输出条件与 `RpcOnBusyConnectionCount` 相同。 |
 | PeakConnectionInFlightBytes | 该 Exchange 发送 RPC 时，所用连接上已有进行中 RPC（请求和 attachment）总大小的峰值。可与 `BytesSent / RequestSent` 和 `PeakRequestBytes` 对比，判断小请求是否排在大得多的请求后面。RPC 在收到响应前都算作进行中，因此该值也包括已到达接收端、但因背压尚未返回响应的数据。输出条件与 `RpcOnBusyConnectionCount` 相同。 |
 | CompressTime | 压缩时间。 |

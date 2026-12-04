@@ -169,18 +169,20 @@ TEST_F(PInternalService_RecoverableStubTest, connection_load_registry) {
     ASSERT_EQ(0, butil::str2endpoint("127.0.0.1", 18000, &point));
 
     // Pooled and short connections: no accounting, every caller gets a private instance.
-    for (const char* connection_type : {"pooled", "short"}) {
-        config::brpc_connection_type = connection_type;
-        ASSERT_FALSE(brpc_connection_load_accounting_enabled());
-        ASSERT_NE(get_brpc_connection_load(point, "", 0), get_brpc_connection_load(point, "", 0));
-    }
+    // Short connections: no accounting, every caller gets a private instance.
+    config::brpc_connection_type = "short";
+    ASSERT_FALSE(brpc_connection_load_accounting_enabled());
+    ASSERT_NE(get_brpc_connection_load(point, "", 0), get_brpc_connection_load(point, "", 0));
 
-    // Single connections are accounted whatever the number of connections per server, including the default of 1.
-    config::brpc_connection_type = "single";
-    config::brpc_max_connections_per_server = 1;
-    ASSERT_TRUE(brpc_connection_load_accounting_enabled());
-    config::brpc_max_connections_per_server = 2;
-    ASSERT_TRUE(brpc_connection_load_accounting_enabled());
+    // Single and pooled connections are accounted whatever the number of connections per server, including the
+    // default of 1.
+    for (const char* connection_type : {"pooled", "single"}) {
+        config::brpc_connection_type = connection_type;
+        config::brpc_max_connections_per_server = 1;
+        ASSERT_TRUE(brpc_connection_load_accounting_enabled());
+        config::brpc_max_connections_per_server = 2;
+        ASSERT_TRUE(brpc_connection_load_accounting_enabled());
+    }
     auto load = get_brpc_connection_load(point, "", 0);
     // Stubs that map to the same connection share one accounting state.
     ASSERT_EQ(load, get_brpc_connection_load(point, "", 0));

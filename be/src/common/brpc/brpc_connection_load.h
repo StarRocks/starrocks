@@ -29,9 +29,11 @@ class RpcController;
 
 namespace starrocks {
 
-// Per-connection accounting is only meaningful in `single` mode, where a stub keeps one long-lived connection
-// (brpc_max_connections_per_server of them per peer) that RPCs from all queries and loads share. In `pooled` and
-// `short` modes, each RPC takes a connection from a pool or opens a new one, so RPCs skip the accounting entirely.
+// Accounts the RPCs in flight through each stub. In `single` mode, a stub owns one long-lived connection
+// (brpc_max_connections_per_server of them per peer) that RPCs from all queries and loads share, so the numbers are
+// the load on that connection. In `pooled` mode, each RPC borrows a connection of the stub's pool for itself, so the
+// numbers are the load the stub puts on the peer rather than RPCs queued on one connection. `short` mode opens a new
+// connection per RPC and skips the accounting.
 bool brpc_connection_load_accounting_enabled();
 
 class BrpcConnectionLoad;

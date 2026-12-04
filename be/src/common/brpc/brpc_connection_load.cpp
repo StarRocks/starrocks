@@ -80,7 +80,7 @@ BrpcConnectionLoadRegistry& connection_load_registry() {
 } // namespace
 
 bool brpc_connection_load_accounting_enabled() {
-    return config::brpc_connection_type == "single";
+    return config::brpc_connection_type == "single" || config::brpc_connection_type == "pooled";
 }
 
 BrpcConnectionLoadGuard::BrpcConnectionLoadGuard(std::shared_ptr<BrpcConnectionLoad> load, int64_t payload_bytes)

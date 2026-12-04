@@ -24,6 +24,7 @@
 
 #include <chrono>
 #include <thread>
+#include <tuple>
 
 #include "base/compression/block_compression.h"
 #include "base/concurrency/countdown_latch.h"
@@ -659,15 +660,16 @@ protected:
     int32_t _saved_max_connections = 0;
 };
 
-class SinkBufferSingleConnectionLoadTest : public SinkBufferConnectionLoadTest,
-                                           public testing::WithParamInterface<int32_t> {};
+class SinkBufferAccountedConnectionLoadTest
+        : public SinkBufferConnectionLoadTest,
+          public testing::WithParamInterface<std::tuple<const char*, int32_t>> {};
 
-// In single mode, every RPC on the internal stub is counted as in flight on its connection until it completes, and an
-// exchange reports when it sends behind RPCs that are already in flight. This holds with one connection per server
-// (the default) as well as with more.
-TEST_P(SinkBufferSingleConnectionLoadTest, reports_rpcs_sent_on_busy_connection) {
-    config::brpc_connection_type = "single";
-    config::brpc_max_connections_per_server = GetParam();
+// In single and pooled modes, every RPC on the internal stub is counted as in flight on the stub until it completes,
+// and an exchange reports the RPCs already in flight when it sends. This holds with one connection per server (the
+// default) as well as with more.
+TEST_P(SinkBufferAccountedConnectionLoadTest, reports_rpcs_sent_on_busy_connection) {
+    config::brpc_connection_type = std::get<0>(GetParam());
+    config::brpc_max_connections_per_server = std::get<1>(GetParam());
 
     brpc::Server server;
     HangingInternalService service(/*expected_requests*/ 2);
@@ -741,11 +743,12 @@ TEST_P(SinkBufferSingleConnectionLoadTest, reports_rpcs_sent_on_busy_connection)
     EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
 }
 
-INSTANTIATE_TEST_SUITE_P(ConnectionsPerServer, SinkBufferSingleConnectionLoadTest, testing::Values(1, 2));
+INSTANTIATE_TEST_SUITE_P(ConnectionTypes, SinkBufferAccountedConnectionLoadTest,
+                         testing::Combine(testing::Values("single", "pooled"), testing::Values(1, 2)));
 
-// With pooled connections, RPCs are not accounted and the counters are not reported.
-TEST_F(SinkBufferConnectionLoadTest, no_accounting_with_pooled_connections) {
-    config::brpc_connection_type = "pooled";
+// With short connections, RPCs are not accounted and the counters are not reported.
+TEST_F(SinkBufferConnectionLoadTest, no_accounting_with_short_connections) {
+    config::brpc_connection_type = "short";
 
     brpc::Server server;
     HangingInternalService service;
