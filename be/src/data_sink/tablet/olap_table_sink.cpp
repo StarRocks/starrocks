@@ -785,12 +785,23 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
     DCHECK(chunk->num_rows() > 0);
     size_t num_rows = chunk->num_rows();
     size_t serialize_size = serde::ProtobufChunkSerde::max_serialized_size(*chunk);
+    // This call resends the chunk of the last call, which returned EAgain to wait for the partitions it requested.
+    // That call already converted and validated the chunk, and the validation rewrote it: _validate_data replaced
+    // the nullable column of each NOT NULL slot with its data column, so the chunk no longer shows which rows held a
+    // NULL there. Validating it again would let those rows through with whatever value lies under the NULL, and log
+    // the errors of the other failed rows twice. Keep the first validation and go on from the partition lookup, as
+    // the blocking path does once the partitions exist.
+    const bool resend = _has_automatic_partition;
 
     {
         SCOPED_TIMER(_ts_profile->prepare_data_timer);
         {
             SCOPED_RAW_TIMER(&_convert_batch_ns);
-            if (!_output_expr_ctxs.empty()) {
+            if (resend) {
+                if (!_output_expr_ctxs.empty()) {
+                    chunk = _output_chunk.get();
+                }
+            } else if (!_output_expr_ctxs.empty()) {
                 _output_chunk = std::make_unique<Chunk>();
                 for (size_t i = 0; i < _output_expr_ctxs.size(); ++i) {
                     ASSIGN_OR_RETURN(ColumnPtr tmp, _output_expr_ctxs[i]->evaluate(chunk));
@@ -816,12 +827,11 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
             DCHECK_EQ(chunk->get_slot_id_to_index_map().size(), _output_tuple_desc->slots().size());
         }
 
-        {
-            SCOPED_TIMER(_ts_profile->alloc_auto_increment_timer);
-            RETURN_IF_ERROR(_fill_auto_increment_id(chunk));
-        }
-
-        {
+        if (!resend) {
+            {
+                SCOPED_TIMER(_ts_profile->alloc_auto_increment_timer);
+                RETURN_IF_ERROR(_fill_auto_increment_id(chunk));
+            }
             SCOPED_RAW_TIMER(&_validate_data_ns);
             if (_flexible_partial_update) {
                 RETURN_IF_ERROR(_resolve_flexible_column_sets(chunk));
@@ -829,6 +839,7 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
             _validate_selection.assign(num_rows, VALID_SEL_OK);
             _validate_data(state, chunk);
         }
+        DCHECK_EQ(_validate_selection.size(), num_rows);
         {
             uint32_t num_rows_after_validate = SIMD::count_nonzero(_validate_selection);
             std::vector<int> invalid_row_indexs;

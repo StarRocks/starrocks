@@ -24,6 +24,7 @@ import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.catalog.IcebergView;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
@@ -97,6 +98,7 @@ import com.starrocks.sql.ast.CreateViewStmt;
 import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.sql.ast.ListPartitionDesc;
 import com.starrocks.sql.ast.PartitionDesc;
+import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.TruncateTablePartitionStmt;
 import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -274,6 +276,8 @@ public class IcebergMetadata implements ConnectorMetadata {
     private final IcebergStatisticProvider statisticProvider = new IcebergStatisticProvider();
 
     private final Map<TableIdentifier, org.apache.iceberg.Table> tables = new ConcurrentHashMap<>();
+    // Owned by MetadataMgr's per-query ConnectorMetadata; removeQueryMetadata invokes clear at planning/execution end.
+    private final Map<TableIdentifier, View> views = new ConcurrentHashMap<>();
     private final Map<String, Database> databases = new ConcurrentHashMap<>();
     private final Map<PredicateSearchKey, List<FileScanTask>> splitTasks = new ConcurrentHashMap<>();
     private final Set<PredicateSearchKey> scannedTables = new HashSet<>();
@@ -951,9 +955,13 @@ public class IcebergMetadata implements ConnectorMetadata {
             if (tables.containsKey(identifier)) {
                 icebergTable = tables.get(identifier);
             } else {
+                if (!views.isEmpty() && canReuseView(context) && views.containsKey(identifier)) {
+                    return getView(context, dbName, tblName, identifier);
+                }
                 // Loading reads the table metadata file: storage I/O of this table, given to its first scan.
                 try (IcebergPlanningIoStats.Scope ignored =
-                        enterTableIo(normalizedDbName, normalizedTblName, IO_PHASE_TABLE_LOAD)) {
+                        enterTableIo(normalizedDbName, normalizedTblName, IO_PHASE_TABLE_LOAD);
+                        Timer ignoredTimer = Tracers.watchScope(EXTERNAL, "ICEBERG.loadTable")) {
                     icebergTable = icebergCatalog.getTable(context, dbName, tblName);
                 }
             }
@@ -1118,12 +1126,45 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     public Table getView(ConnectContext context, String dbName, String viewName) {
+        return getView(context, dbName, viewName,
+                canReuseView(context) ? TableIdentifier.of(dbName, viewName) : null);
+    }
+
+    private static boolean canReuseView(ConnectContext context) {
+        if (context == null || context.getQueryId() == null) {
+            return false;
+        }
+        var executor = context.getExecutor();
+        return executor != null && executor.getParsedStmt() instanceof QueryStatement;
+    }
+
+    private Table getView(ConnectContext context, String dbName, String viewName, TableIdentifier identifier) {
         try {
-            View icebergView = icebergCatalog.getView(context, dbName, viewName);
-            return IcebergApiConverter.toView(catalogName, dbName, icebergView);
+            View icebergView = identifier == null ? null : views.get(identifier);
+            boolean cacheHit = icebergView != null;
+            if (!cacheHit) {
+                icebergView = loadView(context, dbName, viewName);
+            }
+            IcebergView view;
+            try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.convertView")) {
+                view = IcebergApiConverter.toView(catalogName, dbName, icebergView);
+            }
+            if (identifier != null && !cacheHit) {
+                views.put(identifier, icebergView);
+            }
+            if (cacheHit) {
+                Tracers.count(EXTERNAL, "ICEBERG.viewMetadataCacheHit", 1);
+            }
+            return view;
         } catch (Exception e) {
             LOG.error("Failed to get iceberg view {}.{}", dbName, viewName, e);
             return null;
+        }
+    }
+
+    private View loadView(ConnectContext context, String dbName, String viewName) {
+        try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.loadView")) {
+            return icebergCatalog.getView(context, dbName, viewName);
         }
     }
 
@@ -4162,6 +4203,7 @@ public class IcebergMetadata implements ConnectorMetadata {
 
     @Override
     public void clear() {
+        views.clear();
         splitTasks.clear();
         databases.clear();
         tables.clear();
