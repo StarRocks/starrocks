@@ -15,7 +15,10 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.StatisticStorage;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -23,6 +26,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static java.util.stream.Stream.of;
@@ -585,4 +593,316 @@ public class JsonPathRewriteTest extends PlanTestBase {
             connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
         }
     }
+
+    /**
+     * A table may legally own a column whose name is literally a JSON path -- a varchar `j.a` beside a
+     * JSON column `j`. The rewrite synthesizes an extended column under exactly that name, so the two
+     * would coexist with different types: a projection reading both fails with "Duplicate key j.a", and
+     * one reading only the subfield gets them confused at the exchange, where the varchar payload is
+     * deserialized as an int64 and the BE dies in FixedLengthColumnSerde<long>::deserialize.
+     *
+     * Until #61560 createExtendedColumn() resolved to the real column instead of minting one, which
+     * answered with the varchar rather than the subfield -- wrong, but not a crash. Removing that
+     * lookup (it was the same one that let two scans share an extended column) turned the wrong answer
+     * into a crash. The rewrite is now skipped for such a scan, which is both crash-free and correct:
+     * reading the JSON column whole is what cbo_json_v2_rewrite=false does, and that answers with the
+     * subfield.
+     */
+    @Test
+    public void testSkipRewriteWhenSubfieldNameCollidesWithRealColumn() throws Exception {
+        connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
+        connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
+        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
+        starRocksAssert.withTable(
+                "create table json_name_collision (k int, j json, `j.a` varchar(20)) "
+                        + "properties('replication_num'='1')");
+        try {
+            String plan = getVerboseExplain("select k, get_json_int(j, '$.a') from json_name_collision");
+            // No extended column is synthesized, so nothing claims the name the varchar already holds.
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+            Assertions.assertFalse(plan.contains("/j(bigint(20))/a"), plan);
+
+            // The predicate form takes the same route: this is the shape that reached the BE.
+            String predPlan =
+                    getVerboseExplain("select count(*) from json_name_collision where get_json_int(j, '$.a') = 1");
+            Assertions.assertFalse(predPlan.contains("ExtendedColumnAccessPath"), predPlan);
+
+            // A JSON column on the same table whose paths do not collide is still pushed down, so the
+            // guard is scoped to the offending name rather than disabling the rewrite for the table.
+            String okPlan = getVerboseExplain("select k, get_json_int(j, '$.b') from json_name_collision");
+            assertContains(okPlan, "ExtendedColumnAccessPath: [/j(bigint(20))/b(bigint(20))]");
+        } finally {
+            starRocksAssert.dropTable("json_name_collision");
+            connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
+            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
+        }
+    }
+
+
+    /**
+     * Same collision, reached through transparent MV rewrite: the query scans the MV, the rewrite
+     * replaces that scan with the base table, and the colliding varchar lives on the base table only.
+     *
+     * This one is shape coverage, not a regression test for the target-table resolution the guard
+     * shares with getOrCreateColumn(): #65597 made OptExpressionDuplicator re-register the duplicated
+     * column refs against the scan's table, so ColumnRefFactory and the scan operator agree here and
+     * the guard would find the collision either way. It is kept because the combination -- transparent
+     * rewrite plus a colliding real column -- is the one that has to keep planning without synthesizing
+     * a duplicate, and nothing else covers it.
+     */
+    @Test
+    public void testSkipRewriteWhenCollidingColumnIsOnlyOnTheScanTable() throws Exception {
+        connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
+        connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
+        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
+        starRocksAssert.withTable("CREATE TABLE json_mv_collision_base (\n" +
+                "  id INT,\n" +
+                "  user_object JSON,\n" +
+                "  `user_object.tier` VARCHAR(20)\n" +
+                ") ENGINE=OLAP DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW json_mv_collision\n" +
+                "DISTRIBUTED BY HASH(id) BUCKETS 1 REFRESH DEFERRED MANUAL\n" +
+                "PROPERTIES ('transparent_mv_rewrite_mode' = 'true', 'replication_num' = '1')\n" +
+                "AS SELECT id, get_json_string(user_object, '$.tier') AS tier FROM json_mv_collision_base;");
+        try {
+            starRocksAssert.refreshMV("REFRESH MATERIALIZED VIEW json_mv_collision WITH SYNC MODE");
+            String plan = getVerboseExplain("SELECT * FROM json_mv_collision");
+            // Transparent rewrite really did switch to the base table -- otherwise this test proves nothing.
+            assertContains(plan, "json_mv_collision_base");
+            // And the guard found the collision there, so no extended column was synthesized.
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+        } finally {
+            starRocksAssert.dropMaterializedView("json_mv_collision");
+            starRocksAssert.dropTable("json_mv_collision_base");
+            connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
+            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
+        }
+    }
+
+
+
+    /**
+     * One JSON path read at two value types cannot be served by one extended column: the column's name
+     * is the linear path and carries no type, so the second access claims the name the first one already
+     * took. getOrCreateColumn() threw on that, and the throw was not recoverable -- the bottom-up scalar
+     * rewriter splices each rewritten child into the live expression tree with setChild(), so by then the
+     * first access had already been replaced, and transform()'s catch handed back a tree still carrying a
+     * column ref that no scan produces. Planning then failed somewhere else entirely, as
+     * "missing statistic of col: N: j.v" or as "Invalid plan".
+     *
+     * The conflict is now found by the side-effect-free pre-pass, before anything is created, and only
+     * the offending path is dropped.
+     */
+    @Test
+    public void testMixedTypeAccessDeclinesOnlyTheConflictingPath() throws Exception {
+        connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
+        connectContext.getSessionVariable().setEnableLowCardinalityOptimize(false);
+        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
+        starRocksAssert.withTable("CREATE TABLE json_mixed_type (k INT, j JSON) DUPLICATE KEY(k)"
+                + " DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES (\"replication_num\" = \"1\");");
+        try {
+            // The query that used to fail outright. It must plan, and it must not synthesize an
+            // extended column for the path it reads at two types.
+            String plan = getVerboseExplain("select k, cast(j->'$.v' as int), cast(j->'$.v' as string)"
+                    + " from json_mixed_type");
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+
+            // Per-path, not per-scan: $.other is read at one type in the same query and keeps its
+            // pushdown while $.v is left on the JSON column.
+            plan = getVerboseExplain("select cast(j->'$.v' as int), cast(j->'$.v' as string),"
+                    + " cast(j->'$.other' as int) from json_mixed_type");
+            assertContains(plan, "ExtendedColumnAccessPath");
+            assertContains(plan, "/other");
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath: [/j(bigint(20))/v"), plan);
+
+            // A path read at one type is untouched by any of this.
+            plan = getVerboseExplain("select cast(j->'$.v' as int) from json_mixed_type");
+            assertContains(plan, "ExtendedColumnAccessPath");
+            assertContains(plan, "/v");
+
+            // Three types collide on the same name just as two do.
+            plan = getVerboseExplain("select cast(j->'$.v' as int), cast(j->'$.v' as string),"
+                    + " cast(j->'$.v' as double) from json_mixed_type");
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+
+            // The predicate side goes through the same pre-pass as the projection.
+            plan = getVerboseExplain("select cast(j->'$.v' as string) from json_mixed_type"
+                    + " where cast(j->'$.v' as int) = 1");
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+        } finally {
+            starRocksAssert.dropTable("json_mixed_type");
+            connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
+            connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
+        }
+    }
+
+    /**
+     * An extended column's identity is the flat string columnId + "." + field1 + "." + field2..., and it
+     * is taken apart again by splitting on "." -- by pathFromColumn here, and independently on the
+     * backend, which rebuilds the same string with ColumnAccessPath::linear_path(). A column name that
+     * carries a "." does not survive that round trip: the root is cut in the wrong place, so for a JSON
+     * column named `j.a` the access path becomes /j/a/b. If the table also has a column actually called
+     * j, the query silently reads that column instead -- measured on a cluster, `j.a`->'$.b' returned
+     * column j's $.a.b. Without such a sibling it fails with "unknown access path: j".
+     *
+     * Path segments cannot reach this, JSON_PATH_VALID_PATTERN keeps them to [a-zA-Z0-9_-], so the root
+     * is the only way in. Declining the rewrite for such a column leaves the expression on the JSON
+     * column, which answers correctly.
+     */
+    @Test
+    public void testSkipRewriteWhenTheJsonColumnNameCannotSurviveTheLinearPath() throws Exception {
+        starRocksAssert.withTable("create table json_dotted_name (k int, j json, `j.a` json)"
+                + " duplicate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+        try {
+            // The shape that silently read the wrong column: a sibling named exactly the mis-cut root.
+            String plan = getVerboseExplain(
+                    "select cast(`j.a`->'$.b' as bigint) from json_dotted_name");
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+
+            // No sibling to hit, so this one used to fail on the backend instead of reading wrongly.
+            plan = getVerboseExplain(
+                    "select cast(`j.a`->'$.b' as bigint) from json_dotted_name where k = 1");
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+
+            // A quote in the name is the same round trip hazard: StrTokenizer escapes a quote by
+            // doubling it, so a name carrying one cannot be re-encoded by wrapping either.
+            starRocksAssert.withTable("create table json_quoted_name (k int, `a\"b` json)"
+                    + " duplicate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            plan = getVerboseExplain("select cast(`a\"b`->'$.c' as bigint) from json_quoted_name");
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+            starRocksAssert.dropTable("json_quoted_name");
+
+            // The plain column on the same table still gets the rewrite, so this declines per column.
+            plan = getVerboseExplain("select cast(j->'$.b' as bigint) from json_dotted_name");
+            Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
+        } finally {
+            starRocksAssert.dropTable("json_dotted_name");
+        }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testScanColumnStatisticsSurviveJsonPath() throws Exception {
+        // GIVEN
+        // A statistics storage that, like the statistics cache, returns UNKNOWN for the whole batch when one of the
+        // requested names is not a column of the table, and has statistics for c1.
+        StatisticStorage original = connectContext.getGlobalStateMgr().getStatisticStorage();
+        List<List<String>> requested = new ArrayList<>();
+        StatisticStorage storage = (StatisticStorage) Proxy.newProxyInstance(StatisticStorage.class.getClassLoader(),
+                new Class<?>[] {StatisticStorage.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("getColumnStatistics") && args != null && args.length == 2) {
+                        Table table = (Table) args[0];
+                        List<String> names = (List<String>) args[1];
+                        requested.add(names);
+                        boolean resolvable = names.stream().allMatch(name -> table.getColumn(name) != null);
+                        return names.stream()
+                                .map(name -> resolvable && name.equalsIgnoreCase("c1") ?
+                                        new ColumnStatistic(1, 100, 0, 4, 50) : ColumnStatistic.unknown())
+                                .collect(Collectors.toList());
+                    }
+                    return method.invoke(original, args);
+                });
+        connectContext.getGlobalStateMgr().setStatisticStorage(storage);
+        try {
+            // WHEN
+            String plan = getCostExplain("select /*+ SET_VAR(cbo_json_v2_rewrite=true) */ c1 from extend_predicate " +
+                    "where get_json_string(c2, 'f2') = 'x'");
+
+            // THEN
+            // The scan reads the JSON path as its own column, which is never asked for, so c1 keeps its statistics.
+            assertContains(plan, "c2.f2");
+            List<String> c1Statistics = Arrays.stream(plan.split("\n")).map(String::trim)
+                    .filter(line -> line.startsWith("* c1-->")).collect(Collectors.toList());
+            Assertions.assertFalse(c1Statistics.isEmpty(), plan);
+            Assertions.assertTrue(c1Statistics.stream().allMatch(line -> line.endsWith("ESTIMATE")), plan);
+            Assertions.assertTrue(requested.stream().noneMatch(names -> names.contains("c2.f2")), requested.toString());
+        } finally {
+            connectContext.getGlobalStateMgr().setStatisticStorage(original);
+        }
+    }
+
+    @Test
+    public void testDeclineRewriteForPathDeeperThanTheAccessPathLimit() throws Exception {
+        // Must track MAX_EXTENDED_COLUMN_PATH_DEPTH in JsonPathRewriteRule.
+        int limit = 32;
+
+        String atLimit = jsonPathOfDepth(limit);
+        String plan = getVerboseExplain("select cast(c2->'" + atLimit + "' as bigint) from extend_predicate");
+        Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
+
+        String pastLimit = jsonPathOfDepth(limit + 1);
+        plan = getVerboseExplain("select cast(c2->'" + pastLimit + "' as bigint) from extend_predicate");
+        Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+
+        // Declining leaves the expression on the JSON column, which answers correctly, and the
+        // subfield pruning channel still prunes what it can.
+        assertContains(plan, "get_json_int");
+        assertContains(plan, "ColumnAccessPath");
+
+        // The predicate side goes through the same rewrite.
+        plan = getVerboseExplain("select c1 from extend_predicate where cast(c2->'" + pastLimit + "' as bigint) = 1");
+        Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+    }
+
+    /**
+     * An AGG or UNIQUE table merges the rows of one key on read, one column at a time, and the
+     * extended column is materialized per segment -- below that merge. The merge therefore runs the
+     * extended column's own aggregation over the subfield alone.
+     *
+     * <p>Only REPLACE means the same thing there as on the JSON it was cut from. REPLACE_IF_NOT_NULL
+     * does not: "the JSON is NULL" and "the JSON has no such key" reach the subcolumn as one NULL,
+     * and the two have to merge differently. Measured on a cluster, both single-column aggregations
+     * answer one of them wrong -- REPLACE returns NULL for a key whose older JSON should have
+     * survived the merge, REPLACE_IF_NOT_NULL carries that older subfield onto the newer JSON. So no
+     * extended column is built over such a root; the expression stays on the JSON column, which
+     * merges first and reads the subfield afterwards.
+     */
+    @Test
+    public void testDeclineRewriteWhenTheAggregationCannotRunOnTheSubcolumn() throws Exception {
+        starRocksAssert.withTable("create table json_agg_replace_if_not_null (k int, j json replace_if_not_null)"
+                + " aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+        starRocksAssert.withTable("create table json_agg_replace (k int, j json replace)"
+                + " aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+        starRocksAssert.withTable("create table json_unique (k int, j json)"
+                + " unique key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+        try {
+            String plan = getVerboseExplain("select get_json_string(j, '$.s') from json_agg_replace_if_not_null");
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+            // Declining leaves the expression on the JSON column, which answers correctly, and the
+            // subfield pruning channel still prunes the read.
+            assertContains(plan, "get_json_string");
+            assertContains(plan, "ColumnAccessPath");
+
+            // The predicate side goes through the same rewrite.
+            plan = getVerboseExplain(
+                    "select k from json_agg_replace_if_not_null where get_json_string(j, '$.s') = 'x'");
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+
+            // REPLACE is faithful on a subfield, so the pushdown stays.
+            plan = getVerboseExplain("select get_json_string(j, '$.s') from json_agg_replace");
+            Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
+
+            // Every UNIQUE value column is REPLACE.
+            plan = getVerboseExplain("select get_json_string(j, '$.s') from json_unique");
+            Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
+
+            // A DUPLICATE table's value columns carry no aggregation at all.
+            plan = getVerboseExplain("select get_json_string(c2, '$.s') from extend_predicate");
+            Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
+        } finally {
+            starRocksAssert.dropTable("json_agg_replace_if_not_null");
+            starRocksAssert.dropTable("json_agg_replace");
+            starRocksAssert.dropTable("json_unique");
+        }
+    }
+
+    private static String jsonPathOfDepth(int depth) {
+        StringBuilder path = new StringBuilder("$");
+        for (int i = 0; i < depth; i++) {
+            path.append(".f").append(i);
+        }
+        return path.toString();
+    }
+
 }

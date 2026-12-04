@@ -634,6 +634,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_PRUNE_SUBFIELD = "cbo_prune_subfield";
     public static final String CBO_PRUNE_JSON_SUBFIELD = "cbo_prune_json_subfield";
     public static final String CBO_PRUNE_JSON_SUBFIELD_DEPTH = "cbo_prune_json_subfield_depth";
+    public static final String ENABLE_UNION_CHILD_SUBFIELD_PUSHDOWN = "enable_union_child_subfield_pushdown";
     public static final String CBO_PUSH_DOWN_AGG_WITH_MULTI_COLUMN_STATS = "cbo_push_down_aggregate_with_multi_column_stats";
     public static final String CBO_USE_HISTOGRAM_EVALUDATE_LIST_PARTITION = "cbo_use_histogram_evaluate_list_partition";
     public static final String ENABLE_OPTIMIZER_REWRITE_GROUPINGSETS_TO_UNION_ALL =
@@ -867,6 +868,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String AVRO_USE_JNI_READER = "avro_use_jni_reader";
     public static final String ENABLE_DYNAMIC_PRUNE_SCAN_RANGE = "enable_dynamic_prune_scan_range";
     public static final String ENABLE_RUNTIME_FILTER_SCAN_RANGE_PRUNING = "enable_runtime_filter_scan_range_pruning";
+    public static final String ENABLE_ICEBERG_PARALLEL_SCAN_PLANNING = "enable_iceberg_parallel_scan_planning";
     public static final String IO_TASKS_PER_SCAN_OPERATOR = "io_tasks_per_scan_operator";
     public static final String CONNECTOR_IO_TASKS_PER_SCAN_OPERATOR = "connector_io_tasks_per_scan_operator";
     public static final String ENABLE_CONNECTOR_ADAPTIVE_IO_TASKS = "enable_connector_adaptive_io_tasks";
@@ -1745,6 +1747,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     @VarAttr(name = CBO_PRUNE_JSON_SUBFIELD_DEPTH, flag = VariableMgr.INVISIBLE)
     private int cboPruneJsonSubfieldDepth = 20;
+
+    @VarAttr(name = ENABLE_UNION_CHILD_SUBFIELD_PUSHDOWN)
+    private boolean enableUnionChildSubfieldPushdown = true;
 
     @VarAttr(name = CBO_USE_HISTOGRAM_EVALUDATE_LIST_PARTITION, flag = VariableMgr.INVISIBLE)
     private boolean cboUseHistogramEvaluateListPartition = false;
@@ -2786,6 +2791,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         this.cboPruneJsonSubfield = cboPruneJsonSubfield;
     }
 
+    public boolean isEnableUnionChildSubfieldPushdown() {
+        return enableUnionChildSubfieldPushdown;
+    }
+
+    public void setEnableUnionChildSubfieldPushdown(boolean enableUnionChildSubfieldPushdown) {
+        this.enableUnionChildSubfieldPushdown = enableUnionChildSubfieldPushdown;
+    }
+
     public void setEnableArrayLowCardinalityOptimize(boolean enableArrayLowCardinalityOptimize) {
         this.enableArrayLowCardinalityOptimize = enableArrayLowCardinalityOptimize;
     }
@@ -3073,6 +3086,11 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // deployments. Only files the BE would skip itself are skipped (enable_dynamic_prune_scan_range turns both off).
     @VariableMgr.VarAttr(name = ENABLE_RUNTIME_FILTER_SCAN_RANGE_PRUNING)
     private boolean enableRuntimeFilterScanRangePruning = true;
+
+    // The coordinator starts the file planning of every Iceberg scan of a query before it assigns their first scan
+    // ranges one scan after another, so the scans plan their files at the same time.
+    @VariableMgr.VarAttr(name = ENABLE_ICEBERG_PARALLEL_SCAN_PLANNING)
+    private boolean enableIcebergParallelScanPlanning = true;
 
     @VariableMgr.VarAttr(name = IO_TASKS_PER_SCAN_OPERATOR)
     private int ioTasksPerScanOperator = 4;
@@ -7521,6 +7539,14 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public boolean isEnableDynamicPruneScanRange() {
         return enableDynamicPruneScanRange;
+    }
+
+    public boolean isEnableIcebergParallelScanPlanning() {
+        return enableIcebergParallelScanPlanning;
+    }
+
+    public void setEnableIcebergParallelScanPlanning(boolean enableIcebergParallelScanPlanning) {
+        this.enableIcebergParallelScanPlanning = enableIcebergParallelScanPlanning;
     }
 
     public boolean isEnableRuntimeFilterScanRangePruning() {
