@@ -160,6 +160,23 @@ public class SortNode extends PlanNode implements RuntimeFilterBuildNode {
         this.perPipeline = perPipeline;
     }
 
+<<<<<<< HEAD
+=======
+    // A per-pipeline top-n applies its limit in every driver and does not merge them, so an instance emits up to
+    // dop * limit rows: its limit is no bound on its output.
+    @Override
+    public long getOutputLimit() {
+        return perPipeline ? -1 : limit;
+    }
+
+    // Mirrors need_merge in be/src/exec/topn_node.cpp: one instance merges its drivers into a single ordered stream,
+    // instead of leaving one stream per driver or per partition.
+    public boolean isMergedWithinInstance() {
+        return !perPipeline && info.getPartitionExprs().isEmpty()
+                && (analyticPartitionExprs.isEmpty() || analyticNeedsMerge);
+    }
+
+>>>>>>> 770ff9bfd36... [BugFix][RB-2070] Do not take over the limit of a per-pipeline top-n as a bound on its output (#71613)
     @Override
     protected void computeStats() {
     }
