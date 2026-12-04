@@ -1074,14 +1074,14 @@ TEST_F(LakeDataSourceTest, get_tablet_schema) {
 
         TColumn c0;
         c0.__set_column_name("c0");
-        c0.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
+        c0.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c0.__set_is_key(true);
         c0.__set_is_allow_null(false);
         t_schema.columns.push_back(c0);
 
         TColumn c1;
         c1.__set_column_name("c1");
-        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
+        c1.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c1.__set_is_key(false);
         c1.__set_is_allow_null(false);
         t_schema.columns.push_back(c1);
@@ -1401,14 +1401,14 @@ TEST_F(LakeDataSourceTest, open_with_vector_search_options) {
 
         TColumn c0;
         c0.__set_column_name("c0");
-        c0.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
+        c0.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c0.__set_is_key(true);
         c0.__set_is_allow_null(false);
         t_schema.columns.push_back(c0);
 
         TColumn c1;
         c1.__set_column_name("c1");
-        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
+        c1.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::INT));
         c1.__set_is_key(false);
         c1.__set_is_allow_null(false);
         t_schema.columns.push_back(c1);
