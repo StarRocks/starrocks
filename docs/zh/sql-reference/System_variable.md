@@ -755,7 +755,7 @@ FROM test;
 
 ### enable_iceberg_function_predicate_pruning
 
-* 描述：对 Iceberg 表列取函数后的谓词，是否用于跳过数据文件。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而通过该列的任意分区转换（`year`、`month`、`day`、`hour`、`truncate`）以及文件列统计信息跳过文件。适用于 `year()`、`to_date()`、`date()`、`date_trunc()`、使用 `'%Y-%m'` 等补零格式的 `date_format()`、`datediff()`、`weeks_add()`/`hours_add()`/`minutes_add()`/`seconds_add()` 及对应的 `_sub` 形式、`year() = ... AND month()/quarter() = ...`、做等值比较的 `left()`/`substr(s, 1, n)`，以及 `starts_with()`。对于 Iceberg 文件裁剪，还支持将 `CAST(from_unixtime(bigint_column) AS DATETIME)` 与 DATETIME 常量进行 `=`、`<`、`<=`、`>` 或 `>=` 比较，但要求会话时区具有固定偏移量，例如 UTC 或 `+05:30`。具有历史偏移变化的命名时区、输入类型转换及带格式或时区参数的重载仍使用行级过滤。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
+* 描述：对 Iceberg 表列取函数后的谓词，是否用于跳过数据文件。StarRocks 会把这类谓词转换为该列本身的条件，例如把 `year(dt) = 2024` 转换为 `dt >= '2024-01-01' AND dt < '2025-01-01'`，从而通过该列的任意分区转换（`year`、`month`、`day`、`hour`、`truncate`）以及文件列统计信息跳过文件。适用于 `year()`、`to_date()`、`date()`、`date_trunc()`、使用 `'%Y-%m'` 等补零格式的 `date_format()`、`datediff()`、`weeks_add()`/`hours_add()`/`minutes_add()`/`seconds_add()` 及对应的 `_sub` 形式、`year() = ... AND month()/quarter() = ...`、做等值比较的 `left()`/`substr(s, 1, n)`，以及 `starts_with()`。对于 Iceberg 文件裁剪，还支持将 INT 或 BIGINT 列上的 `CAST(from_unixtime(column) AS DATETIME)` 与 DATETIME 常量进行 `=`、`<`、`<=`、`>` 或 `>=` 比较，但要求会话时区具有固定偏移量，例如 UTC 或 `+05:30`。具有历史偏移变化的命名时区、输入类型转换及带格式或时区参数的重载仍使用行级过滤。原谓词仍会对数据行求值。设置为 `false` 时按原方式规划这类查询，例如用于对比结果。
 * 默认值：true
 * 引入版本：v4.2.1
 
