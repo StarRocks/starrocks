@@ -67,6 +67,11 @@ void LakeCompactionManager::stop() {
     if (_dispatch_thread.joinable()) _dispatch_thread.join();
     std::lock_guard<std::mutex> guard(_mu);
     _started = false;
+    // The next publish or collect of a tablet enqueues it again. Running tasks keep their reservations until they
+    // finish.
+    _queue = decltype(_queue)();
+    _enqueued.clear();
+    _deferred.clear();
     LOG(INFO) << "LakeCompactionManager stopped";
 }
 
@@ -303,7 +308,9 @@ bool LakeCompactionManager::try_dispatch_one_locked(std::unique_lock<std::mutex>
         // queue, and notify_task_finished enqueues it again with a fresh score.
         _queue.pop();
         _enqueued.erase(tablet_id);
-        _deferred.insert_or_assign(tablet_id, top);
+        if (per_tablet_running > 0) {
+            _deferred.insert_or_assign(tablet_id, top);
+        }
         g_autonomous_skipped_tasks << 1;
         return true; // we did make progress on the queue
     }
