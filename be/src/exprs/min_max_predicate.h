@@ -150,6 +150,10 @@ public:
     template <LogicalType ltype>
     Expr* operator()() {
         auto* minmax = down_cast<const MinMaxRuntimeFilter<ltype>*>(_filter->get_min_max_filter());
+        // MinMaxPredicate only supports IEEE comparisons for floating-point values.
+        if (minmax->uses_sorter_comparator()) {
+            return nullptr;
+        }
         return _pool->add(new MinMaxPredicate<ltype>(_slot_id, minmax->min_value(_pool), minmax->max_value(_pool),
                                                      _filter->has_null()));
     }
