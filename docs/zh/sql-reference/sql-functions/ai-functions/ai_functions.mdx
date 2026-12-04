@@ -135,6 +135,8 @@ SELECT ai_complete(
 
 ### 为对象存储中的视频生成向量 {/* #video-embedding */}
 
+该功能自 v4.2.1 起支持。
+
 创建使用 DashScope 原生多模态向量端点的 `vision_embedding`。示例使用 S3 类型的存储卷 `media_volume`，调用 [get_presigned_file](../file-functions/presigned_functions.md#get_presigned_file) 需要该卷的 USAGE 权限。请将对象 URI 换成该存储卷能够读取的 MP4 视频，并确保模型服务能访问签名后的 URL。
 
 ```sql
@@ -210,6 +212,8 @@ options 用于传递模型服务支持的额外请求参数。
 | `ai_embed` | `openai` 兼容 Embeddings | 支持 | 不支持 | 不支持 |
 | `ai_embed` | `dashscope` 原生文本向量 | 支持 | 不支持 | 不支持 |
 | `ai_embed` | `dashscope` 原生多模态向量 | 支持 | 内联或 URL | 仅 URL |
+
+`dashscope` 相关的行自 v4.2.1 起支持。v4.2.0 中仅支持 `openai` 相关的行。
 
 传入视频时，请选择 `dashscope` 原生多模态端点。FILE 重载不支持音频或 PDF。
 

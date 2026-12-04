@@ -365,7 +365,7 @@ ADMIN SET FRONTEND CONFIG (
 :::note
 - StarRocks prioritizes native authentication for local users. If a local user with the same username does not exist, authentication is performed in the order configured by `authentication_chain`. If login fails using the native authentication method, the cluster will try the next authentication method in the specified order.
 - You can specify multiple security integrations in `authentication_chain` except for OAuth 2.0 security integration. You cannot specify multiple OAuth 2.0 security integrations or one with other security integrations.
-- `authentication_chain` can hold both LDAP and JWT security integrations, but over the MySQL protocol this is only partially supported. See [Mix LDAP and JWT security integrations](#mix-ldap-and-jwt-security-integrations).
+- From v4.2.1 onwards, `authentication_chain` can hold both LDAP and JWT security integrations, but over the MySQL protocol this is only partially supported. See [Mix LDAP and JWT security integrations](#mix-ldap-and-jwt-security-integrations).
 :::
 
 You can check the value of `authentication_chain` using the following statement:
@@ -375,6 +375,8 @@ ADMIN SHOW FRONTEND CONFIG LIKE 'authentication_chain';
 ```
 
 ### Mix LDAP and JWT security integrations
+
+This feature is supported from v4.2.1 onwards.
 
 Over HTTP and Arrow Flight, LDAP and JWT security integrations on one `authentication_chain` work side by side, because the credential itself says what it is: `Basic` (user name and password) is tried against the LDAP security integrations, and `Bearer` (a token) against the JWT and OAuth 2.0 security integrations. See [Connect over HTTP and Arrow Flight](#connect-over-http-and-arrow-flight).
 
