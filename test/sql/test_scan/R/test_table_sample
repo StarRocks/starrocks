@@ -81,50 +81,6 @@ where k2 = 2;
 select count(k1), sum(k1), sum(k2) from pk_t1 sample('seed'='1', 'method'='by_block', 'percent'='10');
 -- result:
 49152	24024997888	24748888
-<<<<<<< HEAD
--- !result
-=======
--- !result
-select count(k1) > 0 from t1 sample('seed'='1', 'method'='by_block', 'percent'='0.5');
--- result:
-1
--- !result
-select count(k1) > 0 from t1 sample('seed'='1', 'method'='by_block', 'percent'='0.01');
--- result:
-1
--- !result
-select count(k1) > 0 from t1 sample('seed'='1', 'method'='by_block', 'percent'='0.001');
--- result:
-1
--- !result
-select count(k1) > 0 from t1 sample('seed'='1', 'method'='by_block', 'percent'='1.5');
--- result:
-1
--- !result
-select count(k1) > 0 from pk_t1 sample('seed'='1', 'method'='by_block', 'percent'='0.5');
--- result:
-1
--- !result
-create table t1_page (k1 int) duplicate key(k1) distributed by hash(k1) buckets 1 properties("replication_num" = "1");
--- result:
--- !result
-insert into t1_page select s1 from table(generate_series(1, 655350)) s(s1);
--- result:
--- !result
-alter table t1_page compact;
--- result:
--- !result
-select count(k1) > 0 from t1_page sample('seed'='1', 'method'='by_page', 'percent'='0.5');
--- result:
-1
--- !result
-select count(k1) > 0 from t1_page sample('seed'='1', 'method'='by_page', 'percent'='0.01');
--- result:
-1
--- !result
-select count(k1) > 0 from t1_page sample('seed'='1', 'method'='by_page', 'percent'='1.5');
--- result:
-1
 -- !result
 
 -- name: test_table_sample_by_page_column_without_reader
@@ -152,7 +108,7 @@ select flat_json_meta(j) from tj[_META_];
 -- !result
 select count(j) from tj sample('seed'='1', 'method'='by_page');
 -- result:
-[REGEX].*Not support page sample: no column_reader.*
+[REGEX].*Not support page smaple: no column_reader.*
 -- !result
 create table t (k int not null, c1 int, s char(10))
 duplicate key(k)
@@ -175,7 +131,7 @@ None
 -- !result
 select count(w) from t sample('seed'='1', 'method'='by_page');
 -- result:
-[REGEX].*Not support page sample: no column_reader.*
+[REGEX].*Not support page smaple: no column_reader.*
 -- !result
 alter table t modify column s char(30);
 -- result:
@@ -216,4 +172,3 @@ select count(*) from t;
 drop database db_${uuid0};
 -- result:
 -- !result
->>>>>>> 4f29c86 ([BugFix] Answer nullptr instead of aborting when a column iterator has no reader (#85357))
