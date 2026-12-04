@@ -16,6 +16,11 @@
 
 #include <gtest/gtest.h>
 
+#include "base/testutil/assert.h"
+#include "common/object_pool.h"
+#include "compute_env/global_dict/fragment_dict_state.h"
+#include "runtime/descriptor_helper.h"
+#include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 
 namespace starrocks::connector {
@@ -105,6 +110,37 @@ TEST_F(HiveConnectorTest, test_scan_range_indicate_const_column_index) {
     EXPECT_EQ(data_source->scan_range_indicate_const_column_index(10), 1);
     EXPECT_EQ(data_source->scan_range_indicate_const_column_index(15), 2);
     EXPECT_EQ(data_source->scan_range_indicate_const_column_index(99), -1); // Not found
+}
+
+// An older FE may still plan a global dict on a lake scan during a rolling upgrade: the scan must reject it
+// with GLOBAL_DICT_NOT_MATCH so that FE re-plans, but dicts of other scans in the fragment must not matter.
+TEST_F(HiveConnectorTest, test_reject_query_global_dicts) {
+    RuntimeState runtime_state;
+    ObjectPool pool;
+    TDescriptorTableBuilder table_desc_builder;
+    TTupleDescriptorBuilder tuple_desc_builder;
+    TSlotDescriptorBuilder slot_desc_builder;
+    tuple_desc_builder.add_slot(slot_desc_builder.column_name("c1").type(TYPE_INT).id(1).nullable(true).build());
+    tuple_desc_builder.add_slot(slot_desc_builder.column_name("c2").type(TYPE_INT).id(2).nullable(true).build());
+    tuple_desc_builder.build(&table_desc_builder);
+    DescriptorTbl* tbl = nullptr;
+    ASSERT_OK(DescriptorTbl::create(&runtime_state, &pool, table_desc_builder.desc_tbl(), &tbl, 4096));
+    const TupleDescriptor* tuple_desc = tbl->get_tuple_descriptor(0);
+
+    ASSERT_OK(HiveDataSource::reject_query_global_dicts(nullptr, tuple_desc));
+
+    FragmentDictState dict_state;
+    ASSERT_OK(HiveDataSource::reject_query_global_dicts(&dict_state, tuple_desc));
+
+    // a dict for a slot of another scan
+    dict_state.mutable_query_global_dicts()->emplace(100, GlobalDictMapEntity{});
+    ASSERT_OK(HiveDataSource::reject_query_global_dicts(&dict_state, tuple_desc));
+
+    // a dict for a slot of this scan
+    dict_state.mutable_query_global_dicts()->emplace(2, GlobalDictMapEntity{});
+    auto status = HiveDataSource::reject_query_global_dicts(&dict_state, tuple_desc);
+    EXPECT_EQ(TStatusCode::GLOBAL_DICT_NOT_MATCH, status.code());
+    EXPECT_EQ(std::string::npos, status.message().find("SlotId:"));
 }
 
 } // namespace starrocks::connector
