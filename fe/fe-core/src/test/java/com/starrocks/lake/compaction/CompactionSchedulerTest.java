@@ -2236,7 +2236,7 @@ public class CompactionSchedulerTest {
      * every tablet; the next trigger counts versions from the version the CNs checked, after a back-off.
      */
     @Test
-    public void testEmptyPublishOnlyIsAbortedAndBacksOff() {
+    public void testEmptyPublishOnlyIsAbortedAndBacksOff() throws Exception {
         CompactionMgr compactionManager = new CompactionMgr();
         PartitionIdentifier partitionId = new PartitionIdentifier(1, 2, 3);
         compactionManager.handleLoadingFinished(partitionId, 20L, System.currentTimeMillis(),
