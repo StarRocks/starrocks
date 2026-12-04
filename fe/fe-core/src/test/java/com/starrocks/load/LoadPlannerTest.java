@@ -29,9 +29,14 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.load.streamload.StreamLoadInfo;
 import com.starrocks.planner.FileScanNode;
 import com.starrocks.planner.OlapTableSink;
 import com.starrocks.planner.PlanFragment;
+import com.starrocks.planner.PlanNodeId;
+import com.starrocks.planner.SlotDescriptor;
+import com.starrocks.planner.StreamLoadScanNode;
+import com.starrocks.planner.TupleDescriptor;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SimpleScheduler;
 import com.starrocks.server.GlobalStateMgr;
@@ -53,6 +58,8 @@ import com.starrocks.thrift.TBrokerScanRangeParams;
 import com.starrocks.thrift.TExpr;
 import com.starrocks.thrift.TExprNode;
 import com.starrocks.thrift.TExprNodeType;
+import com.starrocks.thrift.TFileFormatType;
+import com.starrocks.thrift.TFileType;
 import com.starrocks.thrift.TOpType;
 import com.starrocks.thrift.TPartialUpdateMode;
 import com.starrocks.thrift.TPlanFragment;
@@ -60,6 +67,7 @@ import com.starrocks.thrift.TPlanNode;
 import com.starrocks.thrift.TPlanNodeType;
 import com.starrocks.thrift.TPrimitiveType;
 import com.starrocks.thrift.TScanRangeLocations;
+import com.starrocks.thrift.TStreamLoadPutRequest;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.Type;
@@ -69,6 +77,7 @@ import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
 import mockit.Injectable;
 import mockit.Mocked;
+import mockit.Verifications;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -1273,5 +1282,200 @@ public class LoadPlannerTest {
         Assertions.assertEquals(1, planner.getFragments().get(0).getParallelExecNum());
 
         Assertions.assertNotNull(planner.getExecPlan());
+    }
+
+    // A primary key table (pk BIGINT KEY, v1 BIGINT NULL, v2 BIGINT NULL) with one partition and one replica, a
+    // shared-data one when cloudNative.
+    private void mockStreamLoadPrimaryKeyTable(OlapTable table, boolean cloudNative) {
+        List<Column> columns = Lists.newArrayList();
+        columns.add(new Column("pk", IntegerType.BIGINT, true, null, false, null, ""));
+        columns.add(new Column("v1", IntegerType.BIGINT, false, null, true, null, ""));
+        columns.add(new Column("v2", IntegerType.BIGINT, false, null, true, null, ""));
+        new Expectations() {
+            {
+                table.isCloudNativeTableOrMaterializedView();
+                result = cloudNative;
+                minTimes = 0;
+                table.getKeysType();
+                result = KeysType.PRIMARY_KEYS;
+                minTimes = 0;
+                table.getBaseSchema();
+                result = columns;
+                minTimes = 0;
+                table.getDefaultReplicationNum();
+                result = (short) 1;
+                minTimes = 0;
+                table.getPartitions();
+                result = Arrays.asList(partition);
+                minTimes = 0;
+                partition.getId();
+                result = 0;
+                minTimes = 0;
+                // StreamLoadInfo parses the columns header.
+                globalStateMgr.getSqlParser();
+                result = new SqlParser(AstBuilder.getInstance());
+                minTimes = 0;
+            }
+        };
+    }
+
+    // The scan node is not under test here: only the planner's destination tuple and sink are.
+    private void mockStreamLoadScanNode(StreamLoadScanNode scanNode) {
+        new Expectations() {
+            {
+                scanNode.getChildren();
+                result = Lists.newArrayList();
+                minTimes = 0;
+                scanNode.getId();
+                result = new PlanNodeId(0);
+                minTimes = 0;
+            }
+        };
+    }
+
+    // A JSON partial update stream load of (pk, v1), flexible or not, planned the way StreamLoadTask and the pipeline
+    // stream load (Config.enable_pipeline_stream_load, FrontendServiceImpl) plan it: by LoadPlanner, from the
+    // load's StreamLoadInfo.
+    private LoadPlanner newJsonPartialUpdateStreamLoadPlanner(Database db, OlapTable table, boolean flexible)
+            throws StarRocksException {
+        TStreamLoadPutRequest request = new TStreamLoadPutRequest();
+        request.setTxnId(txnId);
+        request.setLoadId(loadId);
+        request.setFileType(TFileType.FILE_STREAM);
+        request.setFormatType(TFileFormatType.FORMAT_JSON);
+        request.setPartial_update(true);
+        request.setPartial_update_mode(TPartialUpdateMode.ROW_MODE);
+        if (flexible) {
+            request.setFlexible_partial_update(true);
+        }
+        request.setColumns("pk,v1");
+        StreamLoadInfo streamLoadInfo = StreamLoadInfo.fromTStreamLoadPutRequest(request, db);
+        Assertions.assertEquals(flexible, streamLoadInfo.isFlexiblePartialUpdate());
+        LoadPlanner planner = new LoadPlanner(jobId, loadId, txnId, db.getId(), "db0", table,
+                streamLoadInfo.isStrictMode(), streamLoadInfo.getTimezone(), streamLoadInfo.isPartialUpdate(), ctx,
+                sessionVariables, loadMemLimit, execMemLimit, streamLoadInfo.getNegative(), 1,
+                streamLoadInfo.getColumnExprDescs(), streamLoadInfo, "label0", timeoutS);
+        planner.setPartialUpdateMode(streamLoadInfo.getPartialUpdateMode());
+        return planner;
+    }
+
+    // The slots of the planner's destination tuple, the only tuple since the scan node is mocked.
+    private static List<SlotDescriptor> destTupleSlots(LoadPlanner planner) {
+        List<TupleDescriptor> tuples = Lists.newArrayList(planner.getDescTable().getTupleDescs());
+        Assertions.assertEquals(1, tuples.size());
+        return tuples.get(0).getSlots();
+    }
+
+    // A flexible partial update stream load planned by LoadPlanner: the hidden per-row column-set slot sits right
+    // before "__op", which stays the last slot, and the sink is told that the load is a flexible one.
+    @Test
+    public void testFlexiblePartialUpdateStreamLoadPlan(@Injectable Database db, @Injectable OlapTable table,
+                                                        @Mocked StreamLoadScanNode scanNode) throws Exception {
+        mockStreamLoadPrimaryKeyTable(table, true);
+        mockStreamLoadScanNode(scanNode);
+        boolean saved = Config.enable_flexible_partial_update;
+        Config.enable_flexible_partial_update = true;
+        try {
+            LoadPlanner planner = newJsonPartialUpdateStreamLoadPlanner(db, table, true);
+            planner.plan();
+
+            // pk and v1 (v2 is not loaded), then the column-set id, then "__op".
+            List<SlotDescriptor> slots = destTupleSlots(planner);
+            Assertions.assertEquals(4, slots.size());
+            Assertions.assertEquals("pk", slots.get(0).getColumn().getName());
+            Assertions.assertEquals("v1", slots.get(1).getColumn().getName());
+            SlotDescriptor csetSlot = slots.get(2);
+            Assertions.assertEquals(Load.LOAD_CSET_COLUMN, csetSlot.getColumn().getName());
+            Assertions.assertEquals(IntegerType.SMALLINT, csetSlot.getColumn().getType());
+            Assertions.assertTrue(csetSlot.getType().isSmallint());
+            Assertions.assertTrue(csetSlot.isMaterialized());
+            Assertions.assertFalse(csetSlot.getIsNullable());
+            SlotDescriptor opSlot = slots.get(3);
+            Assertions.assertEquals(Load.LOAD_OP_COLUMN, opSlot.getColumn().getName());
+            Assertions.assertTrue(opSlot.getType().isTinyint());
+            Assertions.assertTrue(opSlot.isMaterialized());
+            Assertions.assertFalse(opSlot.getIsNullable());
+            Assertions.assertEquals(csetSlot.getId().asInt() + 1, opSlot.getId().asInt());
+
+            List<PlanFragment> fragments = planner.getFragments();
+            Assertions.assertEquals(1, fragments.size());
+            Assertions.assertTrue(fragments.get(0).getSink() instanceof OlapTableSink);
+            // OlapTableSink is mocked in this class, so check what the planner told it rather than ask it back.
+            new Verifications() {
+                {
+                    sink.setFlexiblePartialUpdate(true);
+                    times = 1;
+                }
+            };
+        } finally {
+            Config.enable_flexible_partial_update = saved;
+        }
+    }
+
+    // The same load without the flexible flag keeps the plain partial update layout: no column-set slot.
+    @Test
+    public void testPartialUpdateStreamLoadPlanHasNoColumnSetSlot(@Injectable Database db, @Injectable OlapTable table,
+                                                                 @Mocked StreamLoadScanNode scanNode) throws Exception {
+        mockStreamLoadPrimaryKeyTable(table, true);
+        mockStreamLoadScanNode(scanNode);
+        LoadPlanner planner = newJsonPartialUpdateStreamLoadPlanner(db, table, false);
+        planner.plan();
+
+        List<SlotDescriptor> slots = destTupleSlots(planner);
+        Assertions.assertEquals(3, slots.size());
+        Assertions.assertEquals("pk", slots.get(0).getColumn().getName());
+        Assertions.assertEquals("v1", slots.get(1).getColumn().getName());
+        Assertions.assertEquals(Load.LOAD_OP_COLUMN, slots.get(2).getColumn().getName());
+        new Verifications() {
+            {
+                sink.setFlexiblePartialUpdate(false);
+                times = 1;
+            }
+        };
+    }
+
+    // A flexible partial update on a table it cannot apply to (here a shared-nothing one) fails the load, naming
+    // the reason, instead of being planned as a plain partial update.
+    @Test
+    public void testFlexibleStreamLoadPlanRejectsUnsupportedTable(@Injectable Database db, @Injectable OlapTable table)
+            throws Exception {
+        mockStreamLoadPrimaryKeyTable(table, false);
+        boolean saved = Config.enable_flexible_partial_update;
+        Config.enable_flexible_partial_update = true;
+        try {
+            LoadPlanner planner = newJsonPartialUpdateStreamLoadPlanner(db, table, true);
+            DdlException e = Assertions.assertThrows(DdlException.class, planner::plan);
+            Assertions.assertTrue(e.getMessage().contains("shared-data primary key"), e.getMessage());
+            new Verifications() {
+                {
+                    sink.setFlexiblePartialUpdate(anyBoolean);
+                    times = 0;
+                }
+            };
+        } finally {
+            Config.enable_flexible_partial_update = saved;
+        }
+    }
+
+    // With enable_flexible_partial_update off a flexible stream load fails, naming the config.
+    @Test
+    public void testFlexibleStreamLoadPlanRejectedWhenDisabled(@Injectable Database db, @Injectable OlapTable table)
+            throws Exception {
+        mockStreamLoadPrimaryKeyTable(table, true);
+        boolean saved = Config.enable_flexible_partial_update;
+        Config.enable_flexible_partial_update = false;
+        try {
+            LoadPlanner planner = newJsonPartialUpdateStreamLoadPlanner(db, table, true);
+            DdlException e = Assertions.assertThrows(DdlException.class, planner::plan);
+            Assertions.assertTrue(e.getMessage().contains("enable_flexible_partial_update"), e.getMessage());
+            new Verifications() {
+                {
+                    sink.setFlexiblePartialUpdate(anyBoolean);
+                    times = 0;
+                }
+            };
+        } finally {
+            Config.enable_flexible_partial_update = saved;
+        }
     }
 }

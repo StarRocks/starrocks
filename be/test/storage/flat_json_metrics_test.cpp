@@ -75,6 +75,8 @@ TEST(FlatJsonMetricsTest, InstallRegistersDurationAndCompactionMetrics) {
 
     metrics.flat_json_compaction_streaming_total.increment(12);
     assert_metric_value(&registry, "flat_json_compaction_streaming_total", "12");
+    metrics.flat_json_compaction_fallback_total.increment(12);
+    assert_metric_value(&registry, "flat_json_compaction_fallback_total", "12");
 }
 
 } // namespace starrocks

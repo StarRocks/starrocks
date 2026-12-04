@@ -3223,6 +3223,47 @@ TEST_F(geographyFunctionsTest, nativeGeographySphericalCallersMatchConstructedVa
     EXPECT_GT(rejected, 0);
 }
 
+TEST_F(geographyFunctionsTest, nativeGeographyLengthSkipsPolygonComponents) {
+    gflags::FlagSaver restore_flags;
+    FLAGS_s2debug = false;
+    // Each case pairs a geometry with the line-only geometry that has the same length.
+    const std::pair<const char*, const char*> cases[] = {
+            {"POLYGON ((0 0, 2 0, 1 2, 0 0))", "LINESTRING EMPTY"},
+            {"POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 4 2, 4 4, 2 4, 2 2))", "LINESTRING EMPTY"},
+            {"MULTIPOLYGON (((0 0, 2 0, 1 2, 0 0)), ((10 0, 12 0, 11 2, 10 0)))", "LINESTRING EMPTY"},
+            {"GEOMETRYCOLLECTION (POLYGON ((0 0, 2 0, 1 2, 0 0)), LINESTRING (0 0, 1 1))", "LINESTRING (0 0, 1 1)"},
+            {"GEOMETRYCOLLECTION (MULTIPOLYGON (((0 0, 2 0, 1 2, 0 0)), ((10 0, 12 0, 11 2, 10 0))), "
+             "MULTILINESTRING ((0 0, 1 1), (5 5, 6 7)))",
+             "MULTILINESTRING ((0 0, 1 1), (5 5, 6 7))"},
+    };
+    for (const auto& [text, lines_text] : cases) {
+        SCOPED_TRACE(text);
+        WkbGeometry geometry, lines;
+        ASSERT_TRUE(WkbCodec::parse_wkt(text, &geometry).ok());
+        ASSERT_TRUE(WkbCodec::parse_wkt(lines_text, &lines).ok());
+        auto length = spherical_measurement(geometry, GeoMeasurementKind::LENGTH);
+        ASSERT_TRUE(length.ok()) << length.status();
+        auto expected = spherical_measurement(lines, GeoMeasurementKind::LENGTH);
+        ASSERT_TRUE(expected.ok()) << expected.status();
+        EXPECT_EQ(*expected, *length);
+        // Area still builds the polygon components.
+        auto area = spherical_measurement(geometry, GeoMeasurementKind::AREA);
+        ASSERT_TRUE(area.ok()) << area.status();
+        EXPECT_GT(*area, 0);
+    }
+    // Invalid polygon components are still rejected by the up-front validation, with the same message.
+    for (const auto* text : {"POLYGON ((0 0, 2 2, 0 2, 2 0, 0 0))",
+                             "MULTIPOLYGON (((0 0, 2 0, 1 2, 0 0)), ((10 0, 12 2, 10 2, 12 0, 10 0)))",
+                             "GEOMETRYCOLLECTION (POLYGON ((0 0, 2 2, 0 2, 2 0, 0 0)), LINESTRING (0 0, 1 1))"}) {
+        SCOPED_TRACE(text);
+        WkbGeometry geometry;
+        ASSERT_TRUE(WkbCodec::parse_wkt(text, &geometry).ok());
+        auto length = spherical_measurement(geometry, GeoMeasurementKind::LENGTH);
+        ASSERT_FALSE(length.ok());
+        EXPECT_EQ("Measurement requires a valid GEOGRAPHY", length.status().message());
+    }
+}
+
 TEST_F(geographyFunctionsTest, nativeGeographySingleRingValidityWrappers) {
     gflags::FlagSaver restore_flags;
     FLAGS_s2debug = false;

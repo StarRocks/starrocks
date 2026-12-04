@@ -183,7 +183,7 @@ Status OlapTableSchemaParam::init(const TOlapTableSchemaParam& tschema, RuntimeS
 
             for (auto& tcolumn_desc : columns_copy) {
                 TabletColumn* tc = _obj_pool.add(new TabletColumn());
-                tc->init_from_thrift(tcolumn_desc);
+                RETURN_IF_ERROR(tc->init_from_thrift(tcolumn_desc));
                 col_param->columns.emplace_back(tc);
             }
             for (auto& uid : t_index.column_param.sort_key_uid) {
