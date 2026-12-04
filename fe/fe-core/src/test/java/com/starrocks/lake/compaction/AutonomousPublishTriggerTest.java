@@ -21,6 +21,7 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -224,18 +225,11 @@ public class AutonomousPublishTriggerTest {
 
     @Test
     public void compactionJobTypeAccessor() {
-        // Validate JobType plumbing: default is COMPACT_AND_PUBLISH; setter switches it.
-        // No real DB/Table fixtures here — we just verify the field round-trips.
-        // This keeps Phase 3.1 changes covered even without the full job lifecycle.
-        try {
-            CompactionJob job = new CompactionJob(null, null, null, 1L, false, null, "wh", null);
-            // Constructor will NPE on null db; skip if it happens. We only care about
-            // the type accessor being wired.
-        } catch (NullPointerException e) {
-            // expected — db/table/partition required by Objects.requireNonNull in the
-            // existing constructor. Test below reaches the type accessor via a different path.
-        }
-        // Bypass: ensure the enum exists and has both members.
+        // The constructor requires db/table/partition (Objects.requireNonNull); the job type
+        // accessors are covered by the CompactionScheduler tests that build real jobs.
+        assertThrows(NullPointerException.class,
+                () -> new CompactionJob(null, null, null, 1L, false, null, "wh", null));
+        // Ensure the enum exists and has both members.
         assertEquals(2, CompactionJob.JobType.values().length);
         assertEquals(CompactionJob.JobType.COMPACT_AND_PUBLISH, CompactionJob.JobType.valueOf("COMPACT_AND_PUBLISH"));
         assertEquals(CompactionJob.JobType.PUBLISH_ONLY, CompactionJob.JobType.valueOf("PUBLISH_ONLY"));
