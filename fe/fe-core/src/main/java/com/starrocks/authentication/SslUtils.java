@@ -119,7 +119,8 @@ public final class SslUtils {
         return trustStore;
     }
 
-    private static void validateCertificates(KeyStore keyStore)
+    // Also used by the Arrow Flight SQL server, to check its certificate when the FE starts
+    public static void validateCertificates(KeyStore keyStore)
             throws GeneralSecurityException {
         for (String alias : list(keyStore.aliases())) {
             if (!keyStore.isKeyEntry(alias)) {
