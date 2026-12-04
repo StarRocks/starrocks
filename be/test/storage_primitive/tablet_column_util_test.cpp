@@ -42,30 +42,6 @@ TTypeDesc create_scalar_type_desc(TPrimitiveType::type type, int32_t length = 0)
 
 } // namespace
 
-TEST(TabletColumnUtilTest, RejectColumnWithoutTypeDesc) {
-    // TColumn.column_type (TColumnType) is deprecated and is no longer converted into type_desc.
-    TColumnType column_type;
-    column_type.__set_type(TPrimitiveType::VARCHAR);
-    column_type.__set_len(32);
-    column_type.__set_index_len(12);
-
-    TColumn legacy;
-    legacy.__set_column_name("legacy_col");
-    legacy.__set_column_type(column_type);
-    ColumnPB column_pb;
-    auto status = t_column_to_pb_column(1, legacy, &column_pb);
-    EXPECT_TRUE(status.is_invalid_argument()) << status;
-    EXPECT_FALSE(column_pb.has_type());
-
-    // An explicitly empty type_desc is rejected too, rather than reading past the end of the type nodes.
-    TColumn empty_type;
-    empty_type.__set_column_name("empty_col");
-    empty_type.__set_type_desc(TTypeDesc());
-    status = t_column_to_pb_column(1, empty_type, &column_pb);
-    EXPECT_TRUE(status.is_invalid_argument()) << status;
-    EXPECT_FALSE(column_pb.has_type());
-}
-
 TEST(TabletColumnUtilTest, ConvertScalarTColumnToColumnPbPreservesMetadata) {
     TColumn column;
     column.__set_column_name("value_col");

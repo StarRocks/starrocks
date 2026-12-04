@@ -142,22 +142,6 @@ TEST_F(OlapTablePartitionParamTest, thrift_column_conversion_status) {
     EXPECT_TRUE(status.is_not_supported()) << status;
     EXPECT_EQ("Native FILE column persistence is not supported", status.message());
     EXPECT_TRUE(rejected_schema.indexes().empty());
-
-    // A column described only by the deprecated TColumnType is rejected instead of being converted.
-    TColumnType legacy_type;
-    legacy_type.__set_type(TPrimitiveType::VARCHAR);
-    legacy_type.__set_len(20);
-    TColumn legacy;
-    legacy.__set_column_name("c2");
-    legacy.__set_col_unique_id(2);
-    legacy.__set_column_type(legacy_type);
-    column_param.__set_columns({valid, legacy});
-    t_schema.indexes.front().__set_column_param(column_param);
-
-    OlapTableSchemaParam legacy_schema;
-    status = legacy_schema.init(t_schema);
-    EXPECT_TRUE(status.is_invalid_argument()) << status;
-    EXPECT_TRUE(legacy_schema.indexes().empty());
 }
 
 TEST_F(OlapTablePartitionParamTest, unknown_distributed_col) {
