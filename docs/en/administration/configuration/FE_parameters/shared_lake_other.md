@@ -398,7 +398,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Connect timeout for a File Group Provider whose `group_file_url` is an `http://` or `https://` URL. Must be positive. If the server does not accept the connection within this time, the CREATE or ALTER GROUP PROVIDER statement fails and the group provider keeps its previous configuration. Without a bound, a server that never answers would block not only the statement but also journal replay on every FE.
-- Introduced in: v4.2
+- Introduced in: v4.1.7
 
 ### `group_provider_http_read_timeout_ms`
 
@@ -407,7 +407,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Read timeout for a File Group Provider whose `group_file_url` is an `http://` or `https://` URL. Must be positive. Bounds how long a connected server may stay silent before the fetch fails; see `group_provider_http_connect_timeout_ms` for the failure behavior.
-- Introduced in: v4.2
+- Introduced in: v4.1.7
 
 ### `hdfs_file_system_expire_seconds`
 
@@ -425,6 +425,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to route ADD INDEX and DROP INDEX alters on shared-data tables through the metadata-only fast path, which creates no shadow index. Set this item to `false` to fall back to the regular schema change path. This item is intended as a safety valve; the fast path is the supported default.
+- Introduced in: v4.2.0
 
 ### `lake_autovacuum_grace_period_minutes`
 
@@ -442,7 +443,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Per-round work cap for the incremental (bounded, resumable) AutoVacuum in a shared-data cluster: the maximum number of metadata versions a single AutoVacuum round may commit and propose for a partition. The incremental protocol is always on and cannot be disabled, because the legacy one-shot path cannot safely resume after it (it would stop at the chain holes a bounded round leaves and miss the garbage below them). This value only bounds how much work each round does, so that a large backlog of historical versions drains across many rounds instead of repeatedly timing out a single RPC. Values below `100` are clamped up to `100` (a smaller per-round budget would need too many rounds to drain a backlog). It does not change tablet-to-node routing.
-- Introduced in: v4.1.0
+- Introduced in: v4.2.0
 
 ### `lake_autovacuum_parallel_partitions`
 
@@ -478,7 +479,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: A recovery escape hatch for a wedged incremental AutoVacuum in a shared-data cluster: a semicolon-separated list of physical partition IDs (format `id1;id2`) whose incremental vacuum state should be force-reset. When the AutoVacuum daemon next processes a listed partition it discards the in-flight proposal, resume cursor, and tablet generation (while preserving the already-vacuumed retain floor, so the fresh pass does not re-read already-deleted versions), skips that round, and starts a clean pass on the next round. Each ID is consumed exactly once — the daemon removes it from the list immediately after resetting — so a stuck pass is nudged once rather than reset every round. Only the serving leader acts on this item: `ADMIN SET FRONTEND CONFIG` broadcasts the value to every FE, and each FE discards whatever it inherited at the moment it becomes leader, so a request issued shortly before a failover is lost and must be re-issued against the new leader. Leave it empty in normal operation.
-- Introduced in: v26.2.0
+- Introduced in: v4.2.0
 
 ### `lake_compaction_allow_partial_success`
 
@@ -618,7 +619,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: The timeout of the Version Publish RPC of a transaction in a shared-data cluster. It bounds both how long the FE waits for the compute node to answer and the deadline the compute node applies to the publish task itself, so the two always move together. Raise it when a publish legitimately needs longer than the default, for example when a single transaction publishes a large number of tablets and the transaction fails with a publish timeout.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.8
 
 ### `slow_publish_partition_log_threshold_ms`
 
@@ -627,7 +628,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: The threshold above which `PublishVersionDaemon` logs a per-phase breakdown (`executor_queue` + `db_lock_wait` + `fe_prep` + `rpc`) of a slow partition publish at the WARN level. Lower this value to capture sub-second jitter when investigating publish latency on a live cluster; raise it to silence routine slow-but-acceptable publishes. There is no behavior change at the default value.
-- Introduced in: v4.2
+- Introduced in: v4.1.2
 
 ### `meta_sync_force_delete_shard_meta`
 
@@ -707,7 +708,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: The maximum number of tablets that the FE looks up in one StarMgr request when it resolves the Compute Nodes of many tablets at once in a shared-data cluster, for example when it plans a query or a load on a large table, or when AutoVacuum cleans up a partition or the FE deletes tablets. A larger lookup is split into consecutive requests of at most this many tablets. StarMgr holds a lock on its tablet metadata while it answers one request, which blocks StarMgr metadata changes and, on Follower FEs, the replay of StarMgr metadata. A request for all tablets of a large table can therefore stall them for seconds. A smaller value shortens each stall at the cost of more requests. Values less than `1` are treated as `1`.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.8
 
 ### `lake_scheduler_enable_colocate_group_sample`
 
@@ -836,7 +837,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Minimum interval before PublishVersionDaemon retries a partition whose last publish attempt failed, in shared-data (lake) mode. It applies to both the single-transaction and the batch publish path. Only a partition that actually failed waits: a partition that publishes on its first attempt is never delayed, and a partition that is merely waiting for an earlier version to become visible is not treated as a failure. Raising this value reduces the load a persistently failing publish puts on the leader and on object storage, at the cost of a slower recovery once the underlying problem clears. Setting it to `0` retries on every daemon tick, which is the behavior from before the backoff existed. A negative value is treated as `0`.
-- Introduced in: v4.1
+- Introduced in: v4.2.0
 
 ### `lake_enable_batch_publish_version`
 
@@ -990,7 +991,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: Seconds
 - Is mutable: Yes
 - Description: The `older_than` argument of the `remove_orphan_files` procedure must be earlier than `current time - this value`. A later `older_than` is rejected, because deleting files that recent can remove data that a concurrent write has not committed yet and leave the table unreadable. Only an explicit `older_than` is bounded; omitting it keeps the procedure's own 7-day default. Lower this value only when nothing writes to the table while the procedure runs.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.5
 
 ##### lake_balance_tablets_threshold
 
@@ -1064,7 +1065,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: Whether the StarRocks-side matching of an LDAP/AD user name is relaxed to ignore case. When this item is set to `true`, a login whose name differs only in case from a user created with `AUTHENTICATION_LDAP_SIMPLE` still resolves to that user, so its per-user DN and the roles granted to it apply; and a login authenticated by an LDAP security integration takes its session identity from the name held by the directory rather than the one typed by the client. Because this both widens which stored user a login may resolve to and changes the value reported by `current_user()` and `SHOW PROCESSLIST`, it is disabled by default. Users authenticated by native password, JWT, or OAuth2 are never affected. If two users created with `AUTHENTICATION_LDAP_SIMPLE` have names that differ only in case, a login matching both of them is refused rather than resolved to either. Group names are matched without regard to case independently of this item.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.7
 
 ### `authentication_ldap_simple_bind_base_dn`
 
@@ -1126,7 +1127,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: Cluster-wide default for where the groups of an LDAP-authenticated user come from. Valid values: `group_provider` (only the configured group providers, the behavior of earlier versions), `memberof` (only the group membership attribute of the user's own LDAP entry), `both` (the union of the two). A security integration property of the same name overrides this value. An illegal value is treated as `group_provider` and logged at ERROR level, so that a typo cannot lock every LDAP user out.
-- Introduced in: v4.2
+- Introduced in: v4.1.6
 
 ### `authentication_ldap_simple_memberof_attr`
 
@@ -1135,7 +1136,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Unit: -
 - Is mutable: Yes
 - Description: Cluster-wide default for the name of the attribute on the user entry that carries its group membership, used when `authentication_ldap_simple_group_source` is `memberof` or `both`. `memberOf` fits Active Directory and OpenLDAP with the `memberof` overlay installed; Oracle Directory Server and 389 Directory Server use `isMemberOf`. A security integration property of the same name overrides this value.
-- Introduced in: v4.2
+- Introduced in: v4.1.6
 
 ### `authentication_ldap_simple_server_host`
 

@@ -88,7 +88,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Bytes
 - Is mutable: Yes
 - Description: Maximum total size (in bytes) of the low-cardinality global dictionary cache (`CacheDictManager`). The cache is bounded by the combined byte size of its cached dictionaries rather than by entry count, so its memory footprint is bounded directly (each dictionary can be up to ~1 MB). When the limit is reached the least-valuable dictionaries are evicted, and affected columns fall back to non-dictionary query plans until re-collected. Changes apply to the live cache within one config-refresh cycle. The current tracked size is exported via the `low_cardinality_dict_cache_bytes` metric.
-- Introduced in: v4.1.0
+- Introduced in: v4.2.0
 
 ### `enable_dict_thrash_guard`
 
@@ -97,7 +97,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to enable the global-dictionary thrash guard. A "rolling" low-cardinality column—whose instantaneous distinct value count stays below the dictionary threshold but whose value set keeps rotating (for example, a daily-partitioned column that is reloaded with fresh values)—never trips the cardinality blacklist, yet every load introduces values missing from the current global dictionary and invalidates it. Each invalidation forces a full-table dictionary re-collection, which wastes IO and, in shared-data clusters, contends heavily on the segment metadata cache lock. When this guard is enabled, StarRocks counts how often each column's dictionary is invalidated within `dict_thrash_guard_window_sec`; once a column reaches `dict_thrash_guard_threshold` invalidations, StarRocks forbids collecting that column's global dictionary. The forbid takes effect immediately and is persisted as the table's `no_dict_columns` property, so it survives FE restart and leader failover. To re-enable dictionary collection for a column, run `ALTER TABLE ... ENABLE DICTIONARY (column)`.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.6
 
 ### `dict_thrash_guard_window_sec`
 
@@ -106,7 +106,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Seconds
 - Is mutable: Yes
 - Description: The length of the time window (in seconds) over which the global-dictionary thrash guard counts how often a column's dictionary is invalidated. This parameter takes effect only when `enable_dict_thrash_guard` is set to `true`.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.6
 
 ### `dict_thrash_guard_threshold`
 
@@ -115,7 +115,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: The number of dictionary invalidations within `dict_thrash_guard_window_sec` at which the global-dictionary thrash guard forbids collecting a column's global dictionary. Set to `0` to disable the count check while keeping the guard enabled (no column is automatically forbidden). This parameter takes effect only when `enable_dict_thrash_guard` is set to `true`.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.6
 
 
 ### `min_max_stats_collect_interval_sec`
@@ -143,7 +143,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to record predicate column usage (columns used in WHERE/JOIN/GROUP BY) for external (non-native) tables during query optimization. StarRocks uses this usage information to narrow down which columns ANALYZE collects statistics for on wide external tables. When disabled, external table predicate columns are not recorded, and ANALYZE falls back to collecting statistics for all columns.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.4
 
 ### `statistic_external_predicate_columns_ttl_hours`
 
@@ -152,7 +152,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Hours
 - Is mutable: Yes
 - Description: The time-to-live (TTL) of recorded external table predicate column usage. Entries whose `last_used` timestamp is older than this value are removed by the periodic vacuum job. Set to a negative value (e.g. -1) to disable vacuum. Defaults to a week because external table ANALYZE runs far less frequently than for internal tables, so a short TTL (matching the internal table's 24-hour default) would evict usage information between two collections.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.4
 
 ### `statistic_external_predicate_columns_cache_ttl_sec`
 
@@ -161,7 +161,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Seconds
 - Is mutable: Yes
 - Description: The TTL of the in-memory cache that serves external table predicate column queries (for example, during automatic ANALYZE column selection). A shorter value makes newly recorded usage visible sooner but increases the query load on the underlying storage table; a longer value reduces that load at the cost of staleness.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.4
 
 ### `external_analyzed_partition_stats_max_partitions`
 
@@ -206,8 +206,13 @@ This topic introduces the following types of FE configurations:
 - Type: Boolean
 - Unit: -
 - Is mutable: Yes
+<<<<<<< HEAD
 - Description: When `true`, partition creation (manual `ALTER TABLE ... ADD PARTITION`, automatic creation during loading, and the dynamic partition scheduler) is allowed to proceed concurrently with metadata-only alter operations that are provably safe — currently the shared-data ADD/DROP INDEX fast-path jobs and the transient `UPDATING_META` state of fast schema evolution — instead of rejecting the DDL or cancelling the alter job. Set to `false` to restore the legacy exclusive behavior. This setting only relaxes partition creation; all other alter jobs and all non-`ADD PARTITION` DDL keep the legacy state checks.
 - Introduced in: -
+=======
+- Description: When `true`, partition creation (manual `ALTER TABLE ... ADD PARTITION`, automatic creation during loading, and the dynamic partition scheduler) is allowed to proceed concurrently with metadata-only alter operations that are provably safe — currently the shared-data ADD/DROP INDEX fast-path jobs and the transient `UPDATING_META` state of fast schema evolution — instead of rejecting the DDL or cancelling the alter job. Partition creation is also allowed while an optimize job, before it starts, waits for all replicas of the table to be healthy, which can take as long as a replica repair. Set to `false` to restore the legacy exclusive behavior. This setting only relaxes partition creation; all other alter jobs and all non-`ADD PARTITION` DDL keep the legacy state checks.
+- Introduced in: v4.2.0
+>>>>>>> 5b1e1f6 ([Doc] Correct the introduced-in versions of configuration items and session variables for v4.2 (#85437))
 
 ### `capacity_used_percent_high_water`
 
@@ -689,7 +694,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: The maximum number of new tablets one source tablet may be split into when the split drags a full UNSHARE rewrite behind it, that is, on a range-distributed PRIMARY KEY table whose `ORDER BY` key differs from its primary key. Such a split cannot range-filter the parent's shared segments, so every child is rewritten wholesale and a wide fan-out multiplies that read amplification. Further clamped by `tablet_reshard_max_split_count`. Values less than or equal to `1` disable this extra clamp.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `tablet_reshard_orderby_max_split_tablets_per_job`
 
@@ -698,7 +703,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: The maximum number of source tablets one split job may **split** when the split drags a full UNSHARE rewrite behind it. The largest tablets are chosen first. Note that this bounds the split fan-out, not the rewrite itself: every untouched sibling still becomes an identical tablet in the replacement index, and the UNSHARE compaction is partition-wide, so those are rewritten as well. Values less than or equal to `0` mean the compute-node count of the warehouse.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `tablet_reshard_orderby_split_interval_second`
 
@@ -707,7 +712,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Second
 - Is mutable: Yes
 - Description: The quiet period after the previous tablet reshard job on a table finishes, before automatic splitting may trigger again, for tables whose split drags a full UNSHARE rewrite behind it. It gives size-tiered compaction a window to drain the small files that accumulated while the partition's compaction slot was held. Values less than or equal to `0` disable the wait. Note that the interval can only be enforced while the previous job is still retained, that is, up to `tablet_reshard_history_job_keep_max_ms`.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `tablet_reshard_min_split_size`
 
@@ -718,7 +723,7 @@ This topic introduces the following types of FE configurations:
 - Description: The minimum size of a tablet produced by tablet pre-split. It bounds compute-node alignment during pre-split so that a small load on a large cluster is not split into many tiny tablets. It is also the smallest tablet automatic splitting produces while it widens an index: while a materialized index holds fewer tablets than its warehouse has compute nodes (capped by `tablet_reshard_max_split_count`) and less data than that many times the table's target size (its table property `tablet_reshard_target_size` if it has one, otherwise the FE configuration `tablet_reshard_target_size`), the tablets that size-based splitting does not already split are split one more tablet at a time, largest pieces first, until the index has one tablet per such slot or no further split can keep every resulting tablet at or above this value. No tablet is split into more tablets than one split allows. Raising this value therefore also delays that splitting, and setting it at or above a table's target size turns it off for that table, leaving only the size-based rule. Should be no larger than `tablet_reshard_target_size`.
 - Introduced in: v4.1.0
 
-### `tablet_reshard_history_job_max_keep_ms`
+### `tablet_reshard_history_job_keep_max_ms`
 
 - Default: 259200000 (72 hours)
 - Type: Int

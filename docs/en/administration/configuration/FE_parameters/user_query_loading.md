@@ -180,7 +180,7 @@ This topic introduces the following types of FE configurations:
 - Type: Double
 - Is mutable: Yes
 - Description: The least fraction of the partitions an external-table statistics collection asked for that must actually be collected before a column's statistics are recorded. A collection that is cut short - some queries tolerated away, or the job failing partway - still writes rows for the partitions it read and records how many that was, so the read path scales them correctly. Below some coverage that stops being worthwhile: row counts extrapolate from the partitions collected, but NDV does not, and NDV is what join cardinality estimates are most sensitive to. A column collected from a twentieth of its partitions would hand the optimizer an NDV roughly twenty times too small, presented as fact. A column below this ratio is left without metadata instead, so the optimizer falls back to the connector's own table metadata: an accurate row count and no NDV, which gives a default selectivity rather than a confidently wrong one. Measured against what the collection asked for, not against the table, so a sample is not treated as sparse merely for being a sample. A value of `0` or less records whatever was collected.
-- Introduced in: v4.1
+- Introduced in: v4.2.0
 
 ### `connector_table_analyze_partitions_per_query`
 
@@ -243,7 +243,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Seconds
 - Is mutable: Yes
 - Description: The total time one external-table statistics collection job may spend waiting for a backend to free memory. A collection query that a backend rejects because the backend as a whole is out of memory is retried after a pause rather than counted as a failed partition, because the shortage is caused by other work and passes on its own. That is only true of a short spike: under a sustained shortage every query is rejected, and without this ceiling the job would sleep away its entire `statistic_collect_query_timeout` budget while holding one of the `connector_table_query_trigger_analyze_max_running_task_num` slots, collecting nothing and preventing any other table from being collected. Once the budget is used up the job stops waiting; its failures then count against `statistic_full_statistics_failure_tolerance_ratio` as they did before retries existed, and the job ends early enough to be triggered again after the cluster recovers. A value of `0` or less means unlimited waiting, bounded only by `statistic_collect_query_timeout`.
-- Introduced in: v4.1
+- Introduced in: v4.2.0
 
 ### `connector_table_query_trigger_analyze_failure_backoff_max_second`
 
@@ -252,7 +252,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Seconds
 - Is mutable: Yes
 - Description: The longest a table whose query-triggered analyze keeps failing is left alone before being tried again. A failed collection commits no metadata, so the statistics it was collecting are still missing and the next query asks for them again; the scheduler then runs the same job one tick later, every `connector_table_query_trigger_task_schedule_interval` seconds, for as long as the failure lasts. The interval settings above cannot prevent this, because they are measured against metadata a failed job never wrote. After each consecutive failure the table is left alone for twice as long, starting at one minute and stopping at this ceiling; one successful collection resets it. Manual `ANALYZE` is never held back. A value of `0` or less disables the backoff, restoring a retry on every schedule tick.
-- Introduced in: v4.1
+- Introduced in: v4.2.0
 
 ### `connector_table_query_trigger_analyze_large_table_interval`
 
@@ -626,7 +626,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Timeout to synchronously wait for stats (when `enable_sync_statistics_load` is enabled). When the stats are not available during this time, the query will proceed without the stats, which may lead to suboptimal plans. Set this value to a reasonable time based on your cluster's performance and workload characteristics.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `sync_statistics_load_per_query_budget_ms`
 
@@ -635,7 +635,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Total per-query budget for synchronously waiting for statistics when `enable_sync_statistics_load` is enabled. `-1` uses `sync_statistics_load_timeout_ms` as the total budget. `0` disables synchronous waiting for statistics. A positive value sets an explicit total budget. Each individual statistics wait is still capped by `sync_statistics_load_timeout_ms`, and when the budget is exhausted, the query proceeds without unavailable statistics.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 
 ### `enable_udf`
@@ -654,7 +654,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to expose virtual columns such as `_tablet_id_` on native tables. Virtual columns are read-only metadata columns that are computed at query time and are not stored. When this parameter is set to `false`, a query that references a virtual column fails because the column cannot be resolved. For more information, see [Virtual columns](../../../table_design/virtual_columns.md).
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `expr_children_limit`
 
@@ -672,7 +672,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The maximum SQL statement size buffered for a histogram statistics batch insert. This parameter applies to both StarRocks tables and external tables. StarRocks splits a multi-column insert into multiple statements when the buffered size would exceed this value. A single row larger than the limit is inserted separately.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `histogram_buckets_size`
 
@@ -816,7 +816,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: -
 - Is mutable: Yes
 - Description: When set to `true`, a successful `DELETE` against a non-Primary-Key OLAP table (Duplicate Key, Aggregate, Unique Key) returns an informational notice in the MySQL OK packet's `info` field, reminding the user that `DELETE` writes delete predicates and incurs merge-on-read cost until base compaction runs, and recommending `ALTER TABLE ... TRUNCATE PARTITION` for bulk partition removal. Set to `false` to suppress the notice. The notice does not change DELETE semantics or affect execution; it only adds an info string visible to the client. See [DELETE](../../../sql-reference/sql-statements/table_bucket_part_index/DELETE.md) for context.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `max_create_table_timeout_second`
 
@@ -1081,7 +1081,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: -
 - Is mutable: No
 - Description: Whether to enable statistics recording on the statistics caches held by `CachedStatisticStorage` (column, table, partition, histogram, connector, and multi-column statistics). 
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `statistic_collect_interval_sec`
 
@@ -1229,7 +1229,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: -
 - Is mutable: Yes
 - Description: Whether Routine Load tasks execute on the pipeline engine. When enabled, each task runs in-process on its assigned BE (which consumes data from Kafka/Pulsar) instead of on the legacy non-pipeline engine. When set to `false` (default), Routine Load uses the legacy execution path, so the behavior is identical to before. Enable this only after **all BE nodes have been upgraded** to a version that supports pipeline load; enabling it while some BEs still run an older version can cause a load to silently commit zero rows (the older BE ignores the pipeline scan ranges).
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `enable_pipeline_stream_load`
 
@@ -1238,7 +1238,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: -
 - Is mutable: Yes
 - Description: Whether the classic synchronous Stream Load executes on the pipeline engine instead of on the legacy non-pipeline engine. When set to `false` (default), Stream Load uses the legacy execution path, so the behavior is identical to before. (For Routine Load, use `enable_pipeline_routine_load`.) Enable this only after **all BE nodes have been upgraded** to a version that supports pipeline load; enabling it while some BEs still run an older version can cause a load to silently commit zero rows (the older BE ignores the pipeline scan ranges).
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `enable_routine_load_lag_metrics`
 
@@ -1574,7 +1574,7 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Unit: Days
 - Is mutable: Yes
 - Description: Number of daily partitions to keep in the internal `_statistics_.rejected_records` system table. The value is passed to `TableKeeper` (clamped to a minimum of 1) and reconciled into the target table's `partition_live_number` property on every keeper tick. Adjust this value when you need rejected row history beyond the default week (for audit or longer replay windows) or when storage budgets are tight. The value only affects new daily partitions and the keeper's TTL reconciliation; it does not retroactively restore already-dropped partitions.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `routine_load_max_backoff_interval_second`
 
