@@ -129,9 +129,7 @@ TEST_F(PInternalService_RecoverableStubTest, connection_load_guard) {
     moved.reset();
     ASSERT_EQ(1, load->num_in_flight_rpcs());
 
-    {
-        BrpcConnectionLoadGuard scoped = std::move(first);
-    }
+    { BrpcConnectionLoadGuard scoped = std::move(first); }
     ASSERT_EQ(0, load->num_in_flight_rpcs());
     ASSERT_EQ(0, load->num_in_flight_payload_bytes());
 }

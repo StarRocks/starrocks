@@ -606,9 +606,8 @@ void SinkBuffer::_record_connection_load(int64_t in_flight_rpcs) {
     }
     _rpc_on_busy_connection_count.fetch_add(1, std::memory_order_relaxed);
     int64_t current_max = _peak_connection_in_flight_rpc.load(std::memory_order_relaxed);
-    while (in_flight_rpcs > current_max &&
-           !_peak_connection_in_flight_rpc.compare_exchange_weak(current_max, in_flight_rpcs,
-                                                                std::memory_order_relaxed)) {
+    while (in_flight_rpcs > current_max && !_peak_connection_in_flight_rpc.compare_exchange_weak(
+                                                   current_max, in_flight_rpcs, std::memory_order_relaxed)) {
     }
 }
 
