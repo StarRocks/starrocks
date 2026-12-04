@@ -39,6 +39,7 @@ import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
 import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.Path;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -574,4 +575,376 @@ public class TableFunctionTableTest {
             );
         }
     }
+<<<<<<< HEAD
+=======
+
+    @Test
+    public void testRequireExplicitCredentials() {
+        boolean saved = Config.files_require_explicit_credentials;
+        Config.files_require_explicit_credentials = true;
+        try {
+            // query / load: rejected before any listing when no credential is supplied
+            Map<String, String> noCredentials = newProperties();
+            noCredentials.put("path", "s3://bucket/dir/*");
+            ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                    "files_require_explicit_credentials", () -> new TableFunctionTable(noCredentials));
+
+            Map<String, String> instanceProfile = newProperties();
+            instanceProfile.put("path", "s3://bucket/dir/*");
+            instanceProfile.put("aws.s3.use_instance_profile", "true");
+            ExceptionChecker.expectThrowsWithMsg(DdlException.class,
+                    "instance profile", () -> new TableFunctionTable(instanceProfile));
+
+            // unload
+            Map<String, String> unload = new HashMap<>();
+            unload.put("path", "s3://bucket/dir/");
+            unload.put("format", "parquet");
+            unload.put("aws.s3.use_instance_profile", "true");
+            unload.put("aws.s3.iam_role_arn", "arn:aws:iam::123456789012:role/r");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class, "instance profile",
+                    () -> new TableFunctionTable(new ArrayList<>(), unload, new SessionVariable()));
+
+            unload.remove("aws.s3.use_instance_profile");
+            unload.put("aws.s3.access_key", "ak");
+            unload.put("aws.s3.secret_key", "sk");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class, "iam_role_arn",
+                    () -> new TableFunctionTable(new ArrayList<>(), unload, new SessionVariable()));
+
+            unload.remove("aws.s3.iam_role_arn");
+            ExceptionChecker.expectThrowsNoException(
+                    () -> new TableFunctionTable(new ArrayList<>(), unload, new SessionVariable()));
+        } finally {
+            Config.files_require_explicit_credentials = saved;
+        }
+    }
+
+    private static Map<String, String> newUnloadProperties() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("path", "hdfs://127.0.0.1:9000/unload");
+        properties.put("format", "csv");
+        return properties;
+    }
+
+    @Test
+    public void testFileNamePrefixForUnload() {
+        // default: the file names start with the query id
+        {
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), newUnloadProperties(),
+                    new SessionVariable());
+            Assertions.assertNull(table.getFileNamePrefix());
+            Assertions.assertFalse(table.toTTableFunctionTable().isSetFile_name_prefix());
+            Assertions.assertFalse((Boolean) Deencapsulation.getField(table, "allowOverwrite"));
+            Assertions.assertFalse(table.toTTableFunctionTable().isSetAllow_overwrite());
+        }
+
+        // a prefix of every allowed character class is passed to BE as is
+        {
+            Map<String, String> properties = newUnloadProperties();
+            properties.put("file_name_prefix", "Orders-2026.10_13_");
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertEquals("Orders-2026.10_13_", table.getFileNamePrefix());
+            Assertions.assertEquals("Orders-2026.10_13_", table.toTTableFunctionTable().getFile_name_prefix());
+            // path stays the directory the files go to
+            Assertions.assertEquals("hdfs://127.0.0.1:9000/unload/", table.toTTableFunctionTable().getPath());
+            Assertions.assertFalse((Boolean) Deencapsulation.getField(table, "allowOverwrite"));
+        }
+
+        // abnormal: empty, a directory, glob or URI characters, spaces, non-ASCII
+        for (String prefix : Arrays.asList("", "dir/orders_", "/orders_", "orders*", "orders?", "orders[0]",
+                "orders{a}", "orders\\", "orders%20", "orders 1", "订单_")) {
+            Map<String, String> properties = newUnloadProperties();
+            properties.put("file_name_prefix", prefix);
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "got invalid parameter \"file_name_prefix\" = \"" + prefix + "\"",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
+    }
+
+    @Test
+    public void testAllowOverwriteForUnload() {
+        // allow_overwrite = true together with a prefix
+        {
+            Map<String, String> properties = newUnloadProperties();
+            properties.put("file_name_prefix", "orders_");
+            properties.put("allow_overwrite", "TRUE");
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertTrue((Boolean) Deencapsulation.getField(table, "allowOverwrite"));
+            // the BE opens the files so that they replace existing ones, which HDFS and local disks refuse otherwise
+            Assertions.assertTrue(table.toTTableFunctionTable().isAllow_overwrite());
+        }
+
+        // allow_overwrite = false is the default, so it is accepted without a prefix
+        {
+            Map<String, String> properties = newUnloadProperties();
+            properties.put("allow_overwrite", "false");
+            TableFunctionTable table = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+            Assertions.assertFalse((Boolean) Deencapsulation.getField(table, "allowOverwrite"));
+            Assertions.assertFalse(table.toTTableFunctionTable().isSetAllow_overwrite());
+        }
+
+        // abnormal: allow_overwrite = true without a prefix, file names carry the query id and never collide
+        {
+            Map<String, String> properties = newUnloadProperties();
+            properties.put("allow_overwrite", "true");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "\"allow_overwrite\" can only be used with \"file_name_prefix\"",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
+
+        // abnormal: not a boolean
+        {
+            Map<String, String> properties = newUnloadProperties();
+            properties.put("file_name_prefix", "orders_");
+            properties.put("allow_overwrite", "yes");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "got invalid parameter \"allow_overwrite\" = \"yes\", expect a boolean value (true or false).",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
+    }
+
+    @Test
+    public void testFileNamePrefixRejectsGlobCharactersInPath() {
+        // The check for files already named with the prefix matches "path" as a glob, while the BE writes to it as it
+        // is: "reports[12]" would be checked as "reports1" and "reports2", and the files under "reports[12]" missed.
+        for (String path : Arrays.asList("hdfs://127.0.0.1:9000/reports[12]/", "hdfs://127.0.0.1:9000/a]/",
+                "hdfs://127.0.0.1:9000/a*/", "hdfs://127.0.0.1:9000/a?/", "hdfs://127.0.0.1:9000/{a,b}/",
+                "hdfs://127.0.0.1:9000/a}/", "hdfs://127.0.0.1:9000/a\\b/")) {
+            Map<String, String> properties = newUnloadProperties();
+            properties.put("path", path);
+            properties.put("file_name_prefix", "orders_");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "got invalid parameter \"path\" = \"" + path + "\" for \"file_name_prefix\"",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
+
+        // the brackets of an IPv6 host are not part of the directories
+        Map<String, String> ipv6 = newUnloadProperties();
+        ipv6.put("path", "hdfs://[::1]:9000/unload/");
+        ipv6.put("file_name_prefix", "orders_");
+        Assertions.assertEquals("orders_",
+                new TableFunctionTable(new ArrayList<>(), ipv6, new SessionVariable()).getFileNamePrefix());
+
+        // without a prefix nothing is listed, so such a path is accepted as before
+        Map<String, String> noPrefix = newUnloadProperties();
+        noPrefix.put("path", "hdfs://127.0.0.1:9000/reports[12]/");
+        Assertions.assertEquals("hdfs://127.0.0.1:9000/reports[12]/",
+                new TableFunctionTable(new ArrayList<>(), noPrefix, new SessionVariable()).getPath());
+    }
+
+    @Test
+    public void testFileNamePrefixRejectsConsecutiveSlashesInPath() {
+        // The listing that checks for files already named with the prefix drops an empty directory, while the BE keeps
+        // it in an S3 or Azure Blob Storage object key: "reports//daily/" would be checked as "reports/daily/".
+        for (String path : Arrays.asList("hdfs://127.0.0.1:9000/reports//daily/", "hdfs://127.0.0.1:9000//reports/",
+                "hdfs://127.0.0.1:9000/reports//")) {
+            Map<String, String> properties = newUnloadProperties();
+            properties.put("path", path);
+            properties.put("file_name_prefix", "orders_");
+            ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                    "got invalid parameter \"path\" = \"" + path + "\" for \"file_name_prefix\", " +
+                            "expect directories without consecutive '/'",
+                    () -> new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable()));
+        }
+
+        // the "//" that follows the scheme is no directory, also when the authority is empty
+        Map<String, String> emptyAuthority = newUnloadProperties();
+        emptyAuthority.put("path", "hdfs:///unload/");
+        emptyAuthority.put("file_name_prefix", "orders_");
+        Assertions.assertEquals("orders_",
+                new TableFunctionTable(new ArrayList<>(), emptyAuthority, new SessionVariable()).getFileNamePrefix());
+
+        // without a prefix nothing is listed, so such a path is accepted as before
+        Map<String, String> noPrefix = newUnloadProperties();
+        noPrefix.put("path", "hdfs://127.0.0.1:9000/reports//daily/");
+        Assertions.assertEquals("hdfs://127.0.0.1:9000/reports//daily/",
+                new TableFunctionTable(new ArrayList<>(), noPrefix, new SessionVariable()).getPath());
+    }
+
+    @Test
+    public void testFileNamePrefixRejectsSlashInPartitionColumns() {
+        // The BE writes a partition column as "<name>=<value>/", so a '/' in its name adds a directory level that the
+        // check for files already named with the prefix does not look into.
+        List<Column> columns = Arrays.asList(new Column("id", IntegerType.INT),
+                new Column("sales/day", VarcharType.VARCHAR));
+        Map<String, String> properties = newUnloadProperties();
+        properties.put("file_name_prefix", "orders_");
+        properties.put("partition_by", "sales/day");
+        ExceptionChecker.expectThrowsWithMsg(SemanticException.class,
+                "partition column(s) [sales/day] contain '/', which \"file_name_prefix\" does not support",
+                () -> new TableFunctionTable(columns, properties, new SessionVariable()));
+
+        // without a prefix such a column partitions the files as before
+        Map<String, String> noPrefix = newUnloadProperties();
+        noPrefix.put("partition_by", "sales/day");
+        Assertions.assertEquals(List.of("sales/day"),
+                new TableFunctionTable(columns, noPrefix, new SessionVariable()).getPartitionColumnNames());
+    }
+
+    private static TableFunctionTable newPrefixUnload(String path, String prefix) {
+        Map<String, String> properties = newUnloadProperties();
+        properties.put("path", path);
+        properties.put("file_name_prefix", prefix);
+        return new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+    }
+
+    @Test
+    public void testClaimFileNamePrefixChecksExistingFiles() throws StarRocksException {
+        List<String> listedPatterns = new ArrayList<>();
+        List<Boolean> listedSkipDir = new ArrayList<>();
+        List<FileStatus> existingFiles = new ArrayList<>();
+        List<StarRocksException> listErrors = new ArrayList<>();
+        List<RuntimeException> listCrashes = new ArrayList<>();
+        new MockUp<HdfsUtil>() {
+            @Mock
+            public List<FileStatus> listFileMeta(String path, Map<String, String> properties, boolean skipDir)
+                    throws StarRocksException {
+                listedPatterns.add(path);
+                listedSkipDir.add(skipDir);
+                if (!listErrors.isEmpty()) {
+                    throw listErrors.get(0);
+                }
+                if (!listCrashes.isEmpty()) {
+                    throw listCrashes.get(0);
+                }
+                return existingFiles;
+            }
+        };
+
+        TableFunctionTable table = newPrefixUnload("hdfs://127.0.0.1:9000/unload", "orders_");
+
+        // nothing is named with the prefix yet
+        Assertions.assertTrue(table.claimFileNamePrefix());
+        table.releaseFileNamePrefix();
+        Assertions.assertEquals(List.of("hdfs://127.0.0.1:9000/unload/orders_*"), listedPatterns);
+        // only files count: a directory such as "orders_archive/" cannot collide with the file names
+        Assertions.assertEquals(List.of(true), listedSkipDir);
+
+        // an earlier unload left a file with the prefix
+        existingFiles.add(new FileStatus(10, false, 1, 1024, 0,
+                new Path("hdfs://127.0.0.1:9000/unload/orders_0.csv")));
+        ExceptionChecker.expectThrowsWithMsg(StarRocksException.class,
+                "file_name_prefix \"orders_\" is already used under \"hdfs://127.0.0.1:9000/unload/\", for example " +
+                        "by \"hdfs://127.0.0.1:9000/unload/orders_0.csv\". Remove those files, use another prefix " +
+                        "or path, or set \"allow_overwrite\" = \"true\" to overwrite them.",
+                table::claimFileNamePrefix);
+
+        // the listing fails, e.g. no list permission on the bucket
+        listErrors.add(new StarRocksException("Access Denied"));
+        ExceptionChecker.expectThrowsWithMsg(StarRocksException.class,
+                "failed to check whether files named with file_name_prefix \"orders_\" already exist under " +
+                        "\"hdfs://127.0.0.1:9000/unload/\": Access Denied. Set \"allow_overwrite\" = \"true\" to " +
+                        "skip the check and overwrite such files.",
+                table::claimFileNamePrefix);
+        listErrors.clear();
+
+        // the file system client fails with an unchecked exception
+        listCrashes.add(new IllegalStateException("connection pool shut down"));
+        ExceptionChecker.expectThrowsWithMsg(IllegalStateException.class, "connection pool shut down",
+                table::claimFileNamePrefix);
+        listCrashes.clear();
+
+        // a failed check leaves nothing claimed
+        existingFiles.clear();
+        Assertions.assertTrue(table.claimFileNamePrefix());
+        table.releaseFileNamePrefix();
+
+        // allow_overwrite skips the listing
+        listedPatterns.clear();
+        Map<String, String> properties = newUnloadProperties();
+        properties.put("file_name_prefix", "orders_");
+        properties.put("allow_overwrite", "true");
+        TableFunctionTable overwriting = new TableFunctionTable(new ArrayList<>(), properties, new SessionVariable());
+        Assertions.assertTrue(overwriting.claimFileNamePrefix());
+        overwriting.releaseFileNamePrefix();
+        Assertions.assertTrue(listedPatterns.isEmpty());
+
+        // without a prefix, the file names start with the query id: nothing is claimed or listed
+        Assertions.assertFalse(new TableFunctionTable(new ArrayList<>(), newUnloadProperties(), new SessionVariable())
+                .claimFileNamePrefix());
+        Assertions.assertTrue(listedPatterns.isEmpty());
+
+        // with partition_by, the files are one directory level down per partition column
+        Map<String, String> partitioned = newUnloadProperties();
+        partitioned.put("file_name_prefix", "orders_");
+        partitioned.put("partition_by", "dt,region");
+        List<Column> columns = Arrays.asList(new Column("id", IntegerType.INT),
+                new Column("dt", VarcharType.VARCHAR), new Column("region", VarcharType.VARCHAR));
+        TableFunctionTable partitionedTable = new TableFunctionTable(columns, partitioned, new SessionVariable());
+        Assertions.assertTrue(partitionedTable.claimFileNamePrefix());
+        partitionedTable.releaseFileNamePrefix();
+        Assertions.assertEquals(List.of("hdfs://127.0.0.1:9000/unload/*/*/orders_*"), listedPatterns);
+    }
+
+    @Test
+    public void testClaimFileNamePrefixDoesNotListFilePaths() throws StarRocksException {
+        // An unload needs a file:// directory mounted only on the BE and CN nodes, so a listing on the FE would look at
+        // another directory: whatever it finds there, nothing is listed. The claim still keeps other unloads away.
+        List<String> listedPatterns = new ArrayList<>();
+        new MockUp<HdfsUtil>() {
+            @Mock
+            public List<FileStatus> listFileMeta(String path, Map<String, String> properties, boolean skipDir) {
+                listedPatterns.add(path);
+                return List.of(new FileStatus(10, false, 1, 1024, 0, new Path("file:///mnt/nfs/unload/orders_7.csv")));
+            }
+        };
+
+        TableFunctionTable table = newPrefixUnload("file:///mnt/nfs/unload", "orders_");
+        Assertions.assertTrue(table.claimFileNamePrefix());
+        try {
+            Assertions.assertTrue(listedPatterns.isEmpty());
+            ExceptionChecker.expectThrowsWithMsg(StarRocksException.class,
+                    "another unload is writing under \"file:///mnt/nfs/unload/\" with file_name_prefix \"orders_\"",
+                    newPrefixUnload("file:///mnt/nfs/unload", "orders_")::claimFileNamePrefix);
+        } finally {
+            table.releaseFileNamePrefix();
+        }
+
+        // the scheme is case-insensitive
+        TableFunctionTable upperCase = newPrefixUnload("FILE:///mnt/nfs/unload", "orders_");
+        Assertions.assertTrue(upperCase.claimFileNamePrefix());
+        upperCase.releaseFileNamePrefix();
+        Assertions.assertTrue(listedPatterns.isEmpty());
+    }
+
+    @Test
+    public void testClaimFileNamePrefixRejectsOverlappingRunningUnloads() throws StarRocksException {
+        new MockUp<HdfsUtil>() {
+            @Mock
+            public List<FileStatus> listFileMeta(String path, Map<String, String> properties, boolean skipDir) {
+                return new ArrayList<>();
+            }
+        };
+
+        TableFunctionTable running = newPrefixUnload("hdfs://127.0.0.1:9000/unload/", "orders_");
+        Assertions.assertTrue(running.claimFileNamePrefix());
+        List<TableFunctionTable> claimed = new ArrayList<>();
+        try {
+            // the same prefix, or one that starts with or is the start of it, could produce the same names
+            for (String prefix : Arrays.asList("orders_", "orders_1", "orders")) {
+                ExceptionChecker.expectThrowsWithMsg(StarRocksException.class,
+                        "another unload is writing under \"hdfs://127.0.0.1:9000/unload/\" with file_name_prefix " +
+                                "\"orders_\", which overlaps \"" + prefix + "\" of this one. Wait for it to finish, " +
+                                "or use another prefix or path.",
+                        newPrefixUnload("hdfs://127.0.0.1:9000/unload", prefix)::claimFileNamePrefix);
+            }
+
+            // another prefix on the same path, or the same prefix on another path, does not overlap
+            for (TableFunctionTable other : Arrays.asList(
+                    newPrefixUnload("hdfs://127.0.0.1:9000/unload/", "returns_"),
+                    newPrefixUnload("hdfs://127.0.0.1:9000/unload/eu/", "orders_"))) {
+                Assertions.assertTrue(other.claimFileNamePrefix());
+                claimed.add(other);
+            }
+
+            // once the running unload finishes, the prefix is free again
+            running.releaseFileNamePrefix();
+            TableFunctionTable next = newPrefixUnload("hdfs://127.0.0.1:9000/unload/", "orders_");
+            Assertions.assertTrue(next.claimFileNamePrefix());
+            claimed.add(next);
+        } finally {
+            running.releaseFileNamePrefix();
+            claimed.forEach(TableFunctionTable::releaseFileNamePrefix);
+        }
+    }
+>>>>>>> 827910fe4b3... [Enhancement][RB-2200] Add file_name_prefix and allow_overwrite to INSERT INTO FILES (#66059)
 }
