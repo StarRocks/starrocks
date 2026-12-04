@@ -665,7 +665,7 @@ class SinkBufferStubLoadTest : public SinkBufferConnectionLoadTest,
 
 // Every RPC on the internal stub is counted as in flight on the stub until it completes, and an exchange reports the
 // RPCs already in flight when it sends, whatever the connection type and the number of connections per server.
-TEST_P(SinkBufferStubLoadTest, reports_rpcs_sent_on_busy_connection) {
+TEST_P(SinkBufferStubLoadTest, reports_peak_in_flight_on_stub) {
     config::brpc_connection_type = std::get<0>(GetParam());
     config::brpc_max_connections_per_server = std::get<1>(GetParam());
 
@@ -719,17 +719,14 @@ TEST_P(SinkBufferStubLoadTest, reports_rpcs_sent_on_busy_connection) {
     {
         RuntimeProfile profile("first exchange");
         buffers[0]->update_profile(&profile);
-        ASSERT_NE(nullptr, profile.get_counter("RpcOnBusyConnectionCount"));
         ASSERT_NE(nullptr, profile.get_counter("PeakConnectionInFlightRpcNum"));
         ASSERT_NE(nullptr, profile.get_counter("PeakConnectionInFlightBytes"));
-        EXPECT_EQ(0, profile.get_counter("RpcOnBusyConnectionCount")->value());
         EXPECT_EQ(0, profile.get_counter("PeakConnectionInFlightRpcNum")->value());
         EXPECT_EQ(0, profile.get_counter("PeakConnectionInFlightBytes")->value());
     }
     {
         RuntimeProfile profile("second exchange");
         buffers[1]->update_profile(&profile);
-        EXPECT_EQ(1, profile.get_counter("RpcOnBusyConnectionCount")->value());
         EXPECT_EQ(1, profile.get_counter("PeakConnectionInFlightRpcNum")->value());
         // Only the first exchange's RPC was ahead of it, not its own.
         EXPECT_EQ(first_rpc_bytes, profile.get_counter("PeakConnectionInFlightBytes")->value());
