@@ -17,8 +17,6 @@
 #include <fmt/core.h>
 
 #include <algorithm>
-#include <array>
-#include <deque>
 #include <memory>
 #include <set>
 #include <string>
@@ -840,7 +838,7 @@ TEST_F(SegmentIteratorTest, KeyRangesWithoutRowsOpenOnlyKeyColumns) {
             CHECK_OK(it->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
             CHECK_OK(it->init_output_schema(std::unordered_set<uint32_t>()));
         }
-        std::vector<std::array<int32_t, 3>> rows;
+        std::vector<std::vector<int32_t>> rows;
         auto chunk = ChunkFactory::new_chunk(it->output_schema(), chunk_size);
         while (true) {
             chunk->reset();
@@ -850,17 +848,17 @@ TEST_F(SegmentIteratorTest, KeyRangesWithoutRowsOpenOnlyKeyColumns) {
             }
             CHECK_OK(st);
             for (size_t i = 0; i < chunk->num_rows(); ++i) {
-                std::array<int32_t, 3> row{};
+                std::vector<int32_t> row;
                 for (int32_t c = 0; c < 3; ++c) {
-                    row[c] = chunk->get_column_by_id(c)->get(i).get_int32();
+                    row.push_back(chunk->get_column_by_id(c)->get(i).get_int32());
                 }
-                rows.push_back(row);
+                rows.push_back(std::move(row));
             }
         }
         return rows;
     };
     // Keys 22 and 104 are rows 11 and 52 (c1 = 1, 2); key 10 is row 5 (c1 = 5, filtered out); odd keys are absent.
-    const std::vector<std::array<int32_t, 3>> expected{{22, 1, 1011}, {104, 2, 1052}};
+    const std::vector<std::vector<int32_t>> expected{{22, 1, 1011}, {104, 2, 1052}};
 
     // No rows: only the key column is opened.
     {
@@ -998,11 +996,12 @@ TEST_F(SegmentIteratorTest, ReusedIteratorRechecksDictEncodingOfKeyColumn) {
     key_field->set_is_key(true);
     key_field->set_short_key_length(16);
     Schema key_schema({key_field});
-    std::deque<std::string> seek_keys; // the seek tuples point into these
-    auto point_ranges = [&](const std::vector<int32_t>& keys) {
+    // The seek tuples point into these.
+    const std::vector<std::string> absent_keys{key_of(51)};
+    const std::vector<std::string> present_keys{key_of(10), key_of(22)};
+    auto point_ranges = [&](const std::vector<std::string>& keys) {
         std::vector<SeekRange> ranges;
-        for (int32_t k : keys) {
-            const std::string& key = seek_keys.emplace_back(key_of(k));
+        for (const std::string& key : keys) {
             ranges.emplace_back(SeekTuple(key_schema, {Datum(Slice(key))}), SeekTuple(key_schema, {Datum(Slice(key))}));
             ranges.back().set_inclusive_lower(true);
             ranges.back().set_inclusive_upper(true);
@@ -1046,13 +1045,13 @@ TEST_F(SegmentIteratorTest, ReusedIteratorRechecksDictEncodingOfKeyColumn) {
 
     ChunkIteratorPtr reusable_slot;
     // Odd keys are absent.
-    ASSIGN_OR_ABORT(auto iter1, segment->new_reusable_iterator(vec_schema, vec_schema, make_opts(point_ranges({51})),
-                                                               &reusable_slot));
+    ASSIGN_OR_ABORT(auto iter1, segment->new_reusable_iterator(vec_schema, vec_schema,
+                                                               make_opts(point_ranges(absent_keys)), &reusable_slot));
     ASSERT_TRUE(drain(iter1).empty());
     iter1->close();
     void* underlying = reusable_slot.get();
     ASSIGN_OR_ABORT(auto iter2, segment->new_reusable_iterator(vec_schema, vec_schema,
-                                                               make_opts(point_ranges({10, 22})), &reusable_slot));
+                                                               make_opts(point_ranges(present_keys)), &reusable_slot));
     ASSERT_EQ(underlying, reusable_slot.get());
     const std::vector<std::pair<std::string, int32_t>> expected{{key_of(10), 5}, {key_of(22), 11}};
     ASSERT_EQ(expected, drain(iter2));
