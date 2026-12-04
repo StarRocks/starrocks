@@ -16,11 +16,7 @@ package com.starrocks.credential;
 
 import com.google.common.collect.ImmutableList;
 import com.starrocks.catalog.JDBCResource;
-<<<<<<< HEAD
-=======
-import com.starrocks.common.util.CredentialMask;
 import com.starrocks.common.util.PrintableMap;
->>>>>>> d3797dc ([BugFix][RB-1362] Mask catalog credentials in logs, audit and SHOW CREATE CATALOG (#83307))
 import com.starrocks.connector.iceberg.IcebergCatalogProperties;
 import com.starrocks.connector.iceberg.rest.OAuth2SecurityConfig;
 import com.starrocks.connector.odps.OdpsProperties;
@@ -41,11 +37,8 @@ import java.util.Map;
 public class CredentialUtil {
     public static final Logger LOG = LogManager.getLogger(CredentialUtil.class);
 
-<<<<<<< HEAD
     private static final String MASK_CLOUD_CREDENTIAL_WORDS = "******";
-=======
     private static final String ICEBERG_PREFIX = IcebergCatalogProperties.ICEBERG_CUSTOM_PROPERTIES_PREFIX;
->>>>>>> d3797dc ([BugFix][RB-1362] Mask catalog credentials in logs, audit and SHOW CREATE CATALOG (#83307))
 
     /**
      * Catalog / storage properties whose values are credentials. This is the single list that
@@ -63,14 +56,6 @@ public class CredentialUtil {
             CloudConfigurationConstants.AWS_GLUE_SECRET_KEY,
             CloudConfigurationConstants.AWS_GLUE_SESSION_TOKEN,
 
-<<<<<<< HEAD
-        // Mask for azure's credential
-        doMask(properties, CloudConfigurationConstants.AZURE_BLOB_SHARED_KEY);
-        doMask(properties, CloudConfigurationConstants.AZURE_BLOB_SAS_TOKEN);
-        doMask(properties, CloudConfigurationConstants.AZURE_ADLS1_OAUTH2_CREDENTIAL);
-        doMask(properties, CloudConfigurationConstants.AZURE_ADLS2_SHARED_KEY);
-        doMask(properties, CloudConfigurationConstants.AZURE_ADLS2_OAUTH2_CLIENT_SECRET);
-=======
             // azure
             CloudConfigurationConstants.AZURE_BLOB_SHARED_KEY,
             CloudConfigurationConstants.AZURE_BLOB_SAS_TOKEN,
@@ -79,7 +64,6 @@ public class CredentialUtil {
             CloudConfigurationConstants.AZURE_ADLS2_SHARED_KEY,
             CloudConfigurationConstants.AZURE_ADLS2_SAS_TOKEN,
             CloudConfigurationConstants.AZURE_ADLS2_OAUTH2_CLIENT_SECRET,
->>>>>>> d3797dc ([BugFix][RB-1362] Mask catalog credentials in logs, audit and SHOW CREATE CATALOG (#83307))
 
             // gcs
             CloudConfigurationConstants.GCP_GCS_SERVICE_ACCOUNT_PRIVATE_KEY,
@@ -87,27 +71,6 @@ public class CredentialUtil {
             // aliyun
             CloudConfigurationConstants.ALIYUN_OSS_ACCESS_KEY,
             CloudConfigurationConstants.ALIYUN_OSS_SECRET_KEY,
-
-<<<<<<< HEAD
-        // Mask for iceberg rest catalog credential
-        doMask(properties, IcebergCatalogProperties.ICEBERG_CUSTOM_PROPERTIES_PREFIX +
-                OAuth2SecurityConfig.OAUTH2_CREDENTIAL);
-        doMask(properties, IcebergCatalogProperties.ICEBERG_CUSTOM_PROPERTIES_PREFIX +
-                OAuth2SecurityConfig.OAUTH2_TOKEN);
-        doMask(properties, IcebergCatalogProperties.ICEBERG_CUSTOM_PROPERTIES_PREFIX +
-                AwsProperties.REST_ACCESS_KEY_ID);
-        doMask(properties, IcebergCatalogProperties.ICEBERG_CUSTOM_PROPERTIES_PREFIX +
-                AwsProperties.REST_SECRET_ACCESS_KEY);
-
-        // Mask for odps catalog credential
-        doMask(properties, OdpsProperties.ACCESS_ID);
-        doMask(properties, OdpsProperties.ACCESS_KEY);
-=======
-            // huawei obs
-            CloudConfigurationConstants.HUAWEI_OBS_ACCESS_KEY,
-            CloudConfigurationConstants.HUAWEI_OBS_SECRET_KEY,
-            CloudConfigurationConstants.HUAWEI_OBS_ACCESS_KEY_DOT,
-            CloudConfigurationConstants.HUAWEI_OBS_SECRET_KEY_DOT,
 
             // tencent
             CloudConfigurationConstants.TENCENT_COS_ACCESS_KEY,
@@ -140,7 +103,7 @@ public class CredentialUtil {
             ICEBERG_PREFIX + "adls.token",
 
             // iceberg jdbc catalog
-            ICEBERG_PREFIX + IcebergCatalogProperties.ICEBERG_JDBC_PASSWORD,
+            ICEBERG_PREFIX + "jdbc.password",
 
             // odps catalog
             OdpsProperties.ACCESS_ID,
@@ -162,7 +125,6 @@ public class CredentialUtil {
         Map<String, String> masked = new HashMap<>(properties);
         maskCredential(masked);
         return masked;
->>>>>>> d3797dc ([BugFix][RB-1362] Mask catalog credentials in logs, audit and SHOW CREATE CATALOG (#83307))
     }
 
     public static void maskCredential(Map<String, String> properties) {
@@ -172,18 +134,6 @@ public class CredentialUtil {
         // Remove for jdbc catalog's password
         properties.remove(JDBCResource.PASSWORD);
 
-<<<<<<< HEAD
-        // do mask
-        properties.computeIfPresent(configKey, (key, value) -> {
-            if (value.length() <= 4) {
-                return MASK_CLOUD_CREDENTIAL_WORDS;
-            } else {
-                return new StringBuilder(value).
-                        replace(2, value.length() - 2, MASK_CLOUD_CREDENTIAL_WORDS).
-                        toString();
-            }
-        });
-=======
         // PrintableMap.SENSITIVE_KEY contains CREDENTIAL_KEYS, so this masks the keys listed above, the
         // prefixed keys, and the keys only PrintableMap lists (e.g. fs.s3a.secret.key).
         properties.replaceAll((key, value) -> value != null && PrintableMap.isSensitiveKey(key) ? mask(value) : value);
@@ -191,13 +141,12 @@ public class CredentialUtil {
 
     private static String mask(String value) {
         if (value.length() <= 4) {
-            return CredentialMask.LONG;
+            return MASK_CLOUD_CREDENTIAL_WORDS;
         } else {
             return new StringBuilder(value).
-                    replace(2, value.length() - 2, CredentialMask.LONG).
+                    replace(2, value.length() - 2, MASK_CLOUD_CREDENTIAL_WORDS).
                     toString();
         }
->>>>>>> d3797dc ([BugFix][RB-1362] Mask catalog credentials in logs, audit and SHOW CREATE CATALOG (#83307))
     }
 
     /**

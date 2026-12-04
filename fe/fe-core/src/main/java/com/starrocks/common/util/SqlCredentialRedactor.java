@@ -34,8 +34,12 @@ import java.util.Set;
 public class SqlCredentialRedactor {
 
     // Set of credential keys that should be redacted
-    // some of them are taken from common.util.PrintableMap
+    // Seeded from PrintableMap.SENSITIVE_KEY rather than hand-copied from it: both registries exist to
+    // hide the same credentials (PrintableMap for SHOW CREATE, this one for the audit / FE log), and
+    // keeping two hand-maintained copies is what let them drift apart. Adding a key to PrintableMap
+    // (which in turn includes CredentialUtil.CREDENTIAL_KEYS) now covers both.
     private static final Set<String> CREDENTIAL_KEYS = ImmutableSet.<String>builder()
+            .addAll(PrintableMap.SENSITIVE_KEY)
             .add(CloudConfigurationConstants.AWS_S3_ACCESS_KEY)
             .add(CloudConfigurationConstants.AWS_S3_SECRET_KEY)
             .add(CloudConfigurationConstants.AWS_S3_SESSION_TOKEN)

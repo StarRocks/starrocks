@@ -159,7 +159,8 @@ public class CatalogMgr {
             newProperties.putAll(catalog.getConfig());
             newProperties.putAll(alterProperties);
 
-            LOG.info("Recreate catalog [{}] with properties [{}]", catalogName, newProperties);
+            LOG.info("Recreate catalog [{}] with properties [{}]", catalogName,
+                    CredentialUtil.maskedCopy(newProperties));
 
             newConnector = connectorMgr.createHiddenConnector(
                     new ConnectorContext(catalogName, type, newProperties), isReplay);
@@ -227,22 +228,8 @@ public class CatalogMgr {
                 Map<String, String> properties = ((ModifyTablePropertiesClause) stmt.getAlterClause()).getProperties();
                 alterCatalog(catalog, properties, false);
 
-<<<<<<< HEAD
                 AlterCatalogLog alterCatalogLog = new AlterCatalogLog(catalogName, properties);
                 GlobalStateMgr.getCurrentState().getEditLog().logAlterCatalog(alterCatalogLog);
-=======
-                try {
-                    AlterCatalogLog alterCatalogLog = new AlterCatalogLog(catalogName, properties);
-                    GlobalStateMgr.getCurrentState().getEditLog().logAlterCatalog(alterCatalogLog,
-                            wal -> alterCatalogInternal(catalog, newConnector, properties));
-                    LOG.info("Recreate catalog [{}] with properties [{}]", catalogName,
-                            CredentialUtil.maskedCopy(catalog.getConfig()));
-                } catch (Exception e) {
-                    LOG.warn("alter catalog failed, shutdown new connector", e);
-                    newConnector.shutdown();
-                    throw e;
-                }
->>>>>>> d3797dc ([BugFix][RB-1362] Mask catalog credentials in logs, audit and SHOW CREATE CATALOG (#83307))
             }
         } finally {
             writeUnLock();
@@ -386,18 +373,7 @@ public class CatalogMgr {
             Map<String, String> properties = log.getProperties();
             Catalog catalog = catalogs.get(catalogName);
 
-<<<<<<< HEAD
             alterCatalog(catalog, properties, true);
-=======
-            CatalogConnector newConnector = createNewConnector(catalog, properties, true);
-            if (newConnector == null) {
-                return;
-            }
-
-            alterCatalogInternal(catalog, newConnector, properties);
-            LOG.info("Recreate catalog [{}] with properties [{}] in replay", catalog.getName(),
-                    CredentialUtil.maskedCopy(catalog.getConfig()));
->>>>>>> d3797dc ([BugFix][RB-1362] Mask catalog credentials in logs, audit and SHOW CREATE CATALOG (#83307))
         } finally {
             writeUnLock();
         }
