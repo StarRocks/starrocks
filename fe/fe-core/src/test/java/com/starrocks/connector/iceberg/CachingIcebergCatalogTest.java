@@ -16,11 +16,7 @@ package com.starrocks.connector.iceberg;
 
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.google.common.collect.Lists;
-<<<<<<< HEAD
-=======
-import com.google.common.collect.Sets;
 import com.google.common.util.concurrent.MoreExecutors;
->>>>>>> 323ca23 ([BugFix] Stop the Iceberg background refresh from evicting the table it refreshes (#85810))
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.MetaNotFoundException;
