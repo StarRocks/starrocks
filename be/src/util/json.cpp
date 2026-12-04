@@ -19,18 +19,10 @@
 #include <string>
 #include <vector>
 
-<<<<<<< HEAD:be/src/util/json.cpp
 #include "common/status.h"
 #include "common/statusor.h"
 #include "simdjson.h"
 #include "util/json_converter.h"
-=======
-#include "base/status.h"
-#include "base/statusor.h"
-#include "base/types/int128.h"
-#include "common/config_json_flat_fwd.h"
-#include "types/json_value_converter.h"
->>>>>>> bff2d10 ([BugFix] Stop a JSON integer above int64 max from aborting the BE (#85344)):be/src/types/json_value.cpp
 #include "velocypack/ValueType.h"
 #include "velocypack/vpack.h"
 
