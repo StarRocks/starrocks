@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 
 #include "common/config_lake_fwd.h"
@@ -34,6 +35,12 @@ namespace starrocks::lake {
 namespace {
 constexpr const char* kFileSuffix = ".pb";
 constexpr const char* kCorruptSuffix = ".corrupt";
+constexpr const char* kTmpSuffix = ".tmp";
+
+bool has_suffix(const std::string& name, const char* suffix) {
+    size_t len = std::strlen(suffix);
+    return name.size() > len && name.compare(name.size() - len, len, suffix) == 0;
+}
 } // namespace
 
 CompactionResultManager::CompactionResultManager(std::vector<std::string> root_dirs)
@@ -91,6 +98,11 @@ Status CompactionResultManager::scan_on_startup() {
         }
         for (const auto& name : entries) {
             std::string full_path = join_path(dir, name);
+            if (has_suffix(name, kTmpSuffix)) {
+                // Left by a crash before append_result renamed it: the result was never recorded.
+                (void)fs->delete_file(full_path);
+                continue;
+            }
             int64_t tid = 0, ver = 0, rid = 0;
             if (!parse_file_name(name, &tid, &ver, &rid)) {
                 LOG(WARNING) << "Skip unrecognized file in compaction result dir: " << full_path;
@@ -135,6 +147,7 @@ Status CompactionResultManager::load_one_file(const std::string& path) {
     ref.result_id = result.has_result_id() ? result.result_id() : 0;
     ref.file_path = path;
     ref.bytes = static_cast<int64_t>(file_size);
+    ref.finish_time_ms = result.finish_time_ms();
     for (uint32_t rid : result.op_compaction().input_rowsets()) {
         ref.input_rowsets.push_back(rid);
     }
@@ -160,8 +173,7 @@ Status CompactionResultManager::append_result(const CompactionResultPB& result) 
         return Status::InternalError("CompactionResultManager has no root dirs configured");
     }
 
-    int64_t cap = config::lake_autonomous_compaction_local_result_dir_max_bytes;
-    if (cap > 0 && _total_bytes.load(std::memory_order_relaxed) >= cap) {
+    if (is_full()) {
         return Status::ResourceBusy("local compaction result dir capacity reached");
     }
 
@@ -170,7 +182,7 @@ Status CompactionResultManager::append_result(const CompactionResultPB& result) 
     RETURN_IF_ERROR(fs::create_directories(dir));
 
     std::string fname = make_file_name(result.tablet_id(), result.base_version(), result.result_id());
-    std::string tmp_path = join_path(dir, fname + ".tmp");
+    std::string tmp_path = join_path(dir, fname + kTmpSuffix);
     std::string final_path = join_path(dir, fname);
 
     std::string serialized;
@@ -199,6 +211,7 @@ Status CompactionResultManager::append_result(const CompactionResultPB& result) 
         ref.result_id = result.result_id();
         ref.file_path = final_path;
         ref.bytes = static_cast<int64_t>(serialized.size());
+        ref.finish_time_ms = result.finish_time_ms();
         for (uint32_t rid : result.op_compaction().input_rowsets()) {
             ref.input_rowsets.push_back(rid);
         }
@@ -255,6 +268,16 @@ StatusOr<std::vector<CompactionResultPB>> CompactionResultManager::load_results(
 }
 
 Status CompactionResultManager::delete_results(int64_t tablet_id, const std::vector<int64_t>& result_ids) {
+    return remove_results(tablet_id, result_ids, /*publishing_txn_id=*/0);
+}
+
+Status CompactionResultManager::consume_results(int64_t tablet_id, const std::vector<int64_t>& result_ids,
+                                                int64_t txn_id) {
+    return remove_results(tablet_id, result_ids, txn_id);
+}
+
+Status CompactionResultManager::remove_results(int64_t tablet_id, const std::vector<int64_t>& result_ids,
+                                               int64_t publishing_txn_id) {
     if (result_ids.empty()) return Status::OK();
     // Collect (path, bytes) pairs under the lock so we can decrement _total_bytes
     // with the cached size after the file is deleted. Avoids the get_file_size
@@ -269,6 +292,7 @@ Status CompactionResultManager::delete_results(int64_t tablet_id, const std::vec
         auto& pending = _pending_inputs[tablet_id];
         std::vector<ResultRef> remaining;
         remaining.reserve(vec.size());
+        PublishingInputs publishing;
         for (auto& ref : vec) {
             if (id_set.count(ref.result_id) > 0) {
                 to_delete.emplace_back(ref.file_path, ref.bytes);
@@ -276,6 +300,8 @@ Status CompactionResultManager::delete_results(int64_t tablet_id, const std::vec
                     auto pit = pending.find(rid);
                     if (pit != pending.end()) pending.erase(pit);
                 }
+                publishing.input_rowsets.insert(publishing.input_rowsets.end(), ref.input_rowsets.begin(),
+                                                ref.input_rowsets.end());
             } else {
                 remaining.push_back(std::move(ref));
             }
@@ -287,6 +313,11 @@ Status CompactionResultManager::delete_results(int64_t tablet_id, const std::vec
         }
         if (pending.empty()) {
             _pending_inputs.erase(tablet_id);
+        }
+        if (publishing_txn_id != 0 && !publishing.input_rowsets.empty()) {
+            publishing.txn_id = publishing_txn_id;
+            publishing.expire_time_s = static_cast<int64_t>(time(nullptr)) + kPublishingLeaseSeconds;
+            _publishing_inputs[tablet_id].push_back(std::move(publishing));
         }
     }
     for (const auto& [p, sz] : to_delete) {
@@ -300,6 +331,70 @@ Status CompactionResultManager::delete_results(int64_t tablet_id, const std::vec
         }
     }
     return Status::OK();
+}
+
+std::unordered_set<uint32_t> CompactionResultManager::excluded_inputs(int64_t tablet_id,
+                                                                      const TabletMetadataPB& metadata) {
+    std::lock_guard<std::mutex> guard(_mu);
+    std::unordered_set<uint32_t> excluded;
+    auto pit = _pending_inputs.find(tablet_id);
+    if (pit != _pending_inputs.end()) {
+        excluded.insert(pit->second.begin(), pit->second.end());
+    }
+    auto it = _publishing_inputs.find(tablet_id);
+    if (it == _publishing_inputs.end()) {
+        return excluded;
+    }
+    std::unordered_set<uint32_t> present;
+    for (const auto& rowset : metadata.rowsets()) {
+        present.insert(rowset.id());
+    }
+    const int64_t now = static_cast<int64_t>(time(nullptr));
+    auto& entries = it->second;
+    // A missing input means the txn was applied: until then all inputs of a merged result stay in the metadata,
+    // since FE runs no other compaction of the partition while the txn is in flight.
+    std::erase_if(entries, [&](const PublishingInputs& entry) {
+        return entry.expire_time_s <= now || std::any_of(entry.input_rowsets.begin(), entry.input_rowsets.end(),
+                                                         [&](uint32_t rid) { return present.count(rid) == 0; });
+    });
+    for (const auto& entry : entries) {
+        excluded.insert(entry.input_rowsets.begin(), entry.input_rowsets.end());
+    }
+    if (entries.empty()) {
+        _publishing_inputs.erase(it);
+    }
+    return excluded;
+}
+
+size_t CompactionResultManager::expire_results(int64_t expire_before_ms) {
+    std::vector<std::pair<int64_t, std::vector<int64_t>>> expired;
+    {
+        std::lock_guard<std::mutex> guard(_mu);
+        for (const auto& [tablet_id, refs] : _tablet_results) {
+            std::vector<int64_t> ids;
+            for (const auto& ref : refs) {
+                if (ref.finish_time_ms < expire_before_ms) {
+                    ids.push_back(ref.result_id);
+                }
+            }
+            if (!ids.empty()) {
+                expired.emplace_back(tablet_id, std::move(ids));
+            }
+        }
+    }
+    size_t count = 0;
+    for (const auto& [tablet_id, ids] : expired) {
+        LOG(WARNING) << "CompactionResultManager: dropping " << ids.size() << " uncollected result(s) of tablet "
+                     << tablet_id << " older than " << kResultTtlSeconds << "s";
+        (void)remove_results(tablet_id, ids, /*publishing_txn_id=*/0);
+        count += ids.size();
+    }
+    return count;
+}
+
+bool CompactionResultManager::is_full() const {
+    int64_t cap = config::lake_autonomous_compaction_local_result_dir_max_bytes;
+    return cap > 0 && _total_bytes.load(std::memory_order_relaxed) >= cap;
 }
 
 std::unordered_set<uint32_t> CompactionResultManager::pending_inputs(int64_t tablet_id) const {
@@ -337,14 +432,26 @@ std::shared_ptr<TxnLogPB> merge_results_to_txn_log(const std::vector<CompactionR
     auto log = std::make_shared<TxnLogPB>();
     log->set_tablet_id(tablet_id);
     log->set_txn_id(txn_id);
+    if (results.size() == 1) {
+        // The apply of an op_parallel_compaction resets the cumulative point, which only the policies that
+        // parallel compaction supports can afford.
+        log->mutable_op_compaction()->CopyFrom(results[0].op_compaction());
+        return log;
+    }
     auto* op_parallel = log->mutable_op_parallel_compaction();
     int32_t next_subtask_id = 0;
+    int64_t base_compaction_time = 0;
     for (const auto& r : results) {
         auto* sub = op_parallel->add_subtask_compactions();
         sub->CopyFrom(r.op_compaction());
         sub->set_subtask_id(next_subtask_id);
         op_parallel->add_success_subtask_ids(next_subtask_id);
         ++next_subtask_id;
+        base_compaction_time = std::max(base_compaction_time, r.op_compaction().base_compaction_time());
+    }
+    // The apply records the last base compaction from the parallel log, not from its subtasks.
+    if (base_compaction_time > 0) {
+        op_parallel->set_base_compaction_time(base_compaction_time);
     }
     return log;
 }

@@ -20,8 +20,30 @@
 #include <thread>
 
 #include "common/config_lake_fwd.h"
+#include "storage/lake/compaction_policy.h"
+#include "storage/lake/compaction_task_context.h"
+#include "storage/lake/rowset.h"
+#include "storage/storage_env.h"
 
 namespace starrocks::lake {
+
+namespace {
+// Picks the same rowsets every time, like a real policy on unchanged metadata.
+class FixedPickPolicy : public CompactionPolicy {
+public:
+    FixedPickPolicy(TabletManager* tablet_mgr, std::shared_ptr<const TabletMetadataPB> metadata)
+            : CompactionPolicy(tablet_mgr, std::move(metadata), /*force_base_compaction=*/false) {}
+
+    StatusOr<std::vector<RowsetPtr>> pick_rowsets() override {
+        std::vector<RowsetPtr> rowsets;
+        for (int i = 0; i < _tablet_metadata->rowsets_size(); i++) {
+            rowsets.push_back(std::make_shared<Rowset>(_tablet_mgr, _tablet_metadata->id(),
+                                                       &_tablet_metadata->rowsets(i), i, nullptr));
+        }
+        return rowsets;
+    }
+};
+} // namespace
 
 class LakeCompactionManagerTest : public ::testing::Test {
 protected:
@@ -181,6 +203,47 @@ TEST_F(LakeCompactionManagerTest, notify_consumed_rowsets_without_reservation_is
     EXPECT_TRUE(mgr->running_inputs(800).empty());
     EXPECT_EQ(0, mgr->running_tasks_for_tablet(800));
     EXPECT_EQ(0, mgr->running_tasks());
+}
+
+// do_compaction runs a context again after a memory-limit failure, without finish_task in between. The retry has to
+// take over the reservation of its first attempt: conflicting with it would make the retry a no-op and keep the
+// rowsets reserved for good.
+TEST_F(LakeCompactionManagerTest, retry_takes_over_its_own_reservation) {
+    auto* tablet_mgr = StorageEnv::GetInstance()->lake_tablet_manager();
+    ASSERT_NE(nullptr, tablet_mgr);
+    auto metadata = std::make_shared<TabletMetadataPB>();
+    metadata->set_id(901);
+    for (uint32_t id : {1, 2, 3}) {
+        metadata->add_rowsets()->set_id(id);
+    }
+    FixedPickPolicy policy(tablet_mgr, metadata);
+    CompactionTaskContext context(/*txn_id=*/1, /*tablet_id=*/901, /*version=*/2, /*force_base_compaction=*/false,
+                                  /*skip_write_txnlog=*/false, nullptr);
+    auto* mgr = LakeCompactionManager::instance();
+
+    auto first = mgr->pick_and_reserve_inputs(&context, &policy, *metadata);
+    ASSERT_TRUE(first.ok());
+    ASSERT_EQ(3u, first.value().size());
+    EXPECT_EQ((std::unordered_set<uint32_t>{1, 2, 3}), mgr->running_inputs(901));
+
+    auto retry = mgr->pick_and_reserve_inputs(&context, &policy, *metadata);
+    ASSERT_TRUE(retry.ok());
+    EXPECT_EQ(3u, retry.value().size());
+    EXPECT_FALSE(context.autonomous_nothing_to_do);
+    EXPECT_EQ(3u, context.autonomous_reserved_inputs.size());
+
+    // Another task still cannot take them.
+    CompactionTaskContext other(/*txn_id=*/2, /*tablet_id=*/901, /*version=*/2, /*force_base_compaction=*/false,
+                                /*skip_write_txnlog=*/false, nullptr);
+    auto conflicting = mgr->pick_and_reserve_inputs(&other, &policy, *metadata);
+    ASSERT_TRUE(conflicting.ok());
+    EXPECT_TRUE(conflicting.value().empty());
+    EXPECT_TRUE(other.autonomous_nothing_to_do);
+
+    // finish_task releases exactly the set the context holds, which leaves nothing reserved.
+    mgr->notify_task_finished(901, other.autonomous_reserved_inputs);
+    mgr->notify_task_finished(901, context.autonomous_reserved_inputs);
+    EXPECT_TRUE(mgr->running_inputs(901).empty());
 }
 
 } // namespace starrocks::lake

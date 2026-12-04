@@ -38,6 +38,7 @@ namespace starrocks::lake {
 static bvar::Adder<int64_t> g_autonomous_completed_tasks("lake_autonomous_compaction_completed_tasks");
 static bvar::Adder<int64_t> g_autonomous_dispatched_tasks("lake_autonomous_compaction_dispatched_tasks");
 static bvar::Adder<int64_t> g_autonomous_skipped_tasks("lake_autonomous_compaction_skipped_tasks");
+static bvar::Adder<int64_t> g_autonomous_expired_results("lake_autonomous_compaction_expired_results");
 
 LakeCompactionManager* LakeCompactionManager::instance() {
     static LakeCompactionManager s_instance;
@@ -144,7 +145,8 @@ std::unordered_set<uint32_t> LakeCompactionManager::running_inputs(int64_t table
 }
 
 StatusOr<std::vector<RowsetPtr>> LakeCompactionManager::pick_and_reserve_inputs(CompactionTaskContext* context,
-                                                                                CompactionPolicy* policy) {
+                                                                                CompactionPolicy* policy,
+                                                                                const TabletMetadataPB& metadata) {
     const int64_t tablet_id = context->tablet_id;
 
     // Let the policy choose its natural input set. pick_rowsets() returns a
@@ -155,27 +157,33 @@ StatusOr<std::vector<RowsetPtr>> LakeCompactionManager::pick_and_reserve_inputs(
     // block all-or-nothing below.
     ASSIGN_OR_RETURN(auto picked, policy->pick_rowsets());
 
-    // Snapshot the rowset ids that are off-limits: those held by an in-flight
-    // task on this tablet (running_inputs) plus those held by a not-yet-published
-    // local result (pending_inputs). This is THE invariant that prevents the same
-    // rowsets from being compacted twice between an autonomous EXECUTE and the
-    // eventual FE COLLECT_AND_PUBLISH.
-    std::unordered_set<uint32_t> pending;
-    if (_result_mgr != nullptr) {
-        pending = _result_mgr->pending_inputs(tablet_id);
-    }
-
     std::vector<RowsetPtr> reserved;
     {
         std::lock_guard<std::mutex> guard(_mu);
         auto& running = _running_inputs[tablet_id];
+        // A memory-limit retry runs the same context again without finish_task: give back what its earlier
+        // attempt reserved, or the retry conflicts with that reservation and leaves it held forever.
+        for (uint32_t rid : context->autonomous_reserved_inputs) {
+            auto it = running.find(rid);
+            if (it != running.end()) running.erase(it);
+        }
+        context->autonomous_reserved_inputs.clear();
+        // The rowset ids that are off-limits: those held by an in-flight task on this tablet (running_inputs)
+        // plus those held by a not-yet-published local result (excluded_inputs). This is THE invariant that
+        // prevents the same rowsets from being compacted twice between an autonomous EXECUTE and the eventual
+        // FE COLLECT_AND_PUBLISH. Read them under _mu: a task records its result before notify_task_finished
+        // releases its reservation under _mu, so every rowset of a finishing task is in one of the two sets.
+        std::unordered_set<uint32_t> excluded;
+        if (_result_mgr != nullptr) {
+            excluded = _result_mgr->excluded_inputs(tablet_id, metadata);
+        }
         // All-or-nothing: if ANY rowset in the picked block is already in-flight or
         // pending, another task is (or will be) compacting an overlapping range —
         // skip this round to keep input sets disjoint AND each block adjacent.
         bool conflict = picked.empty();
         for (auto& r : picked) {
             uint32_t rid = r->id();
-            if (running.count(rid) > 0 || pending.count(rid) > 0) {
+            if (running.count(rid) > 0 || excluded.count(rid) > 0) {
                 conflict = true;
                 break;
             }
@@ -194,7 +202,6 @@ StatusOr<std::vector<RowsetPtr>> LakeCompactionManager::pick_and_reserve_inputs(
 
     // Record exactly what we reserved so finish_task releases the same set on any
     // outcome (success or failure), making the reservation leak-proof.
-    context->autonomous_reserved_inputs.clear();
     context->autonomous_reserved_inputs.reserve(reserved.size());
     for (auto& r : reserved) {
         context->autonomous_reserved_inputs.push_back(r->id());
@@ -214,10 +221,28 @@ void LakeCompactionManager::dispatch_loop() {
                    config::lake_autonomous_compaction_max_concurrent_tasks;
         });
         if (_stopping.load(std::memory_order_relaxed)) break;
+        expire_results_if_needed(lock);
         while (!_queue.empty() && _running_total.load(std::memory_order_relaxed) <
                                           config::lake_autonomous_compaction_max_concurrent_tasks) {
             if (!try_dispatch_one_locked(lock)) break;
         }
+    }
+}
+
+void LakeCompactionManager::expire_results_if_needed(std::unique_lock<std::mutex>& lock) {
+    const int64_t now = static_cast<int64_t>(time(nullptr));
+    if (_result_mgr == nullptr || now - _last_expire_time_s < kExpireIntervalSeconds) {
+        return;
+    }
+    _last_expire_time_s = now;
+    // A result that no collect took for this long will not be collected here: its tablet was dropped, moved to
+    // another node or replaced. Without this its file would stay, also across restarts, counting against
+    // lake_autonomous_compaction_local_result_dir_max_bytes until no result fits any more.
+    lock.unlock();
+    size_t expired = _result_mgr->expire_results((now - CompactionResultManager::kResultTtlSeconds) * 1000);
+    lock.lock();
+    if (expired > 0) {
+        g_autonomous_expired_results << static_cast<int64_t>(expired);
     }
 }
 
@@ -269,6 +294,17 @@ bool LakeCompactionManager::try_dispatch_one_locked(std::unique_lock<std::mutex>
         return true;
     }
 
+    if (_result_mgr != nullptr && _result_mgr->is_full()) {
+        // Its result could not be persisted: do not compact (and write output files) for nothing. The tablet
+        // is enqueued again by its next publish.
+        _queue.pop();
+        _enqueued.erase(tablet_id);
+        g_autonomous_skipped_tasks << 1;
+        LOG_EVERY_N(WARNING, 100) << "LakeCompactionManager: local result dir is full (" << _result_mgr->total_bytes()
+                                  << " bytes), skipping autonomous compaction";
+        return true;
+    }
+
     // Resolve the base_version under the lock so we don't race with a concurrent
     // notify_task_finished re-evaluating priority. Cold tablets have no cached
     // metadata; treat that as "skip" rather than dispatch with version=0.
@@ -290,7 +326,7 @@ bool LakeCompactionManager::try_dispatch_one_locked(std::unique_lock<std::mutex>
     _running_per_tablet[tablet_id] = per_tablet_running + 1;
     _running_total.fetch_add(1, std::memory_order_relaxed);
 
-    int64_t txn_id = _autonomous_txn_counter.fetch_sub(1, std::memory_order_relaxed);
+    int64_t txn_id = _autonomous_txn_counter.fetch_add(1, std::memory_order_relaxed);
     auto* scheduler = _tablet_mgr->compaction_scheduler();
 
     // Drop the lock for the actual scheduler->compact() call so workers that

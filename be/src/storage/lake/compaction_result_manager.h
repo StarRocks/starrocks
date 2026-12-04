@@ -54,7 +54,16 @@ public:
         // can decrement _total_bytes without an extra fs::get_file_size call (which
         // could fail under filesystem flake and cause _total_bytes to drift up).
         int64_t bytes = 0;
+        // CompactionResultPB.finish_time_ms, used to expire results nobody collects.
+        int64_t finish_time_ms = 0;
     };
+
+    // How long COLLECT_AND_PUBLISH's merged results keep their inputs excluded from new picks
+    // when the txn is not seen applied (see consume_results).
+    static constexpr int64_t kPublishingLeaseSeconds = 600;
+    // A result no collect took for this long belongs to a tablet this BE no longer serves
+    // (dropped, moved to another node, replaced by a schema change or a split); see expire_results.
+    static constexpr int64_t kResultTtlSeconds = 6 * 3600;
 
     explicit CompactionResultManager(std::vector<std::string> root_dirs);
     ~CompactionResultManager() = default;
@@ -74,6 +83,23 @@ public:
     // Delete result files identified by (tablet_id, result_id) pairs and update indices.
     // Errors on individual deletes are logged but do not fail the whole call.
     Status delete_results(int64_t tablet_id, const std::vector<int64_t>& result_ids);
+
+    // COLLECT_AND_PUBLISH merged these results into the txn log of |txn_id|. Deletes them like
+    // delete_results, but their input rowsets stay excluded from new picks (excluded_inputs) until
+    // the tablet metadata shows the txn applied or kPublishingLeaseSeconds pass: until the publish
+    // the inputs are still in the metadata, and a new compaction of them would be redone work.
+    Status consume_results(int64_t tablet_id, const std::vector<int64_t>& result_ids, int64_t txn_id);
+
+    // Rowsets a new autonomous compaction of |tablet_id| must not pick: the inputs of pending
+    // results and of merged results whose txn |metadata| does not show applied yet.
+    std::unordered_set<uint32_t> excluded_inputs(int64_t tablet_id, const TabletMetadataPB& metadata);
+
+    // Delete the results finished before |expire_before_ms|, returning how many. Only the local
+    // files are deleted: a collect may be merging the same results right now.
+    size_t expire_results(int64_t expire_before_ms);
+
+    // Whether append_result would refuse a new result for lack of room.
+    bool is_full() const;
 
     // Return the rowset_ids that are currently held by not-yet-published results
     // for `tablet_id`. Used by compaction_policy to exclude these rowsets from new picks.
@@ -97,12 +123,21 @@ private:
 
     Status load_one_file(const std::string& path);
     std::string pick_root_dir_for_tablet(int64_t tablet_id) const;
+    // |publishing_txn_id| != 0: keep the removed results' inputs excluded, see consume_results.
+    Status remove_results(int64_t tablet_id, const std::vector<int64_t>& result_ids, int64_t publishing_txn_id);
+
+    struct PublishingInputs {
+        int64_t txn_id = 0;
+        std::vector<uint32_t> input_rowsets;
+        int64_t expire_time_s = 0;
+    };
 
     const std::vector<std::string> _root_dirs;
     mutable std::mutex _mu;
     std::unordered_map<int64_t /*tablet_id*/, std::vector<ResultRef>> _tablet_results;
     std::unordered_map<int64_t /*tablet_id*/, std::unordered_multiset<uint32_t>> _pending_inputs;
     std::unordered_map<int64_t /*tablet_id*/, int64_t> _next_result_id;
+    std::unordered_map<int64_t /*tablet_id*/, std::vector<PublishingInputs>> _publishing_inputs;
     std::atomic<int64_t> _total_bytes{0};
 };
 
@@ -112,10 +147,10 @@ private:
 Status persist_compaction_result_from_txn_log(CompactionResultManager* mgr, int64_t tablet_id, int64_t base_version,
                                               const TxnLogPB& txn_log);
 
-// Helper: merge multiple finished CompactionResultPB into a single TxnLogPB
-// containing one OpParallelCompaction. Each result becomes one subtask, with
-// re-assigned subtask_id 0..N-1 so that downstream apply paths stay consistent.
-// Always returns a TxnLogPB with op_parallel_compaction set, even if N == 1.
+// Helper: merge finished CompactionResultPB into a single TxnLogPB. One result becomes
+// the log's op_compaction, applied like the txn log of a regular compaction. Several
+// become one OpParallelCompaction, one subtask each with re-assigned subtask_id
+// 0..N-1 so that downstream apply paths stay consistent.
 // Caller is expected to put_txn_log() the returned log.
 std::shared_ptr<TxnLogPB> merge_results_to_txn_log(const std::vector<CompactionResultPB>& results, int64_t tablet_id,
                                                    int64_t txn_id);

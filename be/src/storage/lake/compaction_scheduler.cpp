@@ -199,8 +199,9 @@ void CompactionTaskCallback::finish_task(std::unique_ptr<CompactionTaskContext>&
         // Self-continuation only when this task actually compacted something: a
         // no-op round (nothing eligible) must not re-enqueue, or we would spin
         // until the in-flight/pending tasks that hold the rowsets complete (which
-        // re-enqueue on their own finish).
-        if (!context->autonomous_reserved_inputs.empty()) {
+        // re-enqueue on their own finish). Nor after a failure, which would only
+        // repeat at once; the tablet's next publish enqueues it again.
+        if (!context->autonomous_reserved_inputs.empty() && context->status.ok()) {
             LakeCompactionManager::instance()->update_tablet_async(context->tablet_id);
         }
     }
@@ -314,6 +315,11 @@ void CompactionTaskCallback::finish_task(std::unique_ptr<CompactionTaskContext>&
 
 Status CompactionTaskCallback::is_txn_still_valid() {
     RETURN_IF_ERROR(has_error());
+    // An autonomous compaction runs under a txn id of its own, which FE does not know: FE would report it
+    // invalid and abort every such compaction that runs longer than the check interval.
+    if (_request->write_to_local_result()) {
+        return Status::OK();
+    }
     auto check_interval_seconds = 60L * config::lake_compaction_check_valid_interval_minutes;
     if (check_interval_seconds <= 0) {
         return Status::OK();

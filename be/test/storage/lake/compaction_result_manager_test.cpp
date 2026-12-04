@@ -18,6 +18,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <unordered_set>
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -162,13 +163,100 @@ TEST_F(CompactionResultManagerTest, merge_results_to_txn_log_single) {
     ASSERT_TRUE(log != nullptr);
     EXPECT_EQ(123, log->tablet_id());
     EXPECT_EQ(999, log->txn_id());
+    // A single result is applied like the txn log of a regular compaction: the apply of an
+    // op_parallel_compaction would reset the cumulative point.
+    ASSERT_FALSE(log->has_op_parallel_compaction());
+    ASSERT_TRUE(log->has_op_compaction());
+    EXPECT_EQ(20, log->op_compaction().output_rowset().id());
+    EXPECT_EQ(3, log->op_compaction().input_rowsets_size());
+}
+
+TEST_F(CompactionResultManagerTest, merge_results_to_txn_log_keeps_base_compaction_time) {
+    std::vector<CompactionResultPB> results;
+    results.push_back(make_result(123, 10, 0, {1, 2}));
+    results.push_back(make_result(123, 11, 1, {3, 4}));
+    results[1].mutable_op_compaction()->set_base_compaction_time(4567);
+    auto log = merge_results_to_txn_log(results, 123, 555);
     ASSERT_TRUE(log->has_op_parallel_compaction());
-    const auto& op = log->op_parallel_compaction();
-    ASSERT_EQ(1, op.subtask_compactions_size());
-    EXPECT_EQ(0, op.subtask_compactions(0).subtask_id());
-    EXPECT_EQ(20, op.subtask_compactions(0).output_rowset().id());
-    ASSERT_EQ(1, op.success_subtask_ids_size());
-    EXPECT_EQ(0, op.success_subtask_ids(0));
+    // The apply reads the last base compaction time from the parallel log only.
+    EXPECT_EQ(4567, log->op_parallel_compaction().base_compaction_time());
+}
+
+// A collect merges results into a txn log that is published later. Until then their inputs are still in the
+// tablet metadata and must stay out of new picks, or the merged work is done again.
+TEST_F(CompactionResultManagerTest, consumed_inputs_stay_excluded_until_applied) {
+    CompactionResultManager mgr({_root.string()});
+    ASSERT_OK(mgr.scan_on_startup());
+    ASSERT_OK(mgr.append_result(make_result(100, 10, 0, {1, 2})));
+    ASSERT_OK(mgr.append_result(make_result(100, 10, 1, {4, 5})));
+
+    TabletMetadataPB before_publish;
+    for (uint32_t id : {1, 2, 3, 4, 5, 6}) {
+        before_publish.add_rowsets()->set_id(id);
+    }
+    EXPECT_EQ((std::unordered_set<uint32_t>{1, 2, 4, 5}), mgr.excluded_inputs(100, before_publish));
+
+    ASSERT_OK(mgr.consume_results(100, {0}, /*txn_id=*/77));
+    EXPECT_TRUE(mgr.list_results_for_tablet(100).size() == 1);
+    EXPECT_EQ((std::unordered_set<uint32_t>{4, 5}), mgr.pending_inputs(100));
+    // Still excluded: the metadata does not show txn 77 applied.
+    EXPECT_EQ((std::unordered_set<uint32_t>{1, 2, 4, 5}), mgr.excluded_inputs(100, before_publish));
+
+    // Txn 77 replaced rowsets 1 and 2.
+    TabletMetadataPB after_publish;
+    for (uint32_t id : {3, 4, 5, 6, 7}) {
+        after_publish.add_rowsets()->set_id(id);
+    }
+    EXPECT_EQ((std::unordered_set<uint32_t>{4, 5}), mgr.excluded_inputs(100, after_publish));
+    // The entry is gone for good, whatever metadata is passed next.
+    EXPECT_EQ((std::unordered_set<uint32_t>{4, 5}), mgr.excluded_inputs(100, before_publish));
+    // delete_results keeps nothing excluded.
+    ASSERT_OK(mgr.delete_results(100, {1}));
+    EXPECT_TRUE(mgr.excluded_inputs(100, before_publish).empty());
+}
+
+TEST_F(CompactionResultManagerTest, expire_results_drops_only_old_results) {
+    CompactionResultManager mgr({_root.string()});
+    ASSERT_OK(mgr.scan_on_startup());
+    auto old_result = make_result(100, 10, 0, {1});
+    old_result.set_finish_time_ms(1000);
+    auto new_result = make_result(100, 10, 1, {2});
+    new_result.set_finish_time_ms(5000);
+    ASSERT_OK(mgr.append_result(old_result));
+    ASSERT_OK(mgr.append_result(new_result));
+    auto old_path = mgr.list_results_for_tablet(100)[0].file_path;
+    int64_t bytes_before = mgr.total_bytes();
+
+    EXPECT_EQ(1u, mgr.expire_results(/*expire_before_ms=*/3000));
+    auto refs = mgr.list_results_for_tablet(100);
+    ASSERT_EQ(1u, refs.size());
+    EXPECT_EQ(1, refs[0].result_id);
+    EXPECT_FALSE(std::filesystem::exists(old_path));
+    EXPECT_LT(mgr.total_bytes(), bytes_before);
+    EXPECT_EQ((std::unordered_set<uint32_t>{2}), mgr.pending_inputs(100));
+    EXPECT_EQ(0u, mgr.expire_results(3000));
+}
+
+TEST_F(CompactionResultManagerTest, scan_on_startup_deletes_tmp_files) {
+    auto subdir = _root / CompactionResultManager::kSubDir;
+    std::filesystem::create_directories(subdir);
+    auto tmp_file = subdir / "100_10_0.pb.tmp";
+    std::ofstream(tmp_file) << "partial";
+    CompactionResultManager mgr({_root.string()});
+    ASSERT_OK(mgr.scan_on_startup());
+    EXPECT_FALSE(std::filesystem::exists(tmp_file));
+    EXPECT_EQ(0u, mgr.result_count());
+}
+
+TEST_F(CompactionResultManagerTest, is_full_follows_capacity) {
+    CompactionResultManager mgr({_root.string()});
+    ASSERT_OK(mgr.scan_on_startup());
+    config::lake_autonomous_compaction_local_result_dir_max_bytes = 1;
+    EXPECT_FALSE(mgr.is_full());
+    ASSERT_OK(mgr.append_result(make_result(100, 10, 0, {1})));
+    EXPECT_TRUE(mgr.is_full());
+    config::lake_autonomous_compaction_local_result_dir_max_bytes = 0;
+    EXPECT_FALSE(mgr.is_full());
 }
 
 TEST_F(CompactionResultManagerTest, merge_results_to_txn_log_multiple_reassigns_subtask_ids) {

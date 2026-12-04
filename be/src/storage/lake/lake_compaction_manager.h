@@ -28,6 +28,10 @@
 #include "common/statusor.h"
 #include "storage/lake/types_fwd.h"
 
+namespace starrocks {
+class TabletMetadataPB;
+} // namespace starrocks
+
 namespace starrocks::lake {
 
 class TabletManager;
@@ -71,13 +75,15 @@ public:
 
     // Autonomous compaction rowset selection. Lets the policy pick its natural
     // (contiguous) input block, then reserves it all-or-nothing: if any rowset in
-    // the block is already in-flight (running_inputs) or held by a pending result
-    // (result_manager->pending_inputs), the round is skipped so that concurrent /
+    // the block is already in-flight (running_inputs) or held by a pending or
+    // just collected result (result_manager->excluded_inputs on |metadata|, the
+    // metadata the policy picked from), the round is skipped so that concurrent /
     // sequential tasks on the same tablet never select overlapping rowsets and
     // each reserved block stays adjacent (required by the apply path). The
     // reserved ids are stored in context->autonomous_reserved_inputs; an empty
     // result sets context->autonomous_nothing_to_do (benign no-op).
-    StatusOr<std::vector<RowsetPtr>> pick_and_reserve_inputs(CompactionTaskContext* context, CompactionPolicy* policy);
+    StatusOr<std::vector<RowsetPtr>> pick_and_reserve_inputs(CompactionTaskContext* context, CompactionPolicy* policy,
+                                                             const TabletMetadataPB& metadata);
 
     // Accessor for the BE-global CompactionResultManager that this manager
     // controls. Returns nullptr until start() runs. Used by compaction_scheduler
@@ -119,10 +125,21 @@ private:
     // around the actual scheduler->compact() call.
     bool try_dispatch_one_locked(std::unique_lock<std::mutex>& lock);
 
-    // Atomic source of synthetic txn_ids for autonomous dispatches. Negative
-    // values are reserved for autonomous so they don't collide with FE-allocated
-    // ids (which are positive); decremented on each dispatch.
-    std::atomic<int64_t> _autonomous_txn_counter{-1};
+    // Every kExpireIntervalSeconds, drop the local results nobody collected for
+    // CompactionResultManager::kResultTtlSeconds. Releases _mu while doing so.
+    void expire_results_if_needed(std::unique_lock<std::mutex>& lock);
+    static constexpr int64_t kExpireIntervalSeconds = 600;
+
+    // Source of synthetic txn_ids for autonomous dispatches, far above the ids FE
+    // allocates. The id prefixes the names of the compaction's output files, which
+    // nothing but a local result refers to until the result is published, and full
+    // vacuum keeps an unreferenced data file only if that prefix is at least its
+    // min active txn id. The compaction task queues also take the id modulo their
+    // count, which must not be negative.
+    static constexpr int64_t kAutonomousTxnIdBase = int64_t{1} << 62;
+    std::atomic<int64_t> _autonomous_txn_counter{kAutonomousTxnIdBase};
+    // Last time the dispatch loop dropped uncollected results.
+    int64_t _last_expire_time_s = 0;
 
     bool _started = false;
     std::atomic<bool> _stopping{false};

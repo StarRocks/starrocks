@@ -1068,6 +1068,35 @@ Status publish_log_version(TabletManager* tablet_mgr, int64_t tablet_id, std::sp
     return Status::OK();
 }
 
+void collect_files_in_op_compaction(TabletManager* tablet_mgr, int64_t tablet_id,
+                                    const TxnLogPB_OpCompaction& op_compaction,
+                                    std::vector<std::string>* files_to_delete) {
+    // only delete actual new segments
+    size_t new_segment_offset = op_compaction.new_segment_offset();
+    size_t new_segment_count = op_compaction.new_segment_count();
+    const auto& segment_metas = op_compaction.output_rowset().segment_metas();
+    for (size_t idx = new_segment_offset, cnt = 0; idx < segment_metas.size() && cnt < new_segment_count;
+         ++idx, ++cnt) {
+        const auto& segment_name = segment_metas[idx].filename();
+        files_to_delete->emplace_back(tablet_mgr->segment_location(tablet_id, segment_name));
+        // Delete .vi files for this new segment, named by its recorded owner tablet id.
+        for (int64_t vi_id : segment_metas[idx].vector_index_ids()) {
+            auto vi_name = gen_vector_index_filename_for_segment(segment_metas[idx], vi_id);
+            files_to_delete->emplace_back(tablet_mgr->segment_location(tablet_id, vi_name));
+        }
+    }
+    // pre-built persistent index sstables of the new segments
+    for (const auto& sst : op_compaction.ssts()) {
+        if (!sst.name().empty()) {
+            files_to_delete->emplace_back(tablet_mgr->sst_location(tablet_id, sst.name()));
+        }
+    }
+    // The rows mapper a primary key compaction wrote for its publish; only this compaction refers to it.
+    if (op_compaction.has_lcrm_file() && !op_compaction.lcrm_file().name().empty()) {
+        files_to_delete->emplace_back(tablet_mgr->lcrm_location(tablet_id, op_compaction.lcrm_file().name()));
+    }
+}
+
 void collect_files_in_log(TabletManager* tablet_mgr, const TxnLog& txn_log, std::vector<std::string>* files_to_delete) {
     auto tablet_id = txn_log.tablet_id();
 
@@ -1103,25 +1132,16 @@ void collect_files_in_log(TabletManager* tablet_mgr, const TxnLog& txn_log, std:
         collect_vi_files(txn_log.op_write().rowset());
     }
     if (txn_log.has_op_compaction()) {
-        // only delete actual new segments
-        size_t new_segment_offset = txn_log.op_compaction().new_segment_offset();
-        size_t new_segment_count = txn_log.op_compaction().new_segment_count();
-        const auto& output_rowset = txn_log.op_compaction().output_rowset();
-        const auto& segment_metas = output_rowset.segment_metas();
-        for (size_t idx = new_segment_offset, cnt = 0; idx < segment_metas.size() && cnt < new_segment_count;
-             ++idx, ++cnt) {
-            const auto& segment_name = segment_metas[idx].filename();
-            files_to_delete->emplace_back(tablet_mgr->segment_location(tablet_id, segment_name));
-            // Delete .vi files for this new segment, named by its recorded owner tablet id.
-            for (int64_t vi_id : segment_metas[idx].vector_index_ids()) {
-                auto vi_name = gen_vector_index_filename_for_segment(segment_metas[idx], vi_id);
-                files_to_delete->emplace_back(tablet_mgr->segment_location(tablet_id, vi_name));
-            }
+        collect_files_in_op_compaction(tablet_mgr, tablet_id, txn_log.op_compaction(), files_to_delete);
+    }
+    if (txn_log.has_op_parallel_compaction()) {
+        // Every subtask wrote output files of its own, and so did each autonomous compaction merged into one log.
+        for (const auto& subtask : txn_log.op_parallel_compaction().subtask_compactions()) {
+            collect_files_in_op_compaction(tablet_mgr, tablet_id, subtask, files_to_delete);
         }
-        // pre-built persistent index sstables of the new segments
-        for (const auto& sst : txn_log.op_compaction().ssts()) {
-            if (!sst.name().empty()) {
-                files_to_delete->emplace_back(tablet_mgr->sst_location(tablet_id, sst.name()));
+        for (const auto& lcrm_file : txn_log.op_parallel_compaction().orphan_lcrm_files()) {
+            if (!lcrm_file.name().empty()) {
+                files_to_delete->emplace_back(tablet_mgr->lcrm_location(tablet_id, lcrm_file.name()));
             }
         }
     }
