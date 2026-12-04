@@ -22,6 +22,7 @@ import com.google.common.collect.Sets;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DistributionInfo;
+import com.starrocks.catalog.HashDistributionInfo;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.OlapTable.OlapTableState;
@@ -56,6 +57,7 @@ import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.DistributionDesc;
 import com.starrocks.sql.ast.HashDistributionDesc;
 import com.starrocks.sql.ast.OptimizeClause;
+import com.starrocks.sql.common.MetaUtils;
 import io.opentelemetry.api.trace.StatusCode;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -122,50 +124,30 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
         this.postfix = "_" + jobId;
     }
 
-<<<<<<< HEAD
-=======
-    protected OptimizeJobV2(OptimizeJobV2 job) {
-        super(job);
+    // The edit log serializes this snapshot synchronously while the job holds the table WRITE lock.
+    private OptimizeJobV2(OptimizeJobV2 job, DistributionInfo distributionInfo, String errMsg) {
+        super(JobType.OPTIMIZE);
+        this.jobId = job.jobId;
+        this.jobState = JobState.FINISHED;
+        this.dbId = job.dbId;
+        this.tableId = job.tableId;
+        this.tableName = job.tableName;
+        this.errMsg = errMsg;
+        this.createTimeMs = job.createTimeMs;
+        this.finishedTimeMs = System.currentTimeMillis();
+        this.timeoutMs = job.timeoutMs;
+        this.warehouseId = job.warehouseId;
+        this.computeResource = job.computeResource;
         this.watershedTxnId = job.watershedTxnId;
-        this.tmpPartitionIds = job.tmpPartitionIds == null ? null : Lists.newArrayList(job.tmpPartitionIds);
-        this.rewriteTasks = job.rewriteTasks == null ? null : Lists.newArrayList(job.rewriteTasks);
-        this.sourcePartitionNames = job.sourcePartitionNames == null ? null : Lists.newArrayList(job.sourcePartitionNames);
-        this.tmpPartitionNames = job.tmpPartitionNames == null ? null : Lists.newArrayList(job.tmpPartitionNames);
-        this.updateDefaultDistribution = job.updateDefaultDistribution;
-        this.distributionInfo = job.distributionInfo;
+        this.tmpPartitionIds = job.tmpPartitionIds;
+        this.rewriteTasks = job.rewriteTasks;
+        this.sourcePartitionNames = job.sourcePartitionNames;
+        this.tmpPartitionNames = job.tmpPartitionNames;
+        this.updateDefaultDistribution = distributionInfo != null;
+        this.distributionInfo = distributionInfo;
         this.optimizeOperation = job.optimizeOperation;
     }
 
-    @Override
-    protected void resetTransientState() {
-        // WAITING_TXN -> RUNNING is deliberately not journaled; map it back so the re-elected
-        // leader re-enters runWaitingTxnJob (rebuild + re-register the rewrite tasks).
-        if (jobState == JobState.RUNNING) {
-            jobState = JobState.WAITING_TXN;
-        }
-        // Restore serialized-but-diverged fields to their durable WAITING_TXN snapshot: the
-        // journal copy was written before any rewrite task or finish bookkeeping existed, and
-        // runWaitingTxnJob APPENDS to rewriteTasks (a stale list would double the tasks).
-        rewriteTasks.clear();
-        sourcePartitionNames.clear();
-        tmpPartitionNames.clear();
-        updateDefaultDistribution = false;
-        distributionInfo = null;
-        progress = 0;
-        if (jobState == JobState.PENDING) {
-            // Undo a partially executed runPendingJob: a fenced attempt may have appended tmp
-            // partition ids that the durable PENDING image does not have; re-running with the
-            // stale list would pair 2N tmp partitions against N sources.
-            tmpPartitionIds.clear();
-            watershedTxnId = -1;
-        }
-        // optimizeClause is deliberately KEPT: a real reload nulls it and self-cancels the
-        // job; keeping it is safe (every derived value is recomputed on re-run) and strictly
-        // better. A mid-RUNNING handoff still ends in a clean cancel via the TaskManager task
-        // name collision - identical to genuine-restart behavior.
-    }
-
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
     public List<Long> getTmpPartitionIds() {
         return tmpPartitionIds;
     }
@@ -475,62 +457,22 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
 
         LOG.debug("all insert overwrite tasks finished, optimize job: {}", jobId);
 
-<<<<<<< HEAD
-        // replace partition
-=======
-        // A rewrite can be committed without being published yet. Swapping such a temp partition in would
-        // expose a partition whose rows are not visible, but the rewrite itself already succeeded, so wait
-        // for it rather than throwing the work away. The job timeout bounds this wait, see AlterJobV2#run.
-        List<String> pendingTempPartitionNames = Lists.newArrayList();
-        try (AutoCloseableLock ignore =
-                     new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(tbl.getId()), LockType.READ)) {
-            List<Partition> rewrittenTempPartitions = Lists.newArrayList();
-            for (OptimizeTask rewriteTask : rewriteTasks) {
-                if (rewriteTask.getOptimizeTaskState() != Constants.TaskRunState.SUCCESS) {
-                    continue;
-                }
-                Partition tmpPartition = tbl.getPartition(rewriteTask.getTempPartitionName(), true);
-                if (tmpPartition != null) {
-                    rewrittenTempPartitions.add(tmpPartition);
-                }
-            }
-            Set<Long> notVisibleTempPartitionIds = getNotVisibleTempPartitionIds(rewrittenTempPartitions);
-            for (Partition tmpPartition : rewrittenTempPartitions) {
-                if (notVisibleTempPartitionIds.contains(tmpPartition.getId())) {
-                    pendingTempPartitionNames.add(tmpPartition.getName());
-                }
-            }
-        }
-        if (!pendingTempPartitionNames.isEmpty()) {
-            LOG.info("optimize job {} waits rewritten data of temp partitions {} to be visible",
-                    jobId, pendingTempPartitionNames);
-            return;
-        }
-
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
         try (AutoCloseableLock ignore =
                     new AutoCloseableLock(new Locker(), db.getId(), Lists.newArrayList(tbl.getId()), LockType.WRITE)) {
-            onFinished(db, tbl);
+            OptimizeJobV2 finishedJob = onFinished(db, tbl);
+            GlobalStateMgr.getCurrentState().getEditLog().logAlterJob(finishedJob);
+            if (finishedJob.updateDefaultDistribution) {
+                tbl.setDefaultDistributionInfo(finishedJob.distributionInfo);
+            }
+            tbl.setState(OlapTableState.NORMAL);
+            this.updateDefaultDistribution = finishedJob.updateDefaultDistribution;
+            this.distributionInfo = finishedJob.distributionInfo;
+            this.errMsg = finishedJob.errMsg;
+            this.finishedTimeMs = finishedJob.finishedTimeMs;
             this.progress = 100;
-            this.finishedTimeMs = System.currentTimeMillis();
-
-            // onFinished journals the partition swap. Commit the default distribution and the job result together.
-            persistStateChange(this, JobState.FINISHED, () -> {
-                if (updateDefaultDistribution) {
-                    tbl.setDefaultDistributionInfo(distributionInfo);
-                }
-                tbl.setState(OlapTableState.NORMAL);
-            });
+            this.jobState = JobState.FINISHED;
         }
-<<<<<<< HEAD
 
-        this.progress = 100;
-        this.jobState = JobState.FINISHED;
-        this.finishedTimeMs = System.currentTimeMillis();
-
-        GlobalStateMgr.getCurrentState().getEditLog().logAlterJob(this);
-=======
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
         LOG.info("optimize job finished: {}", jobId);
         this.span.end();
     }
@@ -547,7 +489,7 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
                 .existCommittedTxns(dbId, tableId, partitionId);
     }
 
-    private void onFinished(Database db, OlapTable targetTable) throws AlterCancelException {
+    private OptimizeJobV2 onFinished(Database db, OlapTable targetTable) throws AlterCancelException {
         try {
             tmpPartitionNames = getTmpPartitionIds().stream()
                         .map(partitionId -> targetTable.getPartition(partitionId).getName())
@@ -563,22 +505,7 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
                         }
             );
 
-<<<<<<< HEAD
-            boolean hasFailedTask = false;
-            String errMsg = "";
-=======
-            // the rewritten data of all the temp partitions at once, this runs under the table write lock
-            List<Partition> rewrittenTempPartitions = Lists.newArrayList();
-            for (OptimizeTask rewriteTask : rewriteTasks) {
-                Partition tmpPartition = targetTable.getPartition(rewriteTask.getTempPartitionName(), true);
-                if (rewriteTask.getOptimizeTaskState() != Constants.TaskRunState.FAILED && tmpPartition != null) {
-                    rewrittenTempPartitions.add(tmpPartition);
-                }
-            }
-            Set<Long> notVisibleTempPartitionIds = getNotVisibleTempPartitionIds(rewrittenTempPartitions);
-
             StringJoiner skippedPartitions = new StringJoiner(", ");
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
             for (OptimizeTask rewriteTask : rewriteTasks) {
                 if (rewriteTask.getOptimizeTaskState() == Constants.TaskRunState.FAILED
                             || partitionLastVersion.get(rewriteTask.getPartitionName()) != rewriteTask.getLastVersion()) {
@@ -588,21 +515,10 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
                     sourcePartitionNames.remove(rewriteTask.getPartitionName());
                     tmpPartitionNames.remove(rewriteTask.getTempPartitionName());
                     targetTable.dropTempPartition(rewriteTask.getTempPartitionName(), true);
-<<<<<<< HEAD
-                    hasFailedTask = true;
                     if (rewriteTask.getOptimizeTaskState() == Constants.TaskRunState.FAILED) {
-                        errMsg += rewriteTask.getPartitionName() + " rewrite task execute failed, ";
+                        skippedPartitions.add(rewriteTask.getPartitionName() + " rewrite task execute failed");
                     } else {
-                        errMsg += rewriteTask.getPartitionName() + " has ingestion during optimize, ";
-=======
-                    if (hasIngestion) {
-                        skippedPartitions.add(partitionName + " has ingestion during optimize"
-                                + PartitionUtils.formatConflictingTxnIds(conflictingTxnIds));
-                    } else if (rewriteNotVisible) {
-                        skippedPartitions.add(partitionName + " rewritten data is not visible yet");
-                    } else {
-                        skippedPartitions.add(partitionName + " rewrite task execute failed");
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
+                        skippedPartitions.add(rewriteTask.getPartitionName() + " has ingestion during optimize");
                     }
                 }
             }
@@ -618,58 +534,11 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
                 rewriteTasks.forEach(
                             rewriteTask -> targetTable.dropTempPartition(rewriteTask.getTempPartitionName(), true));
                 throw new AlterCancelException(
-<<<<<<< HEAD
-                            "optimize keysType or sort keys failed since some partitions rewrite failed [" + errMsg + "]");
+                            "optimize keysType or sort keys failed since some partitions rewrite failed ["
+                                    + failureDetails + "]");
             }
 
-            allPartitionOptimized = false;
-            if (!hasFailedTask && optimizeClause.getDistributionDesc() != null) {
-                Set<String> targetPartitionNames = targetTable.getPartitionNames();
-                long targetPartitionNum = targetPartitionNames.size();
-                targetPartitionNames.retainAll(sourcePartitionNames);
-
-                if (optimizeClause.isTableOptimize()) {
-                    if (optimizeClause.getDistributionDesc().getType() != targetTable.getDefaultDistributionInfo().getType()) {
-                        if (targetPartitionNames.size() != targetPartitionNum
-                                    || targetPartitionNum != sourcePartitionNames.size()) {
-                            // partial partitions of target table are optimized
-                            throw new AlterCancelException("can not change distribution type of target table" +
-                                        " since partial partitions are not optimized [" + errMsg + "]");
-                        }
-                    }
-                    allPartitionOptimized = true;
-                }
-            } else {
-                if (optimizeClause.getDistributionDesc() != null) {
-                    // hasFailedTask == true
-                    DistributionDesc optimizeDistributionDesc = optimizeClause.getDistributionDesc();
-                    DistributionDesc tableDistributionDesc = targetTable.getDefaultDistributionInfo().toDistributionDesc(
-                            targetTable.getIdToColumn());
-                    if (tableDistributionDesc.getType() != optimizeDistributionDesc.getType()) {
-                        throw new AlterCancelException("can not change distribution type of target table" +
-                                    " since some partitions rewrite failed [" + errMsg + "]");
-                    }
-                    if (tableDistributionDesc instanceof HashDistributionDesc) {
-                        HashDistributionDesc tableHashDistributionDesc = (HashDistributionDesc) tableDistributionDesc;
-                        HashDistributionDesc optimizeHashDistributionDesc = (HashDistributionDesc) optimizeDistributionDesc;
-                        if (!tableHashDistributionDesc.getDistributionColumnNames()
-                                .equals(optimizeHashDistributionDesc.getDistributionColumnNames())) {
-                            throw new AlterCancelException("can not change distribution column of target table" +
-                                        " from " + tableHashDistributionDesc.getDistributionColumnNames() + " to " +
-                                        optimizeHashDistributionDesc.getDistributionColumnNames() +
-                                        " since some partitions rewrite failed [" + errMsg + "]");
-                        }
-                    }
-                }
-            }
-=======
-                        "optimize keysType or sort keys failed since some partitions rewrite failed ["
-                                + failureDetails + "]");
-            }
-
-            DistributionInfo newDefaultDistribution =
-                    prepareDefaultDistribution(targetTable, hasFailedTask, failureDetails);
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
+            DistributionInfo newDefaultDistribution = prepareDefaultDistribution(targetTable, hasFailedTask, failureDetails);
 
             Set<Tablet> sourceTablets = Sets.newHashSet();
             sourcePartitionNames.forEach(name -> {
@@ -706,25 +575,10 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
             }
             targetTable.lastSchemaUpdateTime.set(System.nanoTime());
 
-<<<<<<< HEAD
-            if (allPartitionOptimized && optimizeClause.getDistributionDesc() != null) {
-                this.distributionInfo = optimizeClause.getDistributionDesc().toDistributionInfo(targetTable.getColumns());
-                targetTable.setDefaultDistributionInfo(distributionInfo);
-            }
-            targetTable.setState(OlapTableState.NORMAL);
-
             LOG.info("optimize job {} finish replace partitions dbId:{}, tableId:{},"
-                                    + "source partitions:{}, tmp partitions:{}, allOptimized:{}",
-                        jobId, dbId, tableId, sourcePartitionNames, tmpPartitionNames, allPartitionOptimized);
-=======
-            this.distributionInfo = newDefaultDistribution;
-            this.updateDefaultDistribution = newDefaultDistribution != null;
-            this.errMsg = skippedPartitionsMessage;
-
-            LOG.info("optimize job {} finish replace partitions dbId:{}, tableId:{},"
-                            + "source partitions:{}, tmp partitions:{}, updateDefaultDistribution:{}",
-                    jobId, dbId, tableId, sourcePartitionNames, tmpPartitionNames, updateDefaultDistribution);
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
+                                    + "source partitions:{}, tmp partitions:{}, updateDefaultDistribution:{}",
+                        jobId, dbId, tableId, sourcePartitionNames, tmpPartitionNames, newDefaultDistribution != null);
+            return new OptimizeJobV2(this, newDefaultDistribution, skippedPartitionsMessage);
         } catch (Exception e) {
             LOG.warn("optimize table failed dbId:{}, tableId:{} exception: {}", dbId, tableId, e);
             throw new AlterCancelException("optimize table failed " + e.getMessage());
@@ -733,64 +587,57 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
 
     private DistributionInfo prepareDefaultDistribution(OlapTable table, boolean hasFailedTask, String failureDetails)
             throws AlterCancelException, DdlException {
-        DistributionDesc requestedDistribution = optimizeClause.getDistributionDesc();
+        DistributionDesc requested = optimizeClause.getDistributionDesc();
         boolean wholeTable = optimizeClause.isTableOptimize();
-        if (requestedDistribution == null || (!wholeTable && !hasFailedTask)) {
+        if (requested == null || (!wholeTable && !hasFailedTask)) {
             return null;
         }
 
-        DistributionInfo currentDistribution = table.getDefaultDistributionInfo();
-        boolean changesType =
-                DistributionDescAnalyzer.isDifferentDistributionType(requestedDistribution, currentDistribution);
-        boolean partial = hasFailedTask;
-        if (hasFailedTask) {
-            if (changesType) {
-                throw new AlterCancelException("can not change distribution type of target table" +
-                        " since some partitions rewrite failed [" + failureDetails + "]");
+        Set<String> partitionNames = hasFailedTask ? Set.of() : table.getPartitionNames();
+        // A partition created during OPTIMIZE can still have the old distribution.
+        boolean partial = hasFailedTask || partitionNames.size() != sourcePartitionNames.size()
+                || !partitionNames.containsAll(sourcePartitionNames);
+        DistributionInfo current = table.getDefaultDistributionInfo();
+        if (partial) {
+            if (current.getType() != requested.getType()) {
+                String reason = hasFailedTask ? "some partitions rewrite failed" : "partial partitions are not optimized";
+                throw new AlterCancelException("can not change distribution type of target table"
+                        + " since " + reason + " [" + failureDetails + "]");
             }
-            if (changesDistributionColumns(optimizeClause, table)) {
-                HashDistributionDesc currentHash =
-                        (HashDistributionDesc) currentDistribution.toDistributionDesc(table.getIdToColumn());
-                HashDistributionDesc requestedHash = (HashDistributionDesc) requestedDistribution;
-                throw new AlterCancelException("can not change distribution column of target table" +
-                        " from " + currentHash.getDistributionColumnNames() + " to " +
-                        requestedHash.getDistributionColumnNames() +
-                        " since some partitions rewrite failed [" + failureDetails + "]");
-            }
-        } else {
-            // A partition created during the job can still have the old distribution.
-            Set<String> notOptimized = table.getPartitionNames();
-            int partitionCount = notOptimized.size();
-            if (partitionCount <= sourcePartitionNames.size()) {
-                // HashSet.removeAll would scan the source list for each current partition.
-                Set<String> optimized = Sets.newHashSet(sourcePartitionNames);
-                notOptimized.removeIf(optimized::contains);
-            } else {
-                notOptimized.removeAll(sourcePartitionNames);
-            }
-            partial = !notOptimized.isEmpty() || partitionCount != sourcePartitionNames.size();
-            if (partial && changesType) {
-                throw new AlterCancelException("can not change distribution type of target table" +
-                        " since partial partitions are not optimized [" + failureDetails + "]");
-            }
-            if (partial && changesDistributionColumns(optimizeClause, table)) {
-                throw new AlterCancelException("can not change distribution columns of target table since"
-                        + " partitions " + notOptimized + " are not optimized [" + failureDetails + "]");
+            if (current instanceof HashDistributionInfo currentHash && requested instanceof HashDistributionDesc requestedHash) {
+                List<String> currentColumns = MetaUtils.getColumnNamesByColumnIds(table, currentHash.getDistributionColumns());
+                List<String> requestedColumns = requestedHash.getDistributionColumnNames();
+                if (!sameDistributionColumns(currentColumns, requestedColumns)) {
+                    if (hasFailedTask) {
+                        throw new AlterCancelException("can not change distribution column of target table"
+                                + " from " + currentColumns + " to " + requestedColumns
+                                + " since some partitions rewrite failed [" + failureDetails + "]");
+                    }
+                    Set<String> optimized = Sets.newHashSet(sourcePartitionNames);
+                    partitionNames.removeIf(optimized::contains);
+                    throw new AlterCancelException("can not change distribution columns of target table since"
+                            + " partitions " + partitionNames + " are not optimized [" + failureDetails + "]");
+                }
+                if (wholeTable && requestedHash.getBuckets() > 0) {
+                    HashDistributionInfo updated = currentHash.copy();
+                    updated.setBucketNum(requestedHash.getBuckets());
+                    return updated;
+                }
             }
         }
+        return wholeTable && !hasFailedTask ? requested.toDistributionInfo(table.getColumns()) : null;
+    }
 
-        if (!wholeTable) {
-            return null;
+    private static boolean sameDistributionColumns(List<String> current, List<String> requested) {
+        if (current.size() != requested.size()) {
+            return false;
         }
-        // The checks above require every remaining partition to use the same ordered hash columns.
-        if (partial && currentDistribution instanceof HashDistributionInfo currentHash
-                && requestedDistribution instanceof HashDistributionDesc requestedHash
-                && requestedHash.getBuckets() > 0) {
-            HashDistributionInfo updatedDistribution = currentHash.copy();
-            updatedDistribution.setBucketNum(requestedHash.getBuckets());
-            return updatedDistribution;
+        for (int i = 0; i < current.size(); i++) {
+            if (!current.get(i).equalsIgnoreCase(requested.get(i))) {
+                return false;
+            }
         }
-        return hasFailedTask ? null : DistributionInfoBuilder.build(requestedDistribution, table.getColumns());
+        return true;
     }
 
     /**
@@ -958,13 +805,8 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
         targetTable.setState(OlapTableState.NORMAL);
 
         LOG.info("finish replay optimize job {} dbId:{}, tableId:{},"
-<<<<<<< HEAD
-                                + "source partitions:{}, tmp partitions:{}, allOptimized:{}",
-                    jobId, dbId, tableId, sourcePartitionNames, tmpPartitionNames, allPartitionOptimized);
-=======
-                        + "source partitions:{}, tmp partitions:{}, updateDefaultDistribution:{}",
-                jobId, dbId, tableId, sourcePartitionNames, tmpPartitionNames, updateDefaultDistribution);
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
+                                + "source partitions:{}, tmp partitions:{}, updateDefaultDistribution:{}",
+                    jobId, dbId, tableId, sourcePartitionNames, tmpPartitionNames, updateDefaultDistribution);
     }
 
     /**

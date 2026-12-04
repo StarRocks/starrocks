@@ -26,17 +26,8 @@ import com.starrocks.analysis.StringLiteral;
 import com.starrocks.catalog.Database;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
-<<<<<<< HEAD
 import com.starrocks.common.util.OrderByPair;
-=======
 import com.starrocks.qe.ConnectContext;
-import com.starrocks.sql.ast.OrderByPair;
-import com.starrocks.sql.ast.expression.BinaryPredicate;
-import com.starrocks.sql.ast.expression.BinaryType;
-import com.starrocks.sql.ast.expression.Expr;
-import com.starrocks.sql.ast.expression.LimitElement;
-import com.starrocks.sql.ast.expression.StringLiteral;
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
 import mockit.Expectations;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;

@@ -22,26 +22,17 @@ import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.starrocks.alter.AlterJobV2;
 import com.starrocks.alter.SchemaChangeHandler;
-<<<<<<< HEAD
 import com.starrocks.analysis.Expr;
 import com.starrocks.analysis.LimitElement;
-=======
 import com.starrocks.authorization.AccessDeniedException;
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.AnalysisException;
-<<<<<<< HEAD
 import com.starrocks.common.util.OrderByPair;
-=======
 import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.Authorizer;
-import com.starrocks.sql.ast.OrderByPair;
-import com.starrocks.sql.ast.expression.Expr;
-import com.starrocks.sql.ast.expression.LimitElement;
->>>>>>> afa32aa ([BugFix] Apply default buckets when offline rebucketing partially succeeds (#85760))
 
 import java.util.ArrayList;
 import java.util.HashMap;

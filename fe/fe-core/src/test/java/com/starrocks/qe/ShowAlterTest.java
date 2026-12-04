@@ -17,10 +17,14 @@ import com.google.common.collect.Lists;
 import com.starrocks.alter.AlterJobV2;
 import com.starrocks.alter.OptimizeJobV2;
 import com.starrocks.alter.SchemaChangeHandler;
+import com.starrocks.analysis.BinaryPredicate;
+import com.starrocks.analysis.BinaryType;
+import com.starrocks.analysis.Expr;
+import com.starrocks.analysis.SlotRef;
+import com.starrocks.analysis.StringLiteral;
 import com.starrocks.authorization.AccessDeniedException;
 import com.starrocks.catalog.BasicTable;
 import com.starrocks.catalog.Database;
-import com.starrocks.catalog.MockedLocalMetaStore;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
@@ -30,11 +34,7 @@ import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.analyzer.Authorizer;
 import com.starrocks.sql.analyzer.ShowAlterStmtAnalyzer;
 import com.starrocks.sql.ast.ShowAlterStmt;
-import com.starrocks.sql.ast.expression.BinaryPredicate;
-import com.starrocks.sql.ast.expression.BinaryType;
-import com.starrocks.sql.ast.expression.Expr;
-import com.starrocks.sql.ast.expression.SlotRef;
-import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.transaction.MockedLocalMetaStore;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
@@ -106,7 +106,7 @@ public class ShowAlterTest {
             ShowAlterStmtAnalyzer.analyze(stmt, ctx);
             ShowResultSet resultSet = ShowExecutor.execute(stmt, ctx);
 
-            Assertions.assertEquals("/jobs/" + database.getId() + "/optimize", stmt.getProcPath());
+            Assertions.assertInstanceOf(OptimizeProcDir.class, stmt.getNode());
             Assertions.assertEquals(OptimizeProcDir.TITLE_NAMES.size(), resultSet.getMetaData().getColumnCount());
             Assertions.assertEquals(1, resultSet.getResultRows().size());
 
