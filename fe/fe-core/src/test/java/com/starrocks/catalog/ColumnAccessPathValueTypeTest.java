@@ -93,10 +93,10 @@ public class ColumnAccessPathValueTypeTest {
     }
 
     /**
-     * The declared width is dropped rather than clamped. It has never been enforced on this path --
-     * BE reads the subfield through the string reader and ignores it, so
-     * {@code CAST(j->'$.s' AS char(3))} does not truncate today -- so keeping the 3 could only
-     * introduce a truncation that does not exist. Widening to the max preserves behaviour exactly.
+     * The storage width is widened rather than clamped: the reader must fetch the complete logical
+     * subfield before an expression cast runs. An explicit {@code CAST(j->'$.s' AS char(3))} still
+     * truncates according to the community CHAR expression rules; that width must not restrict the
+     * storage buffer. Wildcard CHAR and VARCHAR reads retain their existing value semantics.
      * This is deliberately unlike {@code AnalyzerUtils#transformTableColumnType}, which keeps
      * {@code min(len, max)} because there the width really does bound a materialized column.
      */

@@ -9,10 +9,9 @@
 -- extraction table (JSON_EXTRACT_FUNC) does map TYPE_CHAR, which is why writing and the v2 rewrite
 -- path never noticed the asymmetry.
 --
--- Normalizing the recorded value type to VARCHAR before it leaves FE removes CHAR from the set of
--- types the merge can ever be asked for. The declared width goes with it: it was never enforced on
--- this path -- the subfield is read through the string reader -- so char(3) must not truncate, and
--- must return exactly what char, varchar and get_json_string return.
+-- Normalizing the recorded storage value type to VARCHAR removes CHAR from the merge lookup.
+-- The explicit expression CAST keeps its own semantics: sized CHAR truncates in the community
+-- model, while wildcard CHAR and VARCHAR reads preserve the complete logical subfield.
 --
 -- The JSON column is added by ALTER after the first load on purpose: the rowsets written before it
 -- carry no `j`, which is what puts the extended/default-value column on the read path next to the
@@ -75,7 +74,7 @@ set cbo_json_v2_rewrite = true;
 [ORDER]select id, cast(j->'$.s' as char) as s from dup_${uuid0} order by id;
 select count(*) from agg_${uuid0} where cast(j->'$.s' as char) = 'hello';
 
--- A declared width is not a truncation: char(3) must still answer 'charlie', like char and varchar.
+-- Explicit CHAR(3) returns three characters; wildcard CHAR/VARCHAR and VARCHAR(3) keep the full value.
 [ORDER]select id, cast(j->'$.s' as char(3)) as s from agg_${uuid0} order by id;
 [ORDER]select id, cast(j->'$.s' as varchar) as s from agg_${uuid0} order by id;
 [ORDER]select id, cast(j->'$.s' as varchar(3)) as s from agg_${uuid0} order by id;

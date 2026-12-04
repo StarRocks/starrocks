@@ -47,17 +47,14 @@ select k, hex(cast(j->'$.f2' as char)) as c from t2_${uuid0} order by k;
 -- The normalization drops the width before it reaches storage, so all of them now agree.
 select k, hex(cast(j->'$.f2' as char(20))) as c from t_${uuid0} order by k;
 select k, hex(cast(j->'$.f2' as char(20))) as c from t2_${uuid0} order by k;
--- A width narrower than the value used to TRUNCATE, and only here. The CHAR branch allocated a
--- buffer of the declared width and copied the whole default value into it, so char(3) over 'hello'
--- both answered 'hel' and wrote two bytes past a three-byte allocation. Everywhere else StarRocks
--- neglects the width of a string cast on purpose (be/src/exprs/cast_expr_tpl.hpp), so t2_ -- and a
--- real CHAR(3) column, and CAST('hello' AS char(3)) -- answer 'hello'.
+-- A narrow width must not reach the storage buffer: copying the whole default into CHAR(3) used
+-- to overwrite its allocation. Storage normalization reads the complete value safely; the explicit
+-- community CHAR(3) expression then truncates both defaulted and stored values to 'hel'.
 select k, hex(cast(j->'$.f2' as char(3))) as c from t_${uuid0} order by k;
 select k, hex(cast(j->'$.f2' as char(3))) as c from t2_${uuid0} order by k;
 select k, cast(j->'$.f2' as char(3)) as c from t_${uuid0} order by k;
--- The width reached the predicate as well, so a sized CHAR over the defaulted rows answered with
--- the wrong row set in both directions: the zero-padded value never equalled 'hello', and the
--- truncated one wrongly equalled 'hel'. t2_ stores the same subfield and is the yardstick.
+-- Predicates follow expression semantics: CHAR(20) equals 'hello' without zero padding, and
+-- CHAR(3) equals 'hel' rather than 'hello'. Storage normalization remains independent of this cast.
 select count(*) from t_${uuid0} where cast(j->'$.f2' as char(20)) = 'hello';
 select count(*) from t2_${uuid0} where cast(j->'$.f2' as char(20)) = 'hello';
 select count(*) from t_${uuid0} where cast(j->'$.f2' as char(3)) = 'hel';

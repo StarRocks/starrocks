@@ -176,14 +176,14 @@ select count(*) from agg_${uuid0} where cast(j->'$.s' as char) = 'hello';
 -- !result
 [ORDER]select id, cast(j->'$.s' as char(3)) as s from agg_${uuid0} order by id;
 -- result:
-1	hello
-2	world
-3	alpha
-4	bravo
-5	charlie
-6	delta
-7	echo
-8	foxtrot
+1	hel
+2	wor
+3	alp
+4	bra
+5	cha
+6	del
+7	ech
+8	fox
 -- !result
 [ORDER]select id, cast(j->'$.s' as varchar) as s from agg_${uuid0} order by id;
 -- result:

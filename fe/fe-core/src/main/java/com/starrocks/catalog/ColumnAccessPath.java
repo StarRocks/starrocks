@@ -95,10 +95,9 @@ public class ColumnAccessPath {
      *       ({@link ScalarType#isWildcardChar()}), which is legal and meaningful in the expression
      *       world but reaches BE as an {@code int32} that downstream code reads unsigned, i.e.
      *       4294967295.</li>
-     *   <li>CHAR has no storage counterpart on this path at all: the flat subfield on disk is always
-     *       VARCHAR, and BE's own cast factory rewrites CHAR to VARCHAR before evaluating
-     *       ({@code be/src/exprs/cast_expr.cpp}), so the CHAR only survives as a storage type that
-     *       parts of the storage layer are not prepared for.</li>
+     *   <li>CHAR is an expression type on this path, while the flat subfield reader uses VARCHAR.
+     *       Its storage descriptor must therefore be normalized independently of the expression's
+     *       declared CHAR type and length.</li>
      * </ul>
      *
      * <p>Normalizing here -- the single place a value type is recorded -- keeps the expression world
@@ -107,14 +106,11 @@ public class ColumnAccessPath {
      *
      * <p>The declared width is deliberately dropped rather than clamped, unlike
      * {@code AnalyzerUtils#transformTableColumnType} which keeps {@code min(len, max)} when it
-     * materializes a real column. Here the width has never been enforced: BE reads the subfield
-     * through the string reader and ignores it, so {@code CAST(j->'$.s' AS char(3))} does not
-     * truncate a stored subfield. The one place the width was read is
-     * {@code DefaultValueColumnIterator}'s CHAR branch, and there it truncated -- which is a
-     * behaviour {@code CAST} is not supposed to have anywhere in StarRocks
-     * ({@code be/src/exprs/cast_expr_tpl.hpp}: "neglect of the length of char/varchar and return
-     * input column directly"). Clamping to {@code min(len, max)} would preserve exactly that one
-     * wrong behaviour; taking the max drops the width the way every other string cast does.</p>
+     * materializes a real column. The reader must fetch the complete logical subfield before an
+     * expression cast runs. An explicit {@code CAST(j->'$.s' AS char(3))} still truncates according
+     * to CHAR expression semantics; that width must not restrict the storage buffer or the value
+     * supplied to other expressions. Wildcard CHAR and VARCHAR reads keep their existing value
+     * semantics. Widening the storage type to the maximum separates those two responsibilities.</p>
      *
      * <p>Callers outside this class use it to compare two recorded value types on the same
      * footing: an already-normalized one against a raw one would differ by primitive type and
