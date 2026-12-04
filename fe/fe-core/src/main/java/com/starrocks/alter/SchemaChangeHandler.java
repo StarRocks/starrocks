@@ -914,8 +914,6 @@ public class SchemaChangeHandler extends AlterHandler {
             }
         }
 
-<<<<<<< HEAD
-=======
         // JSON has no zonemap, so canReuseZonemapIndex() below trivially returns true for it and would let
         // JSON -> CHAR/VARCHAR take the fast path. That conversion must not skip the rewrite: the stored JSON
         // text can be longer than the target string length, and only the rewrite path validates it. Taking the
@@ -925,8 +923,6 @@ public class SchemaChangeHandler extends AlterHandler {
             return false;
         }
 
-        // Not need for widen varchar length
->>>>>>> 8d7a8d8 ([BugFix] Exclude JSON to VARCHAR from fast schema evolution (#85365))
         if (!SchemaChangeTypeCompatibility.canReuseZonemapIndex(oriColumn.getType(), modColumn.getType())) {
             return false;
         }
