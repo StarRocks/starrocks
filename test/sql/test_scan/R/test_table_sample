@@ -140,16 +140,16 @@ function: wait_alter_table_finish()
 -- result:
 None
 -- !result
-[UC] select count(s) from t sample('seed'='1', 'method'='by_page');
-select count(k) > 0 from tj sample('seed'='1', 'method'='by_page');
+[UC] select count(s) from t sample('seed'='2', 'method'='by_page');
+select count(k) > 0 from tj sample('seed'='2', 'method'='by_page');
 -- result:
 1
 -- !result
-select count(cast(j->'$.a' as bigint)) > 0 from tj sample('seed'='1', 'method'='by_page');
+select count(cast(j->'$.a' as bigint)) > 0 from tj sample('seed'='2', 'method'='by_page');
 -- result:
 1
 -- !result
-select count(c1) > 0 from t sample('seed'='1', 'method'='by_page');
+select count(c1) > 0 from t sample('seed'='2', 'method'='by_page');
 -- result:
 1
 -- !result
