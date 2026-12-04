@@ -40,9 +40,11 @@
 #include "storage/tablet_manager.h"
 #include "storage/txn_manager.h"
 #include "storage_primitive/schema_helper.h"
+#include "storage_primitive/tablet_column_type_utils.h"
 #include "testutil/column_test_helper.h"
 #include "testutil/schema_test_helper.h"
 #include "testutil/tablet_test_helper.h"
+#include "types/type_descriptor.h"
 
 namespace starrocks {
 
@@ -257,6 +259,25 @@ TEST_F(SchemaChangeTest, column_with_row) {
     ASSERT_TRUE(base_tablet != nullptr);
     ASSERT_EQ(base_tablet->tablet_schema()->columns().back().name(), Schema::FULL_ROW_COLUMN);
     ASSERT_EQ(base_tablet->tablet_schema()->columns().back().unique_id(), 4);
+
+    // The full-row column must keep the same definition it had when it was built from the legacy
+    // TColumnType, in particular index_length 0 rather than the VARCHAR fallback of 10.
+    {
+        const TabletColumn& row_column = base_tablet->tablet_schema()->columns().back();
+        EXPECT_EQ(TYPE_VARCHAR, row_column.type());
+        EXPECT_EQ(get_tablet_column_field_length_by_type(TYPE_VARCHAR, TypeDescriptor::MAX_VARCHAR_LENGTH),
+                  row_column.length());
+        EXPECT_EQ(0, row_column.index_length());
+        EXPECT_TRUE(row_column.has_precision());
+        EXPECT_EQ(0, row_column.precision());
+        EXPECT_TRUE(row_column.has_scale());
+        EXPECT_EQ(0, row_column.scale());
+        EXPECT_FALSE(row_column.is_key());
+        EXPECT_FALSE(row_column.is_nullable());
+        EXPECT_EQ(STORAGE_AGGREGATE_REPLACE, row_column.aggregation());
+        EXPECT_TRUE(row_column.has_default_value());
+        EXPECT_EQ("", row_column.default_value());
+    }
 
     TabletSharedPtr new_tablet = _tablet_mgr->get_tablet(new_tablet_id);
     ASSERT_TRUE(new_tablet != nullptr);

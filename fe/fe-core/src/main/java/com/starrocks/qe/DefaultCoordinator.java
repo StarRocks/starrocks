@@ -60,7 +60,6 @@ import com.starrocks.common.util.AuditStatisticsUtil;
 import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.RuntimeProfile;
-import com.starrocks.connector.exception.GlobalDictNotMatchException;
 import com.starrocks.connector.exception.RemoteFileNotFoundException;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.datacache.DataCacheSelectMetrics;
@@ -1124,10 +1123,6 @@ public class DefaultCoordinator extends Coordinator {
 
             if (status.isLakeMetaVersionNotFound()) {
                 throw new LakeMetaVersionNotFoundException(status.getErrorMsg());
-            }
-
-            if (status.isGlobalDictNotMatch()) {
-                throw new GlobalDictNotMatchException(status.getErrorMsg());
             }
 
             if (status.isRpcError()) {
