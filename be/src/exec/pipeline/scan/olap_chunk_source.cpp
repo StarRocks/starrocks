@@ -63,6 +63,12 @@
 #include "storage/flat_json_metrics.h"
 #include "storage/metadata_util.h"
 #include "storage/predicate_parser.h"
+<<<<<<< HEAD
+=======
+#include "storage/rowset/rowset.h"
+#include "storage/rowset/segment.h"
+#include "storage/rowset/segment_options.h"
+>>>>>>> approved-change
 #include "storage/storage_engine.h"
 #include "storage/virtual_column_utils.h"
 #include "storage_primitive/projection_iterator.h"
@@ -668,6 +674,41 @@ Status OlapChunkSource::_init_olap_reader(RuntimeState* runtime_state) {
         rowsets.emplace_back(std::dynamic_pointer_cast<Rowset>(rowset));
     }
 
+<<<<<<< HEAD
+=======
+    // BM25 Phase-1 (shared-nothing): compute tablet-local stats over the same rowsets this scan reads, before
+    // _reader->open consumes them. Shared with the lake path via build_tablet_bm25_stats; only obtaining the
+    // segments differs (local rowsets, loaded on demand -- Rowset::load() is idempotent).
+    if (_params.bm25_search_option != nullptr && _params.bm25_search_option->enable) {
+        OlapReaderStatistics phase1_stats;
+        DeferOp update_dcg_timer(
+                [&] { COUNTER_UPDATE(_get_delta_column_group_timer, phase1_stats.get_delta_column_group_ns); });
+        SegmentReadOptions opts;
+        opts.tablet_schema = _tablet_schema;
+        opts.version = _version;
+        opts.stats = &phase1_stats;
+        opts.is_cancelled = &runtime_state->cancelled_ref();
+        const bool primary_key = _tablet_schema->keys_type() == PRIMARY_KEYS;
+        std::vector<SegmentSharedPtr> segments;
+        for (const auto& rowset : rowsets) {
+            RETURN_IF_CANCELLED(runtime_state);
+            RETURN_IF_ERROR(rowset->load());
+            auto segs = rowset->get_segments();
+            if (primary_key) {
+                opts.tablet_id = rowset->rowset_meta()->tablet_id();
+                opts.rowset_id = rowset->rowset_meta()->get_rowset_seg_id();
+                opts.dcg_loader = rowset->new_dcg_loader();
+                RETURN_IF_ERROR(resolve_bm25_pk_segments(*_params.bm25_search_option, opts, &segs));
+            }
+            segments.insert(segments.end(), segs.begin(), segs.end());
+        }
+        RETURN_IF_CANCELLED(runtime_state);
+        ASSIGN_OR_RETURN(_params.bm25_stats,
+                         build_tablet_bm25_stats(*_tablet_schema, *_params.bm25_search_option, segments,
+                                                 LakeIOOptions{}, _params.use_page_cache, &phase1_stats));
+    }
+
+>>>>>>> approved-change
     _reader = std::make_shared<TabletReader>(_tablet, Version(_morsel->from_version(), _version),
                                              std::move(child_schema), std::move(rowsets), &_tablet_schema);
     _reader->set_use_gtid(_morsel->get_olap_scan_range()->__isset.gtid);
