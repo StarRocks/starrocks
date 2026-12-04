@@ -25,4 +25,12 @@ public interface LoadTaskCallback {
     void onTaskFinished(TaskAttachment attachment);
 
     void onTaskFailed(long taskId, FailMsg failMsg, TaskAttachment attachment);
+
+    /**
+     * Whether task {@code taskId} belongs to the attempt the job is running now. A job that retries by replacing its
+     * tasks (BrokerLoadJob) answers false for a task of a replaced attempt, which can still run and report afterwards.
+     */
+    default boolean isTaskOfCurrentAttempt(long taskId) {
+        return true;
+    }
 }

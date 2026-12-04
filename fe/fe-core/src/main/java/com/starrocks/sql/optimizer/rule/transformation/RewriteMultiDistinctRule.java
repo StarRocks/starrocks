@@ -34,11 +34,13 @@ import com.starrocks.sql.optimizer.operator.pattern.Pattern;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rule.RuleType;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.sql.optimizer.statistics.StatisticsCalculator;
+import com.starrocks.type.BooleanType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.Type;
 
@@ -68,6 +70,10 @@ public class RewriteMultiDistinctRule extends TransformationRule {
             return true;
         }
 
+        if (hasMultiArgConstantCountDistinct(agg)) {
+            return true;
+        }
+
         // if have multiple distinct functions and their distinct input cols are not exactly same
         Optional<List<ColumnRefOperator>> distinctCols = Utils.extractCommonDistinctCols(agg.getAggregations().values());
         if (distinctCols.isEmpty()) {
@@ -89,6 +95,9 @@ public class RewriteMultiDistinctRule extends TransformationRule {
     public List<OptExpression> transform(OptExpression input, OptimizerContext context) {
         if (isComplexConstantCountDistinct(input)) {
             return rewriteComplexConstantDistinct(input);
+        }
+        if (hasMultiArgConstantCountDistinct((LogicalAggregationOperator) input.getOp())) {
+            return rewriteMultiArgConstantCountDistinct(input);
         }
         if (useCteToRewrite(input, context)) {
             MultiDistinctByCTERewriter rewriter = new MultiDistinctByCTERewriter();
@@ -133,11 +142,52 @@ public class RewriteMultiDistinctRule extends TransformationRule {
         return Lists.newArrayList(OptExpression.create(newAgg, input.getInputs()));
     }
 
+    private static boolean isMultiArgConstantCountDistinct(CallOperator call) {
+        return call.isDistinct() && call.isConstant() && FunctionSet.COUNT.equalsIgnoreCase(call.getFnName())
+                && call.getChildren().size() > 1;
+    }
+
+    private static boolean hasMultiArgConstantCountDistinct(LogicalAggregationOperator agg) {
+        return agg.getAggregations().values().stream().anyMatch(RewriteMultiDistinctRule::isMultiArgConstantCountDistinct);
+    }
+
+    // count(distinct c1, ..., cn) over constants has no distinct column, so the split rules plan it like a
+    // single-argument distinct, and multi_distinct_count reads only c1: count(distinct 1, NULL) returned 1.
+    // Rewrite it to the single-argument count(distinct if(c1 IS NULL OR ... OR cn IS NULL, NULL, 1)).
+    private List<OptExpression> rewriteMultiArgConstantCountDistinct(OptExpression input) {
+        LogicalAggregationOperator agg = (LogicalAggregationOperator) input.getOp();
+        Map<ColumnRefOperator, CallOperator> newAggregations = Maps.newHashMap();
+        agg.getAggregations().forEach((k, v) -> {
+            if (!isMultiArgConstantCountDistinct(v)) {
+                newAggregations.put(k, v);
+                return;
+            }
+            ScalarOperator anyNull = Utils.compoundOr(v.getChildren().stream()
+                    .map(child -> (ScalarOperator) new IsNullPredicateOperator(child)).collect(Collectors.toList()));
+            Function ifFn = ExprUtils.getBuiltinFunction(FunctionSet.IF,
+                    new Type[] {BooleanType.BOOLEAN, IntegerType.TINYINT, IntegerType.TINYINT},
+                    Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+            CallOperator argument = new CallOperator(FunctionSet.IF, IntegerType.TINYINT,
+                    Lists.newArrayList(anyNull, ConstantOperator.createNull(IntegerType.TINYINT),
+                            ConstantOperator.createTinyInt((byte) 1)), ifFn);
+            Function countFn = ExprUtils.getBuiltinFunction(FunctionSet.COUNT, new Type[] {IntegerType.TINYINT},
+                    Function.CompareMode.IS_NONSTRICT_SUPERTYPE_OF);
+            newAggregations.put(k, new CallOperator(FunctionSet.COUNT, v.getType(), Lists.newArrayList(argument),
+                    countFn, true));
+        });
+        LogicalAggregationOperator newAgg =
+                LogicalAggregationOperator.builder().withOperator(agg).setAggregations(newAggregations).build();
+        return Lists.newArrayList(OptExpression.create(newAgg, input.getInputs()));
+    }
+
     private boolean useCteToRewrite(OptExpression input, OptimizerContext context) {
         LogicalAggregationOperator agg = (LogicalAggregationOperator) input.getOp();
         List<CallOperator> distinctAggOperatorList = agg.getAggregations().values().stream()
                 .filter(CallOperator::isDistinct).collect(Collectors.toList());
-        boolean hasMultiColumns = distinctAggOperatorList.stream().anyMatch(f -> f.getColumnRefs().size() > 1);
+        // A distinct function with several arguments counts as multiple columns even when the arguments read
+        // only one column, like count(distinct v, NULL): multi_distinct_count reads only its first argument.
+        boolean hasMultiColumns = distinctAggOperatorList.stream()
+                .anyMatch(f -> f.getColumnRefs().size() > 1 || f.getChildren().size() > 1);
         // exist multiple distinct columns should enable cte use
         if (hasMultiColumns) {
             if (!context.getSessionVariable().isCboCteReuse()) {

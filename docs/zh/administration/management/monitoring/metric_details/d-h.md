@@ -413,6 +413,18 @@ products: [oss, enterprise, cloud, anywhere]
 - 类型: 平均值
 - 描述: 模式变更中的作业数量。
 
+## `flat_json_compaction_fallback_total`
+
+- 单位：计数
+- 类型：累积值
+- 描述：Compaction 中扁平化失败后回退为普通 JSON 的尝试次数。不包括普通 JSON 合并，以及由 `flat_json_compaction_plain_fallback_total` 统计的内存阈值触发的回退。
+
+## `flat_json_write_fallback_total`
+
+- 单位：计数
+- 类型：累积值
+- 描述：导入时扁平化失败后回退为普通 JSON 的尝试次数。不包括没有值得提取的路径的列。
+
 ## `float_column_pool_bytes`
 
 - 单位: 字节
