@@ -481,8 +481,8 @@ StatusOr<bool> RowsetUpdateState::file_exist(const std::string& full_path) {
 
 // Use the version-pinned publish metadata, shared with the schema used by this rewrite.
 // A cache lookup here could use a different table-config version from that schema.
-static std::shared_ptr<FlatJsonConfig> rewrite_flat_json_config(const RowsetUpdateStateParams& params) {
-    if (!params.metadata->has_flat_json_config()) {
+std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params) {
+    if (params.metadata == nullptr || !params.metadata->has_flat_json_config()) {
         return nullptr;
     }
     auto flat_json_config = std::make_shared<FlatJsonConfig>();
@@ -547,7 +547,7 @@ Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, c
         src.bundle_file_offset = rowset_meta.bundle_file_offsets(segment_id);
     }
 
-    auto flat_json_config = rewrite_flat_json_config(params);
+    auto flat_json_config = publish_flat_json_config(params);
     int64_t t_rewrite_start = MonotonicMillis();
     if (has_auto_increment_partial_update_state(params) &&
         !_auto_increment_partial_update_states[segment_id].skip_rewrite) {
