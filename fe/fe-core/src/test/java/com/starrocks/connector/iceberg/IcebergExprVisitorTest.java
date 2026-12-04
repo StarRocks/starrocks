@@ -39,6 +39,7 @@ import com.starrocks.type.StringType;
 import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.expressions.And;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.types.Types;
@@ -216,6 +217,9 @@ public class IcebergExprVisitorTest {
         expectedExpr = Expressions.notIn("k6", inList);
         Assertions.assertTrue(convertedExpr.toString().contains(expectedExpr.toString()),
                 "Generated notIn expression must retain the native predicate");
+        Assertions.assertTrue(convertedExpr instanceof And);
+        Assertions.assertEquals(expectedExpr.toString(), ((And) convertedExpr).left().toString(),
+                "The supplementary ranges must preserve the original complete native gate");
 
         // like
         value = ConstantOperator.createVarchar("a%");
