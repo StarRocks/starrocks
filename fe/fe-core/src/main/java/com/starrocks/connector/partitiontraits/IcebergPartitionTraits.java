@@ -101,6 +101,21 @@ public class IcebergPartitionTraits extends DefaultTraits {
         return result;
     }
 
+    @Override
+    public Map<String, long[]> getPartitionScanSizes(List<String> partitionNames) {
+        Map<String, long[]> result = new HashMap<>();
+        List<PartitionInfo> partitions = getPartitions(partitionNames);
+        for (int i = 0; i < partitionNames.size() && i < partitions.size(); i++) {
+            if (partitions.get(i) instanceof Partition partition
+                    && partition.getDataFileCount() >= 0 && partition.getDataFileSizeInBytes() >= 0) {
+                result.put(partitionNames.get(i),
+                        new long[] {partition.getDataFileCount(), partition.getDataFileSizeInBytes(),
+                                partition.getRecordCount()});
+            }
+        }
+        return result;
+    }
+
     private Snapshot readSnapshot() {
         Optional<Long> snapshotId = readVersionRange().end();
         return snapshotId.map(id -> ((IcebergTable) table).getNativeTable().snapshot(id)).orElse(null);

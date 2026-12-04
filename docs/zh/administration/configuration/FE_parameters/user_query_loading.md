@@ -182,6 +182,42 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 一列的统计信息被记录下来所需的最低覆盖率——即本次外部表统计收集请求的分区中，实际采集成功的比例下限。被中断的收集（部分查询被容忍跳过，或任务中途失败）仍会把已读取分区的行写入并记录请求了多少个分区，读路径据此正确放大。但覆盖率低到一定程度就不值得了：行数可以按采集到的分区外推，NDV 不能，而 NDV 恰恰是 join 基数估算最敏感的输入。一列只采到二十分之一的分区，就会给优化器一个偏低约 20 倍、却被当作事实的 NDV。低于该比例的列不写元数据，优化器退回 connector 自身的表元数据：行数准确、没有 NDV，用默认选择率总好过一个自信的错误值。该比例以本次收集"请求了多少分区"为分母，而不是整表分区数，因此采样不会仅仅因为是采样就被判为覆盖不足。取值 `0` 或更小表示采到多少就记多少。
 - 引入版本: v4.2.0
 
+### `connector_table_analyze_partitions_per_query`
+
+- 默认值: 16
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 一条外部表（Iceberg）统计信息收集查询最多收集的分区数。只要若干小分区在元数据中的行数、文件数和数据大小合计不超过扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`），就会在一条查询中按分区分组一起收集，从而减少分区多且小的表的收集查询数量。取值 `1` 表示每个分区一条查询。
+- 引入版本: -
+
+### `connector_table_analyze_collect_sql_shape`
+
+- 默认值: agg
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表统计信息收集查询的 SQL 形式。`agg` 在一次聚合中计算所有列的统计信息，再把结果转换为每列一行，BE CPU 开销更低；`cte` 扫描一次数据，在共享的扫描上为每列各执行一次聚合。有效值：`agg` 和 `cte`。
+- 引入版本: -
+
+### `connector_table_analyze_sample_enumeration_ratio`
+
+- 默认值: 100
+- 类型: Long
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表（Iceberg）统计信息扫描被扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`）截断时，最多列举的文件数，以 `connector_table_analyze_scan_files_cap` 的倍数表示。这类扫描按文件路径的哈希从范围内的全部文件中挑选要读的文件，因此需要列举所有文件。列举的文件数达到文件数上限的该倍数后，FE 停止列举，从已列举的文件中挑选，使文件数很多的表的 FE 规划开销保持有界。由于该上限随文件数上限变化，调整文件数上限不会改变已列举文件中被读取的比例。值为 `0` 或更小，或未设置文件数上限时，表示不限制。
+- 引入版本: -
+
+### `connector_table_analyze_sample_outlier_budget_ratio`
+
+- 默认值: 0.05
+- 类型: Double
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表 ANALYZE SAMPLE 为读取明显大于其他分区的分区而允许额外增加的读取量占采样读取量的比例。这些分区与包含分区列 NULL 值的分区单独作为一层。包含 NULL 值的分区总是会被读取，每个分区的读取量受单条查询扫描上限的约束，表的行数、NULL 数和 NDV 根据 Connector 元数据中的分区大小按层估计。取值 `0` 表示关闭分层采样。
+- 引入版本: -
+
 ### `connector_table_analyze_dropped_partition_stats_cleanup_interval_second`
 
 - 默认值: 3600

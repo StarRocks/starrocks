@@ -923,6 +923,8 @@ public class StatisticExecutor {
                         columnsToCommit, commitAnalyzeType, updateTimeOf(analyzeStatus),
                         statsJob.getProperties(), sampledPartitions, fullCoveragePartitions, allPartitionSize,
                         collectedPartitionsByColumn, requestedPartitionCountByColumn, partialFullCommit,
+                        statsJob instanceof ExternalFullStatisticsCollectJob estimatingJob
+                                ? estimatingJob.getSampleEstimates() : Collections.emptyMap(),
                         refreshAsync);
             }
         }
@@ -989,6 +991,22 @@ public class StatisticExecutor {
                                        int allPartitionSize, Map<String, Set<Long>> collectedPartitionsByColumn,
                                        Map<String, Integer> requestedPartitionCountByColumn,
                                        boolean dropRecordedPartitions, boolean refreshAsync) {
+        commitExternalColumnStatsMeta(db, table, catalogName, allJobColumnNames, columnNamesToCommit, jobAnalyzeType,
+                updateTime, properties, sampledPartitions, fullCoveragePartitions, allPartitionSize,
+                collectedPartitionsByColumn, requestedPartitionCountByColumn, dropRecordedPartitions,
+                Collections.emptyMap(), refreshAsync);
+    }
+
+    // `sampleEstimates`: whole-table values estimated from a sample (see
+    // ExternalFullStatisticsCollectJob#getSampleEstimates), recorded on the columns this commit writes.
+    void commitExternalColumnStatsMeta(Database db, Table table, String catalogName, List<String> allJobColumnNames,
+                                       List<String> columnNamesToCommit, StatsConstants.AnalyzeType jobAnalyzeType,
+                                       LocalDateTime updateTime, Map<String, String> properties,
+                                       Set<Long> sampledPartitions, Set<Long> fullCoveragePartitions,
+                                       int allPartitionSize, Map<String, Set<Long>> collectedPartitionsByColumn,
+                                       Map<String, Integer> requestedPartitionCountByColumn,
+                                       boolean dropRecordedPartitions,
+                                       Map<String, ExternalSampleEstimate> sampleEstimates, boolean refreshAsync) {
         AnalyzeMgr analyzeMgr = GlobalStateMgr.getCurrentState().getAnalyzeMgr();
         // Read-modify-write, serialized against any other job committing metadata for this table: this
         // clones what is there, merges this job's columns into it and writes the result back, and an
@@ -997,7 +1015,7 @@ public class StatisticExecutor {
                 current -> buildExternalBasicStatsMeta(current, db, table, catalogName, allJobColumnNames,
                         columnNamesToCommit, jobAnalyzeType, updateTime, properties, sampledPartitions,
                         fullCoveragePartitions, allPartitionSize, collectedPartitionsByColumn,
-                        requestedPartitionCountByColumn, dropRecordedPartitions));
+                        requestedPartitionCountByColumn, dropRecordedPartitions, sampleEstimates));
         analyzeMgr.refreshConnectorTableBasicStatisticsCache(catalogName, db.getFullName(), table.getName(),
                 columnNamesToCommit, refreshAsync);
     }
@@ -1011,7 +1029,8 @@ public class StatisticExecutor {
             StatsConstants.AnalyzeType jobAnalyzeType, LocalDateTime updateTime, Map<String, String> properties,
             Set<Long> sampledPartitions, Set<Long> fullCoveragePartitions, int allPartitionSize,
             Map<String, Set<Long>> collectedPartitionsByColumn,
-            Map<String, Integer> requestedPartitionCountByColumn, boolean dropRecordedPartitions) {
+            Map<String, Integer> requestedPartitionCountByColumn, boolean dropRecordedPartitions,
+            Map<String, ExternalSampleEstimate> sampleEstimates) {
         ExternalBasicStatsMeta externalBasicStatsMeta = currentMeta;
         if (externalBasicStatsMeta == null) {
             externalBasicStatsMeta = new ExternalBasicStatsMeta(catalogName, db.getFullName(),
@@ -1079,6 +1098,12 @@ public class StatisticExecutor {
             StatsConstants.AnalyzeType columnAnalyzeType = isDirectValue ? StatsConstants.AnalyzeType.FULL : jobAnalyzeType;
             ColumnStatsMeta meta = new ColumnStatsMeta(column, columnAnalyzeType, updateTime,
                     columnSampledPartitions, allPartitionSize, requestedPartitionCount);
+            ExternalSampleEstimate estimate = sampleEstimates.get(column);
+            if (estimate != null) {
+                meta.setSampleNdvEstimate(estimate.ndv());
+                meta.setSampleRowCountEstimate(estimate.rowCount());
+                meta.setSampleNullCountEstimate(estimate.nullCount());
+            }
             externalBasicStatsMeta.addColumnStatsMeta(meta);
         }
         // Persist the table UUID (best-effort) so followers can invalidate the connector stats cache
