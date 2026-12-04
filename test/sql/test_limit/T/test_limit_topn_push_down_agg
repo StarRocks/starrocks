@@ -1,0 +1,12 @@
+-- name: test_limit_topn_push_down_agg
+-- RB-2070: the top-n TF_PUSH_DOWN_TOPN_AGG puts above the pre-aggregation is per pipeline; in an UNPARTITIONED fragment
+-- the exchange above it must not stop after the limit, or groups are lost
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE t (k INT, a INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 4 PROPERTIES('replication_num'='1');
+INSERT INTO t VALUES (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7);
+set pipeline_dop = 4;
+WITH w AS (SELECT k FROM t ORDER BY k) SELECT DISTINCT x.a FROM w CROSS JOIN [BROADCAST] t AS x ORDER BY 1 LIMIT 3;
+WITH w AS (SELECT k FROM t ORDER BY k) SELECT x.a, COUNT(*) FROM w CROSS JOIN [BROADCAST] t AS x GROUP BY x.a ORDER BY 1 DESC LIMIT 2, 3;
+WITH w AS (SELECT k FROM t ORDER BY k) SELECT DISTINCT x.a FROM w CROSS JOIN [BROADCAST] t AS x ORDER BY 1 LIMIT 3 OFFSET 4;
+drop database db_${uuid0};

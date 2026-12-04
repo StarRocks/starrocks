@@ -251,6 +251,7 @@ void BackendMetricsInitializer::initialize(ProcessMetricsRegistry* process_metri
     // switch can be turned on at runtime.
     if (!config::enable_poco_client_for_aws_sdk) {
         ObjectStorageFastRetryMetrics::instance()->install(registry);
+        ObjectStorageSharedDns::instance()->install(registry);
     }
     AIMetrics::instance()->install(registry);
     ServiceMetrics::instance()->install(registry);
