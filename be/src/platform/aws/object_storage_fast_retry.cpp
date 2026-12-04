@@ -65,6 +65,7 @@ thread_local int64_t tls_short_timeout_ms = 0;
 struct IdleWatch {
     int64_t idle_ms = 0;
     FastRetryBudget* budget = nullptr;
+    int64_t max_tokens = 0;
     std::chrono::steady_clock::time_point last_byte;
     curl_off_t received = 0;
     bool expired = false;
@@ -82,7 +83,7 @@ struct IdleWatch {
         if (now - watch->last_byte < std::chrono::milliseconds(watch->idle_ms)) {
             return 0;
         }
-        if (!watch->budget->try_acquire()) {
+        if (!watch->budget->try_acquire(watch->max_tokens)) {
             watch->no_budget = true;
             return 0;
         }
@@ -285,24 +286,31 @@ FastRetryPolicy fast_retry_policy(FastRetryRequestClass request_class) {
     policy.timeout_ms = std::max<int64_t>(policy.timeout_ms, 0);
     policy.short_attempts = std::clamp<int32_t>(policy.short_attempts, 1, kMaxFastRetryShortAttempts);
     policy.budget_percent = std::clamp<int32_t>(config::object_storage_fast_retry_budget_percent, 0, 100);
+    policy.budget_max_tokens = std::max<int64_t>(config::object_storage_fast_retry_budget_max_tokens, 0);
     return policy;
 }
 
-bool FastRetryBudget::try_acquire() {
-    int64_t current = _milli_tokens.load(std::memory_order_relaxed);
-    while (current >= kMilliTokensPerToken) {
-        if (_milli_tokens.compare_exchange_weak(current, current - kMilliTokensPerToken, std::memory_order_relaxed)) {
+bool FastRetryBudget::try_acquire(int64_t max_tokens) {
+    const int64_t max_milli_tokens = max_tokens * kMilliTokensPerToken;
+    int64_t used = _used_milli_tokens.load(std::memory_order_relaxed);
+    while (max_milli_tokens - used >= kMilliTokensPerToken) {
+        if (_used_milli_tokens.compare_exchange_weak(used, used + kMilliTokensPerToken, std::memory_order_relaxed)) {
             return true;
         }
     }
     return false;
 }
 
-void FastRetryBudget::add(int64_t milli_tokens) {
-    int64_t current = _milli_tokens.load(std::memory_order_relaxed);
-    while (milli_tokens > 0 && current < kMaxMilliTokens &&
-           !_milli_tokens.compare_exchange_weak(current, std::min(current + milli_tokens, kMaxMilliTokens),
-                                                std::memory_order_relaxed)) {
+int64_t FastRetryBudget::tokens(int64_t max_tokens) const {
+    const int64_t left = max_tokens * kMilliTokensPerToken - _used_milli_tokens.load(std::memory_order_relaxed);
+    return std::max<int64_t>(left, 0) / kMilliTokensPerToken;
+}
+
+void FastRetryBudget::give_back(int64_t milli_tokens) {
+    int64_t used = _used_milli_tokens.load(std::memory_order_relaxed);
+    while (milli_tokens > 0 && used > 0 &&
+           !_used_milli_tokens.compare_exchange_weak(used, std::max<int64_t>(used - milli_tokens, 0),
+                                                     std::memory_order_relaxed)) {
     }
 }
 
@@ -414,12 +422,12 @@ std::shared_ptr<Aws::Http::HttpResponse> FastRetryCurlHttpClient::make_request_w
         // classes carry a whole-request timeout, whose token is taken before the send, so that concurrent sends
         // cannot overdraw the budget.
         const bool watch_idle = short_timeout && request_class == FastRetryRequestClass::GET_OBJECT;
-        if (short_timeout && !watch_idle && !budget.try_acquire()) {
+        if (short_timeout && !watch_idle && !budget.try_acquire(policy.budget_max_tokens)) {
             metrics->increment(request_class, FastRetryResult::NO_BUDGET);
             short_timeout = false;
         }
         ScopedToken token(short_timeout && !watch_idle ? &budget : nullptr);
-        IdleWatch idle_watch{.idle_ms = policy.timeout_ms, .budget = &budget};
+        IdleWatch idle_watch{.idle_ms = policy.timeout_ms, .budget = &budget, .max_tokens = policy.budget_max_tokens};
         const auto start = std::chrono::steady_clock::now();
         std::shared_ptr<Aws::Http::HttpResponse> response;
         {
