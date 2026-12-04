@@ -270,9 +270,10 @@ const map<string, THdfsCompression> COMPRESSION_MAP = {
 
 struct TColumn {                                                                                      
     1: required string column_name          
-    // Deprecated, use |index_len| and |type_desc| instead.                                           
+    // Deprecated and no longer read by BE, use |index_len| and |type_desc| instead.
     // TColumnType is too simple to represent complex types, e.g, array.
-    2: optional Types.TColumnType column_type      
+    // Kept only to reserve the field id; do not set it.
+    2: optional Types.TColumnType column_type
     3: optional Types.TAggregationType aggregation_type
     4: optional bool is_key                      
     5: optional bool is_allow_null                                                                    
@@ -294,7 +295,7 @@ struct TColumn {
     // How many bytes used for short key index encoding.
     // For fixed-length column, this value may be ignored by BE when creating a tablet.
     20: optional i32 index_len                 
-    // column type. If this field is set, the |column_type| will be ignored.
+    // Column type. Required by BE; a TColumn without it is invalid.
     21: optional Types.TTypeDesc type_desc
     // Default value expression for complex types (array/map/struct).
     // If set, BE will evaluate this expression and convert to JSON string for storage.
