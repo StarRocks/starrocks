@@ -1519,6 +1519,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 当 StarRocks 反序列化 `information_schema.task_runs` 的 TaskRun 历史行时，损坏或无效的 JSON 行通常会导致反序列化记录警告并抛出 RuntimeException。如果此项设置为 `true`，系统将捕获反序列化错误，跳过格式错误的记录，并继续处理剩余行而不是使查询失败。这将使 `information_schema.task_runs` 查询能够容忍 `_statistics_.task_run_history` 表中的错误条目。请注意，启用它将静默丢弃损坏的历史记录（潜在数据丢失），而不是显式报错。
 - 引入版本: v3.3.3, v3.4.0, v3.5.0
 
+### `image_download_speed_limit_mb_per_second`
+
+- 默认值: 300
+- 类型: Int
+- 单位: MB/s
+- 是否可变: Yes
+- 描述: FE 从其他 FE 下载元数据镜像文件时的最大速度。每次 checkpoint 完成后都会下载镜像：Leader FE 从生成镜像的 FE 下载，其他 FE 再从 Leader FE 下载。镜像文件与 BDB JE 元数据日志写在同一块磁盘上，以磁盘的最大速度写入镜像会拖慢元数据日志的写入。FE 启动时从 helper 节点下载镜像（例如新 FE 加入集群时）不受此限制。取值小于或等于 `0` 表示不限速。修改后从下一次下载开始生效。
+- 引入版本: v26.4
+
+### `image_download_sync_interval_mb`
+
+- 默认值: 100
+- 类型: Int
+- 单位: MB
+- 是否可变: Yes
+- 描述: FE 从其他 FE 下载元数据镜像文件时，每写入这么多数据就将文件刷盘一次，而不是等下载完成后一次性刷盘。一次性刷入几 GB 的镜像会让元数据盘在整个写入期间保持繁忙，同一块磁盘上的元数据日志写入需要排队等待。取值小于或等于 `0` 表示只在下载完成后刷盘一次。修改后从下一次下载开始生效。
+- 引入版本: v26.4
+
 ### `lock_checker_interval_second`
 
 - 默认值: 30
