@@ -499,7 +499,9 @@ public class CachingIcebergCatalog implements IcebergCatalog {
 
     private void refreshTableUnderLock(String dbName, String tableName, ConnectContext ctx, ExecutorService executorService) {
         IcebergTableName icebergTableName = new IcebergTableName(dbName, tableName);
-        Table cachedTable = tables.getIfPresent(icebergTableName);
+        // Read quietly: on an entry past refreshAfterWrite a plain read starts Caffeine's own reload, which
+        // replaces the entry under this refresh and makes replaceCachedTable drop it from the cache.
+        Table cachedTable = tables.policy().getIfPresentQuietly(icebergTableName);
         if (cachedTable == null) {
             partitionCache.invalidate(icebergTableName);
         } else {
