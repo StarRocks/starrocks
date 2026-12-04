@@ -51,12 +51,12 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.math.RoundingMode;
+import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.apache.iceberg.expressions.Expressions.and;
@@ -239,6 +239,21 @@ public class ScalarOperatorToIcebergExpr {
         }
 
         @Override
+        public Expression visitVariableReference(ColumnRefOperator operator, IcebergContext context) {
+            if (context.isStrict() || context.isInsideNot() || !operator.getType().isBoolean()) {
+                return null;
+            }
+            // The optimizer simplifies boolean_column = TRUE to the column itself. Only a resolved,
+            // top-level BOOLEAN column is eligible; casts, subfields and other types retain the fallback.
+            String columnName = getColumnName(operator);
+            if (columnName == null) {
+                return null;
+            }
+            Type type = context.getSchema().fieldType(columnName);
+            return type != null && type.typeId() == Type.TypeID.BOOLEAN ? equal(columnName, true) : null;
+        }
+
+        @Override
         public Expression visitIsNullPredicate(IsNullPredicateOperator operator, IcebergContext context) {
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null || getResultType(columnName, context) == null) {
@@ -343,13 +358,22 @@ public class ScalarOperatorToIcebergExpr {
                     if (literal == null) {
                         return null;
                     }
-                    // startsWith compares the prefix against the file bounds as a plain string, so a pattern
-                    // still holding SQL wildcards prunes data files that do hold matching rows: '_' matches
-                    // any single character, and '\' escapes the character behind it, including a trailing
-                    // '%' that is then not a wildcard at all. FlussPredicateConverter rejects the same two.
-                    if (literal.indexOf("%") == literal.length() - 1
-                            && literal.indexOf('_') < 0 && literal.indexOf('\\') < 0) {
-                        return startsWith(columnName, literal.substring(0, literal.length() - 1));
+                    // Do not interpret SQL escapes or '_' as literal prefix characters.
+                    int firstWildcard = literal.indexOf('%');
+                    if (firstWildcard < 0 || literal.indexOf('_') >= 0 || literal.indexOf('\\') >= 0) {
+                        return null;
+                    }
+                    if (firstWildcard == literal.length() - 1) {
+                        // A single trailing '%' is exactly startsWith, including the existing '%' case.
+                        return startsWith(columnName, literal.substring(0, firstWildcard));
+                    }
+                    // A complex LIKE only implies startsWith: retain the complete row predicate and use
+                    // this superset for inclusive pruning, never under NOT or for strict conversion.
+                    if (firstWildcard > 0 && !context.isStrict() && !context.isInsideNot()
+                            && operator.getChild(0) instanceof ColumnRefOperator
+                            && operator.getChild(0).getType().isVarchar()
+                            && getResultType(columnName, context).typeId() == Type.TypeID.STRING) {
+                        return startsWith(columnName, literal.substring(0, firstWildcard));
                     }
                 }
             }
@@ -516,9 +540,10 @@ public class ScalarOperatorToIcebergExpr {
                         zoneId = ZoneOffset.UTC;
                     }
 
-                    long value = operator.getDatetime().atZone(zoneId).toEpochSecond() * 1000
-                            * 1000 * 1000 + operator.getDatetime().getNano();
-                    return TimeUnit.MICROSECONDS.convert(value, TimeUnit.NANOSECONDS);
+                    // counting in nanoseconds would overflow before 1677 and after 2262
+                    Instant instant = operator.getDatetime().atZone(zoneId).toInstant();
+                    return Math.addExact(Math.multiplyExact(instant.getEpochSecond(), 1_000_000L),
+                            instant.getNano() / 1000);
                 case VARBINARY:
                 case BINARY:
                     return operator.getBinary();
