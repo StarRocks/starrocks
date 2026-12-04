@@ -60,7 +60,7 @@
 #include "storage/tablet_schema_helper.h"
 #include "storage/txn_manager.h"
 #include "storage_primitive/chunk_iterator.h"
-#include "testutil/schema_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 
 #ifndef BE_TEST
 #define BE_TEST
@@ -110,7 +110,7 @@ public:
     TCreateTabletReq get_create_tablet_request(int64_t tablet_id, int schema_hash) {
         TColumn col1;
         col1.__set_column_name("col1");
-        SchemaTestHelper::set_scalar_type(&col1, TPrimitiveType::SMALLINT);
+        col1.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         col1.__set_is_key(true);
         std::vector<TColumn> cols;
         cols.push_back(col1);
@@ -412,19 +412,20 @@ static void set_default_create_tablet_request(TCreateTabletReq* request) {
     TColumn k1;
     k1.column_name = "k1";
     k1.__set_is_key(true);
-    SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::INT);
+    k1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
     request->tablet_schema.columns.push_back(k1);
 
     TColumn k2;
     k2.column_name = "k2";
     k2.__set_is_key(true);
-    SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::VARCHAR, 64);
+    k2.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 64));
+    k2.__set_index_len(0);
     request->tablet_schema.columns.push_back(k2);
 
     TColumn v;
     v.column_name = "v1";
     v.__set_is_key(false);
-    SchemaTestHelper::set_scalar_type(&v, TPrimitiveType::INT);
+    v.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
     v.__set_aggregation_type(TAggregationType::SUM);
     request->tablet_schema.columns.push_back(v);
 }

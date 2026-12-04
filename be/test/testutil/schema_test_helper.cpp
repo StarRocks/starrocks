@@ -14,6 +14,8 @@
 
 #include "testutil/schema_test_helper.h"
 
+#include "testutil/exprs_test_helper.h"
+
 namespace starrocks {
 TabletSchemaPB SchemaTestHelper::gen_schema_pb_of_dup(LogicalType type, TabletSchema::SchemaId schema_id,
                                                       size_t num_cols, size_t num_key_cols) {
@@ -74,28 +76,11 @@ TabletSchemaSPtr SchemaTestHelper::gen_varchar_schema_of_dup(TabletSchema::Schem
     return std::make_shared<TabletSchema>(schema_pb);
 }
 
-void SchemaTestHelper::set_scalar_type(TColumn* column, TPrimitiveType::type type, int32_t len, int32_t precision,
-                                       int32_t scale) {
-    TScalarType scalar_type;
-    scalar_type.__set_type(type);
-    scalar_type.__set_len(len);
-    scalar_type.__set_precision(precision);
-    scalar_type.__set_scale(scale);
-
-    TTypeNode type_node;
-    type_node.__set_type(TTypeNodeType::SCALAR);
-    type_node.__set_scalar_type(scalar_type);
-
-    TTypeDesc type_desc;
-    type_desc.types.push_back(type_node);
-    column->__set_type_desc(type_desc);
-    column->__set_index_len(0);
-}
-
 TColumn SchemaTestHelper::gen_key_column(const std::string& col_name, TPrimitiveType::type type) {
     TColumn col;
     col.__set_column_name(col_name);
-    set_scalar_type(&col, type);
+    col.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(type));
+    col.__set_index_len(0);
     col.__set_is_key(true);
 
     return col;
@@ -104,7 +89,8 @@ TColumn SchemaTestHelper::gen_key_column(const std::string& col_name, TPrimitive
 TColumn SchemaTestHelper::gen_value_column_for_dup_table(const std::string& col_name, TPrimitiveType::type type) {
     TColumn col;
     col.__set_column_name(col_name);
-    set_scalar_type(&col, type);
+    col.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(type));
+    col.__set_index_len(0);
     col.__set_is_key(false);
 
     return col;
@@ -113,7 +99,8 @@ TColumn SchemaTestHelper::gen_value_column_for_dup_table(const std::string& col_
 TColumn SchemaTestHelper::gen_value_column_for_agg_table(const std::string& col_name, TPrimitiveType::type type) {
     TColumn col;
     col.__set_column_name(col_name);
-    set_scalar_type(&col, type);
+    col.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(type));
+    col.__set_index_len(0);
     col.__set_is_key(false);
     col.__set_aggregation_type(TAggregationType::SUM);
 

@@ -40,7 +40,7 @@
 #include "storage/tablet_updates.h"
 #include "storage/update_manager.h"
 #include "storage_primitive/union_iterator.h"
-#include "testutil/schema_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -102,29 +102,29 @@ public:
         TColumn pk1;
         pk1.column_name = "pk1_bigint";
         pk1.__set_is_key(true);
-        SchemaTestHelper::set_scalar_type(&pk1, TPrimitiveType::BIGINT);
+        pk1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(pk1);
         TColumn pk2;
         pk2.column_name = "pk2_int";
         pk2.__set_is_key(true);
-        SchemaTestHelper::set_scalar_type(&pk2, TPrimitiveType::INT);
+        pk2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(pk2);
         TColumn pk3;
         pk3.column_name = "pk3_int";
         pk3.__set_is_key(true);
-        SchemaTestHelper::set_scalar_type(&pk3, TPrimitiveType::INT);
+        pk3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(pk3);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::SMALLINT);
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        SchemaTestHelper::set_scalar_type(&k3, TPrimitiveType::INT);
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
@@ -344,12 +344,12 @@ TEST_F(TableReaderTest, test_multi_get_char_is_not_padded) {
     TColumn pk;
     pk.column_name = "pk";
     pk.__set_is_key(true);
-    SchemaTestHelper::set_scalar_type(&pk, TPrimitiveType::BIGINT);
+    pk.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
     request.tablet_schema.columns.push_back(pk);
     TColumn c;
     c.column_name = "c";
     c.__set_is_key(false);
-    SchemaTestHelper::set_scalar_type(&c, TPrimitiveType::CHAR, 10);
+    c.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::CHAR, 10));
     request.tablet_schema.columns.push_back(c);
     ASSERT_OK(StorageEngine::instance()->create_tablet(request));
     TabletSharedPtr tablet = StorageEngine::instance()->tablet_manager()->get_tablet(request.tablet_id, false);

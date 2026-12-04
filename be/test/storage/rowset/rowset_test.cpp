@@ -77,7 +77,7 @@
 #include "storage_primitive/chunk_iterator.h"
 #include "storage_primitive/empty_iterator.h"
 #include "storage_primitive/union_iterator.h"
-#include "testutil/schema_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 
 using std::string;
 
@@ -179,33 +179,33 @@ protected:
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::INT);
+        k1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "k2";
         k2.__set_is_key(true);
-        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::INT);
+        k2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn v1;
         v1.column_name = "v1";
         v1.__set_is_key(false);
-        SchemaTestHelper::set_scalar_type(&v1, TPrimitiveType::INT);
+        v1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v1.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v1);
 
         TColumn v2;
         v2.column_name = "v2";
         v2.__set_is_key(false);
-        SchemaTestHelper::set_scalar_type(&v2, TPrimitiveType::INT);
+        v2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v2.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v2);
 
         TColumn v3;
         v3.column_name = "v3";
         v3.__set_is_key(false);
-        SchemaTestHelper::set_scalar_type(&v3, TPrimitiveType::INT);
+        v3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v3.aggregation_type = TAggregationType::REPLACE;
         request.tablet_schema.columns.push_back(v3);
 

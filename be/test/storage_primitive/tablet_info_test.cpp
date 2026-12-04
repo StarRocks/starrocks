@@ -38,7 +38,7 @@
 
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_state.h"
-#include "testutil/schema_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
@@ -105,7 +105,8 @@ TEST_F(OlapTablePartitionParamTest, thrift_column_conversion_status) {
     TColumn valid;
     valid.__set_column_name("c3");
     valid.__set_col_unique_id(3);
-    SchemaTestHelper::set_scalar_type(&valid, TPrimitiveType::VARCHAR, 20);
+    valid.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 20));
+    valid.__set_index_len(0);
     valid.__set_index_len(12);
     valid.__set_is_allow_null(true);
     valid.__set_aggregation_type(TAggregationType::NONE);

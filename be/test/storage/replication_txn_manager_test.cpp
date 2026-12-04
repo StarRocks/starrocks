@@ -32,8 +32,8 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset/segment.h"
 #include "storage/tablet_manager.h"
+#include "testutil/exprs_test_helper.h"
 #include "testutil/local_snapshot_client.h"
-#include "testutil/schema_test_helper.h"
 
 namespace starrocks {
 
@@ -93,36 +93,37 @@ public:
             TColumn pk1;
             pk1.column_name = "pk1_bigint";
             pk1.__set_is_key(true);
-            SchemaTestHelper::set_scalar_type(&pk1, TPrimitiveType::BIGINT);
+            pk1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.push_back(pk1);
             TColumn pk2;
             pk2.column_name = "pk2_varchar";
             pk2.__set_is_key(true);
-            SchemaTestHelper::set_scalar_type(&pk2, TPrimitiveType::VARCHAR, 128);
+            pk2.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 128));
+            pk2.__set_index_len(0);
             request.tablet_schema.columns.push_back(pk2);
             TColumn pk3;
             pk3.column_name = "pk3_int";
             pk3.__set_is_key(true);
-            SchemaTestHelper::set_scalar_type(&pk3, TPrimitiveType::INT);
+            pk3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
             request.tablet_schema.columns.push_back(pk3);
         } else {
             TColumn k1;
             k1.column_name = "pk";
             k1.__set_is_key(true);
-            SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::BIGINT);
+            k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             request.tablet_schema.columns.push_back(k1);
         }
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::SMALLINT);
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        SchemaTestHelper::set_scalar_type(&k3, TPrimitiveType::INT);
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();

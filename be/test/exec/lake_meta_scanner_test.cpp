@@ -46,7 +46,7 @@
 #include "storage/meta_reader.h"
 #include "storage/storage_env.h"
 #include "storage/tablet_schema.h"
-#include "testutil/schema_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -229,7 +229,7 @@ TEST_F(LakeMetaScannerTest, test_read_schema) {
             // Column c0: INT, key
             TColumn c0;
             c0.__set_column_name("c0");
-            SchemaTestHelper::set_scalar_type(&c0, TPrimitiveType::INT);
+            c0.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
             c0.__set_is_key(true);
             c0.__set_is_allow_null(false);
             thrift_schema.columns.push_back(c0);
@@ -237,7 +237,7 @@ TEST_F(LakeMetaScannerTest, test_read_schema) {
             // Column c1: INT, non-key
             TColumn c1;
             c1.__set_column_name("c1");
-            SchemaTestHelper::set_scalar_type(&c1, TPrimitiveType::INT);
+            c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
             c1.__set_is_key(false);
             c1.__set_is_allow_null(false);
             thrift_schema.columns.push_back(c1);

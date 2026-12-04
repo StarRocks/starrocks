@@ -28,7 +28,7 @@
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_state.h"
 #include "storage_primitive/tablet_info.h"
-#include "testutil/schema_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/datum.h"
 #include "types/type_descriptor.h"
 
@@ -186,7 +186,7 @@ protected:
             TOlapTableColumnParam column_param;
             TColumn tcol;
             tcol.column_name = "c1";
-            SchemaTestHelper::set_scalar_type(&tcol, TPrimitiveType::BIGINT);
+            tcol.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             tcol.is_key = true;
             tcol.is_allow_null = false;
             tcol.col_unique_id = 0;
@@ -248,7 +248,7 @@ protected:
         {
             TColumn tcol1;
             tcol1.column_name = "c1";
-            SchemaTestHelper::set_scalar_type(&tcol1, TPrimitiveType::BIGINT);
+            tcol1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             tcol1.is_key = true;
             tcol1.is_allow_null = false;
             tcol1.col_unique_id = 0;
@@ -258,7 +258,7 @@ protected:
         {
             TColumn tcol2;
             tcol2.column_name = "c2";
-            SchemaTestHelper::set_scalar_type(&tcol2, TPrimitiveType::BIGINT);
+            tcol2.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             tcol2.is_key = true;
             tcol2.is_allow_null = false;
             tcol2.col_unique_id = 1;
@@ -1349,7 +1349,7 @@ TEST_F(TabletSinkSenderRangeTest, PerIndexDistributedExprsRouting) {
         for (size_t k = 0; k < cols.size(); ++k) {
             TColumn tcol;
             tcol.column_name = cols[k];
-            SchemaTestHelper::set_scalar_type(&tcol, TPrimitiveType::BIGINT);
+            tcol.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
             tcol.is_key = true;
             tcol.is_allow_null = false;
             tcol.col_unique_id = uids[k];
@@ -1489,7 +1489,7 @@ TEST_F(TabletSinkSenderRangeTest, EmptyDistributedExprsSingleTablet) {
     TOlapTableColumnParam column_param;
     TColumn tcol;
     tcol.column_name = "c1";
-    SchemaTestHelper::set_scalar_type(&tcol, TPrimitiveType::BIGINT);
+    tcol.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
     tcol.is_key = true;
     tcol.is_allow_null = false;
     tcol.col_unique_id = 0;
@@ -1584,7 +1584,7 @@ TEST_F(TabletSinkSenderRangeTest, CompositeCharRangeRoutingWithPaddedRows) {
         for (int k = 0; k < 2; ++k) {
             TColumn tcol;
             tcol.column_name = index_schema.columns[k];
-            SchemaTestHelper::set_scalar_type(&tcol, types[k], k == 0 ? 4 : 0);
+            tcol.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(types[k], k == 0 ? 4 : 0));
             tcol.is_key = true;
             tcol.is_allow_null = false;
             tcol.col_unique_id = k;

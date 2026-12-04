@@ -30,7 +30,7 @@
 #include "storage/tablet_meta.h"
 #include "storage/tablet_meta_manager.h"
 #include "storage/txn_manager.h"
-#include "testutil/schema_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -73,7 +73,7 @@ TEST_F(DataDirTest, test_load_committed_rowset_meta) {
     TColumn k0;
     k0.column_name = "c0";
     k0.__set_is_key(true);
-    SchemaTestHelper::set_scalar_type(&k0, TPrimitiveType::INT, 4);
+    k0.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
     create_tablet_req.tablet_schema.columns.push_back(k0);
 
     std::vector<DataDir*> data_dirs;

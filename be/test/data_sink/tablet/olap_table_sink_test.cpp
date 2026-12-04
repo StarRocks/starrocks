@@ -45,7 +45,7 @@
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "storage_primitive/tablet_info.h"
-#include "testutil/schema_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/decimalv2_value.h"
 
 namespace starrocks {
@@ -454,7 +454,8 @@ protected:
                             int32_t unique_id) {
         TColumn column;
         column.column_name = name;
-        SchemaTestHelper::set_scalar_type(&column, type, type == TPrimitiveType::VARCHAR ? 3 : 0);
+        column.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(type, type == TPrimitiveType::VARCHAR ? 3 : 0));
+        column.__set_index_len(0);
         column.__set_is_key(is_key);
         column.__set_is_allow_null(allow_null);
         if (!is_key) {

@@ -28,11 +28,6 @@ public:
                                               size_t num_key_cols);
     static TabletSchemaSPtr gen_varchar_schema_of_dup(TabletSchema::SchemaId schema_id, size_t num_cols,
                                                       size_t num_key_cols);
-    // Sets |column| to a scalar type through type_desc, the only type field BE reads from TColumn.
-    // index_len is set to 0 explicitly: that is what the removed TColumnType conversion produced, and leaving it
-    // unset would make VARCHAR columns fall back to an index length of 10.
-    static void set_scalar_type(TColumn* column, TPrimitiveType::type type, int32_t len = 0, int32_t precision = 0,
-                                int32_t scale = 0);
     static TColumn gen_key_column(const std::string& col_name, TPrimitiveType::type type);
     static TColumn gen_value_column_for_dup_table(const std::string& col_name, TPrimitiveType::type type);
     static TColumn gen_value_column_for_agg_table(const std::string& col_name, TPrimitiveType::type type);

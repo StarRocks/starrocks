@@ -69,7 +69,7 @@
 #include "storage/storage_env.h"
 #include "storage/tablet_meta_manager.h"
 #include "storage/update_manager.h"
-#include "testutil/schema_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/time_types.h"
 
 namespace starrocks {
@@ -93,19 +93,19 @@ public:
         TColumn k1;
         k1.column_name = "pk";
         k1.__set_is_key(true);
-        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::BIGINT);
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "v1";
         k2.__set_is_key(false);
-        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::SMALLINT);
+        k2.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn k3;
         k3.column_name = "v2";
         k3.__set_is_key(false);
-        SchemaTestHelper::set_scalar_type(&k3, TPrimitiveType::INT);
+        k3.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k3);
         auto st = StorageEngine::instance()->create_tablet(request);
         CHECK(st.ok()) << st.to_string();
@@ -247,19 +247,20 @@ public:
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::INT);
+        k1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request->tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "k2";
         k2.__set_is_key(true);
-        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::VARCHAR, 64);
+        k2.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 64));
+        k2.__set_index_len(0);
         request->tablet_schema.columns.push_back(k2);
 
         TColumn v;
         v.column_name = "v1";
         v.__set_is_key(false);
-        SchemaTestHelper::set_scalar_type(&v, TPrimitiveType::INT);
+        v.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         v.__set_aggregation_type(TAggregationType::SUM);
         request->tablet_schema.columns.push_back(v);
     }

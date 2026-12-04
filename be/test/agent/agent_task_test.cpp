@@ -41,8 +41,8 @@
 #include "runtime/runtime_env.h"
 #include "storage/replication_txn_manager.h"
 #include "storage/tablet_manager.h"
+#include "testutil/exprs_test_helper.h"
 #include "testutil/local_snapshot_client.h"
-#include "testutil/schema_test_helper.h"
 
 namespace starrocks {
 
@@ -84,7 +84,7 @@ public:
     TCreateTabletReq get_create_tablet_request(int64_t tablet_id, int schema_hash, int64_t version) {
         TColumn col1;
         col1.__set_column_name("col1");
-        SchemaTestHelper::set_scalar_type(&col1, TPrimitiveType::SMALLINT);
+        col1.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
         col1.__set_is_key(true);
         std::vector<TColumn> cols;
         cols.push_back(col1);

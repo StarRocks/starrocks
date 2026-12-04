@@ -29,7 +29,7 @@
 #include "storage/tablet.h"
 #include "storage/tablet_manager.h"
 #include "storage/tablet_schema_helper.h"
-#include "testutil/schema_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -71,19 +71,20 @@ protected:
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        SchemaTestHelper::set_scalar_type(&k1, TPrimitiveType::INT);
+        k1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k1);
 
         TColumn k2;
         k2.column_name = "k2";
         k2.__set_is_key(true);
-        SchemaTestHelper::set_scalar_type(&k2, TPrimitiveType::INT);
+        k2.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.push_back(k2);
 
         TColumn v1;
         v1.column_name = "v1";
         v1.__set_is_key(false);
-        SchemaTestHelper::set_scalar_type(&v1, TPrimitiveType::VARCHAR, INT32_MAX);
+        v1.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, INT32_MAX));
+        v1.__set_index_len(0);
         request.tablet_schema.columns.push_back(v1);
 
         auto st = StorageEngine::instance()->create_tablet(request);
