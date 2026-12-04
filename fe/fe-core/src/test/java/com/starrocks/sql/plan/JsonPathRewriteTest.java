@@ -15,7 +15,10 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.StatisticStorage;
 import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -24,6 +27,11 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static java.util.stream.Stream.of;
@@ -780,6 +788,47 @@ public class JsonPathRewriteTest extends PlanTestBase {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    public void testScanColumnStatisticsSurviveJsonPath() throws Exception {
+        // GIVEN
+        // A statistics storage that, like the statistics cache, returns UNKNOWN for the whole batch when one of the
+        // requested names is not a column of the table, and has statistics for c1.
+        StatisticStorage original = connectContext.getGlobalStateMgr().getStatisticStorage();
+        List<List<String>> requested = new ArrayList<>();
+        StatisticStorage storage = (StatisticStorage) Proxy.newProxyInstance(StatisticStorage.class.getClassLoader(),
+                new Class<?>[] {StatisticStorage.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("getColumnStatistics") && args != null && args.length == 2) {
+                        Table table = (Table) args[0];
+                        List<String> names = (List<String>) args[1];
+                        requested.add(names);
+                        boolean resolvable = names.stream().allMatch(name -> table.getColumn(name) != null);
+                        return names.stream()
+                                .map(name -> resolvable && name.equalsIgnoreCase("c1") ?
+                                        new ColumnStatistic(1, 100, 0, 4, 50) : ColumnStatistic.unknown())
+                                .collect(Collectors.toList());
+                    }
+                    return method.invoke(original, args);
+                });
+        connectContext.getGlobalStateMgr().setStatisticStorage(storage);
+        try {
+            // WHEN
+            String plan = getCostExplain("select /*+ SET_VAR(cbo_json_v2_rewrite=true) */ c1 from extend_predicate " +
+                    "where get_json_string(c2, 'f2') = 'x'");
+
+            // THEN
+            // The scan reads the JSON path as its own column, which is never asked for, so c1 keeps its statistics.
+            assertContains(plan, "c2.f2");
+            List<String> c1Statistics = Arrays.stream(plan.split("\n")).map(String::trim)
+                    .filter(line -> line.startsWith("* c1-->")).collect(Collectors.toList());
+            Assertions.assertFalse(c1Statistics.isEmpty(), plan);
+            Assertions.assertTrue(c1Statistics.stream().allMatch(line -> line.endsWith("ESTIMATE")), plan);
+            Assertions.assertTrue(requested.stream().noneMatch(names -> names.contains("c2.f2")), requested.toString());
+        } finally {
+            connectContext.getGlobalStateMgr().setStatisticStorage(original);
+        }
+    }
+
+    @Test
     public void testDeclineRewriteForPathDeeperThanTheAccessPathLimit() throws Exception {
         // Must track MAX_EXTENDED_COLUMN_PATH_DEPTH in JsonPathRewriteRule.
         int limit = 32;
@@ -800,6 +849,58 @@ public class JsonPathRewriteTest extends PlanTestBase {
         // The predicate side goes through the same rewrite.
         plan = getVerboseExplain("select c1 from extend_predicate where cast(c2->'" + pastLimit + "' as bigint) = 1");
         Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+    }
+
+    /**
+     * An AGG or UNIQUE table merges the rows of one key on read, one column at a time, and the
+     * extended column is materialized per segment -- below that merge. The merge therefore runs the
+     * extended column's own aggregation over the subfield alone.
+     *
+     * <p>Only REPLACE means the same thing there as on the JSON it was cut from. REPLACE_IF_NOT_NULL
+     * does not: "the JSON is NULL" and "the JSON has no such key" reach the subcolumn as one NULL,
+     * and the two have to merge differently. Measured on a cluster, both single-column aggregations
+     * answer one of them wrong -- REPLACE returns NULL for a key whose older JSON should have
+     * survived the merge, REPLACE_IF_NOT_NULL carries that older subfield onto the newer JSON. So no
+     * extended column is built over such a root; the expression stays on the JSON column, which
+     * merges first and reads the subfield afterwards.
+     */
+    @Test
+    public void testDeclineRewriteWhenTheAggregationCannotRunOnTheSubcolumn() throws Exception {
+        starRocksAssert.withTable("create table json_agg_replace_if_not_null (k int, j json replace_if_not_null)"
+                + " aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+        starRocksAssert.withTable("create table json_agg_replace (k int, j json replace)"
+                + " aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+        starRocksAssert.withTable("create table json_unique (k int, j json)"
+                + " unique key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+        try {
+            String plan = getVerboseExplain("select get_json_string(j, '$.s') from json_agg_replace_if_not_null");
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+            // Declining leaves the expression on the JSON column, which answers correctly, and the
+            // subfield pruning channel still prunes the read.
+            assertContains(plan, "get_json_string");
+            assertContains(plan, "ColumnAccessPath");
+
+            // The predicate side goes through the same rewrite.
+            plan = getVerboseExplain(
+                    "select k from json_agg_replace_if_not_null where get_json_string(j, '$.s') = 'x'");
+            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+
+            // REPLACE is faithful on a subfield, so the pushdown stays.
+            plan = getVerboseExplain("select get_json_string(j, '$.s') from json_agg_replace");
+            Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
+
+            // Every UNIQUE value column is REPLACE.
+            plan = getVerboseExplain("select get_json_string(j, '$.s') from json_unique");
+            Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
+
+            // A DUPLICATE table's value columns carry no aggregation at all.
+            plan = getVerboseExplain("select get_json_string(c2, '$.s') from extend_predicate");
+            Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
+        } finally {
+            starRocksAssert.dropTable("json_agg_replace_if_not_null");
+            starRocksAssert.dropTable("json_agg_replace");
+            starRocksAssert.dropTable("json_unique");
+        }
     }
 
     private static String jsonPathOfDepth(int depth) {
