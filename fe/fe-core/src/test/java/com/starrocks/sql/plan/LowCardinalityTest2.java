@@ -1063,9 +1063,14 @@ public class LowCardinalityTest2 extends PlanTestBase {
         sql = "select count(*) from supplier where if(S_ADDRESS = 'kks',cast(S_COMMENT as boolean), false) " +
                 "and S_COMMENT not like '%kks%'";
         plan = getFragmentPlan(sql);
-        assertContains(plan, "  1:SELECT\n" +
+        assertContains(plan, "  2:SELECT\n" +
                 "  |  predicates: if(DictDecode(12: S_ADDRESS, [<place-holder> = 'kks']), " +
                 "DictDecode(13: S_COMMENT, [CAST(<place-holder> AS BOOLEAN)]), FALSE)\n" +
+                "  |  \n" +
+                "  1:Project\n" +
+                "  |  <slot 11> : 1\n" +
+                "  |  <slot 12> : 12: S_ADDRESS\n" +
+                "  |  <slot 13> : 13: S_COMMENT\n" +
                 "  |  \n" +
                 "  0:OlapScanNode\n" +
                 "     TABLE: supplier\n" +
