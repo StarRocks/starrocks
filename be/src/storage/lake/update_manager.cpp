@@ -20,6 +20,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/del_vector.h"
 #include "storage/delta_column_group.h"
+#include "storage/flat_json_config.h"
 #include "storage/lake/column_mode_partial_update_handler.h"
 #include "storage/lake/lake_local_persistent_index.h"
 #include "storage/lake/lake_persistent_index.h"
@@ -44,16 +45,11 @@
 #include "storage/tablet_schema.h"
 #include "storage/tablet_updates.h"
 #include "storage/utils.h"
-<<<<<<< HEAD:be/src/storage/lake/update_manager.cpp
 #include "testutil/sync_point.h"
 #include "util/defer_op.h"
 #include "util/failpoint/fail_point.h"
 #include "util/pretty_printer.h"
 #include "util/trace.h"
-=======
-#include "storage_primitive/flat_json_config.h"
-#include "storage_primitive/primary_key_encoder.h"
->>>>>>> e339830 ([BugFix] Carry a table's flat JSON config into every path that rewrites segment data (#85356)):be/src/storage/lake/primary_key_manager.cpp
 
 namespace starrocks::lake {
 
@@ -907,9 +903,7 @@ Status UpdateManager::_handle_column_upsert_mode(const TxnLogPB_OpWrite& op_writ
                 static_cast<size_t>(std::max<int32_t>(1, config::column_mode_partial_update_insert_batch_size));
 
         SegmentWriterOptions wopts;
-        // The inserted rows are written as a full-schema segment (writer.init() below takes every
-        // column), so a JSON column's physical form is re-derived here. |metadata| is the
-        // version-pinned publish metadata, so this is the table's own config, not a cache probe.
+        // Full-schema inserted rows must use the same pinned table config as this publish.
         if (metadata->has_flat_json_config()) {
             wopts.flat_json_config = std::make_shared<FlatJsonConfig>();
             wopts.flat_json_config->update(metadata->flat_json_config());

@@ -22,6 +22,7 @@
 #include "runtime/current_thread.h"
 #include "serde/column_array_serde.h"
 #include "storage/chunk_helper.h"
+#include "storage/flat_json_config.h"
 #include "storage/lake/location_provider.h"
 #include "storage/lake/meta_file.h"
 #include "storage/lake/rowset.h"
@@ -33,16 +34,11 @@
 #include "storage/rowset/default_value_column_iterator.h"
 #include "storage/rowset/segment_rewriter.h"
 #include "storage/tablet_schema.h"
-<<<<<<< HEAD
 #include "util/defer_op.h"
 #include "util/phmap/phmap.h"
 #include "util/stack_util.h"
 #include "util/time.h"
 #include "util/trace.h"
-=======
-#include "storage_primitive/flat_json_config.h"
-#include "storage_primitive/primary_key_encoder.h"
->>>>>>> e339830 ([BugFix] Carry a table's flat JSON config into every path that rewrites segment data (#85356))
 
 namespace starrocks::lake {
 
@@ -433,7 +429,6 @@ StatusOr<bool> RowsetUpdateState::file_exist(const std::string& full_path) {
     }
 }
 
-<<<<<<< HEAD
 // Append |count| copies of the value the merge produces for a row that has no old value: the column's
 // declared default, or the expression default this transaction carries for it, exactly as
 // UpdateManager::get_column_values fills its default slot -- which is what makes a narrowed publish and
@@ -445,43 +440,6 @@ static Status append_no_old_row_values(const TabletColumn* tablet_column,
                                        Column* column) {
     if (count == 0) {
         return Status::OK();
-=======
-// The publish iterator hands out an empty ownership mask when it has no row selector, which is every
-// publish but a split child's cross publish. Named so the rewrite call site can say "no mask" without
-// materializing one per segment.
-static const Filter kNoRowSelector;
-
-// The table-level flat JSON config the rewritten segment must be written with. It is read from the
-// version-pinned publish metadata, not from TabletManager's metadata cache: a cache miss there would
-// silently fall back to the be.conf globals and undo the table's own flat_json properties. Returns
-// nullptr for a table that carries no config, which is what SegmentWriter reads as "use the globals".
-static std::shared_ptr<FlatJsonConfig> rewrite_flat_json_config(const RowsetUpdateStateParams& params) {
-    if (params.metadata == nullptr || !params.metadata->has_flat_json_config()) {
-        return nullptr;
-    }
-    auto config = std::make_shared<FlatJsonConfig>();
-    config->update(params.metadata->flat_json_config());
-    return config;
-}
-
-Status RowsetUpdateState::_rewrite_flexible_segment(uint32_t segment_id, const RowsetUpdateStateParams& params,
-                                                    const FileInfo& src,
-                                                    const std::shared_ptr<FlatJsonConfig>& flat_json_config,
-                                                    const std::vector<ColumnId>& value_column_ids,
-                                                    RewriteVectorIndexOptions vector_index_opts,
-                                                    SegmentFileInfo* file_info) {
-    const auto& txn_meta = params.op_write.txn_meta();
-    const size_t num_rows = _upserts[segment_id]->standalone_pk_column()->size();
-    // The current value of every value column of each update row (a default for a new key), in the row
-    // order of the update file: see get_read_columns_ids().
-    MutableColumns& write_columns = _partial_update_states[segment_id].write_columns;
-    RETURN_ERROR_IF_FALSE(write_columns.size() == value_column_ids.size(),
-                          "flexible partial update: base columns do not match the value columns");
-    for (const auto& column : write_columns) {
-        // update_rows() below only DCHECKs its destination rowids.
-        RETURN_ERROR_IF_FALSE(column != nullptr && column->size() == num_rows,
-                              "flexible partial update: base column row count differs from the update rows");
->>>>>>> e339830 ([BugFix] Carry a table's flat JSON config into every path that rewrites segment data (#85356))
     }
     bool has_default_value = tablet_column != nullptr && tablet_column->has_default_value();
     std::string default_value = has_default_value ? tablet_column->default_value() : "";
@@ -609,6 +567,17 @@ Status RowsetUpdateState::_widen_rewrite_columns_for_cross_publish(const RowsetU
     return Status::OK();
 }
 
+// Use the version-pinned publish metadata, shared with the schema used by this rewrite.
+// A cache lookup here could use a different table-config version from that schema.
+static std::shared_ptr<FlatJsonConfig> rewrite_flat_json_config(const RowsetUpdateStateParams& params) {
+    if (!params.metadata->has_flat_json_config()) {
+        return nullptr;
+    }
+    auto flat_json_config = std::make_shared<FlatJsonConfig>();
+    flat_json_config->update(params.metadata->flat_json_config());
+    return flat_json_config;
+}
+
 Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, const RowsetUpdateStateParams& params,
                                           std::map<int, FileInfo>* replace_segments,
                                           std::vector<FileMetaPB>* orphan_files) {
@@ -689,80 +658,21 @@ Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, c
 
     auto flat_json_config = rewrite_flat_json_config(params);
     int64_t t_rewrite_start = MonotonicMillis();
-<<<<<<< HEAD
     if (has_auto_increment_partial_update_state(params) &&
         !_auto_increment_partial_update_states[segment_id].skip_rewrite) {
         FileInfo file_info{.path = params.tablet->segment_location(dest_path)};
         RETURN_IF_ERROR(SegmentRewriter::rewrite_auto_increment_lake(
-                src, &file_info, params.tablet_schema, _auto_increment_partial_update_states[segment_id],
-                unmodified_column_ids, has_partial_update_state(params) ? rewrite_write_columns : nullptr,
-                params.tablet));
-=======
-    if (flexible_partial_update_enabled(params.op_write)) {
-        // FE keeps flexible loads off range-distributed tables, so this segment holds only this tablet's
-        // rows; the masked rewrite below writes every row of it.
-        if (filter_unowned_rows) {
-            return Status::NotSupported("flexible partial update is not supported on range-distributed tables");
-        }
-        // FE also rejects tables with an auto-increment column.
-        if (has_auto_increment_col) {
-            return Status::NotSupported("flexible partial update does not support auto-increment columns");
-        }
-        if (_upserts[segment_id] == nullptr || _upserts[segment_id]->standalone_pk_column()->size() == 0) {
-            // A flush that held only deletes leaves an empty segment; there is no row to merge and the
-            // segment stays as it is.
-            need_rename = false;
-        } else {
-            SegmentFileInfo file_info;
-            file_info.path = params.tablet->segment_location(dest_path);
-            // Use the same version-pinned table config as the other partial update rewrites.
-            RETURN_IF_ERROR(_rewrite_flexible_segment(segment_id, params, src, flat_json_config, unmodified_column_ids,
-                                                      std::move(vector_index_opts), &file_info));
-            file_info.path = dest_path;
-            // Every column goes through a column writer, so a synchronous vector index of the dest has been
-            // built inline and nothing is carried over from src, as for rewrite_auto_increment_lake.
-            stamp_rewrite_vector_index_owner(params, &file_info);
-            (*replace_segments)[segment_id] = file_info;
-        }
-    } else if (has_auto_increment_partial_update_state(params) &&
-               !_auto_increment_partial_update_states[segment_id].skip_rewrite) {
-        SegmentFileInfo file_info;
-        file_info.path = params.tablet->segment_location(dest_path);
-        RETURN_IF_ERROR(SegmentRewriter::rewrite_auto_increment_lake(
                 src, &file_info, params.tablet_schema, flat_json_config,
                 _auto_increment_partial_update_states[segment_id], unmodified_column_ids,
-                has_partial_update_state(params) ? rewrite_write_columns : nullptr, params.tablet,
-                std::move(vector_index_opts), &file_info.vector_index_ids, owned,
-                _upserts[segment_id] != nullptr ? _upserts[segment_id]->physical_rowid_base() : 0,
-                filter_unowned_rows));
->>>>>>> e339830 ([BugFix] Carry a table's flat JSON config into every path that rewrites segment data (#85356))
+                has_partial_update_state(params) ? rewrite_write_columns : nullptr, params.tablet));
         file_info.path = dest_path;
         (*replace_segments)[segment_id] = file_info;
     } else if (has_partial_update_state(params)) {
         const FooterPointerPB& partial_rowset_footer = txn_meta.partial_rowset_footers(segment_id);
-<<<<<<< HEAD
         FileInfo file_info{.path = params.tablet->segment_location(dest_path)};
         RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update(
-                src, &file_info, params.tablet_schema, unmodified_column_ids, *rewrite_write_columns, segment_id,
-                partial_rowset_footer, {root_path, std::to_string(rowset_meta.id())}));
-=======
-        SegmentFileInfo file_info;
-        file_info.path = params.tablet->segment_location(dest_path);
-
-        if (filter_unowned_rows) {
-            RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update_owned_only(
-                    src, &file_info, params.tablet_schema, flat_json_config, unmodified_column_ids,
-                    *rewrite_write_columns, owned, _upserts[segment_id]->physical_rowid_base(), segment_id,
-                    partial_rowset_footer, {root_path, std::to_string(rowset_meta.id())}, std::move(vector_index_opts),
-                    &file_info.vector_index_ids));
-        } else {
-            RETURN_IF_ERROR(SegmentRewriter::rewrite_partial_update(
-                    src, &file_info, params.tablet_schema, flat_json_config, unmodified_column_ids,
-                    *rewrite_write_columns, segment_id, partial_rowset_footer,
-                    {root_path, std::to_string(rowset_meta.id())}, std::move(vector_index_opts),
-                    &file_info.vector_index_ids));
-        }
->>>>>>> e339830 ([BugFix] Carry a table's flat JSON config into every path that rewrites segment data (#85356))
+                src, &file_info, params.tablet_schema, flat_json_config, unmodified_column_ids, *rewrite_write_columns,
+                segment_id, partial_rowset_footer, {root_path, std::to_string(rowset_meta.id())}));
         file_info.path = dest_path;
         (*replace_segments)[segment_id] = file_info;
     } else {
