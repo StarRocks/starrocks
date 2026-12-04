@@ -243,6 +243,18 @@ TEST(KeyDictTest, test_encode_cache) {
         d->encode(slices[index], &expected);
         ASSERT_EQ(expected, cache.encode(d, slices.data(), index).to_string()) << round;
     }
+    // Equal dictionaries share their stored forms.
+    ASSERT_EQ(2, cache._entries.size());
+
+    // As a lookup calls it: all the keys of one table, then all the keys of the next.
+    KeyEncodeCache lookup(slices.size());
+    for (const auto* d : {&dict, &same, &other, &dict}) {
+        for (size_t index = 0; index < slices.size(); ++index) {
+            (*d)->encode(slices[index], &expected);
+            ASSERT_EQ(expected, lookup.encode(*d, slices.data(), index).to_string()) << index;
+        }
+    }
+    ASSERT_EQ(2, lookup._entries.size());
 }
 
 TEST(KeyDictTest, test_serialize) {

@@ -149,21 +149,26 @@ bool KeyDict::same_as(const KeyDict& other) const {
     return true;
 }
 
-Slice KeyEncodeCache::encode(const std::shared_ptr<const KeyDict>& dict, const Slice* keys, size_t index) {
-    DCHECK_LT(index, _num_keys);
-    Entry* entry = nullptr;
-    for (auto& e : _entries) {
-        if (e.dict == dict || e.dict->same_as(*dict)) {
-            entry = &e;
-            break;
+size_t KeyEncodeCache::_entry_of(const std::shared_ptr<const KeyDict>& dict) {
+    for (size_t i = 0; i < _entries.size(); ++i) {
+        if (_entries[i].dict == dict || _entries[i].dict->same_as(*dict)) {
+            return i;
         }
     }
-    if (entry == nullptr) {
-        entry = &_entries.emplace_back();
-        entry->dict = dict;
-        entry->offsets.assign(_num_keys, -1);
-        entry->sizes.assign(_num_keys, 0);
+    auto& entry = _entries.emplace_back();
+    entry.dict = dict;
+    entry.offsets.assign(_num_keys, -1);
+    entry.sizes.assign(_num_keys, 0);
+    return _entries.size() - 1;
+}
+
+Slice KeyEncodeCache::encode(const std::shared_ptr<const KeyDict>& dict, const Slice* keys, size_t index) {
+    DCHECK_LT(index, _num_keys);
+    if (dict != _last_dict) {
+        _last_entry = _entry_of(dict);
+        _last_dict = dict;
     }
+    Entry* entry = &_entries[_last_entry];
     if (entry->offsets[index] < 0) {
         entry->dict->encode(keys[index], &_scratch);
         entry->offsets[index] = static_cast<int64_t>(entry->data.size());

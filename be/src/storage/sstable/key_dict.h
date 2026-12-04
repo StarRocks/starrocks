@@ -185,8 +185,15 @@ private:
         std::string data;
     };
 
+    size_t _entry_of(const std::shared_ptr<const KeyDict>& dict);
+
     size_t _num_keys;
     std::vector<Entry> _entries;
+    // The dictionary of the previous call and its entry. The calls for one table come in a row, and every table
+    // has its own dictionary object, so this finds the entry of a table's dictionary once rather than per key:
+    // matching a dictionary to an entry compares the dictionary values, which costs about as much as encoding.
+    std::shared_ptr<const KeyDict> _last_dict;
+    size_t _last_entry = 0;
     std::string _scratch;
 };
 
