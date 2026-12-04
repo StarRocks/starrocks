@@ -388,6 +388,7 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: 操作回数
 - タイプ: Counter
 - 説明: 共有データモードで、Index Delta Group（IDG）の `.idx` 初期化時のファイル欠落によるフォールバックと、各ビットマップインデックスイテレータが遅延ページ読み取りで最初に検出したファイル欠落を計上します。ブルームフィルタページの遅延読み取り失敗は含みません。同じ欠落ファイルを再度開くと再計上されるため、ファイルの重複を除いた件数ではありません。値の増加はインデックスによる絞り込みの低下を示し、例えば Vacuum とクエリの競合や、ダウングレード後の再アップグレードで発生することがあります。
+- 導入バージョン: v4.2.1
 
 ## `lake_pk_index_cache_delvec_bytes`
 
@@ -436,42 +437,49 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - 単位: 件数
 - タイプ: 累積
 - 説明: 共有データクラスタで、完了しなかった試行を再試行したバッチ発行の回数。つまり、バッチの最初のトランザクションが以前の試行ですでに送信されていたものです。`lake_enable_batch_publish_retry_freeze` が `true` の場合、このような再試行には以前の試行のトランザクションだけが含まれます。このカウンタを増加させるのは Leader FE のみです。
+- 導入バージョン: v4.2.1
 
 ## `lake_publish_partial_meta_written`
 
 - 単位: 件数
 - タイプ: Gauge
 - 説明: この BE/CN の起動以降、tablet の publish 結果をこのノードの Data Cache に書き込んだ累積回数。BE 設定項目 `lake_enable_publish_partial_meta` が `true` の場合のみ、File Bundling が有効なテーブルについてカウントされます。tablet の publish がリクエスト到着から publish RPC タイムアウト + 3 秒を超えて完了した場合、または publish が再試行の場合に結果を書き込みます。保持済みの結果を使った再試行でも、もう一度書き込みます。同じノードでの後続の再試行は、再適用せずにこの結果を読み出します（`lake_publish_skipped_by_partial_meta` を参照）。共有データクラスタのみ。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+- 導入バージョン: v4.2.1
 
 ## `lake_publish_skipped_by_partial_meta`
 
 - 単位: 件数
 - タイプ: Gauge
 - 説明: この BE/CN の起動以降、再試行された publish が、このノードの Data Cache に保持された tablet の publish 結果（`lake_publish_partial_meta_written` を参照）を使い、トランザクションを再適用しなかった tablet の累積回数。BE 設定項目 `lake_enable_publish_partial_meta` が `true` の場合のみ、File Bundling が有効なテーブルについてカウントされます。共有データクラスタのみ。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+- 導入バージョン: v4.2.1
 
 ## `lake_publish_version_skipped_durable`
 
 - 単位: 件数
 - タイプ: Gauge
 - 説明: この BE/CN の起動以降、再試行された publish が、ストレージにすでに書き込まれている新しいバージョンの tablet メタデータを使い、トランザクションを再適用しなかった tablet の累積回数。再試行（そのパーティションの以前の publish リクエストが送信され、完了しなかった場合）で、新しいバージョンがメタデータキャッシュにない場合のみカウントされます。メタデータキャッシュでヒットした tablet と初回の publish はカウントされません。共有データクラスタのみ。`dump_metrics_with_bvar` が有効な場合に `/metrics` で公開されます。
+- 導入バージョン: v4.2.1
 
 ## `lake_scan_read_ahead_blocks`
 
 - 単位: 個
 - タイプ: 瞬時値
 - 説明: 共有データモード専用。この BE/CN 上のすべてのクエリスキャンが先読みとして取得を要求し、まだ読んでいないキャッシュブロックの合計数。各 Segment の先読みウィンドウ（`remote_prefetch_window_blocks`）と、早めに開始した Segment（`lake_scan_read_ahead_segments`）を含みます。上限は `lake_scan_read_ahead_max_blocks` で制御します。
+- 導入バージョン: v4.2.1
 
 ## `lake_scan_read_ahead_capped_total`
 
 - 単位: 件数
 - タイプ: 累積
 - 説明: 共有データモード専用。この BE/CN がすでに `lake_scan_read_ahead_max_blocks` 個の先読みブロックを保持していた、または Segment が自分の分をすでに保持していたため、クエリスキャンが先読みを減らした、または次の Segment を早めに開始しなかった回数。値が増え続ける場合は上限が先読みを抑えており、該当するデータは読む時点で取得されます。
+- 導入バージョン: v4.2.1
 
 ## `lake_scan_read_ahead_windows`
 
 - 単位: 個
 - タイプ: 瞬時値
 - 説明: 共有データモード専用。この BE/CN 上のクエリスキャンで先読み中の Segment の数。`lake_scan_read_ahead_max_blocks` が設定されている場合、各 Segment が保持できる先読みブロックは、その上限をこの数で割った数までです。
+- 導入バージョン: v4.2.1
 
 ## `lake_segment_cache_hit_minute`
 
@@ -771,6 +779,7 @@ StarRocksクラスターの監視サービスを構築する方法の詳細に�
 - タイプ: 累積
 - ラベル: `request` (`put_object`、`head_object`、または `get_object`)、`result` (`expired`、`resend_fast`、`resend_slow`、`resend_error`、または `no_budget`)
 - 説明: 共有データクラスタのオブジェクトストレージへの小さなリクエストに対する高速再送（`enable_object_storage_fast_retry`）のイベント数。`expired`: 短いタイムアウトを設定した送信が時間内に応答を受け取れず、中断されました。`get_object` の場合は、無受信時間の上限を超えてもデータを受信できなかった送信です。`resend_fast`: 再送が短いタイムアウト以内に応答を受け取りました。`resend_slow`: 再送は応答を受け取りましたが、短いタイムアウトより長くかかりました。`resend_error`: 再送がネットワークエラーで終了し、その後は SDK が通常どおりリクエストをリトライします。`no_budget`: 予算（`object_storage_fast_retry_budget_percent`）が尽きたため、短いタイムアウトなしで送信されました。`get_object` の場合は、無受信時間の上限を超えたものの、予算が尽きていたため中断されなかった送信です。`enable_poco_client_for_aws_sdk` が `false` の場合に登録されます。
+- 導入バージョン: v4.2.1
 
 ## `object_storage_new_socket_total`
 

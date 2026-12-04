@@ -91,7 +91,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：是否让 Compaction 任务的归并迭代器并行预填其输入。归并在产出第一行之前，必须先从每个输入各读取一个 Chunk；默认情况下这些首次读取逐个串行执行，因此输入较多的任务在产出任何数据之前，需要为每个输入各付出一次读取往返。开启后，这些首次读取并行发出并按原有顺序提交，归并结果与串行路径完全一致。建议在 Compaction 读取需要访问对象存储的存算分离集群中开启。
-- 引入版本：v4.2
+- 引入版本：v4.2.1
 
 ### compaction_parallel_merge_init_threads
 
@@ -100,7 +100,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：否
 - 描述：单个 Compaction 归并同一时刻允许在途的预填读取的最大数量，不超过 `compaction_parallel_merge_init_pool_threads`。读取由共享的预填线程池执行（参见 `compaction_parallel_merge_init_pool_threads`），每次读取也在该线程池上解码对应输入的第一个 Chunk。仅在开启 `enable_compaction_parallel_merge_init` 时生效。
-- 引入版本：v4.2
+- 引入版本：v4.2.1
 
 ### compaction_parallel_merge_init_pool_threads
 
@@ -109,7 +109,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：否
 - 描述：节点上为所有并发 Compaction 任务执行并行归并预填读取的共享线程池的线程数，同时也是 `compaction_parallel_merge_init_threads` 的上限。默认值高于单任务的在途读取上限，以避免并发任务之间相互稀释；空闲线程会在 10 秒后回收，因此空闲节点不会为这部分余量付出任何开销。读取也在该线程池上解码，因此调大该值会同时增加 CPU、内存占用和 IO 并发。
-- 引入版本：v4.2
+- 引入版本：v4.2.1
 
 ### enable_lake_compaction_range_split
 
@@ -190,7 +190,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：允许存算分离集群复制包含兼容轻量加删列历史的活跃 Rowset 快照。源端与目标端的当前 Schema 必须在逻辑上匹配。新增列必须是具有默认值或可空语义的普通标量值列；不支持 Key 列、排序列、类型、生成列、嵌套列 UID、外部索引、捆绑文件及共享/范围 Tablet 的变更。关闭时，包含历史 Schema 活跃 Rowset 的快照会被拒绝。已验证删除的列会从 Segment footer 元数据中移除，不重写其数据页。每个复制任务启动时读取并固定该配置值。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 仅在**所有目标 CN** 均支持此能力后启用。规范化的复制事务会记录目标 Schema；若发布前目标 Schema 发生变化，发布将失败。关闭该配置只阻止新的准入，不改变已记录事务的回放行为。旧版 CN 无法安全回放这些事务日志；降级前必须完成或中止待处理的规范化事务，不能认为关闭配置就可以安全降级。
 
@@ -201,7 +201,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：存算分离集群中开启 File Bundling 的表在导入发布（Publish）时，是否保留聚合节点可能未收到的 Tablet 发布结果。某个 Tablet 的 Publish 在请求到达后超过 Publish RPC 超时时间加 3 秒才完成，或者本次 Publish 是重试，就会把结果保存在本节点的 Data Cache 中，不写入对象存储。之后该节点上的重试会直接读取这份结果，不再重新执行事务，因此慢分区每次重试时，已完成的 Tablet 不会被重做。这些缓存条目和其他 Data Cache 数据一样按需淘汰。仅在开启 Data Cache 时生效。所有 BE 和 CN 节点应设置相同的值。
-- 引入版本：v4.2
+- 引入版本：v4.2.1
 
 ### lake_enable_txn_vlog_group
 
@@ -216,7 +216,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
   无论开启还是关闭，切换前都应暂停相关 Schema Change 和多语句 Publish 工作，排空在途请求，在全部相关 CN 上一致更新配置后再恢复工作。该配置项不协商读取能力，也不提供集群范围的原子切换。
 
   设置为 `false` 只会停止后续语句组写入，不会转换、排空或删除已存在的语句组日志。降级到不支持语句组读取的版本前，必须列举所有相关存储根目录的 `txnlog` 目录，确认不存在任何 `*.group.vlog` 文件，包括与有效旧格式日志并存但未被使用的语句组文件，因为旧版本的 Tablet 清理也会扫描这些文件，且无法解码。ALTER 达到 `FINISHED`、事务达到 `VISIBLE` 或常规 Vacuum 完成，都不能证明这些文件已不存在。开启 File Bundling 时，成功回放后仍会保留这些日志，常规 Vacuum 也不会回收版本事务日志。如果仍有此类文件，应继续使用支持语句组读取的版本，直到完成安全清理。仅关闭该配置项并不代表可以安全降级。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### lake_pk_compaction_max_input_rowsets
 
@@ -234,7 +234,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：存算分离集群下，主键表的某个大小层中待合并的 Rowset 达到该数量时，即使该层得分不是最高，也会被合并。Size-tiered Compaction 策略每轮只合并得分最高的一层。持续导入时，最新写入的小 Rowset 所在层每轮得分都最高，由较大 Rowset（之前 Compaction 的产物和中等批次的导入）组成的层会一直增长，导致查询需要读取的 Segment 增多，并在 Compaction 刚完成时表现为 Compaction Score 的尖峰。当某个未被选中的层中待合并的 Rowset 达到该数量，且这些 Rowset 能与已选中的 Rowset 在同一次 Compaction 任务中合并时，该层会并入该次 Compaction 任务。设置为 `0` 表示关闭该行为。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### lake_pk_compaction_base_enable_delete_trigger
 
@@ -376,7 +376,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：存算分离集群中，查询扫描是否一次性打开 Tablet 所有 Rowset 的 Segment（在 Segment 加载线程池中每个 Segment 一个任务），而不是逐个 Rowset 依次打开，并并行构建各 Rowset 的迭代器。仅对查询扫描生效，且仅当 `remote_io_scheduler_enable` 为 `true` 时生效。导入、Compaction 及其他读取仍由 `enable_load_segment_parallel` 控制。Footer 已在 Segment 元数据缓存中打开的 Segment 直接复用，不再提交任务。Query Profile 中，这类 Segment 计入 `TabletPrepareCachedSegments`，Footer 读取计入其他 `TabletPrepare*` 指标。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### lake_scan_warm_index
 
@@ -385,6 +385,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：存算分离集群中，查询扫描（无论是否切分）打开 Tablet 的 Segment 后，是否异步预热随后要读取的索引页，包括每个 Segment 的短键索引、谓词列的 zone map、bloom filter 和 bitmap 索引根页，以及读取列的 ordinal index 根页。通过仅修改元数据的快速路径用 ADD INDEX 添加的 bitmap 索引和 bloom filter 索引单独存放在索引增量组（Index Delta Group，IDG）的 `.idx` 文件中；谓词列上有这类索引且谓词能用上时，扫描会同时预热各 Segment 对应 `.idx` 文件的 Footer，读取这些 Footer 后，再预热其中记录的索引根页。等值和 `IN` 谓词在用 bitmap 索引查找时也会提前一次性请求所有值所在的字典页，随后再一次性请求选中的全部 bitmap 所在的页，然后才读取。除这些 `.idx` 文件的 Footer 外，扫描不等待预热完成；预热失败时照常读取。被 Segment 元数据过滤（`enable_lake_segment_metadata_filter`）排除的 Segment 不预热。该项只对查询生效，且仅在启用远程 I/O 调度器（`remote_io_scheduler_enable`）时有效，与 `lake_scan_parallel_segment_open` 相互独立。预热情况记录在 Query Profile 的 `TabletPrepareIndexWarmSegments`、`TabletPrepareIndexWarmRanges`、`TabletPrepareIndexWarmBlocks`、`TabletPrepareIndexWarmSkipped` 和 `TabletPrepareIndexWarmPrunedSegments` 中，bitmap 索引页的请求情况记录在 `BitmapIndexPrefetchPages` 和 `BitmapIndexPrefetchBlocks` 中。
+- 引入版本：v4.2.1
 
 ### lake_scan_read_ahead_max_blocks
 
@@ -393,7 +394,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：一个 BE/CN 上所有查询扫描合计最多可以有多少个已发出预读、但还没读到的缓存块，包括 `remote_prefetch_window_blocks` 允许每个 Segment 提前读的块，以及 `lake_scan_read_ahead_segments` 提前开始的 Segment 的块。正在预读的 Segment 平分该上限：每个 Segment 最多持有上限除以这些 Segment 的个数（至少 1 块），后开始的扫描也能拿到自己的一份；已持有的块多于这一份的 Segment，要等读掉多出的部分后才会再发预读。达到该值后，Segment 不再多发预读，Tablet 扫描也不再提前开始下一个 Segment，相应的数据改为读到时再取。马上要读的块不受限制。预读块以原子方式预留，多个扫描并发时合计也不会超过该值。设为 `0` 表示不限制。指标 `lake_scan_read_ahead_blocks`、`lake_scan_read_ahead_windows` 和 `lake_scan_read_ahead_capped_total` 分别记录当前合计值、分摊上限的 Segment 个数，以及上限压住预读的次数。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### lake_scan_read_ahead_segments
 
@@ -402,7 +403,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：远端 IO 调度器启用时，如果 lake 查询扫描逐个读取一个 Tablet 的 Segment（即该 Tablet 没有切分给多个扫描任务），那么当前 Segment 的块全部发出读取后，扫描会一边读当前 Segment，一边提前读取后面几个 Segment 开头的块。提前预读的 Segment 最多为该值。只有当这些 Segment 已发出读取但还没读的块合计少于 `remote_prefetch_window_blocks` 个缓存块时，才会开始预读下一个 Segment，因此最后开始的那个 Segment 可能让合计达到窗口的两倍左右。设为 `0` 表示关闭，每个 Segment 轮到时才开始预读。如果最后开始预读的 Segment 所请求的页都已在缓存中，后面的 Segment 就不再提前预读，直到之后读到的某个 Segment 又需要从远端读取。切分扫描、导入和 Compaction 不受影响。查询 profile 中的 SegmentReadAheadStarted 记录提前开始预读的 Segment 数。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### lake_segment_metadata_cache_limit_percent
 
@@ -411,7 +412,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：存算分离集群中 Segment 元数据缓存的容量，以 BE 进程内存上限的百分比表示。该缓存存放已打开的 Segment（包括 Footer、索引和列读取器）、Delete Vector 以及 Tablet Schema。它与 Tablet 元数据缓存（参见 `lake_tablet_metadata_cache_limit_percent`）相互独立，加载再多的 Segment 也不会把 Tablet 元数据和事务日志挤出缓存。超出 0–100 的取值按 0 或 100 处理。设为 `0` 即关闭该缓存。该项与 `lake_tablet_metadata_cache_limit_percent` 共同取代原有的 `lake_metadata_cache_limit`。该值是缓存容量的上限，BE 进程内存紧张时缓存会缩到该值以下（参见 `lake_tablet_metadata_cache_min_limit`）。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### lake_segment_metadata_cache_min_limit
 
@@ -420,7 +421,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Bytes
 - 是否动态：是
 - 描述：存算分离集群中，Segment 元数据缓存在内存紧张时让出内存（参见 `lake_tablet_metadata_cache_min_limit`），容量不会缩到该值以下。如果该值大于 `lake_segment_metadata_cache_limit_percent` 设定的容量，缓存保持该容量不变。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### lake_shard_info_cache_ttl_sec
 
@@ -438,7 +439,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：存算分离集群中 Tablet 元数据缓存的容量，以 BE 进程内存上限的百分比表示。该缓存存放 Tablet 元数据和事务日志。它与 Segment 元数据缓存（参见 `lake_segment_metadata_cache_limit_percent`）相互独立，加载再多的 Segment 也不会把这些元数据挤出缓存。超出 0–100 的取值按 0 或 100 处理。设为 `0` 即关闭该缓存。该项与 `lake_segment_metadata_cache_limit_percent` 共同取代原有的 `lake_metadata_cache_limit`。该值是缓存容量的上限，BE 进程内存紧张时缓存会缩到该值以下（参见 `lake_tablet_metadata_cache_min_limit`）。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### lake_tablet_metadata_cache_min_limit
 
@@ -447,7 +448,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Bytes
 - 是否动态：是
 - 描述：存算分离集群中，Tablet 元数据缓存容量的下限。BE 进程内存占用超过 `memory_high_level` 后，Tablet 元数据缓存和 Segment 元数据缓存把容量调到当前占用以下，淘汰最久未使用的条目。需要让出的内存，按两个缓存各自超出下限（该项和 `lake_segment_metadata_cache_min_limit`）的占用比例分摊。超出 `memory_high_level` 的部分在约 50 秒内逐步释放；如果占用还超过了 `memory_urgent_level`，超出 `memory_urgent_level` 的部分立即释放。占用回落到 `memory_high_level` 以下后，两个缓存的容量在约 200 秒内逐步恢复到 `lake_tablet_metadata_cache_limit_percent` 和 `lake_segment_metadata_cache_limit_percent` 设定的值。每 10 秒检查一次。如果该值大于 `lake_tablet_metadata_cache_limit_percent` 设定的容量，缓存保持该容量不变。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### lake_vacuum_enable_task_timeout
 
@@ -526,7 +527,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：否
 - 描述：存算分离集群中是否启用远程 I/O 调度器。启用后，读请求未命中 Data Cache 而向对象存储发出的 GET 请求，都在每个 CN 上唯一的调度器中排队，由调度器按权重放行：查询、导入、Compaction、其他后台任务和查询的预读按 `remote_read_query_weight`、`remote_read_load_weight`、`remote_read_compaction_weight`、`remote_read_background_weight` 和 `remote_read_prefetch_weight` 分配对象存储的读取能力；查询之间先按资源组的 `cpu_weight` 分配，同一资源组内，查询读得越多份额越低，大查询因此会让位于新来的小查询。查询扫描还会预读即将读取的页面所在的缓存块（见 `remote_prefetch_window_blocks`）。调度器要求 `datacache_enable` 和 `starlet_use_star_cache` 均为 `true`，否则 CN 打印告警日志，按未启用调度器的方式读取。启用期间，`io_coalesce_lake_read_enable` 在启动时被设为 `false`，`starlet_fs_read_prefetch_enable` 不改配置值但强制不生效，动态开启这两项都会被拒绝。配置文件不会被修改，关闭调度器并重启 CN 后两项即恢复。调度器参数取值非法时，CN 拒绝启动。调度器的 `remote_read_*` 参数均可动态修改：调度器运行时新值立即生效；取值非法时修改被拒绝，原值保持不变。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_prefetch_late_read_ahead_ratio
 
@@ -535,7 +536,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：启用延迟物化时，只为通过谓词的行读取的列，会在这些行确定后按 Chunk 逐批读取。从 Segment Reader 的第四个 Chunk 起，如果这些行已经触及其所跨页面的比例达到该值，这些列改为与谓词列一样预读。取值大于 1 时从不切换。修改后对之后打开的 Segment Reader 生效。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### lake_compaction_prefetch_window_blocks
 
@@ -544,7 +545,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：实验参数。单个 lake compaction 任务提前读取并填入 Data Cache 的目标块数。预算最多占已配置的每 worker 内存限额的八分之一，按物理输入 segment 数平均分配并向下取整。每个 segment 至少提前 1 块，因此 segment 数多于预算时，每个 segment 各读 1 块，总量会超过预算和内存上限。0 表示关闭。需要启用 remote I/O scheduler、表缓存及对应 compaction 模式的缓存填充。符合条件的标量数据页使用 COMPACTION 工作负载。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_prefetch_window_blocks
 
@@ -553,7 +554,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：查询的 Segment Reader 最多提前请求多少个 Data Cache 缓存块，包括排队中、读取中以及已读取但尚未消费的缓存块。该参数限制 Reader 超前的距离，缓存块何时读取由调度器决定。导入等其他后台读取不预读，compaction 的预读由 `lake_compaction_prefetch_window_blocks` 控制。如果查询的 Segment Reader 开始读取时，预读列首次请求的缓存块（最多为本参数指定的数量）和各延迟物化列的第一个页都不需要从远端读取（已在缓存中，或远程 I/O 调度器因队列已满拒绝预读），就认为整个 Segment 都已缓存，不再预读，查询 profile 中的 RemotePrefetchIdleWindows 记录这类 Reader 的数量。设为 `0` 关闭预读。修改后对之后打开的 Segment Reader 生效。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_adaptive_limit
 
@@ -562,7 +563,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：远程 I/O 调度器是否根据通往对象存储的链路实际能承载的并发，在 `remote_read_io_threads` 以内控制在途 GET 请求数。超出部分在调度器中等待并按权重决定先后，而不是堵在网络上。设为 `false` 时，在途请求最多为 `remote_read_io_threads` 个。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_adaptive_min_inflight
 
@@ -571,7 +572,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：自适应并发上限的下限，也是调度器测量空载请求延迟时短暂保持的并发数。必须为正数。仅当 `remote_io_scheduler_enable` 和 `remote_read_adaptive_limit` 均为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_background_weight
 
@@ -580,7 +581,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：多方同时等待时，Compaction 以外的后台任务读取对象存储的份额，与 `remote_read_query_weight`、`remote_read_load_weight`、`remote_read_compaction_weight`、`remote_read_prefetch_weight` 相对。必须为正数。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_compaction_weight
 
@@ -589,7 +590,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：多方同时等待时，Compaction 读取对象存储的份额，与 `remote_read_query_weight`、`remote_read_load_weight`、`remote_read_background_weight`、`remote_read_prefetch_weight` 相对。必须为正数。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_io_threads
 
@@ -598,7 +599,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：发出调度后 GET 请求的线程数，即 CN 上在途 GET 请求数的上限。设为 `0` 时取存算分离扫描线程数，即 `pipeline_connector_scan_thread_num_per_cpu` 乘以 CPU 核数。不能为负数。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。为 `0` 时，线程数也会随 `pipeline_connector_scan_thread_num_per_cpu` 的动态修改而变化；调度器运行期间，若该取值会使线程数不足 1，修改会被拒绝。调小时不会取消在途的 GET 请求，新请求要等在途数低于新值后才发出。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_load_weight
 
@@ -607,7 +608,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：多方同时等待时，导入读取对象存储的份额，与 `remote_read_query_weight`、`remote_read_compaction_weight`、`remote_read_background_weight`、`remote_read_prefetch_weight` 相对。导入的读取包括 Publish、主键索引、删除文件以及导入的落盘。必须为正数。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_max_queued
 
@@ -616,7 +617,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：CN 上远程 I/O 调度器中排队请求数的上限。排队请求数达到该值后，新的预读请求被拒绝，相应的块等读取方实际读到时再读取。查询或任务正在等待的读请求不受此限制。调小该值不会取消已排队的请求，排队请求数降到新值以下之前，新的预读请求都会被拒绝。必须为正数。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_prefetch_weight
 
@@ -625,7 +626,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：多方同时等待时，查询扫描预读（提前读取尚未用到的数据）占用对象存储读取的份额，与 `remote_read_query_weight`、`remote_read_load_weight`、`remote_read_compaction_weight`、`remote_read_background_weight` 相对。查询的预读仍归属该查询的资源组；查询一旦开始等待某个预读块，该块就重新按 `remote_read_query_weight` 调度。默认权重下，查询等待读取时，预读最多占用 5/14 的 GET 请求。Compaction 的预读不计入此项，按 `remote_read_compaction_weight` 分配。必须为正数。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_query_weight
 
@@ -634,7 +635,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：多方同时等待时，查询读取对象存储的份额，与 `remote_read_load_weight`、`remote_read_compaction_weight`、`remote_read_background_weight`、`remote_read_prefetch_weight` 相对。必须为正数。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_retain_prefetched_bytes
 
@@ -643,7 +644,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Bytes
 - 是否动态：是
 - 描述：存算分离集群中，节点在内存中保留的 Segment 文件预读完成 Block 的总大小上限。开启远程 I/O 调度器（`remote_io_scheduler_enable`）后，调度器为查询扫描预读的 Block 读取完成后，只要扫描仍覆盖该 Block，就保留在内存中，扫描直接从内存复制所需的 Page，不再从 Data Cache 读回。该 Block 仍会写入 Data Cache。内存中保留的 Block 总大小达到该值后，之后完成的 Block 不再保留。设置为 `0` 表示关闭该功能。远程 I/O 调度器未开启时，该项不生效。只保留不会被覆盖写的 Segment 文件，元数据等其他文件不保留。这部分内存计入进程，不计入任何查询。调大该值后，对之后完成的 Block 生效。调小后，在保留总量降到新值以下之前不再保留新的 Block，已保留的 Block 若在下次被读取时总量仍超过新值，读取后即释放；扫描不再覆盖时也会释放。不会在后台主动淘汰。该值不能为负数：开启远程 I/O 调度器时，配置为负数 CN 将无法启动；动态修改为负数会被拒绝。
-- 引入版本：v4.2
+- 引入版本：v4.2.1
 
 ### remote_read_skip_contended_cache_writes
 
@@ -652,7 +653,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：存算分离集群中，缓存盘繁忙时远端 IO 调度器是否可以不把拉取到的数据块写入 Data Cache。缓存盘繁忙指连续两次 250 ms 采样中，磁盘利用率都不低于 90%，且读请求占服务时间的比例不低于 20%。只有大查询扫描后段拉取的数据块才可能跳过写入，且该数据块必须已按 `remote_read_retain_prefetched_bytes` 保留在内存中，由内存中的副本供读取方使用。跳过写入的数据块再次被读取时，会重新从对象存储拉取。如果缓存盘比网络慢，且后续扫描经常回读前面扫描刚写入缓存的数据，开启该参数可能有帮助。`remote_io_scheduler_enable` 为 `false` 或 `remote_read_retain_prefetched_bytes` 为 `0` 时不生效。修改后对之后拉取的数据块生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_weight_decay_ios
 
@@ -661,7 +662,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：查询在资源组内的份额随读取量下降的速度。查询或后台任务读取的第 n 个缓存块，权重为 `max(remote_read_weight_decay_min, 2^(-n / remote_read_weight_decay_ios))`，大查询因此越来越多地让位于同一资源组中新来的查询。设为 `0` 关闭衰减。不能为负数。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### remote_read_weight_decay_min
 
@@ -670,7 +671,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：`remote_read_weight_decay_ios` 衰减后的最低权重。取值范围为 (0, 1]。仅当 `remote_io_scheduler_enable` 为 `true` 时生效。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### s3_multipart_equal_part_size
 
@@ -751,7 +752,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：否
 - 描述：存算分离集群中，当前 CN 向 StarMgr 及其他 CN 发起的 gRPC 连接是否经过 CN 进程环境变量中设置的 HTTP 代理。这些连接用于查询 Tablet 信息（GetShard）、发送 Worker 心跳、更新 Tablet 副本信息，以及在 CN 之间复制 Data Cache 数据。CN 只从小写的 `grpc_proxy`、`https_proxy` 和 `http_proxy` 环境变量获取代理，并且只对小写的 `no_grpc_proxy` 或 `no_proxy` 中列出的主机绕过代理。默认值 `false` 表示忽略这些环境变量，直接建立连接。这样，即使 CN 进程为其他对外访问继承了代理配置，而且豁免列表中没有集群节点地址，集群节点之间的流量也不会被转发到代理。仅当这些连接必须经过代理时才需要设为 `true`，即沿用早期版本的行为。该项不影响 CN 的其他对外访问，例如访问对象存储。CN 仅在启动时读取该项，修改后需重启 CN 才能生效。FE 侧的对应配置参见 FE 参数 `starmgr_grpc_client_enable_http_proxy`。
-- 引入版本：v26.3
+- 引入版本：v4.2.1
 
 ### starlet_port
 
@@ -787,7 +788,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：存算分离集群中，Data Cache 写入时是否覆盖同一 Key 下已缓存的对象。设为 `false` 时保留已有对象并将本次写入视为成功，适用于读穿透填充路径，此时写入的字节与已缓存的内容相同。设为 `true` 可让重新读取刷新疑似过期或损坏的 Block。Data Cache 在每次写入时都会读取该项，因此修改后在下一次写入即生效，无需重新初始化缓存。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### starlet_starmgr_client_compression_type
 
@@ -897,7 +898,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：Data Cache 的 LRU 分片在被回填或自身无法腾出足够空间时，是否允许淘汰其他分片中的缓存项。设置为 `false` 时恢复分片只淘汰自身缓存项的行为，并忽略 `datacache_lru_shard_refill_low_watermark_percent` 和 `datacache_lru_shard_refill_high_watermark_percent`。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### datacache_lru_shard_refill_low_watermark_percent
 
@@ -906,7 +907,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：Data Cache 的 LRU 分片的使用量低于其容量的该百分比后，不再淘汰自身的缓存项，而是从最大的分片回填，直到达到 `datacache_lru_shard_refill_high_watermark_percent`。该值不能超过 `datacache_lru_shard_refill_high_watermark_percent`。两个参数都设置为 `0` 时关闭回填。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### datacache_lru_shard_refill_high_watermark_percent
 
@@ -915,7 +916,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：Data Cache 的 LRU 分片停止回填时的容量百分比。取值范围：`datacache_lru_shard_refill_low_watermark_percent` 到 `100`。两个参数都设置为 `0` 时关闭回填。
-- 引入版本：-
+- 引入版本：v4.2.1
 
 ### datacache_mem_size
 

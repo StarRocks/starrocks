@@ -737,7 +737,7 @@ Used for MySQL client compatibility. No practical usage.
 
 * **Description**: Whether a predicate on a function of a Delta Lake column can skip data files. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that files are skipped through partition values and file column statistics, and Parquet row groups are skipped through their column statistics. It applies to the string and date/datetime-column functions listed for `enable_iceberg_function_predicate_pruning`. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
 * **Default**: true
-* **Introduced in**: v26.3
+* **Introduced in**: v4.2.1
 
 ### enable_distinct_agg_over_window
 
@@ -847,7 +847,7 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 
 * **Description**: Whether a predicate on a function of a date or datetime column of a Hive table can prune partitions. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that partitions are pruned on a partition column and row groups are skipped through their column statistics. It applies to the date and time functions listed for `enable_iceberg_function_predicate_pruning`. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
 * **Default**: true
-* **Introduced in**: v26.3
+* **Introduced in**: v4.2.1
 
 ### enable_iceberg_eq_delete_runtime_filter_pruning
 
@@ -859,7 +859,7 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 
 * **Description**: Whether a predicate on a function of an Iceberg column can skip data files. StarRocks converts such a predicate into a condition on the column itself, for example `year(dt) = 2024` into `dt >= '2024-01-01' AND dt < '2025-01-01'`, so that files are skipped through any partition transform of the column (`year`, `month`, `day`, `hour`, `truncate`) and through file column statistics. It applies to `year()`, `to_date()`, `date()`, `date_trunc()`, `date_format()` with a zero-padded format such as `'%Y-%m'`, `datediff()`, `weeks_add()`/`hours_add()`/`minutes_add()`/`seconds_add()` and their `_sub` forms, `year() = ... AND month()/quarter() = ...`, `left()`/`substr(s, 1, n)` compared for equality, and `starts_with()`. For Iceberg file pruning, it also supports `CAST(from_unixtime(column) AS DATETIME)` on an INT or BIGINT column compared with a DATETIME constant using `=`, `<`, `<=`, `>`, or `>=`, when the session time zone has a fixed offset, such as UTC or `+05:30`. Named time zones with historical offset changes, input casts, and format/time-zone overloads remain row filters. The original predicate is still evaluated on the rows. Set it to `false` to plan such queries as before, for example to compare results.
 * **Default**: true
-* **Introduced in**: v26.2
+* **Introduced in**: v4.2.1
 
 ### enable_iceberg_parallel_scan_planning
 
@@ -879,7 +879,7 @@ Default value: `true`, which means global RF is enabled. If this feature is disa
 
 ### enable_insert_partial_update
 
-* **Description**: Whether to enable Partial Update for INSERT statements on Primary Key tables. When this item is set to `true` (default), if an INSERT statement specifies only a subset of columns (fewer than the number of all non-generated columns in the table), the system performs a Partial Update to update only the specified columns while preserving existing values in other columns. When set to `false`, the system uses default values for unspecified columns instead of preserving existing values. This feature is particularly useful for updating specific columns in Primary Key tables without affecting other column values. If no transaction has ever committed to the target partitions, there are no existing values to preserve, so the INSERT runs as a plain insert that fills the unspecified columns with default values and skips the Partial Update processing. This applies only when every unspecified column can be filled that way (it is nullable or has a default value, and is not an AUTO_INCREMENT column), and not to INSERT OVERWRITE or to an INSERT inside an explicit transaction (`BEGIN ... COMMIT`), which keep the Partial Update. If another write reaches those partitions first, the INSERT is automatically planned and run once more as a Partial Update.
+* **Description**: Whether to enable Partial Update for INSERT statements on Primary Key tables. When this item is set to `true` (default), if an INSERT statement specifies only a subset of columns (fewer than the number of all non-generated columns in the table), the system performs a Partial Update to update only the specified columns while preserving existing values in other columns. When set to `false`, the system uses default values for unspecified columns instead of preserving existing values. This feature is particularly useful for updating specific columns in Primary Key tables without affecting other column values. From v4.2.1 onwards, if no transaction has ever committed to the target partitions, there are no existing values to preserve, so the INSERT runs as a plain insert that fills the unspecified columns with default values and skips the Partial Update processing. This applies only when every unspecified column can be filled that way (it is nullable or has a default value, and is not an AUTO_INCREMENT column), and not to INSERT OVERWRITE or to an INSERT inside an explicit transaction (`BEGIN ... COMMIT`), which keep the Partial Update. If another write reaches those partitions first, the INSERT is automatically planned and run once more as a Partial Update.
 * **Default**: true
 * **Introduced in**: v3.3.20, v3.4.9, v3.5.8, v4.0.2
 
@@ -1203,7 +1203,7 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 ### enable_runtime_adaptive_dop
 
 * **Scope**: Session
-* **Description**: When enabled for a session, the planner and fragment builder will mark pipeline-capable fragments that support runtime adaptive DOP to use adaptive degree-of-parallelism at runtime. This option only takes effect when `enable_pipeline_engine` is true and spill is not enabled: with `enable_spill` set to true, or when a statement turns spill on itself (for example, writing to an Iceberg, Hive or FILES() table with `enable_connector_sink_spill` on), runtime adaptive DOP is not used. Enabling it causes fragments to call `enableAdaptiveDop()` during plan construction, and has runtime implications: join probes may wait for all build phases to complete (which conflicts with `group_execution` behavior), and enabling runtime adaptive DOP will disable pipeline-level multi-partitioned runtime filters (the setter clears `enablePipelineLevelMultiPartitionedRf`). The flag is recorded in the query profile and can be toggled per-session.
+* **Description**: When enabled for a session, the planner and fragment builder will mark pipeline-capable fragments that support runtime adaptive DOP to use adaptive degree-of-parallelism at runtime. This option only takes effect when `enable_pipeline_engine` is true and, from v4.2.1 onwards, spill is not enabled: with `enable_spill` set to true, or when a statement turns spill on itself (for example, writing to an Iceberg, Hive or FILES() table with `enable_connector_sink_spill` on), runtime adaptive DOP is not used. Enabling it causes fragments to call `enableAdaptiveDop()` during plan construction, and has runtime implications: join probes may wait for all build phases to complete (which conflicts with `group_execution` behavior), and enabling runtime adaptive DOP will disable pipeline-level multi-partitioned runtime filters (the setter clears `enablePipelineLevelMultiPartitionedRf`). The flag is recorded in the query profile and can be toggled per-session.
 * **Default**: `false`
 * **Data type**: boolean
 * **Introduced in**: v3.2.0
@@ -1214,7 +1214,7 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Description**: Whether the FE skips the data files of an external table scan that a join runtime filter rules out, before it sends their scan ranges to the BEs. Scan ranges of an external table are sent in batches. When the runtime filter of a broadcast join arrives at the scan, the BE reports the minimum and maximum value of the filter to the FE with the reply to a batch, and the FE skips the files of the later batches whose values of the column, given by an identity partition value or by the column bounds of the file, do not overlap them. A file with no value that can pass the filter is the only kind skipped, so query results do not change. It applies to integer, DATE, DATETIME, and string (VARCHAR) columns of Iceberg tables. Setting `enable_dynamic_prune_scan_range` to `false` also turns it off.
 * **Default**: `true`
 * **Data Type**: boolean
-* **Introduced in**: -
+* **Introduced in**: v4.2.1
 
 ### enable_scan_datacache
 
@@ -1248,7 +1248,7 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Default**: false
 * **Introduced in**: v3.0
 
-When aggregation spilling is enabled, grouping keys that cannot be sorted, such as MAP or ARRAY/STRUCT containing MAP, automatically use hash-partitioned (partitionwise) spilling even if `spill_partitionwise_agg` is `false`. Sortable grouping keys continue to follow that setting.
+From v4.2.1 onwards, when aggregation spilling is enabled, grouping keys that cannot be sorted, such as MAP or ARRAY/STRUCT containing MAP, automatically use hash-partitioned (partitionwise) spilling even if `spill_partitionwise_agg` is `false`. Sortable grouping keys continue to follow that setting.
 
 ### enable_spill_to_remote_storage
 
@@ -1744,7 +1744,7 @@ Used for MySQL client compatibility. No practical usage.
   * `distributed`: Uses the same distributed evaluation path as `auto`, and returns index discovery, validation, execution, collection, or bitmap application errors to the caller. Scans without an eligible indexed predicate use ordinary data planning with automatic SDK index evaluation disabled.
 * **Default**: auto
 * **Data type**: String
-* **Introduced in**: v4.2
+* **Introduced in**: v4.2.1
 * **Limits**: Distributed evaluation applies to snapshot reads of data evolution tables on the main branch with compatible key schemas and complete index coverage. At most 4096 index shards and 1 MiB of serialized bitmap per shard. FE collection sets a budget of one eighth of the query memory limit, capped at 64 MiB, with conservative bounds on serialized bytes and candidate row count. Coverage, budget, row-filtering, and column-masking checks can reject distributed evaluation. In `auto`, these errors trigger ordinary data planning without Global Index pruning. In `distributed`, they are returned to the caller. Query cancellation, an exhausted outer timeout, or a failed fallback scan stops planning.
 * **Diagnostics**: External traces include `PaimonGlobalIndex.Mode`, `PaimonGlobalIndex.Evaluate`, `PaimonGlobalIndex.ValidateCoverage`, `PaimonGlobalIndex.Result` and `PaimonGlobalIndex.Fallback`. With metadata profiling enabled, native scanner profiles include index open, evaluation and serialization times, serialized bytes and filesystem I/O counters.
 
@@ -1974,6 +1974,7 @@ Used for compatibility with JDBC connection pool C3P0. No practical use.
 * **Default**: `colocate`
 * **Data type**: String
 * **Valid values**: `colocate`, `parallel`, `grouped`
+* **Introduced in**: v4.2.1
 
 A nonempty parallel scan must select at least two logical partitions and two real tablets, and the selected compute resource must contain at least two eligible CNs. Among aggregates with the DISTINCT modifier, only `COUNT DISTINCT` is supported. Pipeline execution and `parallel_fragment_exec_instance_num = 1` are required. Parallel mode adds network and aggregate-state transfer costs and can increase non-owner remote reads; it does not guarantee a speedup or use of every compute node. Partition and tablet pruning remain unchanged.
 
