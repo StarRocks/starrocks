@@ -17,6 +17,7 @@
 #include <fmt/core.h>
 
 #include <algorithm>
+#include <boost/algorithm/string/predicate.hpp>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -41,6 +42,7 @@
 #include "formats/parquet/schema.h"
 #include "gutil/casts.h"
 #include "gutil/strings/substitute.h"
+#include "storage_primitive/column_and_predicate.h"
 #include "storage_primitive/column_expr_predicate.h"
 #include "types/type_info.h"
 #include "types/variant_value.h"
@@ -211,6 +213,101 @@ static bool can_delegate_across_integer_widening(const std::vector<const ColumnP
     return true;
 }
 
+// ---- LIKE 'prefix%' on a string leaf ----------------------------------------------------------------------------------
+// A LIKE is not monotonic, so as an expression predicate it never skips a row group. A pattern that starts with literal
+// characters can only match strings from `prefix` up to, but not including, the prefix with its last byte incremented, so
+// it is restated as that range on the statistics of the leaf. Strings are compared bytewise, as the statistics are.
+
+// The bytes before the first wildcard of `pattern` (`\` escapes the next byte); `exact` tells that there is no wildcard.
+// A pattern with an escape that has no byte after it, or with a NUL byte, gets no prefix: the LIKE evaluation does not
+// treat them as plain bytes (a dangling escape is dropped, a NUL ends the compiled pattern), so no range is derived.
+std::string like_literal_prefix(std::string_view pattern, bool* exact) {
+    std::string prefix;
+    *exact = true;
+    if (pattern.find('\0') != std::string_view::npos) {
+        *exact = false;
+        return prefix;
+    }
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        const char c = pattern[i];
+        if (c == '%' || c == '_') {
+            *exact = false;
+            break;
+        }
+        if (c == '\\') {
+            if (i + 1 >= pattern.size()) {
+                *exact = false;
+                return std::string();
+            }
+            ++i;
+        }
+        prefix.push_back(pattern[i]);
+    }
+    return prefix;
+}
+
+// The smallest string greater than every string that starts with `prefix`; false when there is none (all bytes 0xFF).
+bool like_prefix_upper_bound(std::string prefix, std::string* upper) {
+    while (!prefix.empty() && static_cast<uint8_t>(prefix.back()) == 0xFF) {
+        prefix.pop_back();
+    }
+    if (prefix.empty()) {
+        return false;
+    }
+    prefix.back() = static_cast<char>(static_cast<uint8_t>(prefix.back()) + 1);
+    *upper = std::move(prefix);
+    return true;
+}
+
+// The range predicate for `slot LIKE 'literal-prefix...'`, or nullptr when `predicate` is anything else, the pattern has no
+// literal prefix, or the leaf is not a string.
+const ColumnPredicate* restate_like_prefix(const ColumnPredicate* predicate, const TypeInfoPtr& leaf_info,
+                                           ObjectPool* pool) {
+    if (leaf_info->type() != TYPE_VARCHAR && leaf_info->type() != TYPE_CHAR) {
+        return nullptr;
+    }
+    const auto* expr_predicate = dynamic_cast<const ColumnExprPredicate*>(predicate);
+    if (expr_predicate == nullptr || expr_predicate->get_expr_ctxs().size() != 1) {
+        return nullptr;
+    }
+    ExprContext* context = expr_predicate->get_expr_ctxs().front();
+    const Expr* like = context->root();
+    if (like->node_type() != TExprNodeType::FUNCTION_CALL && like->node_type() != TExprNodeType::LIKE_PRED) {
+        return nullptr;
+    }
+    if (!boost::iequals(like->fn().name.function_name, "like") || like->get_num_children() != 2 ||
+        !like->get_child(0)->is_slotref()) {
+        return nullptr;
+    }
+    Expr* pattern_expr = like->get_child(1);
+    if (!pattern_expr->is_constant()) {
+        return nullptr;
+    }
+    auto pattern_column = pattern_expr->evaluate_const(context);
+    if (!pattern_column.ok() || pattern_column.value() == nullptr || pattern_column.value()->is_null(0)) {
+        return nullptr;
+    }
+    const auto* data = ColumnHelper::get_data_column(pattern_column.value().get());
+    const Slice pattern_slice = down_cast<const BinaryColumn*>(data)->get_slice(0);
+
+    bool exact = false;
+    const std::string prefix = like_literal_prefix(std::string_view(pattern_slice.data, pattern_slice.size), &exact);
+    if (prefix.empty()) {
+        return nullptr;
+    }
+    const ColumnId id = predicate->column_id();
+    std::vector<const ColumnPredicate*> bounds;
+    bounds.push_back(pool->add(new_column_ge_predicate(leaf_info, id, Slice(prefix))));
+    std::string upper;
+    if (exact) {
+        // No wildcard: the pattern matches only the prefix itself.
+        bounds.push_back(pool->add(new_column_le_predicate(leaf_info, id, Slice(prefix))));
+    } else if (like_prefix_upper_bound(prefix, &upper)) {
+        bounds.push_back(pool->add(new_column_lt_predicate(leaf_info, id, Slice(upper))));
+    }
+    return bounds.size() == 1 ? bounds[0] : pool->add(new ColumnAndPredicate(leaf_info, id, bounds));
+}
+
 Status rewrite_delegate_predicates(const std::vector<const ColumnPredicate*>& predicates,
                                    const TypeDescriptor& target_type_desc, ObjectPool* pool,
                                    std::vector<const ColumnPredicate*>* rewritten_predicates) {
@@ -226,6 +323,12 @@ Status rewrite_delegate_predicates(const std::vector<const ColumnPredicate*>& pr
     for (const ColumnPredicate* predicate : predicates) {
         if (predicate == nullptr) {
             return Status::InvalidArgument("predicate should not be null");
+        }
+
+        if (const ColumnPredicate* like_range = restate_like_prefix(predicate, target_type_info, pool);
+            like_range != nullptr) {
+            rewritten_predicates->emplace_back(like_range);
+            continue;
         }
 
         const ColumnPredicate* rewritten = nullptr;
