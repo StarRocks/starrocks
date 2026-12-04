@@ -31,16 +31,21 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.RangePartitionInfo;
+import com.starrocks.catalog.Tablet;
+import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.util.RangeUtils;
 import com.starrocks.common.util.UUIDUtil;
+import com.starrocks.persist.AddPartitionsInfoV2;
 import com.starrocks.persist.OperationType;
+import com.starrocks.persist.PartitionPersistInfoV2;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.Task;
 import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.TaskManager;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.server.LocalMetastore;
 import com.starrocks.service.ExecuteEnv;
 import com.starrocks.service.FrontendServiceImpl;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
@@ -312,207 +317,88 @@ public class MergePartitionJobTest extends DDLTestBase {
         Assertions.assertSame(mergedMonth, table.getPartition("p202002"));
     }
 
-<<<<<<< HEAD
-=======
-    // ---- pruning the per-partition data of a done job -------------------------------------------
-
-    @Test
-    public void testLeaderPrunesFinishedJob() throws Exception {
-        OlapTable table = createDailyPartitionedTable("t_merge_prune_finished");
-        MergePartitionJob job = submitMerge(table);
-        runToRunning(job);
-        Assertions.assertEquals(List.of(1, 3, 3), partitionMapSizes(job));
-
-        runToFinished(job);
-
-        assertPruned(job);
-        List<MergePartitionJob> entries = readJournaledEntries(job.getJobId());
-        MergePartitionJob finishedEntry = entries.get(entries.size() - 1);
-        Assertions.assertEquals(JobState.FINISHED, finishedEntry.getJobState());
-        Assertions.assertEquals(List.of(1, 3, 3), partitionMapSizes(finishedEntry));
-        // The merged temp partition replaced the daily ones before the prune.
-        assertMergedPartitionReplacedDailyOnes(table, finishedEntry);
-        assertShowAlterUnchangedByPrune(finishedEntry);
-    }
-
-    @Test
-    public void testLeaderPrunesCancelledJob() throws Exception {
-        OlapTable table = createDailyPartitionedTable("t_merge_prune_cancelled");
-        MergePartitionJob job = submitMerge(table);
-        runToRunning(job);
-        List<Long> tempTabletIds = tabletIds(table.getTempPartitions());
-        assertInInvertedIndex(tempTabletIds);
-
-        Assertions.assertTrue(job.cancel("cancel"));
-
-        Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
-        assertPruned(job);
-        assertTempPartitionsDropped(table, tempTabletIds);
-        List<MergePartitionJob> entries = readJournaledEntries(job.getJobId());
-        MergePartitionJob cancelledEntry = entries.get(entries.size() - 1);
-        Assertions.assertEquals(JobState.CANCELLED, cancelledEntry.getJobState());
-        Assertions.assertEquals(List.of(1, 3, 3), partitionMapSizes(cancelledEntry));
-        assertShowAlterUnchangedByPrune(cancelledEntry);
-    }
-
-    @Test
-    public void testFollowerReplayPrunesFinishedJob() throws Exception {
-        OlapTable table = createDailyPartitionedTable("t_merge_follower_finished");
-        // The follower starts from the catalog as it was before the merge.
-        UtFrameUtils.PseudoImage initialImage = saveMetastore();
-        MergePartitionJob job = submitMerge(table);
-        runToRunning(job);
-        runToFinished(job);
-
-        LocalMetastore followerMetastore = loadMetastore(initialImage);
-        OlapTable followerTable = tableIn(followerMetastore, table);
-        SchemaChangeHandler followerHandler = new SchemaChangeHandler();
-        MergePartitionJob finishedEntry =
-                (MergePartitionJob) replayUpToFinalEntry(followerMetastore, followerHandler, job.getJobId(), 1);
-        // The handler keeps the first replayed entry and applies the later ones to it.
-        MergePartitionJob retained = (MergePartitionJob) followerHandler.getAlterJobsV2().get(job.getJobId());
-        Assertions.assertEquals(JobState.WAITING_TXN, retained.getJobState());
-        Assertions.assertEquals(List.of(0, 3, 0), partitionMapSizes(retained));
-        assertMergedPartitionReplacedDailyOnes(followerTable, finishedEntry);
-        Assertions.assertEquals(OlapTableState.OPTIMIZE, followerTable.getState());
-
-        replayOn(followerMetastore, followerHandler, finishedEntry);
-
-        Assertions.assertSame(retained, followerHandler.getAlterJobsV2().get(job.getJobId()));
-        Assertions.assertEquals(JobState.FINISHED, retained.getJobState());
-        assertPruned(retained);
-        // The retained job took over the partition name map of the entry; pruning it left the entry intact.
-        Assertions.assertEquals(List.of(1, 3, 3), partitionMapSizes(finishedEntry));
-        Assertions.assertEquals(catalogSnapshot(table), catalogSnapshot(followerTable));
-    }
-
-    @Test
-    public void testFollowerReplayOfFinishedJobKeepsLiveTabletsUnmarked() throws Exception {
-        OlapTable table = createDailyPartitionedTable("t_merge_follower_force_delete");
-        // The follower starts from the catalog as it was before the merge.
-        UtFrameUtils.PseudoImage initialImage = saveMetastore();
-        MergePartitionJob job = submitMerge(table);
-        runToRunning(job);
-        runToFinished(job);
-
-        LocalMetastore followerMetastore = loadMetastore(initialImage);
-        OlapTable followerTable = tableIn(followerMetastore, table);
-        SchemaChangeHandler followerHandler = new SchemaChangeHandler();
-        MergePartitionJob finishedEntry =
-                (MergePartitionJob) replayUpToFinalEntry(followerMetastore, followerHandler, job.getJobId(), 1);
-        // The swap already made the merged temp partition of the entry a live partition of the table.
-        assertMergedPartitionReplacedDailyOnes(followerTable, finishedEntry);
-        List<Long> liveTabletIds = tabletIds(followerTable.getPartitions());
-        assertInInvertedIndex(liveTabletIds);
-        assertNotMarkedForceDelete(liveTabletIds);
-
-        replayOn(followerMetastore, followerHandler, finishedEntry);
-
-        assertNotMarkedForceDelete(liveTabletIds);
-        Assertions.assertEquals(catalogSnapshot(table), catalogSnapshot(followerTable));
-    }
-
-    @Test
-    public void testFollowerReplayDropsTempPartitionsOfCancelledJob() throws Exception {
-        OlapTable table = createDailyPartitionedTable("t_merge_follower_cancelled");
-        // The follower starts from the catalog as it was before the merge.
-        UtFrameUtils.PseudoImage initialImage = saveMetastore();
-        MergePartitionJob job = submitMerge(table);
-        runToRunning(job);
-        Assertions.assertTrue(job.cancel("cancel"));
-
-        LocalMetastore followerMetastore = loadMetastore(initialImage);
-        OlapTable followerTable = tableIn(followerMetastore, table);
-        SchemaChangeHandler followerHandler = new SchemaChangeHandler();
-        MergePartitionJob cancelledEntry =
-                (MergePartitionJob) replayUpToFinalEntry(followerMetastore, followerHandler, job.getJobId(), 0);
-        MergePartitionJob retained = (MergePartitionJob) followerHandler.getAlterJobsV2().get(job.getJobId());
-        Assertions.assertEquals(List.of(0, 3, 0), partitionMapSizes(retained));
-        Assertions.assertEquals(new HashSet<>(retained.getTmpPartitionIds()),
-                partitionIds(followerTable.getTempPartitions()));
-        List<Long> tempTabletIds = tabletIds(followerTable.getTempPartitions());
-        assertInInvertedIndex(tempTabletIds);
-
-        replayOn(followerMetastore, followerHandler, cancelledEntry);
-
-        // CANCELLED replay drops the temp partitions recorded in its journal entry before pruning the retained job.
-        Assertions.assertSame(retained, followerHandler.getAlterJobsV2().get(job.getJobId()));
-        Assertions.assertEquals(JobState.CANCELLED, retained.getJobState());
-        assertPruned(retained);
-        assertTempPartitionsDropped(followerTable, tempTabletIds);
-        Assertions.assertEquals(catalogSnapshot(table), catalogSnapshot(followerTable));
-    }
-
     @Test
     public void testReplayCancelledBeforeWaitingTxnDropsTempPartition() throws Exception {
-        OlapTable table = createTwoMonthDailyPartitionedTable("t_merge_follower_cancelled_pending");
-        UtFrameUtils.PseudoImage initialImage = saveMetastore();
+        OlapTable table = createTwoMonthDailyPartitionedTable("t_merge_cancel_pending");
+        LocalMetastore metastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
+        Database db = metastore.getDb(GlobalStateMgrTestUtil.testDb1);
         MergePartitionJob job = submitMerge(table);
-        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
-        List<Long> januarySourceIds = List.of(table.getPartition("p20240130").getId(), table.getPartition("p20240131").getId());
+        List<Long> januarySourceIds = List.of(
+                table.getPartition("p20240130").getId(), table.getPartition("p20240131").getId());
         job.createMergedTempPartitionsFromPartitions(db, table, null, januarySourceIds, null, job.getWarehouseId());
-        Assertions.assertEquals(List.of("p202401"), tempPartitionNames(table));
         Assertions.assertEquals(JobState.PENDING, job.getJobState());
-        String cancelReason = "create second temp partition failed";
-        Assertions.assertTrue(job.cancel(cancelReason));
+        Assertions.assertEquals(List.of("p202401"), tempPartitionNames(table));
+        String reason = "create second temp partition failed";
+        Assertions.assertTrue(job.cancel(reason));
+        Assertions.assertTrue(table.getTempPartitions().isEmpty());
 
-        LocalMetastore followerMetastore = loadMetastore(initialImage);
-        OlapTable followerTable = tableIn(followerMetastore, table);
-        SchemaChangeHandler followerHandler = new SchemaChangeHandler();
-        AlterJobV2 pendingEntry = nextJobEntry(job.getJobId());
-        Assertions.assertEquals(JobState.PENDING, pendingEntry.getJobState());
-        replayOn(followerMetastore, followerHandler, pendingEntry);
-        replayTempPartitionAdd(followerMetastore);
-        Assertions.assertEquals(List.of("p202401"), tempPartitionNames(followerTable));
-        List<Long> tempTabletIds = tabletIds(followerTable.getTempPartitions());
-        assertInInvertedIndex(tempTabletIds);
+        // With the table back in its initial state, replay the journal with a fresh handler.
+        SchemaChangeHandler follower = new SchemaChangeHandler();
+        MergePartitionJob pending = (MergePartitionJob) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_ALTER_JOB_V2);
+        Assertions.assertEquals(JobState.PENDING, pending.getJobState());
+        Assertions.assertEquals(job.getJobId(), pending.getJobId());
+        follower.replayAlterJobV2(pending);
+        Assertions.assertTrue(pending.getTmpPartitionIds().isEmpty());
+        Assertions.assertEquals(OlapTableState.OPTIMIZE, table.getState());
 
-        AlterJobV2 cancelledEntry = nextJobEntry(job.getJobId());
-        Assertions.assertEquals(JobState.CANCELLED, cancelledEntry.getJobState());
-        AlterJobV2 retained = followerHandler.getAlterJobsV2().get(job.getJobId());
-        Assertions.assertEquals(JobState.PENDING, retained.getJobState());
+        AddPartitionsInfoV2 addPartitions = (AddPartitionsInfoV2) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_ADD_PARTITIONS_V2);
+        for (PartitionPersistInfoV2 info : addPartitions.getAddPartitionInfos()) {
+            Assertions.assertTrue(info.isTempPartition());
+            metastore.replayAddPartition(info);
+        }
+        Assertions.assertEquals(List.of("p202401"), tempPartitionNames(table));
+        Partition temp = table.getPartition("p202401", true);
+        Tablet tablet = temp.getDefaultPhysicalPartition().getBaseIndex().getTablets().get(0);
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        Assertions.assertNotNull(invertedIndex.getTabletMeta(tablet.getId()));
 
-        for (int replay = 0; replay < 2; replay++) {
-            replayOn(followerMetastore, followerHandler, cancelledEntry);
-            Assertions.assertNull(followerTable.getPartition("p202401", true), "cancelled temp partition p202401");
-            assertTempPartitionsDropped(followerTable, tempTabletIds);
-            Assertions.assertSame(retained, followerHandler.getAlterJobsV2().get(job.getJobId()));
-            Assertions.assertEquals(JobState.CANCELLED, retained.getJobState());
-            Assertions.assertEquals(cancelReason, retained.errMsg);
-            Assertions.assertEquals(catalogSnapshot(table), catalogSnapshot(followerTable));
+        MergePartitionJob cancelled = (MergePartitionJob) UtFrameUtils.PseudoJournalReplayer
+                .replayNextJournal(OperationType.OP_ALTER_JOB_V2);
+        Assertions.assertEquals(JobState.CANCELLED, cancelled.getJobState());
+        Assertions.assertEquals(job.getJobId(), cancelled.getJobId());
+        Assertions.assertEquals(List.of(temp.getId()), cancelled.getTmpPartitionIds());
+
+        for (int i = 0; i < 2; i++) {
+            follower.replayAlterJobV2(cancelled);
+            Assertions.assertSame(pending, follower.getAlterJobsV2().get(job.getJobId()));
+            Assertions.assertEquals(JobState.CANCELLED, pending.getJobState());
+            Assertions.assertEquals(reason, pending.errMsg);
+            Assertions.assertEquals(List.of(), tempPartitionNames(table));
+            Assertions.assertNull(invertedIndex.getTabletMeta(tablet.getId()));
+            Assertions.assertEquals(TWO_MONTH_DAILY_PARTITIONS, formalPartitionNames(table));
+            Assertions.assertEquals(OlapTableState.NORMAL, table.getState());
         }
     }
 
     @Test
-    public void testLoadPrunesDoneJobFromImage() throws Exception {
-        OlapTable table = createDailyPartitionedTable("t_merge_prune_image");
+    public void testCancelDoesNotForceDeletePromotedTablets() throws Exception {
+        OlapTable table = createTwoMonthDailyPartitionedTable("t_merge_cancel_promoted");
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
         MergePartitionJob job = submitMerge(table);
-        runToRunning(job);
-        runToFinished(job);
-        // Images written by older versions hold the done job with its partition maps, as the journal entry does.
-        List<MergePartitionJob> entries = readJournaledEntries(job.getJobId());
-        MergePartitionJob doneJob = entries.get(entries.size() - 1);
-        Assertions.assertEquals(List.of(1, 3, 3), partitionMapSizes(doneJob));
-        AlterJobMgr alterJobMgr = newAlterJobMgr();
-        alterJobMgr.getSchemaChangeHandler().addAlterJobV2(doneJob);
-        // SHOW ALTER of the loaded job must match that of a job that went through the same serialization.
-        List<List<Comparable>> expectedRows = new ArrayList<>();
-        gsonCopy(doneJob).getInfo(expectedRows);
+        job.runPendingJob();
+        Assertions.assertEquals(JobState.WAITING_TXN, job.getJobState());
+        Assertions.assertEquals(TWO_MONTH_MERGED_PARTITIONS, tempPartitionNames(table));
 
-        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
-        alterJobMgr.save(image.getImageWriter());
-        AlterJobMgr restoredMgr = loadAlterJobMgr(image);
+        Partition january = table.getPartition("p202401", true);
+        table.replaceTempPartitions(db.getId(), List.of("p20240130", "p20240131"), List.of("p202401"), false, true);
+        Assertions.assertFalse(table.isTempPartition(january.getId()));
 
-        MergePartitionJob restored =
-                (MergePartitionJob) restoredMgr.getSchemaChangeHandler().getAlterJobsV2().get(job.getJobId());
-        assertPruned(restored);
-        List<List<Comparable>> restoredRows = new ArrayList<>();
-        restored.getInfo(restoredRows);
-        Assertions.assertFalse(expectedRows.isEmpty());
-        Assertions.assertEquals(expectedRows, restoredRows);
+        Assertions.assertTrue(job.cancel("remaining partition rewrite failed"));
+        Assertions.assertSame(january, table.getPartition("p202401"));
+        Assertions.assertTrue(table.getTempPartitions().isEmpty());
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        for (Tablet tablet : january.getDefaultPhysicalPartition().getBaseIndex().getTablets()) {
+            Assertions.assertNotNull(invertedIndex.getTabletMeta(tablet.getId()));
+            Set<Long> backendIds = tablet.getBackendIds();
+            Assertions.assertFalse(backendIds.isEmpty());
+            for (long backendId : backendIds) {
+                Assertions.assertFalse(invertedIndex.tabletForceDelete(tablet.getId(), backendId));
+            }
+        }
     }
 
->>>>>>> 5f4b8e3 ([BugFix] Clean up temporary partitions when replaying cancelled merges (#85422))
     // ---- expiry of the rewrite tasks registered in TaskManager ------------------------------------
 
     @Test
@@ -691,215 +577,6 @@ public class MergePartitionJobTest extends DDLTestBase {
         Assertions.assertEquals(JobState.FINISHED, job.getJobState(), job.errMsg);
     }
 
-<<<<<<< HEAD
-=======
-    private static AlterJobV2 nextJobEntry(long jobId) throws Exception {
-        AlterJobV2 entry =
-                (AlterJobV2) UtFrameUtils.PseudoJournalReplayer.replayNextJournal(OperationType.OP_ALTER_JOB_V2);
-        Assertions.assertEquals(jobId, entry.getJobId());
-        return entry;
-    }
-
-    /**
-     * Reads the journal entries of the job, from the one that submitted it to the one of its final state.
-     */
-    private static List<MergePartitionJob> readJournaledEntries(long jobId) throws Exception {
-        List<MergePartitionJob> entries = new ArrayList<>();
-        AlterJobV2 entry;
-        do {
-            entry = nextJobEntry(jobId);
-            entries.add((MergePartitionJob) entry);
-        } while (!entry.isDone());
-        Assertions.assertEquals(JobState.PENDING, entries.get(0).getJobState());
-        return entries;
-    }
-
-    /**
-     * Replays what the leader journaled for the job on a follower, in journal order: the PENDING entry, the temp
-     * partitions, the WAITING_TXN entry and the given number of partition swaps. Returns the entry of the final
-     * state without replaying it.
-     */
-    private static AlterJobV2 replayUpToFinalEntry(LocalMetastore metastore, SchemaChangeHandler handler, long jobId,
-                                                   int partitionSwaps) throws Exception {
-        AlterJobV2 pending = nextJobEntry(jobId);
-        Assertions.assertEquals(JobState.PENDING, pending.getJobState());
-        replayOn(metastore, handler, pending);
-        replayTempPartitionAdd(metastore);
-        AlterJobV2 waitingTxn = nextJobEntry(jobId);
-        Assertions.assertEquals(JobState.WAITING_TXN, waitingTxn.getJobState());
-        replayOn(metastore, handler, waitingTxn);
-        for (int i = 0; i < partitionSwaps; i++) {
-            ReplacePartitionOperationLog swap = (ReplacePartitionOperationLog) UtFrameUtils.PseudoJournalReplayer
-                    .replayNextJournal(OperationType.OP_REPLACE_TEMP_PARTITION);
-            forgetRecycledSourcePartitions(metastore, swap);
-            metastore.replayReplaceTempPartition(swap);
-        }
-        AlterJobV2 finalEntry = nextJobEntry(jobId);
-        Assertions.assertTrue(finalEntry.isDone());
-        return finalEntry;
-    }
-
-    private static void replayTempPartitionAdd(LocalMetastore metastore) throws Exception {
-        AddPartitionsInfoV2 tempPartitions = (AddPartitionsInfoV2) UtFrameUtils.PseudoJournalReplayer
-                .replayNextJournal(OperationType.OP_ADD_PARTITIONS_V2);
-        for (PartitionPersistInfoV2 info : tempPartitions.getAddPartitionInfos()) {
-            Assertions.assertTrue(info.isTempPartition());
-            metastore.replayAddPartition(info);
-        }
-    }
-
-    /**
-     * The swap moves the source partitions to the recycle bin, which the leader already did in the one recycle bin
-     * the test has; take them out so that the follower can move them there again.
-     */
-    private static void forgetRecycledSourcePartitions(LocalMetastore metastore, ReplacePartitionOperationLog swap) {
-        OlapTable olapTable = (OlapTable) metastore.getTable(swap.getDbId(), swap.getTblId());
-        CatalogRecycleBin recycleBin = GlobalStateMgr.getCurrentState().getRecycleBin();
-        for (String partitionName : swap.getPartitions()) {
-            long partitionId = olapTable.getPartition(partitionName).getId();
-            if (recycleBin.getPartition(partitionId) != null) {
-                recycleBin.removePartitionFromRecycleBin(partitionId);
-            }
-        }
-    }
-
-    /**
-     * Replays the journal entry into the handler against the given catalog, as a follower does.
-     */
-    private static void replayOn(LocalMetastore metastore, SchemaChangeHandler handler, AlterJobV2 entry) {
-        LocalMetastore leaderMetastore = GlobalStateMgr.getCurrentState().getLocalMetastore();
-        GlobalStateMgr.getCurrentState().setLocalMetastore(metastore);
-        try {
-            handler.replayAlterJobV2(entry);
-        } finally {
-            GlobalStateMgr.getCurrentState().setLocalMetastore(leaderMetastore);
-        }
-    }
-
-    private static UtFrameUtils.PseudoImage saveMetastore() throws Exception {
-        UtFrameUtils.PseudoImage image = new UtFrameUtils.PseudoImage();
-        GlobalStateMgr.getCurrentState().getLocalMetastore().save(image.getImageWriter());
-        return image;
-    }
-
-    private static LocalMetastore loadMetastore(UtFrameUtils.PseudoImage image) throws Exception {
-        LocalMetastore metastore = new LocalMetastore(GlobalStateMgr.getCurrentState(), null, null);
-        SRMetaBlockReader reader = new SRMetaBlockReaderV2(image.getJsonReader());
-        metastore.load(reader);
-        reader.close();
-        return metastore;
-    }
-
-    private static OlapTable tableIn(LocalMetastore metastore, OlapTable table) {
-        return (OlapTable) metastore.getTable(GlobalStateMgrTestUtil.testDb1, table.getName());
-    }
-
-    private static AlterJobV2 gsonCopy(AlterJobV2 job) {
-        return GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(job, AlterJobV2.class), AlterJobV2.class);
-    }
-
-    private static AlterJobMgr newAlterJobMgr() {
-        return new AlterJobMgr(new SchemaChangeHandler(), new MaterializedViewHandler(), new SystemHandler());
-    }
-
-    private static AlterJobMgr loadAlterJobMgr(UtFrameUtils.PseudoImage image) throws Exception {
-        AlterJobMgr alterJobMgr = newAlterJobMgr();
-        SRMetaBlockReader reader = new SRMetaBlockReaderV2(image.getJsonReader());
-        alterJobMgr.load(reader);
-        reader.close();
-        return alterJobMgr;
-    }
-
-    /**
-     * What the job changes in the catalog: the table state, its partitions and temp partitions.
-     */
-    private static List<Object> catalogSnapshot(OlapTable olapTable) {
-        Map<String, Long> partitions = new TreeMap<>();
-        for (Partition partition : olapTable.getPartitions()) {
-            partitions.put(partition.getName(), partition.getId());
-        }
-        return List.of(olapTable.getState(), partitions, partitionIds(olapTable.getTempPartitions()));
-    }
-
-    private static Set<Long> partitionIds(Collection<Partition> partitions) {
-        return partitions.stream().map(Partition::getId).collect(Collectors.toSet());
-    }
-
-    private static List<Long> tabletIds(Collection<Partition> partitions) {
-        List<Long> tabletIds = new ArrayList<>();
-        for (Partition partition : partitions) {
-            for (MaterializedIndex index : partition.getDefaultPhysicalPartition()
-                    .getAllMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
-                index.getTablets().forEach(tablet -> tabletIds.add(tablet.getId()));
-            }
-        }
-        return tabletIds;
-    }
-
-    /**
-     * The table holds the merged temp partition of the job and none of the daily partitions it merged.
-     */
-    private static void assertMergedPartitionReplacedDailyOnes(OlapTable olapTable, MergePartitionJob finishedJob) {
-        Set<Long> partitionIds = partitionIds(olapTable.getPartitions());
-        Assertions.assertTrue(partitionIds.containsAll(finishedJob.getTmpPartitionIds()), partitionIds.toString());
-        for (long dailyPartitionId : finishedJob.getTempPartitionIdToSourcePartitionIds().values()) {
-            Assertions.assertFalse(partitionIds.contains(dailyPartitionId), partitionIds.toString());
-        }
-    }
-
-    private static void assertInInvertedIndex(List<Long> tabletIds) {
-        Assertions.assertFalse(tabletIds.isEmpty());
-        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
-        for (long tabletId : tabletIds) {
-            Assertions.assertNotNull(invertedIndex.getTabletMeta(tabletId), "tablet " + tabletId);
-        }
-    }
-
-    private static void assertNotMarkedForceDelete(List<Long> tabletIds) {
-        Assertions.assertFalse(tabletIds.isEmpty());
-        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
-        for (long tabletId : tabletIds) {
-            Assertions.assertFalse(invertedIndex.getForceDeleteTablets().containsKey(tabletId), "tablet " + tabletId);
-        }
-    }
-
-    private static void assertTempPartitionsDropped(OlapTable olapTable, List<Long> tempTabletIds) {
-        Assertions.assertTrue(olapTable.getTempPartitions().isEmpty());
-        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
-        for (long tabletId : tempTabletIds) {
-            Assertions.assertNull(invertedIndex.getTabletMeta(tabletId), "tablet " + tabletId);
-        }
-        Assertions.assertEquals(OlapTableState.NORMAL, olapTable.getState());
-    }
-
-    /**
-     * SHOW ALTER of a done job reads none of the data the prune drops.
-     */
-    private static void assertShowAlterUnchangedByPrune(MergePartitionJob doneJob) {
-        List<List<Comparable>> rowsBefore = new ArrayList<>();
-        doneJob.getInfo(rowsBefore);
-        doneJob.pruneMeta();
-        assertPruned(doneJob);
-        List<List<Comparable>> rowsAfter = new ArrayList<>();
-        doneJob.getInfo(rowsAfter);
-        Assertions.assertEquals(1, rowsBefore.size());
-        Assertions.assertEquals(rowsBefore, rowsAfter);
-    }
-
-    /**
-     * The numbers of rewrite tasks, temp to source partition ids and temp to source partition names of the job.
-     */
-    private static List<Integer> partitionMapSizes(MergePartitionJob job) {
-        return List.of(job.getOptimizeTasks().size(), job.tempPartitionIdToSourcePartitionIds.size(),
-                job.tempPartitionNameToSourcePartitionNames.size());
-    }
-
-    private static void assertPruned(MergePartitionJob job) {
-        Assertions.assertEquals(List.of(0, 0, 0), partitionMapSizes(job));
-        Assertions.assertNull(Deencapsulation.getField(job, "optimizeClause"));
-    }
-
->>>>>>> 5f4b8e3 ([BugFix] Clean up temporary partitions when replaying cancelled merges (#85422))
     // ---- dynamic overwrite into a merged table --------------------------------------------------
 
     /**
