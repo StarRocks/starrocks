@@ -17,6 +17,7 @@
 
 #include "util/json_flattener.h"
 
+#include <glog/logging.h>
 #include <storage/flat_json_config.h>
 #include <sys/types.h>
 #include <velocypack/StringRef.h>
@@ -498,6 +499,25 @@ StatusOr<size_t> JsonPathDeriver::check_null_factor(const std::vector<const Colu
     if (null_count > total_rows * _max_json_null_factor) {
         VLOG(8) << "flat json, null_count[" << null_count << "], row[" << total_rows
                 << "], null_factor: " << _max_json_null_factor;
+        // Record WHY, so that the caller can report it: the returned status is swallowed by
+        // derived(), and what the caller used to see -- an empty path list -- is indistinguishable
+        // from "these documents had nothing worth extracting", which is deliberately silent.
+        //
+        // But only when the decision is worth reporting. A column in which EVERY row is NULL has
+        // genuinely nothing to flatten, so declining it is not a decision the user would want to
+        // hear about; reporting it would put a line in the log on every flush of any JSON column
+        // that is simply not populated yet. The interesting case is the one in between: real
+        // documents are there, and the threshold is the only thing keeping them from being
+        // flattened.
+        //
+        // Counts and a config value only -- see JsonPathDeriver::declined_reason(): this message is
+        // logged verbatim and must never carry document content.
+        if (null_count < total_rows) {
+            _declined_reason = Status::InternalError(
+                    fmt::format("too many NULL rows to flatten: {} of {} rows are NULL, which is above "
+                                "json_flat_null_factor {}",
+                                null_count, total_rows, _max_json_null_factor));
+        }
         return Status::InternalError("json flat null factor too high");
     }
 
@@ -533,9 +553,12 @@ void JsonPathDeriver::derived(const std::vector<const Column*>& json_datas) {
     DCHECK(_path_root == nullptr);
 
     if (json_datas.empty()) {
+        // No input at all, so there is nothing to say about it: leave _declined_reason OK.
         return;
     }
 
+    // check_null_factor() has already recorded the reason in _declined_reason when the decision it
+    // took is one the caller should report; the status itself only says whether to stop here.
     auto res = check_null_factor(json_datas);
     if (!res.ok()) {
         return;
@@ -1427,6 +1450,27 @@ phmap::flat_hash_set<std::string_view> repeated_keys(const vpack::Slice& obj) {
     }
     return repeated;
 }
+
+// JSON_MERGE_FUNC is keyed by the storage types a flat subcolumn can actually hold, while the leaf
+// type reaching the merger comes from the query's ColumnAccessPath and so is whatever the FE asked
+// to read the subfield as. The two key sets have drifted before -- JSON_EXTRACT_FUNC accepts
+// TYPE_CHAR and TYPE_BOOLEAN, JSON_MERGE_FUNC accepts neither -- and a DCHECK is a no-op in
+// release, so `.at()` used to throw std::out_of_range out of a void function and take the whole BE
+// process down with std::terminate. Degrade the one value to JSON null instead: a wrong-typed leaf
+// must not be an availability event, and merging it through the wrong reader would be worse than
+// losing it (merge_json down_casts its column, so a mismatched type there is undefined behaviour).
+void merge_leaf_or_null(vpack::Builder* builder, const std::string_view& name, LogicalType type, const Column* src,
+                        size_t idx) {
+    auto it = flat_json::JSON_MERGE_FUNC.find(type);
+    if (it != flat_json::JSON_MERGE_FUNC.end()) {
+        it->second(builder, name, src, idx);
+        return;
+    }
+    LOG_EVERY_N(WARNING, 100) << "no flat json merge function for leaf type " << type_to_string(type)
+                              << " (path: " << name << "), the value is returned as JSON null";
+    builder->addUnchecked(name.data(), name.size(), vpack::Value(vpack::ValueType::Null));
+}
+
 } // namespace
 
 JsonMerger::JsonMerger(const std::vector<std::string>& paths, const std::vector<LogicalType>& types, bool has_remain)
@@ -1675,9 +1719,7 @@ void JsonMerger::_merge_json_with_remain(const JsonFlatPath* root, const vpack::
             DCHECK(child->op == JsonFlatPath::OP_INCLUDE);
             auto col = _src_columns[child->index];
             if (!col->is_null(index)) {
-                DCHECK(flat_json::JSON_MERGE_FUNC.contains(child->type));
-                auto func = flat_json::JSON_MERGE_FUNC.at(child->type);
-                func(builder, child_name, col, index);
+                merge_leaf_or_null(builder, child_name, child->type, col, index);
             }
             continue;
         }
@@ -1703,9 +1745,7 @@ void JsonMerger::_merge_json(const JsonFlatPath* root, vpack::Builder* builder, 
             DCHECK(child->op == JsonFlatPath::OP_INCLUDE || child->op == JsonFlatPath::OP_ROOT);
             auto col = _src_columns[child->index];
             if (!col->is_null(index)) {
-                DCHECK(flat_json::JSON_MERGE_FUNC.contains(child->type));
-                auto func = flat_json::JSON_MERGE_FUNC.at(child->type);
-                func(builder, child_name, col, index);
+                merge_leaf_or_null(builder, child_name, child->type, col, index);
             }
             continue;
         }

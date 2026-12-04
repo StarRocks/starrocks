@@ -301,9 +301,8 @@ StatusOr<ColumnPtr> CastJsonToArray::evaluate_checked(ExprContext* context, Chun
 
     // 3. Assemble elements into array column
     ColumnPtr res = ArrayColumn::create(std::move(elements), std::move(offsets));
-    if (column->is_nullable()) {
-        res = NullableColumn::create(std::move(res), std::move(null_column));
-    }
+    // Non-array JSON values generate NULL rows even when the input is non-nullable.
+    res = NullableColumn::create(std::move(res), std::move(null_column));
 
     // Wrap constant column if source column is constant.
     if (column->is_constant()) {
@@ -370,9 +369,9 @@ StatusOr<ColumnPtr> CastVariantToArray::evaluate_checked(ExprContext* context, C
 
     // 3. Assemble elements into array column
     MutableColumnPtr res = ArrayColumn::create(std::move(elements)->as_mutable_ptr(), std::move(offsets));
-    if (column->is_nullable()) {
-        res = NullableColumn::create(std::move(res), std::move(null_column));
-    }
+    // Cast from variant may generate null rows for non-array/null variant values even when source
+    // column itself is non-nullable, so keep the per-row null bitmap.
+    res = NullableColumn::create(std::move(res), std::move(null_column));
     if (column->is_constant()) {
         res = ConstColumn::create(std::move(res), column->size());
     }
