@@ -31,6 +31,9 @@ import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import mockit.Delegate;
 import mockit.Expectations;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.junit.jupiter.api.AfterEach;
@@ -40,6 +43,7 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -888,5 +892,87 @@ public class CachingHiveMetastoreTest {
         }
         Assertions.assertEquals(partition.getParameters().get(TASK), mangedTableMark);
         Assertions.assertNotEquals(externalPartition.getParameters().get(TASK), externalTableMark);
+    }
+
+    // Stale entries of one table are reloaded together in one getPartitionsByNames, not one getPartition each.
+    @Test
+    public void testStalePartitionsReloadedInOneRequest() throws InterruptedException {
+        AtomicInteger batchCalls = new AtomicInteger();
+        AtomicInteger singleCalls = new AtomicInteger();
+        AtomicInteger failBatches = new AtomicInteger();
+        new MockUp<HiveMetastore>() {
+            @Mock
+            public Map<String, Partition> getPartitionsByNames(Invocation inv, String dbName, String tblName,
+                                                                List<String> partitionNames) {
+                batchCalls.incrementAndGet();
+                if (failBatches.get() > 0) {
+                    failBatches.decrementAndGet();
+                    throw new StarRocksConnectorException("mock batch failure");
+                }
+                return inv.proceed();
+            }
+
+            @Mock
+            public Partition getPartition(Invocation inv, String dbName, String tblName, List<String> partitionValues) {
+                singleCalls.incrementAndGet();
+                return inv.proceed();
+            }
+        };
+        // runs the reload task only when asked, so the batch boundary is deterministic
+        List<Runnable> reloadTasks = new ArrayList<>();
+        CachingHiveMetastore cache = new CachingHiveMetastore(metastore, executor, reloadTasks::add,
+                expireAfterWriteSec, 1, 1000L, false);
+        cache.getTable("db1", "external_table");
+        List<String> names = Lists.newArrayList("col1=1", "col1=2", "col1=3");
+        cache.getPartitionsByNames("db1", "external_table", names);
+        Assertions.assertEquals(1, batchCalls.get());
+
+        // all entries stale: queued, then loaded by one request
+        Thread.sleep(1200);
+        cache.getPartitionsByNames("db1", "external_table", names);
+        Assertions.assertEquals(1, reloadTasks.size());
+        reloadTasks.remove(0).run();
+        Assertions.assertEquals(2, batchCalls.get());
+        Assertions.assertEquals(0, singleCalls.get());
+
+        // the request fails as a whole: every entry is reloaded on its own, as before
+        Thread.sleep(1200);
+        failBatches.set(1);
+        cache.getPartitionsByNames("db1", "external_table", names);
+        Assertions.assertEquals(1, reloadTasks.size());
+        reloadTasks.remove(0).run();
+        Assertions.assertEquals(3, batchCalls.get());
+        Assertions.assertEquals(3, singleCalls.get());
+    }
+
+    // Even an executor that runs the reload the moment it is scheduled gets one request for a multi-partition
+    // read: the read holds the reload back until it has queued all of its stale entries.
+    @Test
+    public void testStalePartitionsBatchedWithImmediateExecutor() throws InterruptedException {
+        AtomicInteger batchCalls = new AtomicInteger();
+        AtomicInteger singleCalls = new AtomicInteger();
+        new MockUp<HiveMetastore>() {
+            @Mock
+            public Map<String, Partition> getPartitionsByNames(Invocation inv, String dbName, String tblName,
+                                                                List<String> partitionNames) {
+                batchCalls.incrementAndGet();
+                return inv.proceed();
+            }
+
+            @Mock
+            public Partition getPartition(Invocation inv, String dbName, String tblName, List<String> partitionValues) {
+                singleCalls.incrementAndGet();
+                return inv.proceed();
+            }
+        };
+        CachingHiveMetastore cache = new CachingHiveMetastore(metastore, executor, Runnable::run,
+                expireAfterWriteSec, 1, 1000L, false);
+        cache.getTable("db1", "external_table");
+        List<String> names = Lists.newArrayList("col1=1", "col1=2", "col1=3");
+        cache.getPartitionsByNames("db1", "external_table", names);
+        Thread.sleep(1200);
+        cache.getPartitionsByNames("db1", "external_table", names);
+        Assertions.assertEquals(2, batchCalls.get());
+        Assertions.assertEquals(0, singleCalls.get());
     }
 }
