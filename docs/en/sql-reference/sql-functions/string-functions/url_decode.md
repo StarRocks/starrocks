@@ -26,6 +26,14 @@ VARCHAR url_decode(VARCHAR str)
 
 Returns a decoded string.
 
+## Handling decoding errors
+
+`url_decode` reports an error for malformed or incomplete percent encodings. Use `try_url_decode(str)` to return `NULL` for those inputs instead. Valid inputs use the same decoding rules as `url_decode`, and a `NULL` input returns `NULL`.
+
+With `sql_dialect = 'trino'`, a direct `TRY(url_decode(str))` call is translated to `try_url_decode(str)`. For example, `COALESCE(TRY(url_decode('bad%_n')), 'bad%_n')` returns `bad%_n`.
+
+This translation handles decoding errors only. It does not implement general `TRY` error handling for other functions or for expressions evaluated before the decoder's argument is passed. It also preserves the existing decoding rules, including literal `+` characters.
+
 ## Examples
 
 ```plaintext

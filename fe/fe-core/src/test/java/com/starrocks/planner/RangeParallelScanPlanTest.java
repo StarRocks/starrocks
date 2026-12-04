@@ -588,7 +588,6 @@ public class RangeParallelScanPlanTest {
         boolean savedMock = FeConstants.USE_MOCK_DICT_MANAGER;
         try {
             FeConstants.USE_MOCK_DICT_MANAGER = true;
-            connectContext.getSessionVariable().setUseLowCardinalityOptimizeOnLake(true);
             connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(false);
             mode("parallel");
             ExecPlan plan = UtFrameUtils.getPlanAndFragment(connectContext,

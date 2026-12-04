@@ -162,7 +162,10 @@ public:
     // |value_column_in_sort_key|: the table is created with ORDER BY (c3), a sort key that holds a value
     // column, which flexible partial update must refuse (see value_column_in_sort_key_is_rejected).
     // |not_null_value_columns|: c1, c2 and c3 are NOT NULL, and c1 has no default.
-    explicit LakeFlexiblePartialUpdateTest(bool value_column_in_sort_key, bool not_null_value_columns = false)
+    // |key_sort_key_by_unique_id|: the table is created with ORDER BY (c0), a sort key of key columns only,
+    // recorded by the columns' unique ids as FE sends an explicit ORDER BY (see key_sort_key_is_applied).
+    explicit LakeFlexiblePartialUpdateTest(bool value_column_in_sort_key, bool not_null_value_columns = false,
+                                           bool key_sort_key_by_unique_id = false)
             : TestBase(kTestDirectory), _not_null_value_columns(not_null_value_columns) {
         _tablet_metadata = std::make_shared<TabletMetadata>();
         _tablet_metadata->set_id(next_id());
@@ -193,6 +196,9 @@ public:
         }
         if (value_column_in_sort_key) {
             schema->add_sort_key_idxes(kNumValueColumns);
+        }
+        if (key_sort_key_by_unique_id) {
+            schema->add_sort_key_unique_ids(c0->unique_id());
         }
         _tablet_schema = TabletSchema::create(*schema);
         _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
@@ -710,6 +716,35 @@ TEST_F(LakeFlexiblePartialUpdateSortKeyTest, value_column_in_sort_key_is_rejecte
     ASSERT_TRUE(st.is_not_supported()) << st;
     EXPECT_TRUE(st.message().find("sort key") != std::string::npos) << st;
     EXPECT_EQ(2, version);
+    expect_table_eq(model, read_table(version));
+}
+
+// Table: c0 INT key; c1, c2, c3 as above; ORDER BY (c0), recorded by unique id.
+class LakeFlexiblePartialUpdateKeySortKeyTest : public LakeFlexiblePartialUpdateTest {
+public:
+    LakeFlexiblePartialUpdateKeySortKeyTest()
+            : LakeFlexiblePartialUpdateTest(/*value_column_in_sort_key=*/false, /*not_null_value_columns=*/false,
+                                            /*key_sort_key_by_unique_id=*/true) {}
+};
+
+// A sort key of key columns only is allowed: every row carries the whole key. The publish reads the per-row
+// column-set ids of each segment through a one-column schema, which must not inherit the table's sort key:
+// resolving its unique ids in that schema threw std::out_of_range and aborted the node. Two segments, the
+// second updating keys of the first, so the publish applies them one over the other.
+TEST_F(LakeFlexiblePartialUpdateKeySortKeyTest, key_sort_key_is_applied) {
+    int64_t version = 1;
+    Table model;
+    write_base(kBaseRows, &version, &model);
+    ASSERT_EQ(1, _tablet_schema->sort_key_idxes().size());
+    const auto first = mixed_rows();
+    const std::vector<Row> second = {
+            {5, {"c2"}, {0, 5002, 0}},
+            {1000, {"c3"}, {0, 0, 1000003}},
+            {60, {"c1", "c2"}, {60001, 60002, 0}},
+    };
+    ASSERT_OK(flexible_load({first, second}, PartialUpdateMode::ROW_MODE, &version));
+    apply_to_model(first, &model);
+    apply_to_model(second, &model);
     expect_table_eq(model, read_table(version));
 }
 

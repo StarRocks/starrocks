@@ -111,9 +111,12 @@ public class MySQLReadListener implements ChannelListener<ConduitStreamSourceCha
                 readBuffer.compact();
             }
         } catch (Throwable t) {
-            LOG.error("Unexpected error in MySQLReadListener", t);
-            ctx.setKilled();
-            ctx.cleanup();
+            try {
+                LOG.error("Unexpected error in MySQLReadListener", t);
+            } catch (OutOfMemoryError ignored) {
+                // Keep the XNIO I/O thread alive when logging itself runs out of heap.
+            }
+            killAndCleanupQuietly();
         }
     }
 
@@ -192,9 +195,29 @@ public class MySQLReadListener implements ChannelListener<ConduitStreamSourceCha
             LOG.warn("Exception happened in one session({}).", ctx, e);
             ctx.setKilled();
             ctx.cleanup();
+        } catch (Throwable t) {
+            try {
+                LOG.error("Unexpected error happened in one session({}).", ctx, t);
+            } catch (OutOfMemoryError ignored) {
+                // Best effort logging when heap is exhausted.
+            }
+            killAndCleanupQuietly();
         } finally {
             taskCompleted();
             ConnectContext.remove();
+        }
+    }
+
+    private void killAndCleanupQuietly() {
+        try {
+            ctx.setKilled();
+        } catch (Throwable ignored) {
+            // Best-effort cleanup on OOM/error path.
+        }
+        try {
+            ctx.cleanup();
+        } catch (Throwable ignored) {
+            // Best-effort cleanup on OOM/error path.
         }
     }
 }
