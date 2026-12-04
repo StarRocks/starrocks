@@ -5270,7 +5270,7 @@ TEST_F(LakeTabletReaderSpit, test_split_skips_segments_the_scan_reads_nothing_fr
             Result result;
             ASSERT_NO_FATAL_FAILURE(run(mode, 0, "105", &result));
             EXPECT_EQ((std::multiset<Row>{{105, 210}}), result.rows);
-            EXPECT_EQ(physical ? std::set<int>{1} : std::set<int>{0, 1, 2}, result.opened);
+            EXPECT_EQ((physical ? std::set<int>{1} : std::set<int>{0, 1, 2}), result.opened);
             EXPECT_EQ(std::set<int>{1}, result.indexed);
             EXPECT_EQ(physical ? 2 : 0, result.metadata_pruned);
             EXPECT_EQ(0, result.zone_map_pruned);
