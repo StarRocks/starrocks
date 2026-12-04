@@ -14,6 +14,7 @@
 
 #include "column/column_builder.h"
 #include "column/column_viewer.h"
+#include "column/const_column.h"
 #include "column/map_column.h"
 #include "exprs/cast_expr.h"
 
@@ -80,7 +81,12 @@ StatusOr<ColumnPtr> CastJsonToMap::evaluate_checked(ExprContext* context, Chunk*
     ColumnPtr res = NullableColumn::create(std::move(map_column), std::move(null_column));
     // A constant source was viewed as its single row; spread the result back over every row of the chunk.
     if (src_column->is_constant()) {
-        res = ConstColumn::create(std::move(res), src_column->size());
+        if (!res->empty() && res->is_null(0)) {
+            return ColumnHelper::create_const_null_column(src_column->size());
+        }
+        // Only a NULL constant may wrap nullable data; keep non-null constants over their data row.
+        auto* nullable = down_cast<NullableColumn*>(res.get());
+        return ConstColumn::create(nullable->data_column(), src_column->size());
     }
     return res;
 }

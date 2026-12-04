@@ -18,6 +18,7 @@
 #include "column/column_builder.h"
 #include "column/column_viewer.h"
 #include "column/column_visitor_adapter.h"
+#include "column/const_column.h"
 #include "column/json_column.h"
 #include "column/map_column.h"
 #include "column/struct_column.h"
@@ -194,6 +195,11 @@ public:
         }
 
         return {};
+    }
+
+    Status do_visit(const ConstColumn& col) {
+        // A constant stores one physical row regardless of the logical row being serialized.
+        return cast_datum_to_json(col.data_column(), 0, _field_name, _builder);
     }
 
     Status do_visit(const NullableColumn& col) {
