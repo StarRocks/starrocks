@@ -20,15 +20,6 @@ import com.starrocks.analysis.StringLiteral;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.SubfieldAccessPathNormalizer;
 import com.starrocks.thrift.TAccessPathType;
 import com.starrocks.thrift.TColumnAccessPath;
-<<<<<<< HEAD
-=======
-import com.starrocks.type.InvalidType;
-import com.starrocks.type.PrimitiveType;
-import com.starrocks.type.ScalarType;
-import com.starrocks.type.Type;
-import com.starrocks.type.TypeFactory;
-import com.starrocks.type.TypeSerializer;
->>>>>>> 0bb7df1 ([BugFix] Stop an expression CHAR type from becoming a storage column type (#85361))
 
 import java.util.List;
 import java.util.stream.Collectors;
@@ -89,7 +80,7 @@ public class ColumnAccessPath {
      * The value type recorded on an access path is an <em>expression</em> type -- typically the target
      * type of a cast such as {@code CAST(json_col->'$.s' AS char)} -- but BE consumes it as a
      * <em>storage</em> column type: it becomes the type (and declared width) of the synthetic
-     * TabletColumn that materializes the flat-JSON / VARIANT subfield, and the leaf type the JSON
+     * TabletColumn that materializes the flat-JSON subfield, and the leaf type the JSON
      * merger dispatches on. The two layers do not accept the same shapes:
      *
      * <ul>
@@ -126,15 +117,15 @@ public class ColumnAccessPath {
         if (primitiveType != PrimitiveType.CHAR && primitiveType != PrimitiveType.VARCHAR) {
             return valueType;
         }
-        int maxLength = TypeFactory.getOlapMaxVarcharLength();
+        int maxLength = ScalarType.getOlapMaxVarcharLength();
         if (primitiveType == PrimitiveType.VARCHAR && scalarType.getLength() == maxLength) {
             // already the storage shape, don't allocate on this per-query path
             return valueType;
         }
-        // Must build a new type: CharType.CHAR and VarcharType.VARCHAR are shared singletons and
+        // Must build a new type: Type.CHAR and Type.VARCHAR are shared singletons and
         // ScalarType#setLength mutates in place, so normalizing by setLength would corrupt the
         // wildcard types process-wide.
-        return TypeFactory.createVarcharType(maxLength);
+        return ScalarType.createVarcharType(maxLength);
     }
 
     /**

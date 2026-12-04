@@ -15,13 +15,8 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.ScalarType;
 import com.starrocks.common.FeConstants;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
-import com.starrocks.sql.optimizer.statistics.StatisticStorage;
-import com.starrocks.type.TypeFactory;
->>>>>>> 0bb7df1 ([BugFix] Stop an expression CHAR type from becoming a storage column type (#85361))
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -34,7 +29,7 @@ import java.util.stream.Stream;
 import static java.util.stream.Stream.of;
 
 public class JsonPathRewriteTest extends PlanTestBase {
-    private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
+    private static final int MAX_LEN = ScalarType.getOlapMaxVarcharLength();
 
     @BeforeAll
     public static void beforeAll() throws Exception {
@@ -782,6 +777,37 @@ public class JsonPathRewriteTest extends PlanTestBase {
         } finally {
             starRocksAssert.dropTable("json_dotted_name");
         }
+    }
+
+    @Test
+    public void testDeclineRewriteForPathDeeperThanTheAccessPathLimit() throws Exception {
+        // Must track MAX_EXTENDED_COLUMN_PATH_DEPTH in JsonPathRewriteRule.
+        int limit = 32;
+
+        String atLimit = jsonPathOfDepth(limit);
+        String plan = getVerboseExplain("select cast(c2->'" + atLimit + "' as bigint) from extend_predicate");
+        Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
+
+        String pastLimit = jsonPathOfDepth(limit + 1);
+        plan = getVerboseExplain("select cast(c2->'" + pastLimit + "' as bigint) from extend_predicate");
+        Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+
+        // Declining leaves the expression on the JSON column, which answers correctly, and the
+        // subfield pruning channel still prunes what it can.
+        assertContains(plan, "get_json_int");
+        assertContains(plan, "ColumnAccessPath");
+
+        // The predicate side goes through the same rewrite.
+        plan = getVerboseExplain("select c1 from extend_predicate where cast(c2->'" + pastLimit + "' as bigint) = 1");
+        Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
+    }
+
+    private static String jsonPathOfDepth(int depth) {
+        StringBuilder path = new StringBuilder("$");
+        for (int i = 0; i < depth; i++) {
+            path.append(".f").append(i);
+        }
+        return path.toString();
     }
 
 }

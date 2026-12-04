@@ -14,19 +14,16 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.catalog.ScalarType;
 import com.starrocks.common.FeConstants;
-<<<<<<< HEAD
 import com.starrocks.server.GlobalStateMgr;
-=======
-import com.starrocks.type.TypeFactory;
->>>>>>> 0bb7df1 ([BugFix] Stop an expression CHAR type from becoming a storage column type (#85361))
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 public class PruneComplexSubfieldTest extends PlanTestNoneDBBase {
-    private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
+    private static final int MAX_LEN = ScalarType.getOlapMaxVarcharLength();
 
     @BeforeAll
     public static void beforeClass() throws Exception {
