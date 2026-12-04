@@ -15,11 +15,8 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.common.FeConstants;
-<<<<<<< HEAD
 import com.starrocks.server.GlobalStateMgr;
-=======
 import com.starrocks.type.TypeFactory;
->>>>>>> 0bb7df1 ([BugFix] Stop an expression CHAR type from becoming a storage column type (#85361))
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
