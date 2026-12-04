@@ -6387,4 +6387,101 @@ TEST_F(FileReaderTest, test_read_variant_virtual_column_skips_pages) {
     }
 }
 
+// A DECIMAL(27, 9) virtual column over the shredded DECIMAL(5, 1) leaf c of a file written by Spark
+// (variant_spark/evo_e2_bigint.parquet: one row group of 100 rows, c = 2000.5, 2001.5, .., 2099.5), and a BIGINT virtual
+// column over the INT64 leaf a (9007199254742993 .. 9007199254743092, above 2^53). The row group statistics decide the
+// comparisons that no row can satisfy; every case checks the number of rows returned as well as the number of row groups
+// skipped. A value that lies inside the statistics without being a value of the leaf (2050.25) is
+// decided by the equality bounds; 2099.4 is not skipped, as 2099.5 satisfies a comparison with it.
+TEST_F(FileReaderTest, test_read_variant_virtual_column_skips_row_group_of_spark_decimal_leaf) {
+    const std::string file_path = "./be/test/formats/parquet/test_data/variant_spark/evo_e2_bigint.parquet";
+    struct Case {
+        std::string name;
+        std::string leaf;
+        bool decimal;
+        std::function<void(SlotId, std::vector<TExpr>*)> make;
+        size_t expected_rows;
+        int64_t skipped_row_groups;
+    };
+    auto decimal_compare = [](TExprOpcode::type opcode, const std::string& value) {
+        return [opcode, value](SlotId slot, std::vector<TExpr>* exprs) {
+            ParquetUTBase::append_decimal_conjunct(opcode, slot, value, exprs);
+        };
+    };
+    auto bigint_compare = [](TExprOpcode::type opcode, int64_t value) {
+        return [opcode, value](SlotId slot, std::vector<TExpr>* exprs) {
+            ParquetUTBase::append_bigint_conjunct(opcode, slot, value, exprs);
+        };
+    };
+    const std::vector<Case> cases = {
+            {"c > 2099.5", "c", true, decimal_compare(TExprOpcode::GT, "2099.5"), 0, 1},
+            {"c > 2099.4", "c", true, decimal_compare(TExprOpcode::GT, "2099.4"), 1, 0},
+            {"c < 2000.5", "c", true, decimal_compare(TExprOpcode::LT, "2000.5"), 0, 1},
+            {"c <= 2000.5", "c", true, decimal_compare(TExprOpcode::LE, "2000.5"), 1, 0},
+            {"c = 2050.5", "c", true, decimal_compare(TExprOpcode::EQ, "2050.5"), 1, 0},
+            // inside the statistics, but not a value of a DECIMAL(5, 1) leaf, so no row can equal it
+            {"c = 2050.25", "c", true, decimal_compare(TExprOpcode::EQ, "2050.25"), 0, 1},
+            {"c = 3000", "c", true, decimal_compare(TExprOpcode::EQ, "3000"), 0, 1},
+            {"c >= 2050", "c", true, decimal_compare(TExprOpcode::GE, "2050"), 50, 0},
+            {"a > 9007199254743092", "a", false, bigint_compare(TExprOpcode::GT, 9007199254743092), 0, 1},
+            {"a >= 9007199254743092", "a", false, bigint_compare(TExprOpcode::GE, 9007199254743092), 1, 0},
+            {"a = 9007199254742992", "a", false, bigint_compare(TExprOpcode::EQ, 9007199254742992), 0, 1},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        const TypeDescriptor slot_type = c.decimal ? TYPE_DECIMAL128_DESC : TYPE_BIGINT_DESC;
+        auto file_reader = _create_file_reader(file_path);
+        Utils::SlotDesc slot_descs[] = {{"v." + c.leaf, slot_type}, {""}};
+        auto ctx = _create_scan_context(slot_descs, file_path);
+
+        // The virtual column reads the physical column `v`.
+        SlotDescriptor* planned = ctx->format_scan_context.materialized_columns[0].slot_desc;
+        TSlotDescriptor thrift_slot;
+        thrift_slot.__set_id(planned->id());
+        thrift_slot.__set_colName("v." + c.leaf);
+        thrift_slot.__set_isNullable(true);
+        thrift_slot.__set_col_physical_name("v");
+        thrift_slot.__set_col_unique_id(-1);
+        thrift_slot.__set_slotType(slot_type.to_thrift());
+        auto* slot = _pool.add(new SlotDescriptor(thrift_slot));
+        ctx->format_scan_context.materialized_columns[0].slot_desc = slot;
+
+        TColumnAccessPath tleaf;
+        tleaf.__set_type(TAccessPathType::FIELD);
+        tleaf.__set_type_desc(slot_type.to_thrift());
+        TColumnAccessPath troot;
+        troot.__set_type(TAccessPathType::ROOT);
+        troot.__set_extended(true);
+        troot.__set_children({tleaf});
+        std::vector<std::string> resolved = {"v", c.leaf};
+        size_t resolve_index = 0;
+        auto resolver = [&](const TColumnAccessPath&) -> StatusOr<std::string> { return resolved[resolve_index++]; };
+        ASSIGN_OR_ABORT(auto root, ColumnAccessPath::create(troot, resolver));
+        ctx->format_scan_context.column_access_paths.emplace_back(std::move(root));
+
+        std::vector<TExpr> exprs;
+        c.make(slot->id(), &exprs);
+        auto& conjunct_ctxs = ctx->format_scan_context.conjunct_ctxs_by_slot[slot->id()];
+        ASSERT_OK(ExprFactory::create_expr_trees(&_pool, exprs, &conjunct_ctxs, nullptr));
+        ASSERT_OK(ExprExecutor::prepare(conjunct_ctxs, _runtime_state));
+        ASSERT_OK(ExprExecutor::open(conjunct_ctxs, _runtime_state));
+        TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+        ParquetUTBase::setup_conjuncts_manager(conjunct_ctxs, nullptr, tuple_desc, _runtime_state, ctx);
+
+        const int64_t skipped_before = g_hdfs_stats.filtered_row_groups;
+        ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+        size_t rows = 0;
+        while (true) {
+            auto chunk = std::make_shared<Chunk>();
+            chunk->append_column(ColumnHelper::create_column(slot_type, true), slot->id());
+            Status status = file_reader->get_next(&chunk);
+            if (status.is_end_of_file()) break;
+            ASSERT_OK(status);
+            rows += chunk->num_rows();
+        }
+        EXPECT_EQ(c.expected_rows, rows);
+        EXPECT_EQ(c.skipped_row_groups, g_hdfs_stats.filtered_row_groups - skipped_before);
+    }
+}
+
 } // namespace starrocks::parquet
