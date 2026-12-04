@@ -32,7 +32,7 @@ For line paths and polygon boundaries, the two-sided Hausdorff distance between 
 
 ## Resource limits
 
-Per input: 256 KiB WKB, 5,000 coordinate positions including closures, 1,024 geometry nodes plus rings, and nesting depth 32. Preparation and each evaluation are subject to a 20 million charged-work-unit limit. Exact integer size, active edges, indices and query results are bounded; a work-limit error can occur even below the input size limits. Query memory limits cover prepared models and temporary allocations. Cancellation and memory checks run between rows, before bounded allocation groups and within charged loops. These limits do not promise a fixed peak-memory amount or execution time.
+Per input: 256 KiB WKB, 5,000 coordinate positions including closures, 1,024 geometry nodes plus rings, and nesting depth 32. Exact integer size, active edges, indices and query results are bounded. Query memory limits cover prepared models and temporary allocations. Cancellation and memory checks run between rows, before bounded allocation groups and within charged loops. These limits do not promise a fixed peak-memory amount or execution time.
 
 ## Examples
 
