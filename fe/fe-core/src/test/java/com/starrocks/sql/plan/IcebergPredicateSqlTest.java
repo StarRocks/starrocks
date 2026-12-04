@@ -39,6 +39,8 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 public class IcebergPredicateSqlTest extends PlanTestBase {
     @Test
@@ -306,8 +308,6 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
             starRocksAssert.dropTable("boolean_iceberg_predicate");
         }
     }
-<<<<<<< HEAD
-=======
 
     @Test
     public void testTrinoVarcharMultiValueNotInRangesReachIceberg() throws Exception {
@@ -426,5 +426,4 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
         }
         return expression.op() == operation ? 1 : 0;
     }
->>>>>>> 85e8fba ([Enhancement] Prune singleton Iceberg exclusion predicates (#85388))
 }

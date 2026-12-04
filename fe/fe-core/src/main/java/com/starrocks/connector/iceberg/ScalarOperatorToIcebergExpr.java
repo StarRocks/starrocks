@@ -52,15 +52,19 @@ import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.types.Comparators;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -122,10 +126,7 @@ public class ScalarOperatorToIcebergExpr {
                 ? new IcebergContext(context.getSchema(), context.isInsideNot(), true)
                 : context;
         List<Expression> expressions = Lists.newArrayList();
-<<<<<<< HEAD
-=======
         ExclusionRanges exclusionRanges = null;
->>>>>>> 85e8fba ([Enhancement] Prune singleton Iceberg exclusion predicates (#85388))
         for (ScalarOperator operator : operators) {
             Expression filterExpr = operator.accept(visitor, effectiveContext);
             if (filterExpr == null) {
@@ -139,10 +140,7 @@ public class ScalarOperatorToIcebergExpr {
             try {
                 Binder.bind(context.getSchema(), filterExpr, false);
                 expressions.add(filterExpr);
-<<<<<<< HEAD
-=======
                 exclusionRanges = ExclusionRanges.collect(exclusionRanges, operator, effectiveContext);
->>>>>>> 85e8fba ([Enhancement] Prune singleton Iceberg exclusion predicates (#85388))
             } catch (ValidationException e) {
                 if (strict) {
                     LOG.debug("Strict mode: bind failed, {}", operator.debugString());
@@ -170,12 +168,8 @@ public class ScalarOperatorToIcebergExpr {
 
         LOG.debug("Number of predicates pushed down / Total number of predicates: {}/{}",
                 expressions.size(), operators.size());
-<<<<<<< HEAD
-        return expressions.stream().reduce(Expressions.alwaysTrue(), Expressions::and);
-=======
         Expression result = expressions.stream().reduce(Expressions.alwaysTrue(), Expressions::and);
         return exclusionRanges == null ? result : exclusionRanges.appendTo(result);
->>>>>>> 85e8fba ([Enhancement] Prune singleton Iceberg exclusion predicates (#85388))
     }
 
     /**
@@ -232,8 +226,6 @@ public class ScalarOperatorToIcebergExpr {
         }
     }
 
-<<<<<<< HEAD
-=======
     /**
      * Bounded SQL exclusion file-pruning supplements. Native conversion and BE predicates remain intact.
      * Only a successful positive conjunct can be collected; no collector is allocated for other predicates.
@@ -546,7 +538,6 @@ public class ScalarOperatorToIcebergExpr {
         }
     }
 
->>>>>>> 85e8fba ([Enhancement] Prune singleton Iceberg exclusion predicates (#85388))
     private static class IcebergExprVisitor extends ScalarOperatorVisitor<Expression, IcebergContext> {
 
         private static Type getResultType(String columnName, IcebergContext context) {
@@ -698,13 +689,10 @@ public class ScalarOperatorToIcebergExpr {
 
         @Override
         public Expression visitInPredicate(InPredicateOperator operator, IcebergContext context) {
-<<<<<<< HEAD
-=======
             Expression integerNotIn = ExclusionRanges.nativeIntegerNotIn(operator, context);
             if (integerNotIn != null) {
                 return integerNotIn;
             }
->>>>>>> 85e8fba ([Enhancement] Prune singleton Iceberg exclusion predicates (#85388))
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null) {
                 return operator.isNotIn() ? null : derivePreimage(operator.getChild(0), BinaryType.EQ,
