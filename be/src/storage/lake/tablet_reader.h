@@ -154,11 +154,20 @@ private:
     // Adds the reads the tablet preparation made, collected in |prepare_stats|, to the TabletPrepare statistics.
     void record_tablet_prepare_stats(const OlapReaderStatistics& prepare_stats);
     // Both add the reads they make to |prepare_stats|.
+    // With a non-null |prune_tree|, a segment SegmentMetadataFilter excludes by it is not opened: its slot stays
+    // nullptr.
     Status build_prepared_tablet_read_state(const TabletReaderParams& params, PreparedTabletReadState* state,
-                                            OlapReaderStatistics* prepare_stats);
+                                            OlapReaderStatistics* prepare_stats,
+                                            const PredicateTree* prune_tree = nullptr);
     Status build_initial_coarse_split_tasks(const TabletReaderParams& params,
+                                            const RowsetReadOptions& rowset_read_options,
+                                            const LakeIOOptions& lake_io_opts,
                                             const PreparedTabletReadStatePtr& prepared_tablet_read_state,
                                             OlapReaderStatistics* prepare_stats);
+    // Whether a physical split plan can skip |segment| of |rowset|: its segment zone maps rule out every row the scan
+    // with |options| reads, so the segment iterator would read nothing. Counts the skipped segment and its rows.
+    bool split_pruned_by_segment_zone_map(const Rowset& rowset, Segment* segment, const RowsetReadOptions& options,
+                                          const LakeIOOptions& lake_io_opts, bool count);
     Status refine_initial_coarse_split_and_append_refined_tasks(const TabletReaderParams& params,
                                                                 RowidRangeOptionPtr* local_rowid_range);
     Status get_segment_iterators(const TabletReaderParams& params, std::vector<ChunkIteratorPtr>* iters);

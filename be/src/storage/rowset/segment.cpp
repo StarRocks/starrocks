@@ -43,6 +43,7 @@
 #include "base/failpoint/fail_point.h"
 #include "base/hash/crc32c.h"
 #include "base/string/slice.h"
+#include "base/testutil/sync_point.h"
 #include "base/time/time.h"
 #include "base/utility/defer_op.h"
 #include "column/column_access_path.h"
@@ -390,6 +391,10 @@ Status Segment::_prune_by_segment_zone_map(const SegmentReadOptions& read_option
     return Status::OK();
 }
 
+bool Segment::pruned_by_segment_zone_map(const SegmentReadOptions& read_options) {
+    return !_prune_by_segment_zone_map(read_options).ok();
+}
+
 StatusOr<ChunkIteratorPtr> Segment::_new_iterator(const Schema& schema, const SegmentReadOptions& read_options) {
     DCHECK(read_options.stats != nullptr);
 
@@ -463,6 +468,7 @@ StatusOr<std::unique_ptr<RandomAccessFile>> Segment::new_segment_read_file(const
 }
 
 Status Segment::_load_index(const LakeIOOptions& lake_io_opts, OlapReaderStatistics* stats) {
+    TEST_SYNC_POINT_CALLBACK("Segment::_load_index", const_cast<std::string*>(&_segment_file_info.path));
     // read and parse short key index page
     RandomAccessFileOptions file_opts{.skip_fill_local_cache = !lake_io_opts.fill_data_cache,
                                       .buffer_size = lake_io_opts.buffer_size};
