@@ -69,7 +69,8 @@ public:
         if (!_zone_map_forwardable) {
             return ColumnIterator::get_row_ranges_by_zone_map(predicates, del_predicate, row_ranges, pred_relation);
         }
-        return ColumnIteratorDecorator::get_row_ranges_by_zone_map(predicates, del_predicate, row_ranges, pred_relation);
+        return ColumnIteratorDecorator::get_row_ranges_by_zone_map(predicates, del_predicate, row_ranges,
+                                                                   pred_relation);
     }
 
     // Disable dict encoding
