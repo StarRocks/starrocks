@@ -660,9 +660,8 @@ protected:
     int32_t _saved_max_connections = 0;
 };
 
-class SinkBufferAccountedConnectionLoadTest
-        : public SinkBufferConnectionLoadTest,
-          public testing::WithParamInterface<std::tuple<const char*, int32_t>> {};
+class SinkBufferAccountedConnectionLoadTest : public SinkBufferConnectionLoadTest,
+                                              public testing::WithParamInterface<std::tuple<const char*, int32_t>> {};
 
 // In single and pooled modes, every RPC on the internal stub is counted as in flight on the stub until it completes,
 // and an exchange reports the RPCs already in flight when it sends. This holds with one connection per server (the
