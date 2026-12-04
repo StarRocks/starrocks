@@ -543,18 +543,33 @@ private:
         }
         size_t first = begin / kNullFlagsBlockRows;
         size_t last = (begin + count - 1) / kNullFlagsBlockRows;
-        // Once reads have touched a quarter of the blocks, e.g. a scan, decoding the rest at once is cheaper.
-        _null_blocks_decoded += last - first + 1;
-        if (_null_blocks_decoded * 4 > _null_block_offsets.size()) {
-            RETURN_IF_ERROR(_decode_all_null_flags());
-            return _null_flags.data() + begin;
-        }
         size_t rows_pad = ALIGN_UP(_num_rows, 8u);
         size_t window_begin = first * kNullFlagsBlockRows;
         size_t window_end = std::min(rows_pad, (last + 1) * kNullFlagsBlockRows);
+        // A read that starts inside the last window, e.g. a scan whose chunks cross block boundaries, keeps the
+        // blocks it shares with that window.
+        size_t kept_rows = 0;
+        size_t last_window_end = _null_window_begin + _null_window.size();
+        if (window_begin >= _null_window_begin && window_begin < last_window_end) {
+            kept_rows = std::min(last_window_end, window_end) - window_begin;
+        }
+        size_t decode_from = first + (kept_rows + kNullFlagsBlockRows - 1) / kNullFlagsBlockRows;
+        // Reads moving forward decode each block once. Once the blocks decoded again behind the furthest one add up
+        // to a quarter of the blocks, decoding all of them at once is cheaper.
+        if (decode_from < _null_blocks_end) {
+            _null_blocks_redecoded += std::min(last + 1, _null_blocks_end) - decode_from;
+            if (_null_blocks_redecoded * 4 > _null_block_offsets.size()) {
+                RETURN_IF_ERROR(_decode_all_null_flags());
+                return _null_flags.data() + begin;
+            }
+        }
+        _null_blocks_end = std::max(_null_blocks_end, last + 1);
+        if (kept_rows > 0) {
+            memmove(_null_window.data(), _null_window.data() + (window_begin - _null_window_begin), kept_rows);
+        }
         _null_window.resize(window_end - window_begin);
         const auto* data = reinterpret_cast<const uint8_t*>(_compressed_null_flags.data);
-        for (size_t b = first; b <= last; ++b) {
+        for (size_t b = decode_from; b <= last; ++b) {
             const uint8_t* block = data + _null_block_offsets[b];
             size_t block_rows = std::min(kNullFlagsBlockRows, rows_pad - b * kNullFlagsBlockRows);
             int64_t r = bitshuffle::decompress_lz4(const_cast<uint8_t*>(block),
@@ -584,7 +599,9 @@ private:
     faststring _null_window;
     size_t _null_window_begin = 0;
     size_t _null_window_end = 0;
-    size_t _null_blocks_decoded = 0;
+    // One past the furthest block decoded so far, and the number of blocks decoded again before it.
+    size_t _null_blocks_end = 0;
+    size_t _null_blocks_redecoded = 0;
     std::shared_ptr<PageHandle> _page_handle;
 };
 
