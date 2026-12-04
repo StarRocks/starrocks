@@ -262,8 +262,12 @@ private:
     StatusOr<TabletSharedPtr> _create_tablet_meta_and_dir_unlocked(const TCreateTabletReq& request,
                                                                    bool is_schema_change, const Tablet* base_tablet,
                                                                    const std::vector<DataDir*>& data_dirs);
-    Status _create_tablet_meta_unlocked(const TCreateTabletReq& request, DataDir* store, bool is_schema_change_tablet,
-                                        const Tablet* base_tablet, TabletMetaSharedPtr* tablet_meta);
+    // Builds the request used to create the tablet meta: appends the full row column when needed and
+    // resolves the column unique ids. It does not depend on any data dir.
+    static Status _prepare_create_tablet_request(const TCreateTabletReq& request, bool is_schema_change,
+                                                 const Tablet* base_tablet, TCreateTabletReq* normal_request,
+                                                 uint32_t* next_unique_id,
+                                                 std::unordered_map<uint32_t, uint32_t>* col_idx_to_unique_id);
 
     void _build_tablet_stat();
 
