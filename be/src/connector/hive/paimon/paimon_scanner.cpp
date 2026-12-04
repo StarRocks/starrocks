@@ -150,7 +150,7 @@ Status PaimonScanner::do_open(RuntimeState* runtime_state) {
     context_builder.SetRowToBatchThreadNumber(kPaimonRowToBatchThreadNum);
     context_builder.WithMemoryPool(_memory_pool);
     context_builder.WithFileSystem(_paimon_file_system);
-    _blob_view_fs_registration.register_fs(_paimon_file_system, &context_builder);
+    _blob_view_fs_registration.register_fs(_paimon_file_system, table_path, &context_builder);
 
     auto context_result = context_builder.Finish();
     if (!context_result.ok()) {

@@ -21,6 +21,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitMessageSerializer;
@@ -89,6 +90,50 @@ class PaimonCommitCodecTest {
             assertEquals(1, decoded.size());
             CommitMessageSerializer serializer = new CommitMessageSerializer();
             assertArrayEquals(v12Single, serializer.serialize(decoded.get(0)));
+        }
+    }
+
+    @Test
+    void testNewBeV13PayloadWithWireVersion12DecodesOnOldJava20Fe() throws IOException {
+        try (InputStream v12Fixture = getClass().getResourceAsStream("/paimon/public-v0.3.0-commit-v12.base64");
+                InputStream v13Fixture = getClass().getResourceAsStream("/paimon/public-v0.4.0-commit-v13.base64")) {
+            org.junit.jupiter.api.Assertions.assertNotNull(v12Fixture);
+            org.junit.jupiter.api.Assertions.assertNotNull(v13Fixture);
+            byte[] v12Single =
+                    Base64.getMimeDecoder().decode(new String(v12Fixture.readAllBytes(), StandardCharsets.US_ASCII));
+            byte[] v13Single =
+                    Base64.getMimeDecoder().decode(new String(v13Fixture.readAllBytes(), StandardCharsets.US_ASCII));
+
+            CommitMessageSerializer oldFeSerializer = new CommitMessageSerializer();
+            assertEquals(12, oldFeSerializer.getVersion());
+
+            byte[] emptyList = new byte[] {0, 0, 0, 0};
+            assertTrue(oldFeSerializer.deserializeList(12, new DataInputDeserializer(emptyList)).isEmpty());
+
+            byte[] oneV13List = ByteBuffer.allocate(Integer.BYTES + v13Single.length)
+                    .putInt(1)
+                    .put(v13Single)
+                    .array();
+            List<org.apache.paimon.table.sink.CommitMessage> rawDecodedOne =
+                    oldFeSerializer.deserializeList(12, new DataInputDeserializer(oneV13List));
+            assertEquals(1, rawDecodedOne.size());
+            assertArrayEquals(v12Single, oldFeSerializer.serialize(rawDecodedOne.get(0)));
+
+            List<org.apache.paimon.table.sink.CommitMessage> codecDecodedOne =
+                    PaimonCommitCodec.decode(12, oneV13List);
+            assertEquals(1, codecDecodedOne.size());
+            assertArrayEquals(v12Single, oldFeSerializer.serialize(codecDecodedOne.get(0)));
+
+            byte[] twoV13List = ByteBuffer.allocate(Integer.BYTES + 2 * v13Single.length)
+                    .putInt(2)
+                    .put(v13Single)
+                    .put(v13Single)
+                    .array();
+            List<org.apache.paimon.table.sink.CommitMessage> rawDecodedTwo =
+                    oldFeSerializer.deserializeList(12, new DataInputDeserializer(twoV13List));
+            assertEquals(2, rawDecodedTwo.size());
+            assertArrayEquals(v12Single, oldFeSerializer.serialize(rawDecodedTwo.get(0)));
+            assertArrayEquals(v12Single, oldFeSerializer.serialize(rawDecodedTwo.get(1)));
         }
     }
 

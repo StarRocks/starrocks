@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace paimon {
 class DataSchema;
@@ -52,7 +53,8 @@ public:
     ScopedBlobViewFsRegistration& operator=(const ScopedBlobViewFsRegistration&) = delete;
 
     // Register `fs` for this scan lifetime and configure `builder` to route dependency reads to it.
-    void register_fs(const std::shared_ptr<paimon::FileSystem>& fs, paimon::ReadContextBuilder* builder);
+    void register_fs(const std::shared_ptr<paimon::FileSystem>& fs, std::string_view table_path,
+                     paimon::ReadContextBuilder* builder);
     void reset() noexcept;
 
     uint64_t token() const { return _token; }

@@ -115,7 +115,12 @@ public:
     }
     StatusOr<uint64_t> get_file_size(const std::string& path) override { return _mem.get_file_size(_strip(path)); }
     StatusOr<uint64_t> get_file_modified_time(const std::string& path) override {
-        return _mem.get_file_modified_time(_strip(path));
+        auto st = _mem.get_file_modified_time(_strip(path));
+        if (st.status().is_not_supported()) {
+            RETURN_IF_ERROR(_mem.path_exists(_strip(path)));
+            return uint64_t{1};
+        }
+        return st;
     }
     Status rename_file(const std::string& src, const std::string& target) override {
         return _mem.rename_file(_strip(src), _strip(target));
@@ -179,10 +184,11 @@ TEST(PaimonSdkCompatTest, ScopedBlobViewFsRegistrationRoutesRemoteScheme) {
     auto paimon_fs = std::make_shared<PaimonFileSystem>(&oss_fs, DataCacheOptions{});
     std::map<std::string, std::string> captured_options;
     {
-        paimon::ReadContextBuilder builder("oss://test-bucket/warehouse/app.db/downstream");
+        const std::string downstream_path = "oss://test-bucket/warehouse/app.db/downstream";
+        paimon::ReadContextBuilder builder(downstream_path);
         builder.WithFileSystem(paimon_fs);
         paimon_compat::ScopedBlobViewFsRegistration registration;
-        registration.register_fs(paimon_fs, &builder);
+        registration.register_fs(paimon_fs, downstream_path, &builder);
         ASSERT_NE(0U, registration.token());
         auto context = builder.Finish();
         ASSERT_TRUE(context.ok()) << context.status().ToString();
@@ -202,8 +208,8 @@ TEST(PaimonSdkCompatTest, ScopedBlobViewFsRegistrationRoutesRemoteScheme) {
 
         // Calling register_fs again retires the previous token and issues a fresh one.
         const uint64_t first_token = registration.token();
-        paimon::ReadContextBuilder builder2("oss://test-bucket/warehouse/app.db/downstream");
-        registration.register_fs(paimon_fs, &builder2);
+        paimon::ReadContextBuilder builder2(downstream_path);
+        registration.register_fs(paimon_fs, downstream_path, &builder2);
         EXPECT_NE(first_token, registration.token());
         auto expired_first = paimon::FileSystemFactory::Get("starrocks", "oss://test-bucket/warehouse/ods.db/upstream",
                                                             captured_options);
@@ -220,6 +226,86 @@ TEST(PaimonSdkCompatTest, ScopedBlobViewFsRegistrationRoutesRemoteScheme) {
                                                {{"starrocks.paimon.fs.token", "not-a-number"}})
                         .status()
                         .IsInvalid());
+}
+
+TEST(PaimonSdkCompatTest, ScopedBlobViewFsRegistrationResolvesNonDbHiveLocationAndDetectsAmbiguity) {
+    OssSchemeMemoryFileSystem oss_fs("oss://test-bucket");
+    ASSERT_OK(oss_fs.backing().create_dir("/warehouse"));
+    ASSERT_OK(oss_fs.backing().create_dir("/warehouse/ods"));
+    ASSERT_OK(oss_fs.backing().create_dir("/warehouse/ods/upstream"));
+    ASSERT_OK(oss_fs.backing().create_dir("/warehouse/ods/upstream/schema"));
+    ASSERT_OK(oss_fs.backing().append_file(
+            "/warehouse/ods/upstream/schema/schema-0",
+            R"({"version":3,"id":0,"fields":[{"id":0,"name":"k","type":"INT"}],"highestFieldId":0,"partitionKeys":[],"primaryKeys":[],"options":{},"timeMillis":1})"));
+
+    auto paimon_fs = std::make_shared<PaimonFileSystem>(&oss_fs, DataCacheOptions{});
+    const std::string downstream_path = "oss://test-bucket/warehouse/ods/downstream";
+    paimon::ReadContextBuilder builder(downstream_path);
+    builder.WithFileSystem(paimon_fs);
+    paimon_compat::ScopedBlobViewFsRegistration registration;
+    registration.register_fs(paimon_fs, downstream_path, &builder);
+    auto context = builder.Finish();
+    ASSERT_TRUE(context.ok()) << context.status().ToString();
+    auto captured_options = context.value()->GetOptions();
+
+    auto catalog = paimon::Catalog::Create("oss://test-bucket/warehouse", captured_options);
+    ASSERT_TRUE(catalog.ok()) << catalog.status().ToString();
+    auto upstream_schema = catalog.value()->LoadTableSchema(paimon::Identifier("ods", "upstream"));
+    ASSERT_TRUE(upstream_schema.ok()) << upstream_schema.status().ToString();
+    EXPECT_EQ((std::vector<std::string>{"k"}), upstream_schema.value()->FieldNames());
+
+    auto dfs_res = paimon::FileSystemFactory::Get(
+            "starrocks", "oss://test-bucket/warehouse/ods.db/upstream/schema/schema-0", captured_options);
+    ASSERT_TRUE(dfs_res.ok()) << dfs_res.status().ToString();
+    auto dfs = std::move(dfs_res).value();
+
+    const std::string virtual_schema = "oss://test-bucket/warehouse/ods.db/upstream/schema/schema-0";
+    auto exists_res = dfs->Exists(virtual_schema);
+    ASSERT_TRUE(exists_res.ok()) << exists_res.status().ToString();
+    EXPECT_TRUE(exists_res.value());
+
+    auto status_res = dfs->GetFileStatus(virtual_schema);
+    ASSERT_TRUE(status_res.ok()) << status_res.status().ToString();
+    EXPECT_EQ(virtual_schema, status_res.value().GetPath());
+
+    std::vector<paimon::BasicFileStatus> basic_entries;
+    ASSERT_TRUE(dfs->ListDir("oss://test-bucket/warehouse/ods.db/upstream/schema", &basic_entries).ok());
+    ASSERT_EQ(1U, basic_entries.size());
+    EXPECT_EQ(virtual_schema, basic_entries[0].GetPath());
+
+    std::vector<paimon::FileStatus> full_entries;
+    ASSERT_TRUE(dfs->ListFileStatus("oss://test-bucket/warehouse/ods.db/upstream/schema", &full_entries).ok());
+    ASSERT_EQ(1U, full_entries.size());
+    EXPECT_EQ(virtual_schema, full_entries[0].GetPath());
+
+    auto in_by_path = dfs->Open(virtual_schema);
+    ASSERT_TRUE(in_by_path.ok()) << in_by_path.status().ToString();
+    EXPECT_TRUE(in_by_path.value()->Close().ok());
+
+    auto in_by_status = dfs->Open(full_entries[0]);
+    ASSERT_TRUE(in_by_status.ok()) << in_by_status.status().ToString();
+    EXPECT_TRUE(in_by_status.value()->Close().ok());
+
+    std::string content;
+    EXPECT_TRUE(dfs->ReadFile(virtual_schema, &content).ok());
+    EXPECT_NE(std::string::npos, content.find("\"name\":\"k\""));
+
+    // Paths outside the registered warehouse (e.g., external blob URIs) pass through untouched.
+    auto missing_outside = dfs->Exists("oss://test-bucket/external/blob.bin");
+    ASSERT_TRUE(missing_outside.ok()) << missing_outside.status().ToString();
+    EXPECT_FALSE(missing_outside.value());
+
+    // Creating both ods.db/upstream and ods/upstream makes resolution ambiguous.
+    ASSERT_OK(oss_fs.backing().create_dir("/warehouse/ods.db"));
+    ASSERT_OK(oss_fs.backing().create_dir("/warehouse/ods.db/upstream"));
+    paimon_compat::ScopedBlobViewFsRegistration ambig_reg;
+    paimon::ReadContextBuilder ambig_builder(downstream_path);
+    ambig_reg.register_fs(paimon_fs, downstream_path, &ambig_builder);
+    auto ambig_opts = ambig_builder.Finish().value()->GetOptions();
+    auto ambig_catalog = paimon::Catalog::Create("oss://test-bucket/warehouse", ambig_opts);
+    ASSERT_TRUE(ambig_catalog.ok()) << ambig_catalog.status().ToString();
+    auto ambig_res = ambig_catalog.value()->LoadTableSchema(paimon::Identifier("ods", "upstream"));
+    EXPECT_TRUE(ambig_res.status().IsInvalid()) << ambig_res.status().ToString();
 }
 
 TEST(PaimonSdkCompatTest, TableRootFileSystemMapsPathsAndRejectsWrites) {
@@ -316,16 +402,16 @@ TEST(PaimonSdkCompatTest, DelegatingFileSystemForwardsAllOperationsAndHandlesExp
     paimon_compat::ScopedBlobViewFsRegistration registration;
     {
         paimon::ReadContextBuilder builder(work_dir);
-        registration.register_fs(nullptr, &builder);
+        registration.register_fs(nullptr, work_dir, &builder);
         EXPECT_EQ(0U, registration.token());
-        registration.register_fs(paimon_fs, nullptr);
+        registration.register_fs(paimon_fs, work_dir, nullptr);
         EXPECT_EQ(0U, registration.token());
     }
 
     std::map<std::string, std::string> opts;
     {
         paimon::ReadContextBuilder builder(work_dir);
-        registration.register_fs(paimon_fs, &builder);
+        registration.register_fs(paimon_fs, work_dir, &builder);
         ASSERT_NE(0U, registration.token());
         opts = builder.Finish().value()->GetOptions();
     }

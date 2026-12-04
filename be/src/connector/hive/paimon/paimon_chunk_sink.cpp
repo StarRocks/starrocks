@@ -68,6 +68,11 @@ namespace {
 
 // CommitMessage wire format version emitted by the pinned paimon-cpp 0.4.0 SDK.
 constexpr int32_t kExpectedPaimonCommitSerializerVersion = 13;
+// paimon-cpp 0.4.0's v13 DataFileMeta BinaryRow only appends nullable field #20
+// (column_max_sequence_numbers, always null for StarRocks writes). Both Java 2.0.0's v12
+// deserializer and C++'s v12 deserializer decode it losslessly, so reporting wire version 12
+// preserves both publish and abort during BE/CN-first rolling upgrades against old FEs.
+constexpr int32_t kPaimonWireCommitSerializerVersion = 12;
 
 Status native_status(const paimon::Status& status, std::string_view action) {
     if (status.ok()) return Status::OK();
@@ -357,6 +362,12 @@ StatusOr<CheckedSchema> check_current_schema(const TPaimonTableSink& sink,
     auto external = native_options.find("data-file.external-paths");
     if (external != native_options.end() && !external->second.empty()) {
         return Status::NotSupported("Paimon native writes do not support external data paths");
+    }
+    for (const auto& [key, value] : native_options) {
+        if (key.rfind("file-index.", 0) == 0 && key != "file-index.read.enabled" &&
+            key != "file-index.in-manifest-threshold" && key != "file-index.format.version") {
+            return Status::NotSupported("Paimon native writes do not support file indexes");
+        }
     }
     // GetJsonSchema() reserializes Arrow types and loses native string/binary lengths.
     // Compare the complete immutable native schema file instead; the ID comes from LatestSchema.
@@ -1048,7 +1059,7 @@ public:
         info.__set_operation_id(context->sink.operation_id);
         info.__set_producer_id(print_id(state()->fragment_instance_id()) + ":" + std::to_string(driver_id));
         info.__set_attempt_id(0);
-        info.__set_serializer_version(paimon::CommitMessage::CurrentVersion());
+        info.__set_serializer_version(kPaimonWireCommitSerializerVersion);
         info.__set_commit_messages(serialized);
         info.__set_schema_id(context->sink.schema_id);
         info.__set_table_identity(context->sink.table_identity);

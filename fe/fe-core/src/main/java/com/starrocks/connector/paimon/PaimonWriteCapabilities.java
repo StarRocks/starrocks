@@ -96,6 +96,9 @@ public final class PaimonWriteCapabilities {
                     && !"false".equalsIgnoreCase(property.getValue())) {
                 throw new StarRocksConnectorException("Paimon writes do not support global indexes");
             }
+            if (isWriteFileIndexOption(property.getKey())) {
+                throw new StarRocksConnectorException("Paimon native writes do not support file indexes");
+            }
         }
         for (org.apache.paimon.types.DataField field : schema.fields()) {
             validateType(field.type());
@@ -108,6 +111,13 @@ public final class PaimonWriteCapabilities {
             }
             validatePartitionType(partitionKey, field.type());
         }
+    }
+
+    private static boolean isWriteFileIndexOption(String key) {
+        return key.startsWith("file-index.")
+                && !key.equals("file-index.read.enabled")
+                && !key.equals("file-index.in-manifest-threshold")
+                && !key.equals("file-index.format.version");
     }
 
     private static void validatePartitionType(String name, DataType type) {
