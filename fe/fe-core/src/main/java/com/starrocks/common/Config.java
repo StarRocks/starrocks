@@ -3091,9 +3091,6 @@ public class Config extends ConfigBase {
     public static String dict_collect_reject_policy = "ignore";
 
     @ConfField
-    public static int dict_collect_thread_pool_for_lake_size = 4;
-
-    @ConfField
     public static int low_cardinality_threshold = 255;
 
     // Global-dictionary thrash guard.

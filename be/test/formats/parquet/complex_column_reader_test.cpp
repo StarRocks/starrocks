@@ -24,7 +24,6 @@
 #include "column/binary_column.h"
 #include "column/column_helper.h"
 #include "column/fixed_length_column.h"
-#include "column/global_dict/types_fwd_decl.h"
 #include "column/nullable_column.h"
 #include "column/variant_encoder.h"
 #include "column/variant_path_parser.h"
@@ -1287,49 +1286,26 @@ TEST(ParquetComplexColumnReaderTest, VariantVirtualZoneMapReaderSkipsWhenSourceI
     EXPECT_TRUE(rewritten_predicates.empty());
 }
 
-// White-box coverage for the fail-fast invariants introduced by the dict-code-leak fix.
+// White-box coverage for the fail-fast invariant introduced by the dict-code-leak fix.
 //
-// In normal flow fill_dst_column()/_restore_physical_column() are only reached right after read_range()
-// has swapped in the reader's PHYSICAL column, so the "source is not a physical column"
-// and "lost logical destination" guards are unreachable end to end. The test target is built
-// with -fno-access-control, so construct the readers directly and reach into their internals.
-TEST(ParquetScalarColumnReaderGuardTest, FillAndRestoreRejectNonTemporarySource) {
+// In normal flow _restore_physical_column() is only reached right after read_range()
+// has swapped in the reader's PHYSICAL column, so the "lost logical destination" guard
+// is unreachable end to end. The test target is built with -fno-access-control, so
+// construct the reader directly and reach into its internals.
+TEST(ParquetScalarColumnReaderGuardTest, RestoreRejectsLostLogicalDestination) {
     ColumnReaderOptions opts;
     ParquetField field;
     tparquet::ColumnChunk chunk_meta;
-    GlobalDictMap dict;
     auto make_int_col = [] { return ColumnHelper::create_column(TYPE_INT_DESC, true); };
-
-    // LowCardColumnReader::fill_dst_column: when src is not _code_column
-    // (PHYSICAL dict codes), it is treated as already LOGICAL → swap directly.
-    {
-        ScalarColumnReader base(&field, &chunk_meta, &TYPE_VARCHAR_DESC, opts);
-        LowCardColumnReader reader(base, &dict, /*slot_id=*/1);
-        ColumnPtr dst = make_int_col();
-        ColumnPtr src = make_int_col();
-        EXPECT_TRUE(reader.fill_dst_column(dst, src).ok());
-    }
-
-    // LowRowsColumnReader::fill_dst_column: same LOGICAL fallback.
-    {
-        ScalarColumnReader base(&field, &chunk_meta, &TYPE_VARCHAR_DESC, opts);
-        LowRowsColumnReader reader(base, &dict, /*slot_id=*/1);
-        ColumnPtr dst = make_int_col();
-        ColumnPtr src = make_int_col();
-        EXPECT_TRUE(reader.fill_dst_column(dst, src).ok());
-    }
 
     // RawColumnReader::_restore_physical_column errors when a PHYSICAL column
     // is still the caller-visible column but _logical_dst was lost.
-    {
-        ScalarColumnReader base(&field, &chunk_meta, &TYPE_VARCHAR_DESC, opts);
-        LowCardColumnReader reader(base, &dict, /*slot_id=*/1);
-        ColumnPtr code = make_int_col();
-        reader._code_column = code;
-        reader._logical_dst = nullptr;
-        ColumnPtr col = code;
-        EXPECT_FALSE(reader._restore_physical_column(col).ok());
-    }
+    ScalarColumnReader reader(&field, &chunk_meta, &TYPE_VARCHAR_DESC, opts);
+    ColumnPtr code = make_int_col();
+    reader._code_column = code;
+    reader._logical_dst = nullptr;
+    ColumnPtr col = code;
+    EXPECT_FALSE(reader._restore_physical_column(col).ok());
 }
 
 // Reports a single def level `tag` so a test can see which child a StructColumnReader takes its levels from.

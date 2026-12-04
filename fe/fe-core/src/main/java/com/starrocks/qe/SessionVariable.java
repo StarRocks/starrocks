@@ -2103,6 +2103,7 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = ALWAYS_COLLECT_LOW_CARD_DICT, flag = VariableMgr.INVISIBLE)
     private boolean alwaysCollectDict = false;
 
+    // Deprecated: global dict on lake was removed. Kept as a no-op so existing SET statements still work.
     @VariableMgr.VarAttr(name = ALWAYS_COLLECT_LOW_CARD_DICT_ON_LAKE, flag = VariableMgr.INVISIBLE)
     private boolean alwaysCollectDictOnLake = false;
 
@@ -2118,7 +2119,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_V2)
     private boolean useLowCardinalityOptimizeV2 = true;
 
-    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_ON_LAKE)
+    // Deprecated: global dict on lake was removed. Kept as a no-op so existing SET statements still work.
+    @VariableMgr.VarAttr(name = LOW_CARDINALITY_OPTIMIZE_ON_LAKE, flag = VariableMgr.INVISIBLE)
     private boolean useLowCardinalityOptimizeOnLake = false;
 
     @VarAttr(name = ARRAY_LOW_CARDINALITY_OPTIMIZE)
@@ -5591,10 +5593,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
         return alwaysCollectDict;
     }
 
-    public boolean isAlwaysCollectDictOnLake() {
-        return alwaysCollectDictOnLake;
-    }
-
     public boolean isEnableLowCardinalityOptimize() {
         return enableLowCardinalityOptimize;
     }
@@ -5617,14 +5615,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setUseLowCardinalityOptimizeV2(boolean useLowCardinalityOptimizeV2) {
         this.useLowCardinalityOptimizeV2 = useLowCardinalityOptimizeV2;
-    }
-
-    public boolean isUseLowCardinalityOptimizeOnLake() {
-        return useLowCardinalityOptimizeOnLake;
-    }
-
-    public void setUseLowCardinalityOptimizeOnLake(boolean useLowCardinalityOptimizeOnLake) {
-        this.useLowCardinalityOptimizeOnLake = useLowCardinalityOptimizeOnLake;
     }
 
     public boolean isEnableRewriteGroupingsetsToUnionAll() {
