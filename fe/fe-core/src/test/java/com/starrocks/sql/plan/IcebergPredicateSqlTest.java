@@ -18,6 +18,7 @@ import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalScanOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.Expression;
@@ -137,6 +138,32 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
             connectContext.getSessionVariable().setSqlDialect(previousDialect);
             connectContext.getSessionVariable().setEnableIcebergFunctionPredicatePruning(previousPruning);
             starRocksAssert.dropTable("complex_like_predicate");
+        }
+    }
+
+    @Test
+    public void testSimplifiedBooleanPredicateReachesIceberg() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE boolean_iceberg_predicate (id INT, flag BOOLEAN) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                    Types.NestedField.optional(2, "flag", Types.BooleanType.get()));
+            for (String sqlPredicate : new String[] {"flag = TRUE", "flag"}) {
+                ScalarOperator predicate = scanPredicate(getExecPlan("EXPLAIN SELECT * FROM boolean_iceberg_predicate WHERE "
+                        + sqlPredicate).getPhysicalPlan());
+                Assertions.assertInstanceOf(ColumnRefOperator.class, predicate);
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                Assertions.assertEquals(Expressions.equal("flag", true).toString(), actual.toString());
+                // Conversion must not remove the scan's residual predicate.
+                Assertions.assertEquals("flag", ((ColumnRefOperator) predicate)
+                        .getName());
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("boolean_iceberg_predicate");
         }
     }
 

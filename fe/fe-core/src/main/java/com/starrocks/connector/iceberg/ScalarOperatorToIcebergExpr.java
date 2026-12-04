@@ -284,6 +284,21 @@ public class ScalarOperatorToIcebergExpr {
         }
 
         @Override
+        public Expression visitVariableReference(ColumnRefOperator operator, IcebergContext context) {
+            if (context.isStrict() || context.isInsideNot() || !operator.getType().isBoolean()) {
+                return null;
+            }
+            // The optimizer simplifies boolean_column = TRUE to the column itself. Only a resolved,
+            // top-level BOOLEAN column is eligible; casts, subfields and other types retain the fallback.
+            String columnName = getColumnName(operator);
+            if (columnName == null) {
+                return null;
+            }
+            Type type = context.getSchema().fieldType(columnName);
+            return type != null && type.typeId() == Type.TypeID.BOOLEAN ? equal(columnName, true) : null;
+        }
+
+        @Override
         public Expression visitIsNullPredicate(IsNullPredicateOperator operator, IcebergContext context) {
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null || getResultType(columnName, context) == null) {

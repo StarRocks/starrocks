@@ -252,6 +252,18 @@ public:
 
     const std::vector<std::unique_ptr<ColumnReader>>* sub_readers() const { return _sub_readers.get(); }
 
+    // The flat JSON writer keeps two internal sub-columns in the same list as the user paths:
+    // "nulls" first when the column is nullable, "remain" last when a remain column exists, see
+    // FlatJsonColumnWriter::_init_flat_writers. They are addressed by position, never by name -- a
+    // user JSON key is allowed to be called "nulls" or "remain". This is the [begin, end) range of
+    // sub-readers that carry user paths.
+    std::pair<size_t, size_t> user_sub_reader_range() const {
+        const size_t num_sub_readers = _sub_readers == nullptr ? 0 : _sub_readers->size();
+        const size_t begin = (is_nullable() && num_sub_readers > 0) ? 1 : 0;
+        const size_t end = (_has_remain && num_sub_readers > begin) ? num_sub_readers - 1 : num_sub_readers;
+        return {begin, end};
+    }
+
     bool is_flat_json() const { return _is_flat_json; }
     bool has_remain_json() const { return _has_remain; }
     // Value stats of a JSON-typed flat JSON sub-column, nullptr when the segment has none.
@@ -281,6 +293,11 @@ private:
     Status _load_zonemap_index(const IndexReadOptions& opts);
     Status _load_bitmap_index(const IndexReadOptions& opts);
     Status _load_bloom_filter_index(const IndexReadOptions& opts);
+
+    // After a lazy load (an index replacing its meta, a compression dictionary) this reader's mem_usage()
+    // drops |released| bytes and gains |added| bytes. Reports the change to the segment, which keeps the
+    // total of its column readers, and updates the segment's cache charge.
+    void _update_mem_usage_after_load(size_t released, size_t added);
 
     // true when this column carries a compression-dictionary page.
     bool has_zstd_compression_dict() const { return _zstd_compression_dict_page_pointer.size > 0; }
@@ -396,6 +413,8 @@ private:
 
     uint8_t _flags = 0;
     // counter to record the reader's mem usage, sub readers excluded.
+    // Once the segment holds this reader, change it only through _update_mem_usage_after_load(): the
+    // segment's total of its column readers misses any change made directly.
     std::atomic<size_t> _meta_mem_usage = 0;
 
     // only for json flat column

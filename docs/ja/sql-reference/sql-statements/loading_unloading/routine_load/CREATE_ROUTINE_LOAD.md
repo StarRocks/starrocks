@@ -107,7 +107,7 @@ PARTITION (p1, p2, p3)
 PROPERTIES ("<key1>" = "<value1>"[, "<key2>" = "<value2>" ...])
 ```
 
-以下のプロパティは、説明的な名前でも設定できます。1 つのステートメントで同じプロパティの 2 つの名前を両方設定することはできません。SHOW CREATE ROUTINE LOAD は、プロパティを最後に設定したときの名前で返します。ジョブのプロパティを説明的な名前で設定すると、[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) が返す `JobProperties` フィールドには、従来のキー（`maxBatchIntervalS` など）に加えて説明的な名前のキー（`loadInterval` など）も含まれ、いずれも切り上げ後に実際に適用される値を示します。
+v4.2.1 以降、以下のプロパティは説明的な名前でも設定できます。1 つのステートメントで同じプロパティの 2 つの名前を両方設定することはできません。SHOW CREATE ROUTINE LOAD は、プロパティを最後に設定したときの名前で返します。ジョブのプロパティを説明的な名前で設定すると、[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) が返す `JobProperties` フィールドには、従来のキー（`maxBatchIntervalS` など）に加えて説明的な名前のキー（`loadInterval` など）も含まれ、いずれも切り上げ後に実際に適用される値を示します。
 
 | 説明的な名前 | 従来の名前 | 説明的な名前の値 |
 | ------------ | ---------- | ---------------- |
