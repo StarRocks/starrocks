@@ -790,45 +790,7 @@ MySQL クライアント互換性のために使用されます。実際の用�
 
 ### enable_query_cache
 
-<<<<<<< HEAD
 * **説明**: Query Cache 機能を有効にするかどうかを指定します。有効な値: true および false。`true` はこの機能を有効にし、`false` はこの機能を無効にします。この機能が有効な場合、[Query Cache](../using_starrocks/caching/query_cache.md#application-scenarios) の適用シナリオで指定された条件を満たすクエリに対してのみ機能します。
-=======
-* **説明**: サンプリングベースのタブレット事前分割（Sample-Based Tablet Pre-Split）に対するセッション単位のオプトアウト。FE Config ゲート（`enable_tablet_pre_split_for_*`）を主たるオン／オフスイッチとして機能させるため、既定値は `true` です。特定のセッションの取り込みに干渉させたくない場合は `false` に設定してください。事前分割が実行されるには、対応する Config フラグとこのセッション変数の両方が `true` である必要があります。
-* **デフォルト**: true
-* **導入バージョン**: v4.1.0
-
-### enable_topn_runtime_filter
-
-* **説明**: TopN Runtime Filter を有効にするかどうか。この機能を有効にすると、ORDER BY LIMIT クエリに対して動的に Runtime Filter が構築され、Scan 段階にプッシュダウンされてフィルタリングに利用されます。
-* **デフォルト**: true
-* **導入バージョン**: v3.3
-
-### enable_ukfk_opt
-
-* **説明**: Unique-Key / Foreign-Key (UK/FK) に基づく変換と統計の拡張に対するオプティマイザのサポートを有効にします。有効にすると、オプティマイザは `UKFKConstraintsCollector` を実行して一番下から（bottom‑up に）ユニークキーおよび外部キー制約を収集し、それらを計画ノード（OptExpressions）に付加します。収集された制約は `PruneUKFKJoinRule`（結合の UK 側をプルーニングしたり、述語を UK から FK 列へ書き換え、外部結合の場合に IS NULL チェックを追加する）や `PruneUKFKGroupByKeysRule`（UK/FK 関係から導出される冗長な GROUP BY キーを削除する）などの変換ルールで利用されます。収集された UK/FK 情報は `StatisticsCalculator` において UK‑FK ジョインの結合基数推定をより厳密にするためにも使われ、より精密な場合はデフォルトの推定を置き換えることがあります。これらの最適化は宣言されたスキーマ制約に依存し、プランの形状や述語の配置を変更する可能性があるため、デフォルトは保守的に `false` です。
-* **デフォルト**: `false`
-* **スコープ**: セッション
-* **データタイプ**: boolean
-* **導入バージョン**: v3.2.4
-
-### enable_union_child_subfield_pushdown
-
-* **説明**: UNION の上位からプッシュダウンするサブフィールド式がない場合でも、各ブランチを走査し、ブランチ内の JSON または複合型のサブフィールド式をプッシュダウンできるようにします。たとえば、ブランチ内の JOIN の上にある JSON 抽出式からスキャンのアクセスパスを生成できます。対応するサブフィールドのプルーニング最適化を有効にする必要があります。`false` に設定すると、このブランチ走査のみ以前の動作に戻ります。UNION の上位からの既存のサブフィールド式のプッシュダウンや、UNION を含まないクエリの最適化は無効になりません。選択されたパスは `EXPLAIN VERBOSE` の `ColumnAccessPath` または `ExtendedColumnAccessPath` で確認できます。
-* **デフォルト**: `true`
-* **データ型**: Boolean
-* **スコープ**: Session
-
-### enable_vector_index_refine
-
-* **説明**: 量子化ベクターインデックスが返した候補について、元のベクトルから正確な距離を再計算し、再順位付けするかどうかを指定します。IVFPQ、および `sq4`、`sq8`、`pq` 量子化器を使用する HNSW インデックスに適用されます。量子化されていない HNSW インデックス（`quantizer = flat`）には影響しません。有効にすると結果の精度が向上する可能性がありますが、I/O と計算コストが増加します。`EXPLAIN` の `Refine: ON/OFF` で有効かどうかを確認できます。
-* **デフォルト**: `false`
-* **データ型**: Boolean
-* **スコープ**: Session
-
-### enable_view_based_mv_rewrite
-
-* **説明**: ビューに基づくマテリアライズドビューのクエリ書き換えを有効にするかどうか。この項目が `true` に設定されている場合、ビューは統一されたノードとして使用され、クエリのパフォーマンスを向上させるために自身に対するクエリを書き換えます。この項目が `false` に設定されている場合、システムはビューに対するクエリを物理テーブルまたはマテリアライズドビューに対するクエリに書き換えます。
->>>>>>> 7dc7644 ([BugFix] Restore subfield pushdown inside UNION branches (#85379))
 * **デフォルト**: false
 * **導入バージョン**: v2.5
 
@@ -1435,6 +1397,13 @@ StarRocks のバージョン。変更できません。
 * **説明**: TopN Runtime Filter を有効にするかどうか。この機能を有効にすると、ORDER BY LIMIT クエリに対して動的に Runtime Filter が構築され、Scan 段階にプッシュダウンされてフィルタリングに利用されます。
 * **デフォルト**: true
 * **導入バージョン**: v3.3
+
+### enable_union_child_subfield_pushdown
+
+* **説明**: UNION の上位からプッシュダウンするサブフィールド式がない場合でも、各ブランチを走査し、ブランチ内の JSON または複合型のサブフィールド式をプッシュダウンできるようにします。たとえば、ブランチ内の JOIN の上にある JSON 抽出式からスキャンのアクセスパスを生成できます。対応するサブフィールドのプルーニング最適化を有効にする必要があります。`false` に設定すると、このブランチ走査のみ以前の動作に戻ります。UNION の上位からの既存のサブフィールド式のプッシュダウンや、UNION を含まないクエリの最適化は無効になりません。選択されたパスは `EXPLAIN VERBOSE` の `ColumnAccessPath` または `ExtendedColumnAccessPath` で確認できます。
+* **デフォルト**: `true`
+* **データ型**: Boolean
+* **スコープ**: Session
 
 ### enable_partition_hash_join
 

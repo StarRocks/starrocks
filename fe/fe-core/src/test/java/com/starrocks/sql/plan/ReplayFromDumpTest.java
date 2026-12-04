@@ -949,7 +949,6 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
 
     @Test
     public void testEliminateConstantCTEAndNestLoopJoin() throws Exception {
-<<<<<<< HEAD
         String dumpString = getDumpInfoFromFile("query_dump/eliminate_nestloop_join");
         QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(dumpString);
         Pair<QueryDumpInfo, String> replayPair = getPlanFragment(dumpString, queryDumpInfo.getSessionVariable(),
@@ -988,51 +987,6 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                 "  |  group by: \n" +
                 "  |  \n" +
                 "  25:EXCHANGE"), replayPair.second);
-=======
-        try {
-            FeConstants.USE_MOCK_DICT_MANAGER = true;
-            String dumpString = getDumpInfoFromFile("query_dump/eliminate_nestloop_join");
-            QueryDumpInfo queryDumpInfo = getDumpInfoFromJson(dumpString);
-            Pair<QueryDumpInfo, String> replayPair = getPlanFragment(dumpString, queryDumpInfo.getSessionVariable(),
-                    TExplainLevel.NORMAL);
-            Assertions.assertTrue(replayPair.second.contains("  29:NESTLOOP JOIN\n" +
-                    "  |  join op: CROSS JOIN\n" +
-                    "  |  colocate: false, reason: \n" +
-                    "  |  \n" +
-                    "  |----28:EXCHANGE\n" +
-                    "  |    \n" +
-                    "  18:Project\n" +
-                    "  |  <slot 622> : 622: mock_189\n" +
-                    "  |  \n" +
-                    "  17:HASH JOIN\n" +
-                    "  |  join op: INNER JOIN (PARTITIONED)\n" +
-                    "  |  colocate: false, reason: \n" +
-                    "  |  equal join conjunct: 286: mock_278 = 67: mock_216\n" +
-                    "  |  \n" +
-                    "  |----16:EXCHANGE\n" +
-                    "  |    \n" +
-                    "  3:EXCHANGE\n" +
-                    "\n" +
-                    "PLAN FRAGMENT 6\n" +
-                    " OUTPUT EXPRS:\n" +
-                    "  PARTITION: UNPARTITIONED\n" +
-                    "\n" +
-                    "  STREAM DATA SINK\n" +
-                    "    EXCHANGE ID: 28\n" +
-                    "    UNPARTITIONED\n" +
-                    "\n" +
-                    "  27:Project\n" +
-                    "  |  <slot 603> : array_contains(626: array_agg, dict_encode('asdfasdfasdf', 626))\n" +
-                    "  |  \n" +
-                    "  26:AGGREGATE (merge finalize)\n" +
-                    "  |  output: array_agg(626: array_agg)\n" +
-                    "  |  group by: \n" +
-                    "  |  \n" +
-                    "  25:EXCHANGE"), replayPair.second);
-        } finally {
-            FeConstants.USE_MOCK_DICT_MANAGER = false;
-        }
->>>>>>> 7dc7644 ([BugFix] Restore subfield pushdown inside UNION branches (#85379))
     }
 
     @Test
