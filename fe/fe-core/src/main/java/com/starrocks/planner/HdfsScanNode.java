@@ -105,13 +105,7 @@ public class HdfsScanNode extends ScanNode {
 
     @Override
     public List<TScanRangeLocations> getScanRangeLocations(long maxScanRangeLength) {
-        if (reachLimit) {
-            return List.of();
-        }
-        if (maxScanRangeLength == 0) {
-            return scanRangeSource.getAllOutputs();
-        }
-        return scanRangeSource.getOutputs((int) maxScanRangeLength);
+        return getConnectorScanRangeLocations(scanRangeSource, maxScanRangeLength);
     }
 
     @Override

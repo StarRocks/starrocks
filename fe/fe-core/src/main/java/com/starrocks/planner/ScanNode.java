@@ -43,6 +43,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.BucketProperty;
+import com.starrocks.connector.ConnectorScanRangeSource;
 import com.starrocks.connector.RemoteFilesSampleStrategy;
 import com.starrocks.datacache.DataCacheOptions;
 import com.starrocks.proto.PScanRuntimeFilterSummary;
@@ -175,6 +176,17 @@ public abstract class ScanNode extends PlanNode {
 
     public boolean reachLimit() {
         return reachLimit;
+    }
+
+    protected List<TScanRangeLocations> getConnectorScanRangeLocations(ConnectorScanRangeSource scanRangeSource,
+                                                                      long maxScanRangeLength) {
+        if (reachLimit) {
+            return List.of();
+        }
+        if (maxScanRangeLength == 0) {
+            return scanRangeSource.getAllOutputs();
+        }
+        return scanRangeSource.getOutputs((int) maxScanRangeLength);
     }
 
     // A complete runtime filter that a BE reports to have arrived at this scan.
