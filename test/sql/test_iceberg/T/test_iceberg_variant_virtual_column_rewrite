@@ -203,8 +203,9 @@ from test_variant_virtual_column
 where get_variant_datetime(data, '$.updated_at') >= '2024-01-01 02:00:00'
 order by updated_at;
 
-shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/ > /dev/null
-
+-- Cleanup: drop the table before removing its storage. The hadoop catalog keeps the metadata under the
+-- warehouse, so a drop after the removal fails once the table is no longer cached in the FE.
 drop table test_variant_virtual_column force;
+shell: ossutil64 rm -rf oss://${oss_bucket}/test_iceberg_variant_virtual_column_rewrite/${uuid0}/ > /dev/null
 set catalog default_catalog;
 drop catalog iceberg_variant_vc_test_${uuid0};
