@@ -100,6 +100,7 @@ import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.sql.ast.ListPartitionDesc;
 import com.starrocks.sql.ast.PartitionDesc;
 import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.TableRenameClause;
 import com.starrocks.sql.ast.TruncateTablePartitionStmt;
 import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -118,6 +119,7 @@ import com.starrocks.thrift.TSinkCommitInfo;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseFileScanTask;
 import org.apache.iceberg.BaseTable;
@@ -485,24 +487,58 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
 
         IcebergAlterTableExecutor executor = new IcebergAlterTableExecutor(stmt, table, icebergCatalog, context, hdfsEnvironment);
-        ShowResultSet resultSet = executor.execute();
+        // A rename drops the old name, and the new one too: this FE or a peer may still cache a table that had it
+        // before, dropped by another engine
+        Optional<String> newTableName = renamedTo(stmt);
+        ShowResultSet resultSet;
+        try {
+            resultSet = executor.execute();
+        } catch (Exception e) {
+            // The change may have been applied although the statement fails: when the commit state is unknown, as in
+            // truncateTable, and after any failed rename, which is no commit and is never reported as unknown (a REST
+            // catalog that applied it and answered 5xx fails the call with a RESTException). indexOfType, unlike
+            // Throwables.getCausalChain, does not throw on a cause loop and replace e.
+            if (newTableName.isPresent() || ExceptionUtils.indexOfType(e, CommitStateUnknownException.class) >= 0) {
+                LOG.warn("ALTER TABLE {}.{}.{} failed but may have been applied, dropping the cached table",
+                        catalogName, dbName, tableName, e);
+                invalidateCachedTableEverywhere(dbName, tableName);
+                newTableName.ifPresent(name -> invalidateCachedTableEverywhere(dbName, name));
+            }
+            throw e;
+        }
 
         synchronized (this) {
             tables.remove(TableIdentifier.of(dbName, tableName));
+            newTableName.ifPresent(name -> tables.remove(TableIdentifier.of(dbName, name)));
             try {
                 icebergCatalog.refreshTable(dbName, tableName, context, jobPlanningExecutor);
             } catch (Exception exception) {
                 LOG.error("Failed to refresh caching iceberg table.");
                 icebergCatalog.invalidateCache(dbName, tableName);
             }
-            asyncRefreshOthersFeMetadataCache(dbName, tableName);
         }
         // Schema and property changes, branches and tags, and the table procedures (rollback, cherry-pick,
-        // expire snapshots, ...) all commit new table metadata. A rename drops the old name.
-        if (!commitsOnlyThroughSink(stmt)) {
-            invalidateOthersFeTable(dbName, tableName);
-        }
+        // expire snapshots, ...) all commit new table metadata.
+        notifyOthersFeTableAltered(stmt, dbName, tableName);
+        newTableName.ifPresent(name -> notifyOthersFeTableAltered(stmt, dbName, name));
         return resultSet;
+    }
+
+    // The background refresh always, as the fallback for a peer the wait misses or skips (a timeout of 0 or less),
+    // and the wait for the other FEs, unless the statement committed only through finishSink, which already waited
+    private void notifyOthersFeTableAltered(AlterTableStmt stmt, String dbName, String tableName) {
+        if (commitsOnlyThroughSink(stmt)) {
+            asyncRefreshOthersFeMetadataCache(dbName, tableName);
+        } else {
+            notifyOthersFeTableChanged(dbName, tableName);
+        }
+    }
+
+    private static Optional<String> renamedTo(AlterTableStmt stmt) {
+        return stmt.getAlterClauseList().stream()
+                .filter(TableRenameClause.class::isInstance)
+                .map(clause -> ((TableRenameClause) clause).getNewTableName())
+                .findFirst();
     }
 
     // rewrite_data_files commits through finishSink, which has already told the other FEs: do not wait for them twice
@@ -816,12 +852,19 @@ public class IcebergMetadata implements ConnectorMetadata {
         } finally {
             ConnectorMetricsMgr.increaseDeleteDurationMs(ConnectorMetricsMgr.CONNECTOR_ICEBERG,
                     System.currentTimeMillis() - startMs, deleteType);
+<<<<<<< HEAD
+=======
+            // After the duration is recorded, as on success: the wait for the other FEs is not part of the delete
+            if (commitStateUnknown) {
+                invalidateCachedTableEverywhere(dbName, tableName);
+            }
+>>>>>>> 4087774 ([BugFix] Drop the cached Iceberg table when an ALTER's commit state is unknown (#84769))
         }
 
-        invalidateCachesAfterDelete(dbName, tableName);
+        invalidateCachedTableEverywhere(dbName, tableName);
     }
 
-    private void invalidateCachesAfterDelete(String dbName, String tableName) {
+    private void invalidateCachedTableEverywhere(String dbName, String tableName) {
         invalidateCacheAfterCommit(dbName, tableName);
         notifyOthersFeTableChanged(dbName, tableName);
     }
