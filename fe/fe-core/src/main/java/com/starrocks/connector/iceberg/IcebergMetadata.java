@@ -24,6 +24,7 @@ import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.catalog.IcebergView;
 import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
@@ -97,6 +98,7 @@ import com.starrocks.sql.ast.CreateViewStmt;
 import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.sql.ast.ListPartitionDesc;
 import com.starrocks.sql.ast.PartitionDesc;
+import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.TruncateTablePartitionStmt;
 import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -127,6 +129,7 @@ import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.HistoryEntry;
 import org.apache.iceberg.IncrementalAppendScan;
 import org.apache.iceberg.IsolationLevel;
@@ -153,6 +156,7 @@ import org.apache.iceberg.SnapshotUpdate;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StarRocksIcebergTableScan;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -272,6 +276,8 @@ public class IcebergMetadata implements ConnectorMetadata {
     private final IcebergStatisticProvider statisticProvider = new IcebergStatisticProvider();
 
     private final Map<TableIdentifier, org.apache.iceberg.Table> tables = new ConcurrentHashMap<>();
+    // Owned by MetadataMgr's per-query ConnectorMetadata; removeQueryMetadata invokes clear at planning/execution end.
+    private final Map<TableIdentifier, View> views = new ConcurrentHashMap<>();
     private final Map<String, Database> databases = new ConcurrentHashMap<>();
     private final Map<PredicateSearchKey, List<FileScanTask>> splitTasks = new ConcurrentHashMap<>();
     private final Set<PredicateSearchKey> scannedTables = new HashSet<>();
@@ -949,9 +955,13 @@ public class IcebergMetadata implements ConnectorMetadata {
             if (tables.containsKey(identifier)) {
                 icebergTable = tables.get(identifier);
             } else {
+                if (!views.isEmpty() && canReuseView(context) && views.containsKey(identifier)) {
+                    return getView(context, dbName, tblName, identifier);
+                }
                 // Loading reads the table metadata file: storage I/O of this table, given to its first scan.
                 try (IcebergPlanningIoStats.Scope ignored =
-                        enterTableIo(normalizedDbName, normalizedTblName, IO_PHASE_TABLE_LOAD)) {
+                        enterTableIo(normalizedDbName, normalizedTblName, IO_PHASE_TABLE_LOAD);
+                        Timer ignoredTimer = Tracers.watchScope(EXTERNAL, "ICEBERG.loadTable")) {
                     icebergTable = icebergCatalog.getTable(context, dbName, tblName);
                 }
             }
@@ -1116,21 +1126,52 @@ public class IcebergMetadata implements ConnectorMetadata {
     }
 
     public Table getView(ConnectContext context, String dbName, String viewName) {
+        return getView(context, dbName, viewName,
+                canReuseView(context) ? TableIdentifier.of(dbName, viewName) : null);
+    }
+
+    private static boolean canReuseView(ConnectContext context) {
+        if (context == null || context.getQueryId() == null) {
+            return false;
+        }
+        var executor = context.getExecutor();
+        return executor != null && executor.getParsedStmt() instanceof QueryStatement;
+    }
+
+    private Table getView(ConnectContext context, String dbName, String viewName, TableIdentifier identifier) {
         try {
-            View icebergView = icebergCatalog.getView(context, dbName, viewName);
-            return IcebergApiConverter.toView(catalogName, dbName, icebergView);
+            View icebergView = identifier == null ? null : views.get(identifier);
+            boolean cacheHit = icebergView != null;
+            if (!cacheHit) {
+                icebergView = loadView(context, dbName, viewName);
+            }
+            IcebergView view;
+            try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.convertView")) {
+                view = IcebergApiConverter.toView(catalogName, dbName, icebergView);
+            }
+            if (identifier != null && !cacheHit) {
+                views.put(identifier, icebergView);
+            }
+            if (cacheHit) {
+                Tracers.count(EXTERNAL, "ICEBERG.viewMetadataCacheHit", 1);
+            }
+            return view;
         } catch (Exception e) {
             LOG.error("Failed to get iceberg view {}.{}", dbName, viewName, e);
             return null;
         }
     }
 
+    private View loadView(ConnectContext context, String dbName, String viewName) {
+        try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.loadView")) {
+            return icebergCatalog.getView(context, dbName, viewName);
+        }
+    }
+
     @Override
     public TvrTableSnapshot getCurrentTvrSnapshot(String dbName, Table table) {
         IcebergTable icebergTable = (IcebergTable) table;
-        Optional<Long> snapshotId = Optional.ofNullable(icebergTable.getNativeTable().currentSnapshot())
-                .map(Snapshot::snapshotId);
-        return TvrTableSnapshot.of(snapshotId);
+        return TvrTableSnapshot.of(Optional.ofNullable(currentSnapshotOrFail(icebergTable)).map(Snapshot::snapshotId));
     }
 
     @Override
@@ -1208,12 +1249,26 @@ public class IcebergMetadata implements ConnectorMetadata {
         Optional<Long> start = startVersion.map(v -> getSnapshotIdFromVersion(icebergTable.getNativeTable(), v));
         Optional<Long> end = endVersion.map(v -> getSnapshotIdFromVersion(icebergTable.getNativeTable(), v));
         if (start.isEmpty() && end.isEmpty()) {
-            Optional<Long> snapshotId = Optional.ofNullable(icebergTable.getNativeTable().currentSnapshot())
-                    .map(Snapshot::snapshotId);
-            return TvrTableSnapshot.of(snapshotId);
+            return TvrTableSnapshot.of(Optional.ofNullable(currentSnapshotOrFail(icebergTable)).map(Snapshot::snapshotId));
         } else {
             return TvrTableDelta.of(start, end);
         }
+    }
+
+    // The current snapshot, or null for a table without one. Read it once and check that same read: a failed lazy
+    // snapshot load in another query can lose it between two reads of the shared table, and treating a lost current
+    // snapshot as an empty table returns wrong results without an error.
+    private static Snapshot currentSnapshotOrFail(IcebergTable icebergTable) {
+        org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
+        TableMetadata metadata = nativeTable instanceof HasTableOperations hasOps && hasOps.operations() != null
+                ? hasOps.operations().current() : null;
+        Snapshot current = metadata != null ? metadata.currentSnapshot() : nativeTable.currentSnapshot();
+        if (current == null && metadata != null && metadata.ref(SnapshotRef.MAIN_BRANCH) != null) {
+            throw new StarRocksConnectorException("Iceberg table %s.%s.%s lost its current snapshot after a " +
+                    "failed snapshot load, please retry", icebergTable.getCatalogName(),
+                    icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName());
+        }
+        return current;
     }
 
     @Override
@@ -1336,13 +1391,13 @@ public class IcebergMetadata implements ConnectorMetadata {
                 || metadataTableType == MetadataTableType.ALL_MANIFESTS
                 || metadataTableType == MetadataTableType.ALL_ENTRIES;
         if (snapshotId == -1) {
-            Snapshot currentSnapshot = nativeTable.currentSnapshot();
+            Snapshot currentSnapshot = currentSnapshotOrFail(icebergTable);
             if (currentSnapshot == null) {
                 if (!allSnapshots) {
                     return IcebergMetaSpec.EMPTY;
                 }
             } else {
-                snapshotId = nativeTable.currentSnapshot().snapshotId();
+                snapshotId = currentSnapshot.snapshotId();
             }
         }
         Snapshot snapshot = nativeTable.snapshot(snapshotId);
@@ -4148,6 +4203,7 @@ public class IcebergMetadata implements ConnectorMetadata {
 
     @Override
     public void clear() {
+        views.clear();
         splitTasks.clear();
         databases.clear();
         tables.clear();

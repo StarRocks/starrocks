@@ -79,7 +79,7 @@ public:
                                              const POlapTableColumnParam& column_param);
     static TabletSchemaSPtr copy(const TabletSchema& tablet_schema);
     static TabletSchemaSPtr copy(const TabletSchema& tablet_schema, const std::vector<TabletColumn>& columns);
-    static TabletSchemaCSPtr copy(const TabletSchema& src_schema, const std::vector<TColumn>& cols);
+    static StatusOr<TabletSchemaCSPtr> copy(const TabletSchema& src_schema, const std::vector<TColumn>& cols);
 
     // Must be consistent with MaterializedIndexMeta.INVALID_SCHEMA_ID defined in
     // file ./fe/fe-core/src/main/java/com/starrocks/catalog/MaterializedIndexMeta.java

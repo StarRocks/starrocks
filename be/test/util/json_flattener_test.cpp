@@ -1416,10 +1416,9 @@ TEST_F(JsonFlattenerTest, testReadKeyHoldingObjectsAndOtherValues) {
             ASSERT_FALSE(result[0]->is_null(row)) << "row " << row;
             // JsonValue::parse() reads a text that does not start with {, [ or " as a JSON string, so the
             // number 0 and the JSON null are built directly.
-            JsonValue want = want_json[row] == "0"
-                                     ? JsonValue::from_int(0)
-                                     : want_json[row] == "null" ? JsonValue::from_null()
-                                                                : JsonValue::parse(want_json[row]).value();
+            JsonValue want = want_json[row] == "0"      ? JsonValue::from_int(0)
+                             : want_json[row] == "null" ? JsonValue::from_null()
+                                                        : JsonValue::parse(want_json[row]).value();
             EXPECT_EQ(0, want.compare(*json->get_object(row)))
                     << "row " << row << ": " << json->get_object(row)->to_string_uncheck();
         }
