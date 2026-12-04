@@ -18,6 +18,7 @@
 #include <curl/curl.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -38,11 +39,13 @@ namespace starrocks {
 // second, each with an A and an AAAA query. When the local stub resolver or the upstream resolver drops one of them,
 // glibc sends it again only after 5 seconds, and the connection starts that late.
 //
-// With enable_object_storage_shared_dns_cache, the handles share one libcurl DNS cache (CURLOPT_SHARE with
-// CURL_LOCK_DATA_DNS): a host and port is looked up once, and the answer serves every handle until it is
-// kDnsCacheTimeoutSec old. libcurl does not merge lookups that miss the cache at the same time, so until a host and
-// port has been looked up once in the process, one request leads its lookup and the other requests to it wait until
-// the answer is in the cache.
+// With enable_object_storage_shared_dns_cache, the handles share kCacheShards libcurl DNS caches (CURLOPT_SHARE with
+// CURL_LOCK_DATA_DNS), and the sends take them in turn: a host and port is looked up once per shard, and the answer
+// serves the sends of that shard until it is kDnsCacheTimeoutSec old. libcurl connects to the first address of an
+// answer, and resolvers return the addresses of an object storage endpoint in a different order for each query, so
+// the shards spread new connections over the endpoint's addresses as separate lookups did. libcurl does not merge
+// lookups that miss the cache at the same time, so until a host and port has been looked up once in a shard, one
+// request leads its lookup and the other requests of the shard wait until the answer is in the cache.
 // - A leader's turn lasts one connect timeout of its client. A lookup whose query was lost does not end the send then:
 //   libcurl's threaded resolver waits for getaddrinfo() when it gives up, which glibc lets resend the query only
 //   after 5 seconds. So when the turn is over without an answer, one waiting request leads the next lookup, and the
@@ -55,6 +58,8 @@ class ObjectStorageSharedDns {
 public:
     // How long an answer stays in the shared cache, as libcurl's default for a handle's own cache.
     static constexpr long kDnsCacheTimeoutSec = 60;
+    // Number of shared caches. Each takes its own answer, so the sends connect to up to this many first addresses.
+    static constexpr size_t kCacheShards = 8;
     // A request waits for the first lookup of its host by other requests at most for this many connect timeouts of
     // its client, that is this many turns of leaders.
     static constexpr int64_t kFirstLookupAttempts = 3;
@@ -67,7 +72,10 @@ public:
 
     static ObjectStorageSharedDns* instance();
 
-    CURLSH* share() const { return _share; }
+    // The shared cache of a shard, nullptr when libcurl could not create it.
+    CURLSH* share(size_t shard) const { return _shards[shard % kCacheShards].share; }
+    // The shard of the next send: the sends take the shards in turn.
+    size_t next_shard() { return _next_shard.fetch_add(1, std::memory_order_relaxed) % kCacheShards; }
 
     // object_storage_dns_lookup_total: lookups that libcurl started, that is answers not found in a DNS cache.
     // object_storage_dns_slow_lookup_total: sends whose name lookup took kSlowLookupMs or longer.
@@ -104,7 +112,7 @@ public:
         bool _ended = false;
     };
 
-    // Before a send to host ("host:port"). Returns nullptr when the host has been looked up already, also after
+    // Before a send to host ("host:port#shard"). Returns nullptr when the host has been looked up already, also after
     // waiting for others to look it up. Otherwise returns the send's part in the first lookup: as the leader, for a
     // turn of at most `turn`, when no other request leads or the current turn is over; or, after waiting for leaders
     // for max_wait or until cancelled() returns true, as a send that goes on by itself.
@@ -132,11 +140,16 @@ private:
     // The end of a send that went through the gate of an unresolved host.
     void end_first_lookup(const std::string& host, bool looked_up, bool leader, uint64_t turn, int64_t elapsed_ms);
 
+    struct Shard {
+        CURLSH* share = nullptr;
+        std::array<std::mutex, CURL_LOCK_DATA_LAST> mutexes;
+    };
+
     static void lock(CURL* handle, curl_lock_data data, curl_lock_access access, void* user);
     static void unlock(CURL* handle, curl_lock_data data, void* user);
 
-    CURLSH* _share = nullptr;
-    std::array<std::mutex, CURL_LOCK_DATA_LAST> _share_mutexes;
+    std::array<Shard, kCacheShards> _shards;
+    std::atomic<size_t> _next_shard{0};
 
     std::mutex _hosts_mutex;
     std::condition_variable _hosts_cv;

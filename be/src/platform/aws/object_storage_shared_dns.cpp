@@ -33,6 +33,9 @@ namespace {
 // CurlHttpClient::MakeRequest() sends synchronously on the calling thread and calls the override right before
 // curl_easy_perform(); the override clears it, and ScopedFirstLookup clears it again when the send returns.
 thread_local ObjectStorageSharedDns::FirstLookup* tls_first_lookup = nullptr;
+// The shared cache of the send in progress on this thread, handed over like tls_first_lookup; nullptr when the send
+// keeps the handle's own cache.
+thread_local CURLSH* tls_share = nullptr;
 
 class ScopedFirstLookup {
 public:
@@ -41,6 +44,7 @@ public:
     }
     ~ScopedFirstLookup() {
         tls_first_lookup = nullptr;
+        tls_share = nullptr;
         if (_lookup != nullptr) {
             _lookup->on_send_end(_succeeded);
         }
@@ -85,15 +89,18 @@ std::string host_key(const Aws::Http::URI& uri) {
 } // namespace
 
 ObjectStorageSharedDns::ObjectStorageSharedDns() {
-    _share = curl_share_init();
-    if (_share == nullptr) {
-        LOG(WARNING) << "curl_share_init failed, object storage clients keep a DNS cache per connection";
-        return;
+    for (Shard& shard : _shards) {
+        shard.share = curl_share_init();
+        if (shard.share == nullptr) {
+            LOG(WARNING) << "curl_share_init failed, the object storage sends of a DNS cache shard keep a DNS cache "
+                            "per connection";
+            continue;
+        }
+        curl_share_setopt(shard.share, CURLSHOPT_LOCKFUNC, &ObjectStorageSharedDns::lock);
+        curl_share_setopt(shard.share, CURLSHOPT_UNLOCKFUNC, &ObjectStorageSharedDns::unlock);
+        curl_share_setopt(shard.share, CURLSHOPT_USERDATA, &shard);
+        curl_share_setopt(shard.share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
     }
-    curl_share_setopt(_share, CURLSHOPT_LOCKFUNC, &ObjectStorageSharedDns::lock);
-    curl_share_setopt(_share, CURLSHOPT_UNLOCKFUNC, &ObjectStorageSharedDns::unlock);
-    curl_share_setopt(_share, CURLSHOPT_USERDATA, this);
-    curl_share_setopt(_share, CURLSHOPT_SHARE, CURL_LOCK_DATA_DNS);
 }
 
 ObjectStorageSharedDns* ObjectStorageSharedDns::instance() {
@@ -104,11 +111,11 @@ ObjectStorageSharedDns* ObjectStorageSharedDns::instance() {
 }
 
 void ObjectStorageSharedDns::lock(CURL* /*handle*/, curl_lock_data data, curl_lock_access /*access*/, void* user) {
-    static_cast<ObjectStorageSharedDns*>(user)->_share_mutexes[data].lock();
+    static_cast<Shard*>(user)->mutexes[data].lock();
 }
 
 void ObjectStorageSharedDns::unlock(CURL* /*handle*/, curl_lock_data data, void* user) {
-    static_cast<ObjectStorageSharedDns*>(user)->_share_mutexes[data].unlock();
+    static_cast<Shard*>(user)->mutexes[data].unlock();
 }
 
 void ObjectStorageSharedDns::install(MetricRegistry* registry) {
@@ -237,14 +244,21 @@ std::shared_ptr<Aws::Http::HttpResponse> SharedDnsCurlHttpClient::MakeRequest(
         Aws::Utils::RateLimits::RateLimiterInterface* writeLimiter) const {
     auto* dns = ObjectStorageSharedDns::instance();
     std::unique_ptr<ObjectStorageSharedDns::FirstLookup> first_lookup;
-    if (config::enable_object_storage_shared_dns_cache && dns->share() != nullptr) {
+    size_t shard = 0;
+    CURLSH* share = nullptr;
+    if (config::enable_object_storage_shared_dns_cache) {
+        shard = dns->next_shard();
+        share = dns->share(shard);
+    }
+    if (share != nullptr) {
         first_lookup = dns->before_send(
-                host_key(request->GetUri()), _first_lookup_turn, _first_lookup_max_wait,
+                host_key(request->GetUri()) + "#" + std::to_string(shard), _first_lookup_turn, _first_lookup_max_wait,
                 [this, &request] { return !IsRequestProcessingEnabled() || !ContinueRequest(*request); });
     }
     std::shared_ptr<Aws::Http::HttpResponse> response;
     {
         ScopedFirstLookup scoped_first_lookup(first_lookup.get());
+        tls_share = share;
         response = CurlHttpClient::MakeRequest(request, readLimiter, writeLimiter);
         scoped_first_lookup.set_succeeded(!response->HasClientError());
     }
@@ -264,9 +278,7 @@ std::shared_ptr<Aws::Http::HttpResponse> SharedDnsCurlHttpClient::MakeRequest(
 void SharedDnsCurlHttpClient::OverrideOptionsOnConnectionHandle(CURL* handle) const {
     // A handle keeps its share across curl_easy_reset() when the pool takes it back, so it is set, or cleared when
     // the switch is off, for every send.
-    CURLSH* share =
-            config::enable_object_storage_shared_dns_cache ? ObjectStorageSharedDns::instance()->share() : nullptr;
-    curl_easy_setopt(handle, CURLOPT_SHARE, share);
+    curl_easy_setopt(handle, CURLOPT_SHARE, std::exchange(tls_share, nullptr));
     curl_easy_setopt(handle, CURLOPT_DNS_CACHE_TIMEOUT, ObjectStorageSharedDns::kDnsCacheTimeoutSec);
     curl_easy_setopt(handle, CURLOPT_RESOLVER_START_FUNCTION, &on_resolver_start);
     curl_easy_setopt(handle, CURLOPT_SOCKOPTFUNCTION, &on_socket);

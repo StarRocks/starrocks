@@ -1641,9 +1641,10 @@ CONF_mBool(enable_object_storage_fast_retry, "false");
 // Whether the curl HTTP clients of object storage share one DNS cache in the process. Each connection handle of
 // the AWS SDK's curl client otherwise keeps a DNS cache of its own, so every new connection looks the endpoint up
 // again, and the burst of lookups when the connection pools fill up after a restart can lose a query, which glibc
-// sends again only after 5 seconds. With the shared cache, a host is looked up once and the answer serves every
-// connection for 60 seconds; until a host has been looked up once in the process, one request looks it up and the
-// other requests to it wait for the answer. A and AAAA queries are sent as before, so IPv4 and IPv6 both work.
+// sends again only after 5 seconds. With the shared cache, the sends take 8 cache shards in turn: a host is looked
+// up once per shard and the answer serves the connections of that shard for 60 seconds, so new connections still
+// spread over the endpoint's addresses. Until a host has been looked up once in a shard, one request looks it up and
+// the other requests of the shard wait for the answer. A and AAAA queries are sent as before, so IPv4 and IPv6 both work.
 // Can be changed at runtime and applies to the requests sent after the change. It has no effect when
 // enable_poco_client_for_aws_sdk is true.
 CONF_mBool(enable_object_storage_shared_dns_cache, "true");

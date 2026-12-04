@@ -70,7 +70,7 @@ constexpr char kTag[] = "ObjectStorageSharedDnsTest";
 using testutil::DelayingHttpServer;
 using testutil::ReceivedRequest;
 
-constexpr int kThreads = 8;
+constexpr int kThreads = 32;
 
 } // namespace
 
@@ -156,15 +156,15 @@ TEST_F(ObjectStorageSharedDnsTest, concurrent_new_connections_share_one_lookup) 
     SharedDnsCurlHttpClient client(client_config());
     EXPECT_EQ(0, send_at_once(client, server));
     EXPECT_EQ(static_cast<size_t>(kThreads), server.requests().size());
-    // One request looked the host up, the others waited for it and took the answer from the shared cache.
-    EXPECT_EQ(1, dns->lookups() - lookups);
+    // One request per cache shard looked the host up, the others waited for it and took the answer from the shard.
+    EXPECT_EQ(static_cast<int64_t>(ObjectStorageSharedDns::kCacheShards), dns->lookups() - lookups);
     EXPECT_GE(dns->new_sockets() - sockets, kThreads);
 
     // Another client, with new handles of its own, takes the answer from the shared cache too.
     SharedDnsCurlHttpClient other(client_config());
     const int64_t sockets_before_other = dns->new_sockets();
     EXPECT_EQ(0, send_at_once(other, server));
-    EXPECT_EQ(1, dns->lookups() - lookups);
+    EXPECT_EQ(static_cast<int64_t>(ObjectStorageSharedDns::kCacheShards), dns->lookups() - lookups);
     EXPECT_GE(dns->new_sockets() - sockets_before_other, kThreads);
 }
 
@@ -190,10 +190,13 @@ TEST_F(ObjectStorageSharedDnsTest, switching_off_detaches_reused_handles) {
     SharedDnsCurlHttpClient client(config);
     auto response = client.MakeRequest(head_request(localhost_url(server, "/bucket/key")));
     ASSERT_FALSE(response->HasClientError()) << response->GetClientErrorMessage();
-    // Another client puts the answer for the other server's port into the shared cache.
-    SharedDnsCurlHttpClient helper(client_config());
-    response = helper.MakeRequest(head_request(localhost_url(other_server, "/bucket/key")));
-    ASSERT_FALSE(response->HasClientError()) << response->GetClientErrorMessage();
+    // Other clients put the answer for the other server's port into every shard: the sends take the shards in turn,
+    // and each new client opens a new connection.
+    for (size_t i = 0; i < ObjectStorageSharedDns::kCacheShards; ++i) {
+        SharedDnsCurlHttpClient helper(client_config());
+        response = helper.MakeRequest(head_request(localhost_url(other_server, "/bucket/key")));
+        ASSERT_FALSE(response->HasClientError()) << response->GetClientErrorMessage();
+    }
 
     // With the switch off, the handle that the pool took back uses its own cache again, which does not have the
     // answer: its new connection to the other server looks the host up.
@@ -393,10 +396,12 @@ TEST_F(ObjectStorageSharedDnsTest, a_lost_query_holds_the_others_for_one_connect
             }
         }
     };
+    // Two requests per cache shard: the first one starts alone, so that its shard's lookup is the one that stalls.
+    constexpr int kRequests = 2 * static_cast<int>(ObjectStorageSharedDns::kCacheShards);
     std::thread first(send);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     std::vector<std::thread> others;
-    for (int i = 1; i < kThreads; ++i) {
+    for (int i = 1; i < kRequests; ++i) {
         others.emplace_back(send);
     }
     for (auto& thread : others) {
@@ -408,8 +413,8 @@ TEST_F(ObjectStorageSharedDnsTest, a_lost_query_holds_the_others_for_one_connect
     EXPECT_EQ(1, failures.load());
     // The others got through after about one connect timeout, not after the stall.
     EXPECT_LT(slowest_ok_ms.load(), shared_dns_test::kStallMs - 500);
-    // The stalled lookup and the one that took over; the rest came from the shared cache.
-    EXPECT_EQ(2, shared_dns_test::slow_dns_lookups.load());
+    // One lookup per shard, plus the one that took over in the stalled shard; the rest came from the shared caches.
+    EXPECT_EQ(static_cast<int>(ObjectStorageSharedDns::kCacheShards) + 1, shared_dns_test::slow_dns_lookups.load());
 }
 
 TEST_F(ObjectStorageSharedDnsTest, plain_clients_share_the_cache) {
