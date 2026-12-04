@@ -270,10 +270,11 @@ Status TabletReader::init_compaction_column_paths(const TabletReaderParams& read
     }
 
     std::shared_ptr<FlatJsonConfig> flat_json_config;
-    if (auto metadata = _tablet_mgr->get_latest_cached_tablet_metadata(_tablet_metadata->id());
-        metadata && metadata->has_flat_json_config()) {
+    // Read the version this reader was opened on. A newer cached metadata must not supply
+    // this compaction's config; missing config means globals for both the gate and the deriver.
+    if (_tablet_metadata->has_flat_json_config()) {
         flat_json_config = std::make_shared<FlatJsonConfig>();
-        flat_json_config->update(metadata->flat_json_config());
+        flat_json_config->update(_tablet_metadata->flat_json_config());
     }
     // Only a table that flattens JSON writes the output flat; otherwise inputs read flat are merged back.
     const bool mixed_inputs =
