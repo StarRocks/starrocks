@@ -664,6 +664,51 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：ヒストグラムのサンプリング比率。
 - 導入時期：-
 
+### `http_request_allow_private_in_allowlist`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：`http_request` 関数が、許可リスト（`http_request_ip_allowlist` または `http_request_host_allowlist_regexp`）に含まれるプライベート IP アドレス（例: `10.0.0.0/8` や `192.168.0.0/16` のアドレス）にアクセスできるかどうか。セキュリティレベル `2` および `3` で有効です。
+- 導入時期：v4.2.0
+
+### `http_request_host_allowlist_regexp`
+
+- デフォルト：Empty string
+- タイプ：String
+- 単位：-
+- 変更可能：Yes
+- 説明：`http_request` 関数がアクセスできるホスト名の正規表現。複数の式はカンマで区切ります（例: `api\.example\.com,.*\.trusted\.org`）。セキュリティレベル `3` では、関数はこれらの式のいずれかに一致するホスト、または IP アドレスが `http_request_ip_allowlist` に含まれるホストにのみアクセスできます。
+- 導入時期：v4.2.0
+
+### `http_request_ip_allowlist`
+
+- デフォルト：Empty string
+- タイプ：String
+- 単位：-
+- 変更可能：Yes
+- 説明：`http_request` 関数がアクセスできる IPv4 アドレス。複数のアドレスはカンマで区切ります（例: `203.0.113.1,198.51.100.10`）。各項目は有効な IPv4 アドレスである必要があり、そうでない場合は設定に失敗します。セキュリティレベル `3` では、関数はこれらのアドレスと、`http_request_host_allowlist_regexp` に一致するホストにのみアクセスできます。
+- 導入時期：v4.2.0
+
+### `http_request_security_level`
+
+- デフォルト：3
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：`http_request` 関数の SSRF（サーバーサイドリクエストフォージェリ）保護レベル。有効な値: `1`（TRUSTED）は、プライベート IP アドレスへのリクエストを含むすべてのリクエストを許可します。`2`（PUBLIC）は、プライベート IP アドレスをブロックし、すべてのパブリックホストを許可します。`3`（RESTRICTED）は、`http_request_ip_allowlist` と `http_request_host_allowlist_regexp` で設定された許可リストのホストのみを許可します。`4`（PARANOID）は、すべてのリクエストをブロックします。
+- 導入時期：v4.2.0
+
+### `http_request_ssl_verification_required`
+
+- デフォルト：true
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：`http_request` 関数で SSL 証明書とホスト名の検証を強制するかどうか。`true` の場合、関数の `ssl_verify` パラメーターは無視され、ユーザーは検証を無効にできません。
+- 導入時期：v4.2.0
+
 ### `http_slow_request_threshold_ms`
 
 - デフォルト：5000
@@ -798,6 +843,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 変更可能：Yes
 - 説明：ScalarOperator 最適化が適用できる最大深度。
 - 導入時期：-
+
+### `minmax_n_max_size`
+
+- デフォルト：10000
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：[`min_n` および `max_n`](../../../sql-reference/sql-functions/aggregate-functions/min_n_max_n.md) 関数の `n` の最大値。これより大きい `n` を指定したクエリはエラーになります。
+- 導入時期：v4.2.0
 
 ### `mv_active_checker_interval_seconds`
 
@@ -1056,6 +1110,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 導入時期：-
 
 ## ロードとアンロード
+
+### `auto_partition_wait_alter_finish_timeout_ms`
+
+- デフォルト：5000
+- タイプ：Long
+- 単位：Milliseconds
+- 変更可能：Yes
+- 説明：共有データクラスタで、自動パーティション作成が `FINISHED_REWRITING` 状態のスキーマ変更ジョブの完了を待つ最大時間。自動パーティション作成は競合するスキーマ変更ジョブをキャンセルしますが、`FINISHED_REWRITING` 状態のジョブはデータの書き換えを終えており自然に完了するため、その完了を待ちます。実際の待機時間はリクエストタイムアウトの半分を上限とします。`0` を指定すると待機せず、自動パーティション作成は直ちに失敗します。
+- 導入時期：v4.2.0
 
 ### `broker_load_default_timeout_second`
 

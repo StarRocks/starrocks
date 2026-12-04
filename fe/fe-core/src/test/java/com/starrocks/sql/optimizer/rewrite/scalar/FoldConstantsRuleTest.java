@@ -45,6 +45,7 @@ import mockit.Expectations;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 
@@ -244,6 +245,29 @@ public class FoldConstantsRuleTest {
                 assertEquals(ConstantOperator.createDate(expected.toLocalDate().atStartOfDay()),
                         rule.apply(dateCast, null), value);
             }
+        }
+    }
+
+    @Test
+    public void foldDateOnlyUtcCastsToMidnight() {
+        for (String date : List.of("0001-01-01", "2000-02-29", "2026-10-27", "2026-11-03", "9999-12-31")) {
+            LocalDateTime expected = LocalDate.parse(date).atStartOfDay();
+            for (boolean implicit : new boolean[] {false, true}) {
+                for (DateType type : List.of(DateType.DATE, DateType.DATETIME)) {
+                    CastOperator cast = new CastOperator(type, ConstantOperator.createVarchar(date + " UTC"), implicit);
+                    assertEquals(type.isDate() ? ConstantOperator.createDate(expected)
+                                    : ConstantOperator.createDatetime(expected), rule.apply(cast, null), date);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void unsupportedDateOnlyUtcCastsRemainUnfolded() {
+        for (String value : List.of("2026-02-29 UTC", "1900-02-29 UTC", "0000-01-01 UTC", "2026-10-27 utc",
+                "2026-10-27 UTCjunk", "2026-10-27 UTC+00:00", "2026-10-27  UTC", "2026-10-27 Asia/Kolkata")) {
+            CastOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value));
+            assertEquals(cast, rule.apply(cast, null), value);
         }
     }
 

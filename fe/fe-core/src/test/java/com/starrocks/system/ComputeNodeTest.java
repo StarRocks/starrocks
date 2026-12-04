@@ -17,6 +17,7 @@ package com.starrocks.system;
 import com.google.common.collect.ImmutableList;
 import com.starrocks.common.Config;
 import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.common.util.DnsCache;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.qe.CoordinatorMonitor;
 import com.starrocks.qe.scheduler.slot.ResourceUsageMonitor;
@@ -128,6 +129,42 @@ public class ComputeNodeTest {
         boolean needSync = node.handleHbResponse(hbResponse, false);
         Assertions.assertEquals(1000000L, node.getLastStartTime());
         Assertions.assertTrue(needSync);
+    }
+
+    // A node that comes back or restarts may have a new IP, so the leader resolves its hostname again instead of
+    // keeping the old IP until the TTL passes. A follower that replays the heartbeat does not: its JVM DNS cache may
+    // still hold the old IP, and resolving it then would keep that IP for another TTL. It only starts the refresh
+    // that is due for an entry older than the TTL.
+    @Test
+    public void testRevivedOrRestartedNodeIsResolvedAgain() {
+        String host = "cn-0.starrocks.svc";
+        ComputeNode node = new ComputeNode(1, host, 9050);
+        ComputeNode nodeInFollower = new ComputeNode(1, host, 9050);
+        BackendHbResponse hbResponse = new BackendHbResponse(node.getId(), node.getBePort(), node.getHttpPort(),
+                node.getBrpcPort(), node.getStarletPort(), System.currentTimeMillis(), node.getVersion(),
+                node.getCpuCores(), 0);
+        try (MockedStatic<DnsCache> dnsCache = Mockito.mockStatic(DnsCache.class)) {
+            // the node comes alive
+            node.handleHbResponse(hbResponse, false);
+            dnsCache.verify(() -> DnsCache.invalidate(host), Mockito.times(1));
+            // a regular heartbeat does not resolve it again
+            node.handleHbResponse(hbResponse, false);
+            dnsCache.verify(() -> DnsCache.invalidate(host), Mockito.times(1));
+            // the node restarted between two heartbeats, too quickly to be marked dead
+            hbResponse.setRebootTime(System.currentTimeMillis() / 1000);
+            node.handleHbResponse(hbResponse, false);
+            Assertions.assertTrue(node.isAlive());
+            dnsCache.verify(() -> DnsCache.invalidate(host), Mockito.times(2));
+            dnsCache.verify(() -> DnsCache.refreshIfDue(host), Mockito.never());
+            // a follower replays the heartbeat that brought the node back
+            nodeInFollower.handleHbResponse(hbResponse, true);
+            Assertions.assertTrue(nodeInFollower.isAlive());
+            dnsCache.verify(() -> DnsCache.invalidate(host), Mockito.times(2));
+            dnsCache.verify(() -> DnsCache.refreshIfDue(host), Mockito.times(1));
+            // a regular heartbeat replayed by the follower does not
+            nodeInFollower.handleHbResponse(hbResponse, true);
+            dnsCache.verify(() -> DnsCache.refreshIfDue(host), Mockito.times(1));
+        }
     }
 
     @Test

@@ -674,6 +674,51 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The sampling ratio for a histogram.
 - Introduced in: -
 
+### `http_request_allow_private_in_allowlist`
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the `http_request` function can access a private IP address (for example, an address in `10.0.0.0/8` or `192.168.0.0/16`) that is in the allowlist set by `http_request_ip_allowlist` or `http_request_host_allowlist_regexp`. Takes effect at security levels `2` and `3`.
+- Introduced in: v4.2.0
+
+### `http_request_host_allowlist_regexp`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: Comma-separated regular expressions for the host names that the `http_request` function can access, for example, `api\.example\.com,.*\.trusted\.org`. At security level `3`, the function can access only the hosts that match one of these expressions or whose IP addresses are in `http_request_ip_allowlist`.
+- Introduced in: v4.2.0
+
+### `http_request_ip_allowlist`
+
+- Default: Empty string
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: Comma-separated IPv4 addresses that the `http_request` function can access, for example, `203.0.113.1,198.51.100.10`. Each item must be a valid IPv4 address. Otherwise, setting this item fails. At security level `3`, the function can access only these addresses and the hosts that match `http_request_host_allowlist_regexp`.
+- Introduced in: v4.2.0
+
+### `http_request_security_level`
+
+- Default: 3
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The SSRF (server-side request forgery) protection level of the `http_request` function. Valid values: `1` (TRUSTED) allows all requests, including requests to private IP addresses. `2` (PUBLIC) blocks private IP addresses and allows all public hosts. `3` (RESTRICTED) allows only the hosts in the allowlist set by `http_request_ip_allowlist` and `http_request_host_allowlist_regexp`. `4` (PARANOID) blocks all requests. For more information, see [http_request](../../../sql-reference/sql-functions/scalar-functions/http_request.md#security-configuration).
+- Introduced in: v4.2.0
+
+### `http_request_ssl_verification_required`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to enforce SSL certificate and host name verification for the `http_request` function. When it is `true`, the `ssl_verify` parameter of the function is ignored, and users cannot disable the verification.
+- Introduced in: v4.2.0
+
 ### `http_slow_request_threshold_ms`
 
 - Default: 5000
@@ -817,6 +862,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Is mutable: Yes
 - Description: The maximum depth that ScalarOperator optimization can be applied.
 - Introduced in: -
+
+### `minmax_n_max_size`
+
+- Default: 10000
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum value of `n` in the [`min_n` and `max_n`](../../../sql-reference/sql-functions/aggregate-functions/min_n_max_n.md) functions. A query that specifies a larger `n` returns an error.
+- Introduced in: v4.2.0
 
 ### `mv_active_checker_interval_seconds`
 
@@ -1075,6 +1129,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Introduced in: -
 
 ## Loading and unloading
+
+### `auto_partition_wait_alter_finish_timeout_ms`
+
+- Default: 5000
+- Type: Long
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: In a shared-data cluster, the maximum time that automatic partition creation waits for a schema change job in the `FINISHED_REWRITING` state to finish. Automatic partition creation cancels a schema change job that conflicts with it, but a job in the `FINISHED_REWRITING` state has finished rewriting data and will complete on its own, so automatic partition creation waits for it instead. The actual wait time is capped at half of the request timeout. `0` disables waiting, and automatic partition creation fails immediately.
+- Introduced in: v4.2.0
 
 ### `broker_load_default_timeout_second`
 
