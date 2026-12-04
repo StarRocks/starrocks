@@ -75,11 +75,18 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
     }
 
     private List<String> calculatePartitionNames(LogicalOlapScanOperator scanOperator) {
-        Set<String> partitionNames = scanOperator.getPartitionNames() != null ?
-                new HashSet<>(scanOperator.getPartitionNames().getPartitionNames()) : new HashSet<>();
+        // Partition lookup ignores case. One partition must be named once, or MetaScan reads it twice.
+        Set<String> partitionNames = new HashSet<>();
+        Table table = scanOperator.getTable();
+        if (scanOperator.getPartitionNames() != null) {
+            boolean temporary = scanOperator.getPartitionNames().isTemp();
+            for (String requested : scanOperator.getPartitionNames().getPartitionNames()) {
+                Partition partition = table.getPartition(requested, temporary);
+                partitionNames.add(partition != null ? partition.getName() : requested);
+            }
+        }
         List<Long> selectedPartitionIds = scanOperator.getSelectedPartitionId() != null ?
                 scanOperator.getSelectedPartitionId() : new ArrayList<>();
-        Table table = scanOperator.getTable();
         for (Long selectedPartitionId : selectedPartitionIds) {
             String partitionName = table.getPartition(selectedPartitionId).getName();
             partitionNames.add(partitionName);
@@ -195,6 +202,11 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         LogicalAggregationOperator aggregationOperator = (LogicalAggregationOperator) input.getOp();
         LogicalOlapScanOperator scanOperator =
                 (LogicalOlapScanOperator) input.getInputs().get(0).getInputs().get(0).getOp();
+        // MetaScan on this branch reads every tablet of the selected partitions and ignores TABLET(...).
+        List<Long> hintsTabletIds = scanOperator.getHintsTabletIds();
+        if (hintsTabletIds != null && !hintsTabletIds.isEmpty()) {
+            return false;
+        }
         OlapTable table = (OlapTable) scanOperator.getTable();
         // we can only apply this rule to the queries met all the following conditions:
         // 1. query on DUPLICATE_KEY table
@@ -355,6 +367,16 @@ public class RewriteSimpleAggToMetaScanRule extends TransformationRule {
         LogicalAggregationOperator aggregationOperator = input.getOp().cast();
         LogicalOlapScanOperator scanOperator = input.inputAt(0).inputAt(0).getOp().cast();
         OlapTable table = (OlapTable) scanOperator.getTable();
+        // The folded constant covers whole partitions, but TABLET(...) reads only some of their tablets.
+        List<Long> hintsTabletIds = scanOperator.getHintsTabletIds();
+        if (hintsTabletIds != null && !hintsTabletIds.isEmpty()) {
+            return Optional.empty();
+        }
+        // Before partition prune, PARTITION(...) leaves selectedPartitionId null, which
+        // containsAllPartitions reads as all partitions.
+        if (scanOperator.getSelectedPartitionId() == null && scanOperator.getPartitionNames() != null) {
+            return Optional.empty();
+        }
         if (!containsAllPartitions(table, scanOperator.getSelectedPartitionId())) {
             return Optional.empty();
         }
