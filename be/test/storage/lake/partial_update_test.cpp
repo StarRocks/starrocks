@@ -6146,6 +6146,61 @@ public:
         }
     }
 
+    // One full load, then one COLUMN_UPDATE_MODE partial update of the JSON column, with the
+    // metacache pruned in between so the publish runs against a cold cache the way it does after a
+    // BE restart. Returns the physical form of the JSON column everywhere it landed.
+    std::vector<std::pair<std::string, bool>> load_then_column_update_with_cold_cache(int64_t chunk_size) {
+        const auto tablet_id = _tablet_metadata->id();
+        auto indexes = std::vector<uint32_t>(chunk_size);
+        std::iota(indexes.begin(), indexes.end(), 0);
+        int64_t version = 1;
+
+        auto chunk_full = generate_data(chunk_size, false, 3);
+        {
+            const auto txn_id = next_id();
+            auto delta_writer = DeltaWriterBuilder()
+                                        .set_tablet_manager(_tablet_mgr.get())
+                                        .set_tablet_id(tablet_id)
+                                        .set_txn_id(txn_id)
+                                        .set_partition_id(_partition_id)
+                                        .set_mem_tracker(_mem_tracker.get())
+                                        .set_schema_id(_tablet_schema->id())
+                                        .build()
+                                        .value();
+            CHECK_OK(delta_writer->open());
+            CHECK_OK(delta_writer->write(chunk_full, indexes.data(), indexes.size()));
+            CHECK_OK(delta_writer->finish_with_txnlog());
+            delta_writer->close();
+            CHECK_OK(publish_single_version(tablet_id, ++version, txn_id).status());
+        }
+
+        auto chunk_partial = generate_data(chunk_size, true, 5);
+        const auto txn_id = next_id();
+        auto delta_writer = DeltaWriterBuilder()
+                                    .set_tablet_manager(_tablet_mgr.get())
+                                    .set_tablet_id(tablet_id)
+                                    .set_txn_id(txn_id)
+                                    .set_partition_id(_partition_id)
+                                    .set_mem_tracker(_mem_tracker.get())
+                                    .set_schema_id(_tablet_schema->id())
+                                    .set_slot_descriptors(&_slot_pointers)
+                                    .set_partial_update_mode(PartialUpdateMode::COLUMN_UPDATE_MODE)
+                                    .build()
+                                    .value();
+        CHECK_OK(delta_writer->open());
+        CHECK_OK(delta_writer->write(chunk_partial, indexes.data(), indexes.size()));
+        CHECK_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+
+        // What a BE restart leaves behind: the tablet metadata is no longer cached, so a writer that
+        // asks the cache for the table's flat JSON config gets nothing back.
+        _tablet_mgr->metacache()->prune();
+        CHECK(_tablet_mgr->get_latest_cached_tablet_metadata(tablet_id) == nullptr);
+
+        CHECK_OK(publish_single_version(tablet_id, ++version, txn_id).status());
+        return collect_json_column_forms(version);
+    }
+
     constexpr static const char* const kTestDirectory = "test_lake_column_mode_flat_json_config";
 
 protected:
@@ -6537,5 +6592,47 @@ INSTANTIATE_TEST_SUITE_P(LakeMultiStatementPartialUpdateTest, LakeMultiStatement
                          ::testing::Values(1, 4), [](const testing::TestParamInfo<int>& info) {
                              return info.param == 1 ? std::string("serial_rewrite") : std::string("parallel_rewrite");
                          });
+
+TEST_F(LakeColumnModeFlatJsonConfigTest, column_update_keeps_table_flat_json_config_on_cold_cache) {
+    // The defect only shows when the be.conf global says "flatten": the table's "do not" is then the
+    // only thing that can stop it.
+    ASSERT_TRUE(config::enable_json_flat) << "test assumes the be.conf default";
+    set_table_flat_json_enable(false);
+
+    auto forms = load_then_column_update_with_cold_cache(kChunkSize);
+
+    size_t num_segments = 0;
+    size_t num_cols = 0;
+    for (const auto& [where, is_flat] : forms) {
+        (where.rfind("cols ", 0) == 0 ? num_cols : num_segments)++;
+    }
+    // Guard against a vacuous pass: without a .cols file the loop below proves nothing about the
+    // SegmentWriter the column-mode apply builds.
+    ASSERT_GT(num_segments, 0u);
+    ASSERT_GT(num_cols, 0u) << "the update did not produce a delta column group";
+    for (const auto& [where, is_flat] : forms) {
+        EXPECT_FALSE(is_flat) << where << " ignored the table's flat_json.enable=false";
+    }
+}
+
+// Control: a table that sets no flat_json property at all carries no flat_json_config, and every
+// writer must keep following config::enable_json_flat -- a cold cache must not change that either.
+TEST_F(LakeColumnModeFlatJsonConfigTest, column_update_follows_globals_when_table_sets_no_config) {
+    ASSERT_TRUE(config::enable_json_flat) << "test assumes the be.conf default";
+    ASSERT_FALSE(_tablet_metadata->has_flat_json_config());
+
+    auto forms = load_then_column_update_with_cold_cache(kChunkSize);
+
+    size_t num_cols = 0;
+    for (const auto& [where, is_flat] : forms) {
+        if (where.rfind("cols ", 0) == 0) {
+            num_cols++;
+        }
+    }
+    ASSERT_GT(num_cols, 0u) << "the update did not produce a delta column group";
+    for (const auto& [where, is_flat] : forms) {
+        EXPECT_TRUE(is_flat) << where << " should still follow config::enable_json_flat";
+    }
+}
 
 } // namespace starrocks::lake
