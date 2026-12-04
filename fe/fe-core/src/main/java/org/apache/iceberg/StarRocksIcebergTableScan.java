@@ -68,8 +68,6 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
-import static com.starrocks.connector.ConnectorMetadataCache.invalidateIfSame;
-import static com.starrocks.connector.ConnectorMetadataCache.putIfAbsent;
 import static com.starrocks.connector.PartitionUtil.executeInNewThread;
 import static com.starrocks.connector.iceberg.IcebergApiConverter.mayHaveEqualityDeletes;
 
@@ -935,5 +933,16 @@ public class StarRocksIcebergTableScan
             invalidateIfSame(cache, manifestEntriesCacheKey(manifest), files);
         }
         return null;
+    }
+
+    // Planning may observe a miss before another scan publishes a complete entry. Installing a placeholder must
+    // not replace that entry.
+    static <K, V> void putIfAbsent(Cache<K, V> cache, K key, V value) {
+        cache.asMap().putIfAbsent(key, value);
+    }
+
+    // Remove only the exact entry the caller inspected, without comparing or walking its file collection.
+    static <K, V> void invalidateIfSame(Cache<K, V> cache, K key, V expected) {
+        cache.asMap().computeIfPresent(key, (k, current) -> current == expected ? null : current);
     }
 }

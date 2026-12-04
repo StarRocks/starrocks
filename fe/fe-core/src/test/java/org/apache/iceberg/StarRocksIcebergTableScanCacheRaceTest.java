@@ -16,14 +16,12 @@ package org.apache.iceberg;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-import com.starrocks.connector.ConnectorMetadataCache;
-import com.starrocks.connector.ConnectorMetadataCache.Kind;
-import com.starrocks.connector.ConnectorMetadataCache.ScopedCache;
-import com.starrocks.connector.ConnectorMetadataCache.Store;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.AbstractSet;
+import java.util.Iterator;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -34,70 +32,63 @@ import java.util.concurrent.TimeUnit;
 public class StarRocksIcebergTableScanCacheRaceTest {
     @Test
     public void testStalePlaceholderDoesNotInvalidateConcurrentPublication() throws Exception {
-        for (boolean scoped : new boolean[] {false, true}) {
-            try (CacheFixture fixture = new CacheFixture(scoped)) {
-                Cache<String, Set<DataFile>> cache = Mockito.spy(fixture.cache);
-                ManifestFile manifest = manifest("m");
-                Set<DataFile> stale = Set.of();
-                Set<DataFile> complete = Set.of(Mockito.mock(DataFile.class));
-                cache.put("m", stale);
-                CountDownLatch inspected = new CountDownLatch(1);
-                CountDownLatch published = new CountDownLatch(1);
-                Mockito.doAnswer(invocation -> {
-                    Set<DataFile> observed = fixture.cache.getIfPresent("m");
-                    inspected.countDown();
-                    Assertions.assertTrue(published.await(30, TimeUnit.SECONDS));
-                    return observed;
-                }).when(cache).getIfPresent("m");
-                ExecutorService executor = Executors.newSingleThreadExecutor();
-                try {
-                    Future<Set<DataFile>> lookup = executor.submit(
-                            () -> StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest));
-                    Assertions.assertTrue(inspected.await(30, TimeUnit.SECONDS));
-                    cache.put("m", complete);
-                    published.countDown();
-                    Assertions.assertNull(lookup.get(30, TimeUnit.SECONDS));
-                    Assertions.assertSame(complete, fixture.cache.getIfPresent("m"));
-                } finally {
-                    published.countDown();
-                    executor.shutdownNow();
-                }
-            }
+        Cache<String, Set<DataFile>> backing = Caffeine.newBuilder().build();
+        Cache<String, Set<DataFile>> cache = Mockito.spy(backing);
+        ManifestFile manifest = manifest("m");
+        Set<DataFile> stale = Set.of();
+        Set<DataFile> complete = Set.of(Mockito.mock(DataFile.class));
+        cache.put("m", stale);
+        CountDownLatch inspected = new CountDownLatch(1);
+        CountDownLatch published = new CountDownLatch(1);
+        Mockito.doAnswer(invocation -> {
+            Set<DataFile> observed = backing.getIfPresent("m");
+            inspected.countDown();
+            Assertions.assertTrue(published.await(30, TimeUnit.SECONDS));
+            return observed;
+        }).when(cache).getIfPresent("m");
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<Set<DataFile>> lookup = executor.submit(
+                    () -> StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest));
+            Assertions.assertTrue(inspected.await(30, TimeUnit.SECONDS));
+            cache.put("m", complete);
+            published.countDown();
+            Assertions.assertNull(lookup.get(30, TimeUnit.SECONDS));
+            Assertions.assertSame(complete, backing.getIfPresent("m"));
+        } finally {
+            published.countDown();
+            executor.shutdownNow();
         }
     }
 
     @Test
     public void testMissPlaceholderDoesNotOverwriteConcurrentPublication() throws Exception {
-        for (boolean scoped : new boolean[] {false, true}) {
-            try (CacheFixture fixture = new CacheFixture(scoped)) {
-                ManifestFile manifest = manifest("m");
-                Set<DataFile> complete = Set.of(Mockito.mock(DataFile.class));
-                CountDownLatch missed = new CountDownLatch(1);
-                CountDownLatch published = new CountDownLatch(1);
-                ExecutorService executor = Executors.newSingleThreadExecutor();
+        Cache<String, Set<DataFile>> cache = Caffeine.newBuilder().build();
+        ManifestFile manifest = manifest("m");
+        Set<DataFile> complete = Set.of(Mockito.mock(DataFile.class));
+        CountDownLatch missed = new CountDownLatch(1);
+        CountDownLatch published = new CountDownLatch(1);
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> miss = executor.submit(() -> {
+                Assertions.assertNull(StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest));
+                missed.countDown();
                 try {
-                    Future<?> miss = executor.submit(() -> {
-                        Assertions.assertNull(StarRocksIcebergTableScan.getCompleteCachedFiles(fixture.cache, manifest));
-                        missed.countDown();
-                        try {
-                            Assertions.assertTrue(published.await(30, TimeUnit.SECONDS));
-                        } catch (InterruptedException e) {
-                            Thread.currentThread().interrupt();
-                            throw new IllegalStateException(e);
-                        }
-                        ConnectorMetadataCache.putIfAbsent(fixture.cache, "m", Set.of());
-                    });
-                    Assertions.assertTrue(missed.await(30, TimeUnit.SECONDS));
-                    fixture.cache.put("m", complete);
-                    published.countDown();
-                    miss.get(30, TimeUnit.SECONDS);
-                    Assertions.assertSame(complete,
-                            StarRocksIcebergTableScan.getCompleteCachedFiles(fixture.cache, manifest));
-                } finally {
-                    published.countDown();
-                    executor.shutdownNow();
+                    Assertions.assertTrue(published.await(30, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(e);
                 }
-            }
+                StarRocksIcebergTableScan.putIfAbsent(cache, "m", Set.of());
+            });
+            Assertions.assertTrue(missed.await(30, TimeUnit.SECONDS));
+            cache.put("m", complete);
+            published.countDown();
+            miss.get(30, TimeUnit.SECONDS);
+            Assertions.assertSame(complete, StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest));
+        } finally {
+            published.countDown();
+            executor.shutdownNow();
         }
     }
 
@@ -115,24 +106,33 @@ public class StarRocksIcebergTableScanCacheRaceTest {
 
     @Test
     public void testEmptyManifestAndPartialDeleteCache() {
-        Store store = ConnectorMetadataCache.newPrivate(1L << 30);
-        String scope = ConnectorMetadataCache.register("delete-race", 3600);
-        try {
-            ScopedCache<String, Set<DeleteFile>> cache = new ScopedCache<>(store, scope, Kind.DELETE_FILES);
-            ManifestFile manifest = manifest("m");
-            Set<DeleteFile> partial = Set.of();
-            cache.put("m", partial);
-            Assertions.assertNull(StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest));
-            Assertions.assertNull(cache.getIfPresent("m"));
-            Set<DeleteFile> complete = Set.of(Mockito.mock(DeleteFile.class));
-            cache.put("m", complete);
-            Assertions.assertSame(complete, StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest));
-            Mockito.when(manifest.addedFilesCount()).thenReturn(0);
-            cache.put("m", partial);
-            Assertions.assertSame(partial, StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest));
-        } finally {
-            ConnectorMetadataCache.unregister(scope, Set.of(store));
-        }
+        Cache<String, Set<DeleteFile>> cache = Caffeine.newBuilder().build();
+        ManifestFile manifest = manifest("m");
+        Set<DeleteFile> partial = Set.of();
+        cache.put("m", partial);
+        Assertions.assertNull(StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest));
+        Assertions.assertNull(cache.getIfPresent("m"));
+        Set<DeleteFile> complete = Set.of(Mockito.mock(DeleteFile.class));
+        cache.put("m", complete);
+        Assertions.assertSame(complete, StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest));
+        Mockito.when(manifest.addedFilesCount()).thenReturn(0);
+        cache.put("m", partial);
+        Assertions.assertSame(partial, StarRocksIcebergTableScan.getCompleteCachedFiles(cache, manifest));
+    }
+
+    @Test
+    public void testConditionalOperationsOnPlainCache() {
+        Cache<String, Set<String>> cache = Caffeine.newBuilder().build();
+        Set<String> first = noComparisonSet();
+        Set<String> second = noComparisonSet();
+        StarRocksIcebergTableScan.putIfAbsent(cache, "m", first);
+        StarRocksIcebergTableScan.putIfAbsent(cache, "m", second);
+        Assertions.assertSame(first, cache.getIfPresent("m"));
+        StarRocksIcebergTableScan.invalidateIfSame(cache, "m", second);
+        Assertions.assertSame(first, cache.getIfPresent("m"));
+        StarRocksIcebergTableScan.invalidateIfSame(cache, "m", first);
+        Assertions.assertNull(cache.getIfPresent("m"));
+        StarRocksIcebergTableScan.invalidateIfSame(cache, "missing", first);
     }
 
     private static ManifestFile manifest(String path) {
@@ -144,18 +144,22 @@ public class StarRocksIcebergTableScanCacheRaceTest {
         return manifest;
     }
 
-    private static final class CacheFixture implements AutoCloseable {
-        final Store store = ConnectorMetadataCache.newPrivate(1L << 30);
-        final String scope = ConnectorMetadataCache.register("race", 3600);
-        final Cache<String, Set<DataFile>> cache;
+    private static Set<String> noComparisonSet() {
+        return new AbstractSet<>() {
+            @Override
+            public Iterator<String> iterator() {
+                return Set.of("file").iterator();
+            }
 
-        CacheFixture(boolean scoped) {
-            cache = scoped ? new ScopedCache<>(store, scope, Kind.DATA_FILES) : Caffeine.newBuilder().build();
-        }
+            @Override
+            public boolean equals(Object other) {
+                throw new AssertionError("conditional invalidation must compare identity");
+            }
 
-        @Override
-        public void close() {
-            ConnectorMetadataCache.unregister(scope, Set.of(store));
-        }
+            @Override
+            public int size() {
+                return 1;
+            }
+        };
     }
 }
