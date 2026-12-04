@@ -82,7 +82,7 @@ public class UnionDictionaryManager {
         return builder.build();
     }
 
-    private Integer getSourceDictionaryColumnId(Integer cid) {
+    Integer getSourceDictionaryColumnId(Integer cid) {
         if (globalDicts.containsKey(cid)) {
             return cid;
         }
