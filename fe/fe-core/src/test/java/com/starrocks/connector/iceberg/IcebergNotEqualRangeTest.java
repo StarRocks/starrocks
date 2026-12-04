@@ -35,6 +35,7 @@ import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.expressions.And;
 import org.apache.iceberg.expressions.Evaluator;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -129,7 +130,7 @@ public class IcebergNotEqualRangeTest {
     }
 
     @Test
-    public void testStrictNotOrAndUnsafeReferencesKeepNativeBehavior() {
+    public void testStrictNotAndUnsafeReferencesKeepTheirBoundaries() {
         ScalarOperator predicate = ne(S, ConstantOperator.createVarchar("NA"));
         Expression nativeFilter = Expressions.notEqual("s", "NA");
         Assertions.assertEquals(nativeFilter.toString(), converter.convertStrict(List.of(predicate), context()).toString());
@@ -137,7 +138,12 @@ public class IcebergNotEqualRangeTest {
                 convert(new CompoundPredicateOperator(NOT, predicate)).toString());
         ScalarOperator id = new BinaryPredicateOperator(BinaryType.EQ, I, ConstantOperator.createInt(7));
         Expression or = convert(new CompoundPredicateOperator(OR, predicate, id));
-        Assertions.assertEquals(0, count(or, Expression.Operation.LT));
+        Assertions.assertEquals(1, count(or, Expression.Operation.LT));
+        Assertions.assertEquals(0, count(((And) or).left(), Expression.Operation.LT),
+                "The new OR refinement must preserve the original complete native gate");
+        GenericRecord nonMatching = row(S, "NA");
+        nonMatching.setField("i", 0);
+        Assertions.assertFalse(new Evaluator(SCHEMA.asStruct(), or).eval(nonMatching));
         GenericRecord matchingOther = row(S, "NA");
         matchingOther.setField("i", 7);
         Assertions.assertTrue(new Evaluator(SCHEMA.asStruct(), or).eval(matchingOther));
