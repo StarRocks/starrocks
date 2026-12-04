@@ -108,7 +108,7 @@ Required. The properties of the load job. Syntax:
 PROPERTIES ("<key1>" = "<value1>"[, "<key2>" = "<value2>" ...])
 ```
 
-The following properties can also be set by a descriptive name. A statement cannot set both names of the same property. SHOW CREATE ROUTINE LOAD returns a property under the name that it was last set with. Once a property of a job has been set by a descriptive name, the `JobProperties` field returned by [SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) contains the descriptive keys, such as `loadInterval`, beside the legacy keys, such as `maxBatchIntervalS`. Both show the values in effect, that is, after rounding.
+From v4.2.1 onwards, the following properties can also be set by a descriptive name. A statement cannot set both names of the same property. SHOW CREATE ROUTINE LOAD returns a property under the name that it was last set with. Once a property of a job has been set by a descriptive name, the `JobProperties` field returned by [SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) contains the descriptive keys, such as `loadInterval`, beside the legacy keys, such as `maxBatchIntervalS`. Both show the values in effect, that is, after rounding.
 
 | Descriptive name | Legacy name | Value of the descriptive name |
 | ---------------- | ----------- | ----------------------------- |

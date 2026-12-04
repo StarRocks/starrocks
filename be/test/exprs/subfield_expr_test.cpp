@@ -268,6 +268,15 @@ TEST_F(SubfieldExprTest, subfield_const_column_test) {
             EXPECT_FALSE(result->is_null(i)) << "row " << i;
             EXPECT_EQ(7, result->get(i).get_int32()) << "row " << i;
         }
+
+        // Keep the expanded-consumer checks as well as the constant logical-row checks above.
+        auto unfolded = ColumnHelper::unfold_const_column(TYPE_INT_DESC, kNumRows, result->clone());
+        const auto* subfield_column = ColumnHelper::get_data_column(unfolded.get());
+        ASSERT_EQ(kNumRows, subfield_column->size());
+        for (size_t i = 0; i < kNumRows; i++) {
+            EXPECT_FALSE(unfolded->is_null(i)) << "row " << i;
+            EXPECT_EQ("7", subfield_column->debug_item(i)) << "row " << i;
+        }
     }
 
     {
@@ -278,6 +287,15 @@ TEST_F(SubfieldExprTest, subfield_const_column_test) {
         for (size_t i = 0; i < kNumRows; i++) {
             EXPECT_FALSE(result->is_null(i)) << "row " << i;
             EXPECT_EQ("hello", result->get(i).get_slice().to_string()) << "row " << i;
+        }
+
+        auto unfolded =
+                ColumnHelper::unfold_const_column(TypeDescriptor(LogicalType::TYPE_VARCHAR), kNumRows, result->clone());
+        const auto* subfield_column = ColumnHelper::get_data_column(unfolded.get());
+        ASSERT_EQ(kNumRows, subfield_column->size());
+        for (size_t i = 0; i < kNumRows; i++) {
+            EXPECT_FALSE(unfolded->is_null(i)) << "row " << i;
+            EXPECT_EQ("'hello'", subfield_column->debug_item(i)) << "row " << i;
         }
     }
 }
