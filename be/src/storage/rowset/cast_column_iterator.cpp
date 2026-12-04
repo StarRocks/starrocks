@@ -18,11 +18,7 @@
 #include "common/object_pool.h"
 #include "exprs/cast_expr.h"
 #include "exprs/column_ref.h"
-<<<<<<< HEAD
-=======
-#include "runtime/descriptors.h"
 #include "types/logical_type.h"
->>>>>>> 52df903 ([BugFix] Stop integer zone maps from hiding cast-generated NULLs (#85370))
 
 namespace starrocks {
 
@@ -73,17 +69,9 @@ CastColumnIterator::CastColumnIterator(std::unique_ptr<ColumnIterator> source_it
                                        const TypeDescriptor& target_type, bool nullable_source)
         : ColumnIteratorDecorator(source_iter.release(), kTakesOwnership),
           _obj_pool(new ObjectPool()),
-<<<<<<< HEAD
           _cast_expr(nullptr),
-          _source_chunk() {
-=======
-
           _source_chunk(),
-          _flat_json_to_json(flat_json_source && target_type.type == TYPE_JSON &&
-                             flat_json::JSON_MERGE_FUNC.contains(source_type.type)),
-          _source_type(source_type.type),
           _zone_map_forwardable(zone_map_survives_cast(source_type, target_type)) {
->>>>>>> 52df903 ([BugFix] Stop integer zone maps from hiding cast-generated NULLs (#85370))
     auto slot_id = SlotId{0};
     auto column = ColumnHelper::create_column(source_type, nullable_source);
     auto slot_desc = SlotDescriptor(slot_id, "", source_type);

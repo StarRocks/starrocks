@@ -65,13 +65,11 @@ public:
     // dictionary already disabled above.
     Status get_row_ranges_by_zone_map(const std::vector<const ColumnPredicate*>& predicates,
                                       const ColumnPredicate* del_predicate, SparseRange<>* row_ranges,
-                                      CompoundNodeType pred_relation, const Range<>* src_range = nullptr) override {
+                                      CompoundNodeType pred_relation) override {
         if (!_zone_map_forwardable) {
-            return ColumnIterator::get_row_ranges_by_zone_map(predicates, del_predicate, row_ranges, pred_relation,
-                                                              src_range);
+            return ColumnIterator::get_row_ranges_by_zone_map(predicates, del_predicate, row_ranges, pred_relation);
         }
-        return ColumnIteratorDecorator::get_row_ranges_by_zone_map(predicates, del_predicate, row_ranges, pred_relation,
-                                                                   src_range);
+        return ColumnIteratorDecorator::get_row_ranges_by_zone_map(predicates, del_predicate, row_ranges, pred_relation);
     }
 
     // Disable dict encoding
@@ -94,15 +92,9 @@ private:
     Expr* _cast_expr;
     // Chunk for holding data read from the source column iterator
     Chunk _source_chunk;
-<<<<<<< HEAD
-=======
-    // Rebuild the flat JSON sub-column values as JSON (flat_json::flat_column_to_json) instead of casting.
-    bool _flat_json_to_json{false};
-    LogicalType _source_type{TYPE_UNKNOWN};
     // Whether the source column's zone map can be parsed as the target type without changing the
     // value, ordering, or null statistics. Computed once from the two types by the constructor.
     bool _zone_map_forwardable{false};
->>>>>>> 52df903 ([BugFix] Stop integer zone maps from hiding cast-generated NULLs (#85370))
 };
 
 } // namespace starrocks
