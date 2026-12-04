@@ -54,29 +54,6 @@ public class MvId {
         return Objects.hash(dbId, id);
     }
 
-<<<<<<< HEAD
-=======
-    public String getName() {
-        // gson does not call the constructor, so a deserialized MvId has no lazyName
-        return lazyName != null ? lazyName.get() : getNameByMVId();
-    }
-
-    /**
-     * Get the mv's name
-     */
-    private String getNameByMVId() {
-        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(dbId);
-        if (db == null) {
-            return "";
-        }
-        Table table = db.getTable(id);
-        if (table == null) {
-            return "";
-        }
-        return String.format("%s.%s", db.getFullName(), table.getName());
-    }
-
->>>>>>> 3a8d4aa ([BugFix] Rebuild each MV restored by RESTORE once, before the MVs built on it (#85432))
     @Override
     public String toString() {
         return "MvId{" +
