@@ -5998,4 +5998,112 @@ TEST_F(FileReaderTest, test_read_variant_shredding_in_array_reads_objects_with_t
     EXPECT_EQ(R"([{"x":3}])", chunk->get_column_by_index(0)->debug_item(1));
 }
 
+// `LIKE 'prefix%'` on a shredded string path of a file written by Spark (variant_spark/prune_rowgroups.parquet): the
+// column v has a shredded string field s with the values s000000 .. s002999 in id order, in six row groups with the
+// statistics [s000000, s000644], [s000645, s001212], [s001213, s001696], [s001697, s002255], [s002256, s002834] and
+// [s002835, s002999]. A pattern with a literal prefix is restated as a range on the statistics and skips the row groups
+// outside it; a pattern without one, or one that the LIKE evaluation reads differently from a plain prefix (a dangling
+// escape), reads them all. Every case checks the rows returned as well as the number of row groups skipped.
+TEST_F(FileReaderTest, test_read_variant_virtual_column_like_prefix_skips_row_groups) {
+    const std::string file_path = "./be/test/formats/parquet/test_data/variant_spark/prune_rowgroups.parquet";
+    struct Case {
+        std::string pattern;
+        size_t expected_rows;
+        std::string first_value; // the smallest value returned, empty when there is none
+        std::string last_value;  // the largest value returned
+        int64_t skipped_row_groups;
+    };
+    const std::vector<Case> cases = {
+            {"s0029%", 100, "s002900", "s002999", 5},  // inside the last row group
+            {"s000%", 1000, "s000000", "s000999", 4},  // two row groups overlap the range
+            {"s001%", 1000, "s001000", "s001999", 3},  // three row groups overlap the range
+            {"s0%", 3000, "s000000", "s002999", 0},    // every row group overlaps the range
+            {"s002999", 1, "s002999", "s002999", 5},   // no wildcard: the value itself
+            {"s0029\\%", 0, "", "", 5},                // an escaped percent sign: the prefix is "s0029%"
+            {"x%", 0, "", "", 6},                      // after every value
+            {"%99", 30, "s000099", "s002999", 0},      // a leading wildcard: no prefix
+            {"s002999\\", 1, "s002999", "s002999", 0}, // a dangling escape is dropped by the LIKE: no range
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.pattern);
+        auto file_reader = _create_file_reader(file_path);
+        Utils::SlotDesc slot_descs[] = {{"v.s", TYPE_VARCHAR_DESC}, {""}};
+        auto ctx = _create_scan_context(slot_descs, file_path);
+
+        // The virtual column reads the physical column `v`.
+        SlotDescriptor* planned = ctx->format_scan_context.materialized_columns[0].slot_desc;
+        TSlotDescriptor thrift_slot;
+        thrift_slot.__set_id(planned->id());
+        thrift_slot.__set_colName("v.s");
+        thrift_slot.__set_isNullable(true);
+        thrift_slot.__set_col_physical_name("v");
+        thrift_slot.__set_col_unique_id(-1);
+        thrift_slot.__set_slotType(TYPE_VARCHAR_DESC.to_thrift());
+        auto* slot = _pool.add(new SlotDescriptor(thrift_slot));
+        ctx->format_scan_context.materialized_columns[0].slot_desc = slot;
+
+        TColumnAccessPath tleaf;
+        tleaf.__set_type(TAccessPathType::FIELD);
+        tleaf.__set_type_desc(TYPE_VARCHAR_DESC.to_thrift());
+        TColumnAccessPath troot;
+        troot.__set_type(TAccessPathType::ROOT);
+        troot.__set_extended(true);
+        troot.__set_children({tleaf});
+        std::vector<std::string> resolved = {"v", "s"};
+        size_t resolve_index = 0;
+        auto resolver = [&](const TColumnAccessPath&) -> StatusOr<std::string> { return resolved[resolve_index++]; };
+        ASSIGN_OR_ABORT(auto root, ColumnAccessPath::create(troot, resolver));
+        ctx->format_scan_context.column_access_paths.emplace_back(std::move(root));
+
+        // slot LIKE pattern, as the planner sends it
+        TFunction function;
+        TFunctionName function_name;
+        function_name.__set_function_name("like");
+        function.__set_name(function_name);
+        function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+        function.__set_fid(60010);
+        function.__set_has_var_args(false);
+        function.__set_arg_types({gen_type_desc(TPrimitiveType::VARCHAR), gen_type_desc(TPrimitiveType::VARCHAR)});
+        function.__set_ret_type(gen_type_desc(TPrimitiveType::BOOLEAN));
+        TExprNode like_node;
+        like_node.node_type = TExprNodeType::FUNCTION_CALL;
+        like_node.num_children = 2;
+        like_node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+        like_node.__set_fn(function);
+        TExpr expr;
+        expr.nodes = {like_node, ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, slot->id(), true),
+                      ExprsTestHelper::create_literal<TYPE_VARCHAR, std::string>(c.pattern, false)};
+        auto& conjunct_ctxs = ctx->format_scan_context.conjunct_ctxs_by_slot[slot->id()];
+        ASSERT_OK(ExprFactory::create_expr_trees(&_pool, {expr}, &conjunct_ctxs, nullptr));
+        ASSERT_OK(ExprExecutor::prepare(conjunct_ctxs, _runtime_state));
+        ASSERT_OK(ExprExecutor::open(conjunct_ctxs, _runtime_state));
+        TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
+        ParquetUTBase::setup_conjuncts_manager(conjunct_ctxs, nullptr, tuple_desc, _runtime_state, ctx);
+
+        const int64_t skipped_before = g_hdfs_stats.filtered_row_groups;
+        ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+        std::vector<std::string> actual;
+        while (true) {
+            auto chunk = std::make_shared<Chunk>();
+            chunk->append_column(ColumnHelper::create_column(TYPE_VARCHAR_DESC, true), slot->id());
+            Status status = file_reader->get_next(&chunk);
+            if (status.is_end_of_file()) break;
+            ASSERT_OK(status);
+            const ColumnPtr& column = chunk->get_column_by_slot_id(slot->id());
+            for (size_t row = 0; row < chunk->num_rows(); ++row) {
+                // the conjunct is evaluated by the reader; a NULL cannot satisfy a LIKE
+                ASSERT_FALSE(column->is_null(row));
+                actual.push_back(column->get(row).get_slice().to_string());
+            }
+        }
+        std::sort(actual.begin(), actual.end());
+        ASSERT_EQ(c.expected_rows, actual.size());
+        if (!actual.empty()) {
+            EXPECT_EQ(c.first_value, actual.front());
+            EXPECT_EQ(c.last_value, actual.back());
+        }
+        EXPECT_EQ(c.skipped_row_groups, g_hdfs_stats.filtered_row_groups - skipped_before);
+    }
+}
+
 } // namespace starrocks::parquet
