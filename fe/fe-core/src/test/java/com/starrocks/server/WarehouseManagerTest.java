@@ -105,13 +105,17 @@ public class WarehouseManagerTest {
             {
                 GlobalStateMgr.getCurrentState().getStarOSAgent().getWorkersByWorkerGroup(StarOSAgent.DEFAULT_WORKER_GROUP_ID);
                 minTimes = 0;
-                result = Lists.newArrayList(10003L, 10004L);
+                result = Lists.newArrayList(10003L, 10004L, 10005L);
             }
         };
 
         new MockUp<SystemInfoService>() {
             @Mock
             public ComputeNode getBackendOrComputeNode(long nodeId) {
+                if (nodeId == 10005L) {
+                    // A follower may replay a drop after node IDs are listed, before they are resolved.
+                    return null;
+                }
                 if (nodeId == 10003L) {
                     ComputeNode node = new ComputeNode();
                     node.setAlive(false);
@@ -127,7 +131,7 @@ public class WarehouseManagerTest {
         mgr.initDefaultWarehouse();
 
         List<Long> nodeIds = mgr.getAllComputeNodeIds(WarehouseManager.DEFAULT_WAREHOUSE_ID);
-        Assertions.assertEquals(2, nodeIds.size());
+        Assertions.assertEquals(3, nodeIds.size());
 
         List<ComputeNode> nodes = mgr.getAliveComputeNodes(WarehouseManager.DEFAULT_WAREHOUSE_ID);
         Assertions.assertEquals(1, nodes.size());
