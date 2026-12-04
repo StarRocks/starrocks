@@ -743,9 +743,8 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
         if (_simd_csv_enabled) {
             TEST_SYNC_POINT_CALLBACK("CSVReader::split_record:simd", nullptr);
             // Look at the record 64 bytes at a time. A block without the delimiter costs one cheap
-            // test, so a long field is skipped about as fast as memchr skips it, without the cost
-            // of one memchr call per field; for a block with delimiters, one bit mask gives the
-            // positions of all of them.
+            // test, without the cost of one memchr call per field; for a block with delimiters,
+            // one bit mask gives the positions of all of them.
             auto add_fields = [&](const char* block, uint64_t delimiters) {
                 while (delimiters != 0) {
                     const char* next_delimiter = block + __builtin_ctzll(delimiters);
@@ -756,11 +755,28 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
             };
             const char* scan = record.data;
             if (size >= SIMD::kByteMatchMaskWidth) {
-                for (; static_cast<size_t>(end - scan) >= SIMD::kByteMatchMaskWidth;
-                     scan += SIMD::kByteMatchMaskWidth) {
+                bool previous_block_plain = false;
+                while (static_cast<size_t>(end - scan) >= SIMD::kByteMatchMaskWidth) {
                     if (SIMD::byte_eq_any_in_block(scan, delimiter)) {
                         add_fields(scan, SIMD::byte_eq_mask(scan, SIMD::kByteMatchMaskWidth, delimiter));
+                        scan += SIMD::kByteMatchMaskWidth;
+                        previous_block_plain = false;
+                        continue;
                     }
+                    scan += SIMD::kByteMatchMaskWidth;
+                    if (!previous_block_plain) {
+                        previous_block_plain = true;
+                        continue;
+                    }
+                    // Two blocks in a row without the delimiter: a long field. Go on two blocks
+                    // per test, as memchr does, until a pair has the delimiter; the loop above
+                    // then finds which block of the pair it is in.
+                    TEST_SYNC_POINT_CALLBACK("CSVReader::split_record:two_blocks", nullptr);
+                    while (static_cast<size_t>(end - scan) >= 2 * SIMD::kByteMatchMaskWidth &&
+                           !SIMD::byte_eq_any_in_two_blocks(scan, delimiter)) {
+                        scan += 2 * SIMD::kByteMatchMaskWidth;
+                    }
+                    previous_block_plain = false;
                 }
                 if (scan < end) {
                     // Fewer bytes than a block are left, and a partial block is costlier to

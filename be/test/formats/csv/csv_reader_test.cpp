@@ -831,6 +831,53 @@ TEST_F(CSVReaderTest, test_split_record_across_simd_blocks) {
     }
 }
 
+// A field of several blocks is skipped two blocks per test. One delimiter at every position of a
+// record long enough for that, and a second one right after it: neither may be lost, wherever
+// they fall within a pair of blocks or in the bytes after the last pair.
+TEST_F(CSVReaderTest, test_split_record_two_blocks_per_test) {
+    int two_blocks = 0;
+    auto* sync_point = starrocks::SyncPoint::GetInstance();
+    sync_point->SetCallBack("CSVReader::split_record:two_blocks", [&](void*) { ++two_blocks; });
+    sync_point->EnableProcessing();
+    starrocks::DeferOp cleanup([&] {
+        sync_point->ClearCallBack("CSVReader::split_record:two_blocks");
+        sync_point->DisableProcessing();
+    });
+    auto reader = make_reader<MockCSVReader>(true, _parse_options);
+    for (size_t size : {size_t{700}, size_t{704}, size_t{767}}) {
+        for (size_t pos = 0; pos + 1 < size; ++pos) {
+            // An exact-size allocation lets ASAN catch a read past the record.
+            std::unique_ptr<char[]> data(new char[size]);
+            memset(data.get(), 'x', size);
+            data[pos] = ',';
+            data[pos + 1] = ',';
+            starrocks::CSVReader::Record record{data.get(), size};
+            starrocks::CSVReader::Fields fields;
+            reader->split_record(record, &fields);
+            ASSERT_EQ(3u, fields.size()) << size << " " << pos;
+            ASSERT_EQ(data.get(), fields[0].data) << size << " " << pos;
+            ASSERT_EQ(pos, fields[0].size) << size << " " << pos;
+            ASSERT_EQ(0u, fields[1].size) << size << " " << pos;
+            ASSERT_EQ(size - pos - 2, fields[2].size) << size << " " << pos;
+            if (fields[2].size > 0) {
+                ASSERT_EQ(data.get() + pos + 2, fields[2].data) << size << " " << pos;
+            }
+        }
+    }
+    EXPECT_GT(two_blocks, 1000);
+    // Fields shorter than two blocks never get there.
+    two_blocks = 0;
+    std::string data;
+    for (int i = 0; i < 50; ++i) {
+        data += std::string(120, 'y') + ",";
+    }
+    starrocks::CSVReader::Record record{data.data(), data.size()};
+    starrocks::CSVReader::Fields fields;
+    reader->split_record(record, &fields);
+    EXPECT_EQ(51u, fields.size());
+    EXPECT_EQ(0, two_blocks);
+}
+
 // Random records, from delimiters only to fields of several blocks, split with and without SIMD.
 // The fields must be the same slices of the record, not only equal text.
 TEST_F(CSVReaderTest, test_split_record_simd_matches_memchr) {
@@ -843,7 +890,7 @@ TEST_F(CSVReaderTest, test_split_record_simd_matches_memchr) {
         const char delimiter = options.column_delimiter[0];
         const size_t delimiter_one_in = 1 + rng() % 300;
         // An exact-size allocation lets ASAN catch a read past the record.
-        const size_t size = rng() % 700;
+        const size_t size = rng() % (iter % 4 == 0 ? 3000 : 700);
         std::unique_ptr<char[]> data(new char[size]);
         for (size_t i = 0; i < size; ++i) {
             const auto r = rng();
