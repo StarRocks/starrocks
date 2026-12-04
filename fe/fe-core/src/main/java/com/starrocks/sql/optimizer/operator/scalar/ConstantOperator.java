@@ -111,6 +111,12 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
             .toFormatter(Locale.ROOT)
             .withResolverStyle(ResolverStyle.STRICT);
 
+    private static final DateTimeFormatter SQL_DATE_WITH_UTC_FORMATTER = new DateTimeFormatterBuilder()
+            .appendValue(ChronoField.YEAR, 4)
+            .appendPattern("-MM-dd 'UTC'")
+            .toFormatter(Locale.ROOT)
+            .withResolverStyle(ResolverStyle.STRICT);
+
     private static void requiredValid(LocalDateTime dateTime) throws SemanticException {
         if (null == dateTime || dateTime.isBefore(MIN_DATETIME) || dateTime.isAfter(MAX_DATETIME)) {
             throw new SemanticException("Invalid date value: " + (dateTime == null ? "NULL" : dateTime.toString()));
@@ -683,20 +689,30 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         try {
             return DateUtils.parseStrictDateTime(dateStr);
         } catch (DateTimeParseException e) {
-            // The BE string cast preserves wall-clock fields and ignores the numeric offset. Only add
-            // SQL space-separated numeric-offset and UTC forms here; retain the existing ISO/T behavior.
-            // Limit fractions to microseconds so folding cannot introduce precision the BE does not keep.
-            // UTC is a fixed zero offset. The formatter still validates the entire date/time prefix;
-            // do not broaden this fallback to other named zones or inherit JVM zone rules.
+            return parseDateTimeWithOffsetForCast(dateStr);
+        }
+    }
+
+    private static LocalDateTime parseDateTimeWithOffsetForCast(String dateStr) {
+        // The BE string cast preserves wall-clock fields and ignores the numeric offset. Only add
+        // SQL space-separated numeric-offset and UTC forms here; retain the existing ISO/T behavior.
+        // Limit fractions to microseconds so folding cannot introduce precision the BE does not keep.
+        // Date-only UTC is midnight in wall-clock fields, not an instant converted in the JVM zone.
+        // Keep its strict format separate: making the datetime fields optional would accept new forms.
+        LocalDateTime dateTime;
+        if (dateStr.length() == 14 && dateStr.endsWith(" UTC")) {
+            dateTime = LocalDate.parse(dateStr, SQL_DATE_WITH_UTC_FORMATTER).atStartOfDay();
+        } else {
+            // UTC is a fixed zero offset. Validate the entire datetime prefix; do not accept other zones.
             String value = dateStr.endsWith(" UTC")
                     ? dateStr.substring(0, dateStr.length() - " UTC".length()) + "+00:00" : dateStr;
-            OffsetDateTime dateTime = OffsetDateTime.parse(value, SQL_DATETIME_WITH_OFFSET_FORMATTER);
-            // Java treats year zero as a leap year, while the BE parser does not. Leave it to the BE.
-            if (dateTime.getYear() < 1 || dateTime.getYear() > 9999) {
-                throw new DateTimeParseException("Year outside supported cast range", dateStr, 0);
-            }
-            return dateTime.toLocalDateTime();
+            dateTime = OffsetDateTime.parse(value, SQL_DATETIME_WITH_OFFSET_FORMATTER).toLocalDateTime();
         }
+        // Java treats year zero as a leap year, while the BE parser does not. Leave it to the BE.
+        if (dateTime.getYear() < 1 || dateTime.getYear() > 9999) {
+            throw new DateTimeParseException("Year outside supported cast range", dateStr, 0);
+        }
+        return dateTime;
     }
 
     /**
