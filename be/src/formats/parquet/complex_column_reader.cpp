@@ -379,6 +379,11 @@ Status rewrite_decimal_over_decimal_predicates(const std::vector<const ColumnPre
             break;
         }
         case PredicateType::kInList: {
+            // A runtime bitset filter is an index-only IN whose values() enumerates every integer between its min and
+            // max, once per row group, page index and bloom filter pass. Read the row group instead.
+            if (predicate->is_index_filter_only()) {
+                return Status::NotSupported("an index-only IN predicate is not restated on the decimal leaf");
+            }
             // The union of the ranges of the operands: from the lowest lower bound to the highest upper bound.
             bool any = false;
             int128_t lowest = 0;

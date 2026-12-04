@@ -1415,6 +1415,35 @@ TEST(VariantZoneMapTest, ZoneMapReaderRestatesDecimalPredicatesOnTheDecimalLeaf)
     }
 }
 
+// A runtime bitset filter reaches the scan as an index-only IN whose values() walks every integer between its min and max.
+// It is not restated on a DECIMAL leaf of another scale: the row group is read, even when the value of the bitset is
+// outside the statistics of the leaf, where an ordinary IN with the same value skips the row group.
+TEST(VariantZoneMapTest, ZoneMapReaderSkipsRuntimeBitsetPredicateOverDecimalLeaf) {
+    // the leaf DECIMAL(9, 2) has statistics 20.00 .. 24.00; the virtual column is DECIMAL(9, 4)
+    const auto virtual_type = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 9, 4);
+    constexpr int32_t kOutsideStatistics = 1500000; // 150.0000
+    const auto skips = [&](bool index_only_bitset) {
+        return variant_zone_map_skips_over(
+                9, 2, 2000, 2400, virtual_type, [&](ObjectPool* pool, const TypeInfoPtr& type) {
+                    ColumnPredicate* pred = nullptr;
+                    if (index_only_bitset) {
+                        Bitset<TYPE_DECIMAL32> bitset;
+                        bitset.set_min_max(1000000, 2000000);
+                        bitset.init();
+                        bitset.insert(kOutsideStatistics);
+                        pred = pool->add(new_bitset_in_predicate(type, 0, bitset));
+                        pred->set_index_filter_only(true);
+                    } else {
+                        pred = pool->add(new_column_in_predicate_from_datum(type, 0, {Datum(kOutsideStatistics)}));
+                    }
+                    EXPECT_EQ(PredicateType::kInList, pred->type());
+                    return std::vector<const ColumnPredicate*>{pred};
+                });
+    };
+    EXPECT_TRUE(skips(/*index_only_bitset=*/false));
+    EXPECT_FALSE(skips(/*index_only_bitset=*/true));
+}
+
 TEST(VariantZoneMapTest, ZoneMapReaderSkipsPushdownWhenPredicateRewriteFails) {
     auto file_meta = make_minimal_file_meta();
     ASSERT_NE(file_meta, nullptr);
