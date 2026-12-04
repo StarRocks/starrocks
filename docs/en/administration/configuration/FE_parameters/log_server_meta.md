@@ -156,7 +156,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: The maximum number of scan entries that one execution attempt records in the `ScanStats` field of a query audit event. An attempt whose plan has more scan nodes keeps the first entries and is marked `scansTruncated`. `ScanStats` is recorded when the session variable `enable_collect_table_level_scan_stats` is `true`.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `audit_stmt_before_execute`
 
@@ -1047,7 +1047,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether a security-integration user may present a JWT as the password of a MySQL login (the `mysql_clear_password` plugin). When set to `true` and such a password has the shape of a JWT, StarRocks first offers it as a token to the JWT and OAuth 2.0 security integrations on `authentication_chain`, and only if none accepts it tries it as a password against the LDAP security integrations. This lets a MySQL client without the `authentication_openid_connect_client` plugin log in through a JWT security integration that shares `authentication_chain` with an LDAP one. When set to `false`, such a password goes straight to the LDAP security integrations. This item applies to the MySQL protocol only: HTTP and Arrow Flight carry a token as `Bearer`, and their `Basic` passwords are never read as tokens. A password that merely looks like a token costs one refused token verification before the password path; the login is counted in the authentication metrics by its final outcome only.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `http_web_page_display_hardware`
 
@@ -1797,7 +1797,7 @@ This topic introduces the following types of FE configurations:
 - Unit: MB/s
 - Is mutable: Yes
 - Description: The maximum speed at which an FE downloads a metadata image file from another FE. An image is downloaded after each checkpoint: the leader FE downloads the new image from the FE that created it, and the other FEs then download it from the leader FE. The image file is written to the same disk as the BDB JE metadata log, so writing it at the full speed of the disk can delay metadata log writes. The limit does not apply to the image that an FE downloads from its helper node at startup, for example when a new FE joins the cluster. A value less than or equal to `0` means no limit. A change takes effect from the next download.
-- Introduced in: v26.4
+- Introduced in: v4.2.1
 
 ### `image_download_sync_interval_mb`
 
@@ -1806,7 +1806,7 @@ This topic introduces the following types of FE configurations:
 - Unit: MB
 - Is mutable: Yes
 - Description: While an FE downloads a metadata image file from another FE, it syncs the file to disk each time this amount of data has been written, instead of only once when the download is complete. Syncing a whole image of several GB at once keeps the metadata disk busy for as long as writing the image takes, and metadata log writes on the same disk wait behind it. A value less than or equal to `0` means the file is synced only once, when the download is complete. A change takes effect from the next download.
-- Introduced in: v26.4
+- Introduced in: v4.2.1
 
 ### `leader_activation_drain_timeout_sec`
 
@@ -1911,7 +1911,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether to accept a metadata image that fails its checksum check, that is, an image whose content does not match its checksum, or a v2 image without a checksum. By default, an FE refuses such an image when it downloads it from another FE, and does not start when it loads such an image from its own metadata directory. If the value is `TRUE`, the FE accepts or loads the image and writes a warning to **fe.log** instead. Set this item to `TRUE` only to recover from a checksum check that is wrong, and set it back to `FALSE` afterwards: while it is `TRUE`, an image damaged on one FE can be loaded by the other FEs.
-- Introduced in: -
+- Introduced in: v4.2.1
 
 ### `metadata_ignore_unknown_operation_type`
 
