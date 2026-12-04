@@ -299,8 +299,8 @@ private:
         bool _is_filtered = false; // true if push down predicate into page level
 
         // Selectivity tracking for predicate column late materialization
-        // Maps (score) to column_id, where score = read_time_ns * selectivity
-        // Lower score = better (fast to read, high filtering rate)
+        // Maps (score) to column_id, where score = evaluate_time_ns / (1 - selectivity),
+        // i.e. the time spent per filtered row. Lower score = better (cheap to evaluate, high filtering rate)
         // Using multimap to allow multiple columns with same selectivity
         std::multimap<double, ColumnId> _predicate_selectivity_map;
         // Track evaluated chunk count for periodic selectivity updates (every 32 chunks)
@@ -2460,6 +2460,13 @@ void SegmentIterator::_init_column_predicates() {
     _runtime_filter_preds = _opts.runtime_filter_preds;
 }
 
+double predicate_column_order_score(double evaluate_ns, double selectivity) {
+    if (selectivity >= 1.0) {
+        return std::numeric_limits<double>::infinity();
+    }
+    return std::max(evaluate_ns, 1.0) / (1.0 - selectivity);
+}
+
 StatusOr<size_t> SegmentIterator::trigger_sample_if_necessary(vector<rowid_t>* rowid) {
     // Check every 16 chunks if we should trigger sampling based on selectivity
     // if only have one predicate column, do not sample
@@ -2535,9 +2542,12 @@ StatusOr<size_t> SegmentIterator::_sample_predicate_columns(vector<rowid_t>* row
 
         if (!has_compound_predicates && !has_runtime_filters) {
             // Column may have been added for read-only; no predicates or runtime filters to evaluate.
-            _context->_predicate_selectivity_map.emplace(1.0, column_id);
+            _context->_predicate_selectivity_map.emplace(std::numeric_limits<double>::infinity(), column_id);
             continue;
         }
+
+        // CPU time, not wall time: a scheduling stall must not make this predicate look expensive.
+        const int64_t evaluate_start_ns = ThreadCpuNanos();
 
         // First predicate uses _selection (merged), subsequent use current_selection
         auto& selection = use_merged_selection ? _selection : current_selection;
@@ -2562,8 +2572,11 @@ StatusOr<size_t> SegmentIterator::_sample_predicate_columns(vector<rowid_t>* row
         size_t true_count = SIMD::count_nonzero(selection.data(), chunk_size);
         double selectivity = static_cast<double>(true_count) / chunk_size;
 
-        // Store selectivity directly as the sorting key (like RuntimeFilter)
-        _context->_predicate_selectivity_map.emplace(selectivity, column_id);
+        // Order by the evaluate time per filtered-out row rather than by selectivity alone: a predicate that filters
+        // a bit more but costs much more per row (e.g. a hash lookup for a large IN list) must not go first, since
+        // the column evaluated first is evaluated on every row.
+        const double evaluate_ns = static_cast<double>(ThreadCpuNanos() - evaluate_start_ns);
+        _context->_predicate_selectivity_map.emplace(predicate_column_order_score(evaluate_ns, selectivity), column_id);
 
         // Merge selections (similar to RuntimeFilter's logic)
         if (use_merged_selection) {

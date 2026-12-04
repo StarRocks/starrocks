@@ -39,8 +39,28 @@ select k, cast(j->'$.f2' as char) as c from t2_${uuid0} order by k;
 -- hex() makes any zero padding visible: 68656C6C6F and nothing more, on both sides.
 select k, hex(cast(j->'$.f2' as char)) as c from t_${uuid0} order by k;
 select k, hex(cast(j->'$.f2' as char)) as c from t2_${uuid0} order by k;
--- A wider explicit CHAR cast preserves the expression value without storage padding.
+-- A wider explicit CHAR cast preserves the expression value without storage padding. The width
+-- used to be honoured only on this path: DefaultValueColumnIterator's CHAR branch zero-padded the default
+-- value out to the declared width, so the SAME expression over the SAME logical value answered
+-- 68656C6C6F00...00 here and a bare 68656C6C6F on t2_ -- and a bare 68656C6C6F from a real CHAR(20)
+-- table column, from CAST(varchar_col AS char(20)) and from CAST('hello' AS char(20)) as well.
+-- The normalization drops the width before it reaches storage, so all of them now agree.
 select k, hex(cast(j->'$.f2' as char(20))) as c from t_${uuid0} order by k;
+select k, hex(cast(j->'$.f2' as char(20))) as c from t2_${uuid0} order by k;
+-- A narrow width must not reach the storage buffer: copying the whole default into CHAR(3) used
+-- to overwrite its allocation. Storage normalization reads the complete value safely; the explicit
+-- community CHAR(3) expression then truncates both defaulted and stored values to 'hel'.
+select k, hex(cast(j->'$.f2' as char(3))) as c from t_${uuid0} order by k;
+select k, hex(cast(j->'$.f2' as char(3))) as c from t2_${uuid0} order by k;
+select k, cast(j->'$.f2' as char(3)) as c from t_${uuid0} order by k;
+-- Predicates follow expression semantics: CHAR(20) equals 'hello' without zero padding, and
+-- CHAR(3) equals 'hel' rather than 'hello'. Storage normalization remains independent of this cast.
+select count(*) from t_${uuid0} where cast(j->'$.f2' as char(20)) = 'hello';
+select count(*) from t2_${uuid0} where cast(j->'$.f2' as char(20)) = 'hello';
+select count(*) from t_${uuid0} where cast(j->'$.f2' as char(3)) = 'hel';
+select count(*) from t_${uuid0} where cast(j->'$.f2' as char(3)) = 'hello';
+-- length() saw the padded width too.
+select distinct length(cast(j->'$.f2' as char(20))) from t_${uuid0};
 -- The paths that already worked stay as they were.
 select k, cast(j->'$.f2' as varchar) as c from t_${uuid0} order by k;
 select k, cast(j->'$.f2' as string) as c from t_${uuid0} order by k;

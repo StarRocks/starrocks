@@ -40,6 +40,8 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 public class IcebergPredicateSqlTest extends PlanTestBase {
     @Test
@@ -306,6 +308,91 @@ public class IcebergPredicateSqlTest extends PlanTestBase {
             connectContext.getSessionVariable().setSqlDialect(previousDialect);
             starRocksAssert.dropTable("boolean_iceberg_predicate");
         }
+    }
+
+    @Test
+    public void testTrinoVarcharMultiValueNotInRangesReachIceberg() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE exclusion_iceberg_predicate (id INT, s VARCHAR(100)) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                    Types.NestedField.optional(2, "s", Types.StringType.get()));
+            String[] supported = {"s NOT IN ('a', 'c')",
+                    "s NOT IN ('a','b','c','d','e','f','g','h','i','j','k','l')"};
+            for (int i = 0; i < supported.length; i++) {
+                ScalarOperator predicate = scanPredicate(getExecPlan("EXPLAIN SELECT * FROM exclusion_iceberg_predicate WHERE "
+                        + supported[i]).getPhysicalPlan());
+                Assertions.assertNotNull(predicate);
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                Assertions.assertEquals(i == 0 ? 2 : 12, countComparisons(actual, Expression.Operation.LT));
+                Assertions.assertEquals(i == 0 ? 2 : 12, countComparisons(actual, Expression.Operation.GT));
+                Assertions.assertNotNull(predicate); // Keep the original scan residual.
+            }
+            for (String unsupported : new String[] {"s NOT IN ('a')", "s <> 'a'", "id <> 1"}) {
+                ScalarOperator predicate = scanPredicate(getExecPlan("EXPLAIN SELECT * FROM exclusion_iceberg_predicate WHERE "
+                        + unsupported).getPhysicalPlan());
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                Assertions.assertEquals(0, countComparisons(actual, Expression.Operation.LT), unsupported);
+                Assertions.assertEquals(0, countComparisons(actual, Expression.Operation.GT), unsupported);
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("exclusion_iceberg_predicate");
+        }
+    }
+
+    @Test
+    public void testTrinoIntegerNotInRangesReachIcebergWithoutChangingResidual() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        starRocksAssert.withTable("CREATE TABLE integer_exclusion_predicate (id INT, n BIGINT) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            Schema schema = new Schema(Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                    Types.NestedField.optional(2, "n", Types.LongType.get()));
+            String policy29 = IntStream.range(0, 29).mapToObj(Integer::toString).collect(Collectors.joining(","));
+            String company20 = IntStream.range(0, 20).mapToObj(i -> Long.toString(9007199254740993L + i * 2L))
+                    .collect(Collectors.joining(","));
+            String[] supported = {"id NOT IN (1,3)", "n NOT IN (1,9007199254740993)",
+                    "id NOT IN (" + policy29 + ")", "n NOT IN (" + company20 + ")",
+                    "id NOT IN (-2147483648,2147483647)",
+                    "n NOT IN (-9223372036854775808,9223372036854775807)"};
+            int[] counts = {2, 2, 29, 20, 2, 2};
+            for (int i = 0; i < supported.length; i++) {
+                ScalarOperator predicate = scanPredicate(getExecPlan("SELECT * FROM integer_exclusion_predicate WHERE "
+                        + supported[i]).getPhysicalPlan());
+                Assertions.assertNotNull(predicate);
+                String before = predicate.toString();
+                Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                        new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+                Assertions.assertEquals(counts[i], countComparisons(actual, Expression.Operation.LT), supported[i]);
+                Assertions.assertEquals(counts[i], countComparisons(actual, Expression.Operation.GT), supported[i]);
+                Assertions.assertEquals(before, predicate.toString(), "Preserve the original CN scan predicate");
+            }
+            String overLimit = IntStream.range(0, 33).mapToObj(Integer::toString).collect(Collectors.joining(","));
+            ScalarOperator predicate = scanPredicate(getExecPlan("SELECT * FROM integer_exclusion_predicate WHERE id NOT IN ("
+                    + overLimit + ")").getPhysicalPlan());
+            Expression fallback = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                    new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+            Assertions.assertEquals(0, countComparisons(fallback, Expression.Operation.LT));
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+            starRocksAssert.dropTable("integer_exclusion_predicate");
+        }
+    }
+
+    private static int countComparisons(Expression expression, Expression.Operation operation) {
+        if (expression instanceof org.apache.iceberg.expressions.And and) {
+            return countComparisons(and.left(), operation) + countComparisons(and.right(), operation);
+        }
+        if (expression instanceof org.apache.iceberg.expressions.Or or) {
+            return countComparisons(or.left(), operation) + countComparisons(or.right(), operation);
+        }
+        return expression.op() == operation ? 1 : 0;
     }
 
     @Test

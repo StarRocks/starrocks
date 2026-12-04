@@ -14,9 +14,6 @@
 
 package com.starrocks.sql.optimizer.operator.physical;
 
-import com.google.common.collect.Lists;
-import com.google.common.collect.Maps;
-import com.starrocks.common.Pair;
 import com.starrocks.connector.iceberg.IcebergMORParams;
 import com.starrocks.connector.iceberg.IcebergTableMORParams;
 import com.starrocks.sql.optimizer.OptExpression;
@@ -26,19 +23,13 @@ import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.OperatorVisitor;
 import com.starrocks.sql.optimizer.operator.ScanOperatorPredicates;
 import com.starrocks.sql.optimizer.operator.logical.LogicalIcebergScanOperator;
-import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
-import com.starrocks.sql.optimizer.statistics.ColumnDict;
 
-import java.util.List;
-import java.util.Map;
 
 public class PhysicalIcebergScanOperator extends PhysicalScanOperator {
     private ScanOperatorPredicates predicates;
     private IcebergTableMORParams tableFullMORParams = IcebergTableMORParams.EMPTY;
     private IcebergMORParams morParams = IcebergMORParams.EMPTY;
 
-    private List<Pair<Integer, ColumnDict>> globalDicts = Lists.newArrayList();
-    private Map<Integer, ScalarOperator> globalDictsExpr = Maps.newHashMap();
 
     public PhysicalIcebergScanOperator(LogicalIcebergScanOperator scanOperator) {
         super(OperatorType.PHYSICAL_ICEBERG_SCAN, scanOperator);
@@ -79,14 +70,6 @@ public class PhysicalIcebergScanOperator extends PhysicalScanOperator {
         this.morParams = morParams;
     }
 
-    public List<Pair<Integer, ColumnDict>> getGlobalDicts() {
-        return globalDicts;
-    }
-
-    public Map<Integer, ScalarOperator> getGlobalDictsExpr() {
-        return globalDictsExpr;
-    }
-
     @Override
     public <R, C> R accept(OperatorVisitor<R, C> visitor, C context) {
         return visitor.visitPhysicalIcebergScan(this, context);
@@ -120,23 +103,11 @@ public class PhysicalIcebergScanOperator extends PhysicalScanOperator {
             builder.predicates = operator.predicates;
             builder.tableFullMORParams = operator.tableFullMORParams;
             builder.morParams = operator.morParams;
-            builder.globalDicts = operator.globalDicts;
-            builder.globalDictsExpr = operator.globalDictsExpr;
             return this;
         }
 
         public PhysicalIcebergScanOperator.Builder setScanPredicates(ScanOperatorPredicates predicates) {
             builder.predicates = predicates;
-            return this;
-        }
-
-        public PhysicalIcebergScanOperator.Builder setGlobalDicts(List<Pair<Integer, ColumnDict>> globalDicts) {
-            builder.globalDicts = globalDicts;
-            return this;
-        }
-
-        public PhysicalIcebergScanOperator.Builder setGlobalDictsExpr(Map<Integer, ScalarOperator> globalDictsExpr) {
-            builder.globalDictsExpr = globalDictsExpr;
             return this;
         }
     }

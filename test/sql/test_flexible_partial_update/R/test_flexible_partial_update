@@ -403,3 +403,59 @@ update information_schema.be_configs set value = "false" where name = "enable_fl
 drop database test_flex_pu_not_null_${uuid0} force;
 -- result:
 -- !result
+
+-- name: test_flexible_partial_update_key_sort_key @cloud @sequential
+create database test_flex_pu_sort_key_${uuid0};
+-- result:
+-- !result
+use test_flex_pu_sort_key_${uuid0};
+-- result:
+-- !result
+admin set frontend config ("enable_flexible_partial_update" = "true");
+-- result:
+-- !result
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+-- result:
+-- !result
+CREATE TABLE t (pk BIGINT NOT NULL, pk2 BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk, pk2) DISTRIBUTED BY HASH(pk) BUCKETS 1 ORDER BY (pk2, pk) PROPERTIES("replication_num" = "1");
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,pk2,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_sort_key_base.csv ${url}/api/test_flex_pu_sort_key_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,pk2,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_sort_key.json ${url}/api/test_flex_pu_sort_key_${uuid0}/t/_stream_load
+-- result:
+0
+{
+    "Status": "Success",
+    "Message": "OK"
+}
+-- !result
+sync;
+-- result:
+-- !result
+select * from t order by pk;
+-- result:
+1	10	999	10	10
+2	20	20	888	None
+4	40	40	40	444
+5	5	None	555	7
+-- !result
+select pk, c2 from t where pk2 = 5;
+-- result:
+5	555
+-- !result
+CLEANUP {
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database if exists test_flex_pu_sort_key_${uuid0} force;
+} END CLEANUP

@@ -1,11 +1,8 @@
 -- name: test_json_cast_const_to_struct_row_count
-drop database if exists test_json_cast_const_to_struct_row_count;
+CREATE DATABASE test_db_${uuid0};
 -- result:
 -- !result
-CREATE DATABASE test_json_cast_const_to_struct_row_count;
--- result:
--- !result
-USE test_json_cast_const_to_struct_row_count;
+USE test_db_${uuid0};
 -- result:
 -- !result
 CREATE TABLE t (
@@ -358,6 +355,6 @@ select id, cast(map('c', 7) as map<varchar, int>)['c'] as v from t order by id;
 11	7
 12	7
 -- !result
-drop database test_json_cast_const_to_struct_row_count;
+drop database test_db_${uuid0};
 -- result:
 -- !result
