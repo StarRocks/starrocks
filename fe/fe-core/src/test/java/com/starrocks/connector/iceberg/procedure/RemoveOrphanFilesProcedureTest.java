@@ -34,6 +34,8 @@ import org.apache.iceberg.ManifestContent;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
+import org.apache.iceberg.PartitionField;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.io.CloseableIterable;
@@ -882,6 +884,68 @@ public class RemoveOrphanFilesProcedureTest {
             verify(mockFs, never()).delete(new Path(filePaths.get(6)), false);
             verify(mockFs, never()).delete(new Path(filePaths.get(7)), false);
             verify(mockFs, never()).delete(new Path(filePaths.get(8)), false);
+        }
+    }
+
+    @Test
+    void testScanPreservesHiddenPartitionNamedFileAndDeletesOrphanInPartitionDirectory() throws Exception {
+        RemoveOrphanFilesProcedure procedure = RemoveOrphanFilesProcedure.getInstance();
+        String tableLocation = "abfs://workspace@onelake.dfs.fabric.microsoft.com/lakehouse/Tables/ns/t";
+        String partitionNamedFile = tableLocation + "/data/_p=staging";
+        String partitionFile = tableLocation + "/data/_p=other/part-001.parquet";
+
+        Snapshot snapshot = mock(Snapshot.class);
+        when(snapshot.manifestListLocation()).thenReturn(null);
+        when(snapshot.allManifests(any(FileIO.class))).thenReturn(Collections.emptyList());
+
+        PartitionField partitionField = mock(PartitionField.class);
+        when(partitionField.name()).thenReturn("_p");
+        PartitionSpec spec = mock(PartitionSpec.class);
+        when(spec.fields()).thenReturn(Collections.singletonList(partitionField));
+
+        Table table = mock(Table.class);
+        when(table.location()).thenReturn(tableLocation);
+        when(table.currentSnapshot()).thenReturn(snapshot);
+        when(table.snapshots()).thenReturn(Collections.singletonList(snapshot));
+        FileIO fileIO = mock(FileIO.class);
+        when(table.io()).thenReturn(fileIO);
+        when(table.specs()).thenReturn(Collections.singletonMap(0, spec));
+
+        Map<String, ConstantOperator> args = new HashMap<>();
+        args.put(RemoveOrphanFilesProcedure.OLDER_THAN,
+                ConstantOperator.createDatetime(LocalDateTime.now().minusDays(2)));
+
+        try (MockedStatic<org.apache.iceberg.ReachableFileUtil> reachableUtil =
+                        mockStatic(org.apache.iceberg.ReachableFileUtil.class);
+                MockedStatic<FileSystem> fsStatic = mockStatic(FileSystem.class)) {
+            reachableUtil.when(() -> org.apache.iceberg.ReachableFileUtil.metadataFileLocations(
+                    any(Table.class), eq(false))).thenReturn(Collections.emptySet());
+            reachableUtil.when(() -> org.apache.iceberg.ReachableFileUtil.statisticsFilesLocations(any(Table.class)))
+                    .thenReturn(Collections.emptyList());
+
+            FileSystem mockFs = mock(FileSystem.class);
+            when(mockFs.makeQualified(any(Path.class))).thenAnswer(invocation -> invocation.getArgument(0));
+            List<LocatedFileStatus> entries = List.of(
+                    createLocatedFile(mockFs, partitionNamedFile, 0L),
+                    createLocatedFile(mockFs, partitionFile, 0L));
+            Iterator<LocatedFileStatus> iterator = entries.iterator();
+            when(mockFs.listFiles(any(Path.class), eq(true))).thenReturn(new RemoteIterator<LocatedFileStatus>() {
+                @Override
+                public boolean hasNext() {
+                    return iterator.hasNext();
+                }
+
+                @Override
+                public LocatedFileStatus next() {
+                    return iterator.next();
+                }
+            });
+            fsStatic.when(() -> FileSystem.get(any(), any())).thenReturn(mockFs);
+
+            procedure.execute(createContext(table), args);
+
+            verify(mockFs, never()).delete(new Path(partitionNamedFile), false);
+            verify(mockFs).delete(new Path(partitionFile), false);
         }
     }
 

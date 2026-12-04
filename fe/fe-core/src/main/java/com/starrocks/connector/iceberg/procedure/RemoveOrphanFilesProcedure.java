@@ -283,7 +283,8 @@ public class RemoveOrphanFilesProcedure extends IcebergTableProcedure {
         Path currentPath = filePath;
         while (currentPath != null && !currentPath.equals(scanRoot)) {
             String name = currentPath.getName();
-            boolean isHiddenPartitionPath = hiddenPartitionPrefixes.stream().anyMatch(name::startsWith);
+            boolean isHiddenPartitionPath = !currentPath.equals(filePath) &&
+                    hiddenPartitionPrefixes.stream().anyMatch(name::startsWith);
             if (!isHiddenPartitionPath && !HiddenPathFilter.get().accept(currentPath)) {
                 return true;
             }
