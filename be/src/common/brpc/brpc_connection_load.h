@@ -17,7 +17,6 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
-#include <string>
 #include <utility>
 
 #include "base/brpc/brpc.h"
@@ -95,14 +94,6 @@ private:
     BrpcConnectionLoadGuard _reservation;
     google::protobuf::Closure* _done;
 };
-
-// Returns the accounting state shared by all stubs that map to the same single connection, i.e. the same endpoint,
-// protocol and connection group seed. This keeps the numbers right when a cached stub is evicted and recreated
-// while RPCs issued through the old stub are still in flight. The registry only keeps weak references, so it does
-// not extend the lifetime of any stub.
-std::shared_ptr<BrpcConnectionLoad> get_brpc_connection_load(const butil::EndPoint& endpoint,
-                                                             const std::string& protocol,
-                                                             int64_t connection_group_seed);
 
 // Request size plus attachment size.
 int64_t brpc_request_payload_bytes(const google::protobuf::Message* request,

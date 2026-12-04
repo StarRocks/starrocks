@@ -153,28 +153,3 @@ TEST_F(PInternalService_RecoverableStubTest, in_flight_closure_releases_before_d
     ASSERT_EQ(0, done.in_flight_when_run);
     ASSERT_EQ(0, load->num_in_flight_payload_bytes());
 }
-
-TEST_F(PInternalService_RecoverableStubTest, connection_load_registry) {
-    butil::EndPoint point;
-    ASSERT_EQ(0, butil::str2endpoint("127.0.0.1", 18000, &point));
-
-    auto load = get_brpc_connection_load(point, "", 0);
-    // Stubs that map to the same connection share one accounting state.
-    ASSERT_EQ(load, get_brpc_connection_load(point, "", 0));
-    // Different seed, protocol, or endpoint means a different connection.
-    ASSERT_NE(load, get_brpc_connection_load(point, "", 1));
-    ASSERT_NE(load, get_brpc_connection_load(point, "http", 0));
-    butil::EndPoint other_point;
-    ASSERT_EQ(0, butil::str2endpoint("127.0.0.1", 18001, &other_point));
-    ASSERT_NE(load, get_brpc_connection_load(other_point, "", 0));
-
-    // A stub recreated for the same connection sees RPCs still in flight through the old one.
-    auto old_stub = std::make_shared<PInternalService_RecoverableStub>(point, "", 7);
-    auto reservation = get_brpc_connection_load(point, "", 7)->reserve(64);
-    auto new_stub = std::make_shared<PInternalService_RecoverableStub>(point, "", 7);
-    ASSERT_EQ(1, old_stub->num_in_flight_rpcs());
-    ASSERT_EQ(1, new_stub->num_in_flight_rpcs());
-    ASSERT_EQ(64, new_stub->num_in_flight_payload_bytes());
-    reservation.reset();
-    ASSERT_EQ(0, new_stub->num_in_flight_rpcs());
-}

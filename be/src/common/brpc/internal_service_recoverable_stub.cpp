@@ -53,7 +53,7 @@ private:
 PInternalService_RecoverableStub::PInternalService_RecoverableStub(const butil::EndPoint& endpoint,
                                                                    std::string protocol, int64_t connection_group_seed)
         : PInternalService_Stub(new RecoverableChannel(this), google::protobuf::Service::STUB_OWNS_CHANNEL),
-          _connection_load(get_brpc_connection_load(endpoint, protocol, connection_group_seed)),
+          _connection_load(std::make_shared<BrpcConnectionLoad>()),
           _endpoint(endpoint),
           _connection_group_seed(connection_group_seed),
           _protocol(std::move(protocol)) {}
