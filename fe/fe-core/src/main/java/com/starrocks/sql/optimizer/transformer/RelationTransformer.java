@@ -339,6 +339,15 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
         List<List<ColumnRefOperator>> childOutputColumnList = new ArrayList<>();
         for (QueryRelation relation : setOperationRelation.getRelations()) {
             LogicalPlan setPlan = visit(relation);
+            // The set operation drops the correlation of its branches, so an Apply above it would be planned as
+            // uncorrelated with outer columns left inside the branch (RB-1433). Decorrelating through a set
+            // operation is not supported.
+            if (!setPlan.getCorrelation().isEmpty()) {
+                throw new SemanticException("Correlated subquery with UNION, INTERSECT or EXCEPT is not supported: " +
+                        setPlan.getCorrelation().stream().map(ColumnRefOperator::getName).distinct()
+                                .collect(Collectors.joining(", ")) +
+                        " refers to the outer query");
+            }
             OptExprBuilder optExprBuilder = setPlan.getRootBuilder();
             List<ColumnRefOperator> childOutputColumn = setPlan.getOutputColumn();
 
