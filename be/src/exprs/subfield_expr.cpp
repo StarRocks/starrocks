@@ -17,6 +17,7 @@
 #include <cstring>
 
 #include "column/column_helper.h"
+#include "column/const_column.h"
 #include "column/nullable_column.h"
 #include "column/struct_column.h"
 #include "common/object_pool.h"
@@ -46,7 +47,22 @@ public:
             return ColumnHelper::create_const_null_column(num_rows);
         }
 
-        NullColumnPtr union_null_column = NullColumn::create(num_rows, false);
+        // A constant column reports `num_rows` logical rows but only keeps a single physical row.
+        // Walk into that single row and hand the selected subfield back as a constant of the same
+        // logical size. Unfolding the whole struct up front instead copies every field `num_rows`
+        // times, including the fields this expression never reads, so one large unread sibling
+        // costs gigabytes of scratch data per chunk.
+        const auto* const_column = col->is_constant() ? down_cast<const ConstColumn*>(col.get()) : nullptr;
+        // A constant column that claims rows always keeps exactly one of them. Anything else is a
+        // shape this fast path does not know, so fall back to unfolding it.
+        const bool is_constant = const_column != nullptr && const_column->data_column()->size() == 1;
+        if (is_constant) {
+            col = const_column->data_column();
+        } else if (const_column != nullptr) {
+            col = ColumnHelper::unfold_const_column(_children.at(0)->type(), num_rows, col);
+        }
+
+        NullColumnPtr union_null_column = NullColumn::create(col->size(), false);
 
         for (size_t i = 0; i < _used_subfield_names.size(); i++) {
             const std::string& fieldname = _used_subfield_names[i];
@@ -75,6 +91,25 @@ public:
         }
 
         DCHECK_EQ(col->size(), union_null_column->size());
+
+        if (is_constant) {
+            // Hand the subfield of the single physical row back as a constant of the size the input
+            // claimed, so every downstream operator still resolves `num_rows` rows without anyone
+            // materialising `num_rows` copies of the value.
+            //
+            // A ConstColumn wrapping a nullable data column means only-null to the rest of the
+            // engine - ConstColumn::only_null() just asks whether its data column is nullable - so a
+            // null subfield has to take the dedicated only-null shape, and a non-null one has to
+            // keep the unwrapped, non-nullable data column.
+            DCHECK_EQ(1, union_null_column->size());
+            if (union_null_column->get_data()[0] != 0) {
+                return ColumnHelper::create_const_null_column(num_rows);
+            }
+            // Always take a private copy of the one row, whatever `_copy_flag` says: a consumer that
+            // unfolds the constant resizes its data column in place, and that column would otherwise
+            // still be the field a literal child hands out again on the next chunk.
+            return ConstColumn::create(Column::mutate(std::move(col)), num_rows);
+        }
 
         // We need to clone a new subfield column
         if (_copy_flag) {

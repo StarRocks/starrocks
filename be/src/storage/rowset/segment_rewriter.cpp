@@ -52,6 +52,7 @@ Status copy_segment_bytes(RandomAccessFile* src, WritableFile* dest, uint64_t of
 
 Status SegmentRewriter::rewrite_partial_update(const FileInfo& src, FileInfo* dest,
                                                const std::shared_ptr<const TabletSchema>& tschema,
+                                               const std::shared_ptr<FlatJsonConfig>& flat_json_config,
                                                std::vector<uint32_t>& column_ids, MutableColumns& columns,
                                                uint32_t segment_id, const FooterPointerPB& partial_rowset_footer) {
     ASSIGN_OR_RETURN(auto fs, FileSystem::CreateSharedFromString(dest->path));
@@ -92,6 +93,7 @@ Status SegmentRewriter::rewrite_partial_update(const FileInfo& src, FileInfo* de
     RETURN_IF_ERROR(copy_segment_bytes(rfile.get(), wfile.get(), 0, remaining));
 
     SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
     SegmentWriter writer(std::move(wfile), segment_id, tschema, opts);
     RETURN_IF_ERROR(writer.init(column_ids, false, &footer));
 
@@ -116,6 +118,7 @@ Status SegmentRewriter::rewrite_partial_update(const FileInfo& src, FileInfo* de
 // increment column, and rewrite the full segment file through SegmentWriter.
 Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, const std::string& dest_path,
                                                const TabletSchemaCSPtr& tschema,
+                                               const std::shared_ptr<FlatJsonConfig>& flat_json_config,
                                                AutoIncrementPartialUpdateState& auto_increment_partial_update_state,
                                                std::vector<uint32_t>& column_ids, MutableColumns* columns) {
     if (column_ids.size() == 0) {
@@ -200,6 +203,7 @@ Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, cons
     }
 
     SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
     SegmentWriter writer(std::move(wfile), segment_id, tschema, opts);
     RETURN_IF_ERROR(writer.init(full_column_ids, true));
 
@@ -218,6 +222,7 @@ Status SegmentRewriter::rewrite_auto_increment(const std::string& src_path, cons
 // increment column, and rewrite the full segment file through SegmentWriter.
 Status SegmentRewriter::rewrite_auto_increment_lake(
         const FileInfo& src, FileInfo* dest, const TabletSchemaCSPtr& tschema,
+        const std::shared_ptr<FlatJsonConfig>& flat_json_config,
         starrocks::lake::AutoIncrementPartialUpdateState& auto_increment_partial_update_state,
         const std::vector<uint32_t>& unmodified_column_ids, MutableColumns* unmodified_column_data,
         const starrocks::lake::Tablet* tablet) {
@@ -301,6 +306,7 @@ Status SegmentRewriter::rewrite_auto_increment_lake(
 
     // Write a complete segment file
     SegmentWriterOptions opts;
+    opts.flat_json_config = flat_json_config;
     SegmentWriter writer(std::move(wfile), segment_id, tschema, opts);
     RETURN_IF_ERROR(writer.init());
 

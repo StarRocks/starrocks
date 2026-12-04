@@ -22,7 +22,9 @@
 #include "butil/time.h"
 #include "column/column_builder.h"
 #include "column/column_viewer.h"
+#include "column/const_column.h"
 #include "column/fixed_length_column.h"
+#include "column/json_column.h"
 #include "column/map_column.h"
 #include "column/nullable_column.h"
 #include "column/struct_column.h"
@@ -2454,8 +2456,8 @@ TEST_F(VectorizedCastExprTest, json_to_array) {
     EXPECT_EQ("[1,2,3]", cast_json_to_array(cast_expr, TYPE_INT, "[1,2,3]"));
     EXPECT_EQ("[1,2,3]", cast_json_to_array(cast_expr, TYPE_INT, "[1,   2,  3]"));
     EXPECT_EQ("[]", cast_json_to_array(cast_expr, TYPE_INT, "[]"));
-    EXPECT_EQ("[]", cast_json_to_array(cast_expr, TYPE_INT, ""));
-    EXPECT_EQ("[]", cast_json_to_array(cast_expr, TYPE_INT, "a"));
+    EXPECT_EQ("NULL", cast_json_to_array(cast_expr, TYPE_INT, ""));
+    EXPECT_EQ("NULL", cast_json_to_array(cast_expr, TYPE_INT, "a"));
     EXPECT_EQ("[NULL,NULL]", cast_json_to_array(cast_expr, TYPE_INT, "[\"a\",\"b\"]"));
 
     EXPECT_EQ("[1.1,2.2,3.3]", cast_json_to_array(cast_expr, TYPE_DOUBLE, "[1.1,2.2,3.3]"));
@@ -2467,7 +2469,7 @@ TEST_F(VectorizedCastExprTest, json_to_array) {
 
     EXPECT_EQ(R"([{"a": 1},{"a": 2}])", cast_json_to_array(cast_expr, TYPE_JSON, R"([{"a": 1}, {"a": 2}])"));
     EXPECT_EQ(R"([null,{"a": 2}])", cast_json_to_array(cast_expr, TYPE_JSON, R"( [null, {"a": 2}] )"));
-    EXPECT_EQ(R"([])", cast_json_to_array(cast_expr, TYPE_JSON, R"( {"a": 1} )"));
+    EXPECT_EQ("NULL", cast_json_to_array(cast_expr, TYPE_JSON, R"( {"a": 1} )"));
 }
 
 static ColumnPtr cast_json_to_array_ptr(TExprNode& cast_expr, LogicalType element_type, const ColumnPtr& src) {
@@ -2622,8 +2624,8 @@ TEST_F(VectorizedCastExprTest, json_to_struct) {
               cast_json_to_struct(cast_expr, {TYPE_INT, TYPE_INT, TYPE_INT}, {"col1", "col2", "col3"}, "[1,   2,  3]"));
     EXPECT_EQ("{col1:NULL,col2:NULL,col3:NULL}",
               cast_json_to_struct(cast_expr, {TYPE_INT, TYPE_INT, TYPE_INT}, {"col1", "col2", "col3"}, "[]"));
-    EXPECT_EQ("{col1:NULL}", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, ""));
-    EXPECT_EQ("{col1:NULL}", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, "a"));
+    EXPECT_EQ("NULL", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, ""));
+    EXPECT_EQ("NULL", cast_json_to_struct(cast_expr, {TYPE_INT}, {"col1"}, "a"));
     EXPECT_EQ("{col1:NULL,col2:NULL}",
               cast_json_to_struct(cast_expr, {TYPE_INT, TYPE_INT}, {"col1", "col2"}, R"(["a","b"])"));
 
@@ -2705,6 +2707,85 @@ static std::string cast_json_to_map(LogicalType key_type, LogicalType value_type
     return ptr->debug_item(0);
 }
 
+// A cast may produce a SQL NULL even when its input has no SQL NULL bitmap.
+// Exercise the same values with all input wrappers; collection contents must not
+// decide whether the row-level bitmap is retained.
+TEST_F(VectorizedCastExprTest, complex_cast_preserves_generated_row_nulls) {
+    const std::vector<JsonValue> values = {JsonValue::parse(R"({"a":1})").value(),
+                                           JsonValue::parse("[1,2]").value(),
+                                           JsonValue::from_int(7),
+                                           JsonValue::parse("[]").value(),
+                                           JsonValue::parse("{}").value(),
+                                           JsonValue::parse(R"({"b":7})").value(),
+                                           JsonValue::parse(R"({"a":null})").value(),
+                                           JsonValue::parse("[null]").value(),
+                                           JsonValue::from_null(),
+                                           JsonValue::from_bool(true),
+                                           JsonValue::from_string("text")};
+    const std::vector<std::string> array_expected = {"NULL", "[1,2]",  "NULL", "[]",   "NULL", "NULL",
+                                                     "NULL", "[NULL]", "NULL", "NULL", "NULL"};
+    const std::vector<std::string> json_struct_expected = {"{a:1}",    "{a:1}",    "NULL",     "{a:NULL}",
+                                                           "{a:NULL}", "{a:NULL}", "{a:NULL}", "{a:NULL}",
+                                                           "NULL",     "NULL",     "NULL"};
+
+    for (bool array : {false, true}) {
+        const auto& expected = array ? array_expected : json_struct_expected;
+        for (bool nullable : {false, true}) {
+            for (bool constant : {false, true}) {
+                SCOPED_TRACE(::testing::Message()
+                             << "array=" << array << ", nullable=" << nullable << ", constant=" << constant);
+                const size_t batches = constant ? values.size() : 1;
+                for (size_t batch = 0; batch < batches; ++batch) {
+                    MutableColumnPtr data = JsonColumn::create();
+                    const size_t rows = constant ? 1 : values.size();
+                    for (size_t row = 0; row < rows; ++row) {
+                        down_cast<JsonColumn*>(data.get())->append(values[constant ? batch : row]);
+                    }
+                    if (nullable) {
+                        data = NullableColumn::create(std::move(data), NullColumn::create(rows, DATUM_NOT_NULL));
+                        if (!constant) {
+                            data->append_nulls(1);
+                        }
+                    }
+                    ColumnPtr input = std::move(data);
+                    if (constant) {
+                        input = ConstColumn::create(std::move(input), 3);
+                    }
+
+                    TExprNode node;
+                    node.__set_node_type(TExprNodeType::CAST_EXPR);
+                    node.__set_opcode(TExprOpcode::CAST);
+                    node.__set_num_children(1);
+                    node.__set_child_type(TPrimitiveType::JSON);
+                    node.__set_type(array ? gen_array_type_desc(TPrimitiveType::INT)
+                                          : gen_struct_type_desc({TPrimitiveType::INT}, {"a"}));
+                    ObjectPool pool;
+                    std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, node));
+                    ASSERT_NE(nullptr, expr);
+                    MockExpr child(TypeDescriptor(TYPE_JSON), input);
+                    expr->add_child(&child);
+                    auto result = expr->evaluate_checked(nullptr, nullptr);
+                    ASSERT_TRUE(result.ok()) << result.status();
+                    ASSERT_EQ(input->size(), result.value()->size());
+                    ASSERT_EQ(constant, result.value()->is_constant());
+                    const Column* output = result.value().get();
+                    if (constant) {
+                        output = down_cast<const ConstColumn*>(output)->data_column().get();
+                    }
+                    for (size_t row = 0; row < rows; ++row) {
+                        const auto& want = expected[constant ? batch : row];
+                        EXPECT_EQ(want, output->debug_item(row));
+                        EXPECT_EQ(want == "NULL", output->is_null(row));
+                    }
+                    if (nullable && !constant) {
+                        EXPECT_TRUE(output->is_null(rows));
+                    }
+                }
+            }
+        }
+    }
+}
+
 TEST_F(VectorizedCastExprTest, json_to_map) {
     EXPECT_EQ(R"({'1':1,'2':true,'3':null,'4':[5, 6, 7],'5':{"k51": "v51"}})",
               cast_json_to_map(TYPE_VARCHAR, TYPE_JSON,
@@ -2756,6 +2837,80 @@ TEST_F(VectorizedCastExprTest, const_json_to_map_keeps_row_count) {
                 debug.erase(0, kConstPrefix.size());
             }
             EXPECT_EQ(expected, debug);
+        }
+    }
+}
+
+// A constant JSON source is unpacked by ColumnViewer, so every JSON -> nested type cast only builds
+// a single physical row and has to re-wrap the result in a ConstColumn; CastJsonToMap did not, and
+// handed a one-row non-constant column into a chunk of many rows (BE SIGSEGV in MapElementExpr).
+// cast_nested_to_json in turn had no ConstColumn overload, fell through to the NotSupported
+// template and silently produced NULL for to_json() of a constant cast-to-struct.
+TEST_F(VectorizedCastExprTest, const_json_to_nested_keeps_row_count) {
+    constexpr size_t kNumRows = 10;
+
+    auto json = JsonValue::parse(R"({"c":7})");
+    ASSERT_TRUE(json.ok());
+    auto json_column = JsonColumn::create();
+    json_column->append(&json.value());
+    ColumnPtr const_json = ConstColumn::create(std::move(json_column), kNumRows);
+    ASSERT_EQ(kNumRows, const_json->size());
+
+    TExprNode cast_expr;
+    cast_expr.opcode = TExprOpcode::CAST;
+    cast_expr.node_type = TExprNodeType::CAST_EXPR;
+    cast_expr.num_children = 1;
+    cast_expr.__isset.opcode = true;
+    cast_expr.__isset.child_type = true;
+    cast_expr.child_type = to_thrift(TYPE_JSON);
+
+    TExprNode child_node = cast_expr;
+    child_node.type = gen_type_desc(to_thrift(TYPE_JSON));
+
+    // CAST(<constant json> AS STRUCT<c INT>)
+    {
+        cast_expr.type = gen_struct_type_desc({to_thrift(TYPE_INT)}, {"c"});
+        ObjectPool pool;
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, cast_expr));
+        ASSERT_TRUE(expr != nullptr);
+        MockColumnExpr child(child_node, const_json);
+        expr->_children.push_back(&child);
+
+        ColumnPtr result = expr->evaluate(nullptr, nullptr);
+        ASSERT_EQ(kNumRows, result->size());
+        ASSERT_TRUE(result->is_constant());
+        ASSERT_FALSE(result->only_null());
+
+        // to_json() over the constant struct.
+        auto json_result = cast_nested_to_json(result, /*allow_throw_exception=*/true);
+        ASSERT_TRUE(json_result.ok()) << json_result.status();
+        ASSERT_EQ(kNumRows, (*json_result)->size());
+        for (size_t i = 0; i < kNumRows; i++) {
+            EXPECT_FALSE((*json_result)->is_null(i)) << "row " << i;
+            EXPECT_EQ(R"({"c": 7})", (*json_result)->debug_item(i)) << "row " << i;
+        }
+    }
+
+    // CAST(<constant json> AS MAP<VARCHAR,INT>)
+    {
+        cast_expr.type = gen_map_type_desc(to_thrift(TYPE_VARCHAR), to_thrift(TYPE_INT));
+        ObjectPool pool;
+        std::unique_ptr<Expr> expr(VectorizedCastExprFactory::from_thrift(&pool, cast_expr));
+        ASSERT_TRUE(expr != nullptr);
+        MockColumnExpr child(child_node, const_json);
+        expr->_children.push_back(&child);
+
+        ColumnPtr result = expr->evaluate(nullptr, nullptr);
+        ASSERT_EQ(kNumRows, result->size());
+        ASSERT_TRUE(result->is_constant());
+        ASSERT_FALSE(result->only_null());
+
+        auto json_result = cast_nested_to_json(result, /*allow_throw_exception=*/true);
+        ASSERT_TRUE(json_result.ok()) << json_result.status();
+        ASSERT_EQ(kNumRows, (*json_result)->size());
+        for (size_t i = 0; i < kNumRows; i++) {
+            EXPECT_FALSE((*json_result)->is_null(i)) << "row " << i;
+            EXPECT_EQ(R"({"c": 7})", (*json_result)->debug_item(i)) << "row " << i;
         }
     }
 }
