@@ -145,6 +145,17 @@ public class ThreadPoolManager {
         nameToThreadPoolMap.clear();
     }
 
+    /**
+     * Registers the gauges of one pool created after the FE start registered the others, such as a pool created on
+     * first use. Unlike {@link #registerAllThreadPoolMetric()} it touches no shared state, so pools created at the
+     * same time do not drop each other. Does nothing before the metric system is up and on the checkpoint thread.
+     */
+    public static void registerLazyThreadPoolMetric(String poolName, ThreadPoolExecutor threadPool) {
+        if (MetricRepo.hasInit && !GlobalStateMgr.isCheckpointThread()) {
+            registerThreadPoolMetric(poolName, threadPool);
+        }
+    }
+
     public static void registerThreadPoolMetric(String poolName, ThreadPoolExecutor threadPool) {
         for (String poolMetricType : POOL_METRIC_TYPES) {
             GaugeMetric<Integer> gauge =

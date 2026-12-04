@@ -697,6 +697,14 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **デフォルト**: true
 * **導入バージョン**: v26.2
 
+### enable_iceberg_parallel_scan_planning
+
+* **説明**: 複数の Iceberg スキャンを含むクエリで、最初のスキャン範囲を BE に送信する前に、すべてのスキャンのファイルプランニングを同時に開始するかどうか。無効にすると、各スキャンは自分の順番が来たときにファイルをプランニングするため、各スキャンのプランニング時間が積み上がります。Equality Delete ファイルを持つテーブルのスキャンと、スキャン範囲をバッチで送信しないスキャンは影響を受けません。
+* **スコープ**: セッション
+* **デフォルト**: `true`
+* **データ型**: boolean
+* **導入バージョン**: -
+
 ### enable_incremental_mv
 
 * **説明**: セッションフラグで、サーバーが増分リフレッシュを使用するマテリアライズドビューに対してプランを生成し、インメモリのプランを保持するかを制御します。有効にすると、`MaterializedViewAnalyzer.planMVQuery` はリフレッシュスキームが `IncrementalRefreshSchemeDesc` である create-MV ステートメントに対して処理を行います：ビュークエリの論理・物理プランを構築し、セッションの `enableMVPlanner` フラグを設定します（`setMVPlanner(true)`）。無効にすると、増分リフレッシュ MV のプラン作成はスキップされます。`SessionVariable` の `isEnableIncrementalRefreshMV()` および `setEnableIncrementalRefreshMv(boolean)` からアクセス可能です。
@@ -1071,6 +1079,13 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **スコープ**: セッション
 * **データタイプ**: boolean
 * **導入バージョン**: v3.2.4
+
+### enable_union_child_subfield_pushdown
+
+* **説明**: UNION の上位からプッシュダウンするサブフィールド式がない場合でも、各ブランチを走査し、ブランチ内の JSON または複合型のサブフィールド式をプッシュダウンできるようにします。たとえば、ブランチ内の JOIN の上にある JSON 抽出式からスキャンのアクセスパスを生成できます。対応するサブフィールドのプルーニング最適化を有効にする必要があります。`false` に設定すると、このブランチ走査のみ以前の動作に戻ります。UNION の上位からの既存のサブフィールド式のプッシュダウンや、UNION を含まないクエリの最適化は無効になりません。選択されたパスは `EXPLAIN VERBOSE` の `ColumnAccessPath` または `ExtendedColumnAccessPath` で確認できます。
+* **デフォルト**: `true`
+* **データ型**: Boolean
+* **スコープ**: Session
 
 ### enable_vector_index_refine
 
