@@ -17,18 +17,35 @@ package com.starrocks.sql.plan;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.Partition;
+import com.starrocks.catalog.PartitionNames;
+import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.FeConstants;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.optimizer.OptExpression;
+import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnIdentifier;
+import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.operator.logical.LogicalAggregationOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
+import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.rule.transformation.RewriteSimpleAggToMetaScanRule;
 import com.starrocks.sql.optimizer.statistics.ColumnMinMaxMgr;
 import com.starrocks.sql.optimizer.statistics.IMinMaxStatsMgr;
 import com.starrocks.sql.optimizer.statistics.StatsVersion;
+import com.starrocks.sql.optimizer.transformer.LogicalPlan;
 import com.starrocks.statistic.StatisticUtils;
+import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.util.List;
 import java.util.Optional;
 
 public class AggregateMetaTest extends PlanTestBase {
@@ -221,5 +238,268 @@ public class AggregateMetaTest extends PlanTestBase {
             connectContext.getSessionVariable().setEnableRangeDistribution(oldEnableRangeDistribution);
             connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldEnableRewriteSimpleAggToMetaScan);
         }
+    }
+
+    @Test
+    public void testCountTabletHintStaysOnMetaScan() throws Exception {
+        mockProvenTabletRowCount();
+        boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
+        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
+        boolean created = false;
+        try {
+            OlapTable table = createUnpartitionedTable("t_rb1437_tab");
+            created = true;
+            long tabletId = firstTabletId(table);
+            long folded = provenRows(table);
+            String plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_tab TABLET (" + tabletId + ")");
+            assertContains(plan, "MetaScan", "TabletIds: [" + tabletId + "]");
+            assertNotContains(plan, "constant exprs");
+
+            plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_tab");
+            assertFoldedCount(plan, folded);
+        } finally {
+            if (created) {
+                starRocksAssert.dropTable("t_rb1437_tab");
+            }
+            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldRewrite);
+        }
+    }
+
+    @Test
+    public void testCountPartitionClauseUsesMetaScan() throws Exception {
+        mockProvenTabletRowCount();
+        boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
+        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
+        boolean created = false;
+        try {
+            OlapTable table = createRangeTable("t_rb1437_part");
+            created = true;
+            setDataVersion(table, "p1");
+            setDataVersion(table, "p2");
+            long folded = provenRows(table);
+
+            String plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_part PARTITION (p1)");
+            assertContains(plan, "MetaScan", "Partitions: [p1]\n");
+            assertNotContains(plan, "constant exprs");
+            plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_part PARTITION (p3)");
+            assertContains(plan, "MetaScan", "Partitions: [p3]\n");
+            assertNotContains(plan, "constant exprs");
+            // p1 and p2 are every partition that has data, so the count still folds.
+            plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_part PARTITION (p1, p2)");
+            assertFoldedCount(plan, folded);
+            plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_part");
+            assertFoldedCount(plan, folded);
+        } finally {
+            if (created) {
+                starRocksAssert.dropTable("t_rb1437_part");
+            }
+            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldRewrite);
+        }
+    }
+
+    @Test
+    public void testCountPartitionNameCaseUsesCanonicalMetaScan() throws Exception {
+        mockProvenTabletRowCount();
+        boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
+        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
+        boolean created = false;
+        try {
+            OlapTable table = createRangeTable("t_rb1437_case");
+            created = true;
+            setDataVersion(table, "p1");
+            setDataVersion(table, "p2");
+            long tabletId = table.getPartition("p1").getDefaultPhysicalPartition()
+                    .getLatestBaseIndex().getTablets().get(0).getId();
+
+            String plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_case PARTITION (P1)");
+            assertContains(plan, "MetaScan", "Partitions: [p1]\n");
+            assertNotContains(plan, "constant exprs");
+
+            plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_case PARTITION (P1, P2) TABLET (" + tabletId + ")");
+            assertContains(plan, "MetaScan", "Partitions: [p1, p2]\n", "TabletIds: [" + tabletId + "]");
+            assertNotContains(plan, "constant exprs");
+        } finally {
+            if (created) {
+                starRocksAssert.dropTable("t_rb1437_case");
+            }
+            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldRewrite);
+        }
+    }
+
+    @Test
+    public void testCountTemporaryPartitionUsesMetaScan() throws Exception {
+        mockProvenTabletRowCount();
+        boolean oldRewrite = connectContext.getSessionVariable().isEnableRewriteSimpleAggToMetaScan();
+        boolean oldUnitTestView = FeConstants.unitTestView;
+        connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(true);
+        // A view cannot carry TEMPORARY PARTITION, and the plan helper re-analyzes the SQL as one.
+        FeConstants.unitTestView = false;
+        boolean created = false;
+        try {
+            OlapTable table = createTempTable("t_rb1437_temp");
+            created = true;
+            setDataVersion(table, "p1");
+            setDataVersion(table, "tp1", true);
+            long folded = provenRows(table);
+
+            String plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_temp TEMPORARY PARTITION (tp1)");
+            assertContains(plan, "MetaScan", "Partitions: [tp1]\n");
+            assertNotContains(plan, "constant exprs");
+            plan = getFragmentPlan("SELECT COUNT(*) FROM t_rb1437_temp");
+            assertFoldedCount(plan, folded);
+        } finally {
+            FeConstants.unitTestView = oldUnitTestView;
+            if (created) {
+                starRocksAssert.dropTable("t_rb1437_temp");
+            }
+            connectContext.getSessionVariable().setEnableRewriteSimpleAggToMetaScan(oldRewrite);
+        }
+    }
+
+    @Test
+    public void testUnprunedPartitionClauseDoesNotFoldCount() throws Exception {
+        mockProvenTabletRowCount();
+        boolean created = false;
+        try {
+            OlapTable table = createUnpartitionedTable("t_rb1437_direct");
+            created = true;
+            QueryStatement statement = (QueryStatement) UtFrameUtils.parseStmtWithNewParser(
+                    "SELECT COUNT(*) FROM t_rb1437_direct", connectContext);
+            ColumnRefFactory factory = new ColumnRefFactory();
+            LogicalPlan logicalPlan = UtFrameUtils.getQueryLogicalPlan(connectContext, factory, statement);
+            OptExpression agg = findAggregation(logicalPlan.getRoot());
+            Assertions.assertNotNull(agg, "no aggregation in " + logicalPlan.getRoot().getOp().getOpType());
+            Assertions.assertInstanceOf(LogicalProjectOperator.class, agg.inputAt(0).getOp());
+            LogicalOlapScanOperator scan = (LogicalOlapScanOperator) agg.inputAt(0).inputAt(0).getOp();
+            // The logical plan has not been through partition prune yet.
+            Assertions.assertNull(scan.getSelectedPartitionId());
+            Assertions.assertNull(scan.getPartitionNames());
+
+            OptimizerContext context = OptimizerFactory.mockContext(connectContext, factory);
+            RewriteSimpleAggToMetaScanRule rule = new RewriteSimpleAggToMetaScanRule();
+
+            LogicalOlapScanOperator narrowed = LogicalOlapScanOperator.builder()
+                    .withOperator(scan)
+                    .setSelectedPartitionId(null)
+                    .setPartitionNames(new PartitionNames(false, List.of("p1")))
+                    .build();
+            OptExpression narrowedAgg = OptExpression.create(agg.getOp(),
+                    OptExpression.create(agg.inputAt(0).getOp(), OptExpression.create(narrowed)));
+            Assertions.assertTrue(rule.tryReplaceByMetaData(narrowedAgg, context, factory).isEmpty());
+
+            Optional<OptExpression> folded = rule.tryReplaceByMetaData(agg, context, factory);
+            Assertions.assertTrue(folded.isPresent());
+            LogicalProjectOperator project = (LogicalProjectOperator) folded.get().getOp();
+            long foldedCount = project.getColumnRefMap().values().stream()
+                    .filter(ConstantOperator.class::isInstance)
+                    .map(ConstantOperator.class::cast)
+                    .mapToLong(ConstantOperator::getBigint)
+                    .findFirst()
+                    .orElseThrow();
+            Assertions.assertEquals(provenRows(table), foldedCount);
+        } finally {
+            if (created) {
+                starRocksAssert.dropTable("t_rb1437_direct");
+            }
+        }
+    }
+
+    private OlapTable createUnpartitionedTable(String name) throws Exception {
+        starRocksAssert.withTable("CREATE TABLE `" + name + "` (\n" +
+                "  `k1` int NOT NULL,\n" +
+                "  `v` int NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`)\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        OlapTable table = (OlapTable) starRocksAssert.getTable("test", name);
+        for (Partition partition : table.getPartitions()) {
+            UtFrameUtils.setPartitionVersion(partition, 2);
+        }
+        return table;
+    }
+
+    private OlapTable createRangeTable(String name) throws Exception {
+        starRocksAssert.withTable("CREATE TABLE `" + name + "` (\n" +
+                "  `k1` date NOT NULL,\n" +
+                "  `v` int NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`)\n" +
+                "PARTITION BY RANGE(`k1`) (\n" +
+                "  PARTITION p1 VALUES LESS THAN (\"2020-07-01\"),\n" +
+                "  PARTITION p2 VALUES LESS THAN (\"2020-08-01\"),\n" +
+                "  PARTITION p3 VALUES LESS THAN (\"2020-09-01\")\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        return (OlapTable) starRocksAssert.getTable("test", name);
+    }
+
+    private OlapTable createTempTable(String name) throws Exception {
+        starRocksAssert.withTable("CREATE TABLE `" + name + "` (\n" +
+                "  `k1` date NOT NULL,\n" +
+                "  `v` int NOT NULL\n" +
+                ") ENGINE=OLAP\n" +
+                "DUPLICATE KEY(`k1`)\n" +
+                "PARTITION BY RANGE(`k1`) (\n" +
+                "  PARTITION p1 VALUES LESS THAN (\"2020-07-01\"),\n" +
+                "  PARTITION p2 VALUES LESS THAN (\"2020-08-01\")\n" +
+                ")\n" +
+                "DISTRIBUTED BY HASH(`k1`) BUCKETS 3\n" +
+                "PROPERTIES (\"replication_num\" = \"1\");");
+        starRocksAssert.alterTable("ALTER TABLE " + name +
+                " ADD TEMPORARY PARTITION tp1 VALUES LESS THAN (\"2020-07-01\")");
+        return (OlapTable) starRocksAssert.getTable("test", name);
+    }
+
+    private static void setDataVersion(OlapTable table, String partition) {
+        setDataVersion(table, partition, false);
+    }
+
+    private static void setDataVersion(OlapTable table, String partition, boolean temporary) {
+        UtFrameUtils.setPartitionVersion(table.getPartition(partition, temporary), 2);
+    }
+
+    private static long firstTabletId(OlapTable table) {
+        return table.getPartitions().iterator().next().getDefaultPhysicalPartition()
+                .getLatestBaseIndex().getTablets().get(0).getId();
+    }
+
+    private static long provenRows(OlapTable table) {
+        long total = 0;
+        for (Partition partition : table.getVisiblePartitions()) {
+            PhysicalPartition physical = partition.getDefaultPhysicalPartition();
+            if (physical.getVisibleVersion() > 1) {
+                total += physical.getLatestBaseIndex().getTablets().size();
+            }
+        }
+        return total;
+    }
+
+    private static void assertFoldedCount(String plan, long expected) {
+        assertContains(plan, "constant exprs", ": " + expected + "\n");
+        assertNotContains(plan, "MetaScan");
+    }
+
+    private static void mockProvenTabletRowCount() {
+        new MockUp<LocalTablet>() {
+            @Mock
+            public long getRowCountAtVersion(long version) {
+                return version > 1 ? 1 : 0;
+            }
+        };
+    }
+
+    private static OptExpression findAggregation(OptExpression root) {
+        if (root.getOp() instanceof LogicalAggregationOperator) {
+            return root;
+        }
+        for (OptExpression input : root.getInputs()) {
+            OptExpression found = findAggregation(input);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
     }
 }
