@@ -2023,19 +2023,198 @@ public class IcebergMetadata implements ConnectorMetadata {
         return plannedTasks != null ? plannedTasks : CloseableIterable.empty();
     }
 
+<<<<<<< HEAD
     private void recordScanMetrics(Scan tableScan) {
         if (!(tableScan instanceof StarRocksIcebergTableScan)) {
+=======
+    private void recordScanMetrics(Scan tableScan, String dbName, String tableName, int scanNodeId) {
+        if (!(tableScan instanceof StarRocksIcebergTableScan icebergScan)) {
+>>>>>>> c07118e ([Enhancement] Bypass parallel planning for a single cached Iceberg data manifest (#85399))
             return;
         }
 
-        IcebergMetricsReporter metricsReporter = ((StarRocksIcebergTableScan) tableScan).getMetricsReporter();
+        IcebergMetricsReporter metricsReporter = icebergScan.getMetricsReporter();
         if (metricsReporter.getScanReport() == null) {
             return;
         }
 
+<<<<<<< HEAD
         String name = "ICEBERG.ScanMetrics." + ((StarRocksIcebergTableScan) tableScan).getIcebergTableName();
         String value = metricsReporter.getScanReport().toString();
         Tracers.record(EXTERNAL, name, value);
+=======
+        // One group per scan, a field per line, under the same group name as PlanningIO.
+        String prefix = "ICEBERG.ScanMetrics." + scanProfileGroup(catalogName, dbName, tableName, scanNodeId) + ".";
+        scanMetricsFields(metricsReporter.getScanReport(), icebergScan.getCachedDataManifests(),
+                icebergScan.getCachedDataFileEntries())
+                .forEach((field, value) -> Tracers.record(EXTERNAL, prefix + field, value));
+    }
+
+    // The profile group of one scan: the table name, and the scan node when there is one. The profile nests on '.', so
+    // the qualified name goes into a field instead.
+    @VisibleForTesting
+    static String scanProfileGroup(String catalog, String dbName, String tableName, int scanNodeId) {
+        // A scan node id is unique in the query. Without one (column statistics), name the group by catalog and
+        // database too, so t of db1 and t of db2 do not overwrite each other.
+        return tableName + (scanNodeId >= 0 ? "[node=" + scanNodeId + "]" : "[" + catalog + "/" + dbName + "]");
+    }
+
+    // An Iceberg scan report as profile fields, in reading order. Counters the scan did not report are left out.
+    @VisibleForTesting
+    static Map<String, String> scanMetricsFields(
+            ScanReport report, int cachedDataManifests, long cachedDataFileEntries) {
+        Map<String, String> fields = new LinkedHashMap<>();
+        fields.put("Table", report.tableName());
+        fields.put("SnapshotId", String.valueOf(report.snapshotId()));
+        fields.put("Filter", String.valueOf(report.filter()));
+        fields.put("ProjectedFieldNames", String.valueOf(report.projectedFieldNames()));
+        ScanMetricsResult metrics = report.scanMetrics();
+        if (metrics == null) {
+            return fields;
+        }
+        TimerResult planning = metrics.totalPlanningDuration();
+        if (planning != null && planning.totalDuration() != null) {
+            fields.put("TotalPlanningDuration", DebugUtil.getPrettyStringMs(planning.totalDuration().toMillis()));
+        }
+        putCounter(fields, "ResultDataFiles", metrics.resultDataFiles());
+        putCounter(fields, "ResultDeleteFiles", metrics.resultDeleteFiles());
+        putCounter(fields, "TotalDataManifests", metrics.totalDataManifests());
+        putCounter(fields, "ScannedDataManifests", metrics.scannedDataManifests());
+        putCounter(fields, "SkippedDataManifests", metrics.skippedDataManifests());
+        fields.put("CachedDataManifests", String.valueOf(cachedDataManifests));
+        fields.put("CachedDataFileEntries", String.valueOf(cachedDataFileEntries));
+        putCounter(fields, "TotalDeleteManifests", metrics.totalDeleteManifests());
+        putCounter(fields, "ScannedDeleteManifests", metrics.scannedDeleteManifests());
+        putCounter(fields, "SkippedDeleteManifests", metrics.skippedDeleteManifests());
+        putCounter(fields, "SkippedDataFiles", metrics.skippedDataFiles());
+        putCounter(fields, "SkippedDeleteFiles", metrics.skippedDeleteFiles());
+        putCounter(fields, "IndexedDeleteFiles", metrics.indexedDeleteFiles());
+        putCounter(fields, "EqualityDeleteFiles", metrics.equalityDeleteFiles());
+        putCounter(fields, "PositionalDeleteFiles", metrics.positionalDeleteFiles());
+        putCounter(fields, "TotalFileSize", metrics.totalFileSizeInBytes());
+        putCounter(fields, "TotalDeleteFileSize", metrics.totalDeleteFileSizeInBytes());
+        return fields;
+    }
+
+    private static void putCounter(Map<String, String> fields, String name, CounterResult counter) {
+        if (counter == null) {
+            return;
+        }
+        fields.put(name, counter.unit() == MetricsContext.Unit.BYTES ?
+                DebugUtil.getPrettyStringBytes(counter.value()) : String.valueOf(counter.value()));
+    }
+
+    private String planningIoKey(String dbName, String tableName, int scanNodeId) {
+        return catalogName + "." + dbName + "." + tableName + "#" + scanNodeId;
+    }
+
+    // I/O of one phase on a table that is not yet any scan's: kept until the table's first scan plans.
+    private IcebergPlanningIoStats tableIo(String dbName, String tableName, String phase) {
+        return planningIoStats.computeIfAbsent(planningIoKey(dbName, tableName, -1) + "/" + phase,
+                k -> new IcebergPlanningIoStats());
+    }
+
+    // The planning I/O of one scan, by phase.
+    private static final class ScanIo {
+        private final IcebergPlanningIoStats tableLoad;
+        private final IcebergPlanningIoStats optimizer;
+        private final IcebergPlanningIoStats planning;
+
+        private ScanIo(IcebergPlanningIoStats tableLoad, IcebergPlanningIoStats optimizer,
+                       IcebergPlanningIoStats planning) {
+            this.tableLoad = tableLoad;
+            this.optimizer = optimizer;
+            this.planning = planning;
+        }
+
+        // Changes whenever a request or a retry is counted in any phase.
+        private long version() {
+            return tableLoad.getRequests() + optimizer.getRequests() + planning.getRequests() +
+                    tableLoad.getRetries() + optimizer.getRetries() + planning.getRetries();
+        }
+    }
+
+    // The planning I/O of a scan. The first scan of a table takes the I/O done on the table before any scan planned,
+    // phase by phase: the table load, and the optimizer (statistics, plannings without a scan node).
+    private ScanIo claimScanIo(String dbName, String tableName, int scanNodeId) {
+        String scanKey = planningIoKey(dbName, tableName, scanNodeId);
+        IcebergPlanningIoStats planning = planningIoStats.computeIfAbsent(scanKey, k -> new IcebergPlanningIoStats());
+        return new ScanIo(claimTableIo(dbName, tableName, IO_PHASE_TABLE_LOAD, scanKey),
+                claimTableIo(dbName, tableName, IO_PHASE_OPTIMIZER, scanKey), planning);
+    }
+
+    // Records the planning I/O of a scan whose files came from the split cache: no planning ran for it, but the I/O
+    // done on the table before -- often the very planning that filled the cache -- is still its to show.
+    private void publishCachedScanIo(String dbName, String tableName, GetRemoteFilesParams params) {
+        if (params.getScanNodeId() >= 0) {
+            recordPlanningIo(dbName, tableName, params.getScanNodeId(),
+                    claimScanIo(dbName, tableName, params.getScanNodeId()));
+        }
+    }
+
+    // Moves a table's pending I/O of one phase to a scan, and returns the scan's I/O of that phase.
+    private IcebergPlanningIoStats claimTableIo(String dbName, String tableName, String phase, String scanKey) {
+        IcebergPlanningIoStats claimed = planningIoStats.computeIfAbsent(scanKey + "/" + phase,
+                k -> new IcebergPlanningIoStats());
+        IcebergPlanningIoStats pending = planningIoStats.remove(planningIoKey(dbName, tableName, -1) + "/" + phase);
+        if (pending != null) {
+            claimed.add(pending);
+        }
+        return claimed;
+    }
+
+    private IcebergPlanningIoStats.Scope enterTableIo(String dbName, String tableName, String phase) {
+        return IcebergPlanningIoStats.enterIfNone(tableIo(dbName, tableName, phase));
+    }
+
+    // The optimizer's I/O on a table: statistics, partition ranges, delete files, metadata preparation.
+    private IcebergPlanningIoStats.Scope enterTableIo(Table table) {
+        IcebergTable icebergTable = (IcebergTable) table;
+        return enterTableIo(icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), IO_PHASE_OPTIMIZER);
+    }
+
+    // The planning pool, carrying the calling thread's planning I/O stats if it has any.
+    private ExecutorService planningExecutor() {
+        IcebergPlanningIoStats current = IcebergPlanningIoStats.current();
+        return current == null ? jobPlanningExecutor : current.wrap(jobPlanningExecutor);
+    }
+
+    // One group per scan in the profile:
+    //   PlanningIO:
+    //     store_sales[node=0]:
+    //        - Table: iceberg.db1.store_sales
+    //        - Requests: 2 (HEAD: 0, GET: 2)
+    //        - IOTime: 40ms
+    //        - Retries: 0
+    //        - Slowest: GET xxx-m0.avro 24ms
+    //        - TableLoad: 1 (HEAD: 0, GET: 1), 10ms
+    //        - Optimizer: 0 (HEAD: 0, GET: 0), 0ms
+    //        - Planning: 1 (HEAD: 0, GET: 1), 30ms
+    // The totals cover the three phases. The profile nests on '.', so the group name keeps the table name only; the
+    // qualified name is a field. The stats are per scan and per query, so a later planning of the same scan records
+    // the sum of all.
+    private void recordPlanningIo(String dbName, String tableName, int scanNodeId, ScanIo scanIo) {
+        IcebergPlanningIoStats tableLoad = scanIo.tableLoad;
+        IcebergPlanningIoStats optimizer = scanIo.optimizer;
+        IcebergPlanningIoStats planning = scanIo.planning;
+        IcebergPlanningIoStats total = new IcebergPlanningIoStats();
+        total.add(tableLoad);
+        total.add(optimizer);
+        total.add(planning);
+
+        String prefix = "ICEBERG.PlanningIO." + scanProfileGroup(catalogName, dbName, tableName, scanNodeId) + ".";
+        Tracers.record(EXTERNAL, prefix + "Table", catalogName + "." + dbName + "." + tableName);
+        Tracers.record(EXTERNAL, prefix + "Requests", total.formatRequests());
+        Tracers.record(EXTERNAL, prefix + "IOTime", total.formatIoTime());
+        Tracers.record(EXTERNAL, prefix + "Retries", String.valueOf(total.getRetries()));
+        String slowest = total.formatSlowest();
+        if (slowest != null) {
+            Tracers.record(EXTERNAL, prefix + "Slowest", slowest);
+        }
+        Tracers.record(EXTERNAL, prefix + IO_PHASE_TABLE_LOAD, tableLoad.formatPhase());
+        Tracers.record(EXTERNAL, prefix + IO_PHASE_OPTIMIZER, optimizer.formatPhase());
+        Tracers.record(EXTERNAL, prefix + "Planning", planning.formatPhase());
+>>>>>>> c07118e ([Enhancement] Bypass parallel planning for a single cached Iceberg data manifest (#85399))
     }
 
     private void closeUnchecked(AutoCloseable closeable, String closeableName, String dbName, String tableName,

@@ -79,6 +79,17 @@ products: [oss, enterprise, cloud, anywhere]
     Reason:
 ```
 
+对于 Iceberg 查询，`Planner` 下的 `ICEBERG.ScanMetrics` 为每次扫描记录以下字段。
+
+| 字段 | 描述 |
+|------|------|
+| `ScannedDataManifests` | 扫描的 data manifest 数量，包含命中缓存的 manifest。 |
+| `CachedDataManifests` | 从 FE manifest 条目缓存获取的 data manifest 数量。 |
+| `CachedDataFileEntries` | 这些缓存 manifest 在文件级裁剪前提供的数据文件元数据条目数。 |
+| `ResultDataFiles` | 文件级裁剪后选中扫描的数据文件数。 |
+
+同一 manifest 或文件在不同扫描中分别计数。
+
 ### 执行概览指标
 
 高层次的执行统计：
