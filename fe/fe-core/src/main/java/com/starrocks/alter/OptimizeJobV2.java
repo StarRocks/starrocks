@@ -91,6 +91,7 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
 
     @SerializedName(value = "rewriteTasks")
     private List<OptimizeTask> rewriteTasks = Lists.newArrayList();
+    private final Set<String> rewritesNotVisible = Sets.newHashSet();
     private int progress = 0;
 
     @SerializedName(value = "sourcePartitionNames")
@@ -430,6 +431,7 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
                             // Not visible yet, mark this task as FAILED to avoid replacing this partition.
                             LOG.warn("optimize task {} not visible yet, mark as FAILED (temp partition: {}, pid: {})",
                                     rewriteTask.getName(), rewriteTask.getTempPartitionName(), tmpPartition.getId());
+                            rewritesNotVisible.add(rewriteTask.getName());
                             rewriteTask.setOptimizeTaskState(Constants.TaskRunState.FAILED);
                         } else {
                             rewriteTask.setOptimizeTaskState(Constants.TaskRunState.SUCCESS);
@@ -512,7 +514,9 @@ public class OptimizeJobV2 extends AlterJobV2 implements GsonPostProcessable {
                     sourcePartitionNames.remove(rewriteTask.getPartitionName());
                     tmpPartitionNames.remove(rewriteTask.getTempPartitionName());
                     targetTable.dropTempPartition(rewriteTask.getTempPartitionName(), true);
-                    if (rewriteTask.getOptimizeTaskState() == Constants.TaskRunState.FAILED) {
+                    if (rewritesNotVisible.contains(rewriteTask.getName())) {
+                        skippedPartitions.add(rewriteTask.getPartitionName() + " rewritten data is not visible yet");
+                    } else if (rewriteTask.getOptimizeTaskState() == Constants.TaskRunState.FAILED) {
                         skippedPartitions.add(rewriteTask.getPartitionName() + " rewrite task execute failed");
                     } else {
                         skippedPartitions.add(rewriteTask.getPartitionName() + " has ingestion during optimize");

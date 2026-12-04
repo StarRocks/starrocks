@@ -18,6 +18,7 @@ import com.google.gson.JsonObject;
 import com.starrocks.alter.AlterJobV2.JobState;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.GlobalStateMgrTestUtil;
+import com.starrocks.catalog.HashDistributionInfo;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
@@ -44,7 +45,9 @@ import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.LocalMetastore;
 import com.starrocks.sql.analyzer.DDLTestBase;
+import com.starrocks.sql.ast.AddPartitionClause;
 import com.starrocks.sql.ast.AlterTableStmt;
+import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.utframe.UtFrameUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -52,6 +55,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
@@ -245,6 +249,9 @@ public class OptimizeJobV2Test extends DDLTestBase {
         // All tasks should be turned to FAILED due to not visible
         for (OptimizeTask t : job.getOptimizeTasks()) {
             Assertions.assertEquals(Constants.TaskRunState.FAILED, t.getOptimizeTaskState());
+            String message = optimizeMessage(job);
+            Assertions.assertTrue(message.contains(t.getPartitionName() + " rewritten data is not visible yet"),
+                    message);
         }
         // All partitions rewrite failed, job should be CANCELLED
         Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
@@ -280,9 +287,23 @@ public class OptimizeJobV2Test extends DDLTestBase {
             GlobalStateMgr.getCurrentState().getTaskManager().getTaskRunManager().getTaskRunHistory().addHistory(s);
         }
 
-        // Should proceed to finish
-        job.runRunningJob();
-        Assertions.assertEquals(JobState.FINISHED, job.getJobState());
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        EditLog previousEditLog = state.getEditLog();
+        EditLog editLog = Mockito.spy(previousEditLog);
+        state.setEditLog(editLog);
+        try {
+            job.errMsg = "waiting for table to be stable";
+            job.runRunningJob();
+            Assertions.assertEquals(JobState.FINISHED, job.getJobState());
+            Assertions.assertEquals("", optimizeMessage(job));
+
+            ArgumentCaptor<AlterJobV2> journalEntry = ArgumentCaptor.forClass(AlterJobV2.class);
+            Mockito.verify(editLog).logAlterJob(journalEntry.capture());
+            Assertions.assertEquals(JobState.FINISHED, journalEntry.getValue().getJobState());
+            Assertions.assertEquals("", optimizeMessage(journalEntry.getValue()));
+        } finally {
+            state.setEditLog(previousEditLog);
+        }
     }
 
     @Test
@@ -541,46 +562,47 @@ public class OptimizeJobV2Test extends DDLTestBase {
     }
 
     @Test
-    public void testOptimizeFailedByVersion() throws Exception {
-        SchemaChangeHandler schemaChangeHandler = GlobalStateMgr.getCurrentState().getSchemaChangeHandler();
+    public void testColumnChangeCancelledByPartitionCreatedDuringJob() throws Exception {
+        // A partition created while the job runs, as a load creates one by expression, keeps the old distribution
+        // columns: the job must not give the table new ones, or no load could write that partition with the others.
+        OlapTable table = createPartitionedTable("t_optimize_column_change_new_partition");
+        OptimizeJobV2 job = submitOptimize(table, "DISTRIBUTED BY HASH(v1) BUCKETS 2");
         Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(GlobalStateMgrTestUtil.testDb1);
-        OlapTable olapTable =
-                    (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), "testTable2");
+        AlterTableStmt addPartition = (AlterTableStmt) UtFrameUtils.parseStmtWithNewParser(
+                "ALTER TABLE " + table.getName() + " ADD PARTITION p3 VALUES LESS THAN ('30')", starRocksAssert.getCtx());
+        GlobalStateMgr.getCurrentState().getLocalMetastore().addPartitions(starRocksAssert.getCtx(), db,
+                table.getName(), (AddPartitionClause) addPartition.getAlterClauseList().get(0));
 
-        String stmt = "alter table testTable2 distributed by hash(v1)";
-        AlterTableStmt alterStmt = (AlterTableStmt) UtFrameUtils.parseStmtWithNewParser(stmt, starRocksAssert.getCtx());
-        schemaChangeHandler.process(alterStmt.getAlterClauseList(), db, olapTable);
-        Map<Long, AlterJobV2> alterJobsV2 = schemaChangeHandler.getAlterJobsV2();
-        Assertions.assertEquals(1, alterJobsV2.size());
-        OptimizeJobV2 optimizeJob = spyPreviousTxnFinished((OptimizeJobV2) alterJobsV2.values().stream().findAny().get());
-
-        // runPendingJob
-        optimizeJob.runPendingJob();
-        Assertions.assertEquals(JobState.WAITING_TXN, optimizeJob.getJobState());
-
-        // runWaitingTxnJob
-        optimizeJob.runWaitingTxnJob();
-        Assertions.assertEquals(JobState.RUNNING, optimizeJob.getJobState());
-
-        // runRunningJob
-        List<OptimizeTask> optimizeTasks = optimizeJob.getOptimizeTasks();
-        Assertions.assertEquals(2, optimizeTasks.size());
-        optimizeTasks.get(0).setOptimizeTaskState(Constants.TaskRunState.SUCCESS);
-        optimizeTasks.get(1).setOptimizeTaskState(Constants.TaskRunState.SUCCESS);
-
-        for (Partition p : olapTable.getPartitions()) {
-            p.getDefaultPhysicalPartition().setVisibleVersion(
-                    p.getDefaultPhysicalPartition().getVisibleVersion() + 1, 0);
+        for (OptimizeTask task : job.getOptimizeTasks()) {
+            task.setOptimizeTaskState(Constants.TaskRunState.SUCCESS);
         }
+        job.run();
 
-        try {
-            optimizeJob.runRunningJob();
-        } catch (AlterCancelException e) {
-            optimizeJob.cancel(e.getMessage());
+        Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
+        Assertions.assertTrue(job.errMsg.contains("can not change distribution columns") && job.errMsg.contains("p3"),
+                job.errMsg);
+        Assertions.assertEquals(OlapTableState.NORMAL, table.getState());
+        Assertions.assertTrue(table.getTempPartitions().isEmpty());
+        Assertions.assertEquals(List.of("k1"), MetaUtils.getColumnNamesByColumnIds(table.getIdToColumn(),
+                ((HashDistributionInfo) table.getDefaultDistributionInfo()).getDistributionColumns()));
+    }
+
+    @Test
+    public void testOptimizeFailedByVersion() throws Exception {
+        OlapTable table = createPartitionedTable("t_optimize_all_versions_changed");
+        OptimizeJobV2 job = submitOptimize(table, "DISTRIBUTED BY HASH(k1) BUCKETS 2");
+        for (Partition partition : table.getPartitions()) {
+            PhysicalPartition physicalPartition = partition.getDefaultPhysicalPartition();
+            physicalPartition.setVisibleVersion(physicalPartition.getVisibleVersion() + 1, 0);
         }
+        for (OptimizeTask task : job.getOptimizeTasks()) {
+            task.setOptimizeTaskState(Constants.TaskRunState.SUCCESS);
+        }
+        job.run();
 
-        // finish alter tasks
-        Assertions.assertEquals(JobState.CANCELLED, optimizeJob.getJobState());
+        Assertions.assertEquals(JobState.CANCELLED, job.getJobState());
+        Assertions.assertEquals(1, table.getDefaultDistributionInfo().getBucketNum());
+        Assertions.assertTrue(optimizeMessage(job).contains("all partitions rewrite failed"));
     }
 
     @Test
@@ -598,7 +620,7 @@ public class OptimizeJobV2Test extends DDLTestBase {
         UtFrameUtils.setUpForPersistTest();
         try {
             UtFrameUtils.PseudoJournalReplayer.resetFollowerJournalQueue();
-            OptimizeJobV2 job = submitOptimize(table, "DISTRIBUTED BY HASH(k1) BUCKETS 2");
+            OptimizeJobV2 job = submitOptimize(table, "DISTRIBUTED BY HASH(K1) BUCKETS 2");
             EditLog editLog = Mockito.spy(state.getEditLog());
             Mockito.doAnswer(invocation -> {
                 AlterJobV2 snapshot = invocation.getArgument(0);
