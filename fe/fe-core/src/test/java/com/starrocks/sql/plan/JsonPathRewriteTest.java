@@ -19,6 +19,7 @@ import com.starrocks.catalog.Table;
 import com.starrocks.common.FeConstants;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.StatisticStorage;
+import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -36,6 +37,7 @@ import java.util.stream.Stream;
 import static java.util.stream.Stream.of;
 
 public class JsonPathRewriteTest extends PlanTestBase {
+    private static final int MAX_LEN = TypeFactory.getOlapMaxVarcharLength();
 
     @BeforeAll
     public static void beforeAll() throws Exception {
@@ -71,19 +73,21 @@ public class JsonPathRewriteTest extends PlanTestBase {
                 Arguments.of(
                         "select get_json_string(c2, 'f2') as f2_str from extend_predicate",
                         "  1:Project\n  |  <slot 3> : 4: c2.f2\n",
-                        "ExtendedColumnAccessPath: [/c2(varchar)/f2(varchar)]"
+                        "ExtendedColumnAccessPath: [/c2(varchar(" + MAX_LEN + "))/f2(varchar(" + MAX_LEN + "))]"
                 ),
                 // [2]
                 Arguments.of(
                         "select get_json_string(c2, '$.f2.f3') as f2_str from extend_predicate",
                         "  1:Project\n  |  <slot 3> : 4: c2.f2.f3\n",
-                        "ExtendedColumnAccessPath: [/c2(varchar)/f2(varchar)/f3(varchar)]"
+                        "ExtendedColumnAccessPath: [/c2(varchar(" + MAX_LEN
+                                + "))/f2(varchar(" + MAX_LEN + "))/f3(varchar(" + MAX_LEN + "))]"
                 ),
                 // [3]
                 Arguments.of(
                         "select get_json_string(c2, 'f1.f2.f3') as f2_str from extend_predicate",
                         "  1:Project\n  |  <slot 3> : 4: c2.f1.f2.f3\n",
-                        "ExtendedColumnAccessPath: [/c2(varchar)/f1(varchar)/f2(varchar)/f3(varchar)]"
+                        "ExtendedColumnAccessPath: [/c2(varchar(" + MAX_LEN + "))/f1(varchar(" + MAX_LEN + "))"
+                                + "/f2(varchar(" + MAX_LEN + "))/f3(varchar(" + MAX_LEN + "))]"
                 ),
                 // [4]
                 Arguments.of(
@@ -146,7 +150,7 @@ public class JsonPathRewriteTest extends PlanTestBase {
                         "  3:Project\n" +
                                 "  |  <slot 3> : 3: c1\n" +
                                 "  |  <slot 8> : 9: c2.f8\n",
-                        "ExtendedColumnAccessPath: [/c2(varchar)/f8(varchar)]"
+                        "ExtendedColumnAccessPath: [/c2(varchar(" + MAX_LEN + "))/f8(varchar(" + MAX_LEN + "))]"
                 ),
                 // [12] Join: self-join with JSON predicate pushdown
                 Arguments.of(
@@ -197,7 +201,8 @@ public class JsonPathRewriteTest extends PlanTestBase {
                         "select * from extend_predicate where get_json_int(c2, 'f10') = 1 or get_json_string(c2, " +
                                 "'f11') = 'abc'",
                         "PREDICATES: (3: c2.f10 = 1) OR (4: c2.f11 = 'abc')",
-                        " ExtendedColumnAccessPath: [/c2(bigint(20))/f10(bigint(20)), /c2(varchar)/f11(varchar)]"
+                        " ExtendedColumnAccessPath: [/c2(bigint(20))/f10(bigint(20)), "
+                                + "/c2(varchar(" + MAX_LEN + "))/f11(varchar(" + MAX_LEN + "))]"
                 ),
                 // [17] JSON expression in nested function
                 Arguments.of(
@@ -224,7 +229,7 @@ public class JsonPathRewriteTest extends PlanTestBase {
                         "0:MetaScan\n" +
                                 "     Table: extend_predicate\n" +
                                 "     <id 6> : dict_merge_c2.f1\n",
-                        "     ExtendedColumnAccessPath: [/c2(varchar)/f1(varchar)]\n"
+                        "     ExtendedColumnAccessPath: [/c2(varchar(" + MAX_LEN + "))/f1(varchar(" + MAX_LEN + "))]\n"
                 ),
                 // [21] Test parameter type validation - get_json_string(string, string) should not be rewritten
                 Arguments.of(
@@ -414,7 +419,7 @@ public class JsonPathRewriteTest extends PlanTestBase {
             String sql = "select get_json_string(j_new, 'f1') from json_rename";
             String verbosePlan = getVerboseExplain(sql);
             // The ExtendedColumnAccessPath should still be rooted at the original ColumnId "j"
-            assertContains(verbosePlan, "ExtendedColumnAccessPath: [/j(varchar)/f1(varchar)]");
+            assertContains(verbosePlan, "ExtendedColumnAccessPath: [/j(varchar(" + MAX_LEN + "))/f1(varchar(" + MAX_LEN + "))]");
         } finally {
             starRocksAssert.dropTable("json_rename");
         }
@@ -459,7 +464,8 @@ public class JsonPathRewriteTest extends PlanTestBase {
             String okSql =
                     "select get_json_string(j, 'Campaign') a, get_json_string(j, 'title') b from json_case_collision";
             String okPlan = getVerboseExplain(okSql);
-            assertContains(okPlan, "ExtendedColumnAccessPath: [/j(varchar)/Campaign(varchar), /j(varchar)/title(varchar)]");
+            assertContains(okPlan, "ExtendedColumnAccessPath: [/j(varchar(" + MAX_LEN + "))/Campaign(varchar(" + MAX_LEN + ")), "
+                    + "/j(varchar(" + MAX_LEN + "))/title(varchar(" + MAX_LEN + "))]");
         } finally {
             starRocksAssert.dropTable("json_case_collision");
         }
@@ -558,7 +564,7 @@ public class JsonPathRewriteTest extends PlanTestBase {
                             + "where get_json_int(a.j, '$.x') = 1 and get_json_string(b.j, '$.x') = '2'");
             // Each side keeps the type its own expression asked for.
             assertContains(plan, "ExtendedColumnAccessPath: [/j(bigint(20))/x(bigint(20))]");
-            assertContains(plan, "ExtendedColumnAccessPath: [/j(varchar)/x(varchar)]");
+            assertContains(plan, "ExtendedColumnAccessPath: [/j(varchar(" + MAX_LEN + "))/x(varchar(" + MAX_LEN + "))]");
         } finally {
             starRocksAssert.dropTable("json_cross_scan");
             connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
@@ -585,7 +591,7 @@ public class JsonPathRewriteTest extends PlanTestBase {
                             + "select count(*) from c c1 join c c2 on c1.k = c2.k "
                             + "where get_json_int(c1.j, '$.x') = 1 and get_json_string(c2.j, '$.x') = '2'");
             assertContains(plan, "ExtendedColumnAccessPath: [/j(bigint(20))/x(bigint(20))]");
-            assertContains(plan, "ExtendedColumnAccessPath: [/j(varchar)/x(varchar)]");
+            assertContains(plan, "ExtendedColumnAccessPath: [/j(varchar(" + MAX_LEN + "))/x(varchar(" + MAX_LEN + "))]");
         } finally {
             starRocksAssert.dropTable("json_cte_scan");
             connectContext.getSessionVariable().setCboCteReuse(cteReuse);
@@ -781,8 +787,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
         }
     }
 
-<<<<<<< HEAD
-=======
     @Test
     @SuppressWarnings("unchecked")
     public void testScanColumnStatisticsSurviveJsonPath() throws Exception {
@@ -847,58 +851,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
         Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
     }
 
-    /**
-     * An AGG or UNIQUE table merges the rows of one key on read, one column at a time, and the
-     * extended column is materialized per segment -- below that merge. The merge therefore runs the
-     * extended column's own aggregation over the subfield alone.
-     *
-     * <p>Only REPLACE means the same thing there as on the JSON it was cut from. REPLACE_IF_NOT_NULL
-     * does not: "the JSON is NULL" and "the JSON has no such key" reach the subcolumn as one NULL,
-     * and the two have to merge differently. Measured on a cluster, both single-column aggregations
-     * answer one of them wrong -- REPLACE returns NULL for a key whose older JSON should have
-     * survived the merge, REPLACE_IF_NOT_NULL carries that older subfield onto the newer JSON. So no
-     * extended column is built over such a root; the expression stays on the JSON column, which
-     * merges first and reads the subfield afterwards.
-     */
-    @Test
-    public void testDeclineRewriteWhenTheAggregationCannotRunOnTheSubcolumn() throws Exception {
-        starRocksAssert.withTable("create table json_agg_replace_if_not_null (k int, j json replace_if_not_null)"
-                + " aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
-        starRocksAssert.withTable("create table json_agg_replace (k int, j json replace)"
-                + " aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
-        starRocksAssert.withTable("create table json_unique (k int, j json)"
-                + " unique key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
-        try {
-            String plan = getVerboseExplain("select get_json_string(j, '$.s') from json_agg_replace_if_not_null");
-            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
-            // Declining leaves the expression on the JSON column, which answers correctly, and the
-            // subfield pruning channel still prunes the read.
-            assertContains(plan, "get_json_string");
-            assertContains(plan, "ColumnAccessPath");
-
-            // The predicate side goes through the same rewrite.
-            plan = getVerboseExplain(
-                    "select k from json_agg_replace_if_not_null where get_json_string(j, '$.s') = 'x'");
-            Assertions.assertFalse(plan.contains("ExtendedColumnAccessPath"), plan);
-
-            // REPLACE is faithful on a subfield, so the pushdown stays.
-            plan = getVerboseExplain("select get_json_string(j, '$.s') from json_agg_replace");
-            Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
-
-            // Every UNIQUE value column is REPLACE.
-            plan = getVerboseExplain("select get_json_string(j, '$.s') from json_unique");
-            Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
-
-            // A DUPLICATE table's value columns carry no aggregation at all.
-            plan = getVerboseExplain("select get_json_string(c2, '$.s') from extend_predicate");
-            Assertions.assertTrue(plan.contains("ExtendedColumnAccessPath"), plan);
-        } finally {
-            starRocksAssert.dropTable("json_agg_replace_if_not_null");
-            starRocksAssert.dropTable("json_agg_replace");
-            starRocksAssert.dropTable("json_unique");
-        }
-    }
-
     private static String jsonPathOfDepth(int depth) {
         StringBuilder path = new StringBuilder("$");
         for (int i = 0; i < depth; i++) {
@@ -907,5 +859,4 @@ public class JsonPathRewriteTest extends PlanTestBase {
         return path.toString();
     }
 
->>>>>>> 53d0dc7 ([BugFix] Keep table-column statistics for JSON path scans (#85371))
 }

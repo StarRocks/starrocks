@@ -921,7 +921,7 @@ This topic introduces the following types of FE configurations:
 - Type: Int
 - Unit: Seconds
 - Is mutable: No
-- Description: DNS cache TTL (Time-To-Live) in seconds for successful DNS lookups. This sets the Java security property `networkaddress.cache.ttl` which controls how long the JVM caches successful DNS lookups. Set this item to `-1` to allow the system to always cache the infomration, or `0` to disable caching. This is particularly useful in environments where IP addresses change frequently, such as Kubernetes deployments or when dynamic DNS is used.
+- Description: DNS cache TTL (Time-To-Live) in seconds for successful DNS lookups. This sets the Java security property `networkaddress.cache.ttl` which controls how long the JVM caches successful DNS lookups. Set this item to `-1` to allow the system to always cache the infomration, or `0` to disable caching. This is particularly useful in environments where IP addresses change frequently, such as Kubernetes deployments or when dynamic DNS is used. The FE also keeps the last resolved IP address of the hostname of each BE and CN node, so that requests use it without waiting on DNS. Once that address is older than this TTL, the FE re-resolves the hostname in the background, and keeps the last resolved address if the lookup fails. With `-1`, each hostname is resolved only once, so the FE keeps using the old address of a node whose IP address changes until the FE restarts. With `0`, the hostname is resolved every time it is used and each use waits for DNS: a slow or unreachable DNS server then delays loads and queries, and a load that waits while holding a table lock also blocks other operations on that table, such as DDL and compaction. How long a single DNS lookup can wait is set by the resolver of the operating system, not by this item. On Linux, it is the `timeout` resolver option (5 seconds by default) multiplied by the `attempts` option (2 by default), and longer when `/etc/resolv.conf` lists several name servers or the hostname is tried with several `search` domains. To shorten it, lower these options in `/etc/resolv.conf` on the FE host. To lower them for the FE process only, add a line such as `RES_OPTIONS="timeout:1 attempts:2"` to **fe.conf**; the FE startup script passes it to the FE process as an environment variable. With a shorter timeout, lookups that a slow DNS server would have answered fail instead.
 - Introduced in: v3.5.11, v4.0.4
 
 ### `enable_http_async_handler`
@@ -1417,6 +1417,15 @@ This topic introduces the following types of FE configurations:
 - Is mutable: No
 - Description: Number of background cleaner threads for the Berkeley DB Java Edition (JE) environment used by StarRocks journal. This value is read during environment initialization in `BDBEnvironment.initConfigs` and applied to `EnvironmentConfig.CLEANER_THREADS` using `Config.bdbje_cleaner_threads`. It controls parallelism for JE log cleaning and space reclamation; increasing it can speed up cleaning at the cost of additional CPU and I/O interference with foreground operations. Changes take effect only when the BDB environment is (re)initialized, so a frontend restart is required to apply a new value.
 - Introduced in: v3.2.0
+
+### `bdbje_free_disk_size`
+
+- Default: 5368709120
+- Type: Long
+- Unit: Bytes
+- Is mutable: No
+- Description: The free space that Berkeley DB JE (bdb-je) keeps on the volume of `meta_dir`. The default value is 5 GiB, the same as the bdb-je default. FE also checks this value at startup and refuses to start if the free space on the volume is less than it. If an FE cannot start because the metadata volume is nearly full, you can lower this value temporarily so that bdb-je can open and reclaim its reserved files. bdb-je needs this headroom for housekeeping, so with a value far below the default, FE may start but reject metadata writes. Changes take effect after FE restarts.
+- Introduced in: v4.2.0
 
 ### `bdbje_heartbeat_timeout_second`
 
