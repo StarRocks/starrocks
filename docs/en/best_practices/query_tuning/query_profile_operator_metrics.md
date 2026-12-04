@@ -84,6 +84,17 @@ Example:
 
 
 
+For Iceberg queries, `ICEBERG.ScanMetrics` in the `Planner` section includes these fields for each scan.
+
+| Field | Description |
+|-------|-------------|
+| `ScannedDataManifests` | Number of data manifests scanned, including cached manifests. |
+| `CachedDataManifests` | Number of data manifests served by the FE manifest entry cache. |
+| `CachedDataFileEntries` | Number of data file metadata entries supplied by those cached manifests before file-level pruning. |
+| `ResultDataFiles` | Number of data files selected for scanning after file-level pruning. |
+
+Repeated scans of the same manifest or file are counted separately.
+
 ### Execution Overview Metrics
 
 High-level execution statistics:
