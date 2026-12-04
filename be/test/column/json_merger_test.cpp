@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "column/binary_column.h"
 #include "column/fixed_length_column.h"
 #include "column/json_column.h"
 #include "column/nullable_column.h"
@@ -383,4 +384,93 @@ TEST(JsonMergerTest, WholeColumnMergeStillNullsAnEmptyResult) {
     EXPECT_TRUE(result->is_null(2));
 }
 
+<<<<<<< HEAD
+=======
+TEST(JsonMergerTest, FlattenPreservesJsonNullSeparatelyFromSqlNullAndNone) {
+    for (bool nullable_input : {false, true}) {
+        auto data = JsonColumn::create();
+        const std::vector<JsonValue> values = {JsonValue::parse(R"({"a":1})").value(),
+                                               JsonValue::from_null(),
+                                               JsonValue::parse("{}").value(),
+                                               JsonValue::parse(R"("null")").value(),
+                                               JsonValue::parse("[1,null]").value(),
+                                               JsonValue::from_int(7),
+                                               JsonValue::from_none()};
+        for (const auto& value : values) {
+            data->append(value);
+        }
+        ColumnPtr input;
+        if (nullable_input) {
+            auto nulls = NullColumn::create();
+            nulls->append_default(values.size());
+            auto nullable = NullableColumn::create(std::move(data), std::move(nulls));
+            nullable->append_nulls(1);
+            input = std::move(nullable);
+        } else {
+            input = std::move(data);
+        }
+
+        JsonFlattener flattener({"a"}, {TYPE_BIGINT}, true);
+        flattener.flatten(input.get());
+        Columns flat;
+        for (auto& column : flattener.mutable_result()) {
+            flat.emplace_back(std::move(column));
+        }
+        const auto* remain = down_cast<const JsonColumn*>(flat.back().get());
+        ASSERT_EQ(input->size(), remain->size());
+        // None and SQL NULL must retain the old empty placeholder; JSON null must not use it.
+        EXPECT_TRUE(remain->get_object(1)->to_vslice().isNull());
+        EXPECT_FALSE(remain->get_object(1)->is_invalid());
+        EXPECT_TRUE(remain->get_object(6)->is_invalid());
+        if (nullable_input) {
+            EXPECT_TRUE(remain->get_object(7)->is_invalid());
+        }
+
+        JsonMerger merger({"a"}, {TYPE_BIGINT}, true);
+        auto merged = merger.merge(flat);
+        for (size_t row = 0; row < 6; ++row) {
+            EXPECT_EQ(values[row], *merged->get(row).get_json()) << "row=" << row;
+        }
+        // Requesting a nullable result must not turn the JSON null payload into a SQL NULL flag.
+        merger.set_output_nullable(true);
+        auto nullable_merged = merger.merge(flat);
+        EXPECT_FALSE(nullable_merged->is_null(1));
+        EXPECT_TRUE(value_at(nullable_merged, 1).to_vslice().isNull());
+
+        // Read-side extraction has no remain output and must still produce null child values.
+        JsonFlattener field_only({"a"}, {TYPE_BIGINT}, false);
+        field_only.flatten(input.get());
+        auto fields = field_only.mutable_result();
+        ASSERT_EQ(1, fields.size());
+        EXPECT_EQ(1, fields[0]->get(0).get_int64());
+        EXPECT_TRUE(fields[0]->is_null(1));
+        EXPECT_TRUE(fields[0]->is_null(6));
+        if (nullable_input) EXPECT_TRUE(fields[0]->is_null(7));
+    }
+}
+
+// The leaf type reaching the merger is whatever the query asked to read the subfield as, not a type
+// the storage layer promises to hold, and JSON_MERGE_FUNC is keyed by the latter -- it has no entry
+// for TYPE_CHAR (which JSON_EXTRACT_FUNC does accept) nor for TYPE_BOOLEAN. The lookup used to be
+// `JSON_MERGE_FUNC.at(type)` behind a DCHECK, so in a release build an unmapped leaf threw
+// std::out_of_range out of a void function and killed the BE process. Degrade the value instead.
+TEST(JsonMergerTest, UnmappedLeafTypeDegradesToNullInsteadOfCrashing) {
+    auto mapped = NullableColumn::create(Int64Column::create(), NullColumn::create());
+    mapped->append_datum(Datum(int64_t{7}));
+    auto unmapped = NullableColumn::create(BinaryColumn::create(), NullColumn::create());
+    unmapped->append_datum(Datum(Slice("hello")));
+
+    Columns columns;
+    columns.emplace_back(std::move(mapped));
+    columns.emplace_back(std::move(unmapped));
+
+    JsonMerger merger({"k", "s"}, {TYPE_BIGINT, TYPE_CHAR});
+
+    auto result = merger.merge(columns);
+
+    ASSERT_EQ(1, result->size());
+    EXPECT_EQ(JsonValue::parse(R"({"k": 7, "s": null})").value(), *result->get(0).get_json());
+}
+
+>>>>>>> 0bb7df1 ([BugFix] Stop an expression CHAR type from becoming a storage column type (#85361))
 } // namespace starrocks
