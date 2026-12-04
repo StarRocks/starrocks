@@ -235,10 +235,10 @@ ZSTD_SOURCE=zstd-1.6.0
 ZSTD_MD5SUM="b9ed8b476cd65a9c0122d630684237fc"
 
 # brotli
-BROTLI_DOWNLOAD="https://github.com/google/brotli/archive/v1.0.9.tar.gz"
-BROTLI_NAME="brotli-1.0.9.tar.gz"
-BROTLI_SOURCE="brotli-1.0.9"
-BROTLI_MD5SUM="c2274f0c7af8470ad514637c35bcee7d"
+BROTLI_DOWNLOAD="https://github.com/google/brotli/archive/v1.2.1.tar.gz"
+BROTLI_NAME="brotli-1.2.1.tar.gz"
+BROTLI_SOURCE="brotli-1.2.1"
+BROTLI_MD5SUM="960bffba8ce7a63451cd700b8f0aaa10"
 
 # flatbuffers
 FLATBUFFERS_DOWNLOAD="https://github.com/google/flatbuffers/archive/v1.10.0.tar.gz"

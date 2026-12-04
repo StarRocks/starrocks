@@ -17,6 +17,7 @@
 
 #include "util/json_flattener.h"
 
+#include <glog/logging.h>
 #include <storage/flat_json_config.h>
 #include <sys/types.h>
 #include <velocypack/StringRef.h>
@@ -609,8 +610,7 @@ void JsonPathDeriver::derived(const std::vector<const ColumnReader*>& json_reade
         DCHECK(!reader->sub_readers()->empty());
         _total_rows += reader->num_rows();
 
-        int start = reader->is_nullable() ? 1 : 0;
-        int end = reader->has_remain_json() ? reader->sub_readers()->size() - 1 : reader->sub_readers()->size();
+        auto [start, end] = reader->user_sub_reader_range();
         _has_remain |= reader->has_remain_json();
         auto& [input_paths, input_remain] = input_layouts.emplace_back();
         input_remain = reader->has_remain_json();
@@ -767,10 +767,12 @@ void JsonPathDeriver::_derived(const Column* col, size_t mark_row) {
         JsonValue* json = json_col->get_object(i);
         auto vslice = json->to_vslice();
 
-        if (vslice.isNull() || vslice.isNone()) {
+        if (vslice.isNone()) {
             continue;
         }
 
+        // A top-level JSON null has no extractable keys, but still needs remain to preserve its
+        // value. SQL NULL rows and internal None placeholders are handled separately above.
         if (vslice.isEmptyObject() || !vslice.isObject()) {
             _has_remain = true;
             continue;
@@ -997,6 +999,25 @@ static void dfs_mark_remain(JsonFlatPath* node) {
     }
 }
 
+// A flat JSON sub-column is addressed by a PATH STRING whose levels are joined with '.', and a key
+// that carries the separator itself is wrapped in quotes (the FE wraps it, see
+// SubfieldAccessPathNormalizer.formatJsonPath) and unwrapped again by JsonFlatPath::split_path().
+// A key whose own text is already quote-wrapped, or that opens a quote it never closes, therefore
+// builds a path string that split_path() reads back as a DIFFERENT key: the tree the flattener walks
+// would be keyed by that other name, the raw key would never be found in it, and its value would be
+// dropped on write. So extract a key only if its path string survives the round trip, in both the
+// positions a level can take: alone as the last level, and followed by the separator of a descendant.
+static bool key_survives_path_round_trip(const std::string_view& key) {
+    auto [leaf_key, leaf_next] = JsonFlatPath::split_path(key);
+    if (leaf_key != key || !leaf_next.empty()) {
+        return false;
+    }
+    // the descendant name is arbitrary, split_path() only has to find the separator in front of it
+    const std::string as_level = std::string(key) + ".probe";
+    auto [level_key, level_next] = JsonFlatPath::split_path(as_level);
+    return level_key == key && level_next == "probe";
+}
+
 // why dfs? because need compute parent isn't extract base on bottom-up, stack is not suitable
 uint32_t JsonPathDeriver::_dfs_finalize(JsonFlatPath* node, const std::string& absolute_path,
                                         std::vector<std::pair<JsonFlatPath*, std::string>>* hit_leaf) {
@@ -1023,13 +1044,15 @@ uint32_t JsonPathDeriver::_dfs_finalize(JsonFlatPath* node, const std::string& a
 
     uint32_t flat_count = 0;
     for (auto& [key, child] : node->children) {
-        if (!key.empty() && key.find('.') == std::string::npos) {
+        if (!key.empty() && key.find('.') == std::string::npos && key_survives_path_round_trip(key)) {
             // ignore empty key/quote key, it's can't handle in SQL
             // why not support `.` in key?
             // FE will add `"`. e.g: `a.b` -> `"a.b"`, in binary `\"a.b\"`
             // but BE is hard to handle `"`, because vpackjson don't add escape for `"` and `\`
             // input string `a\"b` -> in binary `a\\\"b` -> vpack json binary `a\"b`
             // it's take us can't identify `"` and `\` corrently
+            // the quote half of that is key_survives_path_round_trip(): a key that split_path() hands
+            // back as another key can't be addressed by the path string built from it here
             std::string abs_path = fmt::format("{}.{}", absolute_path, key);
             flat_count += _dfs_finalize(child.get(), abs_path, hit_leaf);
         } else {
@@ -1290,13 +1313,17 @@ void JsonFlattener::_flatten(const Column* json_column, const JsonColumn* json_d
 
         auto* obj = json_data->get_object(row);
         auto vslice = obj->to_vslice();
-        if (vslice.isNone() || vslice.isNull()) {
+        // Without a remain output (e.g. field extraction), JSON null only contributes null leaves.
+        // Keep that existing fast path; HAS_REMAIN is a compile-time constant.
+        if (vslice.isNone() || (!HAS_REMAIN && vslice.isNull())) {
             for (size_t k = 0; k < _flat_columns.size(); k++) { // all is null
                 _flat_columns[k]->append_default(1);
             }
             continue;
         }
 
+        // JSON null is a real value, unlike SQL NULL or the None placeholder above. Keep it in
+        // remain just like other non-object roots, otherwise merging the empty leaves yields {}.
         if (vslice.isEmptyObject() || !vslice.isObject()) {
             for (size_t k = 0; k < _dst_paths.size(); k++) { // remain push object
                 _flat_columns[k]->append_default(1);
@@ -1407,6 +1434,27 @@ phmap::flat_hash_set<std::string_view> repeated_keys(const vpack::Slice& obj) {
     }
     return repeated;
 }
+
+// JSON_MERGE_FUNC is keyed by the storage types a flat subcolumn can actually hold, while the leaf
+// type reaching the merger comes from the query's ColumnAccessPath and so is whatever the FE asked
+// to read the subfield as. The two key sets have drifted before -- JSON_EXTRACT_FUNC accepts
+// TYPE_CHAR and TYPE_BOOLEAN, JSON_MERGE_FUNC accepts neither -- and a DCHECK is a no-op in
+// release, so `.at()` used to throw std::out_of_range out of a void function and take the whole BE
+// process down with std::terminate. Degrade the one value to JSON null instead: a wrong-typed leaf
+// must not be an availability event, and merging it through the wrong reader would be worse than
+// losing it (merge_json down_casts its column, so a mismatched type there is undefined behaviour).
+void merge_leaf_or_null(vpack::Builder* builder, const std::string_view& name, LogicalType type, const Column* src,
+                        size_t idx) {
+    auto it = flat_json::JSON_MERGE_FUNC.find(type);
+    if (it != flat_json::JSON_MERGE_FUNC.end()) {
+        it->second(builder, name, src, idx);
+        return;
+    }
+    LOG_EVERY_N(WARNING, 100) << "no flat json merge function for leaf type " << type_to_string(type)
+                              << " (path: " << name << "), the value is returned as JSON null";
+    builder->addUnchecked(name.data(), name.size(), vpack::Value(vpack::ValueType::Null));
+}
+
 } // namespace
 
 JsonMerger::JsonMerger(const std::vector<std::string>& paths, const std::vector<LogicalType>& types, bool has_remain)
@@ -1655,9 +1703,7 @@ void JsonMerger::_merge_json_with_remain(const JsonFlatPath* root, const vpack::
             DCHECK(child->op == JsonFlatPath::OP_INCLUDE);
             auto col = _src_columns[child->index];
             if (!col->is_null(index)) {
-                DCHECK(flat_json::JSON_MERGE_FUNC.contains(child->type));
-                auto func = flat_json::JSON_MERGE_FUNC.at(child->type);
-                func(builder, child_name, col, index);
+                merge_leaf_or_null(builder, child_name, child->type, col, index);
             }
             continue;
         }
@@ -1683,9 +1729,7 @@ void JsonMerger::_merge_json(const JsonFlatPath* root, vpack::Builder* builder, 
             DCHECK(child->op == JsonFlatPath::OP_INCLUDE || child->op == JsonFlatPath::OP_ROOT);
             auto col = _src_columns[child->index];
             if (!col->is_null(index)) {
-                DCHECK(flat_json::JSON_MERGE_FUNC.contains(child->type));
-                auto func = flat_json::JSON_MERGE_FUNC.at(child->type);
-                func(builder, child_name, col, index);
+                merge_leaf_or_null(builder, child_name, child->type, col, index);
             }
             continue;
         }

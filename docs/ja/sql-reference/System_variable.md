@@ -1398,6 +1398,13 @@ StarRocks のバージョン。変更できません。
 * **デフォルト**: true
 * **導入バージョン**: v3.3
 
+### enable_union_child_subfield_pushdown
+
+* **説明**: UNION の上位からプッシュダウンするサブフィールド式がない場合でも、各ブランチを走査し、ブランチ内の JSON または複合型のサブフィールド式をプッシュダウンできるようにします。たとえば、ブランチ内の JOIN の上にある JSON 抽出式からスキャンのアクセスパスを生成できます。対応するサブフィールドのプルーニング最適化を有効にする必要があります。`false` に設定すると、このブランチ走査のみ以前の動作に戻ります。UNION の上位からの既存のサブフィールド式のプッシュダウンや、UNION を含まないクエリの最適化は無効になりません。選択されたパスは `EXPLAIN VERBOSE` の `ColumnAccessPath` または `ExtendedColumnAccessPath` で確認できます。
+* **デフォルト**: `true`
+* **データ型**: Boolean
+* **スコープ**: Session
+
 ### enable_partition_hash_join
 
 * **説明**: 適応型 Partition Hash Join を有効にするかどうか。
