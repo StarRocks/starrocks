@@ -156,7 +156,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 一次执行尝试（attempt）在查询审计事件 `ScanStats` 字段中最多记录的 scan 条目数。计划中 scan 节点更多时只保留前面的条目，并将该 attempt 标记为 `scansTruncated`。会话变量 `enable_collect_table_level_scan_stats` 为 `true` 时才记录 `ScanStats`。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `audit_stmt_before_execute`
 
@@ -1046,7 +1046,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 是否允许安全集成用户把 JWT 当作 MySQL 登录的口令提交（`mysql_clear_password` 插件）。设为 `true` 后，这样的口令形状像一个 JWT 时，StarRocks 先把它当 token 交给 `authentication_chain` 中的 JWT 和 OAuth 2.0 安全集成验证，没有任何一个接受时才把它当口令交给 LDAP 安全集成。这样没有 `authentication_openid_connect_client` 插件的 MySQL 客户端也能通过与 LDAP 安全集成同在 `authentication_chain` 中的 JWT 安全集成登录。设为 `false` 时，这样的口令直接交给 LDAP 安全集成。该配置项只作用于 MySQL 协议：HTTP 和 Arrow Flight 以 `Bearer` 携带 token，它们的 `Basic` 口令不会被当作 token。一个碰巧长得像 token 的口令会在走口令路径之前多经历一次被拒绝的 token 校验；认证指标只按这次登录的最终结果计数。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `http_web_page_display_hardware`
 
@@ -1851,7 +1851,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: MB/s
 - 是否可变: Yes
 - 描述: FE 从其他 FE 下载元数据镜像文件时的最大速度。每次 checkpoint 完成后都会下载镜像：Leader FE 从生成镜像的 FE 下载，其他 FE 再从 Leader FE 下载。镜像文件与 BDB JE 元数据日志写在同一块磁盘上，以磁盘的最大速度写入镜像会拖慢元数据日志的写入。FE 启动时从 helper 节点下载镜像（例如新 FE 加入集群时）不受此限制。取值小于或等于 `0` 表示不限速。修改后从下一次下载开始生效。
-- 引入版本: v26.4
+- 引入版本: v4.2.1
 
 ### `image_download_sync_interval_mb`
 
@@ -1860,7 +1860,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: MB
 - 是否可变: Yes
 - 描述: FE 从其他 FE 下载元数据镜像文件时，每写入这么多数据就将文件刷盘一次，而不是等下载完成后一次性刷盘。一次性刷入几 GB 的镜像会让元数据盘在整个写入期间保持繁忙，同一块磁盘上的元数据日志写入需要排队等待。取值小于或等于 `0` 表示只在下载完成后刷盘一次。修改后从下一次下载开始生效。
-- 引入版本: v26.4
+- 引入版本: v4.2.1
 
 ### `leader_activation_drain_timeout_sec`
 
@@ -1965,7 +1965,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 是否接受未通过 checksum 校验的元数据 image，即内容与其 checksum 不一致的 image，或者没有 checksum 的 v2 image。默认情况下，FE 从其他 FE 下载到这样的 image 时会拒收，从自身元数据目录加载这样的 image 时无法启动。如果值为 `TRUE`，FE 会接受或加载该 image，并在 **fe.log** 中记录一条警告。仅在 checksum 校验本身出错时用于恢复，恢复后请改回 `FALSE`：该值为 `TRUE` 时，一个 FE 上损坏的 image 可能被其他 FE 加载。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `metadata_ignore_unknown_operation_type`
 

@@ -134,7 +134,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：min/max 統計を収集できるテーブルの最大 tablet 数です。min/max 統計を収集する `[_META_]` MetaScan は常にテーブル全体を読むため、その計画（tablet の位置取得、スキャン範囲の構築）と実行のコストは tablet 数に応じて増加します。tablet 数がこの値を超えるテーブルでは min/max 統計は収集されず、それに依存する最適化（`min()`/`max()` の定数畳み込み、圧縮 group-by キー）はそのテーブルではスキップされます。テーブルの現在のデータバージョンに対してキャッシュ済みの値は引き続き使用されます。スキップはキャッシュされないため、制限を引き上げるか無効にすると、`min_max_stats_collect_interval_sec` が許可する次回の収集から反映されます。最適化のみに影響し、正しさには影響しません。`0` または負の値に設定すると制限を無効にします。
-- 導入時期：v4.0.17, v4.1.7
+- 導入時期：v4.2.1
 
 ### `enable_external_predicate_columns_collection`
 

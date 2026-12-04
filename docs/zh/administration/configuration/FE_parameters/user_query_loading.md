@@ -71,7 +71,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 是否按目标表上的权限展示导入作业。设置为 `true`（默认值）时，`information_schema.loads`、`load_tracking_logs`、`routine_load_jobs`、`stream_loads`，SHOW LOAD、SHOW STREAM LOAD、SHOW ROUTINE LOAD 及其对应的 SHOW PROC 节点，以及 `/api/{db}/_load_info` HTTP 接口，只对拥有该作业每一张目标表至少一项权限，或拥有 OPERATE 权限的用户展示该作业；只有对每一张目标表都拥有 SELECT 权限的用户，才能看到被拒绝的数据行、错误日志 URL、错误信息和属性。设置为 `false` 可在不重启 FE 的情况下回退：上述各处恢复各自原来的权限检查，即四个 `information_schema` 视图、SHOW LOAD 和 SHOW PROC 不检查权限，SHOW STREAM LOAD 和 SHOW ROUTINE LOAD 要求目标表的 INSERT 权限，`/api/{db}/_load_info` 要求数据库中的 INSERT 权限，并且全部字段都会展示。此时，导入作业被拒绝的数据行和错误日志 URL 会重新暴露给没有目标表 SELECT 权限的用户。错误日志文件名中的随机部分不受该配置项影响。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `enable_task_info_mask_credential`
 
@@ -189,7 +189,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 秒
 - 是否可变: Yes
 - 描述: Leader FE 定期清理外部表已删除分区列统计信息的间隔，与统计信息收集无关。收集结束时的清理会漏掉在表最后一次收集之后才删除的分区，以及当时仍处于 `connector_table_analyze_dropped_partition_stats_grace_second` 保留期内的分区；定期清理对每轮有限数量的表应用相同规则。定期清理只处理最近一次以 FULL 方式收集的列，采样列由其下一次收集负责清理。有待执行或正在执行的收集任务的表会被跳过。取值 `0` 或更小表示关闭定期清理。当 `connector_table_analyze_dropped_partition_stats_grace_second` 为 `0` 或更小时，定期清理同样关闭。
-- 引入版本: v4.2
+- 引入版本: v4.2.1
 
 ### `connector_table_analyze_dropped_partition_stats_grace_second`
 
@@ -198,7 +198,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 秒
 - 是否可变: Yes
 - 描述: 外部表中已不存在的分区，其列统计信息的保留时长。每次统计信息收集成功结束时，对于不在表当前分区列表中的分区，若其统计行最近一次写入已超过该时长，则删除这些统计信息。若不清理，已删除分区（例如 Iceberg 中过期或被删除的分区）的统计信息会持续计入表的行数、NDV 和 min/max。保留时长用于保护并发收集任务刚写入、但当前收集任务的分区列表中尚未包含的分区。取值 `0` 或更小表示关闭该清理。
-- 引入版本: v4.2
+- 引入版本: v4.2.1
 
 ### `connector_table_analyze_memory_backoff_budget_second`
 
@@ -1200,7 +1200,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Boolean
 - 单位: -
 - 是否可变: Yes
-- 描述: 是否为云原生表启用 File Bundling 优化。自 v26.2 起，该配置也作用于存算分离集群中的异步物化视图。启用此功能 (设置为 `true`) 后，系统会自动捆绑加载、Compaction 或 Publish 操作生成的数据文件，从而降低因频繁访问外部存储系统而产生的 API 成本。您还可以使用 CREATE TABLE 属性 `file_bundling` 在表级别控制此行为，或使用 CREATE MATERIALIZED VIEW 属性 `file_bundling` 在物化视图级别控制此行为。
+- 描述: 是否为云原生表启用 File Bundling 优化。自 v4.2.1 起，该配置也作用于存算分离集群中的异步物化视图。启用此功能 (设置为 `true`) 后，系统会自动捆绑加载、Compaction 或 Publish 操作生成的数据文件，从而降低因频繁访问外部存储系统而产生的 API 成本。您还可以使用 CREATE TABLE 属性 `file_bundling` 在表级别控制此行为，或使用 CREATE MATERIALIZED VIEW 属性 `file_bundling` 在物化视图级别控制此行为。
 - 引入版本: v4.0
 
 ### `enable_pipeline_routine_load`
@@ -1537,7 +1537,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: Pipe 中允许连续失败的任务执行次数上限。连续失败的任务执行次数超过该值时，Pipe 进入 `ERROR` 状态并停止导入，直到手动恢复。失败任务的每次重试都计为一次执行。有任务成功导入文件，或执行 `ALTER PIPE <pipe_name> RESUME`、`ALTER PIPE <pipe_name> { RETRY ALL | RETRY FILE '<file_name>' }` 时，计数清零。失败的任务最多重试 5 次。如果将该参数设置为大于 5 的值，重试后仍然失败的任务会被放弃：其文件被标记为 `ERROR`，可以通过 `RETRY` 重新导入，Pipe 继续导入后续文件。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `prepared_transaction_default_timeout_second`
 
@@ -1564,7 +1564,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 秒
 - 是否可变: Yes
 - 描述: `coordinated` 方式的 Routine Load 作业连续多轮失败后，重试前等待时间的上限。等待时间从 1 秒起随每次失败翻倍，任一轮成功后重新计算。如果失败的轮次都是超时（例如对象存储变慢时），等待时间不超过 1 秒和作业的 `max_consume_duration` 中较长的一个，并且每个超时的轮次会让之后轮次的消费时间减半，直到再有轮次成功。下一轮在这个等待时间和作业的 `load_interval` 中较长的一个过去之后开始。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `routine_load_task_consume_second`
 
