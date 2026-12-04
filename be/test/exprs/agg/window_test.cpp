@@ -23,6 +23,7 @@
 #include <string>
 #include <vector>
 
+#include "base/utility/defer_op.h"
 #include "column/array_column.h"
 #include "column/binary_column.h"
 #include "column/chunk.h"
@@ -1510,7 +1511,9 @@ ColumnPtr build_nullable_int_column(const std::vector<OptInt>& vals, size_t begi
 // Drive the real Analytor and return the lag output for each input row (in input order).
 std::vector<OptInt> run_analytor_lag(const std::vector<OptInt>& input, int64_t offset, bool streaming,
                                      int64_t chunk_rows) {
-    config::pipeline_analytic_enable_ignore_nulls_streaming = streaming;
+    const bool previous_streaming = config::pipeline_analytic_enable_streaming_process;
+    DeferOp restore_streaming([&] { config::pipeline_analytic_enable_streaming_process = previous_streaming; });
+    config::pipeline_analytic_enable_streaming_process = streaming;
     // Small eviction batch so the streaming path actually evicts/contracts many times over the run.
     config::pipeline_analytic_removable_chunk_num = 2;
 
@@ -1578,7 +1581,9 @@ std::vector<OptInt> run_analytor_lag(const std::vector<OptInt>& input, int64_t o
 // `partition_keys` (one key per input row, in contiguous runs) adds PARTITION BY on that key.
 std::vector<OptInt> run_analytor_lead(const std::vector<OptInt>& input, int64_t offset, bool streaming,
                                       int64_t chunk_rows, const std::vector<int32_t>& partition_keys = {}) {
-    config::pipeline_analytic_enable_ignore_nulls_streaming = streaming;
+    const bool previous_streaming = config::pipeline_analytic_enable_streaming_process;
+    DeferOp restore_streaming([&] { config::pipeline_analytic_enable_streaming_process = previous_streaming; });
+    config::pipeline_analytic_enable_streaming_process = streaming;
     // Small eviction batch so the future streaming path actually evicts/contracts during these tests.
     config::pipeline_analytic_removable_chunk_num = 2;
 
@@ -1822,6 +1827,142 @@ TEST_F(LeadLagWindowTest, e2e_lead_ignore_nulls_multi_partition) {
             expect_equal(legacy, expected, "legacy " + tag);
             expect_equal(streaming, expected, "streaming " + tag);
             expect_equal(streaming, legacy, "streaming-vs-legacy " + tag);
+        }
+    }
+}
+
+TEST_F(LeadLagWindowTest, e2e_first_last_ignore_nulls_streaming) {
+    const bool previous_streaming = config::pipeline_analytic_enable_streaming_process;
+    const int32_t previous_removable_chunks = config::pipeline_analytic_removable_chunk_num;
+    DeferOp restore_config([&] {
+        config::pipeline_analytic_enable_streaming_process = previous_streaming;
+        config::pipeline_analytic_removable_chunk_num = previous_removable_chunks;
+    });
+    config::pipeline_analytic_enable_streaming_process = true;
+    config::pipeline_analytic_removable_chunk_num = 2;
+
+    const std::vector<std::vector<OptInt>> partitions{
+            {std::nullopt, std::nullopt, 10, std::nullopt, 20, std::nullopt},
+            pattern_column(0, 50, 0),
+            pattern_column(2, 500, 0),
+            pattern_column(3, 500, 0),
+            pattern_column(4, 500, 123),
+    };
+    std::vector<OptInt> input;
+    std::vector<int32_t> keys;
+    for (size_t p = 0; p < partitions.size(); ++p) {
+        input.insert(input.end(), partitions[p].begin(), partitions[p].end());
+        keys.insert(keys.end(), partitions[p].size(), static_cast<int32_t>(p));
+    }
+
+    struct Frame {
+        std::optional<int64_t> start;
+        int64_t end;
+    };
+    const Frame frames[] = {{std::nullopt, 0}, {std::nullopt, -2}, {std::nullopt, 2}, {-3, 2}, {0, 0}};
+
+    for (const std::string function_name : {"first_value", "last_value"}) {
+        for (const auto& frame : frames) {
+            std::vector<OptInt> expected;
+            for (const auto& partition : partitions) {
+                const int64_t partition_size = partition.size();
+                for (int64_t row = 0; row < partition_size; ++row) {
+                    const int64_t start = frame.start.has_value() ? std::max<int64_t>(0, row + *frame.start) : 0;
+                    const int64_t end = std::min<int64_t>(partition_size, row + frame.end + 1);
+                    OptInt value;
+                    for (int64_t i = start; i < end; ++i) {
+                        if (partition[i].has_value()) {
+                            value = partition[i];
+                            if (function_name == "first_value") {
+                                break;
+                            }
+                        }
+                    }
+                    expected.push_back(value);
+                }
+            }
+
+            for (int64_t chunk_rows : {1, 7, 64}) {
+                SCOPED_TRACE(function_name +
+                             " start=" + (frame.start.has_value() ? std::to_string(*frame.start) : "unbounded") +
+                             " end=" + std::to_string(frame.end) + " chunk=" + std::to_string(chunk_rows));
+                ObjectPool pool;
+                TDescriptorTableBuilder dtb;
+                TTupleDescriptorBuilder in_tuple;
+                in_tuple.add_slot(TSlotDescriptorBuilder().type(TYPE_INT).nullable(true).column_name("v").build());
+                in_tuple.add_slot(TSlotDescriptorBuilder().type(TYPE_INT).nullable(true).column_name("p").build());
+                in_tuple.build(&dtb);
+                TTupleDescriptorBuilder out_tuple;
+                out_tuple.add_slot(
+                        TSlotDescriptorBuilder().type(TYPE_INT).nullable(true).column_name("result").build());
+                out_tuple.build(&dtb);
+
+                auto* state = pool.add(new RuntimeState(TUniqueId(), TQueryOptions(), TQueryGlobals(), nullptr));
+                DescriptorTbl* desc_tbl = nullptr;
+                ASSERT_TRUE(
+                        DescriptorTbl::create(state, &pool, dtb.desc_tbl(), &desc_tbl, config::vector_chunk_size).ok());
+                state->set_desc_tbl(desc_tbl);
+                state->init_instance_mem_tracker();
+                auto* result_tuple = desc_tbl->get_tuple_descriptor(1);
+                const SlotId value_slot = desc_tbl->get_tuple_descriptor(0)->slots()[0]->id();
+                const SlotId partition_slot = desc_tbl->get_tuple_descriptor(0)->slots()[1]->id();
+                const SlotId result_slot = result_tuple->slots()[0]->id();
+
+                TPlanNode tnode = make_lead_tnode(0, value_slot, 1, partition_slot);
+                auto& expr = tnode.analytic_node.analytic_functions[0];
+                expr.nodes.resize(2);
+                expr.nodes[0].__set_num_children(1);
+                expr.nodes[0].fn.name.__set_function_name(function_name);
+                auto make_boundary = [](int64_t offset) {
+                    TAnalyticWindowBoundary boundary;
+                    if (offset == 0) {
+                        boundary.__set_type(TAnalyticWindowBoundaryType::CURRENT_ROW);
+                    } else {
+                        boundary.__set_type(offset < 0 ? TAnalyticWindowBoundaryType::PRECEDING
+                                                       : TAnalyticWindowBoundaryType::FOLLOWING);
+                        boundary.__set_rows_offset_value(std::abs(offset));
+                    }
+                    return boundary;
+                };
+                auto& window = tnode.analytic_node.window;
+                window.__set_window_end(make_boundary(frame.end));
+                if (frame.start.has_value()) {
+                    window.__set_window_start(make_boundary(*frame.start));
+                }
+
+                RuntimeProfile profile("Analytor");
+                auto analytor = std::make_shared<Analytor>(tnode, result_tuple, false);
+                ASSERT_TRUE(analytor->prepare(state, &pool, &profile).ok());
+                const auto process_mode = profile.get_info_string("ProcessMode");
+                ASSERT_TRUE(process_mode.has_value());
+                ASSERT_EQ(0, process_mode->find("Streaming/")) << *process_mode;
+                ASSERT_TRUE(analytor->open(state).ok());
+
+                std::vector<OptInt> output;
+                auto drain_output = [&] {
+                    while (ChunkPtr chunk = analytor->poll_chunk_buffer()) {
+                        const auto& result = chunk->get_column_by_slot_id(result_slot);
+                        for (size_t row = 0; row < result->size(); ++row) {
+                            output.push_back(result->is_null(row) ? OptInt(std::nullopt)
+                                                                  : OptInt(result->get(row).get_int32()));
+                        }
+                    }
+                };
+                for (size_t fed = 0; fed < input.size();) {
+                    const size_t count = std::min<size_t>(chunk_rows, input.size() - fed);
+                    auto chunk = std::make_shared<Chunk>();
+                    chunk->append_column(build_nullable_int_column(input, fed, count), value_slot);
+                    chunk->append_column(build_partition_key_column(keys, fed, count), partition_slot);
+                    ASSERT_TRUE(analytor->process(state, chunk).ok());
+                    fed += count;
+                    drain_output();
+                }
+                ASSERT_TRUE(analytor->finish_process(state).ok());
+                drain_output();
+                expect_equal(output, expected, function_name);
+                ASSERT_GT(profile.get_counter("RemoveUnusedRowsCount")->value(), 0);
+                analytor->close(state);
+            }
         }
     }
 }
