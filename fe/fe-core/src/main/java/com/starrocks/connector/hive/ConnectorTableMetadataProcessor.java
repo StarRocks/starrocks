@@ -79,9 +79,11 @@ public class ConnectorTableMetadataProcessor extends FrontendDaemon {
         cachingIcebergCatalogs.put(catalogName, icebergCatalog);
     }
 
-    public void unRegisterCachingIcebergCatalog(String catalogName) {
-        LOG.info("unregister to caching iceberg catalog on {} in the ConnectorTableMetadataProcessor", catalogName);
-        cachingIcebergCatalogs.remove(catalogName);
+    public void unRegisterCachingIcebergCatalog(String catalogName, IcebergCatalog expectedCatalog) {
+        // ALTER CATALOG registers its replacement before shutting down the old connector.
+        if (expectedCatalog != null && cachingIcebergCatalogs.remove(catalogName, expectedCatalog)) {
+            LOG.info("unregister to caching iceberg catalog on {} in the ConnectorTableMetadataProcessor", catalogName);
+        }
     }
 
     public void registerPaimonCatalog(String catalogName, CachingPaimonCatalog paimonCatalog) {
