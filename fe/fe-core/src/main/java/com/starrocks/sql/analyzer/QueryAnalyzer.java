@@ -2943,6 +2943,31 @@ public class QueryAnalyzer {
         }
     }
 
+<<<<<<< HEAD
+=======
+    /**
+     * Validates constraints owned by the resolved table and this exact relation occurrence.
+     *
+     * <p>Unlocked pre-analysis and a caller's {@link SourceTables} may supply connector metadata without executing the
+     * lookup half of {@link #resolveTable(TableRelation)}. They must still execute this same correctness boundary.</p>
+     */
+    public static void validateTableRelationMetadata(TableRelation tableRelation, Table table) {
+        PartitionRef partitionNamesObject = tableRelation.getPartitionNames();
+        if (table.isExternalTableWithFileSystem() && partitionNamesObject != null) {
+            throw unsupportedException("Unsupported table type for partition clause, type: " + table.getType());
+        }
+        // PARTITION (col = value) keeps the value apart from the partition names, and no read path resolves it, so
+        // it would read no partition of a partitioned table and every row of an unpartitioned one. CHANGES rejects
+        // it with its own message.
+        if (partitionNamesObject != null && partitionNamesObject.isKeyPartitionNames()
+                && tableRelation.getBookmarkRange().isEmpty()) {
+            throw unsupportedException(String.format("PARTITION (column = value) is not supported when reading "
+                    + "table '%s'; specify partition names, as in PARTITION (p1), or filter the rows with WHERE",
+                    table.getName()));
+        }
+    }
+
+>>>>>>> 6c4fac22759... [BugFix][RB-1097] Reject PARTITION (column = value) when reading a table (#71826)
     private Table resolveTableFunctionTable(Map<String, String> properties, Consumer<TableFunctionTable> pushDownSchemaFunc) {
         try {
             return new TableFunctionTable(properties, pushDownSchemaFunc);
