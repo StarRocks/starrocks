@@ -1733,7 +1733,11 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
     }
 
     // Construct a table name that is illegal for the user and unique within the system.
-    private static String uniqueIllegalTableName(String tableName, long tableId) {
+    /**
+     * A name no user table can have, unique per table id. Used to keep a table out of the way of the
+     * recycle bin's name index, see {@link #recycleTable}.
+     */
+    public static String uniqueIllegalTableName(String tableName, long tableId) {
         return String.format("%s@%s", tableName, tableId);
     }
 

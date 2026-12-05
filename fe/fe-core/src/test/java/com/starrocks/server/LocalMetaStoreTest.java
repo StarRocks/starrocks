@@ -17,6 +17,7 @@ package com.starrocks.server;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
+import com.starrocks.catalog.CatalogRecycleBin;
 import com.starrocks.catalog.ColocateGroupSchema;
 import com.starrocks.catalog.ColocateTableIndex;
 import com.starrocks.catalog.Database;
@@ -48,6 +49,7 @@ import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.concurrent.lock.AutoCloseableLock;
+import com.starrocks.common.util.concurrent.lock.LockHoldDepth;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.persist.DropInfo;
@@ -454,17 +456,17 @@ public class LocalMetaStoreTest {
         OlapTable loser = (OlapTable) TableFactoryProvider.getFactory(stmt.getEngineName())
                 .createTable(localMetastore, db, stmt);
         List<Long> loserTabletIds = getTabletIds(loser);
-        Assertions.assertFalse(loserTabletIds.isEmpty());
-        for (long tabletId : loserTabletIds) {
-            Assertions.assertNotNull(invertedIndex.getTabletMeta(tabletId), "the tablets must have been built");
-        }
-
-        // Meanwhile the winner registers the name.
-        starRocksAssert.useDatabase("test").withTable(createSql);
-        Table winner = db.getTable("if_not_exists_race");
-        Assertions.assertNotNull(winner);
-
         try {
+            Assertions.assertFalse(loserTabletIds.isEmpty());
+            for (long tabletId : loserTabletIds) {
+                Assertions.assertNotNull(invertedIndex.getTabletMeta(tabletId), "the tablets must have been built");
+            }
+
+            // Meanwhile the winner registers the name.
+            starRocksAssert.useDatabase("test").withTable(createSql);
+            Table winner = db.getTable("if_not_exists_race");
+            Assertions.assertNotNull(winner);
+
             Assertions.assertFalse(localMetastore.onCreate(db, loser, "", true));
 
             Assertions.assertSame(winner, db.getTable("if_not_exists_race"), "the winner must be untouched");
@@ -478,7 +480,63 @@ public class LocalMetaStoreTest {
                         "the winner's tablets must be untouched");
             }
         } finally {
-            starRocksAssert.dropTable("if_not_exists_race");
+            // If the case failed before onCreate discarded them, do not leave the loser's tablets in the
+            // process-wide inverted index: other cases here compare global tablet counts.
+            loser.removeTabletsFromInvertedIndex();
+            if (db.getTable("if_not_exists_race") != null) {
+                starRocksAssert.dropTable("if_not_exists_race");
+            }
+        }
+    }
+
+    /**
+     * The table discarded after losing an IF NOT EXISTS race is deleted with the database lock released, and,
+     * since a shared-data table is deleted through the name-indexed recycle bin, without evicting a table of
+     * the same name that the user dropped and can still RECOVER.
+     */
+    @Test
+    public void testLosingIfNotExistsRaceKeepsRecoverableTableOfSameName() throws Exception {
+        Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
+        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+        CatalogRecycleBin recycleBin = GlobalStateMgr.getCurrentState().getRecycleBin();
+        String name = "race_recoverable_probe";
+
+        // The user dropped a table of this name earlier; it sits in the recycle bin, recoverable.
+        LockDepthProbeTable dropped = new LockDepthProbeTable(1000017L, name, false);
+        recycleBin.recycleTable(db.getId(), dropped, true);
+        LockDepthProbeTable winner = new LockDepthProbeTable(1000018L, name, false);
+        AtomicInteger depthInDelete = new AtomicInteger(-1);
+        // Behaves like a shared-data table on delete: hands itself to the recycle bin, see LakeTableHelper.
+        LockDepthProbeTable loser = new LockDepthProbeTable(1000019L, name, true) {
+            @Override
+            public boolean isCloudNativeTableOrMaterializedView() {
+                return true;
+            }
+
+            @Override
+            public boolean delete(long dbId, boolean replay) {
+                depthInDelete.set(LockHoldDepth.current());
+                recycleBin.recycleTable(dbId, this, false);
+                return true;
+            }
+        };
+
+        try {
+            Assertions.assertTrue(localMetastore.onCreate(db, winner, "", true));
+            Assertions.assertFalse(localMetastore.onCreate(db, loser, "", true));
+
+            Assertions.assertEquals(0, depthInDelete.get(),
+                    "the discarded table must be deleted without the database lock held");
+            Assertions.assertEquals(name, dropped.getName(), "the dropped table must keep its name");
+            Assertions.assertTrue((boolean) Deencapsulation.invoke(recycleBin, "isTableRecoverable",
+                    db.getId(), dropped.getId()), "the dropped table must stay recoverable");
+            Assertions.assertSame(dropped, recycleBin.getTable(db.getId(), dropped.getId()));
+            Assertions.assertSame(winner, db.getTable(name), "the winner must be untouched");
+        } finally {
+            recycleBin.replayEraseTable(Lists.newArrayList(dropped.getId(), loser.getId()));
+            if (db.getTable(name) != null) {
+                db.dropTable(name, true, true);
+            }
         }
     }
 

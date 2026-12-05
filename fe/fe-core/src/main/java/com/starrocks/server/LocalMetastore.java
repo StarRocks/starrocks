@@ -2396,6 +2396,9 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         // anything to roll back.
         boolean journaled = false;
         boolean createFinished = false;
+        // Set when a concurrent CREATE ... IF NOT EXISTS of the same name won: the table built here is then
+        // discarded, after the database lock is released.
+        boolean lostIfNotExistsRace = false;
         try {
             try {
                 if (!db.isExist()) {
@@ -2410,11 +2413,12 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                     } else {
                         // Lost a race with a concurrent CREATE TABLE IF NOT EXISTS of the same name: this table
                         // was never registered, so nothing else will ever clean up the tablets and replicas
-                        // built for it. Discard them here, as the branch above does, or they are left as
-                        // orphans in the tablet inverted index and on the BEs (and block decommission).
+                        // built for it. They are discarded in the outer finally, once the lock is released, or
+                        // they are left as orphans in the tablet inverted index and on the BEs (and block
+                        // decommission).
                         LOG.info("Create table[{}] which already exists, discard the table built for it, tableId: {}",
                                 table.getName(), table.getId());
-                        table.delete(db.getId(), false);
+                        lostIfNotExistsRace = true;
                         return false;
                     }
                 }
@@ -2463,8 +2467,37 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             if (journaled && !createFinished) {
                 rollbackJournaledCreate(db, table);
             }
+            if (lostIfNotExistsRace) {
+                discardUnregisteredTable(db, table);
+            }
         }
         return true;
+    }
+
+    /**
+     * Delete a table that was built but never registered, because a concurrent CREATE ... IF NOT EXISTS of
+     * the same name registered first. Called without the database lock held: deleting walks every replica
+     * and, for a shared-data colocate table, calls StarOS.
+     * <p>
+     * A shared-data table is deleted through the recycle bin, which indexes tables by name and evicts an
+     * entry of the same name it already holds -- here that could be a table the user dropped and may still
+     * want to RECOVER. This table was never visible to anyone, so give it a name no user table can have
+     * before handing it over.
+     * <p>
+     * Best effort: the statement itself succeeded (IF NOT EXISTS found the table), so a cleanup failure is
+     * logged rather than reported to the user.
+     */
+    private void discardUnregisteredTable(Database db, Table table) {
+        String tableName = table.getName();
+        try {
+            if (table.isCloudNativeTableOrMaterializedView()) {
+                table.setName(CatalogRecycleBin.uniqueIllegalTableName(tableName, table.getId()));
+            }
+            table.delete(db.getId(), false);
+        } catch (Throwable t) {
+            LOG.warn("failed to discard table {}.{}, tableId: {}, built by a CREATE ... IF NOT EXISTS that found "
+                    + "the name taken; its replicas may be left behind", db.getFullName(), tableName, table.getId(), t);
+        }
     }
 
     /**
