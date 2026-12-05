@@ -2404,6 +2404,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                                 "table already exists");
                     } else {
                         LOG.info("Create table[{}] which already exists", table.getName());
+                        table.delete(db.getId(), false);
                         return;
                     }
                 }

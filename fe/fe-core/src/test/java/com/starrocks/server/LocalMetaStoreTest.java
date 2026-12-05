@@ -29,7 +29,13 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PhysicalPartition;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.DataProperty;
+import com.starrocks.catalog.KeysType;
+import com.starrocks.catalog.Replica;
+import com.starrocks.catalog.SinglePartitionInfo;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableProperty;
 import com.starrocks.catalog.TabletMeta;
 import com.starrocks.catalog.VacuumState;
 import com.starrocks.catalog.system.SystemId;
@@ -69,6 +75,9 @@ import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.statistic.StatisticsMetaManager;
 import com.starrocks.task.TabletTaskExecutor;
+import com.starrocks.thrift.TStorageMedium;
+import com.starrocks.thrift.TStorageType;
+import com.starrocks.type.IntegerType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import com.starrocks.warehouse.cngroup.ComputeResource;
@@ -81,6 +90,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1207,5 +1218,108 @@ public class LocalMetaStoreTest {
         Assertions.assertEquals(50L, partition.getVacuumState().getMinRetainedVersion());
         Assertions.assertEquals(50L, partition.getLastSuccVacuumVersion());
         Assertions.assertEquals(0L, partition.getMetadataSwitchVersion());
+    }
+
+    /**
+     * When CREATE TABLE IF NOT EXISTS is called for a table that already exists, the new contract
+     * calls table.delete() to clean up any resources (like tablets in the inverted index) that
+     * the new table might have allocated. This test verifies that the cleanup does not affect the
+     * existing table's tablets and the original table remains intact.
+     */
+    @Test
+    public void testExistingTableWithIfNotExistsCleansUpOnRegisterConflict() throws Exception {
+        Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
+        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+
+        // Create an existing OlapTable with tablets registered in TabletInvertedIndex
+        long existingTableId = 1000020L;
+        long existingTabletId = 1000021L;
+        long existingPartitionId = 1000022L;
+        long existingIndexId = 1000023L;
+        long existingReplicaId = 1000024L;
+        long backendId = 1000025L;
+
+        OlapTable existingTable = createOlapTableWithTablet(existingTableId, "cleanup_probe",
+                existingTabletId, existingPartitionId, existingIndexId, existingReplicaId, backendId);
+        db.registerTableUnlocked(existingTable);
+
+        long tabletCountBefore = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletCount();
+
+        try {
+            // Create a second table with the same name (different ID) but with tablets
+            long secondTableId = 1000030L;
+            long secondTabletId = 1000031L;
+            long secondPartitionId = 1000032L;
+            long secondIndexId = 1000033L;
+            long secondReplicaId = 1000034L;
+
+            OlapTable secondTable = createOlapTableWithTablet(secondTableId, "cleanup_probe",
+                    secondTabletId, secondPartitionId, secondIndexId, secondReplicaId, backendId);
+
+            // Call onCreate with IF NOT EXISTS - this should:
+            // 1. Detect table exists (via isTableExist check)
+            // 2. Call table.delete() on secondTable (the new one) to clean up any resources
+            // 3. Return early without journaling
+            localMetastore.onCreate(db, secondTable, "", true);
+
+            // Verify tablet count is unchanged - secondTable's tablets should have been cleaned up
+            long tabletCountAfter = GlobalStateMgr.getCurrentState().getTabletInvertedIndex().getTabletCount();
+            Assertions.assertEquals(tabletCountBefore, tabletCountAfter,
+                    "tablet count should be unchanged after IF NOT EXISTS on existing table");
+
+            // Verify the existing table is still intact
+            Assertions.assertSame(existingTable, db.getTable("cleanup_probe"),
+                    "the existing table must be untouched");
+            Assertions.assertNull(db.getTable(secondTableId),
+                    "the second table must not be registered");
+
+            // Verify the second table's tablet was cleaned up (removed from inverted index)
+            Assertions.assertNull(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                            .getTabletMeta(secondTabletId),
+                    "second table's tablet should be removed from inverted index");
+
+            // Verify the existing table's tablet is still in the inverted index
+            Assertions.assertNotNull(GlobalStateMgr.getCurrentState().getTabletInvertedIndex()
+                            .getTabletMeta(existingTabletId),
+                    "existing table's tablet should still be in inverted index");
+        } finally {
+            db.dropTable("cleanup_probe", true, true);
+        }
+    }
+
+    private static OlapTable createOlapTableWithTablet(long tableId, String tableName,
+                                                       long tabletId, long partitionId, long indexId,
+                                                       long replicaId, long backendId) {
+        List<Column> columns = new ArrayList<>();
+        Column col1 = new Column("v1", IntegerType.BIGINT);
+        col1.setIsKey(true);
+        columns.add(col1);
+        columns.add(new Column("v2", IntegerType.BIGINT));
+
+        PartitionInfo partitionInfo = new SinglePartitionInfo();
+        partitionInfo.setDataProperty(partitionId, DataProperty.DEFAULT_DATA_PROPERTY);
+        partitionInfo.setReplicationNum(partitionId, (short) 1);
+
+        DistributionInfo distributionInfo = new HashDistributionInfo(3, List.of(col1));
+
+        MaterializedIndex baseIndex = new MaterializedIndex(indexId, MaterializedIndex.IndexState.NORMAL);
+        LocalTablet tablet = new LocalTablet(tabletId);
+        TabletMeta tabletMeta = new TabletMeta(1L, tableId, partitionId, indexId, TStorageMedium.HDD);
+        baseIndex.addTablet(tablet, tabletMeta);
+
+        // Add replica to tablet
+        Replica replica = new Replica(replicaId, backendId, 0, Replica.ReplicaState.NORMAL);
+        replica.updateVersionInfo(2, 2, 2);
+        tablet.addReplica(replica);
+
+        // For unpartitioned table, partition name should be the same as table name
+        Partition partition = new Partition(partitionId, partitionId, tableName, baseIndex, distributionInfo);
+
+        OlapTable olapTable = new OlapTable(tableId, tableName, columns, KeysType.DUP_KEYS, partitionInfo, distributionInfo);
+        olapTable.setIndexMeta(indexId, tableName, columns, 0, 0, (short) 1, TStorageType.COLUMN, KeysType.DUP_KEYS);
+        olapTable.setBaseIndexMetaId(indexId);
+        olapTable.addPartition(partition);
+        olapTable.setTableProperty(new TableProperty(new HashMap<>()));
+        return olapTable;
     }
 }
