@@ -706,6 +706,49 @@ public class CachingIcebergCatalogTest {
         Assertions.assertSame(reloadedTable, tableCache.getIfPresent(key));
     }
 
+    // A concurrent load that lands on the same metadata the refresh loaded (Caffeine's own reload, started by a
+    // query just before the refresh) must not cost the entry. Only an entry on a different metadata wins the race.
+    @Test
+    public void testRefreshKeepsEntryConcurrentlyReloadedToSameMetadata(@Mocked IcebergCatalog delegate) {
+        ConnectContext ctx = new ConnectContext();
+        String sharedLocation = "s3://bucket/metadata/v1.metadata.json";
+        Table cachedTable = createBaseTableWithManifests(1, 1);
+        Table refreshedTable = createBaseTableWithManifests(1, 1);
+        Table concurrentlyLoadedTable = createBaseTableWithManifests(1, 1);
+        for (Table t : new Table[] {cachedTable, refreshedTable, concurrentlyLoadedTable}) {
+            Mockito.when(((BaseTable) t).operations().current().metadataFileLocation()).thenReturn(sharedLocation);
+        }
+
+        AtomicInteger calls = new AtomicInteger();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            CachingIcebergCatalog catalog = new CachingIcebergCatalog(CATALOG_NAME, delegate,
+                    DEFAULT_CATALOG_PROPERTIES, executor);
+            LoadingCache<IcebergTableName, Table> tableCache = Deencapsulation.getField(catalog, "tables");
+            IcebergTableName key = new IcebergTableName("db1", "t1");
+            new Expectations() {
+                {
+                    delegate.getTable((ConnectContext) any, "db1", "t1");
+                    result = new Delegate<Table>() {
+                        Table get(ConnectContext c, String db, String tbl) {
+                            if (calls.getAndIncrement() == 0) {
+                                return cachedTable;
+                            }
+                            tableCache.put(key, concurrentlyLoadedTable);
+                            return refreshedTable;
+                        }
+                    };
+                }
+            };
+
+            Assertions.assertSame(cachedTable, catalog.getTable(ctx, "db1", "t1"));
+            catalog.refreshTable("db1", "t1", ctx, executor);
+            Assertions.assertSame(concurrentlyLoadedTable, tableCache.getIfPresent(key));
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
     // A table read only through server-side prepared statements must count as accessed, otherwise every
     // background refresh round invalidates it (and the next query loads it again).
     @Test
