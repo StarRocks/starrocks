@@ -56,22 +56,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 public class ExpressionTest extends PlanTestBase {
 
     @Test
-    public void testExpression() throws Exception {
-        String sql = "select v1 + v2, v1 + v2 + v3, v1 + v2 + v3 + 1 from t0";
-        String planFragment = getFragmentPlan(sql);
-        Assertions.assertTrue(planFragment.contains("  |  common expressions:\n"
-                + "  |  <slot 7> : 1: v1 + 2: v2\n"
-                + "  |  <slot 8> : 7: add + 3: v3\n"));
-    }
-
-<<<<<<< HEAD
-=======
-    // Different select-list items that translate to equal scalar operators share one output column
-    // (QueryTransformer.getOrCreateColumnRefOperator). Repeats of one Expr are already merged by ExpressionMapping,
-    // so they do not test it.
-    @Test
     public void testIntegerToBooleanCastIsKept() throws Exception {
-        // x -> boolean maps every non-zero value to 1, so the boolean cast must not be removed (RB-1115, RB-1524)
+        // x -> boolean maps every non-zero value to 1, so the boolean cast must not be removed
         String plan = getFragmentPlan("select v1 from t0 where cast(v2 as boolean) = 1");
         assertContains(plan, "CAST(CAST(2: v2 AS BOOLEAN) AS TINYINT) = 1");
 
@@ -84,45 +70,14 @@ public class ExpressionTest extends PlanTestBase {
     }
 
     @Test
-    public void testEqualSelectExpressionsShareOneColumn() throws Exception {
-        // project(): one pattern is a CHAR(4) constant, the other a VARCHAR one; they are equal through matchesType()
-        assertContains(getFragmentPlan("select t1a like cast('abc%' as char(4)), t1a like 'abc%' from test_all_type"),
-                "OUTPUT EXPRS:11: expr | 11: expr");
-        // project(): AND is compared without regard to grouping
-        assertContains(getFragmentPlan("select (v1 > 1 and v2 > 2) and v3 > 3, v1 > 1 and (v2 > 2 and v3 > 3) from t0"),
-                "OUTPUT EXPRS:4: expr | 4: expr");
-        // projectForOrder(), without and with aggregation
-        assertContains(getFragmentPlan("select t1a like cast('abc%' as char(4)), t1a like 'abc%' from test_all_type " +
-                "order by t1b"), "OUTPUT EXPRS:11: expr | 11: expr");
-        assertContains(getFragmentPlan("select (v1 > 1 and v2 > 2) and v3 > 3, v1 > 1 and (v2 > 2 and v3 > 3) from t0 " +
-                "order by v1"), "OUTPUT EXPRS:4: expr | 4: expr");
-        assertContains(getFragmentPlan("select (sum(v1) > 1 and v2 > 2) and v2 < 9, sum(v1) > 1 and (v2 > 2 and v2 < 9) " +
-                "from t0 group by v2 order by v2"), "OUTPUT EXPRS:5: expr | 5: expr");
+    public void testExpression() throws Exception {
+        String sql = "select v1 + v2, v1 + v2 + v3, v1 + v2 + v3 + 1 from t0";
+        String planFragment = getFragmentPlan(sql);
+        Assertions.assertTrue(planFragment.contains("  |  common expressions:\n"
+                + "  |  <slot 7> : 1: v1 + 2: v2\n"
+                + "  |  <slot 8> : 7: add + 3: v3\n"));
     }
 
-    // A CHAR constant equals a VARCHAR one with the same value, so rules that keep constants in hash sets and maps
-    // treat the two alike: each query plans like its twin with only VARCHAR constants.
-    @Test
-    public void testCharConstantsPlanLikeEqualVarcharConstants() throws Exception {
-        String[][] twins = {
-                // InvertedCaseWhen: the CHAR branch also yields 'a'
-                {"select * from test_all_type where case when t1d = 1 then 'a' when t1d = 2 then cast('a' as char(1)) " +
-                        "else 'b' end = 'a'",
-                        "select * from test_all_type where case when t1d = 1 then 'a' when t1d = 2 then 'a' else 'b' end = 'a'"},
-                // InvertedCaseWhen: the second WHEN repeats the first, so it never matches
-                {"select * from test_all_type where case t1a when 'a' then 1 when cast('a' as char(1)) then 2 " +
-                        "else 3 end = 2",
-                        "select * from test_all_type where case t1a when 'a' then 1 when 'a' then 2 else 3 end = 2"},
-                // RangeExtractor: the two value sets intersect in 'a'
-                {"select * from test_all_type where t1a = 'a' and t1a in (cast('a' as char(1)), 'b')",
-                        "select * from test_all_type where t1a = 'a' and t1a in ('a', 'b')"},
-        };
-        for (String[] twin : twins) {
-            Assertions.assertEquals(getFragmentPlan(twin[1]), getFragmentPlan(twin[0]), twin[0]);
-        }
-    }
-
->>>>>>> 7b6c886 ([BugFix] Do not reduce a cast to BOOLEAN out of a cast chain (#85732))
     @Test
     public void testReduceCast() throws Exception {
         String sql = "select t1a, t1b from test_all_type where t1c > 2000 + 1";
