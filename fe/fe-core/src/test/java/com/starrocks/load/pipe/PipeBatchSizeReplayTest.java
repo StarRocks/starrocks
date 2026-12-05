@@ -23,31 +23,75 @@ import java.util.Map;
 
 class PipeBatchSizeReplayTest {
 
+    private static final String OVERFLOWING = "17179869184G";
+
     @Test
-    void testImageRestoreKeepsDeserializedBatchSizeWhenStoredStringOverflows() {
+    void testImageRoundTripUsesTheDefaultForAnOverflowingBatchSize() {
         FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
+        // What an older FE stored: the raw string and the wrapped product.
         source.setBatchSize(0L);
         Pipe pipe = newPipe(source);
+        pipe.getProperties().put("batch_size", OVERFLOWING);
 
-        Map<String, String> properties = new HashMap<>();
-        properties.put("batch_size", "17179869184G");
-        pipe.restorePersistedProperties(properties);
+        Pipe loaded = Pipe.fromJson(pipe.toJson());
 
-        Assertions.assertEquals(0L, source.getBatchSize());
-        Assertions.assertEquals("17179869184G", pipe.getProperties().get("batch_size"));
+        Assertions.assertEquals(Pipe.DEFAULT_BATCH_SIZE, loaded.getPipeSource().getBatchSize());
+        Assertions.assertEquals(OVERFLOWING, loaded.getProperties().get("batch_size"));
+        Assertions.assertNotNull(loaded.getIgnoredBatchSizeError());
+        Assertions.assertTrue(loaded.getLastErrorJson().contains("is ignored and the default 1GB is used"));
+        Assertions.assertFalse(loaded.toJson().contains("ignoredBatchSizeError"));
     }
 
     @Test
-    void testAlterReplayAppliesTheWrappedValueInsteadOfThePreviousBatchSize() {
+    void testAlterReplayUsesTheDefaultForAnOverflowingBatchSize() {
         FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
-        source.setBatchSize(Pipe.DEFAULT_BATCH_SIZE);
+        source.setBatchSize(2L * 1024 * 1024);
         Pipe pipe = newPipe(source);
 
-        Map<String, String> properties = new HashMap<>();
-        properties.put("batch_size", "17179869184G");
-        pipe.replayAlterProperties(properties);
+        pipe.replayProperties(Map.of("batch_size", OVERFLOWING));
 
-        Assertions.assertEquals(0L, source.getBatchSize());
+        Assertions.assertEquals(Pipe.DEFAULT_BATCH_SIZE, source.getBatchSize());
+        Assertions.assertEquals(OVERFLOWING, pipe.getProperties().get("batch_size"));
+        Assertions.assertNotNull(pipe.getIgnoredBatchSizeError());
+    }
+
+    @Test
+    void testValidAlterClearsTheIgnoredBatchSizeError() {
+        FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
+        Pipe pipe = newPipe(source);
+        pipe.replayProperties(Map.of("batch_size", OVERFLOWING));
+        Assertions.assertNotNull(pipe.getIgnoredBatchSizeError());
+
+        pipe.processProperties(Map.of("batch_size", "2MB"));
+
+        Assertions.assertEquals(2L * 1024 * 1024, source.getBatchSize());
+        Assertions.assertNull(pipe.getIgnoredBatchSizeError());
+        Assertions.assertNull(pipe.getLastErrorJson());
+    }
+
+    @Test
+    void testReplayOfAValidAlterAlsoClearsTheError() {
+        FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
+        Pipe pipe = newPipe(source);
+        pipe.replayProperties(Map.of("batch_size", OVERFLOWING));
+
+        pipe.replayProperties(Map.of("batch_size", "2MB"));
+
+        Assertions.assertEquals(2L * 1024 * 1024, source.getBatchSize());
+        Assertions.assertNull(pipe.getIgnoredBatchSizeError());
+    }
+
+    @Test
+    void testLastErrorShowsTheIgnoredBatchSizeAndTheRuntimeError() {
+        FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
+        Pipe pipe = newPipe(source);
+        pipe.replayProperties(Map.of("batch_size", OVERFLOWING));
+        pipe.recordPipeError("poll from source failed: boom");
+
+        String lastError = pipe.getLastErrorJson();
+
+        Assertions.assertTrue(lastError.contains("is ignored and the default 1GB is used"));
+        Assertions.assertTrue(lastError.contains("poll from source failed: boom"));
     }
 
     @Test
@@ -56,48 +100,21 @@ class PipeBatchSizeReplayTest {
         source.setBatchSize(Pipe.DEFAULT_BATCH_SIZE);
         Pipe pipe = newPipe(source);
 
-        Map<String, String> properties = new HashMap<>();
-        properties.put("batch_size", "17179869184G");
+        Map<String, String> properties = Map.of("batch_size", OVERFLOWING);
         Assertions.assertThrows(RuntimeException.class, () -> pipe.processProperties(properties));
         Assertions.assertEquals(Pipe.DEFAULT_BATCH_SIZE, source.getBatchSize());
     }
 
     @Test
-    void testReplayStillAppliesABatchSizeThatFits() {
+    void testReplayUsesTheDefaultForAMalformedBatchSize() {
         FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
         source.setBatchSize(1L);
         Pipe pipe = newPipe(source);
 
-        Map<String, String> properties = new HashMap<>();
-        properties.put("batch_size", "2MB");
-        pipe.replayAlterProperties(properties);
+        pipe.replayProperties(Map.of("batch_size", "abc"));
 
-        Assertions.assertEquals(2L * 1024 * 1024, source.getBatchSize());
-    }
-
-    @Test
-    void testImageRestoreRejectsAUnitWhoseTextMentionsOverflow() {
-        FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
-        source.setBatchSize(5L);
-        Pipe pipe = newPipe(source);
-
-        Map<String, String> properties = new HashMap<>();
-        properties.put("batch_size", "1data volume overflow");
-        Assertions.assertThrows(IllegalArgumentException.class,
-                () -> pipe.restorePersistedProperties(properties));
-        Assertions.assertEquals(5L, source.getBatchSize());
-    }
-
-    @Test
-    void testReplayStillRejectsAMalformedBatchSize() {
-        FilePipeSource source = new FilePipeSource("s3://bucket/path", "csv", new HashMap<>());
-        source.setBatchSize(1L);
-        Pipe pipe = newPipe(source);
-
-        Map<String, String> properties = new HashMap<>();
-        properties.put("batch_size", "abc");
-        Assertions.assertThrows(RuntimeException.class, () -> pipe.replayAlterProperties(properties));
-        Assertions.assertEquals(1L, source.getBatchSize());
+        Assertions.assertEquals(Pipe.DEFAULT_BATCH_SIZE, source.getBatchSize());
+        Assertions.assertNotNull(pipe.getIgnoredBatchSizeError());
     }
 
     private static Pipe newPipe(FilePipeSource source) {

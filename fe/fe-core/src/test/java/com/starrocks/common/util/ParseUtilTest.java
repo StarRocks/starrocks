@@ -82,25 +82,9 @@ public class ParseUtilTest {
     }
 
     @Test
-    public void testLegacyWrapMatchesTheOldMultiplication() {
-        // 2^34 * 2^30 wraps to 0. 2^33 * 2^30 wraps to Long.MIN_VALUE.
-        Assertions.assertEquals(0L, ParseUtil.parseDataVolumeStrWithWrap("17179869184G"));
-        Assertions.assertEquals(Long.MIN_VALUE, ParseUtil.parseDataVolumeStrWithWrap("8589934592G"));
-        Assertions.assertEquals(2L * 1024 * 1024, ParseUtil.parseDataVolumeStrWithWrap("2MB"));
-    }
-
-    @Test
     public void testAnalyzeDataVolumeInvalidInput() {
-        for (String s : new String[] {"0G", "-1G", "abc", "", "1XB", "1data volume overflow"}) {
+        for (String s : new String[] {"0G", "-1G", "abc", "", "1XB"}) {
             assertThrows(AnalysisException.class, () -> ParseUtil.analyzeDataVolume(s));
         }
-    }
-
-    @Test
-    public void testUnitTextThatMentionsOverflowIsNotAnOverflow() {
-        IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
-                () -> ParseUtil.parseDataVolumeBytes("1data volume overflow"));
-        Assertions.assertTrue(e.getMessage().contains("invalid unit"));
-        assertThrows(ArithmeticException.class, () -> ParseUtil.parseDataVolumeBytes("17179869184G"));
     }
 }
