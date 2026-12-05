@@ -139,6 +139,9 @@ public class IcebergTable extends Table {
     // current table state. Bundles the snapshot schema and the partition specs its manifests reference
     // so the two are always pinned and dropped together.
     private transient SnapshotReadView readView;
+    // Set once a scan of this table found a file gone: the table changed under the query (an expire, or a drop
+    // and re-create), and a re-plan must resolve the table again rather than reuse this version of it.
+    private transient volatile boolean staleForPlanning;
     private List<Column> partitionColumns;
     private Optional<Boolean> hasBucketProperties = Optional.empty();
     private final AtomicLong partitionIdGen = new AtomicLong(0L);
@@ -469,6 +472,15 @@ public class IcebergTable extends Table {
         result.put("total_files", summary.getOrDefault("total-data-files", "0"));
         result.put("total_rows", summary.getOrDefault("total-records", "0"));
         return result;
+    }
+
+    public void markStaleForPlanning() {
+        staleForPlanning = true;
+    }
+
+    @Override
+    public boolean isStaleForPlanning() {
+        return staleForPlanning;
     }
 
     public org.apache.iceberg.Table getNativeTable() {
