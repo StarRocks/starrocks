@@ -20,11 +20,11 @@
 #include <arrow/compute/exec.h>
 #include <fmt/format.h>
 #include <paimon/bucket/bucket_id_calculator.h>
-#include <paimon/catalog/table.h>
 #include <paimon/commit_message.h>
 #include <paimon/executor.h>
 #include <paimon/file_store_write.h>
 #include <paimon/record_batch.h>
+#include <paimon/schema/schema.h>
 #include <paimon/write_context.h>
 #include <rapidjson/document.h>
 
@@ -50,6 +50,7 @@
 #include "common/logging.h"
 #include "common/thread/priority_thread_pool.hpp"
 #include "connector/hive/paimon/paimon_file_system.h"
+#include "connector/hive/paimon/paimon_sdk_compat.h"
 #include "connector/hive/paimon/paimon_write_column_converter.h"
 #include "connector/hive/paimon/tracked_paimon_memory_pool.h"
 #include "connector_primitive/sink_memory_manager.h"
@@ -64,6 +65,14 @@
 
 namespace starrocks {
 namespace {
+
+// CommitMessage wire format version emitted by the pinned paimon-cpp 0.4.0 SDK.
+constexpr int32_t kExpectedPaimonCommitSerializerVersion = 13;
+// paimon-cpp 0.4.0's v13 DataFileMeta BinaryRow only appends nullable field #20
+// (column_max_sequence_numbers, always null for StarRocks writes). Both Java 2.0.0's v12
+// deserializer and C++'s v12 deserializer decode it losslessly, so reporting wire version 12
+// preserves both publish and abort during BE/CN-first rolling upgrades against old FEs.
+constexpr int32_t kPaimonWireCommitSerializerVersion = 12;
 
 Status native_status(const paimon::Status& status, std::string_view action) {
     if (status.ok()) return Status::OK();
@@ -342,23 +351,25 @@ struct CheckedSchema {
 
 StatusOr<CheckedSchema> check_current_schema(const TPaimonTableSink& sink,
                                              const std::shared_ptr<paimon::FileSystem>& fs) {
-    // Identifier is only the catalog-independent diagnostic identity; location is authoritative.
-    ASSIGN_OR_RETURN(auto table,
-                     native_result(paimon::Table::Create(fs, sink.location, paimon::Identifier(sink.table_identity)),
-                                   "load table schema"));
-    auto native = std::dynamic_pointer_cast<paimon::DataSchema>(table->LatestSchema());
-    if (native == nullptr) return Status::NotSupported("Paimon sink target is not a data table");
-    // Java 2.0 can relocate data directories; public C++ 0.3 does not implement that layout.
+    ASSIGN_OR_RETURN(auto native,
+                     native_result(paimon_compat::load_latest_data_schema(fs, sink.location), "load table schema"));
+    // Java 2.0 can relocate data directories; Paimon C++ writes do not implement that layout.
     // Reject it before routing or writer construction, rather than preparing files FE cannot own.
     const auto& native_options = native->Options();
     if (native_options.find("data-file.path-directory") != native_options.end()) {
-        return Status::NotSupported("Paimon C++ 0.3 writes do not support data-file.path-directory");
+        return Status::NotSupported("Paimon C++ writes do not support data-file.path-directory");
     }
     auto external = native_options.find("data-file.external-paths");
     if (external != native_options.end() && !external->second.empty()) {
         return Status::NotSupported("Paimon native writes do not support external data paths");
     }
-    // GetJsonSchema() reserializes Arrow types and loses native string/binary lengths in 0.3.
+    for (const auto& [key, value] : native_options) {
+        if (key.rfind("file-index.", 0) == 0 && key != "file-index.read.enabled" &&
+            key != "file-index.in-manifest-threshold" && key != "file-index.format.version") {
+            return Status::NotSupported("Paimon native writes do not support file indexes");
+        }
+    }
+    // GetJsonSchema() reserializes Arrow types and loses native string/binary lengths.
     // Compare the complete immutable native schema file instead; the ID comes from LatestSchema.
     std::string json;
     auto schema_path =
@@ -459,7 +470,7 @@ StatusOr<std::string> partition_value(const std::shared_ptr<arrow::Array>& array
     case arrow::Type::STRING: {
         std::string value(std::static_pointer_cast<arrow::StringArray>(array)->GetView(row));
         if (value.empty() || std::all_of(value.begin(), value.end(), [](unsigned char c) { return std::isspace(c); })) {
-            // Native 0.3 GeneratePartitionVector canonicalizes these to its NULL directory.
+            // Native 0.4 GeneratePartitionVector canonicalizes these to its NULL directory.
             // Never silently collapse a nonnull SQL string partition into the NULL partition.
             return Status::NotSupported("Pinned Paimon SDK cannot preserve empty/whitespace-only string partitions");
         }
@@ -824,11 +835,14 @@ public:
         if (context->output_exprs.size() != context->sink.column_names.size()) {
             return Status::InvalidArgument("Paimon sink output must contain every native field in schema order");
         }
-        if (paimon::CommitMessage::CurrentVersion() != 12) {
-            return Status::NotSupported("Paimon writer requires pinned SDK commit serializer version 12");
+        const int32_t commit_version = paimon::CommitMessage::CurrentVersion();
+        if (commit_version != kExpectedPaimonCommitSerializerVersion) {
+            return Status::NotSupported(
+                    fmt::format("Paimon writer requires pinned SDK commit serializer version {}, got {}",
+                                kExpectedPaimonCommitSerializerVersion, commit_version));
         }
         this->profile = profile;
-        profile->add_info_string("PaimonWriter", "native-cpp-0.3/protocol-1; FE publishes snapshots");
+        profile->add_info_string("PaimonWriter", "native-cpp/protocol-1; FE publishes snapshots");
         profile->add_info_string("PaimonWriteOnly", "true (operation-local; existing files are never compacted)");
         profile->add_info_string("PaimonCommitPhase", "WRITING");
         write_time = ADD_TIMER(profile, "WriteFileTime");
@@ -895,7 +909,7 @@ public:
         options["write-buffer-spillable"] = "false"; // No uncontrolled native spill threads/temp paths.
         profile->add_info_string("PaimonEffectiveWriteBufferBytes", std::to_string(buffer));
         profile->add_info_string("PaimonWriterMemoryLimitBytes", std::to_string(max_memory));
-        // Public 0.3 also creates a four-thread compaction executor in write-only mode.
+        // Public 0.4 also creates a four-thread compaction executor in write-only mode.
         ASSIGN_OR_RETURN(native_executor,
                          native_result(paimon::CreateDefaultExecutor(1), "create bounded native executor"));
         paimon::WriteContextBuilder builder(context->sink.location, context->sink.commit_user);
@@ -1045,7 +1059,7 @@ public:
         info.__set_operation_id(context->sink.operation_id);
         info.__set_producer_id(print_id(state()->fragment_instance_id()) + ":" + std::to_string(driver_id));
         info.__set_attempt_id(0);
-        info.__set_serializer_version(paimon::CommitMessage::CurrentVersion());
+        info.__set_serializer_version(kPaimonWireCommitSerializerVersion);
         info.__set_commit_messages(serialized);
         info.__set_schema_id(context->sink.schema_id);
         info.__set_table_identity(context->sink.table_identity);
