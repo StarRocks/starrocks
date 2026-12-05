@@ -51,6 +51,7 @@ import com.starrocks.connector.delta.DeltaLakeMetadata;
 import com.starrocks.connector.delta.ScalarOperationToDeltaLakeExpr;
 import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.connector.iceberg.IcebergMORParams;
+import com.starrocks.connector.iceberg.IcebergManifestRowFraction;
 import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.RowCountEstimator;
@@ -2613,7 +2614,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             if (scanStatistics == null || scanStatistics.getStatsSource() != Statistics.StatsSource.TABLE_METADATA) {
                 return predicate;
             }
-            prunedByScan = icebergPushedConjunct((LogicalIcebergScanOperator) operator);
+            prunedByScan = icebergPushedConjunct((LogicalIcebergScanOperator) operator, scanStatistics);
             if (prunedByScan == null) {
                 return predicate;
             }
@@ -2682,7 +2683,13 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     // ExternalScanPredicates.splitStringPartitionCast). It is removed only when that residual prunes on both the
     // manifest and the file path: the CAST(c AS DATETIME) <op> <temporal const> shape the manifest range check
     // handles, on a table without partition transform evolution (whose file partition values are not read).
-    private static Predicate<ScalarOperator> icebergPushedConjunct(LogicalIcebergScanOperator scan) {
+    // A range comparison (<, <=, >, >=) with a constant on the source column of a year / month / day / hour partition
+    // field in every spec is removed too: the row count keeps whole partitions of the range, from file planning or
+    // from the manifest extrapolation (IcebergManifestRowFraction). An equality is kept: it selects much less than
+    // the partition it falls in. With a known column statistic (Iceberg column statistics on) the range is kept: its
+    // min/max still narrows the rows inside the kept partitions.
+    private static Predicate<ScalarOperator> icebergPushedConjunct(LogicalIcebergScanOperator scan,
+                                                                   Statistics scanStatistics) {
         IcebergTable table = (IcebergTable) scan.getTable();
         org.apache.iceberg.Table nativeTable;
         try {
@@ -2695,24 +2702,35 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         }
         org.apache.iceberg.Schema schema = nativeTable.schema();
         Set<String> identityColumns = null;
+        Set<String> orderedColumns = null;
         for (PartitionSpec spec : nativeTable.specs().values()) {
             Set<String> specIdentityColumns = new HashSet<>();
+            Set<String> specOrderedColumns = new HashSet<>();
             for (PartitionField field : spec.fields()) {
-                String name = field.transform().isIdentity() ? schema.findColumnName(field.sourceId()) : null;
-                if (name != null) {
+                String name = schema.findColumnName(field.sourceId());
+                if (name == null) {
+                    continue;
+                }
+                if (field.transform().isIdentity()) {
                     specIdentityColumns.add(StringUtils.lowerCase(name));
+                }
+                if (IcebergManifestRowFraction.isOrderedField(field)) {
+                    specOrderedColumns.add(StringUtils.lowerCase(name));
                 }
             }
             if (identityColumns == null) {
                 identityColumns = specIdentityColumns;
+                orderedColumns = specOrderedColumns;
             } else {
                 identityColumns.retainAll(specIdentityColumns);
+                orderedColumns.retainAll(specOrderedColumns);
             }
         }
-        if (identityColumns == null || identityColumns.isEmpty()) {
+        if (identityColumns == null || (identityColumns.isEmpty() && orderedColumns.isEmpty())) {
             return null;
         }
         Set<String> identityPartitionColumns = identityColumns;
+        Set<String> orderedPartitionColumns = orderedColumns;
         boolean castResidualPrunes = !table.hasPartitionTransformedEvolution();
         ScalarOperatorToIcebergExpr.IcebergContext context =
                 new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct());
@@ -2723,8 +2741,13 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                 return false;
             }
             ColumnRefOperator ref = column.isColumnRef() ? (ColumnRefOperator) column : column.getChild(0).cast();
-            if (!identityPartitionColumns.contains(StringUtils.lowerCase(ref.getName()))) {
-                return false;
+            String name = StringUtils.lowerCase(ref.getName());
+            if (!identityPartitionColumns.contains(name)) {
+                ColumnStatistic columnStatistic = scanStatistics.getColumnStatistics().get(ref);
+                return orderedPartitionColumns.contains(name) && column.isColumnRef()
+                        && (columnStatistic == null || columnStatistic.isUnknown())
+                        && IcebergManifestRowFraction.isRangeComparison(conjunct)
+                        && converter.convertStrict(List.of(conjunct), context) != null;
             }
             if (ExternalScanPredicates.containsStringToTemporalCast(conjunct)) {
                 // the cast column is the identity partition column checked above, the other side a constant

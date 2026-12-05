@@ -3134,6 +3134,11 @@ public class IcebergMetadata implements ConnectorMetadata {
 
         List<ManifestFile> dataManifests = snapshot.dataManifests(nativeTbl.io());
         List<ManifestFile> matchingManifests = filterManifests(dataManifests, nativeTbl, icebergPredicate);
+        // A kept manifest contributes the share of its partition range the predicate selects, not all its rows.
+        // Only the range comparisons the optimizer drops from its selectivity are extrapolated: any other conjunct
+        // (an equality, a function such as year(ts) = 2025) still applies its own selectivity.
+        IcebergManifestRowFraction rowFraction = new IcebergManifestRowFraction(nativeTbl.specs(),
+                IcebergManifestRowFraction.extrapolatedFilter(residual.pushable, icebergContext));
 
         long rowCount = 0;
         for (ManifestFile manifest : matchingManifests) {
@@ -3144,7 +3149,13 @@ public class IcebergMetadata implements ConnectorMetadata {
             if (!canCountRowsFromManifest(manifest)) {
                 return -1;
             }
-            rowCount += orZeroRows(manifest.addedRowsCount()) + orZeroRows(manifest.existingRowsCount());
+            long manifestRows = orZeroRows(manifest.addedRowsCount()) + orZeroRows(manifest.existingRowsCount());
+            double fraction = rowFraction.fraction(manifest);
+            if (fraction < 1.0) {
+                countsWholeSnapshot = false;
+                manifestRows = (long) Math.ceil(manifestRows * fraction);
+            }
+            rowCount += manifestRows;
         }
         return Math.max(rowCount, 1);
     }
