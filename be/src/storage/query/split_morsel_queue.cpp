@@ -379,7 +379,9 @@ Status PhysicalSplitMorselQueue::_init_segment() {
     }
 
     // Find the rowid range of each key range in this segment.
-    if (_tablet_seek_ranges.empty()) {
+    if (_segment_pruner != nullptr && _segment_pruner(_cur_rowset(), segment)) {
+        // No row to read: leave the range empty, without loading the short key index.
+    } else if (_tablet_seek_ranges.empty()) {
         _segment_scan_range.add(Range<>(0, segment->num_rows()));
     } else {
         RETURN_IF_ERROR(segment->load_index());
@@ -668,6 +670,19 @@ StatusOr<SegmentGroupPtr> LogicalSplitMorselQueue::_create_segment_group(BaseRow
         }
     } else {
         ASSIGN_OR_RETURN(segments, rowset->get_non_null_segments_checked());
+    }
+    // The splits are short key ranges every segment is read with, sampled from these segments: leave out a segment
+    // the scan reads no row from, so that its short key index is not loaded. Keep them all if none is left.
+    if (_segment_pruner != nullptr) {
+        std::vector<SegmentSharedPtr> kept;
+        for (const auto& segment : segments) {
+            if (!_segment_pruner(rowset, segment.get())) {
+                kept.emplace_back(segment);
+            }
+        }
+        if (!kept.empty()) {
+            segments = std::move(kept);
+        }
     }
 
     for (const auto& segment : segments) {

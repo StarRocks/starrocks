@@ -2606,6 +2606,8 @@ TEST_F(LakeTabletReaderSpit, test_prepared_physical_split_end_to_end_equivalence
 
 TEST_F(LakeTabletReaderSpit, test_prepared_split_seed_statistics_and_eager_coarse_reads) {
     ConfigResetGuard<bool> metadata_filter(&config::enable_lake_segment_metadata_filter, false);
+    // Mode 2 removes the segment in the seed's refinement: keep the split plan from skipping it by its segment zone map.
+    ConfigResetGuard<bool> segment_zonemap(&config::enable_index_segment_level_zonemap_filter, false);
     std::vector<int> keys(22);
     std::vector<int> vals(22);
     for (int i = 0; i < 22; ++i) {
@@ -5083,6 +5085,259 @@ TEST_F(LakeTabletReaderSpit, test_cached_inline_ignores_segments_excluded_by_met
     _tablet_mgr->metacache()->prune();
     run(0, 0, 2, 2); // cold: the excluded segment is not opened
     run(2, 2, 0, 0); // hot: the nullptr slot does not keep rowset 1 off the inline path
+}
+
+// A split plan skips the segments the scan reads nothing from, in every split path. A segment the segment metadata
+// filter excludes is not opened; a segment whose segment zone maps rule out every row does not have its short key
+// index loaded, and a physical split plans no split for it. The rows are those of the unsplit scan.
+TEST_F(LakeTabletReaderSpit, test_split_skips_segments_the_scan_reads_nothing_from) {
+    // One rowset of three segments holding keys [1, 22], [101, 122] and [201, 222], c1 = 2 * c0, with their sort key
+    // bounds in the metadata.
+    std::vector<std::string> segment_names;
+    {
+        VersionedTablet tablet(_tablet_mgr.get(), _tablet_metadata);
+        ASSIGN_OR_ABORT(auto writer, tablet.new_writer(kHorizontal, next_id()));
+        ASSERT_OK(writer->open());
+        for (int base : {0, 100, 200}) {
+            std::vector<int> keys;
+            std::vector<int> vals;
+            for (int i = 1; i <= 22; ++i) {
+                keys.push_back(base + i);
+                vals.push_back(2 * (base + i));
+            }
+            auto c0 = Int32Column::create();
+            auto c1 = Int32Column::create();
+            c0->append_numbers(keys.data(), keys.size() * sizeof(int));
+            c1->append_numbers(vals.data(), vals.size() * sizeof(int));
+            Chunk chunk({std::move(c0), std::move(c1)}, _schema);
+            ASSERT_OK(writer->write(chunk));
+            ASSERT_OK(writer->finish());
+        }
+        ASSERT_EQ(3u, writer->segments().size());
+        auto* rowset = _tablet_metadata->add_rowsets();
+        rowset->set_overlapped(false);
+        rowset->set_id(1);
+        rowset->set_num_rows(66);
+        for (const auto& file : writer->segments()) {
+            const int base = 100 * static_cast<int>(segment_names.size());
+            auto* segment_meta = rowset->add_segment_metas();
+            segment_meta->set_filename(file.path);
+            segment_meta->set_size(file.size.value());
+            set_sort_key_bounds(segment_meta, std::to_string(base + 1), std::to_string(base + 22));
+            segment_names.push_back(std::filesystem::path(file.path).filename().string());
+        }
+        writer->close();
+        _tablet_metadata->set_version(2);
+        ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    }
+
+    // The segments whose footers are read, and those whose short key indexes are loaded, by position.
+    std::mutex mutex;
+    std::set<int> opened;
+    std::set<int> indexed;
+    auto position_of = [&](const std::string& path) {
+        const auto name = std::filesystem::path(path).filename().string();
+        return static_cast<int>(std::find(segment_names.begin(), segment_names.end(), name) - segment_names.begin());
+    };
+    auto* sync = SyncPoint::GetInstance();
+    sync->EnableProcessing();
+    DeferOp cleanup([&] {
+        sync->ClearAllCallBacks();
+        sync->DisableProcessing();
+    });
+    sync->SetCallBack("Segment::_open:footer_file_options", [&](void* arg) {
+        auto* path_and_opts = static_cast<std::pair<const std::string*, const RandomAccessFileOptions*>*>(arg);
+        std::lock_guard<std::mutex> l(mutex);
+        opened.insert(position_of(*path_and_opts->first));
+    });
+    sync->SetCallBack("Segment::_load_index", [&](void* arg) {
+        std::lock_guard<std::mutex> l(mutex);
+        indexed.insert(position_of(*static_cast<std::string*>(arg)));
+    });
+
+    TInternalScanRange internal_scan_range;
+    internal_scan_range.__set_tablet_id(_tablet_metadata->id());
+    internal_scan_range.__set_version(std::to_string(_tablet_metadata->version()));
+    TScanRange scan_range;
+    scan_range.__set_internal_scan_range(internal_scan_range);
+
+    using Row = std::pair<int32_t, int32_t>;
+    auto collect = [&](TabletReader* reader, std::multiset<Row>* rows) {
+        auto chunk = ChunkFactory::new_chunk(*_schema, 1024);
+        while (true) {
+            chunk->reset();
+            auto st = reader->get_next(chunk.get());
+            if (st.is_end_of_file()) break;
+            ASSERT_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                rows->emplace(chunk->get(i)[0].get_int32(), chunk->get(i)[1].get_int32());
+            }
+        }
+    };
+
+    enum class Mode { CLASSIC, CLASSIC_PARALLEL_OPEN, PREPARED, LOGICAL };
+    struct Result {
+        std::set<int> opened;
+        std::set<int> indexed;
+        int64_t metadata_pruned = 0;
+        int64_t zone_map_pruned = 0;
+        // The planner's own SegmentsMetadataFiltered.
+        int64_t planner_metadata_filtered = 0;
+        std::multiset<Row> rows;
+    };
+    auto run = [&](Mode mode, ColumnId cid, const std::string& value, Result* result) {
+        const bool parallel_open = mode == Mode::CLASSIC_PARALLEL_OPEN;
+        ParallelSegmentOpenScope scope(/*scheduler=*/parallel_open, parallel_open);
+        std::unique_ptr<ColumnPredicate> pred(new_column_eq_predicate(get_type_info(TYPE_INT), cid, value));
+        auto make_params = [&] {
+            auto params = generate_tablet_reader_params(&scan_range);
+            params.reader_type = READER_QUERY;
+            // A key range, so that a split plan resolves it with the short key index of each segment it keeps.
+            params.range = TabletReaderParams::RangeStartOperation::GE;
+            params.end_range = TabletReaderParams::RangeEndOperation::LE;
+            params.start_key = {OlapTuple({"1"})};
+            params.end_key = {OlapTuple({"1000"})};
+            PredicateAndNode root;
+            root.add_child(PredicateColumnNode(pred.get()));
+            params.pred_tree = PredicateTree::create(std::move(root));
+            return params;
+        };
+
+        _tablet_mgr->metacache()->prune();
+        opened.clear();
+        indexed.clear();
+        const bool physical = mode != Mode::LOGICAL;
+        auto planner = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                      /*need_split=*/true, physical);
+        auto planner_params = make_params();
+        planner_params.enable_prepared_physical_split_scan = mode == Mode::PREPARED;
+        ASSERT_OK(planner->prepare());
+        ASSERT_OK(planner->open(planner_params));
+        std::vector<pipeline::ScanSplitContextPtr> tasks;
+        planner->get_split_tasks(&tasks);
+        ASSERT_FALSE(tasks.empty());
+        RuntimeEnv::GetInstance()->load_segment_thread_pool()->wait();
+        {
+            std::lock_guard<std::mutex> l(mutex);
+            result->opened = opened;
+            result->indexed = indexed;
+        }
+        result->metadata_pruned = planner->stats().lake_prepared_tablet_warm_index_pruned_segments;
+        result->zone_map_pruned = planner->stats().lake_prepared_tablet_zone_map_pruned_segments;
+        result->planner_metadata_filtered = planner->stats().segments_metadata_filtered;
+        planner->close();
+
+        // Read every split, and the splits a prepared seed appends, the way the connector does.
+        for (size_t head = 0; head < tasks.size(); ++head) {
+            ASSERT_LT(head, 10000u) << "runaway split loop";
+            auto* ctx = down_cast<pipeline::LakeSplitContext*>(tasks[head].get());
+            auto params = make_params();
+            const bool is_initial =
+                    ctx->rowid_range_source == pipeline::LakeSplitContext::RowidRangeSource::INITIAL_COARSE;
+            if (mode == Mode::PREPARED) {
+                ASSERT_TRUE(ctx->is_prepared_physical_split());
+                params.prepared_tablet_read_state = ctx->prepared_tablet_read_state;
+                params.prepared_segment_read_state = ctx->prepared_segment_read_state;
+                params.prepared_rowset_index = ctx->rowset_index;
+                params.prepared_segment_index = ctx->segment_index;
+                params.refine_initial_coarse_split_and_append_refined_tasks = is_initial;
+            }
+            params.rowid_range_option = ctx->rowid_range;
+            params.short_key_ranges_option = ctx->short_key_range;
+            params.classic_tablet_read_state = ctx->classic_tablet_read_state;
+            auto child = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                        /*need_split=*/false, physical);
+            ASSERT_OK(child->prepare());
+            ASSERT_OK(child->open(params));
+            collect(child.get(), &result->rows);
+            std::vector<pipeline::ScanSplitContextPtr> refined;
+            child->get_split_tasks(&refined);
+            for (auto& task : refined) {
+                tasks.emplace_back(std::move(task));
+            }
+            child->close();
+        }
+        RuntimeEnv::GetInstance()->load_segment_thread_pool()->wait();
+    };
+
+    for (auto mode : {Mode::CLASSIC, Mode::CLASSIC_PARALLEL_OPEN, Mode::PREPARED, Mode::LOGICAL}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        const bool physical = mode != Mode::LOGICAL;
+        {
+            // c0 = 105, on the leading sort key: the segment metadata filter excludes segments 0 and 2, so a physical
+            // split opens segment 1 only. A logical split opens the largest rowset's segments as before, and its
+            // segment zone maps keep it from loading the short key indexes of segments 0 and 2.
+            Result result;
+            ASSERT_NO_FATAL_FAILURE(run(mode, 0, "105", &result));
+            EXPECT_EQ((std::multiset<Row>{{105, 210}}), result.rows);
+            EXPECT_EQ((physical ? std::set<int>{1} : std::set<int>{0, 1, 2}), result.opened);
+            EXPECT_EQ(std::set<int>{1}, result.indexed);
+            EXPECT_EQ(physical ? 2 : 0, result.metadata_pruned);
+            EXPECT_EQ(0, result.zone_map_pruned);
+            // A prepared split reads only its own segment, so the planner reports the segments it did not open.
+            // A CLASSIC split reads whole rowsets and reports them itself.
+            EXPECT_EQ(mode == Mode::PREPARED ? 2 : 0, result.planner_metadata_filtered);
+        }
+        {
+            // c1 = 410, on a column the metadata has no bounds of: every segment is opened, and the segment zone maps
+            // rule out segments 0 and 1, whose short key indexes are not loaded.
+            Result result;
+            ASSERT_NO_FATAL_FAILURE(run(mode, 1, "410", &result));
+            EXPECT_EQ((std::multiset<Row>{{205, 410}}), result.rows);
+            EXPECT_EQ((std::set<int>{0, 1, 2}), result.opened);
+            EXPECT_EQ(std::set<int>{2}, result.indexed);
+            EXPECT_EQ(0, result.metadata_pruned);
+            EXPECT_EQ(physical ? 2 : 0, result.zone_map_pruned);
+        }
+        {
+            // The segment metadata filter off: c0 = 105 opens every segment, and the segment zone maps alone keep the
+            // short key indexes of segments 0 and 2 unloaded.
+            ConfigResetGuard<bool> filter_guard(&config::enable_lake_segment_metadata_filter, false);
+            Result result;
+            ASSERT_NO_FATAL_FAILURE(run(mode, 0, "105", &result));
+            EXPECT_EQ((std::multiset<Row>{{105, 210}}), result.rows);
+            EXPECT_EQ((std::set<int>{0, 1, 2}), result.opened);
+            EXPECT_EQ(std::set<int>{1}, result.indexed);
+            EXPECT_EQ(physical ? 2 : 0, result.zone_map_pruned);
+        }
+        {
+            // Both off: the split plan loads every short key index, as before.
+            ConfigResetGuard<bool> filter_guard(&config::enable_lake_segment_metadata_filter, false);
+            ConfigResetGuard<bool> zonemap_guard(&config::enable_index_segment_level_zonemap_filter, false);
+            Result result;
+            ASSERT_NO_FATAL_FAILURE(run(mode, 0, "105", &result));
+            EXPECT_EQ((std::multiset<Row>{{105, 210}}), result.rows);
+            EXPECT_EQ((std::set<int>{0, 1, 2}), result.opened);
+            EXPECT_EQ((std::set<int>{0, 1, 2}), result.indexed);
+            EXPECT_EQ(0, result.zone_map_pruned);
+        }
+    }
+
+    // A prepared plan whose segments are all ruled out by their zone maps has no split; the unsplit read it falls
+    // back to prunes them again, and the rows they hold are counted once.
+    {
+        ParallelSegmentOpenScope scope(/*scheduler=*/false, /*parallel_open=*/false);
+        std::unique_ptr<ColumnPredicate> pred(new_column_eq_predicate(get_type_info(TYPE_INT), 1, "999"));
+        auto params = generate_tablet_reader_params(&scan_range);
+        params.reader_type = READER_QUERY;
+        params.enable_prepared_physical_split_scan = true;
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode(pred.get()));
+        params.pred_tree = PredicateTree::create(std::move(root));
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                     /*need_split=*/true, /*could_split_physically=*/true);
+        ASSERT_OK(reader->prepare());
+        ASSERT_OK(reader->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> tasks;
+        reader->get_split_tasks(&tasks);
+        EXPECT_TRUE(tasks.empty());
+        std::multiset<Row> rows;
+        collect(reader.get(), &rows);
+        EXPECT_TRUE(rows.empty());
+        EXPECT_EQ(3, reader->stats().lake_prepared_tablet_zone_map_pruned_segments);
+        EXPECT_EQ(66, reader->stats().segment_stats_filtered);
+        reader->close();
+    }
 }
 
 // The non-split query reader opens its segments once, warms all of them before it builds any iterator, reuses
