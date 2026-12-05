@@ -70,7 +70,7 @@ public class SPMPlanBindTest extends PlanTestBase {
             CreateBaselinePlanStmt geomStmt = createBaselinePlanStmt(sql.formatted(geometry, geometry));
             Assertions.assertEquals(error + "GEOGRAPHY", Assertions.assertThrows(SemanticException.class,
                     () -> new SPMPlanBuilder(connectContext, geogStmt).execute()).getDetailMsg());
-            Assertions.assertEquals(error + "GEOMETRY", Assertions.assertThrows(SemanticException.class,
+            Assertions.assertEquals(error + "GEOMETRY('EPSG:3857')", Assertions.assertThrows(SemanticException.class,
                     () -> new SPMPlanBuilder(connectContext, geomStmt).execute()).getDetailMsg());
 
             for (String value : List.of("PARSE_JSON('1')", "TO_BITMAP(1)", "HLL_HASH('a')")) {
