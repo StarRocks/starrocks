@@ -330,6 +330,14 @@ public class MockHistogramStatisticStorage implements StatisticStorage {
         }
     }
 
+    public void addHistogram(String columnName, Histogram histogram) {
+        histogramStatistics.put(columnName, histogram);
+    }
+
+    public void removeHistogram(String columnName) {
+        histogramStatistics.remove(columnName);
+    }
+
     @Override
     public ColumnStatistic getColumnStatistic(Table table, String column) {
         if (tableStatistics.get(table.getName()) == null) {

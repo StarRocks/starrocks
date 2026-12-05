@@ -264,14 +264,21 @@ public class SkewJoinTest extends PlanTestBase {
 
     @Test
     public void testSkewJoinWithStructTypeStats() throws Exception {
-        String sql = "select col_struct.c0, col_struct.c1.c11 from hive0.subfield_db.subfield join hive0.partitioned_db.t3 " +
-                "on subfield.col_struct.c1.c11 = t3.c1";
-        String sqlPlan = getFragmentPlan(sql);
-        assertCContains(sqlPlan, "HASH JOIN\n" +
-                "  |  join op: INNER JOIN (PARTITIONED)\n" +
-                "  |  colocate: false, reason: \n" +
-                "  |  equal join conjunct: 10: rand_col = 17: rand_col\n" +
-                "  |  equal join conjunct: 9: expr = 3: c1");
+        final var storage = (MockHistogramStatisticStorage) connectContext.getGlobalStateMgr().getStatisticStorage();
+        // Other side has a histogram without MCV overlap so salting is safe
+        storage.addHistogram("c1", new Histogram(List.of(), Map.of("-1", 1L)));
+        try {
+            String sql = "select col_struct.c0, col_struct.c1.c11 from hive0.subfield_db.subfield join hive0.partitioned_db.t3 " +
+                    "on subfield.col_struct.c1.c11 = t3.c1";
+            String sqlPlan = getFragmentPlan(sql);
+            assertCContains(sqlPlan, "HASH JOIN\n" +
+                    "  |  join op: INNER JOIN (PARTITIONED)\n" +
+                    "  |  colocate: false, reason: \n" +
+                    "  |  equal join conjunct: 10: rand_col = 17: rand_col\n" +
+                    "  |  equal join conjunct: 9: expr = 3: c1");
+        } finally {
+            storage.removeHistogram("c1");
+        }
     }
 
     @Test
@@ -292,46 +299,63 @@ public class SkewJoinTest extends PlanTestBase {
 
     @Test
     public void testSkewJoinWithStats() throws Exception {
-        String sql = "select * from test.customer join test.part on c_mktsegment = p_name ";
-        String sqlPlan = getFragmentPlan(sql);
-        // rewrite success
-        assertCContains(sqlPlan, "equal join conjunct: 20: rand_col = 27: rand_col\n" +
-                "  |  equal join conjunct: 7: C_MKTSEGMENT = 11: P_NAME");
+        final var storage = (MockHistogramStatisticStorage) connectContext.getGlobalStateMgr().getStatisticStorage();
+        final int oldMCVCount = connectContext.getSessionVariable().getSkewJoinOptimizeUseMCVCount();
+        final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
+        // Other side has a histogram without MCV overlap so salting is safe
+        storage.addHistogram("p_name", new Histogram(List.of(), Map.of("no_overlap", 1L)));
+        try {
+            String sql = "select * from test.customer join test.part on c_mktsegment = p_name ";
+            String sqlPlan = getFragmentPlan(sql);
+            // rewrite success
+            assertCContains(sqlPlan, "equal join conjunct: 20: rand_col = 27: rand_col\n" +
+                    "  |  equal join conjunct: 7: C_MKTSEGMENT = 11: P_NAME");
 
-        int skewJoinUseMCVCount = connectContext.getSessionVariable().getSkewJoinOptimizeUseMCVCount();
-        double skewDataThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
-        connectContext.getSessionVariable().setSkewJoinOptimizeUseMCVCount(1);
-        connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(0.3);
-        sqlPlan = getFragmentPlan(sql);
-        // not rewrite because of the skewJoinUseMCVCount and skewDataThreshold
-        assertCContains(sqlPlan, "equal join conjunct: 7: C_MKTSEGMENT = 11: P_NAME");
-        connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(skewDataThreshold);
-        connectContext.getSessionVariable().setSkewJoinOptimizeUseMCVCount(skewJoinUseMCVCount);
+            connectContext.getSessionVariable().setSkewJoinOptimizeUseMCVCount(1);
+            connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(0.3);
+            sqlPlan = getFragmentPlan(sql);
+            // not rewrite because of the skewJoinUseMCVCount and skewDataThreshold
+            assertCContains(sqlPlan, "equal join conjunct: 7: C_MKTSEGMENT = 11: P_NAME");
+            assertNotContains(sqlPlan, "rand_col", "unnest", "generate_serials");
+            connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(oldThreshold);
+            connectContext.getSessionVariable().setSkewJoinOptimizeUseMCVCount(oldMCVCount);
 
-        sql = "select * from test.customer join test.part on trim(c_mktsegment) = p_name ";
-        sqlPlan = getFragmentPlan(sql);
-        assertCContains(sqlPlan, "equal join conjunct: 20: trim = 11: P_NAME");
+            sql = "select * from test.customer join test.part on trim(c_mktsegment) = p_name ";
+            sqlPlan = getFragmentPlan(sql);
+            assertCContains(sqlPlan, "equal join conjunct: 20: trim = 11: P_NAME");
 
-        sql = "select c_custkey, sum(p_retailprice) from (select c_custkey, c_mktsegment from test.customer) c" +
-                " join (select p_name,p_retailprice from test.part) p on c.c_mktsegment = p.p_name group by c_custkey";
-        sqlPlan = getFragmentPlan(sql);
-        assertCContains(sqlPlan, "equal join conjunct: 21: rand_col = 28: rand_col\n" +
-                "  |  equal join conjunct: 7: C_MKTSEGMENT = 11: P_NAME");
+            sql = "select c_custkey, sum(p_retailprice) from (select c_custkey, c_mktsegment from test.customer) c" +
+                    " join (select p_name,p_retailprice from test.part) p on c.c_mktsegment = p.p_name group by c_custkey";
+            sqlPlan = getFragmentPlan(sql);
+            assertCContains(sqlPlan, "equal join conjunct: 21: rand_col = 28: rand_col\n" +
+                    "  |  equal join conjunct: 7: C_MKTSEGMENT = 11: P_NAME");
 
-        sql = "select * from test.customer join test.part on p_name = c_mktsegment";
-        sqlPlan = getFragmentPlan(sql);
-        assertCContains(sqlPlan, "equal join conjunct: 20: rand_col = 27: rand_col\n" +
-                "  |  equal join conjunct: 7: C_MKTSEGMENT = 11: P_NAME");
+            sql = "select * from test.customer join test.part on p_name = c_mktsegment";
+            sqlPlan = getFragmentPlan(sql);
+            assertCContains(sqlPlan, "equal join conjunct: 20: rand_col = 27: rand_col\n" +
+                    "  |  equal join conjunct: 7: C_MKTSEGMENT = 11: P_NAME");
+        } finally {
+            connectContext.getSessionVariable().setSkewJoinOptimizeUseMCVCount(oldMCVCount);
+            connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(oldThreshold);
+            storage.removeHistogram("p_name");
+        }
     }
 
     @Test
     public void testSkewJoinWithStats2() throws Exception {
-        // test hive partitioned table
-        String sql = "select l_returnflag, t3.c3 from hive0.partitioned_db.lineitem_par join hive0.partitioned_db.t3" +
-                " on l_returnflag = t3.c3";
-        String sqlPlan = getFragmentPlan(sql);
-        assertCContains(sqlPlan, "equal join conjunct: 21: rand_col = 28: rand_col\n" +
-                "  |  equal join conjunct: 9: l_returnflag = 19: c3", "cardinality=540034112");
+        final var storage = (MockHistogramStatisticStorage) connectContext.getGlobalStateMgr().getStatisticStorage();
+        // Other side has a histogram without MCV overlap so salting is safe
+        storage.addHistogram("c3", new Histogram(List.of(), Map.of("no_overlap", 1L)));
+        try {
+            // test hive partitioned table
+            String sql = "select l_returnflag, t3.c3 from hive0.partitioned_db.lineitem_par join hive0.partitioned_db.t3" +
+                    " on l_returnflag = t3.c3";
+            String sqlPlan = getFragmentPlan(sql);
+            assertCContains(sqlPlan, "equal join conjunct: 21: rand_col = 28: rand_col\n" +
+                    "  |  equal join conjunct: 9: l_returnflag = 19: c3", "cardinality=540034112");
+        } finally {
+            storage.removeHistogram("c3");
+        }
     }
 
     @Test
@@ -418,6 +442,12 @@ public class SkewJoinTest extends PlanTestBase {
                                 .setHistogram(new Histogram(List.of(), Map.of("11", 400L, "22", 200L))) // MCV skew
                                 .build();
                     }
+                    if (table.getName().equalsIgnoreCase("t1") && column.equalsIgnoreCase("v4")) {
+                        return ColumnStatistic.builder() //
+                                .setNullsFraction(0.0) //
+                                .setHistogram(new Histogram(List.of(), Map.of("11", 1L, "22", 1L)))
+                                .build();
+                    }
 
                     return ColumnStatistic.builder() //
                             .setNullsFraction(0.0) //
@@ -452,6 +482,45 @@ public class SkewJoinTest extends PlanTestBase {
     }
 
     @Test
+    void testSkewJoinNoRewriteWhenOtherSideHistogramMissing() throws Exception {
+        final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
+        final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
+        final boolean oldEnableStats = connectContext.getSessionVariable().isEnableStatsToOptimizeSkewJoin();
+        try {
+            final var emptyStatisticsStorage = new EmptyStatisticStorage() {
+                @Override
+                public ColumnStatistic getColumnStatistic(Table table, String column) {
+                    if (table.getName().equalsIgnoreCase("t0") && column.equalsIgnoreCase("v1")) {
+                        return ColumnStatistic.builder() //
+                                .setNullsFraction(0.01) //
+                                .setHistogram(new Histogram(List.of(), Map.of("11", 400L, "22", 200L))) // MCV skew
+                                .build();
+                    }
+
+                    return ColumnStatistic.builder() //
+                            .setNullsFraction(0.0) //
+                            .build();
+                }
+            };
+            setTableStatistics(getOlapTable("t0"), 1337);
+            setTableStatistics(getOlapTable("t1"), 1337);
+            connectContext.getGlobalStateMgr().setStatisticStorage(emptyStatisticsStorage);
+            connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(0.1);
+            connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(true);
+
+            // LEFT JOIN here to keep consistent with sibling tests; Only MCVs are skewed
+            String sql = "select * from t0 left join t1 on t0.v1 = t1.v4";
+            String plan = getFragmentPlan(sql);
+
+            assertNotContains(plan, "rand_col", "unnest", "generate_serials");
+        } finally {
+            connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(oldThreshold);
+            connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(oldEnableStats);
+            connectContext.getGlobalStateMgr().setStatisticStorage(oldStatisticsStorage);
+        }
+    }
+
+    @Test
     void testSkewJoinWithNullAndMcvSkewByStats() throws Exception {
         final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
         final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
@@ -465,6 +534,12 @@ public class SkewJoinTest extends PlanTestBase {
                         return ColumnStatistic.builder() //
                                 .setNullsFraction(0.3) // NULL skew
                                 .setHistogram(new Histogram(List.of(), Map.of("11", 400L, "22", 200L))) // MCV skew
+                                .build();
+                    }
+                    if (table.getName().equalsIgnoreCase("t1") && column.equalsIgnoreCase("v4")) {
+                        return ColumnStatistic.builder()
+                                .setNullsFraction(0.0)
+                                .setHistogram(new Histogram(List.of(), Map.of("11", 1L, "22", 1L)))
                                 .build();
                     }
 
@@ -499,6 +574,47 @@ public class SkewJoinTest extends PlanTestBase {
             connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(oldThreshold);
             connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(oldEnableStats);
             connectContext.getSessionVariable().setEnableOptimizerSkewJoinOptimizeV1(oldEnableRewrite);
+            connectContext.getGlobalStateMgr().setStatisticStorage(oldStatisticsStorage);
+        }
+    }
+
+    @Test
+    void testSkewJoinKeepsNullSaltWhenOtherSideHistogramMissing() throws Exception {
+        final var oldStatisticsStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
+        final double oldThreshold = connectContext.getSessionVariable().getSkewJoinDataSkewThreshold();
+        final boolean oldEnableStats = connectContext.getSessionVariable().isEnableStatsToOptimizeSkewJoin();
+        try {
+            final var emptyStatisticsStorage = new EmptyStatisticStorage() {
+                @Override
+                public ColumnStatistic getColumnStatistic(Table table, String column) {
+                    if (table.getName().equalsIgnoreCase("t0") && column.equalsIgnoreCase("v1")) {
+                        return ColumnStatistic.builder() //
+                                .setNullsFraction(0.3) // NULL skew
+                                .setHistogram(new Histogram(List.of(), Map.of("11", 400L, "22", 200L))) // MCV skew
+                                .build();
+                    }
+
+                    return ColumnStatistic.builder() //
+                            .setNullsFraction(0.0) //
+                            .build();
+                }
+            };
+            setTableStatistics(getOlapTable("t0"), 1337);
+            setTableStatistics(getOlapTable("t1"), 1337);
+            connectContext.getGlobalStateMgr().setStatisticStorage(emptyStatisticsStorage);
+            connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(0.1);
+            connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(true);
+
+            // Important to use a LEFT JOIN here so NULLs are preserved.
+            String sql = "select * from t0 left join t1 on t0.v1 = t1.v4";
+            String plan = getFragmentPlan(sql);
+
+            assertCContains(plan, "rand_col", "unnest", "generate_serials");
+            assertCContains(plan, "IS NULL THEN", "[NULL]");
+            assertNotContains(plan, "IN (11, 22)", "[NULL,11,22]");
+        } finally {
+            connectContext.getSessionVariable().setSkewJoinDataSkewThreshold(oldThreshold);
+            connectContext.getSessionVariable().setEnableStatsToOptimizeSkewJoin(oldEnableStats);
             connectContext.getGlobalStateMgr().setStatisticStorage(oldStatisticsStorage);
         }
     }

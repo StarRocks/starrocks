@@ -210,24 +210,24 @@ public class SkewJoinOptimizeRule extends TransformationRule {
                 continue;
             }
 
-            // Check how many rows on the other side would be affected by salting, as this can lead to a
-            // cardinality blow up. We only check for MCVs since for NULLs this is not an issue as NULL does not join.
+            // MCV matches on the other side are copied per salt value.
+            // Don't salt MCVs if overlap is unknown or exceeds limit
             final var skewInfoMcvs = skewInfo.getMcvs();
             if (skewInfo.hasMcvSkew()) {
                 final var rightChildStats = input.inputAt(1).getStatistics();
-                if (rightChildStats != null && rightChildStats.getColumnStatistics().containsKey(skewPredicate.otherColumn)) {
-                    final var otherColumnStats = rightChildStats.getColumnStatistic(skewPredicate.otherColumn);
-                    if (otherColumnStats != null && otherColumnStats.getHistogram() != null) {
-                        final var maxOverlapRowCount = context.getSessionVariable().getSkewJoinMaxOtherSideOverlapRowCount();
-                        final var overlapRows = DataSkew.getOverlappingMcvRowCount(otherColumnStats.getHistogram().getMCV(),
-                                skewInfoMcvs.get());
-                        if (overlapRows > maxOverlapRowCount) {
-                            if (skewInfo.hasNullSkew()) {
-                                skewValues = Lists.newArrayList(ConstantOperator.createNull(skewJoinColumn.getType()));
-                            } else {
-                                continue;
-                            }
-                        }
+                final var overlapRows = Optional.ofNullable(rightChildStats)
+                        .map(stats -> stats.getColumnStatistics().get(skewPredicate.otherColumn))
+                        .map(columnStats -> columnStats.getHistogram())
+                        .map(histogram -> DataSkew.getOverlappingMcvRowCount(
+                                histogram.getMCV(), skewInfoMcvs.get()));
+                final var maxOverlapRowCount =
+                        context.getSessionVariable().getSkewJoinMaxOtherSideOverlapRowCount();
+                if (overlapRows.isEmpty() || overlapRows.get() > maxOverlapRowCount) {
+                    if (skewInfo.hasNullSkew()) {
+                        skewValues = Lists.newArrayList(
+                                ConstantOperator.createNull(skewJoinColumn.getType()));
+                    } else {
+                        continue;
                     }
                 }
             }
