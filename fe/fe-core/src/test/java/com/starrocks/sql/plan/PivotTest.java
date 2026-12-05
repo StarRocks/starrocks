@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.common.Config;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -40,5 +41,32 @@ public class PivotTest extends PlanTestBase {
         Assertions.assertEquals(2, plan.split("TABLE: t1", -1).length - 1, plan);
         Assertions.assertEquals(1, plan.split("TABLE: t0", -1).length - 1, plan);
         assertContains(plan, "output: sum(");
+    }
+
+    @Test
+    public void testTablePivotNotGroupByInvisibleColumns() throws Exception {
+        // PIVOT directly over a table must only group by the visible non-pivot columns,
+        // not by invisible fields such as the _tablet_id_ virtual column.
+        boolean oldEnableVirtualColumns = Config.enable_virtual_columns;
+        Config.enable_virtual_columns = true;
+        try {
+            String sql = "select * from t0 pivot (sum(v1) for v2 in (1 as a, 2 as b))";
+            String plan = getFragmentPlan(sql);
+            assertContains(plan, "  |  group by: 3: v3\n");
+            assertNotContains(plan, "_tablet_id_");
+
+            // the same pivot over a subquery produces the same grouping
+            sql = "select * from (select v1, v2, v3 from t0) t pivot (sum(v1) for v2 in (1 as a, 2 as b))";
+            plan = getFragmentPlan(sql);
+            assertContains(plan, "  |  group by: 3: v3\n");
+
+            // no non-pivot column left: aggregate without grouping keys
+            sql = "select * from t0 pivot (sum(v1) for (v2, v3) in ((1, 1) as a, (2, 2) as b))";
+            plan = getFragmentPlan(sql);
+            assertContains(plan, "  |  group by: \n");
+            assertNotContains(plan, "_tablet_id_");
+        } finally {
+            Config.enable_virtual_columns = oldEnableVirtualColumns;
+        }
     }
 }
