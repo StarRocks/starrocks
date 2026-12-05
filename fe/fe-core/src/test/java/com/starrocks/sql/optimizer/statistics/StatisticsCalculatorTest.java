@@ -671,10 +671,9 @@ public class StatisticsCalculatorTest {
                 ConstantOperator.createInt(50));
         Assertions.assertEquals(intLt, calculator.removePartitionPredicate(intLt, identity, ICEBERG_TABLE_METADATA));
 
-        // bucket / truncate / time transforms prune at most whole transformed partitions, a range on a bucket column
+        // bucket / truncate transforms prune at most whole transformed partitions, a range on a bucket column
         // not at all
-        List<String[]> transformed = List.of(new String[] {"t0_bucket", "ts"}, new String[] {"t0_day", "ts"},
-                new String[] {"t0_truncate", "data"});
+        List<String[]> transformed = List.of(new String[] {"t0_bucket", "ts"}, new String[] {"t0_truncate", "data"});
         for (String[] t : transformed) {
             LogicalIcebergScanOperator scan = icebergScan("partitioned_transforms_db", t[0]);
             ColumnRefOperator column = icebergColumn(scan, t[1]);
@@ -684,11 +683,43 @@ public class StatisticsCalculatorTest {
             Assertions.assertEquals(ge, calculator.removePartitionPredicate(ge, scan, ICEBERG_TABLE_METADATA), t[0]);
         }
 
-        // identity partitioned in the current spec only: files of the older month(ts) spec are not pruned exactly
+        // a comparison on the source column of a time transform is extrapolated into each manifest's row count
+        LogicalIcebergScanOperator day = icebergScan("partitioned_transforms_db", "t0_day");
+        ScalarOperator dayGe = new BinaryPredicateOperator(BinaryType.GE, icebergColumn(day, "ts"),
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
+        Assertions.assertEquals(ConstantOperator.TRUE,
+                calculator.removePartitionPredicate(dayGe, day, ICEBERG_TABLE_METADATA));
+        Assertions.assertEquals(dayGe, calculator.removePartitionPredicate(dayGe, day, null));
+        // with a known column statistic of ts the range still narrows rows inside the kept days, so it stays
+        Statistics dayWithColumnStats = Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                .addColumnStatistic(icebergColumn(day, "ts"),
+                        ColumnStatistic.builder().setMinValue(0).setMaxValue(1e9).setDistinctValuesCount(1000)
+                                .setNullsFraction(0).setAverageRowSize(8).build())
+                .build();
+        Assertions.assertEquals(dayGe, calculator.removePartitionPredicate(dayGe, day, dayWithColumnStats));
+        // ... but not an equality (it selects much less than its day), a shape the extrapolation does not read (!=),
+        // nor a cast of the column
+        ScalarOperator dayEq = new BinaryPredicateOperator(BinaryType.EQ, icebergColumn(day, "ts"),
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 10, 0)));
+        Assertions.assertEquals(dayEq, calculator.removePartitionPredicate(dayEq, day, ICEBERG_TABLE_METADATA));
+        ScalarOperator dayNe = new BinaryPredicateOperator(BinaryType.NE, icebergColumn(day, "ts"),
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
+        Assertions.assertEquals(dayNe, calculator.removePartitionPredicate(dayNe, day, ICEBERG_TABLE_METADATA));
+        ScalarOperator castDayGe = new BinaryPredicateOperator(BinaryType.GE,
+                new CastOperator(DateType.DATE, icebergColumn(day, "ts")),
+                ConstantOperator.createDate(LocalDateTime.of(2024, 1, 1, 0, 0)));
+        Assertions.assertEquals(castDayGe,
+                calculator.removePartitionPredicate(castDayGe, day, ICEBERG_TABLE_METADATA));
+
+        // identity partitioned in the current spec only: files of the older month(ts) spec are not pruned exactly,
+        // and an identity field is not extrapolated
         LogicalIcebergScanOperator evolved = icebergScan("partitioned_transforms_db", "t0_date_month_identity_evolution");
         ScalarOperator tsEq = new BinaryPredicateOperator(BinaryType.EQ, icebergColumn(evolved, "ts"),
                 ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
         Assertions.assertEquals(tsEq, calculator.removePartitionPredicate(tsEq, evolved, ICEBERG_TABLE_METADATA));
+        ScalarOperator tsGe = new BinaryPredicateOperator(BinaryType.GE, icebergColumn(evolved, "ts"),
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
+        Assertions.assertEquals(tsGe, calculator.removePartitionPredicate(tsGe, evolved, ICEBERG_TABLE_METADATA));
 
         // after a partition transform evolution the file partition values are not read, so the cast residual keeps
         // every file and the cast stays

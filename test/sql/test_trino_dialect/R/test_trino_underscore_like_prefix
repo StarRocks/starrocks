@@ -1,0 +1,33 @@
+-- name: test_trino_underscore_like_prefix
+CREATE DATABASE test_underscore_like_${uuid0};
+USE test_underscore_like_${uuid0};
+CREATE TABLE t (id INT, s VARCHAR(512)) DUPLICATE KEY(id)
+DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1');
+INSERT INTO t VALUES
+    (1, 'MISCELLANEOUS'), (2, 'MISCELLANEOUSX'), (3, 'MISCELLANEOUS😀'),
+    (4, 'MISCELLANEOUS_X'), (5, 'NEWLY'), (6, 'NEWLY_a'), (7, 'NEWLY😀'),
+    (8, 'zzz'), (9, NULL), (10, 'abc'), (11, 'abcd'), (12, 'a😀中é'), (13, 'a'), (14, NULL);
+SET sql_dialect = 'trino';
+SELECT id FROM t WHERE s LIKE 'MISCELLANEOUS_%' OR s LIKE 'NEWLY_%' ORDER BY id;
+-- result:
+2
+3
+4
+6
+7
+-- !result
+SELECT id FROM t WHERE id >= 10 AND s LIKE 'a__%_' ORDER BY id;
+-- result:
+11
+12
+-- !result
+SELECT id, lower(s), lower(s) LIKE 'abc_%' FROM t WHERE id >= 10 ORDER BY id;
+-- result:
+10	abc	0
+11	abcd	1
+12	a😀中é	0
+13	a	0
+14	None	None
+-- !result
+SET sql_dialect = 'starrocks';
+DROP DATABASE test_underscore_like_${uuid0};

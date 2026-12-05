@@ -688,6 +688,7 @@ products: [oss, enterprise, cloud, anywhere]
 | `source_missing_sampled_column` | サンプリング対象列に対応するソース列またはリテラルが取り込みにない（`FILES()` のファイルにその列がない、INSERT のターゲット列リストが省略しているなど）。 |
 | `unsupported_sampled_projection` | サンプリング対象列が、サンプラーで再現できない式（`from_unixtime(ts)` や NULL など）、または型のプッシュダウンで別の列の型として読み取られる `FILES()` の列から供給される。 |
 | `unsupported_generated_column` | サンプリング対象列が、サンプラーで値を計算できない生成列。列名と具体的な理由は FE ログに記録される。 |
+| `unsupported_source_shape` | INSERT の事前分割が有効（セッション変数 `enable_tablet_pre_split` が有効で、FE パラメータ `enable_tablet_pre_split_for_insert_from_files` と `enable_tablet_pre_split_for_insert_from_table` の少なくとも一方が有効）でターゲットテーブルも条件を満たすが、サンプラーが INSERT のクエリを読み取れない。非パーティションテーブルまたは手動 Range パーティションのテーブルへの通常の INSERT では、書き込み先となり得るパーティションのうち少なくとも 1 つにデータがなく、タブレットが 1 つであることも条件となる。非パーティションテーブルへの INSERT OVERWRITE では、その一時パーティションがこの条件を満たす必要がある。満たさない場合は、ここではなく該当するパーティションの理由（`partition_not_empty` など）として記録される。事前分割がもともと対象としない文は記録されない：手動 List パーティションのテーブルや、式に対して手動で Range パーティションを作成したテーブルへの INSERT、非パーティションテーブルでパーティションを指定した通常の INSERT、ターゲット列リストが生成列ではないソートキー列を省略している INSERT。サンプラーが読み取れるのは `FILES()` または 1 つのテーブルを直接読む単純な単一の SELECT だけで、UNION、JOIN、CTE、FROM 句のサブクエリ、DISTINCT、GROUP BY、HAVING、ORDER BY、LIMIT などを含むクエリや、全体を括弧で囲んだクエリはここに記録される。マテリアライズドビューのリフレッシュで実行される INSERT OVERWRITE も同じ規則で記録される（増分マテリアライズドビューを除く）。`INSERT ... VALUES`、FROM のない SELECT、およびこれらだけで構成されたサブクエリや集合演算（UNION ALL など）は記録されない。FROM 句で CTE を読むクエリは、CTE の行がすべてこうした行であっても記録される。 |
 
 1 回の取り込みで複数のパーティションに書き込む場合に、パーティション単位で記録される値：
 

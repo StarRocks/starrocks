@@ -3370,6 +3370,33 @@ public class Config extends ConfigBase {
             "<= 0 means unlimited. Auxiliary soft budget only (row counts are estimated).")
     public static long connector_table_analyze_scan_rows_cap = 10000000; // 10M
 
+    // A statistics scan cut by the caps above picks its files by hash over every file it could read, which means
+    // listing them all; this bounds that listing to this many times the files cap, so FE planning work stays
+    // bounded on a table with very many files. Past it the sample is picked among the files listed so far. A
+    // ratio rather than a count keeps the share of listed files that is read the same when the files cap moves.
+    @ConfField(mutable = true, comment = "A capped external-table statistics scan lists at most this many times " +
+            "connector_table_analyze_scan_files_cap files to pick its sample from; past that the sample is picked " +
+            "among the files listed so far. <= 0, or no files cap, means unlimited.")
+    public static long connector_table_analyze_sample_enumeration_ratio = 100;
+
+    // Small partitions are collected several to one query (grouped by partition) instead of one query each,
+    // as long as their metadata row counts fit the rows cap together. Iceberg only; 1 turns it off.
+    @ConfField(mutable = true, comment = "Max partitions collected by one external-table analyze query; " +
+            "1 means one query per partition.")
+    public static int connector_table_analyze_partitions_per_query = 16;
+
+    // "cte": one scan shared by one aggregation per column; "agg": one aggregation for all columns, unpivoted.
+    @ConfField(mutable = true, comment = "SQL shape of external-table analyze collection queries: cte or agg.")
+    public static String connector_table_analyze_collect_sql_shape = "agg";
+
+    // ANALYZE SAMPLE reads partitions holding a partition column's null value, and those much larger than the
+    // rest, as a stratum of their own. The null-value ones are always read; the large ones add at most this share
+    // to what the sample reads. 0 turns stratification off.
+    @ConfField(mutable = true, comment = "Share of the sampled read that ANALYZE SAMPLE may add to read partitions " +
+            "much larger than the rest as their own stratum (null-value partitions are always read); " +
+            "0 disables stratified sampling.")
+    public static double connector_table_analyze_sample_outlier_budget_ratio = 0.05;
+
     // A collection query reads one partition under the scan caps above into constant-size sketches and in
     // practice returns in well under a second. Without a ceiling of its own each one inherits whatever is
     // left of statistic_collect_query_timeout - the budget for the entire job - so a single stuck query can
@@ -3663,7 +3690,9 @@ public class Config extends ConfigBase {
     public static int hive_partition_stats_rpc_batch_size = 100;
 
     @ConfField(mutable = true, comment = "How many times a partition column statistics batch that fails with a " +
-            "transport error (e.g. a read timeout) is split in half and retried. 0 disables the retry.")
+            "transport error (e.g. a read timeout) is split in half and retried. Also applies to fetching " +
+            "partitions by names, which is split at least down to single partitions because it must return all of " +
+            "them. 0 disables the retry for both.")
     public static int hive_partition_stats_rpc_max_split_depth = 3;
 
     /**

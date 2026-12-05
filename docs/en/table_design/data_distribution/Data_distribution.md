@@ -1213,7 +1213,7 @@ After creating a table, you can execute [SHOW PARTITIONS](../../sql-reference/sq
 
 > **NOTICE**
 >
-> StarRocks's shared-data mode currently does not support this feature.
+> In shared-data mode, use `ALTER TABLE ... DISTRIBUTED BY HASH(...) BUCKETS <num>` to change only the bucket count. Specify the existing hash columns in their original order.
 
 As query patterns and data volume evolve in business scenarios, the configurations specified at table creation, such as the bucketing method, the number of buckets, and the sort key, may no longer be suitable for the new business scenario and even may cause query performance to decrease. At this point, you can use `ALTER TABLE` to modify the bucketing method, the number of buckets, and the sort key to optimize data distribution. For example:
 

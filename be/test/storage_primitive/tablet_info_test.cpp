@@ -38,6 +38,7 @@
 
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_state.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
@@ -101,19 +102,17 @@ TEST_F(OlapTablePartitionParamTest, thrift_column_conversion_status) {
     TDescriptorTable desc_tbl;
     auto t_schema = get_schema(&desc_tbl);
 
-    TColumnType type;
-    type.__set_type(TPrimitiveType::VARCHAR);
-    type.__set_len(20);
-    type.__set_index_len(12);
-    TColumn legacy;
-    legacy.__set_column_name("c3");
-    legacy.__set_col_unique_id(3);
-    legacy.__set_column_type(type);
-    legacy.__set_is_allow_null(true);
-    legacy.__set_aggregation_type(TAggregationType::NONE);
+    TColumn valid;
+    valid.__set_column_name("c3");
+    valid.__set_col_unique_id(3);
+    valid.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 20));
+    valid.__set_index_len(0);
+    valid.__set_index_len(12);
+    valid.__set_is_allow_null(true);
+    valid.__set_aggregation_type(TAggregationType::NONE);
 
     TOlapTableColumnParam column_param;
-    column_param.__set_columns({legacy});
+    column_param.__set_columns({valid});
     t_schema.indexes.front().__set_column_param(column_param);
 
     OlapTableSchemaParam schema;
@@ -132,11 +131,11 @@ TEST_F(OlapTablePartitionParamTest, thrift_column_conversion_status) {
     array.__set_type(TTypeNodeType::ARRAY);
     auto unsupported = gen_type_desc(TPrimitiveType::FILE);
     unsupported.types.insert(unsupported.types.begin(), array);
-    TColumn invalid = legacy;
+    TColumn invalid = valid;
     invalid.__set_column_name("c1");
     invalid.__set_col_unique_id(1);
     invalid.__set_type_desc(unsupported);
-    column_param.__set_columns({legacy, invalid});
+    column_param.__set_columns({valid, invalid});
     t_schema.indexes.front().__set_column_param(column_param);
 
     OlapTableSchemaParam rejected_schema;

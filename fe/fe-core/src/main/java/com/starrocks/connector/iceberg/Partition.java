@@ -30,6 +30,10 @@ public class Partition implements PartitionInfo {
     private long recordCount = -1;
     private long positionDeleteRecordCount = -1;
     private long equalityDeleteRecordCount = -1;
+    // Live data files and their total size, also from the PARTITIONS table; -1 when unknown. Lets statistics
+    // collection size a query covering several partitions against the scan caps before it runs.
+    private long dataFileCount = -1;
+    private long dataFileSizeInBytes = -1;
 
     @Override
     public long getModifiedTime() {
@@ -58,6 +62,22 @@ public class Partition implements PartitionInfo {
 
     public void setEqualityDeleteRecordCount(long equalityDeleteRecordCount) {
         this.equalityDeleteRecordCount = equalityDeleteRecordCount;
+    }
+
+    public long getDataFileCount() {
+        return dataFileCount;
+    }
+
+    public void setDataFileCount(long dataFileCount) {
+        this.dataFileCount = dataFileCount;
+    }
+
+    public long getDataFileSizeInBytes() {
+        return dataFileSizeInBytes;
+    }
+
+    public void setDataFileSizeInBytes(long dataFileSizeInBytes) {
+        this.dataFileSizeInBytes = dataFileSizeInBytes;
     }
 
     @Override

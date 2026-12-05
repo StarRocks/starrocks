@@ -182,6 +182,42 @@ This topic introduces the following types of FE configurations:
 - Description: The least fraction of the partitions an external-table statistics collection asked for that must actually be collected before a column's statistics are recorded. A collection that is cut short - some queries tolerated away, or the job failing partway - still writes rows for the partitions it read and records how many that was, so the read path scales them correctly. Below some coverage that stops being worthwhile: row counts extrapolate from the partitions collected, but NDV does not, and NDV is what join cardinality estimates are most sensitive to. A column collected from a twentieth of its partitions would hand the optimizer an NDV roughly twenty times too small, presented as fact. A column below this ratio is left without metadata instead, so the optimizer falls back to the connector's own table metadata: an accurate row count and no NDV, which gives a default selectivity rather than a confidently wrong one. Measured against what the collection asked for, not against the table, so a sample is not treated as sparse merely for being a sample. A value of `0` or less records whatever was collected.
 - Introduced in: v4.2.0
 
+### `connector_table_analyze_partitions_per_query`
+
+- Default: 16
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The maximum number of partitions that one external-table (Iceberg) statistics collection query collects. Small partitions are collected several to one query, grouped by partition, as long as their metadata row counts, file counts, and data sizes fit the scan caps (`connector_table_analyze_scan_rows_cap`, `connector_table_analyze_scan_files_cap`, `connector_table_analyze_scan_bytes_cap`) together. This cuts the number of collection queries for tables with many small partitions. A value of `1` collects one partition per query.
+- Introduced in: -
+
+### `connector_table_analyze_collect_sql_shape`
+
+- Default: agg
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: The SQL shape of external-table statistics collection queries. `agg` computes the statistics of all columns in one aggregation and then turns the result into one row per column, which uses less backend CPU. `cte` scans the data once and runs one aggregation per column over the shared scan. Valid values: `agg` and `cte`.
+- Introduced in: -
+
+### `connector_table_analyze_sample_enumeration_ratio`
+
+- Default: 100
+- Type: Long
+- Unit: -
+- Is mutable: Yes
+- Description: Bounds how many files an external-table (Iceberg) statistics scan lists when it is cut by the scan caps (`connector_table_analyze_scan_rows_cap`, `connector_table_analyze_scan_files_cap`, `connector_table_analyze_scan_bytes_cap`), as a multiple of `connector_table_analyze_scan_files_cap`. Such a scan picks the files it reads by file-path hash over every file in its scope, which means listing them all. After listing this many times the files cap, FE stops listing and picks the files among those listed so far, which keeps FE planning work bounded on tables with very many files. Because the limit follows the files cap, changing the files cap does not change the share of listed files that is read. A value of `0` or less, or no files cap, means no limit.
+- Introduced in: -
+
+### `connector_table_analyze_sample_outlier_budget_ratio`
+
+- Default: 0.05
+- Type: Double
+- Unit: -
+- Is mutable: Yes
+- Description: The share of the sampled read that ANALYZE SAMPLE on an external table may add to read partitions much larger than the others. These partitions, and the partitions holding the null value of a partition column, form their own stratum. Null-value partitions are always read, each within the per-query scan caps, and the row count, null count, and NDV of the table are estimated by stratum from the partition sizes in the connector's metadata. A value of `0` disables stratified sampling.
+- Introduced in: -
+
 ### `connector_table_analyze_dropped_partition_stats_cleanup_interval_second`
 
 - Default: 3600

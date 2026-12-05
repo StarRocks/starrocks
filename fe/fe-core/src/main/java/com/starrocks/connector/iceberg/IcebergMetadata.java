@@ -21,6 +21,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.hash.Hashing;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
@@ -100,6 +101,7 @@ import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.sql.ast.ListPartitionDesc;
 import com.starrocks.sql.ast.PartitionDesc;
 import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.TableRenameClause;
 import com.starrocks.sql.ast.TruncateTablePartitionStmt;
 import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.optimizer.OptimizerContext;
@@ -118,6 +120,7 @@ import com.starrocks.thrift.TSinkCommitInfo;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.VarcharType;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseFileScanTask;
 import org.apache.iceberg.BaseTable;
@@ -204,6 +207,7 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -215,6 +219,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -490,24 +495,58 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
 
         IcebergAlterTableExecutor executor = new IcebergAlterTableExecutor(stmt, table, icebergCatalog, context, hdfsEnvironment);
-        ShowResultSet resultSet = executor.execute();
+        // A rename drops the old name, and the new one too: this FE or a peer may still cache a table that had it
+        // before, dropped by another engine
+        Optional<String> newTableName = renamedTo(stmt);
+        ShowResultSet resultSet;
+        try {
+            resultSet = executor.execute();
+        } catch (Exception e) {
+            // The change may have been applied although the statement fails: when the commit state is unknown, as in
+            // truncateTable, and after any failed rename, which is no commit and is never reported as unknown (a REST
+            // catalog that applied it and answered 5xx fails the call with a RESTException). indexOfType, unlike
+            // Throwables.getCausalChain, does not throw on a cause loop and replace e.
+            if (newTableName.isPresent() || ExceptionUtils.indexOfType(e, CommitStateUnknownException.class) >= 0) {
+                LOG.warn("ALTER TABLE {}.{}.{} failed but may have been applied, dropping the cached table",
+                        catalogName, dbName, tableName, e);
+                invalidateCachedTableEverywhere(dbName, tableName);
+                newTableName.ifPresent(name -> invalidateCachedTableEverywhere(dbName, name));
+            }
+            throw e;
+        }
 
         synchronized (this) {
             tables.remove(TableIdentifier.of(dbName, tableName));
+            newTableName.ifPresent(name -> tables.remove(TableIdentifier.of(dbName, name)));
             try {
                 icebergCatalog.refreshTable(dbName, tableName, context, jobPlanningExecutor);
             } catch (Exception exception) {
                 LOG.error("Failed to refresh caching iceberg table.");
                 icebergCatalog.invalidateCache(dbName, tableName);
             }
-            asyncRefreshOthersFeMetadataCache(dbName, tableName);
         }
         // Schema and property changes, branches and tags, and the table procedures (rollback, cherry-pick,
-        // expire snapshots, ...) all commit new table metadata. A rename drops the old name.
-        if (!commitsOnlyThroughSink(stmt)) {
-            invalidateOthersFeTable(dbName, tableName);
-        }
+        // expire snapshots, ...) all commit new table metadata.
+        notifyOthersFeTableAltered(stmt, dbName, tableName);
+        newTableName.ifPresent(name -> notifyOthersFeTableAltered(stmt, dbName, name));
         return resultSet;
+    }
+
+    // The background refresh always, as the fallback for a peer the wait misses or skips (a timeout of 0 or less),
+    // and the wait for the other FEs, unless the statement committed only through finishSink, which already waited
+    private void notifyOthersFeTableAltered(AlterTableStmt stmt, String dbName, String tableName) {
+        if (commitsOnlyThroughSink(stmt)) {
+            asyncRefreshOthersFeMetadataCache(dbName, tableName);
+        } else {
+            notifyOthersFeTableChanged(dbName, tableName);
+        }
+    }
+
+    private static Optional<String> renamedTo(AlterTableStmt stmt) {
+        return stmt.getAlterClauseList().stream()
+                .filter(TableRenameClause.class::isInstance)
+                .map(clause -> ((TableRenameClause) clause).getNewTableName())
+                .findFirst();
     }
 
     // rewrite_data_files commits through finishSink, which has already told the other FEs: do not wait for them twice
@@ -822,14 +861,14 @@ public class IcebergMetadata implements ConnectorMetadata {
                     System.currentTimeMillis() - startMs, deleteType);
             // After the duration is recorded, as on success: the wait for the other FEs is not part of the delete
             if (commitStateUnknown) {
-                invalidateCachesAfterDelete(dbName, tableName);
+                invalidateCachedTableEverywhere(dbName, tableName);
             }
         }
 
-        invalidateCachesAfterDelete(dbName, tableName);
+        invalidateCachedTableEverywhere(dbName, tableName);
     }
 
-    private void invalidateCachesAfterDelete(String dbName, String tableName) {
+    private void invalidateCachedTableEverywhere(String dbName, String tableName) {
         invalidateCacheAfterCommit(dbName, tableName);
         notifyOthersFeTableChanged(dbName, tableName);
     }
@@ -1695,52 +1734,66 @@ public class IcebergMetadata implements ConnectorMetadata {
         if (params == null || !params.hasScanBudget()) {
             return delegate;
         }
-        return boundedFileScanTaskIterator(delegate, params.getScanBytesCap(), params.getScanFilesCap(),
-                params.getScanRowsCap());
+        long filesCap = params.getScanFilesCap();
+        return boundedFileScanTaskIterator(delegate, params.getScanBytesCap(), filesCap, params.getScanRowsCap(),
+                maxEnumeratedFiles(filesCap, Config.connector_table_analyze_sample_enumeration_ratio));
     }
 
-    // Package-private for unit testing. Wraps a delegate iterator so it stops early once any positive cap is
-    // reached (soft cap - the task that trips the cap is still returned; see design 2.2), closing the delegate
-    // promptly so upstream planning halts.
+    // How many tasks a capped statistics scan lists: `ratio` times the files cap, so the share of listed files
+    // that is read stays the same when the cap moves. 0 (no limit) without a files cap or a positive ratio.
+    static long maxEnumeratedFiles(long filesCap, long ratio) {
+        if (filesCap <= 0 || ratio <= 0) {
+            return 0;
+        }
+        return filesCap > Long.MAX_VALUE / ratio ? 0 : filesCap * ratio;
+    }
+
+    // Package-private for unit testing. Picks the statistics sample under the bounded-cost scan budget (design
+    // 2.2): of every task the planner lists, keep the ones with the smallest file-path hash, just enough to reach
+    // the first positive cap (soft cap - the task that trips it is kept). Ranking by hash rather than by listing
+    // order spreads the sample over the whole table: listing order follows write order, so a prefix of it is one
+    // narrow slice of a table that was written sorted or clustered by some column, and its statistics would be
+    // stored as the whole table's. The hash makes the pick repeatable across runs and independent of listing
+    // order. The planner is drained - manifests only, no data - and only the kept tasks are held.
     static CloseableIterator<FileScanTask> boundedFileScanTaskIterator(CloseableIterator<FileScanTask> delegate,
                                                                        long bytesCap, long filesCap, long rowsCap) {
+        return boundedFileScanTaskIterator(delegate, bytesCap, filesCap, rowsCap, 0);
+    }
+
+    // `maxEnumerated` (> 0) bounds the drain: past that many tasks the planner is closed and the sample is
+    // picked among the tasks listed so far, so FE planning work stays bounded on a table with very many files,
+    // at the price of a sample spread over a listing prefix instead of the whole scope.
+    static CloseableIterator<FileScanTask> boundedFileScanTaskIterator(CloseableIterator<FileScanTask> delegate,
+                                                                       long bytesCap, long filesCap, long rowsCap,
+                                                                       long maxEnumerated) {
         return new CloseableIterator<>() {
-            private long bytes = 0;
-            private long files = 0;
-            private long rows = 0;
-            private boolean stopped = false;
+            private Iterator<FileScanTask> picked = null;
             private boolean closed = false;
 
             @Override
             public boolean hasNext() {
-                return !stopped && delegate.hasNext();
+                return pick().hasNext();
             }
 
             @Override
             public FileScanTask next() {
-                FileScanTask task = delegate.next();
-                // Soft cap: account for the task first, then decide - so the accumulated amount may overshoot
-                // by at most one task, but the scan is guaranteed to have an upper bound.
-                bytes += task.length();
-                files += 1;
-                rows += estimateTaskRows(task);
-                if ((bytesCap > 0 && bytes >= bytesCap)
-                        || (filesCap > 0 && files >= filesCap)
-                        || (rowsCap > 0 && rows >= rowsCap)) {
-                    stopped = true;
-                    // Close the underlying planner promptly so we stop listing manifests/files early - the
-                    // whole point of the budget. close() is idempotent, so the caller's later close() is safe.
-                    closeDelegate();
-                }
-                return task;
+                return pick().next();
             }
 
+            private Iterator<FileScanTask> pick() {
+                if (picked == null) {
+                    try {
+                        picked = pickSampleTasks(delegate, bytesCap, filesCap, rowsCap, maxEnumerated).iterator();
+                    } finally {
+                        close();
+                    }
+                }
+                return picked;
+            }
+
+            // Idempotent: the planner is closed as soon as it has been drained, and again by the caller.
             @Override
             public void close() {
-                closeDelegate();
-            }
-
-            private void closeDelegate() {
                 if (closed) {
                     return;
                 }
@@ -1752,6 +1805,77 @@ public class IcebergMetadata implements ConnectorMetadata {
                 }
             }
         };
+    }
+
+    private static final class RankedTask {
+        final FileScanTask task;
+        final long hash;
+        final long seq;
+        final long rows;
+
+        RankedTask(FileScanTask task, long hash, long seq) {
+            this.task = task;
+            this.hash = hash;
+            this.seq = seq;
+            this.rows = estimateTaskRows(task);
+        }
+    }
+
+    // Bottom-k by hash: a max-heap holds the smallest-hash tasks seen so far, and its largest is dropped whenever
+    // the rest still reach a cap, so the heap is always the shortest hash-ordered run that reaches one. A task
+    // with a larger hash than everything kept is dropped right away once a cap is reached. Returned in listing
+    // order. Stops listing after `maxEnumerated` tasks when it is positive.
+    static List<FileScanTask> pickSampleTasks(Iterator<FileScanTask> tasks, long bytesCap, long filesCap,
+                                              long rowsCap, long maxEnumerated) {
+        PriorityQueue<RankedTask> heap = new PriorityQueue<>(
+                Comparator.comparingLong((RankedTask t) -> t.hash).thenComparingLong(t -> t.seq).reversed());
+        long bytes = 0;
+        long rows = 0;
+        long seq = 0;
+        while (tasks.hasNext()) {
+            if (maxEnumerated > 0 && seq >= maxEnumerated) {
+                LOG.info("[ExternalStats] statistics sample stopped listing files after {} tasks " +
+                        "(connector_table_analyze_sample_enumeration_ratio); picked among those", seq);
+                break;
+            }
+            FileScanTask task = tasks.next();
+            RankedTask ranked = new RankedTask(task, sampleHash(task), seq++);
+            heap.add(ranked);
+            bytes += task.length();
+            rows += ranked.rows;
+            while (heap.size() > 1) {
+                RankedTask top = heap.peek();
+                if (!capReached(bytes - top.task.length(), heap.size() - 1, rows - top.rows,
+                        bytesCap, filesCap, rowsCap)) {
+                    break;
+                }
+                heap.poll();
+                bytes -= top.task.length();
+                rows -= top.rows;
+            }
+        }
+        List<RankedTask> kept = new ArrayList<>(heap);
+        kept.sort(Comparator.comparingLong(t -> t.seq));
+        List<FileScanTask> out = new ArrayList<>(kept.size());
+        for (RankedTask t : kept) {
+            out.add(t.task);
+        }
+        return out;
+    }
+
+    private static boolean capReached(long bytes, long files, long rows, long bytesCap, long filesCap,
+                                      long rowsCap) {
+        return (bytesCap > 0 && bytes >= bytesCap) || (filesCap > 0 && files >= filesCap)
+                || (rowsCap > 0 && rows >= rowsCap);
+    }
+
+    // Hash of where the task reads, so a file split into several tasks gives each split its own rank.
+    static long sampleHash(FileScanTask task) {
+        String location = task.file() == null ? null : task.file().location();
+        return Hashing.murmur3_128().newHasher()
+                .putUnencodedChars(Strings.nullToEmpty(location))
+                .putLong(task.start())
+                .hash().asLong();
     }
 
     // Best-effort row estimate for one split. Precise when the task spans the whole file (task.length() ==
@@ -3010,6 +3134,11 @@ public class IcebergMetadata implements ConnectorMetadata {
 
         List<ManifestFile> dataManifests = snapshot.dataManifests(nativeTbl.io());
         List<ManifestFile> matchingManifests = filterManifests(dataManifests, nativeTbl, icebergPredicate);
+        // A kept manifest contributes the share of its partition range the predicate selects, not all its rows.
+        // Only the range comparisons the optimizer drops from its selectivity are extrapolated: any other conjunct
+        // (an equality, a function such as year(ts) = 2025) still applies its own selectivity.
+        IcebergManifestRowFraction rowFraction = new IcebergManifestRowFraction(nativeTbl.specs(),
+                IcebergManifestRowFraction.extrapolatedFilter(residual.pushable, icebergContext));
 
         long rowCount = 0;
         for (ManifestFile manifest : matchingManifests) {
@@ -3020,7 +3149,12 @@ public class IcebergMetadata implements ConnectorMetadata {
             if (!canCountRowsFromManifest(manifest)) {
                 return -1;
             }
-            rowCount += orZeroRows(manifest.addedRowsCount()) + orZeroRows(manifest.existingRowsCount());
+            long manifestRows = orZeroRows(manifest.addedRowsCount()) + orZeroRows(manifest.existingRowsCount());
+            double fraction = rowFraction.fraction(manifest);
+            if (fraction < 1.0) {
+                manifestRows = (long) Math.ceil(manifestRows * fraction);
+            }
+            rowCount += manifestRows;
         }
         return Math.max(rowCount, 1);
     }
