@@ -236,6 +236,16 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
         LOG.info("Finished put table '{}' to recycle bin. tableId: {}", table.getName(), table.getId());
     }
 
+    // Recycles a never-registered table, unrecoverable, under a name no entry uses, so no entry is evicted.
+    public synchronized void recycleUnregisteredTable(long dbId, Table table) {
+        String name = uniqueIllegalTableName(table.getName(), table.getId());
+        while (nameToTableInfo.contains(dbId, name)) {
+            name += "@";
+        }
+        table.setName(name);
+        recycleTable(dbId, table, false);
+    }
+
     @Nullable
     public synchronized Table getTable(long dbId, long tableId) {
         RecycleTableInfo tableInfo = idToTableInfo.row(dbId).get(tableId);
@@ -1733,7 +1743,7 @@ public class CatalogRecycleBin extends LeaderDaemon implements Writable, MemoryT
     }
 
     // Construct a table name that is illegal for the user and unique within the system.
-    public static String uniqueIllegalTableName(String tableName, long tableId) {
+    private static String uniqueIllegalTableName(String tableName, long tableId) {
         return String.format("%s@%s", tableName, tableId);
     }
 

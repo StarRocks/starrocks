@@ -482,28 +482,16 @@ public class LocalMetaStoreTest {
     }
 
     @Test
-    public void testLosingIfNotExistsRaceKeepsRecoverableTableOfSameName() throws Exception {
+    public void testLosingIfNotExistsRaceDiscardsOutsideTheLock() throws Exception {
         Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
         LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
-        CatalogRecycleBin recycleBin = GlobalStateMgr.getCurrentState().getRecycleBin();
-        String name = "race_recoverable_probe";
-
-        // A recoverable, earlier-dropped table of the same name.
-        LockDepthProbeTable dropped = new LockDepthProbeTable(1000017L, name, false);
-        recycleBin.recycleTable(db.getId(), dropped, true);
+        String name = "race_lock_probe";
         LockDepthProbeTable winner = new LockDepthProbeTable(1000018L, name, false);
         AtomicInteger depthInDelete = new AtomicInteger(-1);
-        // Deletes through the recycle bin, like a lake table.
         LockDepthProbeTable loser = new LockDepthProbeTable(1000019L, name, true) {
-            @Override
-            public boolean isCloudNativeTableOrMaterializedView() {
-                return true;
-            }
-
             @Override
             public boolean delete(long dbId, boolean replay) {
                 depthInDelete.set(LockHoldDepth.current());
-                recycleBin.recycleTable(dbId, this, false);
                 return true;
             }
         };
@@ -511,19 +499,38 @@ public class LocalMetaStoreTest {
         try {
             Assertions.assertTrue(localMetastore.onCreate(db, winner, "", true));
             Assertions.assertFalse(localMetastore.onCreate(db, loser, "", true));
-
-            Assertions.assertEquals(0, depthInDelete.get(),
-                    "the discarded table must be deleted without the database lock held");
-            Assertions.assertEquals(name, dropped.getName(), "the dropped table must keep its name");
-            Assertions.assertTrue((boolean) Deencapsulation.invoke(recycleBin, "isTableRecoverable",
-                    db.getId(), dropped.getId()), "the dropped table must stay recoverable");
-            Assertions.assertSame(dropped, recycleBin.getTable(db.getId(), dropped.getId()));
-            Assertions.assertSame(winner, db.getTable(name), "the winner must be untouched");
+            Assertions.assertEquals(0, depthInDelete.get(), "the loser must be deleted without the db lock held");
+            Assertions.assertSame(winner, db.getTable(name));
         } finally {
-            recycleBin.replayEraseTable(Lists.newArrayList(dropped.getId(), loser.getId()));
-            if (db.getTable(name) != null) {
-                db.dropTable(name, true, true);
+            db.dropTable(name, true, true);
+        }
+    }
+
+    @Test
+    public void testRecycleUnregisteredTableEvictsNoEntry() {
+        Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
+        CatalogRecycleBin recycleBin = GlobalStateMgr.getCurrentState().getRecycleBin();
+        long loserId = 1000022L;
+        // Recoverable tables named like the loser, and like the illegal name it would be given ('@' is legal).
+        LockDepthProbeTable dropped = new LockDepthProbeTable(1000020L, "race_recycle_probe", false);
+        LockDepthProbeTable droppedAt = new LockDepthProbeTable(1000021L, "race_recycle_probe@" + loserId, false);
+        recycleBin.recycleTable(db.getId(), dropped, true);
+        recycleBin.recycleTable(db.getId(), droppedAt, true);
+        LockDepthProbeTable loser = new LockDepthProbeTable(loserId, "race_recycle_probe", false);
+
+        try {
+            recycleBin.recycleUnregisteredTable(db.getId(), loser);
+
+            for (LockDepthProbeTable t : List.of(dropped, droppedAt)) {
+                Assertions.assertSame(t, recycleBin.getTable(db.getId(), t.getId()));
+                Assertions.assertTrue((boolean) Deencapsulation.invoke(recycleBin, "isTableRecoverable",
+                        db.getId(), t.getId()), t.getName() + " must stay recoverable");
             }
+            Assertions.assertEquals("race_recycle_probe", dropped.getName());
+            Assertions.assertEquals("race_recycle_probe@" + loserId, droppedAt.getName());
+            Assertions.assertSame(loser, recycleBin.getTable(db.getId(), loserId));
+        } finally {
+            recycleBin.replayEraseTable(Lists.newArrayList(dropped.getId(), droppedAt.getId(), loserId));
         }
     }
 

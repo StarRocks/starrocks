@@ -2468,10 +2468,12 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         String tableName = table.getName();
         try {
             if (table.isCloudNativeTableOrMaterializedView()) {
-                // Lake tables go through the recycle bin, which would evict a recoverable entry of the same name.
-                table.setName(CatalogRecycleBin.uniqueIllegalTableName(tableName, table.getId()));
+                // As LakeTableHelper.deleteTable, but without evicting a recycle-bin entry of the same name.
+                ((OlapTable) table).removeTableBinds(false);
+                recycleBin.recycleUnregisteredTable(db.getId(), table);
+            } else {
+                table.delete(db.getId(), false);
             }
-            table.delete(db.getId(), false);
         } catch (Throwable t) {
             LOG.warn("failed to discard table {}.{} (id {}) after losing an IF NOT EXISTS race",
                     db.getFullName(), tableName, table.getId(), t);
