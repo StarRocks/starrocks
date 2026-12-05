@@ -1354,6 +1354,11 @@ under the License.
                                     <arg value="--java"/>
                                     <arg value="${starrocks.home}/fe/fe-core/target/generated-sources/build"/>
                                 </exec>
+                                <exec executable="${ant.python}" failonerror="true">
+                                    <arg value="${starrocks.home}/gensrc/script/gen_zone_index.py"/>
+                                    <arg value="--java"/>
+                                    <arg value="${starrocks.home}/fe/fe-core/target/generated-sources/build"/>
+                                </exec>
                             </target>
                         </configuration>
                         <goals>
