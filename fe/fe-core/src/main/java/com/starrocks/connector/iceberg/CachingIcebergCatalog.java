@@ -422,10 +422,10 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         return delegate.getView(connectContext, dbName, viewName);
     }
 
-    private Map<String, Partition> loadPartitions(IcebergTableName key) {
-        ConnectContext context = new ConnectContext();
-        context.setOnlyReadIcebergCache(true);
-        Table nativeTable = getTable(context, key.dbName, key.tableName);
+    // Loads from the caller's table, not from a fresh lookup by name: a background refresh may already have
+    // replaced the cached table with a newer version whose metadata no longer has key's snapshot (expired, or
+    // the table was dropped and re-created), and the planning query would then fail on its own snapshot.
+    private Map<String, Partition> loadPartitions(IcebergTableName key, Table nativeTable) {
         IcebergTable icebergTable =
                 IcebergTable.builder()
                         .setCatalogDBName(key.dbName)
@@ -477,7 +477,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
     }
 
     @SuppressWarnings("unchecked")
-    private Map<String, Partition> getCachedPartitions(IcebergTableName key) {
+    private Map<String, Partition> getCachedPartitions(IcebergTableName key, Table nativeTable) {
         Object cached = partitionStore.getIfPresent(cacheScope, Kind.PARTITIONS, key);
         if (cached != null) {
             return (Map<String, Partition>) cached;
@@ -485,7 +485,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         synchronized (partitionLock(key)) {
             cached = partitionStore.getIfPresent(cacheScope, Kind.PARTITIONS, key);
             if (cached == null) {
-                cached = loadPartitions(key);
+                cached = loadPartitions(key, nativeTable);
                 partitionStore.put(cacheScope, Kind.PARTITIONS, key, cached);
             }
             return (Map<String, Partition>) cached;
@@ -508,7 +508,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
                                                 ExecutorService executorService) {
         IcebergTableName key =
                 new IcebergTableName(icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), snapshotId);
-        return getCachedPartitions(key);
+        return getCachedPartitions(key, icebergTable.getNativeTable());
     }
 
     @Override
@@ -529,7 +529,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
                         try {
                             backgroundExecutor.submit(() -> {
                                 try {
-                                    getCachedPartitions(key);
+                                    getCachedPartitions(key, icebergTable.getNativeTable());
                                 } catch (Exception e) {
                                     // nobody reads the future, so report the failure here
                                     LOG.warn("Failed to load iceberg partitions of {}.{}.{} at snapshot {} in background",
@@ -674,7 +674,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         synchronized (partitionLock(baseIcebergTableName)) {
             partitionStore.invalidate(cacheScope, Kind.PARTITIONS, baseIcebergTableName);
         }
-        getCachedPartitions(updatedIcebergTableName);
+        getCachedPartitions(updatedIcebergTableName, updatedTable);
 
         TableMetadata updatedTableMetadata = updatedTable.operations().current();
         List<ManifestFile> manifestFiles = updatedTable.currentSnapshot().dataManifests(updatedTable.io()).stream()
