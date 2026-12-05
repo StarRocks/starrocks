@@ -22,11 +22,14 @@
 #include "gen_cpp/lake_types.pb.h"
 #include "runtime/runtime_env.h"
 #include "storage/compaction_utils.h"
+#include "storage/lake/compaction_result_manager.h"
 #include "storage/lake/primary_key_manager.h"
 #include "storage/lake/rowset.h"
 #include "storage/lake/tablet.h"
 #include "storage/lake/tablet_reshard_helper.h"
 #include "storage/lake/tablet_writer.h"
+#include "storage/lake/transactions.h"
+#include "storage/lake/vacuum.h"
 
 namespace starrocks::lake {
 
@@ -40,6 +43,17 @@ CompactionTask::CompactionTask(VersionedTablet tablet, std::vector<std::shared_p
                                                     RuntimeEnv::GetInstance()->compaction_mem_tracker())),
           _context(context),
           _tablet_schema(std::move(tablet_schema)) {}
+
+Status CompactionTask::persist_local_result(const TxnLogPB& txn_log) {
+    auto st = persist_compaction_result_from_txn_log(_context->result_manager, _tablet.id(),
+                                                     _context->local_result_base_version, txn_log);
+    if (!st.ok() && txn_log.has_op_compaction()) {
+        std::vector<std::string> files;
+        collect_files_in_op_compaction(_tablet.tablet_manager(), _tablet.id(), txn_log.op_compaction(), &files);
+        delete_files_async(std::move(files));
+    }
+    return st;
+}
 
 int32_t CompactionTask::prefetch_blocks_per_segment() const {
 #ifdef USE_STAROS
