@@ -407,6 +407,21 @@ public class QueryDumpSerializer implements JsonSerializer<QueryDumpInfo> {
         }
         dumpJson.add("table_meta", tableMetaData);
 
+        JsonObject externalRowCounts = new JsonObject();
+        for (Pair<String, Table> entry : tableMetaPairs) {
+            if (entry.second.getType() == Table.TableType.DELTALAKE) {
+                Long rowCount = dumpInfo.getExternalTableRowCountMap().get(entry.first + "." + entry.second.getName());
+                if (rowCount != null) {
+                    String name = DesensitizedSQLBuilder.desensitizeDbName(entry.first, dict) + "."
+                            + DesensitizedSQLBuilder.desensitizeTblName(entry.second.getName(), dict);
+                    externalRowCounts.addProperty(name, rowCount);
+                }
+            }
+        }
+        if (externalRowCounts.size() > 0) {
+            dumpJson.add("external_table_row_count", externalRowCounts);
+        }
+
         // hive meta store table info
         if (!dumpInfo.getHmsTableMap().isEmpty()) {
             JsonObject externalTableInfoData = new JsonObject();

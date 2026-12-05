@@ -160,6 +160,9 @@ public class QueryDumpDeserializer implements JsonDeserializer<QueryDumpInfo> {
             }
 
             JSONObject root = new JSONObject(svString);
+            if (root.opt(SessionVariable.CATALOG) instanceof String catalog && !catalog.isBlank()) {
+                dumpInfo.getSessionVariable().setCatalog(catalog);
+            }
             if (dumpJsonObject.has("be_core_stat_v2") && root.has(SessionVariable.WAREHOUSE_NAME)) {
                 dumpInfo.getSessionVariable().setWarehouseName(root.getString(SessionVariable.WAREHOUSE_NAME));
             }

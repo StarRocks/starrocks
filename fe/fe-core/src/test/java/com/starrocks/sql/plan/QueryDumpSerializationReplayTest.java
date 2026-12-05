@@ -14,8 +14,14 @@
 
 package com.starrocks.sql.plan;
 
+import com.google.gson.JsonParser;
+import com.starrocks.catalog.Column;
+import com.starrocks.catalog.ExternalCatalog;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.connector.CatalogConnector;
+import com.starrocks.connector.delta.ReplayDeltaLakeMetadata;
+import com.starrocks.planner.DeltaLakeScanNode;
 import com.starrocks.sql.optimizer.dump.DumpInfo;
 import com.starrocks.sql.optimizer.dump.QueryDumpInfo;
 import com.starrocks.sql.optimizer.function.MetaFunctions;
@@ -24,10 +30,14 @@ import com.starrocks.sql.optimizer.statistics.Bucket;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.InMemoryStatisticStorage;
+import com.starrocks.type.IntegerType;
+import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -36,6 +46,8 @@ import java.util.Map;
 
 import static com.starrocks.sql.plan.ReplayFromDumpTestBase.getDumpInfoFromJson;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class QueryDumpSerializationReplayTest extends PlanTestBase {
     private static final String EVENT_TABLE = "test.query_dump_events";
@@ -127,6 +139,79 @@ public class QueryDumpSerializationReplayTest extends PlanTestBase {
         } finally {
             connectContext.getGlobalStateMgr().setStatisticStorage(previousStorage);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testDeltaLakeDumpRoundTrip(boolean desensitized) throws Exception {
+        String catalog = "dump_delta_catalog";
+        String db = "dump_delta_db";
+        String table = "dump_delta_table";
+        String column = "dump_delta_metric";
+        var state = connectContext.getGlobalStateMgr();
+        var previousSession = connectContext.getSessionVariable();
+        var previousMetadataMgr = state.getMetadataMgr();
+        var expectedStatistic = statistic(1, 50, 0, 4, 50);
+        var metadata = new ReplayDeltaLakeMetadata(catalog);
+        metadata.registerTable(db, table, List.of(new Column(column, IntegerType.INT, false)),
+                325L, Map.of(column, expectedStatistic));
+        CatalogConnector connector = mock(CatalogConnector.class);
+        when(connector.getMetadata()).thenReturn(metadata);
+        state.getConnectorMgr().addConnector(catalog, connector);
+        state.getCatalogMgr().getCatalogs().put(catalog,
+                new ExternalCatalog(state.getNextId(), catalog, "", Map.of("type", "deltalake")));
+
+        String rawDump;
+        try {
+            connectContext.setSessionVariable(previousSession.clone());
+            connectContext.getSessionVariable().setCatalog(catalog);
+            connectContext.getSessionVariable().setEnableConnectorIncrementalScanRanges(desensitized);
+            connectContext.setDatabase(db);
+            String relation = desensitized ? String.join(".", catalog, db, table) : table;
+            rawDump = MetaFunctions.getQueryDump(ConstantOperator.createVarchar("SELECT " + column + " FROM " + relation),
+                    ConstantOperator.createBoolean(desensitized)).getVarchar();
+        } finally {
+            state.getConnectorMgr().removeConnector(catalog);
+            state.getCatalogMgr().getCatalogs().remove(catalog);
+            connectContext.setSessionVariable(previousSession);
+            connectContext.setDatabase("test");
+        }
+
+        try {
+            QueryDumpInfo dump = getDumpInfoFromJson(rawDump);
+            assertThat(dump.getExternalTableRowCountMap().values()).containsExactly(325L);
+            assertThat(dump.getTableStatisticsMap().values().iterator().next().values())
+                    .singleElement().satisfies(stat -> assertThat(stat.getDistinctValuesCount()).isEqualTo(50));
+            if (desensitized) {
+                assertThat(rawDump).doesNotContain(db, table, column);
+                assertThat(dump.getExternalTableCatalogMap()).isEmpty();
+            } else {
+                assertThat(dump.getSessionVariable().getCatalog()).isEqualTo(catalog);
+                assertThat(dump.getExternalTableCatalogMap()).containsEntry(db + "." + table, catalog);
+            }
+            assertDeltaReplay(dump, 325);
+            assertDeltaReplay(dump, 325);
+
+            if (!desensitized) {
+                var legacy = JsonParser.parseString(rawDump).getAsJsonObject();
+                legacy.addProperty("statement", "SELECT " + column + " FROM " + String.join(".", catalog, db, table));
+                legacy.remove("external_table_catalog");
+                legacy.remove("external_table_row_count");
+                legacy.remove("session_variables");
+                assertDeltaReplay(getDumpInfoFromJson(legacy.toString()), 1);
+            }
+        } finally {
+            state.setMetadataMgr(previousMetadataMgr);
+            connectContext.setSessionVariable(previousSession);
+        }
+    }
+
+    private static void assertDeltaReplay(QueryDumpInfo dump, long cardinality) throws Exception {
+        var plan = UtFrameUtils.getNewPlanAndFragmentFromDump(connectContext, dump).second;
+        assertThat(plan.getScanNodes()).singleElement().isInstanceOfSatisfying(DeltaLakeScanNode.class, scan -> {
+            assertThat(scan.getCardinality()).isEqualTo(cardinality);
+            assertThat(scan.getScanRangeLocations(0)).isEmpty();
+        });
     }
 
     private static Map<String, ColumnStatistic> createEventStatistics(Histogram eventTypeHistogram) {

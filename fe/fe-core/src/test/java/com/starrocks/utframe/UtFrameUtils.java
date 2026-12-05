@@ -49,6 +49,8 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.ColumnId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DiskInfo;
+import com.starrocks.catalog.ExternalCatalog;
+import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedView;
@@ -77,6 +79,9 @@ import com.starrocks.common.util.LogUtil;
 import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
+import com.starrocks.connector.CatalogConnector;
+import com.starrocks.connector.MockedMetadataMgr;
+import com.starrocks.connector.delta.ReplayDeltaLakeMetadata;
 import com.starrocks.connector.hive.ReplayHiveCatalogMetadata;
 import com.starrocks.connector.hive.ReplayMetadataMgr;
 import com.starrocks.connector.iceberg.ReplayIcebergCatalogMetadata;
@@ -188,6 +193,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -207,8 +213,11 @@ import java.util.stream.Collectors;
 import static com.starrocks.server.WarehouseManager.DEFAULT_WAREHOUSE_ID;
 import static com.starrocks.sql.plan.PlanTestBase.setPartitionStatistics;
 import static com.starrocks.utframe.StarRocksTestBase.isOutputTraceLog;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class UtFrameUtils {
+    private static final Map<String, MockedMetadataMgr> REPLAY_DELTA_CATALOGS = new HashMap<>();
     private static final AtomicInteger INDEX = new AtomicInteger(0);
     private static final AtomicBoolean CREATED_MIN_CLUSTER = new AtomicBoolean(false);
     private static final Map<Integer, PortReservation> RESERVED_PORTS = new ConcurrentHashMap<>();
@@ -899,12 +908,11 @@ public class UtFrameUtils {
         return ConnectProcessor.computeStatementDigest(statementBase);
     }
 
-    private static void registerReplayExternalCatalogTables(ConnectContext connectContext,
-                                                            StarRocksAssert starRocksAssert,
-                                                            QueryDumpInfo replayDumpInfo) throws Exception {
-        Map<String, String> createTableStmtMap = replayDumpInfo.getCreateTableStmtMap();
+    private static Map<String, ReplayDeltaLakeMetadata> registerReplayExternalCatalogTables(
+            ConnectContext connectContext, QueryDumpInfo replayDumpInfo, Map<String, String> createTableStmtMap)
+            throws Exception {
         if (createTableStmtMap.isEmpty()) {
-            return;
+            return Map.of();
         }
         // The dump stores external tables as bare db.table in table_meta but references them as
         // catalog.db.table in the query/view/MV bodies. That combined SQL text is the only record of
@@ -923,6 +931,7 @@ public class UtFrameUtils {
         }
         String allSql = sqlText.toString().replace("`", "");
 
+        Map<String, ReplayDeltaLakeMetadata> deltaByCatalog = new LinkedHashMap<>();
         Map<String, ReplayIcebergCatalogMetadata> icebergByCatalog = new LinkedHashMap<>();
         Map<String, ReplayHiveCatalogMetadata> hiveByCatalog = new LinkedHashMap<>();
         // Preserve which connector type each recovered catalog is, so the right external catalog is created.
@@ -943,12 +952,10 @@ public class UtFrameUtils {
             } catch (Exception e) {
                 continue;
             }
-            // Identify an external-catalog table purely by it being an external table with a mockable
-            // connector engine (iceberg/hive today). We deliberately do NOT require the legacy "resource"
-            // property -- the catalog is what matters, and newer dumps may not lean on "resource" at all.
-            // Native tables and engines we do not mock fall through to the normal replay create path.
             String engine = stmt.getEngineName();
-            if (!stmt.isExternal() || engine == null || stmt.getProperties() == null) {
+            // Delta Lake's captured DDL can be CREATE TABLE without EXTERNAL or PROPERTIES.
+            boolean delta = "deltalake".equalsIgnoreCase(engine);
+            if (!delta && (!stmt.isExternal() || engine == null || stmt.getProperties() == null)) {
                 continue;
             }
             // Recover the external catalog this table belongs to. Prefer the explicit external_table_catalog
@@ -960,6 +967,9 @@ public class UtFrameUtils {
             String catalog = replayDumpInfo.getExternalTableCatalogMap().get(key);
             if (catalog == null) {
                 catalog = recoverExternalCatalog(allSql, db, table);
+            }
+            if (catalog == null && delta && CatalogMgr.isExternalCatalog(replayDumpInfo.getSessionVariable().getCatalog())) {
+                catalog = replayDumpInfo.getSessionVariable().getCatalog();
             }
             if (catalog == null) {
                 continue;
@@ -1022,29 +1032,47 @@ public class UtFrameUtils {
                 // Drop the matching hms entry so the legacy resource-mapping hive replay path below does not
                 // also try to serve this table (and NPE on missing per-column statistics).
                 removeReplayHmsEntry(replayDumpInfo, catalog, db, table);
+            } else if (delta) {
+                Long rowCount = replayDumpInfo.getExternalTableRowCountMap().get(key);
+                if (rowCount == null) {
+                    rowCount = replayDumpInfo.getPartitionRowCountMap().getOrDefault(key, Map.of()).get(table);
+                }
+                ReplayDeltaLakeMetadata meta = deltaByCatalog.computeIfAbsent(catalog, ReplayDeltaLakeMetadata::new);
+                meta.registerTable(db, table, columns, rowCount, columnStats);
+                catalogType.put(catalog, "deltalake");
+                consumed.add(key);
             }
         }
-        // Served via the external catalogs below, so drop their internal-catalog CREATE EXTERNAL TABLE
-        // statements -- those would need a live iceberg/hive resource that the dump does not carry.
+        // External catalog mocks serve these tables, so do not recreate them in the internal catalog.
         for (String key : consumed) {
             createTableStmtMap.remove(key);
         }
         if (catalogType.isEmpty()) {
-            return;
+            return Map.of();
         }
 
         GlobalStateMgr gsm = GlobalStateMgr.getCurrentState();
-        com.starrocks.connector.MockedMetadataMgr mockedMetadataMgr;
-        if (gsm.getMetadataMgr() instanceof com.starrocks.connector.MockedMetadataMgr) {
-            mockedMetadataMgr = (com.starrocks.connector.MockedMetadataMgr) gsm.getMetadataMgr();
+        MockedMetadataMgr mockedMetadataMgr;
+        if (gsm.getMetadataMgr() instanceof MockedMetadataMgr existing) {
+            mockedMetadataMgr = existing;
         } else {
-            mockedMetadataMgr = new com.starrocks.connector.MockedMetadataMgr(
-                    gsm.getLocalMetastore(), gsm.getConnectorMgr());
+            mockedMetadataMgr = new MockedMetadataMgr(gsm.getLocalMetastore(), gsm.getConnectorMgr());
             gsm.setMetadataMgr(mockedMetadataMgr);
         }
         for (Map.Entry<String, String> e : catalogType.entrySet()) {
             String catalog = e.getKey();
             String type = e.getValue();
+            if (type.equals("deltalake")) {
+                ReplayDeltaLakeMetadata metadata = deltaByCatalog.get(catalog);
+                CatalogConnector connector = mock(CatalogConnector.class);
+                when(connector.getMetadata()).thenReturn(metadata);
+                gsm.getConnectorMgr().addConnector(catalog, connector);
+                gsm.getCatalogMgr().getCatalogs().put(catalog,
+                        new ExternalCatalog(gsm.getNextId(), catalog, "", Map.of("type", type)));
+                REPLAY_DELTA_CATALOGS.put(catalog, mockedMetadataMgr);
+                mockedMetadataMgr.registerMockedMetadata(catalog, metadata);
+                continue;
+            }
             if (!gsm.getCatalogMgr().catalogExists(catalog)) {
                 Map<String, String> props = new java.util.HashMap<>();
                 props.put("type", type);
@@ -1060,6 +1088,17 @@ public class UtFrameUtils {
                 mockedMetadataMgr.registerMockedMetadata(catalog, hiveByCatalog.get(catalog));
             }
         }
+        return deltaByCatalog;
+    }
+
+    private static void clearReplayDeltaCatalogs() {
+        GlobalStateMgr state = GlobalStateMgr.getCurrentState();
+        REPLAY_DELTA_CATALOGS.forEach((catalog, metadataMgr) -> {
+            metadataMgr.unregisterMockedMetadata(catalog);
+            state.getConnectorMgr().removeConnector(catalog);
+            state.getCatalogMgr().getCatalogs().remove(catalog);
+        });
+        REPLAY_DELTA_CATALOGS.clear();
     }
 
     // Recover the external catalog that a dumped db.table belongs to, from a catalog.db.table reference in the
@@ -1147,6 +1186,11 @@ public class UtFrameUtils {
     }
 
     private static String initMockEnv(ConnectContext connectContext, QueryDumpInfo replayDumpInfo) throws Exception {
+        clearReplayDeltaCatalogs();
+        String currentDb = connectContext.getDatabase();
+        SessionVariable replaySession = replayDumpInfo.getSessionVariable().clone();
+        replaySession.setCatalog(InternalCatalog.DEFAULT_INTERNAL_CATALOG_NAME);
+        connectContext.setSessionVariable(replaySession);
         // mock statistics table
         StarRocksAssert starRocksAssert = new StarRocksAssert(connectContext);
         if (!starRocksAssert.databaseExist("_statistics_")) {
@@ -1157,20 +1201,14 @@ public class UtFrameUtils {
         // prepare dump mock environment
         // statement
         String replaySql = replayDumpInfo.getOriginStmt();
-        // session variable
-        connectContext.setSessionVariable(replayDumpInfo.getSessionVariable());
         // create resource
         for (String createResourceStmt : replayDumpInfo.getCreateResourceStmtList()) {
             starRocksAssert.withResource(createResourceStmt);
         }
 
-        // Replay modern external-catalog tables (iceberg/hive) that the dump captured as
-        // CREATE EXTERNAL TABLE ... ENGINE=<engine> ("resource"=...) in table_meta and referenced as
-        // catalog.db.table in the query. Register a real external catalog of the right type plus a mock
-        // connector metadata built from the declared schema so these tables can be planned entirely
-        // offline. Runs before the legacy resource-mapping path below and removes the hms_table entries it
-        // consumes, so a modern hive table is not also served by (and does not NPE) that legacy path.
-        registerReplayExternalCatalogTables(connectContext, starRocksAssert, replayDumpInfo);
+        Map<String, String> localTableStmts = new LinkedHashMap<>(replayDumpInfo.getCreateTableStmtMap());
+        Map<String, ReplayDeltaLakeMetadata> deltaCatalogs =
+                registerReplayExternalCatalogTables(connectContext, replayDumpInfo, localTableStmts);
 
         // mock replay external table info (legacy resource-mapping hive dumps not consumed above).
         // Delegate to whatever manager the modern path installed (a MockedMetadataMgr holding the modern
@@ -1213,7 +1251,7 @@ public class UtFrameUtils {
             UtFrameUtils.addMockBackend(backendId++, host, 9060);
         }
 
-        Set<String> dbSet = replayDumpInfo.getCreateTableStmtMap().keySet().stream().map(key -> key.split("\\.")[0])
+        Set<String> dbSet = localTableStmts.keySet().stream().map(key -> key.split("\\.")[0])
                 .collect(Collectors.toSet());
         dbSet.forEach(db -> {
             if (starRocksAssert.databaseExist(db)) {
@@ -1224,7 +1262,7 @@ public class UtFrameUtils {
                 }
             }
         });
-        for (Map.Entry<String, String> entry : replayDumpInfo.getCreateTableStmtMap().entrySet()) {
+        for (Map.Entry<String, String> entry : localTableStmts.entrySet()) {
             if (entry.getValue().contains("CREATE MATERIALIZED VIEW")) {
                 continue;
             }
@@ -1256,7 +1294,7 @@ public class UtFrameUtils {
             starRocksAssert.withView(createView);
         }
         // create materialized views
-        for (Map.Entry<String, String> entry : replayDumpInfo.getCreateTableStmtMap().entrySet()) {
+        for (Map.Entry<String, String> entry : localTableStmts.entrySet()) {
             if (!entry.getValue().contains("CREATE MATERIALIZED VIEW")) {
                 continue;
             }
@@ -1406,10 +1444,25 @@ public class UtFrameUtils {
                         ColumnId.create(columnEntry.getKey()), columnEntry.getValue());
             }
         }
+        String catalog = replayDumpInfo.getSessionVariable().getCatalog();
+        if (!deltaCatalogs.containsKey(catalog) && localTableStmts.isEmpty()
+                && replayDumpInfo.getCreateViewStmtMap().isEmpty() && deltaCatalogs.size() == 1) {
+            catalog = deltaCatalogs.keySet().iterator().next();
+        }
+        if (deltaCatalogs.containsKey(catalog)) {
+            List<String> databases = deltaCatalogs.get(catalog).listDbNames(connectContext);
+            replaySession.setCatalog(catalog);
+            if (databases.size() == 1) {
+                connectContext.setDatabase(databases.get(0));
+            } else if (databases.contains(currentDb)) {
+                connectContext.setDatabase(currentDb);
+            }
+        }
         return replaySql;
     }
 
     private static void tearMockEnv() {
+        clearReplayDeltaCatalogs();
         // Drop dump-seeded global dicts and column min/max so they never leak into a later test.
         CacheDictManager.clearReplayDicts();
         ColumnMinMaxMgr.clearReplayMinMax();
@@ -1547,14 +1600,15 @@ public class UtFrameUtils {
 
     public static Pair<String, ExecPlan> getNewPlanAndFragmentFromDump(ConnectContext connectContext,
                                                                        QueryDumpInfo replayDumpInfo) throws Exception {
-        String replaySql = initMockEnv(connectContext, replayDumpInfo);
-        replaySql = LogUtil.removeLineSeparator(replaySql);
         Map<String, Database> dbs = null;
         String prevCatalog = connectContext.getCurrentCatalog();
         String prevDb = connectContext.getDatabase();
 
         try {
-            useDumpedExternalDatabase(connectContext, replayDumpInfo);
+            String replaySql = LogUtil.removeLineSeparator(initMockEnv(connectContext, replayDumpInfo));
+            if (REPLAY_DELTA_CATALOGS.isEmpty()) {
+                useDumpedExternalDatabase(connectContext, replayDumpInfo);
+            }
             StatementBase statementBase;
             try (Timer st = Tracers.watchScope("Parse")) {
                 statementBase = com.starrocks.sql.parser.SqlParser.parse(replaySql,
