@@ -2633,6 +2633,7 @@ public class MaterializedView extends OlapTable implements GsonPreProcessable, G
                 .add(PropertyAnalyzer.PROPERTIES_PARTITION_REFRESH_NUMBER)
                 .add(PropertyAnalyzer.PROPERTIES_EXCLUDED_TRIGGER_TABLES)
                 .add(PropertyAnalyzer.PROPERTIES_PARTITION_REFRESH_STRATEGY)
+                .add(PropertyAnalyzer.PROPERTIES_ENABLE_MV_MIRROR_BASE_PARTITION)
                 .build();
     }
 
