@@ -291,8 +291,17 @@ private:
     // config::enable_simd_csv as it was when this reader was created. When false, more_rows() looks
     // at one byte at a time and split_record() finds one delimiter at a time with memchr. The
     // parsed rows are the same either way. split_record() with a column delimiter of several
-    // characters does not depend on it.
+    // characters does not depend on it, and with long fields it uses memchr whatever the value,
+    // see kLongFieldBytes.
     const bool _simd_csv_enabled;
+    // How many fields split_record() found in the record before this one, 0 before the first.
+    // Only a hint for which way to split the next record; the fields found do not depend on it.
+    mutable size_t _last_record_fields = 0;
+    // split_record() takes a record for one of long fields, and splits it with memchr, when it
+    // has at least this many bytes for each field the previous record had. Far below the length
+    // at which memchr becomes the faster way, about 1000 bytes: nothing is lost by using memchr
+    // for a record, that is what split_record() did before it had another way.
+    static constexpr size_t kLongFieldBytes = 256;
     // Used by more_rows() only. Positions of the bytes that may trigger a state transition within
     // _buff[_special_win_begin, _special_win_end), one bit per byte; begin == end means no window.
     // The masks are valid only while those bytes stay where they are and the parse options do not

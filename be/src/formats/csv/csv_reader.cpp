@@ -724,6 +724,7 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
     if (_column_delimiter_length == 1) {
         const char delimiter = _parse_options.column_delimiter[0];
         const char* end = record.data + size;
+        const size_t fields_before = columns->size();
 
         // Handle empty string case
         if (size == 0) {
@@ -740,12 +741,17 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
             }
         };
 
-        if (_simd_csv_enabled) {
+        // Looking at 64-byte blocks saves the cost of one memchr call per field, but memchr gets
+        // through bytes that have no delimiter faster than the block loop does. With fields of a
+        // few hundred bytes and more the calls are few and the bytes many, and memchr is the
+        // faster of the two. The fields of this record are taken to be as many as those of the
+        // previous one, which gives their average length before the record is looked at.
+        const bool long_fields = _last_record_fields != 0 && size >= _last_record_fields * kLongFieldBytes;
+        if (_simd_csv_enabled && !long_fields) {
             TEST_SYNC_POINT_CALLBACK("CSVReader::split_record:simd", nullptr);
             // Look at the record 64 bytes at a time. A block without the delimiter costs one cheap
-            // test, so a long field is skipped about as fast as memchr skips it, without the cost
-            // of one memchr call per field; for a block with delimiters, one bit mask gives the
-            // positions of all of them.
+            // test; for a block with delimiters, one bit mask gives the positions of all of them.
+            // No memchr call per field.
             auto add_fields = [&](const char* block, uint64_t delimiters) {
                 while (delimiters != 0) {
                     const char* next_delimiter = block + __builtin_ctzll(delimiters);
@@ -789,6 +795,7 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
         }
         // The part after the last delimiter, which is empty when the record ends with one.
         add_field(value, end);
+        _last_record_fields = columns->size() - fields_before;
     } else {
         const auto* const base = ptr;
 
