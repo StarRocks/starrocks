@@ -160,38 +160,10 @@ public class CachingIcebergCatalog implements IcebergCatalog {
                 .build(
                     new com.github.benmanes.caffeine.cache.CacheLoader<IcebergTableName, Map<String, Partition>>() {
                         @Override
-                        public Map<String, Partition> load(IcebergTableName key) throws Exception {
+                        public Map<String, Partition> load(IcebergTableName key) {
                             ConnectContext context = new ConnectContext();
                             context.setOnlyReadIcebergCache(true);
-                            Table nativeTable = getTable(context, key.dbName, key.tableName);
-                            IcebergTable icebergTable =
-                                    IcebergTable.builder()
-                                            .setCatalogDBName(key.dbName)
-                                            .setSrTableName(key.tableName)
-                                            .setCatalogTableName(key.tableName)
-                                            .setNativeTable(nativeTable).build();
-                            Map<String, Partition> partitions =
-                                    delegate.getPartitions(icebergTable, key.snapshotId, null);
-                            if (partitions.size() > PARTITION_LOAD_LOG_THRESHOLD) {
-                                // -1 is used by callers as "use current snapshot" (see IcebergCatalog#getPartitions);
-                                // resolve it here so the summary and logged snapshot id reflect the snapshot actually scanned.
-                                Snapshot snapshot = key.snapshotId == -1
-                                        ? nativeTable.currentSnapshot() : nativeTable.snapshot(key.snapshotId);
-                                long loggedSnapshotId = snapshot != null ? snapshot.snapshotId() : key.snapshotId;
-                                Map<String, String> summary =
-                                        (snapshot != null && snapshot.summary() != null)
-                                                ? snapshot.summary() : Collections.emptyMap();
-                                LOG.info("Loaded large iceberg partition set: catalog={}, table={}.{}, snapshot={}, "
-                                                + "partitions={}, dataFiles={}, deleteFiles={}, specs={}, "
-                                                + "partitionFields={}",
-                                        catalogName, key.dbName, key.tableName, loggedSnapshotId,
-                                        partitions.size(),
-                                        summary.getOrDefault(SnapshotSummary.TOTAL_DATA_FILES_PROP, "?"),
-                                        summary.getOrDefault(SnapshotSummary.TOTAL_DELETE_FILES_PROP, "?"),
-                                        nativeTable.specs().size(),
-                                        nativeTable.spec().fields().size());
-                            }
-                            return partitions;
+                            return loadPartitions(key, getTable(context, key.dbName, key.tableName));
                         }
                     });
         long dataFileCacheSize = Math.round(Runtime.getRuntime().maxMemory() *
@@ -393,8 +365,6 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         return delegate.getView(connectContext, dbName, viewName);
     }
 
-<<<<<<< HEAD
-=======
     // Loads from the caller's table, not from a fresh lookup by name: a background refresh may already have
     // replaced the cached table with a newer version whose metadata no longer has key's snapshot (expired, or
     // the table was dropped and re-created), and the planning query would then fail on its own snapshot.
@@ -429,64 +399,22 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         return partitions;
     }
 
-    private static ConnectorMetadataCache.Store storeOf(Kind kind, double catalogRatio) {
-        return ConnectorMetadataCache.storeOf(kind, catalogRatio);
-    }
-
-    // the distinct stores this catalog's entries are in
-    private static Set<ConnectorMetadataCache.Store> distinct(ConnectorMetadataCache.Store... stores) {
-        Set<ConnectorMetadataCache.Store> result = Collections.newSetFromMap(new IdentityHashMap<>());
-        result.addAll(Arrays.asList(stores));
-        return result;
-    }
-
-    private Set<ConnectorMetadataCache.Store> stores() {
-        return distinct(dataFileStore, deleteFileStore, deleteFileIndexStore, partitionStore);
-    }
-
-    private String partitionLock(IcebergTableName table) {
-        return partitionLocks.intern(
-                table.dbName.toLowerCase(Locale.ROOT) + "." + table.tableName.toLowerCase(Locale.ROOT));
-    }
-
-    @SuppressWarnings("unchecked")
+    // Returns the partitions cached for key, loading them from the caller's table on a miss. `partitionCache.get`
+    // applies the loader at most once per key, so concurrent queries for the same snapshot share one load.
     private Map<String, Partition> getCachedPartitions(IcebergTableName key, Table nativeTable) {
-        Object cached = partitionStore.getIfPresent(cacheScope, Kind.PARTITIONS, key);
+        Map<String, Partition> cached = partitionCache.getIfPresent(key);
         if (cached != null) {
-            return (Map<String, Partition>) cached;
+            return cached;
         }
-        synchronized (partitionLock(key)) {
-            cached = partitionStore.getIfPresent(cacheScope, Kind.PARTITIONS, key);
-            if (cached == null) {
-                cached = loadPartitions(key, nativeTable);
-                partitionStore.put(cacheScope, Kind.PARTITIONS, key, cached);
-            }
-            return (Map<String, Partition>) cached;
-        }
+        return partitionCache.get(key, k -> loadPartitions(k, nativeTable));
     }
 
-    // Drops the cached partition maps of every snapshot of the table, after a load in flight has published its map.
-    private void invalidatePartitions(IcebergTableName table) {
-        synchronized (partitionLock(table)) {
-            partitionStore.invalidateIf(cacheScope, Kind.PARTITIONS, key -> {
-                IcebergTableName cachedKey = (IcebergTableName) key;
-                return cachedKey.dbName.equalsIgnoreCase(table.dbName)
-                        && cachedKey.tableName.equalsIgnoreCase(table.tableName);
-            });
-        }
-    }
-
->>>>>>> d2e6159 ([BugFix] Keep Iceberg reads working after an external expire or drop-and-recreate (#85870))
     @Override
     public Map<String, Partition> getPartitions(IcebergTable icebergTable, long snapshotId,
                                                 ExecutorService executorService) {
         IcebergTableName key =
                 new IcebergTableName(icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), snapshotId);
-<<<<<<< HEAD
-        return partitionCache.get(key);
-=======
         return getCachedPartitions(key, icebergTable.getNativeTable());
->>>>>>> d2e6159 ([BugFix] Keep Iceberg reads working after an external expire or drop-and-recreate (#85870))
     }
 
     @Override
@@ -503,28 +431,15 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             Map<String, Partition> cacheValue = partitionCache.getIfPresent(key);
             if (cacheValue == null) {
                 try {
-<<<<<<< HEAD
-                    backgroundExecutor.submit(() -> partitionCache.refresh(key));
-=======
-                    if (warmingPartitions.add(key)) {
+                    backgroundExecutor.submit(() -> {
                         try {
-                            backgroundExecutor.submit(() -> {
-                                try {
-                                    getCachedPartitions(key, icebergTable.getNativeTable());
-                                } catch (Exception e) {
-                                    // nobody reads the future, so report the failure here
-                                    LOG.warn("Failed to load iceberg partitions of {}.{}.{} at snapshot {} in background",
-                                            catalogName, key.dbName, key.tableName, key.snapshotId, e);
-                                } finally {
-                                    warmingPartitions.remove(key);
-                                }
-                            });
-                        } catch (RejectedExecutionException e) {
-                            warmingPartitions.remove(key);
-                            throw e;
+                            getCachedPartitions(key, icebergTable.getNativeTable());
+                        } catch (Exception e) {
+                            // nobody reads the future, so report the failure here
+                            LOG.warn("Failed to load iceberg partitions of {}.{}.{} at snapshot {} in background",
+                                    catalogName, key.dbName, key.tableName, key.snapshotId, e);
                         }
-                    }
->>>>>>> d2e6159 ([BugFix] Keep Iceberg reads working after an external expire or drop-and-recreate (#85870))
+                    });
                     return null;
                 } catch (RejectedExecutionException e) {
                     // The connector was shut down while this query was in flight; load synchronously instead.
@@ -653,15 +568,8 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             return false;
         }
 
-<<<<<<< HEAD
         partitionCache.invalidate(baseIcebergTableName);
-        partitionCache.get(updatedIcebergTableName);
-=======
-        synchronized (partitionLock(baseIcebergTableName)) {
-            partitionStore.invalidate(cacheScope, Kind.PARTITIONS, baseIcebergTableName);
-        }
         getCachedPartitions(updatedIcebergTableName, updatedTable);
->>>>>>> d2e6159 ([BugFix] Keep Iceberg reads working after an external expire or drop-and-recreate (#85870))
 
         TableMetadata updatedTableMetadata = updatedTable.operations().current();
         List<ManifestFile> manifestFiles = updatedTable.currentSnapshot().dataManifests(updatedTable.io()).stream()
