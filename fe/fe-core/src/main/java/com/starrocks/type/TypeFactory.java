@@ -329,6 +329,7 @@ public class TypeFactory {
                     .add(JsonType.JSON)
                     .add(VariantType.VARIANT)
                     .add(FileType.FILE)
+                    .add(TimestampTzType.TIMESTAMPTZ)
                     // Aggregate types
                     .add(HLLType.HLL)
                     .add(BitmapType.BITMAP)

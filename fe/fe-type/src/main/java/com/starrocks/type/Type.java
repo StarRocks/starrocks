@@ -214,7 +214,7 @@ public abstract class Type implements Cloneable {
     public boolean canApplyToNumeric() {
         // TODO(mofei) support sum, avg for JSON
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() && !isBinaryType() && !isStructType() &&
-                !isMapType() && !isArrayType() && !isVariantType() && !isFileType();
+                !isMapType() && !isArrayType() && !isVariantType() && !isFileType() && !isTimestampTzType();
     }
 
     public boolean canJoinOn() {
@@ -234,7 +234,7 @@ public abstract class Type implements Cloneable {
         }
 
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() &&
-                !isVariantType() && !isFileType() && !isGeoType();
+                !isVariantType() && !isFileType() && !isTimestampTzType() && !isGeoType();
     }
 
     public boolean canGroupBy() {
@@ -253,7 +253,7 @@ public abstract class Type implements Cloneable {
             return true;
         }
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() &&
-                !isVariantType() && !isFileType() && !isGeoType();
+                !isVariantType() && !isFileType() && !isTimestampTzType() && !isGeoType();
     }
 
     public boolean canOrderBy() {
@@ -272,7 +272,7 @@ public abstract class Type implements Cloneable {
             return true;
         }
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() &&
-                !isMapType() && !isVariantType() && !isFileType() && !isGeoType();
+                !isMapType() && !isVariantType() && !isFileType() && !isTimestampTzType() && !isGeoType();
     }
 
     public boolean canPartitionBy() {
@@ -281,7 +281,7 @@ public abstract class Type implements Cloneable {
             return ((ArrayType) this).getItemType().canPartitionBy();
         }
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() && !isBinaryType() && !isStructType() &&
-                !isMapType() && !isVariantType() && !isFileType() && !isGeoType();
+                !isMapType() && !isVariantType() && !isFileType() && !isTimestampTzType() && !isGeoType();
     }
 
     public boolean canDistinct() {
@@ -296,13 +296,13 @@ public abstract class Type implements Cloneable {
             return ((MapType) this).getKeyType().canDistinct() && ((MapType) this).getValueType().canDistinct();
         }
         return !isOnlyMetricType() && !isJsonType() && !isFunctionType() && !isBinaryType() && !isStructType() &&
-                !isMapType() && !isVariantType() && !isFileType() && !isGeoType();
+                !isMapType() && !isVariantType() && !isFileType() && !isTimestampTzType() && !isGeoType();
     }
 
     public boolean canStatistic() {
         // TODO(mofei) support statistic by for JSON
         return !isOnlyMetricType() && !isJsonType() && !isStructType() && !isFunctionType()
-                && !isBinaryType() && !isVariantType() && !isFileType() && !isGeoType();
+                && !isBinaryType() && !isVariantType() && !isFileType() && !isTimestampTzType() && !isGeoType();
     }
 
     // Returns true if this type is VARIANT or transitively contains a VARIANT inside an
@@ -351,12 +351,13 @@ public abstract class Type implements Cloneable {
         // double, not a storable/encodable column type) and would crash the BE short-key encoder, so
         // exclude it here alongside the other non-encodable types.
         return !isComplexType() && !isFloatingPointType() && !isOnlyMetricType() && !isJsonType()
-                && !isFunctionType() && !isVariantType() && !isFileType() && !isTime() && !isGeoType();
+                && !isFunctionType() && !isVariantType() && !isFileType() && !isTimestampTzType() && !isTime() && !isGeoType();
     }
 
     public boolean canBeWindowFunctionArgumentTypes() {
         return !(isNull() || isChar() || isTime() || isComplexType()
-                || isPseudoType() || isFunctionType() || isBinaryType() || isVariantType() || isFileType());
+                || isPseudoType() || isFunctionType() || isBinaryType() || isVariantType() || isFileType()
+                || isTimestampTzType());
     }
 
     /**
@@ -368,7 +369,7 @@ public abstract class Type implements Cloneable {
 
     public boolean supportBloomFilter() {
         return isScalarType() && !isFloatingPointType() && !isTinyint() && !isBoolean() && !isDecimalV3() &&
-                !isJsonType() && !isOnlyMetricType() && !isFunctionType() && !isBinaryType();
+                !isJsonType() && !isOnlyMetricType() && !isFunctionType() && !isBinaryType() && !isTimestampTzType();
     }
 
     public boolean supportZoneMap() {
@@ -405,6 +406,12 @@ public abstract class Type implements Cloneable {
 
     public boolean isFileType() {
         return isScalarType(PrimitiveType.FILE);
+    }
+
+    // TIMESTAMP WITH TIME ZONE. Its values compare by instant, but the BE does not yet hash them that way, so the
+    // type is kept out of joins, grouping, ordering and partitioning (#85847).
+    public boolean isTimestampTzType() {
+        return isScalarType(PrimitiveType.TIMESTAMPTZ);
     }
 
     public boolean isGeoType() {
