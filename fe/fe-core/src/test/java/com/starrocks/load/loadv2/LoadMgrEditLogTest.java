@@ -412,6 +412,12 @@ public class LoadMgrEditLogTest {
                 mock(Coordinator.class), null);
         replayTxnState(runningJob, TransactionStatus.COMMITTED);
         replayTxnState(runningJob, TransactionStatus.VISIBLE);
+        // Also once its transaction is aborted: the statement records the failure itself.
+        InsertLoadJob runningAbortedJob = leaderLoadMgr.registerInsertLoadJob("running_aborted_label", dbName, tableId,
+                txnMgr.getTransactionIDGenerator().getNextTransactionId(), "load_id", "test_user", EtlJobType.INSERT,
+                System.currentTimeMillis(), new LoadMgr.EstimateStats(0L, 0, 0L), 3600L, 0L, false,
+                mock(Coordinator.class), null);
+        replayTxnState(runningAbortedJob, TransactionStatus.ABORTED);
 
         leaderLoadMgr.endResidualInsertJobs();
 
@@ -424,6 +430,7 @@ public class LoadMgrEditLogTest {
         Assertions.assertEquals(JobState.CANCELLED, lostJob.getState());
         Assertions.assertEquals("Cancelled since transaction status unknown", lostJob.failMsg.getMsg());
         Assertions.assertEquals(JobState.LOADING, runningJob.getState());
+        Assertions.assertEquals(JobState.LOADING, runningAbortedJob.getState());
         leaderLoadMgr.recordFinishedOrCancelledLoadJob(runningJob.getId(), EtlJobType.INSERT, "", "");
         Assertions.assertEquals(JobState.FINISHED, runningJob.getState());
 
