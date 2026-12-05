@@ -18,6 +18,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.Pair;
+import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.tvr.TvrTableDelta;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
@@ -462,9 +463,10 @@ public class ExternalResourceCleanupTest {
             Method collectMethod = DeltaLakeMetadata.class.getDeclaredMethod(
                     "collectDeltaLakePlanFiles", PredicateSearchKey.class, com.starrocks.catalog.Table.class,
                     com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.class,
-                    com.starrocks.qe.ConnectContext.class, List.class);
+                    com.starrocks.qe.ConnectContext.class, List.class, Tracers.class, boolean.class, boolean.class);
             collectMethod.setAccessible(true);
-            collectMethod.invoke(metadata, key, table, ConstantOperator.TRUE, null, List.of("c1"));
+            collectMethod.invoke(metadata, key, table, ConstantOperator.TRUE, null, List.of("c1"),
+                    Tracers.get(), true, true);
 
             Field splitField = DeltaLakeMetadata.class.getDeclaredField("splitTasks");
             splitField.setAccessible(true);
@@ -901,7 +903,7 @@ public class ExternalResourceCleanupTest {
         Method collectMethod = DeltaLakeMetadata.class.getDeclaredMethod(
                 "collectDeltaLakePlanFiles", PredicateSearchKey.class, com.starrocks.catalog.Table.class,
                 com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.class,
-                com.starrocks.qe.ConnectContext.class, List.class);
+                com.starrocks.qe.ConnectContext.class, List.class, Tracers.class, boolean.class, boolean.class);
         collectMethod.setAccessible(true);
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
                 .setPredicate(ConstantOperator.TRUE)
@@ -911,7 +913,8 @@ public class ExternalResourceCleanupTest {
 
         java.lang.reflect.InvocationTargetException ex = Assertions.assertThrows(
                 java.lang.reflect.InvocationTargetException.class,
-                () -> collectMethod.invoke(metadata, key, table, ConstantOperator.TRUE, null, List.of("c1")));
+                () -> collectMethod.invoke(metadata, key, table, ConstantOperator.TRUE, null, List.of("c1"),
+                        Tracers.get(), true, true));
         Assertions.assertInstanceOf(StarRocksConnectorException.class, ex.getCause());
         Assertions.assertTrue(ex.getCause().getMessage().contains("Failed to get delta lake scan files"));
     }
