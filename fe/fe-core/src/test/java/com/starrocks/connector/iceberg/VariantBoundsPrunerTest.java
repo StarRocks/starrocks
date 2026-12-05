@@ -1,0 +1,177 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.connector.iceberg;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.rule.tree.VariantPathRewriteRule;
+import com.starrocks.type.FloatType;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.Type;
+import com.starrocks.type.VarcharType;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.Metrics;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.types.Conversions;
+import org.apache.iceberg.types.Types;
+import org.apache.iceberg.variants.ShreddedObject;
+import org.apache.iceberg.variants.Variant;
+import org.apache.iceberg.variants.VariantMetadata;
+import org.apache.iceberg.variants.VariantValue;
+import org.apache.iceberg.variants.Variants;
+import org.junit.jupiter.api.Test;
+
+import java.nio.ByteBuffer;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+public class VariantBoundsPrunerTest {
+    private static final Schema SCHEMA = new Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "v", Types.VariantType.get()));
+    private static final int VARIANT_ID = 2;
+    private static int refId = 1;
+
+    // The bounds of a variant column as Apache Iceberg writes them: an object keyed by the normalized path of every
+    // fully shredded leaf field, with a typed primitive as the bound.
+    private static ByteBuffer bound(Map<String, VariantValue> fields) {
+        VariantMetadata metadata = Variants.metadata(fields.keySet());
+        ShreddedObject object = Variants.object(metadata);
+        fields.forEach(object::put);
+        return Conversions.toByteBuffer(Types.VariantType.get(), Variant.of(metadata, object));
+    }
+
+    private static DataFile file(Map<String, VariantValue> lower, Map<String, VariantValue> upper) {
+        Metrics metrics = new Metrics(100L, null, null, null, null,
+                ImmutableMap.of(VARIANT_ID, bound(lower)), ImmutableMap.of(VARIANT_ID, bound(upper)));
+        return DataFiles.builder(PartitionSpec.unpartitioned()).withPath("/f.parquet").withFileSizeInBytes(10)
+                .withMetrics(metrics).build();
+    }
+
+    private static ColumnRefOperator pathRef(String name, Type type) {
+        ColumnRefOperator ref = new ColumnRefOperator(refId++, type, name, true);
+        ref.setHints(List.of(VariantPathRewriteRule.COLUMN_REF_HINT));
+        return ref;
+    }
+
+    private static boolean mayMatch(DataFile file, ScalarOperator... conjuncts) {
+        List<VariantBoundsPruner.PathPredicate> predicates =
+                VariantBoundsPruner.extract(ImmutableList.copyOf(conjuncts), SCHEMA);
+        return VariantBoundsPruner.mayMatch(file, predicates);
+    }
+
+    private static BinaryPredicateOperator compare(BinaryType type, ScalarOperator left, ScalarOperator right) {
+        return new BinaryPredicateOperator(type, left, right);
+    }
+
+    @Test
+    public void testIntegerPath() {
+        DataFile file = file(ImmutableMap.of("$['userId']", Variants.of(10)), ImmutableMap.of("$['userId']", Variants.of(20)));
+        ColumnRefOperator ref = pathRef("v.userId", IntegerType.BIGINT);
+        // inside, on the bounds, and outside of them
+        assertTrue(mayMatch(file, compare(BinaryType.EQ, ref, ConstantOperator.createBigint(15))));
+        assertTrue(mayMatch(file, compare(BinaryType.EQ, ref, ConstantOperator.createBigint(10))));
+        assertTrue(mayMatch(file, compare(BinaryType.EQ, ref, ConstantOperator.createBigint(20))));
+        assertFalse(mayMatch(file, compare(BinaryType.EQ, ref, ConstantOperator.createBigint(9))));
+        assertFalse(mayMatch(file, compare(BinaryType.EQ, ref, ConstantOperator.createBigint(21))));
+        assertFalse(mayMatch(file, compare(BinaryType.GT, ref, ConstantOperator.createBigint(20))));
+        assertTrue(mayMatch(file, compare(BinaryType.GE, ref, ConstantOperator.createBigint(20))));
+        assertFalse(mayMatch(file, compare(BinaryType.LT, ref, ConstantOperator.createBigint(10))));
+        assertTrue(mayMatch(file, compare(BinaryType.LE, ref, ConstantOperator.createBigint(10))));
+        // the constant on the left: 5 < userId is userId > 5, and 25 < userId is userId > 25
+        assertTrue(mayMatch(file, compare(BinaryType.LT, ConstantOperator.createBigint(5), ref)));
+        assertFalse(mayMatch(file, compare(BinaryType.LT, ConstantOperator.createBigint(25), ref)));
+        // != never skips
+        assertTrue(mayMatch(file, compare(BinaryType.NE, ref, ConstantOperator.createBigint(15))));
+    }
+
+    @Test
+    public void testInList() {
+        DataFile file = file(ImmutableMap.of("$['userId']", Variants.of(10)), ImmutableMap.of("$['userId']", Variants.of(20)));
+        ColumnRefOperator ref = pathRef("v.userId", IntegerType.BIGINT);
+        assertFalse(mayMatch(file, new InPredicateOperator(false, ref, ConstantOperator.createBigint(1),
+                ConstantOperator.createBigint(99))));
+        assertTrue(mayMatch(file, new InPredicateOperator(false, ref, ConstantOperator.createBigint(1),
+                ConstantOperator.createBigint(15))));
+        // NOT IN never skips
+        assertTrue(mayMatch(file, new InPredicateOperator(true, ref, ConstantOperator.createBigint(15))));
+    }
+
+    @Test
+    public void testNestedPathDoubleAndString() {
+        DataFile file = file(
+                ImmutableMap.of("$['address']['zip']", Variants.of(90000), "$['price']", Variants.of(1.5),
+                        "$['name']", Variants.of("almond")),
+                ImmutableMap.of("$['address']['zip']", Variants.of(90999), "$['price']", Variants.of(9.5),
+                        "$['name']", Variants.of("pear")));
+        assertFalse(mayMatch(file, compare(BinaryType.GT, pathRef("v.address.zip", IntegerType.BIGINT),
+                ConstantOperator.createBigint(91000))));
+        assertTrue(mayMatch(file, compare(BinaryType.EQ, pathRef("v.address.zip", IntegerType.BIGINT),
+                ConstantOperator.createBigint(90500))));
+        assertFalse(mayMatch(file, compare(BinaryType.LT, pathRef("v.price", FloatType.DOUBLE),
+                ConstantOperator.createDouble(1.0))));
+        assertTrue(mayMatch(file, compare(BinaryType.LE, pathRef("v.price", FloatType.DOUBLE),
+                ConstantOperator.createDouble(1.5))));
+        assertFalse(mayMatch(file, compare(BinaryType.EQ, pathRef("v.name", VarcharType.VARCHAR),
+                ConstantOperator.createVarchar("zebra"))));
+        assertTrue(mayMatch(file, compare(BinaryType.EQ, pathRef("v.name", VarcharType.VARCHAR),
+                ConstantOperator.createVarchar("banana"))));
+    }
+
+    @Test
+    public void testFileIsKeptWhenThereIsDoubt() {
+        DataFile file = file(ImmutableMap.of("$['userId']", Variants.of(10)), ImmutableMap.of("$['userId']", Variants.of(20)));
+        // a path with no bound
+        assertTrue(mayMatch(file, compare(BinaryType.GT, pathRef("v.other", IntegerType.BIGINT),
+                ConstantOperator.createBigint(1000))));
+        // a bound of another type than the path: a DOUBLE path over integer bounds is not compared
+        assertTrue(mayMatch(file, compare(BinaryType.GT, pathRef("v.userId", FloatType.DOUBLE),
+                ConstantOperator.createDouble(1000))));
+        // a reference that is not a rewritten variant path, and a column that is not a variant
+        ColumnRefOperator plain = new ColumnRefOperator(900, IntegerType.BIGINT, "v.userId", true);
+        assertTrue(mayMatch(file, compare(BinaryType.GT, plain, ConstantOperator.createBigint(1000))));
+        assertTrue(mayMatch(file, compare(BinaryType.GT, pathRef("id.userId", IntegerType.BIGINT),
+                ConstantOperator.createBigint(1000))));
+        // a file without bounds
+        DataFile noBounds = DataFiles.builder(PartitionSpec.unpartitioned()).withPath("/g.parquet")
+                .withFileSizeInBytes(10).withRecordCount(1).build();
+        assertTrue(mayMatch(noBounds, compare(BinaryType.GT, pathRef("v.userId", IntegerType.BIGINT),
+                ConstantOperator.createBigint(1000))));
+    }
+
+    @Test
+    public void testAllConjunctsMustMatch() {
+        DataFile file = file(ImmutableMap.of("$['a']", Variants.of(10), "$['b']", Variants.of(100)),
+                ImmutableMap.of("$['a']", Variants.of(20), "$['b']", Variants.of(200)));
+        ScalarOperator matches = compare(BinaryType.EQ, pathRef("v.a", IntegerType.BIGINT), ConstantOperator.createBigint(15));
+        ScalarOperator excludes = compare(BinaryType.GT, pathRef("v.b", IntegerType.BIGINT), ConstantOperator.createBigint(500));
+        assertTrue(mayMatch(file, matches));
+        assertFalse(mayMatch(file, matches, excludes));
+        assertEquals(List.of("v"), VariantBoundsPruner.variantColumnNames(
+                VariantBoundsPruner.extract(ImmutableList.of(matches, excludes), SCHEMA), SCHEMA));
+    }
+}
