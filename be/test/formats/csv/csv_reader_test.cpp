@@ -724,12 +724,14 @@ TEST_F(CSVReaderTest, test_split_record_across_simd_blocks) {
     // The SIMD paths are what a reader takes by default.
     EXPECT_TRUE(MockCSVReader(_parse_options).simd_csv_enabled());
     for (bool simd : {true, false}) {
-        auto reader = make_reader<MockCSVReader>(simd, _parse_options);
+        // A new reader for each record: what a reader does with a record depends on the one
+        // before it, see test_split_record_long_fields.
+        const auto reader = [&] { return make_reader<MockCSVReader>(simd, _parse_options); };
         {
             std::string data = std::string(63, 'a') + "," + std::string(64, 'b') + ",," + std::string(130, 'c') + ",";
             starrocks::CSVReader::Record record{data.data(), data.size()};
             starrocks::CSVReader::Fields fields;
-            reader->split_record(record, &fields);
+            reader()->split_record(record, &fields);
             ASSERT_EQ(5u, fields.size()) << simd;
             EXPECT_EQ(std::string(63, 'a'), fields[0].to_string());
             EXPECT_EQ(std::string(64, 'b'), fields[1].to_string());
@@ -785,7 +787,7 @@ TEST_F(CSVReaderTest, test_split_record_across_simd_blocks) {
             data.pop_back();
             starrocks::CSVReader::Record record{data.data(), data.size()};
             starrocks::CSVReader::Fields fields;
-            reader->split_record(record, &fields);
+            reader()->split_record(record, &fields);
             ASSERT_EQ(expected.size(), fields.size()) << simd;
             for (size_t i = 0; i < expected.size(); ++i) {
                 EXPECT_EQ(expected[i], fields[i].to_string()) << simd << " field " << i;
@@ -801,7 +803,7 @@ TEST_F(CSVReaderTest, test_split_record_across_simd_blocks) {
             }
             starrocks::CSVReader::Record record{data.data(), data.size()};
             starrocks::CSVReader::Fields fields;
-            reader->split_record(record, &fields);
+            reader()->split_record(record, &fields);
             ASSERT_EQ(5u, fields.size()) << simd;
             EXPECT_EQ(0u, fields[0].size);
             EXPECT_EQ(std::string(62, 'x'), fields[1].to_string());
@@ -814,7 +816,7 @@ TEST_F(CSVReaderTest, test_split_record_across_simd_blocks) {
             std::string data(size, 'x');
             starrocks::CSVReader::Record record{data.data(), data.size()};
             starrocks::CSVReader::Fields fields;
-            reader->split_record(record, &fields);
+            reader()->split_record(record, &fields);
             ASSERT_EQ(1u, fields.size()) << simd;
             EXPECT_EQ(data, fields[0].to_string());
         }
@@ -822,13 +824,77 @@ TEST_F(CSVReaderTest, test_split_record_across_simd_blocks) {
             std::string data(129, ',');
             starrocks::CSVReader::Record record{data.data(), data.size()};
             starrocks::CSVReader::Fields fields;
-            reader->split_record(record, &fields);
+            reader()->split_record(record, &fields);
             ASSERT_EQ(130u, fields.size()) << simd;
             for (const auto& field : fields) {
                 EXPECT_EQ(0u, field.size);
             }
         }
     }
+}
+
+// A record that has 256 bytes or more for each field the previous record had is split with
+// memchr, not with the block loop: memchr is the faster of the two for long fields. Which of the
+// two ran is counted here; the fields must be right either way.
+TEST_F(CSVReaderTest, test_split_record_long_fields) {
+    int block_loop = 0;
+    auto* sync_point = starrocks::SyncPoint::GetInstance();
+    sync_point->SetCallBack("CSVReader::split_record:simd", [&](void*) { ++block_loop; });
+    sync_point->EnableProcessing();
+    starrocks::DeferOp cleanup([&] {
+        sync_point->ClearCallBack("CSVReader::split_record:simd");
+        sync_point->DisableProcessing();
+    });
+    auto reader = make_reader<MockCSVReader>(true, _parse_options);
+    // Returns whether the block loop split the record.
+    const auto split = [&](const std::vector<std::string>& expected) {
+        std::string data;
+        for (const auto& field : expected) {
+            data += field + ",";
+        }
+        data.pop_back();
+        const int before = block_loop;
+        starrocks::CSVReader::Fields fields;
+        reader->split_record({data.data(), data.size()}, &fields);
+        EXPECT_EQ(expected.size(), fields.size());
+        for (size_t i = 0; i < expected.size() && i < fields.size(); ++i) {
+            EXPECT_EQ(expected[i], fields[i].to_string()) << "field " << i;
+        }
+        return block_loop > before;
+    };
+    const std::vector<std::string> two_long = {std::string(2000, 'a'), std::string(1500, 'b')};
+    const std::vector<std::string> short_fields = {"1", "22", "333", "", "55555", "6"};
+    // Nothing is known about the first record of a reader: the block loop.
+    EXPECT_TRUE(split(two_long));
+    // The previous record had two fields: 3501 bytes are more than 256 for each of two fields.
+    EXPECT_FALSE(split(two_long));
+    EXPECT_FALSE(split(two_long));
+    // A short record after long ones goes back to the block loop at once.
+    EXPECT_TRUE(split(short_fields));
+    EXPECT_TRUE(split(short_fields));
+    // Six fields before: a record counts as one of long fields from 6 * 256 = 1536 bytes.
+    // 6 fields of 255 bytes and 5 delimiters are 1535 bytes.
+    EXPECT_TRUE(split(std::vector<std::string>(6, std::string(255, 'c'))));
+    // 5 fields of 255 bytes, one of 256 and 5 delimiters are 1536 bytes.
+    std::vector<std::string> at_limit(6, std::string(255, 'd'));
+    at_limit[5] += 'd';
+    EXPECT_FALSE(split(at_limit));
+    // One long field among short ones, 1016 bytes in 9 fields: below 1536, and below the
+    // 9 * 256 the same record asks for the next time.
+    const std::vector<std::string> mixed = {"1", "2", "3", "4", std::string(1000, 'e'), "5", "6", "7", "8"};
+    EXPECT_TRUE(split(mixed));
+    EXPECT_TRUE(split(mixed));
+    // A record without a delimiter is one field: long from 256 bytes.
+    EXPECT_TRUE(split({std::string(255, 'f')}));
+    EXPECT_FALSE(split({std::string(256, 'f')}));
+    // Without the config nothing takes the block loop.
+    auto no_simd = make_reader<MockCSVReader>(false, _parse_options);
+    starrocks::CSVReader::Fields fields;
+    const int before = block_loop;
+    no_simd->split_record({"a,b", 3}, &fields);
+    no_simd->split_record({"a,b", 3}, &fields);
+    EXPECT_EQ(before, block_loop);
+    EXPECT_EQ(4u, fields.size());
 }
 
 // Random records, from delimiters only to fields of several blocks, split with and without SIMD.
@@ -843,7 +909,7 @@ TEST_F(CSVReaderTest, test_split_record_simd_matches_memchr) {
         const char delimiter = options.column_delimiter[0];
         const size_t delimiter_one_in = 1 + rng() % 300;
         // An exact-size allocation lets ASAN catch a read past the record.
-        const size_t size = rng() % 700;
+        const size_t size = rng() % (iter % 4 == 0 ? 3000 : 700);
         std::unique_ptr<char[]> data(new char[size]);
         for (size_t i = 0; i < size; ++i) {
             const auto r = rng();
