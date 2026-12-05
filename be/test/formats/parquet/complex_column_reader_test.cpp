@@ -28,13 +28,18 @@
 #include "column/variant_encoder.h"
 #include "column/variant_path_parser.h"
 #include "common/object_pool.h"
+#include "exprs/expr_executor.h"
+#include "exprs/expr_factory.h"
 #include "formats/parquet/column_reader_factory.h"
 #include "formats/parquet/metadata.h"
 #include "formats/parquet/scalar_column_reader.h"
 #include "formats/parquet/schema.h"
 #include "runtime/runtime_filter.h"
+#include "runtime/runtime_state.h"
+#include "storage_primitive/column_expr_predicate.h"
 #include "storage_primitive/column_predicate_factory.h"
 #include "storage_primitive/predicate_tree/predicate_tree_fwd.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/type_descriptor.h"
 #include "types/type_info.h"
 #include "types/variant.h"
@@ -982,6 +987,133 @@ TEST(VariantZoneMapTest, ZoneMapReaderDoesNotFilterWhenPredicateInStatRange) {
     auto result = zm_reader.row_group_zone_map_filter({pred}, CompoundNodeType::AND, 0, 5);
     ASSERT_OK(result);
     EXPECT_FALSE(result.value()); // row group should NOT be filtered
+}
+
+// A shredded string leaf "name" (BYTE_ARRAY, STRING) whose statistics are [min_value, max_value], with no nulls.
+static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_string_reader(tparquet::RowGroup& rg,
+                                                                           ColumnReaderOptions& opts,
+                                                                           ParquetField& root_field,
+                                                                           const std::string& min_value,
+                                                                           const std::string& max_value) {
+    auto binary_field = [](const char* name, int index) {
+        ParquetField field;
+        field.name = name;
+        field.type = ColumnType::SCALAR;
+        field.physical_type = tparquet::Type::BYTE_ARRAY;
+        field.physical_column_index = index;
+        return field;
+    };
+    ParquetField typed_f = binary_field("typed_value", 3);
+    {
+        tparquet::LogicalType logical_type;
+        logical_type.__set_STRING(tparquet::StringType());
+        typed_f.schema_element.__set_logicalType(logical_type);
+    }
+    ParquetField name_node;
+    name_node.name = "name";
+    name_node.type = ColumnType::STRUCT;
+    name_node.children = {binary_field("value", 2), typed_f};
+    ParquetField tv_struct;
+    tv_struct.name = "typed_value";
+    tv_struct.type = ColumnType::STRUCT;
+    tv_struct.children = {name_node};
+    root_field = ParquetField();
+    root_field.name = "data";
+    root_field.type = ColumnType::VARIANT;
+    root_field.children = {binary_field("metadata", 0), binary_field("value", 1), tv_struct};
+
+    for (int i = 0; i <= 3; ++i) {
+        tparquet::ColumnChunk chunk;
+        chunk.__set_file_path("col" + std::to_string(i));
+        chunk.file_offset = 0;
+        chunk.meta_data.data_page_offset = 4;
+        chunk.meta_data.__set_type(tparquet::Type::BYTE_ARRAY);
+        tparquet::Statistics stats;
+        stats.__set_null_count(i == 3 ? 0 : 5); // the fallback value of the leaf is null in every row
+        if (i == 3) {
+            stats.__set_min_value(min_value);
+            stats.__set_max_value(max_value);
+        }
+        chunk.meta_data.__set_statistics(stats);
+        rg.columns.emplace_back(std::move(chunk));
+    }
+    rg.__set_num_rows(5);
+    opts.row_group_meta = &rg;
+    return ColumnReaderFactory::create(opts, &root_field, TypeDescriptor::from_logical_type(LogicalType::TYPE_VARIANT));
+}
+
+// `name LIKE pattern` as the expression predicate the planner passes, on a string leaf with statistics
+// ["banana", "cherry"]: a pattern with a literal prefix skips the row group when no string with that prefix is in the
+// range; a pattern without one reads it.
+TEST(VariantZoneMapTest, ZoneMapReaderSkipsByLikePrefix) {
+    struct Case {
+        std::string pattern;
+        bool expect_skip;
+    };
+    const std::vector<Case> cases = {
+            {"almond%", true},  // before the minimum
+            {"d%", true},       // after the maximum
+            {"cz%", true},      // just after the maximum
+            {"b%", false},      // overlaps
+            {"banana%", false}, // the minimum
+            {"c_", false},      // the prefix "c" overlaps
+            {"cherry", false},  // no wildcard: the maximum itself
+            {"cherryx", true},  // no wildcard: after the maximum
+            {"ban\\%%", true},  // an escaped percent sign: the prefix is "ban%", which sorts before "banana"
+            {"%ana", false},    // no literal prefix
+            {"_anana", false},  // no literal prefix
+            // the LIKE evaluation drops a dangling escape, so "cherry\\" matches "cherry": no range is derived
+            {"cherry\\", false},
+            // a NUL ends the compiled pattern, so "ban\0_%" matches "banana": no range is derived
+            {std::string("ban\0_%", 6), false},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.pattern);
+        RuntimeState state{TQueryGlobals()};
+        ObjectPool pool;
+        const SlotDescriptor* slot = pool.add(new SlotDescriptor(1, "name", TYPE_VARCHAR_DESC));
+
+        TFunction function;
+        TFunctionName function_name;
+        function_name.__set_function_name("like");
+        function.__set_name(function_name);
+        function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+        function.__set_fid(60010);
+        function.__set_has_var_args(false);
+        function.__set_arg_types({gen_type_desc(TPrimitiveType::VARCHAR), gen_type_desc(TPrimitiveType::VARCHAR)});
+        function.__set_ret_type(gen_type_desc(TPrimitiveType::BOOLEAN));
+        TExprNode like_node;
+        like_node.node_type = TExprNodeType::FUNCTION_CALL;
+        like_node.num_children = 2;
+        like_node.type = gen_type_desc(TPrimitiveType::BOOLEAN);
+        like_node.__set_fn(function);
+        TExprNode slot_ref = ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, slot->id(), true);
+        TExprNode literal = ExprsTestHelper::create_literal<TYPE_VARCHAR, std::string>(c.pattern, false);
+        TExpr expr;
+        expr.nodes = {like_node, slot_ref, literal};
+        std::vector<ExprContext*> conjunct_ctxs;
+        ASSERT_OK(ExprFactory::create_expr_trees(&pool, {expr}, &conjunct_ctxs, nullptr));
+        ASSERT_OK(ExprExecutor::prepare(conjunct_ctxs, &state));
+        ASSERT_OK(ExprExecutor::open(conjunct_ctxs, &state));
+        TypeInfoPtr type = get_type_info(TYPE_VARCHAR_DESC);
+        ASSIGN_OR_ABORT(auto* predicate,
+                        ColumnExprPredicate::make_column_expr_predicate(type, 0, &state, conjunct_ctxs[0], slot));
+        pool.add(predicate);
+
+        auto file_meta = make_minimal_file_meta();
+        ASSERT_NE(file_meta, nullptr);
+        tparquet::RowGroup rg;
+        ColumnReaderOptions opts;
+        opts.file_meta_data = file_meta.get();
+        ParquetField root_field;
+        ASSIGN_OR_ABORT(auto reader, make_shredded_string_reader(rg, opts, root_field, "banana", "cherry"));
+        auto* vr = down_cast<VariantColumnReader*>(reader.get());
+        VariantVirtualZoneMapReader zm_reader(vr, *VariantPathParser::parse_shredded_path(std::string_view("name")),
+                                              TYPE_VARCHAR_DESC);
+        auto result = zm_reader.row_group_zone_map_filter({predicate}, CompoundNodeType::AND, 0, 5);
+        ASSERT_OK(result);
+        EXPECT_EQ(c.expect_skip, result.value());
+    }
 }
 
 TEST(VariantZoneMapTest, ZoneMapReaderDelegatesPredicatesWhenTypesMatch) {
