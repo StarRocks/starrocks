@@ -2126,6 +2126,19 @@ public class ExpressionAnalyzer {
     }
 
     public static Function getArithmeticFunction(ArithmeticExpr node) {
+        boolean useIntegerDivision = node.getOp() == ArithmeticExpr.Operator.DIVIDE &&
+                node.isIntegerOperandsTruncate() &&
+                isIntegerOrNull(node.getChild(0).getType()) &&
+                isIntegerOrNull(node.getChild(1).getType());
+        return getArithmeticFunction(node, useIntegerDivision);
+    }
+
+    // INT_DIVIDE is registered for TINYINT through LARGEINT, which is what isFixedPointType covers
+    private static boolean isIntegerOrNull(Type type) {
+        return type.isFixedPointType() || type.isNull();
+    }
+
+    private static Function getArithmeticFunction(ArithmeticExpr node, boolean useIntegerDivision) {
         if (node.getOp().getPos() == ArithmeticExpr.OperatorPosition.BINARY_INFIX) {
             ArithmeticExpr.Operator op = node.getOp();
             Type t1 = getNumResultType(node.getChild(0).getType());
@@ -2160,7 +2173,9 @@ public class ExpressionAnalyzer {
                     break;
                 case DIVIDE:
                     lhsType = getArithmeticExprCommonType(t1, t2);
-                    if (lhsType.isFixedPointType()) {
+                    if (useIntegerDivision && lhsType.isFixedPointType()) {
+                        op = ArithmeticExpr.Operator.INT_DIVIDE;
+                    } else if (lhsType.isFixedPointType()) {
                         lhsType = FloatType.DOUBLE;
                     }
                     rhsType = lhsType;

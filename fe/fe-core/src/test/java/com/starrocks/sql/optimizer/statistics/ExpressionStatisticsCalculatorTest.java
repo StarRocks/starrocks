@@ -37,7 +37,9 @@ import com.starrocks.type.BooleanType;
 import com.starrocks.type.DateType;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
 import com.starrocks.type.Type;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -833,6 +835,21 @@ public class ExpressionStatisticsCalculatorTest {
         columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, builder.build());
         Assertions.assertEquals(-100, columnStatistic.getMinValue(), 0.001);
         Assertions.assertEquals(50, columnStatistic.getMaxValue(), 0.001);
+        // int_divide between integers truncates the divide bounds toward zero: [7, 7] DIV [2, 2] is 3, not 3.5
+        builder.addColumnStatistic(left, new ColumnStatistic(7, 7, 0, 0, 1));
+        builder.addColumnStatistic(right, new ColumnStatistic(2, 2, 0, 0, 1));
+        callOperator = new CallOperator(FunctionSet.INT_DIVIDE, IntegerType.INT, Lists.newArrayList(left, right));
+        columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, builder.build());
+        Assertions.assertEquals(3, columnStatistic.getMinValue(), 0.001);
+        Assertions.assertEquals(3, columnStatistic.getMaxValue(), 0.001);
+        // native decimal DIV also resolves to int_divide, and its statistics stay unknown
+        ColumnRefOperator decimalRight = new ColumnRefOperator(2,
+                TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL64, 4, 2), "decimal_right", true);
+        builder.addColumnStatistic(decimalRight, new ColumnStatistic(0.1, 0.1, 0, 0, 1));
+        callOperator = new CallOperator(FunctionSet.INT_DIVIDE, IntegerType.BIGINT,
+                Lists.newArrayList(left, decimalRight));
+        columnStatistic = ExpressionStatisticCalculator.calculate(callOperator, builder.build());
+        Assertions.assertTrue(columnStatistic.isUnknown());
     }
 
     @Test

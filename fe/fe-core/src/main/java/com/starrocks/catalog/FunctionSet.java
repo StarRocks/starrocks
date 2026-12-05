@@ -524,6 +524,7 @@ public class FunctionSet {
     public static final String COT = "cot";
     public static final String DEGRESS = "degress";
     public static final String DIVIDE = "divide";
+    public static final String INT_DIVIDE = "int_divide";
     public static final String E = "e";
     public static final String EXP = "exp";
     public static final String DEXP = "dexp";
