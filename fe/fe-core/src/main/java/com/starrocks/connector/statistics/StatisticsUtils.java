@@ -18,6 +18,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.starrocks.catalog.Catalog;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
@@ -31,6 +32,8 @@ import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.statistic.ColumnStatsMeta;
 import com.starrocks.statistic.ExternalBasicStatsMeta;
 import com.starrocks.statistic.StatsConstants;
+import com.starrocks.type.ScalarType;
+import com.starrocks.type.Type;
 import io.trino.hive.$internal.org.apache.commons.lang3.tuple.ImmutableTriple;
 import io.trino.hive.$internal.org.apache.commons.lang3.tuple.Triple;
 import org.apache.logging.log4j.LogManager;
@@ -167,7 +170,8 @@ public class StatisticsUtils {
 
         ColumnStatsMeta columnStatsMeta = columnStatsMetaMap.get(columnName);
         if (columnStatsMeta.getType() == StatsConstants.AnalyzeType.FULL) {
-            return connectorTableColumnStats;
+            return applySampleNdvEstimate(connectorTableColumnStats, columnStatsMeta.getSampleNdvEstimate(),
+                    columnType(table, columnName));
         }
 
         // The column statistics analyze type is sample, so scale it up to the whole table.
@@ -204,16 +208,100 @@ public class StatisticsUtils {
         // takes the distinct count down with it.
         long totalRowCount = Math.round(avgPartitionRowCount * totalPartitionSize);
 
+        // A stratified sample recorded its whole-table row and null counts when it was collected (see
+        // ExternalSampleStatisticsCollectJob#estimateStrata); they account for partitions unlike the rest, which
+        // the average above does not.
+        double rowCountEstimate = columnStatsMeta.getSampleRowCountEstimate();
+        if (rowCountEstimate > 0) {
+            totalRowCount = Math.round(rowCountEstimate);
+        }
         ColumnStatistic columnStatistic = scaleNdv(connectorTableColumnStats, sampledPartitionSize,
                 totalPartitionSize, totalRowCount);
-        return new ConnectorTableColumnStats(columnStatistic, totalRowCount,
+        if (rowCountEstimate > 0) {
+            // The stratified estimate replaces, not just raises, the distinct count: the scaling above treats the
+            // outlier partitions as partitions like the rest, which is what the strata are there to avoid.
+            double nullsFraction = Math.max(0, Math.min(1, columnStatsMeta.getSampleNullCountEstimate() / rowCountEstimate));
+            ColumnStatistic.Builder builder = ColumnStatistic.buildFrom(columnStatistic).setNullsFraction(nullsFraction);
+            double ndvEstimate = columnStatsMeta.getSampleNdvEstimate();
+            if (ndvEstimate > 0) {
+                double ndv = Math.min(ndvEstimate, rangeNdvCeiling(columnStatistic, columnType(table, columnName)));
+                builder.setDistinctValuesCount(Math.max(1, Math.min(ndv, totalRowCount * (1 - nullsFraction))));
+            }
+            columnStatistic = builder.build();
+        }
+        // Only an unpartitioned table records a sample estimate, and there the partition scaling above is 1x.
+        return applySampleNdvEstimate(new ConnectorTableColumnStats(columnStatistic, totalRowCount,
                 connectorTableColumnStats.getUpdateTime(),
                 connectorTableColumnStats.getCollectedPartitionCount(),
                 connectorTableColumnStats.getPerPartitionNdvSum(),
                 connectorTableColumnStats.getThirdNdv(),
                 connectorTableColumnStats.getTwoThirdsNdv(),
                 connectorTableColumnStats.getThirdPartitionCount(),
-                connectorTableColumnStats.getTwoThirdsPartitionCount());
+                connectorTableColumnStats.getTwoThirdsPartitionCount()), columnStatsMeta.getSampleNdvEstimate(),
+                columnType(table, columnName));
+    }
+
+    // Uses the whole-table distinct count estimated when the rows were collected from a truncated sample of an
+    // unpartitioned table (see ColumnStatsMeta#getSampleNdvEstimate) in place of the sketch's count, which only
+    // covers the sampled rows. Never below the sketch, never above the non-null rows, and for a column with an
+    // integral domain never above the values its min and max leave room for. That last bound is what keeps a
+    // foreign key in check: a sample of a fraction of a percent reads every file as bringing new values (rows of
+    // one key sit together in one file), so the growth models scale it as if it never saturates, while the
+    // sampled min and max - spread over the whole table - already span the domain it saturates at.
+    @VisibleForTesting
+    static ConnectorTableColumnStats applySampleNdvEstimate(ConnectorTableColumnStats stats, double ndvEstimate,
+                                                            Type columnType) {
+        ColumnStatistic columnStatistic = stats.getColumnStatistic();
+        if (ndvEstimate <= 0 || columnStatistic == null || ndvEstimate <= columnStatistic.getDistinctValuesCount()) {
+            return stats;
+        }
+        double estimated = Math.min(ndvEstimate, rangeNdvCeiling(columnStatistic, columnType));
+        double nullsFraction = columnStatistic.getNullsFraction();
+        boolean usableNullsFraction = !Double.isNaN(nullsFraction) && nullsFraction >= 0 && nullsFraction < 1;
+        double nonNullRows = usableNullsFraction ? stats.getRowCount() * (1 - nullsFraction) : stats.getRowCount();
+        if (nonNullRows > 0) {
+            estimated = Math.min(estimated, nonNullRows);
+        }
+        if (estimated <= columnStatistic.getDistinctValuesCount()) {
+            return stats;
+        }
+        ColumnStatistic scaled = ColumnStatistic.buildFrom(columnStatistic).setDistinctValuesCount(estimated).build();
+        return new ConnectorTableColumnStats(scaled, stats.getRowCount(), stats.getUpdateTime(),
+                stats.getCollectedPartitionCount(), stats.getPerPartitionNdvSum(), stats.getThirdNdv(),
+                stats.getTwoThirdsNdv(), stats.getThirdPartitionCount(), stats.getTwoThirdsPartitionCount());
+    }
+
+    // How many distinct values fit between the column's min and max: integers step by 1, decimals by their
+    // scale, dates (stored as epoch seconds) by a day. Infinity for any other type or an unknown range.
+    @VisibleForTesting
+    static double rangeNdvCeiling(ColumnStatistic columnStatistic, Type columnType) {
+        double min = columnStatistic.getMinValue();
+        double max = columnStatistic.getMaxValue();
+        if (columnType == null || Double.isNaN(min) || Double.isNaN(max) || Double.isInfinite(min)
+                || Double.isInfinite(max) || max < min) {
+            return Double.POSITIVE_INFINITY;
+        }
+        double step;
+        if (columnType.isIntegerType() || columnType.isLargeIntType()) {
+            step = 1;
+        } else if (columnType.isDecimalOfAnyVersion() && columnType instanceof ScalarType scalarType) {
+            step = Math.pow(10, -scalarType.getScalarScale());
+        } else if (columnType.isDateType() && !columnType.isDatetime()) {
+            step = 86400;
+        } else {
+            return Double.POSITIVE_INFINITY;
+        }
+        // Beyond 2^53 (or the decimal's equivalent) a double cannot tell neighboring values apart, so distinct
+        // values may share a min/max and the range would undercount them: no ceiling then.
+        if (Math.max(Math.ulp(min), Math.ulp(max)) > step) {
+            return Double.POSITIVE_INFINITY;
+        }
+        return Math.floor((max - min) / step + 1e-9) + 1;
+    }
+
+    private static Type columnType(Table table, String columnName) {
+        Column column = table == null ? null : table.getColumn(columnName);
+        return column == null ? null : column.getType();
     }
 
     /**
@@ -251,16 +339,9 @@ public class StatisticsUtils {
             return columnStatistic;
         }
 
-        double estimated = extrapolateNdv(mergedNdv, perPartitionNdvSum, sampledPartitionSize, totalPartitionSize);
-        estimated = Math.max(estimated, extrapolateNdvFromGrowth(
+        double estimated = extrapolateSampledNdv(mergedNdv, perPartitionNdvSum, sampledPartitionSize,
                 stats.getThirdNdv(), stats.getThirdPartitionCount(),
-                stats.getTwoThirdsNdv(), stats.getTwoThirdsPartitionCount(),
-                mergedNdv, sampledPartitionSize, totalPartitionSize));
-        // Never below what was actually seen, and never above the same growth applied to every partition.
-        // Both are properties of the model, not of the data: they say the estimate is somewhere between
-        // "the remaining partitions add nothing" and "they add as much as the sampled ones did".
-        double linearCeiling = mergedNdv * totalPartitionSize / (double) sampledPartitionSize;
-        estimated = Math.max(mergedNdv, Math.min(estimated, linearCeiling));
+                stats.getTwoThirdsNdv(), stats.getTwoThirdsPartitionCount(), totalPartitionSize);
 
         // A column cannot hold more distinct values than it has non-null rows. Unlike the two above,
         // this is a physical bound, so it applies even below mergedNdv: a sampled distinct count above
@@ -275,6 +356,31 @@ public class StatisticsUtils {
             estimated = Math.min(estimated, nonNullRows);
         }
         return ColumnStatistic.buildFrom(columnStatistic).setDistinctValuesCount(estimated).build();
+    }
+
+    /**
+     * The distinct count over {@code totalUnits} units (partitions, or files of one partition) estimated from
+     * {@code sampledUnits} of them: the larger of the occupancy model and the growth curve, never below what
+     * was seen and never above the same growth applied to every unit. Both bounds are properties of the
+     * model, not of the data: they say the estimate is somewhere between "the remaining units add nothing"
+     * and "they add as much as the sampled ones did". The caller applies the non-null row bound.
+     *
+     * @param mergedNdv       distinct count over all sampled units
+     * @param perUnitNdvSum   sum of the per-unit distinct counts
+     * @param thirdNdv        distinct count over a hash-picked third of the sampled units
+     * @param twoThirdsNdv    distinct count over a hash-picked two thirds, containing the third
+     */
+    public static double extrapolateSampledNdv(double mergedNdv, double perUnitNdvSum, int sampledUnits,
+                                               double thirdNdv, long thirdUnits, double twoThirdsNdv,
+                                               long twoThirdsUnits, int totalUnits) {
+        if (mergedNdv <= 0 || perUnitNdvSum <= 0 || sampledUnits <= 0 || totalUnits <= sampledUnits) {
+            return mergedNdv;
+        }
+        double estimated = extrapolateNdv(mergedNdv, perUnitNdvSum, sampledUnits, totalUnits);
+        estimated = Math.max(estimated, extrapolateNdvFromGrowth(thirdNdv, thirdUnits, twoThirdsNdv,
+                twoThirdsUnits, mergedNdv, sampledUnits, totalUnits));
+        double linearCeiling = mergedNdv * totalUnits / (double) sampledUnits;
+        return Math.max(mergedNdv, Math.min(estimated, linearCeiling));
     }
 
     /**

@@ -341,7 +341,7 @@ public class StatisticSQLBuilder {
     // rows (written before this hashing was introduced) visible until they naturally age out.
     // tableUUID is derived from catalog/db/table names (Table.getUUID()), so it must be escaped
     // like any other untrusted value before being embedded into a string literal.
-    private static String buildTableUUIDInPredicate(String tableUUID) {
+    static String buildTableUUIDInPredicate(String tableUUID) {
         String hash = escapeForDoubleQuotedSqlString(StatisticUtils.hashTableUuidForPkStorage(tableUUID));
         String raw = escapeForDoubleQuotedSqlString(tableUUID);
         return "table_uuid in (\"" + hash + "\", \"" + raw + "\")";

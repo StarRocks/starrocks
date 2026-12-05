@@ -42,6 +42,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
@@ -297,11 +298,48 @@ public class StatisticsCollectJobFactory {
                     Config.statistic_sample_collect_partition_size;
 
             samplePartitionSize = Math.min(samplePartitionSize, partitionNames.size());
-            List<String> samplePartitionNames = StatisticUtils.getLatestPartitionsSample(partitionNames, samplePartitionSize);
+            Collection<String> nullValues = ExternalFullStatisticsCollectJob.resolveNullValues(table);
+            // Stratified: partitions far larger than the rest, and the null-value ones, are read as a stratum of
+            // their own within a small share of the read, and the rest of the sample is picked among the others.
+            List<String> outliers = Collections.emptyList();
+            ExternalSampleStatisticsCollectJob.PartitionSizes sizes = null;
+            if (Config.connector_table_analyze_sample_outlier_budget_ratio > 0
+                    && partitionNames.size() > samplePartitionSize) {
+                sizes = ExternalSampleStatisticsCollectJob.resolvePartitionSizes(table, partitionNames);
+                if (sizes != null) {
+                    long readCap = sizes.rows()
+                            ? ExternalFullStatisticsCollectJob.resolveScanCap(properties,
+                                    StatsConstants.EXTERNAL_ANALYZE_SCAN_ROWS_CAP,
+                                    Config.connector_table_analyze_scan_rows_cap, -1)
+                            : ExternalFullStatisticsCollectJob.resolveScanCap(properties,
+                                    StatsConstants.EXTERNAL_ANALYZE_SCAN_BYTES_CAP,
+                                    Config.connector_table_analyze_scan_bytes_cap, -1);
+                    outliers = StatisticUtils.pickOutlierPartitions(partitionNames, samplePartitionSize, nullValues,
+                            sizes.sizes(), readCap, Config.connector_table_analyze_sample_outlier_budget_ratio);
+                }
+            }
+            List<String> samplePartitionNames;
+            // When stratifying, a null-value partition the outlier budget could not afford stays a candidate of
+            // the regular pick: the estimate scales to every partition's size, so none may be ruled out.
+            boolean nullAsCandidates = sizes != null;
+            if (outliers.isEmpty()) {
+                samplePartitionNames = StatisticUtils.getLatestPartitionsSample(partitionNames, samplePartitionSize,
+                        nullValues, nullAsCandidates);
+            } else {
+                Set<String> outlierSet = new HashSet<>(outliers);
+                List<String> regular = partitionNames.stream().filter(p -> !outlierSet.contains(p))
+                        .collect(Collectors.toList());
+                samplePartitionNames = new ArrayList<>(StatisticUtils.getLatestPartitionsSample(regular,
+                        samplePartitionSize - outliers.size(), nullValues, nullAsCandidates));
+                samplePartitionNames.addAll(outliers);
+            }
             allPartitionNames = allPartitionNames == null ? ConnectorPartitionTraits.build(table).getPartitionNames() :
                     allPartitionNames;
-            return new ExternalSampleStatisticsCollectJob(catalogName, db, table, samplePartitionNames, columnNames,
-                    columnTypes, analyzeType, scheduleType, properties, allPartitionNames);
+            ExternalSampleStatisticsCollectJob sampleJob = new ExternalSampleStatisticsCollectJob(catalogName, db,
+                    table, samplePartitionNames, columnNames, columnTypes, analyzeType, scheduleType, properties,
+                    allPartitionNames);
+            sampleJob.setStrata(outliers, sizes);
+            return sampleJob;
         }
 
         ExternalFullStatisticsCollectJob fullJob = new ExternalFullStatisticsCollectJob(catalogName, db, table,
