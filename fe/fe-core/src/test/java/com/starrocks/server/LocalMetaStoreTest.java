@@ -437,12 +437,6 @@ public class LocalMetaStoreTest {
         }
     }
 
-    /**
-     * Two concurrent CREATE TABLE IF NOT EXISTS of the same name both pass the cheap existence check in
-     * createTable and both build tablets; only one can register. The loser's tablets belong to a table that
-     * is never registered, so nothing else would ever clean them up: they would stay in the tablet inverted
-     * index and on the BEs, and block ALTER SYSTEM DECOMMISSION forever. onCreate must discard them.
-     */
     @Test
     public void testLosingIfNotExistsRaceDiscardsBuiltTablets() throws Exception {
         Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
@@ -451,7 +445,7 @@ public class LocalMetaStoreTest {
         String createSql = "CREATE TABLE IF NOT EXISTS test.if_not_exists_race(k1 int, k2 int)"
                 + " distributed by hash(k1) buckets 3 properties('replication_num' = '1');";
 
-        // Build the losing table as createTable does, past its existence check: tablets and replicas exist.
+        // The loser has built its tablets before the winner registers the name.
         CreateTableStmt stmt = (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(createSql, connectContext);
         OlapTable loser = (OlapTable) TableFactoryProvider.getFactory(stmt.getEngineName())
                 .createTable(localMetastore, db, stmt);
@@ -462,7 +456,6 @@ public class LocalMetaStoreTest {
                 Assertions.assertNotNull(invertedIndex.getTabletMeta(tabletId), "the tablets must have been built");
             }
 
-            // Meanwhile the winner registers the name.
             starRocksAssert.useDatabase("test").withTable(createSql);
             Table winner = db.getTable("if_not_exists_race");
             Assertions.assertNotNull(winner);
@@ -480,8 +473,7 @@ public class LocalMetaStoreTest {
                         "the winner's tablets must be untouched");
             }
         } finally {
-            // If the case failed before onCreate discarded them, do not leave the loser's tablets in the
-            // process-wide inverted index: other cases here compare global tablet counts.
+            // Other cases compare global tablet counts, so never leave the loser's tablets behind.
             loser.removeTabletsFromInvertedIndex();
             if (db.getTable("if_not_exists_race") != null) {
                 starRocksAssert.dropTable("if_not_exists_race");
@@ -489,11 +481,6 @@ public class LocalMetaStoreTest {
         }
     }
 
-    /**
-     * The table discarded after losing an IF NOT EXISTS race is deleted with the database lock released, and,
-     * since a shared-data table is deleted through the name-indexed recycle bin, without evicting a table of
-     * the same name that the user dropped and can still RECOVER.
-     */
     @Test
     public void testLosingIfNotExistsRaceKeepsRecoverableTableOfSameName() throws Exception {
         Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
@@ -501,12 +488,12 @@ public class LocalMetaStoreTest {
         CatalogRecycleBin recycleBin = GlobalStateMgr.getCurrentState().getRecycleBin();
         String name = "race_recoverable_probe";
 
-        // The user dropped a table of this name earlier; it sits in the recycle bin, recoverable.
+        // A recoverable, earlier-dropped table of the same name.
         LockDepthProbeTable dropped = new LockDepthProbeTable(1000017L, name, false);
         recycleBin.recycleTable(db.getId(), dropped, true);
         LockDepthProbeTable winner = new LockDepthProbeTable(1000018L, name, false);
         AtomicInteger depthInDelete = new AtomicInteger(-1);
-        // Behaves like a shared-data table on delete: hands itself to the recycle bin, see LakeTableHelper.
+        // Deletes through the recycle bin, like a lake table.
         LockDepthProbeTable loser = new LockDepthProbeTable(1000019L, name, true) {
             @Override
             public boolean isCloudNativeTableOrMaterializedView() {

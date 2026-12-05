@@ -2346,12 +2346,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         table.setStorageInfo(pathInfo, dataCacheInfo);
     }
 
-    /**
-     * Register a table whose metadata (and, for an OLAP table, tablets and replicas) has already been built.
-     *
-     * @return true if this call created the table; false if, with IF NOT EXISTS, a table of the same name
-     *         was registered concurrently and this one was discarded instead
-     */
+    // Returns false if IF NOT EXISTS found the name taken and the built table was discarded.
     public boolean onCreate(Database db, Table table, String storageVolumeId, boolean isSetIfNotExists)
             throws DdlException {
         // check database exists again, because database can be dropped when creating table
@@ -2396,8 +2391,6 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         // anything to roll back.
         boolean journaled = false;
         boolean createFinished = false;
-        // Set when a concurrent CREATE ... IF NOT EXISTS of the same name won: the table built here is then
-        // discarded, after the database lock is released.
         boolean lostIfNotExistsRace = false;
         try {
             try {
@@ -2411,11 +2404,8 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                         ErrorReport.reportDdlException(ErrorCode.ERR_CANT_CREATE_TABLE, table.getName(),
                                 "table already exists");
                     } else {
-                        // Lost a race with a concurrent CREATE TABLE IF NOT EXISTS of the same name: this table
-                        // was never registered, so nothing else will ever clean up the tablets and replicas
-                        // built for it. They are discarded in the outer finally, once the lock is released, or
-                        // they are left as orphans in the tablet inverted index and on the BEs (and block
-                        // decommission).
+                        // Lost a concurrent IF NOT EXISTS race: discard the built table after unlocking,
+                        // or its replicas are orphaned.
                         LOG.info("Create table[{}] which already exists, discard the table built for it, tableId: {}",
                                 table.getName(), table.getId());
                         lostIfNotExistsRace = true;
@@ -2474,29 +2464,17 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         return true;
     }
 
-    /**
-     * Delete a table that was built but never registered, because a concurrent CREATE ... IF NOT EXISTS of
-     * the same name registered first. Called without the database lock held: deleting walks every replica
-     * and, for a shared-data colocate table, calls StarOS.
-     * <p>
-     * A shared-data table is deleted through the recycle bin, which indexes tables by name and evicts an
-     * entry of the same name it already holds -- here that could be a table the user dropped and may still
-     * want to RECOVER. This table was never visible to anyone, so give it a name no user table can have
-     * before handing it over.
-     * <p>
-     * Best effort: the statement itself succeeded (IF NOT EXISTS found the table), so a cleanup failure is
-     * logged rather than reported to the user.
-     */
     private void discardUnregisteredTable(Database db, Table table) {
         String tableName = table.getName();
         try {
             if (table.isCloudNativeTableOrMaterializedView()) {
+                // Lake tables go through the recycle bin, which would evict a recoverable entry of the same name.
                 table.setName(CatalogRecycleBin.uniqueIllegalTableName(tableName, table.getId()));
             }
             table.delete(db.getId(), false);
         } catch (Throwable t) {
-            LOG.warn("failed to discard table {}.{}, tableId: {}, built by a CREATE ... IF NOT EXISTS that found "
-                    + "the name taken; its replicas may be left behind", db.getFullName(), tableName, table.getId(), t);
+            LOG.warn("failed to discard table {}.{} (id {}) after losing an IF NOT EXISTS race",
+                    db.getFullName(), tableName, table.getId(), t);
         }
     }
 
@@ -3831,9 +3809,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                         .getStorageVolumeIdOfTable(materializedView.getId());
             }
             if (!onCreate(db, materializedView, storageVolumeId, stmt.isIfNotExists())) {
-                // Lost a race with a concurrent CREATE MATERIALIZED VIEW IF NOT EXISTS of the same name: the
-                // materialized view built here was discarded and must not get a refresh task.
-                return;
+                return; // lost an IF NOT EXISTS race, no refresh task for the discarded MV
             }
         } catch (DdlException e) {
             if (materializedView.isCloudNativeMaterializedView()) {
