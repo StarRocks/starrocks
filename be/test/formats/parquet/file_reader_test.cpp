@@ -14,7 +14,11 @@
 
 #include "formats/parquet/file_reader.h"
 
+#include <arrow/api.h>
+#include <arrow/io/file.h>
 #include <gtest/gtest.h>
+#include <parquet/arrow/writer.h>
+#include <parquet/properties.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -5612,6 +5616,141 @@ TEST_F(FileReaderTest, test_read_variant_shredding_in_array_reads_objects_with_t
     ASSERT_EQ(2, chunk->num_rows());
     EXPECT_EQ(R"([{"x":1},{"x":2}])", chunk->get_column_by_index(0)->debug_item(0));
     EXPECT_EQ(R"([{"x":3}])", chunk->get_column_by_index(0)->debug_item(1));
+}
+
+namespace {
+
+// Writes a file with one column `data`, a shredded variant whose object has one shredded INT64 field a:
+//   row 0: a = 1     typed_value
+//   row 1: a = 2     typed_value
+//   row 2: a = "x"   does not fit INT64, so it is kept in the field's own `value` column (the fallback)
+// Reading only the path a takes the typed-only fast path for rows 0 and 1, but row 2 has a fallback value, so the
+// batch is read again together with the base payload.
+void write_field_fallback_variant_file(const std::string& path) {
+    const auto check = [](const ::arrow::Status& status) { CHECK(status.ok()) << status.ToString(); };
+    const auto leaf_type = ::arrow::struct_(
+            {::arrow::field("value", ::arrow::binary(), true), ::arrow::field("typed_value", ::arrow::int64(), true)});
+    const auto typed_type = ::arrow::struct_({::arrow::field("a", leaf_type, true)});
+    const auto variant_type = ::arrow::struct_({::arrow::field("metadata", ::arrow::binary(), false),
+                                                ::arrow::field("value", ::arrow::binary(), true),
+                                                ::arrow::field("typed_value", typed_type, true)});
+    auto* pool = ::arrow::default_memory_pool();
+    auto a_value = std::make_shared<::arrow::BinaryBuilder>();
+    auto a_typed = std::make_shared<::arrow::Int64Builder>();
+    auto a = std::make_shared<::arrow::StructBuilder>(
+            leaf_type, pool, std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{a_value, a_typed});
+    auto typed = std::make_shared<::arrow::StructBuilder>(typed_type, pool,
+                                                          std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{a});
+    auto metadata = std::make_shared<::arrow::BinaryBuilder>();
+    auto value = std::make_shared<::arrow::BinaryBuilder>();
+    ::arrow::StructBuilder data(variant_type, pool,
+                                std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{metadata, value, typed});
+
+    constexpr std::string_view kEmptyMetadata("\x01\x00\x00", 3); // version 1, empty dictionary
+    constexpr std::string_view kShortStringX("\x05x", 2);         // variant short string of length 1
+    for (int64_t i = 0; i < 3; ++i) {
+        check(data.Append());
+        check(metadata->Append(kEmptyMetadata));
+        check(value->AppendNull());
+        check(typed->Append());
+        check(a->Append());
+        if (i < 2) {
+            check(a_value->AppendNull());
+            check(a_typed->Append(i + 1));
+        } else {
+            check(a_value->Append(kShortStringX));
+            check(a_typed->AppendNull());
+        }
+    }
+    std::shared_ptr<::arrow::Array> array;
+    check(data.Finish(&array));
+    const auto table = ::arrow::Table::Make(::arrow::schema({::arrow::field("data", variant_type, true)}), {array});
+    auto sink = ::arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    ::parquet::WriterProperties::Builder props;
+    props.compression(::parquet::Compression::UNCOMPRESSED);
+    check(::parquet::arrow::WriteTable(*table, pool, sink, 3, props.build()));
+    check(sink->Close());
+}
+
+// A file in the temp directory that is removed with the object.
+class ScopedTempFile {
+public:
+    explicit ScopedTempFile(const std::string& name)
+            : _path((std::filesystem::temp_directory_path() / name).string()) {}
+    ~ScopedTempFile() {
+        std::error_code error;
+        std::filesystem::remove(_path, error);
+    }
+    const std::string& path() const { return _path; }
+
+private:
+    std::string _path;
+};
+
+} // namespace
+
+// The ParquetVariant* scan counters count the rows of a VARIANT column by read path: the typed-only fast path (only the
+// requested shredded leaves are read), a fast path that found a fallback value in a leaf (the batch is read again with
+// the base payload), and a read of the whole variant (metadata and base payload).
+TEST_F(FileReaderTest, test_read_variant_counts_rows_by_read_path) {
+    struct RowCounts {
+        int64_t typed_only = 0;
+        int64_t fast_path_fallback = 0;
+        int64_t base_payload = 0;
+    };
+    // Reads one file with the given top-level field paths requested (none: the whole variant) and returns the change of
+    // the counters. g_hdfs_stats is shared by the tests of this file, so only the difference is meaningful.
+    auto read_counts = [&](const std::string& file, const std::vector<std::string>& fields, size_t expected_rows,
+                           RowCounts* counts) {
+        const RowCounts before{g_hdfs_stats.parquet_variant_typed_only_rows,
+                               g_hdfs_stats.parquet_variant_fast_path_fallback_rows,
+                               g_hdfs_stats.parquet_variant_base_payload_rows};
+        const std::string& variant_file_path = file;
+        auto file_reader = _create_file_reader(variant_file_path);
+        TypeDescriptor variant_type = TypeDescriptor::from_logical_type(LogicalType::TYPE_VARIANT);
+        Utils::SlotDesc slot_descs[] = {{"data", variant_type}, {""}};
+        auto ctx = _create_scan_context(slot_descs, variant_file_path);
+        if (!fields.empty()) {
+            auto root_or = ColumnAccessPath::create(TAccessPathType::ROOT, "data", 0);
+            ASSERT_TRUE(root_or.ok()) << root_or.status().to_string();
+            auto root = std::move(root_or).value();
+            for (const auto& field : fields) {
+                auto field_or = ColumnAccessPath::create(TAccessPathType::FIELD, field, 0, root->absolute_path());
+                ASSERT_TRUE(field_or.ok()) << field_or.status().to_string();
+                root->children().emplace_back(std::move(field_or).value());
+            }
+            ctx->format_scan_context.column_access_paths.emplace_back(std::move(root));
+        }
+        Status status = file_reader->init(&ctx->format_scan_context);
+        ASSERT_TRUE(status.ok()) << status.message();
+        auto chunk = std::make_shared<Chunk>();
+        chunk->append_column(ColumnHelper::create_column(variant_type, true), chunk->num_columns());
+        status = file_reader->get_next(&chunk);
+        ASSERT_TRUE(status.ok()) << status.message();
+        ASSERT_EQ(expected_rows, chunk->num_rows());
+        counts->typed_only = g_hdfs_stats.parquet_variant_typed_only_rows - before.typed_only;
+        counts->fast_path_fallback = g_hdfs_stats.parquet_variant_fast_path_fallback_rows - before.fast_path_fallback;
+        counts->base_payload = g_hdfs_stats.parquet_variant_base_payload_rows - before.base_payload;
+    };
+
+    const std::string test_data = "./be/test/formats/parquet/test_data/";
+    RowCounts counts;
+    read_counts(test_data + "variant_shredding_sparse.parquet", {"id"}, 5, &counts);
+    EXPECT_EQ(5, counts.typed_only);
+    EXPECT_EQ(0, counts.fast_path_fallback);
+    EXPECT_EQ(0, counts.base_payload);
+
+    read_counts(test_data + "variant_shredding_sparse.parquet", {}, 5, &counts);
+    EXPECT_EQ(0, counts.typed_only);
+    EXPECT_EQ(0, counts.fast_path_fallback);
+    EXPECT_EQ(5, counts.base_payload);
+
+    ScopedTempFile fallback_file("variant_shredding_field_fallback_ut.parquet");
+    write_field_fallback_variant_file(fallback_file.path());
+    read_counts(fallback_file.path(), {"a"}, 3, &counts);
+    EXPECT_EQ(0, counts.typed_only);
+    EXPECT_EQ(3, counts.fast_path_fallback);
+    EXPECT_EQ(0, counts.base_payload);
 }
 
 } // namespace starrocks::parquet
