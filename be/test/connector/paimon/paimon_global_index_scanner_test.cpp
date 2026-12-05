@@ -14,6 +14,7 @@
 
 #include "connector/hive/paimon/paimon_global_index_scanner.h"
 
+#include <paimon/global_index/bitmap_scored_global_index_result.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 #include <thrift/protocol/TCompactProtocol.h>
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <limits>
 #include <numeric>
@@ -31,6 +33,7 @@
 #include "column/chunk.h"
 #include "common/runtime_profile.h"
 #include "connector/hive/hive_connector.h"
+#include "connector/hive/paimon/paimon_global_index_ann.h"
 #include "connector/paimon/paimon_global_index_test_util.h"
 #include "formats/parquet/parquet_test_util/util.h"
 #include "fs/fs_memory.h"
@@ -45,6 +48,8 @@ public:
         rapidjson::Document request;
         return PaimonGlobalIndexScanner::_parse_request(range, &request);
     }
+    static Status reparse(PaimonGlobalIndexScanner* scanner) { return scanner->_parse_request(); }
+    static bool has_reader(PaimonGlobalIndexScanner* scanner, int32_t id) { return scanner->_readers.contains(id); }
     static void set_reader(PaimonGlobalIndexScanner* scanner, int32_t id,
                            std::shared_ptr<paimon::GlobalIndexReader> reader) {
         scanner->_readers[id] = std::move(reader);
@@ -98,6 +103,69 @@ void change_request(TPaimonGlobalIndexScanRange* range, const std::function<void
     range->__set_query_json(buffer.GetString());
 }
 
+TPaimonGlobalIndexScanRange valid_ann_range() {
+    auto range = valid_range();
+    range.__set_protocol_version(6);
+    range.index_files[0].__set_field_type("array<float>");
+    range.index_files[0].__set_metadata(
+            R"({"index.dimension":"4","index.type":"diskann","distance.metric":"l2","encoding.type":"rawf32"})");
+    range.__set_query_json(R"({"version":6,"snapshotId":7,"schemaId":1,"schemaTimeMillis":1000,
+        "kind":"unfiltered_top_n","vector":{"fieldId":17,"fieldName":"vec","provider":"lumina",
+        "metric":"l2","queryVector":[300,6,3,1],"k":5},
+        "tablePath":"/table","branch":"main","resultBytesLimit":64})");
+    return range;
+}
+
+TPaimonGlobalIndexScanRange valid_filtered_ann_range(bool scalar = true) {
+    auto range = valid_ann_range();
+    range.index_files[0].__set_field_id(18);
+    if (scalar) range.index_files.push_back(valid_range().index_files[0]);
+    change_request(&range, [&](auto& d) {
+        d["kind"].SetString("filtered_top_n");
+        d["vector"]["fieldId"].SetInt(18);
+        if (scalar) {
+            auto scalar_request = parse_json(valid_range().query_json.c_str());
+            rapidjson::Value predicate, indexes;
+            predicate.CopyFrom(scalar_request["predicate"], d.GetAllocator());
+            indexes.CopyFrom(scalar_request["indexes"], d.GetAllocator());
+            d.AddMember("predicate", predicate, d.GetAllocator());
+            d.AddMember("indexes", indexes, d.GetAllocator());
+        } else {
+            rapidjson::Value ranges;
+            ranges.SetArray();
+            rapidjson::Value bounds(rapidjson::kObjectType);
+            bounds.AddMember("from", 100, d.GetAllocator());
+            bounds.AddMember("to", 103, d.GetAllocator());
+            ranges.PushBack(bounds, d.GetAllocator());
+            d.AddMember("partitionRanges", ranges, d.GetAllocator());
+        }
+    });
+    return range;
+}
+
+class FakeScoredResult final : public paimon::BitmapScoredGlobalIndexResult {
+public:
+    explicit FakeScoredResult(std::vector<std::pair<int64_t, float>> hits)
+            : paimon::BitmapScoredGlobalIndexResult(paimon::RoaringBitmap64(), {}), _hits(std::move(hits)) {}
+    class Iterator final : public paimon::ScoredGlobalIndexResult::ScoredIterator {
+    public:
+        explicit Iterator(std::vector<std::pair<int64_t, float>> hits) : _hits(std::move(hits)) {}
+        bool HasNext() const override { return _cursor < _hits.size(); }
+        std::pair<int64_t, float> NextWithScore() override { return _hits[_cursor++]; }
+
+    private:
+        std::vector<std::pair<int64_t, float>> _hits;
+        size_t _cursor = 0;
+    };
+    paimon::Result<std::unique_ptr<paimon::ScoredGlobalIndexResult::ScoredIterator>> CreateScoredIterator()
+            const override {
+        return std::unique_ptr<paimon::ScoredGlobalIndexResult::ScoredIterator>(new Iterator(_hits));
+    }
+
+private:
+    std::vector<std::pair<int64_t, float>> _hits;
+};
+
 void expect_rows(const std::shared_ptr<paimon::GlobalIndexResult>& result, const std::vector<int64_t>& expected) {
     auto iterator = result->CreateIterator();
     ASSERT_TRUE(iterator.ok()) << iterator.status().ToString();
@@ -118,6 +186,217 @@ public:
     std::function<void()> on_open;
 };
 } // namespace
+
+TEST(PaimonFilteredAnnRequestTest, AcceptsScalarPartitionAndCombinedFiltersWithOverlappingScalarFiles) {
+    EXPECT_OK(PaimonGlobalIndexScannerTestAccessor::parse(valid_filtered_ann_range()));
+    auto range = valid_filtered_ann_range(false);
+    EXPECT_OK(PaimonGlobalIndexScannerTestAccessor::parse(range));
+    auto scalar = parse_json(valid_filtered_ann_range().query_json.c_str());
+    change_request(&range, [&](auto& d) {
+        rapidjson::Value predicate, indexes;
+        predicate.CopyFrom(scalar["predicate"], d.GetAllocator());
+        indexes.CopyFrom(scalar["indexes"], d.GetAllocator());
+        d.AddMember("predicate", predicate, d.GetAllocator());
+        d.AddMember("indexes", indexes, d.GetAllocator());
+    });
+    range.index_files.push_back(valid_range().index_files[0]);
+    range.index_files[1].__set_row_range_from(99);
+    range.index_files[1].__set_row_range_to(101);
+    auto tail = range.index_files[1];
+    tail.__set_row_range_from(102);
+    tail.__set_row_range_to(110);
+    range.index_files.push_back(tail);
+    EXPECT_OK(PaimonGlobalIndexScannerTestAccessor::parse(range));
+}
+
+TEST(PaimonFilteredAnnRequestTest, RejectsIncompleteScalarAndUnboundFiles) {
+    for (int change = 0; change < 7; ++change) {
+        auto range = valid_filtered_ann_range();
+        if (change == 0) change_request(&range, [](auto& d) { d.RemoveMember("predicate"); });
+        if (change == 1) change_request(&range, [](auto& d) { d.RemoveMember("indexes"); });
+        if (change == 2) range.index_files.pop_back();
+        if (change == 3) range.index_files[1].__set_field_id(19);
+        if (change == 4) range.index_files[1].__set_field_type("array<float>");
+        if (change == 5) change_request(&range, [](auto& d) { d["indexes"]["k"]["provider"].SetString("lumina"); });
+        if (change == 6) change_request(&range, [](auto& d) { d["indexes"]["k"]["fieldId"].SetInt(18); });
+        EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::parse(range).is_invalid_argument());
+    }
+    auto range = valid_filtered_ann_range(false);
+    range.index_files.push_back(valid_range().index_files[0]);
+    EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::parse(range).is_invalid_argument());
+}
+
+TEST(PaimonFilteredAnnRequestTest, RejectsMalformedOverlappingOrPartialPartitionRanges) {
+    for (const char* json :
+         {"null", "[]", "[1]", R"([{"from":100,"to":102}])", R"([{"from":-1,"to":104}])", R"([{"from":104,"to":103}])",
+          R"([{"from":100,"to":9223372036854775807}])", R"([{"from":"100","to":103}])",
+          R"([{"from":99,"to":102},{"from":102,"to":110}])", R"([{"from":103,"to":110},{"from":99,"to":102}])",
+          R"([{"from":99,"to":101},{"from":103,"to":110}])"}) {
+        auto range = valid_filtered_ann_range(false);
+        change_request(&range, [&](auto& d) {
+            auto ranges = parse_json(json);
+            d["partitionRanges"].CopyFrom(ranges, d.GetAllocator());
+        });
+        EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::parse(range).is_invalid_argument());
+    }
+}
+
+TEST(PaimonFilteredAnnCandidateTest, CompressesConsecutiveGlobalIdsAndMapsLocalOffsetExactlyOnce) {
+    paimon_global_index::AnnCandidateRanges membership(nullptr);
+    for (int64_t id : {297, 298, 299, 302, 305}) EXPECT_OK(membership.add(id));
+    EXPECT_FALSE(membership.empty());
+    EXPECT_TRUE(membership.allows_local(41, 256, 511));
+    EXPECT_TRUE(membership.allows_local(43, 256, 511));
+    EXPECT_TRUE(membership.allows_local(46, 256, 511));
+    EXPECT_FALSE(membership.allows_local(44, 256, 511)); // nearest row 300 is excluded
+    EXPECT_FALSE(membership.allows_local(47, 256, 511)); // candidate gap
+    EXPECT_FALSE(membership.allows_local(-1, 256, 511));
+    EXPECT_FALSE(membership.allows_local(256, 256, 511));
+    EXPECT_FALSE(membership.allows_local(299, 256, 511)); // global IDs must not be offset twice
+    EXPECT_FALSE(membership.add(305).ok());
+    EXPECT_FALSE(membership.add(1).ok());
+}
+
+TEST(PaimonFilteredAnnCandidateTest, BoundsSparseCandidateMemory) {
+    paimon_global_index::AnnCandidateRanges membership(nullptr);
+    for (size_t i = 0; i < paimon_global_index::AnnCandidateRanges::MAX_RANGES; ++i) ASSERT_OK(membership.add(2 * i));
+    EXPECT_TRUE(membership.add(2 * paimon_global_index::AnnCandidateRanges::MAX_RANGES).is_mem_limit_exceeded());
+}
+
+TEST(PaimonGlobalIndexAnnRequestTest, AcceptsV6AndPreservesScalarV5) {
+    EXPECT_OK(PaimonGlobalIndexScannerTestAccessor::parse(valid_range()));
+    EXPECT_OK(PaimonGlobalIndexScannerTestAccessor::parse(valid_ann_range()));
+    auto range = valid_ann_range();
+    range.index_files[0].__set_metadata(
+            R"({"index.dimension":"4","index.type":"bruteforce","distance.metric":"l2","encoding.type":"rawf32"})");
+    EXPECT_OK(PaimonGlobalIndexScannerTestAccessor::parse(range));
+    for (const char* metric : {"cosine", "inner_product"}) {
+        range = valid_ann_range();
+        change_request(&range, [&](auto& d) { d["vector"]["metric"].SetString(metric, d.GetAllocator()); });
+        range.index_files[0].__set_metadata(
+                std::string(
+                        R"({"index.dimension":"4","index.type":"bruteforce","encoding.type":"rawf32","distance.metric":")") +
+                metric + R"("})");
+        EXPECT_OK(PaimonGlobalIndexScannerTestAccessor::parse(range));
+    }
+}
+
+TEST(PaimonGlobalIndexAnnRequestTest, BoundsDiskAnnSearchWindowForSmallAndLargeTopK) {
+    EXPECT_EQ(128, paimon_global_index::ann_diskann_search_list_size(5, 256));
+    EXPECT_EQ(64, paimon_global_index::ann_diskann_search_list_size(5, 64));
+    EXPECT_EQ(300, paimon_global_index::ann_diskann_search_list_size(200, 1024));
+    EXPECT_EQ(200, paimon_global_index::ann_diskann_search_list_size(200, 200));
+}
+
+TEST(PaimonGlobalIndexAnnRequestTest, RejectsMalformedVectorAndMixedProtocols) {
+    std::vector<std::function<void(rapidjson::Document&)>> changes = {
+            [](auto& d) { d["kind"].SetString("filtered_top_n"); },
+            [](auto& d) { d.AddMember("predicate", rapidjson::Value(rapidjson::kObjectType), d.GetAllocator()); },
+            [](auto& d) { d.AddMember("indexes", rapidjson::Value(rapidjson::kObjectType), d.GetAllocator()); },
+            [](auto& d) { d["vector"]["provider"].SetString("btree"); },
+            [](auto& d) { d["vector"]["fieldId"].SetInt(-1); },
+            [](auto& d) { d["vector"]["fieldName"].SetString(""); },
+            [](auto& d) { d["vector"]["metric"].SetString("hamming"); },
+            [](auto& d) { d["vector"]["k"].SetInt(0); },
+            [](auto& d) { d["vector"]["k"].SetInt(std::numeric_limits<int32_t>::max()); },
+            [](auto& d) { d["vector"]["queryVector"].SetArray(); },
+            [](auto& d) { d["vector"]["queryVector"][0].SetString("300"); },
+            [](auto& d) { d["vector"]["queryVector"][0].SetDouble(1e100); },
+            [](auto& d) { d["resultBytesLimit"].SetInt64(63); }};
+    for (size_t i = 0; i < changes.size(); ++i) {
+        SCOPED_TRACE(i);
+        auto range = valid_ann_range();
+        change_request(&range, changes[i]);
+        EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::parse(range).is_invalid_argument());
+    }
+    auto range = valid_ann_range();
+    change_request(&range, [](auto& d) {
+        for (int i = 4; i <= 4096; ++i) d["vector"]["queryVector"].PushBack(0, d.GetAllocator());
+    });
+    EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::parse(range).is_invalid_argument());
+}
+
+TEST(PaimonGlobalIndexAnnRequestTest, RequiresOneExactFileAndMatchingOriginalMetadata) {
+    for (int change = 0; change < 6; ++change) {
+        auto range = valid_ann_range();
+        if (change == 0) range.index_files.push_back(range.index_files[0]);
+        if (change == 1) range.index_files[0].__set_field_id(18);
+        if (change == 2) range.index_files[0].__set_field_type("int");
+        if (change == 3) range.index_files[0].__set_row_range_from(99);
+        if (change == 4) range.index_files[0].__set_row_range_to(104);
+        if (change == 5) range.index_files[0].__isset.metadata = false;
+        EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::parse(range).is_invalid_argument());
+    }
+    for (const char* metadata :
+         {"null", "{}", "{", R"({"index.dimension":4})",
+          R"({"index.dimension":"3","index.type":"diskann","distance.metric":"l2","encoding.type":"rawf32"})",
+          R"({"index.dimension":"4","index.type":"ivf","distance.metric":"l2","encoding.type":"rawf32"})",
+          R"({"index.dimension":"4","index.type":"diskann","distance.metric":"cosine","encoding.type":"rawf32"})",
+          R"({"index.dimension":"4","index.type":"diskann","distance.metric":"l2","encoding.type":"sq8"})",
+          R"({"index.dimension":"4","index.type":"diskann","distance.metric":"l2","encoding.type":"rawf32","extension.build.tag.tag_schema":"[]"})",
+          R"({"index.dimension":"4","index.dimension":"4","index.type":"diskann","distance.metric":"l2","encoding.type":"rawf32"})"}) {
+        auto range = valid_ann_range();
+        range.index_files[0].__set_metadata(metadata);
+        EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::parse(range).is_invalid_argument());
+    }
+}
+
+TEST(PaimonGlobalIndexAnnResultTest, EncodesOffsetsScoresAndEmptyResultInLittleEndian) {
+    auto check = [] { return Status::OK(); };
+    auto result = std::make_shared<FakeScoredResult>(
+            std::vector<std::pair<int64_t, float>>{{44, 0}, {43, 3}, {42, 12}, {41, 27}, {46, 33}});
+    auto encoded = paimon_global_index::serialize_ann_result(result, 5, 256, 511, false, 64, check);
+    ASSERT_TRUE(encoded.ok()) << encoded.status();
+    ASSERT_EQ(64, encoded->size());
+    auto read_le = [&](size_t offset, size_t length) {
+        uint64_t value = 0;
+        for (size_t i = 0; i < length; ++i) value |= uint64_t(uint8_t((*encoded)[offset + i])) << (8 * i);
+        return value;
+    };
+    EXPECT_EQ(5, read_le(0, 4));
+    const int64_t ids[] = {300, 299, 298, 297, 302};
+    const float scores[] = {0, 3, 12, 27, 33};
+    for (size_t i = 0; i < 5; ++i) {
+        EXPECT_EQ(ids[i], read_le(4 + 12 * i, 8));
+        uint32_t bits = read_le(12 + 12 * i, 4);
+        float score;
+        std::memcpy(&score, &bits, sizeof(score));
+        EXPECT_EQ(scores[i], score);
+    }
+    auto empty = std::make_shared<FakeScoredResult>(std::vector<std::pair<int64_t, float>>{});
+    auto encoded_empty = paimon_global_index::serialize_ann_result(empty, 5, 256, 511, false, 64, check);
+    ASSERT_TRUE(encoded_empty.ok());
+    EXPECT_EQ(std::string(4, '\0'), *encoded_empty);
+    auto ip = paimon_global_index::serialize_ann_result(result, 5, 256, 511, true, 64, check);
+    ASSERT_TRUE(ip.ok());
+    // Largest inner product comes first, and is represented as a negative score.
+    EXPECT_EQ(char(46), (*ip)[4]);
+    EXPECT_EQ(char(1), (*ip)[5]);
+    uint32_t minus33;
+    const float expected = -33;
+    std::memcpy(&minus33, &expected, sizeof(expected));
+    for (int i = 0; i < 4; ++i) EXPECT_EQ(uint8_t(minus33 >> (8 * i)), uint8_t((*ip)[12 + i]));
+}
+
+TEST(PaimonGlobalIndexAnnResultTest, RejectsBrokenProviderResultsAndPropagatesCancellation) {
+    auto check = [] { return Status::OK(); };
+    for (auto hits :
+         std::vector<std::vector<std::pair<int64_t, float>>>{{{-1, 1}},
+                                                             {{256, 1}},
+                                                             {{1, std::numeric_limits<float>::infinity()}},
+                                                             {{1, std::numeric_limits<float>::quiet_NaN()}},
+                                                             {{1, 2}, {1, 3}},
+                                                             {{0, 1}, {1, 2}, {2, 3}, {3, 4}, {4, 5}, {5, 6}}}) {
+        auto result = std::make_shared<FakeScoredResult>(std::move(hits));
+        EXPECT_FALSE(paimon_global_index::serialize_ann_result(result, 5, 256, 511, false, 64, check).ok());
+    }
+    auto result = std::make_shared<FakeScoredResult>(std::vector<std::pair<int64_t, float>>{{1, 2}});
+    EXPECT_FALSE(paimon_global_index::serialize_ann_result(nullptr, 5, 256, 511, false, 64, check).ok());
+    EXPECT_FALSE(paimon_global_index::serialize_ann_result(result, 5, 256, 511, false, 63, check).ok());
+    auto cancelled = paimon_global_index::serialize_ann_result(result, 5, 256, 511, false, 64,
+                                                               [] { return Status::Cancelled("ANN cancelled"); });
+    EXPECT_TRUE(cancelled.status().is_cancelled());
+}
 
 TEST(PaimonGlobalIndexRequestTest, AcceptsSnapshotBoundFilesAndThriftRoundTrip) {
     auto range = valid_range();
@@ -290,6 +569,76 @@ TEST(PaimonGlobalIndexRequestTest, RejectsOversizedRequestsAndAggregateFilePaylo
     EXPECT_TRUE(PaimonGlobalIndexScannerTestAccessor::parse(range).is_invalid_argument());
 }
 
+class RecordingAnnReader final : public paimon::GlobalIndexReader {
+public:
+    explicit RecordingAnnReader(std::shared_ptr<paimon::ScoredGlobalIndexResult> result) : _scored(std::move(result)) {}
+
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitIsNotNull() override { return unsupported(); }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitIsNull() override { return unsupported(); }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitEqual(const paimon::Literal&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitNotEqual(const paimon::Literal&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitLessThan(const paimon::Literal&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitLessOrEqual(const paimon::Literal&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitGreaterThan(const paimon::Literal&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitGreaterOrEqual(const paimon::Literal&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitIn(const std::vector<paimon::Literal>&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitNotIn(
+            const std::vector<paimon::Literal>&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitStartsWith(const paimon::Literal&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitEndsWith(const paimon::Literal&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitContains(const paimon::Literal&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitLike(const paimon::Literal&) override {
+        return unsupported();
+    }
+    paimon::Result<std::shared_ptr<paimon::ScoredGlobalIndexResult>> VisitVectorSearch(
+            const std::shared_ptr<paimon::VectorSearch>& search) override {
+        last_search = search;
+        if (on_search) on_search();
+        if (!_status.ok()) return _status;
+        return _scored;
+    }
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitFullTextSearch(
+            const std::shared_ptr<paimon::FullTextSearch>&) override {
+        return paimon::Status::Invalid("unused full-text search");
+    }
+    bool IsThreadSafe() const override { return true; }
+    std::string GetIndexType() const override { return "fake"; }
+
+    void fail_with(paimon::Status status) { _status = std::move(status); }
+
+    std::shared_ptr<paimon::VectorSearch> last_search;
+    std::function<void()> on_search;
+
+private:
+    std::shared_ptr<paimon::ScoredGlobalIndexResult> _scored;
+    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> unsupported() {
+        return paimon::Status::Invalid("Unexpected scalar lookup in ANN test");
+    }
+    paimon::Status _status;
+};
+
 class PaimonGlobalIndexScannerTest : public ::testing::Test {
 protected:
     void SetUp() override {
@@ -365,6 +714,12 @@ protected:
             request().index_files.emplace_back(std::move(file));
         }
     }
+    void prepare_filtered_segments() {
+        request() = valid_filtered_ann_range();
+        request().index_files.resize(1);
+        ASSERT_NO_FATAL_FAILURE(add_segment(17, "k", 98, {10, 20, 10, 20}));
+        ASSERT_NO_FATAL_FAILURE(add_segment(17, "k", 102, {10, 20, 10, 20}));
+    }
     TPaimonGlobalIndexScanRange& request() { return _range.paimon_global_index_scan_range; }
     Status next(ChunkPtr* chunk) { return _scanner.do_get_next(&_state, chunk); }
     void expect_chunk_rows(const ChunkPtr& chunk, const std::vector<int64_t>& rows) {
@@ -389,6 +744,156 @@ protected:
     HdfsScannerContext _context;
     PaimonGlobalIndexScanner _scanner;
 };
+
+// Open the scalar scanner to establish its normal operation and memory lifetime,
+// then replace only its validated request and SDK reader with an ANN test double.
+TEST_F(PaimonGlobalIndexScannerTest, EmitsAnnScoresAndForwardsSearchOptions) {
+    ASSERT_OK(_scanner.do_open(&_state));
+    request() = valid_ann_range();
+    ASSERT_OK(PaimonGlobalIndexScannerTestAccessor::reparse(&_scanner));
+    auto result = std::make_shared<FakeScoredResult>(std::vector<std::pair<int64_t, float>>{{3, 9}, {1, 2}});
+    auto reader = std::make_shared<RecordingAnnReader>(result);
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 17, reader);
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    ASSERT_OK(next(&chunk));
+    ASSERT_NE(nullptr, reader->last_search);
+    const auto& search = *reader->last_search;
+    EXPECT_EQ("vec", search.field_name);
+    EXPECT_EQ(4, search.limit);
+    EXPECT_EQ((std::vector<float>{300, 6, 3, 1}), search.query);
+    EXPECT_EQ(paimon::VectorSearch::DistanceType::EUCLIDEAN, search.distance_type);
+    EXPECT_FALSE(search.pre_filter);
+    EXPECT_EQ(nullptr, search.predicate);
+    EXPECT_EQ("1", search.options.at("lumina.search.parallel_number"));
+    EXPECT_NE(search.options.end(), search.options.find("lumina.diskann.search.list_size"));
+    auto expected =
+            paimon_global_index::serialize_ann_result(result, 5, 100, 103, false, 64, [] { return Status::OK(); });
+    ASSERT_TRUE(expected.ok());
+    ASSERT_EQ(1, chunk->num_rows());
+    EXPECT_EQ(3, chunk->get_column_by_slot_id(1)->get(0).get_int64());
+    auto bytes = chunk->get_column_by_slot_id(2)->get(0).get_slice();
+    EXPECT_EQ(*expected, std::string(bytes.data, bytes.size));
+    EXPECT_TRUE(next(&chunk).is_end_of_file());
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, ForwardsAnnCosineAndInnerProductMetrics) {
+    ASSERT_OK(_scanner.do_open(&_state));
+    for (const auto& metric : {"cosine", "inner_product"}) {
+        request() = valid_ann_range();
+        change_request(&request(), [&](auto& d) {
+            d["vector"]["metric"].SetString(metric, static_cast<rapidjson::SizeType>(std::strlen(metric)),
+                                            d.GetAllocator());
+        });
+        request().index_files[0].__set_metadata(
+                std::string(R"({"index.dimension":"4","index.type":"bruteforce","distance.metric":")") + metric +
+                R"(","encoding.type":"rawf32"})");
+        ASSERT_OK(PaimonGlobalIndexScannerTestAccessor::reparse(&_scanner));
+        auto reader = std::make_shared<RecordingAnnReader>(nullptr);
+        PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 17, reader);
+        ChunkPtr chunk = std::make_shared<Chunk>();
+        auto status = next(&chunk);
+        EXPECT_TRUE(status.is_internal_error());
+        EXPECT_NE(std::string::npos, status.message().find("null scored result"));
+        ASSERT_NE(nullptr, reader->last_search);
+        EXPECT_EQ(std::string(metric) == "cosine" ? paimon::VectorSearch::DistanceType::COSINE
+                                                  : paimon::VectorSearch::DistanceType::INNER_PRODUCT,
+                  reader->last_search->distance_type);
+        EXPECT_EQ(reader->last_search->options.end(),
+                  reader->last_search->options.find("lumina.diskann.search.list_size"));
+    }
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, PropagatesAnnReaderFailure) {
+    ASSERT_OK(_scanner.do_open(&_state));
+    request() = valid_ann_range();
+    ASSERT_OK(PaimonGlobalIndexScannerTestAccessor::reparse(&_scanner));
+    auto reader = std::make_shared<RecordingAnnReader>(nullptr);
+    reader->fail_with(paimon::Status::Invalid("ANN provider failed"));
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 17, reader);
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    auto status = next(&chunk);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.message().find("ANN provider failed"));
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, ObservesCancellationAfterAnnReaderReturns) {
+    ASSERT_OK(_scanner.do_open(&_state));
+    request() = valid_ann_range();
+    ASSERT_OK(PaimonGlobalIndexScannerTestAccessor::reparse(&_scanner));
+    auto reader = std::make_shared<RecordingAnnReader>(
+            std::make_shared<FakeScoredResult>(std::vector<std::pair<int64_t, float>>{{1, 2}}));
+    reader->on_search = [&] { _state.set_is_cancelled(true); };
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 17, reader);
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    EXPECT_TRUE(next(&chunk).is_cancelled());
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, FiltersNonemptyCandidatesAcrossDifferentSegmentBoundaries) {
+    ASSERT_NO_FATAL_FAILURE(prepare_filtered_segments());
+    ASSERT_OK(_scanner.do_open(&_state));
+    auto result = std::make_shared<FakeScoredResult>(std::vector<std::pair<int64_t, float>>{{0, 2}, {2, 1}});
+    auto reader = std::make_shared<RecordingAnnReader>(result);
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 18, reader);
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    ASSERT_OK(next(&chunk));
+    ASSERT_NE(nullptr, reader->last_search);
+    const auto& search = *reader->last_search;
+    ASSERT_TRUE(search.pre_filter);
+    EXPECT_EQ(4, search.limit);
+    EXPECT_FALSE(search.pre_filter(-1));
+    EXPECT_TRUE(search.pre_filter(0));
+    EXPECT_FALSE(search.pre_filter(1));
+    EXPECT_TRUE(search.pre_filter(2));
+    EXPECT_FALSE(search.pre_filter(3));
+    EXPECT_FALSE(search.pre_filter(4));
+    ASSERT_EQ(1, chunk->num_rows());
+    EXPECT_EQ(3, chunk->get_column_by_slot_id(1)->get(0).get_int64());
+    const auto bytes = chunk->get_column_by_slot_id(2)->get(0).get_slice();
+    auto expected =
+            paimon_global_index::serialize_ann_result(result, 5, 100, 103, false, 64, [] { return Status::OK(); });
+    ASSERT_TRUE(expected.ok());
+    EXPECT_EQ(*expected, std::string(bytes.data, bytes.size));
+    ASSERT_EQ(28, bytes.size);
+    EXPECT_EQ(102, static_cast<unsigned char>(bytes.data[4]));
+    EXPECT_EQ(100, static_cast<unsigned char>(bytes.data[16]));
+    EXPECT_TRUE(next(&chunk).is_end_of_file());
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, RejectsProviderRowsOutsideNonemptyScalarCandidates) {
+    ASSERT_NO_FATAL_FAILURE(prepare_filtered_segments());
+    ASSERT_OK(_scanner.do_open(&_state));
+    auto reader = std::make_shared<RecordingAnnReader>(
+            std::make_shared<FakeScoredResult>(std::vector<std::pair<int64_t, float>>{{0, 1}, {1, 2}}));
+    PaimonGlobalIndexScannerTestAccessor::set_reader(&_scanner, 18, reader);
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    const auto status = next(&chunk);
+    EXPECT_TRUE(status.is_internal_error());
+    EXPECT_NE(std::string::npos, status.message().find("outside the scalar candidates"));
+    ASSERT_NE(nullptr, reader->last_search);
+    ASSERT_TRUE(reader->last_search->pre_filter);
+    EXPECT_TRUE(reader->last_search->pre_filter(0));
+    EXPECT_FALSE(reader->last_search->pre_filter(1));
+    EXPECT_EQ(0, chunk->num_rows());
+}
+
+TEST_F(PaimonGlobalIndexScannerTest, EmptyFilteredCandidatesSkipOpeningLuminaAndEmitCompletion) {
+    ASSERT_OK(_scanner.do_open(&_state));
+    const auto scalar_files = request().index_files;
+    request() = valid_filtered_ann_range();
+    request().index_files.resize(1);
+    request().index_files.insert(request().index_files.end(), scalar_files.begin(), scalar_files.end());
+    ASSERT_OK(PaimonGlobalIndexScannerTestAccessor::reparse(&_scanner));
+    inject_result(result_from_ranges({}));
+    const auto opens_before = _source.opened_paths.size();
+    ChunkPtr chunk = std::make_shared<Chunk>();
+    ASSERT_OK(next(&chunk));
+    ASSERT_EQ(1, chunk->num_rows());
+    const auto bytes = chunk->get_column_by_slot_id(2)->get(0).get_slice();
+    EXPECT_EQ(std::string(4, '\0'), std::string(bytes.data, bytes.size));
+    EXPECT_EQ(opens_before, _source.opened_paths.size());
+    EXPECT_FALSE(PaimonGlobalIndexScannerTestAccessor::has_reader(&_scanner, 18));
+    EXPECT_TRUE(next(&chunk).is_end_of_file());
+}
 
 TEST_F(PaimonGlobalIndexScannerTest, ReadsOnlySelectedFilesEmitsBinaryBitmapAndStopsAfterOneRow) {
     ASSERT_OK(_scanner.do_open(&_state));
