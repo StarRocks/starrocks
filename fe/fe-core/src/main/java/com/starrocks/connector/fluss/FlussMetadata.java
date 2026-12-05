@@ -23,7 +23,6 @@ import com.starrocks.catalog.PartitionKey;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrVersionRange;
-import com.starrocks.common.util.TimeUtils;
 import com.starrocks.common.util.concurrent.lock.BlockingCallValidator;
 import com.starrocks.connector.ColumnTypeConverter;
 import com.starrocks.connector.ConnectorMetadata;
@@ -31,41 +30,27 @@ import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.HdfsEnvironment;
 import com.starrocks.connector.PartitionInfo;
-import com.starrocks.connector.RemoteFileDesc;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.optimizer.OptimizerContext;
-import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.type.Type;
 import org.apache.fluss.client.admin.Admin;
-import org.apache.fluss.client.initializer.BucketOffsetsRetrieverImpl;
-import org.apache.fluss.client.initializer.LatestOffsetsInitializer;
-import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.config.TableConfig;
-import org.apache.fluss.flink.lake.LakeSplitGenerator;
-import org.apache.fluss.flink.source.split.LogSplit;
-import org.apache.fluss.flink.source.split.SourceSplitBase;
-import org.apache.fluss.lake.source.LakeSource;
-import org.apache.fluss.lake.source.LakeSplit;
-import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.predicate.Predicate;
-import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -73,7 +58,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static com.starrocks.connector.ConnectorTableId.CONNECTOR_ID_GENERATOR;
@@ -81,15 +65,14 @@ import static com.starrocks.connector.PartitionUtil.toHivePartitionName;
 import static org.apache.fluss.flink.utils.CatalogExceptionUtils.isDatabaseNotExist;
 import static org.apache.fluss.flink.utils.CatalogExceptionUtils.isTableNotExist;
 import static org.apache.fluss.flink.utils.CatalogExceptionUtils.isTableNotPartitioned;
-import static org.apache.fluss.flink.utils.LakeSourceUtils.createLakeSource;
 
 public class FlussMetadata implements ConnectorMetadata {
     private static final Logger LOG = LogManager.getLogger(FlussMetadata.class);
 
-    private static final String LAKE_TABLE_SUFFIX = "$lake";
+    static final String LAKE_TABLE_SUFFIX = "$lake";
     public static final String RT_TABLE_SUFFIX = "$rt";
-    private static final String PRIMARY_KEY_READ_MODE_ERROR = "Fluss primary-key table does not support $lake or $rt " +
-            "suffix; query the base table for merged primary-key view";
+    private static final String READ_MODE_SUFFIX_ERROR = "$lake and $rt apply only to log tables with DataLake " +
+            "enabled ('table.datalake.enabled' = 'true'); query the base table instead";
 
     private final Admin admin;
 
@@ -224,8 +207,9 @@ public class FlussMetadata implements ConnectorMetadata {
         BlockingCallValidator.validateNotUnderLock("fluss", catalogName);
         try {
             TableInfo tableInfo = this.admin.getTableInfo(flussIdentifier).get();
-            if (tableInfo.hasPrimaryKey() && hasReadModeSuffix(tblName)) {
-                throw new StarRocksConnectorException(PRIMARY_KEY_READ_MODE_ERROR);
+            if (hasReadModeSuffix(tblName)
+                    && (tableInfo.hasPrimaryKey() || !tableInfo.getTableConfig().isDataLakeEnabled())) {
+                throw new StarRocksConnectorException(READ_MODE_SUFFIX_ERROR);
             }
             List<Schema.Column> flussColumns = tableInfo.getSchema().getColumns();
             ArrayList<Column> fullSchema = new ArrayList<>(flussColumns.size());
@@ -292,122 +276,59 @@ public class FlussMetadata implements ConnectorMetadata {
 
     @Override
     public List<RemoteFileInfo> getRemoteFiles(Table table, GetRemoteFilesParams params) {
-        RemoteFileInfo remoteFileInfo = new RemoteFileInfo();
         FlussTable flussTable = (FlussTable) table;
-        TableInfo tableInfo = flussTable.getTableInfo();
-        TableConfig tableConfig = tableInfo.getTableConfig();
-        if (!tableConfig.isDataLakeEnabled()
-                || tableConfig.getDataLakeFormat().orElse(null) != DataLakeFormat.PAIMON) {
-            throw new StarRocksConnectorException(
-                    "Fluss table %s.%s.%s is not supported. StarRocks only supports reading Fluss tables with " +
-                            "'table.datalake.enabled' = 'true' and 'table.datalake.format' = 'paimon'",
-                    catalogName, flussTable.getCatalogDBName(), flussTable.getCatalogTableName());
-        }
-
         List<PartitionKey> selectedPartitionKeys = params.getPartitionKeys();
         if (!flussTable.isUnPartitioned()) {
             Objects.requireNonNull(selectedPartitionKeys,
                     "FlussScanNode should provide selected partition keys for partitioned Fluss tables");
             if (selectedPartitionKeys.isEmpty()) {
-                FlussSplitsInfo flussSplitsInfo = new FlussSplitsInfo(Lists.newArrayList(), Lists.newArrayList());
-                remoteFileInfo.setFiles(ImmutableList.of(
-                        FlussRemoteFileDesc.createFlussRemoteFileDesc(flussSplitsInfo)));
-                return Lists.newArrayList(remoteFileInfo);
+                return toRemoteFileInfos(new FlussSplitsInfo(List.of(), List.of()));
             }
         }
 
         TablePath identifier = TablePath.of(flussTable.getCatalogDBName(), flussTable.getCatalogTableName());
-
-        OffsetsInitializer.BucketOffsetsRetriever bucketOffsetsRetriever =
-                new BucketOffsetsRetrieverImpl(admin, identifier);
-
-        // From here on split planning is remote on both sides: the lake source reads the Paimon
-        // snapshot, and LakeSplitGenerator asks the coordinator for bucket offsets. The early returns
-        // above (no selected partitions) reach neither.
+        // From here on split planning is remote: the lake source reads the Paimon snapshot, and the
+        // generator asks the coordinator for snapshots and bucket offsets. The early return above reaches neither.
         BlockingCallValidator.validateNotUnderLock("fluss", catalogName);
-        List<Predicate> lakePredicates = Lists.newArrayList();
-        LakeSource<LakeSplit> lakeSource =
-                createLakeSource(flussTable.getTableInfo().getTablePath(), flussTable.buildRuntimeConf().toMap());
         try {
-            lakePredicates = convertLakePredicates(flussTable, params.getPredicate());
-            if (!lakePredicates.isEmpty()) {
-                lakeSource.withFilters(lakePredicates);
+            Collection<org.apache.fluss.metadata.PartitionInfo> partitions = flussTable.isUnPartitioned()
+                    ? List.of() : getSelectedPartitions(flussTable, identifier, selectedPartitionKeys);
+            return toRemoteFileInfos(
+                    new FlussSplitGenerator(admin, flussTable, partitions).generate(params.getPredicate()));
+        } catch (StarRocksConnectorException e) {
+            throw e;
+        } catch (Exception e) {
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
             }
-        } catch (Exception e) {
-            LOG.warn("Failed to push down predicates to lake source for table {}, " +
-                    "falling back to scan without filter pushdown", identifier, e);
-            lakePredicates = Lists.newArrayList();
-        }
-
-        Supplier<Set<org.apache.fluss.metadata.PartitionInfo>> listPartitionSupplier;
-        if (flussTable.isUnPartitioned()) {
-            listPartitionSupplier = LinkedHashSet::new;
-        } else {
-            Set<String> selectedQualifiedPartitionNames = selectedPartitionKeys.stream()
-                    .filter(Objects::nonNull)
-                    .map(partitionKey -> toHivePartitionName(flussTable.getPartitionColumnNames(), partitionKey))
-                    .collect(Collectors.toCollection(LinkedHashSet::new));
-            Map<String, org.apache.fluss.metadata.PartitionInfo> allPartitions =
-                    flussPartitionInfos.computeIfAbsent(identifier, ignored -> loadPartitionInfo(
-                            flussTable.getCatalogDBName(), flussTable.getCatalogTableName()));
-            Set<org.apache.fluss.metadata.PartitionInfo> selectedPartitions = allPartitions.values().stream()
-                    .filter(partitionInfo -> selectedQualifiedPartitionNames.contains(
-                            partitionInfo.getResolvedPartitionSpec().getPartitionQualifiedName()))
-                    .collect(Collectors.toCollection(LinkedHashSet::new));
-            listPartitionSupplier = () -> selectedPartitions;
-        }
-        List<SourceSplitBase> splits = new ArrayList<>();
-        LakeSplitGenerator lakeSplitGenerator = new LakeSplitGenerator(
-                tableInfo, admin,
-                lakeSource, bucketOffsetsRetriever,
-                new LatestOffsetsInitializer(), tableInfo.getNumBuckets(), listPartitionSupplier);
-        try {
-            splits = lakeSplitGenerator.generateHybridLakeFlussSplits();
-        } catch (Exception e) {
+            Throwable cause = ExceptionUtils.stripExecutionException(e);
             LOG.error("Failed to get Fluss splits for table {}.{}.{}.",
-                    catalogName, flussTable.getCatalogDBName(), flussTable.getCatalogTableName(), e);
-            throw new StarRocksConnectorException("Failed to get Fluss splits for table %s.%s.%s: %s",
-                    catalogName, flussTable.getCatalogDBName(), flussTable.getCatalogTableName(), e.getMessage());
+                    catalogName, flussTable.getCatalogDBName(), flussTable.getCatalogTableName(), cause);
+            throw new StarRocksConnectorException(String.format("Failed to get Fluss splits for table %s.%s.%s: %s",
+                    catalogName, flussTable.getCatalogDBName(), flussTable.getCatalogTableName(), cause.getMessage()),
+                    cause);
         }
-        if (splits == null) {
-            // Fluss returns null when no readable lake snapshot exists.
-            // TODO: Generate bounded LogSplits directly for $rt reads so they do not require a lake snapshot.
-            throw new StarRocksConnectorException("No readable Fluss lake snapshot exists for table %s.%s.%s",
-                    catalogName, flussTable.getCatalogDBName(), flussTable.getCatalogTableName());
-        }
-        if (flussTable.getTableNameSuffix().equals(LAKE_TABLE_SUFFIX)) {
-            splits = splits.stream().filter(SourceSplitBase::isLakeSplit)
-                    .collect(Collectors.toList());
-        }
-        if (flussTable.getTableNameSuffix().equals(RT_TABLE_SUFFIX)) {
-            splits = splits.stream().filter(sp -> sp instanceof LogSplit)
-                    .collect(Collectors.toList());
-        }
+    }
 
-        FlussSplitsInfo flussSplitsInfo = new FlussSplitsInfo(lakePredicates, splits);
-        List<RemoteFileDesc> remoteFileDescs = ImmutableList.of(
-                FlussRemoteFileDesc.createFlussRemoteFileDesc(flussSplitsInfo));
-        remoteFileInfo.setFiles(remoteFileDescs);
+    private static List<RemoteFileInfo> toRemoteFileInfos(FlussSplitsInfo flussSplitsInfo) {
+        RemoteFileInfo remoteFileInfo = new RemoteFileInfo();
+        remoteFileInfo.setFiles(ImmutableList.of(FlussRemoteFileDesc.createFlussRemoteFileDesc(flussSplitsInfo)));
         return Lists.newArrayList(remoteFileInfo);
     }
 
-    private List<Predicate> convertLakePredicates(FlussTable flussTable, ScalarOperator predicate) {
-        if (predicate == null) {
-            return Lists.newArrayList();
-        }
-        RowType flussRowType = flussTable.getTableInfo().getRowType();
-        ZoneId sessionZoneId = ZoneId.of(TimeUtils.getSessionTimeZone());
-        FlussPredicateConverter lakeConverter = new FlussPredicateConverter(flussRowType, sessionZoneId);
-        List<Predicate> lakePredicates = new ArrayList<>();
-
-        List<ScalarOperator> scalarOperators = Utils.extractConjuncts(predicate);
-        for (ScalarOperator operator : scalarOperators) {
-            Predicate lakePredicate = lakeConverter.convert(operator);
-            if (lakePredicate != null) {
-                lakePredicates.add(lakePredicate);
-            }
-        }
-        return lakePredicates;
+    private Set<org.apache.fluss.metadata.PartitionInfo> getSelectedPartitions(
+            FlussTable flussTable, TablePath identifier, List<PartitionKey> selectedPartitionKeys) {
+        Set<String> selectedQualifiedPartitionNames = selectedPartitionKeys.stream()
+                .filter(Objects::nonNull)
+                .map(partitionKey -> toHivePartitionName(flussTable.getPartitionColumnNames(), partitionKey))
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        Map<String, org.apache.fluss.metadata.PartitionInfo> allPartitions =
+                flussPartitionInfos.computeIfAbsent(identifier, ignored -> loadPartitionInfo(
+                        flussTable.getCatalogDBName(), flussTable.getCatalogTableName()));
+        return allPartitions.values().stream()
+                .filter(partitionInfo -> selectedQualifiedPartitionNames.contains(
+                        partitionInfo.getResolvedPartitionSpec().getPartitionQualifiedName()))
+                .collect(Collectors.toCollection(LinkedHashSet::new));
     }
 
     @Override
