@@ -1,0 +1,10 @@
+-- name: test_lambda_string_literal_body
+-- A lambda with one argument and a string literal body, x -> 'abc', also matches the JSON arrow `expr -> 'path'`, which
+-- the parser tries first. In the lambda position of a high-order function it is a lambda.
+select array_map(x -> 'mr', ['a', 'b']);
+select array_map((x) -> 'mr', ['a', 'b']);
+select array_map([1, 2], x -> 'k');
+select transform([1], x -> 'a');
+select array_sortby(x -> 'k', ['a']);
+-- the JSON arrow itself
+select parse_json('{"a": 1}') -> '$.a';

@@ -8525,12 +8525,47 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             return new DictQueryExpr(params);
         }
 
+        List<Expr> arguments = visit(context.expression(), Expr.class);
+        // A built-in call has no database, or the empty one of SQL printed from an analyzed call (``.array_map).
+        if (!fullFunctionName.contains(".") || fullFunctionName.startsWith(".")) {
+            arguments = withStringBodiedLambda(functionName, arguments);
+        }
         FunctionCallExpr functionCallExpr = new FunctionCallExpr(fullFunctionName,
-                new FunctionParams(false, visit(context.expression(), Expr.class)), pos);
+                new FunctionParams(false, arguments), pos);
         if (context.over() != null) {
             return buildOverClause(functionCallExpr, context.over(), pos);
         }
         return SyntaxSugars.parse(functionCallExpr);
+    }
+
+    // `x -> 'abc'` and `(x) -> 'abc'`, a lambda whose body is a string literal, also match the JSON arrow
+    // `primaryExpression ARROW string`, which the grammar tries before the lambda. Where a built-in high-order function
+    // takes its lambda (its first or last argument) only a lambda is valid, so such an arrow over a bare name is built
+    // as one. A JSON arrow anywhere else, and the arguments of a database-qualified function, stay as they are.
+    private static List<Expr> withStringBodiedLambda(String functionName, List<Expr> arguments) {
+        if (arguments.size() < 2 || !(FunctionSet.ARRAY_HIGH_ORDER_FUNCTIONS.contains(functionName)
+                || FunctionSet.MAP_HIGH_ORDER_FUNCTIONS.contains(functionName))) {
+            return arguments;
+        }
+        int[] lambdaPositions = {0, arguments.size() - 1};
+        for (int i : lambdaPositions) {
+            if (arguments.get(i) instanceof LambdaFunctionExpr) {
+                return arguments;
+            }
+        }
+        for (int i : lambdaPositions) {
+            Expr argument = arguments.get(i);
+            if (argument instanceof ArrowExpr && argument.getChild(0) instanceof SlotRef slot
+                    && slot.getQualifiedName() != null && slot.getQualifiedName().getParts().size() == 1
+                    && argument.getChild(1) instanceof StringLiteral) {
+                List<Expr> restored = new ArrayList<>(arguments);
+                restored.set(i, new LambdaFunctionExpr(
+                        Lists.newArrayList(argument.getChild(1), new LambdaArgument(slot.getColumnName())),
+                        argument.getPos()));
+                return restored;
+            }
+        }
+        return arguments;
     }
 
     @Override
