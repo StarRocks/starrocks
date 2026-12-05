@@ -77,7 +77,10 @@ public:
     Status append_result(const CompactionResultPB& result);
 
     // Load all results for a tablet whose base_version <= upper_bound_version.
-    // Returned results are sorted by base_version asc, result_id asc.
+    // Returned results are sorted by base_version asc, result_id asc. A result whose file cannot
+    // be read or does not hold that result any more (damaged or removed since it was recorded) is
+    // deleted like delete_results and left out, so that it holds up neither the other results nor
+    // new compactions of its inputs.
     StatusOr<std::vector<CompactionResultPB>> load_results(int64_t tablet_id, int64_t upper_bound_version);
 
     // Delete result files identified by (tablet_id, result_id) pairs and update indices.
@@ -89,6 +92,10 @@ public:
     // the tablet metadata shows the txn applied or kPublishingLeaseSeconds pass: until the publish
     // the inputs are still in the metadata, and a new compaction of them would be redone work.
     Status consume_results(int64_t tablet_id, const std::vector<int64_t>& result_ids, int64_t txn_id);
+
+    // The txn |txn_id| was aborted: the inputs of the results its collect merged may be picked again
+    // at once, instead of after kPublishingLeaseSeconds.
+    void release_publishing(int64_t txn_id);
 
     // Rowsets a new autonomous compaction of |tablet_id| must not pick: the inputs of pending
     // results and of merged results whose txn |metadata| does not show applied yet.
@@ -122,6 +129,7 @@ private:
     static bool parse_file_name(const std::string& name, int64_t* tablet_id, int64_t* base_version, int64_t* result_id);
 
     Status load_one_file(const std::string& path);
+    static StatusOr<CompactionResultPB> read_result_file(const std::string& path);
     std::string pick_root_dir_for_tablet(int64_t tablet_id) const;
     // |publishing_txn_id| != 0: keep the removed results' inputs excluded, see consume_results.
     Status remove_results(int64_t tablet_id, const std::vector<int64_t>& result_ids, int64_t publishing_txn_id);

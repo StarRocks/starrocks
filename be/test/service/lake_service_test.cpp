@@ -7538,6 +7538,39 @@ TEST_F(LakeServiceTest, test_compact_collect_and_publish_keeps_results_without_m
     EXPECT_EQ(1u, result_mgr->list_results_for_tablet(_tablet_id).size());
 }
 
+// FE aborts the txn of a collect, e.g. because its commit failed: the inputs of the results the collect took may be
+// compacted again at once.
+TEST_F(LakeServiceTest, test_abort_txn_releases_collected_inputs) {
+    auto* result_mgr = StorageEnv::GetInstance()->lake_compaction_result_manager();
+    ASSERT_NE(nullptr, result_mgr);
+    put_version_2_with_rowsets(_tablet_mgr, _tablet_id, {1, 2, 3});
+    seed_local_result(result_mgr, _tablet_id, 2, {1, 2});
+
+    int64_t txn_id = next_id();
+    {
+        brpc::Controller cntl;
+        CompactRequest request;
+        CompactResponse response;
+        request.add_tablet_ids(_tablet_id);
+        request.set_txn_id(txn_id);
+        request.set_visible_version(2);
+        request.set_new_version(3);
+        _lake_service.compact_collect_and_publish(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(1, response.compact_stats_size());
+    }
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(_tablet_id, 2));
+    EXPECT_EQ((std::unordered_set<uint32_t>{1, 2}), result_mgr->excluded_inputs(_tablet_id, *metadata));
+
+    AbortTxnRequest request;
+    request.add_tablet_ids(_tablet_id);
+    request.add_txn_ids(txn_id);
+    request.set_skip_cleanup(false);
+    AbortTxnResponse response;
+    _lake_service.abort_txn(nullptr, &request, &response, nullptr);
+    EXPECT_TRUE(result_mgr->excluded_inputs(_tablet_id, *metadata).empty());
+}
+
 TEST_F(LakeServiceTest, test_compute_tablet_stats) {
     TabletMetadataPB meta;
     meta.mutable_schema()->set_keys_type(PRIMARY_KEYS);

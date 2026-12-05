@@ -215,6 +215,56 @@ TEST_F(CompactionResultManagerTest, consumed_inputs_stay_excluded_until_applied)
     EXPECT_TRUE(mgr.excluded_inputs(100, before_publish).empty());
 }
 
+// A file damaged or removed after it was recorded must not hold up the other results of its tablet, nor keep its
+// inputs out of new compactions until it expires.
+TEST_F(CompactionResultManagerTest, load_results_drops_unreadable_results) {
+    CompactionResultManager mgr({_root.string()});
+    ASSERT_OK(mgr.scan_on_startup());
+    ASSERT_OK(mgr.append_result(make_result(100, 10, 0, {1, 2})));
+    ASSERT_OK(mgr.append_result(make_result(100, 10, 1, {4, 5})));
+    ASSERT_OK(mgr.append_result(make_result(100, 11, 2, {7})));
+    ASSERT_OK(mgr.append_result(make_result(100, 11, 3, {8})));
+    auto refs = mgr.list_results_for_tablet(100);
+    ASSERT_EQ(4u, refs.size());
+    {
+        std::ofstream damaged(refs[0].file_path, std::ios::trunc | std::ios::binary);
+        damaged << "not a result";
+    }
+    std::filesystem::remove(refs[2].file_path);
+    // A good result in the file of another one.
+    std::filesystem::copy_file(refs[1].file_path, refs[3].file_path, std::filesystem::copy_options::overwrite_existing);
+
+    auto results = mgr.load_results(100, 11);
+    ASSERT_OK(results.status());
+    ASSERT_EQ(1u, results.value().size());
+    EXPECT_EQ(1, results.value()[0].result_id());
+    EXPECT_EQ((std::unordered_set<uint32_t>{4, 5}), mgr.pending_inputs(100));
+    ASSERT_EQ(1u, mgr.list_results_for_tablet(100).size());
+    EXPECT_FALSE(std::filesystem::exists(refs[0].file_path));
+    EXPECT_FALSE(std::filesystem::exists(refs[3].file_path));
+    ASSERT_OK(mgr.delete_results(100, {1}));
+    EXPECT_EQ(0, mgr.total_bytes());
+}
+
+// The txn of a collect was aborted: the inputs of the results it merged are free at once.
+TEST_F(CompactionResultManagerTest, release_publishing_frees_the_inputs_of_an_aborted_txn) {
+    CompactionResultManager mgr({_root.string()});
+    ASSERT_OK(mgr.scan_on_startup());
+    ASSERT_OK(mgr.append_result(make_result(100, 10, 0, {1, 2})));
+    ASSERT_OK(mgr.append_result(make_result(200, 10, 0, {3})));
+    ASSERT_OK(mgr.consume_results(100, {0}, /*txn_id=*/77));
+    ASSERT_OK(mgr.consume_results(200, {0}, /*txn_id=*/78));
+    TabletMetadataPB metadata;
+    for (uint32_t id : {1, 2, 3}) {
+        metadata.add_rowsets()->set_id(id);
+    }
+    EXPECT_EQ((std::unordered_set<uint32_t>{1, 2}), mgr.excluded_inputs(100, metadata));
+
+    mgr.release_publishing(77);
+    EXPECT_TRUE(mgr.excluded_inputs(100, metadata).empty());
+    EXPECT_EQ((std::unordered_set<uint32_t>{3}), mgr.excluded_inputs(200, metadata));
+}
+
 TEST_F(CompactionResultManagerTest, expire_results_drops_only_old_results) {
     CompactionResultManager mgr({_root.string()});
     ASSERT_OK(mgr.scan_on_startup());

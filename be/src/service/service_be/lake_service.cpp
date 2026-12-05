@@ -1276,6 +1276,15 @@ void LakeServiceImpl::abort_txn(::google::protobuf::RpcController* controller,
             load_mgr->abort_txn(txn_info.txn_id(), reason);
         }
     }
+    // An aborted autonomous publish replaces none of the inputs of the results its collect merged.
+    if (auto* result_mgr = StorageEnv::GetInstance()->lake_compaction_result_manager(); result_mgr != nullptr) {
+        for (auto txn_id : request->txn_ids()) {
+            result_mgr->release_publishing(txn_id);
+        }
+        for (const auto& txn_info : request->txn_infos()) {
+            result_mgr->release_publishing(txn_info.txn_id());
+        }
+    }
 
     if (!request->has_skip_cleanup() || request->skip_cleanup()) {
         return;

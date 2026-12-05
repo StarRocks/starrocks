@@ -252,19 +252,39 @@ StatusOr<std::vector<CompactionResultPB>> CompactionResultManager::load_results(
 
     std::vector<CompactionResultPB> out;
     out.reserve(refs_to_load.size());
+    std::vector<int64_t> unreadable;
     for (const auto& ref : refs_to_load) {
-        ASSIGN_OR_RETURN(auto rf, fs::new_random_access_file(ref.file_path));
-        ASSIGN_OR_RETURN(auto file_size, rf->get_size());
-        std::string buf;
-        buf.resize(file_size);
-        RETURN_IF_ERROR(rf->read_at_fully(0, buf.data(), buf.size()));
-        CompactionResultPB result;
-        if (!result.ParseFromArray(buf.data(), static_cast<int>(buf.size()))) {
-            return Status::Corruption("ParseFromArray failed for " + ref.file_path);
+        auto result_or = read_result_file(ref.file_path);
+        Status st = result_or.status();
+        if (st.ok() && (result_or->tablet_id() != tablet_id || result_or->base_version() != ref.base_version ||
+                        result_or->result_id() != ref.result_id || !result_or->has_op_compaction())) {
+            st = Status::Corruption("the file holds another result");
         }
-        out.push_back(std::move(result));
+        if (!st.ok()) {
+            LOG(WARNING) << "Drop unreadable compaction result tablet_id=" << tablet_id
+                         << " result_id=" << ref.result_id << " file=" << ref.file_path << ": " << st;
+            unreadable.push_back(ref.result_id);
+            continue;
+        }
+        out.push_back(std::move(result_or).value());
+    }
+    if (!unreadable.empty()) {
+        (void)remove_results(tablet_id, unreadable, /*publishing_txn_id=*/0);
     }
     return out;
+}
+
+StatusOr<CompactionResultPB> CompactionResultManager::read_result_file(const std::string& path) {
+    ASSIGN_OR_RETURN(auto rf, fs::new_random_access_file(path));
+    ASSIGN_OR_RETURN(auto file_size, rf->get_size());
+    std::string buf;
+    buf.resize(file_size);
+    RETURN_IF_ERROR(rf->read_at_fully(0, buf.data(), buf.size()));
+    CompactionResultPB result;
+    if (!result.ParseFromArray(buf.data(), static_cast<int>(buf.size()))) {
+        return Status::Corruption("CompactionResultPB ParseFromArray failed");
+    }
+    return result;
 }
 
 Status CompactionResultManager::delete_results(int64_t tablet_id, const std::vector<int64_t>& result_ids) {
@@ -274,6 +294,18 @@ Status CompactionResultManager::delete_results(int64_t tablet_id, const std::vec
 Status CompactionResultManager::consume_results(int64_t tablet_id, const std::vector<int64_t>& result_ids,
                                                 int64_t txn_id) {
     return remove_results(tablet_id, result_ids, txn_id);
+}
+
+void CompactionResultManager::release_publishing(int64_t txn_id) {
+    std::lock_guard<std::mutex> guard(_mu);
+    for (auto it = _publishing_inputs.begin(); it != _publishing_inputs.end();) {
+        std::erase_if(it->second, [&](const PublishingInputs& entry) { return entry.txn_id == txn_id; });
+        if (it->second.empty()) {
+            it = _publishing_inputs.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 Status CompactionResultManager::remove_results(int64_t tablet_id, const std::vector<int64_t>& result_ids,
@@ -322,7 +354,7 @@ Status CompactionResultManager::remove_results(int64_t tablet_id, const std::vec
     }
     for (const auto& [p, sz] : to_delete) {
         auto st = fs::delete_file(p);
-        if (!st.ok()) {
+        if (!st.ok() && !st.is_not_found()) {
             LOG(WARNING) << "Fail to delete compaction result file " << p << ": " << st;
             continue;
         }
