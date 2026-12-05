@@ -56,6 +56,7 @@ import com.starrocks.connector.iceberg.IcebergManifestRowFraction;
 import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
 import com.starrocks.connector.paimon.PaimonPredicateConverter;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
+import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.RowCountEstimator;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.qe.ConnectContext;
@@ -173,6 +174,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
@@ -297,10 +299,18 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         ScalarOperator selectivityPredicate = removePartitionPredicate(predicate, node, statistics);
         if (null != selectivityPredicate && !selectivityPredicate.isNotEvalEstimate()) {
             Statistics scanStatistics = statistics;
-            statistics = estimateStatistics(ImmutableList.of(selectivityPredicate), scanStatistics);
-            if (selectivityPredicate != predicate) {
-                statistics = keepRemovedPredicateColumnStatistics(predicate, selectivityPredicate, scanStatistics,
-                        statistics);
+            if (selectivityPredicate != predicate
+                    && scanStatistics.getStatsSource() == Statistics.StatsSource.ANALYZE_PARTITIONS) {
+                // the per-partition ANALYZE rows already applied the removed conjuncts: estimate the rest over
+                // statistics that already reflect them
+                statistics = estimateStatistics(ImmutableList.of(selectivityPredicate),
+                        narrowRemovedPredicateColumns(predicate, selectivityPredicate, scanStatistics));
+            } else {
+                statistics = estimateStatistics(ImmutableList.of(selectivityPredicate), scanStatistics);
+                if (selectivityPredicate != predicate) {
+                    statistics = keepRemovedPredicateColumnStatistics(predicate, selectivityPredicate,
+                            scanStatistics, statistics);
+                }
             }
         }
 
@@ -2615,6 +2625,19 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         if (predicate == null) {
             return null;
         }
+        if (operator instanceof LogicalScanOperator && scanStatistics != null
+                && scanStatistics.getStatsSource() == Statistics.StatsSource.ANALYZE_PARTITIONS) {
+            // the row count applied exactly the conjuncts PartitionAnalyzedRows handles
+            Set<String> partitionColumns =
+                    ((LogicalScanOperator) operator).getTable().getPartitionColumnGranules().keySet();
+            List<ScalarOperator> kept = Lists.newArrayList();
+            for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
+                if (!PartitionAnalyzedRows.isHandled(conjunct, partitionColumns)) {
+                    kept.add(conjunct);
+                }
+            }
+            return kept.isEmpty() ? ConstantOperator.TRUE : Utils.compoundAnd(kept);
+        }
         Predicate<ScalarOperator> prunedByScan;
         if (isOlapScanListPartitionTable(operator)) {
             prunedByScan = conjunct -> true;
@@ -2683,12 +2706,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     private Statistics keepRemovedPredicateColumnStatistics(ScalarOperator predicate, ScalarOperator kept,
                                                             Statistics scanStatistics, Statistics estimated) {
         List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
-        ColumnRefSet removedColumns = new ColumnRefSet();
-        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
-            if (!keptConjuncts.contains(conjunct)) {
-                removedColumns.union(conjunct.getUsedColumns());
-            }
-        }
+        ColumnRefSet removedColumns = removedColumns(predicate, keptConjuncts);
         if (removedColumns.isEmpty()) {
             return estimated;
         }
@@ -2700,6 +2718,67 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             }
         }
         return builder.build();
+    }
+
+    // The scan statistics with the columns of the conjuncts the per-partition ANALYZE rows handled narrowed to what
+    // those conjuncts select, without filtering the rows again: their range, no NULL (a comparison or IN drops it),
+    // NDV capped at the rows and at the values an equality or IN allows, and no whole-table histogram, which would
+    // apply table-wide fractions to the already filtered rows when the kept conjuncts are estimated.
+    private Statistics narrowRemovedPredicateColumns(ScalarOperator predicate, ScalarOperator kept,
+                                                     Statistics scanStatistics) {
+        List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
+        ColumnRefSet removedColumns = removedColumns(predicate, keptConjuncts);
+        if (removedColumns.isEmpty()) {
+            return scanStatistics;
+        }
+        List<ScalarOperator> removed = Utils.extractConjuncts(predicate).stream()
+                .filter(conjunct -> !keptConjuncts.contains(conjunct)).collect(Collectors.toList());
+        Statistics filtered = estimateStatistics(ImmutableList.of(Utils.compoundAnd(removed)), scanStatistics);
+        Statistics.Builder builder = Statistics.buildFrom(scanStatistics);
+        for (Map.Entry<ColumnRefOperator, ColumnStatistic> entry : filtered.getColumnStatistics().entrySet()) {
+            ColumnStatistic scanColumn = scanStatistics.getColumnStatistics().get(entry.getKey());
+            if (!removedColumns.contains(entry.getKey()) || scanColumn == null || scanColumn.isUnknown()) {
+                continue;
+            }
+            builder.addColumnStatistic(entry.getKey(), ColumnStatistic.buildFrom(scanColumn)
+                    .setHistogram(null)
+                    .setMinValue(entry.getValue().getMinValue())
+                    .setMaxValue(entry.getValue().getMaxValue())
+                    .setNullsFraction(0)
+                    .setDistinctValuesCount(Math.min(Math.min(scanColumn.getDistinctValuesCount(),
+                            Math.max(1, scanStatistics.getOutputRowCount())),
+                            removedPointCount(predicate, keptConjuncts, entry.getKey())))
+                    .build());
+        }
+        return builder.build();
+    }
+
+    private static ColumnRefSet removedColumns(ScalarOperator predicate, List<ScalarOperator> keptConjuncts) {
+        ColumnRefSet removedColumns = new ColumnRefSet();
+        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
+            if (!keptConjuncts.contains(conjunct)) {
+                removedColumns.union(conjunct.getUsedColumns());
+            }
+        }
+        return removedColumns;
+    }
+
+    // The fewest values an equality or IN among the removed conjuncts allows the column (infinity when none does).
+    private static double removedPointCount(ScalarOperator predicate, List<ScalarOperator> keptConjuncts,
+                                            ColumnRefOperator column) {
+        double count = Double.POSITIVE_INFINITY;
+        for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
+            if (keptConjuncts.contains(conjunct) || conjunct.getChildren().isEmpty()
+                    || !column.equals(conjunct.getChild(0))) {
+                continue;
+            }
+            if (conjunct instanceof BinaryPredicateOperator binary && binary.getBinaryType() == BinaryType.EQ) {
+                count = Math.min(count, 1);
+            } else if (conjunct instanceof InPredicateOperator in && !in.isNotIn()) {
+                count = Math.min(count, in.getListChildren().size());
+            }
+        }
+        return count;
     }
 
     // Iceberg prunes by partition transform: a conjunct on the source column of a bucket / truncate / time transform

@@ -145,6 +145,18 @@ public class StatisticsUtils {
     public static ConnectorTableColumnStats estimateColumnStatistics(Table table, String columnName,
                                                                      ConnectorTableColumnStats connectorTableColumnStats,
                                                                      ExternalBasicStatsMeta externalBasicStatsMeta) {
+        ConnectorTableColumnStats estimated = estimateColumnStatisticsWithoutSummary(table, columnName,
+                connectorTableColumnStats, externalBasicStatsMeta);
+        // The per-partition summary describes the rows as collected, whichever way the aggregate was scaled.
+        if (connectorTableColumnStats.getPartitionSummary() != null && !estimated.isUnknown()) {
+            return estimated.withPartitionSummary(connectorTableColumnStats.getPartitionSummary());
+        }
+        return estimated;
+    }
+
+    private static ConnectorTableColumnStats estimateColumnStatisticsWithoutSummary(
+            Table table, String columnName, ConnectorTableColumnStats connectorTableColumnStats,
+            ExternalBasicStatsMeta externalBasicStatsMeta) {
         // Rows in external_column_statistics only ever reach the CBO through this method, and they are
         // per-partition rows aggregated with no partition filter and no completeness gate (see
         // StatisticSQLBuilder#buildQueryExternalFullStatisticsSQL). ColumnStatsMeta is what says how many

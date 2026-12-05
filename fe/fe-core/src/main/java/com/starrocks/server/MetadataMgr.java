@@ -18,6 +18,7 @@ import com.google.api.client.util.Lists;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
+import com.google.common.base.Suppliers;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
@@ -49,6 +50,7 @@ import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Tracers;
+import com.starrocks.common.tvr.TvrTableDelta;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
@@ -72,6 +74,7 @@ import com.starrocks.connector.iceberg.Partition;
 import com.starrocks.connector.metadata.MetadataTable;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
+import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
@@ -89,11 +92,13 @@ import com.starrocks.sql.ast.DropTemporaryTableStmt;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.TruncateTableStmt;
 import com.starrocks.sql.optimizer.OptimizerContext;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.StatisticsEstimateUtils;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.TSinkCommitInfo;
 import org.apache.iceberg.BaseTable;
@@ -793,10 +798,77 @@ public class MetadataMgr {
                                          ScalarOperator predicate,
                                          long limit,
                                          TvrVersionRange versionRange) {
+        // read once per scan: widening the ANALYZE ranges and the per-partition estimate both use them
+        Supplier<Map<String, Pair<Double, Double>>> partitionRanges = Suppliers.memoize(() ->
+                getOptionalMetadata(catalogName)
+                        .map(metadata -> metadata.getPartitionSourceColumnRanges(table, versionRange))
+                        .orElse(Map.of()));
         Statistics statistics = computeTableStatistics(session, catalogName, table, columns, partitionKeys,
-                predicate, limit, versionRange);
+                predicate, limit, versionRange, partitionRanges);
         captureExternalTableStatisticsToDump(session, catalogName, table, statistics);
-        return statistics;
+        // After the dump captured the table's own row count: the refined row count has the scan's partition
+        // conjuncts applied, which a replay (that plans with the table's row count) would apply again.
+        return refineWithAnalyzedPartitionRows(session, catalogName, table, columns, predicate, versionRange,
+                statistics, partitionRanges);
+    }
+
+    // A scan planned from ANALYZE statistics: the aggregate row count and min / max are those of the whole
+    // table, so a predicate on a partition column is estimated over the table's value range whatever the sizes of
+    // the partitions it selects. Apply it to the per-partition ANALYZE rows instead (see PartitionAnalyzedRows).
+    // A table takes part by returning its partition columns from getPartitionColumnGranules. When the rows
+    // cannot answer, the aggregate plans the scan as before.
+    private Statistics refineWithAnalyzedPartitionRows(OptimizerContext session, String catalogName, Table table,
+                                                       Map<ColumnRefOperator, Column> columns, ScalarOperator predicate,
+                                                       TvrVersionRange versionRange, Statistics statistics,
+                                                       Supplier<Map<String, Pair<Double, Double>>> partitionRanges) {
+        if (predicate == null || statistics == null
+                || statistics.getStatsSource() != Statistics.StatsSource.ANALYZE
+                || Config.external_analyzed_partition_stats_max_partitions <= 0
+                || (versionRange instanceof TvrTableDelta && versionRange.start() != null
+                && versionRange.start().isPresent())) {
+            return statistics;
+        }
+        try {
+            Map<String, Double> granules = table.getPartitionColumnGranules();
+            Set<String> partitionColumns = granules.keySet();
+            List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
+            if (partitionColumns.isEmpty()
+                    || conjuncts.stream().noneMatch(c -> PartitionAnalyzedRows.isHandled(c, partitionColumns))) {
+                return statistics;
+            }
+            List<String> columnNames = columns.values().stream().map(Column::getName)
+                    .filter(name -> partitionColumns.contains(name.toLowerCase(Locale.ROOT)))
+                    .distinct().collect(Collectors.toList());
+            List<ConnectorTableColumnStats> columnStats = GlobalStateMgr.getCurrentState().getStatisticStorage()
+                    .getConnectorTableStatistics(table, columnNames,
+                            session.getOptimizerOptions().isQueryTriggerAnalyzeEnabled());
+            Map<String, ConnectorTableColumnStats> statsByColumn = new HashMap<>();
+            for (int i = 0; i < columnNames.size() && i < columnStats.size(); i++) {
+                if (!columnStats.get(i).isUnknown()) {
+                    statsByColumn.put(columnNames.get(i).toLowerCase(Locale.ROOT), columnStats.get(i));
+                }
+            }
+            // without a summary for every scanned partition column there is nothing to estimate from
+            if (statsByColumn.size() < columnNames.size()
+                    || statsByColumn.values().stream().anyMatch(stats -> stats.getPartitionSummary() == null)) {
+                return statistics;
+            }
+            Map<String, Pair<Double, Double>> ranges = partitionRanges.get();
+            double rows = PartitionAnalyzedRows.estimate(conjuncts, partitionColumns, statsByColumn, ranges,
+                    granules, statistics.getOutputRowCount());
+            if (Double.isNaN(rows)) {
+                return statistics;
+            }
+            // the other columns then hold no more distinct values than the rows the scan keeps, as estimating the
+            // removed conjuncts would have made them
+            Statistics refined = Statistics.buildFrom(statistics).setOutputRowCount(rows)
+                    .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS).build();
+            return StatisticsEstimateUtils.adjustStatisticsByRowCount(refined, rows);
+        } catch (Exception e) {
+            LOG.warn("Failed to estimate the rows of {}.{} from its analyzed partitions", catalogName,
+                    table.getName(), e);
+            return statistics;
+        }
     }
 
     // Capture external-table statistics into the query dump at this single choke point -- it covers both the
@@ -863,7 +935,8 @@ public class MetadataMgr {
                                          List<PartitionKey> partitionKeys,
                                          ScalarOperator predicate,
                                          long limit,
-                                         TvrVersionRange versionRange) {
+                                         TvrVersionRange versionRange,
+                                         Supplier<Map<String, Pair<Double, Double>>> partitionRanges) {
         // FIXME: In testing env, `_statistics_.external_column_statistics` is not created, ignore query columns stats from it.
         // Get basic/histogram stats from internal statistics.
         Statistics internalStatistics = FeConstants.runningUnitTest ? null :
@@ -908,7 +981,7 @@ public class MetadataMgr {
             }
         } else {
             captureAnalyzedColumnRowCountsToDump(session, catalogName, table, columns);
-            return widenWithPartitionSourceRanges(catalogName, table, columns, internalStatistics, versionRange);
+            return widenWithPartitionSourceRanges(catalogName, table, columns, internalStatistics, partitionRanges);
         }
     }
 
@@ -918,12 +991,11 @@ public class MetadataMgr {
     // The widened statistics are what a query dump records, so replay (without table metadata) sees the same.
     private Statistics widenWithPartitionSourceRanges(String catalogName, Table table,
                                                       Map<ColumnRefOperator, Column> columns,
-                                                      Statistics statistics, TvrVersionRange versionRange) {
+                                                      Statistics statistics,
+                                                      Supplier<Map<String, Pair<Double, Double>>> partitionRanges) {
         Map<String, Pair<Double, Double>> ranges;
         try {
-            ranges = getOptionalMetadata(catalogName)
-                    .map(metadata -> metadata.getPartitionSourceColumnRanges(table, versionRange))
-                    .orElse(Map.of());
+            ranges = partitionRanges.get();
         } catch (Exception e) {
             LOG.warn("Failed to get partition source column ranges of {}.{}", catalogName, table.getName(), e);
             return statistics;

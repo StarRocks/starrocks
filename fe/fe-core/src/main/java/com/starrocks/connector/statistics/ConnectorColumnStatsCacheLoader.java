@@ -15,15 +15,20 @@
 package com.starrocks.connector.statistics;
 
 import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.optimizer.statistics.ColumnBasicStatsCacheLoader;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.statistic.ColumnStatsMeta;
+import com.starrocks.statistic.ExternalBasicStatsMeta;
 import com.starrocks.statistic.StatisticExecutor;
 import com.starrocks.statistic.StatisticUtils;
+import com.starrocks.statistic.StatsConstants;
 import com.starrocks.thrift.TStatisticData;
 import com.starrocks.type.Type;
 import org.apache.logging.log4j.LogManager;
@@ -32,8 +37,10 @@ import org.checkerframework.checker.nullness.qual.NonNull;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
@@ -60,7 +67,12 @@ public class ConnectorColumnStatsCacheLoader implements
                 List<TStatisticData> statisticData = queryStatisticsData(connectContext, cacheKey.tableUUID, cacheKey.column);
                 // check TStatisticData is not empty, There may be no such column Statistics in BE
                 if (!statisticData.isEmpty()) {
-                    return Optional.of(convert2ColumnStatistics(connectContext, cacheKey.tableUUID, statisticData.get(0)));
+                    ConnectorTableColumnStats stats =
+                            convert2ColumnStatistics(connectContext, cacheKey.tableUUID, statisticData.get(0));
+                    Map<String, ConnectorTableColumnStats> single = Maps.newHashMap();
+                    single.put(cacheKey.column, stats);
+                    attachPartitionSummaries(connectContext, cacheKey.tableUUID, single);
+                    return Optional.of(single.get(cacheKey.column));
                 } else {
                     return Optional.empty();
                 }
@@ -106,10 +118,13 @@ public class ConnectorColumnStatsCacheLoader implements
                 statsConnectCtx.setThreadLocalInfo();
                 List<TStatisticData> statisticData = queryStatisticsData(statsConnectCtx, tableUUID, columns);
 
+                Map<String, ConnectorTableColumnStats> loaded = Maps.newHashMap();
                 for (TStatisticData data : statisticData) {
-                    ConnectorTableColumnStats columnStatistic = convert2ColumnStatistics(statsConnectCtx, tableUUID, data);
-                    result.put(new ConnectorTableColumnKey(tableUUID, data.columnName),
-                            Optional.of(columnStatistic));
+                    loaded.put(data.columnName, convert2ColumnStatistics(statsConnectCtx, tableUUID, data));
+                }
+                attachPartitionSummaries(statsConnectCtx, tableUUID, loaded);
+                for (Map.Entry<String, ConnectorTableColumnStats> entry : loaded.entrySet()) {
+                    result.put(new ConnectorTableColumnKey(tableUUID, entry.getKey()), Optional.of(entry.getValue()));
                 }
                 return result;
             } catch (RuntimeException e) {
@@ -141,6 +156,78 @@ public class ConnectorColumnStatsCacheLoader implements
     public List<TStatisticData> queryStatisticsData(ConnectContext context, String tableUUID, List<String> columns) {
         Table table = getTableByUUID(context, tableUUID);
         return statisticExecutor.queryStatisticSync(context, tableUUID, table, columns);
+    }
+
+    // A partition column also gets what the ANALYZE rows said about each partition, which the aggregate has merged
+    // away; it lives and expires with the column's entry. The aggregate is the plan without it.
+    private void attachPartitionSummaries(ConnectContext context, String tableUUID,
+                                          Map<String, ConnectorTableColumnStats> stats) {
+        try {
+            doAttachPartitionSummaries(context, tableUUID, stats);
+        } catch (Exception e) {
+            // never costs the column its statistics
+            LOG.warn("Failed to attach the per-partition statistics of {}", tableUUID, e);
+        }
+    }
+
+    private void doAttachPartitionSummaries(ConnectContext context, String tableUUID,
+                                            Map<String, ConnectorTableColumnStats> stats) {
+        Table table = getTableByUUID(context, tableUUID);
+        if (table == null) {
+            return;
+        }
+        Set<String> partitionColumns = table.getPartitionColumnGranules().keySet();
+        if (partitionColumns.isEmpty()) {
+            return;
+        }
+        long maxPartitions = Config.external_analyzed_partition_stats_max_partitions;
+        ExternalBasicStatsMeta basicStatsMeta = null;
+        boolean basicStatsMetaResolved = false;
+        List<String> columns = new ArrayList<>();
+        for (Map.Entry<String, ConnectorTableColumnStats> entry : stats.entrySet()) {
+            if (!partitionColumns.contains(entry.getKey().toLowerCase(Locale.ROOT))) {
+                continue;
+            }
+            if (!isWithinPartitionLimit(entry.getValue(), maxPartitions)) {
+                continue;
+            }
+            if (!basicStatsMetaResolved) {
+                basicStatsMeta = StatisticsUtils.getExternalBasicStatsMeta(table);
+                basicStatsMetaResolved = true;
+            }
+            ColumnStatsMeta columnStatsMeta = basicStatsMeta == null ? null
+                    : basicStatsMeta.getColumnStatsMetaMap().get(entry.getKey());
+            if (!isSampled(columnStatsMeta)) {
+                columns.add(entry.getKey());
+            }
+        }
+        if (columns.isEmpty()) {
+            return;
+        }
+        Map<String, ConnectorPartitionSummary> summaries =
+                ConnectorPartitionSummaryLoader.load(context, table, tableUUID, columns);
+        // a summary that would take a large share of the cache is dropped, not the aggregate it rides on
+        long maxWeight = Math.max(1, Config.statistic_cache_columns / 10);
+        summaries.forEach((column, summary) -> {
+            if (summary.cacheWeight() <= maxWeight) {
+                stats.computeIfPresent(column, (name, columnStats) -> columnStats.withPartitionSummary(summary));
+            }
+        });
+    }
+
+    // The aggregate already says how many partitions its rows came from (0 when the backend did not report it,
+    // then the query's own LIMIT bounds the load): above the limit the summary would be read and thrown away.
+    @VisibleForTesting
+    static boolean isWithinPartitionLimit(ConnectorTableColumnStats stats, long maxPartitions) {
+        return maxPartitions > 0 && stats.getCollectedPartitionCount() <= maxPartitions;
+    }
+
+    // A SAMPLE analysis covers some partitions and scales the rest, so the per-partition rows never add up to the
+    // aggregate and the estimate falls back to it. An unknown analysis type is not skipped: the metadata may
+    // simply not be committed yet.
+    @VisibleForTesting
+    static boolean isSampled(ColumnStatsMeta columnStatsMeta) {
+        return columnStatsMeta != null && columnStatsMeta.getType() != StatsConstants.AnalyzeType.FULL;
     }
 
     private ConnectorTableColumnStats convert2ColumnStatistics(ConnectContext context, String tableUUID,

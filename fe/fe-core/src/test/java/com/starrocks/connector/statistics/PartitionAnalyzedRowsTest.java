@@ -1,0 +1,431 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.connector.statistics;
+
+import com.starrocks.common.Pair;
+import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.type.DateType;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
+import org.junit.jupiter.api.Test;
+
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+public class PartitionAnalyzedRowsTest {
+    private static final ColumnRefOperator TS = new ColumnRefOperator(1, DateType.DATETIME, "event_ts", true);
+    private static final ColumnRefOperator TENANT = new ColumnRefOperator(2, IntegerType.BIGINT, "tenant_id", true);
+    private static final ColumnRefOperator NAME = new ColumnRefOperator(3, VarcharType.VARCHAR, "name", true);
+    private static final Set<String> PARTITION_COLUMNS = Set.of("event_ts", "tenant_id", "name");
+    private static final double DAY = 86400;
+
+    // Columns missing from ranges get the analyzed partitions' bounds: the table holds no partition ANALYZE missed.
+    private static double est(List<ScalarOperator> conjuncts, Map<String, ConnectorTableColumnStats> stats,
+                              Map<String, Pair<Double, Double>> ranges) {
+        Map<String, Pair<Double, Double>> current = new HashMap<>(ranges);
+        stats.forEach((column, columnStats) -> {
+            ConnectorPartitionSummary summary = columnStats.getPartitionSummary();
+            if (summary == null || summary.isString() || current.containsKey(column)) {
+                return;
+            }
+            double lo = Double.POSITIVE_INFINITY;
+            double hi = Double.NEGATIVE_INFINITY;
+            for (int i = 0; i < summary.size(); i++) {
+                if (!Double.isNaN(summary.min(i))) {
+                    lo = Math.min(lo, summary.min(i));
+                    hi = Math.max(hi, summary.max(i));
+                }
+            }
+            if (lo <= hi) {
+                current.put(column, Pair.create(lo, hi));
+            }
+        });
+        return PartitionAnalyzedRows.estimate(conjuncts, PARTITION_COLUMNS, stats, current,
+                Map.of("event_ts", DAY), Double.NaN);
+    }
+
+    private static double seconds(String dateTime) {
+        return Utils.getLongFromDateTime(LocalDateTime.parse(dateTime));
+    }
+
+    private static ScalarOperator ge(ColumnRefOperator ref, String dateTime) {
+        return new BinaryPredicateOperator(BinaryType.GE, ref, ConstantOperator.createDatetime(
+                LocalDateTime.parse(dateTime)));
+    }
+
+    private static ScalarOperator lt(ColumnRefOperator ref, String dateTime) {
+        return new BinaryPredicateOperator(BinaryType.LT, ref, ConstantOperator.createDatetime(
+                LocalDateTime.parse(dateTime)));
+    }
+
+    private static ScalarOperator eq(ColumnRefOperator ref, long value) {
+        return new BinaryPredicateOperator(BinaryType.EQ, ref, ConstantOperator.createBigint(value));
+    }
+
+    // one partition per day, day 0 = 2026-10-01; days[i] rows, each spread over the whole day
+    private static ConnectorTableColumnStats dayStats(long... days) {
+        int n = days.length;
+        long[] rows = new long[n];
+        long[] nulls = new long[n];
+        double[] ndv = new double[n];
+        double[] min = new double[n];
+        double[] max = new double[n];
+        long total = 0;
+        for (int i = 0; i < n; i++) {
+            rows[i] = days[i];
+            ndv[i] = days[i];
+            double start = seconds("2026-10-01T00:00:00") + i * DAY;
+            min[i] = start;
+            max[i] = start + DAY - 1;
+            total += days[i];
+        }
+        return stats(new ConnectorPartitionSummary(rows, nulls, ndv, min, max, null, null, 7), total);
+    }
+
+    private static ConnectorTableColumnStats stats(ConnectorPartitionSummary summary, long rowCount) {
+        return new ConnectorTableColumnStats(ColumnStatistic.unknown(), rowCount, "", 0, 0)
+                .withPartitionSummary(summary);
+    }
+
+    private static Map<String, ConnectorTableColumnStats> byColumn(String name, ConnectorTableColumnStats stats) {
+        Map<String, ConnectorTableColumnStats> map = new HashMap<>();
+        map.put(name, stats);
+        return map;
+    }
+
+    @Test
+    public void testRangeOnUnevenPartitions() {
+        // 3 big days then 7 small ones: the last 7 days hold 700 rows of 3300, not 7/10 of the table
+        ConnectorTableColumnStats stats = dayStats(1000, 1000, 1000, 100, 100, 100, 100, 100, 100, 100);
+        Map<String, Pair<Double, Double>> ranges = Map.of();
+        assertEquals(700, est(
+                List.of(ge(TS, "2026-10-04T00:00:00")), byColumn("event_ts", stats), ranges), 1.0);
+        // a bound inside a day interpolates inside that partition: a quarter of the last day
+        assertEquals(25, est(
+                List.of(ge(TS, "2026-10-10T18:00:00")), byColumn("event_ts", stats), ranges), 1.0);
+        // a one-day window
+        assertEquals(1000, est(
+                List.of(ge(TS, "2026-10-02T00:00:00"), lt(TS, "2026-10-03T00:00:00")),
+                byColumn("event_ts", stats), ranges), 2.0);
+    }
+
+    @Test
+    public void testRangePastAnalyzedPartitionsNeedsTableBounds() {
+        // without the table's current bounds a partition added after ANALYZE could sit past the analyzed ones
+        Map<String, ConnectorTableColumnStats> stats = byColumn("event_ts", dayStats(1000, 1000, 100));
+        double inside = PartitionAnalyzedRows.estimate(
+                List.of(ge(TS, "2026-10-02T00:00:00"), lt(TS, "2026-10-03T00:00:00")), PARTITION_COLUMNS, stats,
+                Map.of(), Map.of("event_ts", DAY), Double.NaN);
+        assertEquals(1000, inside, 2.0);
+        assertTrue(Double.isNaN(PartitionAnalyzedRows.estimate(List.of(ge(TS, "2026-10-03T00:00:00")),
+                PARTITION_COLUMNS, stats, Map.of(), Map.of("event_ts", DAY), Double.NaN)));
+    }
+
+    @Test
+    public void testRangeTouchingPartitionEnd() {
+        // 1000 rows spread over ids 0..9 (10 distinct) and one row at 10: `id >= 9` keeps the rows of value 9
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {1000, 1}, new long[2],
+                new double[] {10, 1}, new double[] {0, 10}, new double[] {9, 10}, null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("tenant_id", stats(summary, 1001));
+        ScalarOperator ge9 = new BinaryPredicateOperator(BinaryType.GE, TENANT, ConstantOperator.createBigint(9));
+        assertEquals(101, est(List.of(ge9), stats, Map.of()), 1.0);
+    }
+
+    @Test
+    public void testIdentityEquality() {
+        // tenant 50 has two partitions, tenant 7 one; per-partition distinct count 1 for an identity column
+        long[] rows = {300, 500, 40};
+        double[] min = {50, 50, 7};
+        double[] max = {50, 50, 7};
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(rows, new long[3],
+                new double[] {1, 1, 1}, min, max, null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("tenant_id", stats(summary, 840));
+        assertEquals(800, est(List.of(eq(TENANT, 50)), stats, Map.of()), 0.5);
+        assertEquals(40, est(List.of(eq(TENANT, 7)), stats, Map.of()), 0.5);
+        ScalarOperator in = new InPredicateOperator(false, TENANT, ConstantOperator.createBigint(7),
+                ConstantOperator.createBigint(50));
+        assertEquals(840, est(List.of(in), stats, Map.of()), 0.5);
+        // no partition holds the value: the aggregate answers
+        assertTrue(Double.isNaN(est(List.of(eq(TENANT, 8)), stats, Map.of())));
+    }
+
+    @Test
+    public void testTwoPartitionColumns() {
+        // [tenant_id, day]: tenant 50 on days 0 and 1, tenant 7 on day 1
+        long[] rows = {300, 500, 40};
+        double day0 = seconds("2026-10-01T00:00:00");
+        double[] tsMin = {day0, day0 + DAY, day0 + DAY};
+        double[] tsMax = {day0 + DAY - 1, day0 + 2 * DAY - 1, day0 + 2 * DAY - 1};
+        ConnectorPartitionSummary ts = new ConnectorPartitionSummary(rows, new long[3],
+                new double[] {300, 500, 40}, tsMin, tsMax, null, null, 9);
+        ConnectorPartitionSummary tenant = new ConnectorPartitionSummary(rows, new long[3],
+                new double[] {1, 1, 1}, new double[] {50, 50, 7}, new double[] {50, 50, 7}, null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = new HashMap<>();
+        stats.put("event_ts", stats(ts, 840));
+        stats.put("tenant_id", stats(tenant, 840));
+        assertEquals(500, est(
+                List.of(eq(TENANT, 50), ge(TS, "2026-10-02T00:00:00")), stats, Map.of()), 0.5);
+        // summaries of different partition sets do not line up
+        stats.put("tenant_id", stats(new ConnectorPartitionSummary(rows, new long[3], new double[] {1, 1, 1},
+                new double[] {50, 50, 7}, new double[] {50, 50, 7}, null, null, 10), 840));
+        assertTrue(Double.isNaN(est(
+                List.of(eq(TENANT, 50), ge(TS, "2026-10-02T00:00:00")), stats, Map.of())));
+    }
+
+    @Test
+    public void testNullsNeverMatch() {
+        long[] rows = {100, 100};
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(rows, new long[] {0, 100},
+                new double[] {100, 0}, new double[] {10, Double.NaN}, new double[] {20, Double.NaN},
+                null, null, 1);
+        assertEquals(100, est(List.of(new BinaryPredicateOperator(
+                BinaryType.GE, TENANT, ConstantOperator.createBigint(0))), byColumn("tenant_id", stats(summary, 200)),
+                Map.of()), 0.5);
+    }
+
+    @Test
+    public void testFallbacks() {
+        ConnectorTableColumnStats stats = dayStats(100, 100, 100);
+        ScalarOperator predicate = ge(TS, "2026-10-02T00:00:00");
+        // a SAMPLE analysis scales the row count, so the summary no longer adds up to it
+        ConnectorTableColumnStats scaled = stats(stats.getPartitionSummary(), 3000);
+        assertTrue(Double.isNaN(est(List.of(predicate),
+                byColumn("event_ts", scaled), Map.of())));
+        // no summary
+        assertTrue(Double.isNaN(est(List.of(predicate), byColumn("event_ts",
+                new ConnectorTableColumnStats(ColumnStatistic.unknown(), 300, "")), Map.of())));
+        // nothing handled: a function of the column, a column outside the partition columns
+        ScalarOperator other = new BinaryPredicateOperator(BinaryType.GE,
+                new ColumnRefOperator(9, IntegerType.BIGINT, "lo_revenue", true), ConstantOperator.createBigint(1));
+        assertTrue(Double.isNaN(est(List.of(other),
+                byColumn("event_ts", stats), Map.of())));
+        // the table grew past the analyzed values and the predicate reaches into the new partitions
+        Map<String, Pair<Double, Double>> grown = Map.of("event_ts",
+                Pair.create(seconds("2026-10-01T00:00:00"), seconds("2026-10-20T00:00:00")));
+        assertTrue(Double.isNaN(est(List.of(ge(TS, "2026-10-15T00:00:00")),
+                byColumn("event_ts", stats), grown)));
+        // ... but a predicate inside the analyzed values is answered
+        assertEquals(100, est(
+                List.of(ge(TS, "2026-10-02T00:00:00"), lt(TS, "2026-10-03T00:00:00")),
+                byColumn("event_ts", stats), grown), 1.0);
+        // a window that ends in the day after the analyzed values reaches the new partition
+        assertTrue(Double.isNaN(est(List.of(ge(TS, "2026-10-03T23:00:00"), lt(TS, "2026-10-04T06:00:00")),
+                byColumn("event_ts", stats), grown)));
+    }
+
+    private static ScalarOperator bigint(BinaryType type, long value) {
+        return new BinaryPredicateOperator(type, TENANT, ConstantOperator.createBigint(value));
+    }
+
+    @Test
+    public void testPointAndRangeOnOneColumnAreOneCondition() {
+        // a million rows, ids 0..999, 1000 distinct: the redundant range does not shrink the equality
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {1000000}, new long[1],
+                new double[] {1000}, new double[] {0}, new double[] {999}, null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("tenant_id", stats(summary, 1000000));
+        assertEquals(1000, est(List.of(eq(TENANT, 998), bigint(BinaryType.GE, 998)), stats, Map.of()), 1.0);
+        // the range keeps only the points inside it, and none inside means the aggregate answers
+        assertTrue(Double.isNaN(est(List.of(eq(TENANT, 990), bigint(BinaryType.LT, 50)), stats, Map.of())));
+    }
+
+    @Test
+    public void testPointInGapBetweenAnalyzedPartitionsFallsBack() {
+        // tenants 1 and 3 were analyzed; tenant 2 may have been ingested since
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {10, 1000000}, new long[2],
+                new double[] {1, 1}, new double[] {1, 3}, new double[] {1, 3}, null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("tenant_id", stats(summary, 1000010));
+        ScalarOperator in = new InPredicateOperator(false, TENANT, ConstantOperator.createBigint(1),
+                ConstantOperator.createBigint(2));
+        assertTrue(Double.isNaN(est(List.of(in), stats, Map.of())));
+        assertEquals(10, est(List.of(eq(TENANT, 1)), stats, Map.of()), 0.5);
+    }
+
+    @Test
+    public void testNextDayAtTheGranuleBoundaryIsDetected() {
+        // the last analyzed day ends at 23:59:59, a day added since ends exactly one granule later
+        ConnectorTableColumnStats stats = dayStats(100, 100, 100);
+        Map<String, Pair<Double, Double>> grown = Map.of("event_ts",
+                Pair.create(seconds("2026-10-01T00:00:00"), seconds("2026-10-04T23:59:59")));
+        assertTrue(Double.isNaN(est(List.of(ge(TS, "2026-10-03T00:00:00")), byColumn("event_ts", stats), grown)));
+        // the table as analyzed is answered
+        Map<String, Pair<Double, Double>> same = Map.of("event_ts",
+                Pair.create(seconds("2026-10-01T00:00:00"), seconds("2026-10-03T23:59:59")));
+        assertEquals(100, est(List.of(ge(TS, "2026-10-03T00:00:00")), byColumn("event_ts", stats), same), 1.0);
+    }
+
+    @Test
+    public void testRangeAcrossGapAndStaleSummaryFallBack() {
+        // tenants 1 and 3 analyzed, tenant 2 may have been ingested since: a range over the gap cannot be answered
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {10, 1000000}, new long[2],
+                new double[] {1, 1}, new double[] {1, 3}, new double[] {1, 3}, null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("tenant_id", stats(summary, 1000010));
+        assertTrue(Double.isNaN(est(List.of(bigint(BinaryType.GE, 1), bigint(BinaryType.LT, 3)), stats, Map.of())));
+        // adjacent partitions leave no gap
+        ConnectorPartitionSummary adjacent = new ConnectorPartitionSummary(new long[] {10, 20}, new long[2],
+                new double[] {1, 1}, new double[] {1, 2}, new double[] {1, 2}, null, null, 9);
+        assertEquals(30, est(List.of(bigint(BinaryType.GE, 1), bigint(BinaryType.LE, 2)),
+                byColumn("tenant_id", stats(adjacent, 30)), Map.of()), 0.5);
+        // the scan already knows more rows than the summary holds (a column analyzed later)
+        assertTrue(Double.isNaN(PartitionAnalyzedRows.estimate(
+                List.of(bigint(BinaryType.GE, 1), bigint(BinaryType.LE, 2)), PARTITION_COLUMNS,
+                byColumn("tenant_id", stats(adjacent, 30)), Map.of(), Map.of(), 1000)));
+    }
+
+    @Test
+    public void testPartitionsSpanWholeDays() {
+        // two adjacent days, then a year-long hole before one late row; rows never start or end exactly at midnight
+        double[] min = {seconds("2026-10-27T00:10:00"), seconds("2026-10-28T00:20:00"), seconds("2027-10-28T11:20:00")};
+        double[] max = {seconds("2026-10-27T23:50:00"), seconds("2026-10-28T23:50:00"), seconds("2027-10-28T11:20:00")};
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {300, 400, 1}, new long[3],
+                new double[] {300, 400, 1}, min, max, null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("event_ts", stats(summary, 701));
+        Map<String, Pair<Double, Double>> range = Map.of("event_ts",
+                Pair.create(seconds("2026-10-27T00:00:00"), seconds("2027-10-28T23:59:59")));
+        // a day ending at the next midnight stays inside the analyzed days
+        assertEquals(400, est(List.of(ge(TS, "2026-10-28T00:00:00"), lt(TS, "2026-10-29T00:00:00")), stats, range),
+                1.0);
+        // a bound at midnight before the day's first row is inside that day
+        assertEquals(700, est(List.of(ge(TS, "2026-10-27T00:00:00"), lt(TS, "2026-10-29T00:00:00")), stats, range),
+                1.0);
+        // an open range runs through the hole, where a day may have been written since
+        assertTrue(Double.isNaN(est(List.of(ge(TS, "2026-10-28T00:00:00")), stats, range)));
+    }
+
+    @Test
+    public void testStringEquality() {
+        long[] rows = {100, 50};
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(rows, new long[2], new double[] {1, 1},
+                null, null, new String[] {"acme", "zed"}, new String[] {"acme", "zed"}, 3);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("name", stats(summary, 150));
+        ScalarOperator acme = new BinaryPredicateOperator(BinaryType.EQ, NAME, ConstantOperator.createVarchar("acme"));
+        assertEquals(100, est(List.of(acme), stats, Map.of()), 0.5);
+    }
+
+    @Test
+    public void testHandledConjuncts() {
+        assertTrue(PartitionAnalyzedRows.isHandled(ge(TS, "2026-10-02T00:00:00"), PARTITION_COLUMNS));
+        assertTrue(PartitionAnalyzedRows.isHandled(eq(TENANT, 1), PARTITION_COLUMNS));
+        assertFalse(PartitionAnalyzedRows.isHandled(new BinaryPredicateOperator(BinaryType.NE, TENANT,
+                ConstantOperator.createBigint(1)), PARTITION_COLUMNS));
+        assertFalse(PartitionAnalyzedRows.isHandled(eq(TENANT, 1), Set.of("event_ts")));
+        // a string column is handled for equality only
+        assertFalse(PartitionAnalyzedRows.isHandled(new BinaryPredicateOperator(BinaryType.GE, NAME,
+                ConstantOperator.createVarchar("a")), PARTITION_COLUMNS));
+        List<ScalarOperator> notIn = new ArrayList<>();
+        notIn.add(new InPredicateOperator(true, TENANT, ConstantOperator.createBigint(1)));
+        assertFalse(PartitionAnalyzedRows.isHandled(notIn.get(0), PARTITION_COLUMNS));
+    }
+
+    private static ScalarOperator cmp(BinaryType type, ColumnRefOperator ref, long value) {
+        return new BinaryPredicateOperator(type, ref, ConstantOperator.createBigint(value));
+    }
+
+    // identity tenant partitions 1 and 2 holding 10 and 1,000,000 rows
+    private static Map<String, ConnectorTableColumnStats> twoTenants() {
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {10, 1000000}, new long[2],
+                new double[] {1, 1}, new double[] {1, 2}, new double[] {1, 2}, null, null, 5);
+        return byColumn("tenant_id", stats(summary, 1000010));
+    }
+
+    @Test
+    public void testOpenAndClosedBounds() {
+        Map<String, ConnectorTableColumnStats> stats = twoTenants();
+        assertEquals(10, est(List.of(cmp(BinaryType.LT, TENANT, 2)), stats, Map.of()), 0.5);
+        assertEquals(1000010, est(List.of(cmp(BinaryType.LE, TENANT, 2)), stats, Map.of()), 0.5);
+        assertEquals(1000000, est(List.of(cmp(BinaryType.GT, TENANT, 1)), stats, Map.of()), 0.5);
+        assertEquals(1000010, est(List.of(cmp(BinaryType.GE, TENANT, 1)), stats, Map.of()), 0.5);
+        // the stricter of two bounds at one point wins
+        assertEquals(10, est(List.of(cmp(BinaryType.LE, TENANT, 2), cmp(BinaryType.LT, TENANT, 2)), stats, Map.of()),
+                0.5);
+        // an empty interval matches nothing: the aggregate answers
+        assertTrue(Double.isNaN(est(List.of(cmp(BinaryType.GT, TENANT, 2), cmp(BinaryType.LT, TENANT, 2)), stats,
+                Map.of())));
+    }
+
+    @Test
+    public void testConjunctOnColumnWithoutSummaryFallsBack() {
+        // c1 and c2 are both partition columns but only one has statistics: the other's conjunct would be dropped
+        // from the selectivity without being estimated
+        Map<String, ConnectorTableColumnStats> stats = byColumn("event_ts", dayStats(100, 100, 100));
+        assertTrue(Double.isNaN(est(List.of(ge(TS, "2026-10-02T00:00:00"), eq(TENANT, 50)), stats, Map.of())));
+    }
+
+    @Test
+    public void testLongStringBoundsFallBack() {
+        long[] rows = {100, 5000};
+        // the analyzed max of a character column is cut to a 200 character prefix
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(rows, new long[2], new double[] {1, 1},
+                null, null, new String[] {"a", "b".repeat(200)}, new String[] {"a", "b".repeat(200)}, 3);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("name", stats(summary, 5100));
+        ScalarOperator in = new InPredicateOperator(false, NAME, ConstantOperator.createVarchar("a"),
+                ConstantOperator.createVarchar("b".repeat(300)));
+        assertTrue(Double.isNaN(est(List.of(in), stats, Map.of())));
+    }
+
+    @Test
+    public void testIntegersBeyondDoublePrecisionFallBack() {
+        long big = 1L << 53;
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {7, 9}, new long[2],
+                new double[] {1, 1}, new double[] {big, big + 1}, new double[] {big, big + 1}, null, null, 5);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("tenant_id", stats(summary, 16));
+        assertTrue(Double.isNaN(est(List.of(eq(TENANT, big)), stats, Map.of())));
+    }
+
+    @Test
+    public void testPartitionRowCountsMustAgreeAcrossColumns() {
+        // the same partitions and total, but the row counts moved between them
+        double day0 = seconds("2026-10-01T00:00:00");
+        double[] tsMin = {day0, day0 + DAY};
+        double[] tsMax = {day0 + DAY - 1, day0 + 2 * DAY - 1};
+        ConnectorPartitionSummary ts = new ConnectorPartitionSummary(new long[] {1000000, 1}, new long[2],
+                new double[] {1000, 1}, tsMin, tsMax, null, null, 9);
+        ConnectorPartitionSummary tenant = new ConnectorPartitionSummary(new long[] {1, 1000000}, new long[2],
+                new double[] {1, 1}, new double[] {50, 50}, new double[] {50, 50}, null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = new HashMap<>();
+        stats.put("event_ts", stats(ts, 1000001));
+        stats.put("tenant_id", stats(tenant, 1000001));
+        assertTrue(Double.isNaN(est(List.of(eq(TENANT, 50), ge(TS, "2026-10-01T00:00:00")), stats, Map.of())));
+        assertTrue(Double.isNaN(est(List.of(ge(TS, "2026-10-01T00:00:00"), eq(TENANT, 50)), stats, Map.of())));
+    }
+
+    @Test
+    public void testConjunctsOnOneColumnAreOneCondition() {
+        Map<String, ConnectorTableColumnStats> stats = twoTenants();
+        // the same equality twice, and a repeated IN value, count once
+        assertEquals(1000000, est(List.of(eq(TENANT, 2), eq(TENANT, 2)), stats, Map.of()), 0.5);
+        ScalarOperator in = new InPredicateOperator(false, TENANT, ConstantOperator.createBigint(2),
+                ConstantOperator.createBigint(2), ConstantOperator.createBigint(1));
+        assertEquals(1000010, est(List.of(in), stats, Map.of()), 0.5);
+        // an IN list and an equality keep the values both allow
+        assertEquals(1000000, est(List.of(in, eq(TENANT, 2)), stats, Map.of()), 0.5);
+        // two different equalities match nothing: the aggregate answers
+        assertTrue(Double.isNaN(est(List.of(eq(TENANT, 1), eq(TENANT, 2)), stats, Map.of())));
+    }
+}

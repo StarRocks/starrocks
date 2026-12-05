@@ -3735,6 +3735,14 @@ public class Config extends ConfigBase {
     public static int iceberg_metadata_table_payload_mode = 1;
 
     /**
+     * The most partitions of an external table whose ANALYZE per-partition row counts and value ranges the FE keeps
+     * next to the table's column statistics, to estimate the rows a partition predicate selects. A table with more
+     * analyzed partitions plans from the whole-table aggregate, as before. 0 turns the per-partition estimate off.
+     */
+    @ConfField(mutable = true)
+    public static long external_analyzed_partition_stats_max_partitions = 100000;
+
+    /**
      * iceberg metadata cache dir
      */
     @ConfField

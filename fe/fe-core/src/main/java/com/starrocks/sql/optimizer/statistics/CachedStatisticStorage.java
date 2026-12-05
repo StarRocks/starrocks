@@ -18,6 +18,7 @@ import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
+import com.github.benmanes.caffeine.cache.Weigher;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableMap;
@@ -30,6 +31,7 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.ThreadPoolManager;
 import com.starrocks.connector.statistics.ConnectorColumnStatsCacheLoader;
 import com.starrocks.connector.statistics.ConnectorHistogramColumnStatsCacheLoader;
+import com.starrocks.connector.statistics.ConnectorPartitionSummary;
 import com.starrocks.connector.statistics.ConnectorTableColumnKey;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.StatisticsUtils;
@@ -81,8 +83,14 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
     AsyncLoadingCache<ColumnStatsCacheKey, Optional<PartitionStats>> partitionStatistics =
             createAsyncLoadingCache(new PartitionStatsCacheLoader());
 
+    // An entry weighs 1 plus 1 per KB of its per-partition summary, so the summaries share the entry budget
+    // instead of multiplying it (a summary of 100k partitions is ~4 MB, 4k entries: ~100 MB at the default size).
     AsyncLoadingCache<ConnectorTableColumnKey, Optional<ConnectorTableColumnStats>> connectorTableCachedStatistics =
-            createAsyncLoadingCache(new ConnectorColumnStatsCacheLoader());
+            createAsyncLoadingCache(new ConnectorColumnStatsCacheLoader(), (key, value) -> {
+                ConnectorPartitionSummary summary = value.map(ConnectorTableColumnStats::getPartitionSummary)
+                        .orElse(null);
+                return summary == null ? 1 : (int) Math.min(Integer.MAX_VALUE, 1L + summary.cacheWeight());
+            });
 
     AsyncLoadingCache<ColumnStatsCacheKey, Optional<Histogram>> histogramCache =
             createAsyncLoadingCache(new ColumnHistogramStatsCacheLoader());
@@ -905,10 +913,19 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
     }
 
     private <K, V> AsyncLoadingCache<K, V> createAsyncLoadingCache(AsyncCacheLoader<K, V> cacheLoader) {
+        return createAsyncLoadingCache(cacheLoader, null);
+    }
+
+    private <K, V> AsyncLoadingCache<K, V> createAsyncLoadingCache(AsyncCacheLoader<K, V> cacheLoader,
+                                                                   Weigher<K, V> weigher) {
         Caffeine<Object, Object> cacheBuilder = Caffeine.newBuilder()
                 .expireAfterWrite(Config.statistic_update_interval_sec * 2, TimeUnit.SECONDS)
-                .maximumSize(Config.statistic_cache_columns)
                 .executor(statsCacheRefresherExecutor);
+        if (weigher == null) {
+            cacheBuilder.maximumSize(Config.statistic_cache_columns);
+        } else {
+            cacheBuilder.maximumWeight(Config.statistic_cache_columns).weigher(weigher);
+        }
 
         // Only enable refreshAfterWrite if the config is enabled
         if (Config.enable_statistic_cache_refresh_after_write) {
