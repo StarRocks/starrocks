@@ -74,6 +74,7 @@ public class TypeDeserializer {
             case FUNCTION -> PrimitiveType.FUNCTION;
             case VARIANT -> PrimitiveType.VARIANT;
             case FILE -> PrimitiveType.FILE;
+            case TIMESTAMPTZ -> PrimitiveType.TIMESTAMPTZ;
             case GEOGRAPHY -> PrimitiveType.GEOGRAPHY;
             case GEOMETRY -> PrimitiveType.GEOMETRY;
             default -> PrimitiveType.INVALID_TYPE;

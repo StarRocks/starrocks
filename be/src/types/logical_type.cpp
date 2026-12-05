@@ -67,6 +67,7 @@ LogicalType string_to_logical_type(const std::string& type_str) {
     if (upper_type_str == "ANY_MAP") return TYPE_MAP;
     if (upper_type_str == "VARIANT") return TYPE_VARIANT;
     if (upper_type_str == "FILE") return TYPE_FILE;
+    if (upper_type_str == "TIMESTAMPTZ") return TYPE_TIMESTAMPTZ;
     if (upper_type_str == "GEOGRAPHY") return TYPE_GEOGRAPHY;
     if (upper_type_str == "GEOMETRY") return TYPE_GEOMETRY;
     LOG(WARNING) << "invalid type string. [type='" << type_str << "']";
@@ -161,6 +162,8 @@ const char* logical_type_to_string(LogicalType type) {
         return "VARIANT";
     case TYPE_FILE:
         return "FILE";
+    case TYPE_TIMESTAMPTZ:
+        return "TIMESTAMPTZ";
     case TYPE_GEOGRAPHY:
         return "GEOGRAPHY";
     case TYPE_GEOMETRY:

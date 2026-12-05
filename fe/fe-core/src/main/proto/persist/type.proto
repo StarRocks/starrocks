@@ -83,6 +83,7 @@ message ScalarTypePB {
     FILE = 30;
     GEOGRAPHY = 31;
     GEOMETRY = 32;
+    TIMESTAMPTZ = 33;
   }
   PrimitiveType type = 1;
   optional int32 len = 2;

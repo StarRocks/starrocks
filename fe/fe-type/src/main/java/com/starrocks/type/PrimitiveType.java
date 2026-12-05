@@ -76,6 +76,8 @@ public enum PrimitiveType {
     JSON("JSON", 16),
     VARIANT("VARIANT", 16),
     FILE("FILE", 16),
+    // TIMESTAMP WITH TIME ZONE: UTC microseconds and a zone key (see com.starrocks.common.util.ZoneKeys).
+    TIMESTAMPTZ("TIMESTAMPTZ", 16),
 
     FUNCTION("FUNCTION", 8),
 
@@ -409,6 +411,9 @@ public enum PrimitiveType {
             case FILE:
                 typeSize = 1024;
                 break;
+            case TIMESTAMPTZ:
+                typeSize = 16;
+                break;
             default:
                 Preconditions.checkState(false, "unknown type " + this);
         }
@@ -480,6 +485,10 @@ public enum PrimitiveType {
 
     public boolean isFileType() {
         return this == FILE;
+    }
+
+    public boolean isTimestampTzType() {
+        return this == TIMESTAMPTZ;
     }
 
     public boolean isFunctionType() {

@@ -208,7 +208,8 @@ public class TypeManager {
                 return getEquivalenceBaseType(t1, t2);
             }
         }
-        if (t1.isFileType() || t2.isFileType() || t1.isGeoType() || t2.isGeoType()) {
+        if (t1.isFileType() || t2.isFileType() || t1.isGeoType() || t2.isGeoType() || t1.isTimestampTzType() ||
+                t2.isTimestampTzType()) {
             return InvalidType.INVALID;
         }
         if (t1.getPrimitiveType() == PrimitiveType.NULL_TYPE) {
@@ -297,7 +298,8 @@ public class TypeManager {
             return TypeManager.getCommonSuperType(type1, type2);
         }
         if (type1.isComplexType() || type2.isComplexType() || type1.isOnlyMetricType() || type2.isOnlyMetricType() ||
-                type1.isFileType() || type2.isFileType() || type1.isGeoType() || type2.isGeoType()) {
+                type1.isFileType() || type2.isFileType() || type1.isGeoType() || type2.isGeoType() ||
+                type1.isTimestampTzType() || type2.isTimestampTzType()) {
             // We don't support complex type (map/struct) for GT/LT predicate, and FILE/geo types are never comparable.
             return InvalidType.INVALID;
         }
@@ -678,6 +680,10 @@ public class TypeManager {
         }
         // FILE is an opaque scalar with no casts in either direction; only FILE/FILE (handled above) is compatible.
         if (t1.isFileType() || t2.isFileType()) {
+            return InvalidType.INVALID;
+        }
+        // TIMESTAMPTZ has no casts yet; only TIMESTAMPTZ/TIMESTAMPTZ (handled above) is compatible.
+        if (t1.isTimestampTzType() || t2.isTimestampTzType()) {
             return InvalidType.INVALID;
         }
 

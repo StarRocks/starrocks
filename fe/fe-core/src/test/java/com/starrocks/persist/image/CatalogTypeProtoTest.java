@@ -130,6 +130,7 @@ public class CatalogTypeProtoTest {
         List<Type> types = Lists.newArrayList(
                 IntegerType.INT,
                 new ScalarType(PrimitiveType.FILE),
+                new ScalarType(PrimitiveType.TIMESTAMPTZ),
                 new ScalarType(PrimitiveType.GEOGRAPHY),
                 new ScalarType(PrimitiveType.GEOMETRY),
                 BooleanType.BOOLEAN,
