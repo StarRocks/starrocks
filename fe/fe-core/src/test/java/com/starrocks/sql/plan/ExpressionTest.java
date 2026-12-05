@@ -48,6 +48,20 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 public class ExpressionTest extends PlanTestBase {
 
     @Test
+    public void testIntegerToBooleanCastIsKept() throws Exception {
+        // x -> boolean maps every non-zero value to 1, so the boolean cast must not be removed
+        String plan = getFragmentPlan("select v1 from t0 where cast(v2 as boolean) = 1");
+        assertContains(plan, "CAST(CAST(2: v2 AS BOOLEAN) AS TINYINT) = 1");
+
+        plan = getFragmentPlan("select cast(cast(v2 as boolean) as int) from t0");
+        assertContains(plan, "CAST(CAST(2: v2 AS BOOLEAN) AS INT)");
+
+        plan = getFragmentPlan("select cast(cast(2 as boolean) as int), cast(cast(-128 as boolean) as int)");
+        assertContains(plan, "CAST(CAST(2 AS BOOLEAN) AS INT)");
+        assertContains(plan, "CAST(CAST(-128 AS BOOLEAN) AS INT)");
+    }
+
+    @Test
     public void testExpression() throws Exception {
         String sql = "select v1 + v2, v1 + v2 + v3, v1 + v2 + v3 + 1 from t0";
         String planFragment = getFragmentPlan(sql);

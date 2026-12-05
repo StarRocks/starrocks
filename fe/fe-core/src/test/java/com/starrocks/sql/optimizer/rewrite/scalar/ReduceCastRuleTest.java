@@ -97,6 +97,34 @@ public class ReduceCastRuleTest {
     }
 
     @Test
+    public void testCastToBooleanIsNotReduced() {
+        // x -> boolean maps every non-zero value to 1, so the middle cast must stay
+        ScalarOperatorRewriteRule rule = new ReduceCastRule();
+        ScalarOperator intColumn = new ColumnRefOperator(0, Type.INT, "i", true);
+        ScalarOperator tinyintColumn = new ColumnRefOperator(1, Type.TINYINT, "v", true);
+        ScalarOperator[] operators = {
+                new CastOperator(Type.TINYINT, new CastOperator(Type.BOOLEAN, intColumn)),
+                new CastOperator(Type.INT, new CastOperator(Type.BOOLEAN, tinyintColumn)),
+                new CastOperator(Type.BIGINT, new CastOperator(Type.BOOLEAN, intColumn)),
+                new CastOperator(Type.VARCHAR, new CastOperator(Type.BOOLEAN, intColumn)),
+                new CastOperator(Type.INT, new CastOperator(Type.BOOLEAN, ConstantOperator.createInt(2))),
+        };
+        for (ScalarOperator operator : operators) {
+            ScalarOperator result = rule.apply(operator, null);
+            assertTrue(result instanceof CastOperator, result.toString());
+            assertTrue(result.getChild(0) instanceof CastOperator, result.toString());
+            assertTrue(result.getChild(0).getType().isBoolean(), result.toString());
+        }
+
+        // boolean -> tinyint -> int does not change the value and is still reduced
+        ScalarOperator boolColumn = new ColumnRefOperator(2, Type.BOOLEAN, "b", true);
+        ScalarOperator result = rule.apply(
+                new CastOperator(Type.INT, new CastOperator(Type.TINYINT, boolColumn)), null);
+        assertTrue(result instanceof CastOperator);
+        assertEquals(boolColumn, result.getChild(0));
+    }
+
+    @Test
     public void testSameTypeCast() {
         ScalarOperatorRewriteRule rule = new ReduceCastRule();
 
