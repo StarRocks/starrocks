@@ -30,6 +30,7 @@ import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.catalog.TabletMeta;
 import com.starrocks.catalog.VacuumState;
 import com.starrocks.catalog.system.SystemId;
@@ -63,6 +64,7 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.TruncateTableAnalyzer;
 import com.starrocks.sql.ast.ColumnRenameClause;
+import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.TruncateTableStmt;
@@ -263,10 +265,10 @@ public class LocalMetaStoreTest {
 
         new MockUp<LocalMetastore>() {
             @Mock
-            public void onCreate(Invocation invocation, Database db, Table table, String storageVolumeId,
-                                 boolean isSetIfNotExists) throws DdlException {
+            public boolean onCreate(Invocation invocation, Database db, Table table, String storageVolumeId,
+                                    boolean isSetIfNotExists) throws DdlException {
                 invokeCount.incrementAndGet();
-                invocation.proceed(db, table, storageVolumeId, isSetIfNotExists);
+                return invocation.proceed(db, table, storageVolumeId, isSetIfNotExists);
             }
         };
 
@@ -417,11 +419,12 @@ public class LocalMetaStoreTest {
         Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
         LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
         LockDepthProbeTable existing = new LockDepthProbeTable(1000013L, "exists_probe", false);
-        localMetastore.onCreate(db, existing, "", true);
+        Assertions.assertTrue(localMetastore.onCreate(db, existing, "", true));
 
         try {
             LockDepthProbeTable second = new LockDepthProbeTable(1000014L, "exists_probe", true);
-            localMetastore.onCreate(db, second, "", true);
+            Assertions.assertFalse(localMetastore.onCreate(db, second, "", true),
+                    "a create that found the name taken must report that it did not create anything");
 
             Assertions.assertEquals(-1, second.getDepthInOnCreateAfterUnlock(),
                     "nothing was journaled, so the post-unlock half must not run");
@@ -430,6 +433,63 @@ public class LocalMetaStoreTest {
         } finally {
             db.dropTable("exists_probe", true, true);
         }
+    }
+
+    /**
+     * Two concurrent CREATE TABLE IF NOT EXISTS of the same name both pass the cheap existence check in
+     * createTable and both build tablets; only one can register. The loser's tablets belong to a table that
+     * is never registered, so nothing else would ever clean them up: they would stay in the tablet inverted
+     * index and on the BEs, and block ALTER SYSTEM DECOMMISSION forever. onCreate must discard them.
+     */
+    @Test
+    public void testLosingIfNotExistsRaceDiscardsBuiltTablets() throws Exception {
+        Database db = connectContext.getGlobalStateMgr().getLocalMetastore().getDb("test");
+        LocalMetastore localMetastore = connectContext.getGlobalStateMgr().getLocalMetastore();
+        TabletInvertedIndex invertedIndex = GlobalStateMgr.getCurrentState().getTabletInvertedIndex();
+        String createSql = "CREATE TABLE IF NOT EXISTS test.if_not_exists_race(k1 int, k2 int)"
+                + " distributed by hash(k1) buckets 3 properties('replication_num' = '1');";
+
+        // Build the losing table as createTable does, past its existence check: tablets and replicas exist.
+        CreateTableStmt stmt = (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(createSql, connectContext);
+        OlapTable loser = (OlapTable) TableFactoryProvider.getFactory(stmt.getEngineName())
+                .createTable(localMetastore, db, stmt);
+        List<Long> loserTabletIds = getTabletIds(loser);
+        Assertions.assertFalse(loserTabletIds.isEmpty());
+        for (long tabletId : loserTabletIds) {
+            Assertions.assertNotNull(invertedIndex.getTabletMeta(tabletId), "the tablets must have been built");
+        }
+
+        // Meanwhile the winner registers the name.
+        starRocksAssert.useDatabase("test").withTable(createSql);
+        Table winner = db.getTable("if_not_exists_race");
+        Assertions.assertNotNull(winner);
+
+        try {
+            Assertions.assertFalse(localMetastore.onCreate(db, loser, "", true));
+
+            Assertions.assertSame(winner, db.getTable("if_not_exists_race"), "the winner must be untouched");
+            Assertions.assertNull(db.getTable(loser.getId()));
+            for (long tabletId : loserTabletIds) {
+                Assertions.assertNull(invertedIndex.getTabletMeta(tabletId),
+                        "the loser's tablet " + tabletId + " must not be left behind as an orphan");
+            }
+            for (Long tabletId : getTabletIds((OlapTable) winner)) {
+                Assertions.assertNotNull(invertedIndex.getTabletMeta(tabletId),
+                        "the winner's tablets must be untouched");
+            }
+        } finally {
+            starRocksAssert.dropTable("if_not_exists_race");
+        }
+    }
+
+    private static List<Long> getTabletIds(OlapTable table) {
+        List<Long> tabletIds = Lists.newArrayList();
+        for (PhysicalPartition partition : table.getAllPhysicalPartitions()) {
+            for (MaterializedIndex index : partition.getAllMaterializedIndices(MaterializedIndex.IndexExtState.ALL)) {
+                index.getTablets().forEach(tablet -> tabletIds.add(tablet.getId()));
+            }
+        }
+        return tabletIds;
     }
 
     @Test

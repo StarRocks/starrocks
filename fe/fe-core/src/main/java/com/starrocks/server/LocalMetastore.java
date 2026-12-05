@@ -989,14 +989,13 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 .getStorageVolumeIdOfTable(table.getId());
 
         try {
-            onCreate(db, table, storageVolumeId, stmt.isSetIfNotExists());
+            return onCreate(db, table, storageVolumeId, stmt.isSetIfNotExists());
         } catch (DdlException e) {
             if (table.isCloudNativeTable()) {
                 GlobalStateMgr.getCurrentState().getStorageVolumeMgr().unbindTableToStorageVolume(table.getId());
             }
             throw e;
         }
-        return true;
     }
 
     @Override
@@ -2347,7 +2346,13 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
         table.setStorageInfo(pathInfo, dataCacheInfo);
     }
 
-    public void onCreate(Database db, Table table, String storageVolumeId, boolean isSetIfNotExists)
+    /**
+     * Register a table whose metadata (and, for an OLAP table, tablets and replicas) has already been built.
+     *
+     * @return true if this call created the table; false if, with IF NOT EXISTS, a table of the same name
+     *         was registered concurrently and this one was discarded instead
+     */
+    public boolean onCreate(Database db, Table table, String storageVolumeId, boolean isSetIfNotExists)
             throws DdlException {
         // check database exists again, because database can be dropped when creating table
         if (!tryLock(false)) {
@@ -2403,8 +2408,14 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                         ErrorReport.reportDdlException(ErrorCode.ERR_CANT_CREATE_TABLE, table.getName(),
                                 "table already exists");
                     } else {
-                        LOG.info("Create table[{}] which already exists", table.getName());
-                        return;
+                        // Lost a race with a concurrent CREATE TABLE IF NOT EXISTS of the same name: this table
+                        // was never registered, so nothing else will ever clean up the tablets and replicas
+                        // built for it. Discard them here, as the branch above does, or they are left as
+                        // orphans in the tablet inverted index and on the BEs (and block decommission).
+                        LOG.info("Create table[{}] which already exists, discard the table built for it, tableId: {}",
+                                table.getName(), table.getId());
+                        table.delete(db.getId(), false);
+                        return false;
                     }
                 }
 
@@ -2453,6 +2464,7 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 rollbackJournaledCreate(db, table);
             }
         }
+        return true;
     }
 
     /**
@@ -3785,7 +3797,11 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
                 storageVolumeId = GlobalStateMgr.getCurrentState().getStorageVolumeMgr()
                         .getStorageVolumeIdOfTable(materializedView.getId());
             }
-            onCreate(db, materializedView, storageVolumeId, stmt.isIfNotExists());
+            if (!onCreate(db, materializedView, storageVolumeId, stmt.isIfNotExists())) {
+                // Lost a race with a concurrent CREATE MATERIALIZED VIEW IF NOT EXISTS of the same name: the
+                // materialized view built here was discarded and must not get a refresh task.
+                return;
+            }
         } catch (DdlException e) {
             if (materializedView.isCloudNativeMaterializedView()) {
                 GlobalStateMgr.getCurrentState().getStorageVolumeMgr().unbindTableToStorageVolume(materializedView.getId());
@@ -5454,8 +5470,9 @@ public class LocalMetastore implements ConnectorMetadata, MVRepairHandler, Memor
             if (stmt.isSecurity()) {
                 view.setSecurity(stmt.isSecurity());
             }
-            onCreate(db, view, "", stmt.isSetIfNotExists());
-            LOG.info("successfully create view[" + tableName + "-" + view.getId() + "]");
+            if (onCreate(db, view, "", stmt.isSetIfNotExists())) {
+                LOG.info("successfully create view[" + tableName + "-" + view.getId() + "]");
+            }
         }
     }
 
