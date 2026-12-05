@@ -3740,6 +3740,97 @@ FieldPtr SegmentIterator::_make_field(size_t i) {
     return std::make_shared<Field>(i, _vector_index_ctx->vector_distance_column_name, get_type_info(TYPE_FLOAT), false);
 }
 
+<<<<<<< HEAD
+=======
+Status SegmentIterator::_apply_bm25_scoring() {
+    if (_bm25_ctx == nullptr || _scan_range.empty()) {
+        return Status::OK();
+    }
+    // The ctor leaves index_column_id at -1 when the BM25 column_id is absent from this segment's schema.
+    // Guard before get_inverted_reader(uint32_t) silently turns -1 into UINT32_MAX and reports a lookup
+    // for the wrong key. (MATCH resolves the same column_id, so a non-empty scan range here means the
+    // column exists; a negative id is an inconsistent state worth surfacing.)
+    if (_bm25_ctx->index_column_id < 0) {
+        return Status::InternalError(fmt::format("BM25 scoring: column_id {} not present in segment {} schema",
+                                                 _opts.bm25_search_option->column_id, _segment->file_name()));
+    }
+    // Open (once, cached) this segment's builtin GIN reader for the index column via its own file
+    // handle. The reader load is shared with the MATCH path through the ColumnReader OnceFlag.
+    auto source = _segment;
+    if (_opts.is_primary_keys) {
+        ASSIGN_OR_RETURN(auto updated, _get_dcg_segment(_bm25_ctx->index_column_id));
+        if (updated) {
+            source = std::move(updated);
+        }
+    }
+    ASSIGN_OR_RETURN(auto rfile, source->new_segment_read_file(_opts.lake_io_opts));
+    IndexReadOptions index_opts;
+    index_opts.use_page_cache = !_opts.temporary_data && _opts.use_page_cache && !config::disable_storage_page_cache;
+    index_opts.lake_io_opts = _opts.lake_io_opts;
+    index_opts.read_file = rfile.get();
+    index_opts.stats = _opts.stats;
+    index_opts.segment_rows = _segment->num_rows();
+
+    InvertedReader* raw = nullptr;
+    RETURN_IF_ERROR(source->get_inverted_reader(_bm25_ctx->index_column_id, _opts, index_opts, &raw));
+    if (raw == nullptr) {
+        return Status::InternalError(fmt::format("BM25 scoring: column uid {} has no builtin GIN index in segment {}",
+                                                 _bm25_ctx->index_column_id, source->file_name()));
+    }
+    auto* reader = down_cast<BuiltinInvertedReader*>(raw);
+    if (!reader->has_freqs()) {
+        return Status::InternalError(
+                "BM25 scoring requires index_options=DOCS_AND_FREQS but the segment was built with DOCS only");
+    }
+    ASSIGN_OR_RETURN(auto freqs, reader->new_freqs_iterator(index_opts));
+
+    // Resolve the (already tokenized in Phase-1) query terms to this segment's dict ordinals.
+    std::vector<Slice> term_slices(_bm25_ctx->stats.terms.begin(), _bm25_ctx->stats.terms.end());
+    std::vector<int64_t> ordinals;
+    RETURN_IF_ERROR(reader->lookup_term_ordinals(index_opts, term_slices, &ordinals));
+
+    // _scan_range already excludes deleted rows: for a top-k pushdown _apply_del_predicate folded the delete
+    // survivors in before _rewrite_predicates (so WAND ranks live rows only and the LIMIT holds real
+    // survivors), and PK delete vectors were applied earlier. A score-all query (topk == 0) does not narrow,
+    // so it needs no pre-apply -- the read loop's per-chunk filter still removes deleted rows.
+    roaring::Roaring candidates = range2roaring(_scan_range);
+    // Top-k pushdown also requires the MATCH filter to have narrowed _scan_range. With enable_gin_filter off,
+    // _apply_inverted_index skipped the index and left MATCH residual (evaluated per-chunk), so a MATCH_ALL row
+    // matching only some terms could take a top-k slot and then be dropped -> under-return. Fall back to score-
+    // all there and let the residual MATCH + coordinator TopN pick the top-k.
+    const bool topk_pushdown = _bm25_ctx->topk > 0 && _opts.enable_gin_filter;
+
+    // Pushdown on: block-max WAND skips rows that cannot enter this segment's top-k. Otherwise (score-all --
+    // projected score() without LIMIT, or the gin-off fallback): plain TAAT scorer over every matched row.
+    // Both are BM25Scorer::run() and return identical scores.
+    std::unique_ptr<BM25Scorer> scorer;
+    if (topk_pushdown) {
+        // shared_threshold lets each segment seed its WAND pruning bound from earlier segments' k-th best
+        // (one atomic per tablet, created in Phase-1); null falls back to per-segment pruning.
+        scorer = std::make_unique<WandScorer>(_bm25_ctx->stats, freqs.get(), index_opts, std::move(ordinals),
+                                              &candidates, _bm25_ctx->topk, _bm25_ctx->stats.shared_threshold.get());
+    } else {
+        // topk=0: ScoreAllScorer trims id2score to _topk when _topk>0, which would re-drop real MATCH_ALL rows
+        // in the gin-off fallback -- pass 0 so every matched row is scored and the coordinator TopN takes the limit.
+        scorer = std::make_unique<ScoreAllScorer>(_bm25_ctx->stats, freqs.get(), index_opts, std::move(ordinals),
+                                                  &candidates, /*topk=*/0);
+    }
+    RETURN_IF_ERROR(scorer->run(&_bm25_ctx->id2score_map));
+
+    // Top-k pushdown: the scorer kept only this segment's top-k rows by score, so narrow _scan_range to
+    // those rows -- the scan reads/emits only the top-k, not every matched row (the coordinator TopN still
+    // merges across segments). candidates came from the delete-narrowed _scan_range, so all are live.
+    if (topk_pushdown) {
+        roaring::Roaring topk_ids;
+        for (const auto& kv : _bm25_ctx->id2score_map) {
+            topk_ids.add(kv.first);
+        }
+        _scan_range = _scan_range.intersection(roaring2range(topk_ids));
+    }
+    return Status::OK();
+}
+
+>>>>>>> approved-change
 FloatColumn::MutablePtr SegmentIterator::_brute_force_distance_column(const Column* vector_column) {
     DCHECK(_vector_index_ctx != nullptr);
     const auto& query_vec = _opts.vector_search_option->query_vector;
