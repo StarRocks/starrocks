@@ -35,6 +35,7 @@ from sqlalchemy.testing import fixtures
 from sqlalchemy.testing.assertions import AssertsCompiledSQL, expect_raises_message
 
 from starrocks.sql.dml import (
+    AVROFormat,
     AzureBlobStorage,
     AzureDataLakeStorage1,
     AzureDataLakeStorage2,
@@ -47,6 +48,7 @@ from starrocks.sql.dml import (
     GoogleCloudStorage,
     InsertFromFiles,
     InsertIntoFiles,
+    ORCFormat,
     ParquetFormat,
 )
 
@@ -634,6 +636,22 @@ class CompileStarrocksFilesFormatTest(fixtures.TestBase, AssertsCompiledSQL):
             "'format' = 'parquet'",
             "'parquet.use_legacy_encoding' = 'true'",
             "'parquet.version' = '2.6'",
+        )
+
+    @testing.combinations(
+        (CSVFormat, "csv"),
+        (ParquetFormat, "parquet"),
+        (ORCFormat, "orc"),
+        (AVROFormat, "avro"),
+        argnames="format_class, format_name",
+    )
+    def test_extra_properties_are_passed_through(self, format_class, format_name):
+        property_name = f"{format_name}.future_property"
+        file_format = format_class(**{property_name: "value"})
+        self._assert_files(
+            file_format,
+            f"'format' = '{format_name}'",
+            f"'{property_name}' = 'value'",
         )
 
     def test_non_string_option_is_written_as_a_string(self):
