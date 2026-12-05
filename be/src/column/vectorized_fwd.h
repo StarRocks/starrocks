@@ -30,6 +30,7 @@ class VariantRowValue;
 
 class DateValue;
 class TimestampValue;
+struct TimestampTzValue;
 
 struct int256_t;
 
@@ -86,6 +87,7 @@ using FloatColumn = FixedLengthColumn<float>;
 using DateColumn = FixedLengthColumn<DateValue>;
 using DecimalColumn = FixedLengthColumn<DecimalV2Value>;
 using TimestampColumn = FixedLengthColumn<TimestampValue>;
+using TimestampTzColumn = FixedLengthColumn<TimestampTzValue>;
 using Decimal32Column = DecimalV3Column<int32_t>;
 using Decimal64Column = DecimalV3Column<int64_t>;
 using Decimal128Column = DecimalV3Column<int128_t>;

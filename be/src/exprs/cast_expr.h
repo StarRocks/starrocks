@@ -412,8 +412,8 @@ public:
 struct CastToString {
     template <typename Type, typename ResultType>
     static std::string apply(const Type& v) {
-        if constexpr (IsTemporal<Type>() || IsDecimal<Type>) {
-            // DateValue, TimestampValue, DecimalV2
+        if constexpr (IsTemporal<Type>() || IsDecimal<Type> || std::is_same_v<Type, TimestampTzValue>) {
+            // DateValue, TimestampValue, DecimalV2, TimestampTzValue
             return v.to_string();
         } else if constexpr (IsInt128<Type>) {
             // int128_t
@@ -429,7 +429,7 @@ struct CastToString {
 
     template <typename Type>
     static bool constexpr extend_type() {
-        return (IsTemporal<Type>() || IsDecimal<Type> || IsInt128<Type>);
+        return (IsTemporal<Type>() || IsDecimal<Type> || IsInt128<Type> || std::is_same_v<Type, TimestampTzValue>);
     }
 };
 
