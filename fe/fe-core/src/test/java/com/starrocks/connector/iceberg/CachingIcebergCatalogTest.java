@@ -72,6 +72,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.starrocks.connector.iceberg.IcebergCatalogProperties.HIVE_METASTORE_URIS;
 import static com.starrocks.connector.iceberg.IcebergCatalogProperties.ICEBERG_CATALOG_TYPE;
@@ -286,6 +287,40 @@ public class CachingIcebergCatalogTest {
         long after = cachingIcebergCatalog.estimateSize();
         Assertions.assertTrue(after > before,
                 "partitionCache must be counted in estimateSize; before=" + before + " after=" + after);
+    }
+
+    /**
+     * The partitions of a query's snapshot load from the query's own table. The cache may already hold a newer
+     * version that lost the snapshot (expired, or the table was dropped and re-created), and loading from it
+     * failed the query with "Cannot find snapshot".
+     */
+    @Test
+    public void testPartitionsLoadFromTheCallersTable(@Mocked IcebergCatalog icebergCatalog) {
+        Table queryTable = Mockito.mock(Table.class);
+        Table newerTable = Mockito.mock(Table.class);
+        AtomicReference<Table> loadedFrom = new AtomicReference<>();
+        new Expectations() {
+            {
+                icebergCatalog.getTable((ConnectContext) any, "db", "test");
+                result = newerTable;
+                minTimes = 0;
+                icebergCatalog.getPartitions((IcebergTable) any, 7L, null);
+                result = new Delegate<Map<String, Partition>>() {
+                    Map<String, Partition> getPartitions(IcebergTable table, long snapshotId,
+                                                         ExecutorService executorService) {
+                        loadedFrom.set(table.getNativeTable());
+                        return Map.of("dt=1", new Partition(1L, 1L));
+                    }
+                };
+            }
+        };
+        CachingIcebergCatalog cachingIcebergCatalog = new CachingIcebergCatalog(CATALOG_NAME, icebergCatalog,
+                DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
+        IcebergTable table = IcebergTable.builder().setSrTableName("test")
+                .setCatalogDBName("db").setCatalogTableName("test").setNativeTable(queryTable).build();
+
+        Assertions.assertEquals(1, cachingIcebergCatalog.getPartitions(table, 7L, null).size());
+        Assertions.assertSame(queryTable, loadedFrom.get());
     }
 
     @Test
@@ -1425,8 +1460,10 @@ public class CachingIcebergCatalogTest {
                 result = true;
                 props.getIcebergMetaCacheTtlSec();
                 result = 60L;
+                // Read only by a table lookup; the partitions load from the caller's table.
                 props.isEnableIcebergTableCache();
                 result = true;
+                minTimes = 0;
                 props.getIcebergTableCacheMemoryUsageRatio();
                 result = 1.0;
                 props.getIcebergDataFileCacheMemoryUsageRatio();

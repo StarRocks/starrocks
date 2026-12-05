@@ -303,8 +303,7 @@ public class IcebergCacheMemoryAccuracyTest extends TableTestBase {
         Map<String, Partition> partitions = delegate.getPartitions(icebergTable, -1, null);
 
         CachingIcebergCatalog catalog = newCatalog(Map.of());
-        com.github.benmanes.caffeine.cache.LoadingCache<IcebergTableName, Map<String, Partition>> cache =
-                field(catalog, "partitionCache");
+        Cache<IcebergTableName, Map<String, Partition>> cache = field(catalog, "partitionCache");
         cache.put(new IcebergTableName("db", "part", table.currentSnapshot().snapshotId()), partitions);
         long actual = GraphLayout.parseInstance(partitions).totalSize();
         check(label, "ledger", ledger(cache), actual);
