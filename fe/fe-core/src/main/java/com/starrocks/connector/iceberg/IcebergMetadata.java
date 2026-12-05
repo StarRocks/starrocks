@@ -3152,7 +3152,6 @@ public class IcebergMetadata implements ConnectorMetadata {
             long manifestRows = orZeroRows(manifest.addedRowsCount()) + orZeroRows(manifest.existingRowsCount());
             double fraction = rowFraction.fraction(manifest);
             if (fraction < 1.0) {
-                countsWholeSnapshot = false;
                 manifestRows = (long) Math.ceil(manifestRows * fraction);
             }
             rowCount += manifestRows;
