@@ -7744,12 +7744,14 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
         }
 
         if (ArithmeticExpr.isArithmeticExpr(fnName.getFunction())) {
-            if (context.expression().size() < 1) {
+            // Every function here is a binary operator: with any other number of arguments the extra ones would be
+            // dropped, or the missing operand left null.
+            if (context.expression().size() != 2) {
                 throw new ParsingException(PARSER_ERROR_MSG.wrongNumOfArgs(functionName), pos);
             }
 
             Expr e1 = (Expr) visit(context.expression(0));
-            Expr e2 = context.expression().size() > 1 ? (Expr) visit(context.expression(1)) : null;
+            Expr e2 = (Expr) visit(context.expression(1));
             return new ArithmeticExpr(ArithmeticExpr.getArithmeticOperator(fnName.getFunction()), e1, e2, pos);
         }
 
