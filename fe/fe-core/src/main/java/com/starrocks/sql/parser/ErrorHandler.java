@@ -22,7 +22,7 @@ import org.antlr.v4.runtime.Token;
 
 import static com.starrocks.sql.parser.ErrorMsgProxy.PARSER_ERROR_MSG;
 
-class ErrorHandler extends BaseErrorListener {
+public class ErrorHandler extends BaseErrorListener {
 
     @Override
     public void syntaxError(Recognizer<?, ?> recognizer, Object offendingSymbol, int line, int charPositionInLine,
