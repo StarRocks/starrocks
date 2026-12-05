@@ -509,6 +509,84 @@ public class IcebergStatisticProviderTest extends TableTestBase {
     }
 
     @Test
+    public void testDateBoundsUseTheOptimizerEncodingInTheFeTimeZone() {
+        java.util.TimeZone saved = java.util.TimeZone.getDefault();
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
+            int epochDay = (int) java.time.LocalDate.of(2026, 1, 1).toEpochDay();
+            double bound = convertObjectToOptionalDouble(Types.DateType.get(), epochDay).get();
+            // the same value a DATE '2026-01-01' predicate is encoded to, so a point range overlaps the bound
+            Assertions.assertEquals(
+                    com.starrocks.sql.optimizer.Utils.getLongFromDateTime(
+                            java.time.LocalDate.of(2026, 1, 1).atStartOfDay()), bound, 0.0);
+            Assertions.assertNotEquals(epochDay * 86400.0, bound, 0.0);
+        } finally {
+            java.util.TimeZone.setDefault(saved);
+        }
+    }
+
+    @Test
+    public void testTimestampBoundsUseTheOptimizerEncoding() {
+        java.util.TimeZone saved = java.util.TimeZone.getDefault();
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Shanghai"));
+            java.time.LocalDateTime wall = java.time.LocalDateTime.of(2026, 1, 1, 0, 0, 0, 123456000);
+            long micros = wall.toEpochSecond(java.time.ZoneOffset.UTC) * 1_000_000L + 123456;
+            double expected = com.starrocks.sql.optimizer.Utils.getLongFromDateTime(wall.withNano(0));
+            // a wall time: the epoch second of that wall time in the FE time zone, without the fraction, like a
+            // DATETIME literal
+            Assertions.assertEquals(expected,
+                    convertObjectToOptionalDouble(Types.TimestampType.withoutZone(), micros).get(), 0.0);
+            // a negative epoch rounds down to the second that holds it
+            long negMicros = -1_500_000L;
+            Assertions.assertEquals(com.starrocks.sql.optimizer.Utils.getLongFromDateTime(
+                            java.time.LocalDateTime.ofEpochSecond(-2, 0, java.time.ZoneOffset.UTC)),
+                    convertObjectToOptionalDouble(Types.TimestampType.withoutZone(), negMicros).get(), 0.0);
+            // a UTC instant keeps its epoch second
+            Assertions.assertEquals(micros / 1e6,
+                    convertObjectToOptionalDouble(Types.TimestampType.withZone(), micros).get(), 1e-6);
+        } finally {
+            java.util.TimeZone.setDefault(saved);
+        }
+    }
+
+    @Test
+    public void testNdvFallbackIgnoresBoundsAfterFileWithoutColumnMetrics() {
+        Map<Integer, org.apache.iceberg.types.Type.PrimitiveType> idToTypeMapping = ImmutableMap.of(
+                1, Types.IntegerType.get());
+        List<Types.NestedField> nonPartCols = Lists.newArrayList(
+                Types.NestedField.required(1, "k1", Types.IntegerType.get()));
+        // a file where k1 is always 1, then a file without metrics: the [1, 1] range no longer bounds k1
+        IcebergFileStats fileStats = buildFileStats(idToTypeMapping, nonPartCols, 100, 1000,
+                ImmutableMap.of(1, 1), ImmutableMap.of(1, 1), ImmutableMap.of(1, 0L), null);
+        fileStats.incrementRecordCount(200);
+        fileStats.updateStats(fileStats.getMinValues(), null, null, 200, i -> i < 0);
+        Assertions.assertFalse(fileStats.getMinValue(1).isPresent());
+        Assertions.assertFalse(fileStats.getMaxValue(1).isPresent());
+
+        ColumnStatistic k1Stat = getStatsForK1(fileStats).getColumnStatistics().values().iterator().next();
+        Assertions.assertTrue(k1Stat.getDistinctValuesCount() > 1.0, "ndv " + k1Stat.getDistinctValuesCount());
+    }
+
+    @Test
+    public void testBoundsNotUsedAfterFileWithoutColumnMetrics() {
+        List<Types.NestedField> allColumns = Lists.newArrayList(Types.NestedField.required(1, "k1", Types.IntegerType.get()));
+        Map<Integer, org.apache.iceberg.types.Type.PrimitiveType> idToTypeMapping = allColumns.stream()
+                .collect(Collectors.toMap(Types.NestedField::fieldId, c -> c.type().asPrimitiveType()));
+        IcebergFileStats fileStats = buildFileStats(idToTypeMapping, allColumns, 100, 1000,
+                ImmutableMap.of(1, 1), ImmutableMap.of(1, 100), ImmutableMap.of(1, 0L), ImmutableMap.of(1, 2500L));
+        Assertions.assertTrue(fileStats.canUseStats(1, fileStats.getMinValues()));
+        Assertions.assertTrue(fileStats.canUseStats(1, fileStats.getMaxValues()));
+
+        // a second file carries no metrics: the bounds of the first file say nothing about its values
+        fileStats.incrementRecordCount(200);
+        fileStats.updateStats(fileStats.getMinValues(), null, null, 200, i -> i < 0);
+        Assertions.assertFalse(fileStats.hasValidColumnMetrics());
+        Assertions.assertFalse(fileStats.canUseStats(1, fileStats.getMinValues()));
+        Assertions.assertFalse(fileStats.canUseStats(1, fileStats.getMaxValues()));
+    }
+
+    @Test
     public void testColumnSizeRecordCountNotInflatedWhenStatsInvalid() {
         // Use all columns (no partition filtering)
         List<Types.NestedField> allColumns = Lists.newArrayList(
@@ -804,7 +882,7 @@ public class IcebergStatisticProviderTest extends TableTestBase {
     @Test
     public void testNdvFallback_toTypeCategory_timestampRangeBased() {
         // Override fieldId=1 to TimestampType → TIMESTAMP_IN_EPOCH_MICROS.
-        // IcebergFileStats stores epoch-seconds (converted from epoch-µs ÷1_000_000).
+        // IcebergFileStats publishes whole epoch-seconds (converted from epoch-µs).
         // 3600 seconds range (1 hour) → diff * 1_000_000 = 3600_000_000 distinct µs, capped at rowCount=100.
         Map<Integer, org.apache.iceberg.types.Type.PrimitiveType> idToTypeMapping = ImmutableMap.of(
                 1, Types.TimestampType.withoutZone());
@@ -812,8 +890,8 @@ public class IcebergStatisticProviderTest extends TableTestBase {
                 Types.NestedField.required(1, "k1", Types.TimestampType.withoutZone()));
         IcebergFileStats fileStats = buildFileStats(idToTypeMapping, nonPartCols,
                 100, 1000,
-                ImmutableMap.of(1, 1000000L),    // epoch-seconds min
-                ImmutableMap.of(1, 1003600L),    // epoch-seconds max (3600s later)
+                ImmutableMap.of(1, 1_000_000L),        // epoch-micros min (1 s)
+                ImmutableMap.of(1, 3_601_000_000L),    // epoch-micros max (3601 s, 3600 s later)
                 ImmutableMap.of(1, 0L),
                 null);
 
