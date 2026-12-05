@@ -16,7 +16,6 @@ package com.starrocks.qe;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.Table;
 import com.starrocks.common.Config;
 import com.starrocks.common.InternalErrorCode;
@@ -28,7 +27,6 @@ import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.exception.RemoteFileNotFoundException;
-import com.starrocks.connector.starrocks.StarRocksRemoteScanSessionManager;
 import com.starrocks.lake.LakeMetaVersionNotFoundException;
 import com.starrocks.planner.DeltaLakeScanNode;
 import com.starrocks.planner.HdfsScanNode;
@@ -69,17 +67,6 @@ public class ExecuteExceptionHandler {
     public static void handle(Exception e, RetryContext context) throws Exception {
         if (e instanceof RemoteFileNotFoundException) {
             handleRemoteFileNotFound((RemoteFileNotFoundException) e, context);
-<<<<<<< HEAD
-=======
-            // Refreshing the metadata does not renew per-query credentials, and an Iceberg scan stays on the
-            // snapshot it was planned at: its retry would list that snapshot's files again, the very ones an
-            // expire or a drop-and-recreate removed. Such a plan is rebuilt, and its Iceberg tables are resolved
-            // again: the statement still holds the version it was analyzed with, which the refresh replaced.
-            if (carriesQueryScopedCredentials(context.execPlan) || scansIcebergTable(context.execPlan)) {
-                markIcebergTablesStaleForPlanning(context.execPlan);
-                rebuildExecPlan(e, context);
-            }
->>>>>>> 096086b4d76... [BugFix][RB-2039] Keep Iceberg reads working after an external expire or drop-and-recreate (#72550)
         } else if (e instanceof RpcException) {
             handleRpcException((RpcException) e, context);
         } else if (e instanceof StarRocksException) {
@@ -369,42 +356,8 @@ public class ExecuteExceptionHandler {
         rebuildExecPlan(e, context);
     }
 
-<<<<<<< HEAD
     private static void rebuildExecPlan(Exception e, RetryContext context) throws Exception {
         try {
-=======
-    private static boolean carriesQueryScopedCredentials(ExecPlan execPlan) {
-        return execPlan != null && ScanNode.anyCarriesQueryScopedCredentials(execPlan.getScanNodes());
-    }
-
-    private static void markIcebergTablesStaleForPlanning(ExecPlan execPlan) {
-        if (execPlan == null) {
-            return;
-        }
-        for (ScanNode scanNode : execPlan.getScanNodes()) {
-            if (scanNode instanceof IcebergScanNode icebergScanNode) {
-                IcebergTable table = icebergScanNode.getIcebergTable();
-                if (CatalogMgr.isExternalCatalog(table.getCatalogName())) {
-                    table.markStaleForPlanning();
-                }
-            }
-        }
-    }
-
-    private static boolean scansIcebergTable(ExecPlan execPlan) {
-        return execPlan != null && execPlan.getScanNodes().stream().anyMatch(IcebergScanNode.class::isInstance);
-    }
-
-    private static void rebuildExecPlan(Exception e, RetryContext context) throws Exception {
-        try {
-            // A remote StarRocks scan registers its session under the execution id and is started once per id: a
-            // plan rebuilt under the failed attempt's id would never start its new remote scan.
-            if (carriesQueryScopedCredentials(context.execPlan)
-                    || StarRocksRemoteScanSessionManager.hasPreparedRemoteScans(context.connectContext)) {
-                context.execPlan = context.planForNextAttempt();
-                return;
-            }
->>>>>>> 096086b4d76... [BugFix][RB-2039] Keep Iceberg reads working after an external expire or drop-and-recreate (#72550)
             context.execPlan = StatementPlanner.plan(context.parsedStmt, context.connectContext);
         } catch (Exception e1) {
             // encounter exception when re-plan, just log the new error but throw the original cause.
