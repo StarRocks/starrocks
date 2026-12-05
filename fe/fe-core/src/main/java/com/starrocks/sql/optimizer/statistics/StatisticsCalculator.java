@@ -31,6 +31,7 @@ import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
 import com.starrocks.catalog.PartitionKey;
@@ -52,6 +53,7 @@ import com.starrocks.connector.delta.ScalarOperationToDeltaLakeExpr;
 import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.connector.iceberg.IcebergMORParams;
 import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
+import com.starrocks.connector.paimon.PaimonPredicateConverter;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.RowCountEstimator;
 import com.starrocks.connector.statistics.StatisticsUtils;
@@ -187,6 +189,8 @@ import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.RowType;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -2600,6 +2604,10 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
     // - Iceberg / Delta Lake: the row count comes from the files (or manifests) planned with the scan predicate
     //   (TABLE_METADATA, not ANALYZE full-table or default statistics), and only conjuncts that prune whole
     //   partitions in that planning are removed.
+    // - Hive / Hudi: the row count comes from the selected partitions (TABLE_METADATA), and only the partition
+    //   conjuncts the partition pruner evaluated are removed.
+    // - Paimon without column statistics: the row count comes from the splits planned with the scan predicate, and
+    //   only partition conjuncts converted into the Paimon filter are removed.
     @VisibleForTesting
     public ScalarOperator removePartitionPredicate(ScalarOperator predicate, Operator operator,
                                                    Statistics scanStatistics) {
@@ -2622,6 +2630,25 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                 return predicate;
             }
             prunedByScan = deltaLakePushedConjunct((LogicalDeltaLakeScanOperator) operator);
+            if (prunedByScan == null) {
+                return predicate;
+            }
+        } else if (operator instanceof LogicalHiveScanOperator || operator instanceof LogicalHudiScanOperator) {
+            if (scanStatistics == null || scanStatistics.getStatsSource() != Statistics.StatsSource.TABLE_METADATA) {
+                return predicate;
+            }
+            prunedByScan = hmsPrunedConjunct((LogicalScanOperator) operator);
+            if (prunedByScan == null) {
+                return predicate;
+            }
+        } else if (operator instanceof LogicalPaimonScanOperator) {
+            // With Paimon column statistics on, the row count is the whole table's merged record count.
+            if (scanStatistics == null || scanStatistics.getStatsSource() != Statistics.StatsSource.TABLE_METADATA ||
+                    optimizerContext == null ||
+                    optimizerContext.getSessionVariable().enablePaimonColumnStatistics()) {
+                return predicate;
+            }
+            prunedByScan = paimonPushedConjunct((LogicalPaimonScanOperator) operator);
             if (prunedByScan == null) {
                 return predicate;
             }
@@ -2759,6 +2786,52 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                         stringPartitionColumns.contains(StringUtils.lowerCase(r.getName())));
             }
             return converter.canConvert(conjunct, context);
+        };
+    }
+
+    // Hive / Hudi metadata statistics count the rows of the selected partitions (computeHMSTableScanNode passes
+    // their keys once the scan is partition-pruned), so a partition conjunct the pruner evaluated is already in the
+    // row count. Conjuncts the pruner could not evaluate (noEvalPartitionConjuncts) are kept.
+    private static Predicate<ScalarOperator> hmsPrunedConjunct(LogicalScanOperator scan) {
+        ScanOperatorPredicates predicates;
+        try {
+            predicates = scan.getScanOperatorPredicates();
+        } catch (AnalysisException e) {
+            return null;
+        }
+        if (predicates == null || !predicates.hasPrunedPartition()) {
+            return null;
+        }
+        List<ScalarOperator> partitionConjuncts = predicates.getPartitionConjuncts();
+        List<ScalarOperator> noEvalConjuncts = predicates.getNoEvalPartitionConjuncts();
+        return conjunct -> partitionConjuncts.contains(conjunct) && !noEvalConjuncts.contains(conjunct);
+    }
+
+    // Without column statistics, Paimon statistics count the rows of the splits planned with the scan predicate,
+    // and Paimon prunes whole partitions with the converted conjuncts on partition columns. A TIMESTAMP WITH LOCAL
+    // TIME ZONE column is excluded: the converter passes the session wall clock as the instant, which is not the
+    // BE filter (off by the zone offset, and ambiguous in a DST overlap or gap), so its pruning is not the conjunct's.
+    private static Predicate<ScalarOperator> paimonPushedConjunct(LogicalPaimonScanOperator scan) {
+        org.apache.paimon.table.Table nativeTable = ((PaimonTable) scan.getTable()).getNativeTable();
+        if (nativeTable == null) {
+            return null;
+        }
+        RowType rowType = nativeTable.rowType();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+        return conjunct -> {
+            if (!conjunct.getChild(0).isColumnRef()) {
+                return false;
+            }
+            String name = ((ColumnRefOperator) conjunct.getChild(0)).getName();
+            if (rowType.getFields().stream().anyMatch(field -> field.name().equals(name) &&
+                    field.type().is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE))) {
+                return false;
+            }
+            try {
+                return converter.convert(conjunct) != null;
+            } catch (RuntimeException e) {
+                return false;
+            }
         };
     }
 
