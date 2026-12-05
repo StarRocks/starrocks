@@ -628,10 +628,31 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         if (tables.asMap().replace(key, currentTable, updatedTable)) {
             return true;
         }
+        // The entry moved on while this refresh loaded the table. If it now holds the metadata this refresh
+        // loaded, hold on to it: a concurrent load (for instance Caffeine's refreshAfterWrite triggered by a
+        // query that started before this refresh) landed on the same state, so the cache is up to date and
+        // invalidating it would drop a table that is in use and make the next query load it again.
+        Table entryNow = tables.policy().getIfPresentQuietly(key);
+        if (entryNow != null && sameMetadataLocation(entryNow, updatedTable)) {
+            return true;
+        }
         tables.invalidate(key);
         LOG.info("Skip refreshing iceberg caching catalog table {}.{}: cache entry was invalidated or " +
                 "replaced concurrently, invalidate it to reload on next access", key.dbName, key.tableName);
         return false;
+    }
+
+    private static boolean sameMetadataLocation(Table a, Table b) {
+        String location = metadataLocation(a);
+        return location != null && location.equals(metadataLocation(b));
+    }
+
+    private static String metadataLocation(Table table) {
+        if (!(table instanceof HasTableOperations hasOps) || hasOps.operations() == null
+                || hasOps.operations().current() == null) {
+            return null;
+        }
+        return hasOps.operations().current().metadataFileLocation();
     }
 
     private boolean refreshTable(BaseTable currentTable, BaseTable updatedTable,
