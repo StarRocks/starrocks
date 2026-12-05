@@ -283,20 +283,4 @@ inline bool byte_eq_any_in_block(const char* data, char c) {
 #endif
 }
 
-// Returns whether any byte of data[0, 2 * kByteMatchMaskWidth) equals c. Reads exactly that many
-// bytes. One test for two blocks: for skipping a long run of bytes that are not c.
-inline bool byte_eq_any_in_two_blocks(const char* data, char c) {
-#if defined(__AVX2__)
-    const __m256i vc = _mm256_set1_epi8(c);
-    const auto load_eq = [&](size_t offset) {
-        return _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + offset)), vc);
-    };
-    const __m256i eq =
-            _mm256_or_si256(_mm256_or_si256(load_eq(0), load_eq(32)), _mm256_or_si256(load_eq(64), load_eq(96)));
-    return !_mm256_testz_si256(eq, eq);
-#else
-    return byte_eq_any_in_block(data, c) || byte_eq_any_in_block(data + kByteMatchMaskWidth, c);
-#endif
-}
-
 } // namespace SIMD
