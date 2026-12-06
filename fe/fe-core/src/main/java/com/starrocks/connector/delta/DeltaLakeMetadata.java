@@ -28,12 +28,15 @@ import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.ConnectorProperties;
+import com.starrocks.connector.ConnectorTableVersion;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.HdfsEnvironment;
+import com.starrocks.connector.MetaPreparationItem;
 import com.starrocks.connector.MetastoreType;
 import com.starrocks.connector.PartitionCastPredicatePruner;
 import com.starrocks.connector.PredicateSearchKey;
 import com.starrocks.connector.RemoteFileInfo;
+import com.starrocks.connector.RemoteFileInfoDefaultSource;
 import com.starrocks.connector.RemoteFileInfoSource;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.statistics.StatisticsUtils;
@@ -65,7 +68,10 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -78,7 +84,10 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     private final HdfsEnvironment hdfsEnvironment;
     private final DeltaLakeCacheUpdateProcessor cacheUpdateProcessor;
     private final Map<PredicateSearchKey, List<FileScanTask>> splitTasks = new ConcurrentHashMap<>();
-    private final Set<PredicateSearchKey> scannedTables = new HashSet<>();
+    private final Set<PredicateSearchKey> scannedTables = ConcurrentHashMap.newKeySet();
+    // A query-level Delta metadata instance is shared by the optimizer's preparation tasks and the coordinator.
+    // One future per key prevents duplicate log replay when a table appears in multiple logical scan operators.
+    private final Map<PredicateSearchKey, CompletableFuture<Void>> scanTaskFutures = new ConcurrentHashMap<>();
     private final DeltaStatisticProvider statisticProvider = new DeltaStatisticProvider();
     private final ConnectorProperties properties;
 
@@ -142,7 +151,62 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
 
     @Override
     public RemoteFileInfoSource getRemoteFilesAsync(Table table, GetRemoteFilesParams params) {
+        DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
+        PredicateSearchKey key = PredicateSearchKey.of(deltaLakeTable.getCatalogDBName(),
+                deltaLakeTable.getCatalogTableName(), params);
+        List<FileScanTask> preparedTasks = getPreparedScanTasks(key);
+        if (preparedTasks != null) {
+            return new RemoteFileInfoDefaultSource(preparedTasks.stream()
+                    .map(DeltaRemoteFileInfo::new).collect(Collectors.toList()));
+        }
         return buildRemoteInfoSource(table, params);
+    }
+
+    @Override
+    public TvrVersionRange getTableVersionRange(String dbName, Table table,
+                                                Optional<ConnectorTableVersion> startVersion,
+                                                Optional<ConnectorTableVersion> endVersion) {
+        // Delta has no time-travel resolution yet (unlike Iceberg), so an ordinary scan always arrives here
+        // with both versions empty. Resolve to the table's pinned snapshot, matching the version key that
+        // getTableStatistics()/DeltaLakeScanNode build from deltaSnapshot.getVersion() - otherwise the scan
+        // operator keeps the TvrVersionRange.empty() default, prepareMetadata() treats that as "nothing to
+        // do" (item.getVersion().isEmpty()), and pre-collection becomes a no-op for ordinary scans.
+        if (startVersion.isPresent() || endVersion.isPresent()) {
+            return TvrTableSnapshot.empty();
+        }
+        SnapshotImpl snapshot = (SnapshotImpl) ((DeltaLakeTable) table).getDeltaSnapshot();
+        if (snapshot == null) {
+            return TvrTableSnapshot.empty();
+        }
+        return TvrTableSnapshot.of(snapshot.getVersion());
+    }
+
+    @Override
+    public boolean prepareMetadata(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {
+        if (!(item.getTable() instanceof DeltaLakeTable) || item.getVersion() == null || item.getVersion().isEmpty()) {
+            return true;
+        }
+
+        if (!properties.enableGetTableStatsFromExternalMetadata() && isIncrementalScanRanges(connectContext)) {
+            // No need to prefetch.
+            return true;
+        }
+
+        DeltaLakeTable deltaLakeTable = (DeltaLakeTable) item.getTable();
+        GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
+                .setTableVersionRange(item.getVersion())
+                .setPredicate(item.getPredicate())
+                .setLimit(item.getLimit())
+                .build();
+        PredicateSearchKey key = PredicateSearchKey.of(deltaLakeTable.getCatalogDBName(),
+                deltaLakeTable.getCatalogTableName(), params);
+        List<String> fieldNames = deltaLakeTable.getColumns().stream().map(Column::getName).collect(Collectors.toList());
+        tracers = tracers == null ? Tracers.get() : tracers;
+        try (Timer ignored = Tracers.watchScope(tracers, EXTERNAL, "DELTA_LAKE.prepareMetadata")) {
+            triggerDeltaLakePlanFilesIfNeeded(key, deltaLakeTable, item.getPredicate(), connectContext, fieldNames,
+                    tracers);
+        }
+        return true;
     }
 
     @Override
@@ -186,27 +250,91 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     // list, so keeping it would only hold every FileScanTask of the table for the rest of planning.
     private void triggerDeltaLakePlanFilesIfNeeded(PredicateSearchKey key, Table table,
                                                    ScalarOperator operator, Map<ColumnRefOperator, Column> columns) {
-        if (!scannedTables.contains(key)) {
-            try (Timer ignored = Tracers.watchScope(Tracers.get(), EXTERNAL, "DELTA_LAKE.processSplit." + key)) {
-                List<String> fieldNames = columns.keySet().stream()
-                        .map(ColumnRefOperator::getName).collect(Collectors.toList());
-                ConnectContext connectContext = ConnectContext.get();
-                collectDeltaLakePlanFiles(key, table, operator, connectContext, fieldNames,
-                        !isIncrementalScanRanges(connectContext), true);
-            }
-        }
+        List<String> fieldNames = columns.keySet().stream()
+                .map(ColumnRefOperator::getName).collect(Collectors.toList());
+        triggerDeltaLakePlanFilesIfNeeded(key, table, operator, ConnectContext.get(), fieldNames, Tracers.get());
     }
 
     // getRemoteFiles: needs the file list, so enumerates unless it is already kept. Statistics are updated only if
     // this key was never enumerated, so a statistics pass that did not keep its list is not counted twice.
     private void triggerDeltaLakePlanFilesIfNeeded(PredicateSearchKey key, Table table,
                                                    ScalarOperator operator, List<String> fieldNames) {
-        if (!splitTasks.containsKey(key)) {
-            try (Timer ignored = Tracers.watchScope(Tracers.get(), EXTERNAL, "DELTA_LAKE.processSplit." + key)) {
-                collectDeltaLakePlanFiles(key, table, operator, ConnectContext.get(), fieldNames, true,
-                        !scannedTables.contains(key));
+        triggerDeltaLakePlanFilesIfNeeded(key, table, operator, ConnectContext.get(), fieldNames, Tracers.get(), true);
+    }
+
+    private void triggerDeltaLakePlanFilesIfNeeded(PredicateSearchKey key, Table table,
+                                                   ScalarOperator operator, ConnectContext connectContext,
+                                                   List<String> fieldNames, Tracers tracers) {
+        triggerDeltaLakePlanFilesIfNeeded(key, table, operator, connectContext, fieldNames, tracers,
+                !isIncrementalScanRanges(connectContext));
+    }
+
+    private void triggerDeltaLakePlanFilesIfNeeded(PredicateSearchKey key, Table table,
+                                                   ScalarOperator operator, ConnectContext connectContext,
+                                                   List<String> fieldNames, Tracers tracers, boolean keepFiles) {
+        while (!isCollectionReady(key, keepFiles)) {
+            CompletableFuture<Void> newFuture = new CompletableFuture<>();
+            CompletableFuture<Void> existingFuture = scanTaskFutures.putIfAbsent(key, newFuture);
+            if (existingFuture != null) {
+                try {
+                    existingFuture.join();
+                } catch (CompletionException e) {
+                    LOG.warn("Delta Lake metadata collection failed for {} on a concurrent caller", key, e);
+                    throw new StarRocksConnectorException("Delta Lake metadata collection failed for " + key,
+                            e.getCause());
+                }
+                // The collector may have produced statistics without retaining files. A listing caller
+                // must recheck its own requirement and enumerate again, without recounting statistics.
+                scanTaskFutures.remove(key, existingFuture);
+                continue;
+            }
+
+            // Another collector may have finished between the readiness check and putIfAbsent.
+            boolean updateStats = !scannedTables.contains(key);
+            Tracers prevTracers = Tracers.get();
+            try {
+                if (!isCollectionReady(key, keepFiles)) {
+                    try (ConnectContext.ScopeGuard ignored = connectContext != null ? connectContext.bindScope() : null) {
+                        Tracers.set(tracers);
+                        try (Timer timer = Tracers.watchScope(tracers, EXTERNAL, "DELTA_LAKE.processSplit." + key)) {
+                            collectDeltaLakePlanFiles(key, table, operator, connectContext, fieldNames, tracers,
+                                    keepFiles, updateStats);
+                        }
+                    }
+                }
+                newFuture.complete(null);
+            } catch (RuntimeException | Error e) {
+                if (updateStats) {
+                    statisticProvider.discardFileStats(key);
+                }
+                newFuture.completeExceptionally(e);
+                throw e;
+            } finally {
+                scanTaskFutures.remove(key, newFuture);
+                Tracers.set(prevTracers);
             }
         }
+    }
+
+    private boolean isCollectionReady(PredicateSearchKey key, boolean keepFiles) {
+        return keepFiles ? splitTasks.containsKey(key) : scannedTables.contains(key);
+    }
+
+    private List<FileScanTask> getPreparedScanTasks(PredicateSearchKey key) {
+        CompletableFuture<Void> future = scanTaskFutures.get(key);
+        if (future != null) {
+            try {
+                future.join();
+            } catch (CompletionException e) {
+                // The pre-collection attempt for this key failed (already logged by the caller that
+                // ran it); treat it as not-prepared so getRemoteFilesAsync falls back to collecting
+                // synchronously instead of propagating a wrapped CompletionException.
+                LOG.warn("Delta Lake metadata pre-collection failed for {}, falling back to synchronous collection",
+                        key, e);
+                return null;
+            }
+        }
+        return splitTasks.get(key);
     }
 
     private static boolean isIncrementalScanRanges(ConnectContext context) {
@@ -243,8 +371,16 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         }
         Predicate deltaLakePredicate = new ScalarOperationToDeltaLakeExpr().convert(pushable, deltaLakeContext);
 
-        ScanBuilderImpl scanBuilder = (ScanBuilderImpl) snapshot.getScanBuilder();
-        ScanImpl scan = (ScanImpl) scanBuilder.withFilter(deltaLakePredicate).build();
+        // Delta kernel's SnapshotImpl/LogReplay lazily initialize internal state (e.g. the log segment) via
+        // unsynchronized check-then-act Lazy fields. Pre-collection can run two scans that reference the same
+        // underlying table (and therefore the same cached SnapshotImpl, e.g. a self-join) on different threads;
+        // synchronize all kernel access on the shared snapshot so first-access initialization isn't racy.
+        ScanBuilderImpl scanBuilder;
+        ScanImpl scan;
+        synchronized (snapshot) {
+            scanBuilder = (ScanBuilderImpl) snapshot.getScanBuilder();
+            scan = (ScanImpl) scanBuilder.withFilter(deltaLakePredicate).build();
+        }
         long estimateRowSize = table.getColumns().stream().mapToInt(column -> column.getType().getTypeSize()).sum();
         CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> baseIterator = new CloseableIterator<>() {
             CloseableIterator<FilteredColumnarBatch> scanFilesAsBatches;
@@ -276,7 +412,11 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
             private void ensureOpen() {
                 try {
                     if (scanFilesAsBatches == null) {
-                        scanFilesAsBatches = scan.getScanFiles(engine, true);
+                        // Guard that first touch so concurrent scans of the same snapshot don't
+                        // serialize their whole file-listing I/O on it.
+                        synchronized (snapshot) {
+                            scanFilesAsBatches = scan.getScanFiles(engine, true);
+                        }
                     }
                     while (scanFileRows == null || !scanFileRows.hasNext()) {
                         if (!scanFilesAsBatches.hasNext()) {
@@ -414,12 +554,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
     }
 
     private void collectDeltaLakePlanFiles(PredicateSearchKey key, Table table, ScalarOperator operator,
-                                           ConnectContext connectContext, List<String> fieldNames) {
-        collectDeltaLakePlanFiles(key, table, operator, connectContext, fieldNames, true, true);
-    }
-
-    private void collectDeltaLakePlanFiles(PredicateSearchKey key, Table table, ScalarOperator operator,
-                                           ConnectContext connectContext, List<String> fieldNames,
+                                           ConnectContext connectContext, List<String> fieldNames, Tracers tracers,
                                            boolean keepFiles, boolean updateStats) {
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
         Metadata metadata = deltaLakeTable.getDeltaMetadata();
@@ -459,7 +594,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
                     files.add(pair.first);
                 }
                 if (updateStats) {
-                    try (Timer ignored = Tracers.watchScope(EXTERNAL, traceLabel)) {
+                    try (Timer ignored = Tracers.watchScope(tracers, EXTERNAL, traceLabel)) {
                         statisticProvider.updateFileStats(deltaLakeTable, key, pair.first, pair.second,
                                 nonPartitionPrimitiveColumns, partitionPrimitiveColumns);
                     }
