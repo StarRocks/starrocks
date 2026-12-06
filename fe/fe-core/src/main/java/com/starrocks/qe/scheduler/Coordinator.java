@@ -161,6 +161,20 @@ public abstract class Coordinator {
 
     public abstract boolean join(int timeoutSecond);
 
+    /**
+     * Waits until no fragment instance with a TableFunctionTableSink can still write or delete files: each one was
+     * never sent to its backend, got an error as the answer to its deployment, or has reported its final status. A
+     * cancel only asks the backends to stop, so after {@link #join} returns for a failed or cancelled job, these sinks
+     * may still commit files or roll them back. Missed heartbeats or a restart of a backend prove nothing, and a
+     * backend that never answered a deployment may run the instance: such an instance is asked once more to stop. The
+     * job must stay registered meanwhile, or the final reports do not reach it.
+     *
+     * @return false if timeoutMs passed first
+     */
+    public boolean waitForTableFunctionTableSinksToStop(long timeoutMs) throws InterruptedException {
+        return true;
+    }
+
     public abstract boolean checkBackendState();
 
     public abstract boolean isThriftServerHighLoad();
