@@ -172,11 +172,6 @@ TEST_F(PInternalService_RecoverableStubTest, rpc_in_flight_guard) {
     ASSERT_EQ(stub.get(), moved.stub());
     ASSERT_EQ(2, stub->num_in_flight_rpcs());
 
-    // Assigning over a reservation releases the one it held.
-    moved = stub->reserve_rpc(256);
-    ASSERT_EQ(2, stub->num_in_flight_rpcs());
-    ASSERT_EQ(1280, stub->num_in_flight_payload_bytes());
-
     moved.reset();
     ASSERT_EQ(1, stub->num_in_flight_rpcs());
     ASSERT_EQ(1024, stub->num_in_flight_payload_bytes());

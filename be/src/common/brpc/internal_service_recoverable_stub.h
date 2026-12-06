@@ -33,8 +33,9 @@ public:
     public:
         RpcInFlightGuard() = default;
 
+        // Movable so the reservation can be returned and handed to transmit_chunk(), but not assignable.
         RpcInFlightGuard(RpcInFlightGuard&&) noexcept = default;
-        RpcInFlightGuard& operator=(RpcInFlightGuard&&) noexcept = default;
+        RpcInFlightGuard& operator=(RpcInFlightGuard&&) = delete;
 
         RpcInFlightGuard(const RpcInFlightGuard&) = delete;
         RpcInFlightGuard& operator=(const RpcInFlightGuard&) = delete;

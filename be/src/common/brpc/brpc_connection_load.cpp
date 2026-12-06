@@ -30,15 +30,6 @@ BrpcConnectionLoadGuard::~BrpcConnectionLoadGuard() {
     reset();
 }
 
-BrpcConnectionLoadGuard& BrpcConnectionLoadGuard::operator=(BrpcConnectionLoadGuard&& other) noexcept {
-    if (this != &other) {
-        reset();
-        _load = std::move(other._load);
-        _payload_bytes = other._payload_bytes;
-    }
-    return *this;
-}
-
 void BrpcConnectionLoadGuard::reset() {
     if (_load != nullptr) {
         _load->_num_in_flight_rpcs.fetch_sub(1, std::memory_order_relaxed);
