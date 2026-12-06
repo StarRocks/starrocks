@@ -30,6 +30,7 @@
 #include "types/constexpr.h"
 #include "types/json_value.h"
 #include "types/logical_type.h"
+#include "types/timestamp_tz_value.h"
 #include "types/variant_value.h"
 
 namespace starrocks {
@@ -92,6 +93,8 @@ template <>
 inline constexpr bool isArithmeticLT<TYPE_VARIANT> = false;
 template <>
 inline constexpr bool isArithmeticLT<TYPE_FILE> = false;
+template <>
+inline constexpr bool isArithmeticLT<TYPE_TIMESTAMPTZ> = false;
 template <>
 inline constexpr bool isArithmeticLT<TYPE_GEOGRAPHY> = false;
 template <>
@@ -285,6 +288,13 @@ struct RunTimeTypeTraits<TYPE_TIME> {
 };
 
 template <>
+struct RunTimeTypeTraits<TYPE_TIMESTAMPTZ> {
+    using CppType = TimestampTzValue;
+    using ColumnType = TimestampTzColumn;
+    using ImmContainerType = ColumnType::ImmContainer;
+};
+
+template <>
 struct RunTimeTypeTraits<TYPE_HLL> {
     using CppType = HyperLogLog*;
     using ColumnType = HyperLogLogColumn;
@@ -467,6 +477,11 @@ struct ColumnTraits<TimestampValue> {
 };
 
 template <>
+struct ColumnTraits<TimestampTzValue> {
+    using ColumnType = TimestampTzColumn;
+};
+
+template <>
 struct ColumnTraits<int256_t> {
     using ColumnType = Int256Column;
 };
@@ -480,6 +495,13 @@ struct RunTimeFixedTypeLength {
 template <LogicalType ltype>
 struct RunTimeFixedTypeLength<ltype, FixedLengthLTGuard<ltype>> {
     static constexpr size_t value = sizeof(RunTimeCppType<ltype>);
+};
+
+// TIMESTAMPTZ is fixed-length but stays out of FixedLengthLTGuard: the templates behind it hash and compare
+// the raw bytes, which include the zone, while TIMESTAMPTZ values compare by instant only.
+template <>
+struct RunTimeFixedTypeLength<TYPE_TIMESTAMPTZ> {
+    static constexpr size_t value = sizeof(TimestampTzValue);
 };
 
 template <LogicalType ltype, typename = guard::Guard>

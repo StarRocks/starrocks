@@ -200,6 +200,7 @@ Status MySQLDataSource::open(RuntimeState* state) {
             case TYPE_GEOGRAPHY:
             case TYPE_GEOMETRY:
             case TYPE_FILE:
+            case TYPE_TIMESTAMPTZ:
                 break;
             }
         }

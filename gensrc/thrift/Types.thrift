@@ -108,7 +108,9 @@ enum TPrimitiveType {
   VARIANT,
   GEOGRAPHY,
   GEOMETRY,
-  FILE
+  FILE,
+  // TIMESTAMP WITH TIME ZONE: an instant and the zone it is shown in (#85847).
+  TIMESTAMPTZ
 }
 
 enum TTypeNodeType {
