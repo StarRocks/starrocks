@@ -26,12 +26,8 @@
 #include <ostream>
 #include <string>
 
-<<<<<<< HEAD:be/test/util/monotime_test.cpp
 #include "common/logging.h"
-=======
-#include "base/logging.h"
-#include "base/time/time.h"
->>>>>>> d647d4d ([BugFix] Order predicate columns by evaluation cost per filtered row, not selectivity alone (#85616)):be/test/base/time/monotime_test.cpp
+#include "util/time.h"
 
 namespace starrocks {
 
