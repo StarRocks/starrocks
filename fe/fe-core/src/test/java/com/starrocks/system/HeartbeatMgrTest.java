@@ -36,9 +36,11 @@ package com.starrocks.system;
 
 import com.starrocks.catalog.FsBroker;
 import com.starrocks.common.Pair;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.Util;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.persist.HbPackage;
 import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.NodeMgr;
@@ -57,6 +59,7 @@ import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TRunMode;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.transaction.GlobalTransactionMgr;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
@@ -279,6 +282,86 @@ public class HeartbeatMgrTest {
                 Assertions.assertEquals(TRunMode.SHARED_DATA, masterInfo.getRun_mode());
             }
         };
+    }
+
+    // A node whose start time moves forward restarted, maybe without ever being found dead. The leader aborts the
+    // transactions it began before the first heartbeat round after its old process last answered: its new process
+    // learns the leader address from a heartbeat of that round or a later one.
+    @Test
+    public void testRestartedBackendAbortsTxnsItCoordinated(@Mocked SystemInfoService clusterInfo,
+                                                           @Mocked GlobalTransactionMgr txnMgr) {
+        ComputeNode cn = new ComputeNode(10001, "192.168.1.1", 9050);
+        new Expectations() {
+            {
+                nodeMgr.getClusterInfo();
+                minTimes = 0;
+                result = clusterInfo;
+
+                clusterInfo.getBackend(10001L);
+                minTimes = 0;
+                result = null;
+
+                clusterInfo.getComputeNode(10001L);
+                minTimes = 0;
+                result = cn;
+
+                globalStateMgr.getGlobalTransactionMgr();
+                minTimes = 0;
+                result = txnMgr;
+            }
+        };
+
+        HeartbeatMgr mgr = newParkedHeartbeatMgr();
+        // This leader has not seen the old process answer, so it cannot tell a safe cutoff.
+        handleBackendHeartbeat(mgr, 1000L, 10L);
+        // the same process
+        handleBackendHeartbeat(mgr, 1000L, 20L);
+        handleFailedBackendHeartbeat(mgr, 30L);
+        handleFailedBackendHeartbeat(mgr, 40L);
+        handleBackendHeartbeat(mgr, 2000L, 50L);
+        // restarted between two rounds
+        handleBackendHeartbeat(mgr, 3000L, 60L);
+        // a follower leaves it to the leader
+        BackendHbResponse replayed = backendHeartbeat(4000L);
+        replayed.aliveStatus = HeartbeatResponse.AliveStatus.ALIVE;
+        HbPackage hbPackage = new HbPackage();
+        hbPackage.addHbResponse(replayed);
+        mgr.replayHearbeat(hbPackage);
+
+        // A new leader term starts without the answers seen in the last one.
+        mgr.start();
+        stopAndAwaitQuiesced(mgr);
+        handleBackendHeartbeat(mgr, 5000L, 70L);
+        handleBackendHeartbeat(mgr, 6000L, 80L);
+
+        new Verifications() {
+            {
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", 30L);
+                times = 1;
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", 60L);
+                times = 1;
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", 80L);
+                times = 1;
+                txnMgr.abortTxnWhenCoordinateBeRestart(anyLong, anyString, anyLong);
+                times = 3;
+            }
+        };
+    }
+
+    private static BackendHbResponse backendHeartbeat(long rebootTimeSecond) {
+        BackendHbResponse response = new BackendHbResponse(10001, 9060, 8040, 8060, 0,
+                System.currentTimeMillis(), "", 8, 1L << 30);
+        response.setRebootTime(rebootTimeSecond);
+        return response;
+    }
+
+    private static void handleBackendHeartbeat(HeartbeatMgr mgr, long rebootTimeSecond, long roundStartTime) {
+        Deencapsulation.invoke(mgr, "handleHbResponse", backendHeartbeat(rebootTimeSecond), false, roundStartTime);
+    }
+
+    private static void handleFailedBackendHeartbeat(HeartbeatMgr mgr, long roundStartTime) {
+        Deencapsulation.invoke(mgr, "handleHbResponse",
+                new BackendHbResponse(10001, TStatusCode.UNKNOWN, "connection refused"), false, roundStartTime);
     }
 
     // With the mocked GlobalStateMgr (isReady() true, no valid leader lease) a real worker self-stops

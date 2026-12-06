@@ -2432,6 +2432,31 @@ public class DatabaseTransactionMgr {
         return txnInfos;
     }
 
+    // The PREPARE transactions that a backend began before beganBefore. The backend id is not persisted, so a
+    // transaction replayed from the edit log is matched by its coordinator host instead.
+    public List<Long> getPrepareTxnIdsByCoordinateBeBefore(long backendId, String host, long beganBefore) {
+        List<Long> txnIds = new ArrayList<>();
+        readLock();
+        try {
+            for (TransactionState txn : idToRunningTransactionState.values()) {
+                TransactionState.TxnCoordinator coordinator = txn.getCoordinator();
+                if (txn.getTransactionStatus() != TransactionStatus.PREPARE
+                        || coordinator.sourceType != TransactionState.TxnSourceType.BE
+                        || txn.getPrepareTime() >= beganBefore) {
+                    continue;
+                }
+                boolean sameBackend = coordinator.getBackendId() != -1 ? coordinator.getBackendId() == backendId
+                        : coordinator.ip.equals(host);
+                if (sameBackend) {
+                    txnIds.add(txn.getTransactionId());
+                }
+            }
+        } finally {
+            readUnlock();
+        }
+        return txnIds;
+    }
+
     public Long getTransactionNumByCoordinateBe(String coordinateHost) {
         readLock();
         try {
