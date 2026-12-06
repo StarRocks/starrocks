@@ -35,13 +35,14 @@ constexpr const char* kMultiRowDelim = "|^delim+|";
 // line-delimiter path without disk I/O jitter.
 class BenchCSVReader final : public CSVReader {
 public:
-    BenchCSVReader(const CSVParseOptions& opts, const std::string& data) : CSVReader(opts), _data(data) {}
+    BenchCSVReader(const CSVParseOptions& opts, const std::string& data, size_t max_read_chunk = SIZE_MAX)
+            : CSVReader(opts), _data(data), _max_read_chunk(max_read_chunk) {}
 
 protected:
     Status _fill_buffer() override {
         DCHECK(_buff.free_space() > 0);
         size_t remaining = _data.size() - _offset;
-        size_t to_copy = std::min(_buff.free_space(), remaining);
+        size_t to_copy = std::min({_buff.free_space(), remaining, _max_read_chunk});
         if (to_copy > 0) {
             std::memcpy(_buff.limit(), _data.data() + _offset, to_copy);
             _buff.add_limit(to_copy);
@@ -70,6 +71,7 @@ protected:
 private:
     const std::string& _data;
     size_t _offset = 0;
+    size_t _max_read_chunk = SIZE_MAX;
 };
 
 // Generates a realistic Flink -> StarRocks Stream Load row containing pretty-printed
@@ -187,7 +189,8 @@ const std::string& get_singlebyte_dataset_by_rows(size_t num_rows) {
     return cache.emplace(num_rows, std::move(data)).first->second;
 }
 
-void run_v1_scan_bench(benchmark::State& state, const std::string& data, const CSVParseOptions& opts) {
+void run_v1_scan_bench(benchmark::State& state, const std::string& data, const CSVParseOptions& opts,
+                       size_t max_read_chunk = SIZE_MAX) {
     CSVReader::Record record;
     CSVReader::Fields fields;
     fields.reserve(8);
@@ -195,7 +198,7 @@ void run_v1_scan_bench(benchmark::State& state, const std::string& data, const C
     size_t total_fields = 0;
 
     for (auto _ : state) {
-        BenchCSVReader reader(opts, data);
+        BenchCSVReader reader(opts, data, max_read_chunk);
         size_t iter_rows = 0;
         size_t iter_fields = 0;
         while (true) {
@@ -239,6 +242,88 @@ void BM_SingleByte_Rows(benchmark::State& state) {
     run_v1_scan_bench(state, data, opts);
 }
 
+void BM_TwoByte_Rows(benchmark::State& state) {
+    static std::string data = [] {
+        std::string block;
+        for (size_t i = 0; i < 64; ++i) {
+            block.append(make_pretty_json_row(i, "||", "\r\n"));
+        }
+        std::string out;
+        out.reserve(1024 * block.size());
+        for (size_t b = 0; b < 1024; ++b) {
+            out.append(block);
+        }
+        return out;
+    }();
+    CSVParseOptions opts("\r\n", "||");
+    run_v1_scan_bench(state, data, opts);
+}
+
+void BM_FourByte_Rows(benchmark::State& state) {
+    static std::string data = [] {
+        std::string block;
+        for (size_t i = 0; i < 64; ++i) {
+            block.append(make_pretty_json_row(i, "|::|", "|;;|"));
+        }
+        std::string out;
+        out.reserve(1024 * block.size());
+        for (size_t b = 0; b < 1024; ++b) {
+            out.append(block);
+        }
+        return out;
+    }();
+    CSVParseOptions opts("|;;|", "|::|");
+    run_v1_scan_bench(state, data, opts);
+}
+
+void BM_ShortFields_Rows(benchmark::State& state) {
+    static std::string data = [] {
+        const std::string row = "1234||abcd||99.5||ok||xy||42\r\n";
+        std::string out;
+        out.reserve(65536 * row.size());
+        for (size_t i = 0; i < 65536; ++i) {
+            out.append(row);
+        }
+        return out;
+    }();
+    CSVParseOptions opts("\r\n", "||");
+    run_v1_scan_bench(state, data, opts);
+}
+
+void BM_Dense3AnchorDecoys_Rows(benchmark::State& state) {
+    // Every row is packed with 3-anchor decoys ("|XXoXX|" for "|^col+|" and "|XXXlXXX|" for "|^delim+|")
+    // that pass the 3-anchor SIMD filter and exercise _verify_candidate() rejection.
+    static std::string data = [] {
+        const std::string row =
+                "100|^col+|a|XXoXX|b|XXoXX|c|XXXlXXX|d|XXoXX|e|^col+|f|XXXlXXX|g|XXoXX|h|XXXlXXX|i|^col+|99.5|^delim+|";
+        std::string out;
+        out.reserve(65536 * row.size());
+        for (size_t i = 0; i < 65536; ++i) {
+            out.append(row);
+        }
+        return out;
+    }();
+    CSVParseOptions opts(kMultiRowDelim, kMultiColDelim);
+    run_v1_scan_bench(state, data, opts);
+}
+
+void BM_LongRecordSmallReads(benchmark::State& state) {
+    // 64 KiB records delivered in 4 KiB _fill_buffer() chunks to isolate the next_record()
+    // refill backup fix (O(N) vs O(N^2) rescan from pos=0).
+    static std::string data = [] {
+        const std::string big_field(64 * 1024, 'J');
+        const std::string row = "1|^col+|" + big_field + "|^col+|tail|^delim+|";
+        std::string out;
+        out.reserve(64 * row.size());
+        for (size_t i = 0; i < 64; ++i) {
+            out.append(row);
+        }
+        return out;
+    }();
+    CSVParseOptions opts(kMultiRowDelim, kMultiColDelim);
+    run_v1_scan_bench(state, data, opts, /*max_read_chunk=*/4096);
+}
+
 } // namespace
 
 BENCHMARK(BM_MultiByte_Rows)
@@ -256,6 +341,11 @@ BENCHMARK(BM_MultiByte_Bytes)
         ->Unit(benchmark::kMillisecond);
 
 BENCHMARK(BM_SingleByte_Rows)->Arg(65536)->Unit(benchmark::kMillisecond);
+BENCHMARK(BM_TwoByte_Rows)->Unit(benchmark::kMillisecond);
+BENCHMARK(BM_FourByte_Rows)->Unit(benchmark::kMillisecond);
+BENCHMARK(BM_ShortFields_Rows)->Unit(benchmark::kMillisecond);
+BENCHMARK(BM_Dense3AnchorDecoys_Rows)->Unit(benchmark::kMillisecond);
+BENCHMARK(BM_LongRecordSmallReads)->Unit(benchmark::kMillisecond);
 
 } // namespace starrocks
 
