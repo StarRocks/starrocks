@@ -14,8 +14,14 @@
 
 package com.starrocks.connector.parser.trino;
 
+import com.starrocks.qe.SqlModeHelper;
+import com.starrocks.sql.ast.OrderByElement;
 import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.SelectListItem;
+import com.starrocks.sql.ast.SelectRelation;
+import com.starrocks.sql.ast.expression.AnalyticExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.common.UnsupportedException;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.type.ArrayType;
@@ -30,7 +36,9 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Collectors;
 
 public class TrinoQueryTest extends TrinoTestBase {
     @BeforeAll
@@ -38,6 +46,53 @@ public class TrinoQueryTest extends TrinoTestBase {
         TrinoTestBase.beforeClass();
         starRocksAssert.getCtx().getSessionVariable().setCboPushDownAggregateMode(-1);
         starRocksAssert.getCtx().getSessionVariable().setEnableGlobalLateMaterialization(false);
+    }
+
+    @Test
+    public void testSortNullsTrinoSqlMode() {
+        String orderBy = "select ta from tall order by ta, tb desc, tc nulls first";
+        String window = "select row_number() over (order by tb desc) from tall";
+        String aggregate = "select array_agg(tc order by tb desc) from tall";
+
+        long sqlMode = connectContext.getSessionVariable().getSqlMode();
+        try {
+            // By default NULLs are first for ASC; SORT_NULLS_LAST moves them last for ASC but first for DESC
+            Assertions.assertEquals(List.of(true, false, true), nullsFirstOf(orderBy, sqlMode));
+            long nullsLast = sqlMode | SqlModeHelper.MODE_SORT_NULLS_LAST;
+            Assertions.assertEquals(List.of(false, true, true), nullsFirstOf(orderBy, nullsLast));
+            Assertions.assertEquals(List.of(true), nullsFirstOf(window, nullsLast));
+            Assertions.assertEquals(List.of(true), nullsFirstOf(aggregate, nullsLast));
+
+            // SORT_NULLS_TRINO places NULLs last in both directions, keeps an explicit NULLS FIRST, and takes
+            // precedence over SORT_NULLS_LAST
+            for (long mode : new long[] {sqlMode | SqlModeHelper.MODE_SORT_NULLS_TRINO,
+                    nullsLast | SqlModeHelper.MODE_SORT_NULLS_TRINO}) {
+                Assertions.assertEquals(List.of(false, false, true), nullsFirstOf(orderBy, mode));
+                Assertions.assertEquals(List.of(false), nullsFirstOf(window, mode));
+                Assertions.assertEquals(List.of(false), nullsFirstOf(aggregate, mode));
+            }
+        } finally {
+            connectContext.getSessionVariable().setSqlMode(sqlMode);
+        }
+    }
+
+    // The NULLS FIRST flag of each sort item in the query's ORDER BY and in its window and aggregate ORDER BYs
+    private static List<Boolean> nullsFirstOf(String sql, long sqlMode) {
+        connectContext.getSessionVariable().setSqlMode(sqlMode);
+        QueryStatement stmt = (QueryStatement) SqlParser.parse(sql, connectContext.getSessionVariable()).get(0);
+        List<OrderByElement> elements = new ArrayList<>();
+        if (stmt.getQueryRelation().hasOrderByClause()) {
+            elements.addAll(stmt.getQueryRelation().getOrderBy());
+        }
+        for (SelectListItem item : ((SelectRelation) stmt.getQueryRelation()).getSelectList().getItems()) {
+            if (item.getExpr() instanceof AnalyticExpr analytic) {
+                elements.addAll(analytic.getOrderByElements());
+            } else if (item.getExpr() instanceof FunctionCallExpr call
+                    && call.getParams().getOrderByElements() != null) {
+                elements.addAll(call.getParams().getOrderByElements());
+            }
+        }
+        return elements.stream().map(OrderByElement::getNullsFirstParam).collect(Collectors.toList());
     }
 
     @Test
