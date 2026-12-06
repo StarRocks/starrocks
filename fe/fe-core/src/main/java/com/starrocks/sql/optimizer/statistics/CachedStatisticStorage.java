@@ -314,6 +314,13 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
                                                                        boolean queryTriggerAnalyzeEnabled) {
         Preconditions.checkState(table != null);
 
+        // A table ANALYZE cannot collect (JDBC, ...) never has stored column statistics. Looking them up
+        // anyway fails in the loader (StatisticsUtils.getTableByUUID rejects a JDBC table's 3-part UUID)
+        // with an IllegalStateException per planning.
+        if (!table.isNativeTableOrMaterializedView() && !table.isAnalyzableExternalTable()) {
+            return getDefaultConnectorTableStatistics(columns);
+        }
+
         // get Statistics Table column info, just return default column statistics
         if (StatisticUtils.statisticTableBlackListCheck(table.getId())) {
             return getDefaultConnectorTableStatistics(columns);
@@ -387,6 +394,10 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
     @Override
     public List<ConnectorTableColumnStats> getConnectorTableStatisticsSync(Table table, List<String> columns) {
         Preconditions.checkState(table != null);
+
+        if (!table.isNativeTableOrMaterializedView() && !table.isAnalyzableExternalTable()) {
+            return getDefaultConnectorTableStatistics(columns);
+        }
 
         if (!StatisticUtils.checkStatisticTableStateNormal()) {
             return getDefaultConnectorTableStatistics(columns);
@@ -735,6 +746,9 @@ public class CachedStatisticStorage implements StatisticStorage, MemoryTrackable
     @Override
     public Map<String, Histogram> getConnectorHistogramStatistics(Table table, List<String> columns) {
         Preconditions.checkState(table != null);
+        if (!table.isNativeTableOrMaterializedView() && !table.isAnalyzableExternalTable()) {
+            return Maps.newHashMap();
+        }
 
         List<ConnectorTableColumnKey> cacheKeys = new ArrayList<>();
         for (String columnName : columns) {
