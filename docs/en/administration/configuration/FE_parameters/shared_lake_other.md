@@ -956,6 +956,15 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Description: How many more times the commit of an Iceberg `rewrite_data_files` is retried on a freshly loaded table after Iceberg's own commit retries (table property `commit.retry.num-retries`) all lose to concurrent commits from other writers, for example a streaming job that keeps appending to the table. The retries back off exponentially from 1 second up to 30 seconds. Conflicting changes, such as a concurrent delete on a file being rewritten, are never retried. `0` disables these retries. The whole commit must still finish within `iceberg_commit_queue_timeout_seconds`.
 - Introduced in: -
 
+### `iceberg_column_statistics_auto_max_data_files`
+
+- Default: 50000
+- Type: Long
+- Unit: Count
+- Is mutable: Yes
+- Description: An Iceberg table whose snapshot lists at most this many data files (the snapshot summary's `total-data-files`) and that has no ANALYZE statistics gets file-level statistics when it is queried: the real row count of the selected files and the column bounds, as if the session variable `enable_iceberg_column_statistics` were on. A larger table keeps the cheaper manifest-level row count estimate. Planning the file-level statistics takes about 12 microseconds per data file on the planning thread. `0` turns it off.
+- Introduced in: -
+
 ### `iceberg_commit_queue_max_size`
 
 - Default: 1000

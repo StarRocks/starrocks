@@ -956,6 +956,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: Iceberg `rewrite_data_files` 提交时，如果 Iceberg 自身的提交重试（表属性 `commit.retry.num-retries`）全部输给其他写入方的并发提交（例如持续向表中追加数据的流式作业），在重新加载的表上再重试的次数。重试间隔从 1 秒开始指数退避，最长 30 秒。存在冲突的修改（例如对正在重写的文件的并发删除）不会重试。设置为 `0` 关闭此重试。整个提交仍需在 `iceberg_commit_queue_timeout_seconds` 内完成。
 - 引入版本: -
 
+### `iceberg_column_statistics_auto_max_data_files`
+
+- 默认值: 50000
+- 类型: Long
+- 单位: 个
+- 是否可变: Yes
+- 描述: 如果 Iceberg 表的 snapshot 包含的数据文件数不超过该值（取 snapshot summary 的 `total-data-files`），并且这张表没有 ANALYZE 统计信息，则查询时会使用文件级统计信息：按选中文件得到真实行数以及列的上下界，效果等同于打开会话变量 `enable_iceberg_column_statistics`。更大的表仍使用开销较小的 manifest 级行数估算。文件级统计信息在规划线程上的开销约为每个数据文件 12 微秒。设置为 `0` 关闭。
+- 引入版本: -
+
 ### `iceberg_commit_queue_max_size`
 
 - 默认值: 1000
