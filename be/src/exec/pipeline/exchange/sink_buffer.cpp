@@ -591,13 +591,42 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
+        auto stub = brpc_least_loaded_selection_enabled() ? _select_stub_least_loaded(request)
+                                                          : _select_stub_round_robin(request);
         // A snapshot taken just before the send; other senders on the same stub may change it concurrently, which
         // is acceptable for a diagnostic counter.
-        update_peak(_peak_connection_in_flight_rpc, request.brpc_stub->num_in_flight_rpcs());
-        update_peak(_peak_connection_in_flight_bytes, request.brpc_stub->num_in_flight_payload_bytes());
-        request.brpc_stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
+        update_peak(_peak_connection_in_flight_rpc, stub->num_in_flight_rpcs());
+        update_peak(_peak_connection_in_flight_bytes, stub->num_in_flight_payload_bytes());
+        stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
     }
     return Status::OK();
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_round_robin(
+        const TransmitChunkInfo& request) {
+    return request.brpc_stub;
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_least_loaded(
+        const TransmitChunkInfo& request) {
+    // _send_rpc runs under SinkContext::mutex (held by _try_to_send_rpc), so the cached pool below is race-free.
+    auto& context = sink_ctx(request.fragment_instance_id.lo);
+    auto* cache = _fragment_ctx->runtime_state()->query_execution_services()->rpc->brpc_stub_cache;
+    if (cache != nullptr && context.stub_pool == nullptr) {
+        // Resolve the pool once (taking the process-global cache lock) and hold it for the query's lifetime.
+        // The cache keeps an in-use pool in the map so concurrent queries to the same endpoint keep sharing it
+        // and its load accounting, and only evicts it once no query references it. The per-chunk selection
+        // below then touches only the per-endpoint pool mutex, so there is nothing to renew here.
+        context.stub_pool = cache->get_or_create_pool(request.brpc_stub->endpoint());
+    }
+    if (context.stub_pool != nullptr) {
+        auto selected = context.stub_pool->acquire_least_loaded(request.brpc_stub->endpoint());
+        if (selected.ok()) {
+            return std::move(selected.value().stub);
+        }
+    }
+    // The pool can expire after a Channel retained its stub. Keep the old dispatch behavior as a safe fallback.
+    return _select_stub_round_robin(request);
 }
 
 } // namespace starrocks::pipeline

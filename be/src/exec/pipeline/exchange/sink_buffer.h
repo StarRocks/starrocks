@@ -27,6 +27,7 @@
 #include "base/brpc/disposable_closure.h"
 #include "base/phmap/phmap.h"
 #include "base/utility/defer_op.h"
+#include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc/internal_service_recoverable_stub.h"
 #include "exec/pipeline/fragment_context.h"
 #include "runtime/current_thread.h"
@@ -125,6 +126,12 @@ private:
     // send by rpc or http
     Status _send_rpc(DisposableClosure<PTransmitChunkResult, ClosureContext>* closure, const TransmitChunkInfo& req);
 
+    // Pick the stub that sends the request. Round robin uses the stub the channel was given at Channel::init, which
+    // BrpcStubCache hands out in round-robin order. Least-loaded picks the least-loaded stub of the destination's
+    // pool, and falls back to the channel's stub when there is no pool.
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub_round_robin(const TransmitChunkInfo& request);
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub_least_loaded(const TransmitChunkInfo& request);
+
     // Roughly estimate network time which is defined as the time between sending a and receiving a packet,
     // and the processing time of both sides are excluded
     // For each destination, we may send multiply packages at the same time, and the time is
@@ -179,6 +186,12 @@ private:
         Mutex in_flight_rpc_cids_mutex;
 
         TNetworkAddress dest_addrs;
+
+        // Cached least-loaded stub pool for this destination (only used when least-loaded selection is enabled).
+        // Resolved once and held for the query's lifetime so the per-chunk send path avoids the process-global
+        // BrpcStubCache lock; the cache keeps an in-use pool alive, so this reference also pins it in the cache.
+        // Only touched under `mutex`, which is held throughout _try_to_send_rpc/_send_rpc.
+        std::shared_ptr<BrpcStubCache::StubPool> stub_pool;
     };
     phmap::flat_hash_map<int64_t, std::unique_ptr<SinkContext>, StdHash<int64_t>> _sink_ctxs;
     SinkContext& sink_ctx(int64_t instance_id) { return *_sink_ctxs[instance_id]; }

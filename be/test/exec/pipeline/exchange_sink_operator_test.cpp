@@ -738,8 +738,128 @@ TEST_P(SinkBufferStubLoadTest, reports_peak_in_flight_on_stub) {
     EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
 }
 
+// single with more than one connection per server selects the least-loaded stub instead of the request's stub;
+// see single_mode_selects_least_loaded_stub.
 INSTANTIATE_TEST_SUITE_P(ConnectionTypes, SinkBufferStubLoadTest,
-                         testing::Combine(testing::Values("single", "pooled", "short"), testing::Values(1, 2)));
+                         testing::Values(std::make_tuple("single", 1), std::make_tuple("pooled", 1),
+                                         std::make_tuple("pooled", 2), std::make_tuple("short", 1),
+                                         std::make_tuple("short", 2)));
+
+TEST_F(SinkBufferConnectionLoadTest, single_mode_selects_least_loaded_stub) {
+    config::brpc_connection_type = "single";
+    config::brpc_max_connections_per_server = 2;
+
+    brpc::Server server;
+    HangingInternalService service(/*expected_requests*/ 3);
+    brpc::ServerOptions options;
+    options.num_threads = 4;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    const int port = server.listen_address().port;
+    DeferOp stop_server([&] {
+        service.release.count_down();
+        server.Stop(0);
+        server.Join();
+    });
+
+    BthreadTimer timer;
+    ASSERT_OK(timer.start());
+    BrpcStubCache cache(&timer);
+    RpcServices rpc_services;
+    rpc_services.brpc_stub_cache = &cache;
+    QueryExecutionServices query_execution_services = _exec_env->query_execution_services();
+    query_execution_services.rpc = &rpc_services;
+    _runtime_state->set_query_execution_services(&query_execution_services);
+    DeferOp restore_services(
+            [&] { _runtime_state->set_query_execution_services(&_exec_env->query_execution_services()); });
+
+    auto initial_stub = cache.get_stub(server.listen_address());
+    ASSERT_NE(nullptr, initial_stub);
+
+    // Three exchanges send one RPC each, all of which stay in flight.
+    std::vector<std::shared_ptr<SinkBuffer>> buffers;
+    for (int i = 0; i < 3; ++i) {
+        auto dest_id = make_dest_id(/*lo*/ 1000 + i);
+        auto buffer = make_remote_sink_buffer(port, dest_id);
+        buffer->incr_sinker(_runtime_state.get());
+        auto request = make_request(dest_id, port, initial_stub);
+        ASSERT_OK(buffer->add_request(request));
+        buffers.emplace_back(std::move(buffer));
+    }
+    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
+
+    // The first two RPCs each get their own stub (an idle one, then a new one), and the third, at the
+    // connection limit, shares one of them.
+    auto pool = cache.get_or_create_pool(initial_stub->endpoint());
+    ASSERT_EQ(2, pool->_stubs.size());
+    const auto in_flight_0 = pool->_stubs[0]->num_in_flight_rpcs();
+    const auto in_flight_1 = pool->_stubs[1]->num_in_flight_rpcs();
+    EXPECT_EQ(1, std::min(in_flight_0, in_flight_1));
+    EXPECT_EQ(2, std::max(in_flight_0, in_flight_1));
+
+    // The first exchange takes the idle stub.
+    RuntimeProfile first_profile("first single exchange");
+    buffers[0]->update_profile(&first_profile);
+    EXPECT_EQ(0, first_profile.get_counter("PeakConnectionInFlightRpcNum")->value());
+
+    // The second finds it busy and creates another stub.
+    RuntimeProfile second_profile("second single exchange");
+    buffers[1]->update_profile(&second_profile);
+    EXPECT_EQ(0, second_profile.get_counter("PeakConnectionInFlightRpcNum")->value());
+
+    // The third is at the connection limit and shares a busy stub.
+    RuntimeProfile third_profile("third single exchange");
+    buffers[2]->update_profile(&third_profile);
+    EXPECT_EQ(1, third_profile.get_counter("PeakConnectionInFlightRpcNum")->value());
+    EXPECT_GT(third_profile.get_counter("PeakConnectionInFlightBytes")->value(), 0);
+
+    // Cancelling fails the in-flight RPCs on the client side, which releases their accounting.
+    cancel_and_wait(buffers);
+    EXPECT_EQ(0, pool->_stubs[0]->num_in_flight_rpcs());
+    EXPECT_EQ(0, pool->_stubs[1]->num_in_flight_rpcs());
+    EXPECT_EQ(0, pool->_stubs[0]->num_in_flight_payload_bytes());
+    EXPECT_EQ(0, pool->_stubs[1]->num_in_flight_payload_bytes());
+}
+
+TEST_F(SinkBufferConnectionLoadTest, single_mode_falls_back_to_request_stub_without_cache) {
+    config::brpc_connection_type = "single";
+    config::brpc_max_connections_per_server = 2;
+
+    brpc::Server server;
+    HangingInternalService service;
+    brpc::ServerOptions options;
+    options.num_threads = 2;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    DeferOp stop_server([&] {
+        service.release.count_down();
+        server.Stop(0);
+        server.Join();
+    });
+
+    RpcServices rpc_services;
+    QueryExecutionServices query_execution_services = _exec_env->query_execution_services();
+    query_execution_services.rpc = &rpc_services;
+    _runtime_state->set_query_execution_services(&query_execution_services);
+    DeferOp restore_services(
+            [&] { _runtime_state->set_query_execution_services(&_exec_env->query_execution_services()); });
+
+    auto dest_id = make_dest_id(/*lo*/ 2000);
+    auto buffer = make_remote_sink_buffer(server.listen_address().port, dest_id);
+    buffer->incr_sinker(_runtime_state.get());
+    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address());
+    ASSERT_OK(stub->reset_channel());
+
+    auto request = make_request(dest_id, server.listen_address().port, stub);
+    ASSERT_OK(buffer->add_request(request));
+    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
+    // Without a stub cache the RPC goes to the request's stub, counted once.
+    EXPECT_EQ(1, stub->num_in_flight_rpcs());
+
+    cancel_and_wait({buffer});
+    EXPECT_EQ(0, stub->num_in_flight_rpcs());
+    EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
+}
 
 // cancel_one_sinker() must be safe when there are no in-flight RPCs registered (the swap-and-reset
 // runs against a freshly initialized, empty bthread_id_list).

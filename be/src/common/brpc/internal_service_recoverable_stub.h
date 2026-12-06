@@ -47,6 +47,15 @@ public:
     int64_t num_in_flight_rpcs() const { return _connection_load->num_in_flight_rpcs(); }
     int64_t num_in_flight_payload_bytes() const { return _connection_load->num_in_flight_payload_bytes(); }
 
+    const butil::EndPoint& endpoint() const { return _endpoint; }
+
+#ifdef BE_TEST
+    // Counts an RPC as in flight without sending one, so tests can make a stub look busy.
+    BrpcConnectionLoadGuard reserve_for_test(int64_t payload_bytes = 0) {
+        return _connection_load->reserve(payload_bytes);
+    }
+#endif
+
 private:
     friend class RecoverableChannel;
 
