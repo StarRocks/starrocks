@@ -1675,12 +1675,24 @@ CONF_mInt32(object_storage_fast_retry_get_short_attempts, "1");
 CONF_mInt64(object_storage_fast_retry_get_max_bytes, "1048576");
 // Upper bound of the extra requests that fast retry sends, in percent of the requests of each class on each
 // client. When sends that time out use up this budget, requests go without the short timeout until enough
-// requests complete normally. Each client starts with 100 tokens per class and holds at most 100. A request takes a
-// token before it is sent with the short timeout and gives it back unless that send times out, so concurrent
-// requests cannot exceed the budget; a request that finds no token goes without the short timeout. A GetObject takes
-// its token only when its idle limit runs out, to abort the send, and without one it is not aborted. 0 turns fast
-// retry off.
+// requests complete normally. Each client starts with object_storage_fast_retry_budget_max_tokens tokens per class,
+// and the tokens left never exceed that many. A request takes a token before it is sent with the short timeout and
+// gives it back unless that send times out, so concurrent requests cannot overdraw the budget; a request that finds
+// no token goes without the short timeout. Requests that complete normally earn tokens also while other sends hold
+// tokens, so the sends that hold a token at the same time can outnumber object_storage_fast_retry_budget_max_tokens.
+// A GetObject takes its token only when its idle limit runs out, to abort the send, and without one it is not
+// aborted. 0 turns fast retry off.
 CONF_mInt32(object_storage_fast_retry_budget_percent, "2");
+// Most tokens that the fast retry budget of each class holds on each client, and the tokens that each client starts
+// with. It bounds the extra requests that a burst of timeouts sends before object_storage_fast_retry_budget_percent
+// takes over. A PutObject or a HeadObject holds its token while its send carries the short timeout, so many such
+// sends in flight on one client can use up the tokens; the next ones then go without the short timeout until tokens
+// are given back or earned again. A change applies to the requests sent after it, also on the clients that exist
+// already; requests already in flight keep the value they started with. The tokens left are the value that a
+// request reads when it starts minus the tokens in use, that is taken and not yet given back or earned again, and
+// never less than 0. A change does not clear the tokens in use: with 10 of them, a value of 5 or 8 leaves no token,
+// 12 leaves 2 and 100 leaves 90. 0 turns fast retry off.
+CONF_mInt32(object_storage_fast_retry_budget_max_tokens, "100");
 
 // default: 16MB
 CONF_mInt64(experimental_s3_max_single_part_size, "16777216");
