@@ -24,8 +24,8 @@ BrpcConnectionLoadGuard::BrpcConnectionLoadGuard(std::shared_ptr<BrpcConnectionL
         : _load(std::move(load)),
           _payload_bytes(payload_bytes),
           _in_flight_before(_load->_num_in_flight_rpcs.fetch_add(1, std::memory_order_relaxed)),
-          _in_flight_bytes_before(_load->_in_flight_payload_bytes.fetch_add(_payload_bytes, std::memory_order_relaxed)) {
-}
+          _in_flight_bytes_before(
+                  _load->_in_flight_payload_bytes.fetch_add(_payload_bytes, std::memory_order_relaxed)) {}
 
 BrpcConnectionLoadGuard::~BrpcConnectionLoadGuard() {
     reset();
