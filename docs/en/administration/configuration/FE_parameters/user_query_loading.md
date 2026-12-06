@@ -1603,6 +1603,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The upper bound of the wait before a Routine Load job in `coordinated` mode retries after consecutive failed rounds. The wait doubles from 1 second with each failure, and is reset when a round succeeds. While the failed rounds all ran out of time, for example while the object storage is slow, the wait is at most 1 second or the job's `max_consume_duration`, whichever is longer, and each such round halves how long the rounds after it consume, until rounds succeed again. The next round starts after this wait or the job's `load_interval`, whichever is longer.
 - Introduced in: v4.2.1
 
+### `routine_load_offset_out_of_range_retry_timeout_second`
+
+- Default: 600
+- Type: Long
+- Unit: Seconds
+- Is mutable: Yes
+- Description: How long a Kafka Routine Load job keeps retrying, instead of pausing, after a task first fails with "Offset out of range" while the offset is still between the partition's beginning and latest offsets. This can happen briefly during a partition leader change. Before each retry, the task checks the partition's offsets with Kafka, and the job pauses at once if the offset is really out of range. `0` pauses the job at the first such error, as in earlier versions.
+- Introduced in: -
+
 ### `routine_load_task_consume_second`
 
 - Default: 15

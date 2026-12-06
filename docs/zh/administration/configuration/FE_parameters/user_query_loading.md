@@ -1602,6 +1602,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: `coordinated` 方式的 Routine Load 作业连续多轮失败后，重试前等待时间的上限。等待时间从 1 秒起随每次失败翻倍，任一轮成功后重新计算。如果失败的轮次都是超时（例如对象存储变慢时），等待时间不超过 1 秒和作业的 `max_consume_duration` 中较长的一个，并且每个超时的轮次会让之后轮次的消费时间减半，直到再有轮次成功。下一轮在这个等待时间和作业的 `load_interval` 中较长的一个过去之后开始。
 - 引入版本: v4.2.1
 
+### `routine_load_offset_out_of_range_retry_timeout_second`
+
+- 默认值: 600
+- 类型: Long
+- 单位: 秒
+- 是否可变: Yes
+- 描述: Kafka Routine Load 任务首次因 "Offset out of range" 失败、且该 Offset 仍位于分区的起始 Offset 与最新 Offset 之间时，作业持续重试而不暂停的最长时间。这种情况可能在分区 Leader 切换期间短暂出现。每次重试前，任务会向 Kafka 检查分区的 Offset；如果 Offset 确实超出范围，作业会立即暂停。设置为 `0` 时，作业在首次遇到该错误时即暂停，与之前版本的行为一致。
+- 引入版本: -
+
 ### `routine_load_task_consume_second`
 
 - 默认值: 15
