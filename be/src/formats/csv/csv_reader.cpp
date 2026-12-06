@@ -14,14 +14,27 @@
 
 #include "formats/csv/csv_reader.h"
 
+#include <algorithm>
 #include <unordered_set>
 
+#include "base/simd/byte_match_mask.h"
 #include "base/string/trim.h"
+#include "base/testutil/sync_point.h"
+#include "common/config_scan_io_fwd.h"
 #include "runtime/current_thread.h"
 
 namespace starrocks {
 
 using Field = Slice;
+
+CSVReader::CSVReader(const CSVParseOptions& parse_options, const size_t bufferSize)
+        : _parse_options(parse_options),
+          _storage(bufferSize),
+          _buff(_storage.data(), _storage.size()),
+          _simd_csv_enabled(config::enable_simd_csv) {
+    _row_delimiter_length = parse_options.row_delimiter.size();
+    _column_delimiter_length = parse_options.column_delimiter.size();
+}
 
 inline bool CSVReader::is_column_delimiter(bool expandBuffer) {
     if (LIKELY(_column_delimiter_length == 1)) {
@@ -105,6 +118,7 @@ char* CSVReader::escapeDataPtr() {
 }
 
 Status CSVReader::buffInit() {
+    _invalidate_special_window();
 #ifndef CSVBENCHMARK
     _buff.compact();
     if (_buff.free_space() > 0) {
@@ -115,6 +129,10 @@ Status CSVReader::buffInit() {
 }
 
 Status CSVReader::readMore(bool expandBuffer) {
+    // A window never reaches past the limit it was computed at, and a refill here keeps the bytes
+    // before that limit at their offsets, so the window would stay correct. It is dropped anyway,
+    // so that nothing depends on every _fill_buffer() override keeping the bytes in place.
+    _invalidate_special_window();
     // Once a read of this more_rows() call has timed out, the row being parsed cannot be completed in this call.
     // Every later read fails at once too, also one inside is_row_delimiter() or is_column_delimiter(), which only
     // returns false: the parser then reaches NEWROW without taking bytes of a delimiter for data, and parses the
@@ -135,6 +153,51 @@ Status CSVReader::readMore(bool expandBuffer) {
         _read_timeout = st;
     }
     return st;
+}
+
+size_t CSVReader::_plain_run_length_slow(bool in_enclose) {
+    TEST_SYNC_POINT_CALLBACK("CSVReader::_plain_run_length_slow", nullptr);
+    const size_t pos = _buff.position_offset();
+    const size_t limit = _buff.limit_offset();
+    DCHECK_LE(pos, limit);
+    size_t p = pos;
+    while (p < limit) {
+        if (p < _special_win_begin || p >= _special_win_end) {
+            const size_t len = std::min(limit - p, SIMD::kByteMatchMaskWidth);
+            const char* data = _buff.base_ptr() + p;
+            // In a long column most blocks have no special byte at all, and testing for that is
+            // cheaper than building the two masks. Where the columns are short nearly every block
+            // has one and the test would only add to the cost, so it is made only right after a
+            // block that had none.
+            const bool after_plain_block = _special_win_end == p && _special_win_begin != _special_win_end &&
+                                           (_special_quote_mask | _special_delim_mask) == 0;
+            if (after_plain_block && len == SIMD::kByteMatchMaskWidth &&
+                !SIMD::byte_eq_any4_in_block(data, _parse_options.enclose, _parse_options.escape,
+                                             _parse_options.row_delimiter[0], _parse_options.column_delimiter[0])) {
+                TEST_SYNC_POINT_CALLBACK("CSVReader::_plain_run_length_slow:plain_block", nullptr);
+                _special_quote_mask = 0;
+                _special_delim_mask = 0;
+            } else {
+                SIMD::byte_eq_any2_mask_pair(data, len, _parse_options.enclose, _parse_options.escape,
+                                             _parse_options.row_delimiter[0], _parse_options.column_delimiter[0],
+                                             &_special_quote_mask, &_special_delim_mask);
+            }
+            _special_win_begin = p;
+            _special_win_end = p + len;
+        }
+        uint64_t special = in_enclose ? _special_quote_mask : (_special_quote_mask | _special_delim_mask);
+        if (_special_win_begin == p && _special_win_end - p == SIMD::kByteMatchMaskWidth &&
+            __builtin_popcountll(special) >= (in_enclose ? kDenseWindowQuotes : kDenseWindowSpecials)) {
+            TEST_SYNC_POINT_CALLBACK("CSVReader::_plain_run_length_slow:dense", nullptr);
+            _scalar_until = _special_win_end + kScalarSpan;
+        }
+        special >>= (p - _special_win_begin);
+        if (special != 0) {
+            return p + __builtin_ctzll(special) - pos;
+        }
+        p = _special_win_end;
+    }
+    return limit - pos;
 }
 
 #define DOUBLE_CHECK_AVAILABLE()                \
@@ -165,7 +228,35 @@ Status CSVReader::readMore(bool expandBuffer) {
         DOUBLE_CHECK_AVAILABLE()           \
     }
 
-Status CSVReader::more_rows() {
+// What follows an ordinary byte outside enclosed columns when the SIMD paths are on. Short columns
+// often end right there: a row or column delimiter of one character is taken on the spot, exactly
+// as the checks at the top of the ORDINARY case would take it on the next iteration, which saves
+// that iteration. Delimiters of several characters are left to those checks, which may have to
+// read more data. Otherwise the plain bytes that _plain_run_length() vouches for are skipped:
+// each of them would take the "ordinary byte" branch of the ORDINARY case, which does nothing
+// but step over it. The macro leaves the switch with `break`: use it only directly in a case of
+// the switch in more_rows(), never inside a loop there.
+#define AFTER_ORDINARY_BYTE()                                                                  \
+    if (LIKELY(simd_csv)) {                                                                    \
+        if (_buff.available() >= 1) {                                                          \
+            const char next = *(_buff.position());                                             \
+            if (_row_delimiter_length == 1 && next == _parse_options.row_delimiter[0]) {       \
+                _buff.skip(1);                                                                 \
+                curState = NEWROW;                                                             \
+                break;                                                                         \
+            }                                                                                  \
+            if (_column_delimiter_length == 1 && next == _parse_options.column_delimiter[0] && \
+                next != _parse_options.row_delimiter[0]) {                                     \
+                _buff.skip(1);                                                                 \
+                curState = COLUMN_DELIMITER;                                                   \
+                break;                                                                         \
+            }                                                                                  \
+        }                                                                                      \
+        _buff.skip(_plain_run_length(false));                                                  \
+    }
+
+template <bool kSimd>
+Status CSVReader::_more_rows() {
     if (UNLIKELY(_limit > 0 && _parsed_bytes > _limit)) {
         return Status::EndOfFile("Reached limit");
     }
@@ -196,6 +287,7 @@ Status CSVReader::more_rows() {
     // form a "\r\n" sequence. The length accounting in NEWROW must debit
     // one additional byte when this is set. See issue #51725.
     bool enclose_trailing_cr_consumed = false;
+    constexpr bool simd_csv = kSimd;
     _columns.clear();
     while (true) {
         // At the end of a row, or the end of a column, no new data is read.
@@ -245,10 +337,24 @@ Status CSVReader::more_rows() {
                 column_start = _buff.position_offset();
                 curState = ENCLOSE;
                 is_enclose_column = true;
+                // The ENCLOSE case steps over every byte that is neither the enclose nor the
+                // escape character and does nothing else with it.
+                if (LIKELY(simd_csv)) {
+                    _buff.skip(_plain_run_length(true));
+                }
                 break;
             }
             curState = ORDINARY;
             _buff.skip(1);
+            // The next iteration is the ORDINARY case, which does for the next byte just what it
+            // does after an ordinary byte of its own, provided its trim_space check has nothing
+            // to do. That check acts when preState is ENCLOSE. As the states are wired today
+            // preState is never ENCLOSE here with trim_space on (the ORDINARY case resets it
+            // when an enclosed column ends), so the condition only keeps this shortcut from
+            // depending on that.
+            if (!(UNLIKELY(_parse_options.trim_space) && preState == ENCLOSE)) {
+                AFTER_ORDINARY_BYTE()
+            }
             break;
 
         // ENCLOSE state can only be entered with a START state.
@@ -305,6 +411,11 @@ Status CSVReader::more_rows() {
             }
             // other character
             _buff.skip(1);
+            // Every following byte that is neither the enclose nor the escape character would
+            // take this same branch: skip those that _plain_run_length() vouches for.
+            if (LIKELY(simd_csv)) {
+                _buff.skip(_plain_run_length(true));
+            }
             break;
 
         case ENCLOSE_ESCAPE:
@@ -376,6 +487,9 @@ Status CSVReader::more_rows() {
 
             _buff.skip(1);
             curState = ORDINARY;
+            // The trim_space check at the top of this case no longer applies to the bytes that
+            // follow: it has reset preState.
+            AFTER_ORDINARY_BYTE()
             break;
 
         case COLUMN_DELIMITER:
@@ -511,6 +625,14 @@ Status CSVReader::more_rows() {
     }
 }
 
+Status CSVReader::more_rows() {
+    // The state machine is compiled twice. The loop that takes one byte at a time is sensitive to
+    // the code around it: with the SIMD paths compiled into the same function it ran several
+    // percent slower even when they were switched off. The copy without them is the loop as it is
+    // without the SIMD paths.
+    return _simd_csv_enabled ? _more_rows<true>() : _more_rows<false>();
+}
+
 Status CSVReader::next_record(CSVRow& row) {
     row.columns.clear();
     if (_csv_buff.empty()) {
@@ -600,9 +722,9 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
     const size_t size = record.size;
 
     if (_column_delimiter_length == 1) {
-        // Optimized: use memchr for SIMD-optimized character search
         const char delimiter = _parse_options.column_delimiter[0];
         const char* end = record.data + size;
+        const size_t fields_before = columns->size();
 
         // Handle empty string case
         if (size == 0) {
@@ -610,33 +732,70 @@ void CSVReader::split_record(const Record& record, Fields* columns) const {
             return;
         }
 
-        while (ptr <= end) {
-            const char* next_delimiter = nullptr;
-            if (ptr < end) {
-                next_delimiter = static_cast<const char*>(memchr(ptr, delimiter, end - ptr));
-            }
-
-            if (next_delimiter == nullptr) {
-                // No more delimiters found, add the remaining part
-                if (_parse_options.trim_space) {
-                    std::string_view field = trim_spaces({value, static_cast<size_t>(end - value)});
-                    columns->emplace_back(field.data(), field.size());
-                } else {
-                    columns->emplace_back(value, end - value);
-                }
-                break;
+        auto add_field = [&](const char* field_begin, const char* field_end) {
+            if (_parse_options.trim_space) {
+                std::string_view field = trim_spaces({field_begin, static_cast<size_t>(field_end - field_begin)});
+                columns->emplace_back(field.data(), field.size());
             } else {
-                // Found delimiter, add the field
-                if (_parse_options.trim_space) {
-                    std::string_view field = trim_spaces({value, static_cast<size_t>(next_delimiter - value)});
-                    columns->emplace_back(field.data(), field.size());
-                } else {
-                    columns->emplace_back(value, next_delimiter - value);
+                columns->emplace_back(field_begin, field_end - field_begin);
+            }
+        };
+
+        // Looking at 64-byte blocks saves the cost of one memchr call per field, but memchr gets
+        // through bytes that have no delimiter faster than the block loop does. With fields of a
+        // few hundred bytes and more the calls are few and the bytes many, and memchr is the
+        // faster of the two. The fields of this record are taken to be as many as those of the
+        // previous one, which gives their average length before the record is looked at.
+        const bool long_fields = _last_record_fields != 0 && size >= _last_record_fields * kLongFieldBytes;
+        if (_simd_csv_enabled && !long_fields) {
+            TEST_SYNC_POINT_CALLBACK("CSVReader::split_record:simd", nullptr);
+            // Look at the record 64 bytes at a time. A block without the delimiter costs one cheap
+            // test; for a block with delimiters, one bit mask gives the positions of all of them.
+            // No memchr call per field.
+            auto add_fields = [&](const char* block, uint64_t delimiters) {
+                while (delimiters != 0) {
+                    const char* next_delimiter = block + __builtin_ctzll(delimiters);
+                    delimiters &= delimiters - 1;
+                    add_field(value, next_delimiter);
+                    value = next_delimiter + 1;
                 }
+            };
+            const char* scan = record.data;
+            if (size >= SIMD::kByteMatchMaskWidth) {
+                for (; static_cast<size_t>(end - scan) >= SIMD::kByteMatchMaskWidth;
+                     scan += SIMD::kByteMatchMaskWidth) {
+                    if (SIMD::byte_eq_any_in_block(scan, delimiter)) {
+                        add_fields(scan, SIMD::byte_eq_mask(scan, SIMD::kByteMatchMaskWidth, delimiter));
+                    }
+                }
+                if (scan < end) {
+                    // Fewer bytes than a block are left, and a partial block is costlier to
+                    // compare than a whole one. Take the whole block that ends with the record
+                    // instead. The first bytes of that block were handled above: clear their bits.
+                    const char* last_block = end - SIMD::kByteMatchMaskWidth;
+                    if (SIMD::byte_eq_any_in_block(last_block, delimiter)) {
+                        const size_t handled = scan - last_block;
+                        add_fields(last_block, SIMD::byte_eq_mask(last_block, SIMD::kByteMatchMaskWidth, delimiter) >>
+                                                       handled << handled);
+                    }
+                }
+            } else {
+                add_fields(scan, SIMD::byte_eq_mask(scan, size, delimiter));
+            }
+        } else {
+            while (ptr < end) {
+                const char* next_delimiter = static_cast<const char*>(memchr(ptr, delimiter, end - ptr));
+                if (next_delimiter == nullptr) {
+                    break;
+                }
+                add_field(value, next_delimiter);
                 value = next_delimiter + 1;
                 ptr = next_delimiter + 1;
             }
         }
+        // The part after the last delimiter, which is empty when the record ends with one.
+        add_field(value, end);
+        _last_record_fields = columns->size() - fields_before;
     } else {
         const auto* const base = ptr;
 
