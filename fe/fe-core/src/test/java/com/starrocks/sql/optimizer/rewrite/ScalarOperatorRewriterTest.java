@@ -208,7 +208,7 @@ public class ScalarOperatorRewriterTest {
     @Test
     public void testRangeExtractSelfComparison() {
         for (BinaryType selfOp : new BinaryType[] {BinaryType.GT, BinaryType.GE, BinaryType.LT}) {
-            ColumnRefOperator v = new ColumnRefOperator(1, IntegerType.INT, "v", false);
+            ColumnRefOperator v = new ColumnRefOperator(1, Type.INT, "v", false);
             ScalarOperator self = new BinaryPredicateOperator(selfOp, v, v);
             ScalarOperator range = new BinaryPredicateOperator(BinaryType.GT, v, ConstantOperator.createInt(1));
             ScalarOperator isNull = new IsNullPredicateOperator(false, v);
