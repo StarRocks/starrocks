@@ -257,6 +257,7 @@ public class HeartbeatMgr extends LeaderDaemon {
                             GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getComputeNode(hbResponse.getBeId());
                 }
                 if (computeNode != null) {
+                    long lastStartTime = computeNode.getLastStartTime();
                     boolean isChanged = computeNode.handleHbResponse(hbResponse, isReplay);
                     if (hbResponse.getStatus() != HbStatus.OK) {
                         // invalid all connections cached in ClientPool
@@ -267,6 +268,11 @@ public class HeartbeatMgr extends LeaderDaemon {
                                     .abortTxnWhenCoordinateBeDown(computeNode.getHost(), 100);
                         }
                     } else {
+                        if (!isReplay && computeNode.getLastStartTime() > lastStartTime) {
+                            // The node restarted, maybe without ever being found dead.
+                            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTxnWhenCoordinateBeRestart(
+                                    computeNode.getId(), computeNode.getHost(), computeNode.getLastStartTime());
+                        }
                         if (RunMode.isSharedDataMode() && !isReplay) {
                             // addWorker
                             int starletPort = computeNode.getStarletPort();

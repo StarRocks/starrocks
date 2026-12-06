@@ -1386,6 +1386,32 @@ public class GlobalTransactionMgr implements MemoryTrackable {
         }
     }
 
+    /**
+     * A coordinate BE that restarts faster than it is found dead never gets abortTxnWhenCoordinateBeDown, and the
+     * loads its old process coordinated would hold their transactions and labels until the transaction timeout.
+     * So abort the PREPARE transactions that it began before startTime, the time its current process started.
+     * startTime comes from the BE's clock: the BE sets it on the first heartbeat that its new process answers, which
+     * is also the heartbeat that tells it where the leader is, so the new process cannot begin a transaction earlier.
+     */
+    public void abortTxnWhenCoordinateBeRestart(long backendId, String host, long startTime) {
+        for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
+            List<Long> txnIds = dbTransactionMgr.getPrepareTxnIdsByCoordinateBeBefore(backendId, host, startTime);
+            if (txnIds.isEmpty()) {
+                continue;
+            }
+            LOG.info("coordinate BE {} (id {}) restarted at {}, abort the transactions it began before: {}",
+                    host, backendId, startTime, txnIds);
+            for (Long txnId : txnIds) {
+                try {
+                    dbTransactionMgr.abortTransaction(txnId, false, "coordinate BE restarted", null,
+                            Collections.emptyList(), Collections.emptyList());
+                } catch (StarRocksException e) {
+                    LOG.warn("Abort txn {} on restarted coordinate BE {} failed, msg={}", txnId, host, e.getMessage());
+                }
+            }
+        }
+    }
+
     public void saveTransactionStateV2(ImageWriter imageWriter) throws IOException, SRMetaBlockException {
         int txnNum = getTransactionNum();
         final int cnt = 2 + txnNum;

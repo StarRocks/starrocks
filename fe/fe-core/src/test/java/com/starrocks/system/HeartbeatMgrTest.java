@@ -36,9 +36,11 @@ package com.starrocks.system;
 
 import com.starrocks.catalog.FsBroker;
 import com.starrocks.common.Pair;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.Util;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.persist.HbPackage;
 import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.NodeMgr;
@@ -57,6 +59,7 @@ import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TRunMode;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.transaction.GlobalTransactionMgr;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
@@ -279,6 +282,66 @@ public class HeartbeatMgrTest {
                 Assertions.assertEquals(TRunMode.SHARED_DATA, masterInfo.getRun_mode());
             }
         };
+    }
+
+    // The leader aborts the transactions of a node whose start time moved forward, even though the node, back within
+    // the heartbeat retry window, was never found dead.
+    @Test
+    public void testRestartedBackendAbortsTxnsItCoordinated(@Mocked SystemInfoService clusterInfo,
+                                                           @Mocked GlobalTransactionMgr txnMgr) {
+        ComputeNode cn = new ComputeNode(10001, "192.168.1.1", 9050);
+        new Expectations() {
+            {
+                nodeMgr.getClusterInfo();
+                minTimes = 0;
+                result = clusterInfo;
+
+                clusterInfo.getBackend(10001L);
+                minTimes = 0;
+                result = null;
+
+                clusterInfo.getComputeNode(10001L);
+                minTimes = 0;
+                result = cn;
+
+                globalStateMgr.getGlobalTransactionMgr();
+                minTimes = 0;
+                result = txnMgr;
+            }
+        };
+
+        HeartbeatMgr mgr = new HeartbeatMgr(false);
+        handleBackendHeartbeat(mgr, 1000L, false);
+        // the same process again
+        handleBackendHeartbeat(mgr, 1000L, false);
+        handleBackendHeartbeat(mgr, 2000L, false);
+        // a follower leaves it to the leader
+        handleBackendHeartbeat(mgr, 3000L, true);
+
+        new Verifications() {
+            {
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", 1000_000L);
+                times = 1;
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", 2000_000L);
+                times = 1;
+                txnMgr.abortTxnWhenCoordinateBeRestart(anyLong, anyString, 3000_000L);
+                times = 0;
+            }
+        };
+    }
+
+    private static void handleBackendHeartbeat(HeartbeatMgr mgr, long rebootTimeSecond, boolean isReplay) {
+        BackendHbResponse response = new BackendHbResponse(10001, 9060, 8040, 8060, 0,
+                System.currentTimeMillis(), "", 8, 1L << 30);
+        response.setRebootTime(rebootTimeSecond);
+        if (isReplay) {
+            response.aliveStatus = HeartbeatResponse.AliveStatus.ALIVE;
+            HbPackage hbPackage = new HbPackage();
+            hbPackage.addHbResponse(response);
+            mgr.replayHearbeat(hbPackage);
+        } else {
+            Deencapsulation.invoke(mgr, "handleHbResponse", response, false);
+        }
     }
 
     // With the mocked GlobalStateMgr (isReady() true, no valid leader lease) a real worker self-stops

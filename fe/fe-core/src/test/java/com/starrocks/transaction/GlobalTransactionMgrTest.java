@@ -2095,4 +2095,69 @@ public class GlobalTransactionMgrTest {
         assertEquals(TransactionStatus.COMMITTED, fakeEditLog.getTransaction(txn3).getTransactionStatus());
         assertEquals(PhysicalPartition.PARTITION_INIT_VERSION + 3, physicalPartition.getNextVersion());
     }
+
+    // A coordinator BE that restarts within the heartbeat retry window is never found dead. Its restart aborts the
+    // PREPARE transactions that it began before, and only those.
+    @Test
+    public void testAbortTxnWhenCoordinateBeRestart() throws StarRocksException {
+        FakeGlobalStateMgr.setGlobalStateMgr(masterGlobalStateMgr);
+        long backendId = 10001L;
+        String host = "192.168.0.1";
+        long startTime = 2000L;
+        long beforeRestart = startTime - 1000L;
+        long afterRestart = startTime + 1000L;
+
+        long orphan = beginTxnAt("orphan", TransactionState.TxnCoordinator.fromBackend(host, backendId), beforeRestart);
+        // A transaction replayed from the edit log has no backend id, only the host.
+        long replayedOrphan = beginTxnAt("replayed_orphan",
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.BE, host), beforeRestart);
+        long newProcess = beginTxnAt("new_process", TransactionState.TxnCoordinator.fromBackend(host, backendId),
+                afterRestart);
+        long sameHostOtherBackend = beginTxnAt("same_host_other_backend",
+                TransactionState.TxnCoordinator.fromBackend(host, backendId + 1), beforeRestart);
+        long otherHost = beginTxnAt("other_host",
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.BE, "192.168.0.2"), beforeRestart);
+        long feCoordinated = beginTxnAt("fe_coordinated",
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, host), beforeRestart);
+        long committed = beginTxnAt("committed", TransactionState.TxnCoordinator.fromBackend(host, backendId),
+                beforeRestart);
+        masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, committed, buildTransTablets(),
+                Lists.newArrayList(), null);
+        long prepared = beginTxnAt("prepared", TransactionState.TxnCoordinator.fromBackend(host, backendId),
+                beforeRestart);
+        masterTransMgr.prepareTransaction(GlobalStateMgrTestUtil.testDbId1, prepared, -1, buildTransTablets(),
+                Lists.newArrayList(), null);
+
+        masterTransMgr.abortTxnWhenCoordinateBeRestart(backendId, host, startTime);
+
+        for (long txnId : List.of(orphan, replayedOrphan)) {
+            TransactionState state = masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, txnId);
+            assertEquals(TransactionStatus.ABORTED, state.getTransactionStatus(), state.getLabel());
+            assertEquals("coordinate BE restarted", state.getReason());
+        }
+        for (long txnId : List.of(newProcess, sameHostOtherBackend, otherHost, feCoordinated)) {
+            TransactionState state = masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, txnId);
+            assertEquals(TransactionStatus.PREPARE, state.getTransactionStatus(), state.getLabel());
+        }
+        assertEquals(TransactionStatus.COMMITTED,
+                masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, committed).getTransactionStatus());
+        assertEquals(TransactionStatus.PREPARED,
+                masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, prepared).getTransactionStatus());
+    }
+
+    private long beginTxnAt(String label, TransactionState.TxnCoordinator coordinator, long prepareTime)
+            throws StarRocksException {
+        long txnId = masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), label, coordinator,
+                LoadJobSourceType.BACKEND_STREAMING, Config.stream_load_default_timeout_second);
+        masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, txnId).setPrepareTime(prepareTime);
+        return txnId;
+    }
+
+    private static List<TabletCommitInfo> buildTransTablets() {
+        return Lists.newArrayList(
+                new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId1),
+                new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId2),
+                new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId3));
+    }
 }
