@@ -210,6 +210,9 @@ private:
 
     std::atomic<int64_t> _rpc_count = 0;
     std::atomic<int64_t> _rpc_cumulative_time = 0;
+    // The most RPCs and payload bytes already in flight on the stub when this sink sent an RPC.
+    std::atomic<int64_t> _peak_connection_in_flight_rpc = 0;
+    std::atomic<int64_t> _peak_connection_in_flight_bytes = 0;
 
     std::unique_ptr<MemTracker> _buffered_mem_usage;
     // RuntimeProfile counters

@@ -225,6 +225,19 @@ void SinkBuffer::update_profile(RuntimeProfile* profile) {
     COUNTER_SET(network_timer, _network_time());
     COUNTER_SET(overall_timer, _last_receive_time - _first_send_time);
 
+    // The most RPCs and bytes, from this or any other query or load, already in flight on the bRPC stub when this
+    // exchange sent an RPC. These are peaks, so merge them like PeakRequestBytes rather than summing them across
+    // instances.
+    RuntimeProfile::Counter* peak_connection_in_flight_counter =
+            profile->add_counter("PeakConnectionInFlightRpcNum", TUnit::UNIT,
+                                 RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    RuntimeProfile::Counter* peak_connection_in_flight_bytes_counter =
+            profile->add_counter("PeakConnectionInFlightBytes", TUnit::BYTES,
+                                 RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    COUNTER_SET(peak_connection_in_flight_counter, _peak_connection_in_flight_rpc.load(std::memory_order_relaxed));
+    COUNTER_SET(peak_connection_in_flight_bytes_counter,
+                _peak_connection_in_flight_bytes.load(std::memory_order_relaxed));
+
     const int64_t buffer_full_time = _full_time.load();
     const int64_t pending_finish_time = MonotonicNanos() - _pending_timestamp;
     COUNTER_SET(buffer_full_timer, buffer_full_time);
@@ -578,6 +591,10 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
+        // A snapshot taken just before the send; other senders on the same stub may change it concurrently, which
+        // is acceptable for a diagnostic counter.
+        update_peak(_peak_connection_in_flight_rpc, request.brpc_stub->num_in_flight_rpcs());
+        update_peak(_peak_connection_in_flight_bytes, request.brpc_stub->num_in_flight_payload_bytes());
         request.brpc_stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
     }
     return Status::OK();
