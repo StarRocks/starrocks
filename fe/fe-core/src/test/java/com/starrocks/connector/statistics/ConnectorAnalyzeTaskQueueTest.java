@@ -15,6 +15,7 @@
 package com.starrocks.connector.statistics;
 
 import com.google.common.collect.Lists;
+import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.Table;
@@ -24,14 +25,10 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.plan.ConnectorPlanTestBase;
 import com.starrocks.statistic.AnalyzeStatus;
-<<<<<<< HEAD
-=======
 import com.starrocks.statistic.ColumnStatsMeta;
-import com.starrocks.statistic.ExternalAnalyzeStatus;
 import com.starrocks.statistic.ExternalBasicStatsMeta;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.StatsConstants;
->>>>>>> 288f9c7 ([BugFix] Stop re-checking external tables that a triggered analyze found up to date (#85612))
 import com.starrocks.utframe.UtFrameUtils;
 import io.trino.hive.$internal.org.apache.commons.lang3.tuple.Triple;
 import mockit.Mock;
@@ -40,6 +37,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -395,7 +393,6 @@ public class ConnectorAnalyzeTaskQueueTest {
         ExternalBasicStatsMeta meta = new ExternalBasicStatsMeta("hive0", "partitioned_db", "orders",
                 Lists.newArrayList("o_custkey"), StatsConstants.AnalyzeType.FULL, columnStatsMeta.getUpdateTime(),
                 Maps.newHashMap());
-        meta.setTableUUID(tableUUID);
         meta.addColumnStatsMeta(columnStatsMeta);
         GlobalStateMgr.getCurrentState().getAnalyzeMgr().replayAddExternalBasicStatsMeta(meta);
         return meta;
@@ -457,14 +454,6 @@ public class ConnectorAnalyzeTaskQueueTest {
             ConnectorAnalyzeTaskQueue stale = new ConnectorAnalyzeTaskQueue();
             stale.recordCheck(tableUUID, checkedTask(tableTriple, System.currentTimeMillis(), tableUpdate));
             Assertions.assertTrue(stale.addPendingTask(tableUUID,
-                    new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
-
-            // a previous collection left partitions uncollected: always resumed
-            putCustkeyStats(tableUUID, new ColumnStatsMeta("o_custkey", StatsConstants.AnalyzeType.SAMPLE,
-                    tableUpdate.plusDays(7), Sets.newHashSet(1L), 10, 5));
-            ConnectorAnalyzeTaskQueue incomplete = new ConnectorAnalyzeTaskQueue();
-            incomplete.recordCheck(tableUUID, checkedTask(tableTriple, System.currentTimeMillis(), tableUpdate));
-            Assertions.assertTrue(incomplete.addPendingTask(tableUUID,
                     new ConnectorAnalyzeTask(tableTriple, Sets.newHashSet("o_custkey"))));
 
             // up to date, but the check is older than the interval: checked again
