@@ -291,3 +291,21 @@ select count(k3) FILTER (where k3 > 0) from t2;
 -- result:
 1
 -- !result
+
+-- name: test_agg_state_if_skips_rejected_rows
+CREATE TABLE t_if (k int, e varchar(10), v int, p boolean) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t_if VALUES (1, 'a', 1, true), (1, 'b', 2, false), (2, 'c', 5, false), (2, 'd', 3, true), (2, 'e', 4, true);
+-- result:
+-- !result
+select k, max_by_if(e, v, p), min_by_if(e, v, p) from t_if group by k order by k;
+-- result:
+1	a	a
+2	e	d
+-- !result
+select k, array_sort(array_agg_if(v, p)) from t_if group by k order by k;
+-- result:
+1	[1]
+2	[3,4]
+-- !result
