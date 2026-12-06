@@ -190,16 +190,19 @@ public:
                 return nullptr;
             };
 
-            // 2x-unrolled 32B fast loop: amortizes horizontal vmaxvq_u8 reject over 32 bytes.
+            // 2x-unrolled 32B fast loop: amortizes horizontal vmaxvq_u32 reject over 32 bytes.
+            const size_t mid_pos = _mid_pos;
             while (static_cast<size_t>(end - p) >= 32 + tail_span) {
                 const uint8_t* up = reinterpret_cast<const uint8_t*>(p);
+                const uint8_t* um = up + mid_pos;
+                const uint8_t* ul = up + tail_span;
                 const uint8x16_t eq0 =
-                        vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(up), v_first), vceqq_u8(vld1q_u8(up + _mid_pos), v_mid)),
-                                 vceqq_u8(vld1q_u8(up + tail_span), v_last));
-                const uint8x16_t eq1 = vandq_u8(
-                        vandq_u8(vceqq_u8(vld1q_u8(up + 16), v_first), vceqq_u8(vld1q_u8(up + 16 + _mid_pos), v_mid)),
-                        vceqq_u8(vld1q_u8(up + 16 + tail_span), v_last));
-                if (vmaxvq_u8(vorrq_u8(eq0, eq1)) != 0) {
+                        vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(up), v_first), vceqq_u8(vld1q_u8(um), v_mid)),
+                                 vceqq_u8(vld1q_u8(ul), v_last));
+                const uint8x16_t eq1 =
+                        vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(up + 16), v_first), vceqq_u8(vld1q_u8(um + 16), v_mid)),
+                                 vceqq_u8(vld1q_u8(ul + 16), v_last));
+                if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u8(vorrq_u8(eq0, eq1))) != 0, 0)) {
                     if (const char* hit = check_neon_mask(p, eq0); hit != nullptr) {
                         return hit;
                     }
@@ -212,9 +215,9 @@ public:
             if (static_cast<size_t>(end - p) >= 16 + tail_span) {
                 const uint8_t* up = reinterpret_cast<const uint8_t*>(p);
                 const uint8x16_t eq =
-                        vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(up), v_first), vceqq_u8(vld1q_u8(up + _mid_pos), v_mid)),
+                        vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(up), v_first), vceqq_u8(vld1q_u8(up + mid_pos), v_mid)),
                                  vceqq_u8(vld1q_u8(up + tail_span), v_last));
-                if (vmaxvq_u8(eq) != 0) {
+                if (__builtin_expect(vmaxvq_u32(vreinterpretq_u32_u8(eq)) != 0, 0)) {
                     if (const char* hit = check_neon_mask(p, eq); hit != nullptr) {
                         return hit;
                     }
@@ -241,12 +244,47 @@ public:
     }
 
 private:
-    bool _verify_candidate(const char* cand) const {
+    static inline uint16_t _load_u16(const char* p) {
+        uint16_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
+
+    static inline uint32_t _load_u32(const char* p) {
+        uint32_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
+
+    static inline uint64_t _load_u64(const char* p) {
+        uint64_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
+
+    // Call-free inline interior comparison: avoids calling memcmp@plt inside the SIMD loop.
+    // On AArch64, no 128-bit vector register is callee-saved, so any function call inside the
+    // NEON loop forces GCC to spill/reload v_first/v_mid/v_last and eq1 on every 32B iteration.
+    inline bool _verify_candidate(const char* cand) const {
         if (_len <= 3) {
             // For len == 2, first & last are checked; for len == 3, first, mid (idx 1), & last are checked.
             return true;
         }
-        return std::memcmp(cand + 1, _needle.data() + 1, _len - 2) == 0;
+        const char* a = cand + 1;
+        const char* b = _needle.data() + 1;
+        const size_t n = _len - 2;
+        if (n < 4) {
+            return _load_u16(a) == _load_u16(b) && _load_u16(a + n - 2) == _load_u16(b + n - 2);
+        }
+        if (n < 8) {
+            return _load_u32(a) == _load_u32(b) && _load_u32(a + n - 4) == _load_u32(b + n - 4);
+        }
+        for (size_t i = 0; i + 8 <= n; i += 8) {
+            if (_load_u64(a + i) != _load_u64(b + i)) {
+                return false;
+            }
+        }
+        return _load_u64(a + n - 8) == _load_u64(b + n - 8);
     }
 
     std::string _needle;
