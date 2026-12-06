@@ -1552,6 +1552,142 @@ TEST_P(CSVScannerTest, test_stream_pipe_reports_received_bytes) {
     EXPECT_EQ(static_cast<int64_t>(data.size()), scanner->TEST_runtime_state()->num_bytes_received_from_stream());
 }
 
+TEST_P(CSVScannerTest, test_multibyte_stream_load_skip_header_and_pretty_json) {
+    _runtime_services.load_stream_mgr = &_load_stream_mgr;
+    _query_execution_services.runtime = &_runtime_services;
+    const UniqueId load_id = UniqueId::gen_uid();
+    auto pipe = std::make_shared<StreamLoadPipe>();
+    ASSERT_OK(_load_stream_mgr.put(load_id, pipe));
+    DeferOp remove_pipe([&] { _load_stream_mgr.remove(load_id); });
+
+    std::vector<TypeDescriptor> types{TypeDescriptor(TYPE_INT), TypeDescriptor(TYPE_VARCHAR)};
+    std::vector<TBrokerRangeDesc> ranges(1);
+    ranges[0].file_type = TFileType::FILE_STREAM;
+    ranges[0].format_type = TFileFormatType::FORMAT_CSV_PLAIN;
+    ranges[0].__set_load_id(load_id.to_thrift());
+    ranges[0].__set_start_offset(0);
+    ranges[0].__set_num_of_columns_from_file(2);
+
+    const std::string json1 = "{\n  \"decoy\": \"|XXoXX||XXXlXXX|\",\n  \"ok\": true\n}";
+    const std::string json2 = "{\n  \"partial\": \"|^col+x|^delim+x\",\n  \"n\": 2\n}";
+    const std::string data =
+            "h1|^col+|hdr1|^delim+|h2|^col+|hdr2|^delim+|1|^col+|" + json1 + "|^delim+|2|^col+|" + json2 + "|^delim+|";
+    // Deliver in two pieces cutting inside the second row delimiter.
+    const size_t cut = data.find("|^delim+|") + 4;
+    ASSERT_OK(pipe->append(data.data(), cut));
+    ASSERT_OK(pipe->append(data.data() + cut, data.size() - cut));
+    ASSERT_OK(pipe->finish());
+
+    auto scanner = create_csv_scanner(types, ranges, "|^delim+|", "|^col+|", /*skip_header=*/2, /*trim_space=*/false,
+                                      /*enclose=*/0, /*escape=*/0, &_query_execution_services);
+    ASSERT_OK(scanner->open());
+    scanner->use_v2(_use_v2);
+
+    auto res = scanner->get_next();
+    ASSERT_OK(res.status());
+    ChunkPtr chunk = res.value();
+    ASSERT_EQ(2, chunk->num_rows());
+    EXPECT_EQ(1, chunk->get(0)[0].get_int32());
+    EXPECT_EQ(json1, chunk->get(0)[1].get_slice().to_string());
+    EXPECT_EQ(2, chunk->get(1)[0].get_int32());
+    EXPECT_EQ(json2, chunk->get(1)[1].get_slice().to_string());
+    EXPECT_TRUE(scanner->get_next().status().is_end_of_file());
+    scanner->close();
+
+    EXPECT_EQ(static_cast<int64_t>(data.size()), scanner->TEST_runtime_state()->num_bytes_received_from_stream());
+    EXPECT_GT(scanner->TEST_scanner_counter()->file_read_count, 0);
+}
+
+TEST_P(CSVScannerTest, test_multibyte_split_range_and_skip_header) {
+    const std::string tmp_path = "/tmp/sr_csv_scanner_multibyte_split_" + UniqueId::gen_uid().to_string() + ".csv";
+    const std::string r0 = "10|^col+|row0|^delim+|";
+    const std::string r1 = "20|^col+|row1|^delim+|";
+    const std::string r2 = "30|^col+|row2|^delim+|";
+    const std::string content = r0 + r1 + r2;
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(ofs.is_open());
+        ofs.write(content.data(), content.size());
+    }
+    DeferOp cleanup([&] { std::remove(tmp_path.c_str()); });
+
+    std::vector<TypeDescriptor> types{TypeDescriptor(TYPE_INT), TypeDescriptor(TYPE_VARCHAR)};
+
+    // Range starting mid-way through r0 should skip the remainder of r0 and read r1 and r2.
+    std::vector<TBrokerRangeDesc> ranges(1);
+    ranges[0].__set_num_of_columns_from_file(2);
+    ranges[0].__set_start_offset(5);
+    ranges[0].__set_size(content.size() - 5);
+    ranges[0].__set_path(tmp_path);
+
+    auto scanner = create_csv_scanner(types, ranges, "|^delim+|", "|^col+|", /*skip_header=*/0, /*trim_space=*/false,
+                                      /*enclose=*/0, /*escape=*/0);
+    ASSERT_OK(scanner->open());
+    scanner->use_v2(_use_v2);
+
+    auto res = scanner->get_next();
+    ASSERT_OK(res.status());
+    ChunkPtr chunk = res.value();
+    ASSERT_EQ(2, chunk->num_rows());
+    EXPECT_EQ(20, chunk->get(0)[0].get_int32());
+    EXPECT_EQ("row1", chunk->get(0)[1].get_slice().to_string());
+    EXPECT_EQ(30, chunk->get(1)[0].get_int32());
+    EXPECT_EQ("row2", chunk->get(1)[1].get_slice().to_string());
+    EXPECT_TRUE(scanner->get_next().status().is_end_of_file());
+}
+
+TEST_P(CSVScannerTest, test_multibyte_eof_missing_and_partial_delimiter) {
+    _runtime_services.load_stream_mgr = &_load_stream_mgr;
+    _query_execution_services.runtime = &_runtime_services;
+
+    auto run_pipe = [&](const std::string& row_delim, const std::string& col_delim, const std::string& payload,
+                        std::vector<std::pair<int32_t, std::string>>* out) {
+        const UniqueId load_id = UniqueId::gen_uid();
+        auto pipe = std::make_shared<StreamLoadPipe>();
+        ASSERT_OK(_load_stream_mgr.put(load_id, pipe));
+        DeferOp remove_pipe([&] { _load_stream_mgr.remove(load_id); });
+
+        ASSERT_OK(pipe->append(payload.data(), payload.size()));
+        ASSERT_OK(pipe->finish());
+
+        std::vector<TypeDescriptor> types{TypeDescriptor(TYPE_INT), TypeDescriptor(TYPE_VARCHAR)};
+        std::vector<TBrokerRangeDesc> ranges(1);
+        ranges[0].file_type = TFileType::FILE_STREAM;
+        ranges[0].format_type = TFileFormatType::FORMAT_CSV_PLAIN;
+        ranges[0].__set_load_id(load_id.to_thrift());
+        ranges[0].__set_start_offset(0);
+        ranges[0].__set_num_of_columns_from_file(2);
+
+        auto scanner = create_csv_scanner(types, ranges, row_delim, col_delim, /*skip_header=*/0, /*trim_space=*/false,
+                                          /*enclose=*/0, /*escape=*/0, &_query_execution_services);
+        ASSERT_OK(scanner->open());
+        scanner->use_v2(_use_v2);
+
+        auto res = scanner->get_next();
+        ASSERT_OK(res.status());
+        ChunkPtr chunk = res.value();
+        for (size_t i = 0; i < chunk->num_rows(); ++i) {
+            out->emplace_back(chunk->get(i)[0].get_int32(), chunk->get(i)[1].get_slice().to_string());
+        }
+        EXPECT_TRUE(scanner->get_next().status().is_end_of_file());
+    };
+
+    // Case 1: EOF without trailing multi-byte row delimiter.
+    std::vector<std::pair<int32_t, std::string>> rows1;
+    run_pipe("$$$", "||", "1||alpha$$$2||beta", &rows1);
+    ASSERT_EQ(2u, rows1.size());
+    EXPECT_EQ(std::make_pair(1, std::string("alpha")), rows1[0]);
+    EXPECT_EQ(std::make_pair(2, std::string("beta")), rows1[1]);
+
+    // Case 2: EOF ending with a partial multi-byte delimiter prefix ("|^del") preserves those
+    // bytes as part of the final field when the scanner appends the missing row delimiter.
+    std::vector<std::pair<int32_t, std::string>> rows2;
+    run_pipe("|^delim+|", "|^col+|", "1|^col+|alpha|^delim+|2|^col+|beta|^del", &rows2);
+    ASSERT_EQ(2u, rows2.size());
+    EXPECT_EQ(std::make_pair(1, std::string("alpha")), rows2[0]);
+    EXPECT_EQ(std::make_pair(2, std::string("beta|^del")), rows2[1]);
+}
+
 INSTANTIATE_TEST_CASE_P(CSVScannerTestParams, CSVScannerTest, Values(true, false));
 INSTANTIATE_TEST_CASE_P(CSVScannerTestParams, CSVScannerTrimSpaceTest, Values(true));
 
