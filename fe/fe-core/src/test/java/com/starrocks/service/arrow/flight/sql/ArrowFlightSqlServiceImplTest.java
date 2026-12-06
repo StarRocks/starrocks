@@ -14,7 +14,6 @@
 
 package com.starrocks.service.arrow.flight.sql;
 
-import com.google.common.cache.Cache;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.starrocks.common.Config;
@@ -35,6 +34,7 @@ import com.starrocks.thrift.TUniqueId;
 import mockit.Expectations;
 import mockit.Mocked;
 import org.apache.arrow.flight.CallHeaders;
+import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.flight.CloseSessionRequest;
 import org.apache.arrow.flight.CloseSessionResult;
 import org.apache.arrow.flight.Criteria;
@@ -44,8 +44,10 @@ import org.apache.arrow.flight.FlightDescriptor;
 import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.FlightProducer;
 import org.apache.arrow.flight.FlightRuntimeException;
+import org.apache.arrow.flight.FlightServer;
 import org.apache.arrow.flight.FlightStream;
 import org.apache.arrow.flight.Location;
+import org.apache.arrow.flight.NoOpFlightProducer;
 import org.apache.arrow.flight.NoOpSessionOptionValueVisitor;
 import org.apache.arrow.flight.PutResult;
 import org.apache.arrow.flight.Result;
@@ -57,12 +59,15 @@ import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.flight.sql.FlightSqlProducer;
 import org.apache.arrow.flight.sql.FlightSqlUtils;
 import org.apache.arrow.flight.sql.impl.FlightSql;
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ReadChannel;
 import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 
@@ -78,6 +83,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -87,10 +93,14 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -465,20 +475,162 @@ public class ArrowFlightSqlServiceImplTest {
     }
 
     @Test
+    public void testRemoteStreamUnavailableEvictsClient() throws Exception {
+        String nodeKey = "127.0.0.1:9400";
+        FlightClient client = mock(FlightClient.class);
+        FlightStream stream = mock(FlightStream.class);
+        FlightRuntimeException error = CallStatus.UNAVAILABLE.withDescription("Connection timed out").toRuntimeException();
+        service.addToCacheForTesting(nodeKey, client);
+        when(client.getStream(any(Ticket.class))).thenReturn(stream);
+        when(stream.getRoot()).thenThrow(error);
+
+        FlightSql.TicketStatementQuery ticket = FlightSql.TicketStatementQuery.newBuilder()
+                .setStatementHandle(ByteString.copyFromUtf8("queryId|fragmentId|127.0.0.1|9400"))
+                .build();
+        FlightProducer.ServerStreamListener listener = mock(FlightProducer.ServerStreamListener.class);
+
+        service.getStreamStatement(ticket, mockCallContext, listener);
+
+        assertNull(service.getClientFromCacheForTesting(nodeKey));
+        verify(client).close();
+        verify(client).getStream(any(Ticket.class));
+        verify(stream).close();
+        verify(listener).error(any(FlightRuntimeException.class));
+        verify(listener, never()).start(any());
+    }
+
+    @Test
+    public void testFailedRemoteStreamKeepsConcurrentReplacement() throws Exception {
+        String nodeKey = "127.0.0.1:9400";
+        FlightClient client = mock(FlightClient.class);
+        FlightClient replacement = mock(FlightClient.class);
+        FlightStream stream = mock(FlightStream.class);
+        VectorSchemaRoot root = mock(VectorSchemaRoot.class);
+        service.addToCacheForTesting(nodeKey, client);
+        when(client.getStream(any(Ticket.class))).thenReturn(stream);
+        when(stream.getRoot()).thenReturn(root);
+        when(stream.next()).thenReturn(true).thenAnswer(invocation -> {
+            service.addToCacheForTesting(nodeKey, replacement);
+            throw CallStatus.UNAVAILABLE.withDescription("Connection lost").toRuntimeException();
+        });
+
+        FlightSql.TicketStatementQuery ticket = FlightSql.TicketStatementQuery.newBuilder()
+                .setStatementHandle(ByteString.copyFromUtf8("queryId|fragmentId|127.0.0.1|9400"))
+                .build();
+        FlightProducer.ServerStreamListener listener = mock(FlightProducer.ServerStreamListener.class);
+
+        service.getStreamStatement(ticket, mockCallContext, listener);
+
+        assertSame(replacement, service.getClientFromCacheForTesting(nodeKey));
+        verify(replacement, never()).close();
+        verify(replacement, never()).getStream(any(Ticket.class));
+        verify(listener).start(root);
+        verify(listener).putNext();
+        verify(listener).error(any(FlightRuntimeException.class));
+        verify(listener, never()).completed();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testRemoteStreamFailureKeepsSharedStreamOpenAndNextRequestReconnects() throws Exception {
+        CountDownLatch failedBatchSent = new CountDownLatch(1);
+        CountDownLatch finishSharedStream = new CountDownLatch(1);
+        Location address = Location.forGrpcInsecure("127.0.0.1", 0);
+        try (RootAllocator serverAllocator = new RootAllocator();
+                RootAllocator originalAllocator = new RootAllocator();
+                ArrowFlightSqlServiceImpl testService = new ArrowFlightSqlServiceImpl(sessionManager, address)) {
+            NoOpFlightProducer producer = new NoOpFlightProducer() {
+                @Override
+                public void getStream(CallContext context, Ticket ticket, ServerStreamListener listener) {
+                    try (VectorSchemaRoot root = VectorSchemaRoot.of(new IntVector("value", serverAllocator))) {
+                        String handle = Any.parseFrom(ticket.getBytes()).unpack(FlightSql.TicketStatementQuery.class)
+                                .getStatementHandle().toStringUtf8();
+                        IntVector vector = (IntVector) root.getVector(0);
+                        vector.allocateNew();
+                        vector.setSafe(0, 42);
+                        root.setRowCount(1);
+                        listener.start(root);
+                        listener.putNext();
+                        if (handle.endsWith("fail")) {
+                            if (!failedBatchSent.await(15, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException("Failed stream did not receive its batch");
+                            }
+                            listener.error(CallStatus.UNAVAILABLE.withDescription("Connection lost").toRuntimeException());
+                            return;
+                        }
+                        if (handle.endsWith("shared")) {
+                            if (!finishSharedStream.await(15, TimeUnit.SECONDS)) {
+                                throw new IllegalStateException("Shared stream was not released");
+                            }
+                            listener.putNext();
+                        }
+                        listener.completed();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        listener.error(e);
+                    } catch (Exception e) {
+                        listener.error(e);
+                    }
+                }
+            };
+
+            try (FlightServer server = FlightServer.builder(serverAllocator, address, producer).build().start()) {
+                String nodeKey = "127.0.0.1:" + server.getPort();
+                FlightClient original = spy(FlightClient.builder(originalAllocator,
+                        Location.forGrpcInsecure("127.0.0.1", server.getPort())).build());
+                testService.addToCacheForTesting(nodeKey, original);
+                FlightProducer.ServerStreamListener shared = mock(FlightProducer.ServerStreamListener.class);
+                FlightProducer.ServerStreamListener failed = mock(FlightProducer.ServerStreamListener.class);
+                FlightProducer.ServerStreamListener recovered = mock(FlightProducer.ServerStreamListener.class);
+                doAnswer(invocation -> {
+                    failedBatchSent.countDown();
+                    return null;
+                }).when(failed).putNext();
+                doAnswer(invocation -> {
+                    try {
+                        testService.getStreamStatement(beProxyTicket("fail", nodeKey), mockCallContext, failed);
+                        verify(failed).putNext();
+                        verify(failed).error(any(FlightRuntimeException.class));
+                        assertNull(testService.getClientFromCacheForTesting(nodeKey));
+                        verify(original, never()).close();
+
+                        testService.getStreamStatement(beProxyTicket("recover", nodeKey), mockCallContext, recovered);
+                        verify(recovered).putNext();
+                        verify(recovered).completed();
+                        assertNotSame(original, testService.getClientFromCacheForTesting(nodeKey));
+                    } finally {
+                        finishSharedStream.countDown();
+                    }
+                    return null;
+                }).doNothing().when(shared).putNext();
+
+                testService.getStreamStatement(beProxyTicket("shared", nodeKey), mockCallContext, shared);
+                verify(shared, org.mockito.Mockito.times(2)).putNext();
+                verify(shared).completed();
+                verify(original).close();
+            }
+        }
+    }
+
+    private FlightSql.TicketStatementQuery beProxyTicket(String fragment, String nodeKey) {
+        return FlightSql.TicketStatementQuery.newBuilder()
+                .setStatementHandle(ByteString.copyFromUtf8("queryId|" + fragment + "|" + nodeKey.replace(':', '|')))
+                .build();
+    }
+
+    @Test
     public void testGetStreamResultFromBERetrySuccess() throws Exception {
         FlightClient mockBeClient = mock(FlightClient.class);
+        FlightClient replacement = mock(FlightClient.class);
         FlightStream mockBeStream = mock(FlightStream.class);
         VectorSchemaRoot mockRoot = mock(VectorSchemaRoot.class);
 
-        // Mock the cache to always return our mock client
-        Cache<String, FlightClient> mockCache = mock(Cache.class);
-        when(mockCache.get(anyString(), any())).thenReturn(mockBeClient);
-        setFinalField(service, "clientCache", mockCache);
+        service = spy(service);
+        service.addToCacheForTesting("127.0.0.1:9400", mockBeClient);
+        doReturn(replacement).when(service).createFlightClient("127.0.0.1", 9400);
 
-        // First call throws exception, second call succeeds
-        when(mockBeClient.getStream(any(Ticket.class)))
-                .thenThrow(new RuntimeException("Connection refused"))
-                .thenReturn(mockBeStream);
+        when(mockBeClient.getStream(any(Ticket.class))).thenThrow(new RuntimeException("Connection refused"));
+        when(replacement.getStream(any(Ticket.class))).thenReturn(mockBeStream);
         when(mockBeStream.getRoot()).thenReturn(mockRoot);
         when(mockBeStream.next()).thenReturn(true).thenReturn(false);
 
@@ -496,8 +648,9 @@ public class ArrowFlightSqlServiceImplTest {
         verify(listener).completed();
         verify(mockBeStream).close();
 
-        // Verify getStream was called twice (initial + retry)
-        verify(mockBeClient, org.mockito.Mockito.times(2)).getStream(any(Ticket.class));
+        verify(mockBeClient).getStream(any(Ticket.class));
+        verify(mockBeClient).close();
+        verify(replacement).getStream(any(Ticket.class));
     }
 
     @Test
@@ -720,20 +873,16 @@ public class ArrowFlightSqlServiceImplTest {
     }
 
     @Test
-    public void testCacheClose() {
+    public void testCacheClose() throws Exception {
         ArrowFlightSqlServiceImpl service = new ArrowFlightSqlServiceImpl(mock(ArrowFlightSqlSessionManager.class), null);
 
         FlightClient mockBeClient = mock(FlightClient.class);
 
         service.addToCacheForTesting("127.0.0.1:9400", mockBeClient);
 
-        try {
-            service.close();
-            verify(mockBeClient).close();
-            assertNull(service.getClientFromCacheForTesting("127.0.0.1:9400"));
-        } catch (Exception ignored) {
-
-        }
+        service.close();
+        verify(mockBeClient).close();
+        assertNull(service.getClientFromCacheForTesting("127.0.0.1:9400"));
     }
 
     @Test
@@ -811,9 +960,7 @@ public class ArrowFlightSqlServiceImplTest {
         FlightStream mockFeStream = mock(FlightStream.class);
         VectorSchemaRoot mockRoot = mock(VectorSchemaRoot.class);
 
-        Cache<String, FlightClient> mockCache = mock(Cache.class);
-        when(mockCache.get(anyString(), any())).thenReturn(mockFeClient);
-        setFinalField(service, "clientCache", mockCache);
+        service.addToCacheForTesting("remote-fe:9408", mockFeClient);
 
         when(mockFeClient.getStream(any(Ticket.class), any())).thenReturn(mockFeStream);
         when(mockFeStream.getRoot()).thenReturn(mockRoot);
@@ -849,9 +996,7 @@ public class ArrowFlightSqlServiceImplTest {
                     .thenReturn("remote-fe");
 
             FlightClient mockFeClient = mock(FlightClient.class);
-            Cache<String, FlightClient> mockCache = mock(Cache.class);
-            when(mockCache.get(anyString(), any())).thenReturn(mockFeClient);
-            setFinalField(service, "clientCache", mockCache);
+            service.addToCacheForTesting("remote-fe:" + Config.arrow_flight_port, mockFeClient);
 
             // Test 1: Success case
             CloseSessionResult mockResult = mock(CloseSessionResult.class);
@@ -898,9 +1043,7 @@ public class ArrowFlightSqlServiceImplTest {
                     .thenReturn("remote-fe");
 
             FlightClient mockFeClient = mock(FlightClient.class);
-            Cache<String, FlightClient> mockCache = mock(Cache.class);
-            when(mockCache.get(anyString(), any())).thenReturn(mockFeClient);
-            setFinalField(service, "clientCache", mockCache);
+            service.addToCacheForTesting("remote-fe:" + Config.arrow_flight_port, mockFeClient);
 
             FlightInfo mockFlightInfo = mock(FlightInfo.class);
             when(mockFeClient.getInfo(any(FlightDescriptor.class), any())).thenReturn(mockFlightInfo);
@@ -941,9 +1084,7 @@ public class ArrowFlightSqlServiceImplTest {
                     .thenReturn("remote-fe");
 
             FlightClient mockFeClient = mock(FlightClient.class);
-            Cache<String, FlightClient> mockCache = mock(Cache.class);
-            when(mockCache.get(anyString(), any())).thenReturn(mockFeClient);
-            setFinalField(service, "clientCache", mockCache);
+            service.addToCacheForTesting("remote-fe:" + Config.arrow_flight_port, mockFeClient);
 
             FlightInfo mockFlightInfo = mock(FlightInfo.class);
             when(mockFeClient.getInfo(any(FlightDescriptor.class), any())).thenReturn(mockFlightInfo);
@@ -999,19 +1140,19 @@ public class ArrowFlightSqlServiceImplTest {
     }
 
     @Test
-    public void testGetStreamWithRetry_withBearerToken() throws Exception {
+    public void testGetStreamRetryWithBearerTokenKeepsConcurrentReplacement() throws Exception {
         FlightClient mockFeClient = mock(FlightClient.class);
+        FlightClient replacement = mock(FlightClient.class);
         FlightStream mockFeStream = mock(FlightStream.class);
         VectorSchemaRoot mockRoot = mock(VectorSchemaRoot.class);
 
-        Cache<String, FlightClient> mockCache = mock(Cache.class);
-        when(mockCache.get(anyString(), any())).thenReturn(mockFeClient);
-        setFinalField(service, "clientCache", mockCache);
-
-        // First call fails, retry with bearer token succeeds
-        when(mockFeClient.getStream(any(Ticket.class), any()))
-                .thenThrow(new RuntimeException("First attempt failed"))
-                .thenReturn(mockFeStream);
+        String nodeKey = "remote-fe:9408";
+        service.addToCacheForTesting(nodeKey, mockFeClient);
+        when(mockFeClient.getStream(any(Ticket.class), any())).thenAnswer(invocation -> {
+            service.addToCacheForTesting(nodeKey, replacement);
+            throw new RuntimeException("First attempt failed");
+        });
+        when(replacement.getStream(any(Ticket.class), any())).thenReturn(mockFeStream);
         when(mockFeStream.getRoot()).thenReturn(mockRoot);
         when(mockFeStream.next()).thenReturn(true).thenReturn(false);
 
@@ -1022,8 +1163,11 @@ public class ArrowFlightSqlServiceImplTest {
 
         service.getStreamStatement(ticket, mockCallContext, listener);
 
-        verify(mockFeClient, org.mockito.Mockito.times(2)).getStream(any(Ticket.class), any());
-        verify(mockCache).invalidate(anyString());
+        verify(mockFeClient).getStream(any(Ticket.class), any());
+        verify(mockFeClient).close();
+        verify(replacement).getStream(any(Ticket.class), any());
+        verify(replacement, never()).close();
+        assertSame(replacement, service.getClientFromCacheForTesting(nodeKey));
         verify(listener).completed();
     }
 
