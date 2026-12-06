@@ -250,7 +250,6 @@ protected:
 
     void SetUp() override {
         _old_streaming = config::pipeline_analytic_enable_streaming_process;
-        _old_ignore_nulls_streaming = config::pipeline_analytic_enable_ignore_nulls_streaming;
         _old_removable_chunks = config::pipeline_analytic_removable_chunk_num;
         config::pipeline_analytic_enable_streaming_process = true;
         config::pipeline_analytic_removable_chunk_num = 2;
@@ -258,7 +257,6 @@ protected:
 
     void TearDown() override {
         config::pipeline_analytic_enable_streaming_process = _old_streaming;
-        config::pipeline_analytic_enable_ignore_nulls_streaming = _old_ignore_nulls_streaming;
         config::pipeline_analytic_removable_chunk_num = _old_removable_chunks;
     }
 
@@ -306,7 +304,7 @@ protected:
              bool first, bool ignore_nulls, bool streaming, const std::vector<Value>& expected,
              const std::string& expected_mode, int64_t chunk_rows = 7, bool bounded_memory = false,
              bool order_by_value = false) {
-        config::pipeline_analytic_enable_ignore_nulls_streaming = streaming;
+        config::pipeline_analytic_enable_streaming_process = streaming;
         ObjectPool pool;
         RuntimeState state(TUniqueId(), TQueryOptions(), TQueryGlobals(), nullptr);
         state.init_instance_mem_tracker();
@@ -427,7 +425,6 @@ protected:
 
 private:
     bool _old_streaming;
-    bool _old_ignore_nulls_streaming;
     int32_t _old_removable_chunks;
 };
 
@@ -511,11 +508,9 @@ TEST_F(FirstLastValueStreamingTest, GlobalDisableAndRespectNulls) {
     const std::vector<Value> input = {std::nullopt, 10, std::nullopt, 20, std::nullopt};
     const std::vector<int32_t> keys(input.size(), 0);
     for (bool first : {true, false}) {
-        config::pipeline_analytic_enable_streaming_process = false;
-        run(input, keys, rows_frame(std::nullopt, 0), first, true, true,
+        run(input, keys, rows_frame(std::nullopt, 0), first, true, false,
             reference(input, keys, std::nullopt, 0, first, true), "Materializing/Cumulative", 2);
-        config::pipeline_analytic_enable_streaming_process = true;
-        run(input, keys, rows_frame(std::nullopt, 0), first, false, false,
+        run(input, keys, rows_frame(std::nullopt, 0), first, false, true,
             reference(input, keys, std::nullopt, 0, first, false), "Streaming/Cumulative", 2);
     }
 }
