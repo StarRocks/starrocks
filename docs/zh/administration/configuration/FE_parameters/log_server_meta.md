@@ -1622,7 +1622,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: 对 Paimon 表执行的 INSERT、INSERT OVERWRITE、TRUNCATE TABLE 或 DROP TABLE 返回前，等待其他 FE 删除该表缓存的最长时间，使语句返回后在任意 FE 上查询都能看到这次变更。在该时间内没有响应的 FE 由后台刷新更新。滚动升级期间，旧版本的 FE 或者改为刷新该表（因此一条语句最多可能等待这么久），或者保留缓存直到后台刷新。设置为 0 或更小的值表示不等待。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `iceberg_commit_invalidate_other_fe_timeout_ms`
 
@@ -1631,7 +1631,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: Iceberg 表提交（INSERT、INSERT OVERWRITE、DELETE、UPDATE、MERGE 或 compaction），以及对 Iceberg 表执行的 TRUNCATE TABLE、ALTER TABLE 或 DROP TABLE 返回前，等待其他 FE 删除该表缓存的最长时间，使语句返回后在任意 FE 上查询都能看到这次变更。在该时间内没有响应的 FE 由后台刷新更新。滚动升级期间，旧版本的 FE 会改为刷新该表，因此一条语句最多可能等待这么久。设置为 0 或更小的值表示不等待。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `hive_commit_invalidate_other_fe_timeout_ms`
 
@@ -1640,7 +1640,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: Hive 表上的 INSERT、INSERT OVERWRITE、TRUNCATE、DROP TABLE 或 ALTER TABLE ADD PARTITION 返回前，等待其他 FE 删除该表缓存的最长时间，使语句返回后在任意 FE 上查询都能看到这次变更。在该时间内没有响应的 FE 由后台刷新更新。滚动升级期间，旧版本的 FE 或者会改为刷新该表，因此一条语句最多可能等待这么久，或者会保留缓存直到后台刷新。设置为 0 或更小的值表示不等待。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `refresh_other_fe_rpc_executor_thread_num`
 

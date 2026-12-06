@@ -1605,7 +1605,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：ミリ秒
 - 変更可能：Yes
 - 説明：Paimon テーブルに対する INSERT、INSERT OVERWRITE、TRUNCATE TABLE、DROP TABLE が、他の FE がそのテーブルのキャッシュを破棄するのを待つ最大時間です。これにより、ステートメントが返った後はどの FE でクエリしても変更が見えます。時間内に応答しない FE はバックグラウンド更新に任されます。ローリングアップグレード中は、以前のバージョンの FE はテーブルを更新する（そのためステートメントが最大でこの時間待つことがあります）か、バックグラウンド更新までキャッシュを保持します。0 以下に設定すると待機しません。
-- 導入時期：-
+- 導入時期：v4.2.1
 
 ### `iceberg_commit_invalidate_other_fe_timeout_ms`
 
@@ -1614,7 +1614,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：ミリ秒
 - 変更可能：Yes
 - 説明：Iceberg テーブルへのコミット（INSERT、INSERT OVERWRITE、DELETE、UPDATE、MERGE、またはコンパクション）、および Iceberg テーブルに対する TRUNCATE TABLE、ALTER TABLE、DROP TABLE が、他の FE がそのテーブルのキャッシュを破棄するのを待つ最大時間です。これにより、ステートメントが返った後はどの FE でクエリしても変更が見えます。時間内に応答しない FE はバックグラウンド更新に任されます。ローリングアップグレード中は、以前のバージョンの FE がテーブルを更新するため、ステートメントが最大でこの時間待つことがあります。0 以下に設定すると待機しません。
-- 導入時期：-
+- 導入時期：v4.2.1
 
 ### `hive_commit_invalidate_other_fe_timeout_ms`
 
@@ -1623,7 +1623,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：ミリ秒
 - 変更可能：Yes
 - 説明：Hive テーブルに対する INSERT、INSERT OVERWRITE、TRUNCATE、DROP TABLE、または ALTER TABLE ADD PARTITION が、他の FE がそのテーブルのキャッシュを破棄するのを待つ最大時間です。これにより、ステートメントが返った後はどの FE でクエリしても変更が見えます。時間内に応答しない FE はバックグラウンド更新に任されます。ローリングアップグレード中は、以前のバージョンの FE がテーブルを更新するためステートメントが最大でこの時間待つか、バックグラウンド更新までキャッシュを保持します。0 以下に設定すると待機しません。
-- 導入時期：-
+- 導入時期：v4.2.1
 
 ### `refresh_other_fe_rpc_executor_thread_num`
 
