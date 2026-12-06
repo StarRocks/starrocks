@@ -36,6 +36,9 @@ public class ConnectorTableColumnStats {
     private final long twoThirdsNdv;
     private final long thirdPartitionCount;
     private final long twoThirdsPartitionCount;
+    // Per-partition row counts and value ranges of a partition column, null for any other column or when the
+    // rows were too many to keep (see ConnectorPartitionSummary).
+    private final ConnectorPartitionSummary partitionSummary;
 
     private static final ConnectorTableColumnStats UNKNOWN =
             new ConnectorTableColumnStats(ColumnStatistic.unknown(), -1, "");
@@ -53,6 +56,15 @@ public class ConnectorTableColumnStats {
                                      long collectedPartitionCount, long perPartitionNdvSum,
                                      long thirdNdv, long twoThirdsNdv,
                                      long thirdPartitionCount, long twoThirdsPartitionCount) {
+        this(columnStatistic, rowCount, updateTime, collectedPartitionCount, perPartitionNdvSum, thirdNdv,
+                twoThirdsNdv, thirdPartitionCount, twoThirdsPartitionCount, null);
+    }
+
+    public ConnectorTableColumnStats(ColumnStatistic columnStatistic, long rowCount, String updateTime,
+                                     long collectedPartitionCount, long perPartitionNdvSum,
+                                     long thirdNdv, long twoThirdsNdv,
+                                     long thirdPartitionCount, long twoThirdsPartitionCount,
+                                     ConnectorPartitionSummary partitionSummary) {
         this.columnStatistic = columnStatistic;
         this.rowCount = rowCount;
         this.updateTime = updateTime;
@@ -62,6 +74,16 @@ public class ConnectorTableColumnStats {
         this.twoThirdsNdv = twoThirdsNdv;
         this.thirdPartitionCount = thirdPartitionCount;
         this.twoThirdsPartitionCount = twoThirdsPartitionCount;
+        this.partitionSummary = partitionSummary;
+    }
+
+    public ConnectorTableColumnStats withPartitionSummary(ConnectorPartitionSummary summary) {
+        return new ConnectorTableColumnStats(columnStatistic, rowCount, updateTime, collectedPartitionCount,
+                perPartitionNdvSum, thirdNdv, twoThirdsNdv, thirdPartitionCount, twoThirdsPartitionCount, summary);
+    }
+
+    public ConnectorPartitionSummary getPartitionSummary() {
+        return partitionSummary;
     }
 
     public static ConnectorTableColumnStats unknown() {
