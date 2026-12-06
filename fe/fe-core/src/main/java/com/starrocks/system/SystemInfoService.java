@@ -79,6 +79,7 @@ import com.starrocks.persist.proto.BackendPB;
 import com.starrocks.persist.proto.ComputeNodePB;
 import com.starrocks.persist.proto.SystemInfoServicePB;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.CoordinatorMonitor;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.qe.ShowResultSetMetaData;
 import com.starrocks.server.GlobalStateMgr;
@@ -1358,6 +1359,8 @@ public class SystemInfoService implements GsonPostProcessable {
         if (!GlobalStateMgr.isCheckpointThread()) {
             // remove from BackendCoreStat
             BackendResourceStat.getInstance().removeBe(cn.getWarehouseId(), dropComputeNodeLog.getComputeNodeId());
+            // After removal, heartbeats stop for this node and cannot cancel its queries. Cancel them here.
+            CoordinatorMonitor.getInstance().addDeadBackend(cn.getId());
         }
 
         return cn;
@@ -1399,6 +1402,8 @@ public class SystemInfoService implements GsonPostProcessable {
         if (!GlobalStateMgr.isCheckpointThread()) {
             // remove from BackendCoreStat
             BackendResourceStat.getInstance().removeBe(backend.getWarehouseId(), backend.getId());
+            // After removal, heartbeats stop for this node and cannot cancel its queries. Cancel them here.
+            CoordinatorMonitor.getInstance().addDeadBackend(backend.getId());
         }
         return backend;
     }
