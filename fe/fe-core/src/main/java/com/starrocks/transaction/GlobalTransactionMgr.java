@@ -1389,18 +1389,17 @@ public class GlobalTransactionMgr implements MemoryTrackable {
     /**
      * A coordinate BE that restarts faster than it is found dead never gets abortTxnWhenCoordinateBeDown, and the
      * loads its old process coordinated would hold their transactions and labels until the transaction timeout.
-     * So abort the PREPARE transactions that it began before startTime, the time its current process started.
-     * startTime comes from the BE's clock: the BE sets it on the first heartbeat that its new process answers, which
-     * is also the heartbeat that tells it where the leader is, so the new process cannot begin a transaction earlier.
+     * So abort the PREPARE transactions that it began before beganBefore, a time on this FE's clock before which
+     * its new process cannot have begun any.
      */
-    public void abortTxnWhenCoordinateBeRestart(long backendId, String host, long startTime) {
+    public void abortTxnWhenCoordinateBeRestart(long backendId, String host, long beganBefore) {
         for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
-            List<Long> txnIds = dbTransactionMgr.getPrepareTxnIdsByCoordinateBeBefore(backendId, host, startTime);
+            List<Long> txnIds = dbTransactionMgr.getPrepareTxnIdsByCoordinateBeBefore(backendId, host, beganBefore);
             if (txnIds.isEmpty()) {
                 continue;
             }
-            LOG.info("coordinate BE {} (id {}) restarted at {}, abort the transactions it began before: {}",
-                    host, backendId, startTime, txnIds);
+            LOG.info("coordinate BE {} (id {}) restarted, abort the transactions it began before {}: {}",
+                    host, backendId, beganBefore, txnIds);
             for (Long txnId : txnIds) {
                 try {
                     dbTransactionMgr.abortTransaction(txnId, false, "coordinate BE restarted", null,

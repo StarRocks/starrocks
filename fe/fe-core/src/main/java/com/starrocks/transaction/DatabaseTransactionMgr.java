@@ -2432,9 +2432,9 @@ public class DatabaseTransactionMgr {
         return txnInfos;
     }
 
-    // The PREPARE transactions that a backend began before startTime. The backend id is not persisted, so a
+    // The PREPARE transactions that a backend began before beganBefore. The backend id is not persisted, so a
     // transaction replayed from the edit log is matched by its coordinator host instead.
-    public List<Long> getPrepareTxnIdsByCoordinateBeBefore(long backendId, String host, long startTime) {
+    public List<Long> getPrepareTxnIdsByCoordinateBeBefore(long backendId, String host, long beganBefore) {
         List<Long> txnIds = new ArrayList<>();
         readLock();
         try {
@@ -2442,7 +2442,7 @@ public class DatabaseTransactionMgr {
                 TransactionState.TxnCoordinator coordinator = txn.getCoordinator();
                 if (txn.getTransactionStatus() != TransactionStatus.PREPARE
                         || coordinator.sourceType != TransactionState.TxnSourceType.BE
-                        || txn.getPrepareTime() >= startTime) {
+                        || txn.getPrepareTime() >= beganBefore) {
                     continue;
                 }
                 boolean sameBackend = coordinator.getBackendId() != -1 ? coordinator.getBackendId() == backendId

@@ -2097,15 +2097,15 @@ public class GlobalTransactionMgrTest {
     }
 
     // A coordinator BE that restarts within the heartbeat retry window is never found dead. Its restart aborts the
-    // PREPARE transactions that it began before, and only those.
+    // PREPARE transactions that it began before the cutoff, and only those.
     @Test
     public void testAbortTxnWhenCoordinateBeRestart() throws StarRocksException {
         FakeGlobalStateMgr.setGlobalStateMgr(masterGlobalStateMgr);
         long backendId = 10001L;
         String host = "192.168.0.1";
-        long startTime = 2000L;
-        long beforeRestart = startTime - 1000L;
-        long afterRestart = startTime + 1000L;
+        long beganBefore = 2000L;
+        long beforeRestart = beganBefore - 1000L;
+        long afterRestart = beganBefore + 1000L;
 
         long orphan = beginTxnAt("orphan", TransactionState.TxnCoordinator.fromBackend(host, backendId), beforeRestart);
         // A transaction replayed from the edit log has no backend id, only the host.
@@ -2128,7 +2128,7 @@ public class GlobalTransactionMgrTest {
         masterTransMgr.prepareTransaction(GlobalStateMgrTestUtil.testDbId1, prepared, -1, buildTransTablets(),
                 Lists.newArrayList(), null);
 
-        masterTransMgr.abortTxnWhenCoordinateBeRestart(backendId, host, startTime);
+        masterTransMgr.abortTxnWhenCoordinateBeRestart(backendId, host, beganBefore);
 
         for (long txnId : List.of(orphan, replayedOrphan)) {
             TransactionState state = masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, txnId);

@@ -75,6 +75,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -93,6 +94,13 @@ public class HeartbeatMgr extends LeaderDaemon {
     // restart guard without reflection.
     volatile ExecutorService executor;
 
+    // Marks a node whose current process answered its last heartbeat.
+    private static final long ANSWERED = Long.MAX_VALUE;
+    // Node id -> ANSWERED, or the start time of the first heartbeat round after that answer. A process that starts
+    // later learns the leader address from a later heartbeat, so it begins transactions only after that round
+    // started. The times are this FE's, so they are kept for one leader term.
+    private final Map<Long, Long> roundAfterLastAnswer = new ConcurrentHashMap<>();
+
     public HeartbeatMgr(boolean needRegisterMetric) {
         super("heartbeat-mgr", Config.heartbeat_timeout_second * 1000L);
         this.needRegisterMetric = needRegisterMetric;
@@ -107,6 +115,7 @@ public class HeartbeatMgr extends LeaderDaemon {
             executor = ThreadPoolManager.newDaemonFixedThreadPool(Config.heartbeat_mgr_threads_num,
                     Config.heartbeat_mgr_blocking_queue_size, "heartbeat-mgr-pool", needRegisterMetric);
         }
+        roundAfterLastAnswer.clear();
         super.start();
     }
 
@@ -211,7 +220,7 @@ public class HeartbeatMgr extends LeaderDaemon {
                         LOG.warn("get bad heartbeat response: {}", response);
                     }
                 }
-                isChanged = handleHbResponse(response, false);
+                isChanged = handleHbResponse(response, false, startTime);
 
                 if (isChanged) {
                     hbPackage.addHbResponse(response);
@@ -238,7 +247,7 @@ public class HeartbeatMgr extends LeaderDaemon {
         setInterval(Math.max(1L, Config.heartbeat_timeout_second * 1000L - (System.currentTimeMillis() - startTime)));
     }
 
-    private boolean handleHbResponse(HeartbeatResponse response, boolean isReplay) {
+    private boolean handleHbResponse(HeartbeatResponse response, boolean isReplay, long roundStartTime) {
         switch (response.getType()) {
             case FRONTEND: {
                 FrontendHbResponse hbResponse = (FrontendHbResponse) response;
@@ -257,6 +266,11 @@ public class HeartbeatMgr extends LeaderDaemon {
                             GlobalStateMgr.getCurrentState().getNodeMgr().getClusterInfo().getComputeNode(hbResponse.getBeId());
                 }
                 if (computeNode != null) {
+                    Long beganBefore = null;
+                    if (!isReplay) {
+                        beganBefore = roundAfterLastAnswer.computeIfPresent(computeNode.getId(),
+                                (id, round) -> round == ANSWERED ? roundStartTime : round);
+                    }
                     long lastStartTime = computeNode.getLastStartTime();
                     boolean isChanged = computeNode.handleHbResponse(hbResponse, isReplay);
                     if (hbResponse.getStatus() != HbStatus.OK) {
@@ -268,10 +282,15 @@ public class HeartbeatMgr extends LeaderDaemon {
                                     .abortTxnWhenCoordinateBeDown(computeNode.getHost(), 100);
                         }
                     } else {
-                        if (!isReplay && computeNode.getLastStartTime() > lastStartTime) {
-                            // The node restarted, maybe without ever being found dead.
-                            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().abortTxnWhenCoordinateBeRestart(
-                                    computeNode.getId(), computeNode.getHost(), computeNode.getLastStartTime());
+                        if (!isReplay) {
+                            // A node that restarts within the heartbeat retry window is never found dead. If this
+                            // leader has not seen its old process answer, there is no safe cutoff.
+                            if (computeNode.getLastStartTime() > lastStartTime && beganBefore != null) {
+                                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                                        .abortTxnWhenCoordinateBeRestart(computeNode.getId(), computeNode.getHost(),
+                                                beganBefore);
+                            }
+                            roundAfterLastAnswer.put(computeNode.getId(), ANSWERED);
                         }
                         if (RunMode.isSharedDataMode() && !isReplay) {
                             // addWorker
@@ -501,7 +520,7 @@ public class HeartbeatMgr extends LeaderDaemon {
 
     public void replayHearbeat(HbPackage hbPackage) {
         for (HeartbeatResponse hbResult : hbPackage.getHbResults()) {
-            handleHbResponse(hbResult, true);
+            handleHbResponse(hbResult, true, -1L);
         }
     }
 }
