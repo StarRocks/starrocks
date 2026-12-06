@@ -140,10 +140,7 @@ public class ConnectorTableTriggerAnalyzeMgr {
 
         if (!analyzeColumns.isEmpty()) {
             // need to execute analyze
-            if (!this.connectorAnalyzeTaskQueue.
-                    addPendingTask(tableUUID, new ConnectorAnalyzeTask(tableTriple, analyzeColumns))) {
-                LOG.warn("Add analyze pending task {} failed.", tableUUID);
-            }
+            this.connectorAnalyzeTaskQueue.addPendingTask(tableUUID, new ConnectorAnalyzeTask(tableTriple, analyzeColumns));
         }
     }
 
