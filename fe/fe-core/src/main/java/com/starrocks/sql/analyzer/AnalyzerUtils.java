@@ -2543,6 +2543,11 @@ public class AnalyzerUtils {
             if (functionName == null) {
                 return false;
             }
+            // With a consistent session timezone, unix_timestamp(x) only converts its input.
+            // Keep visiting the arguments so unix_timestamp(now()) is still rejected.
+            if (FunctionSet.UNIX_TIMESTAMP.equals(functionName) && !expr.getChildren().isEmpty()) {
+                return false;
+            }
             return FunctionSet.allNonDeterministicFunctions.contains(functionName);
         }
 
