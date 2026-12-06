@@ -2109,6 +2109,8 @@ This variable takes effect only when the variable `enable_spill` is set to `true
   >
   > After you configure StarRocks to use the Trino dialect, identifiers in queries are not case-sensitive by default. Therefore, you must specify names in lowercase for your databases and tables at database and table creation. If you specify database and table names in uppercase, queries against these databases and tables will fail.
 
+  Supported values are `StarRocks` (default), `trino`, and `druid`. After you run `set sql_dialect = 'druid';`, you can use Apache Druid SQL syntax such as `FLOOR(__time TO MINUTE)`, the `granularity` keywords, and `__time` as the time column in your queries. The `druid` dialect supports SELECT queries only; multiple statements and DDL statements are not supported.
+
 * **Data type**: StarRocks
 * **Introduced in**: v3.0
 
