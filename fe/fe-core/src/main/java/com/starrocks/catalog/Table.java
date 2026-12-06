@@ -968,6 +968,19 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         throw new NotImplementedException();
     }
 
+    /**
+     * The columns the table is partitioned by, for estimating a scan from the per-partition ANALYZE rows (see
+     * {@link com.starrocks.connector.statistics.PartitionAnalyzedRows}); a table that does not return any is planned
+     * from the whole-table statistics as before.
+     *
+     * @return lower-cased column name to the width, in seconds, of the finest partition the column is split into
+     *         (3600 for an hourly partition, 86400 for a daily one), 0 when the partition holds one value (identity
+     *         partitions); empty when unknown or unsupported
+     */
+    public Map<String, Double> getPartitionColumnGranules() {
+        return Map.of();
+    }
+
     public List<String> getPartitionColumnNames() {
         return Lists.newArrayList();
     }
