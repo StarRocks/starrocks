@@ -110,7 +110,7 @@ public final class ConnectorPartitionSummaryLoader {
         Map<String, ConnectorPartitionSummary> result = new HashMap<>();
         for (Map.Entry<String, List<Row>> entry : byColumn.entrySet()) {
             List<Row> columnRows = entry.getValue();
-            Type type = StatisticUtils.resolveQueryStatisticsColumnType(table, entry.getKey());
+            Type type = StatisticUtils.getQueryStatisticsColumnType(table, entry.getKey());
             if (type == null || columnRows.size() > maxPartitions) {
                 continue;
             }
