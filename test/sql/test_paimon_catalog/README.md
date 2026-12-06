@@ -27,6 +27,7 @@ These cases read fixed tables from
 | `pk_{deduplicate,first_row,partial_update,aggregation}_{parquet,orc,avro}_v1` | Three write commits per table; first-row is compacted, other engines retain unmerged files |
 | `global_index_v1` | Two rows with a B-tree global index and one later row outside index coverage |
 | `global_index_full_v1` | Nine rows in three partitions, with complete BTree indexes on `id` and `tag` |
+| `ann_bruteforce_v1`, `ann_diskann_v1` | 512 rows per table, with two vector shards and three BTree ranges on `filter_key` |
 | `pk_dv_{parquet,orc,avro}_v1` | 1,000 initial rows followed by update/delete/insert; actual deletion vectors retained |
 
 The reader-boundary cases additionally use these fixed tables:
@@ -149,8 +150,8 @@ file inventory alongside the two warehouses. Keep the manifest with the publishe
 artifact for provenance. Upload the complete table directory under
 `warehouse/paimon_test.db/global_index_full_v1/`, preserving its layout.
 
-The lifecycle driver also accepts `--java-source` and `--java-class`. Future ANN
-fixtures can use a dedicated generator/verifier with the same `generate` and
+The lifecycle driver also accepts `--java-source` and `--java-class`. The ANN
+fixtures use a dedicated generator/verifier with the same `generate` and
 `verify` commands. A successful verifier emits exactly one tab-separated line
 `FIXTURE_MANIFEST`, fixture name, Paimon version, snapshot ID and schema ID.
 Fixture-specific index counts, shard layout and query oracles belong to that Java
@@ -178,6 +179,39 @@ also requires actual distributed TRACE evidence, Native/JNI routing, Native BE
 Profile, final partition-limit behavior and SQL results on the community cluster.
 The SQL cases create UUID Catalogs and clean up only those Catalogs, while restoring
 changed session settings. Their fixture data stays read-only.
+
+## Vector ANN Global Index fixtures
+
+`test_paimon_global_index_ann` reads `ann_bruteforce_v1` and `ann_diskann_v1` from
+`oss://${oss_bucket}/ci_catalog_test_data/paimon/paimon_test.db/` using the suite's OSS settings.
+Both tables use snapshot 3 and schema 0. Their BTree ranges cross vector shard boundaries
+so filtered Top-N exercises row ID translation between the two indexes.
+
+To reproduce the fixtures locally, set `PAIMON_ANN_CLASSPATH` to include `paimon-bundle` and
+`paimon-lumina` 2.0.0, `lumina-jni` 0.4.0, and their runtime dependencies, including Hadoop
+for Parquet writes. With a JDK on `PATH`, run from `test/` and use a new output directory.
+
+```bash
+python3 sql/test_paimon_catalog/datagen/run_global_index_fixture.py \
+  --java-source sql/test_paimon_catalog/datagen/GenerateAnnGlobalIndexFixture.java \
+  --java-class GenerateAnnGlobalIndexFixture --classpath "$PAIMON_ANN_CLASSPATH" \
+  --output /tmp/paimon-ann-fixtures
+```
+
+The runner verifies rows and index coverage in both the generated and relocated warehouses.
+Use `fixture-manifest.json` to check the relative paths, sizes, and SHA-256 hashes of the shared files.
+
+Run the case from `test/` against the shared OSS fixtures on a BE/CN built with Paimon C++
+and `PAIMON_ENABLE_LUMINA=ON`.
+The case checks ordered results, requires `PaimonGlobalIndex.ANN: applied` on indexed queries,
+and checks native `INDEXED_SPLIT` readback.
+
+```bash
+python3 run.py -v -d sql/test_paimon_catalog -a lumina -c 1 --skip_reruns
+```
+
+Jobs built with Lumina disabled can exclude this case with `-a '!lumina'`
+or append `,!lumina` to their existing attribute filter.
 
 ## Reader assertions
 
