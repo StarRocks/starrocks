@@ -718,4 +718,217 @@ TEST(CSVDelimiterSearcherTest, RepeatedAndOverlappingNeedles) {
     }
 }
 
+namespace {
+
+class ChunkedV1CSVReader : public starrocks::CSVReader {
+public:
+    ChunkedV1CSVReader(const starrocks::CSVParseOptions& parse_options, std::string data, size_t max_chunk,
+                       size_t buffer_size = 128 * 1024)
+            : CSVReader(parse_options, buffer_size), _data(std::move(data)), _max_chunk(max_chunk) {}
+
+    const std::vector<size_t>& find_positions() const { return _find_positions; }
+
+protected:
+    starrocks::Status _fill_buffer() override {
+        DCHECK(_buff.free_space() > 0);
+        size_t free_space = _buff.free_space();
+        size_t remaining = _data.size() - _pos;
+        size_t to_copy = std::min({free_space, remaining, _max_chunk});
+        if (to_copy > 0) {
+            memcpy(_buff.limit(), _data.data() + _pos, to_copy);
+            _buff.add_limit(to_copy);
+            _pos += to_copy;
+            return starrocks::Status::OK();
+        }
+        auto n = _buff.available();
+        if (n < _row_delimiter_length ||
+            _buff.find(_parse_options.row_delimiter, n - _row_delimiter_length) == nullptr) {
+            if (_buff.free_space() < _row_delimiter_length) {
+                return starrocks::Status::InternalError("row delimiter does not fit");
+            }
+            for (char ch : _parse_options.row_delimiter) {
+                _buff.append(ch);
+            }
+        }
+        if (n == 0) {
+            _buff.skip(_row_delimiter_length);
+            return starrocks::Status::EndOfFile("chunked-v1-reader");
+        }
+        return starrocks::Status::OK();
+    }
+
+    char* _find_line_delimiter(starrocks::CSVBuffer& buffer, size_t pos) override {
+        _find_positions.push_back(pos);
+        return _find_row_delimiter(buffer, pos);
+    }
+
+private:
+    std::string _data;
+    size_t _pos = 0;
+    size_t _max_chunk;
+    std::vector<size_t> _find_positions;
+};
+
+} // namespace
+
+TEST_F(CSVReaderTest, SplitRecordPrettyJsonMultiByte) {
+    starrocks::CSVParseOptions options("|^delim+|", "|^col+|");
+    MockCSVReader reader(options);
+
+    const std::string json1 = "{\n  \"id\": 1,\n  \"decoy\": \"|^col+x|^c|\"\n}";
+    const std::string json2 = "{\n  \"nested\": {\n    \"note\": \"|^delim+partial\"\n  }\n}";
+    const std::string line = "42|^col+|" + json1 + "|^col+|event_ok|^col+|" + json2 + "|^col+|99.95";
+
+    starrocks::CSVReader::Fields fields;
+    reader.split_record(starrocks::Slice(line), &fields);
+
+    ASSERT_EQ(5u, fields.size());
+    EXPECT_EQ("42", fields[0].to_string());
+    EXPECT_EQ(json1, fields[1].to_string());
+    EXPECT_EQ("event_ok", fields[2].to_string());
+    EXPECT_EQ(json2, fields[3].to_string());
+    EXPECT_EQ("99.95", fields[4].to_string());
+}
+
+TEST_F(CSVReaderTest, SplitRecordEmptyAndTrimSpaceMultiByte) {
+    {
+        starrocks::CSVParseOptions options("|^delim+|", "|^col+|", 0, false);
+        MockCSVReader reader(options);
+
+        starrocks::CSVReader::Fields fields;
+        reader.split_record(starrocks::Slice(""), &fields);
+        ASSERT_EQ(1u, fields.size());
+        EXPECT_EQ("", fields[0].to_string());
+
+        fields.clear();
+        const std::string s = "|^col+||^col+|mid|^col+|";
+        reader.split_record(starrocks::Slice(s), &fields);
+        ASSERT_EQ(4u, fields.size());
+        EXPECT_EQ("", fields[0].to_string());
+        EXPECT_EQ("", fields[1].to_string());
+        EXPECT_EQ("mid", fields[2].to_string());
+        EXPECT_EQ("", fields[3].to_string());
+    }
+    {
+        starrocks::CSVParseOptions options("|^delim+|", "|^col+|", 0, true);
+        MockCSVReader reader(options);
+
+        starrocks::CSVReader::Fields fields;
+        const std::string s = "  |^col+|  hello\nworld  |^col+|   |^col+| tail ";
+        reader.split_record(starrocks::Slice(s), &fields);
+        ASSERT_EQ(4u, fields.size());
+        EXPECT_EQ("", fields[0].to_string());
+        EXPECT_EQ("hello\nworld", fields[1].to_string());
+        EXPECT_EQ("", fields[2].to_string());
+        EXPECT_EQ("tail", fields[3].to_string());
+    }
+}
+
+TEST_F(CSVReaderTest, SplitRecordVariousMultiByteLengths) {
+    const std::vector<std::string> delims = {
+            "::", "|||", "|^col+|", "|^delim+|", "0123456789ABCDEF!", "0123456789abcdef0123456789abcdefX",
+    };
+    for (const auto& delim : delims) {
+        SCOPED_TRACE("delim_len=" + std::to_string(delim.size()));
+        starrocks::CSVParseOptions options("\n", delim);
+        MockCSVReader reader(options);
+
+        const std::string f0(40, 'a');
+        const std::string f1(17, 'b');
+        const std::string f2;
+        const std::string f3(75, 'c');
+        const std::string line = f0 + delim + f1 + delim + f2 + delim + f3;
+
+        starrocks::CSVReader::Fields fields;
+        reader.split_record(starrocks::Slice(line), &fields);
+        ASSERT_EQ(4u, fields.size());
+        EXPECT_EQ(f0, fields[0].to_string());
+        EXPECT_EQ(f1, fields[1].to_string());
+        EXPECT_EQ(f2, fields[2].to_string());
+        EXPECT_EQ(f3, fields[3].to_string());
+    }
+}
+
+TEST_F(CSVReaderTest, NextRecordChunkedRefillEveryOffset) {
+    for (const std::string row_delim : {"|^delim+|", "$$$"}) {
+        const std::string col_delim = "|^col+|";
+        const std::string r1 = std::string(48, 'A') + col_delim + "{\n  \"k\": \"v1\"\n}";
+        const std::string r2 = std::string(64, 'B') + col_delim + "{\n  \"k\": \"v2\"\n}";
+        const std::string data = r1 + row_delim + r2 + row_delim;
+
+        // Place the first chunk boundary at every interior byte offset of row_delim
+        for (size_t cut = 1; cut < row_delim.size(); ++cut) {
+            const size_t chunk_size = r1.size() + cut;
+            SCOPED_TRACE("row_delim=" + row_delim + " cut=" + std::to_string(cut));
+            starrocks::CSVParseOptions options(row_delim, col_delim);
+            ChunkedV1CSVReader reader(options, data, chunk_size);
+
+            starrocks::CSVReader::Record rec;
+            ASSERT_TRUE(reader.next_record(&rec).ok());
+            EXPECT_EQ(r1, rec.to_string());
+
+            ASSERT_TRUE(reader.next_record(&rec).ok());
+            EXPECT_EQ(r2, rec.to_string());
+
+            EXPECT_TRUE(reader.next_record(&rec).is_end_of_file());
+
+            // On the refill after reading chunk_size bytes (where chunk_size >= row_delim.size()),
+            // next_record must back up to chunk_size - (row_delim.size() - 1), NOT reset to 0.
+            const size_t expected_backup_pos = chunk_size - (row_delim.size() - 1);
+            bool saw_backup_pos = false;
+            for (size_t p : reader.find_positions()) {
+                if (p == expected_backup_pos) {
+                    saw_backup_pos = true;
+                }
+            }
+            EXPECT_TRUE(saw_backup_pos) << "expected backup pos " << expected_backup_pos;
+        }
+    }
+}
+
+TEST_F(CSVReaderTest, NextRecordLargeRecordBufferExpansion) {
+    const std::string row_delim = "|^delim+|";
+    const std::string col_delim = "|^col+|";
+    // Larger than kMinBufferSize (128 KB in BE_TEST) to force _expand_buffer() across refills.
+    const std::string big_json = "{\n  \"blob\": \"" + std::string(160 * 1024, 'J') + "\"\n}";
+    const std::string r1 = "1" + col_delim + big_json;
+    const std::string r2 = "2" + col_delim + "{\"small\":true}";
+    const std::string data = r1 + row_delim + r2 + row_delim;
+
+    starrocks::CSVParseOptions options(row_delim, col_delim);
+    ChunkedV1CSVReader reader(options, data, 32 * 1024, 128 * 1024);
+
+    starrocks::CSVReader::Record rec;
+    ASSERT_TRUE(reader.next_record(&rec).ok());
+    EXPECT_EQ(r1, rec.to_string());
+
+    starrocks::CSVReader::Fields fields;
+    reader.split_record(rec, &fields);
+    ASSERT_EQ(2u, fields.size());
+    EXPECT_EQ("1", fields[0].to_string());
+    EXPECT_EQ(big_json, fields[1].to_string());
+
+    ASSERT_TRUE(reader.next_record(&rec).ok());
+    EXPECT_EQ(r2, rec.to_string());
+    EXPECT_TRUE(reader.next_record(&rec).is_end_of_file());
+}
+
+TEST_F(CSVReaderTest, NextRecordSingleByteRowDelimiterFastPath) {
+    const std::string data = "a,b,c\nd,e,f\ng,h,i";
+    starrocks::CSVParseOptions options("\n", ",");
+    ChunkedV1CSVReader reader(options, data, 5);
+
+    std::vector<std::string> rows;
+    starrocks::CSVReader::Record rec;
+    while (true) {
+        auto st = reader.next_record(&rec);
+        if (st.is_end_of_file()) {
+            break;
+        }
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        rows.push_back(rec.to_string());
+    }
+    EXPECT_EQ((std::vector<std::string>{"a,b,c", "d,e,f", "g,h,i"}), rows);
+}
+
 } // namespace starrocks::csv
