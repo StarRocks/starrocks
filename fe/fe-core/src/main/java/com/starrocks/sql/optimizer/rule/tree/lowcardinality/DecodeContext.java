@@ -131,14 +131,14 @@ class DecodeContext {
         if (operator.isColumnRef()) {
             return (ColumnRefOperator) operator;
         }
-        if (operator instanceof SubfieldOperator) {
-            SubfieldOperator subfieldOperator = operator.cast();
+        if (operator instanceof SubfieldOperator subfieldOperator) {
             Map<String, ColumnRefOperator> fieldsUseRefMap = structManager.getFieldStringRefMap(
                     subfieldOperator.getChild(0));
-            Preconditions.checkNotNull(fieldsUseRefMap);
-            Preconditions.checkState(subfieldOperator.getFieldNames().size() == 1
-                    && fieldsUseRefMap.containsKey(subfieldOperator.getFieldNames().get(0)));
-            return getUseStringRef(fieldsUseRefMap.get(subfieldOperator.getFieldNames().get(0)));
+            if (fieldsUseRefMap != null) {
+                Preconditions.checkState(subfieldOperator.getFieldNames().size() == 1
+                        && fieldsUseRefMap.containsKey(subfieldOperator.getFieldNames().get(0)));
+                return getUseStringRef(fieldsUseRefMap.get(subfieldOperator.getFieldNames().get(0)));
+            }
         }
         if (operator instanceof CallOperator && FunctionSet.ARRAY_AGG.equals(((CallOperator) operator).getFnName())) {
             return getUseStringRef(operator.getChild(0));
@@ -213,7 +213,8 @@ class DecodeContext {
             ColumnRefOperator useStringRef = getUseStringRef(stringDefineExpr);
             int stopStringId = useStringRef != null && hasOwnDictCodes(useStringRef.getId())
                     ? useStringRef.getId() : -1;
-            ScalarOperator defineExpr = stringDefineExpr.accept(new GlobalDictRewriter(stopStringId), null);
+            ScalarOperator defineExpr = stringDefineExpr.accept(new GlobalDictRewriter(stopStringId), null)
+                    .accept(CONSTRUCTED_FIELD_INLINER, null);
             List<ColumnRefOperator> defineUsedStringRef = defineExpr.getColumnRefs();
             Preconditions.checkState(!defineUsedStringRef.isEmpty());
 
@@ -700,9 +701,11 @@ class DecodeContext {
 
         @Override
         public ScalarOperator visitSubfield(SubfieldOperator operator, Void context) {
-            Preconditions.checkState(operator.getFieldNames().size() == 1);
             Map<String, ColumnRefOperator> fieldData = structManager.getFieldStringRefMap(operator.getChild(0));
-            Preconditions.checkNotNull(fieldData);
+            if (fieldData == null) {
+                return super.visitSubfield(operator, context);
+            }
+            Preconditions.checkState(operator.getFieldNames().size() == 1);
             ColumnRefOperator useStringRef = fieldData.get(operator.getFieldNames().get(0));
             Preconditions.checkNotNull(useStringRef);
             return useStringRef.accept(this, context);
