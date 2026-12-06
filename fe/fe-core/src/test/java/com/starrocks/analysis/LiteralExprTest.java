@@ -20,6 +20,7 @@ package com.starrocks.analysis;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
+import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.FloatLiteral;
 import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.LargeIntLiteral;
@@ -27,6 +28,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.LiteralExprFactory;
 import com.starrocks.sql.ast.expression.NullLiteral;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.VarBinaryLiteral;
 import com.starrocks.type.BooleanType;
 import com.starrocks.type.CharType;
 import com.starrocks.type.DateType;
@@ -41,6 +43,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.TimeZone;
 
 public class LiteralExprTest {
@@ -144,6 +148,39 @@ public class LiteralExprTest {
         LiteralExpr expr = LiteralExprFactory.createDefault(type);
         Assertions.assertTrue(expr instanceof DateLiteral);
         Assertions.assertEquals("1970-01-01 00:00:00", ((DateLiteral) expr).getStringValue());
+    }
+
+    @Test
+    public void testVarBinaryLiteralHashCodeMatchesEquals() {
+        // Regression test for issue 84424 (Object.hashCode contract): equal VARBINARY literals built
+        // from distinct byte[] instances must produce the same hashCode() so hash-based Expr maps
+        // (e.g., ExpressionMapping) look them up by value rather than array identity.
+        VarBinaryLiteral hexLower = new VarBinaryLiteral("4a");
+        VarBinaryLiteral hexUpper = new VarBinaryLiteral("4A");
+        VarBinaryLiteral fromBytes = new VarBinaryLiteral(new byte[] {0x4a});
+        VarBinaryLiteral different = new VarBinaryLiteral("4b");
+
+        Assertions.assertEquals(hexLower, hexUpper);
+        Assertions.assertEquals(hexLower.hashCode(), hexUpper.hashCode());
+        Assertions.assertEquals(hexLower, fromBytes);
+        Assertions.assertEquals(hexLower.hashCode(), fromBytes.hashCode());
+        Assertions.assertNotEquals(hexLower, different);
+
+        Map<Expr, String> exprMap = new HashMap<>();
+        exprMap.put(hexLower, "found");
+        Assertions.assertEquals("found", exprMap.get(hexUpper));
+        Assertions.assertEquals("found", exprMap.get(fromBytes));
+
+        VarBinaryLiteral emptyFromHex = new VarBinaryLiteral("");
+        VarBinaryLiteral emptyFromBytes = new VarBinaryLiteral(new byte[0]);
+        Assertions.assertEquals(emptyFromHex, emptyFromBytes);
+        Assertions.assertEquals(emptyFromHex.hashCode(), emptyFromBytes.hashCode());
+
+        VarBinaryLiteral nullVal1 = new VarBinaryLiteral();
+        VarBinaryLiteral nullVal2 = new VarBinaryLiteral();
+        Assertions.assertEquals(nullVal1, nullVal2);
+        Assertions.assertEquals(nullVal1.hashCode(), nullVal2.hashCode());
+        Assertions.assertNotEquals(nullVal1, emptyFromBytes);
     }
 
 }
