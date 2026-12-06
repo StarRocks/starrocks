@@ -29,6 +29,7 @@
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc_helper.h"
 #include "common/config_exec_flow_fwd.h"
+#include "common/config_rpc_client_fwd.h"
 #include "exec/exec_env.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/fragment_context_cancel.h"
@@ -237,6 +238,13 @@ void SinkBuffer::update_profile(RuntimeProfile* profile) {
     COUNTER_SET(peak_connection_in_flight_counter, _peak_connection_in_flight_rpc.load(std::memory_order_relaxed));
     COUNTER_SET(peak_connection_in_flight_bytes_counter,
                 _peak_connection_in_flight_bytes.load(std::memory_order_relaxed));
+
+    auto* stub_created_on_contention_count = ADD_COUNTER(profile, "RpcStubCreatedOnContentionCount", TUnit::UNIT);
+    auto* selection_at_connection_limit_count = ADD_COUNTER(profile, "RpcSelectionAtConnectionLimitCount", TUnit::UNIT);
+    COUNTER_SET(stub_created_on_contention_count,
+                _rpc_stub_created_on_contention_count.load(std::memory_order_relaxed));
+    COUNTER_SET(selection_at_connection_limit_count,
+                _rpc_selection_at_connection_limit_count.load(std::memory_order_relaxed));
 
     const int64_t buffer_full_time = _full_time.load();
     const int64_t pending_finish_time = MonotonicNanos() - _pending_timestamp;
@@ -562,14 +570,16 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
 
 Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureContext>* closure,
                              const TransmitChunkInfo& request) {
-    auto expected_iobuf_size = request.attachment.size() + request.params->ByteSizeLong() + sizeof(size_t) * 2;
+    const size_t params_size = request.params->ByteSizeLong();
+    const size_t payload_size = request.attachment.size() + params_size;
+    const size_t expected_iobuf_size = payload_size + sizeof(size_t) * 2;
     if (UNLIKELY(expected_iobuf_size > _rpc_http_min_size)) {
         butil::IOBuf iobuf;
         butil::IOBufAsZeroCopyOutputStream wrapper(&iobuf);
         request.params->SerializeToZeroCopyStream(&wrapper);
         // append params to iobuf
-        size_t params_size = iobuf.size();
-        closure->cntl.request_attachment().append(&params_size, sizeof(params_size));
+        size_t serialized_params_size = iobuf.size();
+        closure->cntl.request_attachment().append(&serialized_params_size, sizeof(serialized_params_size));
         closure->cntl.request_attachment().append(iobuf);
         // append attachment
         size_t attachment_size = request.attachment.size();
@@ -591,11 +601,51 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
-        // A snapshot taken just before the send; other senders on the same stub may change it concurrently, which
-        // is acceptable for a diagnostic counter.
-        update_peak(_peak_connection_in_flight_rpc, request.brpc_stub->num_in_flight_rpcs());
-        update_peak(_peak_connection_in_flight_bytes, request.brpc_stub->num_in_flight_payload_bytes());
-        request.brpc_stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
+        if (!brpc_least_loaded_selection_enabled()) {
+            // A snapshot taken just before the send; other senders on the same stub may change it concurrently,
+            // which is acceptable for a diagnostic counter.
+            update_peak(_peak_connection_in_flight_rpc, request.brpc_stub->num_in_flight_rpcs());
+            update_peak(_peak_connection_in_flight_bytes, request.brpc_stub->num_in_flight_payload_bytes());
+            request.brpc_stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
+            return Status::OK();
+        }
+
+        PInternalService_RecoverableStub::RpcInFlightGuard reservation;
+        const auto payload_bytes = static_cast<int64_t>(payload_size);
+        // _send_rpc runs under SinkContext::mutex (held by _try_to_send_rpc), so the cached pool below is race-free.
+        auto& context = sink_ctx(request.fragment_instance_id.lo);
+        auto* cache = _fragment_ctx->runtime_state()->query_execution_services()->rpc->brpc_stub_cache;
+        if (cache != nullptr && context.stub_pool == nullptr) {
+            // Resolve the pool once (taking the process-global cache lock) and hold it for the query's lifetime.
+            // The cache keeps an in-use pool in the map so concurrent queries to the same endpoint keep sharing it
+            // and its load accounting, and only evicts it once no query references it. The per-chunk selection
+            // below then touches only the per-endpoint pool mutex, so there is nothing to renew here.
+            context.stub_pool = cache->get_or_create_pool(request.brpc_stub->endpoint());
+        }
+        if (context.stub_pool != nullptr) {
+            auto selected = context.stub_pool->acquire_least_loaded(request.brpc_stub->endpoint(), payload_bytes);
+            if (selected.ok()) {
+                auto selection = std::move(selected).value();
+                reservation = std::move(selection.reservation);
+                if (selection.created_on_contention) {
+                    _rpc_stub_created_on_contention_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (selection.selected_at_connection_limit) {
+                    _rpc_selection_at_connection_limit_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        // The pool can expire after a Channel retained its stub. Keep the old dispatch behavior as a safe fallback.
+        if (reservation.stub() == nullptr) {
+            reservation = request.brpc_stub->reserve_rpc(payload_bytes);
+        }
+
+        // What was already in flight on the chosen stub when this RPC was counted on it.
+        update_peak(_peak_connection_in_flight_rpc, reservation.in_flight_before());
+        update_peak(_peak_connection_in_flight_bytes, reservation.in_flight_bytes_before());
+        auto* selected_stub = reservation.stub();
+        selected_stub->transmit_chunk(std::move(reservation), &closure->cntl, request.params.get(), &closure->result,
+                                      closure);
     }
     return Status::OK();
 }

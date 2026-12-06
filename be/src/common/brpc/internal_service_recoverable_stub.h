@@ -26,6 +26,39 @@ class PInternalService_RecoverableStub : public PInternalService_Stub,
 public:
     using RecoverableClosureType = RecoverableClosure<PInternalService_RecoverableStub>;
 
+    // An RPC counted as in flight on a stub before it is sent, so that a selector picking the least-loaded stub
+    // counts its choice in the same step. Pass it to transmit_chunk(reservation, ...), which releases it when the RPC
+    // completes; destroying or resetting an unsent reservation releases it at once.
+    class RpcInFlightGuard {
+    public:
+        RpcInFlightGuard() = default;
+
+        RpcInFlightGuard(RpcInFlightGuard&&) noexcept = default;
+        RpcInFlightGuard& operator=(RpcInFlightGuard&&) noexcept = default;
+
+        RpcInFlightGuard(const RpcInFlightGuard&) = delete;
+        RpcInFlightGuard& operator=(const RpcInFlightGuard&) = delete;
+
+        PInternalService_RecoverableStub* stub() const { return _stub.get(); }
+        // RPCs and payload bytes already in flight on the stub when the reservation was made.
+        int64_t in_flight_before() const { return _load_guard.in_flight_before(); }
+        int64_t in_flight_bytes_before() const { return _load_guard.in_flight_bytes_before(); }
+
+        void reset() {
+            _load_guard.reset();
+            _stub.reset();
+        }
+
+    private:
+        friend class PInternalService_RecoverableStub;
+
+        RpcInFlightGuard(std::shared_ptr<PInternalService_RecoverableStub> stub, BrpcConnectionLoadGuard load_guard)
+                : _stub(std::move(stub)), _load_guard(std::move(load_guard)) {}
+
+        std::shared_ptr<PInternalService_RecoverableStub> _stub;
+        BrpcConnectionLoadGuard _load_guard;
+    };
+
     PInternalService_RecoverableStub(const butil::EndPoint& endpoint, std::string protocol = "",
                                      int64_t connection_group_seed = 0);
     ~PInternalService_RecoverableStub() override;
@@ -46,6 +79,17 @@ public:
     // In-flight RPCs and payload bytes through this stub. See BrpcConnectionLoad.
     int64_t num_in_flight_rpcs() const { return _connection_load->num_in_flight_rpcs(); }
     int64_t num_in_flight_payload_bytes() const { return _connection_load->num_in_flight_payload_bytes(); }
+
+    const butil::EndPoint& endpoint() const { return _endpoint; }
+
+    // Counts an RPC of payload_bytes as in flight on this stub before it is sent.
+    RpcInFlightGuard reserve_rpc(int64_t payload_bytes = 0);
+
+    // Sends a chunk whose RPC was already counted by reserve_rpc() on this stub; it is not counted again.
+    using PInternalService_Stub::transmit_chunk;
+    void transmit_chunk(RpcInFlightGuard reservation, ::google::protobuf::RpcController* controller,
+                        const ::starrocks::PTransmitChunkParams* request, ::starrocks::PTransmitChunkResult* response,
+                        ::google::protobuf::Closure* done);
 
 private:
     friend class RecoverableChannel;
