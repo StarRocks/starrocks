@@ -70,6 +70,7 @@
 #include "storage/rowset/bitmap_index_evaluator.h"
 #include "storage/rowset/bitmap_index_reader.h"
 #include "storage/rowset/column_decoder.h"
+#include "storage/rowset/column_reader.h"
 #include "storage/rowset/data_sample.h"
 #include "storage/rowset/default_value_column_iterator.h"
 #include "storage/rowset/dictcode_column_iterator.h"
@@ -523,6 +524,10 @@ private:
     // `ucid` means unique column id, use it for searching delta column group.
     Status _init_column_iterator_by_cid(const ColumnId cid, const ColumnUID ucid, bool check_dict_enc);
 
+    // The read buffer of the stream that reads `col` from the segment file opened with `file_opts`: no larger than
+    // the pages of the column. See there.
+    StatusOr<int64_t> _column_read_buffer_size(const TabletColumn& col, const RandomAccessFileOptions& file_opts);
+
     // init column iterator for virtual column like '_tablet_id_', '_rowid_'
     Status _init_virtual_column_iterator(const ColumnId cid, const std::string_view col_name);
 
@@ -628,6 +633,9 @@ private:
     roaring::api::roaring_uint32_iterator_t _roaring_iter;
 
     std::unordered_map<ColumnId, std::unique_ptr<io::SeekableInputStream>> _column_files;
+    // The segment file without a read buffer, through which _column_read_buffer_size() loads the ordinal index of a
+    // column without sub columns; opened on first use.
+    std::unique_ptr<RandomAccessFile> _ordinal_index_file;
 
     SparseRange<> _scan_range;
     SparseRangeIterator<> _range_iter;
@@ -2313,6 +2321,7 @@ Status SegmentIterator::_init_column_iterator_by_cid(const ColumnId cid, const C
         // A segment file, bundled or not, is written once under a unique name and never rewritten in place. The
         // delta column group files read instead keep the default.
         opts.remote_read_retainable = true;
+        ASSIGN_OR_RETURN(opts.buffer_size, _column_read_buffer_size(col, opts));
         ASSIGN_OR_RETURN(auto rfile, _opts.fs->new_random_access_file_with_bundling(opts, _segment->file_info()));
         // The scheduler turns the coalesced read off for good, but a rejected dynamic update of the config is
         // visible for a moment before it is rolled back: check the scheduler too, so that no scan builds a
@@ -2358,6 +2367,57 @@ Status SegmentIterator::_init_column_iterator_by_cid(const ColumnId cid, const C
     }
     RETURN_IF_ERROR(_column_iterators[cid]->init(iter_opts));
     return Status::OK();
+}
+
+// A read that sizes its buffers itself -- a compaction pass, see CompactionTask::stream_buffer_size() -- gives every
+// column stream the same buffer, and a stream fetches a whole buffer at each miss. When the data cache does not hold
+// the file, the part of a fetch past the column's own pages belongs to other columns, whose streams fetch it again:
+// with many small columns per segment the bytes read are hundreds of times the input. So the buffer of a stream is
+// cut to what the pages of its column take. Through the data cache the change costs nothing: a cache fill reads its
+// whole block whatever the buffer. A read that sizes no buffer keeps the filesystem default.
+//
+// The pages of a column with more than one data page are listed by its ordinal index. A column without sub columns
+// has that one index loaded first, through a file that fetches only the page asked for, so that the first fetch of
+// the stream starts at the column's first data page instead of filling a whole buffer from the index page near the
+// end of the file. A column with sub columns -- ARRAY, MAP, STRUCT, flat JSON -- whose ordinal indexes are not all
+// loaded keeps the whole buffer, and its iterator loads the indexes it needs through the stream, as it always did:
+// one fetch there takes the adjacent index pages of several sub columns, where the file of the indexes would fetch
+// them one by one, and the fields dropped from a STRUCT, which a read through the new schema skips, stay unread.
+StatusOr<int64_t> SegmentIterator::_column_read_buffer_size(const TabletColumn& col,
+                                                            const RandomAccessFileOptions& file_opts) {
+    const int64_t buffer_size = file_opts.buffer_size;
+    // An extended column is served from the column it is extracted from, so its own unique id names no pages.
+    if (buffer_size <= 0 || col.is_extended()) {
+        return buffer_size;
+    }
+    auto* reader = const_cast<ColumnReader*>(_segment->column_with_uid(col.unique_id()));
+    if (reader == nullptr) {
+        // Read as its default value: nothing of it is in the file.
+        return 0;
+    }
+    auto footprint = reader->read_footprint();
+    const bool has_sub_columns = reader->sub_readers() != nullptr && !reader->sub_readers()->empty();
+    if (!footprint.has_value() && !has_sub_columns) {
+        if (_ordinal_index_file == nullptr) {
+            RandomAccessFileOptions unbuffered = file_opts;
+            unbuffered.buffer_size = 0;
+            ASSIGN_OR_RETURN(_ordinal_index_file,
+                             _opts.fs->new_random_access_file_with_bundling(unbuffered, _segment->file_info()));
+        }
+        IndexReadOptions index_opts;
+        // As ScalarColumnIterator::init() loads the ordinal index.
+        index_opts.use_page_cache = !_opts.temporary_data && _opts.use_page_cache &&
+                                    !config::disable_storage_page_cache &&
+                                    config::enable_ordinal_index_memory_page_cache;
+        index_opts.lake_io_opts = _opts.lake_io_opts;
+        index_opts.read_file = _ordinal_index_file.get();
+        index_opts.stats = _opts.stats;
+        auto st = reader->load_ordinal_index(index_opts);
+        _update_stats(_ordinal_index_file.get(), /*keep_baseline=*/true);
+        RETURN_IF_ERROR(st);
+        footprint = reader->read_footprint();
+    }
+    return footprint.has_value() ? std::min(buffer_size, *footprint) : buffer_size;
 }
 
 // Fakes the "a global dictionary exists for the column, but this segment has no usable local
@@ -5404,6 +5464,8 @@ void SegmentIterator::close() {
             rfile.reset();
         }
     }
+    // Its statistics were added as each read through it finished.
+    _ordinal_index_file.reset();
     _flushed_io_stats.clear();
 
     STLClearObject(&_selection);
