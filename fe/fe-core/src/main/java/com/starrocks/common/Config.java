@@ -3735,6 +3735,14 @@ public class Config extends ConfigBase {
     public static int iceberg_metadata_table_payload_mode = 1;
 
     /**
+     * The most partitions of an external table whose ANALYZE per-partition row counts and value ranges the FE keeps
+     * next to the table's column statistics, to estimate the rows a partition predicate selects. A table with more
+     * analyzed partitions plans from the whole-table aggregate, as before. 0 turns the per-partition estimate off.
+     */
+    @ConfField(mutable = true)
+    public static long external_analyzed_partition_stats_max_partitions = 100000;
+
+    /**
      * iceberg metadata cache dir
      */
     @ConfField
@@ -3775,6 +3783,15 @@ public class Config extends ConfigBase {
      */
     @ConfField
     public static long iceberg_metadata_cache_max_entry_size = 0L;
+
+    /**
+     * An Iceberg table whose snapshot lists at most this many data files gets file-level statistics (real row
+     * count and column bounds from the data files) when it has no ANALYZE statistics, even with the session
+     * variable enable_iceberg_column_statistics off. Planning them costs about 12 microseconds per data file on
+     * the planning thread. 0 turns it off.
+     */
+    @ConfField(mutable = true)
+    public static long iceberg_column_statistics_auto_max_data_files = 50000L;
 
     /**
      * Share of the FE heap for one cache of the data files of cached Iceberg manifests, shared by all Iceberg

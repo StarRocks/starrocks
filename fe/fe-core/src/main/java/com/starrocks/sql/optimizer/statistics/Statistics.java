@@ -35,7 +35,10 @@ public class Statistics {
     public enum StatsSource {
         NONE,
         TABLE_METADATA,
-        ANALYZE
+        ANALYZE,
+        // ANALYZE statistics whose row count already applies the scan's partition-column conjuncts, from the
+        // per-partition ANALYZE rows (see PartitionAnalyzedRows)
+        ANALYZE_PARTITIONS
     }
 
     private final double outputRowCount;

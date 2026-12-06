@@ -29,6 +29,7 @@ import com.starrocks.connector.ConnectorSinkSortScope;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergCatalogType;
+import com.starrocks.connector.iceberg.IcebergPartitionSourceRanges;
 import com.starrocks.connector.iceberg.IcebergTableOperation;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.connector.iceberg.procedure.AddEqualityDeleteFilesProcedure;
@@ -364,6 +365,11 @@ public class IcebergTable extends Table {
 
     public boolean isPartitioned() {
         return !isUnPartitioned();
+    }
+
+    @Override
+    public Map<String, Double> getPartitionColumnGranules() {
+        return IcebergPartitionSourceRanges.granules(this);
     }
 
     public List<String> getPartitionColumnNames() {
