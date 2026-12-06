@@ -73,7 +73,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.audit.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `audit_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `audit_log_delete_age` より古い場合、または最新の `audit_log_delete_count` 個に含まれない場合に削除されます。主に `audit_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `audit_log_dir`
 
@@ -100,7 +100,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：文字
 - 変更可能：Yes
 - 説明：ステートメントが失敗した場合に監査ログの `ErrorMessage` フィールドへ記録される最大長です。長さは UTF-16 コードユニットで数えるため、絵文字などの基本多言語面外の文字は 2 としてカウントされます。これを超えるエラーメッセージは切り詰められ、末尾に `... /* truncated, audit_log_error_message_max_length=<value> */` が付きます（この接尾辞は上限に含まれません）。`0` に設定するとエラーメッセージは記録されず、監査レコードにこのフィールドは現れません。エラーメッセージはステートメントを失敗させた値やエラー箇所のトークンを含むため、`enable_sql_desensitize_in_log` が `true` の場合、および `enable_audit_sql` が `false` の場合も記録されません。
-- 導入時期：4.2.0
+- 導入時期：v4.1.6
 
 ### `audit_log_json_format`
 
@@ -127,7 +127,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.audit.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `audit_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `audit_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`audit_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `audit_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `audit_log_roll_interval`
 
@@ -174,7 +174,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.big_query.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `big_query_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `big_query_log_delete_age` より古い場合、または最新の `big_query_log_delete_count` 個に含まれない場合に削除されます。主に `big_query_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `big_query_log_dir`
 
@@ -201,7 +201,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.big_query.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `big_query_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `big_query_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`big_query_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `big_query_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `big_query_log_roll_interval`
 
@@ -237,7 +237,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.dump.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `dump_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `dump_log_delete_age` より古い場合、または最新の `dump_log_delete_count` 個に含まれない場合に削除されます。主に `dump_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `dump_log_dir`
 
@@ -264,7 +264,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.dump.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `dump_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `dump_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`dump_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `dump_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `dump_log_roll_interval`
 
@@ -347,7 +347,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.features.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `feature_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `feature_log_delete_age` より古い場合、または最新の `feature_log_delete_count` 個に含まれない場合に削除されます。主に `feature_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `feature_log_roll_file_index`
 
@@ -356,7 +356,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.features.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `feature_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `feature_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`feature_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `feature_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `internal_log_delete_age`
 
@@ -374,7 +374,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.internal.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `internal_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `internal_log_delete_age` より古い場合、または最新の `internal_log_delete_count` 個に含まれない場合に削除されます。主に `internal_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `internal_log_dir`
 
@@ -410,7 +410,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.internal.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `internal_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `internal_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`internal_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `internal_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `internal_log_roll_interval`
 
@@ -437,7 +437,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：FE がメタデータロックを保持したまま、Hive Metastore、JDBC データソース、Iceberg REST catalog、thrift のピアといった外部システムに接続したときの動作。この場合ロックの保持時間はその外部システムのラウンドトリップ時間となり、同じロックを待つすべての処理がその代償を払います。チェックは FE 自身のコードがネットワークリクエストを発行する直前の層に置かれているため、キャッシュヒットはここに到達せず、報告される違反はすべて実際に送信されたリクエストです。有効な値：`off`（チェックしない）、`warn`（違反した呼び出し元のスタックトレース付きでログに記録し、呼び出しはそのまま続行する）、`error`（その呼び出しを拒否する）。認識できない値は `warn` として扱われます。`lock_target_validation_mode` と異なり、このチェックは正常に動作しているクラスターでも違反を報告します。対象となる呼び出し箇所の移行が進行中であるためです。したがって `warn` はそれらをトランスポートごとに集計できるログに変えるためのものであり、`error` はそのログがクリーンになってから初めて適切になります。`warn` モードでは各違反が `LOCK_INVARIANT_VIOLATION` タグと `kind=blocking_call_under_lock` を付けた 1 行として出力されます。ログ量は `lock_invariant_violation_log_interval_ms` で制御します。
-- 導入時期：v26.2
+- 導入時期：v4.2.0
 
 ### `lock_invariant_violation_log_interval_ms`
 
@@ -446,7 +446,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：Milliseconds
 - 変更可能：Yes
 - 説明：同一の呼び出し箇所から出力されるロック不変条件違反のログ行の最小間隔。スロットリングはグローバルではなく呼び出し箇所ごとに行われるため、違反頻度の高い箇所が他の箇所をログから締め出すことはありません。調査時には `0` に設定すると、すべての違反がログに出力されます。`lock_target_validation_mode`、`lock_blocking_call_validation_mode`、または `lock_snapshot_copy_validation_mode` が `warn` の場合にのみ有効です。
-- 導入時期：v26.2
+- 導入時期：v4.2.0
 
 ### `lock_snapshot_copy_validation_mode`
 
@@ -455,7 +455,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：スレッドがテーブルの読み取りロックまたは書き込みロックも、そのデータベースの読み取りロックまたは書き込みロックも保持せずに、クエリプランニング用にネイティブテーブルまたはマテリアライズドビューをコピーしたときの FE の動作。コピーはテーブルの現在のパーティションおよびインデックスのメタデータを読み取りますが、DDL、INSERT OVERWRITE、メタデータのリプレイは書き込みロックの下でこれらをその場で変更します。そのため、ロックなしのコピーは `ConcurrentModificationException` でステートメントを失敗させたり、一度も全体として公開されていないメタデータに基づいてプランを作成したりする可能性があります。有効な値：`off`（チェックしない）、`warn`（コピーした呼び出し元のスタックトレース付きで違反をログに記録し、コピーはそのまま続行する）、`error`（そのコピーを拒否する）。認識できない値は `warn` として扱われます。`warn` モードでは各違反が `LOCK_INVARIANT_VIOLATION` タグと `kind=snapshot_copy_without_lock` を付けた 1 行として出力されます。ログ量は `lock_invariant_violation_log_interval_ms` で制御します。
-- 導入時期：v26.2
+- 導入時期：v4.2.0
 
 ### `lock_target_validation_mode`
 
@@ -464,7 +464,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：internal catalog が所有していないオブジェクト（external catalog のデータベースや、プレースホルダーのテーブル ID など）に対してメタデータロックが要求されたときの FE の動作。そのような識別子はロックマネージャーが保護できる対象を何も指しておらず、他のロックと決して競合しないか、同種のすべてのロックと競合するかのいずれかになります。有効な値：`off`（チェックしない）、`warn`（スタックトレース付きで違反をログに記録し、処理はそのまま続行する）、`error`（その処理を拒否する）。認識できない値は `warn` として扱われます。この項目は変更可能なため、クラスターはまず `warn` で運用してログがクリーンであることを確認し、再起動なしで `error` に引き締めることができます。`warn` モードでは各違反が `LOCK_INVARIANT_VIOLATION` というタグを付けた 1 行として出力され、違反した呼び出し元のスタックトレースが付きます。ログ量は `lock_invariant_violation_log_interval_ms` で制御します。
-- 導入時期：v26.2
+- 導入時期：v4.2.0
 
 ### `log_cleaner_audit_log_min_retention_days`
 
@@ -545,7 +545,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.plan.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `plan_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `plan_log_delete_age` より古い場合、または最新の `plan_log_delete_count` 個に含まれない場合に削除されます。主に `plan_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `plan_log_roll_file_index`
 
@@ -554,7 +554,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.plan.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `plan_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `plan_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`plan_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `plan_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `proc_profile_file_retained_days`
 
@@ -590,7 +590,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.profile.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `profile_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `profile_log_delete_age` より古い場合、または最新の `profile_log_delete_count` 個に含まれない場合に削除されます。主に `profile_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `profile_log_dir`
 
@@ -618,7 +618,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.profile.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `profile_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `profile_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`profile_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `profile_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `profile_log_roll_interval`
 
@@ -727,7 +727,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.log` および `fe.warn.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `sys_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `sys_log_delete_age` より古い場合、または最新の `sys_log_delete_count` 個に含まれない場合に削除されます。主に `sys_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `sys_log_dir`
 
@@ -790,7 +790,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.log` および `fe.warn.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `sys_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `sys_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`sys_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `sys_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `sys_log_roll_interval`
 
@@ -1131,7 +1131,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：FE が接続ハンドシェイクで MySQL 圧縮プロトコル (zlib および zstd) を提供するかどうか。圧縮を要求したクライアントのみが圧縮された通信を使用します (例: `mysql --compression-algorithms=zstd` や JDBC `useCompression=true`)。その他のクライアントには影響しません。`false` に設定すると、FE は圧縮を提供しなくなります。変更は新しい接続にのみ適用されます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `mysql_service_io_threads_num`
 
@@ -1342,7 +1342,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
   デフォルトの `0` はこのチェックを無効にし、滞留時間にかかわらずすべての接続が処理されます。デフォルトで無効なのは、上記の前提がすべての呼び出し元に当てはまるわけではなく、待機中の接続にはサーバーが読み取れる期限が付いていないためです。呼び出し元が実際に用いる期限は 4 桁の幅があります。FE 内部の通常の RPC は `thrift_rpc_timeout_ms`（10 秒）で諦めますが、Follower から Leader に転送された文はセッションの実行タイムアウトに `thrift_rpc_timeout_ms` を加えた時間まで待機し、`query_timeout` のデフォルトでは約 310 秒、`insert_timeout` のデフォルトでは約 4 時間になります。BE のストリームロードおよびトランザクション コミットの RPC は `stream_load_thrift_rpc_timeout_ms`（60 秒）と、そのロードの `timeout_second` の 4 分の 1 のうち大きい方まで待機します。`query_timeout`、`insert_timeout`、`timeout_second` はいずれもユーザーが設定でき上限もないため、すべてのクラスターにとって安全な固定値は存在しません。回復を早めるほど短いタイムアウトは、まさにそれが緩和しようとしている飽和のさなかに、クライアントがまだ待っている転送済みの文を切断しかねません。
 
   クラスターごとに、そのクラスターのクライアントが依存する最大の期限を上回る値で有効化してください。値はそのクラスターの `query_timeout` と `insert_timeout` から導出します。破棄された接続は `starrocks_fe_thrift_server_expired_connections_total` でカウントされ、対象ピアを示すレート制限付きの WARN ログが出力されます。`starrocks_fe_thrift_server_queue_wait_ms` はチェックの有効・無効にかかわらずキューの待機時間を報告するので、有効化前の値の見積もりに利用してください。
-- 導入時期：v4.2.0
+- 導入時期：v4.1.6
 
 ## メタデータとクラスター管理
 
@@ -1560,7 +1560,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：バイト
 - 変更可能：Yes
 - 説明：前回のロール以降に書き込まれたメタデータログエントリの合計サイズがこの値を超えると、新しいログファイルが作成されます（書き込みバッチごとにチェック）。個々のログエントリが大きいワークロード向けに `edit_log_roll_num` を補完し、FE 再起動時に再生が必要なジャーナル量を件数だけでなくサイズでも制限します。`0`（デフォルト）はサイズベースのトリガーを無効にします。`edit_log_roll_num` は常に適用されます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `edit_log_roll_num`
 
@@ -1920,7 +1920,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：Bytes
 - 変更可能：Yes
 - 説明：FE が gzip および zlib 圧縮（たとえば、クエリプロファイルを `ProfileManager` に格納する前の圧縮）のために保持するオフヒープバッファの合計サイズの上限。オフヒープバッファ間で圧縮することで、圧縮中に JVM がガベージコレクションをブロックすることを防ぎます。そうしないと、ヒープにまだ回収可能な領域がある場合でも、メモリ割り当てが `OutOfMemoryError` で失敗することがあります。データサイズに関係なく、進行中の圧縮はそれぞれ 256 KB のバッファを 2 つ使用するため、デフォルト値では同時に 256 個の圧縮が可能です。この上限内で利用可能なバッファがない場合、データは従来どおりヒープ上で圧縮されます。実行時にこの値を小さくすると、バッファが返却される時点で反映されます。`0` に設定するとオフヒープ圧縮が無効になります。すべてのデータはヒープ上で小さなチャンク単位で圧縮され、すでに割り当てられたオフヒープバッファは解放されます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `profile_info_format`
 

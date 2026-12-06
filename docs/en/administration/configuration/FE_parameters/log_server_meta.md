@@ -73,7 +73,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: A hard cap on the number of rolled `fe.audit.log` archives retained on disk, enforced by Log4j's `Delete` action via an `IfAccumulatedFileCount` condition. A value less than or equal to `0` disables the cap (retention governed only by `audit_log_delete_age`). When set to a positive value, an archive is deleted when it is older than `audit_log_delete_age` OR falls outside the newest `audit_log_delete_count` files. This is primarily useful together with `audit_log_roll_file_index = nomax` to bound disk usage.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `audit_log_dir`
 
@@ -100,7 +100,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Characters
 - Is mutable: Yes
 - Description: The maximum length of the `ErrorMessage` field recorded in the audit log for a failed statement, counted in UTF-16 code units, so a character outside the Basic Multilingual Plane such as an emoji counts as two. A longer message is truncated and suffixed with `... /* truncated, audit_log_error_message_max_length=<value> */`; the suffix is not counted against the limit. Set it to `0` to stop recording error messages altogether, in which case the field is omitted from the audit record. Error messages are also omitted when `enable_sql_desensitize_in_log` is `true` or when `enable_audit_sql` is `false`, because an error message quotes the statement that failed, down to the values and the offending token.
-- Introduced in: 4.2.0
+- Introduced in: v4.1.6
 
 ### `audit_log_json_format`
 
@@ -127,7 +127,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The rollover file index strategy passed to Log4j's `DefaultRolloverStrategy` for `fe.audit.log`. Valid values are `min`, `max`, and `nomax`. With `min`, Log4j keeps at most `audit_log_roll_num` archives and, on each rollover, shifts the indexes so the newest archive is at the lowest index. With `max`, Log4j also keeps at most `audit_log_roll_num` archives but keeps the newest archive at the highest index. With `nomax`, Log4j appends monotonically increasing indexes without renaming existing archives; because `nomax` makes Log4j ignore the `max` (`audit_log_roll_num`) limit, set `audit_log_delete_count` to bound disk usage. An invalid value causes an IOException during logging initialization.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `audit_log_roll_interval`
 
@@ -192,7 +192,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: A hard cap on the number of rolled `fe.big_query.log` archives retained on disk, enforced by Log4j's `Delete` action via an `IfAccumulatedFileCount` condition. A value less than or equal to `0` disables the cap (retention governed only by `big_query_log_delete_age`). When set to a positive value, an archive is deleted when it is older than `big_query_log_delete_age` OR falls outside the newest `big_query_log_delete_count` files. This is primarily useful together with `big_query_log_roll_file_index = nomax` to bound disk usage.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `big_query_log_dir`
 
@@ -219,7 +219,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The rollover file index strategy passed to Log4j's `DefaultRolloverStrategy` for `fe.big_query.log`. Valid values are `min`, `max`, and `nomax`. With `min`, Log4j keeps at most `big_query_log_roll_num` archives and, on each rollover, shifts the indexes so the newest archive is at the lowest index. With `max`, Log4j also keeps at most `big_query_log_roll_num` archives but keeps the newest archive at the highest index. With `nomax`, Log4j appends monotonically increasing indexes without renaming existing archives; because `nomax` makes Log4j ignore the `max` (`big_query_log_roll_num`) limit, set `big_query_log_delete_count` to bound disk usage. An invalid value causes an IOException during logging initialization.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `big_query_log_roll_interval`
 
@@ -255,7 +255,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: A hard cap on the number of rolled `fe.dump.log` archives retained on disk, enforced by Log4j's `Delete` action via an `IfAccumulatedFileCount` condition. A value less than or equal to `0` disables the cap (retention governed only by `dump_log_delete_age`). When set to a positive value, an archive is deleted when it is older than `dump_log_delete_age` OR falls outside the newest `dump_log_delete_count` files. This is primarily useful together with `dump_log_roll_file_index = nomax` to bound disk usage.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `dump_log_dir`
 
@@ -282,7 +282,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The rollover file index strategy passed to Log4j's `DefaultRolloverStrategy` for `fe.dump.log`. Valid values are `min`, `max`, and `nomax`. With `min`, Log4j keeps at most `dump_log_roll_num` archives and, on each rollover, shifts the indexes so the newest archive is at the lowest index. With `max`, Log4j also keeps at most `dump_log_roll_num` archives but keeps the newest archive at the highest index. With `nomax`, Log4j appends monotonically increasing indexes without renaming existing archives; because `nomax` makes Log4j ignore the `max` (`dump_log_roll_num`) limit, set `dump_log_delete_count` to bound disk usage. An invalid value causes an IOException during logging initialization.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `dump_log_roll_interval`
 
@@ -365,7 +365,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: A hard cap on the number of rolled `fe.features.log` archives retained on disk, enforced by Log4j's `Delete` action via an `IfAccumulatedFileCount` condition. A value less than or equal to `0` disables the cap (retention governed only by `feature_log_delete_age`). When set to a positive value, an archive is deleted when it is older than `feature_log_delete_age` OR falls outside the newest `feature_log_delete_count` files. This is primarily useful together with `feature_log_roll_file_index = nomax` to bound disk usage.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `feature_log_roll_file_index`
 
@@ -374,7 +374,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The rollover file index strategy passed to Log4j's `DefaultRolloverStrategy` for `fe.features.log`. Valid values are `min`, `max`, and `nomax`. With `min`, Log4j keeps at most `feature_log_roll_num` archives and, on each rollover, shifts the indexes so the newest archive is at the lowest index. With `max`, Log4j also keeps at most `feature_log_roll_num` archives but keeps the newest archive at the highest index. With `nomax`, Log4j appends monotonically increasing indexes without renaming existing archives; because `nomax` makes Log4j ignore the `max` (`feature_log_roll_num`) limit, set `feature_log_delete_count` to bound disk usage. An invalid value causes an IOException during logging initialization.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `internal_log_delete_age`
 
@@ -392,7 +392,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: A hard cap on the number of rolled `fe.internal.log` archives retained on disk, enforced by Log4j's `Delete` action via an `IfAccumulatedFileCount` condition. A value less than or equal to `0` disables the cap (retention governed only by `internal_log_delete_age`). When set to a positive value, an archive is deleted when it is older than `internal_log_delete_age` OR falls outside the newest `internal_log_delete_count` files. This is primarily useful together with `internal_log_roll_file_index = nomax` to bound disk usage.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `internal_log_dir`
 
@@ -428,7 +428,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The rollover file index strategy passed to Log4j's `DefaultRolloverStrategy` for `fe.internal.log`. Valid values are `min`, `max`, and `nomax`. With `min`, Log4j keeps at most `internal_log_roll_num` archives and, on each rollover, shifts the indexes so the newest archive is at the lowest index. With `max`, Log4j also keeps at most `internal_log_roll_num` archives but keeps the newest archive at the highest index. With `nomax`, Log4j appends monotonically increasing indexes without renaming existing archives; because `nomax` makes Log4j ignore the `max` (`internal_log_roll_num`) limit, set `internal_log_delete_count` to bound disk usage. An invalid value causes an IOException during logging initialization.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `internal_log_roll_interval`
 
@@ -455,7 +455,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: How the FE reacts when it contacts an external system, such as a Hive Metastore, a JDBC source, an Iceberg REST catalog, or a thrift peer, while holding an FE metadata lock. The lock's hold time then becomes that external system's round-trip time, and every operation waiting on the same lock pays it. The check is placed at the last layer the FE owns before a network request is issued, so a cache hit never reaches it and every reported violation is a request that really went out. Valid values: `off` (do not check), `warn` (log the violation with the offending caller's stack trace and let the call proceed), and `error` (refuse the call). Any unrecognized value behaves as `warn`. Unlike `lock_target_validation_mode`, this check is expected to report violations on a cluster that is behaving normally, because the call sites it covers are still being migrated; `warn` therefore turns them into a log you can aggregate by transport, and `error` is only appropriate once those logs are clean. In `warn` mode each violation is logged on a single line tagged `LOCK_INVARIANT_VIOLATION` with `kind=blocking_call_under_lock`; log volume is governed by `lock_invariant_violation_log_interval_ms`.
-- Introduced in: v26.2
+- Introduced in: v4.2.0
 
 ### `lock_invariant_violation_log_interval_ms`
 
@@ -464,7 +464,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Milliseconds
 - Is mutable: Yes
 - Description: Minimum interval between lock-invariant violation log lines emitted from the same call site. Throttling is per call site rather than global, so a frequently violating site does not crowd the others out of the log. Set this to `0` to log every violation while investigating. Only has an effect when `lock_target_validation_mode`, `lock_blocking_call_validation_mode` or `lock_snapshot_copy_validation_mode` is `warn`.
-- Introduced in: v26.2
+- Introduced in: v4.2.0
 
 ### `lock_snapshot_copy_validation_mode`
 
@@ -473,7 +473,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: How the FE reacts when a thread takes a planning copy of a native table or materialized view while holding neither that table's read or write lock nor its database's read or write lock. The copy reads the table's live partition and index metadata, which DDL, INSERT OVERWRITE and metadata replay modify in place under the write lock, so an unlocked copy can fail the statement with a `ConcurrentModificationException` or plan off metadata that was never published as a whole. Valid values: `off` (do not check), `warn` (log the violation with the copying caller's stack trace and let the copy proceed), and `error` (refuse the copy). Any unrecognized value behaves as `warn`. In `warn` mode each violation is logged on a single line tagged `LOCK_INVARIANT_VIOLATION` with `kind=snapshot_copy_without_lock`; log volume is governed by `lock_invariant_violation_log_interval_ms`.
-- Introduced in: v26.2
+- Introduced in: v4.2.0
 
 ### `lock_target_validation_mode`
 
@@ -482,7 +482,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: How the FE reacts when a metadata lock is requested on an object the internal catalog does not own, such as a database from an external catalog or a placeholder table ID. Such an identifier names nothing the lock manager can protect: it either never collides with another lock, or collides with every other lock of its kind. Valid values: `off` (do not check), `warn` (log the violation with a stack trace and let the operation proceed), and `error` (refuse the operation). Any unrecognized value behaves as `warn`. Because this item is mutable, a cluster can run at `warn`, confirm that its logs stay clean, and then tighten to `error` without a restart. In `warn` mode each violation is logged on a single line tagged `LOCK_INVARIANT_VIOLATION`, carrying the offending caller's stack trace; log volume is governed by `lock_invariant_violation_log_interval_ms`.
-- Introduced in: v26.2
+- Introduced in: v4.2.0
 
 ### `log_cleaner_audit_log_min_retention_days`
 
@@ -563,7 +563,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: A hard cap on the number of rolled `fe.plan.log` archives retained on disk, enforced by Log4j's `Delete` action via an `IfAccumulatedFileCount` condition. A value less than or equal to `0` disables the cap (retention governed only by `plan_log_delete_age`). When set to a positive value, an archive is deleted when it is older than `plan_log_delete_age` OR falls outside the newest `plan_log_delete_count` files. This is primarily useful together with `plan_log_roll_file_index = nomax` to bound disk usage.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `plan_log_roll_file_index`
 
@@ -572,7 +572,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The rollover file index strategy passed to Log4j's `DefaultRolloverStrategy` for `fe.plan.log`. Valid values are `min`, `max`, and `nomax`. With `min`, Log4j keeps at most `plan_log_roll_num` archives and, on each rollover, shifts the indexes so the newest archive is at the lowest index. With `max`, Log4j also keeps at most `plan_log_roll_num` archives but keeps the newest archive at the highest index. With `nomax`, Log4j appends monotonically increasing indexes without renaming existing archives; because `nomax` makes Log4j ignore the `max` (`plan_log_roll_num`) limit, set `plan_log_delete_count` to bound disk usage. An invalid value causes an IOException during logging initialization.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `proc_profile_file_retained_days`
 
@@ -608,7 +608,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: A hard cap on the number of rolled `fe.profile.log` archives retained on disk, enforced by Log4j's `Delete` action via an `IfAccumulatedFileCount` condition. A value less than or equal to `0` disables the cap (retention governed only by `profile_log_delete_age`). When set to a positive value, an archive is deleted when it is older than `profile_log_delete_age` OR falls outside the newest `profile_log_delete_count` files. This is primarily useful together with `profile_log_roll_file_index = nomax` to bound disk usage.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `profile_log_dir`
 
@@ -636,7 +636,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The rollover file index strategy passed to Log4j's `DefaultRolloverStrategy` for `fe.profile.log`. Valid values are `min`, `max`, and `nomax`. With `min`, Log4j keeps at most `profile_log_roll_num` archives and, on each rollover, shifts the indexes so the newest archive is at the lowest index. With `max`, Log4j also keeps at most `profile_log_roll_num` archives but keeps the newest archive at the highest index. With `nomax`, Log4j appends monotonically increasing indexes without renaming existing archives; because `nomax` makes Log4j ignore the `max` (`profile_log_roll_num`) limit, set `profile_log_delete_count` to bound disk usage. An invalid value causes an IOException during logging initialization.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `profile_log_roll_interval`
 
@@ -745,7 +745,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: A hard cap on the number of rolled `fe.log` and `fe.warn.log` archives retained on disk, enforced by Log4j's `Delete` action via an `IfAccumulatedFileCount` condition. A value less than or equal to `0` disables the cap (retention governed only by `sys_log_delete_age`). When set to a positive value, an archive is deleted when it is older than `sys_log_delete_age` OR falls outside the newest `sys_log_delete_count` files. This is primarily useful together with `sys_log_roll_file_index = nomax` to bound disk usage.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `sys_log_dir`
 
@@ -808,7 +808,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: No
 - Description: The rollover file index strategy passed to Log4j's `DefaultRolloverStrategy` for `fe.log` and `fe.warn.log`. Valid values are `min`, `max`, and `nomax`. With `min`, Log4j keeps at most `sys_log_roll_num` archives and, on each rollover, shifts the indexes so the newest archive is at the lowest index. With `max`, Log4j also keeps at most `sys_log_roll_num` archives but keeps the newest archive at the highest index. With `nomax`, Log4j appends monotonically increasing indexes without renaming existing archives; because `nomax` makes Log4j ignore the `max` (`sys_log_roll_num`) limit, set `sys_log_delete_count` to bound disk usage. An invalid value causes an IOException during logging initialization.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `sys_log_roll_interval`
 
@@ -1149,7 +1149,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Whether the FE offers the MySQL compressed protocol (zlib and zstd) in the connection handshake. Only clients that request compression get compressed traffic, for example `mysql --compression-algorithms=zstd` or JDBC `useCompression=true`; other clients are unaffected. When set to `false`, the FE stops offering compression. A change applies to new connections only.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `mysql_service_io_threads_num`
 
@@ -1360,7 +1360,7 @@ This topic introduces the following types of FE configurations:
   `0`, the default, disables the check: every queued connection is served no matter how long it waited. The check is off by default because that assumption does not hold for every caller, and a queued connection carries no deadline the server can read. The deadlines callers actually use span four orders of magnitude. Plain FE-internal RPCs give up after `thrift_rpc_timeout_ms` (10 seconds), but a statement forwarded from a follower to the leader waits the session's execution timeout plus `thrift_rpc_timeout_ms` -- about 310 seconds at the default `query_timeout`, and about four hours at the default `insert_timeout` -- and BE stream-load and transaction-commit RPCs wait `stream_load_thrift_rpc_timeout_ms` (60 seconds) or a quarter of the load's own `timeout_second`, whichever is larger. Because `query_timeout`, `insert_timeout` and `timeout_second` are all user-settable and unbounded, no fixed value is safe for every cluster: a timeout short enough to speed up recovery can also cut off a forwarded statement whose client is still waiting, during exactly the saturation it was meant to shorten.
 
   Arm it per cluster, at a value above the largest deadline that cluster's clients rely on -- derive it from that cluster's `query_timeout` and `insert_timeout`. Each drop is counted in `starrocks_fe_thrift_server_expired_connections_total` and reported by a rate-limited WARN naming the peer. `starrocks_fe_thrift_server_queue_wait_ms` reports queue waits whether or not the check is armed, so use it to size the value before arming it.
-- Introduced in: v4.2.0
+- Introduced in: v4.1.6
 
 ## Metadata and cluster management
 
@@ -1578,7 +1578,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Bytes
 - Is mutable: Yes
 - Description: Once the total size of metadata log entries written since the last roll exceeds this value, a new log file is created (checked after each write batch). This complements `edit_log_roll_num` for workloads whose individual log entries are large, and bounds the amount of journal an FE has to replay on restart by size as well as by count. `0` (default) disables the size-based trigger; `edit_log_roll_num` always applies.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `edit_log_roll_num`
 
@@ -1938,7 +1938,7 @@ This topic introduces the following types of FE configurations:
 - Unit: Bytes
 - Is mutable: Yes
 - Description: The maximum total size of the off-heap buffers that the FE keeps for gzip and zlib compression, such as compressing query profiles before they are stored in `ProfileManager`. Compressing between off-heap buffers keeps the JVM from blocking garbage collection during compression, which can otherwise make memory allocations fail with an `OutOfMemoryError` while the heap still has room to reclaim. Each compression in progress uses two 256 KB buffers regardless of the data size, so the default value allows 256 compressions at the same time. When no buffer is available within this limit, the data is compressed on the heap as before. Lowering the value at runtime takes effect as buffers are returned. Set it to `0` to disable off-heap compression: all data is then compressed on the heap in small chunks, and the off-heap buffers already allocated are released.
-- Introduced in: -
+- Introduced in: v4.2.0
 
 ### `profile_info_format`
 
