@@ -813,10 +813,11 @@ public class StatisticExecutor {
                                 new ColumnStatsMeta(column, statsJob.getAnalyzeType(), analyzeStatus.getEndTime());
                         basicStatsMeta.addColumnStatsMeta(meta);
                     }
-                    analyzeMgr.addBasicStatsMeta(basicStatsMeta);
+                    List<Long> partitions = statsJob.getFirstLoadRowCountPartitions();
+                    analyzeMgr.addBasicStatsMeta(basicStatsMeta, partitions);
                     analyzeMgr.refreshBasicStatisticsCache(
                             basicStatsMeta.getDbId(), basicStatsMeta.getTableId(), basicStatsMeta.getColumns(),
-                            refreshAsync);
+                            refreshAsync, partitions);
                 }
             } else {
                 commitExternalStatistics(db, table, statsJob, analyzeStatus, refreshAsync, false);
