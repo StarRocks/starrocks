@@ -26,12 +26,9 @@ import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.LoadException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.Status;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
-<<<<<<< HEAD
-=======
-import com.starrocks.epack.failover.FailoverGroupMgr;
 import com.starrocks.load.EtlStatus;
->>>>>>> fdd4d1cdaf5... [BugFix][RB-1604] End the load jobs of an aborted explicit transaction and report the abort on COMMIT or ROLLBACK (#70725)
 import com.starrocks.load.loadv2.JobState;
 import com.starrocks.load.loadv2.LoadJob;
 import com.starrocks.load.loadv2.LoadJobFinalOperation;

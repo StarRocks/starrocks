@@ -415,7 +415,7 @@ public class LoadMgrEditLogTest {
         // Also once its transaction is aborted: the statement records the failure itself.
         InsertLoadJob runningAbortedJob = leaderLoadMgr.registerInsertLoadJob("running_aborted_label", dbName, tableId,
                 txnMgr.getTransactionIDGenerator().getNextTransactionId(), "load_id", "test_user", EtlJobType.INSERT,
-                System.currentTimeMillis(), new LoadMgr.EstimateStats(0L, 0, 0L), 3600L, 0L, false,
+                System.currentTimeMillis(), new LoadMgr.EstimateStats(0L, 0, 0L), 3600L, 0L,
                 mock(Coordinator.class), null);
         replayTxnState(runningAbortedJob, TransactionStatus.ABORTED);
 

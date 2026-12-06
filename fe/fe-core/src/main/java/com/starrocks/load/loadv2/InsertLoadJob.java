@@ -148,8 +148,6 @@ public class InsertLoadJob extends LoadJob {
         }
     }
 
-<<<<<<< HEAD
-=======
     // Marks a job whose statement of an explicit transaction (BEGIN ... COMMIT) has returned. A statement that succeeds
     // keeps the coordinator set: the COMMIT or ROLLBACK of its transaction records the final state, through the
     // transaction's explicit state. A statement that fails records the final state itself before it returns.
@@ -161,12 +159,6 @@ public class InsertLoadJob extends LoadJob {
         return ofExplicitTransaction;
     }
 
-    @Override
-    public boolean isInternalJob() {
-        return isStatisticsJob;
-    }
-
->>>>>>> fdd4d1cdaf5... [BugFix][RB-1604] End the load jobs of an aborted explicit transaction and report the abort on COMMIT or ROLLBACK (#70725)
     public void setLoadFinishOrCancel(String failMsg, String trackingUrl) {
         endLoad(failMsg, trackingUrl, false);
     }
