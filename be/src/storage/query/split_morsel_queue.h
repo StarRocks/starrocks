@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <queue>
 
@@ -46,6 +47,11 @@ public:
     size_t max_degree_of_parallelism() const override { return _degree_of_parallelism; }
     Type type() const override { return SPLIT; }
 
+    // Returns true for a segment of the rowset that the scan reads no row from. The queue then neither loads the
+    // segment's short key index nor, in a physical split, plans a split for it.
+    using SegmentPruner = std::function<bool(BaseRowset*, Segment*)>;
+    void set_segment_pruner(SegmentPruner pruner) { _segment_pruner = std::move(pruner); }
+
 protected:
     void _inc_split(bool is_last_split) {
         if (_ticket_checker == nullptr) {
@@ -64,6 +70,7 @@ protected:
 
     std::atomic<size_t> _tablet_idx = 0;
     SplitMorselTicketCheckerPtr _ticket_checker;
+    SegmentPruner _segment_pruner;
 };
 
 class PhysicalSplitMorselQueue final : public SplitMorselQueue {
