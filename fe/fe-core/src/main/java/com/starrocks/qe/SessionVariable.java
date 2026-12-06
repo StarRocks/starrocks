@@ -1212,6 +1212,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     // whether rewrite bitmap_union(to_bitmap(x)) to bitmap_agg(x) directly.
     public static final String ENABLE_REWRITE_BITMAP_UNION_TO_BITMAP_AGG = "enable_rewrite_bitmap_union_to_bitamp_agg";
+    public static final String ENABLE_REWRITE_HLL_UNION_TO_HLL_SKETCH_AGG =
+            "enable_rewrite_hll_union_to_hll_sketch_agg";
 
     public static final String ENABLE_PREDICATE_MOVE_AROUND = "enable_predicate_move_around";
 
@@ -2834,6 +2836,19 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableRewriteBitmapUnionToBitmapAgg(boolean enableRewriteBitmapUnionToBitmapAgg) {
         this.enableRewriteBitmapUnionToBitmapAgg = enableRewriteBitmapUnionToBitmapAgg;
+    }
+
+    // Rewrite hll_union(hll_hash(x)) / hll_raw_agg(hll_hash(x)) to hll_sketch_agg(x) on the final physical plan
+    // (after MV rewrite). Off: plans are exactly as without the rule.
+    @VarAttr(name = ENABLE_REWRITE_HLL_UNION_TO_HLL_SKETCH_AGG)
+    private boolean enableRewriteHllUnionToHllSketchAgg = true;
+
+    public boolean isEnableRewriteHllUnionToHllSketchAgg() {
+        return enableRewriteHllUnionToHllSketchAgg;
+    }
+
+    public void setEnableRewriteHllUnionToHllSketchAgg(boolean enableRewriteHllUnionToHllSketchAgg) {
+        this.enableRewriteHllUnionToHllSketchAgg = enableRewriteHllUnionToHllSketchAgg;
     }
 
     public long getCboPushDownTopNLimit() {

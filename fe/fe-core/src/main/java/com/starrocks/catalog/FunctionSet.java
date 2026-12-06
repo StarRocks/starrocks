@@ -392,6 +392,8 @@ public class FunctionSet {
     public static final String STD = "std";
     public static final String HLL_UNION = "hll_union";
     public static final String HLL_RAW_AGG = "hll_raw_agg";
+    // hll_union(hll_hash(x)) in one aggregate, same bytes; see RewriteHllUnionToHllSketchAggRule
+    public static final String HLL_SKETCH_AGG = "hll_sketch_agg";
     public static final String HLL_RAW = "hll_raw";
     public static final String HLL_EMPTY = "hll_empty";
     public static final String NDV = "ndv";
@@ -993,6 +995,7 @@ public class FunctionSet {
                     // UNSUPPORTED functions
                     .add(COUNT_IF) // count_if is a syntax sugar in fe
                     .add(HLL_RAW) // hll_raw use `hll` as input, use existed `hll_union` instead
+                    .add(HLL_SKETCH_AGG) // same state as hll_union(hll_hash(x)): use hll_union combinators instead
                     // Internal functions are not supported.
                     .add(FLAT_JSON_META)
                     .add(EXCHANGE_BYTES)
@@ -1604,6 +1607,11 @@ public class FunctionSet {
         // HLL_RAW_AGG is alias of HLL_UNION
         addBuiltin(AggregateFunction.createBuiltin(HLL_RAW_AGG,
                 Lists.newArrayList(HLLType.HLL), HLLType.HLL, HLLType.HLL,
+                true, false, true));
+
+        // HLL_SKETCH_AGG(x) = HLL_UNION(HLL_HASH(x)), same flags as HLL_UNION
+        addBuiltin(AggregateFunction.createBuiltin(HLL_SKETCH_AGG,
+                Lists.newArrayList(VarcharType.VARCHAR), HLLType.HLL, HLLType.HLL,
                 true, false, true));
 
         // Bitmap

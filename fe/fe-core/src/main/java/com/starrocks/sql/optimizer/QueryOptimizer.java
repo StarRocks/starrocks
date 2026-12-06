@@ -133,6 +133,7 @@ import com.starrocks.sql.optimizer.rule.tree.PushDownAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.PushDownDistinctAggregateRule;
 import com.starrocks.sql.optimizer.rule.tree.PushDownNonGroupedAggregateBelowUnion;
 import com.starrocks.sql.optimizer.rule.tree.RemoveUselessScanOutputPropertyRule;
+import com.starrocks.sql.optimizer.rule.tree.RewriteHllUnionToHllSketchAggRule;
 import com.starrocks.sql.optimizer.rule.tree.SemiJoinDeduplicateRule;
 import com.starrocks.sql.optimizer.rule.tree.SimplifyCaseWhenPredicateRule;
 import com.starrocks.sql.optimizer.rule.tree.SkewShuffleJoinEliminationRule;
@@ -1081,6 +1082,13 @@ public class QueryOptimizer extends Optimizer {
         result = new PruneShuffleDistributionNodeRule().rewrite(result, rootTaskContext);
         result = new PruneShuffleColumnRule().rewrite(result, rootTaskContext);
         result = new PhysicalDistributionAggOptRule().rewrite(result, rootTaskContext);
+        // after MV rewrite (RBO and CBO), before the low-cardinality rewrite
+        RewriteHllUnionToHllSketchAggRule hllSketchAggRule = new RewriteHllUnionToHllSketchAggRule();
+        result = hllSketchAggRule.rewrite(result, rootTaskContext);
+        if (hllSketchAggRule.hasRewritten()) {
+            // pre-aggregation was decided above on hll_union(hll_hash(x)); hll_sketch_agg(key column) allows it
+            result = new PreAggregateTurnOnRule().rewrite(result, rootTaskContext);
+        }
         result = new AddDecodeNodeForDictStringRule().rewrite(result, rootTaskContext);
         result = new LowCardinalityRewriteRule().rewrite(result, rootTaskContext);
         result = new ApplyMinMaxStatisticRule().rewrite(result, rootTaskContext);

@@ -17,6 +17,7 @@
 #include "exprs/agg/approx_top_k.h"
 #include "exprs/agg/factory/aggregate_factory.hpp"
 #include "exprs/agg/factory/aggregate_resolver.hpp"
+#include "exprs/agg/hll_sketch_agg.h"
 #include "types/hll.h"
 #include "types/logical_type.h"
 
@@ -80,6 +81,9 @@ void AggregateFuncResolver::register_approx() {
                                                            AggregateFactory::MakeHllUnionAggregateFunction());
     add_aggregate_mapping<TYPE_HLL, TYPE_BIGINT, HyperLogLog>("hll_union_agg", kWithoutWindow,
                                                               AggregateFactory::MakeHllUnionCountAggregateFunction());
+    // hll_union(hll_hash(x)) without one HLL object per row; handles NULL itself (hll_hash(NULL) is an empty HLL)
+    add_aggregate_mapping_notnull<TYPE_VARCHAR, TYPE_HLL>("hll_sketch_agg", kWithoutWindow,
+                                                          new HllSketchAggAggregateFunction());
 
     add_aggregate_mapping<TYPE_VARBINARY, TYPE_VARBINARY, ThetaSketchState>(
             "ds_theta_combine", kWithoutWindow, AggregateFactory::MakeThetaSketchCombineAggregateFunction());

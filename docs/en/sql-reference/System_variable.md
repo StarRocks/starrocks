@@ -1204,6 +1204,14 @@ If a Join (other than Broadcast Join and Replicated Join) has multiple equi-join
 * **Data Type**: boolean
 * **Introduced in**: v3.2.0
 
+### enable_rewrite_hll_union_to_hll_sketch_agg
+
+* **Scope**: Session
+* **Description**: Whether to rewrite `hll_union(hll_hash(expr))` and `hll_raw_agg(hll_hash(expr))` to [`hll_sketch_agg(expr)`](./sql-functions/aggregate-functions/hll_sketch_agg.md), which returns the same HLL values without building one HLL value per input row. The rewrite is applied after materialized view rewrite, so a materialized view defined with `hll_union(hll_hash(expr))` can still answer the query. On an aggregate table, when `expr` is a key column, the rewritten query can use pre-aggregation in the scan.
+* **Default**: `true`
+* **Data type**: boolean
+* **Introduced in**: v4.3.0
+
 ### enable_runtime_adaptive_dop
 
 * **Scope**: Session
