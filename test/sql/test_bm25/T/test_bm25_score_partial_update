@@ -1,0 +1,21 @@
+-- name: test_bm25_score_partial_update
+create database bm25_pk_${uuid0};
+use bm25_pk_${uuid0};
+CREATE TABLE docs (
+    id INT NOT NULL, content VARCHAR(100), untouched INT,
+    INDEX gin_content (content) USING GIN ("imp_lib"="builtin", "parser"="english", "index_options"="DOCS_AND_FREQS")
+) PRIMARY KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num"="1");
+INSERT INTO docs VALUES
+    (1, 'oldterm', 0), (2, 'rare basic', 0), (3, 'plain', 0), (4, 'another plain', 0);
+SET partial_update_mode='column';
+UPDATE docs SET content='rare rare' WHERE id=1;
+SET partial_update_mode='auto';
+[ORDER]SELECT id FROM docs WHERE content MATCH_ANY 'rare' ORDER BY id;
+[ORDER]SELECT id, round(s, 4) FROM (
+    SELECT id, score() AS s FROM docs WHERE content MATCH_ANY 'rare' ORDER BY score() DESC LIMIT 3
+) ranked ORDER BY s DESC;
+SELECT id, round(s, 4) FROM (
+    SELECT id, score() AS s FROM docs
+    WHERE id = 1 AND content MATCH_ANY 'rare' ORDER BY score() DESC LIMIT 1
+) ranked;
+drop database bm25_pk_${uuid0};
