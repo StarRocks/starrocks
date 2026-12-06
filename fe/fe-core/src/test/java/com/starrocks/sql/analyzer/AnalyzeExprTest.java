@@ -21,12 +21,15 @@ import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.expression.ArrowExpr;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.FunctionCallExpr;
+import com.starrocks.sql.ast.expression.LambdaFunctionExpr;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.operator.OperatorType;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.transformer.ExpressionMapping;
 import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -131,6 +134,17 @@ public class AnalyzeExprTest {
         analyzeSuccess("with x2 as (select array_map((ss) -> ss * v1, v3) from tarray) select * from x2;");
         analyzeSuccess("select array_map(array_map(x2->x2+1,[1,2,3]),array_map(x1->x1+2,[1,2,3]),(x,y)->(x+y))");
         analyzeSuccess("select array_map((x,y,z) -> x is null and y is not null or z is not null, [[1]], [null],['abc'])");
+        // a string literal body also reads as the JSON arrow `x -> 'path'`
+        analyzeSuccess("select array_map(x -> 'a', [1])");
+        analyzeSuccess("select array_map((x) -> 'mr', ['a', 'b'])");
+        analyzeSuccess("select array_map([1], x -> 'a')");
+        analyzeSuccess("select transform([1], x -> 'a')");
+        analyzeSuccess("select array_sortby(x -> 'k', ['b', 'a'])");
+        analyzeSuccess("select array_map(x -> 'a', v3) from tarray");
+        // a JSON arrow over a column stays one outside the lambda position of a high-order function
+        analyzeSuccess("select json_length(v_json -> '$.a') from tjson");
+        analyzeSuccess("select ifnull(v_json -> '$.a', parse_json('1')) from tjson");
+        analyzeSuccess("select array_map(x -> x, [v_json -> '$.a']) from tjson");
 
 
         analyzeFail("select array_map(x,y -> x + y, [], [])"); // should be (x,y)
@@ -157,6 +171,29 @@ public class AnalyzeExprTest {
         analyzeFail("select array_map(x->x+ array_length(array_agg(x)),[2,6]) from tarray");
         analyzeFail("select array_map(x->x >  count(v1), v3) from tarray");
         analyzeFail("select array_map(array_map(x2->x2+1,[1,2,3]),array_map(x1->x1+x2,[1,2,3]),(x,y)->(x+y))");
+    }
+
+    @Test
+    public void testLambdaWithStringBodyIsParsedAsLambda() {
+        // x -> 'a' also matches the JSON arrow; in the lambda position of a built-in high-order function the parser
+        // builds the lambda, so the arguments and the params of the call are the same lambda
+        for (String sql : List.of("array_map(x -> 'a', [1])", "array_map((x) -> 'a', [1])", "array_map([1], x -> 'a')",
+                "transform([1], x -> 'a')", "array_sortby(x -> 'k', ['a'])", "``.array_map(x -> 'a', [1])")) {
+            FunctionCallExpr call = (FunctionCallExpr) SqlParser.parseSqlToExpr(sql, 0);
+            int last = call.getChildren().size() - 1;
+            int position = call.getChild(0) instanceof LambdaFunctionExpr ? 0 : last;
+            Assertions.assertInstanceOf(LambdaFunctionExpr.class, call.getChild(position), sql);
+            Assertions.assertSame(call.getChild(position), call.getParams().exprs().get(position), sql);
+        }
+        // a JSON arrow outside a high-order function, and in a database-qualified call (a UDF), stays one
+        for (String sql : List.of("ifnull(j -> '$.a', 1)", "db1.transform_values(j -> '$.a', 1)",
+                "array_map(x -> x, [j -> '$.a'])")) {
+            FunctionCallExpr call = (FunctionCallExpr) SqlParser.parseSqlToExpr(sql, 0);
+            Assertions.assertFalse(call.getChildren().stream().anyMatch(c -> c instanceof LambdaFunctionExpr
+                    && c.getChild(0).toString().contains("$.a")), sql);
+            Assertions.assertTrue(call.getChildren().stream().anyMatch(c -> c instanceof ArrowExpr
+                    || c.getChildren().stream().anyMatch(g -> g instanceof ArrowExpr)), sql);
+        }
     }
 
     @Test
