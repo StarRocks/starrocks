@@ -27,6 +27,7 @@
 #include <string>
 
 #include "common/logging.h"
+#include "util/time.h"
 
 namespace starrocks {
 
@@ -398,6 +399,26 @@ TEST(TestMonoTimePerf, TestMonoTimePerf) {
     alarm(360);
     DoTestMonoTimePerf();
     alarm(0);
+}
+
+TEST(TestMonoTime, ThreadCpuNanosSkipsDescheduledTime) {
+    // Wall-clock time keeps running while the thread sleeps, the thread's CPU time does not.
+    const int64_t wall_start = MonotonicNanos();
+    const int64_t cpu_start = ThreadCpuNanos();
+    usleep(100 * 1000);
+    const int64_t wall_elapsed = MonotonicNanos() - wall_start;
+    const int64_t cpu_elapsed = ThreadCpuNanos() - cpu_start;
+    EXPECT_GE(wall_elapsed, 100 * NANOS_PER_MICRO * 1000);
+    EXPECT_GE(cpu_elapsed, 0);
+    EXPECT_LT(cpu_elapsed, 20 * NANOS_PER_MICRO * 1000);
+
+    // Busy work is counted.
+    const int64_t busy_start = ThreadCpuNanos();
+    volatile uint64_t sink = 0;
+    while (ThreadCpuNanos() - busy_start < 5 * NANOS_PER_MICRO * 1000) {
+        sink = sink + 1;
+    }
+    EXPECT_GE(ThreadCpuNanos() - busy_start, 5 * NANOS_PER_MICRO * 1000);
 }
 
 } // namespace starrocks

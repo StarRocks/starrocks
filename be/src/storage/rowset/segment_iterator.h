@@ -44,4 +44,10 @@ StatusOr<std::optional<Range<rowid_t>>> segment_seek_range_to_rowid_range(const 
                                                                           const SeekRange& range,
                                                                           const LakeIOOptions& lake_io_opts);
 
+// Sorting key of a predicate column when predicate late materialization reorders the columns: the evaluate time
+// per filtered-out row, evaluate_ns / (1 - selectivity). Lower goes first. A cheap predicate that filters a bit less
+// thus goes before an expensive one that filters a bit more, since the first column is evaluated on every row.
+// A predicate that filters nothing goes last.
+double predicate_column_order_score(double evaluate_ns, double selectivity);
+
 } // namespace starrocks
