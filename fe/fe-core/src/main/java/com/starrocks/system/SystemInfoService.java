@@ -377,20 +377,13 @@ public class SystemInfoService implements GsonPostProcessable {
         updateBackend.setHost(fqdn);
 
         // log
-<<<<<<< HEAD
         GlobalStateMgr.getCurrentState().getEditLog().logBackendStateChange(updateBackend);
-=======
-        UpdateBackendInfo info = new UpdateBackendInfo(backend.getId());
-        info.setHost(fqdn);
-        GlobalStateMgr.getCurrentState().getEditLog().logBackendStateChange(
-                info, wal -> replayBackendStateChange((UpdateBackendInfo) wal));
         // DnsCache may still hold an IP the new hostname had for another node, e.g. one dropped shortly before, and
         // the next heartbeat does not resolve it again, since the backend neither restarted nor came back. The ALTER
         // statement has just resolved the hostname through the JVM (AlterSystemStmtAnalyzer), so resolve it again
         // now. This runs on the leader only; followers leave the entry to the regular refresh, as for a replayed
         // restart, since their JVM DNS cache may still hold the old IP.
         DnsCache.invalidate(fqdn);
->>>>>>> dfcd5c2 ([BugFix] Fix DNS stalls holding the table lock in load planning (#85461))
 
         // Message
         StringBuilder formatSb = new StringBuilder();
