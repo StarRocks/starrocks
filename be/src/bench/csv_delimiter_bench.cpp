@@ -65,9 +65,7 @@ protected:
         return Status::OK();
     }
 
-    char* _find_line_delimiter(CSVBuffer& buffer, size_t pos) override {
-        return buffer.find(_parse_options.row_delimiter, pos);
-    }
+    char* _find_line_delimiter(CSVBuffer& buffer, size_t pos) override { return _find_row_delimiter(buffer, pos); }
 
 private:
     const std::string& _data;
