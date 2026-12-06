@@ -1039,6 +1039,9 @@ public class ExpressionAnalyzer {
 
         @Override
         public Void visitCastExpr(CastExpr cast, Scope context) {
+            if (cast.isTrinoDecimalScale()) {
+                applyTrinoDecimalScale(cast, context);
+            }
             Type castType;
             // If cast expr is implicit, targetTypeDef is null
             if (cast.isImplicit()) {
@@ -1056,6 +1059,48 @@ public class ExpressionAnalyzer {
 
             cast.setType(castType);
             return null;
+        }
+
+        // sql_mode TRINO_DECIMAL_SCALE: the Trino dialect casts each quotient and avg to a type decided here. A DECIMAL
+        // result is rounded half up, as Trino rounds, to Trino's scale; any other result keeps its type. The flag is
+        // cleared so that the cast, with its type now fixed, is analyzed again like any other.
+        private void applyTrinoDecimalScale(CastExpr cast, Scope scope) {
+            cast.setTrinoDecimalScale(false);
+            Expr value = cast.getChild(0);
+            Type targetType = value.getType();
+            if (targetType.isDecimalV3() && !targetType.isDecimal256()) {
+                int scale = trinoDecimalScale(value);
+                if (scale >= 0 && scale < ((ScalarType) targetType).getScalarScale()) {
+                    FunctionCallExpr rounded = new FunctionCallExpr(FunctionSet.ROUND,
+                            Lists.newArrayList(value, new IntLiteral(scale, IntegerType.INT)), cast.getPos());
+                    visitFunctionCall(rounded, scope);
+                    cast.setChild(0, rounded);
+                    targetType = TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL128,
+                            PrimitiveType.getMaxPrecisionOfDecimal(PrimitiveType.DECIMAL128), scale);
+                }
+            }
+            cast.getTargetTypeDef().setType(targetType);
+        }
+
+        // Trino's result scale: max(s1, s2) for a quotient, where an integer operand has scale 0, and the argument's
+        // scale for avg. -1 for any other value.
+        private static int trinoDecimalScale(Expr value) {
+            if (value instanceof ArithmeticExpr && ((ArithmeticExpr) value).getOp() == ArithmeticExpr.Operator.DIVIDE) {
+                return Math.max(decimalScaleOf(value.getChild(0).getType()), decimalScaleOf(value.getChild(1).getType()));
+            }
+            Expr call = value instanceof AnalyticExpr ? ((AnalyticExpr) value).getFnCall() : value;
+            if (call instanceof FunctionCallExpr && !call.getChildren().isEmpty()) {
+                String functionName = ((FunctionCallExpr) call).getFunctionName();
+                if (functionName.equals(FunctionSet.AVG) ||
+                        functionName.equals(FunctionSet.AVG + FunctionSet.AGG_STATE_IF_SUFFIX)) {
+                    return decimalScaleOf(call.getChild(0).getType());
+                }
+            }
+            return -1;
+        }
+
+        private static int decimalScaleOf(Type type) {
+            return type.isDecimalV3() ? ((ScalarType) type).getScalarScale() : 0;
         }
 
         @Override
