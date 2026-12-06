@@ -620,6 +620,18 @@ TEST(CSVDelimiterSearcherTest, EmptyAndSingleByte) {
     {
         starrocks::CSVDelimiterSearcher longer("this_needle_is_longer_than_haystack");
         EXPECT_EQ(nullptr, longer.find(hay.data(), hay.size()));
+        EXPECT_EQ(nullptr, longer.find(nullptr, 0));
+
+        // Verify reset() reuse across different needle lengths (including default-constructed view)
+        longer.reset(std::string_view{});
+        EXPECT_EQ(0u, longer.size());
+        EXPECT_EQ(nullptr, longer.find(nullptr, 0));
+        longer.reset(",");
+        EXPECT_EQ(1u, longer.size());
+        EXPECT_EQ(hay.data() + 5, longer.find(hay.data(), hay.size()));
+        longer.reset("world");
+        EXPECT_EQ(5u, longer.size());
+        EXPECT_EQ(hay.data() + 6, longer.find(hay.data(), hay.size()));
     }
 }
 

@@ -22,7 +22,7 @@
 
 #if defined(__AVX2__) || defined(__SSE4_1__)
 #include <immintrin.h>
-#elif defined(__ARM_NEON) && defined(__aarch64__)
+#elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__)
 #include <arm_neon.h>
 #endif
 
@@ -42,7 +42,7 @@ public:
     explicit CSVDelimiterSearcher(std::string_view needle) { reset(needle); }
 
     void reset(std::string_view needle) {
-        _needle.assign(needle.data(), needle.size());
+        _needle.assign(needle);
         _len = _needle.size();
         if (_len == 0) {
             _first = 0;
@@ -53,7 +53,7 @@ public:
         }
         _first = static_cast<uint8_t>(_needle[0]);
         _last = static_cast<uint8_t>(_needle[_len - 1]);
-        if (_len == 2) {
+        if (_len <= 2) {
             _mid_pos = 0;
             _mid = _first;
             return;
@@ -100,11 +100,11 @@ public:
         const size_t tail_span = _len - 1;
 
 #if defined(__AVX2__)
-        if (p + 32 + tail_span <= end) {
+        if (static_cast<size_t>(end - p) >= 32 + tail_span) {
             const __m256i v_first = _mm256_set1_epi8(static_cast<char>(_first));
             const __m256i v_mid = _mm256_set1_epi8(static_cast<char>(_mid));
             const __m256i v_last = _mm256_set1_epi8(static_cast<char>(_last));
-            while (p + 32 + tail_span <= end) {
+            while (static_cast<size_t>(end - p) >= 32 + tail_span) {
                 const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
                 const __m256i bm = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + _mid_pos));
                 const __m256i bl = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + tail_span));
@@ -122,7 +122,7 @@ public:
                 p += 32;
             }
         }
-        if (p + 16 + tail_span <= end) {
+        if (static_cast<size_t>(end - p) >= 16 + tail_span) {
             const __m128i v_first = _mm_set1_epi8(static_cast<char>(_first));
             const __m128i v_mid = _mm_set1_epi8(static_cast<char>(_mid));
             const __m128i v_last = _mm_set1_epi8(static_cast<char>(_last));
@@ -142,11 +142,11 @@ public:
             p += 16;
         }
 #elif defined(__SSE4_1__)
-        if (p + 16 + tail_span <= end) {
+        if (static_cast<size_t>(end - p) >= 16 + tail_span) {
             const __m128i v_first = _mm_set1_epi8(static_cast<char>(_first));
             const __m128i v_mid = _mm_set1_epi8(static_cast<char>(_mid));
             const __m128i v_last = _mm_set1_epi8(static_cast<char>(_last));
-            while (p + 16 + tail_span <= end) {
+            while (static_cast<size_t>(end - p) >= 16 + tail_span) {
                 const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
                 const __m128i bm = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + _mid_pos));
                 const __m128i bl = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + tail_span));
@@ -163,7 +163,7 @@ public:
                 p += 16;
             }
         }
-#elif defined(__ARM_NEON) && defined(__aarch64__)
+#elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__)
         // Future ARM64 optimization notes:
         // - PMULL (vmull_p64) is carryless multiply in GF(2); it does not accelerate v1 3-anchor
         //   equality or NEON movemask (vshrn_n_u16 already extracts a 16-lane nibble mask in 1
@@ -173,7 +173,7 @@ public:
         //   is a set-membership disjunction rather than a 3-anchor conjunction, and on 128-bit VL
         //   cores (e.g. Neoverse V2 / Graviton4 / Axion) 2x-unrolled NEON saturates all 4 ASIMD
         //   pipes without predicate-pipe serialization.
-        if (p + 16 + tail_span <= end) {
+        if (static_cast<size_t>(end - p) >= 16 + tail_span) {
             const uint8x16_t v_first = vdupq_n_u8(_first);
             const uint8x16_t v_mid = vdupq_n_u8(_mid);
             const uint8x16_t v_last = vdupq_n_u8(_last);
@@ -191,7 +191,7 @@ public:
             };
 
             // 2x-unrolled 32B fast loop: amortizes horizontal vmaxvq_u8 reject over 32 bytes.
-            while (p + 32 + tail_span <= end) {
+            while (static_cast<size_t>(end - p) >= 32 + tail_span) {
                 const uint8_t* up = reinterpret_cast<const uint8_t*>(p);
                 const uint8x16_t eq0 =
                         vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(up), v_first), vceqq_u8(vld1q_u8(up + _mid_pos), v_mid)),
@@ -209,7 +209,7 @@ public:
                 }
                 p += 32;
             }
-            if (p + 16 + tail_span <= end) {
+            if (static_cast<size_t>(end - p) >= 16 + tail_span) {
                 const uint8_t* up = reinterpret_cast<const uint8_t*>(p);
                 const uint8x16_t eq =
                         vandq_u8(vandq_u8(vceqq_u8(vld1q_u8(up), v_first), vceqq_u8(vld1q_u8(up + _mid_pos), v_mid)),
