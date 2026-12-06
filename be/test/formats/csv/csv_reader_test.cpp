@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include "formats/csv/csv_delimiter_searcher.h"
 #include "types/type_descriptor.h"
 
 namespace starrocks::csv {
@@ -598,6 +599,122 @@ TEST_F(CSVReaderTest, test_more_rows_delimiters_at_end_of_data) {
         }
         SCOPED_TRACE(c.data + " behind timed-out reads");
         expect_same_rows_across_timed_out_reads(c.options, c.data);
+    }
+}
+
+TEST(CSVDelimiterSearcherTest, EmptyAndSingleByte) {
+    const std::string hay = "hello,world";
+    {
+        starrocks::CSVDelimiterSearcher empty_searcher("");
+        EXPECT_EQ(0u, empty_searcher.size());
+        EXPECT_EQ(hay.data(), empty_searcher.find(hay.data(), hay.size()));
+        EXPECT_EQ(hay.data(), empty_searcher.find(hay.data(), 0));
+    }
+    {
+        starrocks::CSVDelimiterSearcher single_searcher(",");
+        EXPECT_EQ(1u, single_searcher.size());
+        EXPECT_EQ(hay.data() + 5, single_searcher.find(hay.data(), hay.size()));
+        EXPECT_EQ(nullptr, single_searcher.find(hay.data(), 5));
+        EXPECT_EQ(nullptr, single_searcher.find(hay.data(), 0));
+    }
+    {
+        starrocks::CSVDelimiterSearcher longer("this_needle_is_longer_than_haystack");
+        EXPECT_EQ(nullptr, longer.find(hay.data(), hay.size()));
+    }
+}
+
+TEST(CSVDelimiterSearcherTest, NeedleLengths2To64) {
+    const std::vector<std::string> needles = {
+            "::",
+            "|||",
+            "|^col+|",
+            "|^delim+|",
+            "0123456789ABCDEF!",
+            "0123456789abcdef0123456789abcdefX",
+            std::string(31, 'a') + "Z" + std::string(32, 'b'),
+    };
+    for (const auto& needle : needles) {
+        SCOPED_TRACE("needle_len=" + std::to_string(needle.size()));
+        starrocks::CSVDelimiterSearcher searcher(needle);
+        EXPECT_EQ(needle.size(), searcher.size());
+
+        // Short haystack (scalar tail only) and long haystack (exercises 32B/16B SIMD loops)
+        for (size_t prefix_len : {0u, 1u, 7u, 15u, 16u, 31u, 32u, 63u, 64u, 137u}) {
+            std::string hay(prefix_len, 'x');
+            hay.append(needle);
+            hay.append("trailing_payload_data_1234567890");
+            const char* found = searcher.find(hay.data(), hay.size());
+            ASSERT_NE(nullptr, found);
+            EXPECT_EQ(prefix_len, static_cast<size_t>(found - hay.data()));
+
+            // Verify no match when needle is absent
+            std::string no_match(prefix_len + needle.size() + 33, 'q');
+            EXPECT_EQ(nullptr, searcher.find(no_match.data(), no_match.size()));
+        }
+    }
+}
+
+TEST(CSVDelimiterSearcherTest, BoundaryAndAlignment) {
+    const std::vector<std::string> needles = {"|^col+|", "|^delim+|", "::", "0123456789ABCDEF!"};
+    for (const auto& needle : needles) {
+        starrocks::CSVDelimiterSearcher searcher(needle);
+        for (size_t offset = 0; offset < 64; ++offset) {
+            // Exact match ending at haystack_end (ASAN catches any 1-byte over-read)
+            std::string exact_end(offset, 'a');
+            exact_end.append(needle);
+            const char* found = searcher.find(exact_end.data(), exact_end.size());
+            ASSERT_NE(nullptr, found) << "offset=" << offset << " needle=" << needle;
+            EXPECT_EQ(offset, static_cast<size_t>(found - exact_end.data()));
+
+            // Truncated by 1 byte at haystack_end must return nullptr and never over-read
+            EXPECT_EQ(nullptr, searcher.find(exact_end.data(), exact_end.size() - 1))
+                    << "offset=" << offset << " needle=" << needle;
+        }
+    }
+}
+
+TEST(CSVDelimiterSearcherTest, SharedPrefixAndDecoys) {
+    starrocks::CSVDelimiterSearcher col_searcher("|^col+|");
+    starrocks::CSVDelimiterSearcher row_searcher("|^delim+|");
+
+    const std::string payload =
+            "{\n  \"decoy1\": \"|^c\",\n  \"decoy2\": \"|^col+\",\n  \"decoy3\": \"|^delim+\",\n"
+            "  \"decoy4\": \"|x|^col+x|\"\n}|^col+|next_field|^delim+|after_row";
+
+    const char* col_pos = col_searcher.find(payload.data(), payload.size());
+    ASSERT_NE(nullptr, col_pos);
+    EXPECT_EQ(payload.find("|^col+|"), static_cast<size_t>(col_pos - payload.data()));
+
+    const char* row_pos = row_searcher.find(payload.data(), payload.size());
+    ASSERT_NE(nullptr, row_pos);
+    EXPECT_EQ(payload.find("|^delim+|"), static_cast<size_t>(row_pos - payload.data()));
+
+    // Row searcher must not match col delimiter, and col searcher must not match row delimiter
+    const std::string only_col = "abc|^col+|def|^col+|ghi";
+    EXPECT_EQ(nullptr, row_searcher.find(only_col.data(), only_col.size()));
+    const std::string only_row = "abc|^delim+|def|^delim+|ghi";
+    EXPECT_EQ(nullptr, col_searcher.find(only_row.data(), only_row.size()));
+}
+
+TEST(CSVDelimiterSearcherTest, RepeatedAndOverlappingNeedles) {
+    const std::vector<std::pair<std::string, std::string>> cases = {
+            {"$$$", "a$b$$c$$$$d"},
+            {"aaaa", "baabaaabaaaaac"},
+            {"ababa", "ababcabababa"},
+            {"|^|^|", "|^|x|^|^x|^|^|^|"},
+    };
+    for (const auto& [needle, hay] : cases) {
+        starrocks::CSVDelimiterSearcher searcher(needle);
+        const size_t expected = hay.find(needle);
+        ASSERT_NE(std::string::npos, expected);
+        // Test both short (scalar) and padded (SIMD) haystacks
+        for (size_t pad : {0u, 17u, 64u}) {
+            std::string padded(pad, 'z');
+            padded.append(hay);
+            const char* found = searcher.find(padded.data(), padded.size());
+            ASSERT_NE(nullptr, found);
+            EXPECT_EQ(pad + expected, static_cast<size_t>(found - padded.data()));
+        }
     }
 }
 
