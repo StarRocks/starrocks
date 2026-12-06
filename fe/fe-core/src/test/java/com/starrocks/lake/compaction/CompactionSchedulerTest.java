@@ -1313,6 +1313,1047 @@ public class CompactionSchedulerTest {
     }
 
     /**
+     * Test createPublishOnlyTasks builds CompactRequest with mode=COLLECT_AND_PUBLISH and
+     * propagates visible_version / new_version / encryption_meta correctly.
+     */
+    @Test
+    public void testCreatePublishOnlyTasks() throws Exception {
+        long visibleVersion = 100L;
+        long newVersion = 101L;
+        long txnId = 5000L;
+        Map<Long, List<Long>> beToTablets = new HashMap<>();
+        beToTablets.put(2001L, Lists.newArrayList(301L, 302L));
+        beToTablets.put(2002L, Lists.newArrayList(401L));
+
+        ComputeNode node1 = new ComputeNode(2001L, "10.0.0.1", 9040);
+        node1.setBrpcPort(9050);
+        ComputeNode node2 = new ComputeNode(2002L, "10.0.0.2", 9040);
+        node2.setBrpcPort(9050);
+
+        new Expectations() {
+            {
+                systemInfoService.getBackendOrComputeNode(2001L);
+                result = node1;
+                systemInfoService.getBackendOrComputeNode(2002L);
+                result = node2;
+            }
+        };
+        new Expectations() {
+            {
+                BrpcProxy.getLakeService("10.0.0.1", 9050);
+                result = lakeService;
+                BrpcProxy.getLakeService("10.0.0.2", 9050);
+                result = lakeService;
+            }
+        };
+
+        CompactionScheduler scheduler = new CompactionScheduler(new CompactionMgr(), systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        Method method = CompactionScheduler.class.getDeclaredMethod("createPublishOnlyTasks",
+                long.class, long.class, Map.class, long.class);
+        method.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<CompactionTask> tasks = (List<CompactionTask>) method.invoke(scheduler,
+                visibleVersion, newVersion, beToTablets, txnId);
+
+        Assertions.assertNotNull(tasks);
+        Assertions.assertEquals(2, tasks.size());
+
+        Field requestField = CompactionTask.class.getDeclaredField("request");
+        requestField.setAccessible(true);
+        boolean foundNode1 = false;
+        for (CompactionTask t : tasks) {
+            CompactRequest req = (CompactRequest) requestField.get(t);
+            Assertions.assertEquals(com.starrocks.proto.CompactionMode.COLLECT_AND_PUBLISH, req.mode);
+            Assertions.assertEquals(visibleVersion, (long) req.visibleVersion);
+            Assertions.assertEquals(newVersion, (long) req.newVersion);
+            Assertions.assertEquals(visibleVersion, (long) req.version);
+            Assertions.assertEquals(txnId, (long) req.txnId);
+            Assertions.assertTrue(req.allowPartialSuccess);
+            if (t.getNodeId() == 2001L) {
+                foundNode1 = true;
+                Assertions.assertEquals(2, req.tabletIds.size());
+            } else if (t.getNodeId() == 2002L) {
+                Assertions.assertEquals(1, req.tabletIds.size());
+            }
+        }
+        Assertions.assertTrue(foundNode1);
+    }
+
+    /**
+     * Test createPublishOnlyTasks fails fast when a BE node has been dropped.
+     */
+    @Test
+    public void testCreatePublishOnlyTasksFailsWhenNodeDropped() throws Exception {
+        Map<Long, List<Long>> beToTablets = new HashMap<>();
+        beToTablets.put(9999L, Lists.newArrayList(101L));
+
+        new Expectations() {
+            {
+                systemInfoService.getBackendOrComputeNode(9999L);
+                result = null;
+            }
+        };
+
+        CompactionScheduler scheduler = new CompactionScheduler(new CompactionMgr(), systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        Method method = CompactionScheduler.class.getDeclaredMethod("createPublishOnlyTasks",
+                long.class, long.class, Map.class, long.class);
+        method.setAccessible(true);
+        ExceptionChecker.expectThrows(InvocationTargetException.class,
+                () -> method.invoke(scheduler, 10L, 11L, beToTablets, 1L));
+    }
+
+    /**
+     * Level 2: when the partition's table has file_bundling enabled,
+     * startPublishOnly must build an AggregateCompactionTask (single
+     * aggregate_compact RPC to one aggregator BE) instead of per-BE
+     * CompactionTasks. This is what produces the CombinedTxnLogPB that the
+     * aggregate_publish_version path on the BE reads at publish time.
+     */
+    @Test
+    public void testStartPublishOnlyRoutesBundledTableToAggregator() throws Exception {
+        long dbId = 100L;
+        long tableId = 200L;
+        long partitionId = 300L;
+        long txnId = 5000L;
+        long beId = 2001L;
+        PartitionIdentifier pid = new PartitionIdentifier(dbId, tableId, partitionId);
+        PartitionStatistics stats = new PartitionStatistics(pid);
+        stats.setCurrentVersion(new com.starrocks.lake.compaction.PartitionVersion(10L, System.currentTimeMillis()));
+        stats.setCompactionScore(new Quantiles(1.0, 2.0, 3.0));
+        PartitionStatisticsSnapshot snapshot = new PartitionStatisticsSnapshot(stats);
+
+        LakeTable bundled = new LakeTable();
+        bundled.setFileBundling(true);
+        PhysicalPartition pp = new PhysicalPartition(partitionId, partitionId, new MaterializedIndex());
+
+        CompactionMgr compactionManager = new CompactionMgr();
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        ComputeNode node = new ComputeNode(beId, "10.0.0.1", 9040);
+        node.setBrpcPort(9050);
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public LocalMetastore getLocalMetastore() {
+                return new LocalMetastore(globalStateMgr, null, null);
+            }
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return warehouseManager;
+            }
+        };
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Database getDb(long id) {
+                return new Database(dbId, "db");
+            }
+            @Mock
+            public Table getTable(Long dbIdParam, Long tableIdParam) {
+                return bundled;
+            }
+        };
+        new MockUp<OlapTable>() {
+            @Mock
+            public PhysicalPartition getPhysicalPartition(long ppId) {
+                return pp;
+            }
+        };
+        new MockUp<CompactionScheduler>() {
+            @Mock
+            protected Map<Long, List<Long>> collectPartitionTablets(PhysicalPartition partition,
+                                                                     ComputeResource computeResource) {
+                Map<Long, List<Long>> m = new HashMap<>();
+                m.put(beId, Lists.newArrayList(11L, 12L));
+                return m;
+            }
+            @Mock
+            protected long beginTransaction(PartitionIdentifier partition, PhysicalPartition physicalPartition,
+                                            ComputeResource computeResource) {
+                return txnId;
+            }
+        };
+        new MockUp<CompactionTask>() {
+            @Mock
+            public void sendRequest() {
+                // no-op
+            }
+        };
+        new MockUp<AggregateCompactionTask>() {
+            @Mock
+            public void sendRequest() {
+                // no-op
+            }
+        };
+
+        new Expectations() {
+            {
+                warehouseManager.getCompactionComputeResource(tableId);
+                result = WarehouseManager.DEFAULT_RESOURCE;
+                warehouseManager.getWarehouse(anyLong);
+                result = warehouse;
+                warehouse.getName();
+                result = "wh";
+                systemInfoService.getBackendOrComputeNode(beId);
+                result = node;
+            }
+        };
+        new Expectations() {
+            {
+                BrpcProxy.getLakeService("10.0.0.1", 9050);
+                result = lakeService;
+            }
+        };
+
+        Method m = CompactionScheduler.class.getDeclaredMethod("startPublishOnly",
+                PartitionIdentifier.class, String.class);
+        m.setAccessible(true);
+        Object result = m.invoke(scheduler, snapshot.getPartition(), "test");
+        Assertions.assertNotNull(result);
+        Assertions.assertTrue(result instanceof CompactionJob);
+        CompactionJob job = (CompactionJob) result;
+        Assertions.assertEquals(CompactionJob.JobType.PUBLISH_ONLY, job.getJobType());
+
+        // The single task on the job must be the aggregator variant.
+        Field tasksField = CompactionJob.class.getDeclaredField("tasks");
+        tasksField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        List<CompactionTask> tasks = (List<CompactionTask>) tasksField.get(job);
+        Assertions.assertEquals(1, tasks.size());
+        Assertions.assertTrue(tasks.get(0) instanceof AggregateCompactionTask,
+                "bundled table must route to AggregateCompactionTask");
+    }
+
+    /**
+     * Test schedulePartitionPublish iteration: empty getAllPartitions() must early-return cleanly.
+     */
+    @Test
+    public void testSchedulePartitionPublishWithNoPartitions() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        Method method = CompactionScheduler.class.getDeclaredMethod("schedulePartitionPublish");
+        method.setAccessible(true);
+        // No partitions registered; should be a no-op.
+        Assertions.assertDoesNotThrow(() -> method.invoke(scheduler));
+    }
+
+    /**
+     * Test schedulePartitionPublish skips partitions in runningCompactions and disabledIds.
+     */
+    @Test
+    public void testSchedulePartitionPublishSkipsBusyAndDisabled() throws Exception {
+        long dbId = 100L;
+        long tableId = 200L;
+        long partitionId = 300L;
+        PartitionIdentifier partition = new PartitionIdentifier(dbId, tableId, partitionId);
+
+        CompactionMgr compactionManager = new CompactionMgr();
+        // Trigger lazy stats creation by routing a fake "loading finished" through it.
+        compactionManager.handleLoadingFinished(partition, 1L, System.currentTimeMillis(), null);
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        // Mark partition busy via reflection on runningCompactions.
+        Field rcField = CompactionScheduler.class.getDeclaredField("runningCompactions");
+        rcField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        Map<PartitionIdentifier, CompactionJob> rc =
+                (Map<PartitionIdentifier, CompactionJob>) rcField.get(scheduler);
+        Database db = new Database();
+        Table table = new Table(Table.TableType.CLOUD_NATIVE);
+        PhysicalPartition pp = new PhysicalPartition(0, 1, new MaterializedIndex());
+        rc.put(partition, new CompactionJob(db, table, pp, 1L, true, null, "", null));
+
+        Method method = CompactionScheduler.class.getDeclaredMethod("schedulePartitionPublish");
+        method.setAccessible(true);
+        // Partition is busy → method should NOT register a new job for it; the existing
+        // entry stays. Original CompactionJob is what we put in.
+        Assertions.assertDoesNotThrow(() -> method.invoke(scheduler));
+        Assertions.assertEquals(1, rc.size());
+    }
+
+    /**
+     * schedulePartitionPublish drives a partition through the trigger and into
+     * startPublishOnly when the partition is eligible. We force startPublishOnly to
+     * fail at the "db == null" branch so the call returns null and no job is
+     * registered, but every line up to and through startPublishOnly's first
+     * branch is now exercised. This is the workhorse test that lifts coverage
+     * for lines 176-189 + the early portion of startPublishOnly.
+     */
+    @Test
+    public void testSchedulePartitionPublishDrivesThroughStartPublishOnly() throws Exception {
+        // Set thresholds so the trigger fires.
+        int savedDelta = Config.lake_compaction_version_delta_threshold;
+        int savedMaxTasks = Config.lake_compaction_max_tasks;
+        Config.lake_compaction_version_delta_threshold = 1;
+        // Give the per-warehouse concurrency budget (B3 gate) a positive limit
+        // independent of alive-node counts so schedulePartitionPublish proceeds to
+        // startPublishOnly instead of being skipped as "warehouse saturated".
+        Config.lake_compaction_max_tasks = 100;
+        try {
+            long dbId = 100L;
+            long tableId = 200L;
+            long partitionId = 300L;
+            PartitionIdentifier partition = new PartitionIdentifier(dbId, tableId, partitionId);
+
+            CompactionMgr compactionManager = new CompactionMgr();
+            // version=10, lastPublishVisibleVersion=0 → versionDelta=10 ≥ threshold=1 → trigger fires.
+            compactionManager.handleLoadingFinished(partition, 10L, System.currentTimeMillis(),
+                    new Quantiles(1.0, 2.0, 3.0));
+
+            // B3 budget gate resolves the partition's compute resource before
+            // startPublishOnly; make it return the default resource so the gate passes.
+            new Expectations() {
+                {
+                    warehouseManager.getCompactionComputeResource(anyLong);
+                    result = WarehouseManager.DEFAULT_RESOURCE;
+                    minTimes = 0;
+                }
+            };
+
+            // Make startPublishOnly hit the db == null branch immediately.
+            new MockUp<GlobalStateMgr>() {
+                @Mock
+                public LocalMetastore getLocalMetastore() {
+                    return new LocalMetastore(globalStateMgr, null, null);
+                }
+            };
+            new MockUp<LocalMetastore>() {
+                @Mock
+                public Database getDb(long id) {
+                    return null;
+                }
+            };
+
+            CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                    globalTransactionMgr, globalStateMgr, "");
+
+            Method method = CompactionScheduler.class.getDeclaredMethod("schedulePartitionPublish");
+            method.setAccessible(true);
+            Assertions.assertDoesNotThrow(() -> method.invoke(scheduler));
+
+            // db == null path calls compactionManager.removePartition; the partition
+            // must no longer be tracked.
+            Assertions.assertNull(compactionManager.getStatistics(partition));
+        } finally {
+            Config.lake_compaction_version_delta_threshold = savedDelta;
+            Config.lake_compaction_max_tasks = savedMaxTasks;
+        }
+    }
+
+    /**
+     * startPublishOnly returns null and removes the partition when getDb returns null.
+     */
+    @Test
+    public void testStartPublishOnlyDbNotFound() throws Exception {
+        long dbId = 100L;
+        long tableId = 200L;
+        long partitionId = 300L;
+        PartitionIdentifier partitionId2 = new PartitionIdentifier(dbId, tableId, partitionId);
+        PartitionStatistics stats = new PartitionStatistics(partitionId2);
+        stats.setCurrentVersion(new com.starrocks.lake.compaction.PartitionVersion(10L, System.currentTimeMillis()));
+        stats.setCompactionScore(new Quantiles(1.0, 2.0, 3.0));
+        PartitionStatisticsSnapshot snapshot = new PartitionStatisticsSnapshot(stats);
+
+        CompactionMgr compactionManager = new CompactionMgr();
+        compactionManager.handleLoadingFinished(partitionId2, 10L, System.currentTimeMillis(),
+                new Quantiles(1.0, 2.0, 3.0));
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public LocalMetastore getLocalMetastore() {
+                return new LocalMetastore(globalStateMgr, null, null);
+            }
+        };
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Database getDb(long id) {
+                return null;
+            }
+        };
+
+        Method m = CompactionScheduler.class.getDeclaredMethod("startPublishOnly",
+                PartitionIdentifier.class, String.class);
+        m.setAccessible(true);
+        Object result = m.invoke(scheduler, snapshot.getPartition(), "test");
+        Assertions.assertNull(result);
+        // db == null path also removes the partition.
+        Assertions.assertNull(compactionManager.getStatistics(partitionId2));
+    }
+
+    /**
+     * startPublishOnly aborts when getCompactionComputeResource throws ErrorReportException
+     * (warehouse not available / suspended).
+     */
+    @Test
+    public void testStartPublishOnlyWarehouseResolutionFails() throws Exception {
+        long dbId = 100L;
+        long tableId = 200L;
+        long partitionId = 300L;
+        PartitionIdentifier pid = new PartitionIdentifier(dbId, tableId, partitionId);
+        PartitionStatistics stats = new PartitionStatistics(pid);
+        stats.setCurrentVersion(new com.starrocks.lake.compaction.PartitionVersion(10L, System.currentTimeMillis()));
+        stats.setCompactionScore(new Quantiles(1.0, 2.0, 3.0));
+        PartitionStatisticsSnapshot snapshot = new PartitionStatisticsSnapshot(stats);
+
+        CompactionMgr compactionManager = new CompactionMgr();
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public LocalMetastore getLocalMetastore() {
+                return new LocalMetastore(globalStateMgr, null, null);
+            }
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return warehouseManager;
+            }
+        };
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Database getDb(long id) {
+                return new Database(dbId, "db");
+            }
+        };
+        new Expectations() {
+            {
+                warehouseManager.getCompactionComputeResource(tableId);
+                result = ErrorReportException.report(ErrorCode.ERR_WAREHOUSE_UNAVAILABLE, "test_wh");
+            }
+        };
+
+        Method m = CompactionScheduler.class.getDeclaredMethod("startPublishOnly",
+                PartitionIdentifier.class, String.class);
+        m.setAccessible(true);
+        Object result = m.invoke(scheduler, snapshot.getPartition(), "test");
+        Assertions.assertNull(result);
+    }
+
+    /**
+     * startPublishOnly returns null when the table is in SCHEMA_CHANGE state. Cross-version
+     * apply with alter_metadata is unsupported; the autonomous path must defer.
+     */
+    @Test
+    public void testStartPublishOnlySkipsSchemaChange() throws Exception {
+        long dbId = 100L;
+        long tableId = 200L;
+        long partitionId = 300L;
+        PartitionIdentifier pid = new PartitionIdentifier(dbId, tableId, partitionId);
+        PartitionStatistics stats = new PartitionStatistics(pid);
+        stats.setCurrentVersion(new com.starrocks.lake.compaction.PartitionVersion(10L, System.currentTimeMillis()));
+        stats.setCompactionScore(new Quantiles(1.0, 2.0, 3.0));
+        PartitionStatisticsSnapshot snapshot = new PartitionStatisticsSnapshot(stats);
+
+        LakeTable table = new LakeTable();
+        table.setState(OlapTable.OlapTableState.SCHEMA_CHANGE);
+
+        CompactionMgr compactionManager = new CompactionMgr();
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public LocalMetastore getLocalMetastore() {
+                return new LocalMetastore(globalStateMgr, null, null);
+            }
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return warehouseManager;
+            }
+        };
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Database getDb(long id) {
+                return new Database(dbId, "db");
+            }
+            @Mock
+            public Table getTable(Long dbIdParam, Long tableIdParam) {
+                return table;
+            }
+        };
+        new Expectations() {
+            {
+                warehouseManager.getCompactionComputeResource(tableId);
+                result = WarehouseManager.DEFAULT_RESOURCE;
+                warehouseManager.getWarehouse(anyLong);
+                result = warehouse;
+            }
+        };
+
+        Method m = CompactionScheduler.class.getDeclaredMethod("startPublishOnly",
+                PartitionIdentifier.class, String.class);
+        m.setAccessible(true);
+        Object result = m.invoke(scheduler, snapshot.getPartition(), "test");
+        Assertions.assertNull(result);
+    }
+
+    /**
+     * startPublishOnly returns null and removes the partition when the physical partition
+     * is no longer attached to the table (e.g. dropped concurrently).
+     */
+    @Test
+    public void testStartPublishOnlyPartitionGone() throws Exception {
+        long dbId = 100L;
+        long tableId = 200L;
+        long partitionId = 300L;
+        PartitionIdentifier pid = new PartitionIdentifier(dbId, tableId, partitionId);
+        PartitionStatistics stats = new PartitionStatistics(pid);
+        stats.setCurrentVersion(new com.starrocks.lake.compaction.PartitionVersion(10L, System.currentTimeMillis()));
+        stats.setCompactionScore(new Quantiles(1.0, 2.0, 3.0));
+        PartitionStatisticsSnapshot snapshot = new PartitionStatisticsSnapshot(stats);
+
+        LakeTable table = new LakeTable();
+        // table.getPhysicalPartition(...) defaults to null when none is registered.
+
+        CompactionMgr compactionManager = new CompactionMgr();
+        compactionManager.handleLoadingFinished(pid, 10L, System.currentTimeMillis(),
+                new Quantiles(1.0, 2.0, 3.0));
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public LocalMetastore getLocalMetastore() {
+                return new LocalMetastore(globalStateMgr, null, null);
+            }
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return warehouseManager;
+            }
+        };
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Database getDb(long id) {
+                return new Database(dbId, "db");
+            }
+            @Mock
+            public Table getTable(Long dbIdParam, Long tableIdParam) {
+                return table;
+            }
+        };
+        new MockUp<OlapTable>() {
+            @Mock
+            public PhysicalPartition getPhysicalPartition(long ppId) {
+                return null;
+            }
+        };
+        new Expectations() {
+            {
+                warehouseManager.getCompactionComputeResource(tableId);
+                result = WarehouseManager.DEFAULT_RESOURCE;
+                warehouseManager.getWarehouse(anyLong);
+                result = warehouse;
+            }
+        };
+
+        Method m = CompactionScheduler.class.getDeclaredMethod("startPublishOnly",
+                PartitionIdentifier.class, String.class);
+        m.setAccessible(true);
+        Object result = m.invoke(scheduler, snapshot.getPartition(), "test");
+        Assertions.assertNull(result);
+        // partition gone path also removes it from the manager.
+        Assertions.assertNull(compactionManager.getStatistics(pid));
+    }
+
+    /**
+     * startPublishOnly returns null when no BE owns any tablet of the partition
+     * (collectPartitionTablets returns empty). This is the case where the partition's
+     * shards have not yet been assigned (rare but possible on cluster start).
+     */
+    @Test
+    public void testStartPublishOnlyEmptyBeToTablets() throws Exception {
+        long dbId = 100L;
+        long tableId = 200L;
+        long partitionId = 300L;
+        PartitionIdentifier pid = new PartitionIdentifier(dbId, tableId, partitionId);
+        PartitionStatistics stats = new PartitionStatistics(pid);
+        stats.setCurrentVersion(new com.starrocks.lake.compaction.PartitionVersion(10L, System.currentTimeMillis()));
+        stats.setCompactionScore(new Quantiles(1.0, 2.0, 3.0));
+        PartitionStatisticsSnapshot snapshot = new PartitionStatisticsSnapshot(stats);
+
+        LakeTable table = new LakeTable();
+        PhysicalPartition pp = new PhysicalPartition(partitionId, partitionId, new MaterializedIndex());
+
+        CompactionMgr compactionManager = new CompactionMgr();
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public LocalMetastore getLocalMetastore() {
+                return new LocalMetastore(globalStateMgr, null, null);
+            }
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return warehouseManager;
+            }
+        };
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Database getDb(long id) {
+                return new Database(dbId, "db");
+            }
+            @Mock
+            public Table getTable(Long dbIdParam, Long tableIdParam) {
+                return table;
+            }
+        };
+        new MockUp<OlapTable>() {
+            @Mock
+            public PhysicalPartition getPhysicalPartition(long ppId) {
+                return pp;
+            }
+        };
+        new MockUp<CompactionScheduler>() {
+            @Mock
+            protected Map<Long, List<Long>> collectPartitionTablets(PhysicalPartition partition,
+                                                                     ComputeResource computeResource) {
+                return new HashMap<>();
+            }
+        };
+        new Expectations() {
+            {
+                warehouseManager.getCompactionComputeResource(tableId);
+                result = WarehouseManager.DEFAULT_RESOURCE;
+                warehouseManager.getWarehouse(anyLong);
+                result = warehouse;
+            }
+        };
+
+        Method m = CompactionScheduler.class.getDeclaredMethod("startPublishOnly",
+                PartitionIdentifier.class, String.class);
+        m.setAccessible(true);
+        Object result = m.invoke(scheduler, snapshot.getPartition(), "test");
+        Assertions.assertNull(result);
+    }
+
+    /**
+     * Full success path: startPublishOnly builds and registers a PUBLISH_ONLY job.
+     * This is the largest single-test coverage gain — exercises the entire happy
+     * path through createPublishOnlyTasks and sendRequest.
+     */
+    @Test
+    public void testStartPublishOnlySuccess() throws Exception {
+        long dbId = 100L;
+        long tableId = 200L;
+        long partitionId = 300L;
+        long txnId = 5000L;
+        long beId = 2001L;
+        PartitionIdentifier pid = new PartitionIdentifier(dbId, tableId, partitionId);
+        PartitionStatistics stats = new PartitionStatistics(pid);
+        stats.setCurrentVersion(new com.starrocks.lake.compaction.PartitionVersion(10L, System.currentTimeMillis()));
+        stats.setCompactionScore(new Quantiles(1.0, 2.0, 3.0));
+        PartitionStatisticsSnapshot snapshot = new PartitionStatisticsSnapshot(stats);
+
+        LakeTable table = new LakeTable();
+        PhysicalPartition pp = new PhysicalPartition(partitionId, partitionId, new MaterializedIndex());
+
+        CompactionMgr compactionManager = new CompactionMgr();
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        ComputeNode node = new ComputeNode(beId, "10.0.0.1", 9040);
+        node.setBrpcPort(9050);
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public LocalMetastore getLocalMetastore() {
+                return new LocalMetastore(globalStateMgr, null, null);
+            }
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return warehouseManager;
+            }
+        };
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Database getDb(long id) {
+                return new Database(dbId, "db");
+            }
+            @Mock
+            public Table getTable(Long dbIdParam, Long tableIdParam) {
+                return table;
+            }
+        };
+        new MockUp<OlapTable>() {
+            @Mock
+            public PhysicalPartition getPhysicalPartition(long ppId) {
+                return pp;
+            }
+        };
+        new MockUp<CompactionScheduler>() {
+            @Mock
+            protected Map<Long, List<Long>> collectPartitionTablets(PhysicalPartition partition,
+                                                                     ComputeResource computeResource) {
+                Map<Long, List<Long>> m = new HashMap<>();
+                m.put(beId, Lists.newArrayList(11L, 12L));
+                return m;
+            }
+            @Mock
+            protected long beginTransaction(PartitionIdentifier partition, PhysicalPartition physicalPartition,
+                                            ComputeResource computeResource) {
+                return txnId;
+            }
+        };
+        new MockUp<CompactionTask>() {
+            @Mock
+            public void sendRequest() {
+                // no-op: avoid triggering real BRpc
+            }
+        };
+
+        new Expectations() {
+            {
+                warehouseManager.getCompactionComputeResource(tableId);
+                result = WarehouseManager.DEFAULT_RESOURCE;
+                warehouseManager.getWarehouse(anyLong);
+                result = warehouse;
+                warehouse.getName();
+                result = "wh";
+                systemInfoService.getBackendOrComputeNode(beId);
+                result = node;
+            }
+        };
+        new Expectations() {
+            {
+                BrpcProxy.getLakeService("10.0.0.1", 9050);
+                result = lakeService;
+            }
+        };
+
+        Method m = CompactionScheduler.class.getDeclaredMethod("startPublishOnly",
+                PartitionIdentifier.class, String.class);
+        m.setAccessible(true);
+        Object result = m.invoke(scheduler, snapshot.getPartition(), "test");
+        Assertions.assertNotNull(result);
+        Assertions.assertTrue(result instanceof CompactionJob);
+        Assertions.assertEquals(CompactionJob.JobType.PUBLISH_ONLY, ((CompactionJob) result).getJobType());
+        Assertions.assertEquals(txnId, ((CompactionJob) result).getTxnId());
+    }
+
+    /**
+     * schedulePartitionPublish: a partition whose tableId is in disabledIds must
+     * be skipped via the disabledIds.contains() branch (line 177). Use the
+     * scheduler's own disable string at construction time so the runtime
+     * Set<Long> matches what's checked at iteration time.
+     */
+    @Test
+    public void testSchedulePartitionPublishSkipsDisabledTable() throws Exception {
+        long dbId = 100L;
+        long tableId = 7777L;
+        long partitionId = 300L;
+        PartitionIdentifier partition = new PartitionIdentifier(dbId, tableId, partitionId);
+
+        CompactionMgr compactionManager = new CompactionMgr();
+        compactionManager.handleLoadingFinished(partition, 10L, System.currentTimeMillis(),
+                new Quantiles(1.0, 2.0, 3.0));
+        // Construct the scheduler with disableIdsStr so disabledIds includes this tableId.
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr, globalStateMgr, String.valueOf(tableId));
+
+        Method method = CompactionScheduler.class.getDeclaredMethod("schedulePartitionPublish");
+        method.setAccessible(true);
+        Assertions.assertDoesNotThrow(() -> method.invoke(scheduler));
+
+        // The partition is still tracked because schedulePartitionPublish only
+        // skipped it; nothing called removePartition.
+        Assertions.assertNotNull(compactionManager.getStatistics(partition));
+    }
+
+    /**
+     * schedulePartitionPublish: when evaluatePublishTrigger returns null (none of
+     * the trigger strategies match), the partition must be skipped via the
+     * "if (reason == null) continue;" branch (line 189). Drives version_delta=0.
+     */
+    @Test
+    public void testSchedulePartitionPublishSkipsWhenNoTrigger() throws Exception {
+        int savedDelta = Config.lake_compaction_version_delta_threshold;
+        long savedInterval = Config.lake_compaction_max_interval_ms;
+        Config.lake_compaction_version_delta_threshold = 1000;
+        Config.lake_compaction_max_interval_ms = Long.MAX_VALUE / 2;
+        try {
+            long dbId = 100L;
+            long tableId = 200L;
+            long partitionId = 300L;
+            PartitionIdentifier partition = new PartitionIdentifier(dbId, tableId, partitionId);
+
+            CompactionMgr compactionManager = new CompactionMgr();
+            // versionDelta = currentVersion - lastPublishVisibleVersion = 1 - 0 = 1
+            // 1 < threshold=1000; high-score not triggered (score=3.0 < default 50);
+            // max-interval not reached (its clock starts now). reason == null.
+            compactionManager.handleLoadingFinished(partition, 1L, System.currentTimeMillis(),
+                    new Quantiles(1.0, 2.0, 3.0));
+            CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                    globalTransactionMgr, globalStateMgr, "");
+
+            Method method = CompactionScheduler.class.getDeclaredMethod("schedulePartitionPublish");
+            method.setAccessible(true);
+            Assertions.assertDoesNotThrow(() -> method.invoke(scheduler));
+
+            // Partition still tracked — no startPublishOnly was attempted.
+            Assertions.assertNotNull(compactionManager.getStatistics(partition));
+        } finally {
+            Config.lake_compaction_version_delta_threshold = savedDelta;
+            Config.lake_compaction_max_interval_ms = savedInterval;
+        }
+    }
+
+    /**
+     * A compaction version during ROLLUP has no rollup txn vlog and fails the rollup publish on every retry
+     * (RB-320), so startPublishOnly defers the partition like startCompaction does.
+     */
+    @Test
+    public void testStartPublishOnlyDefersRollup() throws Exception {
+        long dbId = 100L;
+        long tableId = 200L;
+        long partitionId = 300L;
+        PartitionIdentifier pid = new PartitionIdentifier(dbId, tableId, partitionId);
+
+        LakeTable table = new LakeTable();
+        table.setState(OlapTable.OlapTableState.ROLLUP);
+
+        CompactionMgr compactionManager = new CompactionMgr();
+        compactionManager.handleLoadingFinished(pid, 10L, System.currentTimeMillis(), new Quantiles(1.0, 2.0, 3.0));
+        CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                globalTransactionMgr, globalStateMgr, "");
+
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public LocalMetastore getLocalMetastore() {
+                return new LocalMetastore(globalStateMgr, null, null);
+            }
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return warehouseManager;
+            }
+        };
+        new MockUp<LocalMetastore>() {
+            @Mock
+            public Database getDb(long id) {
+                return new Database(dbId, "db");
+            }
+            @Mock
+            public Table getTable(Long dbIdParam, Long tableIdParam) {
+                return table;
+            }
+        };
+        new Expectations() {
+            {
+                warehouseManager.getCompactionComputeResource(tableId);
+                result = WarehouseManager.DEFAULT_RESOURCE;
+                warehouseManager.getWarehouse(anyLong);
+                result = warehouse;
+            }
+        };
+
+        long before = System.currentTimeMillis();
+        Method m = CompactionScheduler.class.getDeclaredMethod("startPublishOnly",
+                PartitionIdentifier.class, String.class);
+        m.setAccessible(true);
+        Assertions.assertNull(m.invoke(scheduler, pid, "test"));
+        Assertions.assertTrue(compactionManager.getStatistics(pid).getNextCompactionTime() > before);
+    }
+
+    /**
+     * schedulePartitionPublish must not reach startPublishOnly (which would drop the partition here, as there is
+     * no database) for a partition that is backing off, whose table holds a compaction txn of the previous leader,
+     * or that is off the compaction allowlist; and it must not fail on statistics without a score.
+     */
+    @Test
+    public void testSchedulePartitionPublishSkipsIneligiblePartitions() throws Exception {
+        int savedDelta = Config.lake_compaction_version_delta_threshold;
+        int savedMaxTasks = Config.lake_compaction_max_tasks;
+        Config.lake_compaction_version_delta_threshold = 1;
+        Config.lake_compaction_max_tasks = 100;
+        try {
+            long now = System.currentTimeMillis();
+            CompactionMgr compactionManager = new CompactionMgr();
+            // ALTER TABLE COMPACT on a partition that was never loaded leaves statistics with no score.
+            PartitionIdentifier noScore = new PartitionIdentifier(100L, 200L, 300L);
+            compactionManager.triggerManualCompaction(noScore);
+            // Backing off after a failed or empty collect.
+            PartitionIdentifier backingOff = new PartitionIdentifier(100L, 201L, 301L);
+            compactionManager.handleLoadingFinished(backingOff, 10L, now, new Quantiles(1.0, 2.0, 3.0));
+            compactionManager.enableCompactionAfter(backingOff, 3600_000L);
+            // Its table still has a compaction txn that the previous leader began.
+            PartitionIdentifier startupTxn = new PartitionIdentifier(100L, 202L, 302L);
+            compactionManager.handleLoadingFinished(startupTxn, 10L, now, new Quantiles(1.0, 2.0, 3.0));
+            compactionManager.getRemainedActiveCompactionTxnWhenStart().put(9999L, 202L);
+            // Off the compaction allowlist.
+            PartitionIdentifier notAllowed = new PartitionIdentifier(100L, 203L, 303L);
+            compactionManager.handleLoadingFinished(notAllowed, 10L, now, new Quantiles(1.0, 2.0, 3.0));
+
+            new Expectations() {
+                {
+                    warehouseManager.getCompactionComputeResource(anyLong);
+                    result = WarehouseManager.DEFAULT_RESOURCE;
+                    minTimes = 0;
+                }
+            };
+            new MockUp<GlobalStateMgr>() {
+                @Mock
+                public LocalMetastore getLocalMetastore() {
+                    return new LocalMetastore(globalStateMgr, null, null);
+                }
+            };
+            new MockUp<LocalMetastore>() {
+                @Mock
+                public Database getDb(long id) {
+                    return null;
+                }
+            };
+
+            CompactionScheduler scheduler = new CompactionScheduler(compactionManager, systemInfoService,
+                    globalTransactionMgr, globalStateMgr, "");
+            scheduler.updateCompactionAllowlist("ALLOWLIST", "200;201;202");
+            Method method = CompactionScheduler.class.getDeclaredMethod("schedulePartitionPublish");
+            method.setAccessible(true);
+            Assertions.assertDoesNotThrow(() -> method.invoke(scheduler));
+
+            for (PartitionIdentifier p : Lists.newArrayList(noScore, backingOff, startupTxn, notAllowed)) {
+                Assertions.assertNotNull(compactionManager.getStatistics(p), p.toString());
+            }
+            // The max-interval clock starts once the partition is evaluated, not before.
+            Assertions.assertTrue(compactionManager.getStatistics(noScore).getLastPublishTimeMs() > 0);
+            Assertions.assertEquals(0L, compactionManager.getStatistics(backingOff).getLastPublishTimeMs());
+        } finally {
+            Config.lake_compaction_version_delta_threshold = savedDelta;
+            Config.lake_compaction_max_tasks = savedMaxTasks;
+        }
+    }
+
+    /**
+     * A PUBLISH_ONLY job whose CNs merged no local result is aborted instead of committing a version bump of
+     * every tablet; the next trigger counts versions from the version the CNs checked, after a back-off.
+     */
+    @Test
+    public void testEmptyPublishOnlyIsAbortedAndBacksOff() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier partitionId = new PartitionIdentifier(1, 2, 3);
+        compactionManager.handleLoadingFinished(partitionId, 20L, System.currentTimeMillis(),
+                new Quantiles(1.0, 2.0, 3.0));
+
+        MockedWarehouseManager mockedWarehouseManager = new MockedWarehouseManager();
+        mockedWarehouseManager.initDefaultWarehouse();
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public WarehouseManager getWarehouseMgr() {
+                return mockedWarehouseManager;
+            }
+            @Mock
+            public boolean isLeader() {
+                return true;
+            }
+            @Mock
+            public boolean isReady() {
+                return true;
+            }
+        };
+
+        CompactionScheduler compactionScheduler = new CompactionScheduler(compactionManager, null, globalTransactionMgr,
+                globalStateMgr, "");
+        PhysicalPartition partition = new PhysicalPartition(3, 3, new MaterializedIndex());
+        CompactionJob job = new CompactionJob(new Database(), new LakeTable(), partition, 100, true,
+                WarehouseManager.DEFAULT_RESOURCE, "wh", null);
+        job.setJobType(CompactionJob.JobType.PUBLISH_ONLY);
+        job.setPublishBaseVersion(18L);
+        new MockUp<CompactionJob>() {
+            @Mock
+            public CompactionTask.TaskResult getResult() {
+                return CompactionTask.TaskResult.ALL_SUCCESS;
+            }
+            @Mock
+            public boolean hasCollectedResults() {
+                return false;
+            }
+        };
+        compactionScheduler.getRunningCompactions().put(partitionId, job);
+
+        long before = System.currentTimeMillis();
+        compactionScheduler.runOneCycle();
+
+        Assertions.assertFalse(compactionScheduler.getRunningCompactions().containsKey(partitionId));
+        PartitionStatistics statistics = compactionManager.getStatistics(partitionId);
+        Assertions.assertEquals(18L, statistics.getLastPublishVisibleVersion());
+        Assertions.assertTrue(statistics.getLastPublishTimeMs() >= before);
+        Assertions.assertTrue(statistics.getNextCompactionTime() > before);
+        new Verifications() {
+            {
+                globalTransactionMgr.abortTransaction(anyLong, 100L, anyString, (List) any, (List) any, null);
+                times = 1;
+            }
+        };
+    }
+
+    /**
+     * With autonomous compaction on, score-driven legacy jobs stop, but an explicit request still runs:
+     * ALTER TABLE COMPACT, and the UNSHARE compaction that a tablet split waits for in CLEANING. So does a
+     * partition whose score reaches the ingestion slowdown threshold (100 by default).
+     */
+    @Test
+    public void testPriorityCompactionStillRunsWithAutonomousCompaction() throws Exception {
+        CompactionMgr compactionManager = new CompactionMgr();
+        PartitionIdentifier byScore = new PartitionIdentifier(1, 2, 3);
+        PartitionIdentifier manual = new PartitionIdentifier(1, 2, 4);
+        PartitionIdentifier unshare = new PartitionIdentifier(1, 2, 5);
+        PartitionIdentifier slowingDown = new PartitionIdentifier(1, 2, 6);
+        for (PartitionIdentifier p : Lists.newArrayList(byScore, manual, unshare)) {
+            compactionManager.handleLoadingFinished(p, 10, System.currentTimeMillis(),
+                    Quantiles.compute(Lists.newArrayList(50d)));
+        }
+        compactionManager.handleLoadingFinished(slowingDown, 10, System.currentTimeMillis(),
+                Quantiles.compute(Lists.newArrayList(150d)));
+        compactionManager.triggerManualCompaction(manual);
+        compactionManager.triggerUnshareCompaction(unshare);
+
+        boolean savedAutonomous = Config.enable_lake_autonomous_compaction;
+        int savedMaxTasks = Config.lake_compaction_max_tasks;
+        long savedSlowdown = Config.lake_ingest_slowdown_threshold;
+        Config.enable_lake_autonomous_compaction = true;
+        Config.lake_compaction_max_tasks = 100;
+        Config.lake_ingest_slowdown_threshold = 100;
+        try {
+            MockedWarehouseManager mockedWarehouseManager = new MockedWarehouseManager();
+            mockedWarehouseManager.initDefaultWarehouse();
+            new MockUp<GlobalStateMgr>() {
+                @Mock
+                public WarehouseManager getWarehouseMgr() {
+                    return mockedWarehouseManager;
+                }
+            };
+            List<PartitionIdentifier> started = new ArrayList<>();
+            new MockUp<CompactionScheduler>() {
+                @Mock
+                protected CompactionJob startCompaction(PartitionStatisticsSnapshot partitionStatisticsSnapshot,
+                        CompactionWarehouseInfo info) {
+                    started.add(partitionStatisticsSnapshot.getPartition());
+                    return null;
+                }
+            };
+            CompactionScheduler compactionScheduler = new CompactionScheduler(compactionManager, null,
+                    globalTransactionMgr, globalStateMgr, "");
+            Method method = CompactionScheduler.class.getDeclaredMethod("scheduleNewCompaction");
+            method.setAccessible(true);
+            method.invoke(compactionScheduler);
+
+            Assertions.assertEquals(Sets.newHashSet(manual, unshare, slowingDown), Sets.newHashSet(started));
+        } finally {
+            Config.enable_lake_autonomous_compaction = savedAutonomous;
+            Config.lake_compaction_max_tasks = savedMaxTasks;
+            Config.lake_ingest_slowdown_threshold = savedSlowdown;
+        }
+    }
+
+    /**
      * Drive runOneCycle through scheduleNewCompaction and assert that
      * GAUGE_LAKE_COMPACTION_SCORE_AT_TRIGGER is updated when a compaction job lands in
      * runningCompactions. The gauge holds the rounded score of the most recent trigger, so after

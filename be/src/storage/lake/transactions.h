@@ -101,6 +101,12 @@ void abort_txn(TabletManager* tablet_mgr, int64_t tablet_id, std::span<const Txn
 void collect_files_in_log(TabletManager* tablet_mgr, const TxnLogPB& txn_log,
                           std::vector<std::string>* files_to_delete);
 
+// Collect the files that a compaction wrote and nothing but |op_compaction| refers to before it is published:
+// the new output segments with their vector index files, their persistent index sstables and the rows mapper.
+void collect_files_in_op_compaction(TabletManager* tablet_mgr, int64_t tablet_id,
+                                    const TxnLogPB_OpCompaction& op_compaction,
+                                    std::vector<std::string>* files_to_delete);
+
 // Reserve a per-tablet publish slot. Returns false if another publish task
 // (publish_version or publish_resharding_tablet) is already running on this
 // tablet — callers should surface this as Status::ResourceBusy and let the

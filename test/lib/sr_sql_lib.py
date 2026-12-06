@@ -3772,6 +3772,31 @@ out.append("${{dictMgr.NO_DICT_STRING_COLUMNS.contains(cid)}}")
             time.sleep(0.5)
         tools.assert_true(False, "compaction of %s did not commit within %ss" % (table_name, timeout))
 
+    def wait_lake_rowsets_at_most(self, table_name: str, max_rowsets: int, timeout: int = 300):
+        """Block until the tablets of `table_name` in the current database hold at most `max_rowsets` rowsets in
+        total, i.e. until compaction results are published, however they get published (FE-driven or autonomous).
+        """
+        sql = (
+            "SELECT SUM(b.NUM_ROWSET) FROM information_schema.be_tablets b, "
+            "information_schema.tables_config c "
+            "WHERE b.TABLE_ID = c.TABLE_ID AND c.TABLE_NAME = '%s' "
+            "AND c.TABLE_SCHEMA = DATABASE()" % table_name
+        )
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            res = self.execute_sql(sql, True)
+            tools.assert_true(res["status"], f'Fail to read NUM_ROWSET, error=[{res["msg"]}]')
+            rows = list(res["result"])
+            if rows and rows[0][0] is not None:
+                last = int(rows[0][0])
+                if last <= int(max_rowsets):
+                    return
+            time.sleep(1)
+        tools.assert_true(
+            False, "%s still has %s rowsets after %ss, expected at most %s" % (table_name, last, timeout, max_rowsets)
+        )
+
     def wait_parallel_compaction_finished(self, table_name: str, timeout: int = 60):
         """Wait for a completed parallel compaction of a fresh, single-tablet test table.
 

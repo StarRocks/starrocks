@@ -180,6 +180,9 @@ Status VerticalCompactionTask::execute(CancelFunc cancel_func, ThreadPool* flush
     if (_context->skip_write_txnlog) {
         // return txn_log to caller later
         _context->txn_log = txn_log;
+    } else if (_context->write_to_local_result) {
+        _context->txn_log = txn_log;
+        RETURN_IF_ERROR(persist_local_result(*txn_log));
     } else {
         SCOPED_RAW_TIMER(&_context->stats->txn_log_write_ns);
         RETURN_IF_ERROR(_tablet.tablet_manager()->put_txn_log(txn_log));
