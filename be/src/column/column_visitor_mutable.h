@@ -48,6 +48,7 @@ public:
     virtual Status visit(FloatColumn* column);
     virtual Status visit(DateColumn* column);
     virtual Status visit(TimestampColumn* column);
+    virtual Status visit(TimestampTzColumn* column);
     virtual Status visit(DecimalColumn* column);
     virtual Status visit(Decimal32Column* column);
     virtual Status visit(Decimal64Column* column);
@@ -80,6 +81,7 @@ public:
     virtual Status visit(FixedLengthColumnBase<DateValue>* column);
     virtual Status visit(FixedLengthColumnBase<DecimalV2Value>* column);
     virtual Status visit(FixedLengthColumnBase<TimestampValue>* column);
+    virtual Status visit(FixedLengthColumnBase<TimestampTzValue>* column);
     virtual Status visit(FixedLengthColumnBase<int96_t>* column);
     virtual Status visit(FixedLengthColumnBase<uint24_t>* column);
     virtual Status visit(FixedLengthColumnBase<decimal12_t>* column);

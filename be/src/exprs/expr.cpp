@@ -141,6 +141,7 @@ Expr::Expr(TypeDescriptor type, bool is_slotref)
         case TYPE_FILE:
         case TYPE_GEOGRAPHY:
         case TYPE_GEOMETRY:
+        case TYPE_TIMESTAMPTZ:
             break;
 
         default:
