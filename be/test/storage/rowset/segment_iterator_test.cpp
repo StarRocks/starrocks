@@ -2953,7 +2953,6 @@ TEST_F(SegmentIteratorTest, GroupedRowidChildrenPreserveSparseQueryAndOwnershipI
     EXPECT_TRUE(read_rows().empty());
 }
 
-<<<<<<< HEAD
 // Predicate late materialization orders the predicate columns by evaluate time per filtered-out row.
 TEST(PredicateColumnOrderScoreTest, CheapPredicateBeforeSlightlyMoreSelectiveExpensiveOne) {
     // SSB Q2.2: s_region = 'ASIA' is a cheap equality keeping 20% of the rows; the p_brand range becomes two large
@@ -2976,7 +2975,8 @@ TEST(PredicateColumnOrderScoreTest, EdgeCases) {
     EXPECT_DOUBLE_EQ(1000, predicate_column_order_score(1000, 0.0));
     // A zero measured time (below the clock's resolution) still keeps the selectivity order.
     EXPECT_LT(predicate_column_order_score(0, 0.1), predicate_column_order_score(0, 0.5));
-=======
+}
+
 namespace {
 
 // Records, for every file opened, the read buffer asked for and the pages read through the file, and fails the reads
@@ -3364,7 +3364,6 @@ TEST_F(SegmentIteratorTest, ColumnStreamBufferLeavesDroppedStructFieldUnread) {
             }
         }
     }
->>>>>>> 24e6586bca7... [BugFix][RB-2146] Cut the read buffer of a compaction column stream to the column's pages (#71787)
 }
 
 } // namespace starrocks
