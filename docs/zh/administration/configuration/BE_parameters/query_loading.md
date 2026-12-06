@@ -429,6 +429,117 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：一次对象存储请求停滞多久后客户端放弃并重试。它不是请求的总时限：对 curl 客户端是低速时间，即传输速率低于 1 字节/秒可以持续的时长；对 Poco 客户端是 socket 的收发超时。只要传输仍在推进就不会被中断，无论持续多久。`0` 表示关闭该检查；负值表示沿用客户端自身的默认值，在 Poco 路径上是 60 秒。
 - 引入版本：v3.0.9
 
+<<<<<<< HEAD
+=======
+### enable_object_storage_shared_dns_cache
+
+- 默认值：true
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：使用 AWS SDK curl HTTP 客户端的对象存储客户端是否在 BE 或 CN 进程内共用一份 DNS 缓存。不开启时，每个连接各有一份 DNS 缓存，每建一个新连接都要重新解析一次 endpoint。重启后最初几条查询会在 1 秒内建立数百个连接，其中只要丢一个 DNS 查询，glibc 要等 5 秒才重发，查询因此慢约 5 秒。开启后，请求轮流使用 8 个缓存分片：同一个域名在每个分片里只解析一次，解析结果在 60 秒内供这个分片的连接使用。各分片分别拿到解析结果，新建连接仍会分散到 endpoint 的多个地址上。某个分片第一次解析某个域名时，只由一个请求去解析，这个分片里发往同一域名的其他请求等这次解析的结果。A 和 AAAA 查询照常发送，IPv4 和 IPv6 的 endpoint 都能正常使用。`enable_poco_client_for_aws_sdk` 为 `true` 时不生效。修改后对之后发出的请求生效，不需要重启。可以通过指标 `object_storage_dns_lookup_total`、`object_storage_dns_slow_lookup_total` 和 `object_storage_new_socket_total` 查看解析情况。
+- 引入版本：-
+
+### enable_object_storage_fast_retry
+
+- 默认值：false
+- 类型：Boolean
+- 单位：-
+- 是否动态：是
+- 描述：是否立即重发发往存算分离对象存储的慢的小请求。设为 `true` 时，starlet 发出的 PutObject（body 不超过 `object_storage_fast_retry_put_max_bytes`）和 HeadObject 在 SDK 的第一次尝试上带一个覆盖整个请求的短超时（`object_storage_fast_retry_put_timeout_ms`、`object_storage_fast_retry_head_timeout_ms`）。按范围读、范围不超过 `object_storage_fast_retry_get_max_bytes` 的 GetObject 改为限制最多多长时间收不到数据（`object_storage_fast_retry_get_idle_ms`），传得慢但一直有数据的传输不会被中止。超时后中止这次请求，立即在新连接上把同一个已签名的请求再发一次，不经过 SDK 重试的 back-off。一个请求最多有 `object_storage_fast_retry_put_short_attempts` 或 `object_storage_fast_retry_head_short_attempts` 次发送带短超时，每次都要从预算（`object_storage_fast_retry_budget_percent`）里取到令牌。次数用完或者取不到令牌时，下一次发送用原来的超时。每次超时最多让请求多花一个短超时的时间，下一次发送本身的耗时和等待空闲连接的时间另算。SDK 自己的重试、分片上传，以及 BE 为外表、导出、备份创建的对象存储客户端不受影响。被中止的 PutObject 仍可能在重发之后被对象存储执行。开了版本管理的 bucket 上，被中止但已被对象存储执行的 PutObject 会给这个对象多留一个内容相同的版本，需要用 lifecycle 规则清理非当前版本。`enable_poco_client_for_aws_sdk` 为 `true` 时不生效。修改后对之后发出的请求生效，不需要重启。可以通过指标 `object_storage_fast_retry_total` 确认是否生效。
+- 引入版本：v4.2.1
+
+### object_storage_fast_retry_put_timeout_ms
+
+- 默认值：300
+- 类型：Int
+- 单位：毫秒
+- 是否动态：是
+- 描述：快速重发对 PutObject 使用的短超时（参见 `enable_object_storage_fast_retry`）。它覆盖整个请求：建立连接、TLS 握手、等待 `100 Continue`、发送 body 和等待响应。`0` 表示 PutObject 不做快速重发。
+- 引入版本：v4.2.1
+
+### object_storage_fast_retry_put_short_attempts
+
+- 默认值：1
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：一个 PutObject 最多有这么多次发送带短超时，取值 1 到 3。次数用完或者预算（`object_storage_fast_retry_budget_percent`）里取不到令牌时，下一次发送用原来的超时。每次超时最多让请求多花一个短超时的时间，下一次发送本身的耗时和等待空闲连接的时间另算。
+- 引入版本：v4.2.1
+
+### object_storage_fast_retry_put_max_bytes
+
+- 默认值：1048576
+- 类型：Int
+- 单位：字节
+- 是否动态：是
+- 描述：快速重发覆盖的 PutObject body 的大小上限。更大的上传按原样发送。
+- 引入版本：v4.2.1
+
+### object_storage_fast_retry_head_timeout_ms
+
+- 默认值：300
+- 类型：Int
+- 单位：毫秒
+- 是否动态：是
+- 描述：快速重发对 HeadObject 使用的短超时（参见 `enable_object_storage_fast_retry`）。`0` 表示 HeadObject 不做快速重发。
+- 引入版本：v4.2.1
+
+### object_storage_fast_retry_head_short_attempts
+
+- 默认值：1
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：一个 HeadObject 最多有这么多次发送带短超时，取值 1 到 3。次数用完或者预算（`object_storage_fast_retry_budget_percent`）里取不到令牌时，下一次发送用原来的超时。
+- 引入版本：v4.2.1
+
+### object_storage_fast_retry_get_idle_ms
+
+- 默认值：2000
+- 类型：Int
+- 单位：毫秒
+- 是否动态：是
+- 描述：快速重发覆盖的按范围读的 GetObject（见 `enable_object_storage_fast_retry`）最多可以多长时间收不到任何数据，从这次发送开始时算起。超过这个时间，就中止这次发送，立即在新连接上把同一个已签名的请求再发一次。只要还在持续收到数据，不管传输花多长时间都不会被中止。没有数据到达时大约每秒检查一次，所以中止可能比设定值晚最多一秒。`0` 表示对 GetObject 关闭快速重发。
+- 引入版本：v4.2.1
+
+### object_storage_fast_retry_get_short_attempts
+
+- 默认值：1
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：一个 GetObject 最多有这么多次发送带空闲时间限制（`object_storage_fast_retry_get_idle_ms`），取值 1 到 3。次数用完或者预算（`object_storage_fast_retry_budget_percent`）里取不到令牌时，下一次发送用原来的超时。
+- 引入版本：v4.2.1
+
+### object_storage_fast_retry_get_max_bytes
+
+- 默认值：1048576
+- 类型：Int
+- 单位：Bytes
+- 是否动态：是
+- 描述：快速重发覆盖的 GetObject 的最大读取范围。重发会从范围的第一个字节开始把整个范围重新读一遍，范围越大，重发的代价越高。没有闭区间范围（`bytes=first-last`）的 GetObject 不会被覆盖。
+- 引入版本：v4.2.1
+
+### object_storage_fast_retry_budget_percent
+
+- 默认值：2
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：快速重发多发的请求的上限，按每个对象存储客户端上每类请求（PutObject、HeadObject、GetObject）的请求数的百分比计算。超时的发送用完这份预算后，请求不再带短超时，直到又有足够多的请求正常完成，所以对象存储整体变慢时快速重发会自己停下来。每个客户端每类请求初始有 `object_storage_fast_retry_budget_max_tokens` 个令牌，余额最多也是这么多。请求带短超时发送之前先取 1 个令牌，这次发送没有超时就还回去，所以并发的请求也不会透支预算；取不到令牌的请求不带短超时发送。其他发送还占着令牌时，正常完成的请求也照样补回令牌，所以同时占着令牌的发送可能多于 `object_storage_fast_retry_budget_max_tokens`。GetObject 只在空闲时间超限、要中止这次发送时才取令牌，发送过程中不占令牌；取不到令牌就不中止。取值 0 到 100，`0` 表示关闭快速重发。
+- 引入版本：v4.2.1
+
+### object_storage_fast_retry_budget_max_tokens
+
+- 默认值：100
+- 类型：Int
+- 单位：-
+- 是否动态：是
+- 描述：快速重发的预算（`object_storage_fast_retry_budget_percent`）在每个对象存储客户端上每类请求（PutObject、HeadObject、GetObject）最多有多少个令牌，也是每个客户端初始的令牌数。它限制一连串超时在按百分比补充之前最多多发多少个请求。PutObject 和 HeadObject 在带短超时发送期间一直占着令牌，所以同一个客户端上同时在发的这类请求多时，令牌会被占完；之后的发送不带短超时，计入 `object_storage_fast_retry_total` 的 `no_budget`，直到有令牌还回或补回。PutObject 或 HeadObject 的 `no_budget` 增长时，可以结合 `expired` 判断原因：之前一段时间 `expired` 没有增长，多半是令牌被在途的发送占着，同时在发的这类请求比令牌多，调大这个值可以让它们也带上短超时；跟在一段 `expired` 之后增长，多半是超时用完了预算，正在按比例补回，这是预期的行为。GetObject 发送期间不占令牌，只在一次发送超过空闲时间限制、要中止它时才取令牌，因此 GetObject 的 `no_budget` 表示这样的一次发送因为之前的中止已经用完预算而没有被中止；调大这个值只会让一连串超时中能被中止的发送变多。这些计数按进程和请求类别累计，而预算按客户端分别计算，所以只能作为线索。修改对之后发出的请求生效，已经创建的客户端也一样；已经在发的请求仍按开始时的值。剩余令牌等于请求开始时读到的值减去在用的令牌，也就是已经取出、还没有还回或补回的令牌，最少为 0。修改不会清掉在用的令牌：在用 10 个令牌时，设为 5 或 8 都没有剩余令牌，设为 12 剩 2 个，设为 100 剩 90 个。`0` 表示关闭快速重发。
+- 引入版本：-
+
+>>>>>>> 62ff2fe ([BugFix] Make the object storage fast retry token cap configurable (#85849))
 ### parquet_late_materialization_enable
 
 - 默认值：true

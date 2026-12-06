@@ -1314,6 +1314,79 @@ CONF_Bool(aws_sdk_enable_compliant_rfc3986_encoding, "false");
 // use poco client to replace default curl client
 CONF_Bool(enable_poco_client_for_aws_sdk, "false");
 
+<<<<<<< HEAD
+=======
+// Fast retry for small requests to shared-data storage.
+// Object storage now and then answers a small request one or two seconds late, while the same request sent
+// again is answered at once. With fast retry, the SDK's first attempt of a small PutObject or a HeadObject that
+// starlet sends carries a short whole-request timeout, and that of a GetObject of a small byte range carries a limit
+// on the time it may go without receiving a byte (object_storage_fast_retry_get_idle_ms). When such a send times
+// out, it is aborted and the same signed request is sent again at once, without the SDK's retry back-off. Once the sends that may
+// carry the short timeout are used up or the budget has no token, the next send uses the usual timeouts. The SDK's
+// own retries and the object storage clients that BE creates for external tables, unload and backup are not
+// affected.
+// Can be changed at runtime and applies to the requests sent after the change. The BE process installs the HTTP
+// client that does it at startup whenever the AWS SDK uses its curl client; while this is false, that client sends
+// every request as the SDK's own client does. It has no effect when enable_poco_client_for_aws_sdk is true.
+CONF_mBool(enable_object_storage_fast_retry, "false");
+
+// Whether the curl HTTP clients of object storage share one DNS cache in the process. Each connection handle of
+// the AWS SDK's curl client otherwise keeps a DNS cache of its own, so every new connection looks the endpoint up
+// again, and the burst of lookups when the connection pools fill up after a restart can lose a query, which glibc
+// sends again only after 5 seconds. With the shared cache, the sends take 8 cache shards in turn: a host is looked
+// up once per shard and the answer serves the connections of that shard for 60 seconds, so new connections still
+// spread over the endpoint's addresses. Until a host has been looked up once in a shard, one request looks it up and
+// the other requests of the shard wait for the answer. A and AAAA queries are sent as before, so IPv4 and IPv6 both work.
+// Can be changed at runtime and applies to the requests sent after the change. It has no effect when
+// enable_poco_client_for_aws_sdk is true.
+CONF_mBool(enable_object_storage_shared_dns_cache, "true");
+// Short timeout of a PutObject whose body is at most object_storage_fast_retry_put_max_bytes. It covers the
+// whole request: connection setup, TLS, waiting for 100 Continue, sending the body and waiting for the response.
+// 0 turns fast retry off for PutObject.
+CONF_mInt64(object_storage_fast_retry_put_timeout_ms, "300");
+// Largest number of sends of such a PutObject that carry the short timeout, 1 to 3. Once these sends are used up or
+// the budget has no token, the next send uses the usual timeouts. Each timeout adds at most one short timeout to
+// the time of the request; the time of the next send and any wait for a free connection come on top.
+CONF_mInt32(object_storage_fast_retry_put_short_attempts, "1");
+// Largest PutObject body that fast retry covers.
+CONF_mInt64(object_storage_fast_retry_put_max_bytes, "1048576");
+// Short timeout of a HeadObject. 0 turns fast retry off for HeadObject.
+CONF_mInt64(object_storage_fast_retry_head_timeout_ms, "300");
+// Largest number of sends of a HeadObject that carry the short timeout, 1 to 3. They work as for PutObject.
+CONF_mInt32(object_storage_fast_retry_head_short_attempts, "1");
+// Longest time a ranged GetObject of at most object_storage_fast_retry_get_max_bytes may go without receiving a
+// byte, from the start of the send. A send that goes longer is aborted on the spot and the same signed request is
+// sent again at once. A transfer that keeps receiving bytes is never aborted, however long it takes. libcurl checks
+// an idle transfer about once per second, so the abort comes up to a second later. 0 turns fast retry off for
+// GetObject.
+CONF_mInt64(object_storage_fast_retry_get_idle_ms, "2000");
+// Largest number of sends of such a GetObject that carry the idle limit, 1 to 3. They work as for PutObject.
+CONF_mInt32(object_storage_fast_retry_get_short_attempts, "1");
+// Largest byte range of a GetObject that fast retry covers. A resend reads the whole range again, so a larger range
+// costs more to resend. A GetObject without a closed byte range (bytes=first-last) is never covered.
+CONF_mInt64(object_storage_fast_retry_get_max_bytes, "1048576");
+// Upper bound of the extra requests that fast retry sends, in percent of the requests of each class on each
+// client. When sends that time out use up this budget, requests go without the short timeout until enough
+// requests complete normally. Each client starts with object_storage_fast_retry_budget_max_tokens tokens per class,
+// and the tokens left never exceed that many. A request takes a token before it is sent with the short timeout and
+// gives it back unless that send times out, so concurrent requests cannot overdraw the budget; a request that finds
+// no token goes without the short timeout. Requests that complete normally earn tokens also while other sends hold
+// tokens, so the sends that hold a token at the same time can outnumber object_storage_fast_retry_budget_max_tokens.
+// A GetObject takes its token only when its idle limit runs out, to abort the send, and without one it is not
+// aborted. 0 turns fast retry off.
+CONF_mInt32(object_storage_fast_retry_budget_percent, "2");
+// Most tokens that the fast retry budget of each class holds on each client, and the tokens that each client starts
+// with. It bounds the extra requests that a burst of timeouts sends before object_storage_fast_retry_budget_percent
+// takes over. A PutObject or a HeadObject holds its token while its send carries the short timeout, so many such
+// sends in flight on one client can use up the tokens; the next ones then go without the short timeout until tokens
+// are given back or earned again. A change applies to the requests sent after it, also on the clients that exist
+// already; requests already in flight keep the value they started with. The tokens left are the value that a
+// request reads when it starts minus the tokens in use, that is taken and not yet given back or earned again, and
+// never less than 0. A change does not clear the tokens in use: with 10 of them, a value of 5 or 8 leaves no token,
+// 12 leaves 2 and 100 leaves 90. 0 turns fast retry off.
+CONF_mInt32(object_storage_fast_retry_budget_max_tokens, "100");
+
+>>>>>>> 62ff2fe ([BugFix] Make the object storage fast retry token cap configurable (#85849))
 // default: 16MB
 CONF_mInt64(experimental_s3_max_single_part_size, "16777216");
 // default: 16MB

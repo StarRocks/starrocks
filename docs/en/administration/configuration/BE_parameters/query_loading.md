@@ -441,6 +441,117 @@ This topic introduces the following types of BE configurations:
 - Description: How long a request to object storage may stay stalled before the client aborts and retries. This is not a deadline on the request: for the curl client it is the low speed time, the time a transfer may stay below 1 byte/s, and for the Poco client it is the socket send/receive timeout. A transfer that keeps making progress is never cut off, however long it runs. `0` disables the check; a negative value leaves the client on its own default, which on the Poco path is 60 seconds.
 - Introduced in: v3.0.9
 
+<<<<<<< HEAD
+=======
+### enable_object_storage_shared_dns_cache
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether the object storage clients that use the AWS SDK's curl HTTP client share one DNS cache in the BE or CN process. Without it, each connection keeps a DNS cache of its own, so every new connection looks the endpoint up again. After a restart, the first queries open hundreds of connections within a second, and if one of these DNS queries is lost, glibc sends it again only after 5 seconds, which delays the query by about 5 seconds. With the shared cache, the requests take 8 cache shards in turn: a host is looked up once per shard, and the answer serves the connections of that shard for 60 seconds. Because each shard gets its own answer, new connections still spread over the addresses of the endpoint. Until a host has been looked up once in a shard, one request looks it up and the other requests of that shard wait for the answer. A and AAAA queries are sent as before, so both IPv4 and IPv6 endpoints work. The setting has no effect when `enable_poco_client_for_aws_sdk` is `true`. A change applies to the requests sent after it, without a restart. The metrics `object_storage_dns_lookup_total`, `object_storage_dns_slow_lookup_total`, and `object_storage_new_socket_total` show the lookups.
+- Introduced in: -
+
+### enable_object_storage_fast_retry
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Whether to resend slow small requests to shared-data object storage at once. When `true`, the SDK's first attempt of a PutObject whose body is at most `object_storage_fast_retry_put_max_bytes`, and of a HeadObject, that starlet sends carries a short timeout over the whole request (`object_storage_fast_retry_put_timeout_ms`, `object_storage_fast_retry_head_timeout_ms`). A ranged GetObject of at most `object_storage_fast_retry_get_max_bytes` gets a limit on the time it may go without receiving a byte (`object_storage_fast_retry_get_idle_ms`) instead, so that a transfer that is slow but still receiving data is never cut. When a send with the short timeout times out, it is aborted and the same signed request is sent again at once on a new connection, without the SDK's retry back-off. At most `object_storage_fast_retry_put_short_attempts` or `object_storage_fast_retry_head_short_attempts` sends of a request carry the short timeout, and each needs a token from the budget (`object_storage_fast_retry_budget_percent`). Once they are used up or no token is left, the next send uses the usual timeouts. Each timeout adds at most one short timeout to the time of the request; the time of the next send and any wait for a free connection come on top. The SDK's own retries, multipart uploads, and the object storage clients that BE creates for external tables, unload, and backup are not affected. The object storage may still carry out an aborted PutObject after the resend. On a bucket with versioning enabled, an aborted PutObject that the object storage carried out leaves an extra version of the object with the same content; use a lifecycle rule to remove noncurrent versions. The setting has no effect when `enable_poco_client_for_aws_sdk` is `true`. A change applies to the requests sent after it, without a restart. The metric `object_storage_fast_retry_total` shows whether it takes effect.
+- Introduced in: v4.2.1
+
+### object_storage_fast_retry_put_timeout_ms
+
+- Default: 300
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The short timeout of a PutObject that fast retry covers (see `enable_object_storage_fast_retry`). It covers the whole request: connection setup, TLS handshake, waiting for `100 Continue`, sending the body, and waiting for the response. `0` turns fast retry off for PutObject.
+- Introduced in: v4.2.1
+
+### object_storage_fast_retry_put_short_attempts
+
+- Default: 1
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The largest number of sends of a PutObject that carry the short timeout. Valid values: 1 to 3. Once these sends are used up or no token is left in the budget (`object_storage_fast_retry_budget_percent`), the next send uses the usual timeouts. Each timeout adds at most one short timeout to the time of the request; the time of the next send and any wait for a free connection come on top.
+- Introduced in: v4.2.1
+
+### object_storage_fast_retry_put_max_bytes
+
+- Default: 1048576
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: The largest PutObject body that fast retry covers. Larger uploads are sent unchanged.
+- Introduced in: v4.2.1
+
+### object_storage_fast_retry_head_timeout_ms
+
+- Default: 300
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The short timeout of a HeadObject that fast retry covers (see `enable_object_storage_fast_retry`). `0` turns fast retry off for HeadObject.
+- Introduced in: v4.2.1
+
+### object_storage_fast_retry_head_short_attempts
+
+- Default: 1
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The largest number of sends of a HeadObject that carry the short timeout. Valid values: 1 to 3. Once these sends are used up or no token is left in the budget (`object_storage_fast_retry_budget_percent`), the next send uses the usual timeouts.
+- Introduced in: v4.2.1
+
+### object_storage_fast_retry_get_idle_ms
+
+- Default: 2000
+- Type: Int
+- Unit: Milliseconds
+- Is mutable: Yes
+- Description: The longest time a ranged GetObject that fast retry covers (see `enable_object_storage_fast_retry`) may go without receiving a byte, counted from the start of the send. A send that goes longer is aborted, and the same signed request is sent again at once on a new connection. A transfer that keeps receiving bytes is never aborted, however long it takes. The check runs about once per second while no data arrives, so the abort can come up to a second later. `0` turns fast retry off for GetObject.
+- Introduced in: v4.2.1
+
+### object_storage_fast_retry_get_short_attempts
+
+- Default: 1
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The largest number of sends of a GetObject that carry the idle limit (`object_storage_fast_retry_get_idle_ms`). Valid values: 1 to 3. Once these sends are used up or no token is left in the budget (`object_storage_fast_retry_budget_percent`), the next send uses the usual timeouts.
+- Introduced in: v4.2.1
+
+### object_storage_fast_retry_get_max_bytes
+
+- Default: 1048576
+- Type: Int
+- Unit: Bytes
+- Is mutable: Yes
+- Description: The largest byte range of a GetObject that fast retry covers. A resend reads the whole range again from its first byte, so a larger range costs more to resend. A GetObject without a closed byte range (`bytes=first-last`) is never covered.
+- Introduced in: v4.2.1
+
+### object_storage_fast_retry_budget_percent
+
+- Default: 2
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The upper bound of the extra requests that fast retry sends, as a percentage of the requests of each kind (PutObject, HeadObject, GetObject) on each object storage client. When sends that time out use up this budget, requests are sent without the short timeout until enough requests complete normally, so fast retry stops by itself when the object storage is slow as a whole. Each client starts with `object_storage_fast_retry_budget_max_tokens` tokens for each kind of request, and the tokens left never exceed that number. A request takes a token before it is sent with the short timeout and gives it back if that send does not time out, so concurrent requests cannot overdraw the budget; a request that finds no token left is sent without the short timeout. Requests that complete normally earn tokens also while other sends hold tokens, so the sends that hold a token at the same time can outnumber `object_storage_fast_retry_budget_max_tokens`. A GetObject takes its token only when its idle limit runs out, to abort the send, so it holds none while it runs; without a token it is not aborted. Valid values: 0 to 100. `0` turns fast retry off.
+- Introduced in: v4.2.1
+
+### object_storage_fast_retry_budget_max_tokens
+
+- Default: 100
+- Type: Int
+- Unit: -
+- Is mutable: Yes
+- Description: The largest number of tokens that the fast retry budget (`object_storage_fast_retry_budget_percent`) holds for each kind of request (PutObject, HeadObject, GetObject) on each object storage client, and the number of tokens that each client starts with. It bounds the extra requests that a burst of timeouts sends before the percentage takes over. A PutObject or a HeadObject holds its token while its send carries the short timeout, so many such sends in flight on one client can use up the tokens; the next ones are then sent without the short timeout and counted as `no_budget` in `object_storage_fast_retry_total`, until tokens are given back or earned again. When `no_budget` of PutObject or HeadObject grows, `expired` hints at the cause: if `expired` did not grow for a while before it, the tokens are most likely held by sends in flight, that is, more such requests are in flight at once than the budget holds, and a larger value lets them carry the short timeout too; if `no_budget` follows a run of `expired`, the timeouts most likely used up the budget and it is being earned back, as intended. A GetObject holds no token while it runs and takes one only to abort a send that went past the idle limit, so a `no_budget` of GetObject means that such a send was not aborted because earlier aborts had used up the budget; a larger value only lets a burst of timeouts abort more sends. The counters add up over the whole process for each kind of request, while each client keeps its own budget, so they are only hints. A change applies to the requests sent after it, also on the clients that exist already; requests already in flight keep the value they started with. The tokens left are the value that a request reads when it starts minus the tokens in use, that is, taken and not yet given back or earned again, and never less than 0. A change does not clear the tokens in use: with 10 of them, a value of 5 or 8 leaves no token, 12 leaves 2, and 100 leaves 90. `0` turns fast retry off.
+- Introduced in: -
+
+>>>>>>> 62ff2fe ([BugFix] Make the object storage fast retry token cap configurable (#85849))
 ### parquet_late_materialization_enable
 
 - Default: true
