@@ -14,6 +14,10 @@
 
 #include "data_sink/tablet/multi_olap_table_sink.h"
 
+#include <vector>
+
+#include "column/chunk.h"
+
 namespace starrocks {
 
 MultiOlapTableSink::MultiOlapTableSink(ObjectPool* pool, const std::vector<TExpr>& texprs)
@@ -39,10 +43,7 @@ Status MultiOlapTableSink::prepare(RuntimeState* state) {
 }
 
 Status MultiOlapTableSink::send_chunk(RuntimeState* state, Chunk* chunk) {
-    for (auto& sink : _sinks) {
-        RETURN_IF_ERROR(sink->send_chunk(state, chunk));
-    }
-    return Status::OK();
+    return _send_chunk(state, chunk, false);
 }
 
 Status MultiOlapTableSink::open(RuntimeState* state) {
@@ -76,8 +77,49 @@ Status MultiOlapTableSink::open_wait() {
 }
 
 Status MultiOlapTableSink::send_chunk_nonblocking(RuntimeState* state, Chunk* chunk) {
-    for (auto& sink : _sinks) {
-        RETURN_IF_ERROR(sink->send_chunk_nonblocking(state, chunk));
+    return _send_chunk(state, chunk, true);
+}
+
+// The inner sinks write the rows of one load: the first one to the partitions of the table, the others to the temp
+// partitions an online optimize double-writes (FE OlapTableSink.complete()). The others must write exactly the rows the
+// first one sent, those of their partitions.
+//
+// The first sink may rewrite the chunk as it validates it. A load plan has no output exprs, so the sink validates the
+// given chunk in place: it fills in the auto-increment ids and replaces the nullable column of each NOT NULL slot with
+// its data column. The chunk then no longer shows which rows held a NULL there, and a sink that validated it again
+// would accept those rows and write whatever value lies under the NULL. So the others get only the rows the first one
+// sent: the chunk itself when it sent them all, as the rewrite then lost nothing, else a copy of those rows. Either way
+// they keep the auto-increment ids the first one allocated, which the temp partitions must hold too.
+//
+// FE disables automatic partition creation in the other sinks, so only the first one returns EAgain, and does so before
+// the others see the chunk; OlapTableSinkOperator then sends the same chunk again.
+Status MultiOlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblocking) {
+    if (_sinks.empty()) {
+        return Status::OK();
+    }
+    auto send = [state, nonblocking](OlapTableSink* sink, Chunk* rows) {
+        return nonblocking ? sink->send_chunk_nonblocking(state, rows) : sink->send_chunk(state, rows);
+    };
+    OlapTableSink* first = _sinks[0].get();
+    RETURN_IF_ERROR(send(first, chunk));
+    if (_sinks.size() == 1) {
+        return Status::OK();
+    }
+
+    Chunk* sent = chunk;
+    ChunkUniquePtr sent_copy;
+    const std::vector<uint16_t>& sent_rows = first->sent_rows();
+    if (sent_rows.size() < chunk->num_rows()) {
+        if (sent_rows.empty()) {
+            return Status::OK();
+        }
+        std::vector<uint32_t> indexes(sent_rows.begin(), sent_rows.end());
+        sent_copy = chunk->clone_empty_with_slot(indexes.size());
+        sent_copy->append_selective(*chunk, indexes.data(), 0, indexes.size());
+        sent = sent_copy.get();
+    }
+    for (size_t i = 1; i < _sinks.size(); ++i) {
+        RETURN_IF_ERROR(send(_sinks[i].get(), sent));
     }
     return Status::OK();
 }
