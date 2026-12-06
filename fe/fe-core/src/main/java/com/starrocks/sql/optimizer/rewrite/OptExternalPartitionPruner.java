@@ -129,9 +129,10 @@ public class OptExternalPartitionPruner {
             Map<ColumnRefOperator, Set<Long>> columnToNullPartitions = Maps.newConcurrentMap();
 
             try {
-                initPartitionInfo(logicalScanOperator, context, columnToPartitionValuesMap, columnToNullPartitions);
-                classifyConjuncts(logicalScanOperator, columnToPartitionValuesMap);
-                computePartitionInfo(logicalScanOperator, context, columnToPartitionValuesMap, columnToNullPartitions);
+                if (initPartitionInfo(logicalScanOperator, context, columnToPartitionValuesMap, columnToNullPartitions)) {
+                    classifyConjuncts(logicalScanOperator, columnToPartitionValuesMap);
+                    computePartitionInfo(logicalScanOperator, context, columnToPartitionValuesMap, columnToNullPartitions);
+                }
             } catch (Exception e) {
                 LOG.warn("HMS table partition prune failed : ", e);
                 throw new StarRocksPlannerException(e.getMessage(), ErrorType.INTERNAL_ERROR);
@@ -249,21 +250,29 @@ public class OptExternalPartitionPruner {
     }
 
     // Shared by Hive/Hudi/ODPS (HMS), Iceberg and Delta Lake: reject the query if it doesn't carry a usable
-    // partition predicate, when allow_lake_without_partition_filter is disabled.
-    private static void checkPartitionFilterRequired(LogicalScanOperator operator, OptimizerContext context,
-                                                      Table table, List<Column> partitionColumns) throws AnalysisException {
+    // partition predicate, when allow_lake_without_partition_filter is disabled. Returns false when deferred
+    // until join predicate push down is re-enabled after the early stage of materialized view rewrite.
+    private static boolean checkPartitionFilterRequired(LogicalScanOperator operator, OptimizerContext context,
+                                                         Table table, List<Column> partitionColumns)
+            throws AnalysisException {
         if (context.getSessionVariable().isAllowLakeWithoutPartitionFilter()) {
-            return;
+            return true;
         }
-        if (!checkPartitionPredicates(operator, partitionColumns)) {
-            LOG.warn("Partition pruning is invalid. queryId: {}", DebugUtil.printId(context.getQueryId()));
-            throw new AnalysisException("Partition pruning is invalid, please check: "
-                    + "1. The partition predicate must be included. "
-                    + "2. The left and right children of the partition predicate cannot be function parameters. "
-                    + "Table: " + table.getCatalogName() + "." + table.getCatalogDBName()
-                    + "." + table.getCatalogTableName() + " " + "Partition columns: "
-                    + partitionColumns.stream().map(Column::getName).collect(Collectors.joining(", ")));
+        if (checkPartitionPredicates(operator, partitionColumns)) {
+            return true;
         }
+        // Join predicate push down is off only until the early stage of materialized view rewrite ends, and that
+        // stage resets OP_PARTITION_PRUNED on every scan, so a scan skipped here is checked by the next prune.
+        if (!context.isEnableJoinPredicatePushDown()) {
+            return false;
+        }
+        LOG.warn("Partition pruning is invalid. queryId: {}", DebugUtil.printId(context.getQueryId()));
+        throw new AnalysisException("Partition pruning is invalid, please check: "
+                + "1. The partition predicate must be included. "
+                + "2. The left and right children of the partition predicate cannot be function parameters. "
+                + "Table: " + table.getCatalogName() + "." + table.getCatalogDBName()
+                + "." + table.getCatalogTableName() + " " + "Partition columns: "
+                + partitionColumns.stream().map(Column::getName).collect(Collectors.joining(", ")));
     }
 
     // get equivalence predicate which column ref is partition column
@@ -306,10 +315,11 @@ public class OptExternalPartitionPruner {
         return partitionValues;
     }
 
-    private static void initPartitionInfo(LogicalScanOperator operator, OptimizerContext context,
-                                          Map<ColumnRefOperator,
-                                                  ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap,
-                                          Map<ColumnRefOperator, Set<Long>> columnToNullPartitions) throws AnalysisException {
+    private static boolean initPartitionInfo(LogicalScanOperator operator, OptimizerContext context,
+                                             Map<ColumnRefOperator,
+                                                     ConcurrentNavigableMap<LiteralExpr, Set<Long>>> columnToPartitionValuesMap,
+                                             Map<ColumnRefOperator, Set<Long>> columnToNullPartitions)
+            throws AnalysisException {
         Table table = operator.getTable();
         // RemoteScanPartitionPruneRule may be run multiple times, such like after MaterializedViewRewriter rewrite，
         // the predicates of scan operator may changed, it need to re-compute the ScanOperatorPredicates.
@@ -332,7 +342,9 @@ public class OptExternalPartitionPruner {
 
             List<Pair<PartitionKey, Long>> partitionKeys = Lists.newArrayList();
             if (!table.isUnPartitioned()) {
-                checkPartitionFilterRequired(operator, context, table, partitionColumns);
+                if (!checkPartitionFilterRequired(operator, context, table, partitionColumns)) {
+                    return false;
+                }
 
                 // get partition names
                 List<String> partitionNames;
@@ -427,6 +439,7 @@ public class OptExternalPartitionPruner {
         }
         LOG.debug("Table: {}, partition values map: {}, null partition map: {}", table.getName(),
                 columnToPartitionValuesMap, columnToNullPartitions);
+        return true;
     }
 
     /**
