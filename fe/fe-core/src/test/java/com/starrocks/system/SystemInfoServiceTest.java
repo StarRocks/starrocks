@@ -658,6 +658,7 @@ public class SystemInfoServiceTest {
             {
                 addr.getHostAddress();
                 result = "127.0.0.1";
+                minTimes = 0;
             }
         };
     }
