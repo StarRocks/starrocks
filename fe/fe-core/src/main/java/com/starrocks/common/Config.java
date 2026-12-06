@@ -3770,6 +3770,15 @@ public class Config extends ConfigBase {
     public static long iceberg_metadata_cache_max_entry_size = 0L;
 
     /**
+     * An Iceberg table whose snapshot lists at most this many data files gets file-level statistics (real row
+     * count and column bounds from the data files) when it has no ANALYZE statistics, even with the session
+     * variable enable_iceberg_column_statistics off. Planning them costs about 12 microseconds per data file on
+     * the planning thread. 0 turns it off.
+     */
+    @ConfField(mutable = true)
+    public static long iceberg_column_statistics_auto_max_data_files = 50000L;
+
+    /**
      * Whether to enable commit queue for Iceberg tables to avoid concurrent commit conflicts.
      * <p>
      * Iceberg uses optimistic concurrency control (OCC) for metadata commits. When multiple threads

@@ -2902,6 +2902,18 @@ public class IcebergMetadata implements ConnectorMetadata {
             return getFullTableStatisticsFromPlanFiles(icebergTable, columns, session, predicate, limit, version);
         }
         //
+        // A'. A small whole-table snapshot is planned like A even when the switch is off: the file-level
+        //    estimate costs about 12 us per data file on the planning thread, so it is only taken up to
+        //    Config.iceberg_column_statistics_auto_max_data_files files (read from the snapshot summary, no I/O).
+        //    Without ANALYZE statistics it gives the scan its real row count and column bounds, where the
+        //    manifest-level estimate below is only as fine as one manifest's partition range.
+        // plan_mode=distributed collects metadata remotely with the session switch, which is off here, so it would
+        // return no column metrics: keep that mode on the manifest-level estimate.
+        if (!isIncrementalDelta && planMode(ConnectContext.get()) != PlanMode.DISTRIBUTED
+                && isSmallSnapshotForFileLevelStats(icebergTable, version)) {
+            return getFullTableStatisticsFromPlanFiles(icebergTable, columns, session, predicate, limit, version);
+        }
+        //
         // B. Incremental delta (append-only, column-stats off):
         //    Requires datafile-level precision (added_snapshot_id) because MergeAppend/compaction
         //    rewrites manifests and merges old + new records, making manifest-level addedRows
@@ -2947,6 +2959,32 @@ public class IcebergMetadata implements ConnectorMetadata {
                 return getCardinalityFromPlanFiles(icebergTable, columns, predicate, limit, version);
             }
             return statisticProvider.buildRowCountStatistics(columns, rowCount);
+        }
+    }
+
+    // True when the snapshot of the version lists at most Config.iceberg_column_statistics_auto_max_data_files data
+    // files. A snapshot without a total-data-files summary counts as large, so it keeps the manifest-level estimate.
+    @VisibleForTesting
+    static boolean isSmallSnapshotForFileLevelStats(IcebergTable icebergTable, TvrVersionRange version) {
+        long maxFiles = Config.iceberg_column_statistics_auto_max_data_files;
+        if (maxFiles <= 0 || version == null || !version.end().isPresent()) {
+            return false;
+        }
+        Snapshot snapshot = icebergTable.getNativeTable().snapshot(version.end().get());
+        if (snapshot == null || snapshot.summary() == null) {
+            return false;
+        }
+        String totalFiles = snapshot.summary().get(SnapshotSummary.TOTAL_DATA_FILES_PROP);
+        if (totalFiles == null) {
+            return false;
+        }
+        // Every planned task copies the delete files that match its data file, so a snapshot with delete files
+        // is not bounded by its data file count: leave it on the manifest-level estimate.
+        String deleteFiles = snapshot.summary().get(SnapshotSummary.TOTAL_DELETE_FILES_PROP);
+        try {
+            return Long.parseLong(totalFiles) <= maxFiles && (deleteFiles == null || Long.parseLong(deleteFiles) == 0);
+        } catch (NumberFormatException e) {
+            return false;
         }
     }
 

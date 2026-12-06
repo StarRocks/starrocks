@@ -18,6 +18,7 @@ package com.starrocks.connector.iceberg.cost;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.starrocks.connector.iceberg.IcebergUtil;
+import com.starrocks.sql.optimizer.Utils;
 import org.apache.iceberg.types.Comparators;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
@@ -25,6 +26,9 @@ import org.apache.iceberg.types.Types;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -134,6 +138,11 @@ public class IcebergFileStats {
         if (idToTypeMapping == null || values == null) {
             return false;
         }
+        // Once a file without column metrics was folded in, the bounds of the files before it no longer cover the
+        // live values.
+        if (!hasValidColumnMetrics) {
+            return false;
+        }
 
         return idToTypeMapping.get(fieldId) != null && values.get(fieldId) != null;
     }
@@ -143,6 +152,11 @@ public class IcebergFileStats {
             return Optional.empty();
         }
         if (idToTypeMapping.get(fieldId) == null || boundValues.get(fieldId) == null) {
+            return Optional.empty();
+        }
+        // same as canUseStats: the bounds folded before a file without column metrics do not cover its values, so
+        // the NDV fallback must not derive a range from them either
+        if (!hasValidColumnMetrics) {
             return Optional.empty();
         }
         Type.PrimitiveType type = idToTypeMapping.get(fieldId);
@@ -288,10 +302,21 @@ public class IcebergFileStats {
             valueConvert = (float) value;
         } else if (type instanceof Types.DoubleType) {
             valueConvert = (double) value;
-        } else if (type instanceof Types.TimestampType) {
-            valueConvert = (double) (long) value / 1000000;
+        } else if (type instanceof Types.TimestampType ts) {
+            long micros = (long) value;
+            if (ts.shouldAdjustToUTC()) {
+                // a UTC instant: its epoch second is what the optimizer encodes for the same instant
+                valueConvert = (double) micros / 1000000;
+            } else {
+                // a wall time: encode it like a DATETIME literal, i.e. the whole epoch second of that wall time in the
+                // FE time zone (Utils.getLongFromDateTime drops the fraction, so the bound drops it too)
+                long seconds = Math.floorDiv(micros, 1000000L);
+                valueConvert = Utils.getLongFromDateTime(LocalDateTime.ofEpochSecond(seconds, 0, ZoneOffset.UTC));
+            }
         } else if (type instanceof Types.DateType) {
-            valueConvert = ((long) ((int) value)) * 86400;
+            // The optimizer encodes a DATE literal as the epoch second of its start of day in the FE time zone
+            // (Utils.getLongFromDateTime), so a bound has to be encoded the same way to overlap with a predicate.
+            valueConvert = Utils.getLongFromDateTime(LocalDate.ofEpochDay((int) value).atStartOfDay());
         } else if (type instanceof Types.DecimalType) {
             valueConvert = ((BigDecimal) value).doubleValue();
         } else {

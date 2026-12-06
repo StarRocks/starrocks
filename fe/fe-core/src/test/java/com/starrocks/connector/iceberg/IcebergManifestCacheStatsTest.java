@@ -19,6 +19,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
+import com.starrocks.common.Config;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.connector.ConnectorProperties;
@@ -779,16 +780,24 @@ public class IcebergManifestCacheStatsTest extends TableTestBase {
         Assertions.assertEquals(List.of("id", 0.0, 79.0), ((List<?>) expected.get(2)).subList(0, 3));
     }
 
-    // With the switch off (the default) the columns stay UNKNOWN and nothing is planned for statistics.
+    // With the switch off (the default) and the table above the small-table limit, the columns stay UNKNOWN and
+    // nothing is planned for statistics.
     @Test
     public void testColumnStatisticsOffKeepsColumnsUnknown() {
-        String name = "t_colstats_off";
-        Table table = columnStatsTable(name);
-        Map<ColumnRefOperator, Column> columns = columnRefs("a");
-        IcebergTable icebergTable = srTable(table, name, new ArrayList<>(columns.values()));
-        List<Object> stats = columnStatistics(statsMetadata(newCatalog(Map.of())), icebergTable, columns, null, false);
-        Assertions.assertEquals(80.0, stats.get(0));
-        Assertions.assertEquals(ColumnStatistic.StatisticType.UNKNOWN, ((List<?>) stats.get(1)).get(8));
+        long saved = Config.iceberg_column_statistics_auto_max_data_files;
+        Config.iceberg_column_statistics_auto_max_data_files = 0;
+        try {
+            String name = "t_colstats_off";
+            Table table = columnStatsTable(name);
+            Map<ColumnRefOperator, Column> columns = columnRefs("a");
+            IcebergTable icebergTable = srTable(table, name, new ArrayList<>(columns.values()));
+            List<Object> stats =
+                    columnStatistics(statsMetadata(newCatalog(Map.of())), icebergTable, columns, null, false);
+            Assertions.assertEquals(80.0, stats.get(0));
+            Assertions.assertEquals(ColumnStatistic.StatisticType.UNKNOWN, ((List<?>) stats.get(1)).get(8));
+        } finally {
+            Config.iceberg_column_statistics_auto_max_data_files = saved;
+        }
     }
 
     // The fields a pushed-down predicate prunes files on count toward the cache coverage: a struct subfield that the
