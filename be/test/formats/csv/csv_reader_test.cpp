@@ -670,17 +670,26 @@ TEST(CSVDelimiterSearcherTest, BoundaryAndAlignment) {
     const std::vector<std::string> needles = {"|^col+|", "|^delim+|", "::", "0123456789ABCDEF!"};
     for (const auto& needle : needles) {
         starrocks::CSVDelimiterSearcher searcher(needle);
-        for (size_t offset = 0; offset < 64; ++offset) {
-            // Exact match ending at haystack_end (ASAN catches any 1-byte over-read)
-            std::string exact_end(offset, 'a');
-            exact_end.append(needle);
-            const char* found = searcher.find(exact_end.data(), exact_end.size());
-            ASSERT_NE(nullptr, found) << "offset=" << offset << " needle=" << needle;
-            EXPECT_EQ(offset, static_cast<size_t>(found - exact_end.data()));
+        // Include offsets 0..64 (explicitly covering 15/16, 31/32, and 63/64 boundaries)
+        // using exact-size heap allocations (no trailing NUL or spare capacity) so ASAN
+        // catches any 1-byte over-read past haystack_len.
+        for (size_t offset = 0; offset <= 64; ++offset) {
+            const size_t total = offset + needle.size();
+            auto exact_buf = std::make_unique<char[]>(total);
+            std::memset(exact_buf.get(), 'a', offset);
+            std::memcpy(exact_buf.get() + offset, needle.data(), needle.size());
 
-            // Truncated by 1 byte at haystack_end must return nullptr and never over-read
-            EXPECT_EQ(nullptr, searcher.find(exact_end.data(), exact_end.size() - 1))
-                    << "offset=" << offset << " needle=" << needle;
+            const char* found = searcher.find(exact_buf.get(), total);
+            ASSERT_NE(nullptr, found) << "offset=" << offset << " needle=" << needle;
+            EXPECT_EQ(offset, static_cast<size_t>(found - exact_buf.get()));
+
+            // Exact-size allocation truncated by 1 byte must return nullptr and never over-read.
+            if (total > 1) {
+                auto trunc_buf = std::make_unique<char[]>(total - 1);
+                std::memcpy(trunc_buf.get(), exact_buf.get(), total - 1);
+                EXPECT_EQ(nullptr, searcher.find(trunc_buf.get(), total - 1))
+                        << "offset=" << offset << " needle=" << needle;
+            }
         }
     }
 }
@@ -706,6 +715,22 @@ TEST(CSVDelimiterSearcherTest, SharedPrefixAndDecoys) {
     EXPECT_EQ(nullptr, row_searcher.find(only_col.data(), only_col.size()));
     const std::string only_row = "abc|^delim+|def|^delim+|ghi";
     EXPECT_EQ(nullptr, col_searcher.find(only_row.data(), only_row.size()));
+
+    // 3-anchor decoys: match first ('|'), mid ('o' at +3 / 'l' at +4), AND last ('|'),
+    // forcing _verify_candidate() rejection and bitmask continuation before the real match.
+    for (size_t pad : {0u, 15u, 16u, 31u, 32u, 63u, 64u}) {
+        std::string col_decoy_hay(pad, 'x');
+        col_decoy_hay += "|XXoXX|_|^XoX+|_|XXoXX|__|^col+|tail";
+        const char* c_hit = col_searcher.find(col_decoy_hay.data(), col_decoy_hay.size());
+        ASSERT_NE(nullptr, c_hit) << "pad=" << pad;
+        EXPECT_EQ(col_decoy_hay.find("|^col+|"), static_cast<size_t>(c_hit - col_decoy_hay.data()));
+
+        std::string row_decoy_hay(pad, 'y');
+        row_decoy_hay += "|XXXlXXX|_|^XXlXX+|_|XXXlXXX|__|^delim+|tail";
+        const char* r_hit = row_searcher.find(row_decoy_hay.data(), row_decoy_hay.size());
+        ASSERT_NE(nullptr, r_hit) << "pad=" << pad;
+        EXPECT_EQ(row_decoy_hay.find("|^delim+|"), static_cast<size_t>(r_hit - row_decoy_hay.data()));
+    }
 }
 
 TEST(CSVDelimiterSearcherTest, RepeatedAndOverlappingNeedles) {
@@ -862,7 +887,8 @@ TEST_F(CSVReaderTest, SplitRecordVariousMultiByteLengths) {
 }
 
 TEST_F(CSVReaderTest, NextRecordChunkedRefillEveryOffset) {
-    for (const std::string row_delim : {"|^delim+|", "$$$"}) {
+    // Includes 9B custom, 3B repeated, 2B CRLF, 2B repeated, and 3B/4B high-bit UTF-8 delimiters.
+    for (const std::string row_delim : {"|^delim+|", "$$$", "\r\n", "||", "\xE2\x80\xA8", "\xC2\xA7\xC2\xA7"}) {
         const std::string col_delim = "|^col+|";
         const std::string r1 = std::string(48, 'A') + col_delim + "{\n  \"k\": \"v1\"\n}";
         const std::string r2 = std::string(64, 'B') + col_delim + "{\n  \"k\": \"v2\"\n}";
