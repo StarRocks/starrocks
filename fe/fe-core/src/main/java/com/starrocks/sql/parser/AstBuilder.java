@@ -7783,9 +7783,10 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
     @Override
     public ParseNode visitCreateSecurityIntegrationStatement(
             com.starrocks.sql.parser.StarRocksParser.CreateSecurityIntegrationStatementContext context) {
+        boolean ifNotExists = context.IF() != null;
         String name = ((Identifier) visit(context.identifier())).getValue();
         Map<String, String> propertyMap = getCaseSensitiveProperties(context.properties());
-        return new CreateSecurityIntegrationStatement(name, propertyMap, createPos(context));
+        return new CreateSecurityIntegrationStatement(ifNotExists, name, propertyMap, createPos(context));
     }
 
     @Override
