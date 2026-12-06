@@ -160,14 +160,10 @@ TEST_F(PInternalService_RecoverableStubTest, rpc_in_flight_guard) {
     ASSERT_EQ(0, stub->num_in_flight_rpcs());
     ASSERT_EQ(0, stub->num_in_flight_payload_bytes());
     auto first = stub->reserve_rpc(1024);
-    ASSERT_EQ(0, first.in_flight_before());
-    ASSERT_EQ(0, first.in_flight_bytes_before());
     ASSERT_EQ(1, stub->num_in_flight_rpcs());
     ASSERT_EQ(1024, stub->num_in_flight_payload_bytes());
 
     auto second = stub->reserve_rpc(512);
-    ASSERT_EQ(1, second.in_flight_before());
-    ASSERT_EQ(1024, second.in_flight_bytes_before());
     ASSERT_EQ(2, stub->num_in_flight_rpcs());
     ASSERT_EQ(1536, stub->num_in_flight_payload_bytes());
 

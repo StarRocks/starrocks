@@ -44,10 +44,6 @@ public:
     BrpcConnectionLoadGuard(const BrpcConnectionLoadGuard&) = delete;
     BrpcConnectionLoadGuard& operator=(const BrpcConnectionLoadGuard&) = delete;
 
-    // RPCs and payload bytes that were already in flight when this reservation was made.
-    int64_t in_flight_before() const { return _in_flight_before; }
-    int64_t in_flight_bytes_before() const { return _in_flight_bytes_before; }
-
     void reset();
 
 private:
@@ -57,8 +53,6 @@ private:
 
     std::shared_ptr<BrpcConnectionLoad> _load;
     int64_t _payload_bytes{0};
-    int64_t _in_flight_before{0};
-    int64_t _in_flight_bytes_before{0};
 };
 
 // In-flight RPCs and payload bytes through one stub. An RPC counts as in flight from the moment it is issued until its

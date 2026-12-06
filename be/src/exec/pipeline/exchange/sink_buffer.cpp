@@ -640,10 +640,11 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
             reservation = request.brpc_stub->reserve_rpc(payload_bytes);
         }
 
-        // What was already in flight on the chosen stub when this RPC was counted on it.
-        update_peak(_peak_connection_in_flight_rpc, reservation.in_flight_before());
-        update_peak(_peak_connection_in_flight_bytes, reservation.in_flight_bytes_before());
+        // The selection already counted this RPC on the chosen stub, so leave it out. Like the snapshot above, other
+        // senders on the same stub may change the counts concurrently, which is acceptable for a diagnostic counter.
         auto* selected_stub = reservation.stub();
+        update_peak(_peak_connection_in_flight_rpc, selected_stub->num_in_flight_rpcs() - 1);
+        update_peak(_peak_connection_in_flight_bytes, selected_stub->num_in_flight_payload_bytes() - payload_bytes);
         selected_stub->transmit_chunk(std::move(reservation), &closure->cntl, request.params.get(), &closure->result,
                                       closure);
     }

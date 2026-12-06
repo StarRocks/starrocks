@@ -40,9 +40,6 @@ public:
         RpcInFlightGuard& operator=(const RpcInFlightGuard&) = delete;
 
         PInternalService_RecoverableStub* stub() const { return _stub.get(); }
-        // RPCs and payload bytes already in flight on the stub when the reservation was made.
-        int64_t in_flight_before() const { return _load_guard.in_flight_before(); }
-        int64_t in_flight_bytes_before() const { return _load_guard.in_flight_bytes_before(); }
 
         void reset() {
             _load_guard.reset();

@@ -543,7 +543,7 @@ TEST_F(BrpcStubCacheTest, acquire_least_loaded_stub) {
     ASSERT_OK(first_or.status());
     auto first = std::move(first_or).value();
     ASSERT_EQ(stub0.get(), first.reservation.stub());
-    ASSERT_EQ(0, first.reservation.in_flight_before());
+    ASSERT_EQ(1, first.reservation.stub()->num_in_flight_rpcs());
     ASSERT_FALSE(first.created_on_contention);
     ASSERT_FALSE(first.selected_at_connection_limit);
 
@@ -551,7 +551,7 @@ TEST_F(BrpcStubCacheTest, acquire_least_loaded_stub) {
     ASSERT_OK(second_or.status());
     auto second = std::move(second_or).value();
     ASSERT_NE(stub0.get(), second.reservation.stub());
-    ASSERT_EQ(0, second.reservation.in_flight_before());
+    ASSERT_EQ(1, second.reservation.stub()->num_in_flight_rpcs());
     ASSERT_TRUE(second.created_on_contention);
     ASSERT_FALSE(second.selected_at_connection_limit);
 
@@ -560,7 +560,7 @@ TEST_F(BrpcStubCacheTest, acquire_least_loaded_stub) {
     auto third = std::move(third_or).value();
     ASSERT_NE(stub0.get(), third.reservation.stub());
     ASSERT_NE(second.reservation.stub(), third.reservation.stub());
-    ASSERT_EQ(0, third.reservation.in_flight_before());
+    ASSERT_EQ(1, third.reservation.stub()->num_in_flight_rpcs());
     ASSERT_TRUE(third.created_on_contention);
     ASSERT_FALSE(third.selected_at_connection_limit);
 
@@ -568,7 +568,7 @@ TEST_F(BrpcStubCacheTest, acquire_least_loaded_stub) {
     ASSERT_OK(least_loaded_or.status());
     auto least_loaded = std::move(least_loaded_or).value();
     ASSERT_EQ(stub0.get(), least_loaded.reservation.stub());
-    ASSERT_EQ(1, least_loaded.reservation.in_flight_before());
+    ASSERT_EQ(2, least_loaded.reservation.stub()->num_in_flight_rpcs());
     ASSERT_FALSE(least_loaded.created_on_contention);
     ASSERT_TRUE(least_loaded.selected_at_connection_limit);
 }
@@ -681,7 +681,7 @@ TEST_F(BrpcStubCacheTest, acquire_least_loaded_stub_prefers_lower_payload_load) 
     ASSERT_OK(selected_or.status());
     auto selected = std::move(selected_or).value();
     ASSERT_EQ(second.reservation.stub(), selected.reservation.stub());
-    ASSERT_EQ(1, selected.reservation.in_flight_before());
+    ASSERT_EQ(2, selected.reservation.stub()->num_in_flight_rpcs());
     ASSERT_TRUE(selected.selected_at_connection_limit);
 }
 
