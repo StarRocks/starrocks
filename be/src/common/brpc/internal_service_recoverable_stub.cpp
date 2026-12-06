@@ -60,23 +60,6 @@ PInternalService_RecoverableStub::PInternalService_RecoverableStub(const butil::
 
 PInternalService_RecoverableStub::~PInternalService_RecoverableStub() = default;
 
-PInternalService_RecoverableStub::RpcInFlightGuard PInternalService_RecoverableStub::reserve_rpc(
-        int64_t payload_bytes) {
-    return RpcInFlightGuard(shared_from_this(), _connection_load->reserve(payload_bytes));
-}
-
-void PInternalService_RecoverableStub::transmit_chunk(RpcInFlightGuard reservation,
-                                                      google::protobuf::RpcController* controller,
-                                                      const PTransmitChunkParams* request,
-                                                      PTransmitChunkResult* response, google::protobuf::Closure* done) {
-    DCHECK_EQ(reservation.stub(), this);
-    DCHECK(done != nullptr);
-    // Send through the underlying stub rather than RecoverableChannel, which would count the RPC a second time.
-    auto* accounting = new BrpcInFlightClosure(std::move(reservation._load_guard), done);
-    auto* closure = new RecoverableClosureType(shared_from_this(), controller, accounting);
-    stub()->transmit_chunk(controller, request, response, closure);
-}
-
 Status PInternalService_RecoverableStub::reset_channel(int64_t next_connection_group) {
     if (next_connection_group == 0) {
         next_connection_group = _connection_group.load() + 1;

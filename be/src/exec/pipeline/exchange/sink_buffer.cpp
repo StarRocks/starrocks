@@ -29,7 +29,6 @@
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc_helper.h"
 #include "common/config_exec_flow_fwd.h"
-#include "common/config_rpc_client_fwd.h"
 #include "exec/exec_env.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/fragment_context_cancel.h"
@@ -563,16 +562,14 @@ Status SinkBuffer::_try_to_send_rpc(const TUniqueId& instance_id, const std::fun
 
 Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureContext>* closure,
                              const TransmitChunkInfo& request) {
-    const size_t params_size = request.params->ByteSizeLong();
-    const size_t payload_size = request.attachment.size() + params_size;
-    const size_t expected_iobuf_size = payload_size + sizeof(size_t) * 2;
+    auto expected_iobuf_size = request.attachment.size() + request.params->ByteSizeLong() + sizeof(size_t) * 2;
     if (UNLIKELY(expected_iobuf_size > _rpc_http_min_size)) {
         butil::IOBuf iobuf;
         butil::IOBufAsZeroCopyOutputStream wrapper(&iobuf);
         request.params->SerializeToZeroCopyStream(&wrapper);
         // append params to iobuf
-        size_t serialized_params_size = iobuf.size();
-        closure->cntl.request_attachment().append(&serialized_params_size, sizeof(serialized_params_size));
+        size_t params_size = iobuf.size();
+        closure->cntl.request_attachment().append(&params_size, sizeof(params_size));
         closure->cntl.request_attachment().append(iobuf);
         // append attachment
         size_t attachment_size = request.attachment.size();
@@ -594,27 +591,24 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
-        const auto payload_bytes = static_cast<int64_t>(payload_size);
-        auto reservation = brpc_least_loaded_selection_enabled() ? _select_stub_least_loaded(request, payload_bytes)
-                                                                 : _select_stub_round_robin(request, payload_bytes);
-
-        // The RPC is already counted on the stub, so leave it out. Other senders on the same stub may change the
-        // counts concurrently, which is acceptable for a diagnostic counter.
-        auto* stub = reservation.stub();
-        update_peak(_peak_connection_in_flight_rpc, stub->num_in_flight_rpcs() - 1);
-        update_peak(_peak_connection_in_flight_bytes, stub->num_in_flight_payload_bytes() - payload_bytes);
-        stub->transmit_chunk(std::move(reservation), &closure->cntl, request.params.get(), &closure->result, closure);
+        auto stub = brpc_least_loaded_selection_enabled() ? _select_stub_least_loaded(request)
+                                                          : _select_stub_round_robin(request);
+        // A snapshot taken just before the send; other senders on the same stub may change it concurrently, which
+        // is acceptable for a diagnostic counter.
+        update_peak(_peak_connection_in_flight_rpc, stub->num_in_flight_rpcs());
+        update_peak(_peak_connection_in_flight_bytes, stub->num_in_flight_payload_bytes());
+        stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
     }
     return Status::OK();
 }
 
-PInternalService_RecoverableStub::RpcInFlightGuard SinkBuffer::_select_stub_round_robin(
-        const TransmitChunkInfo& request, int64_t payload_bytes) {
-    return request.brpc_stub->reserve_rpc(payload_bytes);
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_round_robin(
+        const TransmitChunkInfo& request) {
+    return request.brpc_stub;
 }
 
-PInternalService_RecoverableStub::RpcInFlightGuard SinkBuffer::_select_stub_least_loaded(
-        const TransmitChunkInfo& request, int64_t payload_bytes) {
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_least_loaded(
+        const TransmitChunkInfo& request) {
     // _send_rpc runs under SinkContext::mutex (held by _try_to_send_rpc), so the cached pool below is race-free.
     auto& context = sink_ctx(request.fragment_instance_id.lo);
     auto* cache = _fragment_ctx->runtime_state()->query_execution_services()->rpc->brpc_stub_cache;
@@ -626,13 +620,13 @@ PInternalService_RecoverableStub::RpcInFlightGuard SinkBuffer::_select_stub_leas
         context.stub_pool = cache->get_or_create_pool(request.brpc_stub->endpoint());
     }
     if (context.stub_pool != nullptr) {
-        auto selected = context.stub_pool->acquire_least_loaded(request.brpc_stub->endpoint(), payload_bytes);
+        auto selected = context.stub_pool->acquire_least_loaded(request.brpc_stub->endpoint());
         if (selected.ok()) {
-            return std::move(selected.value().reservation);
+            return std::move(selected.value().stub);
         }
     }
     // The pool can expire after a Channel retained its stub. Keep the old dispatch behavior as a safe fallback.
-    return _select_stub_round_robin(request, payload_bytes);
+    return _select_stub_round_robin(request);
 }
 
 } // namespace starrocks::pipeline

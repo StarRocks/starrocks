@@ -132,7 +132,7 @@ bool brpc_least_loaded_selection_enabled();
 class BrpcStubCache {
 public:
     struct StubSelection {
-        PInternalService_RecoverableStub::RpcInFlightGuard reservation;
+        std::shared_ptr<PInternalService_RecoverableStub> stub;
         bool created_on_contention = false;
         bool selected_at_connection_limit = false;
     };
@@ -144,7 +144,7 @@ public:
         StubPool();
         ~StubPool();
         std::shared_ptr<PInternalService_RecoverableStub> get_or_create(const butil::EndPoint& endpoint);
-        StatusOr<StubSelection> acquire_least_loaded(const butil::EndPoint& endpoint, int64_t payload_bytes);
+        StatusOr<StubSelection> acquire_least_loaded(const butil::EndPoint& endpoint);
         std::vector<std::shared_ptr<PInternalService_RecoverableStub>> snapshot_stubs();
 
         std::shared_ptr<PInternalService_RecoverableStub> _create_stub_locked(const butil::EndPoint& endpoint);
@@ -167,7 +167,7 @@ public:
     std::shared_ptr<PInternalService_RecoverableStub> get_stub(const butil::EndPoint& endpoint);
     std::shared_ptr<PInternalService_RecoverableStub> get_stub(const TNetworkAddress& taddr);
     std::shared_ptr<PInternalService_RecoverableStub> get_stub(const std::string& host, int port);
-    StatusOr<StubSelection> acquire_least_loaded_stub(const butil::EndPoint& endpoint, int64_t payload_bytes = 0);
+    StatusOr<StubSelection> acquire_least_loaded_stub(const butil::EndPoint& endpoint);
 
     // Returns the StubPool for an endpoint, creating and scheduling its cleanup task if absent, and renews its expiry
     // deadline. Takes _lock internally. Callers on the hot path cache the returned pool and call
