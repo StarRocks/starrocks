@@ -960,13 +960,14 @@ public class StmtExecutor {
                     trace = trace.substring(0, maxLen) + "\n... truncated ...";
                 }
                 LOG.warn("Generate exec plan failed, dump optimizer trace (trace times optimizer)." +
-                                " query_id={}, sql={}, err={}\n{}", qid, sql, err, trace);
+                        " query_id={}, err={}\n{}\nsql={}", qid, err, trace, sql);
                 return;
             }
         }
 
-        LOG.warn("Generate exec plan failed. Planner profile: query_id={}, sql={}, err={}, profile={}",
-                qid, sql, err, buildPlannerProfile());
+        // Keep the error and profile before potentially huge SQL so log collection truncation preserves them.
+        LOG.warn("Generate exec plan failed. Planner profile: query_id={}, err={}, profile={}, sql={}",
+                qid, err, buildPlannerProfile(), sql);
     }
 
     // Under enable_sql_desensitize_in_log, only the timings of the fixed stages: other timer names (e.g. the Iceberg
@@ -1389,9 +1390,8 @@ public class StmtExecutor {
         } catch (StarRocksException e) {
             String sql = originStmt != null ? originStmt.originStmt : "";
             // analysis exception only print message, not print the stack
-            LOG.info("execute Exception, sql: {}, error: {}",
-                    LogUtil.redactSqlForLog(sql, parsedStmt),
-                    LogUtil.desensitizeMessage(e));
+            LOG.info("execute Exception, error: {}, sql: {}", LogUtil.desensitizeMessage(e),
+                    LogUtil.redactSqlForLog(sql, parsedStmt));
             context.getState().setError(LogUtil.getUnwoundExceptionMessage(e));
             if (parsedStmt instanceof KillStmt) {
                 // ignore kill stmt execute err(not monitor it)
