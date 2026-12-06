@@ -134,7 +134,7 @@ This topic introduces the following types of FE configurations:
 - Unit: -
 - Is mutable: Yes
 - Description: Maximum number of tablets a table can have for its min/max statistics to be collected. The `[_META_]` MetaScan that collects min/max stats always reads the whole table, so its planning (tablet locations, scan ranges) and execution cost grow with the tablet count. For a table with more tablets than this value, min/max stats are not collected, and the optimizations that depend on them (constant-folding `min()`/`max()`, compressed group-by keys) are skipped for that table; values already cached for the table's current data version are still used. A skip is not cached, so a raised or disabled limit takes effect on the next collection allowed by `min_max_stats_collect_interval_sec`. This only affects the optimizations, never correctness. Set to `0` or a negative value to disable the limit.
-- Introduced in: v4.0.17, v4.1.7
+- Introduced in: v4.2.1
 
 ### `enable_external_predicate_columns_collection`
 

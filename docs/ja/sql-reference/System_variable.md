@@ -641,7 +641,7 @@ MySQL クライアント互換性のために使用されます。実際の用�
 
 * **説明**: Delta Lake テーブルの列に関数を適用した述語を、データファイルのスキップに使用するかどうか。StarRocks はこのような述語を列自体の条件に変換します。たとえば `year(dt) = 2024` は `dt >= '2024-01-01' AND dt < '2025-01-01'` に変換され、パーティション値とファイルの列統計情報によってファイルを、Parquet の row group の列統計情報によって row group をスキップできます。対象は `enable_iceberg_function_predicate_pruning` に記載された文字列関数および日付・日時列の関数です。元の述語は引き続き各行に対して評価されます。`false` に設定すると、このようなクエリを従来どおりにプランします。たとえば結果を比較する場合に使用します。
 * **デフォルト**: true
-* **導入バージョン**: v26.3
+* **導入バージョン**: v4.2.1
 
 ### enable_distinct_agg_over_window
 
@@ -732,7 +732,7 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 
 * **説明**: Hive テーブルの日付または日時の列に関数を適用した述語を、パーティションのプルーニングに使用するかどうか。StarRocks はこのような述語を列自体の条件に変換します。たとえば `year(dt) = 2024` は `dt >= '2024-01-01' AND dt < '2025-01-01'` に変換され、パーティション列ではパーティションをプルーニングし、row group の列統計情報によって row group をスキップできます。対象は `enable_iceberg_function_predicate_pruning` に記載された日付と時刻の関数です。元の述語は引き続き各行に対して評価されます。`false` に設定すると、このようなクエリを従来どおりにプランします。たとえば結果を比較する場合に使用します。
 * **デフォルト**: true
-* **導入バージョン**: v26.3
+* **導入バージョン**: v4.2.1
 
 ### enable_iceberg_eq_delete_runtime_filter_pruning
 
@@ -744,7 +744,7 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 
 * **説明**: Iceberg テーブルの列に関数を適用した述語を、データファイルのスキップに使用するかどうか。StarRocks はこのような述語を列自体の条件に変換します。たとえば `year(dt) = 2024` は `dt >= '2024-01-01' AND dt < '2025-01-01'` に変換され、列の任意のパーティション変換（`year`、`month`、`day`、`hour`、`truncate`）およびファイルの列統計情報によってファイルをスキップできます。対象は `year()`、`to_date()`、`date()`、`date_trunc()`、`'%Y-%m'` などのゼロ埋め形式の `date_format()`、`datediff()`、`weeks_add()`/`hours_add()`/`minutes_add()`/`seconds_add()` とそれぞれの `_sub` 形式、`year() = ... AND month()/quarter() = ...`、等値比較の `left()`/`substr(s, 1, n)`、および `starts_with()` です。Iceberg のファイルプルーニングでは、セッションのタイムゾーンが UTC や `+05:30` などの固定オフセットである場合、INT または BIGINT 列に対する `CAST(from_unixtime(column) AS DATETIME)` と DATETIME 定数の `=`、`<`、`<=`、`>`、`>=` による比較も対象です。過去にオフセットが変化する名前付きタイムゾーン、入力の型変換、書式やタイムゾーンを指定するオーバーロードは、引き続き行フィルターとして評価されます。元の述語は引き続き各行に対して評価されます。`false` に設定すると、このようなクエリを従来どおりにプランします。たとえば結果を比較する場合に使用します。
 * **デフォルト**: true
-* **導入バージョン**: v26.2
+* **導入バージョン**: v4.2.1
 
 ### enable_iceberg_parallel_scan_planning
 
@@ -764,7 +764,7 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 
 ### enable_insert_partial_update
 
-* **説明**：主キーテーブルに対するINSERTステートメントの部分更新を有効化するかどうか。この項目が `true`（デフォルト）に設定されている場合、INSERT ステートメントで指定された列がサブセット（テーブル内のすべての非生成列の数より少ない）であるとき、システムは部分更新を実行し、指定された列のみを更新しながら他の列の既存値を保持します。`false` に設定すると、システムは既存の値を保持する代わりに、指定されていない列に対してデフォルト値を使用します。この機能は、主キーテーブルの特定の列を更新する際に他の列の値に影響を与えない場合に特に有用です。対象パーティションにこれまで一度もトランザクションがコミットされていない場合、保持すべき既存値が存在しないため、INSERT は未指定の列にデフォルト値を埋める通常の挿入として実行され、部分更新の処理をスキップします。これは未指定の列がすべてそのように埋められる場合（NULL 許容またはデフォルト値があり、AUTO_INCREMENT 列でない）に限られ、INSERT OVERWRITE および明示的トランザクション（`BEGIN ... COMMIT`）内の INSERT には適用されず、部分更新のまま実行されます。他の書き込みが先にそれらのパーティションに到達した場合、その INSERT は自動的に再計画され、部分更新としてもう一度実行されます。
+* **説明**：主キーテーブルに対するINSERTステートメントの部分更新を有効化するかどうか。この項目が `true`（デフォルト）に設定されている場合、INSERT ステートメントで指定された列がサブセット（テーブル内のすべての非生成列の数より少ない）であるとき、システムは部分更新を実行し、指定された列のみを更新しながら他の列の既存値を保持します。`false` に設定すると、システムは既存の値を保持する代わりに、指定されていない列に対してデフォルト値を使用します。この機能は、主キーテーブルの特定の列を更新する際に他の列の値に影響を与えない場合に特に有用です。v4.2.1 以降、対象パーティションにこれまで一度もトランザクションがコミットされていない場合、保持すべき既存値が存在しないため、INSERT は未指定の列にデフォルト値を埋める通常の挿入として実行され、部分更新の処理をスキップします。これは未指定の列がすべてそのように埋められる場合（NULL 許容またはデフォルト値があり、AUTO_INCREMENT 列でない）に限られ、INSERT OVERWRITE および明示的トランザクション（`BEGIN ... COMMIT`）内の INSERT には適用されず、部分更新のまま実行されます。他の書き込みが先にそれらのパーティションに到達した場合、その INSERT は自動的に再計画され、部分更新としてもう一度実行されます。
 * **デフォルト値**：true
 * **導入バージョン**：v3.3.20、v3.4.9、v3.5.8、v4.0.2
 
@@ -1041,7 +1041,7 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 ### enable_runtime_adaptive_dop
 
 * **スコープ**: Session
-* **説明**: セッションで有効にすると、planner と fragment builder はランタイムの adaptive DOP をサポートするパイプライン対応フラグメントに対して、実行時に adaptive degree-of-parallelism を使用するようマークします。このオプションは `enable_pipeline_engine` が true で、かつ spill が有効でないときのみ有効になります。`enable_spill` が true の場合、またはステートメント自体が spill を有効にする場合（例：`enable_connector_sink_spill` が有効な状態で Iceberg、Hive、FILES() テーブルに書き込む場合）は、ランタイム adaptive DOP は使用されません。有効にするとフラグメントはプラン構築中に `enableAdaptiveDop()` を呼び出すようになり、ランタイム上の影響があります：join の probe はすべての build フェーズが完了するのを待つ可能性があり（これは `group_execution` の動作と衝突します）、ランタイム adaptive DOP を有効にするとパイプラインレベルの multi-partitioned runtime filters が無効になります（setter は `enablePipelineLevelMultiPartitionedRf` をクリアします）。このフラグはクエリプロファイルに記録され、セッション単位で切り替えることができます。
+* **説明**: セッションで有効にすると、planner と fragment builder はランタイムの adaptive DOP をサポートするパイプライン対応フラグメントに対して、実行時に adaptive degree-of-parallelism を使用するようマークします。このオプションは `enable_pipeline_engine` が true で、かつ（v4.2.1 以降）spill が有効でないときのみ有効になります。`enable_spill` が true の場合、またはステートメント自体が spill を有効にする場合（例：`enable_connector_sink_spill` が有効な状態で Iceberg、Hive、FILES() テーブルに書き込む場合）は、ランタイム adaptive DOP は使用されません。有効にするとフラグメントはプラン構築中に `enableAdaptiveDop()` を呼び出すようになり、ランタイム上の影響があります：join の probe はすべての build フェーズが完了するのを待つ可能性があり（これは `group_execution` の動作と衝突します）、ランタイム adaptive DOP を有効にするとパイプラインレベルの multi-partitioned runtime filters が無効になります（setter は `enablePipelineLevelMultiPartitionedRf` をクリアします）。このフラグはクエリプロファイルに記録され、セッション単位で切り替えることができます。
 * **デフォルト**: `false`
 * **データ型**: boolean
 * **導入バージョン**: v3.2.0
@@ -1052,7 +1052,7 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **説明**: 外部テーブルスキャンのデータファイルの scan range を BE に送る前に、join の runtime filter によって除外されるファイルを FE がスキップするかどうか。外部テーブルの scan range はバッチで送られます。broadcast join の runtime filter がスキャンに到着すると、BE はあるバッチへの応答でそのフィルターの最小値と最大値を FE に報告し、FE は以降のバッチのうち、その列の値（identity パーティションの値またはファイルの列の上下限）がそれと重ならないファイルをスキップします。フィルターを通過できる値を持たないファイルだけがスキップされるため、クエリ結果は変わりません。Iceberg テーブルの整数、DATE、DATETIME、文字列（VARCHAR）の列に適用されます。`enable_dynamic_prune_scan_range` を `false` に設定しても無効になります。
 * **デフォルト**: `true`
 * **データ型**: boolean
-* **導入バージョン**: -
+* **導入バージョン**: v4.2.1
 
 ### enable_scan_datacache
 
@@ -1078,7 +1078,7 @@ StarRocks は 2 種類の RF を提供します：ローカル RF とグロー�
 * **デフォルト**: false
 * **導入バージョン**: v3.0
 
-集計のスピルが有効な場合、MAP や MAP を含む ARRAY/STRUCT など、ソートできないグループ化キーには、`spill_partitionwise_agg` が `false` でもハッシュ分割による partitionwise スピルが自動的に使用されます。ソート可能なグループ化キーは、引き続きこの設定に従います。
+v4.2.1 以降、集計のスピルが有効な場合、MAP や MAP を含む ARRAY/STRUCT など、ソートできないグループ化キーには、`spill_partitionwise_agg` が `false` でもハッシュ分割による partitionwise スピルが自動的に使用されます。ソート可能なグループ化キーは、引き続きこの設定に従います。
 
 ### enable_spill_to_remote_storage
 
@@ -1473,7 +1473,7 @@ MySQL クライアント互換性のために使用されます。実際の用�
   * `distributed`: `auto` と同じ分散評価パスを使用し、インデックスの検出、検証、実行、結果収集、bitmap の適用で発生したエラーを呼び出し元に返します。利用可能なインデックス述語がないスキャンでは、SDK の自動インデックス評価を無効にした通常のデータ計画を使用します。
 * **デフォルト**: auto
 * **データ型**: String
-* **導入バージョン**: v4.2
+* **導入バージョン**: v4.2.1
 * **制限**: 分散評価は、互換性のあるキー schema と完全なインデックスカバレッジを持つ、main ブランチの data evolution テーブルのスナップショット読み取りが対象です。最大 4096 シャード、シャードごとのシリアライズ済み bitmap は最大 1 MiB。FE の収集予算はクエリのメモリ制限の 8 分の 1、上限 64 MiB です。シリアライズ済みバイト数と候補行数を保守的に制限します。カバレッジ、予算、行フィルター、列マスキングの検証によって分散評価が拒否される場合があります。`auto` は Global Index によるプルーニングを使わない通常のデータ計画にフォールバックし、`distributed` はエラーを呼び出し元に返します。クエリのキャンセル、外側のタイムアウト、またはフォールバックスキャンの失敗で計画を停止します。
 * **診断**: External Trace に `PaimonGlobalIndex.Mode`、`PaimonGlobalIndex.Evaluate`、`PaimonGlobalIndex.ValidateCoverage`、`PaimonGlobalIndex.Result`、`PaimonGlobalIndex.Fallback` を記録します。metadata profile が有効な場合、ネイティブ scanner のインデックスオープン、評価、シリアライズ時間、バイト数、ファイルシステム I/O カウンターを確認できます。
 
@@ -1689,6 +1689,7 @@ JDBC 接続プール C3P0 との互換性のために使用されます。実際
 * デフォルト: `colocate`
 * データ型: String
 * 有効な値: `colocate`, `parallel`, `grouped`
+* **導入バージョン**: v4.2.1
 
 空でない並列スキャンは、少なくとも 2 つの論理パーティションと 2 つの実 Tablet を選択する必要があり、選択した計算リソースに少なくとも 2 つの利用可能な CN が必要です。DISTINCT 修飾子を使う集計では、`COUNT DISTINCT` のみをサポートします。Pipeline 実行と `parallel_fragment_exec_instance_num = 1` が必要です。並列モードはネットワークと集計状態の転送コストを増やし、非所有ノードからのリモート読み取りを増やす可能性があります。高速化や全計算ノードの使用は保証されません。パーティションと Tablet のプルーニングは維持されます。
 

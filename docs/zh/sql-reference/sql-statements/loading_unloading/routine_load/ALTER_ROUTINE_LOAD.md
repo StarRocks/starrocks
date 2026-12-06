@@ -73,6 +73,8 @@ FROM data_source
 
   - `task_timeout_second` 或 `load_timeout`
 
+  描述性名称（`max_concurrency`、`max_error_rows`、`load_interval`、`error_window_rows`、`max_consume_duration` 和 `load_timeout`）自 v4.2.1 起支持。
+
   - `max_batch_size`
 
   - `jsonpaths`
