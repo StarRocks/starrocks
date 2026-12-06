@@ -38,12 +38,7 @@ import com.starrocks.common.util.ProfileManager;
 import com.starrocks.common.util.ProfilingExecPlan;
 import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.common.util.UUIDUtil;
-<<<<<<< HEAD
-=======
-import com.starrocks.epack.warehouse.WarehouseManagerEPack;
-import com.starrocks.extension.ExtensionManager;
 import com.starrocks.fs.HdfsUtil;
->>>>>>> 827910fe4b3... [Enhancement][RB-2200] Add file_name_prefix and allow_overwrite to INSERT INTO FILES (#66059)
 import com.starrocks.lake.LakeMetaVersionNotFoundException;
 import com.starrocks.listener.GlobalLoadJobListenerBus;
 import com.starrocks.load.DeleteMgr;
