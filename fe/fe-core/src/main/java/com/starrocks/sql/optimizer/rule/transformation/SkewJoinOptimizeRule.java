@@ -14,6 +14,7 @@
 
 package com.starrocks.sql.optimizer.rule.transformation;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.Function;
@@ -93,6 +94,12 @@ public class SkewJoinOptimizeRule extends TransformationRule {
 
     private static final String RAND_COL = "rand_col";
 
+    // The rewrite replaces the join hint with SKEW, which makes the join a shuffle join on rand_col. These hints ask
+    // for a different distribution, so the statistics-based rewrite must not override them. A SHUFFLE hint is not in
+    // this set, because the rewritten join is still a shuffle join.
+    private static final ImmutableSet<String> NON_SHUFFLE_DISTRIBUTION_HINTS = ImmutableSet.of(
+            HintNode.HINT_JOIN_BROADCAST, HintNode.HINT_JOIN_BUCKET, HintNode.HINT_JOIN_COLOCATE);
+
     public SkewJoinOptimizeRule() {
         super(RuleType.TF_SKEW_JOIN_OPTIMIZE_RULE,
                 Pattern.create(OperatorType.LOGICAL_JOIN, OperatorType.PATTERN_LEAF, OperatorType.PATTERN_LEAF));
@@ -145,6 +152,11 @@ public class SkewJoinOptimizeRule extends TransformationRule {
         }
 
         if (!context.getSessionVariable().isEnableStatsToOptimizeSkewJoin()) {
+            return false;
+        }
+
+        // respect a join hint that asks for a distribution other than shuffle
+        if (NON_SHUFFLE_DISTRIBUTION_HINTS.contains(joinOperator.getJoinHint())) {
             return false;
         }
 
