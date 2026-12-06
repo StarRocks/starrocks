@@ -17,6 +17,7 @@
 
 package com.starrocks.sql.plan;
 
+import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -88,6 +89,15 @@ public class ConstArrayFunctionFoldingTest extends PlanTestBase {
                 {"array_avg([1.1, 2.22, 3.333, 4.4444, NULL])", "<slot 2> : 2.21948"},
                 {"array_sum([1.0, 2.0, 3.0, 4.0])", "<slot 2> : 10.0"},
                 {"array_sum([1.1, 2.22, 3.333, 4.4444, NULL])", "<slot 2> : 11.0974"},
+                // Issue 84420: untyped NULL first argument with DecimalV3 element must plan cleanly and fold to NULL.
+                {"array_contains(NULL, 1.5)", "<slot 2> : NULL"},
+                {"array_position(NULL, 1.5)", "<slot 2> : NULL"},
+                {"array_contains(NULL, CAST(NULL AS DECIMAL(10, 2)))", "<slot 2> : NULL"},
+                {"array_position(NULL, CAST(NULL AS DECIMAL(10, 2)))", "<slot 2> : NULL"},
+                {"array_contains(NULL, dround(NULL))", "<slot 2> : NULL"},
+                {"array_position(NULL, dround(NULL))", "<slot 2> : NULL"},
+                {"array_contains(NULL, [1.5])", "<slot 2> : NULL"},
+                {"array_position(NULL, [1.5])", "<slot 2> : NULL"},
         };
         String sqlFmt = "select {FUNC}";
         for (String[] tc : cases) {
@@ -96,6 +106,22 @@ public class ConstArrayFunctionFoldingTest extends PlanTestBase {
             System.out.println(sql);
             String plan = getFragmentPlan(sql);
             assertContains(plan, expect);
+        }
+
+        // Issue 84420: WHERE-clause shape from SQLancer and non-constant decimal element.
+        String wherePlan = getFragmentPlan("select * from t0 where array_contains(NULL, dround(NULL))");
+        assertContains(wherePlan, "EMPTYSET");
+        String colContainsPlan = getFragmentPlan("select array_contains(NULL, cast(v1 as decimal(10, 2))) from t0");
+        assertContains(colContainsPlan, "<slot 4> : NULL");
+        String colPositionPlan = getFragmentPlan("select array_position(NULL, cast(v1 as decimal(10, 2))) from t0");
+        assertContains(colPositionPlan, "<slot 4> : NULL");
+
+        // Consistent with typed ARRAY<DECIMAL256>, DECIMAL256 array functions remain rejected.
+        for (String sql : List.of(
+                "select array_contains(NULL, cast(1.5 as decimal(40, 2)))",
+                "select array_position(NULL, cast(1.5 as decimal(40, 2)))")) {
+            SemanticException ex = Assertions.assertThrows(SemanticException.class, () -> getFragmentPlan(sql));
+            Assertions.assertTrue(ex.getMessage().contains("not supported for DECIMAL256 type"), ex.getMessage());
         }
     }
     @Test
