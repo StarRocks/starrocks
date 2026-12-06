@@ -894,8 +894,15 @@ Status Aggregator::evaluate_agg_input_column(Chunk* chunk, std::vector<ExprConte
         // We handle const column as normal data column
         // TODO(kks): improve const column aggregate later
         ASSIGN_OR_RETURN(auto&& col, agg_expr_ctxs[j]->evaluate(chunk));
-        // if first column is const, we have to unpack it. Most agg function only has one arg, and treat it as non-const column
-        if (j == 0) {
+        if (!col->is_constant()) {
+            // A non-const argument column stays shared with the chunk (for a column reference it is the chunk's own
+            // column): aggregate functions only read their arguments, and the aggregator never changes the columns
+            // of its input chunk, see _filter_columns_by_streaming_selection(). Materializing it as below would copy
+            // it: Column::mutate() clones a shared column (for an object column such as HLL or bitmap, every object),
+            // and with enable_cow_optimization off it also clones the sub-columns of a nullable or nested column.
+            _agg_input_columns[i][j] = std::move(col);
+        } else if (j == 0) {
+            // if first column is const, we have to unpack it. Most agg function only has one arg, and treat it as non-const column
             _agg_input_columns[i][j] = ColumnHelper::materialize_const_column(agg_expr_ctxs[j]->root()->type(),
                                                                               chunk->num_rows(), std::move(col));
         } else {
@@ -1164,8 +1171,9 @@ Status Aggregator::output_chunk_by_streaming(Chunk* input_chunk, ChunkPtr* chunk
     const auto& slots = _intermediate_tuple_desc->slots();
 
     DCHECK(!use_selection || !_group_by_columns.empty());
-    // If using selection, then `_group_by_columns` has been filtered by `_streaming_selection`, and input_chunk has
-    // not been filtered yet. `input_chunk` is filtered by `_streaming_selection` after `evaluate_agg_fn_exprs`.
+    // If using selection, then `_group_by_columns` and the aggregate arguments have already been replaced by new
+    // columns holding only the rows selected by `_streaming_selection` (see output_chunk_by_streaming_with_selection),
+    // while `input_chunk` itself is unchanged.
     const size_t num_rows = use_selection ? _group_by_columns[0]->size() : num_input_rows;
 
     // build group by columns
@@ -1186,22 +1194,6 @@ Status Aggregator::output_chunk_by_streaming(Chunk* input_chunk, ChunkPtr* chunk
     if (!_agg_fn_ctxs.empty()) {
         DCHECK(!_group_by_columns.empty());
         RETURN_IF_ERROR(evaluate_agg_fn_exprs(input_chunk));
-        if (use_selection) {
-            for (size_t i = 0; i < _agg_fn_ctxs.size(); i++) {
-                for (auto& agg_input_column : _agg_input_columns[i]) {
-                    // AggColumn and GroupColumn may be the same SharedPtr,
-                    // If ColumnSize and ChunkSize are not equal,
-                    // indicating that the Filter has been executed in GroupByColumn
-                    // e.g.: select c1, count(distinct c1) from t1 group by c1;
-
-                    // At present, the type of problem cannot be completely solved,
-                    // and a new solution needs to be designed to solve it completely
-                    if (agg_input_column != nullptr && agg_input_column->size() == num_input_rows) {
-                        agg_input_column->as_mutable_raw_ptr()->filter(_streaming_selection);
-                    }
-                }
-            }
-        }
 
         MutableColumns agg_result_column = _create_agg_result_columns(num_rows, true);
         for (size_t i = 0; i < _agg_fn_ctxs.size(); i++) {
@@ -1284,22 +1276,69 @@ Status Aggregator::convert_to_spill_format(Chunk* input_chunk, ChunkPtr* chunk) 
     return Status::OK();
 }
 
+void Aggregator::_filter_columns_by_streaming_selection(size_t num_input_rows) {
+    DCHECK_EQ(_streaming_selection.size(), num_input_rows);
+    _streaming_selection_indexes.clear();
+    for (uint32_t row = 0; row < num_input_rows; row++) {
+        if (_streaming_selection[row]) {
+            _streaming_selection_indexes.push_back(row);
+        }
+    }
+    const auto num_selected = static_cast<uint32_t>(_streaming_selection_indexes.size());
+    // `_new_group_selection` is indexed by input row, so it no longer matches the columns once they are filtered.
+    _new_group_selection_ready = false;
+
+    // The columns may be the input chunk's own columns, or share sub-columns with them or with each other (e.g. two
+    // nullable columns over one data column), so none of them is filtered in place: each one is replaced by a new
+    // column holding the selected rows. A column held by more than one group-by column or argument (e.g.
+    // `select c1, count(distinct c1) from t group by c1`) is filtered once, and the new column is shared the same way.
+    // The source columns are kept alive in `filtered` until the end.
+    std::vector<std::pair<ColumnPtr, ColumnPtr>> filtered;
+    auto select_rows = [&](const ColumnPtr& column) -> ColumnPtr {
+        for (const auto& [source, result] : filtered) {
+            if (source.get() == column.get()) {
+                return result;
+            }
+        }
+        DCHECK_EQ(column->size(), num_input_rows);
+        ColumnPtr result;
+        if (column->is_constant()) {
+            result = ConstColumn::create(down_cast<const ConstColumn*>(column.get())->data_column(), num_selected);
+        } else {
+            auto selected = column->clone_empty();
+            selected->append_selective(*column, _streaming_selection_indexes.data(), 0, num_selected);
+            result = std::move(selected);
+        }
+        filtered.emplace_back(column, result);
+        return result;
+    };
+
+    // A slot is replaced only once its new column exists, so an allocation failure leaves every slot (and its raw
+    // pointer) consistent.
+    for (auto& group_by_column : _group_by_columns) {
+        group_by_column = select_rows(group_by_column);
+    }
+    for (size_t i = 0; i < _agg_input_columns.size(); i++) {
+        for (size_t j = 0; j < _agg_input_columns[i].size(); j++) {
+            auto& agg_input_column = _agg_input_columns[i][j];
+            if (agg_input_column != nullptr) {
+                agg_input_column = select_rows(agg_input_column);
+                _agg_input_raw_columns[i][j] = agg_input_column.get();
+            }
+        }
+    }
+}
+
 Status Aggregator::output_chunk_by_streaming_with_selection(Chunk* input_chunk, ChunkPtr* chunk,
                                                             bool force_use_intermediate_as_output) {
     // Streaming aggregate at least has one group by column
     const size_t num_input_rows = _group_by_columns[0]->size();
-    for (auto& _group_by_column : _group_by_columns) {
-        // Multi GroupColumn may be have the same SharedPtr
-        // If ColumnSize and ChunkSize are not equal,
-        // indicating that the Filter has been executed in previous GroupByColumn
-        // e.g.: select c1, cast(c1 as int) from t1 group by c1, cast(c1 as int);
-
-        // At present, the type of problem cannot be completely solved,
-        // and a new solution needs to be designed to solve it completely
-        if (_group_by_column->size() == num_input_rows) {
-            _group_by_column->as_mutable_raw_ptr()->filter(_streaming_selection);
-        }
+    // Evaluate the aggregate arguments on the whole input chunk first (if not done yet), then replace the group-by
+    // columns and the arguments by their selected rows together. The input chunk is not changed.
+    if (!_agg_fn_ctxs.empty()) {
+        RETURN_IF_ERROR(evaluate_agg_fn_exprs(input_chunk));
     }
+    _filter_columns_by_streaming_selection(num_input_rows);
 
     RETURN_IF_ERROR(
             output_chunk_by_streaming(input_chunk, chunk, num_input_rows, true, force_use_intermediate_as_output));
@@ -1466,9 +1505,12 @@ Status Aggregator::_evaluate_group_by_exprs(Chunk* chunk) {
             // All hash table could handle only null, and we don't know the real data
             // type for only null column, so we don't unpack it.
             if (!_group_by_columns[i]->only_null()) {
-                auto* const_column = static_cast<const ConstColumn*>(_group_by_columns[i].get());
-                const_column->data_column()->as_mutable_raw_ptr()->assign(chunk->num_rows(), 0);
-                _group_by_columns[i] = const_column->data_column();
+                // Materialize the constant into a new column: the const column may be the input chunk's own column,
+                // which must not be changed in place.
+                const auto& data_column = down_cast<const ConstColumn*>(_group_by_columns[i].get())->data_column();
+                auto unpacked = data_column->clone_empty();
+                unpacked->append_value_multiple_times(*data_column, 0, chunk->num_rows());
+                _group_by_columns[i] = std::move(unpacked);
             }
         }
         // Scalar function compute will return non-nullable column

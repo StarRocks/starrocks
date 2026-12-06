@@ -1,0 +1,123 @@
+-- name: test_query_cache_streaming_partial_hit @sequential
+CREATE TABLE t1 (
+    dt DATE NOT NULL,
+    k1 INT NOT NULL,
+    v1 VARCHAR(20) NULL
+)
+DUPLICATE KEY(dt, k1)
+PARTITION BY RANGE(dt) (START ("2024-01-01") END ("2024-01-04") EVERY (INTERVAL 1 day))
+DISTRIBUTED BY HASH(k1) BUCKETS 2
+PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t1 SELECT date_add('2024-01-01', interval generate_series % 3 day), (generate_series * 7919) % 20000, if(generate_series % 7 = 0, NULL, concat('s', generate_series % 9000)) FROM TABLE(generate_series(1, 30000));
+-- result:
+-- !result
+set enable_query_cache = true;
+-- result:
+-- !result
+set query_cache_hot_partition_num = 100;
+-- result:
+-- !result
+set pipeline_dop = 1;
+-- result:
+-- !result
+set streaming_preaggregation_mode = 'force_streaming';
+-- result:
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	30000	25715	20000	112052034004	5000
+-- !result
+INSERT INTO t1 SELECT date_add('2024-01-01', interval generate_series % 3 day), (generate_series * 7919 + 1) % 20000, concat('d0', generate_series % 500) FROM TABLE(generate_series(1, 3000));
+-- result:
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	33000	28715	20000	112052034004	5000
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	33000	28715	20000	112052034004	5000
+-- !result
+set enable_query_cache = false;
+-- result:
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	33000	28715	20000	112052034004	5000
+-- !result
+set enable_query_cache = true;
+-- result:
+-- !result
+set streaming_preaggregation_mode = 'auto';
+-- result:
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	33000	28715	20000	112052034004	5000
+-- !result
+INSERT INTO t1 SELECT date_add('2024-01-01', interval generate_series % 3 day), (generate_series * 7919 + 2) % 20000, concat('d1', generate_series % 500) FROM TABLE(generate_series(1, 3000));
+-- result:
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	36000	31715	20000	112052034004	5000
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	36000	31715	20000	112052034004	5000
+-- !result
+set enable_query_cache = false;
+-- result:
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	36000	31715	20000	112052034004	5000
+-- !result
+set enable_query_cache = true;
+-- result:
+-- !result
+set streaming_preaggregation_mode = 'force_streaming';
+-- result:
+-- !result
+set query_cache_entry_max_rows = 10;
+-- result:
+-- !result
+set query_cache_entry_max_bytes = 1024;
+-- result:
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	36000	31715	20000	112052034004	5000
+-- !result
+INSERT INTO t1 SELECT date_add('2024-01-01', interval generate_series % 3 day), (generate_series * 7919 + 3) % 20000, concat('d2', generate_series % 500) FROM TABLE(generate_series(1, 3000));
+-- result:
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	39000	34715	20000	112052034004	5000
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	39000	34715	20000	112052034004	5000
+-- !result
+set enable_query_cache = false;
+-- result:
+-- !result
+select count(*), sum(c), sum(h), sum(b), sum(murmur_hash3_32(m)), sum(if(a <=> m, 1, 0)) from (select k1 % 5000 g, count(*) c, hll_union_agg(hll_hash(v1)) h, bitmap_union_count(to_bitmap(k1)) b, max(v1) m, max(v1) a from t1 group by g) q;
+-- result:
+5000	39000	34715	20000	112052034004	5000
+-- !result
+set enable_query_cache = true;
+-- result:
+-- !result
+set query_cache_entry_max_rows = 409600;
+-- result:
+-- !result
+set query_cache_entry_max_bytes = 4194304;
+-- result:
+-- !result
+set streaming_preaggregation_mode = 'auto';
+-- result:
+-- !result
