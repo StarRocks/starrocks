@@ -82,6 +82,28 @@ private:
     const size_t _size;
     size_t _pos{0};
 };
+
+// BITSHUFFLE_NULL flags are compressed in blocks of this many rows (bitshuffle's default block size for 1-byte
+// elements, kept stable across bitshuffle versions), each stored as a 4-byte big-endian size and its LZ4 data.
+constexpr size_t kNullFlagsBlockRows = 8192;
+// A page with more rows than this decodes only the blocks of null flags that a read touches. In practice these are
+// the RLE pages written before RlePageBuilder capped its value count, which hold all the rows of a segment.
+constexpr size_t kLazyNullFlagsMinRows = 8 * kNullFlagsBlockRows;
+
+uint32_t load_big_endian_32(const uint8_t* p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
+Status decode_bitshuffle_null_flags(const Slice& compressed, size_t num_rows, faststring* flags) {
+    size_t rows_pad = ALIGN_UP(num_rows, 8u);
+    flags->resize(rows_pad * sizeof(uint8_t));
+    int64_t r = bitshuffle::decompress_lz4(compressed.data, flags->data(), rows_pad, sizeof(uint8_t), 0);
+    if (r < 0) {
+        return Status::Corruption("bitshuffle decompress failed: " + bitshuffle_error_msg(r));
+    }
+    flags->resize(num_rows);
+    return Status::OK();
+}
 } // namespace
 
 class ParsedPageV1 : public ParsedPage {
@@ -220,7 +242,7 @@ public:
         return Status::OK();
     }
 
-    size_t read_null_count() override {
+    StatusOr<size_t> read_null_count() override {
         DCHECK_EQ(_offset_in_page, 0);
         size_t nrows_to_read = _num_rows;
         size_t count = 0;
@@ -304,12 +326,13 @@ public:
 
     Status read(Column* column, size_t* count) override {
         DCHECK_EQ(_offset_in_page, _data_decoder->current_index());
-        if (_null_flags.size() == 0) {
+        if (!_has_null) {
             RETURN_IF_ERROR(_data_decoder->next_batch(count, column));
         } else {
             auto nc = down_cast<NullableColumn*>(column);
             RETURN_IF_ERROR(_data_decoder->next_batch(count, nc->data_column_raw_ptr()));
-            nc->null_column_raw_ptr()->append_numbers(_null_flags.data() + _offset_in_page, *count);
+            ASSIGN_OR_RETURN(const uint8_t* flags, _null_flags_of(_offset_in_page, *count));
+            nc->null_column_raw_ptr()->append_numbers(flags, *count);
             nc->update_has_null();
         }
         _offset_in_page += *count;
@@ -319,7 +342,7 @@ public:
     Status read(Column* column, const SparseRange<>& range) override {
         DCHECK_EQ(_offset_in_page, range.begin());
         DCHECK_EQ(_offset_in_page, _data_decoder->current_index());
-        if (_null_flags.size() == 0) {
+        if (!_has_null) {
             RETURN_IF_ERROR(_data_decoder->next_batch(range, column));
             _offset_in_page = range.end();
         } else {
@@ -330,7 +353,8 @@ public:
             while (iter.has_more()) {
                 _offset_in_page = iter.begin();
                 Range<> r = iter.next(size);
-                nc->null_column_raw_ptr()->append_numbers(_null_flags.data() + _offset_in_page, r.span_size());
+                ASSIGN_OR_RETURN(const uint8_t* flags, _null_flags_of(_offset_in_page, r.span_size()));
+                nc->null_column_raw_ptr()->append_numbers(flags, r.span_size());
                 _offset_in_page += r.span_size();
                 size -= r.span_size();
             }
@@ -347,7 +371,7 @@ public:
 
         size_t original_col_size = column->size();
 
-        if (_null_flags.size() == 0) {
+        if (!_has_null) {
             RETURN_IF_ERROR(_data_decoder->next_batch_with_filter(column, range, compound_and_predicates, nullptr,
                                                                   selection, selected_idx));
         } else {
@@ -358,6 +382,7 @@ public:
             // Pass the null flags of the whole page: the decoder indexes them by the in-page ordinal of each row it
             // reads. `range` may be sparse (several sub-ranges of this page merged by the column iterator), so a
             // pointer shifted to range.begin() and walked linearly would misalign the flags after the first gap.
+            RETURN_IF_ERROR(_decode_all_null_flags());
             const uint8_t* null_data = _null_flags.data();
             RETURN_IF_ERROR(_data_decoder->next_batch_with_filter(nc, range, compound_and_predicates, null_data,
                                                                   selection, selected_idx));
@@ -375,7 +400,7 @@ public:
     }
 
     Status read_by_rowids(Column* column, const rowid_t* rowids, size_t* count) override {
-        if (_null_flags.size() == 0) {
+        if (!_has_null) {
             RETURN_IF_ERROR(_data_decoder->read_by_rowids(_first_ordinal, rowids, count, column));
         } else {
             auto nc = down_cast<NullableColumn*>(column);
@@ -384,7 +409,8 @@ public:
             for (size_t i = 0; i < *count; i++) {
                 ordinal_t ord = rowids[i] - _first_ordinal;
                 DCHECK_LT(ord, _num_rows);
-                null_flags.emplace_back(_null_flags[ord]);
+                ASSIGN_OR_RETURN(const uint8_t* flag, _null_flags_of(ord, 1));
+                null_flags.emplace_back(*flag);
             }
             nc->null_column_raw_ptr()->append_numbers(null_flags.data(), null_flags.size());
             nc->update_has_null();
@@ -393,11 +419,12 @@ public:
     }
 
     Status read_dict_codes(Column* column, size_t* count) override {
-        if (_null_flags.size() == 0) {
+        if (!_has_null) {
             RETURN_IF_ERROR(_data_decoder->next_dict_codes(count, column));
         } else {
             auto nc = down_cast<NullableColumn*>(column);
             RETURN_IF_ERROR(_data_decoder->next_dict_codes(count, nc->data_column_raw_ptr()));
+            RETURN_IF_ERROR(_decode_all_null_flags());
             (void)nc->null_column_raw_ptr()->append_numbers(_null_flags.data() + _offset_in_page, *count);
             nc->update_has_null();
         }
@@ -406,12 +433,13 @@ public:
     }
 
     Status read_dict_codes_by_rowids(Column* column, const rowid_t* rowids, size_t* count) override {
-        if (_null_flags.size() == 0) {
+        if (!_has_null) {
             RETURN_IF_ERROR(_data_decoder->read_dict_codes_by_rowids(_first_ordinal, rowids, count, column));
         } else {
             auto nc = down_cast<NullableColumn*>(column);
             RETURN_IF_ERROR(
                     _data_decoder->read_dict_codes_by_rowids(_first_ordinal, rowids, count, nc->data_column_raw_ptr()));
+            RETURN_IF_ERROR(_decode_all_null_flags());
             std::vector<uint8_t> null_flags;
             for (size_t i = 0; i < *count; i++) {
                 ordinal_t ord = rowids[i] - _first_ordinal;
@@ -428,12 +456,13 @@ public:
         DCHECK_EQ(_offset_in_page, range.begin());
         DCHECK_EQ(_offset_in_page, _data_decoder->current_index());
 
-        if (_null_flags.size() == 0) {
+        if (!_has_null) {
             RETURN_IF_ERROR(_data_decoder->next_dict_codes(range, column));
             _offset_in_page = range.end();
         } else {
             auto nc = down_cast<NullableColumn*>(column);
             RETURN_IF_ERROR(_data_decoder->next_dict_codes(range, nc->data_column_raw_ptr()));
+            RETURN_IF_ERROR(_decode_all_null_flags());
             SparseRangeIterator<> iter = range.new_iterator();
             size_t size = range.span_size();
             while (iter.has_more()) {
@@ -448,10 +477,11 @@ public:
         return Status::OK();
     }
 
-    size_t read_null_count() override {
+    StatusOr<size_t> read_null_count() override {
         DCHECK_EQ(_offset_in_page, 0);
         size_t count = 0;
-        if (_null_flags.size() > 0) {
+        if (_has_null) {
+            RETURN_IF_ERROR(_decode_all_null_flags());
             count = SIMD::count_nonzero(_null_flags.data(), _num_rows);
             _offset_in_page += _num_rows;
         }
@@ -463,7 +493,115 @@ private:
                                 const DataPageFooterPB& footer, const EncodingInfo* encoding,
                                 const PagePointer& page_pointer, uint32_t page_index);
 
+    // Keeps the BITSHUFFLE_NULL flags compressed if the block headers add up, so that reads decode only the blocks
+    // they touch. Returns false if they don't, and the caller decodes all flags as before.
+    bool _init_lazy_null_flags(const Slice& compressed) {
+        size_t num_blocks = (ALIGN_UP(_num_rows, 8u) + kNullFlagsBlockRows - 1) / kNullFlagsBlockRows;
+        const auto* data = reinterpret_cast<const uint8_t*>(compressed.data);
+        std::vector<uint32_t> offsets(num_blocks);
+        size_t offset = 0;
+        for (size_t b = 0; b < num_blocks; ++b) {
+            if (offset + sizeof(uint32_t) > compressed.size) {
+                return false;
+            }
+            offsets[b] = static_cast<uint32_t>(offset);
+            offset += sizeof(uint32_t) + load_big_endian_32(data + offset);
+        }
+        if (offset != compressed.size) {
+            return false;
+        }
+        _compressed_null_flags = compressed;
+        _null_block_offsets = std::move(offsets);
+        _lazy_null_flags = true;
+        return true;
+    }
+
+    // Decodes all null flags of a page that keeps them compressed.
+    Status _decode_all_null_flags() {
+        if (!_lazy_null_flags) {
+            return Status::OK();
+        }
+        RETURN_IF_ERROR(decode_bitshuffle_null_flags(_compressed_null_flags, _num_rows, &_null_flags));
+        _lazy_null_flags = false;
+        _null_block_offsets = {};
+        _null_window.clear();
+        _null_window.shrink_to_fit();
+        return Status::OK();
+    }
+
+    // Returns the null flags of the rows [begin, begin + count) of this page.
+    StatusOr<const uint8_t*> _null_flags_of(size_t begin, size_t count) {
+        DCHECK_LE(begin + count, _num_rows);
+        if (!_lazy_null_flags) {
+            return _null_flags.data() + begin;
+        }
+        if (count == 0) {
+            return _null_window.data();
+        }
+        if (begin >= _null_window_begin && begin + count <= _null_window_end) {
+            return _null_window.data() + (begin - _null_window_begin);
+        }
+        size_t first = begin / kNullFlagsBlockRows;
+        size_t last = (begin + count - 1) / kNullFlagsBlockRows;
+        size_t rows_pad = ALIGN_UP(_num_rows, 8u);
+        size_t window_begin = first * kNullFlagsBlockRows;
+        size_t window_end = std::min(rows_pad, (last + 1) * kNullFlagsBlockRows);
+        // A read that starts inside the last window, e.g. a scan whose chunks cross block boundaries, keeps the
+        // blocks it shares with that window.
+        size_t kept_rows = 0;
+        size_t last_window_end = _null_window_begin + _null_window.size();
+        if (window_begin >= _null_window_begin && window_begin < last_window_end) {
+            kept_rows = std::min(last_window_end, window_end) - window_begin;
+        }
+        size_t decode_from = first + (kept_rows + kNullFlagsBlockRows - 1) / kNullFlagsBlockRows;
+        // Reads moving forward decode each block once. Once the blocks decoded again behind the furthest one add up
+        // to a quarter of the blocks, decoding all of them at once is cheaper.
+        if (decode_from < _null_blocks_end) {
+            _null_blocks_redecoded += std::min(last + 1, _null_blocks_end) - decode_from;
+            if (_null_blocks_redecoded * 4 > _null_block_offsets.size()) {
+                RETURN_IF_ERROR(_decode_all_null_flags());
+                return _null_flags.data() + begin;
+            }
+        }
+        _null_blocks_end = std::max(_null_blocks_end, last + 1);
+        if (kept_rows > 0) {
+            memmove(_null_window.data(), _null_window.data() + (window_begin - _null_window_begin), kept_rows);
+        }
+        _null_window.resize(window_end - window_begin);
+        const auto* data = reinterpret_cast<const uint8_t*>(_compressed_null_flags.data);
+        for (size_t b = decode_from; b <= last; ++b) {
+            const uint8_t* block = data + _null_block_offsets[b];
+            size_t block_rows = std::min(kNullFlagsBlockRows, rows_pad - b * kNullFlagsBlockRows);
+            int64_t r = bitshuffle::decompress_lz4(const_cast<uint8_t*>(block),
+                                                   _null_window.data() + (b - first) * kNullFlagsBlockRows, block_rows,
+                                                   sizeof(uint8_t), kNullFlagsBlockRows);
+            if (r != static_cast<int64_t>(sizeof(uint32_t) + load_big_endian_32(block))) {
+                // Fall back to decoding all flags at once, which reports the corruption if the data is bad.
+                LOG(WARNING) << "Failed to decode block " << b << " of the null flags of page " << _page_index << " ("
+                             << (r < 0 ? bitshuffle_error_msg(r) : std::to_string(r)) << "), decoding all of them";
+                RETURN_IF_ERROR(_decode_all_null_flags());
+                return _null_flags.data() + begin;
+            }
+        }
+        _null_window_begin = window_begin;
+        _null_window_end = std::min<size_t>(window_end, _num_rows);
+        return _null_window.data() + (begin - window_begin);
+    }
+
+    bool _has_null = false;
+    // All null flags of the page, unless _lazy_null_flags.
     faststring _null_flags;
+    // A large page keeps its BITSHUFFLE_NULL flags compressed, with the offset of each block in them, and holds the
+    // blocks decoded for the last read in _null_window, which covers the rows [_null_window_begin, _null_window_end).
+    bool _lazy_null_flags = false;
+    Slice _compressed_null_flags;
+    std::vector<uint32_t> _null_block_offsets;
+    faststring _null_window;
+    size_t _null_window_begin = 0;
+    size_t _null_window_end = 0;
+    // One past the furthest block decoded so far, and the number of blocks decoded again before it.
+    size_t _null_blocks_end = 0;
+    size_t _null_blocks_redecoded = 0;
     std::shared_ptr<PageHandle> _page_handle;
 };
 
@@ -503,9 +641,11 @@ Status parse_page_v2(std::unique_ptr<ParsedPage>* result, PageHandle handle, con
     auto page = std::make_unique<ParsedPageV2>();
     page->_page_handle = std::make_shared<PageHandle>(std::move(handle));
     page->_version = 2;
+    page->_num_rows = footer.num_values();
 
     // TODO: port the nulls decode to null pages
     auto null_size = footer.nullmap_size();
+    page->_has_null = null_size > 0;
     if (null_size > 0) {
         Slice null_flags(body.data + body.size - null_size, null_size);
         // The historical segment file do not null_encoding field in page footer, it use BITSHUFFLE to encode null flags.
@@ -516,14 +656,9 @@ Status parse_page_v2(std::unique_ptr<ParsedPage>* result, PageHandle handle, con
         if (null_encoding == NullEncodingPB::BITSHUFFLE_NULL) {
             // bitshuffle format null flags
             size_t elements = footer.num_values();
-            size_t elements_pad = ALIGN_UP(elements, 8u);
-            page->_null_flags.resize(elements_pad * sizeof(uint8_t));
-            int64_t r = bitshuffle::decompress_lz4(null_flags.data, page->_null_flags.data(), elements_pad,
-                                                   sizeof(uint8_t), 0);
-            if (r < 0) {
-                return Status::Corruption("bitshuffle decompress failed: " + bitshuffle_error_msg(r));
+            if (elements <= kLazyNullFlagsMinRows || !page->_init_lazy_null_flags(null_flags)) {
+                RETURN_IF_ERROR(decode_bitshuffle_null_flags(null_flags, elements, &page->_null_flags));
             }
-            page->_null_flags.resize(elements);
         } else if (null_encoding == NullEncodingPB::LZ4_NULL) {
             // decompress null flags by lz4
             size_t elements = footer.num_values();
