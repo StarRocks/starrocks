@@ -2606,6 +2606,8 @@ TEST_F(LakeTabletReaderSpit, test_prepared_physical_split_end_to_end_equivalence
 
 TEST_F(LakeTabletReaderSpit, test_prepared_split_seed_statistics_and_eager_coarse_reads) {
     ConfigResetGuard<bool> metadata_filter(&config::enable_lake_segment_metadata_filter, false);
+    // Mode 2 removes the segment in the seed's refinement: keep the split plan from skipping it by its segment zone map.
+    ConfigResetGuard<bool> segment_zonemap(&config::enable_index_segment_level_zonemap_filter, false);
     std::vector<int> keys(22);
     std::vector<int> vals(22);
     for (int i = 0; i < 22; ++i) {
@@ -5085,10 +5087,10 @@ TEST_F(LakeTabletReaderSpit, test_cached_inline_ignores_segments_excluded_by_met
     run(2, 2, 0, 0); // hot: the nullptr slot does not keep rowset 1 off the inline path
 }
 
-// A physical split plan, CLASSIC or PREPARED, does not open a segment the segment metadata filter excludes, nor load
-// its short key index; a logical split plan opens and indexes the segments as before. The rows are those of the
-// unsplit scan.
-TEST_F(LakeTabletReaderSpit, test_split_skips_segments_excluded_by_metadata) {
+// A split plan skips the segments the scan reads nothing from, in every split path. A segment the segment metadata
+// filter excludes is not opened; a segment whose segment zone maps rule out every row does not have its short key
+// index loaded, and a physical split plans no split for it. The rows are those of the unsplit scan.
+TEST_F(LakeTabletReaderSpit, test_split_skips_segments_the_scan_reads_nothing_from) {
     // One rowset of three segments holding keys [1, 22], [101, 122] and [201, 222], c1 = 2 * c0, with their sort key
     // bounds in the metadata.
     std::vector<std::string> segment_names;
@@ -5178,6 +5180,7 @@ TEST_F(LakeTabletReaderSpit, test_split_skips_segments_excluded_by_metadata) {
         std::set<int> opened;
         std::set<int> indexed;
         int64_t metadata_pruned = 0;
+        int64_t zone_map_pruned = 0;
         // The planner's own SegmentsMetadataFiltered.
         int64_t planner_metadata_filtered = 0;
         std::multiset<Row> rows;
@@ -5220,6 +5223,7 @@ TEST_F(LakeTabletReaderSpit, test_split_skips_segments_excluded_by_metadata) {
             result->indexed = indexed;
         }
         result->metadata_pruned = planner->stats().lake_prepared_tablet_warm_index_pruned_segments;
+        result->zone_map_pruned = planner->stats().lake_prepared_tablet_zone_map_pruned_segments;
         result->planner_metadata_filtered = planner->stats().segments_metadata_filtered;
         planner->close();
 
@@ -5261,37 +5265,78 @@ TEST_F(LakeTabletReaderSpit, test_split_skips_segments_excluded_by_metadata) {
         const bool physical = mode != Mode::LOGICAL;
         {
             // c0 = 105, on the leading sort key: the segment metadata filter excludes segments 0 and 2, so a physical
-            // split plan opens and indexes segment 1 only. A logical split plan opens and indexes all of them.
+            // split opens segment 1 only. A logical split opens the largest rowset's segments as before, and its
+            // segment zone maps keep it from loading the short key indexes of segments 0 and 2.
             Result result;
             ASSERT_NO_FATAL_FAILURE(run(mode, 0, "105", &result));
             EXPECT_EQ((std::multiset<Row>{{105, 210}}), result.rows);
             EXPECT_EQ((physical ? std::set<int>{1} : std::set<int>{0, 1, 2}), result.opened);
-            EXPECT_EQ((physical ? std::set<int>{1} : std::set<int>{0, 1, 2}), result.indexed);
+            EXPECT_EQ(std::set<int>{1}, result.indexed);
             EXPECT_EQ(physical ? 2 : 0, result.metadata_pruned);
+            EXPECT_EQ(0, result.zone_map_pruned);
             // A prepared split reads only its own segment, so the planner reports the segments it did not open.
             // A CLASSIC split reads whole rowsets and reports them itself.
             EXPECT_EQ(mode == Mode::PREPARED ? 2 : 0, result.planner_metadata_filtered);
         }
         {
-            // c1 = 410, on a column the metadata has no bounds of: nothing is excluded.
+            // c1 = 410, on a column the metadata has no bounds of: every segment is opened, and the segment zone maps
+            // rule out segments 0 and 1, whose short key indexes are not loaded.
             Result result;
             ASSERT_NO_FATAL_FAILURE(run(mode, 1, "410", &result));
             EXPECT_EQ((std::multiset<Row>{{205, 410}}), result.rows);
             EXPECT_EQ((std::set<int>{0, 1, 2}), result.opened);
-            EXPECT_EQ((std::set<int>{0, 1, 2}), result.indexed);
+            EXPECT_EQ(std::set<int>{2}, result.indexed);
             EXPECT_EQ(0, result.metadata_pruned);
-            EXPECT_EQ(0, result.planner_metadata_filtered);
+            EXPECT_EQ(physical ? 2 : 0, result.zone_map_pruned);
         }
         {
-            // The segment metadata filter off: the split plan opens and indexes every segment, as before.
+            // The segment metadata filter off: c0 = 105 opens every segment, and the segment zone maps alone keep the
+            // short key indexes of segments 0 and 2 unloaded.
             ConfigResetGuard<bool> filter_guard(&config::enable_lake_segment_metadata_filter, false);
             Result result;
             ASSERT_NO_FATAL_FAILURE(run(mode, 0, "105", &result));
             EXPECT_EQ((std::multiset<Row>{{105, 210}}), result.rows);
             EXPECT_EQ((std::set<int>{0, 1, 2}), result.opened);
-            EXPECT_EQ((std::set<int>{0, 1, 2}), result.indexed);
-            EXPECT_EQ(0, result.metadata_pruned);
+            EXPECT_EQ(std::set<int>{1}, result.indexed);
+            EXPECT_EQ(physical ? 2 : 0, result.zone_map_pruned);
         }
+        {
+            // Both off: the split plan loads every short key index, as before.
+            ConfigResetGuard<bool> filter_guard(&config::enable_lake_segment_metadata_filter, false);
+            ConfigResetGuard<bool> zonemap_guard(&config::enable_index_segment_level_zonemap_filter, false);
+            Result result;
+            ASSERT_NO_FATAL_FAILURE(run(mode, 0, "105", &result));
+            EXPECT_EQ((std::multiset<Row>{{105, 210}}), result.rows);
+            EXPECT_EQ((std::set<int>{0, 1, 2}), result.opened);
+            EXPECT_EQ((std::set<int>{0, 1, 2}), result.indexed);
+            EXPECT_EQ(0, result.zone_map_pruned);
+        }
+    }
+
+    // A prepared plan whose segments are all ruled out by their zone maps has no split; the unsplit read it falls
+    // back to prunes them again, and the rows they hold are counted once.
+    {
+        ParallelSegmentOpenScope scope(/*scheduler=*/false, /*parallel_open=*/false);
+        std::unique_ptr<ColumnPredicate> pred(new_column_eq_predicate(get_type_info(TYPE_INT), 1, "999"));
+        auto params = generate_tablet_reader_params(&scan_range);
+        params.reader_type = READER_QUERY;
+        params.enable_prepared_physical_split_scan = true;
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode(pred.get()));
+        params.pred_tree = PredicateTree::create(std::move(root));
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                     /*need_split=*/true, /*could_split_physically=*/true);
+        ASSERT_OK(reader->prepare());
+        ASSERT_OK(reader->open(params));
+        std::vector<pipeline::ScanSplitContextPtr> tasks;
+        reader->get_split_tasks(&tasks);
+        EXPECT_TRUE(tasks.empty());
+        std::multiset<Row> rows;
+        collect(reader.get(), &rows);
+        EXPECT_TRUE(rows.empty());
+        EXPECT_EQ(3, reader->stats().lake_prepared_tablet_zone_map_pruned_segments);
+        EXPECT_EQ(66, reader->stats().segment_stats_filtered);
+        reader->close();
     }
 }
 
