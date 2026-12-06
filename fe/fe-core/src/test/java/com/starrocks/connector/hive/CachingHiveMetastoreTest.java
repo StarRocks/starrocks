@@ -30,13 +30,9 @@ import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import mockit.Delegate;
 import mockit.Expectations;
-<<<<<<< HEAD
-=======
 import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
-import org.apache.hadoop.conf.Configuration;
->>>>>>> 273a91a ([BugFix] Reload stale Hive partition cache entries of a table in one request (#85614))
 import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -44,11 +40,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.InvocationTargetException;
-<<<<<<< HEAD
-=======
-import java.nio.file.Files;
 import java.util.ArrayList;
->>>>>>> 273a91a ([BugFix] Reload stale Hive partition cache entries of a table in one request (#85614))
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
