@@ -78,6 +78,33 @@ public class IcebergPartitionSourceRangesTest {
         return IcebergPartitionSourceRanges.compute(schema, Map.of(spec.specId(), spec), List.of(manifests));
     }
 
+    private static Map<String, Double> granules(PartitionSpec... specs) {
+        org.apache.iceberg.Table nativeTable = mock(org.apache.iceberg.Table.class);
+        when(nativeTable.schema()).thenReturn(SCHEMA);
+        Map<Integer, PartitionSpec> byId = new java.util.HashMap<>();
+        for (int i = 0; i < specs.length; i++) {
+            byId.put(i, specs[i]);
+        }
+        when(nativeTable.specs()).thenReturn(byId);
+        com.starrocks.catalog.IcebergTable table = mock(com.starrocks.catalog.IcebergTable.class);
+        when(table.isUnPartitioned()).thenReturn(false);
+        when(table.getNativeTable()).thenReturn(nativeTable);
+        return IcebergPartitionSourceRanges.granules(table);
+    }
+
+    @Test
+    public void testGranulesNeedOneUnbucketedColumnInEverySpec() {
+        PartitionSpec hour = PartitionSpec.builderFor(SCHEMA).hour("ts").build();
+        PartitionSpec day = PartitionSpec.builderFor(SCHEMA).day("ts").build();
+        assertEquals(Map.of("ts", 3600.0), granules(hour, day));
+        assertEquals(Map.of("dt", 0.0), granules(PartitionSpec.builderFor(SCHEMA).day("dt").build()));
+        // a bucket of the column in an older spec
+        assertTrue(granules(PartitionSpec.builderFor(SCHEMA).bucket("ts", 8).build(), day).isEmpty());
+        // two dimensions in one spec, or over time
+        assertTrue(granules(PartitionSpec.builderFor(SCHEMA).identity("id").day("ts").build()).isEmpty());
+        assertTrue(granules(PartitionSpec.builderFor(SCHEMA).identity("id").build(), day).isEmpty());
+    }
+
     @Test
     public void testDayTransformUnionAcrossManifests() {
         PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).day("ts").build();
