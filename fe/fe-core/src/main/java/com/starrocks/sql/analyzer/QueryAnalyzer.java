@@ -2179,7 +2179,7 @@ public class QueryAnalyzer {
             }
             // PARTITION (col = value) keeps the value apart from the partition names, and no read path resolves it,
             // so it would read no partition of a partitioned table and every row of an unpartitioned one.
-            if (partitionNamesObject != null && partitionNamesObject.isKeyPartitionNames()) {
+            if (partitionNamesObject != null && partitionNamesObject.isStaticKeyPartitionInsert()) {
                 throw unsupportedException(String.format("PARTITION (column = value) is not supported when reading "
                         + "table '%s'; specify partition names, as in PARTITION (p1), or filter the rows with WHERE",
                         table.getName()));
