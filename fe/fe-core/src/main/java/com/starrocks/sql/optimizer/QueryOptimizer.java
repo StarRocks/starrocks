@@ -363,7 +363,12 @@ public class QueryOptimizer extends Optimizer {
             scheduler.rewriteIterative(tree, rootTaskContext, new MergeProjectWithChildRule(false));
             CTEUtils.collectForceCteStatisticsOutsideMemo(tree, context);
             deriveLogicalProperty(tree);
-            scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule());
+            // Same condition under which the memo optimization registers the join commutativity rules.
+            SessionVariable sessionVariable = rootTaskContext.getOptimizerContext().getSessionVariable();
+            boolean canCommuteInnerJoin = !sessionVariable.isDisableJoinReorder() &&
+                    Utils.countJoinNodeSize(tree, JoinOperator.innerCrossJoinSet()) <
+                            sessionVariable.getCboMaxReorderNode();
+            scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule(canCommuteInnerJoin));
             tree = new SeparateProjectRule().rewrite(tree, rootTaskContext);
             tree.clearStatsAndInitOutputInfo();
             deriveLogicalProperty(tree);
