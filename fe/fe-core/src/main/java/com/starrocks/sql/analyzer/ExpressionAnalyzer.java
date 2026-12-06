@@ -563,7 +563,7 @@ public class ExpressionAnalyzer {
                 } catch (AnalysisException e) {
                     throw new SemanticException(e.getMessage());
                 }
-            } else {
+            } else if (node.getType() == null || !node.getType().hasNestedGeoType()) {
                 node.setType(ArrayType.ARRAY_NULL);
             }
             return null;
@@ -602,7 +602,7 @@ public class ExpressionAnalyzer {
                 } catch (AnalysisException e) {
                     throw new SemanticException(e.getMessage());
                 }
-            } else {
+            } else if (node.getType() == null || !node.getType().hasNestedGeoType()) {
                 node.setType(new MapType(NullType.NULL, NullType.NULL));
             }
             return null;
