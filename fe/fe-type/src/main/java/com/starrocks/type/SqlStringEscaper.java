@@ -14,12 +14,15 @@
 
 package com.starrocks.type;
 
+import java.util.Objects;
+
 public final class SqlStringEscaper {
     private SqlStringEscaper() {
     }
 
     /** Escapes the body of a single-quoted SQL literal, without adding the surrounding quotes. */
     public static String escapeSingleQuoted(String value) {
+        Objects.requireNonNull(value);
         return value.replace("\\", "\\\\").replace("'", "''");
     }
 }

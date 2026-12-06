@@ -63,34 +63,19 @@ public class AstBuilderUtils {
         for (int i = 0; i < strLen; ++i) {
             char c = str.charAt(i);
             if (c == '\\' && (i + 1) < strLen) {
-                switch (str.charAt(i + 1)) {
-                    case 'n':
-                        writer.append('\n');
-                        break;
-                    case 't':
-                        writer.append('\t');
-                        break;
-                    case 'r':
-                        writer.append('\r');
-                        break;
-                    case 'b':
-                        writer.append('\b');
-                        break;
-                    case '0':
-                        writer.append('\0'); // Ascii null
-                        break;
-                    case 'Z': // ^Z must be escaped on Win32
-                        writer.append('\032');
-                        break;
-                    case '_':
-                    case '%':
-                        writer.append('\\'); // remember prefix for wildcard
-                        /* Fall through */
-                    default:
-                        writer.append(str.charAt(i + 1));
-                        break;
+                char escaped = str.charAt(++i);
+                if (escaped == '_' || escaped == '%') {
+                    writer.append('\\'); // remember prefix for wildcard
                 }
-                i++;
+                writer.append(switch (escaped) {
+                    case 'n' -> '\n';
+                    case 't' -> '\t';
+                    case 'r' -> '\r';
+                    case 'b' -> '\b';
+                    case '0' -> '\0';
+                    case 'Z' -> '\032'; // ^Z must be escaped on Win32
+                    default -> escaped;
+                });
             } else {
                 writer.append(c);
             }
