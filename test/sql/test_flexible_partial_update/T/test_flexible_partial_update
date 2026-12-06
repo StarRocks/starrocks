@@ -1,0 +1,178 @@
+-- name: test_flexible_partial_update_disabled @cloud @sequential
+create database test_flex_pu_off_${uuid0};
+use test_flex_pu_off_${uuid0};
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
+sync;
+-- enable_flexible_partial_update is off on the BE and the FE: the token is refused instead of being ignored
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
+-- on the BE only: the FE refuses to plan it
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+-- the other partial update modes are unaffected
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "partial_update:true" -H "partial_update_mode:column" -H "columns:pk,c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.csv ${url}/api/test_flex_pu_off_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+drop database test_flex_pu_off_${uuid0} force;
+
+-- name: test_flexible_partial_update @cloud @sequential
+create database test_flex_pu_${uuid0};
+use test_flex_pu_${uuid0};
+admin set frontend config ("enable_flexible_partial_update" = "true");
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+CREATE TABLE t_row (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_${uuid0}/t_row/_stream_load
+sync;
+-- each row updates only the columns present in it: pk=1 sets c1; pk=2 sets c2 and an explicit NULL c3; pk=3 sets
+-- c1 and c3; pk=4 is deleted; pk=6 and pk=7 are new keys whose omitted columns take the column defaults
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json ${url}/api/test_flex_pu_${uuid0}/t_row/_stream_load
+sync;
+select * from t_row order by pk;
+-- a second load on top of the first one
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json ${url}/api/test_flex_pu_${uuid0}/t_row/_stream_load
+sync;
+select * from t_row order by pk;
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database test_flex_pu_${uuid0} force;
+
+-- name: test_flexible_partial_update_rejected @cloud @sequential
+create database test_flex_pu_reject_${uuid0};
+use test_flex_pu_reject_${uuid0};
+admin set frontend config ("enable_flexible_partial_update" = "true");
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT)
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+CREATE TABLE t_ai (pk BIGINT NOT NULL, ai BIGINT NOT NULL AUTO_INCREMENT, c1 BIGINT, c2 BIGINT)
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+-- no flexible-aware conditional update
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "merge_condition:c1" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+-- a column computed from others is in no row's column set
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2=c1+1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+-- a row can omit a column only in JSON
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.csv ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t_ai/_stream_load
+-- the column-mode apply (partial_update_mode=flexible) is not supported yet
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_reject_${uuid0}/t/_stream_load
+select count(*) from t;
+select count(*) from t_ai;
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database test_flex_pu_reject_${uuid0} force;
+
+-- name: test_flexible_partial_update_renamed_column @cloud @sequential
+create database test_flex_pu_rename_${uuid0};
+use test_flex_pu_rename_${uuid0};
+admin set frontend config ("enable_flexible_partial_update" = "true");
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_rename_${uuid0}/t/_stream_load
+sync;
+-- swap the names of c1 and c2: a load names the columns by their current names, while the tablets keep the
+-- names the columns were created with
+ALTER TABLE t RENAME COLUMN c1 TO c_tmp;
+ALTER TABLE t RENAME COLUMN c2 TO c1;
+ALTER TABLE t RENAME COLUMN c_tmp TO c2;
+-- pk=1 sets c1 and leaves c2, the column created as c1, alone
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_rename_${uuid0}/t/_stream_load
+sync;
+select pk, c1, c2, c3 from t order by pk;
+-- pk=1 sets c2; pk=6 is a new key whose omitted columns take the column defaults
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json ${url}/api/test_flex_pu_rename_${uuid0}/t/_stream_load
+sync;
+select pk, c1, c2, c3 from t order by pk;
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database test_flex_pu_rename_${uuid0} force;
+
+-- name: test_flexible_partial_update_not_null @cloud @sequential
+create database test_flex_pu_not_null_${uuid0};
+use test_flex_pu_not_null_${uuid0};
+admin set frontend config ("enable_flexible_partial_update" = "true");
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT NOT NULL, c2 BIGINT NOT NULL DEFAULT "7", c3 BIGINT)
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_not_null_${uuid0}/t/_stream_load
+sync;
+-- a row may omit a NOT NULL column: pk=1 and pk=2 leave c1 or c2 alone, pk=4 is deleted by a row carrying only
+-- the key, and the new key pk=6 takes the default of c2 and, for c1 which has none, the type's zero value
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_not_null.json ${url}/api/test_flex_pu_not_null_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- an explicit NULL into a NOT NULL column is still filtered: pk=3 is left alone, pk=5 sets c2
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "max_filter_ratio:0.5" -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_not_null_explicit.json ${url}/api/test_flex_pu_not_null_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database test_flex_pu_not_null_${uuid0} force;
+
+-- name: test_flexible_partial_update_key_sort_key @cloud @sequential
+create database test_flex_pu_sort_key_${uuid0};
+use test_flex_pu_sort_key_${uuid0};
+admin set frontend config ("enable_flexible_partial_update" = "true");
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+-- a sort key made only of key columns is allowed: every row carries the whole key
+CREATE TABLE t (pk BIGINT NOT NULL, pk2 BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk, pk2) DISTRIBUTED BY HASH(pk) BUCKETS 1 ORDER BY (pk2, pk) PROPERTIES("replication_num" = "1");
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,pk2,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_sort_key_base.csv ${url}/api/test_flex_pu_sort_key_${uuid0}/t/_stream_load
+sync;
+-- pk=1 sets c1; pk=2 sets c2 and an explicit NULL c3; pk=3 is deleted; pk=4 sets c3; pk=5 is a new key whose
+-- omitted columns take the column defaults
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,pk2,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_sort_key.json ${url}/api/test_flex_pu_sort_key_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+select pk, c2 from t where pk2 = 5;
+CLEANUP {
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database if exists test_flex_pu_sort_key_${uuid0} force;
+} END CLEANUP
+
+-- name: test_flexible_partial_update_value_sort_key @cloud @sequential
+create database test_flex_pu_value_sort_key_${uuid0};
+use test_flex_pu_value_sort_key_${uuid0};
+admin set frontend config ("enable_flexible_partial_update" = "true");
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+-- the sort key leads with a value column: every row that is not a delete must carry it, while a delete needs
+-- only the key
+CREATE TABLE t (pk BIGINT NOT NULL, s BIGINT, c1 BIGINT, c2 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 ORDER BY (s, pk) PROPERTIES("replication_num" = "1");
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,s,c1,c2" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key_base.csv ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load
+sync;
+-- pk=1 sets c1 and keeps s; pk=2 moves to s=55 and sets an explicit NULL c2; pk=3 is deleted by a row carrying
+-- only the key; pk=4 sets an explicit NULL s; pk=5 has two rows, the last one moving it to s=15; pk=7 and pk=8
+-- are new keys whose omitted columns take the column defaults
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,s,c1,c2,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+-- a filter on the sort key seeks through the short key index of every segment: a row moved by a new s is found
+-- only under it
+select pk, s from t where s = 15;
+select pk, s from t where s = 20;
+select pk, s from t where s between 10 and 30 order by pk;
+select pk, s from t where s > 30 order by pk;
+select pk, s from t where s < 20 order by pk;
+select pk, s from t where s in (5, 50, 55) order by pk;
+select pk from t where s is null;
+-- a row that is not a delete and omits s fails the whole load, and so does a columns header without s
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,s,c1,c2" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key_missing.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load 2>/dev/null | grep -oE '"Status": *"Fail"|a row omits sort key column .s.'
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load 2>/dev/null | grep -oE '"Status": *"Fail"|partial update on table with sort key must provide all sort key columns'
+sync;
+select * from t order by pk;
+-- deletes that omit s, one of them carrying a value column; pk=1 moves to s=12
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,s,c1,c2,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_value_sort_key_delete.json ${url}/api/test_flex_pu_value_sort_key_${uuid0}/t/_stream_load
+sync;
+select * from t order by pk;
+select pk, s from t where s between 0 and 100 order by pk;
+select pk, s from t where s = 10;
+CLEANUP {
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database if exists test_flex_pu_value_sort_key_${uuid0} force;
+} END CLEANUP

@@ -23,6 +23,8 @@
 
 #include "column/chunk.h"
 #include "column/column.h"
+#include "column/column_helper.h"
+#include "column/fixed_length_column.h"
 #include "column/raw_data_visitor.h"
 #include "common/config_ingest_fwd.h"
 #include "common/config_lake_fwd.h"
@@ -253,6 +255,9 @@ private:
 
     Status check_partial_update_with_sort_key(const Chunk& chunk);
 
+    // Flexible partial update: fails when an upsert row of |chunk| at |indexes| omits a column of the sort key.
+    Status check_flexible_rows_with_sort_key(const Chunk& chunk, const uint32_t* indexes, uint32_t indexes_size);
+
     bool is_partial_update() const;
 
     Status merge_blocks_to_segments();
@@ -317,6 +322,25 @@ private:
 
     PartialUpdateMode _partial_update_mode;
     bool _partial_schema_with_sort_key_conflict = false;
+<<<<<<< HEAD
+=======
+    // Flexible partial update: the explicit PTabletWriterOpenRequest.flexible_partial_update flag threaded
+    // in through DeltaWriterBuilder::set_flexible_partial_update (never inferred from the slot names).
+    // When true FE has injected the hidden "__cset__" slot directly before "__op".
+    bool _flexible_partial_update = false;
+    // Flexible partial update: merges the rows of a repeated key in every memtable, and owns the column-set
+    // dictionary of this writer that the written "__cset__" ids refer to.
+    std::unique_ptr<FlexibleRowMerger> _flexible_row_merger;
+    // Flexible partial update: the slots of "__cset__" and of "__op" (-1 when the load has none).
+    SlotId _cset_slot_id = -1;
+    SlotId _op_slot_id = -1;
+    // Flexible partial update on a table whose sort key holds a value column: for every set id of the load's
+    // dictionary that a row checked so far uses, the value column of the sort key (a memtable column) that the
+    // set omits, kSetDeclaresSortKey, or kSetUnchecked. Indexed by the load's set id.
+    static constexpr int32_t kSetDeclaresSortKey = -1;
+    static constexpr int32_t kSetUnchecked = -2;
+    std::vector<int32_t> _omitted_sort_key_column_of_set;
+>>>>>>> ce8177c ([Enhancement] Allow flexible partial update on a table whose sort key holds a value column (#85848))
 
     int64_t _last_write_ts = 0;
 
@@ -554,6 +578,54 @@ Status DeltaWriterImpl::build_schema_and_writer() {
     return Status::OK();
 }
 
+<<<<<<< HEAD
+=======
+void DeltaWriterImpl::init_memtable_schema() {
+    _write_schema_for_mem_table = MemTable::convert_schema(_write_schema, _slots);
+    if (_flexible_partial_update) {
+        // init_write_schema() appends "__cset__" as the last column of _write_schema, and "__op", when
+        // the load has it, follows it in the memtable schema.
+        const int cset_column = static_cast<int>(_write_schema->num_columns()) - 1;
+        const int last_field = static_cast<int>(_write_schema_for_mem_table.num_fields()) - 1;
+        DCHECK_EQ(LOAD_CSET_COLUMN, _write_schema_for_mem_table.field(cset_column)->name());
+        const int op_column = last_field > cset_column ? last_field : -1;
+        _flexible_row_merger =
+                std::make_unique<FlexibleRowMerger>(_txn_id, _write_schema_for_mem_table, cset_column, op_column);
+        // MemTable::insert() fills memtable column i from slot i.
+        _cset_slot_id = (*_slots)[cset_column]->id();
+        _op_slot_id = op_column >= 0 ? (*_slots)[op_column]->id() : -1;
+    }
+
+    // A flexible partial update appends a synthetic "__cset__" column to _write_schema that maps to
+    // no tablet column, so _write_schema may hold one column more than the tablet schema and
+    // _write_column_ids is exactly one shorter than _write_schema.
+    const size_t synthetic_columns = _flexible_partial_update ? 1 : 0;
+    DCHECK_LE(_write_schema->num_columns(), _tablet_schema->num_columns() + synthetic_columns);
+    DCHECK_GE(_write_schema_for_mem_table.num_fields(), _write_schema->num_columns());
+    if (_write_schema->num_columns() < _tablet_schema->num_columns()) {
+        DCHECK_EQ(_write_column_ids.size() + synthetic_columns, _write_schema->num_columns());
+    }
+}
+
+void DeltaWriterImpl::init_partial_update_buffer_limit() {
+    if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && is_partial_update() &&
+        _partial_update_mode != PartialUpdateMode::COLUMN_UPDATE_MODE &&
+        _partial_update_mode != PartialUpdateMode::COLUMN_UPSERT_MODE) {
+        // calucate max buffer rows for partial update (row mode).
+        int64_t avg_row_size = _tablet_manager->get_average_row_size_from_latest_metadata(_tablet_id);
+        if (avg_row_size <= 0) {
+            // If tablet is a new created tablet and has no historical data, average_row_size is 0
+            // And we use schema size as average row size. If there are complex type(i.e. BITMAP/ARRAY) or varchar,
+            // we will consider it as 16 bytes.
+            avg_row_size = _tablet_schema->estimate_row_size(16);
+        }
+        if (avg_row_size > 0) {
+            _max_buffer_rows = _max_buffer_size / avg_row_size;
+        }
+    }
+}
+
+>>>>>>> ce8177c ([Enhancement] Allow flexible partial update on a table whose sort key holds a value column (#85848))
 inline Status DeltaWriterImpl::reset_memtable() {
     RETURN_IF_ERROR(build_schema_and_writer());
     // Install the memtable only once prepare() accepts it. write() skips this function while _mem_table is set, so a
@@ -707,7 +779,14 @@ Status DeltaWriterImpl::check_partial_update_with_sort_key(const Chunk& chunk) {
             RawDataVisitor visitor;
             RETURN_IF_ERROR(op_column->accept(&visitor));
             const auto* ops = visitor.result();
-            ok = !std::any_of(ops, ops + chunk.num_rows(), [](auto op) { return op == TOpType::UPSERT; });
+            if (_flexible_partial_update) {
+                // Only a delete writes no row. MemTable::_split_upserts_deletes() writes a row whose op is neither
+                // UPSERT nor DELETE as an upsert when its memtable holds no delete, so a flexible load treats such
+                // a row as an upsert here, as check_flexible_rows_with_sort_key() does.
+                ok = std::all_of(ops, ops + chunk.num_rows(), [](auto op) { return op == TOpType::DELETE; });
+            } else {
+                ok = !std::any_of(ops, ops + chunk.num_rows(), [](auto op) { return op == TOpType::UPSERT; });
+            }
         } else {
             ok = false;
         }
@@ -721,6 +800,64 @@ Status DeltaWriterImpl::check_partial_update_with_sort_key(const Chunk& chunk) {
             LOG(WARNING) << msg;
             return Status::NotSupported(msg);
         }
+    }
+    return Status::OK();
+}
+
+// A flexible row writes only the columns of its column set and carries a placeholder in the others. The
+// memtable orders the rows of a segment by the sort key, and the publish keeps that order when it fills in the
+// columns a row omits, so a row that omitted a value column of the sort key would be ordered by its placeholder
+// and leave the segment out of order for its short key index. check_partial_update_with_sort_key() rejects a
+// load whose columns lack a sort key column; this applies the same rule to every upsert row. It runs here, before
+// the rows enter the memtable, so that the load fails on the chunk that carries such a row, and whether it fails
+// depends on the rows the load sends, not on the rows that are left once the memtable merges a key's rows. A
+// delete needs only the primary key.
+Status DeltaWriterImpl::check_flexible_rows_with_sort_key(const Chunk& chunk, const uint32_t* indexes,
+                                                          uint32_t indexes_size) {
+    if (_flexible_row_merger == nullptr || !_flexible_row_merger->sort_key_has_value_columns()) {
+        return Status::OK();
+    }
+    const ColumnPtr& cset_column = chunk.get_column_by_slot_id(_cset_slot_id);
+    const bool cset_is_const = cset_column->is_constant();
+    const auto* set_ids =
+            down_cast<const Int16Column*>(ColumnHelper::get_data_column(cset_column.get()))->immutable_data().data();
+    const int8_t* ops = nullptr;
+    bool ops_is_const = false;
+    if (_op_slot_id >= 0) {
+        const ColumnPtr& op_column = chunk.get_column_by_slot_id(_op_slot_id);
+        ops_is_const = op_column->is_constant();
+        ops = down_cast<const Int8Column*>(ColumnHelper::get_data_column(op_column.get()))->immutable_data().data();
+    }
+    for (uint32_t i = 0; i < indexes_size; ++i) {
+        const uint32_t row = indexes[i];
+        // Only a delete is exempt. MemTable::_split_upserts_deletes() writes a row whose op is neither UPSERT nor
+        // DELETE as an upsert when its memtable holds no delete, so such a row is checked like an upsert.
+        if (ops != nullptr && ops[ops_is_const ? 0 : row] == TOpType::DELETE) {
+            continue;
+        }
+        const int16_t set_id = set_ids[cset_is_const ? 0 : row];
+        if (UNLIKELY(set_id < 0)) {
+            return Status::InternalError(fmt::format("flexible partial update: invalid set-id {}", set_id));
+        }
+        if (static_cast<size_t>(set_id) >= _omitted_sort_key_column_of_set.size()) {
+            _omitted_sort_key_column_of_set.resize(static_cast<size_t>(set_id) + 1, kSetUnchecked);
+        }
+        int32_t& omitted = _omitted_sort_key_column_of_set[set_id];
+        if (UNLIKELY(omitted == kSetUnchecked)) {
+            ASSIGN_OR_RETURN(omitted, _flexible_row_merger->first_omitted_sort_key_column(set_id));
+        }
+        if (LIKELY(omitted == kSetDeclaresSortKey)) {
+            continue;
+        }
+        const auto column = _write_schema_for_mem_table.field(omitted)->name();
+        // Neither the log nor the error carries the row's key, which is the user's data: the async delta writer
+        // logs the error too. The column name tells the loader which field its rows lack.
+        LOG(WARNING) << "flexible partial update: an upsert row omits sort key column '" << column
+                     << "', tablet_id=" << _tablet_id << " txn_id=" << _txn_id;
+        return Status::NotSupported(fmt::format(
+                "flexible partial update on table with sort key must provide all sort key columns in every row "
+                "except a delete, but a row omits sort key column '{}'",
+                column));
     }
     return Status::OK();
 }
@@ -750,6 +887,7 @@ Status DeltaWriterImpl::write(const Chunk& chunk, const uint32_t* indexes, uint3
         RETURN_IF_ERROR(reset_memtable());
     }
     RETURN_IF_ERROR(check_partial_update_with_sort_key(chunk));
+    RETURN_IF_ERROR(check_flexible_rows_with_sort_key(chunk, indexes, indexes_size));
     ADD_COUNTER_RELAXED(_stats.write_count, 1);
     ADD_COUNTER_RELAXED(_stats.row_count, indexes_size);
     ADD_COUNTER_RELAXED(_stats.input_bytes, chunk.bytes_usage());
@@ -792,13 +930,49 @@ Status DeltaWriterImpl::init_write_schema() {
     // default value of _write_schema is _tablet_schema
     _write_schema = _tablet_schema;
     if (_slots == nullptr) {
+        // The hidden "__cset__" column of a flexible load is one of its slots.
+        if (_flexible_partial_update) {
+            return Status::InternalError("flexible partial update: the load has no slot descriptors");
+        }
         return Status::OK();
     }
     const auto has_op_column = (this->_slots->size() > 0 && this->_slots->back()->col_name() == "__op");
     const auto write_columns = has_op_column ? _slots->size() - 1 : _slots->size();
 
+<<<<<<< HEAD
     // maybe partial update, change to partial tablet schema
     if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && write_columns < _tablet_schema->num_columns()) {
+=======
+    // Flexible partial update: _flexible_partial_update is the explicit PTabletWriterOpenRequest flag, and
+    // when it is set FE has injected the hidden "__cset__" SMALLINT slot directly before "__op". FE plans
+    // it only for primary key tables, in row mode and without merge_condition; reject anything else here,
+    // before any data is written, because the apply has no flexible-aware path for it.
+    if (_flexible_partial_update) {
+        if (_tablet_schema->keys_type() != KeysType::PRIMARY_KEYS) {
+            return Status::NotSupported("flexible partial update is only supported on primary key tables");
+        }
+        // Only the row-mode apply (partial_update_mode=flexible_row) understands the per-row column sets. The
+        // column-mode apply would overlay the update files' NULL placeholders onto every column a row did
+        // not declare; that mode is not supported yet.
+        if (_partial_update_mode != PartialUpdateMode::ROW_MODE) {
+            return Status::NotSupported(
+                    "flexible partial update is only supported in row mode (partial_update_mode=flexible_row)");
+        }
+        if (!_merge_condition.empty()) {
+            return Status::NotSupported("flexible partial update combined with merge_condition is not supported");
+        }
+        // A sort key may hold value columns: every row that is not a delete must carry them, which
+        // check_partial_update_with_sort_key() and check_flexible_rows_with_sort_key() enforce.
+    }
+
+    // maybe partial update, change to partial tablet schema.
+    // A flexible load always takes this branch: when it lists every column of the table, write_columns
+    // (which counts "__cset__" but not "__op") is not below num_columns, yet "__cset__" must still be
+    // appended to _write_schema -- MemTable::convert_schema expects it there, and without it the memtable
+    // chunk would have one column fewer than _slots.
+    if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS &&
+        (write_columns < _tablet_schema->num_columns() || _flexible_partial_update)) {
+>>>>>>> ce8177c ([Enhancement] Allow flexible partial update on a table whose sort key holds a value column (#85848))
         _write_column_ids.reserve(write_columns);
         for (auto i = 0; i < write_columns; ++i) {
             const auto& slot_col_name = (*_slots)[i]->col_name();

@@ -733,6 +733,137 @@ public class Load {
         LOG.debug("after init column, exprMap: {}", exprsByName);
     }
 
+<<<<<<< HEAD
+=======
+    /**
+     * Reject a flexible partial update (each row updates only the columns present in it) that cannot be applied
+     * correctly. A shape that slips through would not fail: the load would report success and leave some column
+     * of some row silently unapplied, or overwritten with NULL. Rejects:
+     * <ul>
+     * <li>a table that is not a shared-data primary key table: only the shared-data primary key apply
+     * understands the per-row column sets;</li>
+     * <li>a range-distributed table: a split child applies a shared segment at an offset of its tablet range,
+     * which the per-row column sets are not addressed by;</li>
+     * <li>merge_condition: there is no flexible-aware conditional apply;</li>
+     * <li>a `columns` mapping with an expression, and a table with a generated column: a row's column set is
+     * the set of source columns present in that row, so a column computed from others is in no row's set and
+     * would never be applied;</li>
+     * <li>a table with an auto-increment column;</li>
+     * <li>a table that a schema change is rewriting a column of: the shadow column is filled through a mapping,
+     * so it is in no row's column set;</li>
+     * <li>a table with a column named {@link #LOAD_CSET_COLUMN}, which the plan addresses by name;</li>
+     * <li>a table with a vector index column that has no valid default vector, unless {@link #LOAD_OP_COLUMN} is
+     * the constant delete: a row may omit it even when the columns header names it, and a new key would then get
+     * an empty vector, which the vector index rejects at publish.</li>
+     * </ul>
+     * <p>A table whose sort key (ORDER BY) holds value columns is accepted. The BE orders the rows of a segment by
+     * their sort key before the publish fills in the columns a row omits, so a row that omitted a sort key
+     * column would be placed by its NULL placeholder and leave the segment out of order for its short key
+     * index. The BE therefore fails the load when an upsert row omits a sort key column; a delete row needs
+     * only the primary key.
+     */
+    public static void checkFlexiblePartialUpdate(Table tbl, String mergeCondition,
+                                                  List<ImportColumnDesc> columnExprDescs) throws DdlException {
+        if (!tbl.isCloudNativeTableOrMaterializedView() || !(tbl instanceof OlapTable)
+                || ((OlapTable) tbl).getKeysType() != KeysType.PRIMARY_KEYS) {
+            throw new DdlException("Flexible partial update is only supported on shared-data primary key tables");
+        }
+        OlapTable olapTable = (OlapTable) tbl;
+        if (olapTable.isRangeDistribution()) {
+            throw new DdlException("Flexible partial update is not supported on range-distributed tables");
+        }
+        if (mergeCondition != null && !mergeCondition.isEmpty()) {
+            throw new DdlException("Flexible partial update combined with merge_condition is not supported");
+        }
+        if (columnExprDescs != null) {
+            for (ImportColumnDesc desc : columnExprDescs) {
+                if (desc.isColumn() || LOAD_OP_COLUMN.equalsIgnoreCase(desc.getColumnName())) {
+                    continue;
+                }
+                throw new DdlException("Flexible partial update does not support column mappings or expressions"
+                        + " (column '" + desc.getColumnName() + "'): a row's column set is derived from the columns"
+                        + " present in that row, so a derived column would never be applied");
+            }
+        }
+        if (olapTable.hasGeneratedColumn()) {
+            throw new DdlException("Flexible partial update is not supported on a table with a generated column");
+        }
+        // A schema change that rewrites a column installs a shadow column, which a load fills through a mapping from
+        // the origin column, so no row's column set names it: the shadow index would keep the old value of a column
+        // a row updates, and the update would be lost when the schema change finishes.
+        for (Column col : olapTable.getFullSchema()) {
+            if (col.isShadowColumn()) {
+                throw new DdlException("Flexible partial update is not supported while a schema change is rewriting"
+                        + " column '" + Column.removeNamePrefix(col.getName()) + "'. Retry after the schema change"
+                        + " finishes");
+            }
+        }
+        // Scan the schema rather than calling getColumn(name): names are case-insensitive (Table.nameToColumn).
+        for (Column col : olapTable.getBaseSchema()) {
+            if (col.isAutoIncrement()) {
+                throw new DdlException(
+                        "Flexible partial update is not supported on a table with an auto-increment column");
+            }
+            if (LOAD_CSET_COLUMN.equalsIgnoreCase(col.getName())) {
+                throw new DdlException("Flexible partial update is not supported on a table with a column named "
+                        + LOAD_CSET_COLUMN + " (the name is used for the hidden per-row column-set column)");
+            }
+        }
+        // getPartialUpateColumns runs this check on the columns header of a plain partial update. A flexible row
+        // may omit any column but the keys, so here every row has to be taken as carrying only the keys. As there,
+        // a load whose __op is the constant delete writes no rows, so it cannot leave a new key without a vector.
+        if (columnExprDescs == null || !isConstantDeleteLoad(columnExprDescs)) {
+            List<String> keyColumns = new ArrayList<>();
+            for (Column col : olapTable.getBaseSchema()) {
+                if (col.isKey()) {
+                    keyColumns.add(col.getName());
+                }
+            }
+            Optional<String> vectorIndexError =
+                    IndexAnalyzer.findPartialUpdateVectorIndexError(olapTable, keyColumns);
+            if (vectorIndexError.isPresent()) {
+                throw new DdlException("Flexible partial update is not supported on a table with a vector index"
+                        + " column that has no valid default vector, because any row may omit the column. Give the"
+                        + " column a default vector the index accepts, or use a plain partial update whose columns"
+                        + " include it. Detail: " + vectorIndexError.get());
+            }
+        }
+    }
+
+    /**
+     * Decide whether a load that asks for a flexible partial update (partial_update_mode=flexible_row) is
+     * planned as one. It either is, or the load fails: the flexible bit is never dropped
+     * silently, because the same load planned as a plain partial update would overwrite the columns a row omits
+     * with NULL. Requires {@code Config.enable_flexible_partial_update}.
+     *
+     * @return true when the plan must carry the hidden {@link #LOAD_CSET_COLUMN} column
+     */
+    public static boolean resolveFlexiblePartialUpdate(Table tbl, boolean flexibleRequested, String mergeCondition,
+                                                       List<ImportColumnDesc> columnExprDescs) throws DdlException {
+        if (!flexibleRequested) {
+            return false;
+        }
+        if (!Config.enable_flexible_partial_update) {
+            throw new DdlException("Flexible partial update (partial_update_mode=flexible_row) requires "
+                    + "enable_flexible_partial_update to be enabled on the FE and the BE");
+        }
+        checkFlexiblePartialUpdate(tbl, mergeCondition, columnExprDescs);
+        return true;
+    }
+
+    private static boolean isConstantDeleteLoad(List<ImportColumnDesc> columnExprs) {
+        for (ImportColumnDesc desc : columnExprs) {
+            if (LOAD_OP_COLUMN.equalsIgnoreCase(desc.getColumnName())) {
+                Expr expr = desc.getExpr();
+                return (expr instanceof StringLiteral
+                        && "delete".equalsIgnoreCase(((StringLiteral) expr).getStringValue()))
+                        || (expr instanceof IntLiteral && ((IntLiteral) expr).getValue() == TOpType.DELETE.getValue());
+            }
+        }
+        return false;
+    }
+
+>>>>>>> ce8177c ([Enhancement] Allow flexible partial update on a table whose sort key holds a value column (#85848))
     public static List<Column> getPartialUpateColumns(Table tbl, List<ImportColumnDesc> columnExprs,
                                                       List<Boolean> missAutoIncrementColumn) throws StarRocksException {
         Set<String> specified = columnExprs.stream()
