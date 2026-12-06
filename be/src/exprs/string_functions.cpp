@@ -32,12 +32,15 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
+#include <cmath>
 #include <cstring>
 #include <iomanip>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 #include "base/container/raw_container.h"
@@ -4959,6 +4962,69 @@ StatusOr<ColumnPtr> StringFunctions::money_format_double(FunctionContext* contex
     }
 
     return result.build(ColumnHelper::is_all_const(columns));
+}
+
+// Formats a DOUBLE or FLOAT the way Trino casts it to VARCHAR: std::to_chars' shortest round-trip digits in
+// scientific notation, with ".0" added to a one-digit mantissa and the exponent without "+" or leading zeros:
+// 299 -> 2.99E2, 0.1 -> 1.0E-1, 1.5 -> 1.5E0, -0.0 -> -0.0E0.
+template <typename T>
+static std::string trino_floating_point_to_string(T value) {
+    if (std::isnan(value)) {
+        return "NaN";
+    }
+    if (std::isinf(value)) {
+        return value > 0 ? "Infinity" : "-Infinity";
+    }
+    char buffer[64];
+    auto [end, ec] = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::scientific);
+    DCHECK(ec == std::errc());
+    std::string_view text(buffer, end - buffer);
+    size_t exponent_pos = text.find('e');
+    DCHECK(exponent_pos != std::string_view::npos);
+    std::string_view mantissa = text.substr(0, exponent_pos);
+    // The exponent always has a sign and at least two digits, e.g. "+02", "-01" or "+308".
+    std::string_view exponent = text.substr(exponent_pos + 1);
+
+    std::string result(mantissa);
+    if (mantissa.find('.') == std::string_view::npos) {
+        result.append(".0");
+    }
+    result.push_back('E');
+    if (exponent[0] == '-') {
+        result.push_back('-');
+    }
+    size_t first_digit = 1;
+    while (first_digit + 1 < exponent.size() && exponent[first_digit] == '0') {
+        ++first_digit;
+    }
+    result.append(exponent.substr(first_digit));
+    return result;
+}
+
+template <LogicalType LT>
+static StatusOr<ColumnPtr> trino_floating_point_to_varchar(const starrocks::Columns& columns) {
+    auto viewer = ColumnViewer<LT>(columns[0]);
+    auto size = columns[0]->size();
+    ColumnBuilder<TYPE_VARCHAR> result(size);
+    for (int row = 0; row < size; ++row) {
+        if (viewer.is_null(row)) {
+            result.append_null();
+            continue;
+        }
+        std::string text = trino_floating_point_to_string(viewer.value(row));
+        result.append(Slice(text.data(), text.size()));
+    }
+    return result.build(ColumnHelper::is_all_const(columns));
+}
+
+StatusOr<ColumnPtr> StringFunctions::trino_double_to_varchar(FunctionContext* context,
+                                                             const starrocks::Columns& columns) {
+    return trino_floating_point_to_varchar<TYPE_DOUBLE>(columns);
+}
+
+StatusOr<ColumnPtr> StringFunctions::trino_float_to_varchar(FunctionContext* context,
+                                                            const starrocks::Columns& columns) {
+    return trino_floating_point_to_varchar<TYPE_FLOAT>(columns);
 }
 
 StatusOr<ColumnPtr> StringFunctions::money_format_bigint(FunctionContext* context, const starrocks::Columns& columns) {

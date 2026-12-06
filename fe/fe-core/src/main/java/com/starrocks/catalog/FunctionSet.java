@@ -254,6 +254,7 @@ public class FunctionSet {
     public static final String LTRIM = "ltrim";
     public static final String RTRIM = "rtrim";
     public static final String MONEY_FORMAT = "money_format";
+    public static final String TRINO_DOUBLE_TO_VARCHAR = "trino_double_to_varchar";
     public static final String NULL_OR_EMPTY = "null_or_empty";
     public static final String REGEXP_EXTRACT = "regexp_extract";
     public static final String REGEXP_REPLACE = "regexp_replace";
