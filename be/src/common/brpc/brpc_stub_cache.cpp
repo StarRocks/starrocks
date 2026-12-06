@@ -349,8 +349,7 @@ StatusOr<BrpcStubCache::StubSelection> BrpcStubCache::StubPool::acquire_least_lo
         auto stub = _create_stub_locked(endpoint);
         if (stub != nullptr) {
             _last_least_loaded_idx = static_cast<int64_t>(size);
-            return StubSelection{.reservation = stub->reserve_rpc(payload_bytes),
-                                 .created_on_contention = size > 0};
+            return StubSelection{.reservation = stub->reserve_rpc(payload_bytes), .created_on_contention = size > 0};
         }
         LOG(WARNING) << "Failed to create bRPC stub on contention for endpoint: " << endpoint;
     }

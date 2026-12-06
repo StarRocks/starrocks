@@ -130,9 +130,9 @@ private:
     // channel was given at Channel::init, which BrpcStubCache hands out in round-robin order. Least-loaded picks the
     // least-loaded stub of the destination's pool, and falls back to the channel's stub when there is no pool.
     PInternalService_RecoverableStub::RpcInFlightGuard _select_stub_round_robin(const TransmitChunkInfo& request,
-                                                                               int64_t payload_bytes);
-    PInternalService_RecoverableStub::RpcInFlightGuard _select_stub_least_loaded(const TransmitChunkInfo& request,
                                                                                 int64_t payload_bytes);
+    PInternalService_RecoverableStub::RpcInFlightGuard _select_stub_least_loaded(const TransmitChunkInfo& request,
+                                                                                 int64_t payload_bytes);
 
     // Roughly estimate network time which is defined as the time between sending a and receiving a packet,
     // and the processing time of both sides are excluded
