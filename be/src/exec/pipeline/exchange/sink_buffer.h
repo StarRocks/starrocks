@@ -228,10 +228,6 @@ private:
     // The most RPCs and payload bytes already in flight on the stub when this sink sent an RPC.
     std::atomic<int64_t> _peak_connection_in_flight_rpc = 0;
     std::atomic<int64_t> _peak_connection_in_flight_bytes = 0;
-    // RPCs sent on a connection created because all existing ones were busy, and RPCs sent on a busy connection
-    // because the per-server connection limit had been reached.
-    std::atomic<int64_t> _rpc_stub_created_on_contention_count = 0;
-    std::atomic<int64_t> _rpc_selection_at_connection_limit_count = 0;
 
     std::unique_ptr<MemTracker> _buffered_mem_usage;
     // RuntimeProfile counters

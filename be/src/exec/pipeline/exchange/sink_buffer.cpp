@@ -239,13 +239,6 @@ void SinkBuffer::update_profile(RuntimeProfile* profile) {
     COUNTER_SET(peak_connection_in_flight_bytes_counter,
                 _peak_connection_in_flight_bytes.load(std::memory_order_relaxed));
 
-    auto* stub_created_on_contention_count = ADD_COUNTER(profile, "RpcStubCreatedOnContentionCount", TUnit::UNIT);
-    auto* selection_at_connection_limit_count = ADD_COUNTER(profile, "RpcSelectionAtConnectionLimitCount", TUnit::UNIT);
-    COUNTER_SET(stub_created_on_contention_count,
-                _rpc_stub_created_on_contention_count.load(std::memory_order_relaxed));
-    COUNTER_SET(selection_at_connection_limit_count,
-                _rpc_selection_at_connection_limit_count.load(std::memory_order_relaxed));
-
     const int64_t buffer_full_time = _full_time.load();
     const int64_t pending_finish_time = MonotonicNanos() - _pending_timestamp;
     COUNTER_SET(buffer_full_timer, buffer_full_time);
@@ -635,14 +628,7 @@ PInternalService_RecoverableStub::RpcInFlightGuard SinkBuffer::_select_stub_leas
     if (context.stub_pool != nullptr) {
         auto selected = context.stub_pool->acquire_least_loaded(request.brpc_stub->endpoint(), payload_bytes);
         if (selected.ok()) {
-            auto selection = std::move(selected).value();
-            if (selection.created_on_contention) {
-                _rpc_stub_created_on_contention_count.fetch_add(1, std::memory_order_relaxed);
-            }
-            if (selection.selected_at_connection_limit) {
-                _rpc_selection_at_connection_limit_count.fetch_add(1, std::memory_order_relaxed);
-            }
-            return std::move(selection.reservation);
+            return std::move(selected.value().reservation);
         }
     }
     // The pool can expire after a Channel retained its stub. Keep the old dispatch behavior as a safe fallback.

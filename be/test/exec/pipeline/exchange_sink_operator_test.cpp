@@ -739,13 +739,13 @@ TEST_P(SinkBufferStubLoadTest, reports_peak_in_flight_on_stub) {
 }
 
 // single with more than one connection per server selects the least-loaded stub instead of the request's stub;
-// see single_mode_selects_least_loaded_stub_and_reports_contention.
+// see single_mode_selects_least_loaded_stub.
 INSTANTIATE_TEST_SUITE_P(ConnectionTypes, SinkBufferStubLoadTest,
                          testing::Values(std::make_tuple("single", 1), std::make_tuple("pooled", 1),
                                          std::make_tuple("pooled", 2), std::make_tuple("short", 1),
                                          std::make_tuple("short", 2)));
 
-TEST_F(SinkBufferConnectionLoadTest, single_mode_selects_least_loaded_stub_and_reports_contention) {
+TEST_F(SinkBufferConnectionLoadTest, single_mode_selects_least_loaded_stub) {
     config::brpc_connection_type = "single";
     config::brpc_max_connections_per_server = 2;
 
@@ -788,31 +788,30 @@ TEST_F(SinkBufferConnectionLoadTest, single_mode_selects_least_loaded_stub_and_r
     }
     ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
 
+    // The first two RPCs each get their own stub (an idle one, then a new one), and the third, at the
+    // connection limit, shares one of them.
     auto pool = cache.get_or_create_pool(initial_stub->endpoint());
     ASSERT_EQ(2, pool->_stubs.size());
-    EXPECT_EQ(3, pool->_stubs[0]->num_in_flight_rpcs() + pool->_stubs[1]->num_in_flight_rpcs());
+    const auto in_flight_0 = pool->_stubs[0]->num_in_flight_rpcs();
+    const auto in_flight_1 = pool->_stubs[1]->num_in_flight_rpcs();
+    EXPECT_EQ(1, std::min(in_flight_0, in_flight_1));
+    EXPECT_EQ(2, std::max(in_flight_0, in_flight_1));
 
     // The first exchange takes the idle stub.
     RuntimeProfile first_profile("first single exchange");
     buffers[0]->update_profile(&first_profile);
     EXPECT_EQ(0, first_profile.get_counter("PeakConnectionInFlightRpcNum")->value());
-    EXPECT_EQ(0, first_profile.get_counter("RpcStubCreatedOnContentionCount")->value());
-    EXPECT_EQ(0, first_profile.get_counter("RpcSelectionAtConnectionLimitCount")->value());
 
     // The second finds it busy and creates another stub.
     RuntimeProfile second_profile("second single exchange");
     buffers[1]->update_profile(&second_profile);
     EXPECT_EQ(0, second_profile.get_counter("PeakConnectionInFlightRpcNum")->value());
-    EXPECT_EQ(1, second_profile.get_counter("RpcStubCreatedOnContentionCount")->value());
-    EXPECT_EQ(0, second_profile.get_counter("RpcSelectionAtConnectionLimitCount")->value());
 
     // The third is at the connection limit and shares a busy stub.
     RuntimeProfile third_profile("third single exchange");
     buffers[2]->update_profile(&third_profile);
     EXPECT_EQ(1, third_profile.get_counter("PeakConnectionInFlightRpcNum")->value());
     EXPECT_GT(third_profile.get_counter("PeakConnectionInFlightBytes")->value(), 0);
-    EXPECT_EQ(0, third_profile.get_counter("RpcStubCreatedOnContentionCount")->value());
-    EXPECT_EQ(1, third_profile.get_counter("RpcSelectionAtConnectionLimitCount")->value());
 
     // Cancelling fails the in-flight RPCs on the client side, which releases their accounting.
     cancel_and_wait(buffers);
