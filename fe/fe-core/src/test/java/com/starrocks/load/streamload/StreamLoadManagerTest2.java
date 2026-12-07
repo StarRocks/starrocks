@@ -20,10 +20,33 @@ import com.starrocks.catalog.HashDistributionInfo;
 import com.starrocks.catalog.KeysType;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.PartitionInfo;
+import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.transaction.TransactionState;
+import com.starrocks.transaction.TransactionStatus;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 public class StreamLoadManagerTest2 {
+
+    @Test
+    public void testReplayAbortedTransactionAfterDeserializingTask() {
+        StreamLoadMgr followerStreamLoadMgr = new StreamLoadMgr();
+        StreamLoadTask task = new StreamLoadTask(40007L, new Database(), new OlapTable(),
+                "replay_aborted", "test_user", "", 10000, 2, 0, System.currentTimeMillis(), 0);
+        StreamLoadTask replayedTask = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(task), StreamLoadTask.class);
+        followerStreamLoadMgr.replayCreateLoadTask(replayedTask);
+        try {
+            TransactionState transaction = new TransactionState();
+            transaction.addCallbackId(task.getId());
+            transaction.setTransactionStatus(TransactionStatus.ABORTED);
+            transaction.replaySetTransactionStatus();
+
+            Assertions.assertEquals(StreamLoadTask.State.CANCELLED.name(), replayedTask.getStateName());
+        } finally {
+            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().removeCallback(task.getId());
+        }
+    }
 
     @Test
     public void testGetRunningTaskCount() {
