@@ -622,8 +622,7 @@ SinkBuffer::StubSelectionPolicy SinkBuffer::_stub_selection_policy_from_config()
     return StubSelectionPolicy::ROUND_ROBIN;
 }
 
-StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> SinkBuffer::_select_stub(
-        const TransmitChunkInfo& request) {
+StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> SinkBuffer::_select_stub(const TransmitChunkInfo& request) {
     switch (_stub_selection_policy) {
     case StubSelectionPolicy::ROUND_ROBIN:
         return _select_stub_round_robin(request);
