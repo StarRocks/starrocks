@@ -93,9 +93,9 @@ private:
     RemoteReadContext _remote_read;
     std::mutex _mutex;
     Status _status;
-    // Tasks the token accepted, and how many of them finished. Guarded by _mutex.
-    int64_t _submitted = 0;
-    int64_t _finished = 0;
+    // Tasks the token accepted that have not finished yet. Guarded by _mutex. Still positive once the
+    // token's wait() has returned only if the pool dropped some of them.
+    int64_t _pending = 0;
 };
 
 } // namespace starrocks::lake

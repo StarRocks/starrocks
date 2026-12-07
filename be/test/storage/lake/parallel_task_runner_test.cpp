@@ -276,7 +276,7 @@ TEST(ParallelTaskRunnerTest, join_fails_when_pool_shutdown_drops_queued_tasks) {
 
     auto st = runner.join();
     ASSERT_TRUE(st.is_aborted()) << st;
-    ASSERT_NE(std::string::npos, st.to_string().find("4 of 5 parallel tasks did not finish")) << st;
+    ASSERT_NE(std::string::npos, st.to_string().find("4 parallel tasks did not finish")) << st;
     ASSERT_EQ(1, ran.load());
     // Still failing on a second join.
     ASSERT_TRUE(runner.join().is_aborted());
