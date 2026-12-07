@@ -558,6 +558,7 @@ public:
     PipelineObserver* observer() { return &_observer; }
     void assign_observer();
     bool is_operator_cancelled() const { return _is_operator_cancelled; }
+    bool prepare_is_done() const { return _prepare_is_done.load(std::memory_order_acquire); }
 
 protected:
     PipelineDriver()
@@ -649,6 +650,7 @@ protected:
     std::atomic<bool> _has_log_cancelled{false};
 
     std::atomic<bool> _is_operator_cancelled{false};
+    std::atomic<bool> _prepare_is_done{false};
 
     std::shared_ptr<PipelineTimerTask> _global_rf_timer;
 
