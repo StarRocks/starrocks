@@ -89,7 +89,7 @@ public class SelectStmtWithMultiLikeTest {
                         "ship_code = 3 and region not like '%ABC%' and region not like '%DEF%'",
                         "Predicates: [2: order_date, DATE, false] > '2024-01-01', " +
                                 "[3: site, VARCHAR, false] = 'ABC', " +
-                                "cast([4: income, DECIMAL64(7,0), false] as DECIMAL64(8,1)) = 10.0, " +
+                                "[4: income, DECIMAL64(7,0), false] = 10, " +
                                 "[5: ship_mode, INT, false] = 3, [6: ship_code, INT, true] = 3, " +
                                 "NOT (1: region REGEXP '^((.*ABC.*)|(.*DEF.*))$')"
                 },
