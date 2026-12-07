@@ -287,10 +287,11 @@ public class HeartbeatMgrTest {
     }
 
     // A node that answers with another process uid than before restarted, maybe without ever being found dead. The
-    // leader aborts the transactions of its old process, off the heartbeat thread.
+    // leader aborts the transactions of its earlier processes off the heartbeat thread, and remembers the process it
+    // saw before as exited.
     @Test
-    public void testRestartedBackendAbortsTxnsOfItsOldProcess(@Mocked SystemInfoService clusterInfo,
-                                                             @Mocked GlobalTransactionMgr txnMgr) {
+    public void testRestartedBackendAbortsTxnsOfItsEarlierProcesses(@Mocked SystemInfoService clusterInfo,
+                                                                   @Mocked GlobalTransactionMgr txnMgr) {
         ComputeNode cn = new ComputeNode(10001, "192.168.1.1", 9050);
         new Expectations() {
             {
@@ -324,7 +325,10 @@ public class HeartbeatMgrTest {
         handleBackendHeartbeat(mgr, processA);
         Deencapsulation.invoke(mgr, "handleHbResponse",
                 new BackendHbResponse(10001, TStatusCode.UNKNOWN, "connection refused"), false);
+        Assertions.assertFalse(mgr.isProcessExited(10001L, processA));
         handleBackendHeartbeat(mgr, processB);
+        Assertions.assertTrue(mgr.isProcessExited(10001L, processA));
+        Assertions.assertFalse(mgr.isProcessExited(10001L, processB));
         // a node that sends no process uid
         handleBackendHeartbeat(mgr, null);
         // a follower leaves it to the leader
@@ -333,24 +337,27 @@ public class HeartbeatMgrTest {
         HbPackage hbPackage = new HbPackage();
         hbPackage.addHbResponse(replayed);
         mgr.replayHearbeat(hbPackage);
+        Assertions.assertFalse(mgr.isProcessExited(10001L, processB));
         handleBackendHeartbeat(mgr, processC);
+        Assertions.assertTrue(mgr.isProcessExited(10001L, processB));
 
         // A new leader term starts without the processes seen in the last one.
         mgr.start();
         stopAndAwaitQuiesced(mgr);
+        Assertions.assertFalse(mgr.isProcessExited(10001L, processA));
         mgr.restartAbortExecutor.set(MoreExecutors.newDirectExecutorService());
         handleBackendHeartbeat(mgr, processD);
         handleBackendHeartbeat(mgr, processE);
 
         new Verifications() {
             {
-                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processA);
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processB, anyLong);
                 times = 1;
-                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processB);
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processC, anyLong);
                 times = 1;
-                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processD);
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processE, anyLong);
                 times = 1;
-                txnMgr.abortTxnWhenCoordinateBeRestart(anyLong, anyString, (TUniqueId) any);
+                txnMgr.abortTxnWhenCoordinateBeRestart(anyLong, anyString, (TUniqueId) any, anyLong);
                 times = 3;
             }
         };

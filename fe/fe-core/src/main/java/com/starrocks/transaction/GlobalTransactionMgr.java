@@ -76,6 +76,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -1389,19 +1390,24 @@ public class GlobalTransactionMgr implements MemoryTrackable {
 
     /**
      * A coordinate BE that restarts faster than it is found dead never gets abortTxnWhenCoordinateBeDown, and the
-     * loads that its old process coordinated would hold their transactions and labels until the transaction timeout.
-     * Abort the PREPARE transactions that the old process began, told by its process uid. The transactions of the new
-     * process carry another uid.
+     * loads that its earlier processes coordinated would hold their transactions and labels until the transaction
+     * timeout. Abort the PREPARE transactions of the BE that carry a process uid other than that of its live process
+     * and began before beganBefore, a transaction id before which no later process of the BE can have begun one.
+     * Returns the process uids of those transactions.
      */
-    public void abortTxnWhenCoordinateBeRestart(long backendId, String host, TUniqueId oldProcessUid) {
+    public Set<TUniqueId> abortTxnWhenCoordinateBeRestart(long backendId, String host, TUniqueId liveProcessUid,
+                                                          long beganBefore) {
+        Set<TUniqueId> exitedProcessUids = new HashSet<>();
         for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
-            List<Long> txnIds = dbTransactionMgr.getPrepareTxnIdsByCoordinateProcess(backendId, oldProcessUid);
-            if (txnIds.isEmpty()) {
+            Map<Long, TUniqueId> txns =
+                    dbTransactionMgr.getPrepareTxnsOfExitedCoordinateProcesses(backendId, liveProcessUid, beganBefore);
+            if (txns.isEmpty()) {
                 continue;
             }
-            LOG.info("coordinate BE {} (id {}) restarted, abort the transactions of its old process {}: {}",
-                    host, backendId, DebugUtil.printId(oldProcessUid), txnIds);
-            for (Long txnId : txnIds) {
+            exitedProcessUids.addAll(txns.values());
+            LOG.info("coordinate BE {} (id {}) restarted as process {}, abort the transactions of its earlier "
+                    + "processes: {}", host, backendId, DebugUtil.printId(liveProcessUid), txns.keySet());
+            for (Long txnId : txns.keySet()) {
                 try {
                     dbTransactionMgr.abortTransaction(txnId, false, "coordinate BE restarted", null,
                             Collections.emptyList(), Collections.emptyList());
@@ -1410,6 +1416,7 @@ public class GlobalTransactionMgr implements MemoryTrackable {
                 }
             }
         }
+        return exitedProcessUids;
     }
 
     public void saveTransactionStateV2(ImageWriter imageWriter) throws IOException, SRMetaBlockException {

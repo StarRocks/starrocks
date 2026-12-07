@@ -1523,9 +1523,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         ComputeResource computeResource = GlobalStateMgr.getCurrentState().getWarehouseMgr().acquireComputeResource(warehouseId);
         TransactionResult resp = new TransactionResult();
         StreamLoadMgr streamLoadManager = GlobalStateMgr.getCurrentState().getStreamLoadMgr();
+        TUniqueId processUid = request.isSetProcess_uid() ? request.getProcess_uid() : null;
         streamLoadManager.beginLoadTaskFromBackend(dbName, table.getName(), request.getLabel(), request.getRequest_id(),
-                loadUser, clientIp, timeoutSecond * 1000, resp, false, computeResource, backendId,
-                request.isSetProcess_uid() ? request.getProcess_uid() : null);
+                loadUser, clientIp, timeoutSecond * 1000, resp, false, computeResource, backendId, processUid);
         if (!resp.stateOK()) {
             LOG.warn(resp.msg);
             throw resp.getException();
@@ -1535,6 +1535,21 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         // this should't open
         if (task == null || task.getTxnId() == -1) {
             throw new StarRocksException(String.format("Load label: {} begin transacton failed", request.getLabel()));
+        }
+        // A begin request that a process sent before it exited may arrive after the leader aborted the
+        // transactions of that process. The transaction is registered by now, so either that abort found it, or
+        // the process is already known to have exited here.
+        if (processUid != null
+                && GlobalStateMgr.getCurrentState().getHeartbeatMgr().isProcessExited(backendId, processUid)) {
+            try {
+                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                        .abortTransaction(db.getId(), task.getTxnId(), "coordinate BE restarted");
+            } catch (StarRocksException e) {
+                LOG.warn("Abort txn {} of an exited process of coordinate BE {} failed, msg={}",
+                        task.getTxnId(), clientIp, e.getMessage());
+            }
+            throw new StarRocksException("the process of backend " + backendId + " that began transaction "
+                    + task.getTxnId() + " has exited");
         }
         return task.getTxnId();
     }
