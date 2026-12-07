@@ -82,9 +82,6 @@ select * from pct_mv order by k;
 1	40
 2	25
 -- !result
-drop snapshot snap_${uuid0} on repo_${uuid0};
--- result:
--- !result
 drop repository repo_${uuid0};
 -- result:
 -- !result

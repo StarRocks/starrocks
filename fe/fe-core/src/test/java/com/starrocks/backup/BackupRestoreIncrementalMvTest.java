@@ -15,6 +15,7 @@
 package com.starrocks.backup;
 
 import com.starrocks.backup.BackupJobInfo.BackupTableInfo;
+import com.starrocks.catalog.Database;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.Table;
@@ -217,17 +218,15 @@ public class BackupRestoreIncrementalMvTest extends MVIVMIcebergTestBase {
         }
 
         void restore(String sql) throws Exception {
-            process(connectContext, (RestoreStmt) parse(sql));
+            RestoreStmt stmt = (RestoreStmt) parse(sql);
+            process(connectContext, stmt);
+            Database targetDb = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb(stmt.getDbName());
+            submittedJob = (RestoreJob) getJob(targetDb.getId());
         }
 
         @Override
         protected BackupMeta downloadAndDeserializeMetaInfo(BackupJobInfo jobInfo, Repository repo, RestoreStmt stmt) {
             return snapshotMeta;
-        }
-
-        @Override
-        protected void addRestoreJob(RestoreJob restoreJob) {
-            submittedJob = restoreJob;
         }
     }
 }

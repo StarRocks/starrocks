@@ -645,8 +645,6 @@ public class BackupHandler extends FrontendDaemon implements Writable, MemoryTra
         LOG.info("finished to submit restore job: {}", restoreJob);
     }
 
-<<<<<<< HEAD
-=======
     private Database createRestoreTargetDb(String dbName) throws DdlException {
         try {
             globalStateMgr.getLocalMetastore().createDb(dbName, null);
@@ -661,15 +659,6 @@ public class BackupHandler extends FrontendDaemon implements Writable, MemoryTra
         return db;
     }
 
-    protected void addRestoreJob(RestoreJob restoreJob) {
-        // write log
-        globalStateMgr.getEditLog().logRestoreJob(restoreJob, wal -> {
-            // must put to dbIdToBackupOrRestoreJob after edit log, otherwise the state of job may be changed.
-            dbIdToBackupOrRestoreJob.put(restoreJob.dbId, restoreJob);
-        });
-    }
-
->>>>>>> 59912fe ([BugFix] Keep incremental materialized views out of BACKUP and RESTORE (#81587))
     protected BackupMeta downloadAndDeserializeMetaInfo(BackupJobInfo jobInfo, Repository repo, RestoreStmt stmt) {
         // the meta version is used when reading backup meta from file.
         // we do not persist this field, because this is just a temporary solution.

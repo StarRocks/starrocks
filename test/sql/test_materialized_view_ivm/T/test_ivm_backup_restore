@@ -45,7 +45,6 @@ insert into t2 values (2, 5);
 refresh materialized view pct_mv with sync mode;
 select * from pct_mv order by k;
 
-drop snapshot snap_${uuid0} on repo_${uuid0};
 drop repository repo_${uuid0};
 drop database db_${uuid0} force;
 drop table mv_iceberg_${uuid0}.mv_ice_db_${uuid0}.t1 force;
