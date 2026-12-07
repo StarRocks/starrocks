@@ -30,6 +30,7 @@
 #include "common/brpc_helper.h"
 #include "common/config_exec_flow_fwd.h"
 #include "common/config_network_fwd.h"
+#include "common/config_rpc_client_fwd.h"
 #include "exec/exec_env.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/fragment_context_cancel.h"
@@ -593,7 +594,7 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
-        auto stub = _select_stub(request);
+        ASSIGN_OR_RETURN(auto stub, _select_stub(request));
         // A snapshot taken just before the send; other senders on the same stub may change it concurrently, which
         // is acceptable for a diagnostic counter.
         update_peak(_peak_connection_in_flight_rpc, stub->num_in_flight_rpcs());
@@ -606,16 +607,28 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
 SinkBuffer::StubSelectionPolicy SinkBuffer::_stub_selection_policy_from_config() {
     // The config only accepts the policies handled here, so any other value cannot reach this point.
     const std::string policy = config::brpc_stub_selection_policy.value();
+    if (policy == "least_loaded") {
+        // Picking among stubs only matters when a peer can have more than one single connection: with one
+        // connection there is nothing to pick from, and pooled or short connections do not share a connection
+        // between RPCs.
+        if (config::brpc_connection_type == "single" && config::brpc_max_connections_per_server > 1) {
+            return StubSelectionPolicy::LEAST_LOADED;
+        }
+        return StubSelectionPolicy::ROUND_ROBIN;
+    }
     if (policy != "round_robin") {
         LOG(WARNING) << "unknown brpc_stub_selection_policy " << policy << ", use round_robin";
     }
     return StubSelectionPolicy::ROUND_ROBIN;
 }
 
-std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub(const TransmitChunkInfo& request) const {
+StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> SinkBuffer::_select_stub(
+        const TransmitChunkInfo& request) {
     switch (_stub_selection_policy) {
     case StubSelectionPolicy::ROUND_ROBIN:
         return _select_stub_round_robin(request);
+    case StubSelectionPolicy::LEAST_LOADED:
+        return _select_stub_least_loaded(request);
     }
     return _select_stub_round_robin(request);
 }
@@ -623,6 +636,21 @@ std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub(const
 std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_round_robin(
         const TransmitChunkInfo& request) const {
     return request.brpc_stub;
+}
+
+StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> SinkBuffer::_select_stub_least_loaded(
+        const TransmitChunkInfo& request) {
+    auto& context = sink_ctx(request.fragment_instance_id.lo);
+    const auto& endpoint = request.brpc_stub->endpoint();
+    if (context.stub_pool == nullptr) {
+        auto* cache = _fragment_ctx->runtime_state()->query_execution_services()->rpc->brpc_stub_cache;
+        if (cache == nullptr) {
+            return Status::InternalError("no bRPC stub cache to select a stub from");
+        }
+        context.stub_pool = cache->get_or_create_pool(endpoint);
+    }
+    ASSIGN_OR_RETURN(auto selection, context.stub_pool->acquire_least_loaded(endpoint));
+    return std::move(selection.stub);
 }
 
 } // namespace starrocks::pipeline

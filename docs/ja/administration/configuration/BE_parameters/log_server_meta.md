@@ -280,7 +280,11 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - タイプ: String
 - 単位: -
 - 変更可能: はい
-- 説明: リモート BE への bRPC 接続が複数ある場合（`brpc_max_connections_per_server` を参照）、Exchange が各 RPC を送信する接続の選び方。有効な値: `round_robin`。Exchange チャネルのすべての RPC を、そのチャネルの作成時に割り当てられた接続で送信します。各チャネルにはラウンドロビン方式で接続が割り当てられます。変更は、その後に開始するクエリに適用されます。
+- 説明: リモート BE への bRPC 接続が複数ある場合（`brpc_max_connections_per_server` を参照）、Exchange が各 RPC を送信する接続の選び方。有効な値:
+  - `round_robin`: Exchange チャネルのすべての RPC を、そのチャネルの作成時に割り当てられた接続で送信します。各チャネルにはラウンドロビン方式で接続が割り当てられます。
+  - `least_loaded`: 各 RPC を、リモート BE への接続のうち処理中の RPC 数とバイト数が最も少ない接続で送信し、すべての接続がビジー状態の場合は `brpc_max_connections_per_server` に達するまで新しい接続を作成します。`brpc_connection_type` が `single` で、かつ `brpc_max_connections_per_server` が 1 より大きい場合にのみ有効です。それ以外の場合は `round_robin` として動作します。
+
+  変更は、その後に開始するクエリに適用されます。
 - 導入バージョン: -
 
 ### compress_rowbatches

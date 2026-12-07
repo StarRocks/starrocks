@@ -27,6 +27,7 @@
 #include "base/brpc/disposable_closure.h"
 #include "base/phmap/phmap.h"
 #include "base/utility/defer_op.h"
+#include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc/internal_service_recoverable_stub.h"
 #include "exec/pipeline/fragment_context.h"
 #include "runtime/current_thread.h"
@@ -129,12 +130,17 @@ private:
     enum class StubSelectionPolicy {
         // Send on the stub the channel got at Channel::init, which BrpcStubCache hands out in round-robin order.
         ROUND_ROBIN,
+        // Send on the least-loaded stub of the destination's pool, creating stubs up to
+        // brpc_max_connections_per_server while all of them are busy.
+        LEAST_LOADED,
     };
     static StubSelectionPolicy _stub_selection_policy_from_config();
 
     // Pick the stub that sends the request, by the policy read when this sink buffer was created.
-    std::shared_ptr<PInternalService_RecoverableStub> _select_stub(const TransmitChunkInfo& request) const;
+    StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> _select_stub(const TransmitChunkInfo& request);
     std::shared_ptr<PInternalService_RecoverableStub> _select_stub_round_robin(const TransmitChunkInfo& request) const;
+    StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> _select_stub_least_loaded(
+            const TransmitChunkInfo& request);
 
     // Roughly estimate network time which is defined as the time between sending a and receiving a packet,
     // and the processing time of both sides are excluded
@@ -190,6 +196,12 @@ private:
         Mutex in_flight_rpc_cids_mutex;
 
         TNetworkAddress dest_addrs;
+
+        // The stub pool of this destination, used by the least-loaded policy. Taken from the cache on the first send
+        // and held until the query ends, so that each RPC only takes the pool's own mutex, not the cache lock. The
+        // cache does not evict a pool that is held, so all queries sending to the destination share it. Only
+        // touched under `mutex`, which _try_to_send_rpc and _send_rpc hold.
+        std::shared_ptr<BrpcStubCache::StubPool> stub_pool;
     };
     phmap::flat_hash_map<int64_t, std::unique_ptr<SinkContext>, StdHash<int64_t>> _sink_ctxs;
     SinkContext& sink_ctx(int64_t instance_id) { return *_sink_ctxs[instance_id]; }
