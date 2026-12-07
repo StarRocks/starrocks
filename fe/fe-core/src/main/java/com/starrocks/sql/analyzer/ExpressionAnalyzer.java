@@ -604,7 +604,7 @@ public class ExpressionAnalyzer {
                 } catch (AnalysisException e) {
                     throw new SemanticException(e.getMessage());
                 }
-            } else if (!node.getType().isMapType()) {
+            } else if (node.getType() == null || !node.getType().isMapType()) {
                 // An untyped map{} or map() only carries the ANY_MAP placeholder and takes its types from the
                 // context. A typed MAP<K, V>{} keeps the type the parser set.
                 node.setType(new MapType(NullType.NULL, NullType.NULL));
