@@ -59,4 +59,17 @@ public class AnalyzeCreatePipeTest {
                             " \"format\"=\"parquet\")");
         }
     }
+
+    @Test
+    public void testBatchSizeErrorIsReported() {
+        String insert = " as insert into t0 select col_int, col_string, 1 from files(" +
+                "\"path\"=\"fake://somewhere/1.parquet\", \"format\"=\"parquet\")";
+        AnalyzeTestUtil.analyzeSuccess("create pipe pipe5 properties(\"batch_size\"=\"2GB\")" + insert);
+        AnalyzeTestUtil.analyzeFail("create pipe pipe5 properties(\"batch_size\"=\"17179869184G\")" + insert,
+                "batch_size: data volume overflow: 17179869184G");
+        AnalyzeTestUtil.analyzeFail("create pipe pipe5 properties(\"batch_size\"=\"0G\")" + insert,
+                "batch_size: Data volume must larger than 0");
+        AnalyzeTestUtil.analyzeFail("create pipe pipe5 properties(\"batch_size\"=\"abc\")" + insert,
+                "batch_size: invalid data volume expression:abc");
+    }
 }

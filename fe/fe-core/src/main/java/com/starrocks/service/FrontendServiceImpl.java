@@ -599,7 +599,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             row.setDatabase_name(databaseName);
             row.setState(pipe.getState().toString());
             row.setTable_name(Optional.ofNullable(pipe.getTargetTable()).map(TableName::toString).orElse(""));
-            row.setLast_error(pipe.getLastErrorInfo().toJson());
+            row.setLast_error(pipe.getLastErrorJson());
             row.setCreated_time(pipe.getCreatedTime());
 
             row.setLoad_status(pipe.getLoadStatus().toJson());
