@@ -57,8 +57,8 @@ TEST(PaimonGlobalIndexEvaluatorTest, NativeBTreeBindsLiteralsToFileDescriptorTyp
     ASSERT_TRUE(writer->AddBatch(&batch, {0, 1, 2, 3}).ok());
     auto metas = writer->Finish();
     ASSERT_TRUE(metas.ok()) << metas.status().ToString();
-    auto reader_result =
-            paimon_global_index::create_segment_reader(*indexer, "k", "bigint", files, metas.value(), pool);
+    auto reader_result = paimon_global_index::create_segment_reader(*indexer, "k", "bigint", files, metas.value(),
+                                                                    values.ValueOrDie()->length(), pool);
     ASSERT_TRUE(reader_result.ok()) << reader_result.status().ToString();
     auto reader = std::move(reader_result).value();
     int reader_calls = 0;

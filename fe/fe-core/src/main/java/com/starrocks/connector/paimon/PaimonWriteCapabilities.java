@@ -30,7 +30,7 @@ import org.apache.paimon.types.TimestampType;
 
 import java.util.Map;
 
-/** Capabilities of the community Paimon C++ 0.3 writer, not of Paimon DDL in general. */
+/** Capabilities of the Paimon C++ writer, not of Paimon DDL in general. */
 public final class PaimonWriteCapabilities {
     private PaimonWriteCapabilities() {
     }
@@ -80,7 +80,7 @@ public final class PaimonWriteCapabilities {
             throw new StarRocksConnectorException("Paimon writes currently support only the deduplicate merge engine");
         }
         if (options.changelogProducer() == CoreOptions.ChangelogProducer.INPUT) {
-            throw new StarRocksConnectorException("Paimon C++ 0.3 writes do not support changelog-producer=input");
+            throw new StarRocksConnectorException("Paimon C++ writes do not support changelog-producer=input");
         }
         if (options.dataEvolutionEnabled() || options.rowTrackingEnabled()) {
             throw new StarRocksConnectorException("Paimon writes do not support data evolution or row tracking");
@@ -89,12 +89,15 @@ public final class PaimonWriteCapabilities {
             throw new StarRocksConnectorException("Paimon native writes do not support external data paths");
         }
         if (options.dataFilePathDirectory() != null) {
-            throw new StarRocksConnectorException("Paimon C++ 0.3 writes do not support data-file.path-directory");
+            throw new StarRocksConnectorException("Paimon C++ writes do not support data-file.path-directory");
         }
         for (Map.Entry<String, String> property : properties.entrySet()) {
             if (property.getKey().startsWith("global-index.") && !property.getValue().isBlank()
                     && !"false".equalsIgnoreCase(property.getValue())) {
                 throw new StarRocksConnectorException("Paimon writes do not support global indexes");
+            }
+            if (isWriteFileIndexOption(property.getKey())) {
+                throw new StarRocksConnectorException("Paimon native writes do not support file indexes");
             }
         }
         for (org.apache.paimon.types.DataField field : schema.fields()) {
@@ -108,6 +111,13 @@ public final class PaimonWriteCapabilities {
             }
             validatePartitionType(partitionKey, field.type());
         }
+    }
+
+    private static boolean isWriteFileIndexOption(String key) {
+        return key.startsWith("file-index.")
+                && !key.equals("file-index.read.enabled")
+                && !key.equals("file-index.in-manifest-threshold")
+                && !key.equals("file-index.format.version");
     }
 
     private static void validatePartitionType(String name, DataType type) {

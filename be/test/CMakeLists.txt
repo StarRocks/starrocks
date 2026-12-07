@@ -505,6 +505,7 @@ if ("${WITH_PAIMON_CPP}" STREQUAL "ON")
         connector/paimon/paimon_bucket_function_test.cpp
         connector/paimon/paimon_chunk_sink_test.cpp
         connector/paimon/paimon_file_system_write_test.cpp
+        connector/paimon/paimon_sdk_compat_test.cpp
         connector/paimon/paimon_write_column_converter_test.cpp
     )
     target_link_libraries(paimon_cpp_test paimon_cpp_test_support paimon)
