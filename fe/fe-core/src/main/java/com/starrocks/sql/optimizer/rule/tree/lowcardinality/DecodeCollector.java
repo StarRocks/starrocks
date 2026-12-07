@@ -240,16 +240,14 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
             dependencyStringIds.computeIfAbsent(v, x -> Sets.newHashSet()).add(k);
         });
 
-<<<<<<< HEAD
         for (Pair<Integer, Integer> pair : joinEqColumnGroups) {
             dependencyStringIds.computeIfAbsent(pair.first, x -> Sets.newHashSet()).add(pair.second);
         }
-=======
+
         this.unionDictionaryManager.getUnionColumnGroups().forEach(s -> {
             final Integer id = s.stream().findAny().orElseThrow();
             dependencyStringIds.computeIfAbsent(id, x -> Sets.newHashSet()).addAll(s);
         });
->>>>>>> 25b440f ([Enhancement] Supporting dictifiation in union all operations (#67359))
         // build relation groups. The same closure is built into the same group
         // eg:
         // 1 -> (2, 3)

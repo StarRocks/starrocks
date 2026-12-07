@@ -2772,7 +2772,6 @@ public class LowCardinalityTest2 extends PlanTestBase {
     }
 
     @Test
-<<<<<<< HEAD
     public void testCreateDecodeInfoDoesNotReturnSharedMutableSingleton() {
         DecodeInfo empty1 = DecodeInfo.create();
         DecodeInfo empty2 = DecodeInfo.create();
@@ -2809,7 +2808,9 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  |  \n" +
                 "  1:AGGREGATE (update finalize)", plan);
         assertContains(plan, "  |  having: DictDecode([15: max, INT, true], [<place-holder> != 'abc'])", plan);
-=======
+    }
+
+    @Test
     public void testUnionAll() throws Exception {
         String sql = """
                 SELECT * FROM (
@@ -2960,6 +2961,5 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  |  child exprs:\n" +
                 "  |      [39: c_user, INT, true] | [23: cast, BIGINT, false]\n" +
                 "  |      [40: c_user, INT, true] | [35: cast, BIGINT, false]", plan);
->>>>>>> 25b440f ([Enhancement] Supporting dictifiation in union all operations (#67359))
     }
 }
