@@ -1935,6 +1935,16 @@ TEST_F(StarOSWorkerTest, retained_starlet_outlives_shutdown_release) {
     EXPECT_FALSE(held->is_ready());
 }
 
+TEST(RemoteIOSchedulerConfigTest, EnabledByDefault) {
+    const auto configs = config::list_configs();
+    const auto it = std::find_if(configs.begin(), configs.end(), [](const config::ConfigInfo& info) {
+        return info.name == "remote_io_scheduler_enable";
+    });
+    ASSERT_NE(configs.end(), it);
+    EXPECT_EQ("true", it->defval);
+    EXPECT_FALSE(it->valmutable);
+}
+
 // The remote I/O scheduler configs are only checked when the scheduler is going to run.
 TEST(RemoteIOSchedulerConfigTest, ValidateOnlyWhenEnabledWithCache) {
     SCOPED_UPDATE(int32_t, config::remote_read_query_weight, 0);

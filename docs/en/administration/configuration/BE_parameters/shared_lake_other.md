@@ -525,7 +525,7 @@ Enable this option only after **all target CNs** support it. A normalized replic
 
 ### remote_io_scheduler_enable
 
-- Default: false
+- Default: true
 - Type: Boolean
 - Unit: -
 - Is mutable: No
