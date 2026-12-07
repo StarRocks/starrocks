@@ -113,13 +113,10 @@ public class Pipe implements GsonPostProcessable {
     private ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private Map<Long, PipeTaskDesc> runningTasks = new HashMap<>();
     private ErrorInfo lastErrorInfo = new ErrorInfo();
-<<<<<<< HEAD
     private int failedTaskExecutionCount = 0;
-=======
     // Not persisted. Image load and ALTER replay set it from the stored batch_size string, and
     // applying a valid batch_size clears it, so every FE shows the same message.
     private transient String ignoredBatchSizeError;
->>>>>>> 2d9217a ([BugFix] Reject data-volume values that overflow on unit conversion (#82385))
     private int pollIntervalSecond = Config.pipe_default_poll_interval_s;
     private long lastPolledTime = 0;
     private boolean recovered = false;
@@ -255,7 +252,25 @@ public class Pipe implements GsonPostProcessable {
         }
     }
 
-<<<<<<< HEAD
+    private void applyBatchSize(String value, boolean replay) {
+        if (!replay) {
+            pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
+            ignoredBatchSizeError = null;
+            return;
+        }
+        try {
+            pipeSource.setBatchSize(ParseUtil.analyzeDataVolume(value));
+            ignoredBatchSizeError = null;
+        } catch (AnalysisException e) {
+            // The raw string stays in the properties; only the effective batch size falls back.
+            pipeSource.setBatchSize(DEFAULT_BATCH_SIZE);
+            ignoredBatchSizeError = String.format(
+                    "batch_size '%s' is ignored and the default 1GB is used: %s. Fix it with ALTER PIPE",
+                    value, e.getMessage());
+            LOG.error("pipe {}: {}", name, ignoredBatchSizeError);
+        }
+    }
+
     /**
      * Poll event from data source
      */
@@ -524,29 +539,7 @@ public class Pipe implements GsonPostProcessable {
         LOG.warn("pipe {} execute task {} failed: {}", this, task, error);
     }
 
-    private void recordPipeError(String error) {
-=======
-    private void applyBatchSize(String value, boolean replay) {
-        if (!replay) {
-            pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
-            ignoredBatchSizeError = null;
-            return;
-        }
-        try {
-            pipeSource.setBatchSize(ParseUtil.analyzeDataVolume(value));
-            ignoredBatchSizeError = null;
-        } catch (AnalysisException e) {
-            // The raw string stays in the properties; only the effective batch size falls back.
-            pipeSource.setBatchSize(DEFAULT_BATCH_SIZE);
-            ignoredBatchSizeError = String.format(
-                    "batch_size '%s' is ignored and the default 1GB is used: %s. Fix it with ALTER PIPE",
-                    value, e.getMessage());
-            LOG.error("pipe {}: {}", name, ignoredBatchSizeError);
-        }
-    }
-
     void recordPipeError(String error) {
->>>>>>> 2d9217a ([BugFix] Reject data-volume values that overflow on unit conversion (#82385))
         lastErrorInfo.errorMessage = error;
         lastErrorInfo.errorTime = LocalDateTime.now(ZoneId.systemDefault());
     }
