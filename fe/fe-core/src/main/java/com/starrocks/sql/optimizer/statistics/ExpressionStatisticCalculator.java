@@ -243,7 +243,7 @@ public class ExpressionStatisticCalculator {
             return Optional.empty();
         }
 
-        // Attach lambda stats to column statistics to avoid errors
+        // Attach lambda stats to column statistics to avoid errors due to unknown columns
         private Statistics statisticsWithLambdaArguments() {
             if (mappedStats.isEmpty()) {
                 return inputStatistics;
