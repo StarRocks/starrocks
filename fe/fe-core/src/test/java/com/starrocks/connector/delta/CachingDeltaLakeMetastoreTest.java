@@ -19,6 +19,7 @@ import com.google.common.collect.Maps;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
 import com.starrocks.common.util.LogUtil;
 import com.starrocks.connector.DatabaseTableName;
 import com.starrocks.connector.MetastoreType;
@@ -46,6 +47,7 @@ import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
@@ -72,6 +74,114 @@ public class CachingDeltaLakeMetastoreTest {
         metastore = new HMSBackedDeltaMetastore("delta0", hiveMetastore, new Configuration(),
                 new DeltaLakeCatalogProperties(Maps.newHashMap()));
         executor = Executors.newFixedThreadPool(5);
+    }
+
+    @Test
+    public void testFilesystemSnapshotCacheIsCaseSensitiveAtBothLevels() {
+        FileBasedDeltaLakeMetastore storage = Mockito.mock(FileBasedDeltaLakeMetastore.class);
+        Mockito.when(storage.getLatestSnapshot(Mockito.anyString(), Mockito.anyString())).thenAnswer(invocation -> {
+            String dbName = invocation.getArgument(0);
+            String tableName = invocation.getArgument(1);
+            return new DeltaLakeSnapshot(dbName, tableName, null, null,
+                    new MetastoreTable(dbName, tableName, "s3://bucket/" + dbName + "/" + tableName, 123));
+        });
+
+        for (boolean catalogCacheEnabled : new boolean[] {false, true}) {
+            IDeltaLakeMetastore catalog = catalogCacheEnabled
+                    ? CachingDeltaLakeMetastore.createCatalogLevelInstance(storage, Runnable::run, 3600, -1, 100)
+                    : storage;
+            CachingDeltaLakeMetastore query = CachingDeltaLakeMetastore.createQueryLevelInstance(catalog, 100);
+            List<DatabaseTableName> names = List.of(DatabaseTableName.of("sales", "orders"),
+                    DatabaseTableName.of("sales", "Orders"), DatabaseTableName.of("Sales", "orders"));
+            for (DatabaseTableName key : names) {
+                DeltaLakeSnapshot snapshot = query.getCachedSnapshot(key);
+                Assertions.assertEquals("s3://bucket/" + key.getDatabaseName() + "/" + key.getTableName(),
+                        snapshot.getPath());
+                Assertions.assertSame(snapshot, query.getCachedSnapshot(key));
+                if (catalogCacheEnabled) {
+                    CachingDeltaLakeMetastore catalogCache = (CachingDeltaLakeMetastore) catalog;
+                    Assertions.assertSame(snapshot, catalogCache.getCachedSnapshot(key));
+                    Assertions.assertTrue(catalogCache.isTablePresent(key));
+                    CachingDeltaLakeMetastore anotherQuery =
+                            CachingDeltaLakeMetastore.createQueryLevelInstance(catalog, 100);
+                    Assertions.assertSame(snapshot, anotherQuery.getCachedSnapshot(key));
+                }
+            }
+            Assertions.assertEquals(3L, query.estimateCount().get("tableCache"));
+        }
+        Mockito.verify(storage, Mockito.times(2)).getLatestSnapshot("sales", "orders");
+        Mockito.verify(storage, Mockito.times(2)).getLatestSnapshot("sales", "Orders");
+        Mockito.verify(storage, Mockito.times(2)).getLatestSnapshot("Sales", "orders");
+    }
+
+    @Test
+    public void testFilesystemRefreshAndInvalidationKeepCaseDistinct() {
+        FileBasedDeltaLakeMetastore storage = Mockito.mock(FileBasedDeltaLakeMetastore.class);
+        Mockito.when(storage.getLatestSnapshot(Mockito.anyString(), Mockito.anyString())).thenAnswer(invocation -> {
+            String dbName = invocation.getArgument(0);
+            String tableName = invocation.getArgument(1);
+            return new DeltaLakeSnapshot(dbName, tableName, null, null,
+                    new MetastoreTable(dbName, tableName, "s3://bucket/" + dbName + "/" + tableName, 123));
+        });
+        ConnectContext context = new ConnectContext();
+        context.setCommand(MysqlCommand.COM_QUERY);
+        new MockUp<ConnectContext>() {
+            @Mock
+            public static ConnectContext get() {
+                return context;
+            }
+        };
+        CachingDeltaLakeMetastore cache = CachingDeltaLakeMetastore.createCatalogLevelInstance(
+                storage, Runnable::run, 3600, -1, 100);
+        DatabaseTableName lower = DatabaseTableName.of("sales", "orders");
+        DatabaseTableName upperTable = DatabaseTableName.of("sales", "Orders");
+        DatabaseTableName upperDb = DatabaseTableName.of("Sales", "orders");
+        DeltaLakeSnapshot lowerSnapshot = cache.getCachedSnapshot(lower);
+        DeltaLakeSnapshot upperTableSnapshot = cache.getCachedSnapshot(upperTable);
+        DeltaLakeSnapshot upperDbSnapshot = cache.getCachedSnapshot(upperDb);
+        Assertions.assertEquals(3, cache.getCachedTableNames().size());
+
+        cache.refreshTable("sales", "Orders", true);
+        Assertions.assertSame(lowerSnapshot, cache.getCachedSnapshot(lower));
+        Assertions.assertNotSame(upperTableSnapshot, cache.getCachedSnapshot(upperTable));
+        Assertions.assertSame(upperDbSnapshot, cache.getCachedSnapshot(upperDb));
+
+        long previousRefreshLimit = Config.background_refresh_metadata_time_secs_since_last_access_secs;
+        try {
+            Config.background_refresh_metadata_time_secs_since_last_access_secs = -1;
+            cache.refreshTableBackground("Sales", "orders");
+            Assertions.assertNotSame(upperDbSnapshot, cache.getCachedSnapshot(upperDb));
+            Assertions.assertSame(lowerSnapshot, cache.getCachedSnapshot(lower));
+            Assertions.assertEquals(3, cache.getCachedTableNames().size());
+        } finally {
+            Config.background_refresh_metadata_time_secs_since_last_access_secs = previousRefreshLimit;
+        }
+
+        cache.invalidateTable("sales", "Orders");
+        Assertions.assertFalse(cache.isTablePresent(upperTable));
+        Assertions.assertTrue(cache.isTablePresent(lower));
+        Assertions.assertTrue(cache.isTablePresent(upperDb));
+        Assertions.assertEquals(2, cache.getCachedTableNames().size());
+        cache.invalidateTable("Sales", "orders");
+        Assertions.assertFalse(cache.isTablePresent(upperDb));
+        Assertions.assertSame(lowerSnapshot, cache.getCachedSnapshot(lower));
+        Assertions.assertEquals(1, cache.getCachedTableNames().size());
+    }
+
+    @Test
+    public void testHmsSnapshotCacheRemainsCaseInsensitive() {
+        IDeltaLakeMetastore storage = Mockito.mock(IDeltaLakeMetastore.class);
+        DeltaLakeSnapshot snapshot = new DeltaLakeSnapshot("sales", "orders", null, null,
+                new MetastoreTable("sales", "orders", "s3://bucket/sales/orders", 123));
+        Mockito.when(storage.getLatestSnapshot("sales", "orders")).thenReturn(snapshot);
+        CachingDeltaLakeMetastore catalog = CachingDeltaLakeMetastore.createCatalogLevelInstance(
+                storage, Runnable::run, 3600, -1, 100);
+        CachingDeltaLakeMetastore query = CachingDeltaLakeMetastore.createQueryLevelInstance(catalog, 100);
+        Assertions.assertSame(snapshot, query.getCachedSnapshot(DatabaseTableName.of("sales", "orders")));
+        Assertions.assertSame(snapshot, query.getCachedSnapshot(DatabaseTableName.of("Sales", "Orders")));
+        Assertions.assertSame(snapshot, catalog.getCachedSnapshot(DatabaseTableName.of("Sales", "Orders")));
+        catalog.invalidateTable("Sales", "Orders");
+        Assertions.assertFalse(catalog.isTablePresent(DatabaseTableName.of("sales", "orders")));
     }
 
     @Test
