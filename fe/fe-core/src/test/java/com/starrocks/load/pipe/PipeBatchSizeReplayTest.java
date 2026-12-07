@@ -14,7 +14,7 @@
 
 package com.starrocks.load.pipe;
 
-import com.starrocks.catalog.TableName;
+import com.starrocks.analysis.TableName;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
