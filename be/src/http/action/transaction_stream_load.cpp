@@ -663,13 +663,7 @@ Status TransactionStreamLoadAction::_exec_plan_fragment(HttpRequest* http_req, S
         LOG(WARNING) << "plan streaming load failed. errmsg=" << plan_status.message() << " " << ctx->brief();
         return plan_status;
     }
-<<<<<<< HEAD
-=======
     RETURN_IF_ERROR(check_planned_as_flexible_partial_update(request, ctx->put_result.params));
-    // Same as the streaming path: the FE's answer is what is reported, not our header parsing.
-    ctx->fill_default_on_absent_key =
-            ctx->put_result.__isset.fill_default_on_absent_key && ctx->put_result.fill_default_on_absent_key;
->>>>>>> 2d3d031cc4b... [Enhancement][RB-101] Support flexible partial update on transaction stream load without channels (#71016)
     VLOG(3) << "params is " << thrift_plan_debug_string(ctx->put_result.params);
 
     if (!http_req->header(HTTP_EXEC_MEM_LIMIT).empty()) {
