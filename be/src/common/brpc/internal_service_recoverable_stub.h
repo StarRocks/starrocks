@@ -47,6 +47,8 @@ public:
     int64_t num_in_flight_rpcs() const { return _connection_load->num_in_flight_rpcs(); }
     int64_t num_in_flight_payload_bytes() const { return _connection_load->num_in_flight_payload_bytes(); }
 
+    const butil::EndPoint& endpoint() const { return _endpoint; }
+
 private:
     friend class RecoverableChannel;
 
