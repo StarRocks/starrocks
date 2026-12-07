@@ -365,12 +365,8 @@ public final class MVIVMRefreshProcessor extends MVRefreshProcessor {
         }
         // For now, we always refresh the latest snapshot from the last refresh.
         // current tvr snapshot
-<<<<<<< HEAD
         TvrVersionRange currentTvrSnapshot = GlobalStateMgr.getCurrentState().getMetadataMgr()
                 .getCurrentTvrSnapshot(baseTableInfo.getDbName(), snapshotTable);
-=======
-        TvrVersionRange currentTvrSnapshot = pinState().acquireSnapshot(baseTableInfo, snapshotTable);
->>>>>>> b9977ec ([BugFix] Keep EXPLAIN REFRESH off the state of a refresh in flight (#81354))
         if (currentTvrSnapshot == null || !(currentTvrSnapshot instanceof TvrTableSnapshot)) {
             logger.warn("Current tvr snapshot is null for base table: {}, db: {}",
                     baseTableInfo.getTableName(), baseTableInfo.getDbName());

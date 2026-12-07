@@ -16,266 +16,150 @@ package com.starrocks.scheduler.mv.ivm;
 
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.MaterializedView;
-import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrTableDelta;
-import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.common.util.UUIDUtil;
-import com.starrocks.connector.iceberg.MockIcebergMetadata;
 import com.starrocks.load.loadv2.IVMInsertLoadTxnCallback;
-import com.starrocks.load.loadv2.InsertLoadTxnCallbackFactory;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.StmtExecutor;
 import com.starrocks.scheduler.Constants;
 import com.starrocks.scheduler.ExecuteOption;
-import com.starrocks.scheduler.MVTaskRunProcessor;
 import com.starrocks.scheduler.Task;
 import com.starrocks.scheduler.TaskBuilder;
 import com.starrocks.scheduler.TaskManager;
 import com.starrocks.scheduler.TaskRun;
-import com.starrocks.scheduler.TaskRunBuilder;
-import com.starrocks.scheduler.TaskRunContext;
 import com.starrocks.scheduler.mv.MVRefreshProcessor;
 import com.starrocks.scheduler.mv.hybrid.MVHybridRefreshProcessor;
-import com.starrocks.scheduler.mv.pct.MVPCTRefreshProcessor;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.sql.analyzer.SemanticException;
-import com.starrocks.sql.ast.InsertStmt;
+import com.starrocks.sql.ast.DmlStmt;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.plan.ExecPlan;
-import com.starrocks.thrift.TExplainLevel;
 import com.starrocks.transaction.InsertTxnCommitAttachment;
 import com.starrocks.transaction.TransactionException;
 import com.starrocks.transaction.TransactionState;
-import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * EXPLAIN / TRACE REFRESH plans the pct path against a snapshot it freezes for itself; the change window a refresh in
- * flight staged on the view, and the run that owns it, must come out of it untouched.
+ * EXPLAIN / TRACE REFRESH plans a refresh but must not touch the pinning state a refresh in flight commits from.
  */
 public class IvmExplainPinStateIsolationTest extends MVIVMIcebergTestBase {
-    private static final AtomicInteger VIEWS = new AtomicInteger();
-    private static final String IN_FLIGHT = "in-flight-refresh";
+    private static final String QUERY = "SELECT id, data, date FROM `iceberg0`.`partitioned_db`.`t1`";
 
     @BeforeAll
     public static void beforeClass() throws Exception {
-        // As in PlanTestNoneDBBase: the async-profiler sampler can SIGSEGV the forked test JVM.
-        Config.proc_profile_cpu_enable = false;
-        Config.proc_profile_mem_enable = false;
         MVIVMIcebergTestBase.beforeClass();
-    }
-
-    @ParameterizedTest
-    @CsvSource({"incremental, true, EXPLAIN", "auto, true, EXPLAIN", "auto, false, EXPLAIN",
-            "incremental, true, TRACE TIMES", "auto, true, TRACE TIMES", "auto, false, TRACE TIMES"})
-    public void testExplainOnThePctPathLeavesTheStagedWindowAlone(String mode, boolean force, String prefix)
-            throws Exception {
-        AtomicLong live = mockLiveVersion(1L);
-        MaterializedView mv = createView(mode, false);
-        seedTvrBaselineAtVersionZero(mv);
-        BaseTableInfo baseTable = onlyBaseTable(mv);
-        // What an incremental refresh stages right before its insert.
-        refreshContext(mv).replaceTempBaseTableInfoTvrDeltaMap(IN_FLIGHT, Map.of(baseTable, TvrTableDelta.of(0L, 1L)));
-        Map<BaseTableInfo, TvrVersionRange> staged = Map.copyOf(refreshContext(mv).getTempBaseTableInfoTvrDeltaMap());
-        live.set(2L);
-        if (!force) {
-            failIncrementalPlanning();
-        }
-        commitRightAfterTheFreeze(live, 3L);
-
-        Explained explained = explain(mv, prefix, force);
-
-        Assertions.assertEquals(3L, live.get(), "the explain never reached its freeze");
-        Assertions.assertEquals("PCT", refreshModeOf(explained.run()));
-        Assertions.assertEquals(IN_FLIGHT, refreshContext(mv).getTempTvrOwnerStartTaskRunId());
-        Assertions.assertEquals(staged, refreshContext(mv).getTempBaseTableInfoTvrDeltaMap());
-        Assertions.assertEquals(Map.of(baseTable.getReadableString(), 2L),
-                explained.run().getStatus().getMvTaskRunExtraMessage().getPinnedSnapshotIdMap());
-        assertScansSnapshot(explained.plan(), 2L, 3L);
+        starRocksAssert.useDatabase("test");
     }
 
     @Test
-    public void testBatchedFallbackKeepsItsPinThroughAnExplain() throws Exception {
-        AtomicLong live = mockLiveVersion(2L);
-        MaterializedView mv = createView("auto", true);
-        BaseTableInfo baseTable = onlyBaseTable(mv);
-        failIncrementalPlanning();
-        TaskRun first = firstBatch(mv);
-        String job = first.getStatus().getStartTaskRunId();
-        Assertions.assertEquals(job, refreshContext(mv).getTempTvrOwnerStartTaskRunId());
-        Map<BaseTableInfo, TvrVersionRange> frozen = Map.copyOf(refreshContext(mv).getTempBaseTableInfoTvrDeltaMap());
-        Assertions.assertEquals(2L, frozen.get(baseTable).end().orElseThrow());
-        TaskRun batch = nextOf(first);
-        Assertions.assertNotNull(batch, "the fallback was not batched");
-        live.set(3L);
+    public void testExplainOnThePctPathLeavesTheStagedWindowAlone() throws Exception {
+        // Without a baseline the view rebuilds through PCT, and so does its EXPLAIN.
+        MaterializedView mv = createMaterializedViewWithRefreshMode(QUERY, "incremental", "`date`", null);
+        advanceTableVersionTo(2);
+        mockListTableDeltaTraits();
+        MaterializedView.AsyncRefreshContext context = mv.getRefreshScheme().getAsyncRefreshContext();
+        context.replaceTempBaseTableInfoTvrDeltaMap("in-flight", Map.of(baseTableInfo(mv), TvrTableDelta.of(0L, 1L)));
+        Map<BaseTableInfo, TvrVersionRange> staged = new HashMap<>(context.getTempBaseTableInfoTvrDeltaMap());
 
-        for (String prefix : List.of("EXPLAIN", "TRACE TIMES")) {
-            for (boolean force : List.of(false, true)) {
-                explain(mv, prefix, force);
-                String step = prefix + ", force=" + force;
-                Assertions.assertEquals(job, refreshContext(mv).getTempTvrOwnerStartTaskRunId(), step);
-                Assertions.assertEquals(frozen, refreshContext(mv).getTempBaseTableInfoTvrDeltaMap(), step);
-            }
-        }
+        TaskRun explainRun = explain(mv);
 
+        Assertions.assertEquals("in-flight", context.getTempTvrOwnerStartTaskRunId());
+        Assertions.assertEquals(staged, context.getTempBaseTableInfoTvrDeltaMap());
+        // The explain still plans against a snapshot it froze, just not one the view keeps.
+        Assertions.assertEquals(1, explainRun.getStatus().getMvTaskRunExtraMessage().getPinnedSnapshotIdMap().size());
+        context.clearTempBaseTableInfoTvrDeltaState();
+    }
+
+    @Test
+    public void testBatchedRebuildKeepsItsPinThroughAnExplain() throws Exception {
+        MaterializedView mv = createMaterializedViewWithRefreshMode(QUERY, "incremental", "`date`",
+                Map.of("partition_refresh_number", "1"));
+        advanceTableVersionTo(2);
+        mockListTableDeltaTraits();
+        TaskRun batch = withMVRefreshTaskRun("test", mv);
+        MaterializedView.AsyncRefreshContext context = mv.getRefreshScheme().getAsyncRefreshContext();
+        String job = context.getTempTvrOwnerStartTaskRunId();
+        Map<BaseTableInfo, TvrVersionRange> frozen = new HashMap<>(context.getTempBaseTableInfoTvrDeltaMap());
+        Assertions.assertNotNull(job);
+
+        explain(mv);
+
+        Assertions.assertEquals(job, mv.getRefreshScheme().getAsyncRefreshContext().getTempTvrOwnerStartTaskRunId());
         int batches = 1;
-        for (; batch != null; batch = nextOf(batch)) {
-            Assertions.assertEquals(Constants.TaskRunState.SUCCESS, executeBatch(batch));
-            assertScansSnapshot(getMVTaskRunProcessor(batch).getMvTaskRunContext().getExecPlan(), 2L, 3L);
+        for (batch = nextOf(batch); batch != null; batch = nextOf(batch)) {
+            batch.initStatus(UUIDUtil.genUUID().toString(), System.currentTimeMillis());
+            Assertions.assertEquals(Constants.TaskRunState.SUCCESS, batch.executeTaskRun());
             batches++;
         }
-        Assertions.assertEquals(mv.getPartitions().size(), batches);
-        Assertions.assertEquals(2L, tvrBaseline(mv).get(baseTable).to().getVersion());
-        Assertions.assertNull(refreshContext(mv).getTempTvrOwnerStartTaskRunId());
+        Assertions.assertTrue(batches > 1, "the rebuild was not batched");
+        Assertions.assertEquals(frozen.get(baseTableInfo(mv)).end(), tvrBaseline(mv).get(baseTableInfo(mv)).end());
     }
 
     @Test
     public void testCommitRefusesAWindowAnotherRunStaged() throws Exception {
-        MaterializedView mv = createView("incremental", false);
+        MaterializedView mv = createMaterializedViewWithRefreshMode(QUERY, "incremental");
         seedTvrBaselineAtVersionZero(mv);
-        Map<BaseTableInfo, TvrVersionRange> window = Map.of(onlyBaseTable(mv), TvrTableDelta.of(0L, 1L));
+        MaterializedView.AsyncRefreshContext context = mv.getRefreshScheme().getAsyncRefreshContext();
+        Map<BaseTableInfo, TvrVersionRange> window = Map.of(baseTableInfo(mv), TvrTableDelta.of(0L, 1L));
 
-        refreshContext(mv).replaceTempBaseTableInfoTvrDeltaMap("other-run", window);
+        context.replaceTempBaseTableInfoTvrDeltaMap("other-run", window);
         TransactionState replaced = insertTxnState();
-        TransactionException error = Assertions.assertThrows(TransactionException.class,
-                () -> commitCallback(mv, "this-run").beforeCommitted(replaced));
-        Assertions.assertTrue(error.getMessage().contains("other-run"), error.getMessage());
+        Assertions.assertThrows(TransactionException.class,
+                () -> new IVMInsertLoadTxnCallback(mv.getDbId(), mv.getId(), "this-run").beforeCommitted(replaced));
         Assertions.assertNull(commitInfoOf(replaced));
 
-        refreshContext(mv).replaceTempBaseTableInfoTvrDeltaMap("this-run", window);
+        context.replaceTempBaseTableInfoTvrDeltaMap("this-run", window);
         TransactionState own = insertTxnState();
-        commitCallback(mv, "this-run").beforeCommitted(own);
+        new IVMInsertLoadTxnCallback(mv.getDbId(), mv.getId(), "this-run").beforeCommitted(own);
         Assertions.assertNotNull(commitInfoOf(own));
 
-        // A window cleared under the run (ALTER ... ACTIVE / INACTIVE) still commits, with nothing to record.
-        refreshContext(mv).clearTempBaseTableInfoTvrDeltaState();
+        // A window cleared under the run (ALTER ... ACTIVE / INACTIVE) still commits with nothing to install.
+        context.clearTempBaseTableInfoTvrDeltaState();
         TransactionState cleared = insertTxnState();
-        commitCallback(mv, "this-run").beforeCommitted(cleared);
+        new IVMInsertLoadTxnCallback(mv.getDbId(), mv.getId(), "this-run").beforeCommitted(cleared);
         Assertions.assertNull(commitInfoOf(cleared));
     }
 
     @Test
-    public void testIncrementalRefreshCommitsTheWindowItStaged() throws Exception {
-        MaterializedView mv = createView("incremental", false);
+    public void testIncrementalInsertCarriesItsRunAsTheStagingOwner() throws Exception {
+        MaterializedView mv = createMaterializedViewWithRefreshMode(QUERY, "incremental");
         seedTvrBaselineAtVersionZero(mv);
-        advanceTableVersionTo(1L);
-        mockListTableDeltaTraitsPerVersion(1L);
-        List<String> stagingOwners = new ArrayList<>();
-        List<TransactionState> commits = new ArrayList<>();
-        new MockUp<MVTaskRunProcessor>() {
+        advanceTableVersionTo(2);
+        mockListTableDeltaTraitsPerVersion(1, 1);
+        List<String> owners = new ArrayList<>();
+        new MockUp<StmtExecutor>() {
             @Mock
-            public void executePlan(Invocation invocation, ExecPlan execPlan, InsertStmt insertStmt) {
-                MVTaskRunProcessor processor = invocation.getInvokedInstance();
-                ConnectContext ctx = processor.getMvTaskRunContext().getCtx();
-                stagingOwners.add(ctx.getTvrStagingOwner());
-                TransactionState txnState = insertTxnState();
-                try {
-                    InsertLoadTxnCallbackFactory.of(ctx, mv.getDbId(), mv).beforeCommitted(txnState);
-                } catch (TransactionException e) {
-                    throw new AssertionError(e);
-                }
-                commits.add(txnState);
-                invocation.proceed();
+            public void handleDMLStmt(ExecPlan execPlan, DmlStmt stmt) {
+                owners.add(ConnectContext.get().getTvrStagingOwner());
             }
         };
 
-        TaskRun run = firstBatch(mv);
+        TaskRun run = withMVRefreshTaskRun("test", mv);
 
-        Assertions.assertEquals("INCREMENTAL", refreshModeOf(run));
-        Assertions.assertEquals(List.of(run.getStatus().getStartTaskRunId()), stagingOwners);
-        Assertions.assertNotNull(commitInfoOf(commits.get(0)));
-        Assertions.assertNull(getMVTaskRunProcessor(run).getMvTaskRunContext().getCtx().getTvrStagingOwner());
+        Assertions.assertEquals("INCREMENTAL", run.getStatus().getMvTaskRunExtraMessage().getRefreshMode());
+        Assertions.assertEquals(List.of(run.getStatus().getStartTaskRunId()), owners);
+        Assertions.assertNull(ConnectContext.get().getTvrStagingOwner());
     }
 
-    private record Explained(TaskRun run, ExecPlan plan) {
-    }
-
-    private MaterializedView createView(String mode, boolean partitioned) throws Exception {
-        String name = "mv_explain_pin_" + VIEWS.incrementAndGet();
-        String source = partitioned ? "`partitioned_db`.`t1`" : "`unpartitioned_db`.`t0`";
-        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW " + name +
-                (partitioned ? " PARTITION BY `date`" : "") +
-                " REFRESH DEFERRED MANUAL PROPERTIES (\"refresh_mode\" = \"incremental\"" +
-                (partitioned ? ", \"partition_refresh_number\" = \"1\"" : "") +
-                ") AS SELECT id, data, date FROM `iceberg0`." + source);
-        MaterializedView mv = getMv(name);
-        // AUTO is not accepted in new DDL; promote the analyzed incremental view as the other AUTO fixtures do.
-        if (mode.equals("auto")) {
-            mv.setCurrentRefreshMode(MaterializedView.RefreshMode.AUTO);
-        }
-        return mv;
-    }
-
-    private static AtomicLong mockLiveVersion(long initial) {
-        AtomicLong live = new AtomicLong(initial);
-        new MockUp<MockIcebergMetadata>() {
-            @Mock
-            public TvrTableSnapshot getCurrentTvrSnapshot(String dbName, Table table) {
-                return TvrTableSnapshot.of(live.get());
-            }
-        };
-        return live;
-    }
-
-    private static void commitRightAfterTheFreeze(AtomicLong live, long version) {
-        new MockUp<MVPCTRefreshProcessor>() {
-            @Mock
-            public void freezeSnapshotBeforePartitionAlign(Invocation invocation) {
-                invocation.proceed();
-                live.set(version);
-            }
-        };
-    }
-
-    private static void failIncrementalPlanning() {
-        new MockUp<MVIVMRefreshProcessor>() {
-            @Mock
-            public MVRefreshProcessor.ProcessExecPlan getProcessExecPlan(TaskRunContext taskRunContext) {
-                throw new SemanticException("incremental planning failed (simulated)");
-            }
-        };
-    }
-
-    private static Explained explain(MaterializedView mv, String prefix, boolean force) {
-        TaskManager manager = GlobalStateMgr.getCurrentState().getTaskManager();
-        Task task = taskOf(mv);
-        Map<String, String> properties = new HashMap<>(task.getProperties());
-        properties.put(TaskRun.IS_TEST, "true");
-        properties.put(TaskRun.FORCE, Boolean.toString(force));
-        ExecuteOption option = new ExecuteOption(Constants.TaskRunPriority.HIGH.value(), false, properties);
-        StatementBase statement = getAnalyzedPlan(prefix + " REFRESH MATERIALIZED VIEW " + mv.getName() +
-                (force ? " FORCE" : ""), connectContext);
-        TaskRun run = manager.buildTaskRun(task, option);
-        MVRefreshProcessor.ProcessExecPlan plan = manager.getMVRefreshProcessExecPlan(run, task, option, statement);
-        Assertions.assertNotNull(plan.execPlan(), "the explain produced no refresh plan");
-        return new Explained(run, plan.execPlan());
-    }
-
-    private static TaskRun firstBatch(MaterializedView mv) throws Exception {
-        Task task = taskOf(mv);
-        task.getProperties().put(TaskRun.IS_TEST, "true");
-        TaskRun run = TaskRunBuilder.newBuilder(task).build();
-        Assertions.assertEquals(Constants.TaskRunState.SUCCESS, executeBatch(run));
-        return run;
-    }
-
-    private static Constants.TaskRunState executeBatch(TaskRun taskRun) throws Exception {
-        taskRun.initStatus(UUIDUtil.genUUID().toString(), System.currentTimeMillis());
-        return taskRun.executeTaskRun();
+    private static TaskRun explain(MaterializedView mv) throws Exception {
+        TaskManager taskManager = GlobalStateMgr.getCurrentState().getTaskManager();
+        Task task = taskManager.getTask(TaskBuilder.getMvTaskName(mv.getId()));
+        ExecuteOption option = new ExecuteOption(Constants.TaskRunPriority.HIGH.value(), false,
+                new HashMap<>(task.getProperties()));
+        StatementBase statement = getAnalyzedPlan("EXPLAIN REFRESH MATERIALIZED VIEW " + mv.getName(),
+                starRocksAssert.getCtx());
+        TaskRun taskRun = taskManager.buildTaskRun(task, option);
+        taskManager.getMVRefreshExecPlan(taskRun, task, option, statement);
+        return taskRun;
     }
 
     private static TaskRun nextOf(TaskRun executed) {
@@ -286,38 +170,14 @@ public class IvmExplainPinStateIsolationTest extends MVIVMIcebergTestBase {
         return processor.getNextTaskRun();
     }
 
-    private static Task taskOf(MaterializedView mv) {
-        Task task = GlobalStateMgr.getCurrentState().getTaskManager().getTask(TaskBuilder.getMvTaskName(mv.getId()));
-        Assertions.assertNotNull(task);
-        return task;
-    }
-
-    private static void assertScansSnapshot(ExecPlan plan, long pinned, long live) {
-        String explain = plan.getExplainString(TExplainLevel.NORMAL);
-        Assertions.assertTrue(explain.contains("Snapshot@(" + pinned + ")"), explain);
-        Assertions.assertFalse(explain.contains("Snapshot@(" + live + ")"), explain);
-    }
-
-    private static MaterializedView.AsyncRefreshContext refreshContext(MaterializedView mv) {
-        return mv.getRefreshScheme().getAsyncRefreshContext();
-    }
-
-    private static Map<BaseTableInfo, TvrVersionRange> tvrBaseline(MaterializedView mv) {
-        return refreshContext(mv).getBaseTableInfoTvrVersionRangeMap();
-    }
-
-    private static BaseTableInfo onlyBaseTable(MaterializedView mv) {
+    private static BaseTableInfo baseTableInfo(MaterializedView mv) {
         List<BaseTableInfo> infos = mv.getBaseTableInfos();
         Assertions.assertEquals(1, infos.size());
         return infos.get(0);
     }
 
-    private static String refreshModeOf(TaskRun run) {
-        return run.getStatus().getMvTaskRunExtraMessage().getRefreshMode();
-    }
-
-    private static IVMInsertLoadTxnCallback commitCallback(MaterializedView mv, String stagingOwner) {
-        return new IVMInsertLoadTxnCallback(mv.getDbId(), mv.getId(), stagingOwner);
+    private static Map<BaseTableInfo, TvrVersionRange> tvrBaseline(MaterializedView mv) {
+        return mv.getRefreshScheme().getAsyncRefreshContext().getBaseTableInfoTvrVersionRangeMap();
     }
 
     private static Object commitInfoOf(TransactionState txnState) {

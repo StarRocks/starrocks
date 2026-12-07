@@ -16,9 +16,7 @@ package com.starrocks.scheduler.mv;
 
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.MaterializedView;
-import com.starrocks.catalog.Table;
 import com.starrocks.common.tvr.TvrVersionRange;
-import com.starrocks.server.GlobalStateMgr;
 
 import java.util.Map;
 
@@ -33,8 +31,8 @@ public abstract class MVRefreshPinState {
         return new Persisted(mv);
     }
 
-    public static MVRefreshPinState forExplain(MaterializedView mv) {
-        return new Explain(mv);
+    public static MVRefreshPinState forExplain() {
+        return new Explain();
     }
 
     /** Whether the run started as {@code startTaskRunId} froze the snapshot it scans. */
@@ -52,9 +50,6 @@ public abstract class MVRefreshPinState {
     public abstract void freeze(String startTaskRunId, Map<BaseTableInfo, TvrVersionRange> frozen);
 
     public abstract void clear();
-
-    /** The snapshot of {@code table} to read. */
-    public abstract TvrVersionRange acquireSnapshot(BaseTableInfo baseTableInfo, Table table);
 
     private static final class Persisted extends MVRefreshPinState {
         private final MaterializedView mv;
@@ -86,22 +81,11 @@ public abstract class MVRefreshPinState {
         public void clear() {
             refreshContext().clearTempBaseTableInfoTvrDeltaState();
         }
-
-        @Override
-        public TvrVersionRange acquireSnapshot(BaseTableInfo baseTableInfo, Table table) {
-            return GlobalStateMgr.getCurrentState().getMetadataMgr()
-                    .acquireTvrSnapshot(baseTableInfo.getDbName(), table, mv.getMvId());
-        }
     }
 
     private static final class Explain extends MVRefreshPinState {
-        private final MaterializedView mv;
         private String owner;
         private Map<BaseTableInfo, TvrVersionRange> frozen = Map.of();
-
-        private Explain(MaterializedView mv) {
-            this.mv = mv;
-        }
 
         @Override
         public String getOwner() {
@@ -123,12 +107,6 @@ public abstract class MVRefreshPinState {
         public void clear() {
             owner = null;
             frozen = Map.of();
-        }
-
-        @Override
-        public TvrVersionRange acquireSnapshot(BaseTableInfo baseTableInfo, Table table) {
-            return GlobalStateMgr.getCurrentState().getMetadataMgr()
-                    .acquireTvrSnapshot(baseTableInfo.getDbName(), table, mv.getMvId());
         }
     }
 }

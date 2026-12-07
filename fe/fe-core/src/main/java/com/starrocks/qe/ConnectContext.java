@@ -313,21 +313,6 @@ public class ConnectContext {
     // include unrelated schema-change shadow columns in its sink tuple.
     private boolean optimizeRewrite = false;
 
-<<<<<<< HEAD
-=======
-    // Per-physical-partition read-version override: if set, OlapScanNode uses the mapped version
-    // instead of physicalPartition.getVisibleVersion() for each entry in this map.
-    // Null means no override (normal visible-version path).
-    private Map<Long, Long> scanVersionOverride = null;
-
-    public void setScanVersionOverride(Map<Long, Long> scanVersionOverride) {
-        this.scanVersionOverride = scanVersionOverride;
-    }
-
-    public Map<Long, Long> getScanVersionOverride() {
-        return scanVersionOverride;
-    }
-
     // Start task run id of the incremental MV refresh whose staged TVR window this connection's insert commits;
     // see IVMInsertLoadTxnCallback.
     private String tvrStagingOwner = null;
@@ -340,7 +325,6 @@ public class ConnectContext {
         return tvrStagingOwner;
     }
 
->>>>>>> b9977ec ([BugFix] Keep EXPLAIN REFRESH off the state of a refresh in flight (#81354))
     public void setOptimizeRewrite(boolean optimizeRewrite) {
         this.optimizeRewrite = optimizeRewrite;
     }
