@@ -2170,10 +2170,16 @@ public class AnalyzerUtils {
     }
 
     public static void checkNondeterministicFunction(ParseNode node) {
-        findFunctionCall(node, FunctionCallExpr::isNondeterministicBuiltinFnName).ifPresent(expr -> {
-            throw new SemanticException("Materialized view query statement select item " +
-                    ExprToSql.toSql(expr) + " not supported nondeterministic function", expr.getPos());
-        });
+        new AstTraverser<Void, Void>() {
+            @Override
+            public Void visitFunctionCall(FunctionCallExpr expr, Void context) {
+                if (expr.isNondeterministicBuiltinFnName()) {
+                    throw new SemanticException("Materialized view query statement select item " +
+                            ExprToSql.toSql(expr) + " not supported nondeterministic function", expr.getPos());
+                }
+                return null;
+            }
+        }.visit(node);
     }
 
     public static Optional<FunctionCallExpr> findCurrentTimeFunction(ParseNode node) {
@@ -2210,6 +2216,27 @@ public class AnalyzerUtils {
                     matches.add(expr);
                     return null;
                 }
+                return super.visitFunctionCall(expr, context);
+            }
+
+            @Override
+            public Void visitSetOp(SetOperationRelation node, Void context) {
+                super.visitSetOp(node, context);
+                if (node.getOrderBy() != null) {
+                    node.getOrderBy().forEach(orderBy -> visit(orderBy.getExpr(), context));
+                }
+                return null;
+            }
+
+            @Override
+            public Void visitValues(ValuesRelation node, Void context) {
+                if (node.hasWithClause()) {
+                    node.getCteRelations().forEach(cte -> visit(cte, context));
+                }
+                if (node.getOrderBy() != null) {
+                    node.getOrderBy().forEach(orderBy -> visit(orderBy.getExpr(), context));
+                }
+                node.getRows().forEach(row -> row.forEach(expr -> visit(expr, context)));
                 return null;
             }
         }.visit(node);
