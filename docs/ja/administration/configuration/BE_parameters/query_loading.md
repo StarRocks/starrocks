@@ -931,6 +931,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: 有効にすると、StarRocksは「[E1008]Reached timeout」に一致するbrpcタイムアウトの後、BE OlapTableSink/NodeChannelから自動ロード診断を試行します。コードは`PLoadDiagnoseRequest`を作成し、リモートのLoadChannelにRPCを送信してプロファイルやスタックトレースを収集します（`load_diagnose_rpc_timeout_profile_threshold_ms`と`load_diagnose_rpc_timeout_stack_trace_threshold_ms`で制御）。診断RPCは`load_diagnose_send_rpc_timeout_ms`をタイムアウトとして使用します。診断リクエストがすでに進行中の場合、診断はスキップされます。これを有効にすると、ターゲットノードで追加のRPCとプロファイリング作業が発生します。追加のオーバーヘッドを避けるため、機密性の高い本番ワークロードでは無効にしてください。
 - 導入バージョン: v3.5.0
 
+### enable_load_segment_parallel
+
+- デフォルト: false
+- タイプ: ブール
+- 単位: -
+- 変更可能: いいえ
+- 説明: v4.0.20 以降、この項目は削除されています。共有データテーブルの rowset とセグメントは常に逐次ロードされます。以前のバージョンでは、この項目を有効にすると、rowset とセグメントをバックグラウンドのスレッドプールで並行してロードしていました。スレッドプールがタスクを拒否した場合、逐次ロードへのフォールバックによって rowset の読み取り順序が入れ替わり、垂直コンパクションで異なる行の列値が組み合わされる可能性がありました。この項目はデフォルトで無効であるため、誤用を防ぐために並行ロードの処理を削除しました。`be.conf` または `cn.conf` にこの項目が残っている場合、BE または CN は起動時にこれを無視し、`Ignored unknown config: enable_load_segment_parallel` を出力します。設定ファイルから削除してください。
+- 導入バージョン: v3.3.0, v3.4.0, v3.5.0
+
 ### enable_streaming_load_thread_pool
 
 - デフォルト: true
