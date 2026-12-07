@@ -316,6 +316,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：BRPC stub 缓存的过期时间，默认 60 minutes。
 - 引入版本：-
 
+### brpc_stub_selection_policy
+
+- 默认值：round_robin
+- 类型：String
+- 单位：-
+- 是否动态：是
+- 描述：当到某个远程 BE 有多个 bRPC 连接时（参见 `brpc_max_connections_per_server`），Exchange 发送每个 RPC 时选择连接的方式。有效值：`round_robin`，即 Exchange Channel 的所有 RPC 都通过该 Channel 创建时分配到的连接发送，各 Channel 按轮询方式分配连接。修改后对之后开始的查询生效。
+- 引入版本：-
+
 ### compress_rowbatches
 
 - 默认值：true
