@@ -268,7 +268,7 @@ IOTaskExecTime: 914ms // Total time for scanning data.
 
 :::info
 
-To use the bitmap index compulsorily, according to Starrocks' configuration,  `bitmap_max_filter_ratio=1000` needs to be set in the **be.conf** file of each BE node, and then the BE nodes need to be restarted.
+To use the bitmap index compulsorily, according to StarRocks' configuration, `bitmap_max_filter_ratio=1000` needs to be set in the **be.conf** file of each BE node, and then the BE nodes need to be restarted.
 
 :::
 
@@ -352,7 +352,7 @@ IOTaskExecTime: 1s761ms // Total time for scanning data.
 
 :::info
 
-To use bitmap index compulsorily, according to Starrocks' configuration, the `bitmap_max_filter_ratio=1000` must be set in the **be.conf** file of each BE node, then the BE nodes must be restarted.
+To use bitmap index compulsorily, according to StarRocks' configuration, the `bitmap_max_filter_ratio=1000` must be set in the **be.conf** file of each BE node, then the BE nodes must be restarted.
 
 :::
 
