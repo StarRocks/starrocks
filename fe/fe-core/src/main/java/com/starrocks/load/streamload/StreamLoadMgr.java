@@ -244,12 +244,10 @@ public class StreamLoadMgr implements MemoryTrackable {
                 isRoutineLoad, computeResource, backendId, null);
     }
 
-    // Returns the task that this call created.
-    public AbstractStreamLoadTask beginLoadTaskFromBackend(String dbName, String tableName, String label,
-                                                           TUniqueId requestId, String user, String clientIp,
-                                                           long timeoutMillis, TransactionResult resp,
-                                                           boolean isRoutineLoad, ComputeResource computeResource,
-                                                           long backendId, TUniqueId processUid)
+    public void beginLoadTaskFromBackend(String dbName, String tableName, String label, TUniqueId requestId,
+                                         String user, String clientIp, long timeoutMillis,
+                                         TransactionResult resp, boolean isRoutineLoad,
+                                         ComputeResource computeResource, long backendId, TUniqueId processUid)
             throws StarRocksException {
         AbstractStreamLoadTask task = null;
         Database db = checkDbName(dbName);
@@ -262,15 +260,11 @@ public class StreamLoadMgr implements MemoryTrackable {
             LOG.info(new LogBuilder(LogKey.STREAM_LOAD_TASK, task.getId())
                     .add("msg", "create load task").build());
 
-            // Before the transaction can be seen, so that an abort right after it begins, such as of a coordinator
-            // that has restarted since, still reaches the task.
-            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr().getCallbackFactory().addCallback(task);
             task.beginTxnFromBackend(requestId, clientIp, backendId, processUid, resp);
-            addLoadTask(task, false);
+            addLoadTask(task);
         } finally {
             writeUnlock();
         }
-        return task;
     }
 
     public StreamLoadMultiStmtTask createMultiStatementLoadTask(Database db, String label, String user, String clientIp,

@@ -46,7 +46,6 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.PatternMatcher;
 import com.starrocks.common.StarRocksException;
-import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.ProfileManager;
 import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.common.util.UUIDUtil;
@@ -56,13 +55,10 @@ import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.ha.FrontendNodeType;
 import com.starrocks.http.rest.MetricsAction;
-import com.starrocks.http.rest.TransactionResult;
 import com.starrocks.load.batchwrite.BatchWriteMgr;
 import com.starrocks.load.batchwrite.RequestLoadResult;
 import com.starrocks.load.batchwrite.TableId;
-import com.starrocks.load.streamload.AbstractStreamLoadTask;
 import com.starrocks.load.streamload.StreamLoadKvParams;
-import com.starrocks.load.streamload.StreamLoadMgr;
 import com.starrocks.load.streamload.StreamLoadTask;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.metric.MetricVisitor;
@@ -76,7 +72,6 @@ import com.starrocks.rpc.ThriftRPCRequestExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.MetadataMgr;
 import com.starrocks.server.NodeMgr;
-import com.starrocks.server.WarehouseManager;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.Authorizer;
@@ -168,12 +163,9 @@ import com.starrocks.transaction.TabletFailInfo;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TransactionState.TxnCoordinator;
 import com.starrocks.transaction.TransactionState.TxnSourceType;
-import com.starrocks.transaction.TransactionStatus;
 import com.starrocks.transaction.TxnCommitAttachment;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
-import com.starrocks.warehouse.cngroup.ComputeResource;
-import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
@@ -1192,126 +1184,6 @@ public class FrontendServiceImplTest {
             // The class caps the running stream load transactions of a backend.
             txnMgr.abortTransaction(dbId, result.getTxnId(), "test done");
         }
-    }
-
-    // A begin request that a process sent before it exited may arrive after the leader aborted the transactions of
-    // that process. Its transaction is aborted as well, so that the label is free again.
-    @Test
-    public void testLoadTxnBeginFromExitedProcessIsAborted() throws Exception {
-        long backendId = 20001L;
-        TUniqueId exitedProcess = new TUniqueId(9L, 9L);
-        Deencapsulation.invoke(GlobalStateMgr.getCurrentState().getHeartbeatMgr(), "markProcessExited", backendId,
-                exitedProcess);
-        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
-        TLoadTxnBeginRequest request = new TLoadTxnBeginRequest();
-        request.setLabel("test_label_exited_process");
-        request.setDb("test");
-        request.setTbl("site_access_auto");
-        request.setUser("root");
-        request.setPasswd("");
-        request.setBackend_id(backendId);
-        request.setProcess_uid(exitedProcess);
-
-        // The other tests may leave transactions that count against the cap on a backend's stream loads.
-        int maxTxnNumPerBe = Config.stream_load_max_txn_num_per_be;
-        Config.stream_load_max_txn_num_per_be = -1;
-        try {
-            TLoadTxnBeginResult result = impl.loadTxnBegin(request);
-            Assertions.assertNotEquals(TStatusCode.OK, result.getStatus().getStatus_code());
-            long dbId = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test").getId();
-            Assertions.assertEquals(TransactionStatus.ABORTED, GlobalStateMgr.getCurrentState()
-                    .getGlobalTransactionMgr().getLabelTransactionState(dbId, "test_label_exited_process")
-                    .getTransactionStatus());
-        } finally {
-            Config.stream_load_max_txn_num_per_be = maxTxnNumPerBe;
-        }
-    }
-
-    // A begin request of an exited process may resume after the cleanup aborted its transaction and the new process
-    // began a retry of the label. The request aborts only the transaction that it created, not the retry's.
-    @Test
-    public void testExitedProcessBeginLeavesRetryAlone() throws Exception {
-        long backendId = 20002L;
-        TUniqueId exitedProcess = new TUniqueId(11L, 11L);
-        TUniqueId liveProcess = new TUniqueId(12L, 12L);
-        long dbId = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test").getId();
-        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
-        Deencapsulation.invoke(GlobalStateMgr.getCurrentState().getHeartbeatMgr(), "markProcessExited", backendId,
-                exitedProcess);
-        AtomicReference<AbstractStreamLoadTask> retry = new AtomicReference<>();
-        new MockUp<StreamLoadMgr>() {
-            @Mock
-            public AbstractStreamLoadTask beginLoadTaskFromBackend(Invocation inv, String dbName, String tableName,
-                                                                   String label, TUniqueId requestId, String user,
-                                                                   String clientIp, long timeoutMillis,
-                                                                   TransactionResult resp, boolean isRoutineLoad,
-                                                                   ComputeResource computeResource, long nodeId,
-                                                                   TUniqueId processUid) {
-                AbstractStreamLoadTask task = inv.proceed();
-                if (retry.get() == null && exitedProcess.equals(processUid)) {
-                    StreamLoadMgr mgr = inv.getInvokedInstance();
-                    try {
-                        txnMgr.abortTransaction(dbId, task.getTxnId(), "coordinate BE restarted");
-                        retry.set(mgr.beginLoadTaskFromBackend(dbName, tableName, label, null, user, clientIp,
-                                timeoutMillis, new TransactionResult(), false, computeResource, nodeId, liveProcess));
-                    } catch (StarRocksException e) {
-                        throw new IllegalStateException(e);
-                    }
-                }
-                return task;
-            }
-        };
-        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
-        TLoadTxnBeginRequest request = new TLoadTxnBeginRequest();
-        request.setLabel("test_label_exited_process_retry");
-        request.setDb("test");
-        request.setTbl("site_access_auto");
-        request.setUser("root");
-        request.setPasswd("");
-        request.setBackend_id(backendId);
-        request.setProcess_uid(exitedProcess);
-
-        // The other tests may leave transactions that count against the cap on a backend's stream loads.
-        int maxTxnNumPerBe = Config.stream_load_max_txn_num_per_be;
-        Config.stream_load_max_txn_num_per_be = -1;
-        try {
-            TLoadTxnBeginResult result = impl.loadTxnBegin(request);
-            Assertions.assertNotEquals(TStatusCode.OK, result.getStatus().getStatus_code());
-            long retryTxnId = retry.get().getTxnId();
-            Assertions.assertEquals(TransactionStatus.PREPARE,
-                    txnMgr.getTransactionState(dbId, retryTxnId).getTransactionStatus());
-            txnMgr.abortTransaction(dbId, retryTxnId, "test done");
-        } finally {
-            Config.stream_load_max_txn_num_per_be = maxTxnNumPerBe;
-        }
-    }
-
-    // An abort right after the transaction begins, such as the one for a coordinator that has restarted since, must
-    // reach the load task: the task is registered to the transaction before it begins.
-    @Test
-    public void testAbortRightAfterBeginReachesLoadTask() throws Exception {
-        long dbId = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test").getId();
-        new MockUp<StreamLoadTask>() {
-            @Mock
-            public void beginTxnFromBackend(Invocation inv, TUniqueId requestId, String clientIp, long backendId,
-                                            TUniqueId processUid, TransactionResult resp) {
-                inv.proceed();
-                StreamLoadTask task = inv.getInvokedInstance();
-                try {
-                    GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
-                            .abortTransaction(dbId, task.getTxnId(), "coordinate BE restarted");
-                } catch (StarRocksException e) {
-                    throw new IllegalStateException(e);
-                }
-            }
-        };
-        StreamLoadMgr streamLoadMgr = GlobalStateMgr.getCurrentState().getStreamLoadMgr();
-        streamLoadMgr.beginLoadTaskFromBackend("test", "site_access_auto", "test_label_abort_after_begin", null,
-                "root", "127.0.0.1", 60000L, new TransactionResult(), false, WarehouseManager.DEFAULT_RESOURCE,
-                10001L, new TUniqueId(5L, 6L));
-
-        AbstractStreamLoadTask task = streamLoadMgr.getTaskByLabel("test_label_abort_after_begin");
-        Assertions.assertTrue(task.isFinalState(), task.getStateName());
     }
 
     @Test

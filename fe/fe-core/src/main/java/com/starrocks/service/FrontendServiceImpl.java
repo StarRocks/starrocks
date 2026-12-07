@@ -1523,10 +1523,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         ComputeResource computeResource = GlobalStateMgr.getCurrentState().getWarehouseMgr().acquireComputeResource(warehouseId);
         TransactionResult resp = new TransactionResult();
         StreamLoadMgr streamLoadManager = GlobalStateMgr.getCurrentState().getStreamLoadMgr();
-        TUniqueId processUid = request.isSetProcess_uid() ? request.getProcess_uid() : null;
-        AbstractStreamLoadTask begunTask = streamLoadManager.beginLoadTaskFromBackend(dbName, table.getName(),
-                request.getLabel(), request.getRequest_id(), loadUser, clientIp, timeoutSecond * 1000, resp, false,
-                computeResource, backendId, processUid);
+        streamLoadManager.beginLoadTaskFromBackend(dbName, table.getName(), request.getLabel(), request.getRequest_id(),
+                loadUser, clientIp, timeoutSecond * 1000, resp, false, computeResource, backendId,
+                request.isSetProcess_uid() ? request.getProcess_uid() : null);
         if (!resp.stateOK()) {
             LOG.warn(resp.msg);
             throw resp.getException();
@@ -1536,22 +1535,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         // this should't open
         if (task == null || task.getTxnId() == -1) {
             throw new StarRocksException(String.format("Load label: {} begin transacton failed", request.getLabel()));
-        }
-        // A begin request that a process sent before it exited may arrive after the leader aborted the
-        // transactions of that process. The transaction is registered by now, so either that abort found it, or
-        // the process is already known to have exited here. Abort only the transaction that this request created:
-        // the label may already belong to a retry.
-        if (processUid != null && begunTask.getTxnId() != -1
-                && GlobalStateMgr.getCurrentState().getHeartbeatMgr().isProcessExited(backendId, processUid)) {
-            try {
-                GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
-                        .abortTxnOfExitedCoordinateProcess(db.getId(), begunTask.getTxnId(), processUid);
-            } catch (StarRocksException e) {
-                LOG.warn("Abort txn {} of an exited process of coordinate BE {} failed, msg={}",
-                        begunTask.getTxnId(), clientIp, e.getMessage());
-            }
-            throw new StarRocksException("the process of backend " + backendId + " that began transaction "
-                    + begunTask.getTxnId() + " has exited");
         }
         return task.getTxnId();
     }

@@ -95,7 +95,6 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -2433,32 +2432,9 @@ public class DatabaseTransactionMgr {
         return txnInfos;
     }
 
-    // The process uids of the PREPARE transactions that a backend began before beganBefore from a process other than
-    // liveProcessUid. The uid is not persisted, so a transaction replayed from the edit log has none and is left out.
-    public Set<TUniqueId> getPrepareTxnProcessUidsOfCoordinateBe(long backendId, TUniqueId liveProcessUid,
-                                                               long beganBefore) {
-        Set<TUniqueId> processUids = new HashSet<>();
-        readLock();
-        try {
-            for (TransactionState txn : idToRunningTransactionState.values()) {
-                TransactionState.TxnCoordinator coordinator = txn.getCoordinator();
-                if (txn.getTransactionStatus() == TransactionStatus.PREPARE
-                        && txn.getTransactionId() < beganBefore
-                        && coordinator.sourceType == TransactionState.TxnSourceType.BE
-                        && coordinator.getBackendId() == backendId
-                        && coordinator.getProcessUid() != null
-                        && !coordinator.getProcessUid().equals(liveProcessUid)) {
-                    processUids.add(coordinator.getProcessUid());
-                }
-            }
-        } finally {
-            readUnlock();
-        }
-        return processUids;
-    }
-
-    // The PREPARE transactions that a backend began from one of processUids.
-    public List<Long> getPrepareTxnIdsOfCoordinateProcesses(long backendId, Set<TUniqueId> processUids) {
+    // The PREPARE transactions that a process of a backend began, told by its process uid. The uid is not persisted,
+    // so a transaction replayed from the edit log has none and is left out.
+    public List<Long> getPrepareTxnIdsByCoordinateProcess(long backendId, TUniqueId processUid) {
         List<Long> txnIds = new ArrayList<>();
         readLock();
         try {
@@ -2467,8 +2443,7 @@ public class DatabaseTransactionMgr {
                 if (txn.getTransactionStatus() == TransactionStatus.PREPARE
                         && coordinator.sourceType == TransactionState.TxnSourceType.BE
                         && coordinator.getBackendId() == backendId
-                        && coordinator.getProcessUid() != null
-                        && processUids.contains(coordinator.getProcessUid())) {
+                        && processUid.equals(coordinator.getProcessUid())) {
                     txnIds.add(txn.getTransactionId());
                 }
             }

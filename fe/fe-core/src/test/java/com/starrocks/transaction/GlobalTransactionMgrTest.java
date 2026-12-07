@@ -2096,28 +2096,23 @@ public class GlobalTransactionMgrTest {
         assertEquals(PhysicalPartition.PARTITION_INIT_VERSION + 3, physicalPartition.getNextVersion());
     }
 
-    // A coordinator BE that restarts within the heartbeat retry window is never found dead. The processes of its
-    // transactions that began before the watermark from a process other than the live one have exited, and the PREPARE
-    // transactions of exited processes are aborted, and only those.
+    // A coordinator BE that restarts within the heartbeat retry window is never found dead. Its restart aborts the
+    // PREPARE transactions that its old process began, told by the process uid, and only those.
     @Test
     public void testAbortTxnWhenCoordinateBeRestart() throws StarRocksException {
         FakeGlobalStateMgr.setGlobalStateMgr(masterGlobalStateMgr);
         long backendId = 10001L;
         String host = "192.168.0.1";
         TUniqueId oldProcess = new TUniqueId(1L, 1L);
-        // A process whose heartbeat answer was lost before it restarted again
-        TUniqueId unseenProcess = new TUniqueId(2L, 2L);
-        TUniqueId liveProcess = new TUniqueId(3L, 3L);
+        TUniqueId newProcess = new TUniqueId(2L, 2L);
 
         long orphan = beginTxn("orphan", TransactionState.TxnCoordinator.fromBackend(host, backendId, oldProcess));
-        long orphanOfUnseen = beginTxn("orphan_of_unseen",
-                TransactionState.TxnCoordinator.fromBackend(host, backendId, unseenProcess));
-        long ofLiveProcess = beginTxn("live_process",
-                TransactionState.TxnCoordinator.fromBackend(host, backendId, liveProcess));
+        long ofNewProcess = beginTxn("new_process",
+                TransactionState.TxnCoordinator.fromBackend(host, backendId, newProcess));
         // A backend that sends no process uid, or a transaction replayed from the edit log
         long withoutProcess = beginTxn("without_process", TransactionState.TxnCoordinator.fromBackend(host, backendId));
         long ofOtherBackend = beginTxn("other_backend",
-                TransactionState.TxnCoordinator.fromBackend(host, backendId + 1, new TUniqueId(4L, 4L)));
+                TransactionState.TxnCoordinator.fromBackend(host, backendId + 1, new TUniqueId(3L, 3L)));
         long feCoordinated = beginTxn("fe_coordinated",
                 new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, host));
         long committed = beginTxn("committed", TransactionState.TxnCoordinator.fromBackend(host, backendId, oldProcess));
@@ -2126,21 +2121,13 @@ public class GlobalTransactionMgrTest {
         long prepared = beginTxn("prepared", TransactionState.TxnCoordinator.fromBackend(host, backendId, oldProcess));
         masterTransMgr.prepareTransaction(GlobalStateMgrTestUtil.testDbId1, prepared, -1, buildTransTablets(),
                 Lists.newArrayList(), null);
-        long beganBefore = masterTransMgr.getTransactionIDGenerator().peekNextTransactionId();
-        // Begun after the watermark by an exited process, as from a late begin request
-        long late = beginTxn("late", TransactionState.TxnCoordinator.fromBackend(host, backendId, oldProcess));
 
-        // The watermark tells which processes have exited: not one that began a transaction only after it.
-        assertEquals(Set.of(oldProcess, unseenProcess),
-                masterTransMgr.getExitedCoordinateProcesses(backendId, liveProcess, beganBefore));
-        masterTransMgr.abortTxnWhenCoordinateBeRestart(backendId, host, Set.of(oldProcess, unseenProcess));
+        masterTransMgr.abortTxnWhenCoordinateBeRestart(backendId, host, oldProcess);
 
-        for (long txnId : List.of(orphan, orphanOfUnseen, late)) {
-            TransactionState state = masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, txnId);
-            assertEquals(TransactionStatus.ABORTED, state.getTransactionStatus(), state.getLabel());
-            assertEquals("coordinate BE restarted", state.getReason());
-        }
-        for (long txnId : List.of(ofLiveProcess, withoutProcess, ofOtherBackend, feCoordinated)) {
+        TransactionState orphanState = masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, orphan);
+        assertEquals(TransactionStatus.ABORTED, orphanState.getTransactionStatus());
+        assertEquals("coordinate BE restarted", orphanState.getReason());
+        for (long txnId : List.of(ofNewProcess, withoutProcess, ofOtherBackend, feCoordinated)) {
             TransactionState state = masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, txnId);
             assertEquals(TransactionStatus.PREPARE, state.getTransactionStatus(), state.getLabel());
         }

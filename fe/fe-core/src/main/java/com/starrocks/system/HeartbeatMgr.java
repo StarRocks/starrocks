@@ -69,11 +69,9 @@ import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TNodeType;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TUniqueId;
-import com.starrocks.transaction.GlobalTransactionMgr;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -96,15 +94,8 @@ public class HeartbeatMgr extends LeaderDaemon {
     // Package-private so same-package tests can swap in a stuck pool to exercise the
     // restart guard without reflection.
     volatile ExecutorService executor;
-    // Aborts the transactions that a restarted node's old process left behind, off the heartbeat thread.
-    // Package-private so same-package tests can run it in place.
-    final AtomicReference<ExecutorService> restartAbortExecutor = new AtomicReference<>();
     // Node id -> the process uid that the node last answered a heartbeat with in this leader term.
     private final Map<Long, TUniqueId> nodeProcessUids = new ConcurrentHashMap<>();
-    // Node id -> the uids of the node's processes known to have exited in this leader term, the latest
-    // MAX_EXITED_PROCESSES of them. A set is replaced, never changed, so that readers need no lock.
-    private final Map<Long, Set<TUniqueId>> exitedProcessUids = new ConcurrentHashMap<>();
-    private static final int MAX_EXITED_PROCESSES = 16;
 
     public HeartbeatMgr(boolean needRegisterMetric) {
         super("heartbeat-mgr", Config.heartbeat_timeout_second * 1000L);
@@ -120,14 +111,7 @@ public class HeartbeatMgr extends LeaderDaemon {
             executor = ThreadPoolManager.newDaemonFixedThreadPool(Config.heartbeat_mgr_threads_num,
                     Config.heartbeat_mgr_blocking_queue_size, "heartbeat-mgr-pool", needRegisterMetric);
         }
-        ExecutorService abortPool = restartAbortExecutor.get();
-        if (abortPool == null || abortPool.isShutdown()) {
-            // Unbounded, so that the heartbeat thread never waits for it. A task is a node and a process uid.
-            restartAbortExecutor.set(ThreadPoolManager.newDaemonFixedThreadPoolWithUnboundedQueue(1,
-                    "coordinator-restart-abort", false));
-        }
         nodeProcessUids.clear();
-        exitedProcessUids.clear();
         super.start();
     }
 
@@ -139,7 +123,6 @@ public class HeartbeatMgr extends LeaderDaemon {
         shutdownNowAndAwaitTermination("HeartbeatMgr.executor", executor);
         // Null for consistency with the other pool-owning daemons; start() lazily rebuilds either way.
         executor = null;
-        shutdownNowAndAwaitTermination("HeartbeatMgr.restartAbortExecutor", restartAbortExecutor.getAndSet(null));
     }
 
     public void setLeader(int clusterId, String token, long epoch) {
@@ -290,7 +273,7 @@ public class HeartbeatMgr extends LeaderDaemon {
                         }
                     } else {
                         if (!isReplay) {
-                            abortTxnsOfExitedProcesses(computeNode, hbResponse.getProcessUid());
+                            abortTxnsOfGoneProcess(computeNode, hbResponse.getProcessUid());
                         }
                         if (RunMode.isSharedDataMode() && !isReplay) {
                             // addWorker
@@ -328,60 +311,19 @@ public class HeartbeatMgr extends LeaderDaemon {
         return false;
     }
 
-    // A node that restarts within the heartbeat retry window is never found dead, so the transactions that its earlier
-    // processes coordinated would stay until their timeout. When the node answers with another process uid than
-    // before, the processes of the node's transactions that carry another uid and began before this answer is handled
-    // have exited: no later process can have begun one by then, since a process learns the leader address only from a
-    // heartbeat, and the next one is sent after this. Mark them and the previous process exited, and abort the
-    // transactions of the node's exited processes. A node that has not answered in this leader term, or sends no
-    // process uid, is left alone.
-    private void abortTxnsOfExitedProcesses(ComputeNode node, TUniqueId processUid) {
+    // A node that restarts within the heartbeat retry window is never found dead, so the transactions that its old
+    // process coordinated would stay until their timeout. When the node answers with another process uid than before,
+    // abort the transactions of the old process. A transaction of the new process carries the new uid and never
+    // matches. A node that has not answered in this leader term, or does not send a process uid, is left alone.
+    private void abortTxnsOfGoneProcess(ComputeNode node, TUniqueId processUid) {
         if (processUid == null) {
             return;
         }
         TUniqueId oldProcessUid = nodeProcessUids.put(node.getId(), processUid);
-        ExecutorService pool = restartAbortExecutor.get();
-        if (oldProcessUid == null || oldProcessUid.equals(processUid) || pool == null) {
-            return;
+        if (oldProcessUid != null && !oldProcessUid.equals(processUid)) {
+            GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                    .abortTxnWhenCoordinateBeRestart(node.getId(), node.getHost(), oldProcessUid);
         }
-        long backendId = node.getId();
-        String host = node.getHost();
-        // Before taking the watermark, so that a late begin of the old process, which gets a later transaction id,
-        // finds it exited (see isProcessExited).
-        markProcessExited(backendId, oldProcessUid);
-        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
-        long beganBefore = txnMgr.getTransactionIDGenerator().peekNextTransactionId();
-        pool.execute(() -> {
-            try {
-                for (TUniqueId exited : txnMgr.getExitedCoordinateProcesses(backendId, processUid, beganBefore)) {
-                    markProcessExited(backendId, exited);
-                }
-                // After marking them: a late begin of one of these processes either registered its transaction
-                // before this and is aborted here, or finds its process exited (see isProcessExited).
-                txnMgr.abortTxnWhenCoordinateBeRestart(backendId, host,
-                        exitedProcessUids.getOrDefault(backendId, Set.of()));
-            } catch (Exception e) {
-                LOG.warn("failed to abort the transactions of the exited processes of coordinate BE {}", host, e);
-            }
-        });
-    }
-
-    private void markProcessExited(long nodeId, TUniqueId processUid) {
-        exitedProcessUids.compute(nodeId, (id, uids) -> {
-            Set<TUniqueId> next = uids == null ? new LinkedHashSet<>() : new LinkedHashSet<>(uids);
-            next.add(processUid);
-            if (next.size() > MAX_EXITED_PROCESSES) {
-                next.remove(next.iterator().next());
-            }
-            return next;
-        });
-    }
-
-    // Whether the process of a node is known in this leader term to have exited. A begin request that such a process
-    // sent before it exited may arrive after its transactions were aborted, and must be aborted as well.
-    public boolean isProcessExited(long nodeId, TUniqueId processUid) {
-        Set<TUniqueId> uids = exitedProcessUids.get(nodeId);
-        return uids != null && uids.contains(processUid);
     }
 
     // backend heartbeat
