@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "base/debug/trace.h"
+#include "base/utility/defer_op.h"
 #include "common/thread/threadpool.h"
 
 namespace starrocks::lake {
@@ -30,8 +31,9 @@ ParallelTaskRunner::ParallelTaskRunner(ThreadPoolToken* token)
           _remote_read(ScopedRemoteReadContext::or_current(RemoteReadContext{})) {}
 
 ParallelTaskRunner::~ParallelTaskRunner() {
-    // A task still in flight would write into _mutex / _status as they are destroyed.
-    (void)join();
+    // A task still in flight would write into _mutex / _status as they are destroyed. wait() rather than
+    // join(): join() allocates the status it reports, and a destructor must not throw.
+    wait();
 }
 
 void ParallelTaskRunner::run(std::function<Status()> task) {
@@ -48,6 +50,16 @@ void ParallelTaskRunner::run(std::function<Status()> task) {
         std::lock_guard<std::mutex> l(_mutex);
         ++_pending;
     }
+    // Undone unless the token accepts the task: when it refuses it (the inline path below), and when
+    // submit_func() throws, e.g. std::bad_alloc, before queueing it. Otherwise a caller that catches the
+    // exception and keeps using the runner would get a join() that reports a task as dropped.
+    bool accepted = false;
+    DeferOp undo_pending([&] {
+        if (!accepted) {
+            std::lock_guard<std::mutex> l(_mutex);
+            --_pending;
+        }
+    });
     auto st = _token->submit_func([this, shared]() {
         // Pool workers do not inherit the caller's thread-local trace, so re-adopt it or every
         // TRACE_COUNTER_* inside the task is silently dropped.
@@ -58,11 +70,8 @@ void ParallelTaskRunner::run(std::function<Status()> task) {
         _status.update(task_st);
         --_pending;
     });
+    accepted = st.ok();
     if (!st.ok()) {
-        {
-            std::lock_guard<std::mutex> l(_mutex);
-            --_pending;
-        }
         // A token only refuses while it is shutting down, and the work still has to happen, so run it
         // here. Safe for the same reason the task was safe on a worker: it shares nothing with the
         // caller thread beyond what it already captured.
@@ -70,12 +79,16 @@ void ParallelTaskRunner::run(std::function<Status()> task) {
     }
 }
 
-Status ParallelTaskRunner::join() {
+void ParallelTaskRunner::wait() {
     if (_token != nullptr) {
-        // Cheap on an already-idle token, so no need to track whether we have joined before; that also
+        // Cheap on an already-idle token, so no need to track whether we have waited before; that also
         // keeps a runner reusable across two phases sharing one token.
         _token->wait();
     }
+}
+
+Status ParallelTaskRunner::join() {
+    wait();
     std::lock_guard<std::mutex> l(_mutex);
     if (_pending > 0) {
         // wait() also returns once the pool or the token is shut down, and shutdown discards the queued

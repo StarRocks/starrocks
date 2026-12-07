@@ -62,13 +62,14 @@ namespace starrocks::lake {
 // join() or destroying the runner; otherwise a new task could be submitted after the wait returns.
 // When producers and their tasks share a pool, join from outside that pool after the producers
 // finish, so no worker waits for queued work in its own pool. The runner must outlive its tasks;
-// the destructor joins them to keep them from writing into a destroyed mutex.
+// the destructor waits for them to keep them from writing into a destroyed mutex.
 class ParallelTaskRunner {
 public:
     // `token` may be null (inline mode). When non-null it must outlive this runner.
     explicit ParallelTaskRunner(ThreadPoolToken* token);
 
-    // Joins any still-running task. Prefer calling join() explicitly so the error is observed.
+    // Waits for any still-running task (wait(), not join()). Prefer calling join() explicitly so the
+    // error is observed.
     ~ParallelTaskRunner();
 
     ParallelTaskRunner(const ParallelTaskRunner&) = delete;
@@ -81,6 +82,11 @@ public:
     // Wait for every task submitted so far and return the first error, or OK. Idempotent. Returns
     // Aborted when some task the token accepted never finished, such as one dropped by a pool shutdown.
     Status join();
+
+    // Wait for every task submitted so far, and nothing else: it builds no status, so it does not
+    // allocate. For cleanup that only needs the tasks gone before their captured state is destroyed
+    // (the destructor, scope guards that run while unwinding); callers that use the results call join().
+    void wait();
 
 private:
     void record(const Status& st);

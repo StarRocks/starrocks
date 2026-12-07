@@ -19,11 +19,14 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <new>
 #include <string>
 #include <thread>
 
 #include "base/debug/trace.h"
 #include "base/testutil/assert.h"
+#include "base/testutil/sync_point.h"
+#include "base/utility/defer_op.h"
 #include "common/thread/threadpool.h"
 #include "fs/remote_read_context.h"
 
@@ -274,6 +277,8 @@ TEST(ParallelTaskRunnerTest, join_fails_when_pool_shutdown_drops_queued_tasks) {
     release_worker = true;
     shutdown_thread.join();
 
+    // wait() only waits; the dropped tasks are still reported by the next join().
+    runner.wait();
     auto st = runner.join();
     ASSERT_TRUE(st.is_aborted()) << st;
     ASSERT_NE(std::string::npos, st.to_string().find("4 parallel tasks did not finish")) << st;
@@ -298,6 +303,34 @@ TEST(ParallelTaskRunnerTest, task_refused_after_pool_shutdown_runs_inline) {
     }
     ASSERT_OK(runner.join());
     ASSERT_EQ(3, ran.load());
+}
+
+// submit_func() can throw before the token accepts the task, e.g. std::bad_alloc. That task was never
+// queued, so it must not stay counted as pending: a caller that catches the exception and keeps using
+// the runner would otherwise get a join() that reports a dropped task after everything it ran finished.
+TEST(ParallelTaskRunnerTest, submit_exception_leaves_no_pending_task) {
+    auto pool = make_pool(1);
+    auto token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
+    std::atomic<int> ran{0};
+    auto count = [&ran]() {
+        ran++;
+        return Status::OK();
+    };
+    ParallelTaskRunner runner(token.get());
+    {
+        SyncPoint::GetInstance()->SetCallBack("ThreadPool::do_submit:before_push_entry",
+                                              [](void*) { throw std::bad_alloc(); });
+        SyncPoint::GetInstance()->EnableProcessing();
+        DeferOp clear_sync_point([]() {
+            SyncPoint::GetInstance()->DisableProcessing();
+            SyncPoint::GetInstance()->ClearCallBack("ThreadPool::do_submit:before_push_entry");
+        });
+        ASSERT_THROW(runner.run(count), std::bad_alloc);
+    }
+    // The caller caught the exception and keeps using the runner.
+    runner.run(count);
+    ASSERT_OK(runner.join());
+    ASSERT_EQ(1, ran.load());
 }
 
 TEST(ParallelTaskRunnerTest, destructor_joins_in_flight_tasks) {
