@@ -2016,6 +2016,12 @@ public class QueryAnalyzer {
             Set<String> usedColumns = node.getUsedColumns().keySet();
             ImmutableList.Builder<Field> outputFields = ImmutableList.builder();
             for (Field field : queryFields) {
+                // Invisible fields (e.g. the _tablet_id_ virtual column, hidden or shadow columns of a table)
+                // are not part of the relation's visible schema and must not become implicit grouping keys,
+                // otherwise PIVOT directly over a table would aggregate per tablet / per row.
+                if (!field.isVisible()) {
+                    continue;
+                }
                 if (!usedColumns.contains(field.getName())) {
                     outputFields.add(field);
                     Expr expr = new SlotRef(field.getRelationAlias(), field.getName());
