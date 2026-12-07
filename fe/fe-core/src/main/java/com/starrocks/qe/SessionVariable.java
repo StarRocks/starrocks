@@ -601,6 +601,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     public static final String CBO_CTE_REUSE_RATE_V2 = "cbo_cte_reuse_rate_v2";
     public static final String PREFER_CTE_REWRITE = "prefer_cte_rewrite";
     public static final String CBO_CTE_FORCE_REUSE_NODE_COUNT = "cbo_cte_force_reuse_node_count";
+    public static final String CBO_CTE_FORCE_REUSE_BY_NUM_REFERENCES = "cbo_cte_force_reuse_by_num_references";
+    public static final String CBO_CTE_MAX_NUM_REFERENCE_FORCE_REUSE = "cbo_cte_max_num_reference_force_reuse";
     public static final String CBO_CTE_FORCE_REUSE_LIMIT_WITHOUT_ORDER_BY =
             "cbo_cte_force_reuse_limit_without_order_by";
     public static final String ENABLE_SQL_DIGEST = "enable_sql_digest";
@@ -1729,6 +1731,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     // When the value is 0, disable the force reuse optimization.
     @VarAttr(name = CBO_CTE_FORCE_REUSE_NODE_COUNT)
     private int cboCTEForceReuseNodeCount = 2000;
+
+    @VarAttr(name = CBO_CTE_FORCE_REUSE_BY_NUM_REFERENCES)
+    private boolean cboCTEForceReuseByNumReferences = true;
+
+    @VarAttr(name = CBO_CTE_MAX_NUM_REFERENCE_FORCE_REUSE)
+    private int cboCTEMaxNumReferenceForceReuse = 64;
 
     // If true, force CTE reuse when CTE contains LIMIT without ORDER BY to avoid unstable results.
     // When false, allow inline even if CTE has LIMIT without ORDER BY (may cause inconsistent results).
@@ -4171,6 +4179,22 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setCboCTEForceReuseNodeCount(int cboCTEForceReuseNodeCount) {
         this.cboCTEForceReuseNodeCount = cboCTEForceReuseNodeCount;
+    }
+
+    public boolean isCboCTEForceReuseByNumReferences() {
+        return cboCTEForceReuseByNumReferences;
+    }
+
+    public void setCboCTEForceReuseByNumReferences(boolean cboCTEForceReuseByNumReferences) {
+        this.cboCTEForceReuseByNumReferences = cboCTEForceReuseByNumReferences;
+    }
+
+    public int getCboCTEMaxNumReferenceForceReuse() {
+        return cboCTEMaxNumReferenceForceReuse;
+    }
+
+    public void setCboCTEMaxNumReferenceForceReuse(int cboCTEMaxNumReferenceForceReuse) {
+        this.cboCTEMaxNumReferenceForceReuse = cboCTEMaxNumReferenceForceReuse;
     }
 
     public boolean isCboCTEForceReuseLimitWithoutOrderBy() {

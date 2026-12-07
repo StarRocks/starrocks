@@ -38,7 +38,7 @@ public class CTETransformerContext {
 
     private final int cteMaxLimit;
 
-    // Stores CTEs specified with MATERIALIZED in the query string
+    // Stores CTEs that must be reused during transformation.
     private final List<Integer> forceCTEList;
 
     public CTETransformerContext(int cteMaxLimit) {

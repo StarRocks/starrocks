@@ -263,7 +263,11 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
             }
 
             int cteId = cteContext.registerCte(cteRelation.getCteMouldId());
-            if (cteRelation.getMaterializationHint() == MATERIALIZED) {
+            int maxNumReferenceForceReuse = session.getSessionVariable().getCboCTEMaxNumReferenceForceReuse();
+            boolean forceReuseByReferenceCount =
+                    session.getSessionVariable().isCboCTEForceReuseByNumReferences() &&
+                            cteRelation.getRefs() > maxNumReferenceForceReuse;
+            if (cteRelation.getMaterializationHint() == MATERIALIZED || forceReuseByReferenceCount) {
                 cteContext.addForceCTE(cteId);
             }
             LogicalCTEAnchorOperator anchorOperator = new LogicalCTEAnchorOperator(cteId);
@@ -885,7 +889,7 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
         if (cteContext.isForceCTE(cteId) || (forceReuseThreshold > 0 && producerNodeCount >= forceReuseThreshold)) {
             // Force materialization when
             // 1. the CTE is specified as MATERIALIZED in the query string, or
-            // 2. the CTE has excessive nodes (to avoid long optimizer time)
+            // 2. the CTE has excessive nodes
             ExpressionMapping expressionMapping = cteContext.getCteExpressions().get(cteId);
             ImmutableMap.Builder<ColumnRefOperator, ColumnRefOperator> mapBuilder = ImmutableMap.builder();
 
