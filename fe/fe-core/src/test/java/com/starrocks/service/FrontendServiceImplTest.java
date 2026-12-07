@@ -1173,11 +1173,17 @@ public class FrontendServiceImplTest {
         TLoadTxnBeginResult result = impl.loadTxnBegin(request);
         Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatus_code());
         long dbId = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test").getId();
-        TransactionState.TxnCoordinator coordinator = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
-                .getTransactionState(dbId, result.getTxnId()).getCoordinator();
-        Assertions.assertEquals(TransactionState.TxnSourceType.BE, coordinator.sourceType);
-        Assertions.assertEquals(10001L, coordinator.getBackendId());
-        Assertions.assertEquals(new TUniqueId(7L, 8L), coordinator.getProcessUid());
+        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
+        try {
+            TransactionState.TxnCoordinator coordinator =
+                    txnMgr.getTransactionState(dbId, result.getTxnId()).getCoordinator();
+            Assertions.assertEquals(TransactionState.TxnSourceType.BE, coordinator.sourceType);
+            Assertions.assertEquals(10001L, coordinator.getBackendId());
+            Assertions.assertEquals(new TUniqueId(7L, 8L), coordinator.getProcessUid());
+        } finally {
+            // The class caps the running stream load transactions of a backend.
+            txnMgr.abortTransaction(dbId, result.getTxnId(), "test done");
+        }
     }
 
     @Test
