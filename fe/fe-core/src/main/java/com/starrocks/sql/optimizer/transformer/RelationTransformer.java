@@ -163,6 +163,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import static com.starrocks.server.CatalogMgr.ResourceMappingCatalog.isResourceMappingCatalog;
+import static com.starrocks.sql.ast.CTERelation.CTEMaterializationHint.MATERIALIZED;
 import static com.starrocks.sql.common.ErrorType.INTERNAL_ERROR;
 import static com.starrocks.sql.common.UnsupportedException.unsupportedException;
 import static com.starrocks.sql.parser.ErrorMsgProxy.PARSER_ERROR_MSG;
@@ -218,8 +219,8 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
     public LogicalPlan transform(Relation relation) {
         if (relation instanceof QueryRelation && !((QueryRelation) relation).getCteRelations().isEmpty()) {
             QueryRelation queryRelation = (QueryRelation) relation;
-            if (queryRelation.getCteRelations().stream().noneMatch(c -> c.getRefs() > 1)) {
-                // all cte is only referenced once, no need to reuse
+            if (queryRelation.getCteRelations().stream().noneMatch(c -> c.getRefs() > 1
+                    || c.getMaterializationHint() == MATERIALIZED)) {
                 return visit(relation);
             }
 
@@ -247,12 +248,20 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
             // copy of an enclosing CTE's definition; otherwise later copies would emit consumes
             // referencing its id with no matching anchor in that copy (orphan consume ->
             // "no executable plan"). Only brand-new moulds encountered past the limit are inlined.
-            if (cteRelation.getRefs() <= 1
-                    || (cteContext.isForceInline() && !cteContext.hasRegisteredCte(cteRelation.getCteMouldId()))) {
+            boolean shouldInline = switch (cteRelation.getMaterializationHint()) {
+                case NOT_MATERIALIZED -> true;
+                case MATERIALIZED -> false;
+                case NONE -> cteRelation.getRefs() <= 1
+                        || (cteContext.isForceInline() && !cteContext.hasRegisteredCte(cteRelation.getCteMouldId()));
+            };
+            if (shouldInline) {
                 continue;
             }
 
             int cteId = cteContext.registerCte(cteRelation.getCteMouldId());
+            if (cteRelation.getMaterializationHint() == MATERIALIZED) {
+                cteContext.addForceCTE(cteId);
+            }
             LogicalCTEAnchorOperator anchorOperator = new LogicalCTEAnchorOperator(cteId);
             LogicalCTEProduceOperator produceOperator = new LogicalCTEProduceOperator(cteId);
             LogicalPlan producerPlan =
@@ -844,16 +853,10 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
         List<ColumnRefOperator> outputColumns = new ArrayList<>();
         int forceReuseThreshold = session.getSessionVariable().getCboCTEForceReuseNodeCount();
 
-        if (forceReuseThreshold <= 0 || producerNodeCount < forceReuseThreshold) {
-            LogicalPlan childPlan = transform(node.getCteQueryStatement().getQueryRelation());
-            Map<ColumnRefOperator, ColumnRefOperator> cteOutputColumnRefMap = checkCtePlanOutput(cteId, childPlan, node);
-            LogicalCTEConsumeOperator consume = new LogicalCTEConsumeOperator(cteId, cteOutputColumnRefMap);
-            consumeBuilder = new OptExprBuilder(consume, Lists.newArrayList(childPlan.getRootBuilder()),
-                    new ExpressionMapping(node.getScope(), childPlan.getOutputColumn(),
-                            childPlan.getRootBuilder().getColumnRefToConstOperators()));
-            outputColumns = childPlan.getOutputColumn();
-        } else {
-            // Force reuse for CTE with excessive nodes to avoid long optimizer time.
+        if (cteContext.isForceCTE(cteId) || (forceReuseThreshold > 0 && producerNodeCount >= forceReuseThreshold)) {
+            // Force materialization when
+            // 1. the CTE is specified as MATERIALIZED in the query string, or
+            // 2. the CTE has excessive nodes (to avoid long optimizer time)
             ExpressionMapping expressionMapping = cteContext.getCteExpressions().get(cteId);
             ImmutableMap.Builder<ColumnRefOperator, ColumnRefOperator> mapBuilder = ImmutableMap.builder();
 
@@ -864,9 +867,16 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
             }
 
             LogicalCTEConsumeOperator consume = new LogicalCTEConsumeOperator(cteId, mapBuilder.build());
-            consumeBuilder = new OptExprBuilder(consume, List.of(),
-                    new ExpressionMapping(node.getScope(), outputColumns, null)
-            );
+            consumeBuilder = new OptExprBuilder(consume, List.of(), new ExpressionMapping(node.getScope(), outputColumns, null));
+        } else {
+            // Leave the optimizer to decide later whether to materialize or inline
+            LogicalPlan childPlan = transform(node.getCteQueryStatement().getQueryRelation());
+            Map<ColumnRefOperator, ColumnRefOperator> cteOutputColumnRefMap = checkCtePlanOutput(cteId, childPlan, node);
+            LogicalCTEConsumeOperator consume = new LogicalCTEConsumeOperator(cteId, cteOutputColumnRefMap);
+            consumeBuilder = new OptExprBuilder(consume, Lists.newArrayList(childPlan.getRootBuilder()),
+                    new ExpressionMapping(node.getScope(), childPlan.getOutputColumn(),
+                            childPlan.getRootBuilder().getColumnRefToConstOperators()));
+            outputColumns = childPlan.getOutputColumn();
         }
 
         return new LogicalPlan(consumeBuilder, outputColumns, List.of());
