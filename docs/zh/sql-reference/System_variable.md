@@ -313,6 +313,26 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **数据类型**: int
 * **引入版本**: v3.5.3
 
+### cbo_cte_force_reuse_by_num_references
+
+* 范围：Session
+* 描述：是否启用基于 CTE 引用次数的强制复用规则。启用后，引用次数超过 `cbo_cte_max_num_reference_force_reuse` 的 CTE 将被强制复用。`[not_materialized]` Hint 仍会内联 CTE，`[materialized]` Hint 仍会强制复用。
+* 默认值：false
+* 类型：Boolean
+
+```sql
+SET cbo_cte_force_reuse_by_num_references = true;
+SET cbo_cte_max_num_reference_force_reuse = 32;
+```
+
+### cbo_cte_max_num_reference_force_reuse
+
+* 范围：Session
+* 描述：CTE 强制复用规则的引用次数阈值。启用该规则时，引用次数大于此值的 CTE 将被强制复用。默认值为 `32`，因此引用次数达到 33 次或更多时会触发强制复用。`0` 和 `1` 是有效的激进设置，可强制复用多次引用的 CTE。不接受负值。
+* 默认值：32
+* 类型：Int
+* 范围：0 到 2147483647
+
 ### cbo_cte_reuse
 
 * **描述**: 控制优化器是否可以通过重用 Common Table Expression (CTE) 重写 multi-distinct 聚合查询（CBO 的 CTE‑reuse 重写）。启用时，Planner ）可能会为多列 DISTINCT、偏斜聚合或当统计信息表明 CTE 重写更高效时选择基于 CTE 的重写；此配置项也会尊重 `prefer_cte_rewrite` hint。禁用时，不允许基于 CTE 的重写，Planner 将尝试 multi-function 重写；如果查询需要 CTE（例如，多列 DISTINCT 或 multi-function 重写无法处理的函数），Planner 将抛出错误。注意：只有在 Pipeline Engine 打开时 CTE 重用才生效。

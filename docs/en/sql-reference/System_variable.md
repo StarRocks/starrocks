@@ -323,6 +323,26 @@ SET GLOBAL broadcast_mem_exceeded_penalty_factor = 10.0;
 * **Data Type**: int
 * **Introduced in**: v3.5.3
 
+### cbo_cte_force_reuse_by_num_references
+
+* **Scope**: Session
+* **Description**: Whether to enable the reference-count-based CTE force-reuse rule. When enabled, a CTE with more references than `cbo_cte_max_num_reference_force_reuse` is forced to reuse. A `[not_materialized]` hint continues to inline the CTE, while `[materialized]` continues to force reuse.
+* **Default**: false
+* **Data type**: Boolean
+
+```sql
+SET cbo_cte_force_reuse_by_num_references = true;
+SET cbo_cte_max_num_reference_force_reuse = 32;
+```
+
+### cbo_cte_max_num_reference_force_reuse
+
+* **Scope**: Session
+* **Description**: The reference-count threshold for the CTE reuse rule. When the rule is enabled, CTEs referenced more times than this value are forced to reuse. With the default value of `32`, this applies to CTEs with 33 or more references. Values `0` and `1` are valid aggressive settings that force reuse for multiply referenced CTEs. Negative values are rejected.
+* **Default**: 32
+* **Data type**: Int
+* **Range**: 0 to 2147483647
+
 ### cbo_cte_reuse
 
 * **Description**: Controls whether the optimizer may rewrite multi-distinct aggregate queries by reusing a Common Table Expression (CTE) (the CBO CTE‑reuse rewrite). When enabled, the planner (RewriteMultiDistinctRule) may choose a CTE-based rewrite for multi-column distincts, skewed aggregations, or when statistics indicate the CTE rewrite is more efficient; it also respects the `prefer_cte_rewrite` hint. When disabled, CTE-based rewrite is not allowed and the planner will attempt the multi-function rewrite; if a query requires CTE (for example, multi-column DISTINCT or functions that cannot be handled by multi-function rewrite) the planner will raise a user error. Note: the effective setting checked by the optimizer is the logical AND of this flag and the pipeline engine flag — i.e. `isCboCteReuse()` returns this variable AND `enablePipelineEngine`, so CTE reuse is only effective when `enablePipelineEngine` is on.
