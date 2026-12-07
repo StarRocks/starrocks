@@ -45,6 +45,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
+import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.profile.Timer;
 import com.starrocks.common.profile.Tracers;
@@ -2016,7 +2017,12 @@ public class QueryAnalyzer {
             Set<String> usedColumns = node.getUsedColumns().keySet();
             ImmutableList.Builder<Field> outputFields = ImmutableList.builder();
             for (Field field : queryFields) {
-                if (!usedColumns.contains(field.getName())) {
+                // Only the columns SELECT * expands to are the input's columns. Hidden ones, such as the virtual
+                // _row_id_, the columns of a synchronous MV or the generated column of an expression partition, would
+                // split the rows into extra groups, and an MV column does not exist in the base index the scan reads
+                // (RB-1425).
+                if (field.isVisible() && !field.getName().startsWith(FeConstants.GENERATED_PARTITION_COLUMN_PREFIX) &&
+                        !usedColumns.contains(field.getName())) {
                     outputFields.add(field);
                     Expr expr = new SlotRef(field.getRelationAlias(), field.getName());
                     analyzeExpression(expr, analyzeState, queryScope);
