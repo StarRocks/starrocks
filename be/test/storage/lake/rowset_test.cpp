@@ -1179,7 +1179,6 @@ TEST_F(LakeRowsetSegmentMetadataFilterTest, test_load_segments_with_skip_segment
     create_rowsets_with_segment_metas();
 
     // Disable parallel load to test serial mode
-    ConfigResetGuard<bool> guard(&config::enable_load_segment_parallel, false);
 
     auto rowset =
             std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0 /* compaction_segment_limit */);
@@ -1206,40 +1205,6 @@ TEST_F(LakeRowsetSegmentMetadataFilterTest, test_load_segments_with_skip_segment
     // Each loaded slot must record its true metadata position.
     EXPECT_EQ(segments[0].segment_meta_pos, 0);
     EXPECT_EQ(segments[1].segment_meta_pos, 1);
-    EXPECT_EQ(segments[2].segment_meta_pos, 2);
-}
-
-// Test: load_segments with skip_segment_idxs in parallel mode with index mapping
-TEST_F(LakeRowsetSegmentMetadataFilterTest, test_load_segments_parallel_with_skip_segment_idxs) {
-    create_rowsets_with_segment_metas();
-
-    // Enable parallel load to test parallel mode with index mapping
-    ConfigResetGuard<bool> guard(&config::enable_load_segment_parallel, true);
-
-    auto rowset =
-            std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0 /* compaction_segment_limit */);
-
-    std::vector<lake::Rowset::LoadedSegment> segments;
-    SegmentReadOptions seg_options;
-    seg_options.lake_io_opts.fill_data_cache = false;
-    seg_options.lake_io_opts.fill_metadata_cache = false;
-
-    // Skip segment 1
-    std::unordered_set<int> skip_segment_idxs = {1};
-
-    ASSERT_OK(rowset->load_segments(&segments, seg_options, nullptr, &skip_segment_idxs));
-
-    // Should have 3 entries with correct index mapping
-    ASSERT_EQ(segments.size(), 3);
-
-    // Segment 0 should be loaded at index 0
-    ASSERT_NE(segments[0].segment, nullptr);
-    // Segment 1 should be skipped (nullptr) at index 1
-    ASSERT_EQ(segments[1].segment, nullptr);
-    // Segment 2 should be loaded at index 2
-    ASSERT_NE(segments[2].segment, nullptr);
-    // Index mapping must keep each slot aligned to its metadata position.
-    EXPECT_EQ(segments[0].segment_meta_pos, 0);
     EXPECT_EQ(segments[2].segment_meta_pos, 2);
 }
 
@@ -1405,44 +1370,6 @@ TEST_F(LakeRowsetTest, test_read_full_mode_non_uniform_shared_flags_control) {
     EXPECT_EQ(5 + 3 + 5, count_rows_from_iters(iters));
 }
 
-// Verify that DeferOp in load_segments waits for all parallel tasks
-// before returning on error, preventing use-after-free of captured |this|.
-TEST_F(LakeRowsetTest, test_parallel_load_error_waits_all_futures) {
-    create_rowsets_for_testing();
-
-    ConfigResetGuard<bool> guard(&config::enable_load_segment_parallel, true);
-
-    std::atomic<int> total_hits{0};
-
-    SyncPoint::GetInstance()->EnableProcessing();
-    DeferOp defer([] {
-        SyncPoint::GetInstance()->ClearAllCallBacks();
-        SyncPoint::GetInstance()->ClearTrace();
-        SyncPoint::GetInstance()->DisableProcessing();
-    });
-
-    // First call injects error; subsequent calls succeed normally.
-    // total_hits >= 2 proves DeferOp waited for all tasks before returning.
-    SyncPoint::GetInstance()->SetCallBack("Rowset::load_segments::parallel_load", [&](void* arg) {
-        if (total_hits.fetch_add(1) == 0) {
-            *static_cast<Status*>(arg) = Status::IOError("injected");
-        }
-    });
-
-    // Create rowset after config is set (Rowset captures _parallel_load in constructor)
-    auto rowset =
-            std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0 /* compaction_segment_limit */);
-
-    RowsetReadOptions rs_opts;
-    OlapReaderStatistics stats;
-    rs_opts.stats = &stats;
-    rs_opts.tablet_schema = _tablet_schema;
-    auto input_schema = ChunkHelper::convert_schema(_tablet_schema, std::vector<ColumnId>{0});
-    auto rs = rowset->read(input_schema, rs_opts);
-    ASSERT_FALSE(rs.ok());
-    ASSERT_GE(total_hits.load(), 2);
-}
-
 // Every (input source, column) stream of a read pass gets its own buffer, so the configured size alone
 // would let a large fan-in outgrow the per-worker budget. The buffer shrinks to share half the budget,
 // bounded by kMinStreamBufferSize below and the configured size above.
@@ -1528,7 +1455,6 @@ TEST_F(LakeRowsetTest, test_vertical_pass_shrinks_stream_buffer) {
 // loading every remaining footer, and releases the segments it had already loaded.
 TEST_F(LakeRowsetTest, test_read_stops_loading_segments_after_cancel) {
     create_rowsets_for_testing();
-    ConfigResetGuard<bool> guard(&config::enable_load_segment_parallel, false);
     auto* cache = _tablet_mgr->metacache();
     cache->prune();
 
@@ -1573,7 +1499,6 @@ TEST_F(LakeRowsetTest, test_read_stops_loading_segments_after_cancel) {
 // vector loads, are created.
 TEST_F(LakeRowsetTest, test_read_stops_creating_iterators_after_cancel) {
     create_rowsets_for_testing();
-    ConfigResetGuard<bool> guard(&config::enable_load_segment_parallel, false);
 
     RuntimeState state;
     SyncPoint::GetInstance()->EnableProcessing();
@@ -1599,37 +1524,6 @@ TEST_F(LakeRowsetTest, test_read_stops_creating_iterators_after_cancel) {
     ASSERT_TRUE(res.status().is_cancelled()) << res.status();
     ASSERT_EQ(3, loaded);
     EXPECT_EQ(0, stats.segments_read_count);
-}
-
-// Queued parallel load tasks see the cancel and skip their IO; the read still waits for all of them.
-TEST_F(LakeRowsetTest, test_parallel_load_stops_after_cancel) {
-    create_rowsets_for_testing();
-    ConfigResetGuard<bool> guard(&config::enable_load_segment_parallel, true);
-
-    RuntimeState state;
-    SyncPoint::GetInstance()->EnableProcessing();
-    DeferOp defer([] {
-        SyncPoint::GetInstance()->ClearAllCallBacks();
-        SyncPoint::GetInstance()->DisableProcessing();
-    });
-    std::atomic<int> started{0};
-    SyncPoint::GetInstance()->SetCallBack("Rowset::load_segments::parallel_load", [&](void*) {
-        started.fetch_add(1);
-        state.set_is_cancelled(true);
-    });
-
-    // Rowset captures _parallel_load in its constructor.
-    auto rowset = std::make_shared<lake::Rowset>(_tablet_mgr.get(), _tablet_metadata, 0, 0);
-    RowsetReadOptions rs_opts;
-    OlapReaderStatistics stats;
-    rs_opts.stats = &stats;
-    rs_opts.tablet_schema = _tablet_schema;
-    rs_opts.runtime_state = &state;
-    auto input_schema = ChunkHelper::convert_schema(_tablet_schema, std::vector<ColumnId>{0});
-    auto res = rowset->read(input_schema, rs_opts);
-    ASSERT_TRUE(res.status().is_cancelled()) << res.status();
-    ASSERT_GE(started.load(), 1);
-    ASSERT_LE(started.load(), 3);
 }
 
 // A query that is not cancelled reads exactly what it read before.

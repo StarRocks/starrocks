@@ -321,9 +321,9 @@ TEST_P(LakeDuplicateKeyCompactionTest, test_zero_num_rows_no_crash) {
 
 // https://github.com/StarRocks/starrocks/issues/85561: vertical compaction replays the source order recorded in the
 // key column group pass as indexes into the rowset iterators of every later pass, so every pass must build them in
-// the same order. With enable_load_segment_parallel on, the reader still reads the rowsets one at a time instead of
-// on load_rowset_thread_pool, whose refused submissions used to reorder them.
-TEST_P(LakeDuplicateKeyCompactionTest, test_parallel_segment_load_keeps_rows_intact) {
+// the same order. The reader reads the rowsets one at a time, never on load_rowset_thread_pool, whose refused
+// submissions used to reorder them.
+TEST_P(LakeDuplicateKeyCompactionTest, test_one_row_rowsets_keep_rows_intact) {
     // Three one-row rowsets, in this order. The key pass merges them as [B, C, A].
     const std::vector<int> keys{30, 10, 20};
     auto version = 1;
@@ -353,7 +353,6 @@ TEST_P(LakeDuplicateKeyCompactionTest, test_parallel_segment_load_keeps_rows_int
         version++;
     }
 
-    ConfigResetGuard<bool> parallel_guard(&config::enable_load_segment_parallel, true);
     auto* rowset_pool = ExecEnv::GetInstance()->load_rowset_thread_pool();
     // A task counts as active while it runs, and as executed before it stops counting as active, so reading the
     // active count first never misses a task.

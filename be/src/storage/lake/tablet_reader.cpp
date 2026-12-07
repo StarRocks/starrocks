@@ -458,12 +458,11 @@ Status TabletReader::get_segment_iterators(const TabletReaderParams& params, std
 
     SCOPED_RAW_TIMER(&_stats.create_segment_iter_ns);
 
-    // The rowsets are read one at a time, whatever enable_load_segment_parallel says. Callers index the iterators
-    // by position: vertical compaction replays the sources recorded in the key column group pass against the
-    // iterators of every later pass, and the key models that merge take the iterator order as merge precedence.
-    // Reading the rowsets on load_rowset_thread_pool made that order depend on which submissions the pool refused,
-    // see https://github.com/StarRocks/starrocks/issues/85561. Rowset::read() may still load the segments of a
-    // rowset in parallel, and keeps their order.
+    // The rowsets are read one at a time, in order. Callers index the iterators by position: vertical compaction
+    // replays the sources recorded in the key column group pass against the iterators of every later pass, and the
+    // key models that merge take the iterator order as merge precedence. Reading the rowsets on a thread pool made
+    // that order depend on which submissions the pool refused, see
+    // https://github.com/StarRocks/starrocks/issues/85561.
     for (auto& rowset : _rowsets) {
         // Stop opening the remaining rowsets. Rowset::read() checks again per segment.
         RETURN_IF_ERROR(check_cancelled(params, _tablet_metadata->id()));
