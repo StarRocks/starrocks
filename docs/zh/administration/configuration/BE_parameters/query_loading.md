@@ -988,6 +988,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：导入 RPC 超时时是否自动触发诊断（收集 profile/堆栈），诊断 RPC 行为由 `load_diagnose_rpc_timeout_profile_threshold_ms`、`load_diagnose_rpc_timeout_stack_trace_threshold_ms` 和 `load_diagnose_send_rpc_timeout_ms` 控制。可能带来额外 RPC 与开销，敏感场景可关闭。
 - 引入版本：v3.5.0
 
+### enable_load_segment_parallel
+
+- 默认值：false
+- 类型：Boolean
+- 单位：-
+- 是否动态：否
+- 描述：该参数自 v4.1.10 起已删除，存算分离表的 rowset 和 Segment 始终串行加载。此前的版本中，开启该参数后，rowset 和 Segment 会在后台线程池中并行加载。线程池拒绝任务时，回退为串行加载的逻辑可能打乱 rowset 的读取顺序，导致 Vertical Compaction 把不同行的列值拼接在一起。该参数默认关闭，为避免误用，相关的并行加载逻辑已删除。如果 `be.conf` 或 `cn.conf` 中仍配置了该参数，BE 或 CN 启动时会忽略它，并打印 `Ignored unknown config: enable_load_segment_parallel`，可以将其从配置文件中删除。
+- 引入版本：-
+
 ### enable_load_channel_rpc_async
 
 - 默认值：true

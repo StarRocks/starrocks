@@ -994,6 +994,15 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Description: When enabled, StarRocks will attempt an automated load diagnosis from BE OlapTableSink/NodeChannel after a brpc timeout matching "[E1008]Reached timeout". The code creates a `PLoadDiagnoseRequest` and sends an RPC to the remote LoadChannel to collect a profile and/or stack trace (controlled by `load_diagnose_rpc_timeout_profile_threshold_ms` and `load_diagnose_rpc_timeout_stack_trace_threshold_ms`). The diagnose RPC uses `load_diagnose_send_rpc_timeout_ms` as its timeout. Diagnosis is skipped if a diagnose request is already in progress. Enabling this produces additional RPCs and profiling work on target nodes; disable on sensitive production workloads to avoid extra overhead.
 - Introduced in: v3.5.0
 
+### enable_load_segment_parallel
+
+- Default: false
+- Type: Boolean
+- Unit: -
+- Is mutable: No
+- Description: This item is removed from v4.1.10 onwards. Rowsets and segments of shared-data tables are always loaded serially. In earlier versions, enabling this item loaded rowsets and segments in parallel on background thread pools. When a thread pool rejected a task, the serial fallback could change the order in which rowsets were read, and vertical compaction could then combine column values from different rows. Because the item was disabled by default, the parallel loading path was removed to prevent misuse. If `be.conf` or `cn.conf` still sets this item, the BE or CN ignores it at startup and prints `Ignored unknown config: enable_load_segment_parallel`. You can delete it from the configuration file.
+- Introduced in: v3.3.0, v3.4.0, v3.5.0
+
 ### enable_streaming_load_thread_pool
 
 - Default: true
