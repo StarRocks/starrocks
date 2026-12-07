@@ -74,8 +74,7 @@ public class LimitElement implements ParseNode {
      * first. If no limit was set, then -1 is returned.
      */
     public long getLimit() {
-        Preconditions.checkState(limit instanceof LiteralExpr);
-        return ((LiteralExpr) limit).getLongValue();
+        return toLongValue(limit);
     }
 
     public boolean hasLimit() {
@@ -87,8 +86,20 @@ public class LimitElement implements ParseNode {
      * analyze() first. If no offsetExpr exists, then 0 (the default offset) is returned.
      */
     public long getOffset() {
-        Preconditions.checkState(offset instanceof LiteralExpr);
-        return ((LiteralExpr) offset).getLongValue();
+        return toLongValue(offset);
+    }
+
+    // A user variable (LIMIT @v) has its value filled in by the analyzer, which also checks that it is an
+    // integer; the expression itself stays as parsed, so every analysis reads the current value
+    private static long toLongValue(Expr expr) {
+        if (expr instanceof UserVariableExpr) {
+            Expr value = ((UserVariableExpr) expr).getValue();
+            Preconditions.checkState(value instanceof IntLiteral, "LIMIT/OFFSET user variable %s is not analyzed",
+                    ((UserVariableExpr) expr).getName());
+            return ((IntLiteral) value).getLongValue();
+        }
+        Preconditions.checkState(expr instanceof LiteralExpr);
+        return ((LiteralExpr) expr).getLongValue();
     }
 
     public boolean hasOffset() {

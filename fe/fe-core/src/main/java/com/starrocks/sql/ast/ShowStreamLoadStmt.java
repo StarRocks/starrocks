@@ -90,7 +90,6 @@ public class ShowStreamLoadStmt extends ShowStmt {
     private StreamLoadFunctionalExprProvider functionalExprProvider;
     private Expr whereClause;
     private List<OrderByElement> orderElements;
-    private LimitElement limitElement;
 
     public ShowStreamLoadStmt(LabelName labelName, boolean includeHistory) {
         this(labelName, includeHistory, null, null, null, NodePosition.ZERO);

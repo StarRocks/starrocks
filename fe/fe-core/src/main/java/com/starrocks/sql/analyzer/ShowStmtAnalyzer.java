@@ -84,9 +84,12 @@ import com.starrocks.sql.ast.expression.CompoundPredicate;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprCastFunction;
 import com.starrocks.sql.ast.expression.ExprToSql;
+import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.LikePredicate;
+import com.starrocks.sql.ast.expression.LimitElement;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.StringLiteral;
+import com.starrocks.sql.ast.expression.UserVariableExpr;
 import com.starrocks.sql.ast.spm.ShowBaselinePlanStmt;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.type.DateType;
@@ -113,9 +116,33 @@ public class ShowStmtAnalyzer {
         private static final Logger LOGGER = LoggerFactory.getLogger(ShowStmtAnalyzerVisitor.class);
 
         public void analyze(ShowStmt statement, ConnectContext session) {
+            analyzeShowLimit(statement, session);
             analyzeShowPredicateClause(statement, session);
             analyzeShowPredicate(statement);
             visit(statement, session);
+        }
+
+        // The LIMIT / OFFSET of a SHOW is read through LimitElement.getLimit() / getOffset(). A user variable there
+        // used to reach the executor unanalyzed and fail with a bare IllegalStateException ("Unknown error")
+        // (RB-1074). Analyze it like SelectAnalyzer.analyzeLimit does, which fills in its value, and check that the
+        // value is an integer; the parsed LimitElement is left as it is.
+        private static void analyzeShowLimit(ShowStmt statement, ConnectContext session) {
+            LimitElement limitElement = statement.getLimitElement();
+            if (limitElement == null) {
+                return;
+            }
+            analyzeLimitUserVariable(limitElement.getLimitExpr(), "LIMIT", session);
+            analyzeLimitUserVariable(limitElement.getOffsetExpr(), "OFFSET", session);
+        }
+
+        private static void analyzeLimitUserVariable(Expr expr, String clause, ConnectContext session) {
+            if (!(expr instanceof UserVariableExpr)) {
+                return;
+            }
+            ExpressionAnalyzer.analyzeExpressionIgnoreSlot(expr, session);
+            if (!(((UserVariableExpr) expr).getValue() instanceof IntLiteral)) {
+                throw new SemanticException("%s clause %s must be number", clause, ExprToSql.toMySql(expr));
+            }
         }
 
         @Override
