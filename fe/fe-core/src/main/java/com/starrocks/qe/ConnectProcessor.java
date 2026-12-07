@@ -347,7 +347,14 @@ public class ConnectProcessor {
             // but redact sensitive credentials first
             return SqlCredentialRedactor.redact(origStmt);
         } else {
-            return LogUtil.removeLineSeparator(origStmt);
+            // Always redact credentials as defense in depth - raw SQL may contain
+            // credentials that AuditEncryptionChecker does not yet recognize
+            // (e.g. FILES() inside a JOIN, CTE or subquery, or CREATE TABLE AS SELECT).
+            String stmt = LogUtil.removeLineSeparator(origStmt);
+            if (!SqlCredentialRedactor.mayNeedCredentialRedaction(stmt)) {
+                return stmt;
+            }
+            return SqlCredentialRedactor.redact(stmt);
         }
     }
 
