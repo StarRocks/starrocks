@@ -23,6 +23,7 @@ import com.starrocks.catalog.Variant;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.SqlUtils;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SessionVariable;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.TResultBatch;
@@ -457,6 +458,21 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
                 priorContext.setThreadLocalInfo();
             }
         }
+    }
+
+    /**
+     * The number of values from which the sample sub-query's parser reads an IN list as a large IN predicate,
+     * or {@link Integer#MAX_VALUE} when that session does not parse large IN predicates. The sub-query is parsed in
+     * the session {@link #runViaSimpleExecutor} builds the same way, a statistics context switched to the load's
+     * warehouse; {@link #configureSampleContext} then sets the time zone, the carried {@link SampleSessionSemantics}
+     * and its own overrides, none of which is {@code enable_large_in_predicate} or
+     * {@code large_in_predicate_threshold}, so these are the values its parser reads.
+     */
+    static int sampleLargeInPredicateThreshold(ComputeResource computeResource) {
+        ConnectContext sample = StatisticUtils.buildConnectContext();
+        sample.setCurrentWarehouseId(computeResource.getWarehouseId());
+        SessionVariable session = sample.getSessionVariable();
+        return session.enableLargeInPredicate() ? session.getLargeInPredicateThreshold() : Integer.MAX_VALUE;
     }
 
     /**

@@ -49,15 +49,15 @@ import java.util.List;
  * FE-local access cannot reach. Routing footer reads through a
  * broker-backed seekable input is a deliberate follow-up.
  *
- * <p>A file group whose column mapping would perturb a sampled key column is
- * rejected before any footer read, reusing the data tier's
- * {@code rejectKeyPerturbingFileGroups} guard so both tiers agree: a per-group
- * {@code WHERE}, a negative load, a legacy hadoop function, a {@code SET} /
- * derived column, a key column supplied by {@code COLUMNS FROM PATH} (its value
- * is in the directory name, not the footer), or a {@code COLUMNS} list that
- * omits a key column. An all-identity {@code COLUMNS} list and path columns
- * disjoint from the key are accepted — the footer still carries the key columns
- * verbatim under the names the load reads them by.
+ * <p>The load's column mapping is read from the scan context the hook resolved
+ * ({@link BrokerLoadColumnMapping}), never from the file groups. Before any
+ * footer read the provider defers to the data tier when the load has a
+ * {@code WHERE} clause (a footer describes rows the load leaves out) or when a
+ * sampled key column is filled with its default or taken from the file path
+ * (no footer carries that value). Any other mapping, such as a {@code SET} on
+ * a column no key reads, leaves the footers describing the keys the load
+ * writes. A format shape only the data tier's single FILES call cannot read is
+ * ignored here: each file is read with its own footer reader.
  *
  * <p>Hadoop-side wiring (configuration build, broker → Hadoop file-status
  * conversion, concurrent footer reads) is shared with the INSERT-from-FILES
@@ -82,16 +82,18 @@ final class BrokerLoadRowGroupStatisticsProvider implements RowGroupStatisticsPr
         List<List<TBrokerFileStatus>> fileStatusesPerGroup = context.fileStatusesPerGroup();
         List<Column> sortKeyColumns = request.getSortKey();
 
-        // A file group whose mapping perturbs a sampled key column (per-group WHERE / SET / negative
-        // load / hadoop function), supplies one from the path, or never names one, makes the raw
-        // footer column diverge from the value the load actually inserts, so footer-derived
-        // boundaries would be skewed. Reuse the data tier's guard as the single source of truth;
-        // on rejection defer to the data tier, which applies the same test.
-        try {
-            BrokerLoadSampleSubqueryExecutor.rejectKeyPerturbingFileGroups(
-                    fileGroups, BrokerLoadSampleSubqueryExecutor.sampledKeyColumns(request));
-        } catch (StarRocksException nonIdentity) {
-            throw new MetaTierUnavailableException(nonIdentity.getMessage());
+        // A footer describes every row of a file, including the rows the WHERE leaves out.
+        if (context.wherePredicateSqlOrNull() != null) {
+            throw new MetaTierUnavailableException(
+                    "the load filters its rows with a WHERE clause, which no file footer reflects; falling back to data tier");
+        }
+        // A key the load fills with its default or takes from the file path is not the file column a footer describes.
+        for (Column column : BrokerLoadSampleSubqueryExecutor.sampledKeyColumns(request)) {
+            String name = column.getName().toLowerCase();
+            if (context.targetToConstantSql().containsKey(name) || context.targetToExpressionSql().containsKey(name)) {
+                throw new MetaTierUnavailableException("sort-key column \"" + column.getName()
+                        + "\" is not read from the files, so no file footer describes it; falling back to data tier");
+            }
         }
 
         Configuration hadoopConfig = PreSplitHadoopAccess.buildHadoopConfiguration(brokerDesc.getProperties());

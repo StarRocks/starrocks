@@ -1708,7 +1708,7 @@ public class BrokerLoadJobTest {
             void firePreSplitHooks(ConnectContext context, Database db, BrokerDesc brokerDesc,
                                    ComputeResource computeResource, List<BrokerLoadJob.PreSplitHookInput> inputs,
                                    Map<String, String> sessionVariables, BooleanSupplier shouldAbort,
-                                   PreSplitProfile preSplitProfile) {
+                                   PreSplitProfile preSplitProfile, boolean partialUpdate) {
                 hooks.onPreSplit.run();
             }
         };
