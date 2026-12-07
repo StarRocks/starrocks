@@ -268,7 +268,7 @@ IOTaskExecTime: 914ms // Scan 数据的总时间。
 
 :::info
 
-为了强制使用 Bitmap 索引，因此根据 Starrocks的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
+为了强制使用 Bitmap 索引，因此根据 StarRocks 的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
 
 :::
 
@@ -353,7 +353,7 @@ IOTaskExecTime: 1s761ms // Scan 数据的总时间
 
 :::info
 
-为了强制使用 Bitmap 索引，因此根据 Starrocks的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
+为了强制使用 Bitmap 索引，因此根据 StarRocks 的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
 
 :::
 
@@ -430,7 +430,7 @@ IOTaskExecTime: 428.258ms // Scan 数据的总时间。
 
 :::info
 
-为了强制使用 Bitmap 索引，因此根据 Starrocks的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
+为了强制使用 Bitmap 索引，因此根据 StarRocks 的配置，必须在各个 BE 节点的  **be.conf** 文件中设置 `bitmap_max_filter_ratio=1000`，然后重启 BE 节点。
 
 :::
 
