@@ -230,9 +230,14 @@ TEST_F(PaimonChunkSinkTest, PrimaryKeyAppendContinuesSequenceAndOverwriteStartsF
     int64_t original_sequence = 0;
     ASSERT_NO_FATAL_FAILURE(prepare(TPaimonOverwriteMode::APPEND, original_sequence));
     const auto& info = state.sink_commit_infos().back().paimon_commit_info;
+    EXPECT_EQ(12, info.serializer_version);
     auto messages = paimon::CommitMessage::DeserializeList(info.serializer_version, info.commit_messages.data(),
                                                            info.commit_messages.size(), paimon::GetDefaultPool());
     ASSERT_TRUE(messages.ok()) << messages.status().ToString();
+    auto v13_messages =
+            paimon::CommitMessage::DeserializeList(paimon::CommitMessage::CurrentVersion(), info.commit_messages.data(),
+                                                   info.commit_messages.size(), paimon::GetDefaultPool());
+    ASSERT_TRUE(v13_messages.ok()) << v13_messages.status().ToString();
     auto commit_context = paimon::CommitContextBuilder(root, ctx->sink.commit_user).Finish();
     ASSERT_TRUE(commit_context.ok()) << commit_context.status().ToString();
     auto committer = paimon::FileStoreCommit::Create(std::move(commit_context).value());
@@ -278,9 +283,13 @@ TEST_F(PaimonChunkSinkTest, FullRowsGroupedByActualPartitionAndPreparedFilesSurv
     EXPECT_EQ(4, state.num_rows_load_sink());
     ASSERT_FALSE(info.owned_files.empty());
     auto pool = paimon::GetDefaultPool();
+    EXPECT_EQ(12, info.serializer_version);
     auto messages = paimon::CommitMessage::DeserializeList(info.serializer_version, info.commit_messages.data(),
                                                            info.commit_messages.size(), pool);
     ASSERT_TRUE(messages.ok());
+    auto v13_messages = paimon::CommitMessage::DeserializeList(
+            paimon::CommitMessage::CurrentVersion(), info.commit_messages.data(), info.commit_messages.size(), pool);
+    ASSERT_TRUE(v13_messages.ok());
     EXPECT_EQ(3, messages.value().size());
     EXPECT_TRUE(std::filesystem::exists(root + "/p=a%2Fb%3Dc%25"));
     EXPECT_TRUE(std::filesystem::exists(root + "/p=__DEFAULT_PARTITION__"));
@@ -477,6 +486,58 @@ TEST_F(PaimonChunkSinkTest, RejectsUnsupportedDataLayoutBeforePreparingAnyFiles)
         EXPECT_FALSE(std::filesystem::exists(root + "/bucket-0"));
         EXPECT_FALSE(std::filesystem::exists(root + "/snapshot"));
     }
+}
+
+TEST_F(PaimonChunkSinkTest, RejectsWriteSideFileIndexOptionsBeforePreparingAnyFiles) {
+    for (const auto& extra_options : std::vector<std::map<std::string, std::string>>{
+                 {{"file-index.bitmap.columns", "k"}},
+                 {{"file-index.bitmap.columns", "k"}, {"file-index.in-manifest-threshold", "0b"}},
+                 {{"file-index.bitmap.columns", "k"}, {"file-index.format.version", "2"}},
+                 {{"file-index.bloom-filter.columns", "k"}},
+                 {{"file-index.bitmap.k.foo", "bar"}},
+         }) {
+        auto ctx = context();
+        auto schema = ctx->sink.schema_json;
+        const auto options_pos = schema.find("\"options\":{");
+        ASSERT_NE(std::string::npos, options_pos);
+        std::string injected;
+        for (const auto& [key, value] : extra_options) {
+            injected += "\"" + key + "\":\"" + value + "\",";
+            ctx->sink.options[key] = value;
+        }
+        schema.insert(options_pos + std::string("\"options\":{").size(), injected);
+        ctx->sink.__set_schema_json(schema);
+        WritableFileOptions writable_options;
+        writable_options.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE;
+        ASSIGN_OR_ABORT(auto file, fs->new_writable_file(writable_options, root + "/schema/schema-0"));
+        ASSERT_OK(file->append(schema));
+        ASSERT_OK(file->close());
+        connector::PaimonChunkSink sink(ctx, 0);
+        auto status = sink.init(nullptr, &profile, &manager);
+        EXPECT_TRUE(status.is_not_supported()) << status;
+        sink.rollback();
+        EXPECT_TRUE(state.sink_commit_infos().empty());
+        EXPECT_FALSE(std::filesystem::exists(root + "/bucket-0"));
+        EXPECT_FALSE(std::filesystem::exists(root + "/snapshot"));
+    }
+
+    auto read_ctx = context();
+    auto read_schema = read_ctx->sink.schema_json;
+    const auto options_pos = read_schema.find("\"options\":{");
+    ASSERT_NE(std::string::npos, options_pos);
+    read_schema.insert(options_pos + std::string("\"options\":{").size(), R"("file-index.read.enabled":"false",)");
+    read_ctx->sink.__set_schema_json(read_schema);
+    read_ctx->sink.options["file-index.read.enabled"] = "false";
+    WritableFileOptions writable_options;
+    writable_options.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE;
+    ASSIGN_OR_ABORT(auto file, fs->new_writable_file(writable_options, root + "/schema/schema-0"));
+    ASSERT_OK(file->append(read_schema));
+    ASSERT_OK(file->close());
+    connector::PaimonChunkSink sink(read_ctx, 0);
+    ASSERT_OK(sink.init(nullptr, &profile, &manager));
+    ASSERT_OK(sink.finish());
+    ASSERT_TRUE(await(sink));
+    ASSERT_OK(sink.status());
 }
 
 TEST_F(PaimonChunkSinkTest, LoaderReturnsDeferredSinkRatherThanFailingProviderValueAccess) {
