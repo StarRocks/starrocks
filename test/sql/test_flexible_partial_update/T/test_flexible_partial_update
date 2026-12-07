@@ -176,3 +176,45 @@ admin set frontend config ("enable_flexible_partial_update" = "false");
 update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
 drop database if exists test_flex_pu_value_sort_key_${uuid0} force;
 } END CLEANUP
+
+-- name: test_flexible_partial_update_transaction @cloud @sequential
+create database test_flex_pu_txn_${uuid0};
+use test_flex_pu_txn_${uuid0};
+admin set frontend config ("enable_flexible_partial_update" = "true");
+update information_schema.be_configs set value = "true" where name = "enable_flexible_partial_update";
+CREATE TABLE t (pk BIGINT NOT NULL, c1 BIGINT, c2 BIGINT, c3 BIGINT DEFAULT "7")
+PRIMARY KEY(pk) DISTRIBUTED BY HASH(pk) BUCKETS 1 PROPERTIES("replication_num" = "1");
+shell: curl --location-trusted -u root: -X PUT -H "Expect:100-continue" -H "column_separator:," -H "columns:pk,c1,c2,c3" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_base.csv ${url}/api/test_flex_pu_txn_${uuid0}/t/_stream_load
+sync;
+-- a rolled back transaction changes nothing
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_rollback_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_rollback_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_rollback_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/rollback | jq -r '.Status'
+select * from t order by pk;
+-- a later load call cannot change the mode of the transaction, which is aborted
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_mode_change_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_mode_change_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_mode_change_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: "${url}/api/test_flex_pu_txn_${uuid0}/get_load_state?label=flex_txn_mode_change_${uuid0}" | jq -r '.state'
+select * from t order by pk;
+-- the transactions the FE plans itself refuse the mode: with channels, and multi-table
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_channel_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "channel_id:0" -H "channel_num:1" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_channel_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "channel_id:0" -H "channel_num:1" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_multi_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "transaction_type:multi" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_multi_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "transaction_type:multi" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_one.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+select * from t order by pk;
+-- the load calls of one transaction carry different column sets, and a key may be split across them:
+-- pk=1 and pk=6 take c1 and c2 from different calls. Nothing is visible until the commit
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/begin | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -H "format:json" -H "strip_outer_array:true" -H "partial_update:true" -H "partial_update_mode:flexible_row" -H "columns:pk,c1,c2,c3,__op" -T ${root_path}/lib/../common/data/stream_load/flexible_partial_update_second.json -XPUT ${url}/api/transaction/load | jq -r '.Status'
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/prepare | jq -r '.Status'
+select * from t order by pk;
+shell: curl -s --location-trusted -u root: -H "label:flex_txn_commit_${uuid0}" -H "Expect:100-continue" -H "db:test_flex_pu_txn_${uuid0}" -H "table:t" -XPOST ${url}/api/transaction/commit | jq -r '.Status'
+sync;
+select * from t order by pk;
+CLEANUP {
+admin set frontend config ("enable_flexible_partial_update" = "false");
+update information_schema.be_configs set value = "false" where name = "enable_flexible_partial_update";
+drop database if exists test_flex_pu_txn_${uuid0} force;
+} END CLEANUP

@@ -540,12 +540,32 @@ Status TransactionStreamLoadAction::_parse_request(HttpRequest* http_req, Stream
             request.__set_partial_update_mode(TPartialUpdateMode::type::COLUMN_UPSERT_MODE);
         } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible" ||
                    http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible_row") {
-            // Flexible partial update is not supported on this endpoint. Refuse it rather than ignore it:
-            // run as a plain partial update of the union of the columns, the load would overwrite the
-            // columns a row omits with NULL.
-            return Status::NotSupported(fmt::format(
-                    "partial_update_mode={} is not supported by transaction stream load; use stream load instead",
-                    http_req->header(HTTP_PARTIAL_UPDATE_MODE)));
+            // A channel context belongs to a load the FE plans itself: a transaction with channels, or one table
+            // of a multi-table transaction. All of them share a txn_id while their scanners can run on different
+            // nodes, and a flexible load needs a single scanner-side column-set dictionary per txn_id (see
+            // FlexiblePartialUpdateRegistry). Refuse the token rather than ignore it: run as a plain partial
+            // update of the union of the columns, the load would overwrite the columns a row omits with NULL.
+            if (ctx->is_channel_stream_load_context()) {
+                return Status::NotSupported(fmt::format(
+                        "partial_update_mode={} is not supported by a transaction stream load with channels or a "
+                        "multi-table transaction; use a transaction stream load without channels instead",
+                        http_req->header(HTTP_PARTIAL_UPDATE_MODE)));
+            }
+            if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible") {
+                return Status::NotSupported(
+                        "partial_update_mode=flexible (flexible partial update in column mode) is not supported yet; "
+                        "use partial_update_mode=flexible_row");
+            }
+            if (!config::enable_flexible_partial_update) {
+                return Status::NotSupported(
+                        "partial_update_mode=flexible_row requires enable_flexible_partial_update to be enabled on "
+                        "the BE and the FE");
+            }
+            // Row mode plus the flexible bit, as on the stream load endpoint. Every load call of this transaction
+            // feeds the plan and the scanner of the first call, so the column sets of all the calls land in one
+            // dictionary.
+            request.__set_partial_update_mode(TPartialUpdateMode::type::ROW_MODE);
+            request.__set_flexible_partial_update(true);
         }
     }
     if (!http_req->header(HTTP_TRANSMISSION_COMPRESSION_TYPE).empty()) {
@@ -643,6 +663,13 @@ Status TransactionStreamLoadAction::_exec_plan_fragment(HttpRequest* http_req, S
         LOG(WARNING) << "plan streaming load failed. errmsg=" << plan_status.message() << " " << ctx->brief();
         return plan_status;
     }
+<<<<<<< HEAD
+=======
+    RETURN_IF_ERROR(check_planned_as_flexible_partial_update(request, ctx->put_result.params));
+    // Same as the streaming path: the FE's answer is what is reported, not our header parsing.
+    ctx->fill_default_on_absent_key =
+            ctx->put_result.__isset.fill_default_on_absent_key && ctx->put_result.fill_default_on_absent_key;
+>>>>>>> 2d3d031cc4b... [Enhancement][RB-101] Support flexible partial update on transaction stream load without channels (#71016)
     VLOG(3) << "params is " << thrift_plan_debug_string(ctx->put_result.params);
 
     if (!http_req->header(HTTP_EXEC_MEM_LIMIT).empty()) {
