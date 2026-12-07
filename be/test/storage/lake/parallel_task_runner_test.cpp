@@ -17,8 +17,10 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "base/debug/trace.h"
 #include "base/testutil/assert.h"
@@ -232,6 +234,70 @@ TEST(ParallelTaskRunnerTest, async_tasks_read_under_the_callers_remote_read_cont
     }
     ASSERT_OK(runner.join());
     ASSERT_EQ(8, unattributed.load());
+}
+
+// ThreadPool::shutdown() discards the tasks still queued on a token without running them, and the
+// token's wait() then returns as usual. This is what a CN does on graceful exit while publishes are
+// still loading PK indexes (#84549). join() must fail instead of reporting OK for work that never ran.
+TEST(ParallelTaskRunnerTest, join_fails_when_pool_shutdown_drops_queued_tasks) {
+    auto pool = make_pool(1);
+    auto token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
+    std::atomic<bool> worker_busy{false};
+    std::atomic<bool> release_worker{false};
+    std::atomic<int> ran{0};
+    ParallelTaskRunner runner(token.get());
+    // Holds the only worker, so the tasks below stay queued.
+    runner.run([&]() {
+        worker_busy = true;
+        while (!release_worker) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ran++;
+        return Status::OK();
+    });
+    while (!worker_busy) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (int i = 0; i < 4; ++i) {
+        runner.run([&ran]() {
+            ran++;
+            return Status::OK();
+        });
+    }
+
+    // shutdown() waits for the running task, so it has to run on another thread.
+    std::thread shutdown_thread([&pool]() { pool->shutdown(); });
+    // The pool status changes in the same critical section that discards the queued tasks.
+    while (pool->is_pool_status_ok()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    release_worker = true;
+    shutdown_thread.join();
+
+    auto st = runner.join();
+    ASSERT_TRUE(st.is_aborted()) << st;
+    ASSERT_NE(std::string::npos, st.to_string().find("4 of 5 parallel tasks did not finish")) << st;
+    ASSERT_EQ(1, ran.load());
+    // Still failing on a second join.
+    ASSERT_TRUE(runner.join().is_aborted());
+}
+
+// After shutdown the token refuses new tasks, and run() executes them inline. They did run, so they
+// must not count as dropped.
+TEST(ParallelTaskRunnerTest, task_refused_after_pool_shutdown_runs_inline) {
+    auto pool = make_pool(1);
+    auto token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
+    pool->shutdown();
+    std::atomic<int> ran{0};
+    ParallelTaskRunner runner(token.get());
+    for (int i = 0; i < 3; ++i) {
+        runner.run([&ran]() {
+            ran++;
+            return Status::OK();
+        });
+    }
+    ASSERT_OK(runner.join());
+    ASSERT_EQ(3, ran.load());
 }
 
 TEST(ParallelTaskRunnerTest, destructor_joins_in_flight_tasks) {

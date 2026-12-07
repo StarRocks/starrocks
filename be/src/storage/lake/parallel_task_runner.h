@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <mutex>
 
@@ -49,6 +50,10 @@ namespace starrocks::lake {
 // degrades when the work is too small to be worth a pool round-trip, so it is a first-class mode
 // rather than an error.
 //
+// A task the token accepted but never ran fails join(). ThreadPool::shutdown() and
+// ThreadPoolToken::shutdown() discard queued tasks without running them and still let the token's
+// wait() return, so without this check join() would report OK for work that never happened.
+//
 // A task that fails does not cancel the tasks after it: several callers depend on side effects --
 // releasing per-segment state, accumulating IO stats -- that must still happen on a publish that is
 // going to fail. The first error is kept and returned from join().
@@ -73,7 +78,8 @@ public:
     // until join() returns.
     void run(std::function<Status()> task);
 
-    // Wait for every task submitted so far and return the first error, or OK. Idempotent.
+    // Wait for every task submitted so far and return the first error, or OK. Idempotent. Returns
+    // Aborted when some task the token accepted never finished, such as one dropped by a pool shutdown.
     Status join();
 
 private:
@@ -87,6 +93,9 @@ private:
     RemoteReadContext _remote_read;
     std::mutex _mutex;
     Status _status;
+    // Tasks the token accepted, and how many of them finished. Guarded by _mutex.
+    int64_t _submitted = 0;
+    int64_t _finished = 0;
 };
 
 } // namespace starrocks::lake
