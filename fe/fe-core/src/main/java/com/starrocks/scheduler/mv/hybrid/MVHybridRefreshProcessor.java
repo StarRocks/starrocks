@@ -103,7 +103,7 @@ public final class MVHybridRefreshProcessor extends MVRefreshProcessor {
         // First-batch setup: drop stale state from any prior attempt and install the freeze hook.
         // Subsequent batches reuse the persisted owner and do not enter this branch.
         if (mvRefreshParams.isCompleteRefresh()) {
-            mv.getRefreshScheme().getAsyncRefreshContext().clearTempBaseTableInfoTvrDeltaState();
+            pinState().clear();
             pctProcessor.setAfterSyncHook(() -> {
                 MaterializedView.AsyncRefreshContext refreshContext =
                         mv.getRefreshScheme().getAsyncRefreshContext();
@@ -117,7 +117,7 @@ public final class MVHybridRefreshProcessor extends MVRefreshProcessor {
                             snapshotInfo.getBaseTableInfo().getTableName(), changedVersionRange);
                     frozen.put(snapshotInfo.getBaseTableInfo(), changedVersionRange);
                 }
-                refreshContext.replaceTempBaseTableInfoTvrDeltaMap(getStartTaskRunId(), frozen);
+                pinState().freeze(getStartTaskRunId(), frozen);
             });
         }
 

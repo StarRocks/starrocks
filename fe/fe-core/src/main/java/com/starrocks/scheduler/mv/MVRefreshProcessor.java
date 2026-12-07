@@ -150,6 +150,9 @@ public abstract class MVRefreshProcessor {
         this.db = db;
         this.mv = mv;
         this.mvContext = mvContext;
+        if (mvContext.getPinState() == null) {
+            mvContext.setPinState(MVRefreshPinState.of(mv));
+        }
         this.refreshRuntimeState = mvContext.getRefreshRuntimeState();
         this.mvEntity = mvEntity;
         this.logger = MVTraceUtils.getLogger(mv, clazz);
@@ -313,22 +316,24 @@ public abstract class MVRefreshProcessor {
         return mvContext.getStatus() != null ? mvContext.getStatus().getStartTaskRunId() : null;
     }
 
-    // True when this task run owns the persistent pinning record — the fallback first batch right
-    // after afterSyncHook installs us, and every subsequent batch of the same job.
-    public boolean isPinnedMode() {
-        String owner = mv.getRefreshScheme().getAsyncRefreshContext().getTempTvrOwnerStartTaskRunId();
-        return owner != null && owner.equals(getStartTaskRunId());
+    protected MVRefreshPinState pinState() {
+        return mvContext.getPinState();
     }
 
-    // Hydrate pinnedTvrMap and each PCTTableSnapshotInfo.pinnedRange from the persistent temp
-    // TVR map. Must run after syncAndCheckPCTPartitions (snapshotBaseTables ready) and after
+    // True when this task run owns the pinning record — the fallback first batch right
+    // after afterSyncHook installs us, and every subsequent batch of the same job.
+    public boolean isPinnedMode() {
+        return pinState().isPinnedBy(getStartTaskRunId());
+    }
+
+    // Hydrate pinnedTvrMap and each PCTTableSnapshotInfo.pinnedRange from the run's frozen TVR map.
+    // Must run after syncAndCheckPCTPartitions (snapshotBaseTables ready) and after
     // afterSyncHook (owner installed, if any). No-op for non-pinned runs.
     protected void setupPinnedRangesIfNeeded() {
         if (!isPinnedMode()) {
             return;
         }
-        final Map<BaseTableInfo, TvrVersionRange> frozen =
-                mv.getRefreshScheme().getAsyncRefreshContext().getTempBaseTableInfoTvrDeltaMap();
+        final Map<BaseTableInfo, TvrVersionRange> frozen = pinState().getFrozenTvrMap();
         final Map<String, TvrVersionRange> pinnedMap = refreshRuntimeState.getPinnedTvrMap();
         pinnedMap.clear();
 
@@ -349,8 +354,8 @@ public abstract class MVRefreshProcessor {
                 ((PCTTableSnapshotInfo) info).setPinnedRange(pinned);
             }
         }
-        logger.info("setup pinned context for {} base tables, owner={}",
-                pinnedMap.size(), mv.getRefreshScheme().getAsyncRefreshContext().getTempTvrOwnerStartTaskRunId());
+        logger.info("setup pinned context for {} base tables, owner={}, explain={}",
+                pinnedMap.size(), pinState().getOwner(), mvContext.isExplain());
 
         // Expose snapshot ids on task run extra message for post-mortem debugging via
         // information_schema.task_runs.EXTRA_MESSAGE.
