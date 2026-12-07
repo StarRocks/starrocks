@@ -667,7 +667,8 @@
         "object_storage_fast_retry_get_idle_ms",
         "object_storage_fast_retry_get_short_attempts",
         "object_storage_fast_retry_get_max_bytes",
-        "object_storage_fast_retry_budget_percent"
+        "object_storage_fast_retry_budget_percent",
+        "object_storage_fast_retry_budget_max_tokens"
       ]
     },
     {
