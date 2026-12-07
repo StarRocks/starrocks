@@ -569,8 +569,8 @@ Status RowsetUpdateState::_widen_rewrite_columns_for_cross_publish(const RowsetU
 
 // Use the version-pinned publish metadata, shared with the schema used by this rewrite.
 // A cache lookup here could use a different table-config version from that schema.
-static std::shared_ptr<FlatJsonConfig> rewrite_flat_json_config(const RowsetUpdateStateParams& params) {
-    if (!params.metadata->has_flat_json_config()) {
+std::shared_ptr<FlatJsonConfig> publish_flat_json_config(const RowsetUpdateStateParams& params) {
+    if (params.metadata == nullptr || !params.metadata->has_flat_json_config()) {
         return nullptr;
     }
     auto flat_json_config = std::make_shared<FlatJsonConfig>();
@@ -656,7 +656,7 @@ Status RowsetUpdateState::rewrite_segment(uint32_t segment_id, int64_t txn_id, c
     MutableColumns* rewrite_write_columns =
             widened_write_columns.empty() ? &_partial_update_states[segment_id].write_columns : &widened_write_columns;
 
-    auto flat_json_config = rewrite_flat_json_config(params);
+    auto flat_json_config = publish_flat_json_config(params);
     int64_t t_rewrite_start = MonotonicMillis();
     if (has_auto_increment_partial_update_state(params) &&
         !_auto_increment_partial_update_states[segment_id].skip_rewrite) {
