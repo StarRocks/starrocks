@@ -244,10 +244,12 @@ public class StreamLoadMgr implements MemoryTrackable {
                 isRoutineLoad, computeResource, backendId, null);
     }
 
-    public void beginLoadTaskFromBackend(String dbName, String tableName, String label, TUniqueId requestId,
-                                         String user, String clientIp, long timeoutMillis,
-                                         TransactionResult resp, boolean isRoutineLoad,
-                                         ComputeResource computeResource, long backendId, TUniqueId processUid)
+    // Returns the task that this call created.
+    public AbstractStreamLoadTask beginLoadTaskFromBackend(String dbName, String tableName, String label,
+                                                           TUniqueId requestId, String user, String clientIp,
+                                                           long timeoutMillis, TransactionResult resp,
+                                                           boolean isRoutineLoad, ComputeResource computeResource,
+                                                           long backendId, TUniqueId processUid)
             throws StarRocksException {
         AbstractStreamLoadTask task = null;
         Database db = checkDbName(dbName);
@@ -268,6 +270,7 @@ public class StreamLoadMgr implements MemoryTrackable {
         } finally {
             writeUnlock();
         }
+        return task;
     }
 
     public StreamLoadMultiStmtTask createMultiStatementLoadTask(Database db, String label, String user, String clientIp,

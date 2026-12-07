@@ -71,8 +71,10 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 
 public class HeartbeatMgrTest {
@@ -317,6 +319,15 @@ public class HeartbeatMgrTest {
         TUniqueId processC = new TUniqueId(3L, 3L);
         TUniqueId processD = new TUniqueId(4L, 4L);
         TUniqueId processE = new TUniqueId(5L, 5L);
+        // A process between A and B whose heartbeat answer was lost, found by its transactions
+        TUniqueId unseenProcess = new TUniqueId(6L, 6L);
+        new Expectations() {
+            {
+                txnMgr.getExitedCoordinateProcesses(10001L, processB, anyLong);
+                minTimes = 0;
+                result = Set.of(unseenProcess);
+            }
+        };
 
         HeartbeatMgr mgr = newParkedHeartbeatMgr();
         mgr.restartAbortExecutor.set(MoreExecutors.newDirectExecutorService());
@@ -328,6 +339,7 @@ public class HeartbeatMgrTest {
         Assertions.assertFalse(mgr.isProcessExited(10001L, processA));
         handleBackendHeartbeat(mgr, processB);
         Assertions.assertTrue(mgr.isProcessExited(10001L, processA));
+        Assertions.assertTrue(mgr.isProcessExited(10001L, unseenProcess));
         Assertions.assertFalse(mgr.isProcessExited(10001L, processB));
         // a node that sends no process uid
         handleBackendHeartbeat(mgr, null);
@@ -349,18 +361,15 @@ public class HeartbeatMgrTest {
         handleBackendHeartbeat(mgr, processD);
         handleBackendHeartbeat(mgr, processE);
 
+        List<Set<TUniqueId>> abortedProcesses = new ArrayList<>();
         new Verifications() {
             {
-                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processB, anyLong);
-                times = 1;
-                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processC, anyLong);
-                times = 1;
-                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processE, anyLong);
-                times = 1;
-                txnMgr.abortTxnWhenCoordinateBeRestart(anyLong, anyString, (TUniqueId) any, anyLong);
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", withCapture(abortedProcesses));
                 times = 3;
             }
         };
+        Assertions.assertEquals(List.of(Set.of(processA, unseenProcess), Set.of(processA, unseenProcess, processB),
+                Set.of(processD)), abortedProcesses);
     }
 
     private static BackendHbResponse backendHeartbeat(TUniqueId processUid) {

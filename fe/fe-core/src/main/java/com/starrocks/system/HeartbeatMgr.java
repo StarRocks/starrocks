@@ -330,9 +330,11 @@ public class HeartbeatMgr extends LeaderDaemon {
 
     // A node that restarts within the heartbeat retry window is never found dead, so the transactions that its earlier
     // processes coordinated would stay until their timeout. When the node answers with another process uid than
-    // before, abort the node's transactions that carry another uid and began before this answer is handled. No later
-    // process can have begun one by then: a process learns the leader address only from a heartbeat, and the next one
-    // is sent after this. A node that has not answered in this leader term, or sends no process uid, is left alone.
+    // before, the processes of the node's transactions that carry another uid and began before this answer is handled
+    // have exited: no later process can have begun one by then, since a process learns the leader address only from a
+    // heartbeat, and the next one is sent after this. Mark them and the previous process exited, and abort the
+    // transactions of the node's exited processes. A node that has not answered in this leader term, or sends no
+    // process uid, is left alone.
     private void abortTxnsOfExitedProcesses(ComputeNode node, TUniqueId processUid) {
         if (processUid == null) {
             return;
@@ -351,10 +353,13 @@ public class HeartbeatMgr extends LeaderDaemon {
         long beganBefore = txnMgr.getTransactionIDGenerator().peekNextTransactionId();
         pool.execute(() -> {
             try {
-                for (TUniqueId exited : txnMgr.abortTxnWhenCoordinateBeRestart(backendId, host, processUid,
-                        beganBefore)) {
+                for (TUniqueId exited : txnMgr.getExitedCoordinateProcesses(backendId, processUid, beganBefore)) {
                     markProcessExited(backendId, exited);
                 }
+                // After marking them: a late begin of one of these processes either registered its transaction
+                // before this and is aborted here, or finds its process exited (see isProcessExited).
+                txnMgr.abortTxnWhenCoordinateBeRestart(backendId, host,
+                        exitedProcessUids.getOrDefault(backendId, Set.of()));
             } catch (Exception e) {
                 LOG.warn("failed to abort the transactions of the exited processes of coordinate BE {}", host, e);
             }
