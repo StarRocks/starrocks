@@ -18,11 +18,15 @@ package com.starrocks.connector.iceberg;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
+import com.starrocks.catalog.FunctionSet;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.util.TimeUtils;
 import com.starrocks.connector.exception.StarRocksConnectorException;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.BoolLiteral;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
@@ -51,7 +55,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.math.RoundingMode;
+import java.time.DateTimeException;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -270,7 +277,7 @@ public class ScalarOperatorToIcebergExpr {
         public Expression visitBinaryPredicate(BinaryPredicateOperator operator, IcebergContext context) {
             String columnName = getColumnName(operator.getChild(0));
             if (columnName == null) {
-                return null;
+                return convertDateTruncDayEquality(operator, context);
             }
 
             Type icebergType = getResultType(columnName, context);
@@ -304,6 +311,56 @@ public class ScalarOperatorToIcebergExpr {
                     return null;
             }
         }
+
+        private Expression convertDateTruncDayEquality(BinaryPredicateOperator operator, IcebergContext context) {
+            // Leave NOT residual: Iceberg's two-valued negation must not turn a SQL UNKNOWN into a match.
+            if (context.isStrict() || context.isInsideNot() || operator.getBinaryType() != BinaryType.EQ
+                    || !(operator.getChild(0) instanceof CallOperator call)
+                    || !FunctionSet.DATE_TRUNC.equalsIgnoreCase(call.getFnName())
+                    || call.getChildren().size() != 2 || !call.getType().isDatetime()
+                    || !call.getChild(1).getType().isDatetime()
+                    || !(call.getChild(0) instanceof ConstantOperator unit)
+                    || unit.isNull() || !unit.getType().isStringType() || !"day".equalsIgnoreCase(unit.getVarchar())
+                    || !(operator.getChild(1) instanceof ConstantOperator value)
+                    || value.isNull() || !value.getType().isDatetime()) {
+                return null;
+            }
+
+            String columnName = getColumnName(call.getChild(1));
+            if (columnName == null) {
+                return null;
+            }
+            Type icebergType = getResultType(columnName, context);
+            if (icebergType == null || icebergType.typeId() != Type.TypeID.TIMESTAMP) {
+                return null;
+            }
+
+            LocalDateTime lower = value.getDatetime();
+            if (!lower.toLocalTime().equals(LocalTime.MIDNIGHT)) {
+                return null;
+            }
+            boolean timestampWithZone = Types.TimestampType.withZone().equals(icebergType);
+            // A background planning thread has no query session time zone to interpret TIMESTAMPTZ.
+            if (timestampWithZone && ConnectContext.get() == null) {
+                return null;
+            }
+            ZoneId zone = timestampWithZone ? TimeUtils.getTimeZone().toZoneId() : ZoneOffset.UTC;
+            // A BE may use parquet_fast_timezone_conversion, which reads TIMESTAMPTZ with the
+            // current fixed offset instead of each value's historical offset. FE cannot observe that
+            // per-BE setting, so only derive a range when both reading modes have identical semantics.
+            if (!zone.getRules().isFixedOffset()) {
+                return null;
+            }
+            try {
+                LocalDateTime upper = lower.plusDays(1);
+                long lowerMicros = Math.multiplyExact(lower.atZone(zone).toEpochSecond(), 1_000_000L);
+                long upperMicros = Math.multiplyExact(upper.atZone(zone).toEpochSecond(), 1_000_000L);
+                return and(greaterThanOrEqual(columnName, lowerMicros), lessThan(columnName, upperMicros));
+            } catch (DateTimeException | ArithmeticException e) {
+                return null;
+            }
+        }
+
 
         @Override
         public Expression visitLargeInPredicate(LargeInPredicateOperator operator, IcebergContext context) {
