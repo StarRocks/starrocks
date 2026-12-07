@@ -691,7 +691,7 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         DistributionSpec dist = optExpression.getRequiredProperties().get(0).getDistributionProperty().getSpec();
         if (setOp instanceof PhysicalUnionOperator && ((PhysicalUnionOperator) setOp).isUnionAll()) {
             Preconditions.checkState(!(dist instanceof HashDistributionSpec));
-            DecodeInfo result = new DecodeInfo();
+            DecodeInfo result = DecodeInfo.create();
             result.inputStringColumns.union(context.outputStringColumns);
             for (int i = 0; i < setOp.getOutputColumnRefOp().size(); ++i) {
                 final int finalI = i;
