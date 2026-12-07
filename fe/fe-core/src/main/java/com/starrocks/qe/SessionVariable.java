@@ -1732,11 +1732,13 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = CBO_CTE_FORCE_REUSE_NODE_COUNT)
     private int cboCTEForceReuseNodeCount = 2000;
 
+    // When enabled, force reuse for CTEs whose reference count exceeds the configured threshold.
+    // A threshold of 0 or 1 makes this apply to every multiply referenced CTE.
     @VarAttr(name = CBO_CTE_FORCE_REUSE_BY_NUM_REFERENCES)
-    private boolean cboCTEForceReuseByNumReferences = true;
+    private boolean cboCTEForceReuseByNumReferences = false;
 
     @VarAttr(name = CBO_CTE_MAX_NUM_REFERENCE_FORCE_REUSE)
-    private int cboCTEMaxNumReferenceForceReuse = 64;
+    private int cboCTEMaxNumReferenceForceReuse = 32;
 
     // If true, force CTE reuse when CTE contains LIMIT without ORDER BY to avoid unstable results.
     // When false, allow inline even if CTE has LIMIT without ORDER BY (may cause inconsistent results).
@@ -4194,6 +4196,9 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     }
 
     public void setCboCTEMaxNumReferenceForceReuse(int cboCTEMaxNumReferenceForceReuse) {
+        if (cboCTEMaxNumReferenceForceReuse < 0) {
+            throw new IllegalArgumentException("cbo_cte_max_num_reference_force_reuse must be non-negative");
+        }
         this.cboCTEMaxNumReferenceForceReuse = cboCTEMaxNumReferenceForceReuse;
     }
 

@@ -526,6 +526,23 @@ public class VariableMgrTest {
     }
 
     @Test
+    public void testCboCteReferenceReuseThresholdRejectsNegative() throws Exception {
+        SessionVariable sessionVariable = variableMgr.newSessionVariable();
+        SystemVariable setVar = new SystemVariable(SetType.SESSION,
+                SessionVariable.CBO_CTE_MAX_NUM_REFERENCE_FORCE_REUSE, new IntLiteral(-1L));
+        SetStmtAnalyzer.analyze(new SetStmt(Lists.newArrayList(setVar)), null);
+
+        DdlException exception = assertThrows(DdlException.class,
+                () -> variableMgr.setSystemVariable(sessionVariable, setVar, true));
+
+        Assertions.assertTrue(exception.getMessage().contains(
+                SessionVariable.CBO_CTE_MAX_NUM_REFERENCE_FORCE_REUSE));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> sessionVariable.setCboCTEMaxNumReferenceForceReuse(-1));
+        Assertions.assertEquals(32, sessionVariable.getCboCTEMaxNumReferenceForceReuse());
+    }
+
+    @Test
     public void testEnableAdaptiveSinkDopDefaultIsTrue() {
         VariableMgr mgr = new VariableMgr();
         Assertions.assertTrue(mgr.getDefaultSessionVariable().getEnableAdaptiveSinkDop());

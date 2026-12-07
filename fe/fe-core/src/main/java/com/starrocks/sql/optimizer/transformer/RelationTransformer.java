@@ -267,6 +267,7 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
             boolean forceReuseByReferenceCount =
                     session.getSessionVariable().isCboCTEForceReuseByNumReferences() &&
                             cteRelation.getRefs() > maxNumReferenceForceReuse;
+            // Force reuse for an explicit MATERIALIZED hint or when the reference-count threshold is exceeded.
             if (cteRelation.getMaterializationHint() == MATERIALIZED || forceReuseByReferenceCount) {
                 cteContext.addForceCTE(cteId);
             }
