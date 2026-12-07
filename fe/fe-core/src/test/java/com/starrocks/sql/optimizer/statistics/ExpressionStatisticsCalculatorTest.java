@@ -3644,4 +3644,30 @@ public class ExpressionStatisticsCalculatorTest {
         Assertions.assertEquals(53, weekStats.getDistinctValuesCount(), 0.001);
     }
 
+    @Test
+    public void testLambdaBodyEqualityConjunctsOnMostlyNullArrays() {
+        // Inside a lambda body the row count is 1, so a compound loses its MCV histogram when pTrue and pFalse both
+        // round to 0, i.e. when pNull is high. The outer AND then hands the inner AND to PredicateStatisticsCalculator.
+        final var arr1 = new ColumnRefOperator(1, ArrayType.ARRAY_BIGINT, "arr1", true);
+        final var arr2 = new ColumnRefOperator(2, ArrayType.ARRAY_BIGINT, "arr2", true);
+        final var a = new ColumnRefOperator(10, IntegerType.BIGINT, "a", true, true);
+        final var b = new ColumnRefOperator(11, IntegerType.BIGINT, "b", true, true);
+        final var inner = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
+                new BinaryPredicateOperator(BinaryType.EQ, a, ConstantOperator.createBigint(1)),
+                new BinaryPredicateOperator(BinaryType.EQ, b, ConstantOperator.createBigint(1)));
+        final var cond = new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, inner,
+                new BinaryPredicateOperator(BinaryType.EQ, a, ConstantOperator.createBigint(3)));
+        final var lambda = new LambdaFunctionOperator(List.of(a, b),
+                new CallOperator(FunctionSet.IF, IntegerType.INT,
+                Lists.newArrayList(cond, a, ConstantOperator.createNull(IntegerType.INT))), IntegerType.BIGINT);
+        final var arrayMap = new CallOperator(FunctionSet.ARRAY_MAP, ArrayType.ARRAY_BIGINT,
+                Lists.newArrayList(lambda, arr1, arr2));
+        final var mostlyNull = ColumnStatistic.builder()
+                .setMinValue(Double.NEGATIVE_INFINITY).setMaxValue(Double.POSITIVE_INFINITY)
+                .setNullsFraction(0.9).setAverageRowSize(16).setDistinctValuesCount(50).setCollectionSize(5).build();
+        final var stats = Statistics.builder().setOutputRowCount(1)
+                .addColumnStatistic(arr1, mostlyNull).addColumnStatistic(arr2, mostlyNull).build();
+
+        Assertions.assertDoesNotThrow(() -> ExpressionStatisticCalculator.calculate(arrayMap, stats));
+    }
 }

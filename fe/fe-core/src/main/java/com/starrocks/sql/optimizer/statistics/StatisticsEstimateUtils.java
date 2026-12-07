@@ -262,7 +262,9 @@ public class StatisticsEstimateUtils {
             // Multi-column selectivity is used as base, then apply remaining columns in ascending selectivity order
             for (int i = 0; i < Math.min(3, uncorrelatedSelectivities.size()); i++) {
                 double decayFactor = 1;
-                if (ConnectContext.get().getSessionVariable().isUseCorrelatedPredicateEstimate()) {
+                if (ConnectContext.get() != null &&
+                        ConnectContext.get().getSessionVariable() != null &&
+                        ConnectContext.get().getSessionVariable().isUseCorrelatedPredicateEstimate()) {
                     decayFactor = Math.pow(0.5, i + 1); // Weights: 0.5, 0.25, 0.125
                 }
                 estimatedSelectivity *= Math.pow(uncorrelatedSelectivities.get(i), decayFactor);
@@ -278,7 +280,9 @@ public class StatisticsEstimateUtils {
             // Columns are already sorted by ascending selectivity, so most selective is first
             for (int i = 1; i < Math.min(4, selectivityEntriesSorted.size()); i++) {
                 double decayFactor = 1;
-                if (ConnectContext.get().getSessionVariable().isUseCorrelatedPredicateEstimate()) {
+                if (ConnectContext.get() != null &&
+                        ConnectContext.get().getSessionVariable() != null &&
+                        ConnectContext.get().getSessionVariable().isUseCorrelatedPredicateEstimate()) {
                     decayFactor = Math.pow(0.5, i);
                 }
                 estimatedSelectivity *= Math.pow(selectivityEntriesSorted.get(i).getValue(), decayFactor);

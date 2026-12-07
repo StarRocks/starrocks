@@ -228,7 +228,8 @@ public class ExpressionStatisticCalculator {
 
             // Use PredicateStatisticsCalculator selectivity as a fallback. A predicate evaluates to UNKNOWN (not TRUE) on NULL
             // inputs, so pTrue is capped at the non-null mass and pFalse takes the remainder, again keeping the sum at 1.
-            Statistics predicateStatistics = PredicateStatisticsCalculator.statisticsCalculate(child, inputStatistics);
+            Statistics predicateStatistics =
+                    PredicateStatisticsCalculator.statisticsCalculate(child, statisticsWithLambdaArguments());
             if (predicateStatistics != null && !Double.isNaN(predicateStatistics.getOutputRowCount())) {
                 double inputStatisticsRows = inputStatistics.getOutputRowCount();
                 if (!Double.isNaN(inputStatisticsRows) && inputStatisticsRows > 0) {
@@ -240,6 +241,14 @@ public class ExpressionStatisticCalculator {
             }
 
             return Optional.empty();
+        }
+
+        // Attach lambda stats to column statistics to avoid errors
+        private Statistics statisticsWithLambdaArguments() {
+            if (mappedStats.isEmpty()) {
+                return inputStatistics;
+            }
+            return Statistics.buildFrom(inputStatistics).addColumnStatistics(mappedStats).build();
         }
 
         private ColumnStatistic buildCompoundResult(CompoundPredicateOperator operator, double pTrue, double pFalse,
@@ -314,7 +323,8 @@ public class ExpressionStatisticCalculator {
                 return builder.build();
             }
 
-            Statistics predicateStatistics = PredicateStatisticsCalculator.statisticsCalculate(operator, inputStatistics);
+            Statistics predicateStatistics =
+                    PredicateStatisticsCalculator.statisticsCalculate(operator, statisticsWithLambdaArguments());
             if (predicateStatistics == null || Double.isNaN(predicateStatistics.getOutputRowCount())) {
                 return ColumnStatistic.unknown();
             }
