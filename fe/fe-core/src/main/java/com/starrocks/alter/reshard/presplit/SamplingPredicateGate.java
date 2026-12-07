@@ -198,8 +198,9 @@ final class SamplingPredicateGate {
         }
         Expr literal = ScalarOperatorToExpr.buildExprIgnoreSlot(scalar,
                 new ScalarOperatorToExpr.FormatterContext(Maps.newHashMap()));
-        // A date literal prints as DATE '...' / DATETIME '...' and reads back as its own type.
-        if (literal instanceof DateLiteral) {
+        // A date literal prints as DATE '...' / DATETIME '...' and reads back as its own type. Its type is
+        // checked as well, so a literal that does not carry the folded type keeps the cast.
+        if (literal instanceof DateLiteral && literal.getType().equals(scalar.getType())) {
             return literal;
         }
         // Any other literal keeps a cast to the folded type, which its text alone may not carry.
