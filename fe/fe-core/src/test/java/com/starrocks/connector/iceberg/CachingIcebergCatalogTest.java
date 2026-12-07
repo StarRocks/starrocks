@@ -28,6 +28,7 @@ import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.CachingIcebergCatalog.IcebergTableName;
 import com.starrocks.connector.iceberg.rest.IcebergRESTCatalog;
+import com.starrocks.mysql.MysqlCommand;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
 import com.starrocks.utframe.UtFrameUtils;
@@ -819,6 +820,34 @@ public class CachingIcebergCatalogTest {
         Assertions.assertSame(cachedTable, catalog.getTable(ctx, "db1", "t1"));
         catalog.refreshTable("db1", "t1", ctx, executor);
         Assertions.assertSame(reloadedTable, tableCache.getIfPresent(key));
+    }
+
+    // A table read only through server-side prepared statements must count as accessed, otherwise every
+    // background refresh round invalidates it (and the next query loads it again).
+    @Test
+    public void testPreparedStatementMarksTableAccessed(@Mocked IcebergCatalog delegate) throws Exception {
+        Table t = createBaseTableWithManifests(1, 1);
+        new Expectations() {
+            {
+                delegate.getTable((ConnectContext) any, "db1", "t1");
+                result = t;
+            }
+        };
+        ConnectContext ctx = new ConnectContext();
+        ctx.setCommand(MysqlCommand.COM_STMT_EXECUTE);
+        ctx.setThreadLocalInfo();
+        ExecutorService es = Executors.newFixedThreadPool(2);
+        try {
+            CachingIcebergCatalog catalog = new CachingIcebergCatalog(CATALOG_NAME, delegate,
+                    DEFAULT_CATALOG_PROPERTIES, es);
+            catalog.getTable(ctx, "db1", "t1");
+            Map<IcebergTableName, Long> accessTimes = Deencapsulation.getField(catalog, "tableLatestAccessTime");
+            Assertions.assertTrue(accessTimes.containsKey(new IcebergTableName("db1", "t1")),
+                    "COM_STMT_EXECUTE did not record the table access");
+        } finally {
+            ConnectContext.remove();
+            es.shutdownNow();
+        }
     }
 
     // The background refresh reads the cached table past its refreshAfterWrite interval. That read must not start
