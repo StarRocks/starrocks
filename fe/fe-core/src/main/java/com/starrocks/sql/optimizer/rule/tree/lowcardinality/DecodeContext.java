@@ -685,6 +685,9 @@ class DecodeContext {
 
         @Override
         public ScalarOperator visitCollectionElement(CollectionElementOperator collectionElementOp, Void context) {
+            if (collectionElementOp.isConstant()) {
+                return collectionElementOp;
+            }
             return collectionElementOp.getChild(0).accept(this, context);
         }
 
@@ -694,18 +697,19 @@ class DecodeContext {
                 return call.getChild(0).accept(this, context);
             }
             if (isSupportedArrayFunction(call)) {
-                return call.getChild(0).accept(this, context);
+                return call.isConstant() ? call : call.getChild(0).accept(this, context);
             }
             return super.visitCall(call, context);
         }
 
         @Override
         public ScalarOperator visitSubfield(SubfieldOperator operator, Void context) {
-            Map<String, ColumnRefOperator> fieldData = structManager.getFieldStringRefMap(operator.getChild(0));
-            if (fieldData == null) {
-                return super.visitSubfield(operator, context);
+            if (operator.isConstant()) {
+                return operator;
             }
             Preconditions.checkState(operator.getFieldNames().size() == 1);
+            Map<String, ColumnRefOperator> fieldData = structManager.getFieldStringRefMap(operator.getChild(0));
+            Preconditions.checkNotNull(fieldData);
             ColumnRefOperator useStringRef = fieldData.get(operator.getFieldNames().get(0));
             Preconditions.checkNotNull(useStringRef);
             return useStringRef.accept(this, context);

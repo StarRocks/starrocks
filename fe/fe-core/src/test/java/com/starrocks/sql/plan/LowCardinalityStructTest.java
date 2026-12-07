@@ -840,4 +840,100 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 "args: VARCHAR,INVALID_TYPE; result: struct<`a` struct<`b` tinyint(4)>>; " +
                 "args nullable: true; result nullable: true].a.b[true] as BIGINT), 2);"), plan);
     }
+
+    @Test
+    public void testConstantArrayAndCollectionPreservedInGlobalDict() throws Exception {
+        // Regression test for issue 84329: GlobalDictRewriter must not strip array/collection
+        // operations (such as array_sort, array_min, or [idx]) inside constant subtrees
+        // (whether wrapped in a constant struct subfield or appearing directly).
+        // Expected plan: Global Dict Exprs matches the Project DictDefine so post-exchange
+        // fragments reconstruct the same dictionary.
+        String sql = "SELECT /*+ SET_VAR(new_planner_agg_stage='2') */ " +
+                "CONCAT(VARCHAR_COL, named_struct('f', array_join(array_sort(['b', 'a']), '')).f) x, COUNT(*) " +
+                "FROM T GROUP BY x";
+        String plan = getVerboseExplain(sql);
+        Assertions.assertTrue(plan.contains("  Global Dict Exprs:\n" +
+                "    8: DictDefine(7: VARCHAR_COL, [concat(<place-holder>, array_join(array_sort(['b','a']), ''))])\n"),
+                plan);
+        Assertions.assertTrue(plan.contains(
+                "8 <-> DictDefine([7: VARCHAR_COL, INT, true], [concat[(<place-holder>, " +
+                "array_join[(array_sort[(['b','a']);"), plan);
+        Assertions.assertTrue(plan.contains("  5:Decode\n  |  <dict id 8> : <string id 5>"), plan);
+
+        // Multi-level constant struct subfield containing array_sort (not inlined by CONSTRUCTED_FIELD_INLINER).
+        sql = "SELECT /*+ SET_VAR(new_planner_agg_stage='2') */ " +
+                "CONCAT(VARCHAR_COL, named_struct('f1', " +
+                "named_struct('f2', array_join(array_sort(['b', 'a']), ''))).f1.f2) x, COUNT(*) " +
+                "FROM T GROUP BY x";
+        plan = getVerboseExplain(sql);
+        Assertions.assertTrue(plan.contains("  Global Dict Exprs:\n" +
+                "    8: DictDefine(7: VARCHAR_COL, [concat(<place-holder>, " +
+                "named_struct('f1', named_struct('f2', array_join(array_sort(['b','a']), ''))).f1.f2[true])])\n"),
+                plan);
+        Assertions.assertTrue(plan.contains(
+                "8 <-> DictDefine([7: VARCHAR_COL, INT, true], [concat[(<place-holder>, " +
+                "named_struct[('f1', named_struct[('f2', array_join[(array_sort[(['b','a']);"), plan);
+
+        // Direct constant array function and constant collection element without struct wrapper.
+        sql = "SELECT /*+ SET_VAR(new_planner_agg_stage='2') */ " +
+                "CONCAT(VARCHAR_COL, array_join(array_sort(['b', 'a']), '')) x, COUNT(*) " +
+                "FROM T GROUP BY x";
+        plan = getVerboseExplain(sql);
+        Assertions.assertTrue(plan.contains("  Global Dict Exprs:\n" +
+                "    8: DictDefine(7: VARCHAR_COL, [concat(<place-holder>, array_join(array_sort(['b','a']), ''))])\n"),
+                plan);
+        Assertions.assertTrue(plan.contains(
+                "8 <-> DictDefine([7: VARCHAR_COL, INT, true], [concat[(<place-holder>, " +
+                "array_join[(array_sort[(['b','a']);"), plan);
+
+        sql = "SELECT /*+ SET_VAR(new_planner_agg_stage='2') */ " +
+                "CONCAT(VARCHAR_COL, array_min(array_sort(['b', 'a']))) x, COUNT(*) FROM T GROUP BY x";
+        plan = getVerboseExplain(sql);
+        Assertions.assertTrue(plan.contains("  Global Dict Exprs:\n" +
+                "    8: DictDefine(7: VARCHAR_COL, [concat(<place-holder>, array_min(array_sort(['b','a'])))])\n"),
+                plan);
+        Assertions.assertTrue(plan.contains(
+                "8 <-> DictDefine([7: VARCHAR_COL, INT, true], [concat[(<place-holder>, " +
+                "array_min[(array_sort[(['b','a']);"), plan);
+
+        sql = "SELECT /*+ SET_VAR(new_planner_agg_stage='2') */ " +
+                "CONCAT(VARCHAR_COL, array_sort(['b', 'a'])[1]) x, COUNT(*) FROM T GROUP BY x";
+        plan = getVerboseExplain(sql);
+        Assertions.assertTrue(plan.contains("  Global Dict Exprs:\n" +
+                "    8: DictDefine(7: VARCHAR_COL, [concat(<place-holder>, array_sort(['b','a'])[1])])\n"), plan);
+        Assertions.assertTrue(plan.contains(
+                "8 <-> DictDefine([7: VARCHAR_COL, INT, true], [concat[(<place-holder>, " +
+                "array_sort[(['b','a']); args: INVALID_TYPE; result: ARRAY<VARCHAR>; " +
+                "args nullable: true; result nullable: true][1]);"), plan);
+
+        // Constant struct inside a constant array element access keeps both [1] and .f intact.
+        sql = "SELECT /*+ SET_VAR(new_planner_agg_stage='2') */ " +
+                "CONCAT(VARCHAR_COL, [named_struct('f', array_join(array_sort(['b', 'a']), ''))][1].f) x, COUNT(*) " +
+                "FROM T GROUP BY x";
+        plan = getVerboseExplain(sql);
+        Assertions.assertTrue(plan.contains("  Global Dict Exprs:\n" +
+                "    8: DictDefine(7: VARCHAR_COL, [concat(<place-holder>, " +
+                "[named_struct('f', array_join(array_sort(['b','a']), ''))][1].f[true])])\n"), plan);
+        Assertions.assertTrue(plan.contains(
+                "8 <-> DictDefine([7: VARCHAR_COL, INT, true], [concat[(<place-holder>, " +
+                "[named_struct[('f', array_join[(array_sort[(['b','a']); args: INVALID_TYPE; " +
+                "result: ARRAY<VARCHAR>; args nullable: true; result nullable: true], ''); " +
+                "args: INVALID_TYPE,VARCHAR; result: VARCHAR; args nullable: true; result nullable: true]); " +
+                "args: VARCHAR,VARCHAR; result: struct<`f` varchar>; args nullable: true; " +
+                "result nullable: true]][1].f[true]);"), plan);
+
+        // Mixing a low-cardinality array column expression with a constant array expression folds
+        // the dict-encoded array column while preserving the constant array_sort.
+        sql = "SELECT /*+ SET_VAR(new_planner_agg_stage='2') */ " +
+                "CONCAT(array_sort(ARRAY_VARCHAR_COL)[1], " +
+                "named_struct('f', array_join(array_sort(['b', 'a']), '')).f) x, COUNT(*) " +
+                "FROM T GROUP BY x";
+        plan = getVerboseExplain(sql);
+        Assertions.assertTrue(plan.contains("  Global Dict Exprs:\n" +
+                "    8: DictDefine(7: ARRAY_VARCHAR_COL, " +
+                "[concat(<place-holder>, array_join(array_sort(['b','a']), ''))])\n"), plan);
+        Assertions.assertTrue(plan.contains(
+                "8 <-> DictDefine([7: ARRAY_VARCHAR_COL, ARRAY<INT>, true], [concat[(<place-holder>, " +
+                "array_join[(array_sort[(['b','a']);"), plan);
+    }
 }
