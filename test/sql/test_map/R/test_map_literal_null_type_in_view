@@ -27,6 +27,14 @@ SELECT k, cardinality(m2), m2[1] FROM v_empty ORDER BY k;
 1	1	2020-02-02
 2	0	None
 -- !result
+CREATE VIEW v_date_key AS SELECT k, map{DATE '2020-02-02':NULL} AS m2, map{DATETIME '2020-02-02 01:02:03':NULL} AS m3 FROM t;
+-- result:
+-- !result
+SELECT k, typeof(map_keys(m2)), typeof(map_keys(m3)) FROM v_date_key ORDER BY k;
+-- result:
+1	array<date>	array<datetime>
+2	array<date>	array<datetime>
+-- !result
 drop database db_${uuid0};
 -- result:
 -- !result

@@ -605,7 +605,9 @@ public class AnalyzeExprTest {
     public void testRenderMapLiteralWithNullType() {
         // A map whose type still contains NULL took that type from the context. It renders without the BOOLEAN
         // stand-in for NULL, which would otherwise turn into a real declared type on the way back in.
-        for (String sql : new String[] {"select map{}", "select map{1:NULL}", "select map{1:[]}"}) {
+        for (String sql : new String[] {"select map{}", "select map{1:NULL}", "select map{1:[]}",
+                "select map{DATE '2020-02-02':NULL}", "select map{DATETIME '2020-02-02 01:02:03':NULL}",
+                "select map{DATE '2020-02-02':[]}", "select [map{DATE '2020-02-02':NULL}]"}) {
             String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView(sql));
             Assertions.assertFalse(rendered.contains("BOOLEAN"), rendered);
             Assertions.assertEquals(firstOutputType(sql), firstOutputType(rendered), rendered);
@@ -613,6 +615,11 @@ public class AnalyzeExprTest {
         // analyzeSuccess analyzes the rendered SQL again: a frozen MAP<TINYINT,BOOLEAN> has no common type with
         // MAP<TINYINT,DATE>.
         analyzeSuccess("select coalesce(map{1:to_date('2020-02-02')}, map{1:NULL})");
+
+        // Without the prefix, a DATE or DATETIME literal keeps its type keyword instead of becoming a VARCHAR string.
+        String renderedDate = AstToSQLBuilder.toSQL(
+                AnalyzeTestUtil.analyzeWithoutTestView("select map{DATETIME '2020-02-02 01:02:03':NULL}"));
+        Assertions.assertTrue(renderedDate.contains("MAP{DATETIME '2020-02-02 01:02:03':NULL}"), renderedDate);
 
         // A map without NULL in its type keeps rendering its declared type.
         String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView("select MAP<INT,DATE>{1:NULL}"));

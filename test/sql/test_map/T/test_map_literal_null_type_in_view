@@ -7,4 +7,6 @@ CREATE VIEW v_null_value AS SELECT k, coalesce(m, map{1:NULL}) AS m2 FROM t;
 SELECT k, cardinality(m2), m2[1] FROM v_null_value ORDER BY k;
 CREATE VIEW v_empty AS SELECT k, coalesce(m, map{}) AS m2 FROM t;
 SELECT k, cardinality(m2), m2[1] FROM v_empty ORDER BY k;
+CREATE VIEW v_date_key AS SELECT k, map{DATE '2020-02-02':NULL} AS m2, map{DATETIME '2020-02-02 01:02:03':NULL} AS m3 FROM t;
+SELECT k, typeof(map_keys(m2)), typeof(map_keys(m3)) FROM v_date_key ORDER BY k;
 drop database db_${uuid0};
