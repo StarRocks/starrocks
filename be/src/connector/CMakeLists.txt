@@ -97,6 +97,7 @@ if ("${WITH_PAIMON_CPP}" STREQUAL "ON" AND "${MAKE_TEST}" STREQUAL "ON")
             hive/paimon/paimon_predicate_converter.cpp
             hive/paimon/paimon_file_system.cpp
             hive/paimon/paimon_scanner.cpp
+            hive/paimon/paimon_sdk_compat.cpp
             hive/paimon/paimon_blob_converter.cpp
             hive/paimon/paimon_chunk_sink.cpp
             hive/paimon/paimon_write_column_converter.cpp
@@ -127,6 +128,7 @@ if ("${WITH_PAIMON_CPP}" STREQUAL "ON" AND NOT "${MAKE_TEST}" STREQUAL "ON" AND 
             hive/paimon/paimon_global_index_evaluator.cpp
             hive/paimon/paimon_global_index_scanner.cpp
             hive/paimon/paimon_scanner.cpp
+            hive/paimon/paimon_sdk_compat.cpp
             hive/paimon/paimon_blob_converter.cpp
     )
     set_target_properties(starrocks_paimon PROPERTIES POSITION_INDEPENDENT_CODE ON)
