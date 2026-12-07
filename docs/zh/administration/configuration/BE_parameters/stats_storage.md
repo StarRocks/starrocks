@@ -458,15 +458,6 @@ SELECT * FROM information_schema.be_configs WHERE NAME LIKE "%<name_pattern>%"
 - 描述：在导入线程内存占用达到硬上限后，是否允许新的导入线程。`true` 表示允许新导入线程，`false` 表示拒绝新导入线程。
 - 引入版本：v3.3.2
 
-### enable_pk_index_parallel_compaction
-
-- 默认值：true
-- 类型：Boolean
-- 单位：-
-- 是否动态：是
-- 描述：是否启用存算分离集群中主键索引的并行 Compaction。
-- 引入版本：-
-
 ### enable_pk_index_parallel_execution
 
 - 默认值：true

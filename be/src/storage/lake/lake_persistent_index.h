@@ -131,6 +131,9 @@ public:
     Status ingest_sst(const FileMetaPB& sst_meta, const PersistentIndexSstableRangePB& sst_range, uint32_t rssid,
                       int64_t version, const DelvecPagePB& delvec_page, DelVectorPtr delvec);
 
+    // Serial major compaction, only called by unit tests. It picks sstables from the flattened list, so it can
+    // take part of a range-split fileset, and apply_opcompaction then drops the rest of that fileset (issue
+    // #84533). Production code must use parallel_major_compact, which always takes whole filesets.
     static Status major_compact(TabletManager* tablet_mgr, const TabletMetadataPtr& metadata, TxnLogPB* txn_log);
 
     static Status parallel_major_compact(LakePersistentIndexParallelCompactMgr* compact_mgr, TabletManager* tablet_mgr,
