@@ -1,0 +1,51 @@
+-- name: test_typed_empty_collection_literal
+create database db_${uuid0};
+-- result:
+-- !result
+use db_${uuid0};
+-- result:
+-- !result
+select typeof(ARRAY<INT>[]), typeof(ARRAY<ARRAY<DATE>>[]), typeof(MAP<INT,VARCHAR(10)>{});
+-- result:
+array<int>	array<array<date>>	map<int,varchar>
+-- !result
+select cardinality(ARRAY<INT>[]), cardinality(MAP<INT,VARCHAR(10)>{});
+-- result:
+0	0
+-- !result
+select typeof(c) from (select ARRAY<BIGINT>[] c union all select [1]) t;
+-- result:
+array<bigint>
+array<bigint>
+-- !result
+create table t_ctas properties("replication_num" = "1") as select 1 k, ARRAY<INT>[] a, MAP<INT,VARCHAR(10)>{} m;
+-- result:
+-- !result
+select typeof(a), typeof(m), cardinality(a), cardinality(m) from t_ctas;
+-- result:
+array<int>	map<int,varchar>	0	0
+-- !result
+create view v_typed as select ARRAY<INT>[] a, MAP<INT,VARCHAR(10)>{} m;
+-- result:
+-- !result
+select typeof(a), typeof(m) from v_typed;
+-- result:
+array<int>	map<int,varchar>
+-- !result
+create view v_untyped as select coalesce(map{cast('2020-02-02' as date):1}, map{}) m, coalesce([cast('2020-02-02' as date)], []) a;
+-- result:
+-- !result
+select cardinality(m), m[cast('2020-02-02' as date)], cardinality(a) from v_untyped;
+-- result:
+1	1	1
+-- !result
+create view v_legacy as select coalesce(map{cast('2020-02-02' as date):1}, MAP<BOOLEAN,BOOLEAN>{}) m, coalesce([cast('2020-02-02' as date)], ARRAY<BOOLEAN>[]) a;
+-- result:
+-- !result
+select cardinality(m), m[cast('2020-02-02' as date)], cardinality(a) from v_legacy;
+-- result:
+1	1	1
+-- !result
+drop database db_${uuid0};
+-- result:
+-- !result

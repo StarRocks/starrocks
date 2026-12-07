@@ -1,0 +1,15 @@
+-- name: test_typed_empty_collection_literal
+create database db_${uuid0};
+use db_${uuid0};
+select typeof(ARRAY<INT>[]), typeof(ARRAY<ARRAY<DATE>>[]), typeof(MAP<INT,VARCHAR(10)>{});
+select cardinality(ARRAY<INT>[]), cardinality(MAP<INT,VARCHAR(10)>{});
+select typeof(c) from (select ARRAY<BIGINT>[] c union all select [1]) t;
+create table t_ctas properties("replication_num" = "1") as select 1 k, ARRAY<INT>[] a, MAP<INT,VARCHAR(10)>{} m;
+select typeof(a), typeof(m), cardinality(a), cardinality(m) from t_ctas;
+create view v_typed as select ARRAY<INT>[] a, MAP<INT,VARCHAR(10)>{} m;
+select typeof(a), typeof(m) from v_typed;
+create view v_untyped as select coalesce(map{cast('2020-02-02' as date):1}, map{}) m, coalesce([cast('2020-02-02' as date)], []) a;
+select cardinality(m), m[cast('2020-02-02' as date)], cardinality(a) from v_untyped;
+create view v_legacy as select coalesce(map{cast('2020-02-02' as date):1}, MAP<BOOLEAN,BOOLEAN>{}) m, coalesce([cast('2020-02-02' as date)], ARRAY<BOOLEAN>[]) a;
+select cardinality(m), m[cast('2020-02-02' as date)], cardinality(a) from v_legacy;
+drop database db_${uuid0};
