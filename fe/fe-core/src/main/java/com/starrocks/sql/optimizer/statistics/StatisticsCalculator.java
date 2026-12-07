@@ -1544,12 +1544,13 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                         eqOnPredicates, hasUncertainSelectivity, joinStatsBuilder);
                 break;
             case LEFT_SEMI_JOIN:
-                joinStatsBuilder = Statistics.buildFrom(StatisticsEstimateUtils.adjustStatisticsByRowCount(
-                        innerJoinStats, Math.min(leftRowCount, innerRowCount)));
-                break;
             case RIGHT_SEMI_JOIN:
-                joinStatsBuilder = Statistics.buildFrom(StatisticsEstimateUtils.adjustStatisticsByRowCount(
-                        innerJoinStats, Math.min(rightRowCount, innerRowCount)));
+                // A semi join emits the matched rows of its preserved side, never more than that side. Set the row
+                // count here: adjustStatisticsByRowCount leaves the statistics as they are when one is unknown.
+                outputRowCount = Math.min(joinType.isLeftSemiJoin() ? leftRowCount : rightRowCount, innerRowCount);
+                joinStatsBuilder = Statistics.buildFrom(
+                        StatisticsEstimateUtils.adjustStatisticsByRowCount(innerJoinStats, outputRowCount))
+                        .setOutputRowCount(outputRowCount);
                 break;
             case LEFT_ANTI_JOIN:
             case NULL_AWARE_LEFT_ANTI_JOIN:
@@ -1615,6 +1616,9 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                     Math.max(Math.min(estimateStatistics.getOutputRowCount(), leftRowCount), 1));
         } else if (joinType.isAsofLeftOuterJoin()) {
             estimateStatistics = estimateStatistics.withOutputRowCount(Math.max(1, leftRowCount));
+        } else if (joinType.isLeftSemiJoin() || joinType.isRightSemiJoin()) {
+            estimateStatistics = keepPreservedSide(estimateStatistics,
+                    context.getChildOutputColumns(joinType.isLeftSemiJoin() ? 0 : 1));
         }
         // Restore stats for outer joins after the residual ON predicates are evaluated
         if (joinType.isOuterJoin()) {
@@ -1624,6 +1628,25 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
 
         context.setStatistics(estimateStatistics);
         return visitOperator(context.getOp(), context);
+    }
+
+    // A semi join outputs the columns of its preserved side only. Drop the other side's columns: they are no output,
+    // and an unknown statistic among them would keep adjustStatisticsByRowCount from fitting the NDVs to the row
+    // count, here and in every operator above.
+    private static Statistics keepPreservedSide(Statistics statistics, ColumnRefSet preservedColumns) {
+        Statistics.Builder builder = Statistics.builder()
+                .setOutputRowCount(statistics.getOutputRowCount())
+                .setTableRowCountMayInaccurate(statistics.isTableRowCountMayInaccurate())
+                .setShadowColumns(statistics.getShadowColumns())
+                .setStatsSource(statistics.getStatsSource())
+                .addColumnStatisticsFromOtherStatistic(statistics, preservedColumns, true);
+        statistics.getMultiColumnCombinedStats().forEach((columns, stats) -> {
+            if (columns.stream().allMatch(preservedColumns::contains)) {
+                builder.addMultiColumnStatistics(columns, stats);
+            }
+        });
+        Statistics preserved = builder.build();
+        return StatisticsEstimateUtils.adjustStatisticsByRowCount(preserved, preserved.getOutputRowCount());
     }
 
     private void addColumnStatisticsFromOtherStatisticByRefs(Statistics.Builder builder, Statistics statistics,
