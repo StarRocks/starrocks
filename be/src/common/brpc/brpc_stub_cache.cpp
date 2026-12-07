@@ -171,16 +171,17 @@ BrpcStubCache::~BrpcStubCache() {
 }
 
 void BrpcStubCache::reset_failed_channels() {
-    std::vector<std::pair<butil::EndPoint, std::vector<std::shared_ptr<PInternalService_RecoverableStub>>>> pools;
+    std::vector<std::pair<butil::EndPoint, std::shared_ptr<StubPool>>> pools;
     {
         std::lock_guard<SpinLock> l(_lock);
         pools.reserve(_stub_map.size());
         for (auto& entry : _stub_map) {
-            pools.emplace_back(entry.first, entry.second->_stubs);
+            pools.emplace_back(entry.first, entry.second);
         }
     }
-    // Reset outside the lock
-    for (const auto& [endpoint, stubs] : pools) {
+    // Snapshot each pool without holding the cache lock, then reset outside both locks.
+    for (const auto& [endpoint, pool] : pools) {
+        const auto stubs = pool->snapshot_stubs();
         size_t num_reset = 0;
         for (const auto& stub : stubs) {
             if (stub->reset_channel_if_failed()) {
@@ -204,7 +205,7 @@ bool BrpcStubCache::replace_cleanup_task_locked(const butil::EndPoint& endpoint,
     return false;
 }
 
-std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::get_stub(const butil::EndPoint& endpoint) {
+std::shared_ptr<BrpcStubCache::StubPool> BrpcStubCache::get_or_create_pool(const butil::EndPoint& endpoint) {
     std::lock_guard<SpinLock> l(_lock);
 
     auto stub_pool = _stub_map.seek(endpoint);
@@ -221,13 +222,17 @@ std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::get_stub(const 
         if (!status.ok()) {
             LOG(WARNING) << "Failed to schedule brpc cleanup task: " << endpoint;
             _stub_map.erase(endpoint);
-            return new_pool->get_or_create(endpoint);
+            return new_pool;
         }
     } else {
         (*stub_pool)->_cleanup_task->renew_deadline_locked(absolute_deadline_us(config::brpc_stub_expire_s));
     }
 
-    return (*stub_pool)->get_or_create(endpoint);
+    return *stub_pool;
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::get_stub(const butil::EndPoint& endpoint) {
+    return get_or_create_pool(endpoint)->get_or_create(endpoint);
 }
 
 std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::get_stub(const TNetworkAddress& taddr) {
@@ -263,8 +268,14 @@ BrpcStubCache::StubPool::~StubPool() {
     _cleanup_task.reset();
 }
 
+std::vector<std::shared_ptr<PInternalService_RecoverableStub>> BrpcStubCache::StubPool::snapshot_stubs() {
+    std::lock_guard l(_mutex);
+    return _stubs;
+}
+
 std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::StubPool::get_or_create(
         const butil::EndPoint& endpoint) {
+    std::lock_guard l(_mutex);
     if (UNLIKELY(_stubs.size() < config::brpc_max_connections_per_server)) {
         auto stub =
                 std::make_shared<PInternalService_RecoverableStub>(endpoint, "", static_cast<int64_t>(_stubs.size()));
