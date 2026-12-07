@@ -160,38 +160,10 @@ public class CachingIcebergCatalog implements IcebergCatalog {
                 .build(
                     new com.github.benmanes.caffeine.cache.CacheLoader<IcebergTableName, Map<String, Partition>>() {
                         @Override
-                        public Map<String, Partition> load(IcebergTableName key) throws Exception {
+                        public Map<String, Partition> load(IcebergTableName key) {
                             ConnectContext context = new ConnectContext();
                             context.setOnlyReadIcebergCache(true);
-                            Table nativeTable = getTable(context, key.dbName, key.tableName);
-                            IcebergTable icebergTable =
-                                    IcebergTable.builder()
-                                            .setCatalogDBName(key.dbName)
-                                            .setSrTableName(key.tableName)
-                                            .setCatalogTableName(key.tableName)
-                                            .setNativeTable(nativeTable).build();
-                            Map<String, Partition> partitions =
-                                    delegate.getPartitions(icebergTable, key.snapshotId, null);
-                            if (partitions.size() > PARTITION_LOAD_LOG_THRESHOLD) {
-                                // -1 is used by callers as "use current snapshot" (see IcebergCatalog#getPartitions);
-                                // resolve it here so the summary and logged snapshot id reflect the snapshot actually scanned.
-                                Snapshot snapshot = key.snapshotId == -1
-                                        ? nativeTable.currentSnapshot() : nativeTable.snapshot(key.snapshotId);
-                                long loggedSnapshotId = snapshot != null ? snapshot.snapshotId() : key.snapshotId;
-                                Map<String, String> summary =
-                                        (snapshot != null && snapshot.summary() != null)
-                                                ? snapshot.summary() : Collections.emptyMap();
-                                LOG.info("Loaded large iceberg partition set: catalog={}, table={}.{}, snapshot={}, "
-                                                + "partitions={}, dataFiles={}, deleteFiles={}, specs={}, "
-                                                + "partitionFields={}",
-                                        catalogName, key.dbName, key.tableName, loggedSnapshotId,
-                                        partitions.size(),
-                                        summary.getOrDefault(SnapshotSummary.TOTAL_DATA_FILES_PROP, "?"),
-                                        summary.getOrDefault(SnapshotSummary.TOTAL_DELETE_FILES_PROP, "?"),
-                                        nativeTable.specs().size(),
-                                        nativeTable.spec().fields().size());
-                            }
-                            return partitions;
+                            return loadPartitions(key, getTable(context, key.dbName, key.tableName));
                         }
                     });
         long dataFileCacheSize = Math.round(Runtime.getRuntime().maxMemory() *
@@ -393,12 +365,56 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         return delegate.getView(connectContext, dbName, viewName);
     }
 
+    // Loads from the caller's table, not from a fresh lookup by name: a background refresh may already have
+    // replaced the cached table with a newer version whose metadata no longer has key's snapshot (expired, or
+    // the table was dropped and re-created), and the planning query would then fail on its own snapshot.
+    private Map<String, Partition> loadPartitions(IcebergTableName key, Table nativeTable) {
+        IcebergTable icebergTable =
+                IcebergTable.builder()
+                        .setCatalogDBName(key.dbName)
+                        .setSrTableName(key.tableName)
+                        .setCatalogTableName(key.tableName)
+                        .setNativeTable(nativeTable).build();
+        Map<String, Partition> partitions =
+                delegate.getPartitions(icebergTable, key.snapshotId, null);
+        if (partitions.size() > PARTITION_LOAD_LOG_THRESHOLD) {
+            // -1 is used by callers as "use current snapshot" (see IcebergCatalog#getPartitions);
+            // resolve it here so the summary and logged snapshot id reflect the snapshot actually scanned.
+            Snapshot snapshot = key.snapshotId == -1
+                    ? nativeTable.currentSnapshot() : nativeTable.snapshot(key.snapshotId);
+            long loggedSnapshotId = snapshot != null ? snapshot.snapshotId() : key.snapshotId;
+            Map<String, String> summary =
+                    (snapshot != null && snapshot.summary() != null)
+                            ? snapshot.summary() : Collections.emptyMap();
+            LOG.info("Loaded large iceberg partition set: catalog={}, table={}.{}, snapshot={}, "
+                            + "partitions={}, dataFiles={}, deleteFiles={}, specs={}, "
+                            + "partitionFields={}",
+                    catalogName, key.dbName, key.tableName, loggedSnapshotId,
+                    partitions.size(),
+                    summary.getOrDefault(SnapshotSummary.TOTAL_DATA_FILES_PROP, "?"),
+                    summary.getOrDefault(SnapshotSummary.TOTAL_DELETE_FILES_PROP, "?"),
+                    nativeTable.specs().size(),
+                    nativeTable.spec().fields().size());
+        }
+        return partitions;
+    }
+
+    // Returns the partitions cached for key, loading them from the caller's table on a miss. `partitionCache.get`
+    // applies the loader at most once per key, so concurrent queries for the same snapshot share one load.
+    private Map<String, Partition> getCachedPartitions(IcebergTableName key, Table nativeTable) {
+        Map<String, Partition> cached = partitionCache.getIfPresent(key);
+        if (cached != null) {
+            return cached;
+        }
+        return partitionCache.get(key, k -> loadPartitions(k, nativeTable));
+    }
+
     @Override
     public Map<String, Partition> getPartitions(IcebergTable icebergTable, long snapshotId,
                                                 ExecutorService executorService) {
         IcebergTableName key =
                 new IcebergTableName(icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), snapshotId);
-        return partitionCache.get(key);
+        return getCachedPartitions(key, icebergTable.getNativeTable());
     }
 
     @Override
@@ -415,7 +431,15 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             Map<String, Partition> cacheValue = partitionCache.getIfPresent(key);
             if (cacheValue == null) {
                 try {
-                    backgroundExecutor.submit(() -> partitionCache.refresh(key));
+                    backgroundExecutor.submit(() -> {
+                        try {
+                            getCachedPartitions(key, icebergTable.getNativeTable());
+                        } catch (Exception e) {
+                            // nobody reads the future, so report the failure here
+                            LOG.warn("Failed to load iceberg partitions of {}.{}.{} at snapshot {} in background",
+                                    catalogName, key.dbName, key.tableName, key.snapshotId, e);
+                        }
+                    });
                     return null;
                 } catch (RejectedExecutionException e) {
                     // The connector was shut down while this query was in flight; load synchronously instead.
@@ -545,7 +569,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         }
 
         partitionCache.invalidate(baseIcebergTableName);
-        partitionCache.get(updatedIcebergTableName);
+        getCachedPartitions(updatedIcebergTableName, updatedTable);
 
         TableMetadata updatedTableMetadata = updatedTable.operations().current();
         List<ManifestFile> manifestFiles = updatedTable.currentSnapshot().dataManifests(updatedTable.io()).stream()
