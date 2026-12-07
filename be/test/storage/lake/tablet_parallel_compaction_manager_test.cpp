@@ -4429,14 +4429,6 @@ TEST_F(TabletParallelCompactionManagerTest, test_index_major_compaction_failure_
         fp->setMode(trigger_mode);
     };
 
-    // Take the serial branch of execute_index_major_compaction so the disarmed leg below returns OK
-    // deterministically: the parallel branch needs a LakePersistentIndexParallelCompactMgr, which
-    // TestBase only wires up when StorageEnv happens to have one. The failpoint sits ahead of this
-    // branch, so the armed leg is unaffected.
-    const bool saved_parallel = config::enable_pk_index_parallel_compaction;
-    config::enable_pk_index_parallel_compaction = false;
-    DeferOp restore_parallel([&] { config::enable_pk_index_parallel_compaction = saved_parallel; });
-
     // Armed: the injected failure must reach the caller.
     register_completed_state(txn_id);
     set_failpoint_mode("fail_execute_index_major_compaction", FailPointTriggerModeType::ENABLE);

@@ -424,15 +424,6 @@ This parameter predates v4.1; its existence does not imply support for shared-da
 - Description: Whether to allow new loading processes when the hard memory resource limit is reached. `true` indicates new loading processes will be allowed, and `false` indicates they will be rejected.
 - Introduced in: v3.3.2
 
-### enable_pk_index_parallel_compaction
-
-- Default: true
-- Type: Boolean
-- Unit: -
-- Is mutable: Yes
-- Description: Whether to enable parallel Compaction for Primary Key index in a shared-data cluster.
-- Introduced in: -
-
 ### enable_pk_index_parallel_execution
 
 - Default: true
