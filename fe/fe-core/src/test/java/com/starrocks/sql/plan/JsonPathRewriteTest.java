@@ -341,6 +341,73 @@ public class JsonPathRewriteTest extends PlanTestBase {
     }
 
     /*
+     * CAST(c2->'$.k' AS CHAR) is normalized to a CHAR get_json_string, and the v2 rewrite replaces that by the
+     * VARCHAR extended column, so a CHAR output column is assigned a VARCHAR column that has a global dict. The CHAR
+     * output became a dict column, which DecodeContext does not handle: one that decodes VARCHAR dict columns only
+     * failed the plan, and one that decodes any column ref rewrote an expression over the column onto its codes,
+     * so upper() and concat() crashed the CN, a LIKE above a TopN dropped rows and max(upper()) failed the plan.
+     * The CHAR output is decoded in the projection now, and the sub-column still reads through its dict.
+     */
+    @ParameterizedTest
+    @MethodSource("charCastOfJsonPathCases")
+    public void testCharCastOfJsonPathWithGlobalDict(String sql) throws Exception {
+        connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
+        connectContext.getSessionVariable().setEnableJSONV2DictOpt(true);
+        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
+        connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "c2.f30", "DictDecode(");
+        assertNotContains(plan, "DictDefine(");
+    }
+
+    private static Stream<Arguments> charCastOfJsonPathCases() {
+        return of(
+                Arguments.of("select cast(c2->'$.f30' as char) s from extend_predicate2 order by s"),
+                Arguments.of("select cast(c2->'$.f30' as char) s, count(*) from extend_predicate2 group by s"),
+                Arguments.of("select min(cast(c2->'$.f30' as char)), max(cast(c2->'$.f30' as char)) " +
+                        "from extend_predicate2"),
+                Arguments.of("select c1, cast(c2->'$.f30' as char) s from extend_predicate2 order by c1"),
+                Arguments.of("select upper(s) from (select cast(c2->'$.f30' as char) s from extend_predicate2 " +
+                        "group by s) x"),
+                Arguments.of("select concat(s, '_x'), length(s) from (select cast(c2->'$.f30' as char) s " +
+                        "from extend_predicate2 group by s) x"),
+                Arguments.of("select s from (select cast(c2->'$.f30' as char) s from extend_predicate2 order by s " +
+                        "limit 5) x where s like 'a%'"),
+                Arguments.of("select s, case when s = 'x' then 1 else 0 end from (select cast(c2->'$.f30' as char) s " +
+                        "from extend_predicate2 group by s) x"),
+                Arguments.of("select max(upper(s)) from (select cast(c2->'$.f30' as char) s from extend_predicate2 " +
+                        "group by s) x")
+        );
+    }
+
+    /*
+     * The same cast as a struct field: named_struct('k', CAST(c2->'$.k' AS CHAR)) gets the VARCHAR sub-column as the
+     * argument of a CHAR field. The struct used to be encoded with that field as an INT code, and BE then wrote the
+     * codes into the CHAR field when it rebuilt the struct. The argument is decoded before the struct is built now.
+     */
+    @ParameterizedTest
+    @MethodSource("charCastOfJsonPathInStructCases")
+    public void testCharCastOfJsonPathInStructWithGlobalDict(String sql, String encodedStructType) throws Exception {
+        connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
+        connectContext.getSessionVariable().setEnableJSONV2DictOpt(true);
+        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
+        connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
+        connectContext.getSessionVariable().setEnableStructLowCardinalityOptimize(true);
+        String plan = getVerboseExplain(sql);
+        assertContains(plan, "c2.f30", "DictDecode(");
+        assertNotContains(plan, encodedStructType);
+    }
+
+    private static Stream<Arguments> charCastOfJsonPathInStructCases() {
+        return of(
+                Arguments.of("select named_struct('k', cast(c2->'$.f30' as char)) from extend_predicate2",
+                        "struct<`k` int(11)>"),
+                Arguments.of("select row(cast(c2->'$.f30' as char), c1) from extend_predicate2",
+                        "struct<`col1` int(11)")
+        );
+    }
+
+    /*
      * @see https://github.com/StarRocks/starrocks/issues/64124
      * Test case for issue: transparent_mv_rewrite_mode conflicts with cbo_json_v2_rewrite
      * This reproduces the bug where JsonPathRewriteRule creates extended columns based on
