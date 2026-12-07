@@ -26,6 +26,7 @@ import com.starrocks.connector.HdfsEnvironment;
 import com.starrocks.connector.MetastoreType;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.metastore.MetastoreTable;
+import io.delta.kernel.defaults.engine.DefaultEngine;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,6 +39,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -96,13 +98,18 @@ public class FileBasedDeltaLakeMetastoreTest {
     }
 
     private static void writeDeltaTable(Path tableDir) throws IOException {
+        writeDeltaTable(tableDir, "test", 0L);
+    }
+
+    private static void writeDeltaTable(Path tableDir, String tableId, Long createdTime) throws IOException {
         Path log = Files.createDirectories(tableDir.resolve("_delta_log"));
         String schema = "{\"type\":\"struct\",\"fields\":[{\"name\":\"id\",\"type\":\"long\","
                 + "\"nullable\":true,\"metadata\":{}}]}";
         String contents = "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n"
-                + "{\"metaData\":{\"id\":\"test\",\"format\":{\"provider\":\"parquet\",\"options\":{}},"
+                + "{\"metaData\":{\"id\":\"" + tableId + "\",\"format\":{\"provider\":\"parquet\",\"options\":{}},"
                 + "\"schemaString\":" + new ObjectMapper().writeValueAsString(schema)
-                + ",\"partitionColumns\":[],\"configuration\":{},\"createdTime\":0}}\n";
+                + ",\"partitionColumns\":[],\"configuration\":{}"
+                + (createdTime == null ? "" : ",\"createdTime\":" + createdTime) + "}}\n";
         Files.writeString(log.resolve("00000000000000000000.json"), contents);
     }
 
@@ -150,14 +157,9 @@ public class FileBasedDeltaLakeMetastoreTest {
         Assertions.assertEquals("sales", orders.getDbName());
         Assertions.assertEquals("orders", orders.getTableName());
         Assertions.assertEquals(warehouse.resolve("sales/orders"), toLocalPath(orders.getTableLocation()));
-        Assertions.assertEquals(Files.getLastModifiedTime(
-                        warehouse.resolve("sales/orders/_delta_log/00000000000000000000.json")).toMillis() / 1000,
-                orders.getCreateTime());
 
         MetastoreTable customers = metastore.getMetastoreTable("sales", "customers");
-        Assertions.assertEquals(Files.getLastModifiedTime(
-                        warehouse.resolve("sales/customers/_delta_log")).toMillis() / 1000,
-                customers.getCreateTime());
+        Assertions.assertEquals(warehouse.resolve("sales/customers"), toLocalPath(customers.getTableLocation()));
 
         Assertions.assertTrue(metastore.tableExists("sales", "orders"));
         Assertions.assertTrue(metastore.tableExists("sales", "customers"));
@@ -241,6 +243,66 @@ public class FileBasedDeltaLakeMetastoreTest {
             Assertions.assertTrue(table.isUnPartitioned());
         } finally {
             deltaMetastore.invalidateAll();
+        }
+    }
+
+    @Test
+    public void testTableIdentitySurvivesLogCleanupAndWrites() throws IOException {
+        FileBasedDeltaLakeMetastore storage = new FileBasedDeltaLakeMetastore("delta0",
+                warehouse.toUri().toString(), new Configuration(), new DeltaLakeCatalogProperties(new HashMap<>()));
+        CachingDeltaLakeMetastore cache = CachingDeltaLakeMetastore.createCatalogLevelInstance(
+                storage, Runnable::run, 3600, -1, 100);
+        try {
+            for (boolean hasCreatedTime : new boolean[] {true, false}) {
+                String tableName = hasCreatedTime ? "with_time" : "without_time";
+                Path tableDir = warehouse.resolve("sales").resolve(tableName);
+                writeDeltaTable(tableDir, "stable-table-id", hasCreatedTime ? 123456000L : null);
+                DeltaLakeTable original = (DeltaLakeTable) cache.getTable("sales", tableName);
+                String uuid = original.getUUID();
+                Assertions.assertEquals(hasCreatedTime ? 123456L : 0L, original.getCreateTime());
+
+                Path log = tableDir.resolve("_delta_log");
+                Files.writeString(log.resolve("00000000000000000001.json"),
+                        "{\"commitInfo\":{\"timestamp\":1700000000000}}\n");
+                DefaultEngine engine = DefaultEngine.create(new Configuration());
+                io.delta.kernel.Table.forPath(engine, tableDir.toUri().toString()).checkpoint(engine, 1);
+                Files.delete(log.resolve("00000000000000000000.json"));
+                Files.setLastModifiedTime(log, FileTime.fromMillis(1700000000000L));
+                cache.refreshTable("sales", tableName, true);
+                DeltaLakeTable afterCleanup = (DeltaLakeTable) cache.getTable("sales", tableName);
+                Assertions.assertEquals(uuid, afterCleanup.getUUID());
+
+                Files.writeString(log.resolve("00000000000000000002.json"),
+                        "{\"commitInfo\":{\"timestamp\":1700000002000}}\n");
+                Files.setLastModifiedTime(log, FileTime.fromMillis(1700000002000L));
+                cache.refreshTable("sales", tableName, true);
+                DeltaLakeTable afterWrite = (DeltaLakeTable) cache.getTable("sales", tableName);
+                Assertions.assertEquals(2L, afterWrite.getDeltaSnapshot().getVersion());
+                Assertions.assertEquals(uuid, afterWrite.getUUID());
+                Assertions.assertEquals(original.getCreateTime(), afterWrite.getCreateTime());
+                afterWrite.clearMetadata();
+                Assertions.assertEquals(uuid, afterWrite.getUUID());
+            }
+        } finally {
+            cache.invalidateAll();
+        }
+    }
+
+    @Test
+    public void testRecreatedTableHasDifferentIdentityWithoutCreationTime() throws IOException {
+        Path tableDir = warehouse.resolve("sales/orders");
+        writeDeltaTable(tableDir, "original-table-id", null);
+        FileBasedDeltaLakeMetastore storage = new FileBasedDeltaLakeMetastore("delta0",
+                warehouse.toUri().toString(), new Configuration(), new DeltaLakeCatalogProperties(new HashMap<>()));
+        try {
+            DeltaLakeTable original = storage.getTable("sales", "orders");
+            writeDeltaTable(tableDir, "replacement-table-id", null);
+            storage.invalidateAll();
+            DeltaLakeTable replacement = storage.getTable("sales", "orders");
+            Assertions.assertEquals(original.getCreateTime(), replacement.getCreateTime());
+            Assertions.assertNotEquals(original.getUUID(), replacement.getUUID());
+        } finally {
+            storage.invalidateAll();
         }
     }
 

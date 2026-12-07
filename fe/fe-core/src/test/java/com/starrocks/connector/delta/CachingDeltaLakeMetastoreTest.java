@@ -123,11 +123,11 @@ public class CachingDeltaLakeMetastoreTest {
             return new DeltaLakeSnapshot(dbName, tableName, null, null,
                     new MetastoreTable(dbName, tableName, "s3://bucket/" + dbName + "/" + tableName, 123));
         });
-        ConnectContext context = new ConnectContext();
-        context.setCommand(MysqlCommand.COM_QUERY);
         new MockUp<ConnectContext>() {
             @Mock
             public static ConnectContext get() {
+                ConnectContext context = new ConnectContext();
+                context.setCommand(MysqlCommand.COM_QUERY);
                 return context;
             }
         };

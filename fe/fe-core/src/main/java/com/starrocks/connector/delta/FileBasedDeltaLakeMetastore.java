@@ -19,6 +19,7 @@ import com.starrocks.catalog.Database;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.metastore.IMetastore;
 import com.starrocks.connector.metastore.MetastoreTable;
+import io.delta.kernel.internal.actions.Metadata;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.FileSystem;
@@ -64,6 +65,17 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
         return this.delegate.getMetastoreTable(dbName, tableName);
     }
 
+    @Override
+    public DeltaLakeSnapshot getLatestSnapshot(String dbName, String tableName) {
+        DeltaLakeSnapshot snapshot = super.getLatestSnapshot(dbName, tableName);
+        Metadata metadata = snapshot.getSnapshot().getMetadata();
+        MetastoreTable table = snapshot.getMetastoreTable();
+        // createdTime is optional in Delta metadata; its required ID remains stable even when it is absent.
+        MetastoreTable snapshotTable = new MetastoreTable(dbName, tableName, table.getTableLocation(),
+                metadata.getCreatedTime().orElse(0L) / 1000, table.getCloudConfiguration(), metadata.getId());
+        return new DeltaLakeSnapshot(dbName, tableName, snapshot.getDeltaLakeEngine(), snapshot.getSnapshot(), snapshotTable);
+    }
+
     /**
      * Validates the warehouse property without touching the file system, so that catalog creation and
      * FE metadata replay do not depend on storage availability.
@@ -96,7 +108,6 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
 
     static class FileSystemMetastore implements IMetastore {
         static final String DELTA_LOG_DIR = "_delta_log";
-        static final String FIRST_COMMIT_FILE = "00000000000000000000.json";
 
         private final Path warehouse;
         private final Configuration hdfsConfiguration;
@@ -183,19 +194,12 @@ public class FileBasedDeltaLakeMetastore extends DeltaLakeMetastore {
             try {
                 FileSystem fs = getFileSystem();
                 Path deltaLog = new Path(tablePath, DELTA_LOG_DIR);
-                FileStatus firstCommit = getFileStatusOrNull(fs, new Path(deltaLog, FIRST_COMMIT_FILE));
-                long createTimeMs;
-                if (firstCommit != null) {
-                    createTimeMs = firstCommit.getModificationTime();
-                } else {
-                    // The first commit can be removed by log cleanup once a checkpoint exists.
-                    FileStatus deltaLogStatus = getFileStatusOrNull(fs, deltaLog);
-                    if (deltaLogStatus == null || !deltaLogStatus.isDirectory()) {
-                        throw new DeltaLakeTableNotFoundException(dbName, tableName);
-                    }
-                    createTimeMs = deltaLogStatus.getModificationTime();
+                FileStatus deltaLogStatus = getFileStatusOrNull(fs, deltaLog);
+                if (deltaLogStatus == null || !deltaLogStatus.isDirectory()) {
+                    throw new DeltaLakeTableNotFoundException(dbName, tableName);
                 }
-                return new MetastoreTable(dbName, tableName, tablePath.toString(), createTimeMs / 1000);
+                // The snapshot supplies the authoritative creation time and identity from Delta metadata.
+                return new MetastoreTable(dbName, tableName, tablePath.toString(), 0);
             } catch (IOException e) {
                 throw new StarRocksConnectorException(String.format("Failed to get table %s.%s at %s: %s",
                         dbName, tableName, tablePath, e.getMessage()), e);
