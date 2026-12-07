@@ -29,14 +29,24 @@ import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.StmtExecutor;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.CreateTableStmt;
+import com.starrocks.sql.ast.expression.BinaryType;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TPaimonCommitInfo;
+import com.starrocks.thrift.TPaimonDmlType;
 import com.starrocks.thrift.TPaimonOverwriteMode;
 import com.starrocks.thrift.TReportExecStatusParams;
 import com.starrocks.thrift.TSinkCommitInfo;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TUniqueId;
+import com.starrocks.type.DateType;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
 import mockit.Mock;
 import mockit.MockUp;
 import org.apache.paimon.Snapshot;
@@ -61,6 +71,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.table.sink.TableCommitImpl;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.utils.SnapshotManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -73,6 +84,8 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
@@ -946,6 +959,176 @@ public class PaimonWriteMetadataTest {
         assertFilesExist(abortedFiles, false);
         assertEquals(afterPublish, latestSnapshot().id());
         assertEquals(List.of("1|one|10", "2|two|20"), freshRows());
+    }
+
+    @Test
+    public void testRowLevelDeleteAndUpdateCommitMessagesPublishThroughFinishSink() throws Exception {
+        Identifier pkId = Identifier.create(DB, "pk_target");
+        assertTrue(metadata.createTable(null, create("create table " + CATALOG + "." + DB + ".pk_target"
+                + " (id int not null, p varchar(20) not null, v int) primary key(id, p) partition by(p) "
+                + "properties ('bucket'='2', 'file.format'='parquet', 'write-only'='true')")));
+        FileStoreTable pkNative = (FileStoreTable) catalog.getTable(pkId);
+        BatchWriteBuilder seedBuilder = pkNative.newBatchWriteBuilder();
+        try (BatchTableWrite writer = seedBuilder.newWrite(); var commit = seedBuilder.newCommit()) {
+            writer.write(row(1, "one", 10));
+            writer.write(row(2, "one", 20));
+            writer.write(row(3, "two", 30));
+            commit.commit(writer.prepareCommit());
+        }
+
+        // Row-level UPDATE (+U) on id=1
+        PaimonTable pkTable = ((PaimonTable) metadata.getTable(null, DB, "pk_target")).copyForWrite();
+        PaimonSinkExtra updateOp = PaimonSinkExtra.from(pkTable, APPEND, TPaimonDmlType.UPDATE, Map.of(),
+                "row_level_update", "UTC");
+        List<CommitMessage> updateMessages;
+        try (BatchTableWrite writer = ((FileStoreTable) catalog.getTable(pkId)).newBatchWriteBuilder().newWrite()) {
+            writer.write(GenericRow.ofKind(RowKind.UPDATE_AFTER, 1, BinaryString.fromString("one"), 100));
+            updateMessages = writer.prepareCommit();
+        }
+        TSinkCommitInfo updateReport = reportForTable((FileStoreTable) catalog.getTable(pkId), updateOp, PRODUCER,
+                updateMessages);
+        completeProducerReports(updateOp, List.of(updateReport));
+        metadata.finishSink(DB, "pk_target", List.of(updateReport), null, updateOp, null);
+        assertEquals(COMMITTED, updateOp.getPublicationState());
+        assertEquals(List.of("1|one|100", "2|one|20", "3|two|30"), freshRowsFor(pkId));
+
+        // Row-level DELETE (-D) on id=2
+        PaimonTable refreshedTable = ((PaimonTable) metadata.getTable(null, DB, "pk_target")).copyForWrite();
+        PaimonSinkExtra deleteOp = PaimonSinkExtra.from(refreshedTable, APPEND, TPaimonDmlType.DELETE, Map.of(),
+                "row_level_delete", "UTC");
+        List<CommitMessage> deleteMessages;
+        try (BatchTableWrite writer = ((FileStoreTable) catalog.getTable(pkId)).newBatchWriteBuilder().newWrite()) {
+            writer.write(GenericRow.ofKind(RowKind.DELETE, 2, BinaryString.fromString("one"), 20));
+            deleteMessages = writer.prepareCommit();
+        }
+        TSinkCommitInfo deleteReport = reportForTable((FileStoreTable) catalog.getTable(pkId), deleteOp, PRODUCER,
+                deleteMessages);
+        completeProducerReports(deleteOp, List.of(deleteReport));
+        metadata.finishSink(DB, "pk_target", List.of(deleteReport), null, deleteOp, null);
+        assertEquals(COMMITTED, deleteOp.getPublicationState());
+        assertEquals(List.of("1|one|100", "3|two|30"), freshRowsFor(pkId));
+    }
+
+    @Test
+    public void testExecuteMetadataDeleteTruncatesPartitionsAndWholeTableAndChecksSchema() throws Exception {
+        Identifier pkId = Identifier.create(DB, "pk_meta_delete");
+        assertTrue(metadata.createTable(null, create("create table " + CATALOG + "." + DB + ".pk_meta_delete"
+                + " (id int not null, dt date not null, region varchar(16) not null, v int)"
+                + " primary key(id, dt, region) partition by(dt, region)"
+                + " properties ('bucket'='2', 'file.format'='parquet', 'write-only'='true')")));
+
+        int day1 = (int) LocalDate.of(2026, 10, 29).toEpochDay();
+        int day2 = (int) LocalDate.of(2026, 10, 30).toEpochDay();
+        FileStoreTable pkNative = (FileStoreTable) catalog.getTable(pkId);
+        BatchWriteBuilder builder = pkNative.newBatchWriteBuilder();
+        try (BatchTableWrite writer = builder.newWrite(); var commit = builder.newCommit()) {
+            writer.write(GenericRow.of(1, day1, BinaryString.fromString("cn"), 10));
+            writer.write(GenericRow.of(2, day1, BinaryString.fromString("us"), 20));
+            writer.write(GenericRow.of(3, day2, BinaryString.fromString("cn"), 30));
+            writer.write(GenericRow.of(4, day2, BinaryString.fromString("us"), 40));
+            commit.commit(writer.prepareCommit());
+        }
+
+        ColumnRefOperator dtCol = new ColumnRefOperator(1, DateType.DATE, "dt", false);
+        ColumnRefOperator regionCol = new ColumnRefOperator(2, VarcharType.VARCHAR, "region", false);
+        ColumnRefOperator idCol = new ColumnRefOperator(3, IntegerType.INT, "id", false);
+
+        // 1. Exact single partition delete: dt = '2026-10-29' AND region = 'cn'
+        PaimonTable target1 = ((PaimonTable) metadata.getTable(null, DB, "pk_meta_delete")).copyForWrite();
+        ScalarOperator singlePartPred = CompoundPredicateOperator.and(
+                new BinaryPredicateOperator(BinaryType.EQ, dtCol,
+                        ConstantOperator.createDate(LocalDateTime.of(2026, 10, 29, 0, 0, 0))),
+                new BinaryPredicateOperator(BinaryType.EQ, regionCol, ConstantOperator.createVarchar("cn")));
+        assertTrue(metadata.canDeleteUsingMetadata(target1, singlePartPred));
+        assertFalse(metadata.canDeleteUsingMetadata(target1,
+                new BinaryPredicateOperator(BinaryType.EQ, idCol, ConstantOperator.createInt(1))));
+        metadata.executeMetadataDelete(target1, singlePartPred, null);
+        assertEquals(List.of("2|2026-10-29|us|20", "3|2026-10-30|cn|30", "4|2026-10-30|us|40"),
+                freshMultiPartRowsFor(pkId));
+
+        // 2. Partial partition delete: dt = '2026-10-30' (truncates both cn and us under 2026-10-30)
+        PaimonTable target2 = ((PaimonTable) metadata.getTable(null, DB, "pk_meta_delete")).copyForWrite();
+        ScalarOperator partialPartPred = new BinaryPredicateOperator(BinaryType.EQ, dtCol,
+                ConstantOperator.createDate(LocalDateTime.of(2026, 10, 30, 0, 0, 0)));
+        assertTrue(metadata.canDeleteUsingMetadata(target2, partialPartPred));
+        metadata.executeMetadataDelete(target2, partialPartPred, null);
+        assertEquals(List.of("2|2026-10-29|us|20"), freshMultiPartRowsFor(pkId));
+
+        // 3. Schema change between planning and execution must reject metadata delete
+        PaimonTable staleTarget = ((PaimonTable) metadata.getTable(null, DB, "pk_meta_delete")).copyForWrite();
+        catalog.alterTable(pkId, SchemaChange.setOption("file.compression", "zstd"), false);
+        assertThrows(StarRocksConnectorException.class, () -> metadata.executeMetadataDelete(staleTarget, null, null));
+        assertEquals(List.of("2|2026-10-29|us|20"), freshMultiPartRowsFor(pkId));
+
+        // 4. Whole-table metadata delete (predicate == null)
+        PaimonTable target3 = ((PaimonTable) metadata.getTable(null, DB, "pk_meta_delete")).copyForWrite();
+        assertTrue(metadata.canDeleteUsingMetadata(target3, null));
+        metadata.executeMetadataDelete(target3, null, null);
+        assertEquals(List.of(), freshMultiPartRowsFor(pkId));
+    }
+
+    private TSinkCommitInfo reportForTable(FileStoreTable table, PaimonSinkExtra operation, String producer,
+                                           List<CommitMessage> messages) throws Exception {
+        CommitMessageSerializer serializer = new CommitMessageSerializer();
+        DataOutputSerializer output = new DataOutputSerializer(256);
+        serializer.serializeList(messages, output);
+        List<String> ownedFiles = new ArrayList<>();
+        long rows = 0;
+        for (CommitMessage message : messages) {
+            for (var file : ((CommitMessageImpl) message).newFilesIncrement().newFiles()) {
+                ownedFiles.add(table.store().pathFactory()
+                        .createDataFilePathFactory(message.partition(), message.bucket())
+                        .toPath(file).toString());
+                rows += file.rowCount();
+            }
+        }
+        TPaimonCommitInfo info = new TPaimonCommitInfo();
+        info.setOperation_id(operation.getOperationId());
+        info.setProducer_id(producer);
+        info.setAttempt_id(0);
+        info.setSerializer_version(serializer.getVersion());
+        info.setCommit_messages(output.getCopyOfBuffer());
+        info.setSchema_id(operation.getSchemaId());
+        info.setTable_identity(operation.getTableIdentity());
+        info.setRow_count(rows);
+        info.setOwned_files(ownedFiles);
+        info.setPrepare_complete(true);
+        return new TSinkCommitInfo().setPaimon_commit_info(info);
+    }
+
+    private List<String> freshRowsFor(Identifier identifier) throws Exception {
+        try (Catalog fresh = newCatalog()) {
+            var read = fresh.getTable(identifier).newReadBuilder();
+            List<String> result = new ArrayList<>();
+            for (var split : read.newScan().plan().splits()) {
+                try (var rows = new RecordReaderIterator<>(read.newRead().createReader(split))) {
+                    while (rows.hasNext()) {
+                        var row = rows.next();
+                        result.add(row.getInt(0) + "|" + row.getString(1) + "|" + row.getInt(2));
+                    }
+                }
+            }
+            Collections.sort(result);
+            return result;
+        }
+    }
+
+    private List<String> freshMultiPartRowsFor(Identifier identifier) throws Exception {
+        try (Catalog fresh = newCatalog()) {
+            var read = fresh.getTable(identifier).newReadBuilder();
+            List<String> result = new ArrayList<>();
+            for (var split : read.newScan().plan().splits()) {
+                try (var rows = new RecordReaderIterator<>(read.newRead().createReader(split))) {
+                    while (rows.hasNext()) {
+                        var row = rows.next();
+                        result.add(row.getInt(0) + "|" + LocalDate.ofEpochDay(row.getInt(1)) + "|"
+                                + row.getString(2) + "|" + row.getInt(3));
+                    }
+                }
+            }
+            Collections.sort(result);
+            return result;
+        }
     }
 
     private static byte[] convertV12MessageListToV13(byte[] listBytes) throws IOException {

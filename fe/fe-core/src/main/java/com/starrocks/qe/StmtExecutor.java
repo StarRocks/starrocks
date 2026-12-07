@@ -58,6 +58,7 @@ import com.starrocks.catalog.ExternalOlapTable;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.InternalCatalog;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.PartitionAccessTimeMgr;
 import com.starrocks.catalog.ResourceGroup;
 import com.starrocks.catalog.ResourceGroupClassifier;
@@ -133,6 +134,7 @@ import com.starrocks.planner.IcebergRowDeltaSink;
 import com.starrocks.planner.IcebergScanNode;
 import com.starrocks.planner.IcebergTableSink;
 import com.starrocks.planner.OlapScanNode;
+import com.starrocks.planner.PaimonMetadataDeleteNode;
 import com.starrocks.planner.PaimonTableSink;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanNodeId;
@@ -3724,6 +3726,24 @@ public class StmtExecutor {
             return;
         }
 
+        // Handle metadata-level delete for Paimon
+        if (stmt instanceof DeleteStmt && execPlan != null && execPlan.isPaimonMetadataDelete()) {
+            PaimonMetadataDeleteNode node = (PaimonMetadataDeleteNode) execPlan.getTopFragment().getPlanRoot();
+            PaimonTable table = node.getTable();
+            ScalarOperator predicate = node.getPredicate();
+
+            Optional<ConnectorMetadata> connectorMetadata = GlobalStateMgr.getCurrentState()
+                    .getMetadataMgr().getOptionalMetadata(table.getCatalogName());
+            if (connectorMetadata.isPresent()) {
+                connectorMetadata.get().executeMetadataDelete(table, predicate, context);
+            } else {
+                throw new StarRocksConnectorException("Can not find {} connector metadata for table: {}",
+                        table.getCatalogName(), table.getName());
+            }
+            context.getState().setOk();
+            return;
+        }
+
         DmlType dmlType = DmlType.fromStmt(stmt);
         TableRef tableRef = stmt.getTableRef();
         if (tableRef == null) {
@@ -3737,6 +3757,10 @@ public class StmtExecutor {
         final Table targetTable;
         if (stmt instanceof InsertStmt && ((InsertStmt) stmt).getTargetTable() != null) {
             targetTable = ((InsertStmt) stmt).getTargetTable();
+        } else if (stmt instanceof DeleteStmt deleteStmt && deleteStmt.getTable() instanceof PaimonTable) {
+            targetTable = deleteStmt.getTable();
+        } else if (stmt instanceof UpdateStmt updateStmt && updateStmt.getTable() instanceof PaimonTable) {
+            targetTable = updateStmt.getTable();
         } else {
             TableName tableNameObj = new TableName(catalogName, dbName, tableName, tableRef.getPos());
             targetTable = MetaUtils.getSessionAwareTable(context, database, tableNameObj);

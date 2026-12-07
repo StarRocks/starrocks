@@ -119,13 +119,17 @@ public class PaimonUtils {
         return tPaimonSchemaField;
     }
     public static void validateWriteTarget(InsertStmt statement, PaimonTable table) {
+        validateWriteTarget(table);
+        if (statement.usePartialUpdate()) {
+            throw new SemanticException("Paimon writes do not support partial-update mode");
+        }
+    }
+
+    public static void validateWriteTarget(PaimonTable table) {
         try {
             PaimonWriteCapabilities.validateWrite(table.getNativeTable());
         } catch (StarRocksConnectorException e) {
             throw new SemanticException(e.getMessage());
-        }
-        if (statement.usePartialUpdate()) {
-            throw new SemanticException("Paimon writes do not support partial-update mode");
         }
         List<org.apache.paimon.types.DataField> nativeFields = table.getNativeTable().rowType().getFields();
         List<Column> schema = table.getFullSchema();

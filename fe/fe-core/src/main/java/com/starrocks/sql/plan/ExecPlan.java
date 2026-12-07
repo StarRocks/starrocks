@@ -28,6 +28,7 @@ import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.ExecGroup;
 import com.starrocks.planner.HashJoinNode;
 import com.starrocks.planner.IcebergMetadataDeleteNode;
+import com.starrocks.planner.PaimonMetadataDeleteNode;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.PlanFragmentId;
 import com.starrocks.planner.PlanNodeId;
@@ -229,6 +230,11 @@ public class ExecPlan {
     public boolean isIcebergMetadataDelete() {
         return fragments.size() == 1
                 && fragments.get(0).getPlanRoot() instanceof IcebergMetadataDeleteNode;
+    }
+
+    public boolean isPaimonMetadataDelete() {
+        return fragments.size() == 1
+                && fragments.get(0).getPlanRoot() instanceof PaimonMetadataDeleteNode;
     }
 
     public DescriptorTable getDescTbl() {

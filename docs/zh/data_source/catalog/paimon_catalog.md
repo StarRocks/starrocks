@@ -794,7 +794,7 @@ PROPERTIES (
 
 - 不支持 `DISTRIBUTED BY`、`ORDER BY`、`ROLLUP`、生成列、聚合列和 `AUTO_INCREMENT`。
 - 不支持非 NULL 的列默认值。
-- 不支持 `CREATE TABLE LIKE`，也不支持通过 `UPDATE`、`DELETE` 写入数据。
+- 不支持 `CREATE TABLE LIKE`。
 
 ### CREATE TABLE AS SELECT
 
@@ -869,6 +869,20 @@ SELECT 2, 'two';
 支持显式列列表和 `BY NAME`。指定静态分区时，输入中不包含分区列，分区列在原生 schema 中的位置不受限制。省略的可空列填充 NULL，必填列必须提供值。对于配置了 Paimon 原生默认值的列，需要显式提供值，暂不支持省略该列或使用 `DEFAULT`。
 
 `INSERT OVERWRITE` 默认覆盖整张表。指定 `PARTITION` 时仅覆盖该分区。设置 `dynamic_overwrite = true` 且未指定分区时，仅覆盖输入数据涉及的分区。输入为空时，全表或静态分区覆盖会清空目标；动态分区覆盖不会修改数据。
+
+主键表还支持 `UPDATE` 和 `DELETE`：
+
+- `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` 更新主键表中满足条件的行。必须指定 `WHERE` 子句，且不允许更新主键列或分区列；暂不支持 `FROM` 和 `WITH` 子句。
+- `DELETE FROM <table_name> [WHERE <condition>]` 删除主键表中满足条件的行。当省略 `WHERE` 子句，或 `WHERE` 子句仅由 `AND` 连接的 `partition_col = literal` 分区等值谓词组成（且未启用 `delete.force-produce-changelog`）时，StarRocks 会直接执行元数据级整表或分区清空；否则写入行级删除记录。暂不支持 `PARTITION (...)`、`USING`、`WITH` 子句，以及设置了 `ignore-delete = true` 的表。
+
+```sql
+UPDATE paimon_catalog_fs.ddl_demo.pk_demo
+SET payload = 'updated'
+WHERE dt = DATE '2026-10-29' AND id = 1;
+
+DELETE FROM paimon_catalog_fs.ddl_demo.pk_demo
+WHERE dt = DATE '2026-10-29' AND id = 2;
+```
 
 :::warning
 

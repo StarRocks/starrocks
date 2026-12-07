@@ -794,7 +794,7 @@ Alternatively, omit the `PRIMARY KEY (id, dt)` clause and add `"primary-key" = "
 
 - `DISTRIBUTED BY`, `ORDER BY`, `ROLLUP`, generated columns, aggregate columns, and `AUTO_INCREMENT` are not supported.
 - Non-NULL column defaults are not supported.
-- `CREATE TABLE LIKE` and writing data with `UPDATE` or `DELETE` are not supported.
+- `CREATE TABLE LIKE` is not supported.
 
 ### CREATE TABLE AS SELECT
 
@@ -869,6 +869,20 @@ SELECT 2, 'two';
 An explicit column list and `BY NAME` are supported. For a static partition, omit the partition columns from the input; their position in the native schema does not matter. Omitted nullable columns receive NULL. Required columns must be supplied. If a column has a native Paimon default value, provide its value explicitly: omitting it or using `DEFAULT` is not supported.
 
 `INSERT OVERWRITE` replaces the entire table by default. An explicit `PARTITION` replaces only that partition. With `dynamic_overwrite = true`, an overwrite without an explicit partition replaces only partitions present in the input. An empty full or static overwrite clears its target; an empty dynamic overwrite is a no-op.
+
+Primary-key tables also support `UPDATE` and `DELETE`:
+
+- `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` updates matching rows in a primary-key table. A `WHERE` clause is required, and primary-key or partition columns cannot be updated. `FROM` and `WITH` clauses are not supported.
+- `DELETE FROM <table_name> [WHERE <condition>]` deletes matching rows from a primary-key table. When `WHERE` is omitted, or when `WHERE` consists only of `AND`-connected `partition_col = literal` equality predicates (and `delete.force-produce-changelog` is not enabled), StarRocks truncates the table or matching partitions at the metadata level; otherwise it writes row-level delete records. `PARTITION (...)`, `USING`, `WITH`, and tables with `ignore-delete = true` are not supported.
+
+```sql
+UPDATE paimon_catalog_fs.ddl_demo.pk_demo
+SET payload = 'updated'
+WHERE dt = DATE '2026-10-29' AND id = 1;
+
+DELETE FROM paimon_catalog_fs.ddl_demo.pk_demo
+WHERE dt = DATE '2026-10-29' AND id = 2;
+```
 
 :::warning
 

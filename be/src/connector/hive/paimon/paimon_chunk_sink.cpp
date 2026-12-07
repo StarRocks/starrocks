@@ -225,7 +225,35 @@ StatusOr<TPaimonOverwriteMode::type> resolve_overwrite_mode(const TPaimonTableSi
     return Status::InvalidArgument("Unknown Paimon overwrite mode");
 }
 
-StatusOr<TPaimonOverwriteMode::type> validate_contract(const TPaimonTableSink& sink) {
+StatusOr<TPaimonDmlType::type> resolve_dml_type(const TPaimonTableSink& sink) {
+    if (!sink.__isset.dml_type) {
+        return TPaimonDmlType::INSERT;
+    }
+    const auto& names = _TPaimonDmlType_VALUES_TO_NAMES;
+    if (names.find(sink.dml_type) == names.end()) {
+        return Status::InvalidArgument("Unknown Paimon DML type");
+    }
+    return sink.dml_type;
+}
+
+paimon::RecordBatch::RowKind to_native_row_kind(TPaimonDmlType::type dml_type) {
+    switch (dml_type) {
+    case TPaimonDmlType::INSERT:
+        return paimon::RecordBatch::RowKind::INSERT;
+    case TPaimonDmlType::DELETE:
+        return paimon::RecordBatch::RowKind::DELETE;
+    case TPaimonDmlType::UPDATE:
+        return paimon::RecordBatch::RowKind::UPDATE_AFTER;
+    }
+    return paimon::RecordBatch::RowKind::INSERT;
+}
+
+struct ValidatedContract {
+    TPaimonOverwriteMode::type write_mode;
+    TPaimonDmlType::type dml_type;
+};
+
+StatusOr<ValidatedContract> validate_contract(const TPaimonTableSink& sink) {
     if (!sink.__isset.writer_protocol_version || sink.writer_protocol_version != 1) {
         return Status::NotSupported("Paimon writer protocol must be 1; upgrade FE and BE together");
     }
@@ -241,6 +269,18 @@ StatusOr<TPaimonOverwriteMode::type> validate_contract(const TPaimonTableSink& s
         return Status::InvalidArgument("Paimon sink is missing its operation/commit identity");
     }
     ASSIGN_OR_RETURN(auto write_mode, resolve_overwrite_mode(sink));
+    ASSIGN_OR_RETURN(auto dml_type, resolve_dml_type(sink));
+    if (dml_type != TPaimonDmlType::INSERT) {
+        if (sink.primary_key_columns.empty()) {
+            return Status::NotSupported("Paimon DELETE and UPDATE require a primary-key table");
+        }
+        if (write_mode != TPaimonOverwriteMode::APPEND) {
+            return Status::InvalidArgument("Paimon DELETE and UPDATE require APPEND write mode");
+        }
+        if (sink.__isset.static_partition && !sink.static_partition.empty()) {
+            return Status::InvalidArgument("Paimon DELETE and UPDATE do not support static partition target");
+        }
+    }
     if (sink.bucket_count == 0 || sink.bucket_count < -1 ||
         (!sink.primary_key_columns.empty() && sink.bucket_count <= 0)) {
         return Status::NotSupported("Paimon writes require fixed PK buckets or fixed/unaware append buckets");
@@ -256,7 +296,7 @@ StatusOr<TPaimonOverwriteMode::type> validate_contract(const TPaimonTableSink& s
             return Status::NotSupported("Paimon cross-partition primary-key writes are not supported");
         }
     }
-    return write_mode;
+    return ValidatedContract{write_mode, dml_type};
 }
 
 // SDK Arrow erases CHAR/VARCHAR/BINARY length. Reattach those bounds from the already-validated
@@ -367,6 +407,17 @@ StatusOr<CheckedSchema> check_current_schema(const TPaimonTableSink& sink,
         if (key.rfind("file-index.", 0) == 0 && key != "file-index.read.enabled" &&
             key != "file-index.in-manifest-threshold" && key != "file-index.format.version") {
             return Status::NotSupported("Paimon native writes do not support file indexes");
+        }
+    }
+    if (sink.__isset.dml_type && sink.dml_type == TPaimonDmlType::DELETE) {
+        auto ignore_delete = native_options.find("ignore-delete");
+        if (ignore_delete != native_options.end()) {
+            std::string normalized = ignore_delete->second;
+            std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (normalized == "true") {
+                return Status::NotSupported("Paimon DELETE is not supported when table option 'ignore-delete' is true");
+            }
         }
     }
     // GetJsonSchema() reserializes Arrow types and loses native string/binary lengths.
@@ -831,7 +882,9 @@ public:
             return Status::InvalidArgument(
                     "Paimon sink requires runtime, bounded executor, profile and memory manager");
         }
-        ASSIGN_OR_RETURN(write_mode, validate_contract(context->sink));
+        ASSIGN_OR_RETURN(auto contract, validate_contract(context->sink));
+        write_mode = contract.write_mode;
+        dml_type = contract.dml_type;
         if (context->output_exprs.size() != context->sink.column_names.size()) {
             return Status::InvalidArgument("Paimon sink output must contain every native field in schema order");
         }
@@ -843,6 +896,7 @@ public:
         }
         this->profile = profile;
         profile->add_info_string("PaimonWriter", "native-cpp/protocol-1; FE publishes snapshots");
+        profile->add_info_string("PaimonDmlType", _TPaimonDmlType_VALUES_TO_NAMES.at(dml_type));
         profile->add_info_string("PaimonWriteOnly", "true (operation-local; existing files are never compacted)");
         profile->add_info_string("PaimonCommitPhase", "WRITING");
         write_time = ADD_TIMER(profile, "WriteFileTime");
@@ -1017,6 +1071,10 @@ public:
             RETURN_IF_ERROR(arrow_status(arrow::ExportRecordBatch(*grouped_batch, &array)));
             paimon::RecordBatchBuilder builder(&array); // Takes ownership of the C export.
             builder.SetPartition(group.first).SetBucket(group.second);
+            if (dml_type != TPaimonDmlType::INSERT) {
+                std::vector<paimon::RecordBatch::RowKind> row_kinds(count, to_native_row_kind(dml_type));
+                builder.SetRowKinds(row_kinds);
+            }
             ASSIGN_OR_RETURN(auto native_batch, native_result(builder.Finish(), "build full-row batch"));
             RETURN_IF_ERROR(native_status(writer->Write(std::move(native_batch)), "write full-row batch"));
             COUNTER_UPDATE(batches_counter, 1);
@@ -1188,6 +1246,7 @@ public:
     std::shared_ptr<PaimonChunkSinkContext> context;
     int32_t driver_id;
     TPaimonOverwriteMode::type write_mode = TPaimonOverwriteMode::APPEND;
+    TPaimonDmlType::type dml_type = TPaimonDmlType::INSERT;
     ObjectPool expr_pool;
     std::vector<ExprContext*> exprs;
     std::shared_ptr<FileSystem> fs; // Own credential-configured SR filesystem for every borrowed SDK use.

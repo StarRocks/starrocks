@@ -35,6 +35,7 @@ import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.common.util.TimeUtils;
+import com.starrocks.common.util.UUIDUtil;
 import com.starrocks.connector.ColumnTypeConverter;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
@@ -64,10 +65,13 @@ import com.starrocks.sql.ast.DropTableStmt;
 import com.starrocks.sql.ast.KeyPartitionRef;
 import com.starrocks.sql.ast.TruncateTablePartitionStmt;
 import com.starrocks.sql.ast.TruncateTableStmt;
+import com.starrocks.sql.ast.expression.BinaryType;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
@@ -120,16 +124,19 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
@@ -1422,6 +1429,202 @@ public class PaimonMetadata implements ConnectorMetadata {
             invalidateTableAfterDdl(identifier);
         }
         notifyOthersFeTableChanged(dbName, tableName);
+    }
+
+    @Override
+    public boolean canDeleteUsingMetadata(Table table, ScalarOperator predicate) {
+        if (!(table instanceof PaimonTable paimonTable)
+                || !(paimonTable.getNativeTable() instanceof FileStoreTable fileStoreTable)) {
+            return false;
+        }
+        try {
+            PaimonWriteCapabilities.validateWrite(fileStoreTable);
+        } catch (StarRocksConnectorException e) {
+            return false;
+        }
+        CoreOptions coreOptions = new CoreOptions(fileStoreTable.options());
+        if (fileStoreTable.primaryKeys().isEmpty()
+                || coreOptions.ignoreDelete()
+                || coreOptions.deleteForceProduceChangelog()) {
+            return false;
+        }
+        if (predicate == null) {
+            return true;
+        }
+        return extractMetadataDeletePartitionSpec(fileStoreTable, predicate) != null;
+    }
+
+    @Override
+    public void executeMetadataDelete(Table table, ScalarOperator predicate, ConnectContext context) {
+        if (!(table instanceof PaimonTable paimonTable)
+                || !(paimonTable.getNativeTable() instanceof FileStoreTable plannedTable)) {
+            throw new StarRocksConnectorException("Paimon metadata delete requires a file-store table");
+        }
+        String dbName = paimonTable.getCatalogDBName();
+        String tableName = paimonTable.getCatalogTableName();
+        Identifier identifier = new Identifier(dbName, tableName);
+
+        FileStoreTable latestTable;
+        try {
+            paimonNativeCatalog.invalidateTable(identifier);
+            org.apache.paimon.table.Table loaded = paimonNativeCatalog.getTable(identifier);
+            if (!(loaded instanceof FileStoreTable fileStoreTable)) {
+                throw new StarRocksConnectorException("Paimon write target is no longer a file-store table");
+            }
+            latestTable = fileStoreTable;
+        } catch (Catalog.TableNotExistException e) {
+            throw new StarRocksConnectorException("Paimon write target no longer exists", e);
+        }
+
+        if ((paimonTable.hasNativeWriteIdentity() && !paimonTable.getNativeWriteIdentity().equals(latestTable.uuid()))
+                || plannedTable.schema().id() != latestTable.schema().id()
+                || !PaimonSinkExtra.canonicalSchemaJson(plannedTable)
+                        .equals(PaimonSinkExtra.canonicalSchemaJson(latestTable))
+                || !plannedTable.location().toString().equals(latestTable.location().toString())) {
+            throw new StarRocksConnectorException("Paimon target identity or schema changed during the write");
+        }
+        PaimonWriteCapabilities.validateWrite(latestTable);
+        CoreOptions latestOptions = new CoreOptions(latestTable.options());
+        if (latestTable.primaryKeys().isEmpty()
+                || latestOptions.ignoreDelete()
+                || latestOptions.deleteForceProduceChangelog()) {
+            throw new StarRocksConnectorException("Paimon target options no longer allow metadata delete");
+        }
+
+        Map<String, String> partitionSpec = null;
+        if (predicate != null) {
+            partitionSpec = extractMetadataDeletePartitionSpec(latestTable, predicate);
+            if (partitionSpec == null || partitionSpec.isEmpty()) {
+                throw new StarRocksConnectorException("Invalid Paimon metadata delete partition predicate");
+            }
+        }
+
+        String operationId = context != null && (context.getQueryId() != null || context.getExecutionId() != null)
+                ? PaimonUtils.getWriteOperationId(context)
+                : UUIDUtil.genUUID().toString().replace('-', '_');
+        String commitUser = "starrocks-" + operationId;
+
+        try (BatchTableCommit commit = latestTable.newCommit(commitUser);
+                Timer ignored = Tracers.watchScope(EXTERNAL, "PaimonMetadataDelete")) {
+            if (predicate == null) {
+                commit.truncateTable();
+            } else {
+                commit.truncatePartitions(Collections.singletonList(partitionSpec));
+            }
+        } catch (StarRocksConnectorException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new StarRocksConnectorException("Failed to execute metadata delete on paimon table: %s.%s, error: %s",
+                    dbName, tableName, e.getMessage());
+        }
+
+        invalidateTableAfterDdl(identifier);
+        notifyOthersFeTableChanged(dbName, tableName);
+    }
+
+    static Map<String, String> extractMetadataDeletePartitionSpec(FileStoreTable table, ScalarOperator predicate) {
+        List<String> partitionKeys = table.partitionKeys();
+        if (predicate == null || partitionKeys.isEmpty()) {
+            return null;
+        }
+        Map<String, String> canonicalKeys = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (String key : partitionKeys) {
+            canonicalKeys.put(key, key);
+        }
+        boolean uniqueIgnoreCase = canonicalKeys.size() == partitionKeys.size();
+        String defaultPartitionName = table.options().getOrDefault(
+                CoreOptions.PARTITION_DEFAULT_NAME.key(), CoreOptions.PARTITION_DEFAULT_NAME.defaultValue());
+
+        List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
+        if (conjuncts.isEmpty()) {
+            return null;
+        }
+        Map<String, String> partitionSpec = new LinkedHashMap<>();
+        for (ScalarOperator conjunct : conjuncts) {
+            if (!(conjunct instanceof BinaryPredicateOperator binary)
+                    || binary.getBinaryType() != BinaryType.EQ) {
+                return null;
+            }
+            ColumnRefOperator colRef;
+            ScalarOperator valueOp;
+            if (binary.getChild(0) instanceof ColumnRefOperator leftCol
+                    && !(binary.getChild(1) instanceof ColumnRefOperator)) {
+                colRef = leftCol;
+                valueOp = binary.getChild(1);
+            } else if (binary.getChild(1) instanceof ColumnRefOperator rightCol
+                    && !(binary.getChild(0) instanceof ColumnRefOperator)) {
+                colRef = rightCol;
+                valueOp = binary.getChild(0);
+            } else {
+                return null;
+            }
+
+            String partKey = uniqueIgnoreCase ? canonicalKeys.get(colRef.getName())
+                    : (partitionKeys.contains(colRef.getName()) ? colRef.getName() : null);
+            if (partKey == null || partitionSpec.containsKey(partKey)) {
+                return null;
+            }
+
+            ConstantOperator constantOp;
+            if (valueOp instanceof ConstantOperator c) {
+                constantOp = c;
+            } else if (valueOp instanceof CastOperator castOp
+                    && castOp.getChild(0) instanceof ConstantOperator innerConst
+                    && castOp.getType().equals(colRef.getType())) {
+                Optional<ConstantOperator> casted = innerConst.castTo(colRef.getType());
+                if (casted.isEmpty()) {
+                    return null;
+                }
+                constantOp = casted.get();
+            } else {
+                return null;
+            }
+
+            if (constantOp.isNull()) {
+                return null;
+            }
+            if (!constantOp.getType().matchesType(colRef.getType())) {
+                Optional<ConstantOperator> casted = constantOp.castTo(colRef.getType());
+                if (casted.isEmpty() || casted.get().isNull()) {
+                    return null;
+                }
+                constantOp = casted.get();
+            }
+
+            String partValue = formatMetadataDeletePartitionConstant(constantOp, defaultPartitionName);
+            if (partValue == null) {
+                return null;
+            }
+            partitionSpec.put(partKey, partValue);
+        }
+        return partitionSpec.isEmpty() ? null : partitionSpec;
+    }
+
+    private static String formatMetadataDeletePartitionConstant(ConstantOperator constantOp,
+                                                                String defaultPartitionName) {
+        switch (constantOp.getType().getPrimitiveType()) {
+            case BOOLEAN:
+                return Boolean.toString(constantOp.getBoolean());
+            case TINYINT:
+                return Byte.toString(constantOp.getTinyInt());
+            case SMALLINT:
+                return Short.toString(constantOp.getSmallint());
+            case INT:
+                return Integer.toString(constantOp.getInt());
+            case BIGINT:
+                return Long.toString(constantOp.getBigint());
+            case DATE:
+                return constantOp.getDate().toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE);
+            case CHAR:
+            case VARCHAR:
+                Object raw = constantOp.getValue();
+                if (!(raw instanceof String str) || str.isBlank() || str.equals(defaultPartitionName)) {
+                    return null;
+                }
+                return str;
+            default:
+                return null;
+        }
     }
 
     private Map<String, String> buildPartitionMap(KeyPartitionRef partitionRef) {
