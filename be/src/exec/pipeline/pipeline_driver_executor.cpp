@@ -320,13 +320,8 @@ void GlobalDriverExecutor::report_exec_state(QueryContext* query_ctx, FragmentCo
                                              const Status& status, bool done) {
     auto* profile = fragment_ctx->runtime_state()->runtime_profile();
     ObjectPool obj_pool;
-<<<<<<< HEAD
-    if (attach_profile) {
-        profile = _build_merged_instance_profile(query_ctx, fragment_ctx, &obj_pool, done);
-=======
     if (query_ctx->enable_profile()) {
-        profile = _build_merged_instance_profile(query_ctx, fragment_ctx, &obj_pool);
->>>>>>> 5257602 ([Enhancement] Avoid building query-level counters when profiling is disabled (#68610))
+        profile = _build_merged_instance_profile(query_ctx, fragment_ctx, &obj_pool, done);
 
         // Add counters for query level memory and cpu usage, these two metrics will be specially handled at the frontend
         auto* query_peak_memory = profile->add_counter(
