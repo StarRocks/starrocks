@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableFunctionTable;
+import com.starrocks.common.AnalysisException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
 import com.starrocks.common.util.ParseUtil;
@@ -131,14 +132,11 @@ public class PipeAnalyzer {
                     break;
                 }
                 case PROPERTY_BATCH_SIZE: {
-                    long value = -1;
                     try {
-                        value = ParseUtil.parseDataVolumeStr(valueStr);
-                    } catch (Exception ignored) {
-                    }
-                    if (value < 0) {
+                        ParseUtil.analyzeDataVolume(valueStr);
+                    } catch (AnalysisException e) {
                         ErrorReport.reportSemanticException(ErrorCode.ERR_INVALID_PARAMETER,
-                                PROPERTY_BATCH_SIZE + " should be greater than 0");
+                                PROPERTY_BATCH_SIZE + ": " + e.getMessage());
                     }
                     break;
                 }
