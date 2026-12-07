@@ -107,11 +107,7 @@ PARTITION (p1, p2, p3)
 PROPERTIES ("<key1>" = "<value1>"[, "<key2>" = "<value2>" ...])
 ```
 
-<<<<<<< StarRocks
-自 v4.2.1 起，以下属性也可以使用描述性名称设置。同一条语句不能同时使用一个属性的两个名称。SHOW CREATE ROUTINE LOAD 按属性最近一次设置时使用的名称返回该属性。作业有属性用描述性名称设置过之后，[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) 返回的 `JobProperties` 字段除了原有的键（如 `maxBatchIntervalS`），还包含描述性名称对应的键（如 `loadInterval`），两者显示的都是取整后实际生效的值。
-=======
-以下属性也可以使用描述性名称设置。同一条语句不能同时使用一个属性的两个名称。SHOW CREATE ROUTINE LOAD 按属性最近一次设置时使用的名称返回该属性。作业有属性用描述性名称设置过，或者按 `coordinated` 执行方式运行时，[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) 返回的 `JobProperties` 字段除了原有的键（如 `maxBatchIntervalS`），还包含描述性名称对应的键（如 `loadInterval`），两者显示的都是取整后实际生效的值。
->>>>>>> celerdata-enterprise
+自 v4.2.1 起，以下属性也可以使用描述性名称设置。同一条语句不能同时使用一个属性的两个名称。SHOW CREATE ROUTINE LOAD 按属性最近一次设置时使用的名称返回该属性。作业有属性用描述性名称设置过，或者按 `coordinated` 执行方式运行时，[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) 返回的 `JobProperties` 字段除了原有的键（如 `maxBatchIntervalS`），还包含描述性名称对应的键（如 `loadInterval`），两者显示的都是取整后实际生效的值。
 
 | 描述性名称 | 原名称 | 描述性名称的取值 |
 | ---------- | ------ | ---------------- |

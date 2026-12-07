@@ -107,11 +107,7 @@ PARTITION (p1, p2, p3)
 PROPERTIES ("<key1>" = "<value1>"[, "<key2>" = "<value2>" ...])
 ```
 
-<<<<<<< StarRocks
-v4.2.1 以降、以下のプロパティは説明的な名前でも設定できます。1 つのステートメントで同じプロパティの 2 つの名前を両方設定することはできません。SHOW CREATE ROUTINE LOAD は、プロパティを最後に設定したときの名前で返します。ジョブのプロパティを説明的な名前で設定すると、[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) が返す `JobProperties` フィールドには、従来のキー（`maxBatchIntervalS` など）に加えて説明的な名前のキー（`loadInterval` など）も含まれ、いずれも切り上げ後に実際に適用される値を示します。
-=======
-以下のプロパティは、説明的な名前でも設定できます。1 つのステートメントで同じプロパティの 2 つの名前を両方設定することはできません。SHOW CREATE ROUTINE LOAD は、プロパティを最後に設定したときの名前で返します。ジョブのプロパティを説明的な名前で設定した場合、またはジョブが `coordinated` 実行モードで実行される場合、[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) が返す `JobProperties` フィールドには、従来のキー（`maxBatchIntervalS` など）に加えて説明的な名前のキー（`loadInterval` など）も含まれ、いずれも切り上げ後に実際に適用される値を示します。
->>>>>>> celerdata-enterprise
+v4.2.1 以降、以下のプロパティは説明的な名前でも設定できます。1 つのステートメントで同じプロパティの 2 つの名前を両方設定することはできません。SHOW CREATE ROUTINE LOAD は、プロパティを最後に設定したときの名前で返します。ジョブのプロパティを説明的な名前で設定した場合、またはジョブが `coordinated` 実行モードで実行される場合、[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) が返す `JobProperties` フィールドには、従来のキー（`maxBatchIntervalS` など）に加えて説明的な名前のキー（`loadInterval` など）も含まれ、いずれも切り上げ後に実際に適用される値を示します。
 
 | 説明的な名前 | 従来の名前 | 説明的な名前の値 |
 | ------------ | ---------- | ---------------- |
@@ -126,9 +122,6 @@ v4.2.1 以降、以下のプロパティは説明的な名前でも設定でき�
 
 説明的な名前は、それをサポートするバージョンでのみ使用できます。説明的な名前を使うステートメントは、説明的な名前で設定したプロパティを持つジョブの SHOW CREATE ROUTINE LOAD の出力も含め、それより前のバージョンでは `load_interval is invalid property` などのエラーになります。ローリングアップグレード中は、Leader FE のアップグレード後に説明的な名前を使用してください。
 
-<<<<<<< StarRocks
-=======
-
 #### `execution_mode`
 
 **必須**: いいえ\
@@ -139,7 +132,6 @@ v4.2.1 以降、以下のプロパティは説明的な名前でも設定でき�
 
 デフォルト値: ジョブ作成時の FE パラメーター `routine_load_default_execution_mode` の値（変更しない場合は `classic`）。このプロパティより前に作成されたジョブは `classic` モードで実行されます。ジョブが一時停止している間は ALTER ROUTINE LOAD でこのプロパティを変更でき、再開後は消費の進捗から続行します。すべてのノードが `coordinated` モードをサポートしていない場合（ローリングアップグレード中など）、`coordinated` ジョブのそのラウンドは `classic` の方法で実行されます。
 
->>>>>>> celerdata-enterprise
 #### `desired_concurrent_number`
 
 **必須**: いいえ\

@@ -177,15 +177,6 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
         int idleSlotNum = routineLoadManager.getClusterIdleSlotNum();
         // scheduler will be blocked when there is no slot for task in cluster
         if (idleSlotNum <= 0) {
-<<<<<<< HEAD
-            LOG.warn("no available be slot to scheduler tasks, wait for {} seconds to scheduler again, " +
-                            "you can set max_routine_load_task_num_per_be bigger in fe.conf, current value is {}",
-                    SLOT_FULL_SLEEP_MS / 1000, Config.max_routine_load_task_num_per_be);
-            Thread.sleep(SLOT_FULL_SLEEP_MS);
-=======
-            if (MetricRepo.hasInit) {
-                MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_FULL_ROUNDS.increase(1L);
-            }
             long now = System.currentTimeMillis();
             if (now - lastSlotFullLogMs >= SLOT_FULL_SLEEP_MS) {
                 lastSlotFullLogMs = now;
@@ -200,7 +191,6 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
                     slotsFreed.wait(SLOT_FULL_SLEEP_MS);
                 }
             }
->>>>>>> 8212793950a... [Enhancement][RB-787] Add the coordinated execution mode for Kafka routine load (#67025)
             return;
         }
 
@@ -343,12 +333,6 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
         }
 
         try {
-<<<<<<< HEAD
-            // for kafka/pulsar routine load, readyToExecute means there is new data in kafka/pulsar stream
-            if (!routineLoadTaskInfo.readyToExecute()) {
-                String msg = String.format("there is no new data in %s, wait for %d seconds to schedule again",
-                        routineLoadTaskInfo.dataSourceType(), routineLoadTaskInfo.getTaskScheduleIntervalMs() / 1000);
-=======
             // for kafka/pulsar routine load, readyToSchedule means there is new data in kafka/pulsar stream, or that
             // the job was behind when this coordinated round was created
             if (!routineLoadTaskInfo.readyToSchedule()) {
@@ -358,9 +342,6 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
                         : String.format("there is no new data in %s, wait for %d seconds to schedule again",
                                 routineLoadTaskInfo.dataSourceType(),
                                 routineLoadTaskInfo.getTaskScheduleIntervalMs() / 1000);
-                // The task has nothing to run, so it is no longer waiting for a slot.
-                routineLoadTaskInfo.clearSlotWait();
->>>>>>> 8212793950a... [Enhancement][RB-787] Add the coordinated execution mode for Kafka routine load (#67025)
                 // The job keeps up with source.
                 routineLoadManager.getJob(routineLoadTaskInfo.getJobId()).updateSubstateStable();
                 delayPutToQueue(routineLoadTaskInfo, msg);
@@ -391,17 +372,12 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
             if (round.canRunCoordinated()) {
                 // like a classic task, take the slots before the txn begins
                 if (!round.allocateInstances()) {
-                    routineLoadTaskInfo.markSlotWait(System.currentTimeMillis());
-                    if (MetricRepo.hasInit) {
-                        MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED.increase(1L);
-                    }
                     delayPutToQueue(routineLoadTaskInfo, String.format("failed to allocate be slot, wait for %d ms "
                                     + "to schedule again, you can set max_routine_load_task_num_per_be bigger in "
                                     + "fe.conf, current value is %d",
                             routineLoadTaskInfo.getTaskScheduleIntervalMs(), Config.max_routine_load_task_num_per_be));
                     return;
                 }
-                routineLoadTaskInfo.clearSlotWait();
                 beginTxn(routineLoadTaskInfo, round::releaseInstances);
                 if (round.plan()) {
                     routineLoadTaskInfo.setExecutionPath(RoutineLoadExecutionMode.COORDINATED);
@@ -423,12 +399,6 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
         // this should be done before txn begin, or the txn may be begun successfully but failed to be allocated.
         long beId = allocateTaskToBe(routineLoadTaskInfo);
         if (beId == RoutineLoadTaskInfo.INVALID_BE_ID) {
-<<<<<<< HEAD
-=======
-            routineLoadTaskInfo.markSlotWait(System.currentTimeMillis());
-            if (MetricRepo.hasInit) {
-                MetricRepo.COUNTER_ROUTINE_LOAD_SLOT_ALLOC_FAILED.increase(1L);
-            }
             String msg = String.format("failed to allocate be slot, wait for %s second to schedule again, " +
                             "you can set max_routine_load_task_num_per_be bigger in fe.conf, " +
                             "current value is %d",
@@ -440,7 +410,6 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
                         routineLoadTaskInfo.getJob().getDbId(), routineLoadTaskInfo.getTxnId(), msg);
                 return;
             }
->>>>>>> 8212793950a... [Enhancement][RB-787] Add the coordinated execution mode for Kafka routine load (#67025)
             // allocate failed, push it back to the queue to wait next scheduling
             delayPutToQueue(routineLoadTaskInfo, msg);
             return;
@@ -544,8 +513,6 @@ public class RoutineLoadTaskScheduler extends LeaderDaemon {
             }
             return false;
         }
-        // the round waits for the round before it, not for a slot
-        routineLoadTaskInfo.clearSlotWait();
         delayPutToQueue(routineLoadTaskInfo, "wait for the round before it to commit", COORDINATED_DUE_CHECK_MS);
         return false;
     }

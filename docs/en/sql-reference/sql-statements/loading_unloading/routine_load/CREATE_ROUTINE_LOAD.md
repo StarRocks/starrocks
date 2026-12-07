@@ -108,11 +108,7 @@ Required. The properties of the load job. Syntax:
 PROPERTIES ("<key1>" = "<value1>"[, "<key2>" = "<value2>" ...])
 ```
 
-<<<<<<< StarRocks
-From v4.2.1 onwards, the following properties can also be set by a descriptive name. A statement cannot set both names of the same property. SHOW CREATE ROUTINE LOAD returns a property under the name that it was last set with. Once a property of a job has been set by a descriptive name, the `JobProperties` field returned by [SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) contains the descriptive keys, such as `loadInterval`, beside the legacy keys, such as `maxBatchIntervalS`. Both show the values in effect, that is, after rounding.
-=======
-The following properties can also be set by a descriptive name. A statement cannot set both names of the same property. SHOW CREATE ROUTINE LOAD returns a property under the name that it was last set with. Once a property of a job has been set by a descriptive name, or the job runs in the `coordinated` execution mode, the `JobProperties` field returned by [SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) contains the descriptive keys, such as `loadInterval`, beside the legacy keys, such as `maxBatchIntervalS`. Both show the values in effect, that is, after rounding.
->>>>>>> celerdata-enterprise
+From v4.2.1 onwards, the following properties can also be set by a descriptive name. A statement cannot set both names of the same property. SHOW CREATE ROUTINE LOAD returns a property under the name that it was last set with. Once a property of a job has been set by a descriptive name, or the job runs in the `coordinated` execution mode, the `JobProperties` field returned by [SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) contains the descriptive keys, such as `loadInterval`, beside the legacy keys, such as `maxBatchIntervalS`. Both show the values in effect, that is, after rounding.
 
 | Descriptive name | Legacy name | Value of the descriptive name |
 | ---------------- | ----------- | ----------------------------- |
@@ -127,9 +123,6 @@ A duration without a unit, such as `"10"`, is rejected.
 
 Only versions that support the descriptive names accept them. A statement that uses them, including the output of SHOW CREATE ROUTINE LOAD for a job with a property set by a descriptive name, fails on an earlier version with an error such as `load_interval is invalid property`. During a rolling upgrade, use the descriptive names after the Leader FE is upgraded.
 
-<<<<<<< StarRocks
-=======
-
 #### `execution_mode`
 
 **Required**: No\
@@ -140,7 +133,6 @@ Only versions that support the descriptive names accept them. A statement that u
 
 Default value: the value of the FE parameter `routine_load_default_execution_mode` when the job is created (`classic` unless changed). Jobs created before this property existed run in `classic` mode. You can change this property with ALTER ROUTINE LOAD while the job is paused; the job continues from its consumption progress after it is resumed. When not all nodes support the `coordinated` mode, for example during a rolling upgrade, a round of a `coordinated` job runs in the `classic` way.
 
->>>>>>> celerdata-enterprise
 #### `desired_concurrent_number`
 
 **Required**: No\
