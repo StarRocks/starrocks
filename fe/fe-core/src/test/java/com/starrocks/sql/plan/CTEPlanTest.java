@@ -1225,7 +1225,6 @@ public class CTEPlanTest extends PlanTestBase {
         // Note: The actual behavior depends on CTE reuse ratio and consume count
     }
 
-<<<<<<< HEAD
     // A project right above a CTE consume exchange must not put one column into two slots: the consume
     // predicate filters the chunk in place and would filter that shared column twice.
     private static final Pattern CONSUME_PROJECT =
@@ -1243,7 +1242,37 @@ public class CTEPlanTest extends PlanTestBase {
                 }
             }
         }
-=======
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    public void testConsumeOfColumnOutputTwice(int forceReuseNodeCount) throws Exception {
+        connectContext.getSessionVariable().setCboCTEForceReuseNodeCount(forceReuseNodeCount);
+        String sql = "with c(k, x, x2) as (select v1, v2, v2 from t0) " +
+                "select * from c where k > 1 union all select * from c where k < 0";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "MultiCastDataSinks");
+        assertConsumeProjectsOwnTheirColumns(plan);
+        if (forceReuseNodeCount > 0) {
+            assertContains(plan, "clone(2: v2)");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    public void testConsumeOfAggregateWrittenTwice(int forceReuseNodeCount) throws Exception {
+        connectContext.getSessionVariable().setCboCTEForceReuseNodeCount(forceReuseNodeCount);
+        String sql = "with c(k, mn, mn2, mx, mx2) as " +
+                "(select v1, min(v2), min(v2), max(v3), max(v3) from t0 group by v1) " +
+                "select * from c where k > 1 union all select * from c where k < 0";
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "MultiCastDataSinks");
+        assertConsumeProjectsOwnTheirColumns(plan);
+        if (forceReuseNodeCount > 0) {
+            assertContains(plan, "clone(");
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {0})
     public void testCTEMaterializedHintForcesReuse(int forceReuseNodeCount) throws Exception {
@@ -1261,23 +1290,10 @@ public class CTEPlanTest extends PlanTestBase {
                 "select v1 from xx union all select v2 from xx;";
         String planHint = getFragmentPlan(sqlHint);
         assertContains(planHint, "MultiCastDataSinks");
->>>>>>> 9791a17 ([Enhancement] Support materialization hints for CTEs (#70802))
     }
 
     @ParameterizedTest
     @ValueSource(ints = {0, 1})
-<<<<<<< HEAD
-    public void testConsumeOfColumnOutputTwice(int forceReuseNodeCount) throws Exception {
-        connectContext.getSessionVariable().setCboCTEForceReuseNodeCount(forceReuseNodeCount);
-        String sql = "with c(k, x, x2) as (select v1, v2, v2 from t0) " +
-                "select * from c where k > 1 union all select * from c where k < 0";
-        String plan = getFragmentPlan(sql);
-        assertContains(plan, "MultiCastDataSinks");
-        assertConsumeProjectsOwnTheirColumns(plan);
-        if (forceReuseNodeCount > 0) {
-            assertContains(plan, "clone(2: v2)");
-        }
-=======
     public void testCTENotMaterializedHintForcesInline(int forceReuseNodeCount) throws Exception {
         connectContext.getSessionVariable().setCboCTEForceReuseNodeCount(forceReuseNodeCount);
         // @BeforeEach sets setCboCTERuseRatio(0) which means always reuse
@@ -1294,24 +1310,10 @@ public class CTEPlanTest extends PlanTestBase {
         String planHint = getFragmentPlan(sqlHint);
         assertNotContains(planHint, "MultiCastDataSinks");
         Assertions.assertEquals(2, StringUtils.countMatches(planHint, "TABLE: t0"));
->>>>>>> 9791a17 ([Enhancement] Support materialization hints for CTEs (#70802))
     }
 
     @ParameterizedTest
     @ValueSource(ints = {0, 1})
-<<<<<<< HEAD
-    public void testConsumeOfAggregateWrittenTwice(int forceReuseNodeCount) throws Exception {
-        connectContext.getSessionVariable().setCboCTEForceReuseNodeCount(forceReuseNodeCount);
-        String sql = "with c(k, mn, mn2, mx, mx2) as " +
-                "(select v1, min(v2), min(v2), max(v3), max(v3) from t0 group by v1) " +
-                "select * from c where k > 1 union all select * from c where k < 0";
-        String plan = getFragmentPlan(sql);
-        assertContains(plan, "MultiCastDataSinks");
-        assertConsumeProjectsOwnTheirColumns(plan);
-        if (forceReuseNodeCount > 0) {
-            assertContains(plan, "clone(");
-        }
-=======
     public void testCTEMixedMaterializationHints(int forceReuseNodeCount) throws Exception {
         connectContext.getSessionVariable().setCboCTEForceReuseNodeCount(forceReuseNodeCount);
 
@@ -1431,6 +1433,5 @@ public class CTEPlanTest extends PlanTestBase {
                         "select 1 union all select a + 1 from cte where a < 10) [not_materialized] " +
                         "select * from cte"),
                 "[materialized]/[not_materialized] hints are not allowed on recursive CTEs");
->>>>>>> 9791a17 ([Enhancement] Support materialization hints for CTEs (#70802))
     }
 }
