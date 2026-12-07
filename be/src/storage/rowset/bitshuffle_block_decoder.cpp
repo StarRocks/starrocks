@@ -18,6 +18,7 @@
 
 #include <algorithm>
 
+#include "base/string/faststring.h"
 #include "common/logging.h"
 #include "gutil/endian.h"
 #include "storage/rowset/bitshuffle_page.h"
@@ -62,6 +63,15 @@ Status BitShuffleBlockDecoder::decode_block(size_t b, uint8_t* out) const {
     if (r != static_cast<int64_t>(sizeof(uint32_t) + BigEndian::Load32(block))) {
         return Status::Corruption(fmt::format("failed to decode bitshuffle block {}: {}", b,
                                               r < 0 ? bitshuffle_error_msg(r) : fmt::format("read {} bytes", r)));
+    }
+    return Status::OK();
+}
+
+Status BitShuffleBlockDecoder::decode_all(const Slice& compressed, size_t num_elements, faststring* out) {
+    out->resize(num_elements);
+    int64_t r = bitshuffle::decompress_lz4(compressed.data, out->data(), num_elements, sizeof(uint8_t), 0);
+    if (r < 0) {
+        return Status::Corruption("bitshuffle decompress failed: " + bitshuffle_error_msg(r));
     }
     return Status::OK();
 }

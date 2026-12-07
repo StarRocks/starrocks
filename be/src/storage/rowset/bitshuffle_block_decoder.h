@@ -24,6 +24,8 @@
 
 namespace starrocks {
 
+class faststring;
+
 // Decodes 1-byte elements compressed by bitshuffle::compress_lz4 with the default block size one block at a time.
 // bitshuffle compresses them in blocks of kBlockElements elements, each stored as a 4-byte big-endian size followed
 // by its LZ4 data.
@@ -43,6 +45,10 @@ public:
 
     // Decodes block b into `out`, which has room for elements_of_block(b) elements.
     Status decode_block(size_t b, uint8_t* out) const;
+
+    // Decodes all `num_elements` elements of `compressed` at once into `out`, resized to num_elements.
+    static Status decode_all(const Slice& compressed, size_t num_elements, faststring* out);
+    Status decode_all(faststring* out) const { return decode_all(_compressed, _num_elements, out); }
 
 private:
     BitShuffleBlockDecoder(const Slice& compressed, size_t num_elements, std::vector<uint32_t> offsets)

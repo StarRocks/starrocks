@@ -20,6 +20,7 @@
 #include <random>
 #include <vector>
 
+#include "base/string/faststring.h"
 #include "base/testutil/assert.h"
 #include "storage/rowset/bitshuffle_wrapper.h"
 
@@ -83,6 +84,10 @@ TEST(BitShuffleBlockDecoderTest, decodes_each_block) {
             ASSERT_OK(decoder.decode_block(b, out.data()));
             ASSERT_TRUE(std::equal(out.begin(), out.end(), elements.begin() + b * kBlock)) << n << " " << b;
         }
+        faststring all;
+        ASSERT_OK(decoder.decode_all(&all));
+        ASSERT_EQ(n, all.size());
+        ASSERT_TRUE(std::equal(all.data(), all.data() + n, elements.begin())) << n;
     }
 }
 
@@ -137,6 +142,8 @@ TEST(BitShuffleBlockDecoderTest, reports_blocks_that_fail_to_decode) {
         ASSERT_FALSE(decoder.decode_block(1, out.data()).ok());
         expect_block(decoder, 0);
         expect_block(decoder, 2);
+        faststring all;
+        ASSERT_FALSE(decoder.decode_all(&all).ok());
     }
     {
         // Block 1 replaced by a block of half as many elements: the sizes still add up, but block 1 decodes to fewer
@@ -152,6 +159,8 @@ TEST(BitShuffleBlockDecoderTest, reports_blocks_that_fail_to_decode) {
         ASSERT_FALSE(decoder.decode_block(1, out.data()).ok());
         expect_block(decoder, 0);
         expect_block(decoder, 2);
+        faststring all;
+        ASSERT_FALSE(decoder.decode_all(&all).ok());
     }
 }
 

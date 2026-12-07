@@ -91,17 +91,6 @@ constexpr size_t kNullFlagsBlockRows = BitShuffleBlockDecoder::kBlockElements;
 // A page with more rows than this decodes only the blocks of null flags that a read touches. In practice these are
 // the RLE pages written before RlePageBuilder capped its value count, which hold all the rows of a segment.
 constexpr size_t kLazyNullFlagsMinRows = 8 * kNullFlagsBlockRows;
-
-Status decode_bitshuffle_null_flags(const Slice& compressed, size_t num_rows, faststring* flags) {
-    size_t rows_pad = ALIGN_UP(num_rows, 8u);
-    flags->resize(rows_pad * sizeof(uint8_t));
-    int64_t r = bitshuffle::decompress_lz4(compressed.data, flags->data(), rows_pad, sizeof(uint8_t), 0);
-    if (r < 0) {
-        return Status::Corruption("bitshuffle decompress failed: " + bitshuffle_error_msg(r));
-    }
-    flags->resize(num_rows);
-    return Status::OK();
-}
 } // namespace
 
 class ParsedPageV1 : public ParsedPage {
@@ -514,7 +503,6 @@ private:
         if (!decoder.ok()) {
             return false;
         }
-        _compressed_null_flags = compressed;
         _null_blocks_decoded.assign(decoder->num_blocks(), false);
         _null_block_decoder.emplace(std::move(decoder).value());
         return true;
@@ -525,7 +513,8 @@ private:
         if (!_null_block_decoder.has_value()) {
             return Status::OK();
         }
-        RETURN_IF_ERROR(decode_bitshuffle_null_flags(_compressed_null_flags, _num_rows, &_null_flags));
+        RETURN_IF_ERROR(_null_block_decoder->decode_all(&_null_flags));
+        _null_flags.resize(_num_rows);
         _null_block_decoder.reset();
         _null_blocks_decoded = {};
         _null_window.clear();
@@ -595,7 +584,6 @@ private:
     // A large page keeps its BITSHUFFLE_NULL flags compressed, decodes the blocks a read touches with
     // _null_block_decoder, and holds the blocks decoded for the last read in _null_window, which covers the rows
     // [_null_window_begin, _null_window_end).
-    Slice _compressed_null_flags;
     std::optional<BitShuffleBlockDecoder> _null_block_decoder;
     faststring _null_window;
     size_t _null_window_begin = 0;
@@ -658,7 +646,10 @@ Status parse_page_v2(std::unique_ptr<ParsedPage>* result, PageHandle handle, con
             // bitshuffle format null flags
             size_t elements = footer.num_values();
             if (elements <= kLazyNullFlagsMinRows || !page->_init_lazy_null_flags(null_flags)) {
-                RETURN_IF_ERROR(decode_bitshuffle_null_flags(null_flags, elements, &page->_null_flags));
+                // The writer pads the flags to a multiple of 8.
+                RETURN_IF_ERROR(
+                        BitShuffleBlockDecoder::decode_all(null_flags, ALIGN_UP(elements, 8u), &page->_null_flags));
+                page->_null_flags.resize(elements);
             }
         } else if (null_encoding == NullEncodingPB::LZ4_NULL) {
             // decompress null flags by lz4
