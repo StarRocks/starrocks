@@ -571,6 +571,9 @@ CREATE USER testuser_${uuid0} IDENTIFIED BY 'Test1234!';
 GRANT SELECT ON db_a_${uuid0}.ta TO testuser_${uuid0};
 -- result:
 -- !result
+GRANT SELECT ON _statistics_.rejected_records TO testuser_${uuid0};
+-- result:
+-- !result
 shell: { ${mysql_cmd} -Ne "show backends"; ${mysql_cmd} -Ne "show compute nodes"; } | awk '{print $2":"$5}' | sort -u | while read h; do curl -s -X POST "http://$h/api/update_config?enable_rejected_record_sync=true" >/dev/null; done; echo "0"
 -- result:
 0
@@ -597,9 +600,6 @@ where target_database in ('db_a_${uuid0}', 'db_b_${uuid0}');
 -- result:
 1
 -- !result
-<<<<<<< HEAD
-shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select count(*) from _statistics_.rejected_records where target_database='db_a_${uuid0}';" | tail -1
-=======
 shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select count(*) from _statistics_.rejected_records where target_database='db_b_${uuid0}';" | tail -1
 -- result:
 0
@@ -649,15 +649,14 @@ shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select c
 0
 -- !result
 shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select count(*) > 0 from _statistics_.rejected_records where target_database='db_a_${uuid0}';" | tail -1
->>>>>>> 45a7734e1a1... [BugFix][RB-2171] Stop the row access policy of _statistics_.rejected_records from letting through rows of tables the user cannot SELECT (#71877)
 -- result:
 0
-
+1
 -- !result
 shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select count(*) from _statistics_.rejected_records where target_database='db_b_${uuid0}';" | tail -1
 -- result:
 0
-
+0
 -- !result
 shell: { ${mysql_cmd} -Ne "show backends"; ${mysql_cmd} -Ne "show compute nodes"; } | awk '{print $2":"$5}' | sort -u | while read h; do curl -s -X POST "http://$h/api/update_config?enable_rejected_record_sync=false" >/dev/null; done; echo "0"
 -- result:
