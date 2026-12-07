@@ -460,6 +460,27 @@ public class AnalyzeExprTest {
         analyzeFail("select ARRAY<ARRAY<INT>>[] union all select [1]", "Incompatible return types");
     }
 
+    @Test
+    public void testEmptyCollectionLiteralWithBooleanStandIn() {
+        // Older versions persisted an untyped empty literal in a view or materialized view definition with a
+        // BOOLEAN stand-in for its NULL types. Such a literal still resolves as an untyped one.
+        Assertions.assertEquals(ArrayType.ARRAY_NULL, firstOutputType("select ARRAY<BOOLEAN>[]"));
+        Assertions.assertEquals(ArrayType.ARRAY_NULL, firstOutputType("select ARRAY<ARRAY<BOOLEAN>>[]"));
+        Assertions.assertEquals(new MapType(NullType.NULL, NullType.NULL),
+                firstOutputType("select MAP<BOOLEAN,BOOLEAN>{}"));
+        Assertions.assertEquals(new MapType(NullType.NULL, NullType.NULL),
+                firstOutputType("select MAP<INT,BOOLEAN>{}"));
+        analyzeSuccess("select coalesce(map{to_date('2020-02-02'):1}, MAP<BOOLEAN,BOOLEAN>{})");
+        analyzeSuccess("select coalesce([to_date('2020-02-02')], ARRAY<BOOLEAN>[])");
+
+        // A map whose type still contains NULL renders without the BOOLEAN stand-in and keeps its type.
+        for (String sql : new String[] {"select map{}", "select map{1:NULL}", "select map{1:[]}"}) {
+            String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView(sql));
+            Assertions.assertFalse(rendered.contains("BOOLEAN"), rendered);
+            Assertions.assertEquals(firstOutputType(sql), firstOutputType(rendered), rendered);
+        }
+    }
+
     private static Type firstOutputType(String sql) {
         StatementBase statement = AnalyzeTestUtil.analyzeWithoutTestView(sql);
         return ((QueryStatement) statement).getQueryRelation().getRelationFields().getFieldByIndex(0).getType();

@@ -2471,6 +2471,24 @@ public class AnalyzerUtils {
         return type;
     }
 
+    /**
+     * Returns true if the type is BOOLEAN or contains BOOLEAN inside an ARRAY/MAP/STRUCT, that is, if it may
+     * be the BOOLEAN stand-in {@link #replaceNullType2Boolean} printed for a NULL type.
+     */
+    public static boolean containsBooleanType(Type type) {
+        if (type.isBoolean()) {
+            return true;
+        } else if (type.isArrayType()) {
+            return containsBooleanType(((ArrayType) type).getItemType());
+        } else if (type.isMapType()) {
+            return containsBooleanType(((MapType) type).getKeyType())
+                    || containsBooleanType(((MapType) type).getValueType());
+        } else if (type.isStructType()) {
+            return ((StructType) type).getFields().stream().anyMatch(sf -> containsBooleanType(sf.getType()));
+        }
+        return false;
+    }
+
     public static void replaceNullTypeInExprTree(Expr expr) {
         for (Expr child : expr.getChildren()) {
             replaceNullTypeInExprTree(child);

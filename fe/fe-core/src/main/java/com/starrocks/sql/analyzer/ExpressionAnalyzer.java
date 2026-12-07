@@ -563,9 +563,12 @@ public class ExpressionAnalyzer {
                 } catch (AnalysisException e) {
                     throw new SemanticException(e.getMessage());
                 }
-            } else if (node.getType() == null) {
+            } else if (node.getType() == null || AnalyzerUtils.containsBooleanType(node.getType())) {
                 // An untyped [] takes its element type from the context: NULL can be cast to any type.
-                // A typed ARRAY<T>[] keeps the type the parser set.
+                // A typed ARRAY<T>[] keeps the type the parser set. A declared type containing BOOLEAN is
+                // treated as untyped: view and materialized view definitions persisted by older versions
+                // print an untyped [] as ARRAY<BOOLEAN>[], a stand-in for the NULL element type that has no
+                // SQL form, and these definitions must keep resolving the way they did when created.
                 node.setType(ArrayType.ARRAY_NULL);
             }
             return null;
@@ -604,9 +607,13 @@ public class ExpressionAnalyzer {
                 } catch (AnalysisException e) {
                     throw new SemanticException(e.getMessage());
                 }
-            } else if (node.getType() == null || !node.getType().isMapType()) {
+            } else if (!node.getType().isMapType() || AnalyzerUtils.containsBooleanType(node.getType())) {
                 // An untyped map{} or map() only carries the ANY_MAP placeholder and takes its types from the
-                // context. A typed MAP<K, V>{} keeps the type the parser set.
+                // context. A typed MAP<K, V>{} keeps the type the parser set. A declared type containing
+                // BOOLEAN is treated as untyped: view and materialized view definitions persisted by older
+                // versions print an untyped map{} as MAP<BOOLEAN,BOOLEAN>{}, a stand-in for the NULL key and
+                // value types that have no SQL form, and these definitions must keep resolving the way they
+                // did when created.
                 node.setType(new MapType(NullType.NULL, NullType.NULL));
             }
             return null;
