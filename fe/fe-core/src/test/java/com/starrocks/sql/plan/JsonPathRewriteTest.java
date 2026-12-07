@@ -389,33 +389,6 @@ public class JsonPathRewriteTest extends PlanTestBase {
     }
 
     /*
-     * The same cast as a struct field: named_struct('k', CAST(c2->'$.k' AS CHAR)) gets the VARCHAR sub-column as the
-     * argument of a CHAR field. The struct used to be encoded with that field as an INT code, and BE then wrote the
-     * codes into the CHAR field when it rebuilt the struct. The argument is decoded before the struct is built now.
-     */
-    @ParameterizedTest
-    @MethodSource("charCastOfJsonPathInStructCases")
-    public void testCharCastOfJsonPathInStructWithGlobalDict(String sql, String encodedStructType) throws Exception {
-        connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
-        connectContext.getSessionVariable().setEnableJSONV2DictOpt(true);
-        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
-        connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
-        connectContext.getSessionVariable().setEnableStructLowCardinalityOptimize(true);
-        String plan = getVerboseExplain(sql);
-        assertContains(plan, "c2.f30", "DictDecode(");
-        assertNotContains(plan, encodedStructType);
-    }
-
-    private static Stream<Arguments> charCastOfJsonPathInStructCases() {
-        return of(
-                Arguments.of("select named_struct('k', cast(c2->'$.f30' as char)) from extend_predicate2",
-                        "struct<`k` int(11)>"),
-                Arguments.of("select row(cast(c2->'$.f30' as char), c1) from extend_predicate2",
-                        "struct<`col1` int(11)")
-        );
-    }
-
-    /*
      * @see https://github.com/StarRocks/starrocks/issues/64124
      * Test case for issue: transparent_mv_rewrite_mode conflicts with cbo_json_v2_rewrite
      * This reproduces the bug where JsonPathRewriteRule creates extended columns based on

@@ -1219,19 +1219,13 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                 }
 
                 // whole expression support dictionary, define new dict column
-<<<<<<< HEAD
-                // only support varchar/array<varchar> column
-                if (exprs.contains(value) && supportLowCardinality(value.getType())) {
-                    stringRefToDefineExprMap.put(key.getId(), value);
-                    expressionStringRefCounter.putIfAbsent(key.getId(), 0);
-=======
                 // only support varchar/array<varchar> column. The output column has to be one too: the JSON path
                 // rewrite assigns the VARCHAR sub-column to the CHAR output of CAST(j->'$.k' AS CHAR), and
                 // DecodeContext does not handle a CHAR dict column
                 if (exprs.contains(value) && supportLowCardinality(value.getType())
                         && supportLowCardinality(key.getType())) {
-                    setDefineExpr(key, value, 0);
->>>>>>> f25ec0f ([BugFix] Keep the CHAR output of a JSON path cast out of the low-cardinality dict columns (#86093))
+                    stringRefToDefineExprMap.put(key.getId(), value);
+                    expressionStringRefCounter.putIfAbsent(key.getId(), 0);
                     info.outputStringColumns.union(key.getId());
                 }
                 info.usedStringColumns.union(c);
@@ -1395,41 +1389,6 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
             if (LOW_CARD_STRING_FUNCTIONS.contains(call.getFnName())) {
                 return merge(visitChildren(call, context), call);
             }
-<<<<<<< HEAD
-=======
-            if (structManager.isEnableStructLowCardinalityOptimize()
-                    && LOW_CARD_STRUCT_FUNCTIONS.contains(call.getFnName())
-                    && call.getChildren().stream().allMatch(
-                            c -> (c.isColumnRef() || c.isConstantRef()) && !c.getType().isStructType())) {
-                Map<String, ColumnRefOperator> fieldMap = Maps.newHashMap();
-                List<ScalarOperator> newChildren = visitChildren(call, context);
-                if (newChildren.stream().allMatch(CONSTANTS::equals)) {
-                    return CONSTANTS;
-                }
-                StructType structType = (StructType) call.getType();
-                for (int i = 0; i < newChildren.size(); ++i) {
-                    ScalarOperator newChild = newChildren.get(i);
-                    if (!newChild.isConstant()) {
-                        if (newChild.isColumnRef()) {
-                            int idx = FunctionSet.NAMED_STRUCT.equals(call.getFnName()) ? i / 2 : i;
-                            // the field has to support low cardinality too, like a projection output: the JSON path
-                            // rewrite passes the VARCHAR sub-column to the CHAR field of
-                            // named_struct('k', CAST(j->'$.k' AS CHAR)), and a CHAR field cannot hold the codes.
-                            // Decode the arguments instead of encoding the struct
-                            if (!supportLowCardinality(structType.getField(idx).getType())) {
-                                return forbidden(newChildren, call);
-                            }
-                            fieldMap.put(structType.getField(idx).getName(), (ColumnRefOperator) newChild);
-                        }
-                    }
-                }
-                if (!fieldMap.isEmpty()) {
-                    structManager.setFieldMapping(call, fieldMap);
-                    return call;
-                }
-                return VARIABLES;
-            }
->>>>>>> f25ec0f ([BugFix] Keep the CHAR output of a JSON path cast out of the low-cardinality dict columns (#86093))
             return forbidden(visitChildren(call, context), call);
         }
 
