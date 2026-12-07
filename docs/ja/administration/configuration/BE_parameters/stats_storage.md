@@ -362,15 +362,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: ハードメモリリソース制限に達したときに新しいロードプロセスを許可するかどうか。`true` は新しいロードプロセスが許可されることを示し、`false` は拒否されることを示します。
 - 導入バージョン: v3.3.2
 
-### enable_pk_index_parallel_compaction
-
-- デフォルト: true
-- タイプ: Boolean
-- 単位: -
-- 変更可能: はい
-- 説明: 共有データモードでプライマリキーインデックスの並列コンパクションを有効にするかどうか。
-- 導入バージョン: -
-
 ### enable_pk_index_parallel_execution
 
 - デフォルト: true
