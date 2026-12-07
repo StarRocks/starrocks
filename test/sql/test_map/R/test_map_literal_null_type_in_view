@@ -35,6 +35,14 @@ SELECT k, typeof(map_keys(m2)), typeof(map_keys(m3)) FROM v_date_key ORDER BY k;
 1	array<date>	array<datetime>
 2	array<date>	array<datetime>
 -- !result
+CREATE VIEW v_decimal_key AS SELECT k, map{1:NULL,1.1:NULL} AS m2 FROM t;
+-- result:
+-- !result
+SELECT k, typeof(map_keys(m2)) FROM v_decimal_key ORDER BY k;
+-- result:
+1	array<decimal32(4, 1)>
+2	array<decimal32(4, 1)>
+-- !result
 drop database db_${uuid0};
 -- result:
 -- !result

@@ -607,7 +607,9 @@ public class AnalyzeExprTest {
         // stand-in for NULL, which would otherwise turn into a real declared type on the way back in.
         for (String sql : new String[] {"select map{}", "select map{1:NULL}", "select map{1:[]}",
                 "select map{DATE '2020-02-02':NULL}", "select map{DATETIME '2020-02-02 01:02:03':NULL}",
-                "select map{DATE '2020-02-02':[]}", "select [map{DATE '2020-02-02':NULL}]"}) {
+                "select map{DATE '2020-02-02':[]}", "select [map{DATE '2020-02-02':NULL}]",
+                "select map{1:NULL,1.1:NULL}", "select [map{1:NULL,1.1:NULL}]", "select [map{1:NULL}, map{1.1:NULL}]",
+                "select map{1:[],300:[]}"}) {
             String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView(sql));
             Assertions.assertFalse(rendered.contains("BOOLEAN"), rendered);
             Assertions.assertEquals(firstOutputType(sql), firstOutputType(rendered), rendered);
@@ -616,10 +618,21 @@ public class AnalyzeExprTest {
         // MAP<TINYINT,DATE>.
         analyzeSuccess("select coalesce(map{1:to_date('2020-02-02')}, map{1:NULL})");
 
-        // Without the prefix, a DATE or DATETIME literal keeps its type keyword instead of becoming a VARCHAR string.
+        // Without the prefix, a key whose type has no NULL in it is cast to that type: 1 is printed as the decimal
+        // 1E0, and 1E0 and 1.1 alone would read back as DECIMAL32(2,1), not the DECIMAL32(4,1) a TINYINT and a
+        // DECIMAL32(2,1) share.
+        String renderedDecimal = AstToSQLBuilder.toSQL(
+                AnalyzeTestUtil.analyzeWithoutTestView("select map{1:NULL,1.1:NULL}"));
+        Assertions.assertTrue(renderedDecimal.startsWith("SELECT MAP{CAST("), renderedDecimal);
+        Assertions.assertTrue(renderedDecimal.contains("AS DECIMAL32(4,1)):NULL"), renderedDecimal);
         String renderedDate = AstToSQLBuilder.toSQL(
                 AnalyzeTestUtil.analyzeWithoutTestView("select map{DATETIME '2020-02-02 01:02:03':NULL}"));
-        Assertions.assertTrue(renderedDate.contains("MAP{DATETIME '2020-02-02 01:02:03':NULL}"), renderedDate);
+        Assertions.assertTrue(renderedDate.contains("MAP{CAST(DATETIME '2020-02-02 01:02:03' AS DATETIME):NULL}"),
+                renderedDate);
+
+        // The digest is a fingerprint and never reads back: it prints neither the BOOLEAN stand-in nor the casts.
+        String digest = AstToSQLBuilder.toDigest(AnalyzeTestUtil.analyzeWithoutTestView("select map{1:NULL,1.1:NULL}"));
+        Assertions.assertTrue(digest.contains("MAP{?:?,?:?}"), digest);
 
         // A map without NULL in its type keeps rendering its declared type.
         String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView("select MAP<INT,DATE>{1:NULL}"));

@@ -49,6 +49,7 @@ import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.ast.expression.MapExpr;
 import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.expression.SlotRef;
+import com.starrocks.type.MapType;
 import com.starrocks.type.Type;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
@@ -567,20 +568,37 @@ public class AST2SQLVisitor extends AST2StringVisitor {
         // type the original did not have (the same reason visitArrayExpr omits it). In both cases print the
         // untyped MAP{...} constructor (uppercase, like the other keywords and type names printed here) and let
         // analysis infer the type.
+        Type keyType = null;
+        Type valueType = null;
         if (nodeType != null && nodeType.isMapType() && !AnalyzerUtils.containsNullType(nodeType)) {
             sb.append(nodeType.toString());
         } else {
             sb.append("MAP");
+            // Without the prefix, a key or value takes the type its own text implies, which can be narrower than
+            // the type analysis gave it: in map{1:NULL,1.1:NULL} the keys are DECIMAL32(4,1) because 1 is a
+            // TINYINT, but 1 is printed as the decimal 1E0, and 1E0 and 1.1 read back as DECIMAL32(2,1). Cast
+            // every key (or value) to its analyzed type when that type has no NULL in it. The digest leaves the
+            // cast out: it never reads back, and the literal types are not part of a fingerprint.
+            if (nodeType != null && nodeType.isMapType() && !options.isEnableDigest()) {
+                MapType mapType = (MapType) nodeType;
+                keyType = AnalyzerUtils.containsNullType(mapType.getKeyType()) ? null : mapType.getKeyType();
+                valueType = AnalyzerUtils.containsNullType(mapType.getValueType()) ? null : mapType.getValueType();
+            }
         }
         sb.append("{");
         for (int i = 0; i < node.getChildren().size(); i = i + 2) {
             if (i > 0) {
                 sb.append(',');
             }
-            sb.append(visit(node.getChild(i)) + ":" + visit(node.getChild(i + 1)));
+            sb.append(castMapItem(node.getChild(i), keyType)).append(':')
+                    .append(castMapItem(node.getChild(i + 1), valueType));
         }
         sb.append("}");
         return sb.toString();
+    }
+
+    private String castMapItem(Expr item, Type type) {
+        return type == null ? visit(item) : "CAST(" + printWithParentheses(item) + " AS " + type + ")";
     }
 
     @Override
