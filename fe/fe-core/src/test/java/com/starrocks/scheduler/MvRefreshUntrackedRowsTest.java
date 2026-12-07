@@ -22,7 +22,6 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.server.GlobalStateMgr;
-import com.starrocks.sql.common.PCellSortedSet;
 import com.starrocks.sql.optimizer.rule.transformation.materialization.MVTestBase;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -265,8 +264,8 @@ public class MvRefreshUntrackedRowsTest extends MVTestBase {
             initAndExecuteTaskRun(buildMVTaskRun(mv, DB_NAME));
             OlapTable baseTable = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
                     .getTable(DB_NAME, "tbl_lookup");
-            Map<String, Map<Table, PCellSortedSet>> mvToBasePartitions =
-                    getMvUpdateInfo(mv).getMVPartNameToBasePCells();
+            Map<String, Map<Table, Set<String>>> mvToBasePartitions =
+                    getMvUpdateInfo(mv).getMvPartToBasePartNames();
 
             Map<Long, Map<String, MaterializedView.BasePartitionInfo>> versionMap =
                     mv.getRefreshScheme().getAsyncRefreshContext().getBaseTableVisibleVersionMap();

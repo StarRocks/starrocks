@@ -385,18 +385,11 @@ public class MvRefreshArbiter {
                     .filter(MvRefreshArbiter::holdsRows)
                     .map(Partition::getName)
                     .filter(name -> {
-<<<<<<< HEAD
                         Map<Table, Set<String>> intersected = mvToBasePartitions.get(name);
                         Set<String> basePartitions = intersected == null ? null : intersected.get(refBaseTable);
-                        return basePartitions != null && !basePartitions.isEmpty()
-                                && Collections.disjoint(basePartitions, tracked);
-=======
-                        Map<Table, PCellSortedSet> intersected = mvToBasePartitions.get(name);
-                        PCellSortedSet basePartitions = intersected == null ? null : intersected.get(refBaseTable);
                         // Not Collections.disjoint: handed a Set first, it enumerates the second, the whole version map.
                         return basePartitions != null && !basePartitions.isEmpty()
-                                && basePartitions.getPartitionNames().stream().noneMatch(tracked::contains);
->>>>>>> 726acec ([BugFix][RB-556] Look up tracked base partitions instead of scanning them per mv partition (#83687))
+                                && basePartitions.stream().noneMatch(tracked::contains);
                     })
                     .collect(Collectors.toSet());
             if (!untracked.isEmpty()) {
