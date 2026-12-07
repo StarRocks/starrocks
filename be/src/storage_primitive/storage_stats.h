@@ -298,6 +298,8 @@ struct OlapReaderStatistics {
     // Segments the segment metadata filter excludes from the scan, so they were not warmed, nor, when the scan opened
     // the segments up front, opened.
     int64_t lake_prepared_tablet_warm_index_pruned_segments = 0;
+    // Segments not warmed because their segment zone maps rule out every row.
+    int64_t lake_prepared_tablet_warm_index_zone_map_pruned_segments = 0;
     // Segments a physical split plan skips because their segment zone maps rule out every row, so their short key
     // indexes were not loaded and no split reads them.
     int64_t lake_prepared_tablet_zone_map_pruned_segments = 0;
@@ -539,6 +541,9 @@ struct OlapReaderStatistics {
                 current.lake_prepared_tablet_warm_index_skipped - previous.lake_prepared_tablet_warm_index_skipped;
         lake_prepared_tablet_warm_index_pruned_segments += current.lake_prepared_tablet_warm_index_pruned_segments -
                                                            previous.lake_prepared_tablet_warm_index_pruned_segments;
+        lake_prepared_tablet_warm_index_zone_map_pruned_segments +=
+                current.lake_prepared_tablet_warm_index_zone_map_pruned_segments -
+                previous.lake_prepared_tablet_warm_index_zone_map_pruned_segments;
         lake_prepared_tablet_zone_map_pruned_segments += current.lake_prepared_tablet_zone_map_pruned_segments -
                                                          previous.lake_prepared_tablet_zone_map_pruned_segments;
         lake_prepared_tablet_inline_rowsets +=
@@ -708,6 +713,8 @@ struct OlapReaderStatistics {
         lake_prepared_tablet_warm_index_blocks += other.lake_prepared_tablet_warm_index_blocks;
         lake_prepared_tablet_warm_index_skipped += other.lake_prepared_tablet_warm_index_skipped;
         lake_prepared_tablet_warm_index_pruned_segments += other.lake_prepared_tablet_warm_index_pruned_segments;
+        lake_prepared_tablet_warm_index_zone_map_pruned_segments +=
+                other.lake_prepared_tablet_warm_index_zone_map_pruned_segments;
         lake_prepared_tablet_zone_map_pruned_segments += other.lake_prepared_tablet_zone_map_pruned_segments;
         lake_prepared_tablet_inline_rowsets += other.lake_prepared_tablet_inline_rowsets;
         lake_prepared_seed_segment_init_ns += other.lake_prepared_seed_segment_init_ns;

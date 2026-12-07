@@ -693,6 +693,7 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                                   const TabletMetadataPtr& tablet_metadata, const std::vector<ColumnId>& predicate_cids,
                                   const std::vector<std::pair<ColumnId, IndexType>>& idg_indexes,
                                   const std::vector<ColumnId>& read_cids, const PredicateTree* prune_tree,
+                                  const std::function<bool(const Rowset&, Segment*)>& zone_map_pruned,
                                   const LakeIOOptions& query_io_opts, const std::atomic<bool>* is_cancelled,
                                   OlapReaderStatistics* stats) {
     LakeIOOptions lake_io_opts = query_io_opts;
@@ -725,6 +726,11 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                 !SegmentMetadataFilter::may_contain(rowset_meta->segment_metas(static_cast<int>(pos)), *prune_tree,
                                                     tablet_schema)) {
                 stats->lake_prepared_tablet_warm_index_pruned_segments++;
+                continue;
+            }
+            if (zone_map_pruned != nullptr && rowset_idx < state->rowsets.size() &&
+                state->rowsets[rowset_idx] != nullptr && zone_map_pruned(*state->rowsets[rowset_idx], segment.get())) {
+                stats->lake_prepared_tablet_warm_index_zone_map_pruned_segments++;
                 continue;
             }
             if (!idg_indexes.empty() && rowset_idx < state->rowsets.size() && state->rowsets[rowset_idx] != nullptr) {
@@ -1514,8 +1520,16 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
             }
         }
     }
+    // A segment whose segment zone maps rule out every row is read by no split, and its iterator would prune it
+    // first: do not warm it either.
+    std::function<bool(const Rowset&, Segment*)> zone_map_pruned;
+    if (config::enable_index_segment_level_zonemap_filter && !options.pred_tree_for_zone_map.empty()) {
+        zone_map_pruned = [&](const Rowset& rowset, Segment* segment) {
+            return split_pruned_by_segment_zone_map(rowset, segment, options, lake_io_opts, /*count=*/false);
+        };
+    }
     warm_prepared_indexes(state, *options.tablet_schema, _tablet_metadata, predicate_cids, idg_indexes, read_cids,
-                          SegmentMetadataFilter::filter_tree(options), lake_io_opts,
+                          SegmentMetadataFilter::filter_tree(options), zone_map_pruned, lake_io_opts,
                           params.runtime_state != nullptr ? &params.runtime_state->cancelled_ref() : nullptr, &_stats);
 }
 

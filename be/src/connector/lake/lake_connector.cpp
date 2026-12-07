@@ -1565,6 +1565,8 @@ void LakeDataSource::init_counter(RuntimeState* state) {
             ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmSkipped", TUnit::UNIT, tablet_prepare_name);
     _lake_tablet_prepare_warm_index_pruned_segments_counter = ADD_CHILD_COUNTER(
             _runtime_profile, "TabletPrepareIndexWarmPrunedSegments", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_warm_index_zone_map_pruned_segments_counter = ADD_CHILD_COUNTER(
+            _runtime_profile, "TabletPrepareIndexWarmZoneMapPrunedSegments", TUnit::UNIT, tablet_prepare_name);
     _lake_tablet_prepare_zone_map_pruned_segments_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareZoneMapPrunedSegments", TUnit::UNIT, tablet_prepare_name);
     _lake_tablet_prepare_inline_rowsets_counter =
@@ -1798,6 +1800,8 @@ void LakeDataSource::update_counter(RuntimeState* state) {
                    reader_stats.lake_prepared_tablet_warm_index_skipped);
     COUNTER_UPDATE(_lake_tablet_prepare_warm_index_pruned_segments_counter,
                    reader_stats.lake_prepared_tablet_warm_index_pruned_segments);
+    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_zone_map_pruned_segments_counter,
+                   reader_stats.lake_prepared_tablet_warm_index_zone_map_pruned_segments);
     COUNTER_UPDATE(_lake_tablet_prepare_zone_map_pruned_segments_counter,
                    reader_stats.lake_prepared_tablet_zone_map_pruned_segments);
     COUNTER_UPDATE(_lake_tablet_prepare_inline_rowsets_counter, reader_stats.lake_prepared_tablet_inline_rowsets);

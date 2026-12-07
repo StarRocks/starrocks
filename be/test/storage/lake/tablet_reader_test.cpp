@@ -5340,6 +5340,102 @@ TEST_F(LakeTabletReaderSpit, test_split_skips_segments_the_scan_reads_nothing_fr
     }
 }
 
+// lake_scan_warm_index does not warm a segment whose segment zone maps rule out every row: the split plan skips it and
+// its iterator would prune it first. The rows do not change.
+TEST_F(LakeTabletReaderSpit, test_index_warm_skips_segments_excluded_by_segment_zone_map) {
+    // One rowset of three segments holding keys [1, 22], [101, 122] and [201, 222], c1 = 2 * c0.
+    {
+        VersionedTablet tablet(_tablet_mgr.get(), _tablet_metadata);
+        ASSIGN_OR_ABORT(auto writer, tablet.new_writer(kHorizontal, next_id()));
+        ASSERT_OK(writer->open());
+        for (int base : {0, 100, 200}) {
+            std::vector<int> keys;
+            std::vector<int> vals;
+            for (int i = 1; i <= 22; ++i) {
+                keys.push_back(base + i);
+                vals.push_back(2 * (base + i));
+            }
+            auto c0 = Int32Column::create();
+            auto c1 = Int32Column::create();
+            c0->append_numbers(keys.data(), keys.size() * sizeof(int));
+            c1->append_numbers(vals.data(), vals.size() * sizeof(int));
+            Chunk chunk({std::move(c0), std::move(c1)}, _schema);
+            ASSERT_OK(writer->write(chunk));
+            ASSERT_OK(writer->finish());
+        }
+        ASSERT_EQ(3u, writer->segments().size());
+        auto* rowset = _tablet_metadata->add_rowsets();
+        rowset->set_overlapped(false);
+        rowset->set_id(1);
+        rowset->set_num_rows(66);
+        for (const auto& file : writer->segments()) {
+            auto* segment_meta = rowset->add_segment_metas();
+            segment_meta->set_filename(file.path);
+            segment_meta->set_size(file.size.value());
+        }
+        writer->close();
+        _tablet_metadata->set_version(2);
+        ASSERT_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+    }
+
+    auto* sync = SyncPoint::GetInstance();
+    sync->EnableProcessing();
+    const bool old_scheduler = g_remote_io_scheduler_enabled.exchange(true);
+    DeferOp cleanup([&] {
+        sync->ClearAllCallBacks();
+        sync->DisableProcessing();
+        g_remote_io_scheduler_enabled.store(old_scheduler);
+    });
+    ConfigResetGuard<bool> warm_guard(&config::lake_scan_warm_index, true);
+    sync->SetCallBack("TabletReader::warm_prepared_indexes::warm", [](void* arg) {
+        *std::get<2>(*static_cast<IndexWarmCall*>(arg)) =
+                std::shared_ptr<io::CacheWarmHandle>(std::make_shared<FakeIndexWarmHandle>());
+    });
+
+    // Returns {warmed segments, segments skipped by their zone maps}.
+    auto run = [&](std::multiset<std::pair<int32_t, int32_t>>* rows) {
+        _tablet_mgr->metacache()->prune();
+        // c1 = 410: no sort key bounds cover c1, so only segment 2's zone map can contain it.
+        std::unique_ptr<ColumnPredicate> pred(new_column_eq_predicate(get_type_info(TYPE_INT), 1, "410"));
+        TabletReaderParams params;
+        params.reader_type = READER_QUERY;
+        PredicateAndNode root;
+        root.add_child(PredicateColumnNode(pred.get()));
+        params.pred_tree = PredicateTree::create(std::move(root));
+        auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                     /*need_split=*/false, /*could_split_physically=*/false);
+        CHECK_OK(reader->prepare());
+        CHECK_OK(reader->open(params));
+        auto chunk = ChunkFactory::new_chunk(*_schema, 1024);
+        while (true) {
+            chunk->reset();
+            auto st = reader->get_next(chunk.get());
+            if (st.is_end_of_file()) break;
+            CHECK_OK(st);
+            for (size_t i = 0; i < chunk->num_rows(); ++i) {
+                rows->emplace(chunk->get(i)[0].get_int32(), chunk->get(i)[1].get_int32());
+            }
+        }
+        auto result = std::make_pair(reader->stats().lake_prepared_tablet_warm_index_segments,
+                                     reader->stats().lake_prepared_tablet_warm_index_zone_map_pruned_segments);
+        reader->close();
+        return result;
+    };
+    using Rows = std::multiset<std::pair<int32_t, int32_t>>;
+    {
+        Rows rows;
+        EXPECT_EQ(std::make_pair(int64_t{1}, int64_t{2}), run(&rows));
+        EXPECT_EQ((Rows{{205, 410}}), rows);
+    }
+    {
+        // With the segment-level zone map filter off, every segment is warmed, as before.
+        ConfigResetGuard<bool> zonemap_guard(&config::enable_index_segment_level_zonemap_filter, false);
+        Rows rows;
+        EXPECT_EQ(std::make_pair(int64_t{3}, int64_t{0}), run(&rows));
+        EXPECT_EQ((Rows{{205, 410}}), rows);
+    }
+}
+
 // The non-split query reader opens its segments once, warms all of them before it builds any iterator, reuses
 // those segments, and keeps the warm handles until it closes. Only query readers warm, and only with the remote I/O
 // scheduler on; parallel segment open does not matter.
