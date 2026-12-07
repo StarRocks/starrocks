@@ -594,7 +594,7 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
-        ASSIGN_OR_RETURN(auto stub, _select_stub(request));
+        auto stub = _select_stub(request);
         // A snapshot taken just before the send; other senders on the same stub may change it concurrently, which
         // is acceptable for a diagnostic counter.
         update_peak(_peak_connection_in_flight_rpc, stub->num_in_flight_rpcs());
@@ -622,7 +622,7 @@ SinkBuffer::StubSelectionPolicy SinkBuffer::_stub_selection_policy_from_config()
     return StubSelectionPolicy::ROUND_ROBIN;
 }
 
-StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> SinkBuffer::_select_stub(const TransmitChunkInfo& request) {
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub(const TransmitChunkInfo& request) {
     switch (_stub_selection_policy) {
     case StubSelectionPolicy::ROUND_ROBIN:
         return _select_stub_round_robin(request);
@@ -637,18 +637,27 @@ std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_round
     return request.brpc_stub;
 }
 
-StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> SinkBuffer::_select_stub_least_loaded(
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_least_loaded(
         const TransmitChunkInfo& request) {
     auto& context = sink_ctx(request.fragment_instance_id.lo);
     const auto& endpoint = request.brpc_stub->endpoint();
     if (context.stub_pool == nullptr) {
         auto* cache = _fragment_ctx->runtime_state()->query_execution_services()->rpc->brpc_stub_cache;
-        if (cache == nullptr) {
-            return Status::InternalError("no bRPC stub cache to select a stub from");
+        if (cache != nullptr) {
+            context.stub_pool = cache->get_or_create_pool(endpoint);
         }
-        context.stub_pool = cache->get_or_create_pool(endpoint);
     }
-    return context.stub_pool->acquire_least_loaded(endpoint);
+    if (context.stub_pool == nullptr) {
+        LOG(WARNING) << "no bRPC stub cache to select a stub for " << endpoint << ", use the channel's stub";
+        return _select_stub_round_robin(request);
+    }
+    auto selected = context.stub_pool->acquire_least_loaded(endpoint);
+    if (!selected.ok()) {
+        LOG(WARNING) << "failed to select a bRPC stub for " << endpoint << ": " << selected.status()
+                     << ", use the channel's stub";
+        return _select_stub_round_robin(request);
+    }
+    return std::move(selected).value();
 }
 
 } // namespace starrocks::pipeline

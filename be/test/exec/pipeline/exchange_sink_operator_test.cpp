@@ -869,6 +869,48 @@ TEST_F(SinkBufferConnectionLoadTest, least_loaded_keeps_request_stub_without_mul
     }
 }
 
+TEST_F(SinkBufferConnectionLoadTest, least_loaded_falls_back_to_request_stub_without_cache) {
+    config::brpc_connection_type = "single";
+    config::brpc_max_connections_per_server = 2;
+    config::brpc_stub_selection_policy = "least_loaded";
+
+    brpc::Server server;
+    HangingInternalService service;
+    brpc::ServerOptions options;
+    options.num_threads = 2;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    DeferOp stop_server([&] {
+        service.release.count_down();
+        server.Stop(0);
+        server.Join();
+    });
+
+    RpcServices rpc_services;
+    QueryExecutionServices query_execution_services = _exec_env->query_execution_services();
+    query_execution_services.rpc = &rpc_services;
+    _runtime_state->set_query_execution_services(&query_execution_services);
+    DeferOp restore_services(
+            [&] { _runtime_state->set_query_execution_services(&_exec_env->query_execution_services()); });
+
+    auto dest_id = make_dest_id(/*lo*/ 3000);
+    auto buffer = make_remote_sink_buffer(server.listen_address().port, dest_id);
+    buffer->incr_sinker(_runtime_state.get());
+    auto stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address());
+    ASSERT_OK(stub->reset_channel());
+
+    // The least-loaded policy is in effect, but there is no stub cache to select from, so the RPC is still sent, on
+    // the request's stub, and the buffer finishes once it is cancelled.
+    auto request = make_request(dest_id, server.listen_address().port, stub);
+    ASSERT_OK(buffer->add_request(request));
+    ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
+    EXPECT_EQ(1, stub->num_in_flight_rpcs());
+
+    cancel_and_wait({buffer});
+    EXPECT_EQ(0, stub->num_in_flight_rpcs());
+    EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
+}
+
 // cancel_one_sinker() must be safe when there are no in-flight RPCs registered (the swap-and-reset
 // runs against a freshly initialized, empty bthread_id_list).
 TEST_F(SinkBufferCancelTest, cancel_with_no_inflight_rpc_is_safe) {

@@ -136,11 +136,12 @@ private:
     };
     static StubSelectionPolicy _stub_selection_policy_from_config();
 
-    // Pick the stub that sends the request, by the policy read when this sink buffer was created.
-    StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> _select_stub(const TransmitChunkInfo& request);
+    // Pick the stub that sends the request, by the policy read when this sink buffer was created. It never fails:
+    // _send_rpc calls it after counting the RPC as in flight, so an error here would leave that count behind.
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub(const TransmitChunkInfo& request);
     std::shared_ptr<PInternalService_RecoverableStub> _select_stub_round_robin(const TransmitChunkInfo& request) const;
-    StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> _select_stub_least_loaded(
-            const TransmitChunkInfo& request);
+    // Falls back to the request's stub, which the channel has held since Channel::init, if no stub can be selected.
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub_least_loaded(const TransmitChunkInfo& request);
 
     // Roughly estimate network time which is defined as the time between sending a and receiving a packet,
     // and the processing time of both sides are excluded
