@@ -173,11 +173,7 @@ public class MvRefreshArbiter {
             return Optional.of(false);
         } else {
             Set<String> baseUpdatedPartitionNames = mv.getUpdatedPartitionNamesOfExternalTable(baseTable,
-<<<<<<< HEAD
-                    queryRewriteParams.isQueryRewrite());
-=======
-                    queryRewriteParams.toleratesStaleMv(), pinnedVersionRange);
->>>>>>> a3d692b ([BugFix] Do not answer pinned reads or MV refreshes with a stale materialized view (#81439))
+                    queryRewriteParams.toleratesStaleMv());
             if (baseUpdatedPartitionNames == null) {
                 return Optional.empty();
             }
@@ -234,11 +230,7 @@ public class MvRefreshArbiter {
             baseTableUpdateInfo.addToRefreshPartitionNames(updatedPCellSet);
         } else {
             Set<String> baseUpdatedPartitionNames = mv.getUpdatedPartitionNamesOfExternalTable(baseTable,
-<<<<<<< HEAD
-                    queryRewriteParams.isQueryRewrite());
-=======
-                    queryRewriteParams.toleratesStaleMv(), pinnedVersionRange);
->>>>>>> a3d692b ([BugFix] Do not answer pinned reads or MV refreshes with a stale materialized view (#81439))
+                    queryRewriteParams.toleratesStaleMv());
             if (baseUpdatedPartitionNames == null) {
                 return null;
             }
