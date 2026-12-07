@@ -572,7 +572,6 @@ import org.apache.commons.collections4.ListUtils;
 import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 
-import java.io.StringWriter;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.text.ParseException;
@@ -8989,20 +8988,7 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
 
     @Override
     public ParseNode visitString(com.starrocks.sql.parser.StarRocksParser.StringContext context) {
-        String quotedString;
-        NodePosition pos = createPos(context);
-        if (context.SINGLE_QUOTED_TEXT() != null) {
-            quotedString = context.SINGLE_QUOTED_TEXT().getText();
-            // For support mysql embedded quotation
-            // In a single-quoted string, two single-quotes are combined into one single-quote
-            quotedString = quotedString.substring(1, quotedString.length() - 1).replace("''", "'");
-        } else {
-            quotedString = context.DOUBLE_QUOTED_TEXT().getText();
-            // For support mysql embedded quotation
-            // In a double-quoted string, two double-quotes are combined into one double-quote
-            quotedString = quotedString.substring(1, quotedString.length() - 1).replace("\"\"", "\"");
-        }
-        return new StringLiteral(escapeBackSlash(quotedString), pos);
+        return new StringLiteral(AstBuilderUtils.decodeStringLiteral(context.getStart().getText()), createPos(context));
     }
 
     @Override
@@ -9014,48 +9000,6 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
             quotedText = context.BINARY_DOUBLE_QUOTED_TEXT().getText();
         }
         return new VarBinaryLiteral(quotedText.substring(2, quotedText.length() - 1), createPos(context));
-    }
-
-    private static String escapeBackSlash(String str) {
-        StringWriter writer = new StringWriter();
-        int strLen = str.length();
-        for (int i = 0; i < strLen; ++i) {
-            char c = str.charAt(i);
-            if (c == '\\' && (i + 1) < strLen) {
-                switch (str.charAt(i + 1)) {
-                    case 'n':
-                        writer.append('\n');
-                        break;
-                    case 't':
-                        writer.append('\t');
-                        break;
-                    case 'r':
-                        writer.append('\r');
-                        break;
-                    case 'b':
-                        writer.append('\b');
-                        break;
-                    case '0':
-                        writer.append('\0'); // Ascii null
-                        break;
-                    case 'Z': // ^Z must be escaped on Win32
-                        writer.append('\032');
-                        break;
-                    case '_':
-                    case '%':
-                        writer.append('\\'); // remember prefix for wildcard
-                        /* Fall through */
-                    default:
-                        writer.append(str.charAt(i + 1));
-                        break;
-                }
-                i++;
-            } else {
-                writer.append(c);
-            }
-        }
-
-        return writer.toString();
     }
 
     @Override
