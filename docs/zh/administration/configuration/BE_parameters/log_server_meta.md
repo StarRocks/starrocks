@@ -324,7 +324,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 是否动态：是
 - 描述：当到某个远程 BE 有多个 bRPC 连接时（参见 `brpc_max_connections_per_server`），Exchange 发送每个 RPC 时选择连接的方式。有效值：
   - `round_robin`：Exchange Channel 的所有 RPC 都通过该 Channel 创建时分配到的连接发送，各 Channel 按轮询方式分配连接。
-  - `least_loaded`：每个 RPC 都通过到该远程 BE 的连接中在途 RPC 数和字节数最少的连接发送；当所有连接都繁忙时会新建连接，直至达到 `brpc_max_connections_per_server`。仅当 `brpc_connection_type` 为 `single` 且 `brpc_max_connections_per_server` 大于 1 时生效，否则按 `round_robin` 处理。
+  - `least_loaded`：每个 RPC 都通过到该远程 BE 的连接中在途 RPC 数和字节数最少的连接发送；当所有连接都繁忙时会新建连接，直至达到 `brpc_max_connections_per_server`。仅当 `brpc_connection_type` 为 `single` 且 `brpc_max_connections_per_server` 大于 1 时生效，否则按 `round_robin` 处理。注意：使用 `least_loaded` 时，Exchange Channel 不固定使用某一个连接，每个大查询的 Exchange 会把 RPC 分散到到该远程 BE 的所有连接上。如果相对于并发大查询的数量，`brpc_max_connections_per_server` 偏小，大查询可能占满所有连接，小查询找不到负载较低的连接，反而可能比使用 `round_robin` 时更慢。
 
   修改后对之后开始的查询生效。
 - 引入版本：-

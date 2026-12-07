@@ -339,7 +339,7 @@ This topic introduces the following types of BE configurations:
 - Is mutable: Yes
 - Description: How an exchange sends each RPC to a remote BE when it holds more than one bRPC connection to it (see `brpc_max_connections_per_server`). Valid values:
   - `round_robin`: sends every RPC of an exchange channel on the connection the channel got when it was created. Channels get connections in round-robin order.
-  - `least_loaded`: sends each RPC on the connection to the remote BE with the fewest RPCs and bytes in flight, and opens another connection while all of them are busy, up to `brpc_max_connections_per_server`. It takes effect only when `brpc_connection_type` is `single` and `brpc_max_connections_per_server` is greater than 1. Otherwise, `round_robin` is used.
+  - `least_loaded`: sends each RPC on the connection to the remote BE with the fewest RPCs and bytes in flight, and opens another connection while all of them are busy, up to `brpc_max_connections_per_server`. It takes effect only when `brpc_connection_type` is `single` and `brpc_max_connections_per_server` is greater than 1. Otherwise, `round_robin` is used. Note that with `least_loaded` an exchange channel is not tied to one connection, so each large exchange spreads its RPCs over all connections to the remote BE. If `brpc_max_connections_per_server` is small for the number of concurrent large queries, they can keep every connection busy, and a small query finds no lightly loaded connection and may be slower than with `round_robin`.
 
   A change applies to queries that start after it.
 - Introduced in: -

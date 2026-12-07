@@ -51,6 +51,10 @@ CONF_Int32(brpc_max_connections_per_server, "1");
 // when brpc_connection_type is "single" and brpc_max_connections_per_server is greater than 1, and is
 // "round_robin" otherwise. Read when a query's exchange sink is created, so a change applies to queries started
 // afterwards.
+// Known bad case of "least_loaded": a channel is not tied to one stub, so every large exchange spreads its RPCs over
+// all stubs of the peer. When brpc_max_connections_per_server is small for the number of concurrent large queries,
+// they keep every connection busy, and a small query finds no lightly loaded connection and can be slower than with
+// "round_robin". Limiting the number of stubs one channel can use would avoid this; it is not implemented yet.
 CONF_mString_enum(brpc_stub_selection_policy, "round_robin", "round_robin,least_loaded");
 
 // BRPC stub cache expire configurations
