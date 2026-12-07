@@ -391,7 +391,8 @@ TEST_F(BrpcStubCacheTest, test_reset_failed_channels_during_stub_creation) {
         for (int stub_index = 0; stub_index < connection_limit; ++stub_index) {
             for (size_t pool_index = 0; pool_index < pools.size(); ++pool_index) {
                 const auto& [endpoint, pool] = pools[pool_index];
-                auto stub = (pool_index + stub_index) % 2 == 0 ? cache.get_stub(endpoint) : pool->get_or_create(endpoint);
+                auto stub =
+                        (pool_index + stub_index) % 2 == 0 ? cache.get_stub(endpoint) : pool->get_or_create(endpoint);
                 ASSERT_NE(nullptr, stub);
             }
         }
