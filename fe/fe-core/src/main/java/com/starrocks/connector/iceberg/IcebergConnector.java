@@ -171,13 +171,7 @@ public class IcebergConnector implements Connector {
     @Override
     public void shutdown() {
         GlobalStateMgr.getCurrentState().getConnectorTableMetadataProcessor()
-<<<<<<< HEAD
-                .unRegisterCachingIcebergCatalog(catalogName);
-=======
                 .unRegisterCachingIcebergCatalog(catalogName, icebergNativeCatalog);
-        GlobalStateMgr.getCurrentState().getIcebergMaintenanceProcessor()
-                .unRegisterIcebergCatalogForMaintenance(catalogName);
->>>>>>> 5c070434d76... [BugFix][RB-957] Preserve Iceberg refresh registration across ALTER CATALOG (#67951)
         if (icebergJobPlanningExecutor != null) {
             icebergJobPlanningExecutor.shutdown();
         }
