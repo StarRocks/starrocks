@@ -37,6 +37,7 @@ import com.starrocks.sql.ast.ViewRelation;
 import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.CaseExpr;
 import com.starrocks.sql.ast.expression.CompoundPredicate;
+import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprToSql;
 import com.starrocks.sql.ast.expression.ExprUtils;
@@ -692,6 +693,20 @@ public class AST2SQLVisitor extends AST2StringVisitor {
             return super.visitLiteral(expr, context);
         }
         return "?";
+    }
+
+    /**
+     * Writes the DATE / DATETIME keyword in front of a date literal. Without it the text reads back as a string
+     * literal, so a view selecting {@code DATE '2020-02-02'} would turn the column into a VARCHAR once its definition
+     * is parsed again. The digest text keeps its historical form, which leaves the keyword out.
+     */
+    @Override
+    public String visitDateLiteral(DateLiteral node, Void context) {
+        String sql = visitLiteral(node, context);
+        if (useLegacyDigestText()) {
+            return sql;
+        }
+        return (node.getType().isDatetime() ? "DATETIME " : "DATE ") + sql;
     }
 
     @Override

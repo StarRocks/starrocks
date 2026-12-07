@@ -69,9 +69,9 @@ public class AnalyzeTranslateTest {
     @Test
     public void testTranslateTrinoSQL() {
         assertTranslateTrinoSQL("translate trino select to_unixtime(TIMESTAMP '2023-04-22 00:00:00')",
-                "SELECT unix_timestamp('2023-04-22 00:00:00')");
+                "SELECT unix_timestamp(DATETIME '2023-04-22 00:00:00')");
         assertTranslateTrinoSQL("translate trino select day_of_week(timestamp '2022-03-06 01:02:03')",
-                "SELECT dayofweek_iso('2022-03-06 01:02:03')");
+                "SELECT dayofweek_iso(DATETIME '2022-03-06 01:02:03')");
         assertTranslateTrinoSQL("translate trino SELECT date_parse('20141221','%Y%m%d')",
                 "SELECT str_to_date('20141221', '%Y%m%d')");
 
@@ -86,7 +86,7 @@ public class AnalyzeTranslateTest {
                 "SELECT array_distinct(array_concat(`c1`, `c2`))\nFROM `test_array`");
 
         assertTranslateTrinoSQL("translate trino select date_add('day', 1, TIMESTAMP '2014-03-08 09:00:00')",
-                "SELECT date_add('2014-03-08 09:00:00', INTERVAL 1 day)");
+                "SELECT date_add(DATETIME '2014-03-08 09:00:00', INTERVAL 1 day)");
 
         assertTranslateTrinoSQL("translate trino select chr(56)", "SELECT char(56)");
 
@@ -116,7 +116,8 @@ public class AnalyzeTranslateTest {
                 "order by\n" +
                 "  o_orderpriority;", "SELECT `o_orderpriority`, count(*) AS `order_count`\n" +
                 "FROM `orders`\n" +
-                "WHERE ((`o_orderdate` >= '1993-07-01') AND (`o_orderdate` < ('1993-07-01' + INTERVAL '3' MONTH))) AND " +
+                "WHERE ((`o_orderdate` >= DATE '1993-07-01') AND " +
+                "(`o_orderdate` < (DATE '1993-07-01' + INTERVAL '3' MONTH))) AND " +
                 "(EXISTS (SELECT *\n" +
                 "FROM `lineitem`\n" +
                 "WHERE (`l_orderkey` = `o_orderkey`) AND (`l_commitdate` < `l_receiptdate`)))\n" +
