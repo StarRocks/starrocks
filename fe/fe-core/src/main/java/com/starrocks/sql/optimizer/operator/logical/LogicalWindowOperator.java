@@ -206,12 +206,9 @@ public class LogicalWindowOperator extends LogicalOperator {
             builder.enforceSortColumns = windowOperator.enforceSortColumns;
             builder.useHashBasedPartition = windowOperator.useHashBasedPartition;
             builder.isSkewed = windowOperator.isSkewed;
-<<<<<<< HEAD
             builder.inputIsBinary = windowOperator.inputIsBinary;
-=======
             builder.skewColumn = windowOperator.skewColumn;
             builder.skewValues = windowOperator.skewValues;
->>>>>>> d948b8c ([Enhancement] Support explicit skew hint for window functions (backport #68739) (#69601))
             return this;
         }
 
