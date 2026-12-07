@@ -30,6 +30,7 @@ import com.starrocks.sql.analyzer.Scope;
 import com.starrocks.sql.ast.expression.ArrayExpr;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.CollectionElementExpr;
+import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.ast.expression.DictionaryGetExpr;
 import com.starrocks.sql.ast.expression.Expr;
@@ -148,7 +149,7 @@ final class SamplingPredicateGate {
             return foldInPlace(projection.clone(), context);
         }
         Expr folded = foldToLiteral(projection.clone(), context);
-        return folded == null || folded.getChild(0) instanceof NullLiteral ? null : folded;
+        return folded == null || (folded instanceof CastExpr && folded.getChild(0) instanceof NullLiteral) ? null : folded;
     }
 
     private static Expr foldInPlace(Expr expr, ConnectContext context) {
@@ -197,8 +198,11 @@ final class SamplingPredicateGate {
         }
         Expr literal = ScalarOperatorToExpr.buildExprIgnoreSlot(scalar,
                 new ScalarOperatorToExpr.FormatterContext(Maps.newHashMap()));
-        // Keep the folded type: '2026-01-01' re-parses as VARCHAR, and comparing a VARCHAR column
-        // with a VARCHAR literal is not the comparison the INSERT makes against a DATE.
+        // A date literal prints as DATE '...' / DATETIME '...' and reads back as its own type.
+        if (literal instanceof DateLiteral) {
+            return literal;
+        }
+        // Any other literal keeps a cast to the folded type, which its text alone may not carry.
         return new CastExpr(new TypeDef(scalar.getType()), literal);
     }
 
