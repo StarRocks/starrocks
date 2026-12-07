@@ -597,7 +597,59 @@ where target_database in ('db_a_${uuid0}', 'db_b_${uuid0}');
 -- result:
 1
 -- !result
+<<<<<<< HEAD
 shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select count(*) from _statistics_.rejected_records where target_database='db_a_${uuid0}';" | tail -1
+=======
+shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select count(*) from _statistics_.rejected_records where target_database='db_b_${uuid0}';" | tail -1
+-- result:
+0
+0
+-- !result
+shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select count(*) > 0 from DEFAULT_CATALOG._statistics_.rejected_records where target_database='db_a_${uuid0}';" | tail -1
+-- result:
+0
+1
+-- !result
+shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select count(*) from DEFAULT_CATALOG._statistics_.rejected_records where target_database='db_b_${uuid0}';" | tail -1
+-- result:
+0
+0
+-- !result
+shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "set catalog DEFAULT_CATALOG; select count(*) > 0 from _statistics_.rejected_records where target_database='db_a_${uuid0}';" | tail -1
+-- result:
+0
+1
+-- !result
+shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "set catalog DEFAULT_CATALOG; select count(*) from _statistics_.rejected_records where target_database='db_b_${uuid0}';" | tail -1
+-- result:
+0
+0
+-- !result
+drop table db_b_${uuid0}.tb;
+-- result:
+-- !result
+create view db_b_${uuid0}.tb as select 1 as id;
+-- result:
+-- !result
+shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select count(*) from _statistics_.rejected_records where target_database='db_b_${uuid0}';" | tail -1
+-- result:
+0
+0
+-- !result
+drop view db_b_${uuid0}.tb;
+-- result:
+-- !result
+create materialized view db_b_${uuid0}.tb distributed by hash(id) buckets 1 refresh deferred manual
+    properties("replication_num" = "1") as select id, val from db_a_${uuid0}.ta;
+-- result:
+-- !result
+shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select count(*) from _statistics_.rejected_records where target_database='db_b_${uuid0}';" | tail -1
+-- result:
+0
+0
+-- !result
+shell: ${mysql_cmd} --user=testuser_${uuid0} --password='Test1234!' -e "select count(*) > 0 from _statistics_.rejected_records where target_database='db_a_${uuid0}';" | tail -1
+>>>>>>> 45a7734e1a1... [BugFix][RB-2171] Stop the row access policy of _statistics_.rejected_records from letting through rows of tables the user cannot SELECT (#71877)
 -- result:
 0
 
