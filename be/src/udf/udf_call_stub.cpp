@@ -166,16 +166,6 @@ StatusOr<ColumnPtr> AbstractArrowFuncCallStub::_convert_arrow_to_native(const ar
     ConvertFuncTree tree;
     RETURN_IF_ERROR(build_arrow_to_sr_convert_tree(*field_type.type(), return_type, field_type.nullable(), &tree));
 
-<<<<<<< HEAD
-=======
-    ConvertFunc converter = get_arrow_converter(field_type.type()->id(), _func_ctx->get_return_type().type,
-                                                field_type.nullable(), true);
-    if (UNLIKELY(converter == nullptr)) {
-        return Status::NotSupported(fmt::format("unsupported arrow type {} to starrocks type {}",
-                                                field_type.type()->ToString(),
-                                                static_cast<int>(_func_ctx->get_return_type().type)));
-    }
->>>>>>> bbef286 ([Refactor] Do not rely on implicit conversions in {fmt} calls  (#72022))
     // UDF return result is always nullable
     auto native_column = ColumnHelper::create_column(return_type, true);
     auto nullable_column = down_cast<NullableColumn*>(native_column.get());
