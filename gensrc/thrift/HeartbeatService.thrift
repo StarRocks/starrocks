@@ -55,6 +55,10 @@ struct TBackendInfo {
 
     11: optional Types.TPort arrow_flight_port
 
+    // A random id that the node's process draws at startup, so a restarted node reports a new one. FE aborts the
+    // stream load transactions that the old process began (TLoadTxnBeginRequest.process_uid).
+    12: optional Types.TUniqueId process_uid
+
     // Enterprise-only fields start at 50, reserve some fields for upstream StarRocks so a sync
     // never collides on ordinals.
     // The node handles the lake ADD/DROP INDEX fast path (TAlterTabletReqV2.only_add_index /

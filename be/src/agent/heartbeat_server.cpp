@@ -161,6 +161,7 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result, const TMaste
             reboot_time = static_cast<int64_t>(currTime);
         }
         heartbeat_result.backend_info.__set_reboot_time(reboot_time);
+        heartbeat_result.backend_info.__set_process_uid(get_process_uid());
     }
     if (process_exit_in_progress()) {
         // Just assume this response can reach the frontend side.

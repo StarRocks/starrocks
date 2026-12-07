@@ -32,7 +32,8 @@ public abstract class AbstractStreamLoadTask extends AbstractTxnStateChangeCallb
 
     public abstract void beginTxnFromFrontend(TransactionResult resp);
     public abstract void beginTxnFromFrontend(int channelId, int channelNum, TransactionResult resp);
-    public abstract void beginTxnFromBackend(TUniqueId requestId, String clientIp, long backendId, TransactionResult resp);
+    public abstract void beginTxnFromBackend(TUniqueId requestId, String clientIp, long backendId, TUniqueId processUid,
+                                             TransactionResult resp);
     public abstract TNetworkAddress tryLoad(int channelId, String tableName, TransactionResult resp) throws StarRocksException;
     public abstract TNetworkAddress executeTask(int channelId, String tableName, HttpHeaders headers, TransactionResult resp);
     public abstract void prepareChannel(int channelId, String tableName, HttpHeaders headers, TransactionResult resp);

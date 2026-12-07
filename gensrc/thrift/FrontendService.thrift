@@ -1092,6 +1092,8 @@ struct TLoadTxnBeginRequest {
     // begin from 101, in case of conflict with other's change
     101: optional string warehouse  // deprecated, use backend_id implicitly convey information about the warehouse
     102: optional i64 backend_id
+    // The process of the backend that begins the transaction. See TBackendInfo.process_uid.
+    103: optional Types.TUniqueId process_uid
 }
 
 struct TLoadTxnBeginResult {

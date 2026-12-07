@@ -200,6 +200,10 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
         // be multiple backends on the same physical node, so the ip is not unique
         // among backends, but backend id is unique.
         private long backendId = -1;
+        // The process of the coordinator backend, a random id that the backend draws at startup. Only set if
+        // sourceType is BE and the backend sends it. It tells the transactions that a process left behind when it
+        // restarted. Not persisted, like backendId.
+        private TUniqueId processUid;
 
         public TxnCoordinator() {
         }
@@ -215,13 +219,22 @@ public class TransactionState implements Writable, GsonPreProcessable, GsonPostP
         }
 
         public static TxnCoordinator fromBackend(String ip, long backendId) {
+            return fromBackend(ip, backendId, null);
+        }
+
+        public static TxnCoordinator fromBackend(String ip, long backendId, TUniqueId processUid) {
             TxnCoordinator coordinator = new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.BE, ip);
             coordinator.backendId = backendId;
+            coordinator.processUid = processUid;
             return coordinator;
         }
 
         public long getBackendId() {
             return backendId;
+        }
+
+        public TUniqueId getProcessUid() {
+            return processUid;
         }
 
         @Override

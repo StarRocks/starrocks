@@ -48,6 +48,7 @@ import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.LabelAlreadyUsedException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.common.util.DebugUtil;
 import com.starrocks.common.util.ThreadUtil;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
 import com.starrocks.common.util.concurrent.lock.LockType;
@@ -1382,6 +1383,31 @@ public class GlobalTransactionMgr implements MemoryTrackable {
                         Collections.emptyList(), Collections.emptyList());
             } catch (StarRocksException e) {
                 LOG.warn("Abort txn on coordinate BE {} failed, msg={}", coordinateHost, e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * A coordinate BE that restarts faster than it is found dead never gets abortTxnWhenCoordinateBeDown, and the
+     * loads that its old process coordinated would hold their transactions and labels until the transaction timeout.
+     * Abort the PREPARE transactions that the old process began, told by its process uid. The transactions of the new
+     * process carry another uid.
+     */
+    public void abortTxnWhenCoordinateBeRestart(long backendId, String host, TUniqueId oldProcessUid) {
+        for (DatabaseTransactionMgr dbTransactionMgr : dbIdToDatabaseTransactionMgrs.values()) {
+            List<Long> txnIds = dbTransactionMgr.getPrepareTxnIdsByCoordinateProcess(backendId, oldProcessUid);
+            if (txnIds.isEmpty()) {
+                continue;
+            }
+            LOG.info("coordinate BE {} (id {}) restarted, abort the transactions of its old process {}: {}",
+                    host, backendId, DebugUtil.printId(oldProcessUid), txnIds);
+            for (Long txnId : txnIds) {
+                try {
+                    dbTransactionMgr.abortTransaction(txnId, false, "coordinate BE restarted", null,
+                            Collections.emptyList(), Collections.emptyList());
+                } catch (StarRocksException e) {
+                    LOG.warn("Abort txn {} on restarted coordinate BE {} failed, msg={}", txnId, host, e.getMessage());
+                }
             }
         }
     }

@@ -2095,4 +2095,58 @@ public class GlobalTransactionMgrTest {
         assertEquals(TransactionStatus.COMMITTED, fakeEditLog.getTransaction(txn3).getTransactionStatus());
         assertEquals(PhysicalPartition.PARTITION_INIT_VERSION + 3, physicalPartition.getNextVersion());
     }
+
+    // A coordinator BE that restarts within the heartbeat retry window is never found dead. Its restart aborts the
+    // PREPARE transactions that its old process began, told by the process uid, and only those.
+    @Test
+    public void testAbortTxnWhenCoordinateBeRestart() throws StarRocksException {
+        FakeGlobalStateMgr.setGlobalStateMgr(masterGlobalStateMgr);
+        long backendId = 10001L;
+        String host = "192.168.0.1";
+        TUniqueId oldProcess = new TUniqueId(1L, 1L);
+        TUniqueId newProcess = new TUniqueId(2L, 2L);
+
+        long orphan = beginTxn("orphan", TransactionState.TxnCoordinator.fromBackend(host, backendId, oldProcess));
+        long ofNewProcess = beginTxn("new_process",
+                TransactionState.TxnCoordinator.fromBackend(host, backendId, newProcess));
+        // A backend that sends no process uid, or a transaction replayed from the edit log
+        long withoutProcess = beginTxn("without_process", TransactionState.TxnCoordinator.fromBackend(host, backendId));
+        long ofOtherBackend = beginTxn("other_backend",
+                TransactionState.TxnCoordinator.fromBackend(host, backendId + 1, new TUniqueId(3L, 3L)));
+        long feCoordinated = beginTxn("fe_coordinated",
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, host));
+        long committed = beginTxn("committed", TransactionState.TxnCoordinator.fromBackend(host, backendId, oldProcess));
+        masterTransMgr.commitTransaction(GlobalStateMgrTestUtil.testDbId1, committed, buildTransTablets(),
+                Lists.newArrayList(), null);
+        long prepared = beginTxn("prepared", TransactionState.TxnCoordinator.fromBackend(host, backendId, oldProcess));
+        masterTransMgr.prepareTransaction(GlobalStateMgrTestUtil.testDbId1, prepared, -1, buildTransTablets(),
+                Lists.newArrayList(), null);
+
+        masterTransMgr.abortTxnWhenCoordinateBeRestart(backendId, host, oldProcess);
+
+        TransactionState orphanState = masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, orphan);
+        assertEquals(TransactionStatus.ABORTED, orphanState.getTransactionStatus());
+        assertEquals("coordinate BE restarted", orphanState.getReason());
+        for (long txnId : List.of(ofNewProcess, withoutProcess, ofOtherBackend, feCoordinated)) {
+            TransactionState state = masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, txnId);
+            assertEquals(TransactionStatus.PREPARE, state.getTransactionStatus(), state.getLabel());
+        }
+        assertEquals(TransactionStatus.COMMITTED,
+                masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, committed).getTransactionStatus());
+        assertEquals(TransactionStatus.PREPARED,
+                masterTransMgr.getTransactionState(GlobalStateMgrTestUtil.testDbId1, prepared).getTransactionStatus());
+    }
+
+    private long beginTxn(String label, TransactionState.TxnCoordinator coordinator) throws StarRocksException {
+        return masterTransMgr.beginTransaction(GlobalStateMgrTestUtil.testDbId1,
+                Lists.newArrayList(GlobalStateMgrTestUtil.testTableId1), label, coordinator,
+                LoadJobSourceType.BACKEND_STREAMING, Config.stream_load_default_timeout_second);
+    }
+
+    private static List<TabletCommitInfo> buildTransTablets() {
+        return Lists.newArrayList(
+                new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId1),
+                new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId2),
+                new TabletCommitInfo(GlobalStateMgrTestUtil.testTabletId1, GlobalStateMgrTestUtil.testBackendId3));
+    }
 }

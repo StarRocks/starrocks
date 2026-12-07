@@ -1156,6 +1156,30 @@ public class FrontendServiceImplTest {
         Assertions.assertEquals(result.getStatus().getStatus_code(), TStatusCode.OK);
     }
 
+    // The transaction records the process of the backend that began it, so that FE can abort it when that process
+    // has gone.
+    @Test
+    public void testLoadTxnBeginRecordsCoordinatorProcess() throws Exception {
+        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+        TLoadTxnBeginRequest request = new TLoadTxnBeginRequest();
+        request.setLabel("test_label_coordinator_process");
+        request.setDb("test");
+        request.setTbl("site_access_auto");
+        request.setUser("root");
+        request.setPasswd("");
+        request.setBackend_id(10001L);
+        request.setProcess_uid(new TUniqueId(7L, 8L));
+
+        TLoadTxnBeginResult result = impl.loadTxnBegin(request);
+        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatus_code());
+        long dbId = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("test").getId();
+        TransactionState.TxnCoordinator coordinator = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
+                .getTransactionState(dbId, result.getTxnId()).getCoordinator();
+        Assertions.assertEquals(TransactionState.TxnSourceType.BE, coordinator.sourceType);
+        Assertions.assertEquals(10001L, coordinator.getBackendId());
+        Assertions.assertEquals(new TUniqueId(7L, 8L), coordinator.getProcessUid());
+    }
+
     @Test
     public void testLoadTxnRequestsRejectLeaderDemoting() throws Exception {
         new MockUp<GlobalStateMgr>() {

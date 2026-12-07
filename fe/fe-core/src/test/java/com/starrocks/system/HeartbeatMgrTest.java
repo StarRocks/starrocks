@@ -34,11 +34,14 @@
 
 package com.starrocks.system;
 
+import com.google.common.util.concurrent.MoreExecutors;
 import com.starrocks.catalog.FsBroker;
 import com.starrocks.common.Pair;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.LeaderDaemon;
 import com.starrocks.common.util.Util;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.persist.HbPackage;
 import com.starrocks.rpc.ThriftConnectionPool;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.server.NodeMgr;
@@ -57,6 +60,8 @@ import com.starrocks.thrift.TNetworkAddress;
 import com.starrocks.thrift.TRunMode;
 import com.starrocks.thrift.TStatus;
 import com.starrocks.thrift.TStatusCode;
+import com.starrocks.thrift.TUniqueId;
+import com.starrocks.transaction.GlobalTransactionMgr;
 import mockit.Expectations;
 import mockit.Mock;
 import mockit.MockUp;
@@ -279,6 +284,88 @@ public class HeartbeatMgrTest {
                 Assertions.assertEquals(TRunMode.SHARED_DATA, masterInfo.getRun_mode());
             }
         };
+    }
+
+    // A node that answers with another process uid than before restarted, maybe without ever being found dead. The
+    // leader aborts the transactions of its old process, off the heartbeat thread.
+    @Test
+    public void testRestartedBackendAbortsTxnsOfItsOldProcess(@Mocked SystemInfoService clusterInfo,
+                                                             @Mocked GlobalTransactionMgr txnMgr) {
+        ComputeNode cn = new ComputeNode(10001, "192.168.1.1", 9050);
+        new Expectations() {
+            {
+                nodeMgr.getClusterInfo();
+                minTimes = 0;
+                result = clusterInfo;
+
+                clusterInfo.getBackend(10001L);
+                minTimes = 0;
+                result = null;
+
+                clusterInfo.getComputeNode(10001L);
+                minTimes = 0;
+                result = cn;
+
+                globalStateMgr.getGlobalTransactionMgr();
+                minTimes = 0;
+                result = txnMgr;
+            }
+        };
+        TUniqueId processA = new TUniqueId(1L, 1L);
+        TUniqueId processB = new TUniqueId(2L, 2L);
+        TUniqueId processC = new TUniqueId(3L, 3L);
+        TUniqueId processD = new TUniqueId(4L, 4L);
+        TUniqueId processE = new TUniqueId(5L, 5L);
+
+        HeartbeatMgr mgr = newParkedHeartbeatMgr();
+        mgr.restartAbortExecutor = MoreExecutors.newDirectExecutorService();
+        // the first answer in this leader term
+        handleBackendHeartbeat(mgr, processA);
+        handleBackendHeartbeat(mgr, processA);
+        Deencapsulation.invoke(mgr, "handleHbResponse",
+                new BackendHbResponse(10001, TStatusCode.UNKNOWN, "connection refused"), false);
+        handleBackendHeartbeat(mgr, processB);
+        // a node that sends no process uid
+        handleBackendHeartbeat(mgr, null);
+        // a follower leaves it to the leader
+        BackendHbResponse replayed = backendHeartbeat(processC);
+        replayed.aliveStatus = HeartbeatResponse.AliveStatus.ALIVE;
+        HbPackage hbPackage = new HbPackage();
+        hbPackage.addHbResponse(replayed);
+        mgr.replayHearbeat(hbPackage);
+        handleBackendHeartbeat(mgr, processC);
+
+        // A new leader term starts without the processes seen in the last one.
+        mgr.start();
+        stopAndAwaitQuiesced(mgr);
+        mgr.restartAbortExecutor = MoreExecutors.newDirectExecutorService();
+        handleBackendHeartbeat(mgr, processD);
+        handleBackendHeartbeat(mgr, processE);
+
+        new Verifications() {
+            {
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processA);
+                times = 1;
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processB);
+                times = 1;
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processD);
+                times = 1;
+                txnMgr.abortTxnWhenCoordinateBeRestart(anyLong, anyString, (TUniqueId) any);
+                times = 3;
+            }
+        };
+    }
+
+    private static BackendHbResponse backendHeartbeat(TUniqueId processUid) {
+        BackendHbResponse response = new BackendHbResponse(10001, 9060, 8040, 8060, 0,
+                System.currentTimeMillis(), "", 8, 1L << 30);
+        response.setRebootTime(1000L);
+        response.setProcessUid(processUid);
+        return response;
+    }
+
+    private static void handleBackendHeartbeat(HeartbeatMgr mgr, TUniqueId processUid) {
+        Deencapsulation.invoke(mgr, "handleHbResponse", backendHeartbeat(processUid), false);
     }
 
     // With the mocked GlobalStateMgr (isReady() true, no valid leader lease) a real worker self-stops
