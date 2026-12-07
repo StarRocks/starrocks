@@ -622,7 +622,9 @@ final class BrokerLoadColumnMapping {
     /** Whether {@code sql} parses, as the sampler parses a CAST type, back to {@code type}; a parse that throws does not. */
     private static boolean readsBackAs(Type type, String sql) {
         try {
-            return SqlParser.parseType(sql, SqlModeHelper.MODE_DEFAULT).equals(type);
+            Expr parsed = SqlParser.parseSqlToExpr("CAST(NULL AS " + sql + ")", SqlModeHelper.MODE_DEFAULT);
+            return parsed instanceof CastExpr cast && cast.getTargetTypeDef() != null
+                    && cast.getTargetTypeDef().getType().equals(type);
         } catch (RuntimeException e) {
             return false;
         }

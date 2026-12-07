@@ -26,6 +26,7 @@ import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ImportColumnDesc;
+import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.LargeInPredicate;
 import com.starrocks.sql.ast.expression.StringLiteral;
@@ -491,7 +492,7 @@ public class BrokerLoadColumnMappingTest {
     @Test
     public void aColumnTheSampleWritesAtATypeThatReadsBackDifferentlyDeclinesOnlyTheDataTier() {
         Assertions.assertEquals(TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL64, 10, 2),
-                SqlParser.parseType(TypeFactory.createDecimalV2Type(10, 2).toSql(), SqlModeHelper.MODE_DEFAULT));
+                castType(TypeFactory.createDecimalV2Type(10, 2).toSql()));
         Column x2 = new Column("x2", TypeFactory.createDecimalV2Type(10, 2));
         schema.add(x2);
 
@@ -831,8 +832,7 @@ public class BrokerLoadColumnMappingTest {
     public void whereCastingToATypeThatReadsBackDifferentlyIsDeclined() {
         Assertions.assertTrue(Config.enable_decimal_v3);
         Assertions.assertEquals(TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL64, 10, 2),
-                SqlParser.parseType(new TypeDef(TypeFactory.createDecimalV2Type(10, 2)).toString(),
-                        SqlModeHelper.MODE_DEFAULT));
+                castType(new TypeDef(TypeFactory.createDecimalV2Type(10, 2)).toString()));
 
         assertWhereDeclined(resolve(defaultGroup("CAST(k AS DECIMALV2(10,2)) > 0")));
         // The translated slot is CAST(`pv` AS DECIMAL(10,2)).
@@ -951,12 +951,12 @@ public class BrokerLoadColumnMappingTest {
         context.setThreadLocalInfo();
     }
 
-    /** Resolves {@code groups} while {@code SqlParser.parseType(String, long)} throws {@code failure} on a DECIMAL. */
+    /** Resolves {@code groups} while parsing a CAST to a DECIMAL type throws {@code failure}. */
     private BrokerLoadColumnMapping.Result resolveWhileParsingADecimalTypeThrows(RuntimeException failure,
                                                                                  BrokerFileGroup... groups) {
         try (MockedStatic<SqlParser> ignored = mockStatic(SqlParser.class, invocation -> {
-            if (invocation.getMethod().getName().equals("parseType") && invocation.getArgument(1) instanceof Long
-                    && invocation.<String>getArgument(0).toUpperCase().startsWith("DECIMAL")) {
+            if (invocation.getMethod().getName().equals("parseSqlToExpr")
+                    && invocation.<String>getArgument(0).toUpperCase().startsWith("CAST(NULL AS DECIMAL")) {
                 throw failure;
             }
             return invocation.callRealMethod();
@@ -1024,6 +1024,11 @@ public class BrokerLoadColumnMappingTest {
 
     private static Expr parse(String sql) {
         return SqlParser.parseSqlToExpr(sql, SqlModeHelper.MODE_DEFAULT);
+    }
+
+    /** The type a CAST to {@code typeSql} parses back as. */
+    private static Type castType(String typeSql) {
+        return ((CastExpr) parse("CAST(NULL AS " + typeSql + ")")).getTargetTypeDef().getType();
     }
 
     private static List<String> names(List<Column> columns) {
