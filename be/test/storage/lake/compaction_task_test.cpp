@@ -25,6 +25,7 @@
 #include "column/schema.h"
 #include "common/config.h"
 #include "common/logging.h"
+#include "runtime/exec_env.h"
 #include "storage/chunk_helper.h"
 #include "storage/lake/compaction_test_utils.h"
 #include "storage/lake/delta_writer.h"
@@ -258,6 +259,80 @@ TEST_P(LakeDuplicateKeyCompactionTest, test_empty_tablet) {
     ASSERT_OK(publish_single_version(_tablet_metadata->id(), version + 1, txn_id).status());
     version++;
     ASSERT_EQ(0, read(version));
+}
+
+// https://github.com/StarRocks/starrocks/issues/85561: vertical compaction replays the source order recorded in the
+// key column group pass as indexes into the rowset iterators of every later pass, so every pass must build them in
+// the same order. The reader reads the rowsets one at a time, never on load_rowset_thread_pool, whose refused
+// submissions used to reorder them.
+TEST_P(LakeDuplicateKeyCompactionTest, test_one_row_rowsets_keep_rows_intact) {
+    // Three one-row rowsets, in this order. The key pass merges them as [B, C, A].
+    const std::vector<int> keys{30, 10, 20};
+    auto version = 1;
+    auto tablet_id = _tablet_metadata->id();
+    for (int key : keys) {
+        auto c0 = Int32Column::create();
+        auto c1 = Int32Column::create();
+        c0->append(key);
+        c1->append(key * 10);
+        Chunk chunk({std::move(c0), std::move(c1)}, _schema);
+        uint32_t index = 0;
+        auto txn_id = next_id();
+        ASSIGN_OR_ABORT(auto delta_writer, DeltaWriterBuilder()
+                                                   .set_tablet_manager(_tablet_mgr.get())
+                                                   .set_tablet_id(tablet_id)
+                                                   .set_txn_id(txn_id)
+                                                   .set_partition_id(_partition_id)
+                                                   .set_mem_tracker(_mem_tracker.get())
+                                                   .set_schema_id(_tablet_schema->id())
+                                                   .set_profile(&_dummy_runtime_profile)
+                                                   .build());
+        ASSERT_OK(delta_writer->open());
+        ASSERT_OK(delta_writer->write(chunk, &index, 1));
+        ASSERT_OK(delta_writer->finish_with_txnlog());
+        delta_writer->close();
+        ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+        version++;
+    }
+
+    auto* rowset_pool = ExecEnv::GetInstance()->load_rowset_thread_pool();
+    // A task counts as active while it runs, and as executed before it stops counting as active, so reading the
+    // active count first never misses a task.
+    auto rowset_pool_tasks = [rowset_pool]() {
+        const int64_t active = rowset_pool->active_threads();
+        return active + rowset_pool->total_executed_tasks();
+    };
+    const int64_t rowset_pool_tasks_before = rowset_pool_tasks();
+
+    auto txn_id = next_id();
+    auto task_context = std::make_unique<CompactionTaskContext>(txn_id, tablet_id, version, false, false, nullptr);
+    ASSIGN_OR_ABORT(auto task, _tablet_mgr->compact(task_context.get()));
+    check_task(task);
+    ASSERT_OK(task->execute(CompactionTask::kNoCancelFn));
+    EXPECT_EQ(rowset_pool_tasks_before, rowset_pool_tasks());
+    ASSERT_OK(publish_single_version(tablet_id, version + 1, txn_id).status());
+    version++;
+
+    ASSIGN_OR_ABORT(auto metadata, _tablet_mgr->get_tablet_metadata(tablet_id, version));
+    ASSERT_EQ(1, metadata->rowsets_size());
+    auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), metadata, *_schema);
+    ASSERT_OK(reader->prepare());
+    ASSERT_OK(reader->open(TabletReaderParams()));
+    auto chunk = ChunkHelper::new_chunk(*_schema, 128);
+    std::vector<std::pair<int, int>> rows;
+    while (true) {
+        chunk->reset();
+        auto st = reader->get_next(chunk.get());
+        if (st.is_end_of_file()) {
+            break;
+        }
+        ASSERT_OK(st);
+        for (size_t i = 0; i < chunk->num_rows(); ++i) {
+            rows.emplace_back(chunk->get(i)[0].get_int32(), chunk->get(i)[1].get_int32());
+        }
+    }
+    const std::vector<std::pair<int, int>> expected{{10, 100}, {20, 200}, {30, 300}};
+    EXPECT_EQ(expected, rows);
 }
 
 class LakeDuplicateKeyOverlapSegmentsCompactionTest : public LakeCompactionTest {
