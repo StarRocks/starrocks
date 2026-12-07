@@ -567,8 +567,7 @@ public class AST2SQLVisitor extends AST2StringVisitor {
         // type the original did not have (the same reason visitArrayExpr omits it). In both cases print the
         // untyped MAP{...} constructor (uppercase, like the other keywords and type names printed here) and let
         // analysis infer the type.
-        boolean typed = nodeType != null && nodeType.isMapType() && !AnalyzerUtils.containsNullType(nodeType);
-        if (typed) {
+        if (nodeType != null && nodeType.isMapType() && !AnalyzerUtils.containsNullType(nodeType)) {
             sb.append(nodeType.toString());
         } else {
             sb.append("MAP");
@@ -578,25 +577,10 @@ public class AST2SQLVisitor extends AST2StringVisitor {
             if (i > 0) {
                 sb.append(',');
             }
-            if (typed) {
-                sb.append(visit(node.getChild(i)) + ":" + visit(node.getChild(i + 1)));
-            } else {
-                sb.append(visitUntypedMapItem(node.getChild(i)) + ":" + visitUntypedMapItem(node.getChild(i + 1)));
-            }
+            sb.append(visit(node.getChild(i)) + ":" + visit(node.getChild(i + 1)));
         }
         sb.append("}");
         return sb.toString();
-    }
-
-    // Without the MAP<K,V> prefix, a key or value takes the type its own text implies. A DATE or DATETIME literal
-    // prints as a plain quoted string, which would come back as VARCHAR, e.g. map{DATE '2020-02-02':NULL} would
-    // lose its DATE key. Print such a literal with its type keyword so the concrete type survives.
-    private String visitUntypedMapItem(Expr item) {
-        String sql = visit(item);
-        if (item instanceof DateLiteral && !options.isEnableDigest()) {
-            return (item.getType().isDatetime() ? "DATETIME " : "DATE ") + sql;
-        }
-        return sql;
     }
 
     @Override
