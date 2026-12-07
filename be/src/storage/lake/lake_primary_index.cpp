@@ -501,7 +501,7 @@ Status LakePrimaryIndex::parallel_get(ThreadPoolToken* token, SegmentPKIterator*
     }
     if (token) {
         TRACE_COUNTER_SCOPE_LATENCY_US("parallel_get_wait_us");
-        token->wait(); // Wait for all submitted tasks to complete
+        RETURN_IF_ERROR(token->wait_and_check_dropped());
     }
 
     RETURN_IF_ERROR(status); // Check for errors from parallel tasks
@@ -569,7 +569,7 @@ Status LakePrimaryIndex::batch_parallel_get_rss_rowids(ThreadPoolToken* token,
 
     if (token) {
         TRACE_COUNTER_SCOPE_LATENCY_US("batch_parallel_get_rss_rowids_wait_us");
-        token->wait();
+        RETURN_IF_ERROR(token->wait_and_check_dropped());
     }
     RETURN_IF_ERROR(status);
 
@@ -664,7 +664,7 @@ Status LakePrimaryIndex::parallel_upsert(ThreadPoolToken* token, uint32_t rssid,
     // Synchronize parallel execution if enabled
     if (token) {
         TRACE_COUNTER_SCOPE_LATENCY_US("parallel_upsert_wait_us");
-        token->wait(); // Wait for all submitted tasks to complete
+        RETURN_IF_ERROR(token->wait_and_check_dropped());
 
         // Check for errors from parallel tasks
         RETURN_IF_ERROR(status);

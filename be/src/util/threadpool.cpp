@@ -148,6 +148,7 @@ void ThreadPoolToken::shutdown() {
 
     to_release = std::move(_entries);
     _pool->_total_queued_tasks -= to_release.size();
+    _num_dropped_tasks += to_release.size();
 
     switch (state()) {
     case State::IDLE:
@@ -192,6 +193,17 @@ void ThreadPoolToken::wait() {
     std::unique_lock l(_pool->_lock);
     _pool->check_not_pool_thread_unlocked();
     _not_running_cond.wait(l, [&]() { return !is_active(); });
+}
+
+Status ThreadPoolToken::wait_and_check_dropped() {
+    std::unique_lock l(_pool->_lock);
+    _pool->check_not_pool_thread_unlocked();
+    _not_running_cond.wait(l, [&]() { return !is_active(); });
+    if (_num_dropped_tasks > 0) {
+        return Status::Aborted(Substitute("$0 queued tasks were dropped by a thread pool shutdown without running",
+                                          _num_dropped_tasks));
+    }
+    return Status::OK();
 }
 
 bool ThreadPoolToken::wait_for(const MonoDelta& delta) {
@@ -337,6 +349,7 @@ void ThreadPool::shutdown() {
     _queue.clear();
     for (auto* t : _tokens) {
         if (!t->_entries.empty()) {
+            t->_num_dropped_tasks += t->_entries.size();
             to_release.emplace_back(std::move(t->_entries));
         }
         switch (t->state()) {
