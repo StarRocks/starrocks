@@ -225,7 +225,7 @@ This tutorial creates vector indexes while creating tables. You can also append 
 
 - **Default**: 16
 - **Required**: No
-- **Description**: IVFPQ-specific parameter. Number of clusters, or inverted lists. It must be an integer greater than or equal to `1`. With IVFPQ, the dataset is divided into clusters, and the centroid of each cluster corresponds to an inverted list. A vector search will first find the cluster centroid closest to the data point, and then retrieve the nearest neibors in the corresponding inverted list. Therefore, the value of `nlist` will affect the accuracy and efficiency of the search. The larger the value of `nlist`, the finer the granularity of clustering, thus the higher the search accuracy, but also the higher the search complexity.
+- **Description**: IVFPQ-specific parameter. Number of clusters, or inverted lists. It must be an integer greater than or equal to `1`. With IVFPQ, the dataset is divided into clusters, and the centroid of each cluster corresponds to an inverted list. A vector search will first find the cluster centroid closest to the data point, and then retrieve the nearest neighbors in the corresponding inverted list. Therefore, the value of `nlist` will affect the accuracy and efficiency of the search. The larger the value of `nlist`, the finer the granularity of clustering, thus the higher the search accuracy, but also the higher the search complexity.
 
 ##### M_IVFPQ
 
@@ -451,7 +451,7 @@ LIMIT 1;
 
 #### Fine tune index parameters for search
 
-Parameter tuning is essential in vector search, as it affects both performance and accuracy. It is recommended to tune the search paramters on a small dataset and move to large datasets only when expected recall and latency are achieved.
+Parameter tuning is essential in vector search, as it affects both performance and accuracy. It is recommended to tune the search parameters on a small dataset and move to large datasets only when expected recall and latency are achieved.
 
 Search parameters are passed through the [`ann_params`](../../sql-reference/System_variable.md#ann_params) session variable or hints in SQL statements.
 

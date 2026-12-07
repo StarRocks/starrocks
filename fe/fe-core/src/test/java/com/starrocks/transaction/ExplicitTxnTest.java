@@ -23,15 +23,21 @@ import com.starrocks.common.AnalysisException;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReportException;
+import com.starrocks.common.LoadException;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.Status;
+import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.util.concurrent.lock.LockTimeoutException;
+import com.starrocks.load.EtlStatus;
 import com.starrocks.load.loadv2.JobState;
 import com.starrocks.load.loadv2.LoadJob;
+import com.starrocks.load.loadv2.LoadJobFinalOperation;
 import com.starrocks.load.loadv2.LoadMgr;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.mysql.MysqlChannel;
 import com.starrocks.mysql.MysqlSerializer;
+import com.starrocks.persist.EditLog;
+import com.starrocks.persist.WALApplier;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ConnectProcessor;
 import com.starrocks.qe.DefaultCoordinator;
@@ -56,6 +62,7 @@ import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.task.LoadEtlTask;
+import com.starrocks.thrift.TStatusCode;
 import com.starrocks.thrift.TUniqueId;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Invocation;
@@ -85,7 +92,11 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -888,6 +899,331 @@ public class ExplicitTxnTest {
             } finally {
                 cleanupExplicitState(txnMgr, txnMgr.getTransactionState(database.getId(), txnId));
             }
+        }
+    }
+
+    private static DefaultCoordinator succeededLoadCoordinator() {
+        DefaultCoordinator coordinator = mock(DefaultCoordinator.class);
+        when(coordinator.isDone()).thenReturn(true);
+        when(coordinator.getExecStatus()).thenReturn(Status.OK);
+        when(coordinator.getLoadCounters()).thenReturn(Map.of(LoadEtlTask.DPP_NORMAL_ALL, "1"));
+        return coordinator;
+    }
+
+    private static ConnectContext newLoadContext() {
+        ConnectContext context = new ConnectContext();
+        context.setThreadLocalInfo();
+        context.setGlobalStateMgr(GlobalStateMgr.getCurrentState());
+        context.setQualifiedUser("u1");
+        context.setCurrentUserIdentity(new UserIdentity("u1", "%"));
+        return context;
+    }
+
+    // Begins an explicit transaction with this label and registers it the way the DML path does before it runs a
+    // statement of the transaction.
+    private static void beginAndRegister(ConnectContext context, String label) throws Exception {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        GlobalTransactionMgr txnMgr = globalStateMgr.getGlobalTransactionMgr();
+        Database database = globalStateMgr.getLocalMetastore().getDb("db1");
+        Table table = globalStateMgr.getLocalMetastore().getTable("db1", "tbl1");
+        TransactionStmtExecutor.beginStmt(context, new BeginStmt(NodePosition.ZERO, label));
+        long txnId = context.getTxnId();
+        context.setExecutionId(new TUniqueId(32, txnId));
+        txnMgr.registerExplicitTransactionState(txnId, database.getId());
+        txnMgr.activateExplicitTransactionTable(txnId, database.getId(), table.getId());
+    }
+
+    // Runs one DELETE of the explicit transaction of this context the way the DML path does.
+    private static ExplicitTxnState.ExplicitTxnStateItem runDelete(ConnectContext context, DefaultCoordinator coordinator)
+            throws Exception {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        Database database = globalStateMgr.getLocalMetastore().getDb("db1");
+        Table table = globalStateMgr.getLocalMetastore().getTable("db1", "tbl1");
+        DeleteStmt delete = (DeleteStmt) SqlParser.parseSingleStatement(
+                "delete from db1.tbl1 where c1 = 1", context.getSessionVariable().getSqlMode());
+        return TransactionStmtExecutor.load(
+                database, table, new ExecPlan(), delete, delete.getOrigStmt(), context, coordinator);
+    }
+
+    // Begins an explicit transaction with this label, runs one DELETE in it the way the DML path does, and returns the
+    // load job of the DELETE.
+    private static LoadJob beginWithLoad(ConnectContext context, String label, DefaultCoordinator coordinator)
+            throws Exception {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        beginAndRegister(context, label);
+        ExplicitTxnState.ExplicitTxnStateItem item = runDelete(context, coordinator);
+        globalStateMgr.getGlobalTransactionMgr().getExplicitTxnState(context.getTxnId()).addTransactionItem(item);
+        LoadJob job = globalStateMgr.getLoadMgr().getLoadJobs(label).get(0);
+        Assertions.assertEquals(JobState.LOADING, job.getState());
+        return job;
+    }
+
+    // How a statement of an explicit transaction ends after its transaction timed out under it.
+    private enum StatementEnd {
+        LOAD_ERROR,
+        UNEXPECTED_EXCEPTION,
+        SUCCESS
+    }
+
+    // A coordinator whose statement outlives its transaction: while the statement waits for it, the transaction times
+    // out and the transaction timeout checker runs, which aborts the transaction and drops its explicit state. The
+    // statement then ends the given way.
+    private static DefaultCoordinator coordinatorOutlivingTransaction(long dbId, long txnId, StatementEnd end,
+                                                                      String error, String trackingUrl) {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        GlobalTransactionMgr txnMgr = globalStateMgr.getGlobalTransactionMgr();
+        DefaultCoordinator coordinator = mock(DefaultCoordinator.class);
+        doAnswer(invocation -> {
+            long expiredPrepareTime = System.currentTimeMillis() - 3600_000L;
+            txnMgr.getExplicitTxnState(txnId).getTransactionState().setPrepareTime(expiredPrepareTime);
+            txnMgr.getTransactionState(dbId, txnId).setPrepareTime(expiredPrepareTime);
+            txnMgr.abortTimeoutTxns();
+            globalStateMgr.getLoadMgr().endResidualInsertJobs();
+            if (end == StatementEnd.UNEXPECTED_EXCEPTION) {
+                throw new IllegalStateException(error);
+            }
+            return true;
+        }).when(coordinator).join(anyInt());
+        when(coordinator.isDone()).thenReturn(true);
+        when(coordinator.getExecStatus()).thenReturn(
+                end == StatementEnd.LOAD_ERROR ? new Status(TStatusCode.INTERNAL_ERROR, error) : Status.OK);
+        when(coordinator.getLoadCounters()).thenReturn(Map.of(LoadEtlTask.DPP_NORMAL_ALL, "1"));
+        when(coordinator.getTrackingUrl()).thenReturn(trackingUrl);
+        return coordinator;
+    }
+
+    @Test
+    public void testTimedOutTransactionEndsLoadJobAndReportsAbort() throws Exception {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        GlobalTransactionMgr txnMgr = globalStateMgr.getGlobalTransactionMgr();
+        long dbId = globalStateMgr.getLocalMetastore().getDb("db1").getId();
+        DefaultCoordinator coordinator = succeededLoadCoordinator();
+        ConnectContext context = newLoadContext();
+
+        for (boolean commit : List.of(true, false)) {
+            LoadJob job = beginWithLoad(context, "explicit-timeout-" + (commit ? "commit" : "rollback"), coordinator);
+            long txnId = context.getTxnId();
+            try {
+                // Let the transaction time out, then run what the transaction timeout checker runs.
+                long expiredPrepareTime = System.currentTimeMillis() - 3600_000L;
+                txnMgr.getExplicitTxnState(txnId).getTransactionState().setPrepareTime(expiredPrepareTime);
+                txnMgr.getTransactionState(dbId, txnId).setPrepareTime(expiredPrepareTime);
+                txnMgr.abortTimeoutTxns();
+                globalStateMgr.getLoadMgr().endResidualInsertJobs();
+
+                Assertions.assertNull(txnMgr.getExplicitTxnState(txnId));
+                Assertions.assertEquals(TransactionStatus.ABORTED,
+                        txnMgr.getTransactionState(dbId, txnId).getTransactionStatus());
+                Assertions.assertEquals(JobState.CANCELLED, job.getState());
+                Assertions.assertEquals("Cancelled since transaction aborted: "
+                        + DatabaseTransactionMgr.TXN_TIMEOUT_BY_MANAGER, job.getFailMsg().getMsg());
+
+                // The COMMIT or ROLLBACK that the session sends afterwards names the abort.
+                context.getState().reset();
+                if (commit) {
+                    TransactionStmtExecutor.commitStmt(context, new CommitStmt(NodePosition.ZERO));
+                } else {
+                    TransactionStmtExecutor.rollbackStmt(context, new RollbackStmt(NodePosition.ZERO));
+                }
+                Assertions.assertTrue(context.getState().isError());
+                Assertions.assertEquals("Transaction " + txnId + " has been aborted: "
+                        + DatabaseTransactionMgr.TXN_TIMEOUT_BY_MANAGER, context.getState().getErrorMessage());
+                Assertions.assertEquals(0, context.getTxnId());
+            } finally {
+                txnMgr.clearExplicitTxnState(txnId);
+                context.setTxnId(0);
+            }
+        }
+    }
+
+    @Test
+    public void testResidualCleanupWaitsForExplicitTransactionState() throws Exception {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        GlobalTransactionMgr txnMgr = globalStateMgr.getGlobalTransactionMgr();
+        long dbId = globalStateMgr.getLocalMetastore().getDb("db1").getId();
+        ConnectContext context = newLoadContext();
+        LoadJob job = beginWithLoad(context, "explicit-aborted-before-rollback", succeededLoadCoordinator());
+        long txnId = context.getTxnId();
+        try {
+            // While its explicit state is there, an aborted transaction still has a COMMIT or ROLLBACK to record the
+            // final state of its jobs, for example a ROLLBACK that has aborted it but not yet recorded the jobs.
+            txnMgr.abortTransaction(dbId, txnId, "aborted before rollback");
+            globalStateMgr.getLoadMgr().endResidualInsertJobs();
+            Assertions.assertEquals(JobState.LOADING, job.getState());
+
+            // A closing session drops the state, and then no statement will.
+            context.cleanup();
+            Assertions.assertNull(txnMgr.getExplicitTxnState(txnId));
+            globalStateMgr.getLoadMgr().endResidualInsertJobs();
+            Assertions.assertEquals(JobState.CANCELLED, job.getState());
+            Assertions.assertEquals("Cancelled since transaction aborted: aborted before rollback",
+                    job.getFailMsg().getMsg());
+        } finally {
+            txnMgr.clearExplicitTxnState(txnId);
+            context.setTxnId(0);
+        }
+    }
+
+    @Test
+    public void testResidualCleanupLeavesLoadJobOfRunningStatement() throws Exception {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        GlobalTransactionMgr txnMgr = globalStateMgr.getGlobalTransactionMgr();
+        long dbId = globalStateMgr.getLocalMetastore().getDb("db1").getId();
+        ConnectContext context = newLoadContext();
+        String trackingUrl = "http://127.0.0.1:8040/api/_load_error_log?file=explicit_timeout_running";
+        String error = "write failed after the transaction aborted";
+
+        for (StatementEnd end : StatementEnd.values()) {
+            String label = "explicit-timeout-while-running-" + end.name();
+            beginAndRegister(context, label);
+            long txnId = context.getTxnId();
+            try {
+                // The transaction times out while its statement runs: the timeout checker aborts it and drops its
+                // explicit state, and the residual cleanup runs before the statement returns.
+                DefaultCoordinator coordinator = coordinatorOutlivingTransaction(dbId, txnId, end, error, trackingUrl);
+                if (end == StatementEnd.LOAD_ERROR) {
+                    Assertions.assertThrows(LoadException.class, () -> runDelete(context, coordinator));
+                } else if (end == StatementEnd.UNEXPECTED_EXCEPTION) {
+                    Assertions.assertThrows(IllegalStateException.class, () -> runDelete(context, coordinator));
+                } else {
+                    runDelete(context, coordinator);
+                }
+                Assertions.assertNull(txnMgr.getExplicitTxnState(txnId));
+                LoadJob job = globalStateMgr.getLoadMgr().getLoadJobs(label).get(0);
+
+                if (end == StatementEnd.LOAD_ERROR) {
+                    // The failed statement recorded the final state itself, with its error and tracking URL.
+                    Assertions.assertEquals(JobState.CANCELLED, job.getState());
+                    Assertions.assertTrue(job.getFailMsg().getMsg().startsWith("Cancelled, msg: ")
+                            && job.getFailMsg().getMsg().contains(error), job.getFailMsg().getMsg());
+                    Assertions.assertEquals(trackingUrl,
+                            Deencapsulation.<EtlStatus>getField(job, "loadingStatus").getTrackingUrl());
+                } else {
+                    // The cleanup left the job to the running statement. Once the statement has returned without
+                    // ending the job, the next round of the cleanup ends it: the transaction is aborted and its
+                    // explicit state is gone, so no COMMIT or ROLLBACK will.
+                    Assertions.assertEquals(JobState.LOADING, job.getState());
+                    globalStateMgr.getLoadMgr().endResidualInsertJobs();
+                    Assertions.assertEquals(JobState.CANCELLED, job.getState());
+                    Assertions.assertEquals("Cancelled since transaction aborted: "
+                            + DatabaseTransactionMgr.TXN_TIMEOUT_BY_MANAGER, job.getFailMsg().getMsg());
+                }
+            } finally {
+                txnMgr.clearExplicitTxnState(txnId);
+                context.setTxnId(0);
+            }
+        }
+    }
+
+    @Test
+    public void testRollbackAcceptsLoadJobEndedByResidualCleanup() throws Exception {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        GlobalTransactionMgr txnMgr = globalStateMgr.getGlobalTransactionMgr();
+        LoadMgr loadMgr = globalStateMgr.getLoadMgr();
+        ConnectContext context = newLoadContext();
+        AtomicLong rollingBackTxnId = new AtomicLong();
+        AtomicReference<LoadJob> jobToRemove = new AtomicReference<>();
+        // The transaction is past its timeout, and the timeout checker runs right after the ROLLBACK aborts it, before
+        // the ROLLBACK records the job: the checker drops the explicit state, whose copy of the transaction still counts
+        // as timed out, and the residual cleanup ends the job. With label_keep_max_num jobs or more in LoadMgr,
+        // LoadMgr.removeOldLoadJob can then remove the ended job before the ROLLBACK records it.
+        new MockUp<GlobalTransactionMgr>() {
+            @Mock
+            public void abortTransaction(Invocation invocation, long dbId, long transactionId, String reason,
+                                         List<TabletCommitInfo> finishedTablets, List<TabletFailInfo> failedTablets,
+                                         TxnCommitAttachment txnCommitAttachment) throws StarRocksException {
+                invocation.proceed(dbId, transactionId, reason, finishedTablets, failedTablets, txnCommitAttachment);
+                if (transactionId == rollingBackTxnId.get()) {
+                    GlobalTransactionMgr mgr = invocation.getInvokedInstance();
+                    mgr.abortTimeoutTxns();
+                    loadMgr.endResidualInsertJobs();
+                    if (jobToRemove.get() != null) {
+                        Deencapsulation.invoke(loadMgr, "unprotectedRemoveJobReleatedMeta", jobToRemove.get());
+                    }
+                }
+            }
+        };
+
+        for (boolean removed : List.of(false, true)) {
+            LoadJob job = beginWithLoad(context, "explicit-rollback-meets-residual-cleanup-" + removed,
+                    succeededLoadCoordinator());
+            long txnId = context.getTxnId();
+            rollingBackTxnId.set(txnId);
+            jobToRemove.set(removed ? job : null);
+            try {
+                txnMgr.getExplicitTxnState(txnId).getTransactionState()
+                        .setPrepareTime(System.currentTimeMillis() - 3600_000L);
+                context.getState().reset();
+                TransactionStmtExecutor.rollbackStmt(context, new RollbackStmt(NodePosition.ZERO));
+
+                Assertions.assertFalse(context.getState().isError(), context.getState().getErrorMessage());
+                Assertions.assertEquals(0, context.getTxnId());
+                // The job ended once, by the cleanup, with the abort of the ROLLBACK.
+                Assertions.assertEquals(JobState.CANCELLED, job.getState());
+                Assertions.assertEquals("Cancelled since transaction aborted: rollback transaction by user",
+                        job.getFailMsg().getMsg());
+                Assertions.assertEquals(removed, loadMgr.getLoadJob(job.getId()) == null);
+            } finally {
+                txnMgr.clearExplicitTxnState(txnId);
+                context.setTxnId(0);
+            }
+        }
+    }
+
+    @Test
+    public void testInsertJobEndsOnceWhenTwoCallersEndIt() throws Exception {
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        GlobalTransactionMgr txnMgr = globalStateMgr.getGlobalTransactionMgr();
+        LoadMgr loadMgr = globalStateMgr.getLoadMgr();
+        long dbId = globalStateMgr.getLocalMetastore().getDb("db1").getId();
+        ConnectContext context = newLoadContext();
+        LoadJob job = beginWithLoad(context, "explicit-load-job-ended-once", succeededLoadCoordinator());
+        long txnId = context.getTxnId();
+        // A ROLLBACK and the residual cleanup end the job at the same time: the first one holds the job while its final
+        // state is written, and the second one comes in meanwhile.
+        CountDownLatch firstWriting = new CountDownLatch(1);
+        CountDownLatch releaseFirst = new CountDownLatch(1);
+        AtomicInteger endRecords = new AtomicInteger();
+        new MockUp<EditLog>() {
+            @Mock
+            public void logEndLoadJob(Invocation invocation, LoadJobFinalOperation operation, WALApplier walApplier) {
+                if (operation.getId() == job.getId() && endRecords.incrementAndGet() == 1) {
+                    firstWriting.countDown();
+                    awaitLatch(releaseFirst, "the second caller did not come in");
+                }
+                invocation.proceed(operation, walApplier);
+            }
+        };
+        String cleanupMsg = "Cancelled since transaction aborted: rollback transaction by user";
+        AtomicBoolean firstEnded = new AtomicBoolean();
+        AtomicBoolean secondEnded = new AtomicBoolean(true);
+        Thread first = new Thread(() -> firstEnded.set(loadMgr.tryRecordFinishedOrCancelledInsertJob(
+                job.getId(), cleanupMsg, "")));
+        Thread second = new Thread(() -> secondEnded.set(loadMgr.tryRecordFinishedOrCancelledInsertJob(
+                job.getId(), "rollback transaction by user", "")));
+        try {
+            first.start();
+            awaitLatch(firstWriting, "the first caller did not write the final state");
+            second.start();
+            // The second caller waits for the job's lock until the first has applied the final state.
+            long deadline = System.currentTimeMillis() + 10_000L;
+            while (second.getState() != Thread.State.WAITING && System.currentTimeMillis() < deadline) {
+                Thread.sleep(1);
+            }
+            Assertions.assertEquals(Thread.State.WAITING, second.getState());
+            releaseFirst.countDown();
+            first.join(10_000L);
+            second.join(10_000L);
+
+            Assertions.assertTrue(firstEnded.get());
+            Assertions.assertFalse(secondEnded.get());
+            Assertions.assertEquals(1, endRecords.get());
+            Assertions.assertEquals(JobState.CANCELLED, job.getState());
+            Assertions.assertEquals(cleanupMsg, job.getFailMsg().getMsg());
+        } finally {
+            releaseFirst.countDown();
+            cleanupExplicitState(txnMgr, txnMgr.getTransactionState(dbId, txnId));
+            context.setTxnId(0);
         }
     }
 

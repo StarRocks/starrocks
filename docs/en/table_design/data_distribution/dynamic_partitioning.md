@@ -81,7 +81,7 @@ time_unit ::=
 
 ### Example
 
-1. Create partitions by manually defining value ranges based on date type partitioing column.
+1. Create partitions by manually defining value ranges based on date type partitioning column.
 
    ```SQL
    PARTITION BY RANGE(date_col)(
@@ -91,7 +91,7 @@ time_unit ::=
    )
    ```
 
-2. Create partitions by manually defining value ranges based on integer type partitioing column.
+2. Create partitions by manually defining value ranges based on integer type partitioning column.
 
    ```SQL
    PARTITION BY RANGE (int_col) (

@@ -77,6 +77,7 @@ import com.starrocks.planner.ResultSink;
 import com.starrocks.planner.RuntimeFilterDescription;
 import com.starrocks.planner.ScanNode;
 import com.starrocks.planner.StreamLoadPlanner;
+import com.starrocks.planner.TableFunctionTableSink;
 import com.starrocks.proto.PPlanFragmentCancelReason;
 import com.starrocks.proto.PQueryStatistics;
 import com.starrocks.qe.scheduler.Coordinator;
@@ -148,6 +149,8 @@ public class DefaultCoordinator extends Coordinator {
     private static final int DEFAULT_PROFILE_TIMEOUT_SECOND = 2;
     // Cap on how many pending instances are named individually, so a wide fan-out cannot blow up the log.
     private static final int MAX_LOGGED_UNREPORTED_INSTANCES = 20;
+    // How often waitForTableFunctionTableSinksToStop looks at the instances again.
+    private static final long INSTANCE_STOP_POLL_INTERVAL_MS = 100L;
     // Matches the value of a `host: x`, `host=x` or `host [x]` fragment in a BE error message.
     private static final Pattern HOST_VALUE_PATTERN =
             Pattern.compile("(?i)(\\bhost\\s*(?:[:=]\\s*|\\[\\s*))[^\\s,;)\\]]+");
@@ -1823,6 +1826,29 @@ public class DefaultCoordinator extends Coordinator {
             return shortCircuitExecutor.buildQueryProfile(needMerge);
         }
         return queryProfile.buildQueryProfile(needMerge);
+    }
+
+    @Override
+    public boolean waitForTableFunctionTableSinksToStop(long timeoutMs) throws InterruptedException {
+        long deadlineMs = System.currentTimeMillis() + timeoutMs;
+        // the instances of the other fragments scan or exchange data, and touch no file of the sink
+        List<FragmentInstanceExecState> running = executionDAG.getExecutions().stream()
+                .filter(execState -> execState.getFragmentInstance() != null && execState.getFragmentInstance()
+                        .getExecFragment().getPlanFragment().getSink() instanceof TableFunctionTableSink)
+                .collect(Collectors.toCollection(ArrayList::new));
+        running.forEach(execState -> execState.cancelAfterUnknownDeployment(PPlanFragmentCancelReason.INTERNAL_ERROR,
+                "the deployment of the instance got no answer"));
+        while (true) {
+            running.removeIf(FragmentInstanceExecState::hasStopped);
+            if (running.isEmpty()) {
+                return true;
+            }
+            long leftMs = deadlineMs - System.currentTimeMillis();
+            if (leftMs <= 0) {
+                return false;
+            }
+            Thread.sleep(Math.min(leftMs, INSTANCE_STOP_POLL_INTERVAL_MS));
+        }
     }
 
     /**

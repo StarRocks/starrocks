@@ -331,6 +331,15 @@ This topic introduces the following types of BE configurations:
 - Description: The expire time of bRPC stub cache. The default value is 60 minutes.
 - Introduced in: -
 
+### brpc_stub_selection_policy
+
+- Default: round_robin
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: How an exchange sends each RPC to a remote BE when it holds more than one bRPC connection to it (see `brpc_max_connections_per_server`). Valid value: `round_robin`, which sends every RPC of an exchange channel on the connection the channel got when it was created; channels get connections in round-robin order. A change applies to queries that start after it.
+- Introduced in: -
+
 ### compress_rowbatches
 
 - Default: true
