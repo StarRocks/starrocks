@@ -151,7 +151,6 @@ private:
     // _segments.empty()) so a zero-segment rowset loads once, and stays false on a transient
     // failure so a retry re-attempts it (issue #75203).
     bool _segments_loaded = false;
-    bool _parallel_load;
     // only takes effect when rowset is overlapped, tells how many segments will be used in compaction,
     // default is 0 means every segment will be used.
     // only used for compaction
