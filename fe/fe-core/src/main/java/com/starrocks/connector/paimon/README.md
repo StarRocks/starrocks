@@ -53,7 +53,7 @@ explicit NATIVE reports an error. Explicit JNI stays on Java.
 
 ### System tables: library support versus SR integration
 
-Local probes on 2026-10-19 used the same packaged CPP 0.3.0 and Java 2.0.0 libraries:
+Local probes verified against CPP `0.4.0` and Java `2.0.0` libraries:
 
 | System table | Direct CPP planning and reading | Current SR native path |
 | --- | --- | --- |
@@ -82,14 +82,14 @@ same conservative timestamp, nullable MAP-key and schema-conversion checks.
 | --- | --- |
 | Raw-file fast path | Parquet/ORC with compatible selected field IDs, names and types. BLOB, timestamp precision above 6, and ORC timestamp/TIME projections skip this path. Renames and drop/re-add with a different field ID require SDK handling. |
 | File formats | Native supports Parquet, ORC, Avro and BLOB. JSON/CSV/TEXT use JNI in AUTO. Check actual files and current/historical schema format options. |
-| Whole-schema parsing | TIME, MULTISET and VECTOR in current or historical schemas block native, even if unselected. JNI fallback does not imply SR supports selecting that type; selected MULTISET is rejected by FE. |
+| Whole-schema & type checks | `MULTISET` and non-`{0, 3, 6, 9}` timestamp precisions in current or historical schemas block native, even if unselected. `TIME` and `VECTOR` only block native when selected/merge-required or when Avro files are read (since `AvroFileBatchReader` parses full file schemas). JNI fallback does not imply SR supports selecting that type; selected MULTISET is rejected by FE. |
 | Primary-key tables | Fixed and dynamic buckets, including `bucket=-1`, were tested for reads. Bucket mode alone is not a JNI criterion. This does not establish native write support. |
-| Merge semantics | Deduplicate, first-row, partial-update and aggregation were tested. Required aggregates depend on the selected fields, primary keys, sequence dependencies and file layout. `product`, `collect` and `merge_map` require JNI when actually needed for merging. Other aggregate/type combinations are constrained by `supportsAggregateFunctions()`. |
+| Merge semantics | Deduplicate, first-row, partial-update and aggregation were tested. Required aggregates depend on the selected fields, primary keys, sequence dependencies and file layout. `paimon-cpp` 0.4.0 unlocks native `product`, `collect`, `merge_map`, `nested_update`, `hll_sketch` and `theta_sketch` alongside `sum`, `min`, `max`, `bool_or`, `bool_and`, `listagg` and `*_value`; other or type-mismatched functions fall back to JNI (`MERGE_FUNCTION`). |
 | Legacy raw-convertible files | Missing delete-row counts can still trigger the native merge reader. Raw-convertible alone does not prove SDK reads need no merge. |
 | Schema evolution | AUTO accepts unchanged types, integral widening and FLOAT-to-DOUBLE. Other changes conservatively use JNI. Tests found nested evolution failures and scalar conversion differences; ordinary nested reads without evolution were also tested. |
-| Deletion vectors | Actual bitmap64 deletion vectors block native when enabled in current or historical options. Safe SR raw-file reads remain eligible. |
+| Deletion vectors | Both 32-bit and `bitmap64` deletion vectors are natively supported in `paimon-cpp` 0.4.0. |
 | ORC legacy TIMESTAMP_LTZ | Native can fail while initializing an unselected historical field. Check both current and historical legacy options and the file schema. |
-| SDK timestamps | Conservative JNI in AUTO: negative fractional timestamps can fail during Arrow-to-SR conversion, and nanosecond timestamps can overflow. Eligible Parquet raw reads at precision <= 6 remain available. |
+| SDK timestamps | Precisions `0`, `3`, and `6` (for both `TIMESTAMP` and `TIMESTAMP_LTZ`, after fixing negative fractional Arrow conversion) run natively across Parquet, ORC (`orc.timestamp-ltz.legacy.type=false`), and Avro. Precision `9` (Arrow nanosecond overflow outside 1677-2262) and non-`{0, 3, 6, 9}` precisions fall back to JNI (`TIMESTAMP`). Eligible Parquet raw reads at precision <= 6 remain available. |
 | Nullable MAP keys | ORC/Avro can contain NULL keys that fail native-to-SR conversion. AUTO conservatively uses JNI for relevant fields; non-nullable keys and Parquet are not rejected by this rule. |
 | BLOB / VARIANT | Selected BLOB requires native. JNI rejects selected BLOB/VARIANT, including nested occurrences. Excluding those columns may permit JNI; an impossible combination fails planning. |
 

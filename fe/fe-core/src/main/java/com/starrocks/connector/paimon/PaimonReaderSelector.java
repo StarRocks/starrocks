@@ -52,7 +52,7 @@ public final class PaimonReaderSelector {
     public enum Reason {
         RAW_FILES, NATIVE_SUPPORTED, EXPLICIT_MODE, SYSTEM_SPLIT, INDEXED_SPLIT,
         UNKNOWN_SCHEMA, FILE_FORMAT, TABLE_SCHEMA, SCHEMA_EVOLUTION, MERGE_FUNCTION,
-        DELETION_VECTOR, ORC_LEGACY_TIMESTAMP, TIMESTAMP, NULLABLE_MAP_KEY, SPLIT_PROTOCOL,
+        ORC_LEGACY_TIMESTAMP, TIMESTAMP, NULLABLE_MAP_KEY, SPLIT_PROTOCOL,
         PRIMARY_KEY_INDEXED_SPLIT
     }
 
@@ -166,6 +166,9 @@ public final class PaimonReaderSelector {
         }
 
         Set<String> required = selector.requiredFields(needsMerge);
+        if (!selector.supportsSelectedNativeTypes(required)) {
+            return new Decision(Reader.JNI, Reason.TABLE_SCHEMA);
+        }
         if (!selector.supportsAggregateFunctions(needsMerge, required)) {
             return new Decision(Reader.JNI, Reason.MERGE_FUNCTION);
         }
@@ -175,9 +178,6 @@ public final class PaimonReaderSelector {
         }
         if (!selector.supportsHistoricalSchemaTypes(data)) {
             return new Decision(Reader.JNI, Reason.TABLE_SCHEMA);
-        }
-        if (!selector.supportsDeletionVectors(data)) {
-            return new Decision(Reader.JNI, Reason.DELETION_VECTOR);
         }
         if (!selector.supportsOrcTimestampEncoding(data)) {
             return new Decision(Reader.JNI, Reason.ORC_LEGACY_TIMESTAMP);
@@ -315,7 +315,11 @@ public final class PaimonReaderSelector {
     private boolean supportsHistoricalSchemaTypes(DataSplit split) {
         // CPP parses complete schemas before applying the selected columns.
         for (var file : split.dataFiles()) {
-            if (!nativeSchemaSupported(fileSchema(file.schemaId()))) {
+            TableSchema historical = fileSchema(file.schemaId());
+            if (!nativeSchemaSupported(historical)) {
+                return false;
+            }
+            if (file.fileFormat().equals("avro") && containsDeferredUnsupportedType(historical)) {
                 return false;
             }
         }
@@ -356,21 +360,6 @@ public final class PaimonReaderSelector {
         return true;
     }
 
-    private boolean supportsDeletionVectors(DataSplit split) {
-        if (split.deletionFiles().isEmpty() || split.deletionFiles().get().stream().noneMatch(file -> file != null)) {
-            return true;
-        }
-        if (option(schema, "deletion-vectors.bitmap64", false)) {
-            return false;
-        }
-        for (var file : split.dataFiles()) {
-            if (option(fileSchema(file.schemaId()), "deletion-vectors.bitmap64", false)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private boolean supportsOrcTimestampEncoding(DataSplit split) {
         for (var file : split.dataFiles()) {
             if (!file.fileFormat().equals("orc")) {
@@ -404,11 +393,23 @@ public final class PaimonReaderSelector {
         return true;
     }
 
-    private boolean supportsTimestampConversion(Set<String> required) {
-        // Negative fractional values and nanosecond overflow cannot be ruled out by type alone.
+    private boolean supportsSelectedNativeTypes(Set<String> required) {
         for (String name : required) {
             DataField field = fieldMaps(schema).names().get(name);
-            if (field != null && contains(field.type(), PaimonReaderSelector::isTimestamp)) {
+            if (field != null && contains(field.type(), PaimonReaderSelector::isDeferredUnsupportedType)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean supportsTimestampConversion(Set<String> required) {
+        // paimon-cpp maps precision 9 to Arrow int64 nanoseconds, which overflows outside 1677-2262,
+        // and rejects precisions outside {0, 3, 6, 9}. Precision 0/3/6 match Java semantics cleanly.
+        for (String name : required) {
+            DataField field = fieldMaps(schema).names().get(name);
+            if (field != null && contains(field.type(),
+                    type -> isTimestamp(type) && !isSupportedNativeTimestampValuePrecision(type))) {
                 return false;
             }
         }
@@ -464,11 +465,15 @@ public final class PaimonReaderSelector {
         boolean numeric = integralRank(type.getTypeRoot()) > 0 ||
                 type.isAnyOf(DataTypeRoot.FLOAT, DataTypeRoot.DOUBLE, DataTypeRoot.DECIMAL);
         return switch (function) {
-            case "sum" -> numeric;
+            case "sum", "product" -> numeric;
             case "bool_or", "bool_and" -> type.is(DataTypeRoot.BOOLEAN);
             case "listagg" -> type.isAnyOf(DataTypeRoot.CHAR, DataTypeRoot.VARCHAR);
             case "min", "max" -> numeric || isTimestamp(type) || type.isAnyOf(
                     DataTypeRoot.CHAR, DataTypeRoot.VARCHAR, DataTypeRoot.BINARY, DataTypeRoot.VARBINARY, DataTypeRoot.DATE);
+            case "collect" -> type.is(DataTypeRoot.ARRAY);
+            case "merge_map" -> type.is(DataTypeRoot.MAP);
+            case "nested_update" -> type instanceof ArrayType && ((ArrayType) type).getElementType() instanceof RowType;
+            case "hll_sketch", "theta_sketch" -> type.isAnyOf(DataTypeRoot.BINARY, DataTypeRoot.VARBINARY);
             default -> false;
         };
     }
@@ -483,8 +488,46 @@ public final class PaimonReaderSelector {
     }
 
     private static boolean nativeSchemaSupported(TableSchema schema) {
-        return schema.fields().stream().noneMatch(field -> contains(field.type(), t -> t.isAnyOf(
-                DataTypeRoot.TIME_WITHOUT_TIME_ZONE, DataTypeRoot.MULTISET, DataTypeRoot.VECTOR)));
+        boolean rejectAvroTypes = schemaUsesAvro(schema);
+        return schema.fields().stream().noneMatch(field -> contains(field.type(),
+                t -> t.is(DataTypeRoot.MULTISET) ||
+                        (isTimestamp(t) && !isSupportedNativeTimestampParsePrecision(t)) ||
+                        (rejectAvroTypes && isDeferredUnsupportedType(t))));
+    }
+
+    private static boolean schemaUsesAvro(TableSchema schema) {
+        var options = new CoreOptions(schema.options());
+        return "avro".equals(options.fileFormatString()) ||
+                options.fileFormatPerLevel().values().contains("avro");
+    }
+
+    private static boolean containsDeferredUnsupportedType(TableSchema schema) {
+        return schema.fields().stream().anyMatch(field -> contains(field.type(),
+                PaimonReaderSelector::isDeferredUnsupportedType));
+    }
+
+    private static boolean isDeferredUnsupportedType(DataType type) {
+        return type.isAnyOf(DataTypeRoot.TIME_WITHOUT_TIME_ZONE, DataTypeRoot.VECTOR);
+    }
+
+    private static int timestampPrecision(DataType type) {
+        if (type instanceof TimestampType) {
+            return ((TimestampType) type).getPrecision();
+        }
+        if (type instanceof LocalZonedTimestampType) {
+            return ((LocalZonedTimestampType) type).getPrecision();
+        }
+        return -1;
+    }
+
+    private static boolean isSupportedNativeTimestampParsePrecision(DataType type) {
+        int precision = timestampPrecision(type);
+        return precision == 0 || precision == 3 || precision == 6 || precision == 9;
+    }
+
+    private static boolean isSupportedNativeTimestampValuePrecision(DataType type) {
+        int precision = timestampPrecision(type);
+        return precision == 0 || precision == 3 || precision == 6;
     }
 
     private static int integralRank(DataTypeRoot type) {

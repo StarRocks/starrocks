@@ -342,8 +342,8 @@ TEST(PaimonPredicateConverterTest, ConvertsDecimal128LiteralAsUnscaledInt128) {
     EXPECT_TRUE(expected == decimal.Value());
 }
 
-TEST(PaimonPredicateConverterTest, SkipsDecimalPrecisionsWithAmbiguousParquetWidth) {
-    // Precision 9 -> 4-byte and 18 -> 8-byte FIXED_LEN_BYTE_ARRAY, see apache/paimon-cpp#345.
+TEST(PaimonPredicateConverterTest, PushesDecimalPrecisionsWithParquetFixedWidths) {
+    // paimon-cpp 0.4.0 (apache/paimon-cpp#346) decodes 4/8-byte FIXED_LEN_BYTE_ARRAY stats correctly.
     struct Case {
         LogicalType ltype;
         TPrimitiveType::type ttype;
@@ -360,7 +360,7 @@ TEST(PaimonPredicateConverterTest, SkipsDecimalPrecisionsWithAmbiguousParquetWid
         predicate.add_child(&ref);
         predicate.add_child(&literal);
         std::vector<Expr*> conjuncts{&predicate};
-        EXPECT_EQ(nullptr, converter.convert(&conjuncts)) << "precision " << c.precision;
+        EXPECT_NE(nullptr, as_leaf_predicate(converter.convert(&conjuncts))) << "precision " << c.precision;
     }
 }
 

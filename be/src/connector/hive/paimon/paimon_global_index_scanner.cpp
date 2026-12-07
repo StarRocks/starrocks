@@ -377,7 +377,9 @@ StatusOr<std::shared_ptr<paimon::GlobalIndexResult>> PaimonGlobalIndexScanner::_
     RETURN_IF_ERROR(check_query_state(runtime_state));
     ASSIGN_OR_RETURN(std::shared_ptr<paimon::GlobalIndexResult> result, std::move(evaluated));
     if (result == nullptr) {
-        return Status::InternalError("Paimon Global Index evaluator returned a null result");
+        // Unpruned predicate (e.g., large BTree fallback scan skipped by paimon-cpp 0.4.0):
+        // treat all rows in this shard as candidates rather than failing the distributed task.
+        return paimon::BitmapGlobalIndexResult::FromRanges(ranges);
     }
     // Reader ranges prune index files, but may still return rows outside this shard.
     // Clip before serialization so intersected per-column file boundaries do not

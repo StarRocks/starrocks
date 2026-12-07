@@ -309,12 +309,66 @@ TEST(PaimonGlobalIndexEvaluatorTest, PropagatesReaderLookupAndEvaluationFailures
     ASSERT_FALSE(failed.ok());
     EXPECT_TRUE(failed.status().is_internal_error());
     EXPECT_NE(std::string::npos, failed.status().message().find("broken index"));
+}
 
-    reader->fail_with(paimon::Status::OK());
-    reader->set_return_null(true);
-    auto unsupported = evaluator.evaluate(predicate);
-    ASSERT_FALSE(unsupported.ok());
-    EXPECT_TRUE(unsupported.status().is_not_supported());
+TEST(PaimonGlobalIndexEvaluatorTest, PropagatesNullSkipResultsThroughCompoundPredicates) {
+    auto skipped = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({paimon::Range(0, 0)}));
+    skipped->set_return_null(true);
+    auto matched = std::make_shared<FakeGlobalIndexReader>(result_from_ranges({paimon::Range(1, 2)}));
+
+    int right_calls = 0;
+    auto make_two_col_evaluator = [&](const std::shared_ptr<paimon::GlobalIndexReader>& left_reader,
+                                      const std::shared_ptr<paimon::GlobalIndexReader>& right_reader) {
+        return PaimonGlobalIndexEvaluator(
+                [&, left_reader,
+                 right_reader](std::string_view column) -> StatusOr<std::shared_ptr<paimon::GlobalIndexReader>> {
+                    if (column == "left") {
+                        return left_reader;
+                    }
+                    ++right_calls;
+                    return right_reader;
+                },
+                [](std::string_view) -> StatusOr<std::string> { return "int"; });
+    };
+
+    // Single leaf OK + nullptr -> OK with nullptr.
+    auto leaf_pred =
+            parse_json(R"({"o":"b","b":"GT","c":[{"o":"cr","t":"int","n":"left"},{"o":"co","t":"int","v":1}]})");
+    auto leaf_res = make_two_col_evaluator(skipped, matched).evaluate(leaf_pred);
+    ASSERT_TRUE(leaf_res.ok()) << leaf_res.status();
+    EXPECT_EQ(nullptr, leaf_res.value());
+
+    // AND(null, {1, 2}) and AND({1, 2}, null) -> {1, 2}; AND(null, null) -> nullptr.
+    auto and_pred = parse_json(
+            R"({"o":"cp","ct":"AND","c":[{"o":"b","b":"GT","c":[{"o":"cr","t":"int","n":"left"},{"o":"co","t":"int","v":1}]},{"o":"b","b":"EQ","c":[{"o":"cr","t":"int","n":"right"},{"o":"co","t":"int","v":1}]}]})");
+    for (const auto& [lhs, rhs] : {std::pair{skipped, matched}, std::pair{matched, skipped}}) {
+        auto res = make_two_col_evaluator(lhs, rhs).evaluate(and_pred);
+        ASSERT_TRUE(res.ok()) << res.status();
+        ASSERT_NE(nullptr, res.value());
+        auto ranges = res.value()->ToRanges();
+        ASSERT_TRUE(ranges.ok()) << ranges.status().ToString();
+        ASSERT_EQ(1, ranges.value().size());
+        EXPECT_EQ(1, ranges.value()[0].from);
+        EXPECT_EQ(2, ranges.value()[0].to);
+    }
+    auto both_null = make_two_col_evaluator(skipped, skipped).evaluate(and_pred);
+    ASSERT_TRUE(both_null.ok()) << both_null.status();
+    EXPECT_EQ(nullptr, both_null.value());
+
+    // OR(null, {1, 2}) -> short-circuits and never evaluates right-hand reader.
+    auto or_pred = parse_json(
+            R"({"o":"cp","ct":"OR","c":[{"o":"b","b":"GT","c":[{"o":"cr","t":"int","n":"left"},{"o":"co","t":"int","v":1}]},{"o":"b","b":"EQ","c":[{"o":"cr","t":"int","n":"right"},{"o":"co","t":"int","v":1}]}]})");
+    right_calls = 0;
+    auto or_left_null = make_two_col_evaluator(skipped, matched).evaluate(or_pred);
+    ASSERT_TRUE(or_left_null.ok()) << or_left_null.status();
+    EXPECT_EQ(nullptr, or_left_null.value());
+    EXPECT_EQ(0, right_calls);
+
+    // OR({1, 2}, null) -> nullptr.
+    auto or_right_null = make_two_col_evaluator(matched, skipped).evaluate(or_pred);
+    ASSERT_TRUE(or_right_null.ok()) << or_right_null.status();
+    EXPECT_EQ(nullptr, or_right_null.value());
+    EXPECT_EQ(1, right_calls);
 }
 
 TEST(PaimonGlobalIndexEvaluatorTest, RejectsSchemaMismatchesAndOutOfRangeBeforeReaderAccess) {

@@ -53,7 +53,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static com.starrocks.connector.paimon.PaimonReaderSelector.Reader.JNI;
 import static com.starrocks.connector.paimon.PaimonReaderSelector.Reader.NATIVE;
 import static com.starrocks.connector.paimon.PaimonReaderSelector.Reader.STARROCKS;
-import static com.starrocks.connector.paimon.PaimonReaderSelector.Reason.DELETION_VECTOR;
 import static com.starrocks.connector.paimon.PaimonReaderSelector.Reason.FILE_FORMAT;
 import static com.starrocks.connector.paimon.PaimonReaderSelector.Reason.INDEXED_SPLIT;
 import static com.starrocks.connector.paimon.PaimonReaderSelector.Reason.MERGE_FUNCTION;
@@ -118,14 +117,14 @@ class PaimonReaderSelectorTest {
     @Test
     void nativeErrorsDescribeDefaultAggregateFunction() {
         var selector = selector(schema(1, DataTypes.INT(), true,
-                Map.of("merge-engine", "aggregation", "fields.default-aggregate-function", "product")), "v");
+                Map.of("merge-engine", "aggregation", "fields.default-aggregate-function", "rbm32")), "v");
         var data = split("parquet", false, 1, false);
         assertAuto(selector, data, JNI, MERGE_FUNCTION);
         var error = assertThrows(StarRocksConnectorException.class,
                 () -> selector.select(data, PaimonReaderMode.NATIVE));
         assertTrue(error.getMessage().contains("MERGE_FUNCTION"));
         assertTrue(error.getMessage().contains("merge-engine=aggregation"));
-        assertTrue(error.getMessage().contains("fields.default-aggregate-function=product"));
+        assertTrue(error.getMessage().contains("fields.default-aggregate-function=rbm32"));
     }
 
     @Test
@@ -223,7 +222,7 @@ class PaimonReaderSelectorTest {
     @Test
     void unsupportedMergeDoesNotLoadHistoricalSchemas() {
         var schema = schema(1, DataTypes.INT(), true,
-                Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", "product"));
+                Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", "rbm32"));
         var selector = selector(schema, "v");
         var split = split("parquet", false, 0, false);
         assertAuto(selector, split, JNI, MERGE_FUNCTION);
@@ -234,41 +233,82 @@ class PaimonReaderSelectorTest {
 
     @Test
     void cppParsesUnsupportedUnselectedTypes() {
-        for (DataType type : List.of(DataTypes.TIME(), DataTypes.MULTISET(DataTypes.INT()),
-                DataTypes.VECTOR(3, DataTypes.FLOAT()))) {
+        for (DataType type : List.of(DataTypes.MULTISET(DataTypes.INT()), DataTypes.TIMESTAMP(2),
+                DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(4))) {
             var selector = selector(schema(1, type, false, Map.of()), "id");
+            assertAuto(selector, split("parquet", false, 1, false), JNI, TABLE_SCHEMA);
             assertAuto(selector, split("avro", true, 1, false), JNI, TABLE_SCHEMA);
             assertEquals(JNI, selector.select(split("avro", true, 1, false), PaimonReaderMode.JNI).reader());
+        }
+        // Unselected TIME and VECTOR can be skipped on Parquet and ORC, while selected or Avro still use JNI.
+        for (DataType type : List.of(DataTypes.TIME(), DataTypes.VECTOR(3, DataTypes.FLOAT()))) {
+            assertAuto(selector(schema(1, type, false, Map.of()), "id"),
+                    split("parquet", false, 1, false), NATIVE, NATIVE_SUPPORTED);
+            assertAuto(selector(schema(1, type, false, Map.of("file.format", "orc")), "id"),
+                    split("orc", false, 1, false), NATIVE, NATIVE_SUPPORTED);
+            assertAuto(selector(schema(1, type, false, Map.of("file.format", "avro")), "id"),
+                    split("avro", true, 1, false), JNI, TABLE_SCHEMA);
+            assertAuto(selector(schema(1, type, false, Map.of()), "v"),
+                    split("parquet", false, 1, false), JNI, TABLE_SCHEMA);
         }
     }
 
     @Test
     void historicalSchemasAreAlsoParsedBeforeProjection() {
         var current = schema(1, DataTypes.INT(), false, Map.of());
-        var old = schema(0, DataTypes.TIME(), false, Map.of());
-        assertAuto(new PaimonReaderSelector(current, List.of("id"), id -> old),
+        var multisetOld = schema(0, DataTypes.MULTISET(DataTypes.INT()), false, Map.of());
+        assertAuto(new PaimonReaderSelector(current, List.of("id"), id -> multisetOld),
+                split("parquet", false, 0, false), JNI, TABLE_SCHEMA);
+        assertAuto(new PaimonReaderSelector(current, List.of("id"), id -> multisetOld),
                 split("avro", true, 0, false), JNI, TABLE_SCHEMA);
+        var timeOld = schema(0, DataTypes.TIME(), false, Map.of());
+        assertAuto(new PaimonReaderSelector(current, List.of("id"), id -> timeOld),
+                split("avro", true, 0, false), JNI, TABLE_SCHEMA);
+        assertAuto(new PaimonReaderSelector(current, List.of("id"), id -> timeOld),
+                split("orc", false, 0, false), NATIVE, NATIVE_SUPPORTED);
     }
 
     @Test
     void aggregationDependsOnProjectionAndLayout() {
-        for (String function : List.of("product", "collect", "merge_map")) {
-            var schema = schema(1, DataTypes.INT(), true,
-                    Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", function));
+        var supportedByType = Map.of(
+                "product", DataTypes.INT(),
+                "collect", DataTypes.ARRAY(DataTypes.INT()),
+                "merge_map", DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT()),
+                "nested_update", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))),
+                "hll_sketch", DataTypes.VARBINARY(16),
+                "theta_sketch", DataTypes.VARBINARY(16));
+        for (var entry : supportedByType.entrySet()) {
+            var schema = schema(1, entry.getValue(), true,
+                    Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", entry.getKey()));
+            assertAuto(selector(schema, "v"), split("parquet", false, 1, false), NATIVE, NATIVE_SUPPORTED);
+            assertAuto(selector(schema, "v"), split("avro", true, 1, false), NATIVE, NATIVE_SUPPORTED);
+        }
+        // Mismatched types and unknown aggregate functions still fall back to JNI when merged.
+        var mismatched = Map.of(
+                "product", DataTypes.STRING(),
+                "collect", DataTypes.INT(),
+                "merge_map", DataTypes.INT(),
+                "nested_update", DataTypes.ARRAY(DataTypes.INT()),
+                "hll_sketch", DataTypes.INT(),
+                "theta_sketch", DataTypes.INT(),
+                "rbm32", DataTypes.INT());
+        for (var entry : mismatched.entrySet()) {
+            var schema = schema(1, entry.getValue(), true,
+                    Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", entry.getKey()));
             assertAuto(selector(schema, "v"), split("parquet", false, 1, false), JNI, MERGE_FUNCTION);
             assertAuto(selector(schema, "id"), split("parquet", false, 1, false), NATIVE, NATIVE_SUPPORTED);
             assertAuto(selector(schema, "v"), split("avro", true, 1, false), NATIVE, NATIVE_SUPPORTED);
             assertAuto(selector(schema, "v"), split("parquet", true, 1, false), STARROCKS, RAW_FILES);
         }
         var schema = schema(1, DataTypes.INT(), true, Map.of("merge-engine", "aggregation",
-                "fields.default-aggregate-function", "product", "fields.v.aggregate-function", "sum"));
+                "fields.default-aggregate-function", "rbm32", "fields.v.aggregate-function", "sum"));
         assertAuto(selector(schema, "v"), split("parquet", false, 1, false), NATIVE, NATIVE_SUPPORTED);
     }
 
     @Test
     void legacyRawConvertibleFilesStillNeedMergeCompatibility() {
         var schema = schema(1, DataTypes.INT(), true,
-                Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", "product"));
+                Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", "rbm32"));
         DataFileMeta legacy = DataFileMeta.create("file.avro", 100L, 10L, EMPTY_MIN_KEY, EMPTY_MAX_KEY,
                 EMPTY_STATS, EMPTY_STATS, 1L, 10L, 1L, DUMMY_LEVEL, List.of(), null, null,
                 FileSource.APPEND, List.of(), null, null, List.of());
@@ -363,13 +403,13 @@ class PaimonReaderSelectorTest {
     }
 
     @Test
-    void bitmap64PreservesSafeRawAndFallsBackForSdk() {
+    void bitmap64UsesRawFilesWhenEligibleAndNativeForSdk() {
         var schema = schema(1, DataTypes.INT(), true, Map.of("deletion-vectors.bitmap64", "true"));
         assertAuto(selector(schema, "v"), split("parquet", true, 1, true), STARROCKS, RAW_FILES);
-        assertAuto(selector(schema, "v"), split("avro", true, 1, true), JNI, DELETION_VECTOR);
+        assertAuto(selector(schema, "v"), split("avro", true, 1, true), NATIVE, NATIVE_SUPPORTED);
         var current = schema(2, DataTypes.INT(), true, Map.of());
         assertAuto(new PaimonReaderSelector(current, List.of("v"), id -> schema),
-                split("avro", true, 1, true), JNI, DELETION_VECTOR);
+                split("avro", true, 1, true), NATIVE, NATIVE_SUPPORTED);
         assertAuto(selector(current, "v"), split("avro", true, 2, true), NATIVE, NATIVE_SUPPORTED);
     }
 
@@ -384,13 +424,20 @@ class PaimonReaderSelectorTest {
 
     @Test
     void autoAvoidsTimestampAndNullableMapDataRisks() {
-        var timestamp = selector(schema(1, DataTypes.TIMESTAMP(6), false, Map.of()), "v");
-        assertAuto(timestamp, split("parquet", true, 1, false), STARROCKS, RAW_FILES);
-        assertAuto(timestamp, split("avro", true, 1, false), JNI, TIMESTAMP);
-        assertThrows(StarRocksConnectorException.class,
-                () -> timestamp.select(split("avro", true, 1, false), PaimonReaderMode.NATIVE));
+        for (int precision : List.of(0, 3, 6)) {
+            var ts = selector(schema(1, DataTypes.TIMESTAMP(precision), false, Map.of()), "v");
+            assertAuto(ts, split("parquet", true, 1, false), STARROCKS, RAW_FILES);
+            assertAuto(ts, split("avro", true, 1, false), NATIVE, NATIVE_SUPPORTED);
+            var ltz = selector(schema(1, DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(precision), false,
+                    Map.of("orc.timestamp-ltz.legacy.type", "false")), "v");
+            assertAuto(ltz, split("orc", false, 1, false), NATIVE, NATIVE_SUPPORTED);
+            assertAuto(ltz, split("avro", true, 1, false), NATIVE, NATIVE_SUPPORTED);
+        }
         var nano = selector(schema(1, DataTypes.TIMESTAMP(9), false, Map.of()), "v");
         assertAuto(nano, split("parquet", true, 1, false), JNI, TIMESTAMP);
+        assertAuto(nano, split("avro", true, 1, false), JNI, TIMESTAMP);
+        assertThrows(StarRocksConnectorException.class,
+                () -> nano.select(split("avro", true, 1, false), PaimonReaderMode.NATIVE));
         var map = selector(schema(1, DataTypes.MAP(DataTypes.STRING(), DataTypes.INT()), false, Map.of()), "v");
         assertAuto(map, split("parquet", true, 1, false), STARROCKS, RAW_FILES);
         assertAuto(map, split("avro", true, 1, false), JNI, NULLABLE_MAP_KEY);
@@ -411,7 +458,7 @@ class PaimonReaderSelectorTest {
                 DataTypes.FIELD(3, "time", DataTypes.TIME())), false, Map.of());
         assertThrows(StarRocksConnectorException.class,
                 () -> selector(impossible, "v").select(split("parquet", true, 1, false), AUTO));
-        assertEquals(JNI, selector(impossible, "id").select(split("parquet", false, 1, false), AUTO).reader());
+        assertAuto(selector(impossible, "id"), split("parquet", false, 1, false), NATIVE, NATIVE_SUPPORTED);
     }
 
     @Test
@@ -505,7 +552,7 @@ class PaimonReaderSelectorTest {
             org.mockito.Mockito.when(main.schema()).thenReturn(schema(1, DataTypes.INT(), false,
                     Map.of("scan.fallback-branch", "archive")));
             org.mockito.Mockito.when(branch.schema()).thenReturn(schema(0,
-                    unsupportedType ? DataTypes.TIME() : DataTypes.INT(), false,
+                    unsupportedType ? DataTypes.MULTISET(DataTypes.INT()) : DataTypes.INT(), false,
                     unsupportedType ? Map.of() : Map.of("file.format.per.level", "0:avro,1:json")));
             org.mockito.Mockito.when(main.switchToBranch("archive")).thenReturn(branch);
             var selector = new PaimonReaderSelector(main, List.of("id"));
