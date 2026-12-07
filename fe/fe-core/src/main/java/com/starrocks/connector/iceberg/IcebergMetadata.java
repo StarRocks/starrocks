@@ -282,6 +282,8 @@ public class IcebergMetadata implements ConnectorMetadata {
     private final IcebergStatisticProvider statisticProvider = new IcebergStatisticProvider();
 
     private final Map<TableIdentifier, org.apache.iceberg.Table> tables = new ConcurrentHashMap<>();
+    // The tables the catalog serves now, loaded once per query for the single-split metadata table scans
+    private final Map<TableIdentifier, org.apache.iceberg.Table> uncachedTables = new ConcurrentHashMap<>();
     // Owned by MetadataMgr's per-query ConnectorMetadata; removeQueryMetadata invokes clear at planning/execution end.
     private final Map<TableIdentifier, View> views = new ConcurrentHashMap<>();
     private final Map<String, Database> databases = new ConcurrentHashMap<>();
@@ -1447,12 +1449,23 @@ public class IcebergMetadata implements ConnectorMetadata {
             predicate = SerializationUtil.deserializeFromBase64(serializedPredicate);
         }
 
-        FileIO fileIO = nativeTable.io();
+        // The BE scanners of the single-split tables read the snapshots from the table's metadata file. A writer
+        // with write.metadata.delete-after-commit may have deleted the file of the cached table, so these tables
+        // get the table as the catalog serves it now.
+        org.apache.iceberg.Table tableToSerialize = nativeTable;
+        if (IcebergMetaSplit.onlyNeedSingleSplit(metadataTableType)) {
+            ConnectContext loadContext = connectContext != null ? connectContext : new ConnectContext();
+            // All the scans of the table in the query serialize the same metadata version
+            tableToSerialize = uncachedTables.computeIfAbsent(TableIdentifier.of(dbName, tableName),
+                    id -> icebergCatalog.getTableUncached(loadContext, dbName, tableName));
+        }
+
+        FileIO fileIO = tableToSerialize.io();
         if (fileIO instanceof IcebergCachingFileIO) {
             fileIO = ((IcebergCachingFileIO) fileIO).getWrappedIO();
         }
 
-        SerializableTable serializableTable = new SerializableTable(nativeTable, fileIO);
+        SerializableTable serializableTable = new SerializableTable(tableToSerialize, fileIO);
         String serializedTable = SerializationUtil.serializeToBase64(serializableTable);
         // The JSON forms a BE of another build reads instead of the Java-serialized ones (rolling upgrade). Only
         // built while some node runs another build than this FE, or always in mode 2 (tests), where it carries no
@@ -4386,6 +4399,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         splitTasks.clear();
         databases.clear();
         tables.clear();
+        uncachedTables.clear();
         scannedTables.clear();
     }
 

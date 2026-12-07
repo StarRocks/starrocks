@@ -4889,6 +4889,70 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     @Test
+    public void testMetadataTableScanSerializesUncachedTable(@Mocked LocalMetastore localMetastore,
+                                                             @Mocked TemporaryTableMgr temporaryTableMgr) throws Exception {
+        mockedNativeTableG.newAppend().appendFile(FILE_B_5).commit();
+        mockedNativeTableA.newAppend().appendFile(FILE_A).commit();
+        new MockUp<IcebergHiveCatalog>() {
+            @Mock
+            org.apache.iceberg.Table getTable(ConnectContext context, String dbName, String tableName)
+                    throws StarRocksConnectorException {
+                return mockedNativeTableG;
+            }
+
+            @Mock
+            Database getDB(ConnectContext context, String dbName) {
+                return new Database(0, dbName);
+            }
+        };
+        // The table the catalog serves now: its metadata file is not the one of the cached table.
+        AtomicInteger uncachedLoads = new AtomicInteger();
+        new MockUp<CachingIcebergCatalog>() {
+            @Mock
+            public org.apache.iceberg.Table getTableUncached(ConnectContext context, String dbName, String tableName) {
+                uncachedLoads.incrementAndGet();
+                return mockedNativeTableA;
+            }
+        };
+
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        CachingIcebergCatalog cachingIcebergCatalog = new CachingIcebergCatalog(
+                CATALOG_NAME, icebergHiveCatalog, DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, cachingIcebergCatalog,
+                Executors.newSingleThreadExecutor(),
+                new IcebergCatalogProperties(DEFAULT_CONFIG));
+        ConnectContext.set(connectContext);
+        ConnectContext.get().getSessionVariable().setEnableIcebergColumnStatistics(false);
+
+        int mode = Config.iceberg_metadata_table_payload_mode;
+        try {
+            // mode 2: the JSON payload names the serialized table
+            Config.iceberg_metadata_table_payload_mode = 2;
+            IcebergMetaSpec snapshots = metadata.getSerializedMetaSpec(
+                    "db", "tg", -1, null, MetadataTableType.SNAPSHOTS).cast();
+            Assertions.assertEquals(1, uncachedLoads.get());
+            Assertions.assertEquals(mockedNativeTableA.name(),
+                    new ObjectMapper().readTree(snapshots.getJsonPayload()).get("table").get("name").asText());
+
+            // another single-split scan of the table in the query reuses the table loaded for the first one
+            IcebergMetaSpec allManifests = metadata.getSerializedMetaSpec(
+                    "db", "tg", -1, null, MetadataTableType.ALL_MANIFESTS).cast();
+            Assertions.assertEquals(1, uncachedLoads.get());
+            Assertions.assertEquals(mockedNativeTableA.name(),
+                    new ObjectMapper().readTree(allManifests.getJsonPayload()).get("table").get("name").asText());
+
+            // a table split by manifest keeps the table its splits were planned from
+            IcebergMetaSpec files = metadata.getSerializedMetaSpec(
+                    "db", "tg", -1, null, MetadataTableType.FILES).cast();
+            Assertions.assertEquals(1, uncachedLoads.get());
+            Assertions.assertEquals(mockedNativeTableG.name(),
+                    new ObjectMapper().readTree(files.getJsonPayload()).get("table").get("name").asText());
+        } finally {
+            Config.iceberg_metadata_table_payload_mode = mode;
+        }
+    }
+
+    @Test
     public void testJsonPayloadRebuildsTheTable() {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("payload", new HashMap<>());
