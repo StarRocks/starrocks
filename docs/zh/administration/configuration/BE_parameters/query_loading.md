@@ -988,15 +988,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：导入 RPC 超时时是否自动触发诊断（收集 profile/堆栈），诊断 RPC 行为由 `load_diagnose_rpc_timeout_profile_threshold_ms`、`load_diagnose_rpc_timeout_stack_trace_threshold_ms` 和 `load_diagnose_send_rpc_timeout_ms` 控制。可能带来额外 RPC 与开销，敏感场景可关闭。
 - 引入版本：v3.5.0
 
-### enable_load_segment_parallel
-
-- 默认值：false
-- 类型：Boolean
-- 单位：-
-- 是否动态：否
-- 描述：是否开启导入写入的分段并行处理。开启可提升吞吐，但会增加资源占用。
-- 引入版本：-
-
 ### enable_load_channel_rpc_async
 
 - 默认值：true
