@@ -186,6 +186,10 @@ public class FilePipeSource implements GsonPostProcessable {
         this.batchSize = batchSize;
     }
 
+    public long getBatchSize() {
+        return batchSize;
+    }
+
     public void setBatchFiles(long batchFiles) {
         this.batchFiles = batchFiles;
     }
