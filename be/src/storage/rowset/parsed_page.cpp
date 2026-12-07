@@ -38,6 +38,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 
 #include "base/bit/rle_encoding.h"
 #include "base/compression/block_compression.h"
@@ -54,6 +55,7 @@
 #include "common/status.h"
 #include "gutil/strings/substitute.h"
 #include "storage/rowset/binary_dict_page.h"
+#include "storage/rowset/bitshuffle_block_decoder.h"
 #include "storage/rowset/bitshuffle_page.h"
 #include "storage/rowset/encoding_info.h"
 #include "storage/rowset/options.h"
@@ -84,16 +86,11 @@ private:
     size_t _pos{0};
 };
 
-// BITSHUFFLE_NULL flags are compressed in blocks of this many rows (bitshuffle's default block size for 1-byte
-// elements, kept stable across bitshuffle versions), each stored as a 4-byte big-endian size and its LZ4 data.
-constexpr size_t kNullFlagsBlockRows = 8192;
+// BITSHUFFLE_NULL flags are compressed in blocks of this many rows.
+constexpr size_t kNullFlagsBlockRows = BitShuffleBlockDecoder::kBlockElements;
 // A page with more rows than this decodes only the blocks of null flags that a read touches. In practice these are
 // the RLE pages written before RlePageBuilder capped its value count, which hold all the rows of a segment.
 constexpr size_t kLazyNullFlagsMinRows = 8 * kNullFlagsBlockRows;
-
-uint32_t load_big_endian_32(const uint8_t* p) {
-    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
-}
 
 Status decode_bitshuffle_null_flags(const Slice& compressed, size_t num_rows, faststring* flags) {
     size_t rows_pad = ALIGN_UP(num_rows, 8u);
@@ -482,7 +479,7 @@ private:
         const size_t old_size = null_data.size();
         raw::stl_vector_resize_uninitialized(&null_data, old_size + count);
         uint8_t* dst = null_data.data() + old_size;
-        if (!_lazy_null_flags) {
+        if (!_null_block_decoder.has_value()) {
             const uint8_t* src = _null_flags.data();
             for (size_t i = 0; i < count; i++) {
                 ordinal_t ord = rowids[i] - _first_ordinal;
@@ -513,35 +510,23 @@ private:
     // Keeps the BITSHUFFLE_NULL flags compressed if the block headers add up, so that reads decode only the blocks
     // they touch. Returns false if they don't, and the caller decodes all flags as before.
     bool _init_lazy_null_flags(const Slice& compressed) {
-        size_t num_blocks = (ALIGN_UP(_num_rows, 8u) + kNullFlagsBlockRows - 1) / kNullFlagsBlockRows;
-        const auto* data = reinterpret_cast<const uint8_t*>(compressed.data);
-        std::vector<uint32_t> offsets(num_blocks);
-        size_t offset = 0;
-        for (size_t b = 0; b < num_blocks; ++b) {
-            if (offset + sizeof(uint32_t) > compressed.size) {
-                return false;
-            }
-            offsets[b] = static_cast<uint32_t>(offset);
-            offset += sizeof(uint32_t) + load_big_endian_32(data + offset);
-        }
-        if (offset != compressed.size) {
+        auto decoder = BitShuffleBlockDecoder::create(compressed, ALIGN_UP(_num_rows, 8u));
+        if (!decoder.ok()) {
             return false;
         }
         _compressed_null_flags = compressed;
-        _null_block_offsets = std::move(offsets);
-        _null_blocks_decoded.assign(num_blocks, false);
-        _lazy_null_flags = true;
+        _null_blocks_decoded.assign(decoder->num_blocks(), false);
+        _null_block_decoder.emplace(std::move(decoder).value());
         return true;
     }
 
     // Decodes all null flags of a page that keeps them compressed.
     Status _decode_all_null_flags() {
-        if (!_lazy_null_flags) {
+        if (!_null_block_decoder.has_value()) {
             return Status::OK();
         }
         RETURN_IF_ERROR(decode_bitshuffle_null_flags(_compressed_null_flags, _num_rows, &_null_flags));
-        _lazy_null_flags = false;
-        _null_block_offsets = {};
+        _null_block_decoder.reset();
         _null_blocks_decoded = {};
         _null_window.clear();
         _null_window.shrink_to_fit();
@@ -551,7 +536,7 @@ private:
     // Returns the null flags of the rows [begin, begin + count) of this page.
     StatusOr<const uint8_t*> _null_flags_of(size_t begin, size_t count) {
         DCHECK_LE(begin + count, _num_rows);
-        if (!_lazy_null_flags) {
+        if (!_null_block_decoder.has_value()) {
             return _null_flags.data() + begin;
         }
         if (count == 0) {
@@ -577,7 +562,7 @@ private:
         for (size_t b = decode_from; b <= last; ++b) {
             _null_blocks_redecoded += _null_blocks_decoded[b];
         }
-        if (_null_blocks_redecoded * 4 > _null_block_offsets.size()) {
+        if (_null_blocks_redecoded * 4 > _null_block_decoder->num_blocks()) {
             RETURN_IF_ERROR(_decode_all_null_flags());
             return _null_flags.data() + begin;
         }
@@ -588,17 +573,12 @@ private:
         _null_window_begin = 0;
         _null_window_end = 0;
         _null_window.resize(window_end - window_begin);
-        const auto* data = reinterpret_cast<const uint8_t*>(_compressed_null_flags.data);
         for (size_t b = decode_from; b <= last; ++b) {
-            const uint8_t* block = data + _null_block_offsets[b];
-            size_t block_rows = std::min(kNullFlagsBlockRows, rows_pad - b * kNullFlagsBlockRows);
-            int64_t r = bitshuffle::decompress_lz4(const_cast<uint8_t*>(block),
-                                                   _null_window.data() + (b - first) * kNullFlagsBlockRows, block_rows,
-                                                   sizeof(uint8_t), kNullFlagsBlockRows);
-            if (r != static_cast<int64_t>(sizeof(uint32_t) + load_big_endian_32(block))) {
+            Status st = _null_block_decoder->decode_block(b, _null_window.data() + (b - first) * kNullFlagsBlockRows);
+            if (!st.ok()) {
                 // Fall back to decoding all flags at once, which reports the corruption if the data is bad.
-                LOG(WARNING) << "Failed to decode block " << b << " of the null flags of page " << _page_index << " ("
-                             << (r < 0 ? bitshuffle_error_msg(r) : std::to_string(r)) << "), decoding all of them";
+                LOG(WARNING) << "Failed to decode the null flags of page " << _page_index << " block by block (" << st
+                             << "), decoding all of them";
                 RETURN_IF_ERROR(_decode_all_null_flags());
                 return _null_flags.data() + begin;
             }
@@ -610,13 +590,13 @@ private:
     }
 
     bool _has_null = false;
-    // All null flags of the page, unless _lazy_null_flags.
+    // All null flags of the page, unless it keeps them compressed.
     faststring _null_flags;
-    // A large page keeps its BITSHUFFLE_NULL flags compressed, with the offset of each block in them, and holds the
-    // blocks decoded for the last read in _null_window, which covers the rows [_null_window_begin, _null_window_end).
-    bool _lazy_null_flags = false;
+    // A large page keeps its BITSHUFFLE_NULL flags compressed, decodes the blocks a read touches with
+    // _null_block_decoder, and holds the blocks decoded for the last read in _null_window, which covers the rows
+    // [_null_window_begin, _null_window_end).
     Slice _compressed_null_flags;
-    std::vector<uint32_t> _null_block_offsets;
+    std::optional<BitShuffleBlockDecoder> _null_block_decoder;
     faststring _null_window;
     size_t _null_window_begin = 0;
     size_t _null_window_end = 0;
