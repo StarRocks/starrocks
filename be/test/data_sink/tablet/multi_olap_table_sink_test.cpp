@@ -213,8 +213,7 @@ protected:
                                    TWriteQuorumType::MAJORITY, 1) {}
 
         Status send_chunk(const OlapTableSchemaParam* /*schema*/, const std::vector<OlapTablePartition*>& partitions,
-                          const std::vector<uint32_t>& /*record_hashes*/,
-                          const std::vector<uint16_t>& validate_select_idx,
+                          const std::vector<uint32_t>& record_hashes, const std::vector<uint16_t>& validate_select_idx,
                           std::unordered_map<int64_t, std::set<int64_t>>& /*index_id_partition_id*/,
                           Chunk* chunk) override {
             chunks.push_back(chunk);
@@ -223,22 +222,27 @@ protected:
                 rows.push_back(chunk->debug_row(row));
                 row_partition_ids.push_back(partitions[row]->id);
                 partition_ids.insert(partitions[row]->id);
+                row_hashes.push_back(record_hashes[row]);
             }
             return Status::OK();
         }
 
-        // The chunks the sink sent, their sizes (a copy is gone once the send returns), the rows of them it sent and
-        // the partition of each row.
+        // The chunks the sink sent, their sizes (a copy is gone once the send returns), the rows of them it sent, and
+        // the partition of each row and the hash that picks its tablet.
         std::vector<Chunk*> chunks;
         std::vector<size_t> chunk_rows;
         std::vector<std::string> rows;
         std::vector<int64_t> row_partition_ids;
         std::set<int64_t> partition_ids;
+        std::vector<uint32_t> row_hashes;
     };
 
     // Whether the table is range partitioned on p: the source partition takes p in [0, 100) and the source sink creates
     // the other partitions by automatic partition. The temp partition mirrors the source one.
     virtual bool _partitioned() const { return false; }
+
+    // Whether s is CHAR(3) and the table is distributed by s, instead of s VARCHAR(3) and the table distributed by k.
+    virtual bool _char_distribution() const { return false; }
 
     void SetUp() override {
         _desc_tbl = _build_descriptor_table();
@@ -263,7 +267,8 @@ protected:
 
     void TearDown() override { _close(); }
 
-    // k BIGINT NOT NULL (the key), v INT NOT NULL, s VARCHAR(3) NULL, and p INT NOT NULL when partitioned.
+    // k BIGINT NOT NULL (the key), v INT NOT NULL, s VARCHAR(3) NULL (CHAR(3) when _char_distribution()), and
+    // p INT NOT NULL when partitioned.
     TDescriptorTable _build_descriptor_table() const {
         TDescriptorTableBuilder dtb;
         TTupleDescriptorBuilder tuple_builder;
@@ -272,7 +277,7 @@ protected:
         tuple_builder.add_slot(
                 TSlotDescriptorBuilder().type(TYPE_INT).column_name("v").column_pos(1).nullable(false).build());
         tuple_builder.add_slot(TSlotDescriptorBuilder()
-                                       .type(TYPE_VARCHAR)
+                                       .type(_char_distribution() ? TYPE_CHAR : TYPE_VARCHAR)
                                        .length(3)
                                        .column_name("s")
                                        .column_pos(2)
@@ -333,7 +338,7 @@ protected:
         partition.db_id = kDbId;
         partition.table_id = kTableId;
         partition.version = 0;
-        partition.distributed_columns.push_back("k");
+        partition.__set_distributed_columns({_char_distribution() ? "s" : "k"});
         partition.partitions.resize(1);
         partition.partitions[0].id = partition_id;
         partition.partitions[0].indexes.resize(1);
@@ -566,6 +571,37 @@ TEST_F(MultiOlapTableSinkDoubleWriteTest, chunk_whose_rows_all_failed_is_not_dou
     EXPECT_EQ(2, _state->num_rows_load_filtered());
     EXPECT_TRUE(_senders[0]->rows.empty());
     EXPECT_TRUE(_senders[1]->chunks.empty());
+}
+
+class MultiOlapTableSinkDoubleWriteCharTest : public MultiOlapTableSinkDoubleWriteTest {
+protected:
+    bool _char_distribution() const override { return true; }
+};
+
+// Each sink pads the CHAR values with zeros after it routed the rows, as the tablets need them padded. The
+// temp-partition sink must route the rows by the values the source sink routed them by: the rewrite of the partition
+// routes the values it reads back, from which storage strips the padding, so routed by the padded values a key would
+// land in another tablet of the temp partition than its rewritten row. The temp-partition sink gets the chunk itself
+// first, then a copy of the rows the source sink sent.
+TEST_F(MultiOlapTableSinkDoubleWriteCharTest, temp_partition_routes_by_unpadded_char_values) {
+    using namespace std::string_literals;
+    ASSERT_NO_FATAL_FAILURE(_create_sink(false));
+    ChunkPtr chunk = _build_chunk({1, 2}, {10, 20}, {"a", "abc"});
+    ASSERT_OK(_sink->send_chunk_nonblocking(_state.get(), chunk.get()));
+    // The source sink padded a copy and handed on the chunk as it routed it; the temp-partition sink, the last one,
+    // padded the chunk itself.
+    ASSERT_EQ(1u, _senders[0]->chunks.size());
+    EXPECT_NE(chunk.get(), _senders[0]->chunks[0]);
+    EXPECT_EQ(std::vector<Chunk*>{chunk.get()}, _senders[1]->chunks);
+    //   row 1: (4, NULL, "c")  a NULL in NOT NULL v
+    ChunkPtr chunk_with_failed_row = _build_chunk({3, 4, 5}, {30, std::nullopt, 50}, {"b", "c", std::nullopt});
+    ASSERT_OK(_sink->send_chunk_nonblocking(_state.get(), chunk_with_failed_row.get()));
+
+    const std::vector<std::string> sent{"[1, 10, 'a\0\0']"s, "[2, 20, 'abc']", "[3, 30, 'b\0\0']"s, "[5, 50, NULL]"};
+    EXPECT_EQ(sent, _senders[0]->rows);
+    EXPECT_EQ(sent, _senders[1]->rows);
+    EXPECT_EQ(_senders[0]->row_hashes, _senders[1]->row_hashes);
+    EXPECT_EQ((std::vector<size_t>{2, 2}), _senders[1]->chunk_rows);
 }
 
 class MultiOlapTableSinkDoubleWriteResendTest : public MultiOlapTableSinkDoubleWriteTest {

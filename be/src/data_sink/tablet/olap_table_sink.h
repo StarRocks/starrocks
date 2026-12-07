@@ -117,6 +117,10 @@ public:
     // into the chunk. Valid once send_chunk() or send_chunk_nonblocking() returned OK, until the next send.
     const std::vector<uint16_t>& sent_rows() const { return _validate_select_idx; }
 
+    // Leave the CHAR values of the chunk the caller gives as they were when the rows were routed, and pad them in a
+    // copy, for a caller that hands the chunk on to another sink which routes the rows again (MultiOlapTableSink).
+    void set_keep_chunk_unpadded(bool keep) { _keep_chunk_unpadded = keep; }
+
 private:
     void _prepare_profile(RuntimeState* state);
 
@@ -130,7 +134,10 @@ private:
 
     // When compute buckect hash, we should use real string for char column.
     // So we need to pad char column after compute buckect hash.
-    void _padding_char_column(Chunk* chunk);
+    // Returns the chunk that holds the padded columns: `chunk` itself, or a copy in `padded_chunk` that shares the
+    // other columns when set_keep_chunk_unpadded() was called, `chunk` is the one the caller gave (not the output
+    // chunk of this sink) and it has a CHAR column.
+    Chunk* _padding_char_column(Chunk* chunk, ChunkUniquePtr* padded_chunk);
 
     void _print_varchar_error_msg(RuntimeState* state, const Slice& str, SlotDescriptor* desc, Chunk* chunk,
                                   int32_t row_index);
@@ -291,6 +298,8 @@ private:
     Status _automatic_partition_status;
 
     bool _ignore_out_of_partition = false;
+    // See set_keep_chunk_unpadded().
+    bool _keep_chunk_unpadded = false;
 
     // bucket size for automatic bucket
     int64_t _automatic_bucket_size = 0;

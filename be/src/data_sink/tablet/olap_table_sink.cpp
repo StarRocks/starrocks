@@ -768,6 +768,9 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
     size_t num_rows = chunk->num_rows();
     size_t serialize_size = serde::ProtobufChunkSerde::max_serialized_size(*chunk);
 
+    // The chunk the tablets get: the validated chunk with its CHAR values padded (see _padding_char_column).
+    Chunk* padded = chunk;
+    ChunkUniquePtr padded_chunk;
     {
         SCOPED_TIMER(_ts_profile->prepare_data_timer);
         {
@@ -859,7 +862,7 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
                 _has_automatic_partition = false;
             }
             // Note: must padding char column after find_tablets.
-            _padding_char_column(chunk);
+            padded = _padding_char_column(chunk, &padded_chunk);
 
             // Arrange selection_idx by merging _validate_selection
             // If chunk num_rows is 6
@@ -911,7 +914,7 @@ Status OlapTableSink::_send_chunk(RuntimeState* state, Chunk* chunk, bool nonblo
 
     SCOPED_TIMER(_ts_profile->send_data_timer);
     return _tablet_sink_sender->send_chunk(_schema.get(), _partitions, _record_hashes, _validate_select_idx,
-                                           _index_id_partition_ids, chunk);
+                                           _index_id_partition_ids, padded);
 }
 
 Status OlapTableSink::_fill_auto_increment_id(Chunk* chunk) {
@@ -1341,11 +1344,18 @@ void pad_char_values(const Offsets& offset, const Bytes& bytes, uint32_t len, si
 }
 } // namespace
 
-void OlapTableSink::_padding_char_column(Chunk* chunk) {
+Chunk* OlapTableSink::_padding_char_column(Chunk* chunk, ChunkUniquePtr* padded_chunk) {
+    Chunk* padded = chunk;
     size_t num_rows = chunk->num_rows();
     for (auto desc : _output_tuple_desc->slots()) {
         if (desc->type().type == TYPE_CHAR) {
-            Column* column = chunk->get_column_raw_ptr_by_slot_id(desc->id());
+            if (padded == chunk && _keep_chunk_unpadded && chunk != _output_chunk.get()) {
+                Columns columns = chunk->columns();
+                *padded_chunk = std::make_unique<Chunk>(std::move(columns), chunk->get_slot_id_to_index_map(),
+                                                        chunk->get_extra_data());
+                padded = padded_chunk->get();
+            }
+            Column* column = padded->get_column_raw_ptr_by_slot_id(desc->id());
             Column* data_column = ColumnHelper::get_data_column(column);
             auto* binary = down_cast<BinaryColumn*>(data_column);
             Offsets& offset = binary->get_offset();
@@ -1373,12 +1383,13 @@ void OlapTableSink::_padding_char_column(Chunk* chunk) {
             if (desc->is_nullable()) {
                 auto* nullable_column = down_cast<NullableColumn*>(column);
                 auto new_column = NullableColumn::create(std::move(new_binary), nullable_column->null_column());
-                chunk->update_column(std::move(new_column), desc->id());
+                padded->update_column(std::move(new_column), desc->id());
             } else {
-                chunk->update_column(std::move(new_binary), desc->id());
+                padded->update_column(std::move(new_binary), desc->id());
             }
         }
     }
+    return padded;
 }
 
 } // namespace starrocks

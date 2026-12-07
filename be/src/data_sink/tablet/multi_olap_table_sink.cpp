@@ -31,6 +31,10 @@ Status MultiOlapTableSink::init(const TDataSink& sink, RuntimeState* state) {
         RETURN_IF_ERROR(olap_sink->init(olap_table_sink, state));
         _sinks.emplace_back(std::move(olap_sink));
     }
+    // Each sink but the last hands the chunk on to the next one, which routes the rows again (see _send_chunk).
+    for (size_t i = 0; i + 1 < _sinks.size(); ++i) {
+        _sinks[i]->set_keep_chunk_unpadded(true);
+    }
 
     return status;
 }
@@ -82,14 +86,20 @@ Status MultiOlapTableSink::send_chunk_nonblocking(RuntimeState* state, Chunk* ch
 
 // The inner sinks write the rows of one load: the first one to the partitions of the table, the others to the temp
 // partitions an online optimize double-writes (FE OlapTableSink.complete()). The others must write exactly the rows the
-// first one sent, those of their partitions.
+// first one sent to those partitions, and route each row by the values the first one routed it by.
 //
-// The first sink may rewrite the chunk as it validates it. A load plan has no output exprs, so the sink validates the
+// The first sink may change the chunk as it validates it. A load plan has no output exprs, so the sink validates the
 // given chunk in place: it fills in the auto-increment ids and replaces the nullable column of each NOT NULL slot with
 // its data column. The chunk then no longer shows which rows held a NULL there, and a sink that validated it again
 // would accept those rows and write whatever value lies under the NULL. So the others get only the rows the first one
-// sent: the chunk itself when it sent them all, as the rewrite then lost nothing, else a copy of those rows. Either way
-// they keep the auto-increment ids the first one allocated, which the temp partitions must hold too.
+// sent: the chunk itself when it sent them all, as unwrapping the columns then lost nothing, else a copy of those rows.
+// With a load plan they thus keep the auto-increment ids the first one allocated, which the temp partitions must hold
+// too.
+//
+// The first sink pads the CHAR values with zeros after it routed the rows; init() has it pad them in a chunk of its
+// own, so the others get the values the rows were routed by. The rewrite of a partition routes the values it reads
+// back, from which storage strips the padding: routed by the padded values, a key would land in another tablet of the
+// temp partition than its rewritten row, and a row would match no LIST partition on a CHAR column.
 //
 // FE disables automatic partition creation in the other sinks, so only the first one returns EAgain, and does so before
 // the others see the chunk; OlapTableSinkOperator then sends the same chunk again.
