@@ -127,12 +127,6 @@ private:
 
 class BrpcStubCache {
 public:
-    struct StubSelection {
-        std::shared_ptr<PInternalService_RecoverableStub> stub;
-        bool created_on_contention = false;
-        bool selected_at_connection_limit = false;
-    };
-
     // StubPool stores all stubs of one endpoint. The client in a BE process keeps up to
     // brpc_max_connections_per_server single connections to each server; they are created by the first few
     // accesses and reused afterwards.
@@ -140,7 +134,8 @@ public:
         StubPool();
         ~StubPool();
         std::shared_ptr<PInternalService_RecoverableStub> get_or_create(const butil::EndPoint& endpoint);
-        StatusOr<StubSelection> acquire_least_loaded(const butil::EndPoint& endpoint);
+        StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> acquire_least_loaded(
+                const butil::EndPoint& endpoint);
         std::vector<std::shared_ptr<PInternalService_RecoverableStub>> snapshot_stubs();
 
         std::shared_ptr<PInternalService_RecoverableStub> _create_stub_locked(const butil::EndPoint& endpoint);
@@ -149,11 +144,10 @@ public:
         // only protects the map and the cleanup tasks, does not cover them.
         std::mutex _mutex;
         std::vector<std::shared_ptr<PInternalService_RecoverableStub>> _stubs;
-        // Round-robin cursor for get_or_create(). Kept separate from the least-loaded cursor below so that
-        // least-loaded selection (used by exchange sinks) does not perturb the even distribution that
-        // get_or_create()'s callers rely on when brpc_max_connections_per_server > 1.
-        int64_t _last_selected_idx = -1;
-        // Rotation cursor for acquire_least_loaded(), used to break ties between equally-idle stubs.
+        int64_t _idx{-1};
+        // Rotation cursor for acquire_least_loaded(), used to break ties between idle stubs. It is kept apart from
+        // _idx, the round-robin cursor of get_or_create(), so that least-loaded selection does not change which
+        // stubs get_or_create() hands out.
         int64_t _last_least_loaded_idx = -1;
         std::shared_ptr<EndpointCleanupTask<BrpcStubCache>> _cleanup_task;
     };
@@ -164,7 +158,8 @@ public:
     std::shared_ptr<PInternalService_RecoverableStub> get_stub(const butil::EndPoint& endpoint);
     std::shared_ptr<PInternalService_RecoverableStub> get_stub(const TNetworkAddress& taddr);
     std::shared_ptr<PInternalService_RecoverableStub> get_stub(const std::string& host, int port);
-    StatusOr<StubSelection> acquire_least_loaded_stub(const butil::EndPoint& endpoint);
+    StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> acquire_least_loaded_stub(
+            const butil::EndPoint& endpoint);
 
     // Returns the StubPool of an endpoint, creating it and scheduling its cleanup task if absent, and renews its
     // expiry deadline. Takes the cache lock. A caller that sends many RPCs to the same endpoint can hold the pool

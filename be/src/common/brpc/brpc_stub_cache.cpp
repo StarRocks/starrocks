@@ -265,7 +265,8 @@ std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::get_stub(const 
     return get_stub(endpoint);
 }
 
-StatusOr<BrpcStubCache::StubSelection> BrpcStubCache::acquire_least_loaded_stub(const butil::EndPoint& endpoint) {
+StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> BrpcStubCache::acquire_least_loaded_stub(
+        const butil::EndPoint& endpoint) {
     return get_or_create_pool(endpoint)->acquire_least_loaded(endpoint);
 }
 
@@ -287,16 +288,12 @@ std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::StubPool::get_o
         const butil::EndPoint& endpoint) {
     std::lock_guard l(_mutex);
     if (UNLIKELY(_stubs.size() < config::brpc_max_connections_per_server)) {
-        auto stub = _create_stub_locked(endpoint);
-        if (stub != nullptr) {
-            _last_selected_idx = static_cast<int64_t>(_stubs.size()) - 1;
-        }
-        return stub;
+        return _create_stub_locked(endpoint);
     }
-    if (++_last_selected_idx >= static_cast<int64_t>(_stubs.size())) {
-        _last_selected_idx = 0;
+    if (++_idx >= config::brpc_max_connections_per_server) {
+        _idx = 0;
     }
-    return _stubs[static_cast<size_t>(_last_selected_idx)];
+    return _stubs[_idx];
 }
 
 std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::StubPool::_create_stub_locked(
@@ -310,7 +307,8 @@ std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::StubPool::_crea
     return stub;
 }
 
-StatusOr<BrpcStubCache::StubSelection> BrpcStubCache::StubPool::acquire_least_loaded(const butil::EndPoint& endpoint) {
+StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> BrpcStubCache::StubPool::acquire_least_loaded(
+        const butil::EndPoint& endpoint) {
     std::lock_guard l(_mutex);
     const size_t size = _stubs.size();
     size_t selected = 0;
@@ -323,7 +321,7 @@ StatusOr<BrpcStubCache::StubSelection> BrpcStubCache::StubPool::acquire_least_lo
             const int64_t in_flight = _stubs[index]->num_in_flight_rpcs();
             if (in_flight == 0) {
                 _last_least_loaded_idx = static_cast<int64_t>(index);
-                return StubSelection{.stub = _stubs[index]};
+                return _stubs[index];
             }
             const int64_t load = in_flight + _stubs[index]->num_in_flight_payload_bytes() / batch_bytes;
             if (load < minimum) {
@@ -333,12 +331,11 @@ StatusOr<BrpcStubCache::StubSelection> BrpcStubCache::StubPool::acquire_least_lo
         }
     }
 
-    const bool at_connection_limit = size >= config::brpc_max_connections_per_server;
-    if (!at_connection_limit) {
+    if (size < config::brpc_max_connections_per_server) {
         auto stub = _create_stub_locked(endpoint);
         if (stub != nullptr) {
             _last_least_loaded_idx = static_cast<int64_t>(size);
-            return StubSelection{.stub = std::move(stub), .created_on_contention = size > 0};
+            return stub;
         }
         LOG(WARNING) << "Failed to create bRPC stub on contention for endpoint: " << endpoint;
     }
@@ -348,7 +345,7 @@ StatusOr<BrpcStubCache::StubSelection> BrpcStubCache::StubPool::acquire_least_lo
     }
     // If no idle stub exists and the pool cannot grow, reuse the least-loaded busy stub.
     _last_least_loaded_idx = static_cast<int64_t>(selected);
-    return StubSelection{.stub = _stubs[selected], .selected_at_connection_limit = at_connection_limit};
+    return _stubs[selected];
 }
 
 void HttpBrpcStubCache::initialize(BthreadTimer* timer) {

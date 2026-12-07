@@ -648,8 +648,7 @@ StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> SinkBuffer::_select_
         }
         context.stub_pool = cache->get_or_create_pool(endpoint);
     }
-    ASSIGN_OR_RETURN(auto selection, context.stub_pool->acquire_least_loaded(endpoint));
-    return std::move(selection.stub);
+    return context.stub_pool->acquire_least_loaded(endpoint);
 }
 
 } // namespace starrocks::pipeline
