@@ -14,6 +14,8 @@
 
 #include <gtest/gtest.h>
 
+#include <set>
+
 #include "fs/fs_util.h"
 #include "storage/lake/join_path.h"
 #include "storage/lake/lake_persistent_index.h"
@@ -26,6 +28,7 @@
 #include "storage/sstable/table_builder.h"
 #include "test_util.h"
 #include "testutil/assert.h"
+#include "util/defer_op.h"
 
 namespace starrocks::lake {
 
@@ -776,6 +779,88 @@ TEST_F(LakePersistentIndexFilesetTest, test_index_reload_after_major_compaction)
     }
 
     config::l0_max_mem_usage = l0_max_mem_usage;
+}
+
+// UpdateManager::execute_index_major_compaction must merge a range-split fileset as a whole (issue #84533).
+// apply_opcompaction removes every fileset that holds an input, so an input set that takes only part of a
+// fileset drops the rest of that fileset from the index. Here the base fileset holds three range-split
+// sstables and the compaction limit is two: the removed serial path counted sstables against that limit and
+// merged only the first two, losing the keys of the third.
+TEST_F(LakePersistentIndexFilesetTest, test_index_major_compaction_takes_whole_filesets) {
+    ConfigResetGuard<int32_t> max_versions_guard(&config::lake_pk_index_sst_max_compaction_versions, 2);
+    auto* parallel_compact_mgr = ExecEnv::GetInstance()->parallel_compact_mgr();
+    ASSERT_NE(nullptr, parallel_compact_mgr);
+    parallel_compact_mgr->TEST_set_tablet_mgr(_tablet_mgr.get());
+    DeferOp restore_tablet_mgr(
+            [&] { parallel_compact_mgr->TEST_set_tablet_mgr(ExecEnv::GetInstance()->lake_tablet_manager()); });
+
+    const int kKeysPerSstable = 100;
+    // Base fileset: three sstables with disjoint key ranges that share one fileset id.
+    const std::vector<int> base_start_keys = {0, 1000, 2000};
+    // A newer fileset, then the active fileset, which major compaction leaves alone.
+    const int newer_start_key = 3000;
+    const int active_start_key = 4000;
+
+    auto metadata = std::make_shared<TabletMetadata>(*_tablet_metadata);
+    auto add_sstable = [&](const std::string& filename, int start_key, const UniqueId& fileset_id,
+                           uint64_t max_rss_rowid) -> Status {
+        PersistentIndexSstablePB sst_pb;
+        RETURN_IF_ERROR(create_test_sstable(filename, start_key, kKeysPerSstable, &sst_pb, &fileset_id));
+        sst_pb.set_max_rss_rowid(max_rss_rowid);
+        metadata->mutable_sstable_meta()->add_sstables()->CopyFrom(sst_pb);
+        return Status::OK();
+    };
+    const auto base_fileset_id = UniqueId::gen_uid();
+    std::set<std::string> expected_inputs;
+    for (size_t i = 0; i < base_start_keys.size(); i++) {
+        auto filename = fmt::format("base_{}.sst", i);
+        ASSERT_OK(add_sstable(filename, base_start_keys[i], base_fileset_id, 1ULL << 32));
+        expected_inputs.insert(filename);
+    }
+    ASSERT_OK(add_sstable("newer.sst", newer_start_key, UniqueId::gen_uid(), 2ULL << 32));
+    expected_inputs.insert("newer.sst");
+    ASSERT_OK(add_sstable("active.sst", active_start_key, UniqueId::gen_uid(), 3ULL << 32));
+    _tablet_metadata->CopyFrom(*metadata);
+
+    TxnLogPB txn_log;
+    ASSERT_OK(_tablet_mgr->update_mgr()->execute_index_major_compaction(metadata, &txn_log));
+    // Every sstable of the base and the newer fileset is an input; the active fileset is not.
+    std::set<std::string> inputs;
+    for (const auto& input : txn_log.op_compaction().input_sstables()) {
+        inputs.insert(input.filename());
+    }
+    ASSERT_EQ(expected_inputs, inputs);
+    ASSERT_GT(txn_log.op_compaction().output_sstables_size(), 0);
+
+    {
+        auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), metadata->id());
+        ASSERT_OK(index->init(_tablet_metadata));
+        ASSERT_OK(index->apply_opcompaction(metadata, txn_log.op_compaction()));
+        Tablet tablet(_tablet_mgr.get(), metadata->id());
+        MetaFileBuilder builder(tablet, metadata);
+        ASSERT_OK(index->commit(&builder));
+        ASSERT_OK(builder.finalize(1));
+        _tablet_metadata->CopyFrom(*metadata);
+    }
+
+    // Reload the index and look up every key that was written.
+    std::vector<int> start_keys = base_start_keys;
+    start_keys.push_back(newer_start_key);
+    start_keys.push_back(active_start_key);
+    std::vector<std::string> key_strs;
+    for (int start_key : start_keys) {
+        for (int i = 0; i < kKeysPerSstable; i++) {
+            key_strs.emplace_back(fmt::format("key_{:016X}", start_key + i));
+        }
+    }
+    std::vector<Slice> keys(key_strs.begin(), key_strs.end());
+    auto index = std::make_unique<LakePersistentIndex>(_tablet_mgr.get(), _tablet_metadata->id());
+    ASSERT_OK(index->init(_tablet_metadata));
+    std::vector<IndexValue> values(keys.size(), IndexValue(NullIndexValue));
+    ASSERT_OK(index->get(keys.size(), keys.data(), values.data()));
+    for (size_t i = 0; i < keys.size(); i++) {
+        ASSERT_NE(NullIndexValue, values[i].get_value()) << "key lost after major compaction: " << key_strs[i];
+    }
 }
 
 TEST_F(LakePersistentIndexFilesetTest, test_index_multiple_reload_cycles) {

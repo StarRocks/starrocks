@@ -2532,11 +2532,8 @@ Status UpdateManager::execute_index_major_compaction(const TabletMetadataPtr& me
     // error-propagation paths.
     FAIL_POINT_TRIGGER_EXECUTE(fail_execute_index_major_compaction,
                                { return Status::InternalError("injected index major compaction failure"); });
-    if (config::enable_pk_index_parallel_compaction) {
-        return LakePersistentIndex::parallel_major_compact(ExecEnv::GetInstance()->parallel_compact_mgr(), _tablet_mgr,
-                                                           metadata, txn_log);
-    }
-    return LakePersistentIndex::major_compact(_tablet_mgr, metadata, txn_log);
+    return LakePersistentIndex::parallel_major_compact(ExecEnv::GetInstance()->parallel_compact_mgr(), _tablet_mgr,
+                                                       metadata, txn_log);
 }
 
 Status UpdateManager::pk_index_major_compaction(int64_t tablet_id, DataDir* data_dir) {
