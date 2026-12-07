@@ -197,6 +197,10 @@ public class AnalyzeExprTest {
         analyzeSuccess("select any_match(null)");
         analyzeSuccess("select any_match([])");
         analyzeSuccess("select all_match([])");
+        // none_match shares the lambda handling of its siblings; these cover the two entry points it
+        // adds: the high-order whitelist (lambda form) and the registered signature (no-lambda form).
+        analyzeSuccess("select none_match([0],x->1)");
+        analyzeSuccess("select none_match([])");
 
         analyzeFail("select all_match((x,y) -> x < y, []);");
         analyzeFail("select all_match((x,y) -> x < y, [],{});");
@@ -657,4 +661,13 @@ public class AnalyzeExprTest {
         analyzeFail("select tokenize(ta, ta) from tall");
     }
 
+    @Test
+    public void testArithmeticFunctionTakesExactlyTwoArguments() {
+        // Each of these is the function form of a binary operator, so a third argument must not be dropped silently
+        for (String fn : List.of("subtract", "multiply", "divide", "int_divide", "bitand", "bitor", "bitxor")) {
+            analyzeSuccess("select " + fn + "(7, 3)");
+            analyzeFail("select " + fn + "(7)", "Incorrect number of arguments in expr '" + fn + "'");
+            analyzeFail("select " + fn + "(7, 3, 1)", "Incorrect number of arguments in expr '" + fn + "'");
+        }
+    }
 }

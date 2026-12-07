@@ -45,6 +45,7 @@ import mockit.Expectations;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
 
@@ -56,6 +57,19 @@ public class FoldConstantsRuleTest {
     private static final ConstantOperator OB_TRUE = ConstantOperator.createBoolean(true);
     private static final ConstantOperator OB_FALSE = ConstantOperator.createBoolean(false);
     private static final ConstantOperator OB_NULL = ConstantOperator.createNull(BooleanType.BOOLEAN);
+
+    @Test
+    public void testFoldDatetimeCastWithNanosecondFractions() {
+        for (boolean implicit : new boolean[] {false, true}) {
+            for (String fraction : new String[] {"2638326", "26383261", "263832618", "263832000"}) {
+                CastOperator cast = new CastOperator(DateType.DATETIME,
+                        ConstantOperator.createVarchar("2026-11-18 18:17:00." + fraction), implicit);
+                ScalarOperator result = rule.apply(cast, new ScalarOperatorRewriteContext());
+                assertEquals(ConstantOperator.createDatetime(LocalDateTime.of(2026, 11, 18, 18, 17, 0, 263832000)),
+                        result);
+            }
+        }
+    }
 
     @Test
     public void arrayElementAdaptationPreservesFullCharValues() {
@@ -190,6 +204,84 @@ public class FoldConstantsRuleTest {
     }
 
     @Test
+    public void foldSpaceSeparatedTimestampWithOffsetPreservesWallClock() {
+        for (String offset : List.of("+00:00", "+05:30", "-07:00")) {
+            for (boolean implicit : new boolean[] {false, true}) {
+                for (String fraction : List.of("", ".2", ".205", ".205260")) {
+                    String value = "2026-10-20 08:42:44" + fraction + offset;
+                    ScalarOperator cast = new CastOperator(DateType.DATETIME,
+                            ConstantOperator.createVarchar(value), implicit);
+                    LocalDateTime expected = LocalDateTime.parse("2026-10-20T08:42:44" + fraction);
+                    assertEquals(ConstantOperator.createDatetime(expected), rule.apply(cast, null), value);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void unsupportedSpaceSeparatedTimestampCastsRemainUnfolded() {
+        for (String value : List.of(
+                "2026-02-30 08:42:44.205260+00:00",
+                "2026-10-20 24:42:44.205260+00:00",
+                "2026-10-20 08:42:44.205260+19:00",
+                "2026-10-20 08:42:44.205260+00:60",
+                "+02026-10-20 08:42:44.205260+00:00",
+                "2026-10-20 08:42:44.205260+00:00junk",
+                "2026-10-20 08:42:44.2052601+00:00")) {
+            CastOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value));
+            assertEquals(cast, rule.apply(cast, null), value);
+        }
+    }
+
+    @Test
+    public void foldUtcTimestampCastsPreservesWallClock() {
+        for (String fraction : List.of("", ".2", ".20", ".205", ".2052", ".20526", ".205260")) {
+            String value = "2026-10-20 08:42:44" + fraction + " UTC";
+            LocalDateTime expected = LocalDateTime.parse("2026-10-20T08:42:44" + fraction);
+            for (boolean implicit : new boolean[] {false, true}) {
+                ScalarOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value), implicit);
+                assertEquals(ConstantOperator.createDatetime(expected), rule.apply(cast, null), value);
+                ScalarOperator dateCast = new CastOperator(DateType.DATE, ConstantOperator.createVarchar(value), implicit);
+                assertEquals(ConstantOperator.createDate(expected.toLocalDate().atStartOfDay()),
+                        rule.apply(dateCast, null), value);
+            }
+        }
+    }
+
+    @Test
+    public void foldDateOnlyUtcCastsToMidnight() {
+        for (String date : List.of("0001-01-01", "2000-02-29", "2026-10-27", "2026-11-03", "9999-12-31")) {
+            LocalDateTime expected = LocalDate.parse(date).atStartOfDay();
+            for (boolean implicit : new boolean[] {false, true}) {
+                for (DateType type : List.of(DateType.DATE, DateType.DATETIME)) {
+                    CastOperator cast = new CastOperator(type, ConstantOperator.createVarchar(date + " UTC"), implicit);
+                    assertEquals(type.isDate() ? ConstantOperator.createDate(expected)
+                                    : ConstantOperator.createDatetime(expected), rule.apply(cast, null), date);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void unsupportedDateOnlyUtcCastsRemainUnfolded() {
+        for (String value : List.of("2026-02-29 UTC", "1900-02-29 UTC", "0000-01-01 UTC", "2026-10-27 utc",
+                "2026-10-27 UTCjunk", "2026-10-27 UTC+00:00", "2026-10-27  UTC", "2026-10-27 Asia/Kolkata")) {
+            CastOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value));
+            assertEquals(cast, rule.apply(cast, null), value);
+        }
+    }
+
+    @Test
+    public void unsupportedUtcTimestampCastsRemainUnfolded() {
+        for (String value : List.of("2026-02-30 08:42:44 UTC", "2026-10-20 24:00:00 UTC",
+                "2026-10-20 08:42:44.2052601 UTC", "2026-10-20 08:42:44 UTCjunk",
+                "0000-01-01 00:00:00 UTC", "2026-10-20 08:42:44 America/Los_Angeles")) {
+            CastOperator cast = new CastOperator(DateType.DATETIME, ConstantOperator.createVarchar(value));
+            assertEquals(cast, rule.apply(cast, null), value);
+        }
+    }
+
+    @Test
     public void explicitCharCastTruncatesButAssignmentCastPreservesValue() {
         ConstantOperator value = ConstantOperator.createBigint(1775580223839L);
         CharType target = new CharType(10);
@@ -288,7 +380,7 @@ public class FoldConstantsRuleTest {
     @Test
     public void applyLikeFolding() {
         // Values below are what the FE Parser produces after the first layer of string-literal
-        // escaping (AstBuilder.escapeBackSlash). Java string mapping:
+        // escaping (AstBuilderUtils.decodeStringLiteral). Java string mapping:
         //   SQL 'a\\b'   → Java "a\\b"  (3 chars: a, \, b)
         //   SQL 'a\\\\b' → Java "a\\\\b" (4 chars: a, \, \, b)
         //   SQL '100\\%' → Java "100\\%" (5 chars: 1,0,0,\,%) — Parser keeps \% intact

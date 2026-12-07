@@ -201,6 +201,7 @@ import com.starrocks.sql.ast.ShowAlterStmt;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.pipe.PipeName;
 import com.starrocks.sql.common.StarRocksPlannerException;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.staros.StarMgrServer;
@@ -672,7 +673,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (!params.isSetUser_ident()) {
             throw new TException("missed user_identity");
         }
-        // TODO: check privilege
+        ConnectContext context = new ConnectContext();
+        UserIdentityUtils.setAuthInfoFromThrift(context, params.getUser_ident());
         PipeManager pm = GlobalStateMgr.getCurrentState().getPipeManager();
         Map<PipeId, Pipe> pipes = pm.getPipesUnlock();
         TListPipesResult result = new TListPipesResult();
@@ -680,6 +682,9 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             String databaseName = GlobalStateMgr.getCurrentState().getLocalMetastore().mayGetDb(pipe.getPipeId().getDbId())
                     .map(Database::getOriginName)
                     .orElse(null);
+            if (databaseName == null || !hasAnyActionOnPipe(context, databaseName, pipe.getName())) {
+                continue;
+            }
 
             TListPipesInfo row = new TListPipesInfo();
             row.setPipe_id(pipe.getPipeId().getId());
@@ -688,7 +693,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             row.setDatabase_name(databaseName);
             row.setState(pipe.getState().toString());
             row.setTable_name(Optional.ofNullable(pipe.getTargetTable()).map(TableName::toString).orElse(""));
-            row.setLast_error(pipe.getLastErrorInfo().toJson());
+            row.setLast_error(pipe.getLastErrorJson());
             row.setCreated_time(pipe.getCreatedTime());
 
             row.setLoad_status(pipe.getLoadStatus().toJson());
@@ -708,25 +713,33 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             throw new TException("missed user_identity");
         }
         LOG.info("listPipeFiles params={}", params);
-        // TODO: check privilege
+        ConnectContext context = new ConnectContext();
+        UserIdentityUtils.setAuthInfoFromThrift(context, params.getUser_ident());
         TListPipeFilesResult result = new TListPipeFilesResult();
         PipeManager pm = GlobalStateMgr.getCurrentState().getPipeManager();
         RepoAccessor repo = RepoAccessor.getInstance();
         List<PipeFileRecord> files = repo.listAllFiles();
+        // pipe id -> database name, empty if the caller holds no privilege on the pipe
+        Map<Long, Optional<String>> visiblePipes = new HashMap<>();
         for (PipeFileRecord record : files) {
-            TListPipeFilesInfo file = new TListPipeFilesInfo();
             Optional<Pipe> mayPipe = pm.mayGetPipe(record.pipeId);
             if (!mayPipe.isPresent()) {
                 LOG.warn("Pipe not found with id {}", record.pipeId);
+                continue;
+            }
+            Pipe pipe = mayPipe.get();
+            Optional<String> databaseName = visiblePipes.computeIfAbsent(record.pipeId, id ->
+                    GlobalStateMgr.getCurrentState().getLocalMetastore().mayGetDb(pipe.getDbAndName().first)
+                            .map(Database::getOriginName)
+                            .filter(db -> hasAnyActionOnPipe(context, db, pipe.getName())));
+            if (databaseName.isEmpty()) {
+                continue;
             }
 
+            TListPipeFilesInfo file = new TListPipeFilesInfo();
             file.setPipe_id(record.pipeId);
-            file.setDatabase_name(
-                    mayPipe.flatMap(p ->
-                                    GlobalStateMgr.getCurrentState().getLocalMetastore().mayGetDb(p.getDbAndName().first)
-                                            .map(Database::getOriginName))
-                            .orElse(""));
-            file.setPipe_name(mayPipe.map(Pipe::getName).orElse(""));
+            file.setDatabase_name(databaseName.get());
+            file.setPipe_name(pipe.getName());
 
             file.setFile_name(record.fileName);
             file.setFile_version(record.fileVersion);
@@ -747,6 +760,15 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
 
         return result;
+    }
+
+    private static boolean hasAnyActionOnPipe(ConnectContext context, String dbName, String pipeName) {
+        try {
+            Authorizer.checkAnyActionOnPipe(context, new PipeName(dbName, pipeName));
+            return true;
+        } catch (AccessDeniedException e) {
+            return false;
+        }
     }
 
     @Override
@@ -1585,6 +1607,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 TabletCommitInfo.fromThrift(request.getCommitInfos()),
                 TabletFailInfo.fromThrift(request.getFailInfos()),
                 timeoutMs, attachment);
+        // The transaction is committed even when it does not become visible in time, so the counters the backend
+        // reported are final. Record them before returning a publish timeout: the task still turns FINISHED when
+        // the transaction becomes visible, and information_schema.loads would otherwise show -1 for its rows.
+        GlobalStateMgr.getCurrentState().getStreamLoadMgr().setSyncStreamLoadState(request.getTxnId(), attachment, "");
         if (!ret) {
             // committed success but not visible
             status.setStatus_code(TStatusCode.PUBLISH_TIMEOUT);
@@ -1599,15 +1625,6 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         // if commit and publish is success, load can be regarded as success
         MetricRepo.COUNTER_LOAD_FINISHED.increase(1L);
-        if (null == attachment) {
-            return;
-        }
-        // collect table-level metrics
-        Table tbl = GlobalStateMgr.getCurrentState().getLocalMetastore().getTable(db.getFullName(), request.getTbl());
-        if (null == tbl) {
-            return;
-        }
-        GlobalStateMgr.getCurrentState().getStreamLoadMgr().setSyncStreamLoadState(request.getTxnId(), attachment, "");
     }
 
     @Override
@@ -1976,6 +1993,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             }
             streamLoadTask.setTUniqueId(request.getLoadId());
             streamLoadTask.setCoordinator(coord);
+            streamLoadTask.markLoadingStarted();
             try {
                 QeProcessorImpl.INSTANCE.registerQuery(streamLoadInfo.getId(), coord);
             } catch (AlreadyExistsException e) {

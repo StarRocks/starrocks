@@ -65,8 +65,15 @@ StatusOr<std::unique_ptr<ConnectorSink>> FileChunkSinkProvider::create_sink(int3
     auto normalized_format = normalize_format_name(ctx->format);
     ASSIGN_OR_RETURN(std::string file_suffix, build_canonical_file_suffix(normalized_format, ctx->compression_type));
 
-    auto location_provider = std::make_shared<connector::LocationProvider>(
-            ctx->path, print_id(runtime_state->query_id()), runtime_state->be_number(), driver_id, file_suffix);
+    std::shared_ptr<connector::LocationProvider> location_provider;
+    if (ctx->file_name_prefix.empty()) {
+        location_provider = std::make_shared<connector::LocationProvider>(
+                ctx->path, print_id(runtime_state->query_id()), runtime_state->be_number(), driver_id, file_suffix);
+    } else {
+        location_provider = std::make_shared<connector::LocationProvider>(
+                connector::LocationProvider::with_user_prefix(ctx->path, ctx->file_name_prefix, ctx->write_single_file,
+                                                              runtime_state->be_number(), driver_id, file_suffix));
+    }
 
     std::shared_ptr<formats::FileWriterFactory> file_writer_factory;
     if (normalized_format == formats::PARQUET) {
@@ -85,6 +92,7 @@ StatusOr<std::unique_ptr<ConnectorSink>> FileChunkSinkProvider::create_sink(int3
     } else {
         file_writer_factory = std::make_shared<formats::UnknownFileWriterFactory>(ctx->format);
     }
+    file_writer_factory->set_overwrite_existing(ctx->allow_overwrite);
 
     std::vector<std::string> partition_columns;
     std::vector<std::unique_ptr<ColumnEvaluator>> partition_column_evaluators;

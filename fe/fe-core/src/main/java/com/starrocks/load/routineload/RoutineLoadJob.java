@@ -834,6 +834,30 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
         }
     }
 
+    /**
+     * Runs {@code action} under the job's write lock if {@code task} is still in this job's task list, and returns
+     * false without running it once the task has left the list.
+     * <p>
+     * The task scheduler hands a BE slot to a task, and gives back the slot of a task it failed to submit, through
+     * this. A task holds its slot while it is in the list, and the code that removes it from the list under this
+     * lock gives the slot back: clearTasks() when the job is paused, stopped or rescheduled, and the paths that
+     * renew the task. So a slot handed to a task that has left the list would never be given back, and giving back
+     * the slot of such a task would give it back twice.
+     */
+    boolean runIfTaskInJob(RoutineLoadTaskInfo task, Runnable action) {
+        writeLock();
+        try {
+            // clearTasks() reads the beId of the task objects in the list, so look for this very object
+            if (routineLoadTaskInfoList.stream().noneMatch(entity -> entity == task)) {
+                return false;
+            }
+            action.run();
+            return true;
+        } finally {
+            writeUnlock();
+        }
+    }
+
     // All of private method could not be call without lock
     private void checkStateTransform(JobState desireState) throws StarRocksException {
         switch (state) {
@@ -1084,6 +1108,7 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             streamLoadTask.setLabel(label);
             streamLoadTask.setTUniqueId(loadId);
             streamLoadTask.setCoordinator(coord);
+            streamLoadTask.markLoadingStarted();
 
             QeProcessorImpl.INSTANCE.registerQuery(loadId, coord);
 
@@ -1147,7 +1172,7 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
      */
     private void executeBeforeCheck(TransactionState txnState, TransactionStatus transactionStatus)
             throws TransactionException {
-        // this lock will be released in afterCommitted/afterAborted function if no exception thrown
+        // this lock will be released in afterCommitted, afterAborted or onStateTransformAbandoned if no exception thrown
         writeLock();
 
         // task already pass the checker
@@ -1395,6 +1420,16 @@ public abstract class RoutineLoadJob extends AbstractTxnStateChangeCallback
             writeUnlock();
             LOG.debug("unlock write lock of routine load job after aborted: {}", id);
         }
+    }
+
+    // the transaction gave up the change that beforeCommitted or beforeAborted locked the job for, or the job was
+    // stopped and left the callback registry meanwhile, so neither afterCommitted nor afterAborted will run to release
+    // the lock
+    @Override
+    public void onStateTransformAbandoned(TransactionState txnState, TransactionStatus targetStatus) {
+        // this lock is locked in executeBeforeCheck function
+        writeUnlock();
+        LOG.debug("unlock write lock of routine load job after abandoned change to {}: {}", targetStatus, id);
     }
 
     @Override

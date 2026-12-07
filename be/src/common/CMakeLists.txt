@@ -18,6 +18,7 @@ set(COMMON_FILES
   bloom_filter.cpp
   block_split_bloom_filter.cpp
   bthread_timer.cpp
+  brpc/brpc_connection_load.cpp
   brpc/brpc_stub_cache.cpp
   brpc/internal_service_recoverable_stub.cpp
   brpc/lake_service_recoverable_stub.cpp
@@ -26,6 +27,7 @@ set(COMMON_FILES
   config_update_registry.cpp
   config.cpp
   crash_watchdog.cpp
+  flexible_partial_update.cpp
   glog_init.cpp
   greplog.cpp
   memory/column_allocator.cpp

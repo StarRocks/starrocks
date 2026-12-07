@@ -14,45 +14,25 @@
 
 package com.starrocks.load.pipe;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
-import com.starrocks.catalog.Database;
 import com.starrocks.catalog.TableName;
+import com.starrocks.common.AnalysisException;
 import com.starrocks.common.CloseableLock;
 import com.starrocks.common.Config;
-import com.starrocks.common.DdlException;
-import com.starrocks.common.ErrorCode;
-import com.starrocks.common.ErrorReport;
-import com.starrocks.common.LabelAlreadyUsedException;
 import com.starrocks.common.Pair;
-import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.common.util.ParseUtil;
 import com.starrocks.common.util.PropertyAnalyzer;
 import com.starrocks.common.util.TimeUtils;
-import com.starrocks.load.pipe.filelist.FileListRepo;
 import com.starrocks.persist.AlterPipeLog;
 import com.starrocks.persist.gson.GsonPostProcessable;
 import com.starrocks.persist.gson.GsonUtils;
-import com.starrocks.scheduler.Constants;
-import com.starrocks.scheduler.ExecuteOption;
-import com.starrocks.scheduler.SubmitResult;
-import com.starrocks.scheduler.Task;
-import com.starrocks.scheduler.TaskBuilder;
-import com.starrocks.scheduler.TaskManager;
-import com.starrocks.scheduler.TaskRunManager;
-import com.starrocks.scheduler.persist.TaskRunStatus;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.analyzer.PipeAnalyzer;
-import com.starrocks.sql.ast.pipe.AlterPipeClauseRetry;
 import com.starrocks.sql.ast.pipe.CreatePipeStmt;
 import com.starrocks.sql.ast.pipe.PipeName;
-import com.starrocks.sql.common.DmlException;
-import com.starrocks.transaction.GlobalTransactionMgr;
-import com.starrocks.transaction.TransactionStatus;
-import org.apache.commons.collections.CollectionUtils;
 import org.apache.commons.collections.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -61,14 +41,10 @@ import org.apache.logging.log4j.Logger;
 import java.io.IOException;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
-import java.util.stream.Collectors;
 
 /**
  * Pipe: continuously load and unload data
@@ -110,12 +86,13 @@ public class Pipe implements GsonPostProcessable {
     private Map<String, String> taskExecutionVariables;
 
     private ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
-    private Map<Long, PipeTaskDesc> runningTasks = new HashMap<>();
     private ErrorInfo lastErrorInfo = new ErrorInfo();
-    private int failedTaskExecutionCount = 0;
+    // Not persisted. Image load and ALTER replay set it from the stored batch_size string, and
+    // applying a valid batch_size clears it, so every FE shows the same message.
+    private transient String ignoredBatchSizeError;
     private int pollIntervalSecond = Config.pipe_default_poll_interval_s;
-    private long lastPolledTime = 0;
-    private boolean recovered = false;
+    // The loading loop of a file pipe; null for other types.
+    private transient FilePipeRunner fileRunner;
 
     protected Pipe(PipeId id, String name, TableName targetTable, FilePipeSource sourceTable, String originSql) {
         this.name = Preconditions.checkNotNull(name);
@@ -128,6 +105,7 @@ public class Pipe implements GsonPostProcessable {
         this.createdTime = TimeUtils.getEpochSeconds();
         this.properties = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         this.taskExecutionVariables = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        this.fileRunner = new FilePipeRunner(this);
     }
 
     public static Pipe fromStatement(long id, CreatePipeStmt stmt) {
@@ -142,7 +120,7 @@ public class Pipe implements GsonPostProcessable {
         Pipe res = new Pipe(pipeId, pipeName.getPipeName(), targetTableName, stmt.getDataSource(),
                 stmt.getInsertSql());
         stmt.getDataSource().initPipeId(pipeId);
-        res.recovered = true;
+        res.fileRunner.markRecovered();
         res.processProperties(stmt.getProperties());
         return res;
     }
@@ -194,6 +172,19 @@ public class Pipe implements GsonPostProcessable {
     }
 
     public void processProperties(Map<String, String> properties) {
+        applyProperties(properties, false);
+    }
+
+    /**
+     * Image load and ALTER PIPE replay. An older FE may have stored a batch_size that no longer
+     * parses, such as one that overflows a long. It is ignored with an error instead of failing
+     * startup.
+     */
+    void replayProperties(Map<String, String> properties) {
+        applyProperties(properties, true);
+    }
+
+    private void applyProperties(Map<String, String> properties, boolean replay) {
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey().toLowerCase();
             String value = entry.getValue();
@@ -207,7 +198,7 @@ public class Pipe implements GsonPostProcessable {
                     break;
                 }
                 case PipeAnalyzer.PROPERTY_BATCH_SIZE: {
-                    pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
+                    applyBatchSize(value, replay);
                     break;
                 }
                 case PipeAnalyzer.PROPERTY_BATCH_FILES: {
@@ -235,280 +226,31 @@ public class Pipe implements GsonPostProcessable {
         }
     }
 
-    /**
-     * Poll event from data source
-     */
-    public void poll() throws StarRocksException {
-        long nextPollTime = lastPolledTime + pollIntervalSecond;
-        if (System.currentTimeMillis() / 1000 < nextPollTime) {
+    private void applyBatchSize(String value, boolean replay) {
+        if (!replay) {
+            pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
+            ignoredBatchSizeError = null;
             return;
         }
-        if (pipeSource.eos()) {
-            return;
-        }
-
         try {
-            lastPolledTime = System.currentTimeMillis() / 1000;
-            pipeSource.poll();
-        } catch (Throwable e) {
-            recordPipeError("poll from source failed: " + e.getMessage());
+            pipeSource.setBatchSize(ParseUtil.analyzeDataVolume(value));
+            ignoredBatchSizeError = null;
+        } catch (AnalysisException e) {
+            // The raw string stays in the properties; only the effective batch size falls back.
+            pipeSource.setBatchSize(DEFAULT_BATCH_SIZE);
+            ignoredBatchSizeError = String.format(
+                    "batch_size '%s' is ignored and the default 1GB is used: %s. Fix it with ALTER PIPE",
+                    value, e.getMessage());
+            LOG.error("pipe {}: {}", name, ignoredBatchSizeError);
         }
     }
 
-    /**
-     * Try to execute the pipe
-     * 1. It should be event-driven and asynchronous, and drive the task lifecycle
-     * 2. It needs to clean up the timeout and failed task in asynchronous style
-     * <p>
-     * Running Task Lifecycle:
-     * 1. Pull from PipeSource: turn a PipePiece(a bunch of files) into a task
-     * 2. Runnable and wait for schedule
-     * 3. Get scheduled, and become running
-     * 4. If the task execution get any error, retry for a few times, before it fails
-     * 5. Either FINISHED/FAILED, change the state of corresponding source file and remove the tasks
-     */
-    public void schedule() {
-        if (!getState().equals(State.RUNNING)) {
-            return;
-        }
-
-        buildNewTasks();
-        scheduleRunnableTasks();
-        finalizeTasks();
-    }
-
-    /**
-     * Recovery after restart, to guarantee exactly-once ingestion
-     * 1. Persist the insert label along with file before loading state
-     * 2. Check the insert success or not by insert-label after restart recovery
-     * 3. As a result, we could clearly distinguish insert success or not,
-     * so that each file would not be ingested repeatedly
-     */
-    public void recovery() {
-        if (recovered) {
-            return;
-        }
-        LOG.info("pipe {} start to recover", name);
-
-        GlobalTransactionMgr txnMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
-        long dbId = getPipeId().getDbId();
-        List<PipeFileRecord> loadingFiles =
-                pipeSource.getFileListRepo().listFilesByState(FileListRepo.PipeFileState.LOADING, -1);
-
-        if (CollectionUtils.isEmpty(loadingFiles)) {
-            recovered = true;
-            return;
-        }
-
-        for (PipeFileRecord file : loadingFiles) {
-            if (StringUtils.isEmpty(file.insertLabel)) {
-                file.loadState = FileListRepo.PipeFileState.ERROR;
-            } else {
-                TransactionStatus txnStatus = txnMgr.getLabelStatus(dbId, file.insertLabel).getStatus();
-                if (txnStatus == null || txnStatus.isFailed()) {
-                    file.loadState = FileListRepo.PipeFileState.ERROR;
-                } else {
-                    file.loadState = FileListRepo.PipeFileState.FINISHED;
-                }
-            }
-        }
-
-        List<PipeFileRecord> failedFiles = loadingFiles.stream()
-                .filter(x -> x.loadState == FileListRepo.PipeFileState.ERROR)
-                .collect(Collectors.toList());
-        List<PipeFileRecord> loadedFiles = loadingFiles.stream()
-                .filter(x -> x.loadState == FileListRepo.PipeFileState.FINISHED)
-                .collect(Collectors.toList());
-
-        if (CollectionUtils.isNotEmpty(failedFiles)) {
-            pipeSource.getFileListRepo().updateFileState(failedFiles, FileListRepo.PipeFileState.ERROR, null);
-        }
-        if (CollectionUtils.isNotEmpty(loadedFiles)) {
-            pipeSource.getFileListRepo().updateFileState(loadedFiles, FileListRepo.PipeFileState.FINISHED, null);
-        }
-
-        LOG.info("{} pipe recovered to state {}, failed-files: {}, loaded-files: {}",
-                name, state, failedFiles, loadedFiles);
-        recovered = true;
-    }
-
-    /**
-     * Pull PipePiece from source, and build new tasks
-     */
-    private void buildNewTasks() {
-        Preconditions.checkState(type == Type.FILE);
-
-        if (MapUtils.isNotEmpty(runningTasks)) {
-            return;
-        }
-        FilePipeSource fileSource = (FilePipeSource) pipeSource;
-        FilePipePiece piece = (FilePipePiece) fileSource.pullPiece();
-        if (piece == null) {
-            // EOS
-            if (fileSource.eos()) {
-                boolean allLoaded = fileSource.allLoaded();
-                if (allLoaded) {
-                    changeState(State.FINISHED, true);
-                    LOG.info("pipe {} finish all tasks, change state to {}", this, state);
-                } else {
-                    // Some error happen
-                    recordPipeError("leave some unfinished files");
-                    changeState(State.ERROR, true);
-                    LOG.info("pipe {} finish all tasks but with error files, change state to {}, ", this, state);
-                }
-            }
-            return;
-        }
-
-        try (CloseableLock l = takeWriteLock()) {
-            long taskId = GlobalStateMgr.getCurrentState().getNextId();
-            PipeId pipeId = getPipeId();
-            String uniqueName = PipeTaskDesc.genUniqueTaskName(getName(), taskId, 0);
-            String dbName = GlobalStateMgr.getCurrentState().getLocalMetastore().mayGetDb(pipeId.getDbId())
-                    .map(Database::getOriginName)
-                    .orElseThrow(() -> ErrorReport.buildSemanticException(ErrorCode.ERR_BAD_DB_ERROR));
-            String sqlTask = FilePipeSource.buildInsertSql(this, piece, uniqueName);
-            PipeTaskDesc taskDesc = new PipeTaskDesc(taskId, uniqueName, dbName, sqlTask, piece);
-            taskDesc.getVariables().putAll(taskExecutionVariables);
-            taskDesc.setErrorLimit(FAILED_TASK_THRESHOLD);
-
-            // Persist the loading state
-            fileSource.getFileListRepo()
-                    .updateFileState(piece.getFiles(), FileListRepo.PipeFileState.LOADING, uniqueName);
-
-            runningTasks.put(taskId, taskDesc);
-            loadStatus.loadingFiles += piece.getNumFiles();
-            LOG.debug("pipe {} build task: {}", name, taskDesc);
-        } catch (Throwable e) {
-            recordPipeError(e.getMessage());
-        }
-    }
-
-    /**
-     * Schedule runnable tasks
-     */
-    private void scheduleRunnableTasks() {
-        if (MapUtils.isEmpty(runningTasks)) {
-            return;
-        }
-
-        for (PipeTaskDesc task : runningTasks.values()) {
-            executeTask(task);
-        }
-    }
-
-    /**
-     * Clean up FINISHED/FAILED tasks
-     */
-    private void finalizeTasks() {
-        List<Long> removeTaskId = new ArrayList<>();
-        List<String> endedTaskNames = new ArrayList<>();
-        Runnable changeStateAction = null;
-        LoadStatus changedLoadStatus = loadStatus.cloneForUpdate();
-        try (CloseableLock l = takeWriteLock()) {
-            for (PipeTaskDesc task : runningTasks.values()) {
-                if (task.isFinished() || task.isError()) {
-                    // The attempt is over either way, and a retry runs as a new task: drop this one below.
-                    endedTaskNames.add(task.getUniqueTaskName());
-                }
-                if (task.isFinished() || task.tooManyErrors()) {
-                    removeTaskId.add(task.getId());
-                    pipeSource.finishPiece(task);
-                    changedLoadStatus.loadingFiles -= task.getPiece().getNumFiles();
-                }
-                if (task.isError()) {
-                    failedTaskExecutionCount++;
-                    int maxFailures = Config.pipe_max_consecutive_failed_task_executions;
-                    if (failedTaskExecutionCount > maxFailures) {
-                        LOG.warn("pipe {} changes to ERROR: {} task executions failed in a row, more than "
-                                        + "pipe_max_consecutive_failed_task_executions={}, last error: {}",
-                                this, failedTaskExecutionCount, maxFailures, task.getErrorMsg());
-                        // Persisted like every other state change, so that followers, a restarted
-                        // FE and the next leader all keep the pipe stopped.
-                        changeStateAction = () -> changeState(State.ERROR, true);
-                    }
-                }
-                if (task.isFinished()) {
-                    // A task that loads ends the failure streak. The pipe stops only on failures in
-                    // a row, so transient ones spread over time never add up to stopping it.
-                    failedTaskExecutionCount = 0;
-                    FilePipePiece piece = task.getPiece();
-                    changedLoadStatus.loadedFiles += piece.getNumFiles();
-                    changedLoadStatus.loadedBytes += piece.getTotalBytes();
-                    changedLoadStatus.loadRows += piece.getTotalRows();
-                    changedLoadStatus.lastLoadedTime = LocalDateTime.now(ZoneId.systemDefault());
-                }
-            }
-            for (long taskId : removeTaskId) {
-                runningTasks.remove(taskId);
-            }
-        }
-
-        if (changeStateAction != null) {
-            changeStateAction.run();
-        }
-
-        // Persist LoadStatus
-        // TODO: currently we cannot guarantee the consistency of LoadStatus and FileList
-        if (CollectionUtils.isNotEmpty(removeTaskId)) {
-            PipeManager pm = GlobalStateMgr.getCurrentState().getPipeManager();
-            AlterPipeLog alterPipeLog = new AlterPipeLog(id);
-            alterPipeLog.setLoadStatus(changedLoadStatus);
-            try (CloseableLock l = pm.takeWriteLock();
-                    CloseableLock r = takeWriteLock()) {
-                GlobalStateMgr.getCurrentState().getEditLog().logAlterPipe(
-                        alterPipeLog, wal -> this.loadStatus = changedLoadStatus);
-            }
-            LOG.info("pipe {} remove finalized tasks {}", this, removeTaskId);
-        }
-
-        dropEndedTasks(endedTaskNames);
-    }
-
-    /**
-     * Drop the tasks of ended attempts from TaskManager. Pipe tasks carry no expire time, so nothing else removes them:
-     * without this, every batch and every retry of one would stay registered for good. The task run history is kept
-     * apart from the task and is not affected.
-     */
-    private void dropEndedTasks(List<String> taskNames) {
-        if (taskNames.isEmpty()) {
-            return;
-        }
-        TaskManager taskManager = GlobalStateMgr.getCurrentState().getTaskManager();
-        List<Long> taskIds = new ArrayList<>();
-        for (String taskName : taskNames) {
-            // There is no task if creating it failed. The source check leaves alone a task of another kind that
-            // happens to have the same name.
-            Task task = taskManager.getTask(taskName);
-            if (task != null && task.getSource() == Constants.TaskSource.PIPE) {
-                taskIds.add(task.getId());
-            }
-        }
-        if (!taskIds.isEmpty()) {
-            taskManager.dropTasks(taskIds);
-        }
-    }
-
-    private void recordTaskError(PipeTaskDesc task, Throwable e) {
-        task.onError(e.getMessage());
-        lastErrorInfo.errorMessage = e.getMessage();
-        lastErrorInfo.errorTime = LocalDateTime.now(ZoneId.systemDefault());
-        LOG.warn("pipe {} execute task {} failed: {}", this, task, e.getMessage(), e);
-    }
-
-    private void recordTaskError(PipeTaskDesc task, String error) {
-        task.onError(error);
-        lastErrorInfo.errorMessage = error;
-        lastErrorInfo.errorTime = LocalDateTime.now(ZoneId.systemDefault());
-        LOG.warn("pipe {} execute task {} failed: {}", this, task, error);
-    }
-
-    private void recordPipeError(String error) {
+    void recordPipeError(String error) {
         lastErrorInfo.errorMessage = error;
         lastErrorInfo.errorTime = LocalDateTime.now(ZoneId.systemDefault());
     }
 
-    private void changeState(State state, boolean persist) {
+    void changeState(State state, boolean persist) {
         PipeManager pm = GlobalStateMgr.getCurrentState().getPipeManager();
         try (CloseableLock l = pm.takeWriteLock();
                 CloseableLock r = this.takeWriteLock()) {
@@ -531,112 +273,14 @@ public class Pipe implements GsonPostProcessable {
         }
     }
 
-    private void executeTask(PipeTaskDesc taskDesc) {
-        if (!taskDesc.needSchedule()) {
-            return;
-        }
-
-        if (taskDesc.isRunning()) {
-            // Task is running, check the execution state
-            Preconditions.checkNotNull(taskDesc.getFuture());
-            checkTaskExecutionResult(taskDesc);
-        } else if (taskDesc.isRunnable()) {
-            // Submit a new task
-            TaskManager taskManager = GlobalStateMgr.getCurrentState().getTaskManager();
-            Task task = TaskBuilder.buildPipeTask(taskDesc);
-            try {
-                taskManager.createTask(task);
-            } catch (DdlException e) {
-                recordTaskError(taskDesc, "create task failed");
-                return;
-            }
-            SubmitResult result = taskManager.executeTaskAsync(task, new ExecuteOption(task));
-            taskDesc.onRunning();
-            taskDesc.setFuture(result.getFuture());
-            if (result.getStatus() != SubmitResult.SubmitStatus.SUBMITTED) {
-                recordTaskError(taskDesc, "submit task failed: " + result);
-            }
-        } else if (taskDesc.isError()) {
-            // On error, need retry
-            // TODO: retry the task itself instead of creating another task
-            taskDesc.onRetry();
-            String newName = PipeTaskDesc.genUniqueTaskName(getName(), taskDesc.getId(), taskDesc.getRetryCount());
-            taskDesc.setUniqueTaskName(newName);
-            LOG.info("retry pipe {} failed task {}", this, taskDesc);
-        }
-    }
-
-    private void checkTaskExecutionResult(PipeTaskDesc taskDesc) {
-        if (taskDesc.getFuture().isCancelled()) {
-            recordTaskError(taskDesc, "task got cancelled");
-            return;
-        } else if (!taskDesc.getFuture().isDone() || isTaskRunArchivePending(taskDesc)) {
-            return;
-        }
-        try {
-            Constants.TaskRunState taskRunState = taskDesc.getFuture().get();
-            if (taskRunState == Constants.TaskRunState.FAILED) {
-                TaskManager tm = GlobalStateMgr.getCurrentState().getTaskManager();
-                TaskRunStatus status = tm.getTaskRunHistory().getTaskByName(taskDesc.getUniqueTaskName());
-                if (status != null) {
-                    throw new DmlException("execution failed: " + status.getErrorMessage());
-                } else {
-                    throw new DmlException("task failed with unknown status");
-                }
-            }
-            taskDesc.onFinished();
-        } catch (Throwable e) {
-            String message = e.getMessage();
-            if (LabelAlreadyUsedException.isLabelAlreadyUsed(message)) {
-                taskDesc.onFinished();
-                return;
-            }
-            recordTaskError(taskDesc, e.getMessage());
-        }
-    }
-
-    /**
-     * Whether the attempt's task run is still registered as running although its future is done. The task run
-     * scheduler moves a done run into the task run history on its next dispatch round, so wait for that before treating
-     * the attempt as ended:
-     * - a failed attempt reads its error from the history, which does not have the run before then;
-     * - {@link #dropEndedTasks} must journal the drop after the run's archive record. Dropping a task kills its
-     *   registered run: the leader then archives the run from the kill path, but a follower replaying the drop discards
-     *   the run first and the archive record that follows finds nothing, so the run is missing from its history.
-     * The scheduler archives a run under the task run lock, removing it from the running map before adding it to the
-     * history, so check under that lock: a run gone from the map is then in the history too. While the lock is busy,
-     * check again next round.
-     */
-    private static boolean isTaskRunArchivePending(PipeTaskDesc taskDesc) {
-        TaskManager taskManager = GlobalStateMgr.getCurrentState().getTaskManager();
-        Task task = taskManager.getTask(taskDesc.getUniqueTaskName());
-        if (task == null) {
-            return false;
-        }
-        TaskRunManager taskRunManager = taskManager.getTaskRunManager();
-        if (!taskRunManager.tryTaskRunLock()) {
-            return true;
-        }
-        try {
-            return taskRunManager.getTaskRunScheduler().getRunningTaskRun(task.getId()) != null;
-        } finally {
-            taskRunManager.taskRunUnlock();
-        }
-    }
-
     public void suspend(boolean persist) {
         try (CloseableLock l = takeWriteLock()) {
             if (this.state == State.RUNNING) {
                 unprotectedChangeState(State.SUSPEND, persist);
-
-                for (PipeTaskDesc task : runningTasks.values()) {
-                    if (task.isTaskRunning()) {
-                        task.interrupt();
-                    }
+                if (fileRunner != null) {
+                    fileRunner.onSuspend();
                 }
                 LOG.info("suspend pipe {}", this);
-
-                loadStatus.loadingFiles = 0;
             }
         }
     }
@@ -645,61 +289,11 @@ public class Pipe implements GsonPostProcessable {
         try (CloseableLock l = takeWriteLock()) {
             if (this.state == State.SUSPEND || this.state == State.ERROR) {
                 unprotectedChangeState(State.RUNNING, true);
-                this.failedTaskExecutionCount = 0;
+                if (fileRunner != null) {
+                    fileRunner.onResume();
+                }
                 LOG.info("Resume pipe " + this);
             }
-        }
-    }
-
-    public void retry(AlterPipeClauseRetry retry) {
-        // Update file state to allow scheduling
-        if (retry.isRetryAll()) {
-            getPipeSource().retryErrorFiles();
-        } else {
-            getPipeSource().retryFailedFile(retry.getFile());
-        }
-
-        // Change the pipe state if it's stopped
-        if (getState().canResume()) {
-            // Restart with a clean failure count, as RESUME does. Clear it while the pipe is still
-            // stopped: once it is RUNNING the scheduler may count a new failure.
-            try (CloseableLock l = takeWriteLock()) {
-                this.failedTaskExecutionCount = 0;
-            }
-            changeState(State.RUNNING, true);
-        }
-    }
-
-    public void destroy() {
-        getPipeSource().getFileListRepo().destroy();
-    }
-
-    /**
-     * Reset transient leader-session state so the next leader re-runs
-     * {@link #recovery()} and rebuilds {@code runningTasks} via {@link #buildNewTasks()}.
-     * Pipe metadata itself is persistent; only the in-memory progress flags are dropped.
-     * The PipeTaskDesc handles in {@code runningTasks} were tied to BE RPC bookkeeping on
-     * the old leader, so leaving them around would block buildNewTasks() (it skips when
-     * runningTasks is non-empty) and Pipe.recovery() (it short-circuits when recovered).
-     */
-    public void resetForLeaderHandoff() {
-        try (CloseableLock l = takeWriteLock()) {
-            recovered = false;
-            runningTasks.clear();
-        }
-    }
-
-    public boolean isRecovered() {
-        return recovered;
-    }
-
-    public boolean isRunnable() {
-        return recovered && this.state != null && this.state.equals(State.RUNNING);
-    }
-
-    public List<PipeTaskDesc> getRunningTasks() {
-        try (CloseableLock l = takeReadLock()) {
-            return new ArrayList<>(runningTasks.values());
         }
     }
 
@@ -711,14 +305,15 @@ public class Pipe implements GsonPostProcessable {
         return CloseableLock.lock(lock.readLock());
     }
 
-    public int getFailedTaskExecutionCount() {
-        return failedTaskExecutionCount;
-    }
-
     public State getState() {
         try (CloseableLock l = takeReadLock()) {
             return state;
         }
+    }
+
+    // Without the lock: the file loop checks it under PipeManager's lock, and a pipe holds its own across a DML.
+    State unprotectedGetState() {
+        return state;
     }
 
     public String getName() {
@@ -752,6 +347,12 @@ public class Pipe implements GsonPostProcessable {
         return pipeSource;
     }
 
+    /** The loading loop of a file pipe; only a file pipe has one. */
+    public FilePipeRunner getFileRunner() {
+        Preconditions.checkState(type == Type.FILE, "%s is not a file pipe", this);
+        return fileRunner;
+    }
+
     public String getOriginSql() {
         return originSql;
     }
@@ -765,14 +366,31 @@ public class Pipe implements GsonPostProcessable {
     }
 
     /**
+     * The LAST_ERROR column of SHOW PIPES and information_schema.pipes. An ignored batch_size
+     * comes first and the latest runtime error follows it, so neither hides the other.
+     */
+    public String getLastErrorJson() {
+        String ignored = ignoredBatchSizeError;
+        if (ignored == null) {
+            return lastErrorInfo.toJson();
+        }
+        ErrorInfo shown = new ErrorInfo();
+        shown.errorMessage = StringUtils.isEmpty(lastErrorInfo.errorMessage)
+                ? ignored
+                : ignored + "; " + lastErrorInfo.errorMessage;
+        shown.errorTime = lastErrorInfo.errorTime;
+        return shown.toJson();
+    }
+
+    String getIgnoredBatchSizeError() {
+        return ignoredBatchSizeError;
+    }
+
+    /**
      * Unix timestamp in seconds
      */
     public long getCreatedTime() {
         return createdTime;
-    }
-
-    public long getLastPolledTime() {
-        return lastPolledTime;
     }
 
     public int getPollIntervalSecond() {
@@ -799,11 +417,6 @@ public class Pipe implements GsonPostProcessable {
         return PropertyAnalyzer.stringifyProperties(properties);
     }
 
-    @VisibleForTesting
-    public void setLastPolledTime(long value) {
-        this.lastPolledTime = value;
-    }
-
     public void setState(State state) {
         this.state = state;
     }
@@ -814,11 +427,11 @@ public class Pipe implements GsonPostProcessable {
 
     @Override
     public void gsonPostProcess() throws IOException {
-        this.runningTasks = new HashMap<>();
+        this.fileRunner = type == Type.FILE ? new FilePipeRunner(this) : null;
         this.lock = new ReentrantReadWriteLock();
         this.lastErrorInfo = new ErrorInfo();
         pipeSource.initPipeId(id);
-        processProperties(this.properties);
+        replayProperties(this.properties);
     }
 
     public String toJson() {

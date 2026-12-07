@@ -116,6 +116,10 @@ public:
         int64_t decompress_ns = 0;
         int64_t vec_cond_ns = 0;
         int64_t del_filter_ns = 0;
+        int64_t rows_del_filtered_after_read = 0;
+        // Includes the remote bytes read while preparing splits, see remote_bytes_read_with_prepare().
+        int64_t remote_bytes_read = 0;
+        int64_t compressed_bytes_read_local_disk = 0;
     };
     RealtimeStats realtime_stats() const;
 
@@ -150,11 +154,19 @@ private:
     // Adds the reads the tablet preparation made, collected in |prepare_stats|, to the TabletPrepare statistics.
     void record_tablet_prepare_stats(const OlapReaderStatistics& prepare_stats);
     // Both add the reads they make to |prepare_stats|.
+    // With a non-null |prune_tree|, a segment SegmentMetadataFilter excludes by it is not opened: its slot stays
+    // nullptr.
     Status build_prepared_tablet_read_state(const TabletReaderParams& params, PreparedTabletReadState* state,
-                                            OlapReaderStatistics* prepare_stats);
+                                            OlapReaderStatistics* prepare_stats,
+                                            const PredicateTree* prune_tree = nullptr);
     Status build_initial_coarse_split_tasks(const TabletReaderParams& params,
+                                            const RowsetReadOptions& rowset_read_options,
+                                            const LakeIOOptions& lake_io_opts,
                                             const PreparedTabletReadStatePtr& prepared_tablet_read_state,
                                             OlapReaderStatistics* prepare_stats);
+    // Counts in SegmentsMetadataFiltered and SegmentMetadataFilterRows the segments of |state| that were not opened
+    // because SegmentMetadataFilter excludes them by |prune_tree|, for a split plan none of whose splits reports them.
+    void count_metadata_filtered_segments(const PreparedTabletReadState& state, const PredicateTree* prune_tree);
     Status refine_initial_coarse_split_and_append_refined_tasks(const TabletReaderParams& params,
                                                                 RowidRangeOptionPtr* local_rowid_range);
     Status get_segment_iterators(const TabletReaderParams& params, std::vector<ChunkIteratorPtr>* iters);

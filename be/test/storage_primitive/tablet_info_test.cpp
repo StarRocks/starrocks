@@ -38,6 +38,7 @@
 
 #include "runtime/descriptor_helper.h"
 #include "runtime/runtime_state.h"
+#include "testutil/exprs_test_helper.h"
 #include "types/logical_type.h"
 
 namespace starrocks {
@@ -95,6 +96,53 @@ TEST_F(OlapTablePartitionParamTest, to_protobuf) {
 
         ASSERT_STREQ(schema->debug_string().c_str(), schema2->debug_string().c_str());
     }
+}
+
+TEST_F(OlapTablePartitionParamTest, thrift_column_conversion_status) {
+    TDescriptorTable desc_tbl;
+    auto t_schema = get_schema(&desc_tbl);
+
+    TColumn valid;
+    valid.__set_column_name("c3");
+    valid.__set_col_unique_id(3);
+    valid.__set_type_desc(ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 20));
+    valid.__set_index_len(0);
+    valid.__set_index_len(12);
+    valid.__set_is_allow_null(true);
+    valid.__set_aggregation_type(TAggregationType::NONE);
+
+    TOlapTableColumnParam column_param;
+    column_param.__set_columns({valid});
+    t_schema.indexes.front().__set_column_param(column_param);
+
+    OlapTableSchemaParam schema;
+    auto status = schema.init(t_schema);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto* param = schema.indexes().front()->column_param;
+    ASSERT_NE(nullptr, param);
+    ASSERT_EQ(1, param->columns.size());
+    EXPECT_EQ(TYPE_VARCHAR, param->columns.front()->type());
+    EXPECT_EQ("c3", param->columns.front()->name());
+    EXPECT_EQ(3, param->columns.front()->unique_id());
+    EXPECT_EQ(12, param->columns.front()->index_length());
+    EXPECT_TRUE(param->columns.front()->is_nullable());
+
+    TTypeNode array;
+    array.__set_type(TTypeNodeType::ARRAY);
+    auto unsupported = gen_type_desc(TPrimitiveType::FILE);
+    unsupported.types.insert(unsupported.types.begin(), array);
+    TColumn invalid = valid;
+    invalid.__set_column_name("c1");
+    invalid.__set_col_unique_id(1);
+    invalid.__set_type_desc(unsupported);
+    column_param.__set_columns({valid, invalid});
+    t_schema.indexes.front().__set_column_param(column_param);
+
+    OlapTableSchemaParam rejected_schema;
+    status = rejected_schema.init(t_schema);
+    EXPECT_TRUE(status.is_not_supported()) << status;
+    EXPECT_EQ("Native FILE column persistence is not supported", status.message());
+    EXPECT_TRUE(rejected_schema.indexes().empty());
 }
 
 TEST_F(OlapTablePartitionParamTest, unknown_distributed_col) {

@@ -26,7 +26,9 @@ import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.persist.metablock.SRMetaBlockException;
 import com.starrocks.persist.metablock.SRMetaBlockID;
 import com.starrocks.persist.metablock.SRMetaBlockWriter;
+import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.analyzer.AuthorizerStmtVisitor;
 import com.starrocks.sql.ast.pipe.AlterPipeClause;
 import com.starrocks.sql.ast.pipe.AlterPipeClauseRetry;
 import com.starrocks.sql.ast.pipe.AlterPipePauseResume;
@@ -42,6 +44,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -57,15 +60,30 @@ public class PipeManager {
     private Map<Pair<Long, String>, PipeId> nameToId = new ConcurrentHashMap<>();
 
     private final PipeRepo repo;
+    private final FilePipeScheduleHandler fileScheduleHandler = new FilePipeScheduleHandler(this);
 
     public PipeManager() {
         repo = new PipeRepo(this);
     }
 
-    public void createPipe(CreatePipeStmt stmt) throws DdlException {
+    public void createPipe(ConnectContext context, CreatePipeStmt stmt) throws DdlException {
+        // OR REPLACE drops the existing pipe, so check DROP on it here, outside the lock (the privilege
+        // check takes the pipe lock), and replace only if that same pipe, or no pipe, is still there
+        boolean checkReplace = stmt.isReplace() && !context.isBypassAuthorizerCheck();
+        PipeId checkedId = null;
+        if (checkReplace) {
+            Optional<Pipe> existing = mayGetPipe(stmt.getPipeName());
+            if (existing.isPresent()) {
+                checkedId = existing.get().getPipeId();
+                AuthorizerStmtVisitor.checkDropPipe(context, stmt.getPipeName());
+            }
+        }
         try {
             lock.writeLock().lock();
             Pair<Long, String> dbIdAndName = resolvePipeNameUnlock(stmt.getPipeName());
+            if (checkReplace && !Objects.equals(checkedId, nameToId.get(dbIdAndName))) {
+                throw new DdlException("Pipe " + stmt.getPipeName() + " was changed concurrently, please retry");
+            }
             boolean existed = nameToId.containsKey(dbIdAndName);
             if (existed) {
                 if (!stmt.isIfNotExists() && !stmt.isReplace()) {
@@ -119,7 +137,7 @@ public class PipeManager {
 
     private void dropPipeImpl(Pipe pipe) {
         pipe.suspend(false);
-        pipe.destroy();
+        pipe.getFileRunner().destroy();
         PipeOpEntry opEntry = new PipeOpEntry();
         opEntry.setPipeOp(PipeOpEntry.PipeOpType.PIPE_OP_DROP);
         opEntry.setPipeJson(pipe.toJson());
@@ -166,7 +184,7 @@ public class PipeManager {
                 }
             } else if (alterClause instanceof AlterPipeClauseRetry) {
                 AlterPipeClauseRetry retry = (AlterPipeClauseRetry) alterClause;
-                pipe.retry(retry);
+                pipe.getFileRunner().retry(retry);
             } else if (alterClause instanceof AlterPipeSetProperty) {
                 AlterPipeSetProperty setProperty = (AlterPipeSetProperty) alterClause;
                 pipe.alterProperties(setProperty.getProperties());
@@ -193,13 +211,29 @@ public class PipeManager {
         return pipeMap.get(pipeId);
     }
 
-    public List<Pipe> getRunnablePipes() {
+    /** What the pipe scheduler runs each round, in this order; the same instances every time. */
+    public List<PipeScheduler.Handler> getScheduleHandlers() {
+        return List.of(fileScheduleHandler);
+    }
+
+    FilePipeScheduleHandler getFileScheduleHandler() {
+        return fileScheduleHandler;
+    }
+
+    /** The loading loops of all file pipes: to recover, and to reset when leadership ends. */
+    public List<FilePipeRunner> getFileRunners() {
         try {
             lock.readLock().lock();
-            return pipeMap.values().stream().filter(Pipe::isRunnable).collect(Collectors.toList());
+            return pipeMap.values().stream().filter(pipe -> pipe.getType() == Pipe.Type.FILE)
+                    .map(Pipe::getFileRunner).collect(Collectors.toList());
         } finally {
             lock.readLock().unlock();
         }
+    }
+
+    /** The loading loops of the file pipes to poll and schedule now. */
+    public List<FilePipeRunner> getRunnableFileRunners() {
+        return getFileRunners().stream().filter(FilePipeRunner::isRunnable).collect(Collectors.toList());
     }
 
     public List<Pipe> getAllPipes() {

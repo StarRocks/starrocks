@@ -808,6 +808,8 @@ DISTRIBUTED BY HASH(site_id,city_code);
 
 #### Tablet 目标大小
 
+表属性 `tablet_reshard_target_size` 自 v4.2.1 起支持。
+
 基于范围分布的表在自动拆分、合并 Tablet 时，会让每个 Tablet 的大小保持在一个目标值附近。默认情况下，所有表都以 FE 配置项 `tablet_reshard_target_size`（默认值：10 GB）作为目标大小。如需为某张表单独指定目标大小，可以在建表时将表属性 `tablet_reshard_target_size`（单位：字节）设置为正整数，建表后也可以通过 `ALTER TABLE ... SET` 修改。该表属性与 FE 配置项同名，仅适用于基于范围分布的表；在其他表上设置时，语句会报错 `tablet_reshard_target_size is only supported for range-distributed tables`。
 
 ```SQL
@@ -903,10 +905,10 @@ PRIMARY KEY (tenant_id, created_time, id);
 - Colocated Column 必须是排序列的前缀。
 - 同一 Colocation Group 中的表必须具有相同类型的 Colocated Column，且 Colocated Column 的数量和顺序必须一致。
 - 建表后不能修改 Colocated Column 的类型，包括增加 VARCHAR 列的长度。
-- 建表后可以在线变更排序键（`ALTER TABLE ... ORDER BY`、添加或删除键列、扩宽整数类型的排序键列），前提是新排序键仍以 Colocated Column 开头，且这些列的顺序和类型不变。不支持删除 Colocated Column、调整其顺序或修改其类型。变更完成后，表仍属于原 Colocation Group，Colocate Join 不受影响。
+- 自 v4.2.1 起，建表后可以在线变更排序键（`ALTER TABLE ... ORDER BY`、添加或删除键列、扩宽整数类型的排序键列），前提是新排序键仍以 Colocated Column 开头，且这些列的顺序和类型不变。不支持删除 Colocated Column、调整其顺序或修改其类型。变更完成后，表仍属于原 Colocation Group，Colocate Join 不受影响。
 - 默认的 Colocated Column 即为排序列。
 - 如果 `colocate_with` 只指定了 Colocation Group，而排序键变更后包含的列多于 Colocated Column，StarRocks 会将该属性改写为显式列出 Colocated Column 的形式 `<colocation_group>:<colocated_column>[,<colocated_column>]`，此后 `SHOW CREATE TABLE` 中显示的即为该形式。
-- 支持 Rollup 和同步物化视图，但其排序键必须以 Colocated Column 开头，列的顺序和类型均须与之一致。在 `CREATE TABLE ... ROLLUP (...)` 中定义的 Rollup 以键列为排序键，写在其中的 `ORDER BY` 不会生效，因此这类 Rollup 的键列必须以 Colocated Column 开头。同步物化视图的排序键是 `SELECT` 列表开头的非聚合列，顺序与 `SELECT` 中一致；如果视图不含 `GROUP BY`、聚合函数或 `DISTINCT`，排序键取 `SELECT` 列表的前缀（最多三列、不超过 36 字节；遇到 VARCHAR 列时取到该列为止，遇到不能作为键的类型（如 FLOAT、DOUBLE）时在该列之前截止），`ORDER BY` 对它不起作用。如需为这类视图自行指定排序键，请改用 `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)`。表上已有 Rollup 或同步物化视图时，不支持上述排序键变更。
+- 自 v4.2.1 起支持 Rollup 和同步物化视图，但其排序键必须以 Colocated Column 开头，列的顺序和类型均须与之一致。在 `CREATE TABLE ... ROLLUP (...)` 中定义的 Rollup 以键列为排序键，写在其中的 `ORDER BY` 不会生效，因此这类 Rollup 的键列必须以 Colocated Column 开头。同步物化视图的排序键是 `SELECT` 列表开头的非聚合列，顺序与 `SELECT` 中一致；如果视图不含 `GROUP BY`、聚合函数或 `DISTINCT`，排序键取 `SELECT` 列表的前缀（最多三列、不超过 36 字节；遇到 VARCHAR 列时取到该列为止，遇到不能作为键的类型（如 FLOAT、DOUBLE）时在该列之前截止），`ORDER BY` 对它不起作用。如需为这类视图自行指定排序键，请改用 `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)`。表上已有 Rollup 或同步物化视图时，不支持上述排序键变更。
 :::
 
 ```SQL
@@ -1201,7 +1203,7 @@ AS SELECT ... FROM range_table;
 
 > **注意**
 >
-> StarRocks 存算分离模式暂不支持该特性。
+> 在存算分离模式下，使用 `ALTER TABLE ... DISTRIBUTED BY HASH(...) BUCKETS <num>` 仅修改桶数。按原有顺序指定现有的哈希分桶列。
 
 随着业务场景中查询模式和数据量变化，建表时设置的分桶方式和分桶数量，以及排序键可能不再能适应新的业务场景，导致查询性能下降，此时可以通过 `ALTER TABLE` 调整分桶方式和分桶数量，以及排序键，优化数据分布。比如：
 

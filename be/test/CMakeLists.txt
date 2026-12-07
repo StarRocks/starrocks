@@ -7,6 +7,7 @@ set(EXEC_FILES
         ./agent/heartbeat_server_test.cpp
         ./agent/resource_group_usage_recorder_test.cpp
         ./common/uri_test.cpp
+        ./common/flexible_partial_update_test.cpp
         ./connector_sink/iceberg_table_sink_test.cpp
         ./platform/fs_broker_test.cpp
         ./exec/pipeline/schedule/observer_test.cpp
@@ -246,6 +247,17 @@ list(REMOVE_ITEM STARROCKS_TEST_LINK_LIBS arrow_testing)
 TARGET_LINK_LIBRARIES(starrocks_test ServiceBE Service SchemaScannerBuiltin ${STARROCKS_TEST_LINK_LIBS})
 STARROCKS_FORCE_LOAD_LIBS(starrocks_test ${EXPR_FORCE_LOAD_LIBS})
 
+# Keep the aggregate spill selector regression runnable without compiling every
+# source in starrocks_test_objs, while retaining the standard BE test environment.
+add_executable(aggregate_spill_selection_test
+        test_main.cpp
+        exec/aggregate_spill_selection_test.cpp
+        ${TEST_EXTRA_SOURCES})
+set_target_properties(aggregate_spill_selection_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
+target_link_libraries(aggregate_spill_selection_test
+        StarRocksPCH ServiceBE Service SchemaScannerBuiltin ${STARROCKS_TEST_LINK_LIBS})
+STARROCKS_FORCE_LOAD_LIBS(aggregate_spill_selection_test ${EXPR_FORCE_LOAD_LIBS})
+
 
 SET(DW_TEST_FILES
     ./storage/base_compaction_test.cpp
@@ -260,7 +272,6 @@ SET(DW_TEST_FILES
     ./storage/compaction_parallelization_test.cpp
     ./storage/compaction_utils_test.cpp
     ./storage/conjunctive_predicates_test.cpp
-    ./storage/convert_helper_test.cpp
     ./storage/cumulative_compaction_test.cpp
     ./storage/data_dir_test.cpp
     ./storage/datum_variant_test.cpp
@@ -273,6 +284,7 @@ SET(DW_TEST_FILES
     ./storage/del_vector_test.cpp
     ./storage/dictionary_cache_manager_test.cpp
     ./storage/fast_schema_evolution_test.cpp
+    ./storage/flexible_row_merger_test.cpp
     ./storage/get_use_pk_index_test.cpp
     ./storage/index/vector_index_test.cpp
     ./storage/index/vector_search_test.cpp
@@ -307,6 +319,7 @@ SET(DW_TEST_FILES
     ./storage/lake/metacache_adjuster_test.cpp
     ./storage/lake/meta_file_test.cpp
     ./storage/lake/lake_proto_normalizer_test.cpp
+    ./storage/lake/flexible_partial_update_test.cpp
     ./storage/lake/partial_update_test.cpp
     ./storage/lake/partial_update_vector_index_test.cpp
     ./storage/lake/persistent_index_memtable_test.cpp
@@ -452,10 +465,6 @@ SET(DW_TEST_FILES
     ./storage/lake/fast_schema_evolution_v2_test.cpp
 )
 
-if ("${USE_STAROS}" STREQUAL "ON")
-    list(APPEND DW_TEST_FILES ./storage/lake/local_pk_index_manager_test.cpp)
-endif ()
-
 add_library(starrocks_dw_objs OBJECT ${DW_TEST_FILES})
 SET_TARGET_PROPERTIES(starrocks_dw_objs PROPERTIES COMPILE_FLAGS "-fno-access-control")
 target_link_libraries(starrocks_dw_objs PRIVATE StarRocksPCH)
@@ -498,6 +507,7 @@ if ("${WITH_PAIMON_CPP}" STREQUAL "ON")
         connector/paimon/paimon_bucket_function_test.cpp
         connector/paimon/paimon_chunk_sink_test.cpp
         connector/paimon/paimon_file_system_write_test.cpp
+        connector/paimon/paimon_sdk_compat_test.cpp
         connector/paimon/paimon_write_column_converter_test.cpp
     )
     target_link_libraries(paimon_cpp_test paimon_cpp_test_support paimon)

@@ -401,11 +401,13 @@ INSERT INTO details (event_time, event_type, user_id, device_code, channel) VALU
 >
 > Although only the number of buckets needs to be modified, the bucketing method still needs to be specified in the command, for example, `HASH(user_id)`.
 
-- Modify the number of buckets for all partitions to 10 from being automatically set by StarRocks.
+- Use the existing hash columns in the same order to change the bucket count to 10 for the whole table. The job rewrites existing partitions with 10 buckets. When the job reaches `FINISHED`, it sets the table default to 10. Partitions whose creation starts after the job finishes inherit 10 buckets when they use the table default.
 
   ```SQL
   ALTER TABLE details DISTRIBUTED BY HASH(user_id) BUCKETS 10;
   ```
+
+  An offline bucket-count change can finish after rewriting some partitions and skipping others. Concurrent loads can cause the job to skip a partition. `SHOW ALTER TABLE OPTIMIZE` reports the job as `FINISHED`. Users with any privilege on the table can see each skipped partition and its reason in `Msg`. Skipped partitions retain their data and bucket counts. If no partition can be replaced, the job is `CANCELLED` and the table keeps its previous default.
 
 - Modify the default number of buckets of the table to 10 from being automatically set by StarRocks **without changing that of existing partitions** (supported from v3.5.8 and v4.0.1 onwards).
 
@@ -417,7 +419,7 @@ INSERT INTO details (event_time, event_type, user_id, device_code, channel) VALU
   >
   > You cannot specify both `partition_names` and `DEFAULT`.
 
-- Modify the number of buckets for specified partitions to 15 from being automatically set by StarRocks.
+- Use `PARTITIONS` to change the bucket count to 15 only for the specified partitions. New partitions continue to use the existing table default.
 
   ```SQL
   ALTER TABLE details PARTITIONS (p20231127, p20231128) DISTRIBUTED BY HASH(user_id) BUCKETS 15 ;
@@ -504,9 +506,9 @@ SPLIT is unaffected, and a Primary Key table whose `ORDER BY` is its primary key
 
 :::
 
-For range-distributed tables in shared-data clusters, split and merge jobs on the same table can run concurrently when their target physical partitions do not overlap. Jobs that touch the same physical partition conflict, even if they target different materialized indexes. This also applies to pre-split jobs triggered by concurrent loads into different partitions.
+From v4.2.1 onwards, for range-distributed tables in shared-data clusters, split and merge jobs on the same table can run concurrently when their target physical partitions do not overlap. Jobs that touch the same physical partition conflict, even if they target different materialized indexes. This also applies to pre-split jobs triggered by concurrent loads into different partitions.
 
-A physical partition becomes available for another split or merge when its job finishes or aborts. The table remains in `TABLET_RESHARD` state while any split or merge job is active. In this state, you can still add, drop, and replace partitions (including temporary partitions), truncate partitions, modify partition properties, rename the table, its partitions, rollups, and columns, change the table comment, and swap the table with another table. A partition (other than a temporary partition) that a job is splitting or merging can be dropped only with `DROP PARTITION ... FORCE`, which cannot be recovered. Other ALTER TABLE statements, such as schema changes, are rejected until the jobs finish. To check the status of the jobs, query `information_schema.tablet_reshard_jobs`. The table returns to `NORMAL` after all active split and merge jobs finish or abort.
+A physical partition becomes available for another split or merge when its job finishes or aborts. The table remains in `TABLET_RESHARD` state while any split or merge job is active. From v4.2.1 onwards, in this state, you can still add, drop, and replace partitions (including temporary partitions), truncate partitions, modify partition properties, rename the table, its partitions, rollups, and columns, change the table comment, and swap the table with another table. A partition (other than a temporary partition) that a job is splitting or merging can be dropped only with `DROP PARTITION ... FORCE`, which cannot be recovered. Other ALTER TABLE statements, such as schema changes, are rejected until the jobs finish. To check the status of the jobs, query `information_schema.tablet_reshard_jobs`. The table returns to `NORMAL` after all active split and merge jobs finish or abort.
 
 All participating FEs must support this concurrency policy. Before rolling back to an older FE version, wait for all split and merge jobs to finish or abort.
 
@@ -773,7 +775,7 @@ PROPERTIES: Support setting timeout time and the default timeout time is one day
 `ORDER BY`: defines an independent sort key for the rollup that can differ from the base table's sort key. It is supported only for range-distribution tables in shared-data clusters (from v4.2 onwards), and lets queries that filter or aggregate on the rollup's leading sort-key columns be served by the rollup. The following limitations apply:
 
 - The table must be a Duplicate Key, Aggregate, or Unique Key table. Primary Key tables are not supported.
-- On a table with `colocate_with`, the rollup's `ORDER BY` must start with the colocated columns, in the same order and with the same types.
+- Rollups on a table with `colocate_with` are supported from v4.2.1 onwards. On such a table, the rollup's `ORDER BY` must start with the colocated columns, in the same order and with the same types.
 - A column in the rollup's sort key cannot be dropped, and its type cannot be changed. The only allowed change is increasing the length of a VARCHAR column on its own (without repositioning it or changing another attribute) when it is applied by fast schema evolution. `ORDER BY ... FROM <rollup>` is not supported for such a rollup.
 - Multiple such rollups are supported. Each `ALTER TABLE` statement adds one rollup (add several rollups with separate statements). The rollup is always derived from the base index; `FROM <another_rollup>` is not supported.
 
@@ -896,7 +898,7 @@ Currently, StarRocks supports modifying the following table properties:
 - `bucket_size` (supported since 3.2)
 - `base_compaction_forbidden_time_ranges` (supported since v3.2.13)
 - `enable_statistic_auto_collect`
-- `tablet_reshard_target_size` (range-distributed tables only; set it to `""` to remove it). See [Modify the tablet size](#modify-the-tablet-size).
+- `tablet_reshard_target_size` (range-distributed tables only; set it to `""` to remove it). See [Modify the tablet size](#modify-the-tablet-size). Supported from v4.2.1 onwards.
 
 :::note
 

@@ -30,7 +30,7 @@ During full-text searches, StarRocks can locate index entries containing the sea
 
 ### Create full-text inverted index
 
-Before creating a full-text inverted index, you need to enable FE configuration item `enable_experimental_gin`.
+In v4.2.0, you must enable the FE configuration item `enable_experimental_gin` before you create a full-text inverted index. From v4.2.1 onwards, this configuration item is removed and this step is not needed.
 
 ```sql
 ADMIN SET FRONTEND CONFIG ("enable_experimental_gin" = "true");

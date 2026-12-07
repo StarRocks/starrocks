@@ -33,7 +33,6 @@
 #include "runtime/descriptor_helper.h"
 #include "runtime/type_info_allocator_adapter.h"
 #include "storage/chunk_helper.h"
-#include "storage/convert_helper.h"
 #include "storage/delta_writer.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/segment.h"
@@ -41,9 +40,12 @@
 #include "storage/tablet_manager.h"
 #include "storage/txn_manager.h"
 #include "storage_primitive/schema_helper.h"
+#include "storage_primitive/tablet_column_type_utils.h"
 #include "testutil/column_test_helper.h"
+#include "testutil/exprs_test_helper.h"
 #include "testutil/schema_test_helper.h"
 #include "testutil/tablet_test_helper.h"
+#include "types/type_descriptor.h"
 
 namespace starrocks {
 
@@ -259,6 +261,25 @@ TEST_F(SchemaChangeTest, column_with_row) {
     ASSERT_EQ(base_tablet->tablet_schema()->columns().back().name(), Schema::FULL_ROW_COLUMN);
     ASSERT_EQ(base_tablet->tablet_schema()->columns().back().unique_id(), 4);
 
+    // The full-row column must keep the same definition it had when it was built from the legacy
+    // TColumnType, in particular index_length 0 rather than the VARCHAR fallback of 10.
+    {
+        const TabletColumn& row_column = base_tablet->tablet_schema()->columns().back();
+        EXPECT_EQ(TYPE_VARCHAR, row_column.type());
+        EXPECT_EQ(get_tablet_column_field_length_by_type(TYPE_VARCHAR, TypeDescriptor::MAX_VARCHAR_LENGTH),
+                  row_column.length());
+        EXPECT_EQ(0, row_column.index_length());
+        EXPECT_TRUE(row_column.has_precision());
+        EXPECT_EQ(0, row_column.precision());
+        EXPECT_TRUE(row_column.has_scale());
+        EXPECT_EQ(0, row_column.scale());
+        EXPECT_FALSE(row_column.is_key());
+        EXPECT_FALSE(row_column.is_nullable());
+        EXPECT_EQ(STORAGE_AGGREGATE_REPLACE, row_column.aggregation());
+        EXPECT_TRUE(row_column.has_default_value());
+        EXPECT_EQ("", row_column.default_value());
+    }
+
     TabletSharedPtr new_tablet = _tablet_mgr->get_tablet(new_tablet_id);
     ASSERT_TRUE(new_tablet != nullptr);
     ASSERT_EQ(new_tablet->tablet_schema()->columns().back().name(), Schema::FULL_ROW_COLUMN);
@@ -432,79 +453,6 @@ TEST_F(SchemaChangeTest, convert_int_to_date) {
 
     int dst_value = (time_tm.tm_year + 1900) * 16 * 32 + (time_tm.tm_mon + 1) * 32 + time_tm.tm_mday;
     EXPECT_EQ(dst_value, (int)dst_datum.get_uint24());
-}
-
-TEST_F(SchemaChangeTest, convert_int_to_bitmap) {
-    auto src_tablet_schema = gen_tablet_schema("c1", "INT", "REPLACE", 4);
-    auto dst_tablet_schema = gen_tablet_schema("c2", "OBJECT", "BITMAP_UNION", 8);
-
-    ChunkPtr src_chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(src_tablet_schema), 4096);
-    ChunkPtr dst_chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(dst_tablet_schema), 4096);
-    Column* src_col = src_chunk->get_column_raw_ptr_by_index(0);
-    Column* dst_col = dst_chunk->get_column_raw_ptr_by_index(0);
-    Field f1 = StorageSchemaHelper::convert_field(0, src_tablet_schema->column(0));
-    Field f2 = StorageSchemaHelper::convert_field(0, dst_tablet_schema->column(0));
-
-    Datum src_datum;
-    src_datum.set_int32(2);
-    src_col->append_datum(src_datum);
-
-    auto converter = get_materialized_converter(TYPE_INT, OLAP_MATERIALIZE_TYPE_BITMAP);
-    Status st = converter->convert_materialized(std::move(src_col), dst_col, f1.type().get());
-    ASSERT_TRUE(st.ok());
-
-    Datum dst_datum = dst_col->get(0);
-    const BitmapValue* bitmap_val = dst_datum.get_bitmap();
-    EXPECT_EQ(bitmap_val->cardinality(), 1);
-}
-
-TEST_F(SchemaChangeTest, convert_varchar_to_hll) {
-    auto src_tablet_schema = gen_tablet_schema("c1", "VARCHAR", "REPLACE", 255);
-    auto dst_tablet_schema = gen_tablet_schema("c2", "HLL", "HLL_UNION", 8);
-
-    ChunkPtr src_chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(src_tablet_schema), 4096);
-    ChunkPtr dst_chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(dst_tablet_schema), 4096);
-    Column* src_col = src_chunk->get_column_raw_ptr_by_index(0);
-    Column* dst_col = dst_chunk->get_column_raw_ptr_by_index(0);
-    Field f1 = StorageSchemaHelper::convert_field(0, src_tablet_schema->column(0));
-    Field f2 = StorageSchemaHelper::convert_field(0, dst_tablet_schema->column(0));
-
-    Datum src_datum;
-    std::string str = "test string";
-    Slice slice(str.data(), str.size());
-    src_datum.set_slice(slice);
-    src_col->append_datum(src_datum);
-
-    auto converter = get_materialized_converter(TYPE_VARCHAR, OLAP_MATERIALIZE_TYPE_HLL);
-    Status st = converter->convert_materialized(std::move(src_col), dst_col, f1.type().get());
-    ASSERT_TRUE(st.ok());
-
-    Datum dst_datum = dst_col->get(0);
-    const HyperLogLog* hll = dst_datum.get_hyperloglog();
-    EXPECT_EQ(hll->estimate_cardinality(), 1);
-}
-
-TEST_F(SchemaChangeTest, convert_int_to_count) {
-    auto src_tablet_schema = gen_tablet_schema("c1", "INT", "REPLACE", 4);
-    auto dst_tablet_schema = gen_tablet_schema("c2", "BIGINT", "SUM", 8);
-
-    ChunkPtr src_chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(src_tablet_schema), 4096);
-    ChunkPtr dst_chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(dst_tablet_schema), 4096);
-    Column* src_col = src_chunk->get_column_raw_ptr_by_index(0);
-    Column* dst_col = dst_chunk->get_column_raw_ptr_by_index(0);
-    Field f1 = StorageSchemaHelper::convert_field(0, src_tablet_schema->column(0));
-    Field f2 = StorageSchemaHelper::convert_field(0, dst_tablet_schema->column(0));
-
-    Datum src_datum;
-    src_datum.set_int32(2);
-    src_col->append_datum(src_datum);
-
-    auto converter = get_materialized_converter(TYPE_INT, OLAP_MATERIALIZE_TYPE_COUNT);
-    Status st = converter->convert_materialized(std::move(src_col), dst_col, f1.type().get());
-    ASSERT_TRUE(st.ok());
-
-    Datum dst_datum = dst_col->get(0);
-    EXPECT_EQ(dst_datum.get_int64(), 1);
 }
 
 TEST_F(SchemaChangeTest, schema_change_with_directing_v2) {
@@ -1195,7 +1143,8 @@ TEST_F(SchemaChangeTest, historical_key_conversion_order) {
         add_key_column(&req, "k2", TPrimitiveType::INT);
         add_value_column(&req, "v", TPrimitiveType::BIGINT, TKeysType::AGG_KEYS);
         if (target) {
-            req.tablet_schema.columns[0].column_type.__set_len(32);
+            req.tablet_schema.columns[0].__set_type_desc(
+                    ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 32));
             req.tablet_schema.__set_short_key_column_count(1);
         }
         ASSERT_OK(_storage_engine->create_tablet(req));
@@ -1348,7 +1297,10 @@ TEST_F(SchemaChangeTest, historical_key_conversion_order_and_aggregation) {
             add_key_column(&req, "k2", TPrimitiveType::INT);
             add_value_column(&req, "v", TPrimitiveType::BIGINT, TKeysType::AGG_KEYS);
             req.tablet_schema.columns[0].__set_is_allow_null(true);
-            if (type == TPrimitiveType::VARCHAR) req.tablet_schema.columns[0].column_type.__set_len(32);
+            if (type == TPrimitiveType::VARCHAR) {
+                req.tablet_schema.columns[0].__set_type_desc(
+                        ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 32));
+            }
             req.tablet_schema.__set_short_key_column_count(1);
             ASSERT_OK(_storage_engine->create_tablet(req));
         }
@@ -1430,7 +1382,10 @@ TEST_F(SchemaChangeTest, sorted_key_conversion_generated_columns) {
                                                                TStorageType::COLUMN);
             if (target) req.__set_base_tablet_id(base_id);
             add_key_column(&req, "k", target ? TPrimitiveType::VARCHAR : TPrimitiveType::BIGINT);
-            if (target) req.tablet_schema.columns[0].column_type.__set_len(32);
+            if (target) {
+                req.tablet_schema.columns[0].__set_type_desc(
+                        ExprsTestHelper::create_scalar_type_desc(TPrimitiveType::VARCHAR, 32));
+            }
             add_value_column(&req, "v", TPrimitiveType::INT);
             req.tablet_schema.columns.back().__set_is_allow_null(true);
             if (target || mode == 1) {

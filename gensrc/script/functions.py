@@ -432,6 +432,7 @@ vectorized_functions = [
     [30420, 'strcmp', True, False, 'INT', ['VARCHAR', 'VARCHAR'], 'StringFunctions::strcmp'],
     [30421, 'url_encode', True, False, 'VARCHAR', ['VARCHAR'], 'StringFunctions::url_encode'],
     [30422, 'url_decode', True, False, 'VARCHAR', ['VARCHAR'], 'StringFunctions::url_decode'],
+    [30423, 'try_url_decode', True, False, 'VARCHAR', ['VARCHAR'], 'StringFunctions::try_url_decode'],
 
     [30430, 'translate', True, False, 'VARCHAR', ['VARCHAR', 'VARCHAR', 'VARCHAR'], 'StringFunctions::translate',
      'StringFunctions::translate_prepare', 'StringFunctions::translate_close'],
@@ -505,6 +506,10 @@ vectorized_functions = [
      'BinaryFunctions::from_binary_prepare', 'BinaryFunctions::from_binary_close'],
     [30603, 'from_binary', True, True, 'VARCHAR', ['VARBINARY'], 'BinaryFunctions::from_binary',
      'BinaryFunctions::from_binary_prepare', 'BinaryFunctions::from_binary_close'],
+
+    # Trino-compatible UTF-8 replacement overloads (single-argument mapping remains from_binary).
+    [30604, 'from_utf8', True, True, 'VARCHAR', ['VARBINARY', 'BIGINT'], 'BinaryFunctions::from_utf8_codepoint'],
+    [30605, 'from_utf8', True, True, 'VARCHAR', ['VARBINARY', 'VARCHAR'], 'BinaryFunctions::from_utf8_string'],
 
     # dict_encode(value, dict_slot_id): translate a constant to its global dictionary code (resolved
     # once from BE runtime state), so a dict-aware comparison can run on codes. BE-only.
@@ -724,6 +729,8 @@ vectorized_functions = [
     [50650, '__iceberg_transform_hour', True, False, 'BIGINT', ['DATETIME'], 'TimeFunctions::iceberg_hours_since_epoch_datetime'],
     [50651, '__iceberg_transform_timestamptz_hour', True, False, 'BIGINT', ['DATETIME'],
      'TimeFunctions::iceberg_timestamptz_hours_since_epoch_datetime'],
+    [50652, '__iceberg_transform_timestamptz_identity', True, False, 'DATETIME', ['DATETIME'],
+     'TimeFunctions::iceberg_timestamptz_identity_datetime'],
 
     # 60xxx: like predicate
     # important ref: LikePredicate.java, must keep name equals LikePredicate.Operator
@@ -1688,6 +1695,7 @@ vectorized_functions = [
     [150300, 'array_filter', True, False, 'ANY_ARRAY', ['ANY_ARRAY', 'ARRAY_BOOLEAN'], 'ArrayFunctions::array_filter'],
     [150301, 'all_match', True, False, 'BOOLEAN', ['ARRAY_BOOLEAN'], 'ArrayFunctions::all_match'],
     [150302, 'any_match', True, False, 'BOOLEAN', ['ARRAY_BOOLEAN'], 'ArrayFunctions::any_match'],
+    [150303, 'none_match', True, False, 'BOOLEAN', ['ARRAY_BOOLEAN'], 'ArrayFunctions::none_match'],
 
     [150311, 'array_sortby', True, False, 'ANY_ARRAY', ['ANY_ARRAY', 'ARRAY_BOOLEAN'],
      'ArrayFunctions::array_sortby<TYPE_BOOLEAN>'],

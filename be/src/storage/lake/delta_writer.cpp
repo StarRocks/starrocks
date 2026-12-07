@@ -23,11 +23,14 @@
 
 #include "column/chunk.h"
 #include "column/column.h"
+#include "column/column_helper.h"
+#include "column/fixed_length_column.h"
 #include "column/raw_data_visitor.h"
 #include "common/config_ingest_fwd.h"
 #include "common/config_lake_fwd.h"
 #include "common/config_primary_key_fwd.h"
 #include "common/config_storage_fwd.h"
+#include "common/flexible_partial_update.h"
 #include "common/system/master_info.h"
 #include "compute_env/load_spill/load_spill_block_manager.h"
 #include "fs/bundle_file.h"
@@ -39,6 +42,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/del_vector.h"
 #include "storage/delta_writer.h"
+#include "storage/flexible_row_merger.h"
 #include "storage/lake/filenames.h"
 #include "storage/lake/load_spill_pipeline_merge_context.h"
 #include "storage/lake/meta_file.h"
@@ -123,8 +127,9 @@ public:
                              bool miss_auto_increment_column, int64_t db_id, int64_t table_id,
                              int64_t immutable_tablet_size, MemTracker* mem_tracker, int64_t max_buffer_size,
                              int64_t schema_id, const PartialUpdateMode& partial_update_mode,
-                             const std::map<string, string>* column_to_expr_value, PUniqueId load_id,
-                             RuntimeProfile* profile, BundleWritableFileContext* bundle_writable_file_context,
+                             bool flexible_partial_update, const std::map<string, string>* column_to_expr_value,
+                             PUniqueId load_id, RuntimeProfile* profile,
+                             BundleWritableFileContext* bundle_writable_file_context,
                              GlobalDictByNameMaps* global_dicts, bool is_multi_statements_txn, bool multi_node_write,
                              std::shared_ptr<const TabletSchema> tablet_schema, bool force_build_vector_index_inline,
                              std::shared_ptr<FlatJsonConfig> flat_json_config)
@@ -143,6 +148,7 @@ public:
               _merge_condition(std::move(merge_condition)),
               _miss_auto_increment_column(miss_auto_increment_column),
               _partial_update_mode(partial_update_mode),
+              _flexible_partial_update(flexible_partial_update),
               _column_to_expr_value(column_to_expr_value),
               _load_id(std::move(load_id)),
               _profile(profile),
@@ -261,7 +267,13 @@ private:
 
     Status check_partial_update_with_sort_key(const Chunk& chunk);
 
+    // Flexible partial update: fails when an upsert row of |chunk| at |indexes| omits a column of the sort key.
+    Status check_flexible_rows_with_sort_key(const Chunk& chunk, const uint32_t* indexes, uint32_t indexes_size);
+
     bool is_partial_update() const;
+
+    // Flexible partial update: record the load's per-row column-set dictionary in the txn meta.
+    Status fold_column_set_dict(TxnLogPB_OpWrite* op_write) const;
 
     Status merge_blocks_to_segments();
 
@@ -302,9 +314,16 @@ private:
     // _write_schema->num_columns() < _tablet_schema->num_columns() means this is a partial update
     std::shared_ptr<const TabletSchema> _write_schema;
 
-    // Subscripts in _tablet_schema for each column in _write_schema
-    // Would be empty if the _write_schema is the same as _tablet_schema, otherwise
-    // _write_column_ids.size() == _write_schema->num_columns()
+    // Subscripts in _tablet_schema for each column in _write_schema.
+    // Empty when _write_schema equals _tablet_schema. Otherwise it holds one entry per REAL tablet
+    // column of _write_schema, in the same order, so _write_column_ids[i] describes _write_schema
+    // column i.
+    //
+    // A flexible partial update breaks the "sizes are equal" form of that: _write_schema carries a
+    // trailing synthetic "__cset__" set-id column that maps to no tablet column and therefore has no
+    // entry here, so num_columns() is one LARGER. Code that walks _write_schema and indexes into this
+    // vector is only safe because "__cset__" is appended LAST and skipped by uid -- moving it
+    // anywhere else would silently misalign every column after it (wrong column ids, not a crash).
     std::vector<int32_t> _write_column_ids;
 
     // Converted from |_write_schema|.
@@ -325,6 +344,22 @@ private:
 
     PartialUpdateMode _partial_update_mode;
     bool _partial_schema_with_sort_key_conflict = false;
+    // Flexible partial update: the explicit PTabletWriterOpenRequest.flexible_partial_update flag threaded
+    // in through DeltaWriterBuilder::set_flexible_partial_update (never inferred from the slot names).
+    // When true FE has injected the hidden "__cset__" slot directly before "__op".
+    bool _flexible_partial_update = false;
+    // Flexible partial update: merges the rows of a repeated key in every memtable, and owns the column-set
+    // dictionary of this writer that the written "__cset__" ids refer to.
+    std::unique_ptr<FlexibleRowMerger> _flexible_row_merger;
+    // Flexible partial update: the slots of "__cset__" and of "__op" (-1 when the load has none).
+    SlotId _cset_slot_id = -1;
+    SlotId _op_slot_id = -1;
+    // Flexible partial update on a table whose sort key holds a value column: for every set id of the load's
+    // dictionary that a row checked so far uses, the value column of the sort key (a memtable column) that the
+    // set omits, kSetDeclaresSortKey, or kSetUnchecked. Indexed by the load's set id.
+    static constexpr int32_t kSetDeclaresSortKey = -1;
+    static constexpr int32_t kSetUnchecked = -2;
+    std::vector<int32_t> _omitted_sort_key_column_of_set;
 
     int64_t _last_write_ts = 0;
 
@@ -555,11 +590,28 @@ Status DeltaWriterImpl::init_memtable_sink() {
 
 void DeltaWriterImpl::init_memtable_schema() {
     _write_schema_for_mem_table = MemTable::convert_schema(_write_schema, _slots);
+    if (_flexible_partial_update) {
+        // init_write_schema() appends "__cset__" as the last column of _write_schema, and "__op", when
+        // the load has it, follows it in the memtable schema.
+        const int cset_column = static_cast<int>(_write_schema->num_columns()) - 1;
+        const int last_field = static_cast<int>(_write_schema_for_mem_table.num_fields()) - 1;
+        DCHECK_EQ(LOAD_CSET_COLUMN, _write_schema_for_mem_table.field(cset_column)->name());
+        const int op_column = last_field > cset_column ? last_field : -1;
+        _flexible_row_merger =
+                std::make_unique<FlexibleRowMerger>(_txn_id, _write_schema_for_mem_table, cset_column, op_column);
+        // MemTable::insert() fills memtable column i from slot i.
+        _cset_slot_id = (*_slots)[cset_column]->id();
+        _op_slot_id = op_column >= 0 ? (*_slots)[op_column]->id() : -1;
+    }
 
-    DCHECK_LE(_write_schema->num_columns(), _tablet_schema->num_columns());
+    // A flexible partial update appends a synthetic "__cset__" column to _write_schema that maps to
+    // no tablet column, so _write_schema may hold one column more than the tablet schema and
+    // _write_column_ids is exactly one shorter than _write_schema.
+    const size_t synthetic_columns = _flexible_partial_update ? 1 : 0;
+    DCHECK_LE(_write_schema->num_columns(), _tablet_schema->num_columns() + synthetic_columns);
     DCHECK_GE(_write_schema_for_mem_table.num_fields(), _write_schema->num_columns());
     if (_write_schema->num_columns() < _tablet_schema->num_columns()) {
-        DCHECK_EQ(_write_column_ids.size(), _write_schema->num_columns());
+        DCHECK_EQ(_write_column_ids.size() + synthetic_columns, _write_schema->num_columns());
     }
 }
 
@@ -593,6 +645,10 @@ inline Status DeltaWriterImpl::reset_memtable() {
     } else {
         mem_table = std::make_unique<MemTable>(_tablet_id, &_write_schema_for_mem_table, _mem_table_sink.get(),
                                                _max_buffer_size, _mem_tracker);
+    }
+
+    if (_flexible_row_merger != nullptr) {
+        mem_table->set_flexible_row_merger(_flexible_row_merger.get());
     }
 
     PrimaryKeyEncodingType pk_encoding_type = PrimaryKeyEncodingType::PK_ENCODING_TYPE_NONE;
@@ -734,7 +790,14 @@ Status DeltaWriterImpl::check_partial_update_with_sort_key(const Chunk& chunk) {
             RawDataVisitor visitor;
             RETURN_IF_ERROR(op_column->accept(&visitor));
             const auto* ops = visitor.result();
-            ok = !std::any_of(ops, ops + chunk.num_rows(), [](auto op) { return op == TOpType::UPSERT; });
+            if (_flexible_partial_update) {
+                // Only a delete writes no row. MemTable::_split_upserts_deletes() writes a row whose op is neither
+                // UPSERT nor DELETE as an upsert when its memtable holds no delete, so a flexible load treats such
+                // a row as an upsert here, as check_flexible_rows_with_sort_key() does.
+                ok = std::all_of(ops, ops + chunk.num_rows(), [](auto op) { return op == TOpType::DELETE; });
+            } else {
+                ok = !std::any_of(ops, ops + chunk.num_rows(), [](auto op) { return op == TOpType::UPSERT; });
+            }
         } else {
             ok = false;
         }
@@ -748,6 +811,64 @@ Status DeltaWriterImpl::check_partial_update_with_sort_key(const Chunk& chunk) {
             LOG(WARNING) << msg;
             return Status::NotSupported(msg);
         }
+    }
+    return Status::OK();
+}
+
+// A flexible row writes only the columns of its column set and carries a placeholder in the others. The
+// memtable orders the rows of a segment by the sort key, and the publish keeps that order when it fills in the
+// columns a row omits, so a row that omitted a value column of the sort key would be ordered by its placeholder
+// and leave the segment out of order for its short key index. check_partial_update_with_sort_key() rejects a
+// load whose columns lack a sort key column; this applies the same rule to every upsert row. It runs here, before
+// the rows enter the memtable, so that the load fails on the chunk that carries such a row, and whether it fails
+// depends on the rows the load sends, not on the rows that are left once the memtable merges a key's rows. A
+// delete needs only the primary key.
+Status DeltaWriterImpl::check_flexible_rows_with_sort_key(const Chunk& chunk, const uint32_t* indexes,
+                                                          uint32_t indexes_size) {
+    if (_flexible_row_merger == nullptr || !_flexible_row_merger->sort_key_has_value_columns()) {
+        return Status::OK();
+    }
+    const ColumnPtr& cset_column = chunk.get_column_by_slot_id(_cset_slot_id);
+    const bool cset_is_const = cset_column->is_constant();
+    const auto* set_ids =
+            down_cast<const Int16Column*>(ColumnHelper::get_data_column(cset_column.get()))->immutable_data().data();
+    const int8_t* ops = nullptr;
+    bool ops_is_const = false;
+    if (_op_slot_id >= 0) {
+        const ColumnPtr& op_column = chunk.get_column_by_slot_id(_op_slot_id);
+        ops_is_const = op_column->is_constant();
+        ops = down_cast<const Int8Column*>(ColumnHelper::get_data_column(op_column.get()))->immutable_data().data();
+    }
+    for (uint32_t i = 0; i < indexes_size; ++i) {
+        const uint32_t row = indexes[i];
+        // Only a delete is exempt. MemTable::_split_upserts_deletes() writes a row whose op is neither UPSERT nor
+        // DELETE as an upsert when its memtable holds no delete, so such a row is checked like an upsert.
+        if (ops != nullptr && ops[ops_is_const ? 0 : row] == TOpType::DELETE) {
+            continue;
+        }
+        const int16_t set_id = set_ids[cset_is_const ? 0 : row];
+        if (UNLIKELY(set_id < 0)) {
+            return Status::InternalError(fmt::format("flexible partial update: invalid set-id {}", set_id));
+        }
+        if (static_cast<size_t>(set_id) >= _omitted_sort_key_column_of_set.size()) {
+            _omitted_sort_key_column_of_set.resize(static_cast<size_t>(set_id) + 1, kSetUnchecked);
+        }
+        int32_t& omitted = _omitted_sort_key_column_of_set[set_id];
+        if (UNLIKELY(omitted == kSetUnchecked)) {
+            ASSIGN_OR_RETURN(omitted, _flexible_row_merger->first_omitted_sort_key_column(set_id));
+        }
+        if (LIKELY(omitted == kSetDeclaresSortKey)) {
+            continue;
+        }
+        const auto column = _write_schema_for_mem_table.field(omitted)->name();
+        // Neither the log nor the error carries the row's key, which is the user's data: the async delta writer
+        // logs the error too. The column name tells the loader which field its rows lack.
+        LOG(WARNING) << "flexible partial update: an upsert row omits sort key column '" << column
+                     << "', tablet_id=" << _tablet_id << " txn_id=" << _txn_id;
+        return Status::NotSupported(fmt::format(
+                "flexible partial update on table with sort key must provide all sort key columns in every row "
+                "except a delete, but a row omits sort key column '{}'",
+                column));
     }
     return Status::OK();
 }
@@ -777,6 +898,7 @@ Status DeltaWriterImpl::write(const Chunk& chunk, const uint32_t* indexes, uint3
         RETURN_IF_ERROR(reset_memtable());
     }
     RETURN_IF_ERROR(check_partial_update_with_sort_key(chunk));
+    RETURN_IF_ERROR(check_flexible_rows_with_sort_key(chunk, indexes, indexes_size));
     ADD_COUNTER_RELAXED(_stats.write_count, 1);
     ADD_COUNTER_RELAXED(_stats.row_count, indexes_size);
     ADD_COUNTER_RELAXED(_stats.input_bytes, chunk.bytes_usage());
@@ -819,16 +941,52 @@ Status DeltaWriterImpl::init_write_schema() {
     // default value of _write_schema is _tablet_schema
     _write_schema = _tablet_schema;
     if (_slots == nullptr) {
+        // The hidden "__cset__" column of a flexible load is one of its slots.
+        if (_flexible_partial_update) {
+            return Status::InternalError("flexible partial update: the load has no slot descriptors");
+        }
         return Status::OK();
     }
     const auto has_op_column = (this->_slots->size() > 0 && this->_slots->back()->col_name() == "__op");
     const auto write_columns = has_op_column ? _slots->size() - 1 : _slots->size();
 
-    // maybe partial update, change to partial tablet schema
-    if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS && write_columns < _tablet_schema->num_columns()) {
+    // Flexible partial update: _flexible_partial_update is the explicit PTabletWriterOpenRequest flag, and
+    // when it is set FE has injected the hidden "__cset__" SMALLINT slot directly before "__op". FE plans
+    // it only for primary key tables, in row mode and without merge_condition; reject anything else here,
+    // before any data is written, because the apply has no flexible-aware path for it.
+    if (_flexible_partial_update) {
+        if (_tablet_schema->keys_type() != KeysType::PRIMARY_KEYS) {
+            return Status::NotSupported("flexible partial update is only supported on primary key tables");
+        }
+        // Only the row-mode apply (partial_update_mode=flexible_row) understands the per-row column sets. The
+        // column-mode apply would overlay the update files' NULL placeholders onto every column a row did
+        // not declare; that mode is not supported yet.
+        if (_partial_update_mode != PartialUpdateMode::ROW_MODE) {
+            return Status::NotSupported(
+                    "flexible partial update is only supported in row mode (partial_update_mode=flexible_row)");
+        }
+        if (!_merge_condition.empty()) {
+            return Status::NotSupported("flexible partial update combined with merge_condition is not supported");
+        }
+        // A sort key may hold value columns: every row that is not a delete must carry them, which
+        // check_partial_update_with_sort_key() and check_flexible_rows_with_sort_key() enforce.
+    }
+
+    // maybe partial update, change to partial tablet schema.
+    // A flexible load always takes this branch: when it lists every column of the table, write_columns
+    // (which counts "__cset__" but not "__op") is not below num_columns, yet "__cset__" must still be
+    // appended to _write_schema -- MemTable::convert_schema expects it there, and without it the memtable
+    // chunk would have one column fewer than _slots.
+    if (_tablet_schema->keys_type() == KeysType::PRIMARY_KEYS &&
+        (write_columns < _tablet_schema->num_columns() || _flexible_partial_update)) {
         _write_column_ids.reserve(write_columns);
         for (auto i = 0; i < write_columns; ++i) {
             const auto& slot_col_name = (*_slots)[i]->col_name();
+            // "__cset__" is not a tablet column: it stays out of _write_column_ids (which keeps meaning
+            // the real columns this load writes) and is appended to the write schema below.
+            if (_flexible_partial_update && slot_col_name == LOAD_CSET_COLUMN) {
+                continue;
+            }
             int32_t index = _tablet_schema->field_index(slot_col_name);
             if (index < 0) {
                 return Status::InvalidArgument(strings::Substitute("Invalid column name: $0", slot_col_name));
@@ -839,7 +997,17 @@ Status DeltaWriterImpl::init_write_schema() {
         std::sort(sort_key_idxes.begin(), sort_key_idxes.end());
         _partial_schema_with_sort_key_conflict = starrocks::DeltaWriter::is_partial_update_with_sort_key_conflict(
                 _partial_update_mode, _write_column_ids, sort_key_idxes, _tablet_schema->num_key_columns());
-        _write_schema = TabletSchema::create(_tablet_schema, _write_column_ids);
+        auto write_schema = TabletSchema::create(_tablet_schema, _write_column_ids);
+        if (_flexible_partial_update) {
+            // The per-row set-id travels into the written segment as a real column under a reserved
+            // unique id, LAST, so it shifts no real column (see _write_column_ids).
+            TabletColumn cset_col(STORAGE_AGGREGATE_REPLACE, LogicalType::TYPE_SMALLINT, /*is_nullable=*/false);
+            cset_col.set_name(LOAD_CSET_COLUMN);
+            cset_col.set_unique_id(kCsetReservedColumnUid);
+            cset_col.set_length(sizeof(int16_t));
+            write_schema->append_column(cset_col);
+        }
+        _write_schema = write_schema;
     }
 
     auto sort_key_idxes = _write_schema->sort_key_idxes();
@@ -861,7 +1029,40 @@ Status DeltaWriterImpl::init_write_schema() {
 }
 
 bool DeltaWriterImpl::is_partial_update() const {
-    return _write_schema->num_columns() < _tablet_schema->num_columns();
+    // A flexible load is a partial update even when the union of its column sets covers every column:
+    // _write_schema (those columns plus "__cset__") is then not narrower than the tablet schema, but each
+    // row still writes only the columns it declares.
+    return _flexible_partial_update || _write_schema->num_columns() < _tablet_schema->num_columns();
+}
+
+Status DeltaWriterImpl::fold_column_set_dict(TxnLogPB_OpWrite* op_write) const {
+    // Every flushed row carries a set id of this writer's dictionary (FlexibleRowMerger), which the merge of
+    // each memtable filled from the load's dictionary. A missing dictionary cannot be read as "no column
+    // sets": applied as a plain partial update, the load would overwrite every column a row did not
+    // declare with its NULL placeholder. Fail the load instead.
+    const auto column_sets = _flexible_row_merger != nullptr ? _flexible_row_merger->column_sets()
+                                                             : std::vector<std::vector<uint32_t>>();
+    if (column_sets.empty()) {
+        if (op_write->rowset().num_rows() > 0) {
+            return Status::InternalError(fmt::format(
+                    "flexible partial update: the per-row column-set dictionary of txn {} is missing on this node",
+                    _txn_id));
+        }
+        // Nothing was written, so there is no set-id to decode.
+        return Status::OK();
+    }
+    auto* txn_meta = op_write->mutable_txn_meta();
+    for (const auto& columns : column_sets) {
+        auto* set_pb = txn_meta->add_distinct_column_sets();
+        for (auto column : columns) {
+            // The sets hold memtable columns, the first of which are the columns of _write_schema; the
+            // merger never lists "__cset__" or "__op".
+            DCHECK_LT(column, _write_schema->num_columns());
+            set_pb->add_column_unique_ids(_write_schema->column(column).unique_id());
+        }
+    }
+    txn_meta->set_flexible_partial_update(true);
+    return Status::OK();
 }
 
 Status DeltaWriterImpl::merge_blocks_to_segments() {
@@ -1022,6 +1223,18 @@ StatusOr<TxnLogPtr> DeltaWriterImpl::finish_with_txnlog(DeltaWriterFinishMode mo
             op_write->mutable_txn_meta()->CopyFrom(*rowset_txn_meta);
             for (auto i = 0; i < _write_schema->columns().size(); ++i) {
                 const auto& tablet_column = _write_schema->column(i);
+                // The synthetic "__cset__" column is physical in the written segment but maps to no
+                // tablet column, so it stays out of partial_update_column_ids / unique_ids, which keep
+                // meaning the union of the columns the rows write.
+                if (_flexible_partial_update && tablet_column.unique_id() == kCsetReservedColumnUid) {
+                    continue;
+                }
+                // Indexing _write_column_ids with a _write_schema subscript lines up only because
+                // "__cset__" is the LAST column, so the skip above fires at the one index without an
+                // entry. Moving it earlier would not crash; it would emit the wrong column id for every
+                // column after it.
+                DCHECK_LT(i, static_cast<int>(_write_column_ids.size()))
+                        << "the synthetic __cset__ column must be last in _write_schema";
                 op_write->mutable_txn_meta()->add_partial_update_column_ids(_write_column_ids[i]);
                 op_write->mutable_txn_meta()->add_partial_update_column_unique_ids(tablet_column.unique_id());
             }
@@ -1037,6 +1250,9 @@ StatusOr<TxnLogPtr> DeltaWriterImpl::finish_with_txnlog(DeltaWriterFinishMode mo
                 for (auto& [name, value] : (*_column_to_expr_value)) {
                     op_write->mutable_txn_meta()->mutable_column_to_expr_value()->insert({name, value});
                 }
+            }
+            if (_flexible_partial_update) {
+                RETURN_IF_ERROR(fold_column_set_dict(op_write));
             }
         }
         // handle condition update
@@ -1450,12 +1666,12 @@ StatusOr<DeltaWriterBuilder::DeltaWriterPtr> DeltaWriterBuilder::build() {
         return Status::InvalidArgument(
                 fmt::format("tablet_schema id {} mismatches schema_id {}", _tablet_schema->id(), _schema_id));
     }
-    auto impl =
-            new DeltaWriterImpl(_tablet_mgr, _tablet_id, _txn_id, _partition_id, _slots, _merge_condition,
-                                _miss_auto_increment_column, _db_id, _table_id, _immutable_tablet_size, _mem_tracker,
-                                _max_buffer_size, _schema_id, _partial_update_mode, _column_to_expr_value, _load_id,
-                                _profile, _bundle_writable_file_context, _global_dicts, _is_multi_statements_txn,
-                                _multi_node_write, _tablet_schema, _force_build_vector_index_inline, _flat_json_config);
+    auto impl = new DeltaWriterImpl(
+            _tablet_mgr, _tablet_id, _txn_id, _partition_id, _slots, _merge_condition, _miss_auto_increment_column,
+            _db_id, _table_id, _immutable_tablet_size, _mem_tracker, _max_buffer_size, _schema_id, _partial_update_mode,
+            _flexible_partial_update, _column_to_expr_value, _load_id, _profile, _bundle_writable_file_context,
+            _global_dicts, _is_multi_statements_txn, _multi_node_write, _tablet_schema,
+            _force_build_vector_index_inline, _flat_json_config);
     return std::make_unique<DeltaWriter>(impl);
 }
 

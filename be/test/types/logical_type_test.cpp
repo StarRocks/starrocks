@@ -24,6 +24,8 @@
 namespace starrocks {
 
 TEST(LogicalTypeTest, StringToLogicalType) {
+    EXPECT_EQ(TYPE_GEOGRAPHY, string_to_logical_type("gEoGrApHy"));
+    EXPECT_EQ(TYPE_GEOMETRY, string_to_logical_type("gEoMeTrY"));
     EXPECT_EQ(TYPE_INT, string_to_logical_type("INT"));
     EXPECT_EQ(TYPE_INT, string_to_logical_type("int"));
     EXPECT_EQ(TYPE_DATE, string_to_logical_type("DATE"));

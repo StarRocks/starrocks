@@ -31,6 +31,9 @@ import com.starrocks.type.IntegerType;
 import com.starrocks.type.PrimitiveType;
 import mockit.Delegate;
 import mockit.Expectations;
+import mockit.Invocation;
+import mockit.Mock;
+import mockit.MockUp;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.junit.jupiter.api.AfterEach;
@@ -40,6 +43,7 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -688,6 +692,52 @@ public class CachingHiveMetastoreTest {
     }
 
     @Test
+    public void testRefreshPartitionKeepsColumnStatsWhenFetchFails() {
+        HiveColumnStats colStats = new HiveColumnStats();
+        HivePartitionStats loaded = new HivePartitionStats(new HiveCommonStats(10, 100, 1), Map.of("col2", colStats));
+        AtomicInteger loadCount = new AtomicInteger(0);
+        List<String> parts = Lists.newArrayList("col1=1", "col1=2");
+        new Expectations(metastore) {
+            {
+                metastore.getPartitionStatistics((com.starrocks.catalog.Table) any, (List<String>) any);
+                result = new Delegate() {
+                    Map<String, HivePartitionStats> getPartitionStatistics(com.starrocks.catalog.Table table,
+                                                                         List<String> partitions) {
+                        if (loadCount.incrementAndGet() == 1) {
+                            return Map.of("col1=1", loaded, "col1=2", loaded);
+                        }
+                        // col1=1: the column stats fetch failed; col1=2: the partition has no column stats now.
+                        return Map.of(
+                                "col1=1", new HivePartitionStats(new HiveCommonStats(20, 200, 2), Map.of(), true),
+                                "col1=2", new HivePartitionStats(new HiveCommonStats(30, 300, 3), Map.of()));
+                    }
+                };
+                minTimes = 0;
+            }
+        };
+
+        CachingHiveMetastore cache = new CachingHiveMetastore(
+                metastore, executor, executor, expireAfterWriteSec, refreshAfterWriteSec, 1000, false);
+        com.starrocks.catalog.Table table = cache.getTable("db1", "table1");
+        cache.getPartitionStatistics(table, parts);
+
+        HivePartitionName name1 = HivePartitionName.of("db1", "table1", "col1=1");
+        HivePartitionName name2 = HivePartitionName.of("db1", "table1", "col1=2");
+        cache.refreshPartition(Lists.newArrayList(name1, name2));
+        Assertions.assertEquals(2, loadCount.get());
+
+        // The failed fetch keeps the cached column stats, with the reloaded common stats.
+        HivePartitionStats stats1 = cache.partitionStatsCache.synchronous().getIfPresent(name1);
+        Assertions.assertEquals(20, stats1.getCommonStats().getRowNums());
+        Assertions.assertSame(colStats, stats1.getColumnStats().get("col2"));
+        Assertions.assertFalse(stats1.isColumnStatsFetchFailed());
+        // A successful fetch replaces them, even with empty column stats.
+        HivePartitionStats stats2 = cache.partitionStatsCache.synchronous().getIfPresent(name2);
+        Assertions.assertEquals(30, stats2.getCommonStats().getRowNums());
+        Assertions.assertTrue(stats2.getColumnStats().isEmpty());
+    }
+
+    @Test
     public void testPartitionNames() {
         HivePartitionKey hivePartitionKey = new HivePartitionKey();
         hivePartitionKey.pushColumn(new StringLiteral(HiveMetaClient.PARTITION_NULL_VALUE), PrimitiveType.NULL_TYPE);
@@ -842,5 +892,87 @@ public class CachingHiveMetastoreTest {
         }
         Assertions.assertEquals(partition.getParameters().get(TASK), mangedTableMark);
         Assertions.assertNotEquals(externalPartition.getParameters().get(TASK), externalTableMark);
+    }
+
+    // Stale entries of one table are reloaded together in one getPartitionsByNames, not one getPartition each.
+    @Test
+    public void testStalePartitionsReloadedInOneRequest() throws InterruptedException {
+        AtomicInteger batchCalls = new AtomicInteger();
+        AtomicInteger singleCalls = new AtomicInteger();
+        AtomicInteger failBatches = new AtomicInteger();
+        new MockUp<HiveMetastore>() {
+            @Mock
+            public Map<String, Partition> getPartitionsByNames(Invocation inv, String dbName, String tblName,
+                                                                List<String> partitionNames) {
+                batchCalls.incrementAndGet();
+                if (failBatches.get() > 0) {
+                    failBatches.decrementAndGet();
+                    throw new StarRocksConnectorException("mock batch failure");
+                }
+                return inv.proceed();
+            }
+
+            @Mock
+            public Partition getPartition(Invocation inv, String dbName, String tblName, List<String> partitionValues) {
+                singleCalls.incrementAndGet();
+                return inv.proceed();
+            }
+        };
+        // runs the reload task only when asked, so the batch boundary is deterministic
+        List<Runnable> reloadTasks = new ArrayList<>();
+        CachingHiveMetastore cache = new CachingHiveMetastore(metastore, executor, reloadTasks::add,
+                expireAfterWriteSec, 1, 1000L, false);
+        cache.getTable("db1", "external_table");
+        List<String> names = Lists.newArrayList("col1=1", "col1=2", "col1=3");
+        cache.getPartitionsByNames("db1", "external_table", names);
+        Assertions.assertEquals(1, batchCalls.get());
+
+        // all entries stale: queued, then loaded by one request
+        Thread.sleep(1200);
+        cache.getPartitionsByNames("db1", "external_table", names);
+        Assertions.assertEquals(1, reloadTasks.size());
+        reloadTasks.remove(0).run();
+        Assertions.assertEquals(2, batchCalls.get());
+        Assertions.assertEquals(0, singleCalls.get());
+
+        // the request fails as a whole: every entry is reloaded on its own, as before
+        Thread.sleep(1200);
+        failBatches.set(1);
+        cache.getPartitionsByNames("db1", "external_table", names);
+        Assertions.assertEquals(1, reloadTasks.size());
+        reloadTasks.remove(0).run();
+        Assertions.assertEquals(3, batchCalls.get());
+        Assertions.assertEquals(3, singleCalls.get());
+    }
+
+    // Even an executor that runs the reload the moment it is scheduled gets one request for a multi-partition
+    // read: the read holds the reload back until it has queued all of its stale entries.
+    @Test
+    public void testStalePartitionsBatchedWithImmediateExecutor() throws InterruptedException {
+        AtomicInteger batchCalls = new AtomicInteger();
+        AtomicInteger singleCalls = new AtomicInteger();
+        new MockUp<HiveMetastore>() {
+            @Mock
+            public Map<String, Partition> getPartitionsByNames(Invocation inv, String dbName, String tblName,
+                                                                List<String> partitionNames) {
+                batchCalls.incrementAndGet();
+                return inv.proceed();
+            }
+
+            @Mock
+            public Partition getPartition(Invocation inv, String dbName, String tblName, List<String> partitionValues) {
+                singleCalls.incrementAndGet();
+                return inv.proceed();
+            }
+        };
+        CachingHiveMetastore cache = new CachingHiveMetastore(metastore, executor, Runnable::run,
+                expireAfterWriteSec, 1, 1000L, false);
+        cache.getTable("db1", "external_table");
+        List<String> names = Lists.newArrayList("col1=1", "col1=2", "col1=3");
+        cache.getPartitionsByNames("db1", "external_table", names);
+        Thread.sleep(1200);
+        cache.getPartitionsByNames("db1", "external_table", names);
+        Assertions.assertEquals(2, batchCalls.get());
+        Assertions.assertEquals(0, singleCalls.get());
     }
 }

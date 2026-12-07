@@ -45,6 +45,33 @@ CONF_mInt64(partial_update_memory_limit_per_worker, "2147483648"); // 2GB
 // the primary key index from segments does not use it.
 CONF_mInt32(pk_vector_chunk_size, "4096");
 
+// Column-mode partial update: partition the update rows by source segment into the local spill
+// directories (spill_local_storage_dir) once per column batch, so every update file is read from object storage once instead of once per
+// source segment. Applies when the update files feed at least this many source segments each on
+// average (weighted by their matched rows), which is how often the per-segment re-read would read
+// every update file, and all such spills together fit in half of what the spill directory with the
+// least room has left (quota and free disk space). Below the
+// default the serialize, local write and local read of the spill cost more than the remote reads it
+// saves (measured on a shared-data cluster: slower up to 16, faster from 32 on).
+// The count is of source segments, not of the ranges a segment is applied in: a segment too large
+// for one range (see partial_update_memory_limit_per_worker) re-reads every update file once per
+// range, and a lower value, down to 1 for always, spills that as well. <= 0 always uses the
+// re-read.
+CONF_mInt32(lake_pk_column_mode_spill_min_source_segments, "32");
+
+// Bytes of rows the partition pass may buffer before flushing to the spill file, kept between 1 MB
+// and 1 GB. The buffers are flushed as soon as they pass this, also in the middle of a batch read
+// from an update file, and before a row that does not fit is added, so they pass it by a single
+// row larger than the limit and by the capacity their columns add when they grow (at most
+// doubling). A flush also holds their serialized copy, and the pass holds the batch it is reading
+// from the update file and that file's routing entries (12 bytes per row) next to both, so it
+// peaks at about twice what is buffered plus those, and what is buffered can be up to twice this
+// while a column of a large buffer grows. A segment task reading the spill back holds one record
+// as read and as decoded, about twice this at most when a single source segment takes most of a
+// flush, plus that segment's rows of one update file and their sorted copy, and the tasks of a
+// publish run in parallel.
+CONF_mInt64(lake_pk_column_mode_spill_buffer_bytes, "67108864"); // 64MB
+
 // The minimum threshold of data size for enabling pk index eager build.
 // Default is 100MB.
 CONF_mInt64(pk_index_eager_build_threshold_bytes, "104857600");
@@ -142,9 +169,6 @@ CONF_mBool(enable_retry_apply, "true");
 CONF_mInt32(retry_apply_interval_second, "30");
 
 CONF_mInt32(retry_apply_timeout_second, "7200");
-
-// The value must be power of two.
-CONF_Int32(pk_index_map_shard_size, "4096");
 
 // The chunk size for vector query engine
 CONF_Int32(vector_chunk_size, "4096");
@@ -253,9 +277,6 @@ CONF_mInt32(pindex_major_compaction_limit_per_disk, "1");
 
 // control the persistent index schedule compaction interval
 CONF_mInt64(pindex_major_compaction_schedule_interval_seconds, "15");
-
-// control the local persistent index in shared_data gc/evict interval
-CONF_mInt64(pindex_shared_data_gc_evict_interval_seconds, "18000"); // 5 hour
 
 // enable use bloom filter for pindex or not
 CONF_mBool(enable_pindex_filter, "true");

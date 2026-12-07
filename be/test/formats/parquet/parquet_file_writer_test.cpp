@@ -14,7 +14,10 @@
 
 #include "formats/parquet/parquet_file_writer.h"
 
+#include <arrow/io/memory.h>
 #include <gtest/gtest.h>
+#include <parquet/column_page.h>
+#include <parquet/column_reader.h>
 #include <parquet/file_reader.h>
 #include <parquet/metadata.h>
 
@@ -55,15 +58,16 @@ public:
 
 protected:
     HdfsScannerContext _scanner_ctx;
-    HdfsScannerContext* _create_scan_context(const std::vector<TypeDescriptor>& type_descs) {
+    HdfsScannerContext* _create_scan_context(const std::vector<TypeDescriptor>& type_descs,
+                                             const std::vector<std::string>& column_names = {}) {
         auto ctx = _pool.add(new HdfsScannerContext());
 
         ctx->format_scan_context.lazy_column_coalesce_counter = &_lazy_column_coalesce_counter;
 
         std::vector<parquet::Utils::SlotDesc> slot_descs;
-        for (auto& type_desc : type_descs) {
-            auto type_name = type_desc.debug_string();
-            slot_descs.push_back({type_name, type_desc});
+        for (size_t i = 0; i < type_descs.size(); ++i) {
+            auto col_name = i < column_names.size() ? column_names[i] : type_descs[i].debug_string();
+            slot_descs.push_back({col_name, type_descs[i]});
         }
         slot_descs.push_back({""});
 
@@ -142,8 +146,9 @@ protected:
     // Drains the reader instead of taking a single chunk. _read_chunk calls get_next() once, which is
     // enough for the small single-row-group files most tests write, but returns only the first row
     // group when a test deliberately forces several.
-    ChunkPtr _read_all_rows(const std::vector<TypeDescriptor>& type_descs) {
-        auto ctx = _create_scan_context(type_descs);
+    ChunkPtr _read_all_rows(const std::vector<TypeDescriptor>& type_descs,
+                            const std::vector<std::string>& column_names = {}) {
+        auto ctx = _create_scan_context(type_descs, column_names);
         ASSIGN_OR_ABORT(auto file, _fs.new_random_access_file(_file_path));
         ASSIGN_OR_ABORT(auto file_size, _fs.get_file_size(_file_path));
         auto file_reader = std::make_shared<parquet::FileReader>(config::vector_chunk_size, file.get(), file_size);
@@ -899,6 +904,178 @@ TEST_F(ParquetFileWriterTest, TestFactory) {
     ASSERT_OK(maybe_writer.status());
 }
 
+// By default a file that already has the name is kept and creating the writer fails, as file systems that can tell
+// (HDFS, local disks) enforce; with overwrite_existing, which allow_overwrite sets, the file is truncated instead.
+TEST_F(ParquetFileWriterTest, TestFactoryOverwriteExisting) {
+    std::vector type_descs{TYPE_BOOLEAN_DESC};
+    auto column_names = _make_type_names(type_descs);
+    auto column_evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(
+            ColumnSlotIdEvaluator::from_types(type_descs));
+    auto fs = std::make_shared<MemoryFileSystem>();
+    const std::string earlier_content = "earlier unload";
+    {
+        ASSIGN_OR_ABORT(auto file, fs->new_writable_file("/orders_0.parquet"));
+        ASSERT_OK(file->append(earlier_content));
+        ASSERT_OK(file->close());
+    }
+
+    auto keeping = ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, {}, column_names, column_evaluators,
+                                            std::nullopt, nullptr, nullptr);
+    ASSERT_OK(keeping.init());
+    ASSERT_TRUE(keeping.create("/orders_0.parquet").status().is_already_exist());
+    ASSIGN_OR_ABORT(auto kept_size, fs->get_file_size("/orders_0.parquet"));
+    ASSERT_EQ(earlier_content.size(), kept_size);
+
+    auto overwriting = ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, {}, column_names,
+                                                column_evaluators, std::nullopt, nullptr, nullptr);
+    overwriting.set_overwrite_existing(true);
+    ASSERT_OK(overwriting.init());
+    ASSERT_OK(overwriting.create("/orders_0.parquet").status());
+    ASSIGN_OR_ABORT(auto truncated_size, fs->get_file_size("/orders_0.parquet"));
+    ASSERT_EQ(uint64_t{0}, truncated_size);
+}
+
+TEST_F(ParquetFileWriterTest, TestFactoryParquetWriterSizes) {
+    std::vector type_descs{TYPE_BOOLEAN_DESC};
+    auto column_evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(
+            ColumnSlotIdEvaluator::from_types(type_descs));
+    auto fs = std::shared_ptr<MemoryFileSystem>(&_fs, [](MemoryFileSystem*) {});
+    std::map<std::string, std::string> options = {{ParquetWriterOptions::PAGE_SIZE_BYTES, "64"},
+                                                  {ParquetWriterOptions::DICT_SIZE_BYTES, "128"},
+                                                  {ParquetWriterOptions::ROW_GROUP_SIZE_BYTES, "1"}};
+    auto factory = ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, options, _make_type_names(type_descs),
+                                            column_evaluators, std::nullopt, nullptr, _runtime_state);
+    ASSERT_OK(factory.init());
+    // SetUp() already created _file_path, and the factory only creates new files.
+    ASSERT_OK(_fs.delete_file(_file_path));
+    auto maybe_writer = factory.create(_file_path);
+    ASSERT_OK(maybe_writer.status());
+    auto writer = std::move(maybe_writer.value().writer);
+    ASSERT_OK(writer->init());
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_column<uint8_t>({0, 1, 1, 0}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    auto file_size = _fs.get_file_size(_file_path).value();
+    auto file_reader = std::make_shared<parquet::FileReader>(config::vector_chunk_size, file.get(), file_size);
+    auto ctx = _create_scan_context(type_descs);
+    ASSERT_OK(file_reader->init(&ctx->format_scan_context));
+    ASSERT_EQ(file_reader->get_file_metadata()->t_metadata().row_groups.size(), 2);
+
+    options[ParquetWriterOptions::PAGE_SIZE_BYTES] = "0";
+    auto invalid_factory =
+            ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, options, _make_type_names(type_descs),
+                                     column_evaluators, std::nullopt, nullptr, _runtime_state);
+    ASSERT_FALSE(invalid_factory.init().ok());
+}
+
+TEST_F(ParquetFileWriterTest, TestFactoryCompressionLevel) {
+    std::vector type_descs{TYPE_VARCHAR_DESC};
+    auto column_evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(
+            ColumnSlotIdEvaluator::from_types(type_descs));
+    auto fs = std::shared_ptr<MemoryFileSystem>(&_fs, [](MemoryFileSystem*) {});
+    std::map<std::string, std::string> options = {{ParquetWriterOptions::COMPRESSION_LEVEL, "9"}};
+    auto factory = ParquetFileWriterFactory(fs, TCompressionType::ZSTD, options, _make_type_names(type_descs),
+                                            column_evaluators, std::nullopt, nullptr, _runtime_state);
+    ASSERT_OK(factory.init());
+    // SetUp() already created _file_path, and the factory only creates new files.
+    ASSERT_OK(_fs.delete_file(_file_path));
+    auto maybe_writer = factory.create(_file_path);
+    ASSERT_OK(maybe_writer.status());
+    auto writer = std::move(maybe_writer.value().writer);
+    ASSERT_OK(writer->init());
+
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<Slice>({"hello", "hello", "world"}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+    auto read_chunk = _read_chunk(type_descs);
+    ASSERT_TRUE(read_chunk != nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    options[ParquetWriterOptions::COMPRESSION_LEVEL] = "invalid";
+    auto invalid_factory = ParquetFileWriterFactory(fs, TCompressionType::ZSTD, options, _make_type_names(type_descs),
+                                                    column_evaluators, std::nullopt, nullptr, _runtime_state);
+    ASSERT_FALSE(invalid_factory.init().ok());
+}
+
+TEST_F(ParquetFileWriterTest, TestDataPageV2) {
+    std::vector type_descs{TYPE_INT_DESC};
+    _writer_options->data_page_version = ::parquet::ParquetDataPageVersion::V2;
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
+    auto chunk = std::make_shared<Chunk>();
+    chunk->append_column(ColumnTestHelper::build_nullable_column<int32_t>({1, 2, 3}), 0);
+    ASSERT_OK(writer->write(chunk.get()));
+    ASSERT_OK(writer->close().io_status);
+
+    auto read_chunk = _read_chunk(type_descs);
+    ASSERT_NE(read_chunk, nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
+
+    ASSIGN_OR_ASSERT_FAIL(auto file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, file->get_size());
+    std::string contents(file_size, '\0');
+    ASSERT_OK(file->read_at_fully(0, contents.data(), file_size));
+    std::shared_ptr<arrow::io::RandomAccessFile> source(arrow::io::BufferReader::FromString(std::move(contents)));
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(source);
+    auto page_reader = parquet_reader->RowGroup(0)->GetColumnPageReader(0);
+    std::shared_ptr<::parquet::Page> page;
+    do {
+        page = page_reader->NextPage();
+        ASSERT_NE(page, nullptr);
+    } while (page->type() == ::parquet::PageType::DICTIONARY_PAGE);
+    EXPECT_EQ(page->type(), ::parquet::PageType::DATA_PAGE_V2);
+}
+
+TEST_F(ParquetFileWriterTest, TestDataPageV2RejectsBoolean) {
+    _writer_options->data_page_version = ::parquet::ParquetDataPageVersion::V2;
+    auto result = _create_writer({TYPE_BOOLEAN_DESC});
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().to_string().find("BOOLEAN"), std::string::npos);
+}
+
+TEST_F(ParquetFileWriterTest, TestDataPageV2RejectsNestedBoolean) {
+    _writer_options->data_page_version = ::parquet::ParquetDataPageVersion::V2;
+    auto result = _create_writer({TypeDescriptor::create_array_type(TYPE_BOOLEAN_DESC)});
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().to_string().find("BOOLEAN"), std::string::npos);
+}
+
+TEST_F(ParquetFileWriterTest, TestDataPageVersionFactoryValidation) {
+    std::vector type_descs{TYPE_INT_DESC};
+    auto column_evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(
+            ColumnSlotIdEvaluator::from_types(type_descs));
+    auto fs = std::make_shared<MemoryFileSystem>();
+    std::map<std::string, std::string> options = {{ParquetWriterOptions::DATA_PAGE_VERSION, "v2"}};
+    auto factory = ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, options, _make_type_names(type_descs),
+                                            column_evaluators, std::nullopt, nullptr, nullptr);
+    ASSERT_OK(factory.init());
+    options[ParquetWriterOptions::DATA_PAGE_VERSION] = "2.6";
+    auto invalid_factory =
+            ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, options, _make_type_names(type_descs),
+                                     column_evaluators, std::nullopt, nullptr, nullptr);
+    EXPECT_NE(invalid_factory.init().to_string().find("page-version"), std::string::npos);
+
+    std::vector boolean_types{TypeDescriptor::create_array_type(TYPE_BOOLEAN_DESC)};
+    auto boolean_evaluators = std::make_shared<std::vector<std::unique_ptr<ColumnEvaluator>>>(
+            ColumnSlotIdEvaluator::from_types(boolean_types));
+    options[ParquetWriterOptions::DATA_PAGE_VERSION] = "v2";
+    auto boolean_factory =
+            ParquetFileWriterFactory(fs, TCompressionType::NO_COMPRESSION, options, _make_type_names(boolean_types),
+                                     boolean_evaluators, std::nullopt, nullptr, nullptr);
+    ASSERT_OK(boolean_factory.init());
+    // The schema is rejected when a data file is created, before the file exists, so a failed
+    // write leaves nothing behind. init() must still succeed: a delete-only MERGE initializes the
+    // data sink without ever writing a data file.
+    const std::string boolean_path = "/v2_boolean.parquet";
+    auto created = boolean_factory.create(boolean_path);
+    ASSERT_FALSE(created.ok());
+    EXPECT_NE(created.status().to_string().find("BOOLEAN"), std::string::npos);
+    EXPECT_FALSE(fs->path_exists(boolean_path).ok());
+}
+
 TEST_F(ParquetFileWriterTest, TestWriteJson) {
     std::vector type_descs{TYPE_JSON_DESC};
     ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs));
@@ -1531,6 +1708,72 @@ TEST_F(ParquetFileWriterTest, TestWriteReadEncryptedAcrossRowGroupsAndPages) {
     expected->append(*c1);
     expected->append(*c2);
     parquet::Utils::assert_equal_chunk(expected.get(), read_chunk.get());
+}
+
+TEST_F(ParquetFileWriterTest, TestWriteTimestamptzAdjustedToUtc) {
+    // Same table mixes a timestamptz column (is_adjusted_to_utc=true) and a timestamp NTZ column
+    // (is_adjusted_to_utc=false) written under Asia/Shanghai (UTC+8).
+    std::vector<TypeDescriptor> type_descs{TypeDescriptor::from_logical_type(TYPE_DATETIME),
+                                           TypeDescriptor::from_logical_type(TYPE_DATETIME)};
+    std::vector<std::string> column_names{"ts_tz", "ts_ntz"};
+    _writer_options->time_zone = "Asia/Shanghai";
+    std::vector<FileColumnId> column_ids(2);
+    column_ids[0].field_id = 1;
+    column_ids[0].is_adjusted_to_utc = true;
+    column_ids[1].field_id = 2;
+    column_ids[1].is_adjusted_to_utc = false;
+    _writer_options->column_ids = column_ids;
+
+    ASSIGN_OR_ASSERT_FAIL(auto writer, _create_writer(type_descs, {}, column_names));
+
+    auto chunk = std::make_shared<Chunk>();
+    auto make_ts_col = []() {
+        auto data = TimestampColumn::create();
+        data->append(TimestampValue::create(2026, 3, 1, 2, 0, 0, 123456));
+        data->append(TimestampValue::create(2026, 3, 1, 2, 0, 0, 123456));
+        auto nulls = NullColumn::create();
+        nulls->append(0);
+        nulls->append(1);
+        return NullableColumn::create(std::move(data), std::move(nulls));
+    };
+    chunk->append_column(make_ts_col(), 0);
+    chunk->append_column(make_ts_col(), 1);
+
+    ASSERT_OK(writer->write(chunk.get()));
+    auto result = writer->close();
+    ASSERT_TRUE(result.io_status.ok()) << result.io_status;
+
+    // 2026-03-01 02:00:00.123456 Asia/Shanghai == 2026-02-28 18:00:00.123456 UTC
+    constexpr int64_t kExpectedUtcMicros = 1772301600123456LL;
+    constexpr int64_t kExpectedWallMicros = 1772330400123456LL;
+
+    ASSERT_TRUE(result.file_statistics.lower_bounds.has_value());
+    int64_t tz_min = 0;
+    int64_t ntz_min = 0;
+    memcpy(&tz_min, result.file_statistics.lower_bounds->at(1).data(), sizeof(int64_t));
+    memcpy(&ntz_min, result.file_statistics.lower_bounds->at(2).data(), sizeof(int64_t));
+    EXPECT_EQ(kExpectedUtcMicros, tz_min);
+    EXPECT_EQ(kExpectedWallMicros, ntz_min);
+
+    // Inspect written Parquet logical types directly.
+    ASSIGN_OR_ASSERT_FAIL(auto ro_file, _fs.new_random_access_file(_file_path));
+    ASSIGN_OR_ASSERT_FAIL(auto file_size, _fs.get_file_size(_file_path));
+    std::string bytes(file_size, '\0');
+    ASSERT_OK(ro_file->read_at_fully(0, bytes.data(), file_size));
+    auto arrow_buf = std::make_shared<arrow::Buffer>(reinterpret_cast<const uint8_t*>(bytes.data()), file_size);
+    auto parquet_reader = ::parquet::ParquetFileReader::Open(std::make_shared<arrow::io::BufferReader>(arrow_buf));
+    const auto* schema = parquet_reader->metadata()->schema();
+    const auto tz_lt = std::static_pointer_cast<const ::parquet::TimestampLogicalType>(
+            schema->Column(0)->schema_node()->logical_type());
+    const auto ntz_lt = std::static_pointer_cast<const ::parquet::TimestampLogicalType>(
+            schema->Column(1)->schema_node()->logical_type());
+    EXPECT_TRUE(tz_lt->is_adjusted_to_utc());
+    EXPECT_FALSE(ntz_lt->is_adjusted_to_utc());
+
+    // Round-trip read in Asia/Shanghai restores 2026-03-01 02:00:00.123456 for both columns.
+    auto read_chunk = _read_all_rows(type_descs, column_names);
+    ASSERT_TRUE(read_chunk != nullptr);
+    parquet::Utils::assert_equal_chunk(chunk.get(), read_chunk.get());
 }
 
 } // namespace starrocks::formats

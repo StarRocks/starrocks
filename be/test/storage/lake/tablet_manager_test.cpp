@@ -29,6 +29,7 @@
 
 #include "base/bthreads/util.h"
 #include "base/coding.h"
+#include "base/container/lru_cache.h"
 #include "base/failpoint/fail_point.h"
 #include "base/hash/crc32c.h"
 #include "base/path/filesystem_util.h"
@@ -58,13 +59,16 @@
 #include "storage/lake/versioned_tablet.h"
 #include "storage/protobuf_file.h"
 #include "storage/rowset/column_iterator.h"
+#include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment.h"
+#include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_metrics.h"
 #include "storage/tablet_schema.h"
 #include "storage/tablet_schema_helper.h"
 #include "storage/utils.h"
+#include "storage_primitive/chunk_iterator.h"
 #include "test_util.h"
 #include "types/datum.h"
 
@@ -74,6 +78,7 @@
 #include "compute_env/staros/staros_worker.h"
 #include "compute_env/staros/staros_worker_runtime.h"
 #include "script/script.h"
+#include "testutil/exprs_test_helper.h"
 
 namespace starrocks {
 
@@ -124,14 +129,15 @@ public:
     }
 };
 
-// Serves |path| from an in-memory copy standing in for the disk cache, or from |remote| when a read bypasses it.
-class CachedVlogFileSystem final : public MemoryFileSystem {
+// Serves |path| from an in-memory copy standing in for the disk cache, or from |remote| when a read bypasses the
+// cache or the copy has been dropped.
+class LocalCacheFileSystem final : public MemoryFileSystem {
 public:
-    CachedVlogFileSystem(std::string path, FileSystem* remote) : path(std::move(path)), _remote(remote) {}
+    LocalCacheFileSystem(std::string path, FileSystem* remote) : path(std::move(path)), _remote(remote) {}
 
     StatusOr<std::unique_ptr<RandomAccessFile>> new_random_access_file(const RandomAccessFileOptions& opts,
                                                                        const std::string& filename) override {
-        if (opts.skip_disk_cache) {
+        if (opts.skip_disk_cache || !MemoryFileSystem::path_exists(filename).ok()) {
             ++remote_reads;
             return _remote->new_random_access_file(opts, filename);
         }
@@ -139,23 +145,55 @@ public:
         return MemoryFileSystem::new_random_access_file(opts, filename);
     }
 
+    Status drop_local_cache(const std::string& filename, int64_t offset, int64_t size) override {
+        dropped.push_back(filename);
+        return MemoryFileSystem::delete_file(filename);
+    }
+
     const std::string path;
     int cached_reads = 0;
     int remote_reads = 0;
+    std::vector<std::string> dropped;
 
 private:
     FileSystem* _remote;
 };
 
-std::shared_ptr<CachedVlogFileSystem> g_cached_vlog_fs;
+std::shared_ptr<LocalCacheFileSystem> g_local_cache_fs;
 
-bool matches_cached_vlog(std::string_view uri) {
-    return g_cached_vlog_fs != nullptr && uri == g_cached_vlog_fs->path;
+bool matches_local_cache(std::string_view uri) {
+    return g_local_cache_fs != nullptr && uri == g_local_cache_fs->path;
 }
 
-StatusOr<std::shared_ptr<FileSystem>> create_cached_vlog(std::string_view) {
-    return std::static_pointer_cast<FileSystem>(g_cached_vlog_fs);
+StatusOr<std::shared_ptr<FileSystem>> create_local_cache(std::string_view) {
+    return std::static_pointer_cast<FileSystem>(g_local_cache_fs);
 }
+
+// Routes the path of |cache_fs| to |cache_fs| and every other path to the local filesystem while in scope.
+class ScopedLocalCacheFileSystem {
+public:
+    explicit ScopedLocalCacheFileSystem(std::shared_ptr<LocalCacheFileSystem> cache_fs)
+            : _previous_registry(&fs::default_file_system_provider_registry()) {
+        CHECK_OK(_registry.register_provider({.id = "local-cache",
+                                              .priority = -1,
+                                              .match_shared = matches_local_cache,
+                                              .create_shared = create_local_cache}));
+        CHECK_OK(_registry.register_provider(fs::new_posix_file_system_provider()));
+        g_local_cache_fs = std::move(cache_fs);
+        fs::install_default_file_system_provider_registry(_registry.freeze());
+    }
+
+    ~ScopedLocalCacheFileSystem() {
+        StorageEngine::instance()->wait_storage_cleanup_tasks();
+        fs::install_default_file_system_provider_registry(*_previous_registry);
+        g_local_cache_fs.reset();
+    }
+
+private:
+    const fs::FrozenFileSystemProviderRegistry* _previous_registry;
+    // Owns the installed frozen registry, so it must outlive the installation.
+    fs::FileSystemProviderRegistry _registry;
+};
 
 struct SegmentSchemaCacheTestData {
     std::shared_ptr<FileSystem> fs;
@@ -931,7 +969,7 @@ TEST_F(LakeTabletManagerTest, txn_vlog_group_reads_go_through_the_disk_cache) {
     const int64_t version = 2;
     ASSERT_OK(_tablet_manager->put_txn_vlog_group({first, second}, version));
     const auto path = _tablet_manager->txn_vlog_group_location(tablet_id, version);
-    auto cache_fs = std::make_shared<CachedVlogFileSystem>(path, FileSystem::Default());
+    auto cache_fs = std::make_shared<LocalCacheFileSystem>(path, FileSystem::Default());
     ASSERT_OK(cache_fs->create_dir_recursive(_location_provider->txn_log_root_location(tablet_id)));
     {
         ASSIGN_OR_ABORT(auto remote_file, FileSystem::Default()->new_random_access_file(path));
@@ -941,20 +979,7 @@ TEST_F(LakeTabletManagerTest, txn_vlog_group_reads_go_through_the_disk_cache) {
         ASSERT_OK(cached_file->close());
     }
 
-    fs::FileSystemProviderRegistry registry;
-    ASSERT_OK(registry.register_provider({.id = "cached-vlog",
-                                          .priority = -1,
-                                          .match_shared = matches_cached_vlog,
-                                          .create_shared = create_cached_vlog}));
-    ASSERT_OK(registry.register_provider(fs::new_posix_file_system_provider()));
-    const auto* previous_registry = &fs::default_file_system_provider_registry();
-    DeferOp restore_registry([&] {
-        StorageEngine::instance()->wait_storage_cleanup_tasks();
-        fs::install_default_file_system_provider_registry(*previous_registry);
-        g_cached_vlog_fs.reset();
-    });
-    g_cached_vlog_fs = cache_fs;
-    fs::install_default_file_system_provider_registry(registry.freeze());
+    ScopedLocalCacheFileSystem local_cache_scope(cache_fs);
 
     // Replay finds no legacy file and reads the group.
     std::string read_path;
@@ -1117,8 +1142,6 @@ TEST_F(LakeTabletManagerTest, create_tablet_with_duplicate_column_id_or_name) {
     req.tablet_schema.__set_schema_hash(270068375);
     req.tablet_schema.__set_short_key_column_count(2);
     req.tablet_schema.__set_keys_type(TKeysType::DUP_KEYS);
-    TColumnType col_type;
-    col_type.__set_type(TPrimitiveType::SMALLINT);
     req.tablet_schema.columns.resize(2);
     auto& c0 = req.tablet_schema.columns[0];
     c0.__set_is_key(true);
@@ -1126,7 +1149,7 @@ TEST_F(LakeTabletManagerTest, create_tablet_with_duplicate_column_id_or_name) {
     c0.__set_column_name("c0");
     c0.__set_aggregation_type(TAggregationType::NONE);
     c0.__set_col_unique_id(0);
-    c0.__set_column_type(col_type);
+    c0.__set_type_desc(ExprsTestHelper::SmallIntTTypeDesc);
     auto& c1 = req.tablet_schema.columns[1];
     c1 = c0;
     c1.__set_column_name("c1");
@@ -1660,20 +1683,20 @@ TEST_F(LakeTabletManagerTest, create_from_base_tablet) {
         auto& c0 = req.tablet_schema.columns.emplace_back();
         c0.column_name = "c0";
         c0.is_key = true;
-        c0.column_type.type = TPrimitiveType::BIGINT;
+        c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         c0.is_allow_null = false;
 
         auto& c1 = req.tablet_schema.columns.emplace_back();
         c1.column_name = "c1";
         c1.is_key = false;
-        c1.column_type.type = TPrimitiveType::INT;
+        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c1.is_allow_null = false;
         c1.default_value = "10";
 
         auto& c2 = req.tablet_schema.columns.emplace_back();
         c2.column_name = "c2";
         c2.is_key = false;
-        c2.column_type.type = TPrimitiveType::FLOAT;
+        c2.__set_type_desc(ExprsTestHelper::FloatTTypeDesc);
         c2.is_allow_null = false;
         EXPECT_OK(_tablet_manager->create_tablet(req));
 
@@ -1698,26 +1721,26 @@ TEST_F(LakeTabletManagerTest, create_from_base_tablet) {
         auto& c0 = req.tablet_schema.columns.emplace_back();
         c0.column_name = "c0";
         c0.is_key = true;
-        c0.column_type.type = TPrimitiveType::BIGINT;
+        c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         c0.is_allow_null = false;
 
         auto& c3 = req.tablet_schema.columns.emplace_back();
         c3.column_name = "c3";
         c3.is_key = false;
-        c3.column_type.type = TPrimitiveType::DOUBLE;
+        c3.__set_type_desc(ExprsTestHelper::DoubleTTypeDesc);
         c3.is_allow_null = false;
 
         auto& c1 = req.tablet_schema.columns.emplace_back();
         c1.column_name = "c1";
         c1.is_key = false;
-        c1.column_type.type = TPrimitiveType::INT;
+        c1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         c1.is_allow_null = false;
         c1.default_value = "10";
 
         auto& c2 = req.tablet_schema.columns.emplace_back();
         c2.column_name = "c2";
         c2.is_key = false;
-        c2.column_type.type = TPrimitiveType::FLOAT;
+        c2.__set_type_desc(ExprsTestHelper::FloatTTypeDesc);
         c2.is_allow_null = false;
         EXPECT_OK(_tablet_manager->create_tablet(req));
 
@@ -1748,19 +1771,19 @@ TEST_F(LakeTabletManagerTest, create_from_base_tablet) {
         auto& c0 = req.tablet_schema.columns.emplace_back();
         c0.column_name = "c0";
         c0.is_key = true;
-        c0.column_type.type = TPrimitiveType::BIGINT;
+        c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         c0.is_allow_null = false;
 
         auto& c3 = req.tablet_schema.columns.emplace_back();
         c3.column_name = "c3";
         c3.is_key = false;
-        c3.column_type.type = TPrimitiveType::DOUBLE;
+        c3.__set_type_desc(ExprsTestHelper::DoubleTTypeDesc);
         c3.is_allow_null = false;
 
         auto& c2 = req.tablet_schema.columns.emplace_back();
         c2.column_name = "c2";
         c2.is_key = false;
-        c2.column_type.type = TPrimitiveType::FLOAT;
+        c2.__set_type_desc(ExprsTestHelper::FloatTTypeDesc);
         c2.is_allow_null = false;
         EXPECT_OK(_tablet_manager->create_tablet(req));
 
@@ -3039,6 +3062,48 @@ TEST_F(LakeTabletManagerTest, bundle_readers_reread_corrupted_page) {
     }
 }
 
+// A tablet's metadata in a bundle is read out of the whole bundle file, so when it carries an unexpected gtid, the
+// stale bytes are in the cached copy of the bundle. The lookup must drop that copy for the retry to read the
+// object in remote storage, here written again after this node cached the earlier write.
+TEST_F(LakeTabletManagerTest, bundle_gtid_mismatch_drops_bundle_cache) {
+    constexpr int64_t kOldGtid = 100;
+    constexpr int64_t kNewGtid = 200;
+    const int64_t version = 2;
+    auto metadata = lake::generate_simple_tablet_metadata(DUP_KEYS, 1);
+    const int64_t tablet_id = metadata->id();
+    metadata->set_version(version);
+    auto write_bundle = [&](int64_t gtid) {
+        metadata->set_gtid(gtid);
+        std::map<int64_t, TabletMetadataPB> metadatas{{tablet_id, *metadata}};
+        return _tablet_manager->put_bundle_tablet_metadata(metadatas);
+    };
+
+    const auto bundle_path = _tablet_manager->bundle_tablet_metadata_location(tablet_id, version);
+    ASSERT_OK(write_bundle(kOldGtid));
+    ASSIGN_OR_ABORT(auto file, FileSystem::Default()->new_random_access_file(bundle_path));
+    ASSIGN_OR_ABORT(auto stale_content, file->read_all());
+    ASSERT_OK(write_bundle(kNewGtid));
+
+    auto cache_fs = std::make_shared<LocalCacheFileSystem>(bundle_path, FileSystem::Default());
+    ASSERT_OK(cache_fs->create_dir_recursive(_location_provider->metadata_root_location(tablet_id)));
+    ASSERT_OK(cache_fs->append_file(bundle_path, stale_content));
+    ScopedLocalCacheFileSystem local_cache_scope(cache_fs);
+
+    // The cached copy carries the earlier gtid: the lookup drops it and reports the metadata as not found.
+    auto res = _tablet_manager->get_tablet_metadata(tablet_id, version, /*fill_cache=*/true, kNewGtid);
+    EXPECT_TRUE(res.status().is_not_found()) << res.status();
+    EXPECT_EQ(std::vector<std::string>{bundle_path}, cache_fs->dropped);
+    EXPECT_EQ(1, cache_fs->cached_reads);
+    EXPECT_EQ(0, cache_fs->remote_reads);
+
+    // The retry reads the bundle in remote storage.
+    res = _tablet_manager->get_tablet_metadata(tablet_id, version, /*fill_cache=*/true, kNewGtid);
+    ASSERT_OK(res.status());
+    EXPECT_EQ(kNewGtid, res.value()->gtid());
+    EXPECT_EQ(1, cache_fs->cached_reads);
+    EXPECT_EQ(1, cache_fs->remote_reads);
+}
+
 namespace {
 class PartitionedLocationProvider : public lake::LocationProvider {
 public:
@@ -3071,7 +3136,7 @@ TCreateTabletReq build_create_tablet_request(int64_t tablet_id, int64_t index_id
     auto& c0 = req.tablet_schema.columns.emplace_back();
     c0.column_name = "c0";
     c0.is_key = true;
-    c0.column_type.type = TPrimitiveType::BIGINT;
+    c0.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
     c0.is_allow_null = false;
 
     return req;
@@ -3396,6 +3461,50 @@ TEST_F(LakeTabletManagerTest, load_segment_schema_mismatch_preserves_newer_repla
     EXPECT_EQ(winner.get(), repeated.get());
     EXPECT_EQ(0, repeated_stats.segments_opened);
     EXPECT_EQ(1, callback_count);
+}
+
+// The segment metadata cache sizes itself by the charge each segment reports, and Segment::mem_usage() adds up what
+// its column readers report instead of walking them. The charge must still move with mem_usage() when an iterator
+// init loads the column indexes with the cache size updated in batch mode, and equal it when the entry leaves.
+TEST_F(LakeTabletManagerTest, segment_cache_charge_follows_column_index_loads) {
+    ASSIGN_OR_ABORT(auto data, write_segment_schema_cache_test_data(_tablet_manager));
+    const auto cache_key = starrocks::lake::MetacacheKey::TEST_from_string(data.file_info.cache_key());
+    auto* metacache = _tablet_manager->metacache();
+    size_t footer_hint = 16 * 1024;
+    ASSIGN_OR_ABORT(auto segment, _tablet_manager->load_segment(data.file_info, 0, &footer_hint, LakeIOOptions{},
+                                                                /*fill_meta_cache=*/true, data.full_schema));
+    ASSERT_EQ(segment.get(), metacache->lookup_segment(cache_key).get());
+    const size_t opened_cache_usage = metacache->segment_metadata_memory_usage();
+    const size_t opened_mem_usage = segment->mem_usage();
+
+    {
+        auto schema = ChunkHelper::convert_schema(data.full_schema);
+        SegmentReadOptions read_opts;
+        read_opts.fs = data.fs;
+        OlapReaderStatistics stats;
+        read_opts.stats = &stats;
+        ASSIGN_OR_ABORT(auto iter, segment->new_iterator(schema, read_opts));
+        auto chunk = ChunkFactory::new_chunk(schema, 16);
+        ASSERT_OK(iter->get_next(chunk.get()));
+        ASSERT_EQ(3, chunk->num_rows());
+        iter->close();
+    }
+    ASSERT_TRUE(segment->column_with_uid(0)->has_loaded_ordinal_index());
+    ASSERT_TRUE(segment->column_with_uid(1)->has_loaded_ordinal_index());
+    const size_t read_mem_usage = segment->mem_usage();
+    // Otherwise the checks below would hold even if no load reached the cache.
+    ASSERT_NE(opened_mem_usage, read_mem_usage);
+
+    // The charge moved by exactly what mem_usage() moved...
+    EXPECT_EQ(static_cast<int64_t>(read_mem_usage) - static_cast<int64_t>(opened_mem_usage),
+              static_cast<int64_t>(metacache->segment_metadata_memory_usage()) -
+                      static_cast<int64_t>(opened_cache_usage));
+    // ...and is mem_usage() itself: erasing the entry gives back that much, plus the handle and key the cache charges
+    // for every entry.
+    const size_t cache_usage_before_erase = metacache->segment_metadata_memory_usage();
+    metacache->erase(cache_key);
+    EXPECT_EQ(read_mem_usage + LRUCache::key_handle_size(CacheKey(cache_key.view())),
+              cache_usage_before_erase - metacache->segment_metadata_memory_usage());
 }
 
 #ifdef USE_STAROS

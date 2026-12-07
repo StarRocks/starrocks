@@ -14,6 +14,12 @@
 
 package com.starrocks.connector.statistics;
 
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.type.DateType;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.PrimitiveType;
+import com.starrocks.type.StringType;
+import com.starrocks.type.TypeFactory;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -156,5 +162,68 @@ public class ExternalNdvExtrapolateTest {
 
         Assertions.assertTrue(occupancy < truth * 0.3, "occupancy model got " + occupancy);
         Assertions.assertEquals(truth, grown, 1e-6);
+    }
+
+    @Test
+    public void testSampledNdvBoundedBySeenAndLinear() {
+        // Disjoint units (U == S) grow linearly: 8 of 800 units, 100 each -> 80000.
+        Assertions.assertEquals(80000, StatisticsUtils.extrapolateSampledNdv(800, 800, 8, 0, 0, 0, 0, 800), 1);
+        // Every unit holds the same values (U == d): no growth.
+        Assertions.assertEquals(100, StatisticsUtils.extrapolateSampledNdv(100, 800, 8, 100, 3, 100, 5, 800), 1);
+        // Nothing to scale to.
+        Assertions.assertEquals(500, StatisticsUtils.extrapolateSampledNdv(500, 800, 8, 0, 0, 0, 0, 8), 0);
+    }
+
+    private static ConnectorTableColumnStats stats(double ndv, double nullsFraction, long rows) {
+        return new ConnectorTableColumnStats(ColumnStatistic.builder().setDistinctValuesCount(ndv)
+                .setNullsFraction(nullsFraction).build(), rows, "");
+    }
+
+    @Test
+    public void testApplySampleNdvEstimate() {
+        // No estimate, or one not above the sketch: unchanged.
+        ConnectorTableColumnStats s = stats(1000, 0, 1_000_000);
+        Assertions.assertSame(s, StatisticsUtils.applySampleNdvEstimate(s, 0, null));
+        Assertions.assertSame(s, StatisticsUtils.applySampleNdvEstimate(s, 900, null));
+        // Used in place of the sketch's count.
+        Assertions.assertEquals(50_000, StatisticsUtils.applySampleNdvEstimate(s, 50_000, null)
+                .getColumnStatistic().getDistinctValuesCount(), 0);
+        // Capped by the non-null rows.
+        ConnectorTableColumnStats half = stats(1000, 0.5, 1_000_000);
+        Assertions.assertEquals(500_000, StatisticsUtils.applySampleNdvEstimate(half, 2_000_000, null)
+                .getColumnStatistic().getDistinctValuesCount(), 0);
+        Assertions.assertEquals(1_000_000, StatisticsUtils.applySampleNdvEstimate(half, 2_000_000, null).getRowCount());
+    }
+
+    private static ColumnStatistic range(double min, double max) {
+        return ColumnStatistic.builder().setMinValue(min).setMaxValue(max).setDistinctValuesCount(10)
+                .setNullsFraction(0).build();
+    }
+
+    @Test
+    public void testRangeNdvCeiling() {
+        Assertions.assertEquals(12_000_000, StatisticsUtils.rangeNdvCeiling(range(1, 12_000_000), IntegerType.BIGINT), 0);
+        // decimal(7,2) between 0.00 and 100.00 -> 10001 values.
+        Assertions.assertEquals(10_001, StatisticsUtils.rangeNdvCeiling(range(0, 100),
+                TypeFactory.createDecimalV3Type(PrimitiveType.DECIMAL64, 7, 2)), 0);
+        // dates as epoch seconds, ten days apart -> 11 days.
+        Assertions.assertEquals(11, StatisticsUtils.rangeNdvCeiling(range(0, 10 * 86400), DateType.DATE), 0);
+        Assertions.assertEquals(Double.POSITIVE_INFINITY,
+                StatisticsUtils.rangeNdvCeiling(range(0, 1), StringType.STRING), 0);
+        // Ids around 1e18: a double cannot tell 1000 neighbors apart, so min and max may coincide - no ceiling.
+        Assertions.assertEquals(Double.POSITIVE_INFINITY,
+                StatisticsUtils.rangeNdvCeiling(range(1e18, 1e18 + 1000), IntegerType.BIGINT), 0);
+        Assertions.assertEquals(Double.POSITIVE_INFINITY, StatisticsUtils.rangeNdvCeiling(
+                ColumnStatistic.builder().setDistinctValuesCount(10).build(), IntegerType.BIGINT), 0);
+    }
+
+    @Test
+    public void testSampleNdvEstimateCappedByRange() {
+        // A foreign key read as ever-growing from a tiny sample: the range stops it at the domain.
+        ConnectorTableColumnStats s = new ConnectorTableColumnStats(ColumnStatistic.builder()
+                .setDistinctValuesCount(2_272_232).setNullsFraction(0.045).setMinValue(1).setMaxValue(11_999_997)
+                .build(), 2_879_987_999L, "");
+        Assertions.assertEquals(11_999_997, StatisticsUtils.applySampleNdvEstimate(s, 623_796_296, IntegerType.BIGINT)
+                .getColumnStatistic().getDistinctValuesCount(), 0);
     }
 }

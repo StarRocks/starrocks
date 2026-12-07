@@ -205,6 +205,9 @@ public class Config extends ConfigBase {
     public static int audit_log_delete_count = -1;
     @ConfField(mutable = true)
     public static boolean audit_log_json_format = false;
+    @ConfField(mutable = true, comment = "Max number of scan entries an execution attempt records in the " +
+            "ScanStats column of the audit log. An attempt with more scan nodes is marked scansTruncated.")
+    public static int audit_scan_stats_max_scans = 1000;
     @ConfField(mutable = true, comment = "Max length of the error message recorded in the audit log, truncate " +
             "messages longer than this specified limit. Set to 0 to stop recording error messages. Default: 1024")
     public static int audit_log_error_message_max_length = 1024;
@@ -950,6 +953,27 @@ public class Config extends ConfigBase {
     public static boolean checkpoint_only_on_leader = false;
 
     /**
+     * While an FE downloads a metadata image from another FE, it syncs the image file to disk each time this
+     * many MB have been written, instead of only once when the download is complete. A single sync of a whole
+     * image keeps the meta disk busy for as long as writing the image takes, and the BDB journal writes on the
+     * same disk wait behind it.
+     * 0 or a negative value: sync only once, when the download is complete.
+     * A change takes effect from the next download.
+     */
+    @ConfField(mutable = true)
+    public static int image_download_sync_interval_mb = 100;
+
+    /**
+     * The maximum speed, in MB per second, at which an FE downloads a metadata image from another FE.
+     * It does not apply to the image that an FE downloads from its helper node at startup, for example when a
+     * new FE joins the cluster.
+     * 0 or a negative value: no limit.
+     * A change takes effect from the next download.
+     */
+    @ConfField(mutable = true)
+    public static int image_download_speed_limit_mb_per_second = 300;
+
+    /**
      * the max txn number which bdbje can roll back when trying to rejoin the group
      */
     @ConfField
@@ -1066,7 +1090,13 @@ public class Config extends ConfigBase {
      * DNS cache TTL (Time-To-Live) in seconds for successful DNS lookups.
      * This sets the Java security property 'networkaddress.cache.ttl' which controls
      * how long the JVM caches successful DNS lookups.
+     * The FE also keeps the last resolved IP of each node hostname (see DnsCache) and re-resolves it in the
+     * background once it is older than this TTL; a failed re-resolution keeps the last resolved IP.
      * Default is 60 seconds. Set to -1 to cache forever, 0 to disable caching.
+     * With -1, a node whose IP changes keeps being reached at its old IP until the FE restarts.
+     * With 0, every use waits for DNS: a slow or unreachable DNS server delays loads and queries, and a load
+     * that waits while holding a table lock also blocks other operations on that table, such as DDL and
+     * compaction.
      * Note: This is a static configuration and requires FE restart to take effect.
      */
     @ConfField
@@ -1080,9 +1110,17 @@ public class Config extends ConfigBase {
     public static int http_port = 8030;
 
     @ConfField(comment = "Whether to require Basic Auth for external HTTP endpoints. " +
-            "Internal endpoints (FE meta sync, health/metrics probes, OAuth2 callback) are always exempt. " +
+            "Always exempt: the FE bootstrap probe (/api/bootstrap), the OAuth2 callback, and FE meta sync. " +
+            "The health probe (/api/health), /metrics, /api/idle_status and /api/v2/feature require a login " +
+            "but no privilege; allow_anonymous_health_probe exempts /api/health. " +
             "Default false for backward compatibility. Immutable; requires an FE restart to change.")
     public static boolean enable_http_auth = false;
+
+    @ConfField(mutable = true, comment = "Whether /api/health answers requests without credentials when " +
+            "enable_http_auth is true. Set it to true when an orchestrator, such as the kubelet running " +
+            "Kubernetes startup, liveness and readiness probes, calls /api/health without credentials. " +
+            "No effect when enable_http_auth is false.")
+    public static boolean allow_anonymous_health_probe = false;
 
     /**
      * Master switch for Bearer-token authentication on the non-MySQL channels: the HTTP endpoints
@@ -2514,6 +2552,16 @@ public class Config extends ConfigBase {
     public static long routine_load_task_timeout_second = 60;
 
     /**
+     * The upper bound of the retry wait of a coordinated routine load job after consecutive failed rounds. The wait
+     * doubles from 1s with each failure. While the failed rounds all ran out of time, the wait stays within the job's
+     * max_consume_duration, or 1s if that is shorter. The next round starts after this wait or the job's load_interval,
+     * whichever is longer.
+     */
+    @ConfField(mutable = true, comment = "The upper bound of the retry wait of a coordinated routine load job " +
+            "after consecutive failed rounds")
+    public static long routine_load_max_backoff_interval_second = 60;
+
+    /**
      * kafka util request timeout
      */
     @ConfField(mutable = true)
@@ -2872,7 +2920,15 @@ public class Config extends ConfigBase {
      *   - Else if targetRows > statistic_sample_collect_rows: Use SAMPLE statistics
      *   - Else: Use FULL statistics
      *
-     * - For First Load:
+     * - For First Load by INSERT (physical partition commit version == 2):
+     *   totalRows = sum of FE row counts of the candidate first-load logical partitions
+     *   deltaRatio = loadRows / (totalRows + 1)
+     *   - If deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load: No collection
+     *   - Else if loadRows > statistic_sample_collect_rows: Use SAMPLE statistics
+     *   - Else: Use FULL statistics
+     *
+     * - For UPDATE (when enable_statistic_collect_on_update is enabled):
+     *   totalRows = positive table row count from statistics metadata, otherwise affected partitions' FE row counts
      *   deltaRatio = loadRows / (totalRows + 1)
      *   - If deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load: No collection
      *   - Else if loadRows > statistic_sample_collect_rows: Use SAMPLE statistics
@@ -3041,9 +3097,6 @@ public class Config extends ConfigBase {
     public static String dict_collect_reject_policy = "ignore";
 
     @ConfField
-    public static int dict_collect_thread_pool_for_lake_size = 4;
-
-    @ConfField
     public static int low_cardinality_threshold = 255;
 
     // Global-dictionary thrash guard.
@@ -3072,6 +3125,14 @@ public class Config extends ConfigBase {
             "otherwise re-scan on every load. Within the interval the min/max optimization is skipped " +
             "rather than re-collected (a stale value is never served). Set to 0 to disable throttling.")
     public static int min_max_stats_collect_interval_sec = 60;
+
+    @ConfField(mutable = true, comment = "Do not collect min/max statistics for a table with more tablets than " +
+            "this. Min/max stats are collected via a [_META_] MetaScan over the whole table, whose planning " +
+            "(tablet locations, scan ranges) and execution cost grow with the tablet count. Such a table gets no " +
+            "min/max optimization (compressed group-by key, min()/max() folding), but a value already cached for " +
+            "the current data version is still used. A skip is not cached, so a raised limit applies within " +
+            "min_max_stats_collect_interval_sec. Set to 0 or a negative value to disable the limit.")
+    public static int min_max_stats_collect_max_tablets = 100000;
 
     /**
      * The column statistic cache update interval
@@ -3185,7 +3246,10 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true, comment = "The change ratio threshold for triggering statistics collection. " +
             "For INSERT OVERWRITE: deltaRatio = |targetRows - sourceRows| / (sourceRows + 1). " +
-            "For first load: deltaRatio = loadRows / (totalRows + 1). " +
+            "For first load by INSERT: deltaRatio = loadRows / (totalRows + 1), where totalRows is the sum of FE " +
+            "row counts of the candidate first-load logical partitions. " +
+            "For UPDATE: deltaRatio = loadRows / (totalRows + 1). " +
+            "totalRows uses a positive table statistics row count, otherwise affected partitions' FE row counts. " +
             "If deltaRatio < this threshold (default 0.1 or 10%), statistics collection is skipped. " +
             "Used in conjunction with enable_statistic_collect_on_first_load.")
     public static double statistic_sample_collect_ratio_threshold_of_first_load = 0.1;
@@ -3305,6 +3369,33 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, comment = "Per statistics-scan estimated-row budget for external-table analyze; " +
             "<= 0 means unlimited. Auxiliary soft budget only (row counts are estimated).")
     public static long connector_table_analyze_scan_rows_cap = 10000000; // 10M
+
+    // A statistics scan cut by the caps above picks its files by hash over every file it could read, which means
+    // listing them all; this bounds that listing to this many times the files cap, so FE planning work stays
+    // bounded on a table with very many files. Past it the sample is picked among the files listed so far. A
+    // ratio rather than a count keeps the share of listed files that is read the same when the files cap moves.
+    @ConfField(mutable = true, comment = "A capped external-table statistics scan lists at most this many times " +
+            "connector_table_analyze_scan_files_cap files to pick its sample from; past that the sample is picked " +
+            "among the files listed so far. <= 0, or no files cap, means unlimited.")
+    public static long connector_table_analyze_sample_enumeration_ratio = 100;
+
+    // Small partitions are collected several to one query (grouped by partition) instead of one query each,
+    // as long as their metadata row counts fit the rows cap together. Iceberg only; 1 turns it off.
+    @ConfField(mutable = true, comment = "Max partitions collected by one external-table analyze query; " +
+            "1 means one query per partition.")
+    public static int connector_table_analyze_partitions_per_query = 16;
+
+    // "cte": one scan shared by one aggregation per column; "agg": one aggregation for all columns, unpivoted.
+    @ConfField(mutable = true, comment = "SQL shape of external-table analyze collection queries: cte or agg.")
+    public static String connector_table_analyze_collect_sql_shape = "agg";
+
+    // ANALYZE SAMPLE reads partitions holding a partition column's null value, and those much larger than the
+    // rest, as a stratum of their own. The null-value ones are always read; the large ones add at most this share
+    // to what the sample reads. 0 turns stratification off.
+    @ConfField(mutable = true, comment = "Share of the sampled read that ANALYZE SAMPLE may add to read partitions " +
+            "much larger than the rest as their own stratum (null-value partitions are always read); " +
+            "0 disables stratified sampling.")
+    public static double connector_table_analyze_sample_outlier_budget_ratio = 0.05;
 
     // A collection query reads one partition under the scan caps above into constant-size sketches and in
     // practice returns in well under a second. Without a ceiling of its own each one inherits whatever is
@@ -3563,11 +3654,16 @@ public class Config extends ConfigBase {
     public static int refresh_other_fe_rpc_executor_thread_num = 4;
 
     /**
-     * Max time a commit to an Iceberg table waits for the other FEs to drop their cached copy of the table,
-     * so that a query on any FE sees the commit once the statement returns. 0 or less disables the wait.
+     * Max time a change to a table of an external catalog waits for the other FEs to drop their cached copy of the
+     * table, so that a query on any FE sees the change once the statement returns. The statements that wait: on
+     * Iceberg, INSERT, INSERT OVERWRITE, DELETE, UPDATE, MERGE, compaction, TRUNCATE, ALTER TABLE and DROP TABLE; on
+     * Hive, INSERT, INSERT OVERWRITE, TRUNCATE, DROP TABLE and ADD PARTITION; on Paimon, INSERT, INSERT OVERWRITE,
+     * TRUNCATE and DROP TABLE. 0 or less disables the wait. Replaces the per-connector configs, whose names are kept
+     * as aliases.
      */
-    @ConfField(mutable = true)
-    public static int iceberg_commit_invalidate_other_fe_timeout_ms = 3000;
+    @ConfField(mutable = true, aliases = {"iceberg_commit_invalidate_other_fe_timeout_ms",
+            "hive_commit_invalidate_other_fe_timeout_ms", "paimon_commit_invalidate_other_fe_timeout_ms"})
+    public static int external_table_commit_invalidate_other_fe_timeout_ms = 3000;
 
     /**
      * Background refresh external table metadata interval in milliseconds.
@@ -3587,6 +3683,17 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static boolean enable_refresh_hive_partitions_statistics = true;
+
+    @ConfField(mutable = true, comment = "Max number of partitions in one partition column statistics request " +
+            "to the hive metastore. A request for many partitions can be slow (e.g. AWS Glue serves it one " +
+            "partition at a time) and time out as a whole, so the partitions are fetched in batches of this size.")
+    public static int hive_partition_stats_rpc_batch_size = 100;
+
+    @ConfField(mutable = true, comment = "How many times a partition column statistics batch that fails with a " +
+            "transport error (e.g. a read timeout) is split in half and retried. Also applies to fetching " +
+            "partitions by names, which is split at least down to single partitions because it must return all of " +
+            "them. 0 disables the retry for both.")
+    public static int hive_partition_stats_rpc_max_split_depth = 3;
 
     /**
      * Enable reuse spark column statistics.
@@ -3617,6 +3724,23 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static int iceberg_table_refresh_expire_sec = 86400;
+
+    /**
+     * How the FE ships an Iceberg table to the BE metadata table scanners. 0: the Java-serialized table only,
+     * as before. 1: also a JSON form FE and BE of different versions can both read, while some alive BE or CN
+     * runs another build than this FE (a rolling upgrade); such a BE reads the JSON one. 2: always the JSON form
+     * too, and every BE reads it; for tests only (a BE without JSON support still reads the Java one).
+     */
+    @ConfField(mutable = true)
+    public static int iceberg_metadata_table_payload_mode = 1;
+
+    /**
+     * The most partitions of an external table whose ANALYZE per-partition row counts and value ranges the FE keeps
+     * next to the table's column statistics, to estimate the rows a partition predicate selects. A table with more
+     * analyzed partitions plans from the whole-table aggregate, as before. 0 turns the per-partition estimate off.
+     */
+    @ConfField(mutable = true)
+    public static long external_analyzed_partition_stats_max_partitions = 100000;
 
     /**
      * iceberg metadata cache dir
@@ -3659,6 +3783,15 @@ public class Config extends ConfigBase {
      */
     @ConfField
     public static long iceberg_metadata_cache_max_entry_size = 0L;
+
+    /**
+     * An Iceberg table whose snapshot lists at most this many data files gets file-level statistics (real row
+     * count and column bounds from the data files) when it has no ANALYZE statistics, even with the session
+     * variable enable_iceberg_column_statistics off. Planning them costs about 12 microseconds per data file on
+     * the planning thread. 0 turns it off.
+     */
+    @ConfField(mutable = true)
+    public static long iceberg_column_statistics_auto_max_data_files = 50000L;
 
     /**
      * Share of the FE heap for one cache of the data files of cached Iceberg manifests, shared by all Iceberg
@@ -4136,8 +4269,16 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true)
     public static boolean enable_experimental_rowstore = false;
 
+    /**
+     * Experimental. Plan JSON stream loads with partial_update_mode=flexible_row as flexible partial updates:
+     * each row updates only the columns present in it and the omitted columns keep their current value.
+     * Shared-data primary key tables only; the BE config of the same name must be enabled too. Enable it only
+     * after every BE/CN of the cluster runs a version that supports it: a node that does not understand the
+     * per-row column sets would apply such a load as a plain partial update and overwrite the omitted columns
+     * with NULL.
+     */
     @ConfField(mutable = true)
-    public static boolean enable_experimental_gin = false;
+    public static boolean enable_flexible_partial_update = false;
 
     @ConfField(mutable = true)
     public static boolean enable_experimental_mv = true;
@@ -4528,6 +4669,15 @@ public class Config extends ConfigBase {
      */
     @ConfField
     public static boolean metadata_ignore_unknown_subtype = false;
+
+    /**
+     * Whether to accept a checkpoint image that fails its checksum check (the bytes do not match the checksum,
+     * or a v2 image has none): when it is downloaded from another FE, and when it is loaded at startup.
+     * Each such image is then logged as a warning instead of being refused. Only for recovery, when the check
+     * itself is wrong: while it is true, an image damaged on one FE's disk can reach and be loaded by others.
+     */
+    @ConfField(mutable = true)
+    public static boolean metadata_ignore_image_checksum_error = false;
 
     /**
      * Number of profile infos reserved by `ProfileManager` for recently executed query.

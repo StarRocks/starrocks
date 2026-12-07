@@ -72,7 +72,7 @@ public class MinMaxOptOnScanRule extends TransformationRule {
             return false;
         }
 
-        // no materialized column in predicate of scan
+        // predicate of scan may only reference identity partition columns
         if (hasMaterializedColumnInPredicate(scanOperator, scanOperator.getPredicate())) {
             return false;
         }
@@ -92,7 +92,7 @@ public class MinMaxOptOnScanRule extends TransformationRule {
             }
         }
 
-        // no materialized column in predicate of aggregation
+        // predicate of aggregation may only reference identity partition columns
         if (hasMaterializedColumnInPredicate(scanOperator, aggregationOperator.getPredicate())) {
             return false;
         }
@@ -128,8 +128,12 @@ public class MinMaxOptOnScanRule extends TransformationRule {
         }
         List<ColumnRefOperator> columnRefOperators = predicate.getColumnRefs();
         Set<String> partitionColumns = scanOperator.getPartitionColumns();
+        IcebergTable table = (IcebergTable) scanOperator.getTable();
         for (ColumnRefOperator c : columnRefOperators) {
-            if (!partitionColumns.contains(c.getName())) {
+            // the file min/max stats ignore the predicate, so it must hold for every row of a kept file:
+            // only an identity partition column is constant within a file. The source column of a transform
+            // (hour(ts), bucket(k, n), ...) varies inside a file even though partition pruning uses it.
+            if (!partitionColumns.contains(c.getName()) || !table.isIdentityPartitionColumnInAllSpecs(c.getName())) {
                 return true;
             }
         }

@@ -82,7 +82,7 @@ public class UnionDictionaryManager {
         return builder.build();
     }
 
-    private Integer getSourceDictionaryColumnId(Integer cid) {
+    Integer getSourceDictionaryColumnId(Integer cid) {
         if (globalDicts.containsKey(cid)) {
             return cid;
         }
@@ -217,6 +217,10 @@ public class UnionDictionaryManager {
         }
         return result;
 
+    }
+
+    void removeConstants(ColumnRefSet columns) {
+        constantColumns.keySet().removeIf(columns::contains);
     }
 
     boolean isSupportedConstant(ColumnRefOperator c) {

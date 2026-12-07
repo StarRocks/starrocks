@@ -158,6 +158,24 @@ public class PaimonWriteCapabilitiesTest {
     }
 
     @Test
+    public void testFileIndexOptionsAreRejectedForWrites() {
+        assertUnsupported(false, Map.of("bucket", "-1", "file-index.bitmap.columns", "value"), "file indexes");
+        assertUnsupported(true, Map.of("bucket", "1", "file-index.bitmap.columns", "value",
+                "file-index.in-manifest-threshold", "0b"), "file indexes");
+        assertUnsupported(true, Map.of("bucket", "1", "file-index.bitmap.columns", "value",
+                "file-index.format.version", "2"), "file indexes");
+        assertUnsupported(false, Map.of("file-index.bloom-filter.columns", "id"), "file indexes");
+        assertUnsupported(false, Map.of("file-index.bitmap.value.foo", "bar"), "file indexes");
+
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateWrite(
+                table(false, Map.of("file-index.read.enabled", "false"))));
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateWrite(
+                table(false, Map.of("file-index.in-manifest-threshold", "0b"))));
+        Assertions.assertDoesNotThrow(() -> PaimonWriteCapabilities.validateWrite(
+                table(false, Map.of("file-index.format.version", "2"))));
+    }
+
+    @Test
     public void testNonFileStoreTableIsRejected() {
         Assertions.assertThrows(StarRocksConnectorException.class,
                 () -> PaimonWriteCapabilities.validateWrite(mock(Table.class)));

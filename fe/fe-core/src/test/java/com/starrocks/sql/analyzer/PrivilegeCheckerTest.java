@@ -59,6 +59,7 @@ import com.starrocks.common.util.RuntimeProfile;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.hive.IcebergHiveCatalog;
 import com.starrocks.http.rest.RestBaseAction;
+import com.starrocks.load.pipe.PipeManager;
 import com.starrocks.load.pipe.PipeManagerTest;
 import com.starrocks.load.routineload.RoutineLoadMgr;
 import com.starrocks.mysql.MysqlChannel;
@@ -102,6 +103,7 @@ import com.starrocks.sql.ast.expression.ArithmeticExpr;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.ExprUtils;
 import com.starrocks.sql.ast.expression.Subquery;
+import com.starrocks.sql.ast.pipe.PipeName;
 import com.starrocks.sql.ast.warehouse.cngroup.AlterCnGroupStmt;
 import com.starrocks.sql.ast.warehouse.cngroup.CreateCnGroupStmt;
 import com.starrocks.sql.ast.warehouse.cngroup.DropCnGroupStmt;
@@ -127,8 +129,11 @@ import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.StarRocksTestBase;
 import com.starrocks.utframe.UtFrameUtils;
+import com.starrocks.warehouse.DefaultWarehouse;
+import com.starrocks.warehouse.Warehouse;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import mockit.Expectations;
+import mockit.Invocation;
 import mockit.Mock;
 import mockit.MockUp;
 import mockit.Mocked;
@@ -146,6 +151,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static org.mockito.ArgumentMatchers.eq;
@@ -3330,6 +3336,22 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
         DDLStmtExecutor.execute(stmt, starRocksAssert.getCtx());
     }
 
+    /**
+     * The parser moves the whole FROM clause of a PIVOT under it: a table read there -- directly, in a subquery, or in
+     * a join -- needs SELECT like any other.
+     */
+    @Test
+    public void testSelectUnderPivot() throws Exception {
+        String pivot = " pivot (sum(k4) for k3 in ('x' as x))";
+        for (String from : new String[] {"db2.tbl1", "(select k1, k3, k4 from db2.tbl1) s",
+                "db2.tbl1 join (select 1 as one) o on true"}) {
+            verifyGrantRevoke("select x from " + from + pivot,
+                    "grant SELECT on TABLE db2.tbl1 to test",
+                    "revoke SELECT on TABLE db2.tbl1 from test",
+                    "Access denied; you need (at least one of) the SELECT privilege(s) on");
+        }
+    }
+
     @Test
     public void testQueryAndDML() throws Exception {
         starRocksAssert.withTable("CREATE TABLE db1.`tprimary` (\n" +
@@ -3771,6 +3793,36 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
                 "Access denied; you need (at least one of) the ALTER privilege(s) on PIPE db1.p1 " +
                         "for this operation");
 
+        // create or replace pipe: replacing an existing pipe also requires DROP on it
+        {
+            String replaceSql = "create or replace pipe p1 " +
+                    "as insert into tbl_pipe select * from files('path'='fake://dir/', 'format'='parquet', " +
+                    "'auto_ingest'='false') ";
+            String replaceNewSql = "create or replace pipe p_not_exist " +
+                    "as insert into tbl_pipe select * from files('path'='fake://dir/', 'format'='parquet', " +
+                    "'auto_ingest'='false') ";
+            grantRevokeSqlAsRoot(String.format("grant CREATE PIPE on DATABASE %s to test", dbName));
+            verifyGrantRevoke(
+                    replaceSql,
+                    "grant DROP on PIPE db1.p1 to test",
+                    "revoke DROP on PIPE db1.p1 from test",
+                    "Access denied; you need (at least one of) the DROP privilege(s) on PIPE db1.p1 " +
+                            "for this operation");
+            // the denied replace leaves the old pipe in place
+            PipeManager pipeManager = GlobalStateMgr.getCurrentState().getPipeManager();
+            long oldPipeId = pipeManager.mayGetPipe(new PipeName(dbName, "p1")).get().getId();
+            ctxToTestUser();
+            new StmtExecutor(ctx, SqlParser.parseSingleStatement(replaceSql,
+                    ctx.getSessionVariable().getSqlMode())).execute();
+            Assertions.assertTrue(ctx.getState().getErrorMessage().contains(
+                    "the DROP privilege(s) on PIPE db1.p1"), ctx.getState().getErrorMessage());
+            Assertions.assertEquals(oldPipeId, pipeManager.mayGetPipe(new PipeName(dbName, "p1")).get().getId());
+            // no existing pipe to replace, so CREATE PIPE alone is enough
+            ctxToTestUser();
+            Authorizer.check(UtFrameUtils.parseStmtWithNewParser(replaceNewSql, ctx), ctx);
+            grantRevokeSqlAsRoot(String.format("revoke CREATE PIPE on DATABASE %s from test", dbName));
+        }
+
         // drop pipe
         verifyGrantRevoke(
                 "drop pipe p1",
@@ -3796,6 +3848,92 @@ public class PrivilegeCheckerTest extends StarRocksTestBase {
         grantRevokeSqlAsRoot("revoke INSERT on tbl_pipe from test");
         starRocksAssert.dropTable("tbl_pipe");
         starRocksAssert.getCtx().setDatabase(null);
+    }
+
+    @Test
+    public void testPipeWarehouse() throws Exception {
+        PipeManagerTest.mockRepoExecutorDML();
+        // warehouse names are case-sensitive, so DEFAULT_WAREHOUSE is a warehouse of its own
+        Map<String, Long> whIds = Map.of("wh_pipe", 10916L, "DEFAULT_WAREHOUSE", 10917L);
+        new MockUp<WarehouseManager>() {
+            @Mock
+            public Warehouse getWarehouse(Invocation inv, String name) {
+                return whIds.containsKey(name) ? new DefaultWarehouse(whIds.get(name), name) : inv.proceed(name);
+            }
+
+            @Mock
+            public Warehouse getWarehouseAllowNull(Invocation inv, String name) {
+                return whIds.containsKey(name) ? new DefaultWarehouse(whIds.get(name), name) : inv.proceed(name);
+            }
+
+            @Mock
+            public Warehouse getWarehouse(Invocation inv, long id) {
+                return mockWarehouse(id).orElseGet(() -> inv.proceed(id));
+            }
+
+            @Mock
+            public Warehouse getWarehouseAllowNull(Invocation inv, long id) {
+                return mockWarehouse(id).orElseGet(() -> inv.proceed(id));
+            }
+
+            private Optional<Warehouse> mockWarehouse(long id) {
+                return whIds.entrySet().stream().filter(e -> e.getValue() == id).findFirst()
+                        .map(e -> new DefaultWarehouse(e.getValue(), e.getKey()));
+            }
+        };
+
+        ConnectContext ctx = starRocksAssert.getCtx();
+        starRocksAssert.withTable("create table db1.tbl_pipe_wh (id int, str string) properties('replication_num'='1')");
+        ctx.setDatabase("db1");
+        grantRevokeSqlAsRoot("grant INSERT on db1.tbl_pipe_wh to test");
+        grantRevokeSqlAsRoot("grant CREATE PIPE on DATABASE db1 to test");
+        String asInsert = " as insert into tbl_pipe_wh select * from " +
+                "files('path'='fake://dir/', 'format'='parquet', 'auto_ingest'='false')";
+        String expectError = "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE wh_pipe";
+
+        // 'task.warehouse' sets the same task variable as 'warehouse'
+        for (String key : List.of("warehouse", "task.warehouse", "TASK.WAREHOUSE")) {
+            verifyGrantRevoke("create pipe p_wh properties('" + key + "'='wh_pipe')" + asInsert,
+                    "grant USAGE on WAREHOUSE wh_pipe to test",
+                    "revoke USAGE on WAREHOUSE wh_pipe from test", expectError);
+        }
+        ctxToRoot();
+        StatementBase createOnDefault = UtFrameUtils.parseStmtWithNewParser(
+                "create pipe p_wh properties('warehouse'='default_warehouse')" + asInsert, ctx);
+        ctxToTestUser();
+        Authorizer.check(createOnDefault, ctx);
+        verifyGrantRevoke("create pipe p_wh properties('warehouse'='DEFAULT_WAREHOUSE')" + asInsert,
+                "grant USAGE on WAREHOUSE DEFAULT_WAREHOUSE to test",
+                "revoke USAGE on WAREHOUSE DEFAULT_WAREHOUSE from test",
+                "Access denied; you need (at least one of) the USAGE privilege(s) on WAREHOUSE DEFAULT_WAREHOUSE");
+        // the analyzer resolves only 'warehouse', so an unknown 'task.warehouse' must be rejected here
+        ctxToRoot();
+        StatementBase createOnUnknown = UtFrameUtils.parseStmtWithNewParser(
+                "create pipe p_wh properties('task.warehouse'='wh_not_exist')" + asInsert, ctx);
+        ctxToTestUser();
+        Exception unknown = Assertions.assertThrows(Exception.class, () -> Authorizer.check(createOnUnknown, ctx));
+        Assertions.assertTrue(unknown.getMessage().contains("wh_not_exist"), unknown.getMessage());
+
+        ctxToRoot();
+        DDLStmtExecutor.execute(UtFrameUtils.parseStmtWithNewParser("create pipe p_wh" + asInsert, ctx), ctx);
+        grantRevokeSqlAsRoot("grant ALTER on PIPE db1.p_wh to test");
+        for (String key : List.of("warehouse", "task.warehouse", "TASK.WAREHOUSE")) {
+            verifyGrantRevoke("alter pipe p_wh set('" + key + "'='wh_pipe')",
+                    "grant USAGE on WAREHOUSE wh_pipe to test",
+                    "revoke USAGE on WAREHOUSE wh_pipe from test", expectError);
+        }
+        ctxToRoot();
+        StatementBase alterToDefault = UtFrameUtils.parseStmtWithNewParser(
+                "alter pipe p_wh set('warehouse'='default_warehouse')", ctx);
+        ctxToTestUser();
+        Authorizer.check(alterToDefault, ctx);
+
+        ctxToRoot();
+        DDLStmtExecutor.execute(UtFrameUtils.parseStmtWithNewParser("drop pipe p_wh", ctx), ctx);
+        grantRevokeSqlAsRoot("revoke CREATE PIPE on DATABASE db1 from test");
+        grantRevokeSqlAsRoot("revoke INSERT on db1.tbl_pipe_wh from test");
+        starRocksAssert.dropTable("tbl_pipe_wh");
+        ctx.setDatabase(null);
     }
 
     @Test

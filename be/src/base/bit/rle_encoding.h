@@ -170,6 +170,9 @@ public:
 private:
     bool ReadHeader();
 
+    // Skips whole runs that end before the target, parsing run headers on the bytes.
+    void SkipWholeRuns(size_t* to_skip, size_t* non_zero_count);
+
     enum RewindState { REWIND_LITERAL, REWIND_RUN, CANT_REWIND };
 
     BitReader bit_reader_;
@@ -397,10 +400,69 @@ inline size_t RleDecoder<T>::GetNextRun(T* val, size_t max_run) {
 }
 
 template <typename T>
+inline void RleDecoder<T>::SkipWholeRuns(size_t* to_skip, size_t* non_zero_count) {
+    // Between runs the stream is byte aligned: a literal run holds groups of 8 values, bit_width_ bytes per
+    // group, and a repeated run one value padded to whole bytes. Stop at the run holding the target and leave
+    // its header to ReadHeader(), which also reports a truncated or malformed header.
+    const uint8_t* const start = bit_reader_.aligned_byte_ptr();
+    const uint8_t* const end = start + bit_reader_.aligned_bytes_left();
+    const size_t value_bytes = BitUtil::Ceil(bit_width_, 8);
+    const uint8_t* p = start;
+    size_t remaining = *to_skip;
+    while (remaining > 0) {
+        uint32_t header = 0;
+        const uint8_t* q = p;
+        bool has_header = false;
+        for (int i = 0; i < BitReader::MAX_VLQ_BYTE_LEN && q < end; ++i) {
+            uint8_t byte = *q++;
+            header |= static_cast<uint32_t>(byte & 0x7F) << (7 * i);
+            if ((byte & 0x80) == 0) {
+                has_header = true;
+                break;
+            }
+        }
+        if (!has_header || (header >> 1) == 0) {
+            break;
+        }
+        const bool is_literal = header & 1;
+        const size_t count = is_literal ? static_cast<size_t>(header >> 1) * 8 : header >> 1;
+        const size_t bytes = is_literal ? static_cast<size_t>(header >> 1) * bit_width_ : value_bytes;
+        if (count > remaining || static_cast<size_t>(end - q) < bytes) {
+            break;
+        }
+        if (non_zero_count != nullptr) {
+            if (!is_literal) {
+                uint64_t value = 0;
+                std::memcpy(&value, q, value_bytes);
+                *non_zero_count += value != 0 ? count : 0;
+            } else if (bit_width_ == 1) {
+                for (size_t k = 0; k < bytes; k += 8) {
+                    uint64_t word = 0;
+                    std::memcpy(&word, q + k, std::min<size_t>(8, bytes - k));
+                    *non_zero_count += __builtin_popcountll(word);
+                }
+            } else {
+                break;
+            }
+        }
+        p = q + bytes;
+        remaining -= count;
+    }
+    bit_reader_.advance_bytes(static_cast<int>(p - start));
+    *to_skip = remaining;
+}
+
+template <typename T>
 inline bool RleDecoder<T>::Skip(size_t to_skip, size_t* non_zero_count) {
     DCHECK(bit_reader_.is_initialized());
 
     while (to_skip > 0) {
+        if (literal_count_ == 0 && repeat_count_ == 0 && bit_reader_.is_byte_aligned()) {
+            SkipWholeRuns(&to_skip, non_zero_count);
+            if (to_skip == 0) {
+                break;
+            }
+        }
         if (PREDICT_FALSE(!ReadHeader())) {
             return false;
         }
@@ -417,13 +479,31 @@ inline bool RleDecoder<T>::Skip(size_t to_skip, size_t* non_zero_count) {
             size_t nskip = (literal_count_ < to_skip) ? literal_count_ : to_skip;
             literal_count_ -= nskip;
             to_skip -= nskip;
-            for (; nskip > 0; nskip--) {
-                T value = 0;
-                if (PREDICT_FALSE(!bit_reader_.GetValue(bit_width_, &value))) {
+            if (non_zero_count == nullptr) {
+                // Literal values are bit-packed back to back, so jump over them instead of decoding each one.
+                if (PREDICT_FALSE(!bit_reader_.SkipBits(static_cast<int64_t>(nskip) * bit_width_))) {
                     return false;
                 }
-                if (value != 0 && non_zero_count != nullptr) {
-                    (*non_zero_count)++;
+            } else if (bit_width_ == 1) {
+                // One bit per value: count the set bits 32 values at a time.
+                while (nskip > 0) {
+                    int n = static_cast<int>(std::min<size_t>(nskip, 32));
+                    uint32_t bits = 0;
+                    if (PREDICT_FALSE(!bit_reader_.GetValue(n, &bits))) {
+                        return false;
+                    }
+                    *non_zero_count += __builtin_popcount(bits);
+                    nskip -= n;
+                }
+            } else {
+                for (; nskip > 0; nskip--) {
+                    T value = 0;
+                    if (PREDICT_FALSE(!bit_reader_.GetValue(bit_width_, &value))) {
+                        return false;
+                    }
+                    if (value != 0) {
+                        (*non_zero_count)++;
+                    }
                 }
             }
         }

@@ -25,7 +25,6 @@
 #include "common/config_scan_io_fwd.h"
 #include "common/util/thrift_client_cache.h"
 #include "compute_env/global_dict/fragment_dict_state.h"
-#include "compute_env/global_dict/parser.h"
 #include "compute_env/query/fragment_runtime_state.h"
 #include "compute_env/query/query_runtime_state.h"
 #include "connector/hive/hive_chunk_sink.h"
@@ -194,6 +193,7 @@ Status HiveDataSource::open(RuntimeState* state) {
                 "Invalid table type. Only hive/iceberg/hudi/delta lake/file/paimon/kudu table are supported");
     }
     RETURN_IF_ERROR(_check_all_slots_nullable());
+    RETURN_IF_ERROR(reject_query_global_dicts(state->fragment_dict_state(), _tuple_desc));
     bool enable_cache_select =
             state->query_options().__isset.enable_cache_select && state->query_options().enable_cache_select;
 
@@ -673,11 +673,6 @@ Status HiveDataSource::_decompose_conjunct_ctxs(RuntimeState* state) {
             _scanner_ctx.format_scan_context.conjuncts.by_slot[slot_id].emplace_back(ctx);
         }
     }
-    // rewrite dict
-    auto* fragment_dict_state = state->fragment_dict_state();
-    DCHECK(fragment_dict_state != nullptr);
-    RETURN_IF_ERROR(fragment_dict_state->mutable_dict_optimize_parser()->rewrite_conjuncts(
-            state, &_scanner_ctx.format_scan_context.conjuncts.scanner_ctxs));
     return Status::OK();
 }
 
@@ -842,35 +837,26 @@ void HiveDataSource::_init_runtime_filter_counters() {
     }
 }
 
-Status HiveDataSource::_init_global_dicts(HdfsScannerContext* ctx) {
-    const THdfsScanNode& hdfs_scan_node = _provider->_hdfs_scan_node;
-    const auto* fragment_dict_state = _runtime_state->fragment_dict_state();
-    DCHECK(fragment_dict_state != nullptr);
-    const auto& global_dict_map = fragment_dict_state->query_global_dicts();
-    auto global_dict = _pool.add(new ColumnIdToGlobalDictMap());
-    // mapping column id to storage column ids
-    TupleDescriptor* tuple_desc = _runtime_state->desc_tbl().get_tuple_descriptor(hdfs_scan_node.tuple_id);
-    DictOptimizeParser::rewrite_descriptor(_runtime_state, {}, {}, &tuple_desc->decoded_slots());
-    for (auto slot : tuple_desc->slots()) {
-        if (!slot->is_materialized()) {
-            continue;
-        }
-        auto iter = global_dict_map.find(slot->id());
-        if (iter != global_dict_map.end()) {
-            auto& dict_map = iter->second.first;
-            global_dict->emplace(slot->id(), const_cast<GlobalDictMap*>(&dict_map));
-#ifdef DEBUG
-            std::stringstream ss;
-            ss << "slot_id: " << slot->id() << " global dict: ";
-            for (const auto& kv : dict_map) {
-                ss << "<" << kv.first << " " << kv.second << ">"
-                   << ", ";
-            }
-            LOG(INFO) << ss.str();
-#endif
+// Global dicts are no longer applied to Hive/Iceberg/... file scans. An older FE may still plan a dict-encoded
+// slot for this scan during a rolling upgrade; the scan would then read strings into an INT slot. Return
+// GLOBAL_DICT_NOT_MATCH so that FE re-plans the query without the lake dict optimization. The message carries no
+// "SlotId:" so the old FE skips its async dict refresh. Only slots of this scan are checked: the fragment may also
+// hold dicts for OLAP scans.
+Status HiveDataSource::reject_query_global_dicts(const FragmentDictState* fragment_dict_state,
+                                                 const TupleDescriptor* tuple_desc) {
+    if (fragment_dict_state == nullptr) {
+        return Status::OK();
+    }
+    const auto& global_dicts = fragment_dict_state->query_global_dicts();
+    if (global_dicts.empty()) {
+        return Status::OK();
+    }
+    for (const auto* slot : tuple_desc->slots()) {
+        if (global_dicts.find(slot->id()) != global_dicts.end()) {
+            return Status::GlobalDictNotMatch(
+                    "global dict is not supported on external table scan, re-plan without it");
         }
     }
-    ctx->format_scan_context.global_dictmaps = global_dict;
     return Status::OK();
 }
 
@@ -932,7 +918,6 @@ Status HiveDataSource::_init_scanner(RuntimeState* state) {
             _scanner_ctx.format_scan_context.column_access_paths.clear();
         }
     }
-    RETURN_IF_ERROR(_init_global_dicts(&_scanner_ctx));
     _scanner_ctx.runtime_filter_collector = _runtime_filters;
     // ConnectorChunkSource calls DataSource::set_driver_sequence() in its constructor,
     // well before open() reaches here, so this value is already final.  See
@@ -1195,6 +1180,10 @@ int64_t HiveDataSource::num_rows_read() const {
 int64_t HiveDataSource::num_bytes_read() const {
     if (_scanner == nullptr) return 0;
     return _scanner->num_bytes_read();
+}
+ScanAuditCounters HiveDataSource::scan_audit_counters() const {
+    if (_scanner == nullptr) return {};
+    return _scanner->scan_audit_counters();
 }
 int64_t HiveDataSource::cpu_time_spent() const {
     if (_scanner == nullptr) return 0;

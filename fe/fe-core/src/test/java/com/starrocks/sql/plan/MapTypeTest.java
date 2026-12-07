@@ -86,6 +86,28 @@ public class MapTypeTest extends PlanTestBase {
     }
 
     @Test
+    public void testIsNullOnMapLiteralWithNullType() throws Exception {
+        // map{} is MAP<NULL_TYPE, NULL_TYPE>; the strict lookup found no map_size signature for it
+        String[] sqls = {
+                "select map{} is null",
+                "select map{} is not null",
+                "select map{1:NULL} is null",
+                "select map{NULL:'a'} is null",
+                "select count(*) from test_map where map{} is null",
+                "select map{} is null from test_map",
+        };
+        for (String sql : sqls) {
+            getFragmentPlan(sql);
+        }
+        String plan = getFragmentPlan("select map{1:'a'} is null from test_map");
+        assertContains(plan, "map_size");
+        // the NULL_TYPE literals are rewritten to map_size as well, cast to the generated argument type
+        plan = getFragmentPlan("select map{} is null, map{1:NULL} is not null from test_map");
+        assertContains(plan, "map_size(CAST(map{} AS MAP<BOOLEAN,BOOLEAN>)) IS NULL");
+        assertContains(plan, "map_size(CAST(map{1:NULL} AS MAP<TINYINT,BOOLEAN>)) IS NOT NULL");
+    }
+
+    @Test
     public void testMapLiteralInAggregateQuery() throws Exception {
         String[] sqls = {
                 "select count(*), map{1:'a'} from test_map",

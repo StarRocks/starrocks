@@ -14,6 +14,7 @@
 
 #include "exec/data_sinks/iceberg_table_sink_pipeline_builder.h"
 
+#include <map>
 #include <unordered_map>
 
 #include "common/config_exec_fwd.h"
@@ -28,6 +29,7 @@
 #include "exprs/expr.h"
 #include "exprs/expr_factory.h"
 #include "formats/column_evaluator.h"
+#include "formats/parquet/parquet_file_writer.h"
 #include "formats/reserved_columns.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors_ext.h"
@@ -38,6 +40,32 @@
 namespace starrocks {
 
 namespace {
+
+void set_parquet_data_file_size_options(const TIcebergTableSink& sink, std::map<std::string, std::string>* options) {
+    if (sink.__isset.parquet_page_size_bytes) {
+        (*options)[formats::ParquetWriterOptions::PAGE_SIZE_BYTES] = std::to_string(sink.parquet_page_size_bytes);
+    }
+    if (sink.__isset.parquet_dict_size_bytes) {
+        (*options)[formats::ParquetWriterOptions::DICT_SIZE_BYTES] = std::to_string(sink.parquet_dict_size_bytes);
+    }
+    if (sink.__isset.parquet_row_group_size_bytes) {
+        (*options)[formats::ParquetWriterOptions::ROW_GROUP_SIZE_BYTES] =
+                std::to_string(sink.parquet_row_group_size_bytes);
+    }
+}
+
+void set_parquet_data_file_compression_level(const TIcebergTableSink& sink,
+                                             std::map<std::string, std::string>* options) {
+    if (sink.__isset.parquet_compression_level) {
+        (*options)[formats::ParquetWriterOptions::COMPRESSION_LEVEL] = std::to_string(sink.parquet_compression_level);
+    }
+}
+
+void set_parquet_data_page_version(const TIcebergTableSink& sink, std::map<std::string, std::string>* options) {
+    if (sink.__isset.parquet_data_page_version) {
+        (*options)[formats::ParquetWriterOptions::DATA_PAGE_VERSION] = sink.parquet_data_page_version;
+    }
+}
 
 std::unordered_map<std::string, formats::FileColumnId> build_top_level_field_id_map(
         const std::vector<TIcebergSchemaField>& fields) {
@@ -337,6 +365,9 @@ Status IcebergTableSinkPipelineBuilder::create_data_sink_context(
     data_sink_ctx->executor = query_execution_services->execution->pipeline_sink_io_pool;
     data_sink_ctx->format = t_iceberg_sink.file_format; // iceberg sink only supports parquet
     data_sink_ctx->compression_type = t_iceberg_sink.compression_type;
+    set_parquet_data_file_size_options(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_data_file_compression_level(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_data_page_version(t_iceberg_sink, &data_sink_ctx->options);
     if (t_iceberg_sink.__isset.target_max_file_size) {
         data_sink_ctx->max_file_size = t_iceberg_sink.target_max_file_size;
     }
@@ -402,11 +433,43 @@ Status IcebergTableSinkPipelineBuilder::create_data_sink_context(
     if (iceberg_table_desc->is_unpartitioned_table()) {
         //do nothing
     } else if (t_iceberg_sink.is_static_partition_sink) {
-        for (const auto& index : iceberg_table_desc->partition_source_index_in_schema()) {
-            if (index < 0 || index >= _sink.get_output_expr().size()) {
+        const auto& source_column_index = iceberg_table_desc->partition_source_index_in_schema();
+        const auto& fe_partition_exprs = iceberg_table_desc->get_partition_exprs();
+        const auto& output_exprs = _sink.get_output_expr();
+        if (!fe_partition_exprs.empty() && fe_partition_exprs.size() != source_column_index.size()) {
+            return Status::InternalError(
+                    fmt::format("Mismatched partition expression and source index counts: {} vs {}",
+                                fe_partition_exprs.size(), source_column_index.size()));
+        }
+        for (size_t idx = 0; idx < source_column_index.size(); ++idx) {
+            int index = source_column_index[idx];
+            if (index < 0 || index >= output_exprs.size()) {
                 return Status::InternalError(fmt::format("Invalid partition index: {}", index));
             }
-            partition_expr.push_back(_sink.get_output_expr()[index]);
+            const auto& output_expr = output_exprs[index];
+            // Plain identity partitions arrive as empty (older FE) or a bare SLOT_REF, so use output_expr
+            // directly (preserving casts on constants). Only splice when FE provides a partition transform.
+            bool has_transform = idx < fe_partition_exprs.size() &&
+                                 (fe_partition_exprs[idx].nodes.size() > 1 ||
+                                  (!fe_partition_exprs[idx].nodes.empty() &&
+                                   fe_partition_exprs[idx].nodes[0].node_type != TExprNodeType::SLOT_REF));
+            if (has_transform) {
+                if (output_expr.nodes.empty()) {
+                    return Status::InternalError(fmt::format("Empty output expression at partition index: {}", index));
+                }
+                TExpr part_expr = fe_partition_exprs[idx];
+                auto& nodes = part_expr.nodes;
+                for (auto it = nodes.begin(); it != nodes.end(); ++it) {
+                    if (it->node_type == TExprNodeType::SLOT_REF) {
+                        it = nodes.erase(it);
+                        nodes.insert(it, output_expr.nodes.begin(), output_expr.nodes.end());
+                        break;
+                    }
+                }
+                partition_expr.push_back(std::move(part_expr));
+            } else {
+                partition_expr.push_back(output_expr);
+            }
         }
         data_sink_ctx->partition_evaluators = ColumnExprEvaluator::from_exprs(partition_expr, runtime_state);
     } else {
@@ -503,6 +566,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     RETURN_IF_ERROR(refuse_iceberg_encryption_signal_for_position_deletes(t_iceberg_sink));
     auto delete_sink_ctx = std::make_shared<connector::IcebergDeleteSinkContext>();
     delete_sink_ctx->writer_tag = "delete";
+    delete_sink_ctx->count_loaded_rows = false;
     delete_sink_ctx->path = t_iceberg_sink.data_location;
     delete_sink_ctx->cloud_configuration = t_iceberg_sink.cloud_configuration;
     // Row-delta sinks carry distinct codecs for data vs delete files; fall back to
@@ -553,6 +617,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     // --- Create data sub-context ---
     auto data_sink_ctx = std::make_shared<connector::IcebergChunkSinkContext>();
     data_sink_ctx->writer_tag = "data";
+    data_sink_ctx->count_loaded_rows = false;
     data_sink_ctx->path = t_iceberg_sink.__isset.data_location && !t_iceberg_sink.data_location.empty()
                                   ? t_iceberg_sink.data_location
                                   : t_iceberg_sink.location + connector::IcebergUtils::DATA_DIRECTORY;
@@ -561,6 +626,9 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     data_sink_ctx->executor = query_execution_services->execution->pipeline_sink_io_pool;
     data_sink_ctx->format = t_iceberg_sink.file_format;
     data_sink_ctx->compression_type = t_iceberg_sink.compression_type;
+    set_parquet_data_file_size_options(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_data_file_compression_level(t_iceberg_sink, &data_sink_ctx->options);
+    set_parquet_data_page_version(t_iceberg_sink, &data_sink_ctx->options);
     if (t_iceberg_sink.__isset.target_max_file_size) {
         data_sink_ctx->max_file_size = t_iceberg_sink.target_max_file_size;
     }

@@ -87,10 +87,6 @@ TabletColumn::TabletColumn(const ColumnPB& column) {
     init_from_pb(column);
 }
 
-TabletColumn::TabletColumn(const TColumn& column) {
-    init_from_thrift(column);
-}
-
 TabletColumn::~TabletColumn() {
     delete _extra_fields;
     delete _agg_state_desc;
@@ -129,6 +125,9 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     _unique_id = column.unique_id();
     _col_name.assign(column.name());
     _type = string_to_logical_type(column.type());
+    if (column.has_geo()) {
+        set_geo_descriptor(GeoTypeDescriptor::from_protobuf(column.geo()));
+    }
 
     // NOTE(alvin): Change _type to format v2 type to have TableColumn has only storage V2 format.
     bool is_format_v1 = TypeUtils::specific_type_of_format_v1(_type);
@@ -188,21 +187,22 @@ void TabletColumn::init_from_pb(const ColumnPB& column) {
     }
 }
 
-void TabletColumn::init_from_thrift(const TColumn& tcolumn) {
-    _unique_id = tcolumn.col_unique_id;
+Status TabletColumn::init_from_thrift(const TColumn& tcolumn) {
     ColumnPB column_pb;
-    auto shared_tcolumn_desc = std::make_shared<TColumn>(tcolumn);
-    convert_to_new_version(shared_tcolumn_desc.get());
-
-    WARN_IF_ERROR(t_column_to_pb_column(_unique_id, *shared_tcolumn_desc, &column_pb),
-                  "failed to covert TColumn to ColumnPB");
+    RETURN_IF_ERROR(t_column_to_pb_column(tcolumn.col_unique_id, tcolumn, &column_pb));
     init_from_pb(column_pb);
+    return Status::OK();
 }
 
 void TabletColumn::to_schema_pb(ColumnPB* column) const {
     column->mutable_name()->assign(_col_name.data(), _col_name.size());
     column->set_unique_id(_unique_id);
     column->set_type(logical_type_to_string(_type));
+    if (const auto* geo = geo_descriptor(); geo != nullptr) {
+        *column->mutable_geo() = geo->to_protobuf();
+    } else {
+        column->clear_geo();
+    }
     column->set_is_key(is_key());
     column->set_is_nullable(is_nullable());
     column->set_is_auto_increment(is_auto_increment());
@@ -280,7 +280,10 @@ bool operator==(const TabletColumn& a, const TabletColumn& b) {
     if (a._length != b._length) return false;
     if (a._index_length != b._index_length) return false;
     if (a._zstd_compression_page_size != b._zstd_compression_page_size) return false;
-    return true;
+    const auto* a_geo = a.geo_descriptor();
+    const auto* b_geo = b.geo_descriptor();
+    if ((a_geo == nullptr) != (b_geo == nullptr)) return false;
+    return a_geo == nullptr || *a_geo == *b_geo;
 }
 
 bool operator!=(const TabletColumn& a, const TabletColumn& b) {

@@ -71,7 +71,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：ロードジョブをロード先テーブルに対する権限に従って表示するかどうか。`true`（デフォルト）の場合、`information_schema.loads`、`load_tracking_logs`、`routine_load_jobs`、`stream_loads`、SHOW LOAD、SHOW STREAM LOAD、SHOW ROUTINE LOAD とそれらの SHOW PROC ノード、および `/api/{db}/_load_info` HTTP エンドポイントは、ジョブのすべてのロード先テーブルに対して少なくとも 1 つの権限を持つユーザー、または OPERATE 権限を持つユーザーにのみジョブを表示し、拒否された行、エラーログの URL、エラーメッセージ、プロパティは、すべてのロード先テーブルに対して SELECT 権限を持つユーザーにのみ表示します。`false` に設定すると、FE を再起動せずにこの動作を元に戻せます。上記の各箇所はそれぞれ以前の権限チェックに戻ります。つまり、4 つの `information_schema` ビュー、SHOW LOAD、SHOW PROC は権限をチェックせず、SHOW STREAM LOAD と SHOW ROUTINE LOAD はロード先テーブルの INSERT 権限を、`/api/{db}/_load_info` はデータベース内の INSERT 権限を要求し、いずれもすべてのフィールドを表示します。このとき、ロードジョブの拒否された行とエラーログの URL は、ロード先テーブルの SELECT 権限を持たないユーザーにも再び公開されます。エラーログのファイル名に含まれるランダムな部分は、この項目の影響を受けません。
-- 導入時期：-
+- 導入時期：v4.2.1
 
 ### `enable_task_info_mask_credential`
 
@@ -171,7 +171,43 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Double
 - 変更可能：Yes
 - 説明：ある列の統計情報を記録するために必要な最低カバレッジ、すなわち外部テーブルの統計情報収集が要求したパーティションのうち実際に収集できた割合の下限です。途中で打ち切られた収集（一部のクエリが許容されてスキップされた場合や、ジョブが途中で失敗した場合）でも、読み取れたパーティションの行は書き込まれ、いくつのパーティションを要求したかも記録されるため、読み取り側は正しくスケールできます。しかしカバレッジが一定を下回ると、それは割に合わなくなります。行数は収集できたパーティションから外挿できますが、NDV は外挿されません。そして NDV こそ、結合カーディナリティ推定が最も敏感に反応する入力です。パーティションの 20 分の 1 しか収集できていない列は、実際の約 20 分の 1 の NDV を事実として optimizer に渡すことになります。この比率を下回る列にはメタデータを記録せず、optimizer はコネクタ自身のテーブルメタデータにフォールバックします。正確な行数と NDV なし、つまり自信を持った誤った値ではなくデフォルトの選択率が使われます。テーブル全体ではなく収集が要求した分を分母として測るため、サンプリングであるというだけでカバレッジ不足とは判定されません。`0` 以下の値は、収集できた分をそのまま記録します。
-- 導入時期：v4.1
+- 導入時期：v4.2.0
+
+### `connector_table_analyze_partitions_per_query`
+
+- デフォルト：16
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：外部テーブル（Iceberg）の統計情報収集クエリ 1 本で収集するパーティションの最大数です。小さなパーティションは、メタデータ上の行数、ファイル数、データサイズの合計がスキャン上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`）に収まる限り、パーティションごとにグループ化して 1 本のクエリでまとめて収集されます。これにより、小さなパーティションが多いテーブルの収集クエリ数が減ります。`1` を指定すると、パーティションごとに 1 本のクエリで収集します。
+- 導入時期：-
+
+### `connector_table_analyze_collect_sql_shape`
+
+- デフォルト：agg
+- タイプ：String
+- 単位：-
+- 変更可能：Yes
+- 説明：外部テーブルの統計情報収集クエリの SQL 形式です。`agg` はすべての列の統計情報を 1 回の集計で計算し、その結果を列ごとの行に変換するため、BE の CPU 使用量が少なくなります。`cte` はデータを 1 回スキャンし、共有したスキャン上で列ごとに集計を実行します。有効な値：`agg` と `cte`。
+- 導入時期：-
+
+### `connector_table_analyze_sample_enumeration_ratio`
+
+- デフォルト：100
+- タイプ：Long
+- 単位：-
+- 変更可能：Yes
+- 説明：外部テーブル（Iceberg）の統計情報スキャンがスキャン上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`）で打ち切られる場合に列挙するファイル数の上限を、`connector_table_analyze_scan_files_cap` の倍数で指定します。このようなスキャンは、範囲内のすべてのファイルからファイルパスのハッシュで読み取るファイルを選ぶため、すべてのファイルを列挙する必要があります。ファイル数上限のこの倍数まで列挙すると、FE は列挙を停止し、それまでに列挙したファイルの中から選びます。これにより、ファイル数が非常に多いテーブルでも FE の計画処理の負荷が抑えられます。上限はファイル数上限に連動するため、ファイル数上限を変更しても、列挙したファイルのうち読み取る割合は変わりません。`0` 以下の値、またはファイル数上限が設定されていない場合は無制限です。
+- 導入時期：-
+
+### `connector_table_analyze_sample_outlier_budget_ratio`
+
+- デフォルト：0.05
+- タイプ：Double
+- 単位：-
+- 変更可能：Yes
+- 説明：外部テーブルの ANALYZE SAMPLE が、他より大幅に大きいパーティションを読み取るために追加できる読み取り量の、サンプリング読み取り量に対する割合です。これらのパーティションと、パーティション列の NULL 値を含むパーティションは独立した層となります。NULL 値を含むパーティションは常に読み取られ、各パーティションの読み取り量はクエリごとのスキャン上限に制限されます。テーブルの行数、NULL 数、NDV はコネクタのメタデータにあるパーティションサイズに基づいて層別に推定されます。`0` を指定すると層別サンプリングを無効にします。
+- 導入時期：-
 
 ### `connector_table_analyze_dropped_partition_stats_cleanup_interval_second`
 
@@ -180,7 +216,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：秒
 - 変更可能：Yes
 - 説明：Leader FE が、統計情報収集とは独立して、外部テーブルで削除されたパーティションの列統計情報を定期的に削除する間隔です。収集終了時のクリーンアップでは、テーブルの最後の収集より後に削除されたパーティションや、その時点でまだ `connector_table_analyze_dropped_partition_stats_grace_second` の保持期間内にあったパーティションが残ります。定期クリーンアップは、1 回あたり限られた数のテーブルに同じルールを適用します。対象は最後に FULL 収集で統計情報を収集した列のみで、サンプリング収集の列は次回の収集時にクリーンアップされます。保留中または実行中の収集があるテーブルはスキップされます。`0` 以下の値は定期クリーンアップを無効にします。`connector_table_analyze_dropped_partition_stats_grace_second` が `0` 以下の場合も定期クリーンアップは無効です。
-- 導入時期：v4.2
+- 導入時期：v4.2.1
 
 ### `connector_table_analyze_dropped_partition_stats_grace_second`
 
@@ -189,7 +225,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：秒
 - 変更可能：Yes
 - 説明：外部テーブルで既に存在しないパーティションの列統計情報を保持する期間です。統計情報収集が成功して終了するたびに、テーブルの現在のパーティション一覧に含まれないパーティションについて、その統計行の最終書き込みからこの値より長く経過していれば、その統計情報を削除します。このクリーンアップがない場合、削除されたパーティション（例えば Iceberg で期限切れまたは削除されたパーティション）の統計情報がテーブルの行数、NDV、min/max に引き続き反映されます。保持期間は、並行する収集ジョブが書き込んだばかりで、現在の収集ジョブのパーティション一覧にはまだ含まれていないパーティションを保護します。`0` 以下の値はクリーンアップを無効にします。
-- 導入時期：v4.2
+- 導入時期：v4.2.1
 
 ### `connector_table_analyze_memory_backoff_budget_second`
 
@@ -198,7 +234,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：秒
 - 変更可能：Yes
 - 説明：外部テーブルの統計情報収集ジョブ 1 件が、BE のメモリ解放を待つために費やせる合計時間です。BE プロセス全体のメモリ超過によって収集クエリが拒否された場合、その不足は他の処理が原因で自然に解消するため、失敗したパーティションとして数えるのではなく、一定時間待ってから再試行します。ただしこれは短いスパイクに限って成立します。メモリ不足が継続している場合はすべてのクエリが拒否されるため、この上限がないとジョブは `statistic_collect_query_timeout` の予算全体をスリープに費やし、その間 `connector_table_query_trigger_analyze_max_running_task_num` のスロットを 1 つ占有し続けます。統計は何も収集されず、他のテーブルの収集も妨げられます。予算を使い切るとジョブは待機をやめ、失敗は再試行が導入される前と同様に `statistic_full_statistics_failure_tolerance_ratio` にカウントされ、クラスタが回復した後に再度トリガーできるよう早めに終了します。`0` 以下の値は待機時間を無制限にし、`statistic_collect_query_timeout` のみで制限されます。
-- 導入時期：v4.1
+- 導入時期：v4.2.0
 
 ### `connector_table_query_trigger_analyze_failure_backoff_max_second`
 
@@ -207,7 +243,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：秒
 - 変更可能：Yes
 - 説明：クエリによってトリガーされる analyze が失敗し続けているテーブルを、再試行するまで最大どれだけ放置するかを指定します。失敗した収集はメタデータをまったくコミットしないため、収集しようとしていた統計は欠けたままとなり、次のクエリが再び収集を要求します。するとスケジューラは 1 tick 後、つまり `connector_table_query_trigger_task_schedule_interval` 秒ごとに同じジョブを実行し、失敗が続く限りこれが繰り返されます。上記の interval 系の設定はこれを防げません。それらは失敗したジョブが書き込まなかったメタデータと比較しているためです。連続して失敗するたびに放置時間は 2 倍になり、1 分から始まってこの上限で止まります。収集が 1 回成功すればリセットされます。手動の `ANALYZE` が抑制されることはありません。`0` 以下の値はバックオフを無効にし、スケジュールの tick ごとに再試行する動作に戻します。
-- 導入時期：v4.1
+- 導入時期：v4.2.0
 
 ### `connector_table_query_trigger_analyze_large_table_interval`
 
@@ -543,7 +579,13 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
     - それ以外の場合、`targetRows > statistic_sample_collect_rows` (デフォルト: 200000) の場合、SAMPLE 統計収集が使用されます。
     - それ以外の場合、FULL 統計収集が使用されます。
   
-  - 最初のロードの場合: `deltaRatio = loadRows / (totalRows + 1)`
+  - INSERT による最初のロードの場合: `deltaRatio = loadRows / (totalRows + 1)`。`totalRows` は、最初のロードの候補となる論理パーティションの FE 行数の合計です。候補はコミットバージョンが 2 の物理パーティションから選択されます。
+    - `loadRows` を取得できない場合、または `loadRows <= 0` の場合、統計収集は実行されません。
+    - `deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load` (デフォルト: 0.1) の場合、統計収集は実行されません。
+    - それ以外の場合、`loadRows > statistic_sample_collect_rows` (デフォルト: 200000) の場合は SAMPLE 統計収集を使用します。
+    - それ以外の場合は FULL 統計収集を使用します。
+
+  - `enable_statistic_collect_on_update` が有効な UPDATE の場合: `deltaRatio = loadRows / (totalRows + 1)`。`totalRows` はテーブル統計の正の行数を使用し、それ以外の場合は今回更新したパーティションの FE 行数の合計を使用します。
     - `deltaRatio < statistic_sample_collect_ratio_threshold_of_first_load` (デフォルト: 0.1) の場合、統計収集は実行されません。
     - それ以外の場合、`loadRows > statistic_sample_collect_rows` (デフォルト: 200000) の場合、SAMPLE 統計収集が使用されます。
     - それ以外の場合、FULL 統計収集が使用されます。
@@ -584,7 +626,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：Milliseconds
 - 変更可能：Yes
 - 説明：統計情報を同期的に待機するタイムアウト（`enable_sync_statistics_load` が有効な場合）。この時間内に統計情報が利用できない場合、クエリは統計情報なしで処理を進めますが、最適でないプランになる可能性があります。クラスターのパフォーマンスとワークロードの特性に基づいて、この値を適切な時間に設定してください。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `sync_statistics_load_per_query_budget_ms`
 
@@ -593,7 +635,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：Milliseconds
 - 変更可能：Yes
 - 説明：`enable_sync_statistics_load` が有効な場合に、1 つのクエリが統計情報を同期的に待機する合計予算。`-1` は `sync_statistics_load_timeout_ms` を合計予算として使用します。`0` は統計情報の同期待機を無効にします。正の値は明示的な合計予算を設定します。個々の統計情報待機は引き続き `sync_statistics_load_timeout_ms` によって制限され、予算を使い切ると、クエリは利用できない統計情報なしで処理を続行します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `enable_udf`
 
@@ -611,7 +653,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：ネイティブテーブルで `_tablet_id_` などの仮想カラムを提供するかどうか。仮想カラムはクエリ実行時に計算される読み取り専用のメタデータカラムで、格納されません。`false` に設定すると、仮想カラムを参照するクエリはカラムを解決できずにエラーとなります。詳細は [仮想カラム](../../../table_design/virtual_columns.md) を参照してください。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `expr_children_limit`
 
@@ -629,7 +671,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：Bytes
 - 変更可能：Yes
 - 説明：ヒストグラム統計のバッチ挿入でバッファリングする SQL 文の最大サイズ。このパラメータは StarRocks テーブルと外部テーブルの両方に適用されます。バッファサイズがこの値を超える場合、StarRocks は複数列の挿入を複数の文に分割します。1 行がこの制限を超える場合、その行は単独で挿入されます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `histogram_buckets_size`
 
@@ -666,6 +708,51 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 変更可能：Yes
 - 説明：ヒストグラムのサンプリング比率。
 - 導入時期：-
+
+### `http_request_allow_private_in_allowlist`
+
+- デフォルト：false
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：`http_request` 関数が、許可リスト（`http_request_ip_allowlist` または `http_request_host_allowlist_regexp`）に含まれるプライベート IP アドレス（例: `10.0.0.0/8` や `192.168.0.0/16` のアドレス）にアクセスできるかどうか。セキュリティレベル `2` および `3` で有効です。
+- 導入時期：v4.2.0
+
+### `http_request_host_allowlist_regexp`
+
+- デフォルト：Empty string
+- タイプ：String
+- 単位：-
+- 変更可能：Yes
+- 説明：`http_request` 関数がアクセスできるホスト名の正規表現。複数の式はカンマで区切ります（例: `api\.example\.com,.*\.trusted\.org`）。セキュリティレベル `3` では、関数はこれらの式のいずれかに一致するホスト、または IP アドレスが `http_request_ip_allowlist` に含まれるホストにのみアクセスできます。
+- 導入時期：v4.2.0
+
+### `http_request_ip_allowlist`
+
+- デフォルト：Empty string
+- タイプ：String
+- 単位：-
+- 変更可能：Yes
+- 説明：`http_request` 関数がアクセスできる IPv4 アドレス。複数のアドレスはカンマで区切ります（例: `203.0.113.1,198.51.100.10`）。各項目は有効な IPv4 アドレスである必要があり、そうでない場合は設定に失敗します。セキュリティレベル `3` では、関数はこれらのアドレスと、`http_request_host_allowlist_regexp` に一致するホストにのみアクセスできます。
+- 導入時期：v4.2.0
+
+### `http_request_security_level`
+
+- デフォルト：3
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：`http_request` 関数の SSRF（サーバーサイドリクエストフォージェリ）保護レベル。有効な値: `1`（TRUSTED）は、プライベート IP アドレスへのリクエストを含むすべてのリクエストを許可します。`2`（PUBLIC）は、プライベート IP アドレスをブロックし、すべてのパブリックホストを許可します。`3`（RESTRICTED）は、`http_request_ip_allowlist` と `http_request_host_allowlist_regexp` で設定された許可リストのホストのみを許可します。`4`（PARANOID）は、すべてのリクエストをブロックします。
+- 導入時期：v4.2.0
+
+### `http_request_ssl_verification_required`
+
+- デフォルト：true
+- タイプ：Boolean
+- 単位：-
+- 変更可能：Yes
+- 説明：`http_request` 関数で SSL 証明書とホスト名の検証を強制するかどうか。`true` の場合、関数の `ssl_verify` パラメーターは無視され、ユーザーは検証を無効にできません。
+- 導入時期：v4.2.0
 
 ### `http_slow_request_threshold_ms`
 
@@ -801,6 +888,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 変更可能：Yes
 - 説明：ScalarOperator 最適化が適用できる最大深度。
 - 導入時期：-
+
+### `minmax_n_max_size`
+
+- デフォルト：10000
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：[`min_n` および `max_n`](../../../sql-reference/sql-functions/aggregate-functions/min_n_max_n.md) 関数の `n` の最大値。これより大きい `n` を指定したクエリはエラーになります。
+- 導入時期：v4.2.0
 
 ### `mv_active_checker_interval_seconds`
 
@@ -975,7 +1071,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：`CachedStatisticStorage` が保持する統計キャッシュ（列、テーブル、パーティション、ヒストグラム、コネクタ、およびマルチカラム統計）で統計記録を有効にするかどうか。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `statistic_collect_interval_sec`
 
@@ -1069,6 +1165,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ## ロードとアンロード
 
+### `auto_partition_wait_alter_finish_timeout_ms`
+
+- デフォルト：5000
+- タイプ：Long
+- 単位：Milliseconds
+- 変更可能：Yes
+- 説明：共有データクラスタで、自動パーティション作成が `FINISHED_REWRITING` 状態のスキーマ変更ジョブの完了を待つ最大時間。自動パーティション作成は競合するスキーマ変更ジョブをキャンセルしますが、`FINISHED_REWRITING` 状態のジョブはデータの書き換えを終えており自然に完了するため、その完了を待ちます。実際の待機時間はリクエストタイムアウトの半分を上限とします。`0` を指定すると待機せず、自動パーティション作成は直ちに失敗します。
+- 導入時期：v4.2.0
+
 ### `broker_load_default_timeout_second`
 
 - デフォルト：14400
@@ -1113,7 +1218,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Boolean
 - 単位：-
 - 変更可能：Yes
-- 説明：クラウドネイティブテーブルのファイルバンドル最適化を有効にするかどうか。v26.2 以降は、共有データクラスタの非同期マテリアライズドビューにも適用されます。この機能が有効 ( `true` に設定) の場合、システムはロード、コンパクション、または公開操作によって生成されたデータファイルを自動的にバンドルし、それによって外部ストレージシステムへの高頻度アクセスによって発生する API コストを削減します。この動作は、CREATE TABLE プロパティ `file_bundling` を使用してテーブルレベルで、または CREATE MATERIALIZED VIEW プロパティ `file_bundling` を使用してマテリアライズドビューレベルで制御することもできます。詳細な手順については、CREATE TABLE を参照してください。
+- 説明：クラウドネイティブテーブルのファイルバンドル最適化を有効にするかどうか。v4.2.1 以降は、共有データクラスタの非同期マテリアライズドビューにも適用されます。この機能が有効 ( `true` に設定) の場合、システムはロード、コンパクション、または公開操作によって生成されたデータファイルを自動的にバンドルし、それによって外部ストレージシステムへの高頻度アクセスによって発生する API コストを削減します。この動作は、CREATE TABLE プロパティ `file_bundling` を使用してテーブルレベルで、または CREATE MATERIALIZED VIEW プロパティ `file_bundling` を使用してマテリアライズドビューレベルで制御することもできます。詳細な手順については、CREATE TABLE を参照してください。
 - 導入時期：v4.0
 
 ### `enable_pipeline_routine_load`
@@ -1123,7 +1228,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：Routine Load タスクをパイプラインエンジンで実行するかどうか。有効にすると、各タスクは割り当てられた BE 上でインプロセス実行されます（その BE が Kafka/Pulsar からデータを消費します）。従来の非パイプラインエンジンではありません。`false`（デフォルト）の場合、Routine Load は従来の実行パスを使用し、動作は従来と同一です。すべての BE ノードがパイプラインロードをサポートするバージョンにアップグレードされた後にのみ有効にしてください。一部の BE が古いバージョンのままで有効にすると、ロードが暗黙的に 0 行でコミットされる可能性があります(古い BE はパイプラインのスキャン範囲を無視します)。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `enable_pipeline_stream_load`
 
@@ -1132,7 +1237,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：従来の同期 Stream Load を、従来の非パイプラインエンジンではなくパイプラインエンジンで実行するかどうか。`false`（デフォルト）の場合、Stream Load は従来の実行パスを使用し、動作は従来と同一です。（Routine Load には `enable_pipeline_routine_load` を使用してください。）すべての BE ノードがパイプラインロードをサポートするバージョンにアップグレードされた後にのみ有効にしてください。一部の BE が古いバージョンのままで有効にすると、ロードが暗黙的に 0 行でコミットされる可能性があります(古い BE はパイプラインのスキャン範囲を無視します)。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `enable_routine_load_lag_metrics`
 
@@ -1441,7 +1546,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：パイプで連続して失敗できるタスク実行回数の上限。連続して失敗したタスク実行回数がこの値を超えると、パイプは `ERROR` 状態になり、再開されるまでデータのロードを停止します。失敗したタスクの再試行は、それぞれ 1 回の実行として数えられます。タスクがファイルのロードに成功したとき、および `ALTER PIPE <pipe_name> RESUME` または `ALTER PIPE <pipe_name> { RETRY ALL | RETRY FILE '<file_name>' }` を実行したときに、カウントはリセットされます。失敗したタスクは最大 5 回再試行されます。この項目を 5 より大きい値に設定すると、再試行後も失敗するタスクは打ち切られます。そのファイルは `ERROR` としてマークされ、`RETRY` で再度ロードでき、パイプは次のファイルのロードに進みます。
-- 導入時期：-
+- 導入時期：v4.2.1
 
 ### `prepared_transaction_default_timeout_second`
 
@@ -1459,7 +1564,16 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：Days
 - 変更可能：Yes
 - 説明：内部システムテーブル `_statistics_.rejected_records` に保持する日次パーティション数。値は `TableKeeper` に渡され（最小 1 にクランプされます）、各 keeper ティックでターゲットテーブルの `partition_live_number` プロパティに反映されます。拒否された行の履歴をデフォルトの 1 週間より長く保持したい場合（監査または長めの再取り込みウィンドウ用）や、ストレージ予算が厳しい場合にこの値を調整します。この値は新しい日次パーティションと keeper の TTL 調整にのみ影響し、すでに削除されたパーティションを復元することはありません。
-- 導入時期：-
+- 導入時期：v4.2.0
+
+### `routine_load_max_backoff_interval_second`
+
+- デフォルト：60
+- タイプ：Long
+- 単位：Seconds
+- 変更可能：Yes
+- 説明：`coordinated` モードのルーチンロードジョブが連続してラウンドに失敗した後、再試行までの待機時間の上限。待機時間は 1 秒から失敗ごとに倍になり、ラウンドが成功するとリセットされます。失敗したラウンドがすべてタイムアウトである間（オブジェクトストレージが遅いときなど）は、待機時間は 1 秒とジョブの `max_consume_duration` のうち長いほう以下になり、タイムアウトしたラウンドごとに以降のラウンドの消費時間が半分になります。これはラウンドが再び成功するまで続きます。次のラウンドは、この待機時間とジョブの `load_interval` のうち長いほうが経過した後に開始されます。
+- 導入時期：v4.2.1
 
 ### `routine_load_task_consume_second`
 

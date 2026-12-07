@@ -339,6 +339,12 @@ struct TBrokerScanRangeParams {
     // Routine-load source-metadata slots: each binds a hidden source slot to a per-message metadata
     // field. Empty for non-routine-load and for jobs without an INCLUDE METADATA clause.
     35: optional list<TRoutineLoadMetaColumn> stream_source_meta_columns
+
+    // Enterprise-only fields start at 300, reserve some fields for upstream StarRocks so a sync
+    // never collides on ordinals.
+    // Flexible partial update: the plan carries the hidden "__cset__" slot and the JSON scanner must fill
+    // it with each row's column-set id. Set only when FE planned the load as a flexible partial update.
+    300: optional bool flexible_partial_update
 }
 
 // The Kafka partitions that one instance of a routine load round consumes in the coordinated execution mode. The BE
@@ -1577,6 +1583,13 @@ struct THdfsScanNode {
 
     // database name it scans, used to disambiguate same-named tables across databases
     29: optional string database_name
+
+    // The table of serialized_table in a JSON form that FE and BE of different versions can both read, stamped
+    // with the build of the FE (IcebergTablePayload), and the predicate of serialized_predicate as Iceberg
+    // ExpressionParser JSON. A BE of another build reads them instead of the Java-serialized ones. Sent only
+    // while some BE/CN runs another build.
+    30: optional string iceberg_metadata_payload
+    31: optional string iceberg_predicate_json
 }
 
 struct TProjectNode {

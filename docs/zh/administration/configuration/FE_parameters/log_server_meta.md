@@ -73,7 +73,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 磁盘上保留的 `fe.audit.log` 滚动归档文件数量的硬性上限，由 Log4j `Delete` 动作通过 `IfAccumulatedFileCount` 条件强制执行。小于或等于 `0` 时禁用该上限（仅由 `audit_log_delete_age` 控制保留）。设置为正值时，当某个归档文件早于 `audit_log_delete_age` 或不在最新的 `audit_log_delete_count` 个文件之内时会被删除。该参数主要与 `audit_log_roll_file_index = nomax` 配合使用以限制磁盘占用。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `audit_log_dir`
 
@@ -100,7 +100,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 字符
 - 是否可变: Yes
 - 描述: 语句执行失败时，审计日志中 `ErrorMessage` 字段记录的最大长度，按 UTF-16 code unit 计算，因此基本多文种平面之外的字符（例如 emoji）按两个计。超长的错误信息会被截断，并追加 `... /* truncated, audit_log_error_message_max_length=<value> */`，该后缀本身不计入上限。设置为 `0` 表示不再记录错误信息，此时审计记录中不会出现该字段。当 `enable_sql_desensitize_in_log` 为 `true`，或 `enable_audit_sql` 为 `false` 时，同样不记录错误信息，因为错误信息会引用导致语句失败的具体值和出错的 token。
-- 引入版本: 4.2.0
+- 引入版本: v4.1.6
 
 ### `audit_log_json_format`
 
@@ -127,7 +127,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: Log4j `DefaultRolloverStrategy` 为 `fe.audit.log` 使用的滚动文件索引策略。有效值为 `min`、`max` 和 `nomax`。使用 `min` 时，Log4j 最多保留 `audit_log_roll_num` 个归档文件，并在每次轮转时移动索引，使最新归档位于最小索引处。使用 `max` 时，Log4j 同样最多保留 `audit_log_roll_num` 个归档文件，但将最新归档保留在最大索引处。使用 `nomax` 时，Log4j 会持续递增索引且不重命名已有归档；由于 `nomax` 会使 Log4j 忽略 `max`（即 `audit_log_roll_num`）限制，请设置 `audit_log_delete_count` 以限制磁盘占用。无效值会在日志初始化时抛出 IOException。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `audit_log_roll_interval`
 
@@ -148,6 +148,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: No
 - 描述: 在 `audit_log_roll_interval` 参数指定的每个保留期内，可以保留的审计日志文件的最大数量。
 - 引入版本: -
+
+### `audit_scan_stats_max_scans`
+
+- 默认值: 1000
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 一次执行尝试（attempt）在查询审计事件 `ScanStats` 字段中最多记录的 scan 条目数。计划中 scan 节点更多时只保留前面的条目，并将该 attempt 标记为 `scansTruncated`。会话变量 `enable_collect_table_level_scan_stats` 为 `true` 时才记录 `ScanStats`。
+- 引入版本: v4.2.1
 
 ### `audit_stmt_before_execute`
 
@@ -183,7 +192,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 磁盘上保留的 `fe.big_query.log` 滚动归档文件数量的硬性上限，由 Log4j `Delete` 动作通过 `IfAccumulatedFileCount` 条件强制执行。小于或等于 `0` 时禁用该上限（仅由 `big_query_log_delete_age` 控制保留）。设置为正值时，当某个归档文件早于 `big_query_log_delete_age` 或不在最新的 `big_query_log_delete_count` 个文件之内时会被删除。该参数主要与 `big_query_log_roll_file_index = nomax` 配合使用以限制磁盘占用。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `big_query_log_dir`
 
@@ -210,7 +219,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: Log4j `DefaultRolloverStrategy` 为 `fe.big_query.log` 使用的滚动文件索引策略。有效值为 `min`、`max` 和 `nomax`。使用 `min` 时，Log4j 最多保留 `big_query_log_roll_num` 个归档文件，并在每次轮转时移动索引，使最新归档位于最小索引处。使用 `max` 时，Log4j 同样最多保留 `big_query_log_roll_num` 个归档文件，但将最新归档保留在最大索引处。使用 `nomax` 时，Log4j 会持续递增索引且不重命名已有归档；由于 `nomax` 会使 Log4j 忽略 `max`（即 `big_query_log_roll_num`）限制，请设置 `big_query_log_delete_count` 以限制磁盘占用。无效值会在日志初始化时抛出 IOException。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `big_query_log_roll_interval`
 
@@ -246,7 +255,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 磁盘上保留的 `fe.dump.log` 滚动归档文件数量的硬性上限，由 Log4j `Delete` 动作通过 `IfAccumulatedFileCount` 条件强制执行。小于或等于 `0` 时禁用该上限（仅由 `dump_log_delete_age` 控制保留）。设置为正值时，当某个归档文件早于 `dump_log_delete_age` 或不在最新的 `dump_log_delete_count` 个文件之内时会被删除。该参数主要与 `dump_log_roll_file_index = nomax` 配合使用以限制磁盘占用。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `dump_log_dir`
 
@@ -273,7 +282,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: Log4j `DefaultRolloverStrategy` 为 `fe.dump.log` 使用的滚动文件索引策略。有效值为 `min`、`max` 和 `nomax`。使用 `min` 时，Log4j 最多保留 `dump_log_roll_num` 个归档文件，并在每次轮转时移动索引，使最新归档位于最小索引处。使用 `max` 时，Log4j 同样最多保留 `dump_log_roll_num` 个归档文件，但将最新归档保留在最大索引处。使用 `nomax` 时，Log4j 会持续递增索引且不重命名已有归档；由于 `nomax` 会使 Log4j 忽略 `max`（即 `dump_log_roll_num`）限制，请设置 `dump_log_delete_count` 以限制磁盘占用。无效值会在日志初始化时抛出 IOException。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `dump_log_roll_interval`
 
@@ -356,7 +365,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 磁盘上保留的 `fe.features.log` 滚动归档文件数量的硬性上限，由 Log4j `Delete` 动作通过 `IfAccumulatedFileCount` 条件强制执行。小于或等于 `0` 时禁用该上限（仅由 `feature_log_delete_age` 控制保留）。设置为正值时，当某个归档文件早于 `feature_log_delete_age` 或不在最新的 `feature_log_delete_count` 个文件之内时会被删除。该参数主要与 `feature_log_roll_file_index = nomax` 配合使用以限制磁盘占用。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `feature_log_roll_file_index`
 
@@ -365,7 +374,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: Log4j `DefaultRolloverStrategy` 为 `fe.features.log` 使用的滚动文件索引策略。有效值为 `min`、`max` 和 `nomax`。使用 `min` 时，Log4j 最多保留 `feature_log_roll_num` 个归档文件，并在每次轮转时移动索引，使最新归档位于最小索引处。使用 `max` 时，Log4j 同样最多保留 `feature_log_roll_num` 个归档文件，但将最新归档保留在最大索引处。使用 `nomax` 时，Log4j 会持续递增索引且不重命名已有归档；由于 `nomax` 会使 Log4j 忽略 `max`（即 `feature_log_roll_num`）限制，请设置 `feature_log_delete_count` 以限制磁盘占用。无效值会在日志初始化时抛出 IOException。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `internal_log_delete_age`
 
@@ -383,7 +392,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 磁盘上保留的 `fe.internal.log` 滚动归档文件数量的硬性上限，由 Log4j `Delete` 动作通过 `IfAccumulatedFileCount` 条件强制执行。小于或等于 `0` 时禁用该上限（仅由 `internal_log_delete_age` 控制保留）。设置为正值时，当某个归档文件早于 `internal_log_delete_age` 或不在最新的 `internal_log_delete_count` 个文件之内时会被删除。该参数主要与 `internal_log_roll_file_index = nomax` 配合使用以限制磁盘占用。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `internal_log_dir`
 
@@ -419,7 +428,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: Log4j `DefaultRolloverStrategy` 为 `fe.internal.log` 使用的滚动文件索引策略。有效值为 `min`、`max` 和 `nomax`。使用 `min` 时，Log4j 最多保留 `internal_log_roll_num` 个归档文件，并在每次轮转时移动索引，使最新归档位于最小索引处。使用 `max` 时，Log4j 同样最多保留 `internal_log_roll_num` 个归档文件，但将最新归档保留在最大索引处。使用 `nomax` 时，Log4j 会持续递增索引且不重命名已有归档；由于 `nomax` 会使 Log4j 忽略 `max`（即 `internal_log_roll_num`）限制，请设置 `internal_log_delete_count` 以限制磁盘占用。无效值会在日志初始化时抛出 IOException。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `internal_log_roll_interval`
 
@@ -446,7 +455,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 当 FE 在持有元数据锁期间访问外部系统（例如 Hive Metastore、JDBC 数据源、Iceberg REST Catalog 或 Thrift 对端）时的处理方式。此时锁的持有时长等于该外部系统的往返时延，所有等待同一把锁的操作都要为此付出代价。该检查位于 FE 自身代码中发起网络请求之前的最后一层，因此缓存命中不会触发它，报出的每一条违规都是真实发出的请求。有效值：`off`（不检查）、`warn`（打印带违规调用方堆栈的日志，调用继续执行）、`error`（拒绝该调用）。无法识别的取值按 `warn` 处理。与 `lock_target_validation_mode` 不同，该检查在运行正常的集群上也会报出违规，因为它覆盖的调用点仍在迁移过程中；因此 `warn` 的作用是把这些调用点变成可按传输类型聚合的日志，只有在这些日志干净之后才适合收紧为 `error`。`warn` 模式下每条违规以单行输出，带 `LOCK_INVARIANT_VIOLATION` 标记及 `kind=blocking_call_under_lock` 字段；日志量由 `lock_invariant_violation_log_interval_ms` 控制。
-- 引入版本: v26.2
+- 引入版本: v4.2.0
 
 ### `lock_invariant_violation_log_interval_ms`
 
@@ -455,7 +464,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 毫秒
 - 是否可变: Yes
 - 描述: 同一调用点输出锁不变量违规日志的最小间隔。限流按调用点进行而非全局限流，因此高频违规的调用点不会把其他调用点挤出日志。排查问题时可设置为 `0`，输出全部违规记录。仅在 `lock_target_validation_mode`、`lock_blocking_call_validation_mode` 或 `lock_snapshot_copy_validation_mode` 为 `warn` 时生效。
-- 引入版本: v26.2
+- 引入版本: v4.2.0
 
 ### `lock_snapshot_copy_validation_mode`
 
@@ -464,7 +473,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 当某个线程在既未持有表的读锁或写锁、也未持有其所在数据库的读锁或写锁的情况下，为查询规划复制内表或物化视图时，FE 的处理方式。复制会读取该表当前的分区和索引元数据，而 DDL、INSERT OVERWRITE 和元数据回放都会在写锁下原地修改这些元数据，因此不持锁的复制可能导致语句因 `ConcurrentModificationException` 失败，或基于从未完整发布过的元数据生成计划。有效值：`off`（不检查）、`warn`（打印带复制调用方堆栈的违规日志，复制继续执行）、`error`（拒绝该复制）。无法识别的取值按 `warn` 处理。`warn` 模式下每条违规以单行输出，带 `LOCK_INVARIANT_VIOLATION` 标记及 `kind=snapshot_copy_without_lock` 字段；日志量由 `lock_invariant_violation_log_interval_ms` 控制。
-- 引入版本: v26.2
+- 引入版本: v4.2.0
 
 ### `lock_target_validation_mode`
 
@@ -473,7 +482,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 当 FE 对非 Internal Catalog 所有的对象（例如来自 External Catalog 的数据库，或占位的表 ID）请求元数据锁时的处理方式。这类标识符并不指向锁管理器能够保护的任何对象：它要么永远不会与其他锁冲突，要么与同类的所有锁冲突。有效值：`off`（不检查）、`warn`（打印带堆栈的违规日志，操作继续执行）、`error`（拒绝该操作）。无法识别的取值按 `warn` 处理。由于该参数可动态修改，集群可以先以 `warn` 运行，确认日志干净后再收紧为 `error`，无需重启。`warn` 模式下每条违规以单行输出，带 `LOCK_INVARIANT_VIOLATION` 标记并附带违规调用方的堆栈；日志量由 `lock_invariant_violation_log_interval_ms` 控制。
-- 引入版本: v26.2
+- 引入版本: v4.2.0
 
 ### `log_cleaner_audit_log_min_retention_days`
 
@@ -554,7 +563,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 磁盘上保留的 `fe.plan.log` 滚动归档文件数量的硬性上限，由 Log4j `Delete` 动作通过 `IfAccumulatedFileCount` 条件强制执行。小于或等于 `0` 时禁用该上限（仅由 `plan_log_delete_age` 控制保留）。设置为正值时，当某个归档文件早于 `plan_log_delete_age` 或不在最新的 `plan_log_delete_count` 个文件之内时会被删除。该参数主要与 `plan_log_roll_file_index = nomax` 配合使用以限制磁盘占用。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `plan_log_roll_file_index`
 
@@ -563,7 +572,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: Log4j `DefaultRolloverStrategy` 为 `fe.plan.log` 使用的滚动文件索引策略。有效值为 `min`、`max` 和 `nomax`。使用 `min` 时，Log4j 最多保留 `plan_log_roll_num` 个归档文件，并在每次轮转时移动索引，使最新归档位于最小索引处。使用 `max` 时，Log4j 同样最多保留 `plan_log_roll_num` 个归档文件，但将最新归档保留在最大索引处。使用 `nomax` 时，Log4j 会持续递增索引且不重命名已有归档；由于 `nomax` 会使 Log4j 忽略 `max`（即 `plan_log_roll_num`）限制，请设置 `plan_log_delete_count` 以限制磁盘占用。无效值会在日志初始化时抛出 IOException。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `proc_profile_file_retained_days`
 
@@ -599,7 +608,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 磁盘上保留的 `fe.profile.log` 滚动归档文件数量的硬性上限，由 Log4j `Delete` 动作通过 `IfAccumulatedFileCount` 条件强制执行。小于或等于 `0` 时禁用该上限（仅由 `profile_log_delete_age` 控制保留）。设置为正值时，当某个归档文件早于 `profile_log_delete_age` 或不在最新的 `profile_log_delete_count` 个文件之内时会被删除。该参数主要与 `profile_log_roll_file_index = nomax` 配合使用以限制磁盘占用。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `profile_log_dir`
 
@@ -626,7 +635,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: Log4j `DefaultRolloverStrategy` 为 `fe.profile.log` 使用的滚动文件索引策略。有效值为 `min`、`max` 和 `nomax`。使用 `min` 时，Log4j 最多保留 `profile_log_roll_num` 个归档文件，并在每次轮转时移动索引，使最新归档位于最小索引处。使用 `max` 时，Log4j 同样最多保留 `profile_log_roll_num` 个归档文件，但将最新归档保留在最大索引处。使用 `nomax` 时，Log4j 会持续递增索引且不重命名已有归档；由于 `nomax` 会使 Log4j 忽略 `max`（即 `profile_log_roll_num`）限制，请设置 `profile_log_delete_count` 以限制磁盘占用。无效值会在日志初始化时抛出 IOException。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `profile_log_roll_interval`
 
@@ -735,7 +744,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: 磁盘上保留的 `fe.log` 和 `fe.warn.log` 滚动归档文件数量的硬性上限，由 Log4j `Delete` 动作通过 `IfAccumulatedFileCount` 条件强制执行。小于或等于 `0` 时禁用该上限（仅由 `sys_log_delete_age` 控制保留）。设置为正值时，当某个归档文件早于 `sys_log_delete_age` 或不在最新的 `sys_log_delete_count` 个文件之内时会被删除。该参数主要与 `sys_log_roll_file_index = nomax` 配合使用以限制磁盘占用。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `sys_log_dir`
 
@@ -798,7 +807,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: No
 - 描述: Log4j `DefaultRolloverStrategy` 为 `fe.log` 和 `fe.warn.log` 使用的滚动文件索引策略。有效值为 `min`、`max` 和 `nomax`。使用 `min` 时，Log4j 最多保留 `sys_log_roll_num` 个归档文件，并在每次轮转时移动索引，使最新归档位于最小索引处。使用 `max` 时，Log4j 同样最多保留 `sys_log_roll_num` 个归档文件，但将最新归档保留在最大索引处。使用 `nomax` 时，Log4j 会持续递增索引且不重命名已有归档；由于 `nomax` 会使 Log4j 忽略 `max`（即 `sys_log_roll_num`）限制，请设置 `sys_log_delete_count` 以限制磁盘占用。无效值会在日志初始化时抛出 IOException。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `sys_log_roll_interval`
 
@@ -911,7 +920,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Int
 - 单位: 秒
 - 是否可变: No
-- 描述: 成功 DNS 查找的 DNS 缓存 TTL（存活时间，Time-To-Live），单位为秒。这设置了 Java 安全属性 `networkaddress.cache.ttl`，它控制 JVM 缓存成功 DNS 查找的时间。将此项设置为 `-1` 以允许系统始终缓存信息，或设置为 `0` 以禁用缓存。这在 IP 地址经常变化的环境中特别有用，例如 Kubernetes 部署或使用动态 DNS 时。
+- 描述: 成功 DNS 查找的 DNS 缓存 TTL（存活时间，Time-To-Live），单位为秒。这设置了 Java 安全属性 `networkaddress.cache.ttl`，它控制 JVM 缓存成功 DNS 查找的时间。将此项设置为 `-1` 以允许系统始终缓存信息，或设置为 `0` 以禁用缓存。这在 IP 地址经常变化的环境中特别有用，例如 Kubernetes 部署或使用动态 DNS 时。此外，FE 会为每个 BE 和 CN 节点的主机名保存最近一次解析得到的 IP 地址，请求直接使用该地址，无需等待 DNS 解析。地址保存时间超过该 TTL 后，FE 会在后台重新解析主机名；解析失败时，继续使用上一次解析成功的地址。设置为 `-1` 时，每个主机名只解析一次，节点 IP 地址变化后，FE 仍会使用旧地址，直到 FE 重启。设置为 `0` 时，每次使用主机名都要等待 DNS 解析完成：DNS 服务器响应慢或不可达时，导入和查询会随之变慢；导入若在持有表锁期间等待 DNS，还会阻塞该表上的其他操作，例如 DDL 和 Compaction。单次 DNS 查询最长等待多久，由操作系统的 DNS 解析器决定，与本参数无关。在 Linux 上，最长等待时间为解析器选项 `timeout`（默认 5 秒）乘以 `attempts`（默认 2 次）；如果 `/etc/resolv.conf` 中配置了多个域名服务器，或者主机名需要依次拼接多个 `search` 域名进行查询，等待时间还会更长。如需缩短，可以在 FE 所在主机的 `/etc/resolv.conf` 中调小这两个选项；如果只想对 FE 进程生效，可以在 **fe.conf** 中添加一行 `RES_OPTIONS="timeout:1 attempts:2"`，FE 启动脚本会将其作为环境变量传给 FE 进程。注意，超时时间缩短后，如果 DNS 服务器响应较慢，原本能够成功的查询也会失败。
 - 引入版本: v3.5.11, v4.0.4
 
 ### `enable_http_async_handler`
@@ -1037,7 +1046,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 是否允许安全集成用户把 JWT 当作 MySQL 登录的口令提交（`mysql_clear_password` 插件）。设为 `true` 后，这样的口令形状像一个 JWT 时，StarRocks 先把它当 token 交给 `authentication_chain` 中的 JWT 和 OAuth 2.0 安全集成验证，没有任何一个接受时才把它当口令交给 LDAP 安全集成。这样没有 `authentication_openid_connect_client` 插件的 MySQL 客户端也能通过与 LDAP 安全集成同在 `authentication_chain` 中的 JWT 安全集成登录。设为 `false` 时，这样的口令直接交给 LDAP 安全集成。该配置项只作用于 MySQL 协议：HTTP 和 Arrow Flight 以 `Bearer` 携带 token，它们的 `Basic` 口令不会被当作 token。一个碰巧长得像 token 的口令会在走口令路径之前多经历一次被拒绝的 token 校验；认证指标只按这次登录的最终结果计数。
-- 引入版本: -
+- 引入版本: v4.2.1
 
 ### `http_web_page_display_hardware`
 
@@ -1202,7 +1211,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: FE 是否在连接握手中提供 MySQL 压缩协议（zlib 和 zstd）。只有请求压缩的客户端才会使用压缩传输，例如 `mysql --compression-algorithms=zstd` 或 JDBC `useCompression=true`；其他客户端不受影响。设置为 `false` 时，FE 不再提供压缩。修改仅对新建连接生效。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `mysql_service_io_threads_num`
 
@@ -1348,6 +1357,33 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 空闲客户端连接超时的时间长度。FE Thrift 服务器会关闭空闲达到该时长的客户端连接。因此，FE 连接池中通往其他 FE 的连接空闲达到该值的 80% 后，会在下次使用前被替换为新连接，避免在对端可能已经关闭的连接上发送请求。建议所有 FE 使用相同的取值。
 - 引入版本: -
 
+### `thrift_max_frame_size`
+
+- 默认值: 16384000
+- 类型: Int
+- 单位: 字节
+- 是否可变: Yes
+- 描述: FE 内存 Thrift 序列化/反序列化（`ConfigurableSerDesFactory`）、FE 出站 Thrift 连接池（`ThriftConnectionPool`）及入站 `ThriftServer` 连接允许的最大 Thrift 帧大小（以字节为单位）。设置为 `0` 或负值时，有效帧大小上限设为 `2147483647`（`Integer.MAX_VALUE`）。通过 `ADMIN SET FRONTEND CONFIG` 在线修改后无需重启 FE 即可动态生效。
+- 引入版本: v3.3.3
+
+### `thrift_max_message_size`
+
+- 默认值: 1073741824
+- 类型: Int
+- 单位: 字节
+- 是否可变: Yes
+- 描述: FE 内存 Thrift 反序列化（`ConfigurableSerDesFactory`）、FE 出站 Thrift 连接池读取（`ThriftConnectionPool`，如 `TabletCollector` 与 `TabletStatMgr`）以及入站 `ThriftServer` 请求（如 BE 全量 `report` 上报）允许的最大 Thrift 消息大小（以字节为单位）。设置正值时按该字节上限进行检查；设置为 `0` 或负值（例如 `-1`）时表示禁用消息大小限制（无上限）。通过 `ADMIN SET FRONTEND CONFIG` 在线修改后，对新建连接以及连接池复用和服务端长连接均动态生效，无需重启 FE。
+- 引入版本: v3.3.3
+
+### `thrift_max_recursion_depth`
+
+- 默认值: 64
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: FE 在 `ConfigurableSerDesFactory`、出站 `ThriftConnectionPool` 连接及入站 `ThriftServer` 连接上进行 Thrift 反序列化和跳过未知字段时允许的最大嵌套递归深度。设置为 `0` 或负值时，有效上限设为 `2147483647`（`Integer.MAX_VALUE`）。通过 `ADMIN SET FRONTEND CONFIG` 在线修改后无需重启 FE 即可动态生效。
+- 引入版本: v3.3.3
+
 ### `thrift_rpc_max_body_size`
 
 - 默认值: -1
@@ -1386,7 +1422,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
   默认值 `0` 表示关闭该检查：无论滞留多久，所有排队连接都会被处理。默认关闭是因为上述前提并不适用于所有调用方，而排队中的连接并未携带服务端可读取的截止时间。各类调用方实际使用的超时相差四个数量级：FE 内部普通 RPC 在 `thrift_rpc_timeout_ms`（10 秒）后放弃；而从 Follower 转发到 Leader 的语句会等待会话执行超时加 `thrift_rpc_timeout_ms`——按 `query_timeout` 默认值约为 310 秒，按 `insert_timeout` 默认值约为 4 小时；BE 的 Stream Load 与事务提交 RPC 则等待 `stream_load_thrift_rpc_timeout_ms`（60 秒）与该导入任务 `timeout_second` 四分之一中的较大值。由于 `query_timeout`、`insert_timeout` 和 `timeout_second` 均可由用户设置且没有上限，不存在对所有集群都安全的固定值：任何短到足以加快恢复的超时，都可能在它本应缓解的饱和期间，切断客户端仍在等待的转发语句。
 
   请按集群启用，取值应高于该集群客户端实际依赖的最大截止时间——依据该集群的 `query_timeout` 与 `insert_timeout` 推导。每次丢弃都会计入 `starrocks_fe_thrift_server_expired_connections_total`，并输出一条标明对端地址、经过限流的 WARN 日志。无论是否启用该检查，`starrocks_fe_thrift_server_queue_wait_ms` 都会报告队列等待时间，可据此在启用前确定取值。
-- 引入版本: v4.2.0
+- 引入版本: v4.1.6
 
 ## 元数据和集群管理
 
@@ -1443,6 +1479,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: No
 - 描述: StarRocks journal 使用的 Berkeley DB Java Edition (JE) 环境的后台清理线程数。此值在 `BDBEnvironment.initConfigs` 中的环境初始化期间读取，并使用 `Config.bdbje_cleaner_threads` 应用于 `EnvironmentConfig.CLEANER_THREADS`。它控制 JE 日志清理和空间回收的并行度；增加它可以加快清理速度，但代价是会增加额外的 CPU 和 I/O 干扰前台操作。更改仅在 BDB 环境（重新）初始化时生效，因此需要重启前端才能应用新值。
 - 引入版本: v3.2.0
+
+### `bdbje_free_disk_size`
+
+- 默认值: 5368709120
+- 类型: Long
+- 单位: 字节
+- 是否可变: No
+- 描述: Berkeley DB JE（bdb-je）在 `meta_dir` 所在磁盘卷上保留的空闲空间。默认值为 5 GiB，与 bdb-je 的默认值相同。FE 启动时也会检查该值，如果磁盘卷的剩余空间小于该值，FE 拒绝启动。如果元数据盘快满导致 FE 无法启动，可以临时调小该值，让 bdb-je 能够打开并回收其保留的文件。bdb-je 的日常维护需要这部分空闲空间，如果设置的值远小于默认值，FE 虽然能启动，但可能拒绝元数据写入。修改后需重启 FE 生效。
+- 引入版本: v4.2.0
 
 ### `bdbje_heartbeat_timeout_second`
 
@@ -1595,7 +1640,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 字节
 - 是否可变: Yes
 - 描述: 自上次日志滚动以来写入的元数据日志条目总大小超过该值后，将创建新的日志文件（在每个写入批次之后检查）。该参数是对 `edit_log_roll_num` 的补充，适用于单条日志条目较大的场景，可以按大小（而不仅按条数）限制 FE 重启时需要回放的日志量。`0`（默认值）表示禁用基于大小的触发；`edit_log_roll_num` 始终生效。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `edit_log_roll_num`
 
@@ -1633,13 +1678,14 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: FE 全局异步调度线程池中的线程数，用于处理来自 Connector 写入路径的 “refresh other FE” 后台任务。这些线程仅负责调度后台刷新任务，不会直接向其他 FE 发送刷新 RPC。修改后可在运行中的 FE 上动态生效，无需重启。
 - 引入版本: -
 
-### `iceberg_commit_invalidate_other_fe_timeout_ms`
+### `external_table_commit_invalidate_other_fe_timeout_ms`
 
 - 默认值: 3000
+- 别名: `iceberg_commit_invalidate_other_fe_timeout_ms`, `hive_commit_invalidate_other_fe_timeout_ms`, `paimon_commit_invalidate_other_fe_timeout_ms`
 - 类型: Int
 - 单位: 毫秒
 - 是否可变: Yes
-- 描述: Iceberg 表提交（INSERT、INSERT OVERWRITE、DELETE、UPDATE、MERGE 或 compaction）返回前，等待其他 FE 删除该表缓存的最长时间，使语句返回后在任意 FE 上查询都能看到这次提交。在该时间内没有响应的 FE 由后台刷新更新。滚动升级期间，旧版本的 FE 会改为刷新该表，因此一次提交最多可能等待这么久。设置为 0 或更小的值表示不等待。
+- 描述: 外部 catalog 中的表发生变更后，语句返回前等待其他 FE 删除该表缓存的最长时间，使语句返回后在任意 FE 上查询都能看到这次变更。会等待的语句：Iceberg 表为 INSERT、INSERT OVERWRITE、DELETE、UPDATE、MERGE、compaction、TRUNCATE TABLE、ALTER TABLE 和 DROP TABLE；Hive 表为 INSERT、INSERT OVERWRITE、TRUNCATE TABLE、DROP TABLE 和 ALTER TABLE ADD PARTITION；Paimon 表为 INSERT、INSERT OVERWRITE、TRUNCATE TABLE 和 DROP TABLE。在该时间内没有响应的 FE 由后台刷新更新。滚动升级期间，旧版本的 FE 或者改为刷新该表（因此一条语句最多可能等待这么久），或者保留缓存直到后台刷新。设置为 0 或更小的值表示不等待。该参数取代了别名中列出的各连接器参数，用这些旧名设置仍然生效。
 - 引入版本: -
 
 ### `refresh_other_fe_rpc_executor_thread_num`
@@ -1798,6 +1844,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 当 StarRocks 反序列化 `information_schema.task_runs` 的 TaskRun 历史行时，损坏或无效的 JSON 行通常会导致反序列化记录警告并抛出 RuntimeException。如果此项设置为 `true`，系统将捕获反序列化错误，跳过格式错误的记录，并继续处理剩余行而不是使查询失败。这将使 `information_schema.task_runs` 查询能够容忍 `_statistics_.task_run_history` 表中的错误条目。请注意，启用它将静默丢弃损坏的历史记录（潜在数据丢失），而不是显式报错。
 - 引入版本: v3.3.3, v3.4.0, v3.5.0
 
+### `image_download_speed_limit_mb_per_second`
+
+- 默认值: 300
+- 类型: Int
+- 单位: MB/s
+- 是否可变: Yes
+- 描述: FE 从其他 FE 下载元数据镜像文件时的最大速度。每次 checkpoint 完成后都会下载镜像：Leader FE 从生成镜像的 FE 下载，其他 FE 再从 Leader FE 下载。镜像文件与 BDB JE 元数据日志写在同一块磁盘上，以磁盘的最大速度写入镜像会拖慢元数据日志的写入。FE 启动时从 helper 节点下载镜像（例如新 FE 加入集群时）不受此限制。取值小于或等于 `0` 表示不限速。修改后从下一次下载开始生效。
+- 引入版本: v4.2.1
+
+### `image_download_sync_interval_mb`
+
+- 默认值: 100
+- 类型: Int
+- 单位: MB
+- 是否可变: Yes
+- 描述: FE 从其他 FE 下载元数据镜像文件时，每写入这么多数据就将文件刷盘一次，而不是等下载完成后一次性刷盘。一次性刷入几 GB 的镜像会让元数据盘在整个写入期间保持繁忙，同一块磁盘上的元数据日志写入需要排队等待。取值小于或等于 `0` 表示只在下载完成后刷盘一次。修改后从下一次下载开始生效。
+- 引入版本: v4.2.1
+
 ### `leader_activation_drain_timeout_sec`
 
 - 默认值: 180
@@ -1894,6 +1958,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 存储元数据的目录。
 - 引入版本: -
 
+### `metadata_ignore_image_checksum_error`
+
+- 默认值: false
+- 类型: Boolean
+- 单位: -
+- 是否可变: Yes
+- 描述: 是否接受未通过 checksum 校验的元数据 image，即内容与其 checksum 不一致的 image，或者没有 checksum 的 v2 image。默认情况下，FE 从其他 FE 下载到这样的 image 时会拒收，从自身元数据目录加载这样的 image 时无法启动。如果值为 `TRUE`，FE 会接受或加载该 image，并在 **fe.log** 中记录一条警告。仅在 checksum 校验本身出错时用于恢复，恢复后请改回 `FALSE`：该值为 `TRUE` 时，一个 FE 上损坏的 image 可能被其他 FE 加载。
+- 引入版本: v4.2.1
+
 ### `metadata_ignore_unknown_operation_type`
 
 - 默认值: false
@@ -1910,7 +1983,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: 字节
 - 是否可变: Yes
 - 描述: FE 用于 gzip 和 zlib 压缩的堆外缓冲区的总大小上限，例如查询 profile 存入 `ProfileManager` 之前的压缩。使用堆外缓冲区进行压缩，可以避免 JVM 在压缩期间阻塞垃圾回收；否则在堆中仍有可回收空间时，内存分配也可能因 `OutOfMemoryError` 而失败。无论数据大小，每个进行中的压缩都使用两个 256 KB 的缓冲区，因此默认值允许同时进行 256 个压缩。当在此上限内没有可用的缓冲区时，数据会像之前一样在堆上压缩。运行时调小该值，会在缓冲区归还时生效。设置为 `0` 即关闭堆外压缩：所有数据改为在堆上分小块压缩，已分配的堆外缓冲区会被释放。
-- 引入版本: -
+- 引入版本: v4.2.0
 
 ### `profile_info_format`
 

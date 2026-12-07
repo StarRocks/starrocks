@@ -25,8 +25,6 @@ public:
 
     ~MapTypeInfo() override = default;
 
-    void shallow_copy(void* dest, const void* src) const override { CHECK(false); }
-
     void deep_copy(void* dest, const void* src, const TypeInfoAllocator* allocator) const override { CHECK(false); }
 
     void direct_copy(void* dest, const void* src) const override { CHECK(false); }
@@ -55,8 +53,8 @@ protected:
     }
 
 private:
-    TypeInfoPtr _key_type;
-    TypeInfoPtr _value_type;
+    const TypeInfoPtr _key_type;
+    const TypeInfoPtr _value_type;
 };
 
 TypeInfoPtr get_map_type_info(const TypeInfoPtr& key_type, const TypeInfoPtr& value_type) {

@@ -25,7 +25,7 @@ Paimon catalog 是一种 external catalog，可以让您在不进行数据导入
 
 ## 使用注意事项
 
-Paimon catalog 支持查询数据、创建和删除 Paimon 数据库与表，以及通过 INSERT INTO、INSERT OVERWRITE 和 CREATE TABLE AS SELECT 写入数据。不支持 UPDATE、DELETE 和 CREATE TABLE LIKE。
+Paimon catalog 支持查询数据。自 v4.2.1 起，还支持创建和删除 Paimon 数据库与表，以及通过 INSERT INTO、INSERT OVERWRITE 和 CREATE TABLE AS SELECT 写入数据。不支持 UPDATE、DELETE 和 CREATE TABLE LIKE。
 
 ## Paimon to StarRocks data types
 
@@ -703,6 +703,8 @@ DROP Catalog paimon_catalog_fs;
 
 ## 创建和删除 Paimon 数据库与表
 
+该功能自 v4.2.1 起支持。
+
 以下操作直接创建或删除 Paimon 原生对象。示例使用已有的 `paimon_catalog_fs` catalog，其 warehouse 和存储凭证已配置。
 
 ### CREATE DATABASE
@@ -845,6 +847,8 @@ DROP DATABASE IF EXISTS paimon_catalog_fs.ddl_demo;
 
 ## 向 Paimon 写入数据
 
+该功能自 v4.2.1 起支持。
+
 可以使用 `INSERT INTO ... VALUES` 或 `INSERT INTO ... SELECT` 向 Paimon catalog 中的原生 file-store 表写入数据。Append-only 表支持 `bucket = -1` 或正数固定分桶。主键表要求正数固定分桶和 `deduplicate` 合并引擎。写入已有主键会执行整行 upsert，不是部分列更新。
 
 ```sql
@@ -928,6 +932,8 @@ FE 发布 Paimon 原生快照后，数据才对读取可见。空输入的 INSER
 
 ### 查看计划扫描的数据量
 
+该功能自 v4.2.1 起支持。
+
 `EXPLAIN VERBOSE` 和 `EXPLAIN COSTS` 会为每个 Paimon 扫描节点显示候选文件指标，普通 `EXPLAIN` 不显示该指标块：
 
 ```text
@@ -959,6 +965,27 @@ FE 发布 Paimon 原生快照后，数据才对读取可见。空输入的 INSER
 `cardinality` 仍表示优化器估算的输出行数，可能受谓词和 `LIMIT` 影响而减少。`data_file_rows` 不会被该输出估算值截断。
 字节数统计整个候选数据文件，不包含删除文件或索引文件，也不考虑列投影、页裁剪、缓存命中或提前结束执行。
 它反映候选扫描数据量，不表示实际 I/O、输出大小或执行限制。因此，即使 `LIMIT` 很小，仍可能选中很大的文件。
+
+### 查看全局索引决策
+
+该功能自 v4.2.1 起支持。
+
+物理 `EXPLAIN` 会为每个 Paimon 数据扫描显示全局索引配置模式、所选路径和规划结果。
+分布式索引成功应用后，`EXPLAIN VERBOSE` 和 `EXPLAIN COSTS` 还会显示索引详情。
+
+```text
+0:PaimonScanNode
+   Paimon Global Index: mode=auto, path=distributed, result=applied
+     index_type=btree, indexed_columns=[id], snapshot_id=5
+     shards=3/3, candidate_row_ids=1
+```
+
+`shards` 显示已校验和预期的 shard 数。`candidate_row_ids` 是分布式索引返回的去重行 ID 数，取值在剩余谓词过滤之前。
+空索引结果也可显示为 `applied`，候选数为零。`Paimon Scan Metrics` 显示候选文件的元数据汇总。
+
+`sdk_managed` 表示 `local` 模式将索引选择交给 Paimon SDK。`skipped` 表示扫描没有发起分布式索引请求。
+`auto` 模式下的 `fallback` 表示分布式尝试失败，随后在 SDK 索引求值关闭的情况下完成普通 Paimon split 规划。
+详细计划会显示跳过或回退的原因，`TRACE VALUES EXTERNAL` 提供底层错误的更多信息。
 
 ## 从 Paimon 导入数据
 
