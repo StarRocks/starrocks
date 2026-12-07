@@ -39,13 +39,6 @@ select cardinality(m), m[cast('2020-02-02' as date)], cardinality(a) from v_unty
 -- result:
 1	1	1
 -- !result
-create view v_legacy as select coalesce(map{cast('2020-02-02' as date):1}, MAP<BOOLEAN,BOOLEAN>{}) m, coalesce([cast('2020-02-02' as date)], ARRAY<BOOLEAN>[]) a;
--- result:
--- !result
-select cardinality(m), m[cast('2020-02-02' as date)], cardinality(a) from v_legacy;
--- result:
-1	1	1
--- !result
 drop database db_${uuid0};
 -- result:
 -- !result

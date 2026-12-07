@@ -28,6 +28,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.transformer.ExpressionMapping;
 import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
 import com.starrocks.type.ArrayType;
+import com.starrocks.type.BooleanType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.type.MapType;
 import com.starrocks.type.NullType;
@@ -461,17 +462,11 @@ public class AnalyzeExprTest {
     }
 
     @Test
-    public void testEmptyCollectionLiteralWithBooleanStandIn() {
-        // Older versions persisted an untyped empty literal in a view or materialized view definition with a
-        // BOOLEAN stand-in for its NULL types. Such a literal still resolves as an untyped one.
-        Assertions.assertEquals(ArrayType.ARRAY_NULL, firstOutputType("select ARRAY<BOOLEAN>[]"));
-        Assertions.assertEquals(ArrayType.ARRAY_NULL, firstOutputType("select ARRAY<ARRAY<BOOLEAN>>[]"));
-        Assertions.assertEquals(new MapType(NullType.NULL, NullType.NULL),
-                firstOutputType("select MAP<BOOLEAN,BOOLEAN>{}"));
-        Assertions.assertEquals(new MapType(NullType.NULL, NullType.NULL),
+    public void testRenderMapLiteralWithNullType() {
+        // A declared BOOLEAN type is a real type, unlike the BOOLEAN stand-in printed for a NULL type.
+        Assertions.assertEquals(new ArrayType(BooleanType.BOOLEAN), firstOutputType("select ARRAY<BOOLEAN>[]"));
+        Assertions.assertEquals(new MapType(IntegerType.INT, BooleanType.BOOLEAN),
                 firstOutputType("select MAP<INT,BOOLEAN>{}"));
-        analyzeSuccess("select coalesce(map{to_date('2020-02-02'):1}, MAP<BOOLEAN,BOOLEAN>{})");
-        analyzeSuccess("select coalesce([to_date('2020-02-02')], ARRAY<BOOLEAN>[])");
 
         // A map whose type still contains NULL renders without the BOOLEAN stand-in and keeps its type.
         for (String sql : new String[] {"select map{}", "select map{1:NULL}", "select map{1:[]}"}) {

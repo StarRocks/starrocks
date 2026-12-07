@@ -10,6 +10,4 @@ create view v_typed as select ARRAY<INT>[] a, MAP<INT,VARCHAR(10)>{} m;
 select typeof(a), typeof(m) from v_typed;
 create view v_untyped as select coalesce(map{cast('2020-02-02' as date):1}, map{}) m, coalesce([cast('2020-02-02' as date)], []) a;
 select cardinality(m), m[cast('2020-02-02' as date)], cardinality(a) from v_untyped;
-create view v_legacy as select coalesce(map{cast('2020-02-02' as date):1}, MAP<BOOLEAN,BOOLEAN>{}) m, coalesce([cast('2020-02-02' as date)], ARRAY<BOOLEAN>[]) a;
-select cardinality(m), m[cast('2020-02-02' as date)], cardinality(a) from v_legacy;
 drop database db_${uuid0};
