@@ -2552,6 +2552,15 @@ public class Config extends ConfigBase {
     public static long routine_load_task_timeout_second = 60;
 
     /**
+     * The execution mode of a new Kafka routine load job that does not set execution_mode. "coordinated" loads each
+     * round of the job as one transaction planned and committed by FE and executed on several nodes; "classic" loads
+     * each task on one BE. Changing it does not affect existing jobs.
+     */
+    @ConfField(mutable = true, comment = "The execution mode of a new Kafka routine load job that does not set " +
+            "execution_mode: coordinated or classic")
+    public static String routine_load_default_execution_mode = "classic";
+
+    /**
      * The upper bound of the retry wait of a coordinated routine load job after consecutive failed rounds. The wait
      * doubles from 1s with each failure. While the failed rounds all ran out of time, the wait stays within the job's
      * max_consume_duration, or 1s if that is shorter. The next round starts after this wait or the job's load_interval,

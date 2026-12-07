@@ -15,6 +15,9 @@
 package com.starrocks.load.routineload;
 
 import com.starrocks.common.AnalysisException;
+import com.starrocks.common.Config;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.util.Locale;
 
@@ -30,6 +33,8 @@ public enum RoutineLoadExecutionMode {
     COORDINATED(200, 1);
 
     public static final String PROPERTY = "execution_mode";
+
+    private static final Logger LOG = LogManager.getLogger(RoutineLoadExecutionMode.class);
 
     private final long minLoadIntervalMs;
     private final long defaultLoadIntervalSecond;
@@ -77,6 +82,20 @@ public enum RoutineLoadExecutionMode {
         try {
             return parse(value);
         } catch (AnalysisException e) {
+            return CLASSIC;
+        }
+    }
+
+    /**
+     * Returns the mode of a new Kafka job that does not set one. An invalid config value falls back to CLASSIC, the
+     * behavior before execution modes existed.
+     */
+    public static RoutineLoadExecutionMode defaultForNewJob() {
+        try {
+            return parse(Config.routine_load_default_execution_mode);
+        } catch (AnalysisException e) {
+            LOG.warn("invalid routine_load_default_execution_mode {}, new jobs use classic",
+                    Config.routine_load_default_execution_mode);
             return CLASSIC;
         }
     }

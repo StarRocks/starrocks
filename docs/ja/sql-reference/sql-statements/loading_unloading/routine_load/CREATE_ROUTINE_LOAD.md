@@ -107,13 +107,17 @@ PARTITION (p1, p2, p3)
 PROPERTIES ("<key1>" = "<value1>"[, "<key2>" = "<value2>" ...])
 ```
 
+<<<<<<< StarRocks
 v4.2.1 以降、以下のプロパティは説明的な名前でも設定できます。1 つのステートメントで同じプロパティの 2 つの名前を両方設定することはできません。SHOW CREATE ROUTINE LOAD は、プロパティを最後に設定したときの名前で返します。ジョブのプロパティを説明的な名前で設定すると、[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) が返す `JobProperties` フィールドには、従来のキー（`maxBatchIntervalS` など）に加えて説明的な名前のキー（`loadInterval` など）も含まれ、いずれも切り上げ後に実際に適用される値を示します。
+=======
+以下のプロパティは、説明的な名前でも設定できます。1 つのステートメントで同じプロパティの 2 つの名前を両方設定することはできません。SHOW CREATE ROUTINE LOAD は、プロパティを最後に設定したときの名前で返します。ジョブのプロパティを説明的な名前で設定した場合、またはジョブが `coordinated` 実行モードで実行される場合、[SHOW ROUTINE LOAD](SHOW_ROUTINE_LOAD.md) が返す `JobProperties` フィールドには、従来のキー（`maxBatchIntervalS` など）に加えて説明的な名前のキー（`loadInterval` など）も含まれ、いずれも切り上げ後に実際に適用される値を示します。
+>>>>>>> celerdata-enterprise
 
 | 説明的な名前 | 従来の名前 | 説明的な名前の値 |
 | ------------ | ---------- | ---------------- |
 | `max_concurrency` | `desired_concurrent_number` | 従来の名前と同じです。 |
 | `max_error_rows` | `max_error_number` | 従来の名前と同じです。 |
-| `load_interval` | `max_batch_interval` | 単位 `ms` または `s` 付きの時間（例: `"500ms"`、`"10s"`）。最小値: `5s`。値は秒単位に切り上げられます。 |
+| `load_interval` | `max_batch_interval` | 単位 `ms` または `s` 付きの時間（例: `"500ms"`、`"10s"`）。最小値: `classic` 実行モードでは `5s`、`coordinated` 実行モードでは `200ms`。`classic` 実行モードでは値が秒単位に切り上げられます。 |
 | `error_window_rows` | `max_batch_rows` | エラーデータ検出ウィンドウの行数、つまり `10 * max_batch_rows`。最小値: `2000000`。値は 10 で割って切り上げられます。 |
 | `max_consume_duration` | `task_consume_second` | 単位 `ms` または `s` 付きの時間。値は秒単位に切り上げられます。 |
 | `load_timeout` | `task_timeout_second` | 単位 `ms` または `s` 付きの時間。値は秒単位に切り上げられ、切り上げ後も `max_consume_duration` より大きくなければなりません。 |
@@ -122,6 +126,20 @@ v4.2.1 以降、以下のプロパティは説明的な名前でも設定でき�
 
 説明的な名前は、それをサポートするバージョンでのみ使用できます。説明的な名前を使うステートメントは、説明的な名前で設定したプロパティを持つジョブの SHOW CREATE ROUTINE LOAD の出力も含め、それより前のバージョンでは `load_interval is invalid property` などのエラーになります。ローリングアップグレード中は、Leader FE のアップグレード後に説明的な名前を使用してください。
 
+<<<<<<< StarRocks
+=======
+
+#### `execution_mode`
+
+**必須**: いいえ\
+**説明**: ジョブがデータをロードする方法。有効な値:
+
+- `coordinated`: ジョブの各ラウンドが、新しいデータのあるパーティションを 1 つのトランザクションでロードします。FE がパーティションを複数のノード上のインスタンスに割り当てて消費させ、トランザクションをコミットします。ジョブがデータに追いついている間は `load_interval`（デフォルト `1s`、最小 `200ms`）ごとに新しいデータを確認し、遅れている間は前のラウンドのコミット後すぐに次のラウンドを開始します。`desired_concurrent_number`（または `max_concurrency`）は 1 ラウンドのインスタンス数の上限です。ジョブの開始時はノードごとに最大 1 つのインスタンスで、遅れている間はインスタンス数がこの上限まで倍増し、ノード数を超えることもあります。各インスタンスはノードのタスクスロットを 1 つ使用します（各ノードのスロット数は FE パラメーター `max_routine_load_task_num_per_be` で設定します）。ジョブで設定した値は FE パラメーター `max_routine_load_task_concurrent_num` による制限を受けません。Kafka ジョブのみがこのモードをサポートします。
+- `classic`: ジョブの各タスクが 1 つの BE で一部のパーティションをロードし、その BE がタスクのトランザクションをコミットします。
+
+デフォルト値: ジョブ作成時の FE パラメーター `routine_load_default_execution_mode` の値（変更しない場合は `classic`）。このプロパティより前に作成されたジョブは `classic` モードで実行されます。ジョブが一時停止している間は ALTER ROUTINE LOAD でこのプロパティを変更でき、再開後は消費の進捗から続行します。すべてのノードが `coordinated` モードをサポートしていない場合（ローリングアップグレード中など）、`coordinated` ジョブのそのラウンドは `classic` の方法で実行されます。
+
+>>>>>>> celerdata-enterprise
 #### `desired_concurrent_number`
 
 **必須**: いいえ\
@@ -132,12 +150,12 @@ v4.2.1 以降、以下のプロパティは説明的な名前でも設定でき�
 - `desired_concurrent_number`: 単一の Routine Load ジョブの期待されるタスク並行性。デフォルト値: `3`。
 - `max_routine_load_task_concurrent_num`: Routine Load ジョブのデフォルトの最大タスク並行性で、`5` です。 [FE dynamic parameter](../../../../administration/configuration/FE_parameters/FE_parameters.md#configure-fe-dynamic-parameters) を参照してください。
 
-最大の実際のタスク並行性は、生存している BE ノードの数または消費されるパーティションの数によって決定されます。
+最大の実際のタスク並行性は、生存している BE ノードの数または消費されるパーティションの数によって決定されます。以上は `classic` 実行モードの説明です。`coordinated` 実行モードについては `execution_mode` を参照してください。
 
 #### `max_batch_interval`
 
 **必須**: いいえ\
-**説明**: タスクのスケジューリング間隔、つまりタスクが実行される頻度。単位: 秒。値の範囲: `5` ~ `60`。デフォルト値: `10`。10 秒以上の値を設定することをお勧めします。スケジューリングが 10 秒未満の場合、ロード頻度が高すぎるために多くのタブレットバージョンが生成されます。
+**説明**: タスクのスケジューリング間隔、つまりタスクが実行される頻度。単位: 秒。値の範囲: `5` ~ `60`。デフォルト値: `10`。10 秒以上の値を設定することをお勧めします。スケジューリングが 10 秒未満の場合、ロード頻度が高すぎるために多くのタブレットバージョンが生成されます。`coordinated` 実行モードでは、デフォルト値は `1`、最小値は `1` で、`load_interval` で 1 秒未満の間隔を設定できます。
 
 #### `max_batch_rows`
 
