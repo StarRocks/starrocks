@@ -563,12 +563,16 @@ public class AST2SQLVisitor extends AST2StringVisitor {
     public String visitMapExpr(MapExpr node, Void context) {
         StringBuilder sb = new StringBuilder();
         Type nodeType = node.getType();
-        if (nodeType != null && nodeType.isMapType()) {
-            sb.append(AnalyzerUtils.replaceNullType2Boolean(nodeType).toString());
+        // An unanalyzed map{...} / map(k, v) only carries the ANY_MAP placeholder from the parser, whose
+        // toString() is not valid SQL. A map whose type still contains NULL, such as an untyped map{}, took
+        // that type from the context, and printing the BOOLEAN stand-in would freeze a type the original did
+        // not have (the same reason visitArrayExpr omits it). In both cases print the untyped MAP{...}
+        // constructor (uppercase, like the other keywords and type names printed here) and let analysis infer
+        // the type.
+        if (nodeType != null && nodeType.isMapType()
+                && AnalyzerUtils.replaceNullType2Boolean(nodeType).equals(nodeType)) {
+            sb.append(nodeType.toString());
         } else {
-            // An unanalyzed map{...} / map(k, v) only carries the ANY_MAP placeholder from the parser, whose
-            // toString() is not valid SQL. Print the untyped MAP{...} constructor (uppercase, like the other
-            // keywords and type names printed here) and let analysis infer the type.
             sb.append("MAP");
         }
         sb.append("{");

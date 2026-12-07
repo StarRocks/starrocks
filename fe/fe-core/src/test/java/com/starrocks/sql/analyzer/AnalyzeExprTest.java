@@ -27,6 +27,7 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.transformer.ExpressionMapping;
 import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
+import com.starrocks.type.Type;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
@@ -598,6 +599,29 @@ public class AnalyzeExprTest {
         analyzeSuccess("select coalesce(struct(to_date(\"2020-02-02 00:00:00\")), NULL)");
         analyzeSuccess("select ifnull(map{to_date(\"2020-02-02 00:00:00\"):1}, map{})");
         analyzeSuccess("select map_from_arrays([1, 2], NULL)");
+    }
+
+    @Test
+    public void testRenderMapLiteralWithNullType() {
+        // A map whose type still contains NULL took that type from the context. It renders without the BOOLEAN
+        // stand-in for NULL, which would otherwise turn into a real declared type on the way back in.
+        for (String sql : new String[] {"select map{}", "select map{1:NULL}", "select map{1:[]}"}) {
+            String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView(sql));
+            Assertions.assertFalse(rendered.contains("BOOLEAN"), rendered);
+            Assertions.assertEquals(firstOutputType(sql), firstOutputType(rendered), rendered);
+        }
+        // analyzeSuccess analyzes the rendered SQL again: a frozen MAP<TINYINT,BOOLEAN> has no common type with
+        // MAP<TINYINT,DATE>.
+        analyzeSuccess("select coalesce(map{1:to_date('2020-02-02')}, map{1:NULL})");
+
+        // A map without NULL in its type keeps rendering its declared type.
+        String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView("select MAP<INT,DATE>{1:NULL}"));
+        Assertions.assertTrue(rendered.contains("MAP<INT,DATE>{"), rendered);
+    }
+
+    private static Type firstOutputType(String sql) {
+        StatementBase statement = AnalyzeTestUtil.analyzeWithoutTestView(sql);
+        return ((QueryStatement) statement).getQueryRelation().getRelationFields().getFieldByIndex(0).getType();
     }
 
     @Test

@@ -1,0 +1,10 @@
+-- name: test_map_literal_null_type_in_view
+create database db_${uuid0};
+use db_${uuid0};
+CREATE TABLE t (k INT, m MAP<INT, DATE>) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, map{1:'2020-02-02'}), (2, NULL);
+CREATE VIEW v_null_value AS SELECT k, coalesce(m, map{1:NULL}) AS m2 FROM t;
+SELECT k, cardinality(m2), m2[1] FROM v_null_value ORDER BY k;
+CREATE VIEW v_empty AS SELECT k, coalesce(m, map{}) AS m2 FROM t;
+SELECT k, cardinality(m2), m2[1] FROM v_empty ORDER BY k;
+drop database db_${uuid0};
