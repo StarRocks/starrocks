@@ -63,6 +63,17 @@ public enum SkipReason {
      * log names the exact reason.
      */
     UNSUPPORTED_GENERATED_COLUMN,
+    /**
+     * The INSERT's query is not one SELECT the sampler can re-issue against {@code FILES()} or a single
+     * plain table: for example a set operation, CTE, join, subquery in FROM, a table modifier, or a
+     * projection {@code InsertPreSplitHook#hasSupportedProjectionShape} rejects. Recorded only for a
+     * target the sampled routes would otherwise accept, so INSERTs into other tables add nothing; a
+     * target whose partition checks fail before sampling records that check's reason instead.
+     * Not counted: {@code VALUES}, a SELECT without FROM, and subqueries or set operations built only
+     * from these. CTE references are not followed, so a query that reads a CTE in FROM is counted even
+     * when the CTE's rows are inline.
+     */
+    UNSUPPORTED_SOURCE_SHAPE,
     /** Catalog snapshot did not resolve the partition or base index — load surfaces this error. */
     METADATA_NOT_RESOLVED,
     /** Pre-submit phase (sample + plan + build job) exceeded its timeout. */

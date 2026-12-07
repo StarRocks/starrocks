@@ -24,7 +24,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <thread>
+
+#include "base/concurrency/countdown_latch.h"
 #include "base/failpoint/fail_point.h"
+#include "base/utility/defer_op.h"
 #include "common/config_network_fwd.h"
 
 namespace starrocks {
@@ -351,6 +356,58 @@ TEST_F(BrpcStubCacheTest, test_reset_failed_channels) {
     ASSERT_EQ(failed_group + 2, failed_stub->connection_group());
 }
 
+TEST_F(BrpcStubCacheTest, test_reset_failed_channels_during_stub_creation) {
+    // Exercise first-stub creation at the default limit as well as growth through both writer paths, the cache and
+    // a held pool. ThreadSanitizer detects an unsynchronized reset snapshot even if the race does not cause a crash.
+    for (const int connection_limit : {1, 4}) {
+        SCOPED_TRACE(connection_limit);
+        config::brpc_max_connections_per_server = connection_limit;
+        BrpcStubCache cache(_timer.get());
+        std::vector<std::pair<butil::EndPoint, std::shared_ptr<BrpcStubCache::StubPool>>> pools;
+        for (int i = 0; i < 64; ++i) {
+            butil::EndPoint endpoint;
+            ASSERT_EQ(0, str2endpoint("127.0.0.1", 12300 + i, &endpoint));
+            auto pool = cache.get_or_create_pool(endpoint);
+            ASSERT_NE(nullptr, pool);
+            ASSERT_TRUE(pool->snapshot_stubs().empty());
+            pools.emplace_back(endpoint, std::move(pool));
+        }
+
+        CountDownLatch reset_started(1);
+        std::atomic<bool> stop_reset{false};
+        std::thread reset_thread([&] {
+            cache.reset_failed_channels();
+            reset_started.count_down();
+            while (!stop_reset.load(std::memory_order_relaxed)) {
+                cache.reset_failed_channels();
+            }
+        });
+        DeferOp join_reset([&] {
+            stop_reset.store(true, std::memory_order_relaxed);
+            reset_thread.join();
+        });
+        reset_started.wait();
+
+        for (int stub_index = 0; stub_index < connection_limit; ++stub_index) {
+            for (size_t pool_index = 0; pool_index < pools.size(); ++pool_index) {
+                const auto& [endpoint, pool] = pools[pool_index];
+                auto stub =
+                        (pool_index + stub_index) % 2 == 0 ? cache.get_stub(endpoint) : pool->get_or_create(endpoint);
+                ASSERT_NE(nullptr, stub);
+            }
+        }
+
+        for (const auto& [endpoint, pool] : pools) {
+            const auto stubs = pool->snapshot_stubs();
+            ASSERT_EQ(connection_limit, stubs.size());
+            for (const auto& stub : stubs) {
+                ASSERT_NE(nullptr, stub);
+                ASSERT_EQ(endpoint, stub->endpoint());
+            }
+        }
+    }
+}
+
 TEST_F(BrpcStubCacheTest, test_failed_channel_reset_task) {
     config::brpc_failed_channel_reset_interval_s = 1;
     RefusingPort port;
@@ -452,5 +509,61 @@ TEST_F(BrpcStubCacheTest, lake_singleton_reinitialize_rebinds_pipeline_timer) {
     ASSERT_EQ(nullptr, cache->_channel_reset_task);
 }
 #endif
+
+TEST_F(BrpcStubCacheTest, get_or_create_pool_returns_stable_pool) {
+    BrpcStubCache cache(_timer.get());
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+
+    auto stub = cache.get_stub(address);
+    ASSERT_NE(nullptr, stub);
+
+    auto pool = cache.get_or_create_pool(stub->endpoint());
+    ASSERT_NE(nullptr, pool);
+    // Repeated lookups renew the deadline and return the same pool instance rather than recreating it.
+    ASSERT_EQ(pool.get(), cache.get_or_create_pool(stub->endpoint()).get());
+    // The pool holds the stub already created through get_stub.
+    ASSERT_EQ(stub.get(), pool->get_or_create(stub->endpoint()).get());
+}
+
+TEST_F(BrpcStubCacheTest, held_pool_survives_expiry_and_stays_shared) {
+    config::brpc_stub_expire_s = 1;
+    BrpcStubCache cache(_timer.get());
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+
+    auto stub = cache.get_stub(address);
+    ASSERT_NE(nullptr, stub);
+    const auto endpoint = stub->endpoint();
+    auto pool = cache.get_or_create_pool(endpoint);
+    ASSERT_NE(nullptr, pool);
+
+    // A caller holds the pool across the expiry window without going through the cache. The cleanup task must not
+    // evict a referenced pool, so later lookups for the same endpoint keep getting the same pool.
+    sleep(2);
+    ASSERT_EQ(pool.get(), cache.get_or_create_pool(endpoint).get());
+    ASSERT_EQ(stub.get(), cache.get_stub(endpoint).get());
+}
+
+TEST_F(BrpcStubCacheTest, idle_pool_is_evicted_after_expiry) {
+    config::brpc_stub_expire_s = 1;
+    BrpcStubCache cache(_timer.get());
+    TNetworkAddress address;
+    address.hostname = "127.0.0.1";
+    address.port = 123;
+
+    auto stub = cache.get_stub(address);
+    ASSERT_NE(nullptr, stub);
+    const auto endpoint = stub->endpoint();
+
+    // Hold no reference to the pool (a stub does not reference its pool). After the idle window the cleanup task
+    // evicts the map entry, so a fresh lookup builds an empty pool.
+    sleep(2);
+    auto fresh = cache.get_or_create_pool(endpoint);
+    ASSERT_NE(nullptr, fresh);
+    ASSERT_TRUE(fresh->snapshot_stubs().empty());
+}
 
 } // namespace starrocks

@@ -1,4 +1,5 @@
--- name: test_join_predicate_reuse_feedback
+-- name: test_join_predicate_reuse_feedback @sequential
+-- Plan Advisor state is shared by sessions on the same FE.
 CREATE TABLE `repro_la` (
   `id` int(11) NULL COMMENT "",
   `x` int(11) NULL COMMENT ""

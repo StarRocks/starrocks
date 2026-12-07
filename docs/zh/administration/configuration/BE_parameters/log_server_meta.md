@@ -56,7 +56,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Milliseconds
 - 是否动态：是
 - 描述：输出 Lake Compaction 详细 Profile 慢日志的耗时阈值。普通 Compaction Attempt 或并行 Compaction Subtask 完成后，仅当本次 Attempt 或 Subtask 的耗时大于等于该值时，StarRocks 才会输出一条包含任务标识、状态和完整 JSON Profile 的 INFO 日志。设置为 `0` 表示记录每个已完成的 Attempt 或 Subtask；调大该值可减少 INFO 日志量。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### load_rpc_slow_log_frequency_threshold_seconds
 
@@ -201,7 +201,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Boolean
 - 单位：-
 - 是否动态：否
-- 引入版本：v4.2.0
+- 引入版本：v4.1.3
 - 描述：是否对大部分外部 BE HTTP 接口启用 Basic Auth。凭证通过 Thrift `checkAuth` RPC 转发到 FE Leader 校验，用户/密码以 FE 端的认证体系（含 LDAP / security integration）为准。以下接口始终豁免：
   - Token 鉴权的内部传输（FE/BE 用于 tablet clone 和 load 错误文件拉取）：`/api/_tablet/_download`、`/api/_download_load`。这些接口仍由各自的 token 检查保护；开启 `enable_http_auth=true` **不**能弥补 `enable_token_check=false` 带来的安全损失。
   - Stream Load 及 transaction 接口，由 handler 内基于 load label + 表级授权识别身份：`/api/{db}/{table}/_stream_load`、`/api/transaction/{txn_op}`、`/api/transaction/load`。
@@ -214,7 +214,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Boolean
 - 单位：-
 - 是否动态：否
-- 引入版本：-
+- 引入版本：v4.2.0
 - 描述：是否启用 BE `/api/_stop_be` HTTP 接口（用于关闭 BE 进程）。设置为 `false` 时，对该接口的请求将返回 HTTP 403，且不会退出 BE 进程。该参数需重启 BE 才能生效。
 
 ### be_port
@@ -251,7 +251,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Seconds
 - 是否动态：是
 - 描述：BE 检查缓存的 bRPC stub 并重置连接已失败的 stub 的时间间隔。bRPC 会每隔几秒对已失败的连接进行健康检查，直到该连接被释放。如果目标地址不可达（例如 Kubernetes 中重启后的 BE Pod 的旧 IP 地址），每次检查都会打印 `Fail to wait EPOLLOUT` 日志。重置 stub 会释放已失败的连接，stub 在下一次 RPC 时建立新连接。小于或等于 `0` 的值表示关闭该检查。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### brpc_max_body_size
 
@@ -314,6 +314,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：Seconds
 - 是否动态：是
 - 描述：BRPC stub 缓存的过期时间，默认 60 minutes。
+- 引入版本：-
+
+### brpc_stub_selection_policy
+
+- 默认值：round_robin
+- 类型：String
+- 单位：-
+- 是否动态：是
+- 描述：当到某个远程 BE 有多个 bRPC 连接时（参见 `brpc_max_connections_per_server`），Exchange 发送每个 RPC 时选择连接的方式。有效值：`round_robin`，即 Exchange Channel 的所有 RPC 都通过该 Channel 创建时分配到的连接发送，各 Channel 按轮询方式分配连接。修改后对之后开始的查询生效。
 - 引入版本：-
 
 ### compress_rowbatches
@@ -565,7 +574,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：控制序列化的 chunk 大小超过压缩 codec 允许的最大输入大小时的行为。设置为 `true`（默认）时，StarRocks 记录一条警告日志并跳过压缩，以未压缩形式发送数据。设置为 `false` 时，StarRocks 返回 `InternalError` 并中止 RPC。
-- 引入版本：-
+- 引入版本：v4.2.0
 
 ### enable_threadpool_catch_task_exception
 
@@ -574,7 +583,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 单位：-
 - 是否动态：是
 - 描述：ThreadPool 的工作线程是否吞掉任务抛出的异常并继续执行下一个任务。设置为 `false`（默认）时，任务体外层没有 catch 语句，任务抛出的异常找不到处理者，会在抛出点终止 BE 进程。设置为 `true` 时，异常以 ERROR 级别记入日志，进程级指标 [`threadpool_task_exception_total`](../../management/monitoring/metric_details/t-z.md#threadpool_task_exception_total) 加一，工作线程继续执行下一个任务，进程得以存活。注意工作线程存活并不意味着任务是异常安全的：如果任务通过 `DeferOp` 或析构函数发出完成信号，而记录结果的语句被跳过，等待方会把该任务读作成功，因为未赋值的 `Status` 读出来就是 OK。此时故障不会报错，而是产生错误的结果。仅在需要缓解崩溃循环时将该项设置为 `true`，并预期相关故障会变为静默。
-- 引入版本：v4.2.0
+- 引入版本：v4.1.6
 
 ### ssl_private_key_path
 

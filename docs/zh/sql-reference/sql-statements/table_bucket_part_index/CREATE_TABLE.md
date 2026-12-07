@@ -1010,6 +1010,8 @@ PROPERTIES (
 
 ### 为基于范围分布的表指定 Tablet 目标大小
 
+该属性自 v4.2.1 起支持。
+
 *仅适用于基于范围分布的表*
 
 通过属性 `tablet_reshard_target_size` 可以为基于范围分布的表单独指定 Tablet 目标大小。当同名的 FE 配置项 `tablet_reshard_target_size` 为正数时，该表自动拆分、合并 Tablet 会以该属性值代替配置项的值。单位：字节。取值必须为正整数。

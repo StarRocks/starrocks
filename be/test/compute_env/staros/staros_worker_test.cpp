@@ -1976,6 +1976,16 @@ TEST_F(StarOSWorkerTest, retained_starlet_outlives_shutdown_release) {
     EXPECT_FALSE(held->is_ready());
 }
 
+TEST(RemoteIOSchedulerConfigTest, EnabledByDefault) {
+    const auto configs = config::list_configs();
+    const auto it = std::find_if(configs.begin(), configs.end(), [](const config::ConfigInfo& info) {
+        return info.name == "remote_io_scheduler_enable";
+    });
+    ASSERT_NE(configs.end(), it);
+    EXPECT_EQ("true", it->defval);
+    EXPECT_FALSE(it->valmutable);
+}
+
 // The remote I/O scheduler configs are only checked when the scheduler is going to run.
 TEST(RemoteIOSchedulerConfigTest, ValidateOnlyWhenEnabledWithCache) {
     SCOPED_UPDATE(int32_t, config::remote_read_query_weight, 0);
@@ -2007,10 +2017,18 @@ TEST(RemoteIOSchedulerConfigTest, ValidateRejectsInvalidValues) {
         SCOPED_UPDATE(int32_t, config::remote_read_io_threads, -1);
         EXPECT_TRUE(validate_remote_io_scheduler_config().is_invalid_argument());
     }
-    for (int32_t* weight : {&config::remote_read_query_weight, &config::remote_read_load_weight,
-                            &config::remote_read_compaction_weight, &config::remote_read_background_weight}) {
-        ScopedUpdater<int32_t> zero(*weight, 0);
-        EXPECT_TRUE(validate_remote_io_scheduler_config().is_invalid_argument());
+    for (int32_t* weight :
+         {&config::remote_read_query_weight, &config::remote_read_load_weight, &config::remote_read_compaction_weight,
+          &config::remote_read_background_weight, &config::remote_read_prefetch_weight}) {
+        for (int32_t invalid : {0, -1}) {
+            ScopedUpdater<int32_t> update(*weight, invalid);
+            EXPECT_TRUE(validate_remote_io_scheduler_config().is_invalid_argument()) << invalid;
+        }
+    }
+    {
+        SCOPED_UPDATE(int32_t, config::remote_read_prefetch_weight, 0);
+        EXPECT_NE(std::string::npos,
+                  validate_remote_io_scheduler_config().message().find("remote_read_prefetch_weight"));
     }
     {
         SCOPED_UPDATE(int32_t, config::remote_read_adaptive_min_inflight, 0);
@@ -2023,6 +2041,16 @@ TEST(RemoteIOSchedulerConfigTest, ValidateRejectsInvalidValues) {
     for (double decay_min : {0.0, -0.5, 1.5}) {
         SCOPED_UPDATE(double, config::remote_read_weight_decay_min, decay_min);
         EXPECT_TRUE(validate_remote_io_scheduler_config().is_invalid_argument()) << decay_min;
+    }
+    for (int32_t max_queued : {0, -1}) {
+        SCOPED_UPDATE(int32_t, config::remote_read_max_queued, max_queued);
+        const Status st = validate_remote_io_scheduler_config();
+        EXPECT_TRUE(st.is_invalid_argument()) << max_queued;
+        EXPECT_NE(std::string::npos, st.message().find("remote_read_max_queued")) << st;
+    }
+    {
+        SCOPED_UPDATE(int32_t, config::remote_read_max_queued, 1);
+        EXPECT_OK(validate_remote_io_scheduler_config());
     }
     {
         SCOPED_UPDATE(int64_t, config::remote_read_retain_prefetched_bytes, -1);
@@ -2052,6 +2080,8 @@ TEST(RemoteIOSchedulerConfigTest, OptionsFollowConfigs) {
     SCOPED_UPDATE(int32_t, config::remote_read_load_weight, 3);
     SCOPED_UPDATE(int32_t, config::remote_read_compaction_weight, 4);
     SCOPED_UPDATE(int32_t, config::remote_read_background_weight, 2);
+    SCOPED_UPDATE(int32_t, config::remote_read_prefetch_weight, 6);
+    SCOPED_UPDATE(int32_t, config::remote_read_max_queued, 1024);
 
     namespace fslib = staros::starlet::fslib;
     auto opts = remote_read_scheduler_options();
@@ -2062,16 +2092,52 @@ TEST(RemoteIOSchedulerConfigTest, OptionsFollowConfigs) {
     EXPECT_EQ(8, opts.adaptive_min_inflight);
     EXPECT_EQ(512, opts.weight_decay_ios);
     EXPECT_DOUBLE_EQ(0.25, opts.weight_decay_min);
+    EXPECT_EQ(1024, opts.max_queued);
     EXPECT_EQ(7, opts.weight(fslib::ReadWorkload::QUERY));
     EXPECT_EQ(3, opts.weight(fslib::ReadWorkload::LOAD));
     EXPECT_EQ(4, opts.weight(fslib::ReadWorkload::COMPACTION));
     EXPECT_EQ(2, opts.weight(fslib::ReadWorkload::OTHER_BACKGROUND));
+    EXPECT_EQ(6, opts.weight(fslib::ReadWorkload::PREFETCH));
+    EXPECT_EQ("7:3:4:2:6", describe_remote_read_weights(opts));
 
     SCOPED_UPDATE(int32_t, config::remote_read_io_threads, 1000);
     SCOPED_UPDATE(bool, config::remote_read_adaptive_limit, false);
     opts = remote_read_scheduler_options();
     EXPECT_EQ(1000, opts.io_threads);
     EXPECT_FALSE(opts.adaptive_limit);
+}
+
+// The default weights are those of a default-constructed scheduler, the read-ahead's weight included.
+TEST(RemoteIOSchedulerConfigTest, DefaultWeightsMatchStarlet) {
+    namespace fslib = staros::starlet::fslib;
+    EXPECT_EQ(5, config::remote_read_prefetch_weight);
+    const fslib::RemoteReadSchedulerOptions starlet_defaults;
+    const auto opts = remote_read_scheduler_options();
+    for (auto workload : {fslib::ReadWorkload::QUERY, fslib::ReadWorkload::LOAD, fslib::ReadWorkload::COMPACTION,
+                          fslib::ReadWorkload::OTHER_BACKGROUND, fslib::ReadWorkload::PREFETCH}) {
+        EXPECT_EQ(starlet_defaults.weight(workload), opts.weight(workload)) << static_cast<int>(workload);
+    }
+    EXPECT_EQ(starlet_defaults.max_queued, opts.max_queued);
+}
+
+// Each weight config sets the weight of its own workload only.
+TEST(RemoteIOSchedulerConfigTest, WeightsAreSetPerWorkload) {
+    namespace fslib = staros::starlet::fslib;
+    const auto before = remote_read_scheduler_options();
+    {
+        SCOPED_UPDATE(int32_t, config::remote_read_prefetch_weight, 2);
+        auto opts = remote_read_scheduler_options();
+        EXPECT_EQ(2, opts.weight(fslib::ReadWorkload::PREFETCH));
+        opts.workload_weights[static_cast<size_t>(fslib::ReadWorkload::PREFETCH)] =
+                before.weight(fslib::ReadWorkload::PREFETCH);
+        EXPECT_EQ(before.workload_weights, opts.workload_weights);
+    }
+    for (int32_t* weight : {&config::remote_read_query_weight, &config::remote_read_load_weight,
+                            &config::remote_read_compaction_weight, &config::remote_read_background_weight}) {
+        ScopedUpdater<int32_t> update(*weight, 100);
+        EXPECT_EQ(before.weight(fslib::ReadWorkload::PREFETCH),
+                  remote_read_scheduler_options().weight(fslib::ReadWorkload::PREFETCH));
+    }
 }
 
 // Disabled, or without the cache, the scheduler stays off and the old read-ahead keeps its configured value.
@@ -2142,6 +2208,129 @@ TEST(RemoteIOSchedulerConfigTest, EnableRejectsInvalidConfig) {
     EXPECT_TRUE(enable_remote_io_scheduler().is_invalid_argument());
     EXPECT_FALSE(remote_io_scheduler_enabled());
     EXPECT_EQ(nullptr, staros::starlet::fslib::RemoteReadScheduler::instance());
+}
+
+TEST(RemoteIOSchedulerConfigTest, EnableRejectsInvalidPrefetchWeight) {
+    SCOPED_UPDATE(bool, config::remote_io_scheduler_enable, true);
+    SCOPED_UPDATE(bool, config::datacache_enable, true);
+    SCOPED_UPDATE(bool, config::starlet_use_star_cache, true);
+    SCOPED_UPDATE(int32_t, config::remote_read_prefetch_weight, 0);
+    EXPECT_TRUE(enable_remote_io_scheduler().is_invalid_argument());
+    EXPECT_FALSE(remote_io_scheduler_enabled());
+    EXPECT_EQ(nullptr, staros::starlet::fslib::RemoteReadScheduler::instance());
+}
+
+// A remote_read_* update without a running scheduler is checked as at startup and otherwise only kept.
+TEST(RemoteIOSchedulerConfigTest, UpdateWithoutSchedulerChecksAndKeepsTheValue) {
+    SCOPED_UPDATE(bool, config::remote_io_scheduler_enable, true);
+    SCOPED_UPDATE(bool, config::datacache_enable, true);
+    SCOPED_UPDATE(bool, config::starlet_use_star_cache, true);
+    ASSERT_FALSE(remote_io_scheduler_enabled());
+    {
+        SCOPED_UPDATE(int32_t, config::remote_read_query_weight, 3);
+        EXPECT_OK(apply_remote_io_scheduler_config_update());
+    }
+    {
+        SCOPED_UPDATE(double, config::remote_read_weight_decay_min, 2.0);
+        EXPECT_TRUE(apply_remote_io_scheduler_config_update().is_invalid_argument());
+    }
+    // Without the scheduler configured, the values are not used and not checked.
+    SCOPED_UPDATE(bool, config::remote_io_scheduler_enable, false);
+    SCOPED_UPDATE(int32_t, config::remote_read_io_threads, -1);
+    EXPECT_OK(apply_remote_io_scheduler_config_update());
+}
+
+// The scheduler's executor is a StarRocks ThreadPool: it runs at most the threads it was last given, and its wait()
+// returns once the queued tasks have run as well.
+TEST(RemoteReadExecutorTest, ThreadPoolExecutorResizesAndWaitsForQueuedTasks) {
+    auto created = new_remote_read_executor(1);
+    ASSERT_TRUE(created.ok()) << created.status();
+    auto executor = std::move(created).value();
+    std::atomic<int> running{0};
+    std::atomic<int> most{0};
+    std::atomic<int> ran{0};
+    auto task = [&] {
+        const int now = ++running;
+        int seen = most.load();
+        while (now > seen && !most.compare_exchange_weak(seen, now)) {
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        --running;
+        ++ran;
+    };
+    for (int i = 0; i < 4; ++i) ASSERT_TRUE(executor->submit(task).ok());
+    executor->wait();
+    EXPECT_EQ(4, ran.load());
+    EXPECT_EQ(1, most.load());
+
+    ASSERT_TRUE(executor->set_max_threads(4).ok());
+    most = 0;
+    for (int i = 0; i < 8; ++i) ASSERT_TRUE(executor->submit(task).ok());
+    executor->wait();
+    EXPECT_EQ(12, ran.load());
+    EXPECT_GT(most.load(), 1);
+    EXPECT_LE(most.load(), 4);
+    // A size the pool refuses fails the resize.
+    EXPECT_FALSE(executor->set_max_threads(-1).ok());
+}
+
+// Hands the options to a scheduler the test owns, as the exported entry point does to the process-wide one.
+static RemoteReadSchedulerUpdate UpdateOf(staros::starlet::fslib::RemoteReadScheduler* scheduler) {
+    return [scheduler](const staros::starlet::fslib::RemoteReadSchedulerOptions& opts) -> Status {
+        const absl::Status st = scheduler->update(opts);
+        return st.ok() ? Status::OK() : Status::InvalidArgument(st.ToString());
+    };
+}
+
+// A running scheduler takes the remote_read_* configs: weights, max_queued and the adaptive switch at once, io_threads
+// through its executor; block_bytes stays as in force.
+TEST(RemoteIOSchedulerConfigTest, UpdateRunningSchedulerFromConfigs) {
+    namespace fslib = staros::starlet::fslib;
+    auto created = new_remote_read_executor(4);
+    ASSERT_TRUE(created.ok()) << created.status();
+    fslib::RemoteReadSchedulerOptions opts;
+    opts.io_threads = 4;
+    opts.executor = std::move(created).value();
+    fslib::RemoteReadScheduler scheduler(opts);
+    SCOPED_UPDATE(int32_t, config::remote_read_io_threads, 8);
+    SCOPED_UPDATE(int32_t, config::remote_read_query_weight, 3);
+    SCOPED_UPDATE(int32_t, config::remote_read_prefetch_weight, 7);
+    SCOPED_UPDATE(bool, config::remote_read_adaptive_limit, false);
+    SCOPED_UPDATE(int32_t, config::remote_read_max_queued, 1024);
+    ASSERT_OK(update_remote_io_scheduler(UpdateOf(&scheduler)));
+    EXPECT_EQ(8, scheduler.io_threads());
+    const auto in_force = scheduler.options();
+    EXPECT_EQ(3, in_force.weight(fslib::ReadWorkload::QUERY));
+    EXPECT_EQ(7, in_force.weight(fslib::ReadWorkload::PREFETCH));
+    EXPECT_FALSE(in_force.adaptive_limit);
+    EXPECT_EQ(1024, in_force.max_queued);
+    EXPECT_EQ(opts.block_bytes, in_force.block_bytes);
+}
+
+// An update the scheduler refuses is reported, and the scheduler keeps its options: one that runs its grants on its
+// own pool cannot change io_threads.
+TEST(RemoteIOSchedulerConfigTest, UpdateRefusedBySchedulerKeepsItsOptions) {
+    namespace fslib = staros::starlet::fslib;
+    fslib::RemoteReadSchedulerOptions opts;
+    opts.io_threads = 4;
+    fslib::RemoteReadScheduler scheduler(opts);
+    SCOPED_UPDATE(int32_t, config::remote_read_io_threads, 8);
+    SCOPED_UPDATE(int32_t, config::remote_read_query_weight, 3);
+    EXPECT_TRUE(update_remote_io_scheduler(UpdateOf(&scheduler)).is_invalid_argument());
+    EXPECT_EQ(4, scheduler.io_threads());
+    EXPECT_EQ(opts.weight(fslib::ReadWorkload::QUERY), scheduler.options().weight(fslib::ReadWorkload::QUERY));
+}
+
+// Marked running without a process-wide scheduler, which a unit test never starts: the exported update entry point
+// refuses it.
+TEST(RemoteIOSchedulerConfigTest, UpdateWithoutSchedulerInstanceIsRefused) {
+    SCOPED_UPDATE(bool, config::remote_io_scheduler_enable, true);
+    SCOPED_UPDATE(bool, config::datacache_enable, true);
+    SCOPED_UPDATE(bool, config::starlet_use_star_cache, true);
+    ASSERT_EQ(nullptr, staros::starlet::fslib::RemoteReadScheduler::instance());
+    g_remote_io_scheduler_enabled.store(true);
+    DeferOp restore([] { g_remote_io_scheduler_enabled.store(false); });
+    EXPECT_TRUE(apply_remote_io_scheduler_config_update().is_invalid_argument());
 }
 
 } // namespace starrocks

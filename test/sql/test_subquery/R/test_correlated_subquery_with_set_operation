@@ -1,0 +1,57 @@
+-- name: test_correlated_subquery_with_set_operation
+create table t_dim (dim_id int not null, dim_name varchar(50) null, dim_val decimal(18,6) null) duplicate key(dim_id) distributed by hash(dim_id) buckets 3 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t_dim values (1, 'a', 8), (2, 'b', 2.5), (3, null, null), (7, 'c', 6);
+-- result:
+-- !result
+select dim_id in (select dim_val from t_dim union all select dim_id as a1 from t_dim tr2 pivot (sum(dim_val) for (dim_val) in (8, 8)) where (dim_val + dim_id)) from t_dim;
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: Correlated subquery with UNION, INTERSECT or EXCEPT is not supported: dim_val refers to the outer query.')
+-- !result
+select dim_id from t_dim where dim_id in (select 7 from t_dim tr2 pivot (sum(dim_id) for (dim_val) in (2.5, 6)) where (dim_id :: boolean) union all select 1);
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: Correlated subquery with UNION, INTERSECT or EXCEPT is not supported: dim_id refers to the outer query.')
+-- !result
+select o.dim_id, o.dim_id in (select 100 union all select i.dim_id from t_dim i where i.dim_id = o.dim_id) from t_dim o order by 1;
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: Correlated subquery with UNION, INTERSECT or EXCEPT is not supported: dim_id refers to the outer query.')
+-- !result
+select o.dim_id from t_dim o where exists (select 1 from t_dim i where i.dim_id = 100 union all select 1 from t_dim i where i.dim_id = o.dim_id) order by 1;
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: Correlated subquery with UNION, INTERSECT or EXCEPT is not supported: dim_id refers to the outer query.')
+-- !result
+select o.dim_id from t_dim o where o.dim_id in (select dim_id from t_dim intersect select i.dim_id from t_dim i where i.dim_id = o.dim_id) order by 1;
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: Correlated subquery with UNION, INTERSECT or EXCEPT is not supported: dim_id refers to the outer query.')
+-- !result
+select o.dim_id from t_dim o where o.dim_id not in (select dim_id from t_dim except select i.dim_id from t_dim i where i.dim_val > o.dim_val) order by 1;
+-- result:
+E: (1064, 'Getting analyzing error. Detail message: Correlated subquery with UNION, INTERSECT or EXCEPT is not supported: dim_val refers to the outer query.')
+-- !result
+select dim_id, dim_id in (select dim_val from t_dim union all select 7) from t_dim order by 1;
+-- result:
+1	None
+2	None
+3	None
+7	1
+-- !result
+select dim_id from t_dim where dim_id in (select 1 union all select 7) order by 1;
+-- result:
+1
+7
+-- !result
+select dim_id from t_dim where dim_id < 3 union all select i.dim_id from t_dim i where exists (select 1 from t_dim j where j.dim_id = i.dim_id and j.dim_val > 5) order by 1;
+-- result:
+1
+1
+2
+7
+-- !result
+select dim_name from t_dim pivot (sum(dim_id) for (dim_val) in (2.5, 6)) order by 1;
+-- result:
+None
+a
+b
+c
+-- !result

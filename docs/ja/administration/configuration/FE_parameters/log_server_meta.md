@@ -73,7 +73,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.audit.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `audit_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `audit_log_delete_age` より古い場合、または最新の `audit_log_delete_count` 個に含まれない場合に削除されます。主に `audit_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `audit_log_dir`
 
@@ -100,7 +100,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：文字
 - 変更可能：Yes
 - 説明：ステートメントが失敗した場合に監査ログの `ErrorMessage` フィールドへ記録される最大長です。長さは UTF-16 コードユニットで数えるため、絵文字などの基本多言語面外の文字は 2 としてカウントされます。これを超えるエラーメッセージは切り詰められ、末尾に `... /* truncated, audit_log_error_message_max_length=<value> */` が付きます（この接尾辞は上限に含まれません）。`0` に設定するとエラーメッセージは記録されず、監査レコードにこのフィールドは現れません。エラーメッセージはステートメントを失敗させた値やエラー箇所のトークンを含むため、`enable_sql_desensitize_in_log` が `true` の場合、および `enable_audit_sql` が `false` の場合も記録されません。
-- 導入時期：4.2.0
+- 導入時期：v4.1.6
 
 ### `audit_log_json_format`
 
@@ -127,7 +127,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.audit.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `audit_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `audit_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`audit_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `audit_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `audit_log_roll_interval`
 
@@ -174,7 +174,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.big_query.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `big_query_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `big_query_log_delete_age` より古い場合、または最新の `big_query_log_delete_count` 個に含まれない場合に削除されます。主に `big_query_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `big_query_log_dir`
 
@@ -201,7 +201,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.big_query.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `big_query_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `big_query_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`big_query_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `big_query_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `big_query_log_roll_interval`
 
@@ -237,7 +237,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.dump.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `dump_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `dump_log_delete_age` より古い場合、または最新の `dump_log_delete_count` 個に含まれない場合に削除されます。主に `dump_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `dump_log_dir`
 
@@ -264,7 +264,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.dump.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `dump_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `dump_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`dump_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `dump_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `dump_log_roll_interval`
 
@@ -347,7 +347,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.features.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `feature_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `feature_log_delete_age` より古い場合、または最新の `feature_log_delete_count` 個に含まれない場合に削除されます。主に `feature_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `feature_log_roll_file_index`
 
@@ -356,7 +356,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.features.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `feature_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `feature_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`feature_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `feature_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `internal_log_delete_age`
 
@@ -374,7 +374,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.internal.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `internal_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `internal_log_delete_age` より古い場合、または最新の `internal_log_delete_count` 個に含まれない場合に削除されます。主に `internal_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `internal_log_dir`
 
@@ -410,7 +410,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.internal.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `internal_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `internal_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`internal_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `internal_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `internal_log_roll_interval`
 
@@ -437,7 +437,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：FE がメタデータロックを保持したまま、Hive Metastore、JDBC データソース、Iceberg REST catalog、thrift のピアといった外部システムに接続したときの動作。この場合ロックの保持時間はその外部システムのラウンドトリップ時間となり、同じロックを待つすべての処理がその代償を払います。チェックは FE 自身のコードがネットワークリクエストを発行する直前の層に置かれているため、キャッシュヒットはここに到達せず、報告される違反はすべて実際に送信されたリクエストです。有効な値：`off`（チェックしない）、`warn`（違反した呼び出し元のスタックトレース付きでログに記録し、呼び出しはそのまま続行する）、`error`（その呼び出しを拒否する）。認識できない値は `warn` として扱われます。`lock_target_validation_mode` と異なり、このチェックは正常に動作しているクラスターでも違反を報告します。対象となる呼び出し箇所の移行が進行中であるためです。したがって `warn` はそれらをトランスポートごとに集計できるログに変えるためのものであり、`error` はそのログがクリーンになってから初めて適切になります。`warn` モードでは各違反が `LOCK_INVARIANT_VIOLATION` タグと `kind=blocking_call_under_lock` を付けた 1 行として出力されます。ログ量は `lock_invariant_violation_log_interval_ms` で制御します。
-- 導入時期：v26.2
+- 導入時期：v4.2.0
 
 ### `lock_invariant_violation_log_interval_ms`
 
@@ -446,7 +446,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：Milliseconds
 - 変更可能：Yes
 - 説明：同一の呼び出し箇所から出力されるロック不変条件違反のログ行の最小間隔。スロットリングはグローバルではなく呼び出し箇所ごとに行われるため、違反頻度の高い箇所が他の箇所をログから締め出すことはありません。調査時には `0` に設定すると、すべての違反がログに出力されます。`lock_target_validation_mode`、`lock_blocking_call_validation_mode`、または `lock_snapshot_copy_validation_mode` が `warn` の場合にのみ有効です。
-- 導入時期：v26.2
+- 導入時期：v4.2.0
 
 ### `lock_snapshot_copy_validation_mode`
 
@@ -455,7 +455,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：スレッドがテーブルの読み取りロックまたは書き込みロックも、そのデータベースの読み取りロックまたは書き込みロックも保持せずに、クエリプランニング用にネイティブテーブルまたはマテリアライズドビューをコピーしたときの FE の動作。コピーはテーブルの現在のパーティションおよびインデックスのメタデータを読み取りますが、DDL、INSERT OVERWRITE、メタデータのリプレイは書き込みロックの下でこれらをその場で変更します。そのため、ロックなしのコピーは `ConcurrentModificationException` でステートメントを失敗させたり、一度も全体として公開されていないメタデータに基づいてプランを作成したりする可能性があります。有効な値：`off`（チェックしない）、`warn`（コピーした呼び出し元のスタックトレース付きで違反をログに記録し、コピーはそのまま続行する）、`error`（そのコピーを拒否する）。認識できない値は `warn` として扱われます。`warn` モードでは各違反が `LOCK_INVARIANT_VIOLATION` タグと `kind=snapshot_copy_without_lock` を付けた 1 行として出力されます。ログ量は `lock_invariant_violation_log_interval_ms` で制御します。
-- 導入時期：v26.2
+- 導入時期：v4.2.0
 
 ### `lock_target_validation_mode`
 
@@ -464,7 +464,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：internal catalog が所有していないオブジェクト（external catalog のデータベースや、プレースホルダーのテーブル ID など）に対してメタデータロックが要求されたときの FE の動作。そのような識別子はロックマネージャーが保護できる対象を何も指しておらず、他のロックと決して競合しないか、同種のすべてのロックと競合するかのいずれかになります。有効な値：`off`（チェックしない）、`warn`（スタックトレース付きで違反をログに記録し、処理はそのまま続行する）、`error`（その処理を拒否する）。認識できない値は `warn` として扱われます。この項目は変更可能なため、クラスターはまず `warn` で運用してログがクリーンであることを確認し、再起動なしで `error` に引き締めることができます。`warn` モードでは各違反が `LOCK_INVARIANT_VIOLATION` というタグを付けた 1 行として出力され、違反した呼び出し元のスタックトレースが付きます。ログ量は `lock_invariant_violation_log_interval_ms` で制御します。
-- 導入時期：v26.2
+- 導入時期：v4.2.0
 
 ### `log_cleaner_audit_log_min_retention_days`
 
@@ -545,7 +545,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.plan.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `plan_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `plan_log_delete_age` より古い場合、または最新の `plan_log_delete_count` 個に含まれない場合に削除されます。主に `plan_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `plan_log_roll_file_index`
 
@@ -554,7 +554,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.plan.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `plan_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `plan_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`plan_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `plan_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `proc_profile_file_retained_days`
 
@@ -590,7 +590,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.profile.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `profile_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `profile_log_delete_age` より古い場合、または最新の `profile_log_delete_count` 個に含まれない場合に削除されます。主に `profile_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `profile_log_dir`
 
@@ -618,7 +618,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.profile.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `profile_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `profile_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`profile_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `profile_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `profile_log_roll_interval`
 
@@ -727,7 +727,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：ディスク上に保持される `fe.log` および `fe.warn.log` のロールされたアーカイブ数の上限（ハードキャップ）。Log4j の `Delete` アクションが `IfAccumulatedFileCount` 条件を用いて適用します。`0` 以下の場合はキャップを無効化します（保持は `sys_log_delete_age` のみで制御）。正の値を設定すると、アーカイブは `sys_log_delete_age` より古い場合、または最新の `sys_log_delete_count` 個に含まれない場合に削除されます。主に `sys_log_roll_file_index = nomax` と併用してディスク使用量を制限するために使用します。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `sys_log_dir`
 
@@ -790,7 +790,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：No
 - 説明：Log4j の `DefaultRolloverStrategy` が `fe.log` および `fe.warn.log` に使用するロールオーバーのファイルインデックス戦略。有効な値は `min`、`max`、`nomax` です。`min` の場合、Log4j は最大 `sys_log_roll_num` 個のアーカイブを保持し、ロールオーバーのたびにインデックスをシフトして最新のアーカイブを最小のインデックスに配置します。`max` の場合、Log4j も最大 `sys_log_roll_num` 個のアーカイブを保持しますが、最新のアーカイブを最大のインデックスに配置します。`nomax` の場合、Log4j はインデックスを単調増加させ、既存のアーカイブをリネームしません。`nomax` は Log4j に `max`（`sys_log_roll_num`）の上限を無視させるため、ディスク使用量を制限するには `sys_log_delete_count` を設定してください。無効な値はログ初期化時に IOException を発生させます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `sys_log_roll_interval`
 
@@ -903,7 +903,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - タイプ：Int
 - 単位：Seconds
 - 変更可能：No
-- 説明：成功した DNS ルックアップの DNS キャッシュ TTL (Time-To-Live) (秒単位)。これにより、JVM が成功した DNS ルックアップをキャッシュする期間を制御する Java セキュリティプロパティ `networkaddress.cache.ttl` が設定されます。システムが常に情報をキャッシュできるようにするにはこの項目を `-1` に設定し、キャッシュを無効にするには `0` に設定します。これは、Kubernetes デプロイメントや動的 DNS が使用されている場合など、IP アドレスが頻繁に変更される環境で特に役立ちます。
+- 説明：成功した DNS ルックアップの DNS キャッシュ TTL (Time-To-Live) (秒単位)。これにより、JVM が成功した DNS ルックアップをキャッシュする期間を制御する Java セキュリティプロパティ `networkaddress.cache.ttl` が設定されます。システムが常に情報をキャッシュできるようにするにはこの項目を `-1` に設定し、キャッシュを無効にするには `0` に設定します。これは、Kubernetes デプロイメントや動的 DNS が使用されている場合など、IP アドレスが頻繁に変更される環境で特に役立ちます。さらに FE は、各 BE ノードおよび CN ノードのホスト名について最後に解決した IP アドレスを保持し、リクエストは DNS の応答を待たずにそのアドレスを使用します。保持しているアドレスがこの TTL を過ぎると、FE はバックグラウンドでホスト名を再解決し、解決に失敗した場合は最後に解決できたアドレスを引き続き使用します。`-1` の場合、各ホスト名は一度だけ解決されるため、ノードの IP アドレスが変わっても、FE は再起動するまで古いアドレスを使い続けます。`0` の場合、ホスト名を使用するたびに DNS の応答を待ちます。DNS サーバーの応答が遅い、または到達できない場合はロードとクエリが遅延し、テーブルロックを保持したまま DNS を待つロードは、DDL や Compaction など、そのテーブルに対する他の操作もブロックします。1 回の DNS ルックアップの最大待ち時間は、この項目ではなく OS の DNS リゾルバーによって決まります。Linux では、リゾルバーオプション `timeout`（デフォルト 5 秒）に `attempts`（デフォルト 2 回）を掛けた時間で、`/etc/resolv.conf` に複数のネームサーバーが設定されている場合や、ホスト名に複数の `search` ドメインを付けて問い合わせる場合は、さらに長くなります。この時間を短くするには、FE ホストの `/etc/resolv.conf` でこれらのオプションを小さくします。FE プロセスだけに適用する場合は、**fe.conf** に `RES_OPTIONS="timeout:1 attempts:2"` のような行を追加します。FE の起動スクリプトは、この行を環境変数として FE プロセスに渡します。なお、タイムアウトを短くすると、DNS サーバーの応答が遅い場合に、本来は成功するルックアップも失敗するようになります。
 - 導入時期：v3.5.11, v4.0.4
 
 ### `enable_http_async_handler`
@@ -1029,7 +1029,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：セキュリティインテグレーションのユーザーが、MySQL ログインのパスワード（`mysql_clear_password` プラグイン）として JWT を渡せるようにするかどうか。`true` に設定すると、そのパスワードが JWT の形をしている場合、StarRocks はまずそれをトークンとして `authentication_chain` 上の JWT および OAuth 2.0 セキュリティインテグレーションに渡し、どれも受け入れなかった場合にのみパスワードとして LDAP セキュリティインテグレーションに渡します。これにより、`authentication_openid_connect_client` プラグインを持たない MySQL クライアントでも、LDAP セキュリティインテグレーションと `authentication_chain` を共有する JWT セキュリティインテグレーションでログインできます。`false` の場合、そのようなパスワードはそのまま LDAP セキュリティインテグレーションに渡されます。この設定項目は MySQL プロトコルにのみ適用されます。HTTP と Arrow Flight はトークンを `Bearer` で運ぶため、`Basic` のパスワードがトークンとして扱われることはありません。たまたまトークンの形をしたパスワードは、パスワードの経路に入る前にトークン検証が 1 回拒否されるだけのコストがかかります。認証メトリクスにはそのログインの最終結果だけが計上されます。
-- 導入時期：-
+- 導入時期：v4.2.1
 
 ### `http_web_page_display_hardware`
 
@@ -1194,7 +1194,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：FE が接続ハンドシェイクで MySQL 圧縮プロトコル (zlib および zstd) を提供するかどうか。圧縮を要求したクライアントのみが圧縮された通信を使用します (例: `mysql --compression-algorithms=zstd` や JDBC `useCompression=true`)。その他のクライアントには影響しません。`false` に設定すると、FE は圧縮を提供しなくなります。変更は新しい接続にのみ適用されます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `mysql_service_io_threads_num`
 
@@ -1340,6 +1340,33 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：アイドル状態のクライアント接続がタイムアウトするまでの時間。FE の Thrift サーバーは、この時間アイドル状態が続いたクライアント接続をクローズします。そのため FE は、他の FE へのプール接続のアイドル時間がこの値の 80% に達すると、次の使用前に新しい接続に置き換えます。これにより、接続先がすでにクローズした可能性のある接続でリクエストを送信することを避けます。すべての FE で同じ値を設定することを推奨します。
 - 導入時期：-
 
+### `thrift_max_frame_size`
+
+- デフォルト：16384000
+- タイプ：Int
+- 単位：Bytes
+- 変更可能：Yes
+- 説明：FE のインメモリ Thrift シリアライズ/デシリアライズ（`ConfigurableSerDesFactory`）、送信 Thrift 接続プール（`ThriftConnectionPool`）、および受信 `ThriftServer` ソケットで許可される最大 Thrift フレームサイズ（バイト単位）。`0` または負の値を設定すると、有効な上限は `2147483647`（`Integer.MAX_VALUE`）になります。`ADMIN SET FRONTEND CONFIG` による実行時の変更は、FE を再起動せずに動的に反映されます。
+- 導入時期：v3.3.3
+
+### `thrift_max_message_size`
+
+- デフォルト：1073741824
+- タイプ：Int
+- 単位：Bytes
+- 変更可能：Yes
+- 説明：FE のインメモリ Thrift デシリアライズ（`ConfigurableSerDesFactory`）、送信 Thrift 接続プールの読み取り（`ThriftConnectionPool`、`TabletCollector` や `TabletStatMgr` など）、および受信 `ThriftServer` リクエスト（BE の `report` RPC など）で受け入れられる最大 Thrift メッセージサイズ（バイト単位）。正の値を設定するとバイト単位の上限が適用され、`0` または負の値（`-1` など）を設定するとメッセージサイズ制限が無効（無制限）になります。`ADMIN SET FRONTEND CONFIG` による変更は、FE を再起動することなく、新規接続および既存のプール接続・持続接続の両方に動的に適用されます。
+- 導入時期：v3.3.3
+
+### `thrift_max_recursion_depth`
+
+- デフォルト：64
+- タイプ：Int
+- 単位：-
+- 変更可能：Yes
+- 説明：`ConfigurableSerDesFactory`、送信 `ThriftConnectionPool` 接続、および受信 `ThriftServer` 接続における FE の Thrift デシリアライズおよびフィールドスキップ時に許可される最大ネスト再帰深度。`0` または負の値を設定すると、有効な上限は `2147483647`（`Integer.MAX_VALUE`）になります。`ADMIN SET FRONTEND CONFIG` による実行時の変更は、FE を再起動せずに動的に反映されます。
+- 導入時期：v3.3.3
+
 ### `thrift_rpc_max_body_size`
 
 - デフォルト：-1
@@ -1378,7 +1405,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
   デフォルトの `0` はこのチェックを無効にし、滞留時間にかかわらずすべての接続が処理されます。デフォルトで無効なのは、上記の前提がすべての呼び出し元に当てはまるわけではなく、待機中の接続にはサーバーが読み取れる期限が付いていないためです。呼び出し元が実際に用いる期限は 4 桁の幅があります。FE 内部の通常の RPC は `thrift_rpc_timeout_ms`（10 秒）で諦めますが、Follower から Leader に転送された文はセッションの実行タイムアウトに `thrift_rpc_timeout_ms` を加えた時間まで待機し、`query_timeout` のデフォルトでは約 310 秒、`insert_timeout` のデフォルトでは約 4 時間になります。BE のストリームロードおよびトランザクション コミットの RPC は `stream_load_thrift_rpc_timeout_ms`（60 秒）と、そのロードの `timeout_second` の 4 分の 1 のうち大きい方まで待機します。`query_timeout`、`insert_timeout`、`timeout_second` はいずれもユーザーが設定でき上限もないため、すべてのクラスターにとって安全な固定値は存在しません。回復を早めるほど短いタイムアウトは、まさにそれが緩和しようとしている飽和のさなかに、クライアントがまだ待っている転送済みの文を切断しかねません。
 
   クラスターごとに、そのクラスターのクライアントが依存する最大の期限を上回る値で有効化してください。値はそのクラスターの `query_timeout` と `insert_timeout` から導出します。破棄された接続は `starrocks_fe_thrift_server_expired_connections_total` でカウントされ、対象ピアを示すレート制限付きの WARN ログが出力されます。`starrocks_fe_thrift_server_queue_wait_ms` はチェックの有効・無効にかかわらずキューの待機時間を報告するので、有効化前の値の見積もりに利用してください。
-- 導入時期：v4.2.0
+- 導入時期：v4.1.6
 
 ## メタデータとクラスター管理
 
@@ -1435,6 +1462,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 変更可能：No
 - 説明：StarRocks ジャーナルで使用される Berkeley DB Java Edition (JE) 環境のバックグラウンドクリーナースレッドの数。この値は `BDBEnvironment.initConfigs` で環境初期化中に読み取られ、`Config.bdbje_cleaner_threads` を使用して `EnvironmentConfig.CLEANER_THREADS` に適用されます。これは JE ログクリーニングとスペース再利用の並行性を制御します。値を増やすとクリーニングが高速化される可能性がありますが、追加の CPU とフォアグラウンド操作との I/O 干渉が発生する可能性があります。変更は BDB 環境が (再) 初期化された場合にのみ有効になるため、新しい値を適用するにはフロントエンドの再起動が必要です。
 - 導入時期：v3.2.0
+
+### `bdbje_free_disk_size`
+
+- デフォルト：5368709120
+- タイプ：Long
+- 単位：Bytes
+- 変更可能：No
+- 説明：Berkeley DB JE（bdb-je）が `meta_dir` のボリュームに確保する空き容量。デフォルト値は 5 GiB で、bdb-je のデフォルト値と同じです。FE は起動時にもこの値をチェックし、ボリュームの空き容量がこの値を下回る場合は起動を拒否します。メタデータのボリュームがほぼ満杯で FE が起動できない場合は、この値を一時的に小さくすると、bdb-je がボリュームを開いて予約済みのファイルを回収できるようになります。bdb-je は内部処理のためにこの空き容量を必要とするため、デフォルト値より大幅に小さい値を設定すると、FE は起動してもメタデータの書き込みを拒否する場合があります。変更は FE の再起動後に有効になります。
+- 導入時期：v4.2.0
 
 ### `bdbje_heartbeat_timeout_second`
 
@@ -1587,7 +1623,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：バイト
 - 変更可能：Yes
 - 説明：前回のロール以降に書き込まれたメタデータログエントリの合計サイズがこの値を超えると、新しいログファイルが作成されます（書き込みバッチごとにチェック）。個々のログエントリが大きいワークロード向けに `edit_log_roll_num` を補完し、FE 再起動時に再生が必要なジャーナル量を件数だけでなくサイズでも制限します。`0`（デフォルト）はサイズベースのトリガーを無効にします。`edit_log_roll_num` は常に適用されます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `edit_log_roll_num`
 
@@ -1791,6 +1827,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：StarRocks が `information_schema.task_runs` の TaskRun 履歴行を逆シリアル化する際、破損または無効な JSON 行は通常、逆シリアル化が警告をログに記録し、RuntimeException をスローします。この項目が `true` に設定されている場合、システムは逆シリアル化エラーをキャッチし、不正な形式のレコードをスキップし、クエリを失敗させるのではなく、残りの行の処理を続行します。これにより、`information_schema.task_runs` クエリは `_statistics_.task_run_history` テーブル内の不正なエントリに対して寛容になります。ただし、これを有効にすると、破損した履歴レコードが明示的なエラーを表面化する代わりにサイレントにドロップされることになります (潜在的なデータ損失)。
 - 導入時期：v3.3.3, v3.4.0, v3.5.0
 
+### `image_download_speed_limit_mb_per_second`
+
+- デフォルト：300
+- タイプ：Int
+- 単位：MB/s
+- 変更可能：Yes
+- 説明：FE が他の FE からメタデータイメージファイルをダウンロードする際の最大速度。イメージはチェックポイントが完了するたびにダウンロードされます。リーダー FE がイメージを作成した FE からダウンロードし、その後ほかの FE がリーダー FE からダウンロードします。イメージファイルは BDB JE メタデータログと同じディスクに書き込まれるため、ディスクの最大速度で書き込むとメタデータログの書き込みが遅れることがあります。FE が起動時にヘルパーノードからダウンロードするイメージ（新しい FE がクラスターに参加する場合など）には、この制限は適用されません。`0` 以下の値は制限なしを意味します。変更は次回のダウンロードから有効になります。
+- 導入時期：v4.2.1
+
+### `image_download_sync_interval_mb`
+
+- デフォルト：100
+- タイプ：Int
+- 単位：MB
+- 変更可能：Yes
+- 説明：FE が他の FE からメタデータイメージファイルをダウンロードする際、ダウンロード完了時に一度だけ同期するのではなく、この量のデータを書き込むたびにファイルをディスクに同期します。数 GB のイメージを一度に同期すると、書き込みが終わるまでメタデータディスクがビジー状態になり、同じディスク上のメタデータログの書き込みが待たされます。`0` 以下の値は、ダウンロード完了時に一度だけ同期することを意味します。変更は次回のダウンロードから有効になります。
+- 導入時期：v4.2.1
+
 ### `leader_activation_drain_timeout_sec`
 
 - デフォルト：180
@@ -1894,7 +1948,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：-
 - 変更可能：Yes
 - 説明：チェックサム検証に失敗したメタデータイメージ（内容がチェックサムと一致しないイメージ、またはチェックサムのない v2 イメージ）を受け入れるかどうか。デフォルトでは、FE は他の FE からこのようなイメージをダウンロードすると拒否し、自身のメタデータディレクトリからこのようなイメージをロードすると起動しません。値が `TRUE` の場合、FE はイメージを受け入れるかロードし、代わりに **fe.log** に警告を出力します。チェックサム検証自体が誤っている場合の復旧にのみ `TRUE` に設定し、復旧後は `FALSE` に戻してください。`TRUE` の間は、ある FE で破損したイメージが他の FE にロードされる可能性があります。
-- 導入時期：-
+- 導入時期：v4.2.1
 
 ### `metadata_ignore_unknown_operation_type`
 
@@ -1912,7 +1966,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 単位：Bytes
 - 変更可能：Yes
 - 説明：FE が gzip および zlib 圧縮（たとえば、クエリプロファイルを `ProfileManager` に格納する前の圧縮）のために保持するオフヒープバッファの合計サイズの上限。オフヒープバッファ間で圧縮することで、圧縮中に JVM がガベージコレクションをブロックすることを防ぎます。そうしないと、ヒープにまだ回収可能な領域がある場合でも、メモリ割り当てが `OutOfMemoryError` で失敗することがあります。データサイズに関係なく、進行中の圧縮はそれぞれ 256 KB のバッファを 2 つ使用するため、デフォルト値では同時に 256 個の圧縮が可能です。この上限内で利用可能なバッファがない場合、データは従来どおりヒープ上で圧縮されます。実行時にこの値を小さくすると、バッファが返却される時点で反映されます。`0` に設定するとオフヒープ圧縮が無効になります。すべてのデータはヒープ上で小さなチャンク単位で圧縮され、すでに割り当てられたオフヒープバッファは解放されます。
-- 導入時期：-
+- 導入時期：v4.2.0
 
 ### `profile_info_format`
 

@@ -49,6 +49,7 @@ import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StarRocksIcebergTableScan;
@@ -253,7 +254,13 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             return delegate.getTable(connectContext, dbName, tableName);
         }
 
-        if (ConnectContext.get() == null || ConnectContext.get().getCommand() == MysqlCommand.COM_QUERY) {
+        // The background refresh keeps a table in its round only while this time is within
+        // background_refresh_metadata_time_secs_since_last_access_secs, so every user statement that reads the
+        // table has to record it. That includes a server-side prepared statement, which reaches the FE as
+        // COM_STMT_EXECUTE rather than COM_QUERY.
+        ConnectContext context = ConnectContext.get();
+        if (context == null || context.getCommand() == MysqlCommand.COM_QUERY
+                || context.getCommand() == MysqlCommand.COM_STMT_EXECUTE) {
             tableLatestAccessTime.put(icebergTableName, System.currentTimeMillis());
         }
         evictIfMetadataLost(icebergTableName);
@@ -285,7 +292,21 @@ public class CachingIcebergCatalog implements IcebergCatalog {
                 && tables.asMap().remove(key, cachedTable)) {
             LOG.warn("Evicted cached iceberg table {}.{}.{}: it lost its metadata to a refresh that did not find it",
                     catalogName, key.dbName, key.tableName);
+        } else if (hasLostCurrentSnapshot(cachedTable) && tables.asMap().remove(key, cachedTable)) {
+            LOG.warn("Evicted cached iceberg table {}.{}.{}: its current snapshot is gone after a failed lazy " +
+                    "snapshot load", catalogName, key.dbName, key.tableName);
         }
+    }
+
+    // A REST catalog in snapshot-loading-mode=refs loads the snapshot history on first use. When that load
+    // returns a list without the current snapshot, Iceberg has already replaced the snapshot map before its
+    // validation throws, so the shared metadata keeps a main branch whose snapshot it can no longer resolve.
+    static boolean hasLostCurrentSnapshot(Table table) {
+        if (!(table instanceof HasTableOperations hasOps) || hasOps.operations() == null) {
+            return false;
+        }
+        TableMetadata metadata = hasOps.operations().current();
+        return metadata != null && metadata.ref(SnapshotRef.MAIN_BRANCH) != null && metadata.currentSnapshot() == null;
     }
 
     // do not cache if it is a REST Catalog that forwards the session's JWT, as the loaded table is per user.
@@ -370,6 +391,8 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             throws StarRocksConnectorException {
         delegate.renameTable(connectContext, dbName, tblName, newTblName);
         invalidateCache(new IcebergTableName(dbName, tblName));
+        // a table that had the new name before, dropped by another engine, may still be cached under it
+        invalidateCache(new IcebergTableName(dbName, newTblName));
     }
 
     @Override
@@ -399,10 +422,10 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         return delegate.getView(connectContext, dbName, viewName);
     }
 
-    private Map<String, Partition> loadPartitions(IcebergTableName key) {
-        ConnectContext context = new ConnectContext();
-        context.setOnlyReadIcebergCache(true);
-        Table nativeTable = getTable(context, key.dbName, key.tableName);
+    // Loads from the caller's table, not from a fresh lookup by name: a background refresh may already have
+    // replaced the cached table with a newer version whose metadata no longer has key's snapshot (expired, or
+    // the table was dropped and re-created), and the planning query would then fail on its own snapshot.
+    private Map<String, Partition> loadPartitions(IcebergTableName key, Table nativeTable) {
         IcebergTable icebergTable =
                 IcebergTable.builder()
                         .setCatalogDBName(key.dbName)
@@ -454,7 +477,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
     }
 
     @SuppressWarnings("unchecked")
-    private Map<String, Partition> getCachedPartitions(IcebergTableName key) {
+    private Map<String, Partition> getCachedPartitions(IcebergTableName key, Table nativeTable) {
         Object cached = partitionStore.getIfPresent(cacheScope, Kind.PARTITIONS, key);
         if (cached != null) {
             return (Map<String, Partition>) cached;
@@ -462,7 +485,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         synchronized (partitionLock(key)) {
             cached = partitionStore.getIfPresent(cacheScope, Kind.PARTITIONS, key);
             if (cached == null) {
-                cached = loadPartitions(key);
+                cached = loadPartitions(key, nativeTable);
                 partitionStore.put(cacheScope, Kind.PARTITIONS, key, cached);
             }
             return (Map<String, Partition>) cached;
@@ -485,7 +508,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
                                                 ExecutorService executorService) {
         IcebergTableName key =
                 new IcebergTableName(icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), snapshotId);
-        return getCachedPartitions(key);
+        return getCachedPartitions(key, icebergTable.getNativeTable());
     }
 
     @Override
@@ -506,7 +529,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
                         try {
                             backgroundExecutor.submit(() -> {
                                 try {
-                                    getCachedPartitions(key);
+                                    getCachedPartitions(key, icebergTable.getNativeTable());
                                 } catch (Exception e) {
                                     // nobody reads the future, so report the failure here
                                     LOG.warn("Failed to load iceberg partitions of {}.{}.{} at snapshot {} in background",
@@ -546,7 +569,9 @@ public class CachingIcebergCatalog implements IcebergCatalog {
 
     private void refreshTableUnderLock(String dbName, String tableName, ConnectContext ctx, ExecutorService executorService) {
         IcebergTableName icebergTableName = new IcebergTableName(dbName, tableName);
-        Table cachedTable = tables.getIfPresent(icebergTableName);
+        // Read quietly: on an entry past refreshAfterWrite a plain read starts Caffeine's own reload, which
+        // replaces the entry under this refresh and makes replaceCachedTable drop it from the cache.
+        Table cachedTable = tables.policy().getIfPresentQuietly(icebergTableName);
         if (cachedTable == null) {
             invalidatePartitions(icebergTableName);
         } else {
@@ -603,10 +628,31 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         if (tables.asMap().replace(key, currentTable, updatedTable)) {
             return true;
         }
+        // The entry moved on while this refresh loaded the table. If it now holds the metadata this refresh
+        // loaded, hold on to it: a concurrent load (for instance Caffeine's refreshAfterWrite triggered by a
+        // query that started before this refresh) landed on the same state, so the cache is up to date and
+        // invalidating it would drop a table that is in use and make the next query load it again.
+        Table entryNow = tables.policy().getIfPresentQuietly(key);
+        if (entryNow != null && sameMetadataLocation(entryNow, updatedTable)) {
+            return true;
+        }
         tables.invalidate(key);
         LOG.info("Skip refreshing iceberg caching catalog table {}.{}: cache entry was invalidated or " +
                 "replaced concurrently, invalidate it to reload on next access", key.dbName, key.tableName);
         return false;
+    }
+
+    private static boolean sameMetadataLocation(Table a, Table b) {
+        String location = metadataLocation(a);
+        return location != null && location.equals(metadataLocation(b));
+    }
+
+    private static String metadataLocation(Table table) {
+        if (!(table instanceof HasTableOperations hasOps) || hasOps.operations() == null
+                || hasOps.operations().current() == null) {
+            return null;
+        }
+        return hasOps.operations().current().metadataFileLocation();
     }
 
     private boolean refreshTable(BaseTable currentTable, BaseTable updatedTable,
@@ -628,7 +674,7 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         synchronized (partitionLock(baseIcebergTableName)) {
             partitionStore.invalidate(cacheScope, Kind.PARTITIONS, baseIcebergTableName);
         }
-        getCachedPartitions(updatedIcebergTableName);
+        getCachedPartitions(updatedIcebergTableName, updatedTable);
 
         TableMetadata updatedTableMetadata = updatedTable.operations().current();
         List<ManifestFile> manifestFiles = updatedTable.currentSnapshot().dataManifests(updatedTable.io()).stream()
@@ -905,10 +951,6 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         Map<String, Long> counter = new HashMap<>();
         counter.put("Database", databases.estimatedSize());
         counter.put("Table", tables.estimatedSize());
-        counter.put("TableSnapshot", tables.asMap().values()
-                .stream()
-                .mapToLong(this::countSnapshotsSafe)
-                .sum());
         counter.put("PartitionNames", stats(partitionStore, Kind.PARTITIONS).items());
         counter.put("ManifestOfDataFile", stats(dataFileStore, Kind.DATA_FILES).items());
         counter.put("ManifestOfDeleteFile", stats(deleteFileStore, Kind.DELETE_FILES).items());
@@ -943,17 +985,5 @@ public class CachingIcebergCatalog implements IcebergCatalog {
             size += Estimator.estimate(entry.getKey()) + weighPrivateTableState(entry.getValue());
         }
         return size;
-    }
-
-    private long countSnapshotsSafe(Table table) {
-        if (!(table instanceof BaseTable)) {
-            return 0;
-        }
-        BaseTable baseTable = (BaseTable) table;
-        TableOperations ops = baseTable.operations();
-        if (ops == null || ops.current() == null || ops.current().snapshots() == null) {
-            return 0;
-        }
-        return ops.current().snapshots().size();
     }
 }

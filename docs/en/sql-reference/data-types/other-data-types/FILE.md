@@ -10,9 +10,9 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 <Experimental />
 
-FILE is a scalar type that describes a file, or a byte range inside a file. A FILE value has a fixed set of fields that can be extracted using the `FL_GET_*` functions.
+FILE is a scalar type that describes a file, or a byte range inside a file. A FILE value has a fixed set of fields that can be extracted using the `FL_GET_*` functions (supported from v4.2.1 onwards).
 
-FILE currently cannot be persisted in StarRocks. FILE values can be obtained from external catalogs or constructed using `TO_FILE` or `TRY_TO_FILE`. For syntax and examples, see [FILE functions](../../sql-functions/file-functions/file-functions.mdx).
+FILE currently cannot be persisted in StarRocks. FILE values can be obtained from external catalogs or, from v4.2.1 onwards, constructed using `TO_FILE` or `TRY_TO_FILE`. For syntax and examples, see [FILE functions](../../sql-functions/file-functions/file-functions.mdx).
 
 ## Structure
 

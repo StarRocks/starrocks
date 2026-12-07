@@ -73,6 +73,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CompoundPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
+import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
 import com.starrocks.sql.optimizer.rule.transformation.DeriveRangeJoinPredicateRule;
@@ -607,6 +608,27 @@ public class StatisticsCalculatorTest {
     }
 
     @Test
+    public void testRemoveIcebergPartitionPredicateAfterAnalyzedPartitionRows() {
+        LogicalIcebergScanOperator scan = icebergScan("partitioned_db", "t1");
+        ColumnRefOperator date = icebergColumn(scan, "date");
+        ScalarOperator equality = new BinaryPredicateOperator(BinaryType.EQ, date,
+                ConstantOperator.createVarchar("2020-01-03"));
+        // the per-partition estimate handles a string partition column's equality, not its range
+        ScalarOperator range = new BinaryPredicateOperator(BinaryType.LT, date,
+                ConstantOperator.createVarchar("2020-01-03"));
+        ScalarOperator other = new BinaryPredicateOperator(BinaryType.GT, icebergColumn(scan, "id"),
+                ConstantOperator.createInt(1));
+        StatisticsCalculator calculator = new StatisticsCalculator();
+        Statistics partitionRows = Statistics.builder()
+                .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS).build();
+
+        Assertions.assertEquals(ConstantOperator.TRUE,
+                calculator.removePartitionPredicate(equality, scan, partitionRows));
+        Assertions.assertEquals(Utils.compoundAnd(List.of(range, other)), calculator.removePartitionPredicate(
+                Utils.compoundAnd(List.of(equality, range, other)), scan, partitionRows));
+    }
+
+    @Test
     public void testRemovedIcebergPartitionPredicateKeepsColumnStatistics() {
         LogicalIcebergScanOperator scan = icebergScan("partitioned_db", "t1");
         ColumnRefOperator date = icebergColumn(scan, "date");
@@ -643,6 +665,76 @@ public class StatisticsCalculatorTest {
     }
 
     @Test
+    public void testAnalyzedPartitionRowsDoNotFilterRemovedColumnsTwice() {
+        LogicalIcebergScanOperator scan = icebergScan("partitioned_db", "t1");
+        ColumnRefOperator date = icebergColumn(scan, "date");
+        ScalarOperator predicate = new InPredicateOperator(false, date, ConstantOperator.createVarchar("2020-01-01"),
+                ConstantOperator.createVarchar("2020-01-02"));
+        scan = new LogicalIcebergScanOperator(scan.getTable(), scan.getColRefToColumnMetaMap(),
+                scan.getColumnMetaToColRefMap(), -1, predicate, TvrTableSnapshot.empty());
+        LogicalIcebergScanOperator finalScan = scan;
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> columns,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate,
+                                                 long limit, TvrVersionRange version) {
+                // the per-partition ANALYZE rows of the two days, over the whole-table column statistics
+                Statistics.Builder builder = Statistics.builder().setOutputRowCount(100)
+                        .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS);
+                finalScan.getOutputColumns().forEach(col -> builder.addColumnStatistic(col,
+                        new ColumnStatistic(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.0, 10.0, 10000)));
+                return builder.build();
+            }
+        };
+        GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+        groupExpression.setGroup(new Group(0));
+        ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+        new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+
+        Statistics statistics = expressionContext.getStatistics();
+        // the IN list is not applied to the row count again, and its column keeps the two values it allows
+        Assertions.assertEquals(100, statistics.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(2, statistics.getColumnStatistic(date).getDistinctValuesCount(), 0.001);
+    }
+
+    @Test
+    public void testAnalyzedPartitionRowsAlreadyDropNulls() {
+        LogicalIcebergScanOperator scan = icebergScan("partitioned_db", "t1");
+        ColumnRefOperator date = icebergColumn(scan, "date");
+        // the partition rows of `date = ...` hold no NULL: a kept `date IS NOT NULL` must not apply the
+        // whole-table NULL fraction to them again
+        ScalarOperator predicate = Utils.compoundAnd(
+                new BinaryPredicateOperator(BinaryType.EQ, date, ConstantOperator.createVarchar("2020-01-01")),
+                new IsNullPredicateOperator(true, date));
+        scan = new LogicalIcebergScanOperator(scan.getTable(), scan.getColRefToColumnMetaMap(),
+                scan.getColumnMetaToColRefMap(), -1, predicate, TvrTableSnapshot.empty());
+        LogicalIcebergScanOperator finalScan = scan;
+        new MockUp<MetadataMgr>() {
+            @Mock
+            public Statistics getTableStatistics(OptimizerContext session, String catalogName, Table table,
+                                                 Map<ColumnRefOperator, Column> columns,
+                                                 List<PartitionKey> partitionKeys, ScalarOperator predicate,
+                                                 long limit, TvrVersionRange version) {
+                Statistics.Builder builder = Statistics.builder().setOutputRowCount(100)
+                        .setStatsSource(Statistics.StatsSource.ANALYZE_PARTITIONS);
+                finalScan.getOutputColumns().forEach(col -> builder.addColumnStatistic(col,
+                        new ColumnStatistic(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.99, 10.0, 10000)));
+                return builder.build();
+            }
+        };
+        GroupExpression groupExpression = new GroupExpression(scan, Lists.newArrayList());
+        groupExpression.setGroup(new Group(0));
+        ExpressionContext expressionContext = new ExpressionContext(groupExpression);
+        new StatisticsCalculator(expressionContext, columnRefFactory, optimizerContext).estimatorStats();
+
+        Statistics statistics = expressionContext.getStatistics();
+        Assertions.assertEquals(100, statistics.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(0, statistics.getColumnStatistic(date).getNullsFraction(), 0.001);
+        Assertions.assertEquals(1, statistics.getColumnStatistic(date).getDistinctValuesCount(), 0.001);
+    }
+
+    @Test
     public void testRemoveIcebergPartitionPredicateOnlyForPrunedConjuncts() {
         StatisticsCalculator calculator = new StatisticsCalculator();
 
@@ -671,10 +763,9 @@ public class StatisticsCalculatorTest {
                 ConstantOperator.createInt(50));
         Assertions.assertEquals(intLt, calculator.removePartitionPredicate(intLt, identity, ICEBERG_TABLE_METADATA));
 
-        // bucket / truncate / time transforms prune at most whole transformed partitions, a range on a bucket column
+        // bucket / truncate transforms prune at most whole transformed partitions, a range on a bucket column
         // not at all
-        List<String[]> transformed = List.of(new String[] {"t0_bucket", "ts"}, new String[] {"t0_day", "ts"},
-                new String[] {"t0_truncate", "data"});
+        List<String[]> transformed = List.of(new String[] {"t0_bucket", "ts"}, new String[] {"t0_truncate", "data"});
         for (String[] t : transformed) {
             LogicalIcebergScanOperator scan = icebergScan("partitioned_transforms_db", t[0]);
             ColumnRefOperator column = icebergColumn(scan, t[1]);
@@ -684,11 +775,43 @@ public class StatisticsCalculatorTest {
             Assertions.assertEquals(ge, calculator.removePartitionPredicate(ge, scan, ICEBERG_TABLE_METADATA), t[0]);
         }
 
-        // identity partitioned in the current spec only: files of the older month(ts) spec are not pruned exactly
+        // a comparison on the source column of a time transform is extrapolated into each manifest's row count
+        LogicalIcebergScanOperator day = icebergScan("partitioned_transforms_db", "t0_day");
+        ScalarOperator dayGe = new BinaryPredicateOperator(BinaryType.GE, icebergColumn(day, "ts"),
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
+        Assertions.assertEquals(ConstantOperator.TRUE,
+                calculator.removePartitionPredicate(dayGe, day, ICEBERG_TABLE_METADATA));
+        Assertions.assertEquals(dayGe, calculator.removePartitionPredicate(dayGe, day, null));
+        // with a known column statistic of ts the range still narrows rows inside the kept days, so it stays
+        Statistics dayWithColumnStats = Statistics.builder().setStatsSource(Statistics.StatsSource.TABLE_METADATA)
+                .addColumnStatistic(icebergColumn(day, "ts"),
+                        ColumnStatistic.builder().setMinValue(0).setMaxValue(1e9).setDistinctValuesCount(1000)
+                                .setNullsFraction(0).setAverageRowSize(8).build())
+                .build();
+        Assertions.assertEquals(dayGe, calculator.removePartitionPredicate(dayGe, day, dayWithColumnStats));
+        // ... but not an equality (it selects much less than its day), a shape the extrapolation does not read (!=),
+        // nor a cast of the column
+        ScalarOperator dayEq = new BinaryPredicateOperator(BinaryType.EQ, icebergColumn(day, "ts"),
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 10, 0)));
+        Assertions.assertEquals(dayEq, calculator.removePartitionPredicate(dayEq, day, ICEBERG_TABLE_METADATA));
+        ScalarOperator dayNe = new BinaryPredicateOperator(BinaryType.NE, icebergColumn(day, "ts"),
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
+        Assertions.assertEquals(dayNe, calculator.removePartitionPredicate(dayNe, day, ICEBERG_TABLE_METADATA));
+        ScalarOperator castDayGe = new BinaryPredicateOperator(BinaryType.GE,
+                new CastOperator(DateType.DATE, icebergColumn(day, "ts")),
+                ConstantOperator.createDate(LocalDateTime.of(2024, 1, 1, 0, 0)));
+        Assertions.assertEquals(castDayGe,
+                calculator.removePartitionPredicate(castDayGe, day, ICEBERG_TABLE_METADATA));
+
+        // identity partitioned in the current spec only: files of the older month(ts) spec are not pruned exactly,
+        // and an identity field is not extrapolated
         LogicalIcebergScanOperator evolved = icebergScan("partitioned_transforms_db", "t0_date_month_identity_evolution");
         ScalarOperator tsEq = new BinaryPredicateOperator(BinaryType.EQ, icebergColumn(evolved, "ts"),
                 ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
         Assertions.assertEquals(tsEq, calculator.removePartitionPredicate(tsEq, evolved, ICEBERG_TABLE_METADATA));
+        ScalarOperator tsGe = new BinaryPredicateOperator(BinaryType.GE, icebergColumn(evolved, "ts"),
+                ConstantOperator.createDatetime(LocalDateTime.of(2024, 1, 1, 0, 0)));
+        Assertions.assertEquals(tsGe, calculator.removePartitionPredicate(tsGe, evolved, ICEBERG_TABLE_METADATA));
 
         // after a partition transform evolution the file partition values are not read, so the cast residual keeps
         // every file and the cast stays

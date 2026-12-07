@@ -87,6 +87,8 @@ import com.starrocks.thrift.TUniqueId;
 import com.starrocks.transaction.CommitRateExceededException;
 import com.starrocks.transaction.GlobalTransactionMgr;
 import com.starrocks.transaction.RunningTxnExceedException;
+import com.starrocks.transaction.TabletCommitInfo;
+import com.starrocks.transaction.TabletFailInfo;
 import com.starrocks.transaction.TransactionState;
 import com.starrocks.transaction.TransactionState.TxnCoordinator;
 import com.starrocks.transaction.TransactionState.TxnSourceType;
@@ -269,6 +271,16 @@ public class BrokerLoadJob extends BulkLoadJob {
                 return;
             }
 
+            // A retry clears idToTasks and registers a new pending task. A pending task of the replaced attempt
+            // that finishes afterwards must neither count toward the new attempt nor build loading tasks for it.
+            if (!idToTasks.containsKey(attachment.getTaskId())) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", attachment.getTaskId())
+                        .add("error_msg", "ignore the pending task of a previous attempt")
+                        .build());
+                return;
+            }
+
             // add task id into finishedTaskIds
             finishedTaskIds.add(attachment.getTaskId());
         } finally {
@@ -283,8 +295,30 @@ public class BrokerLoadJob extends BulkLoadJob {
                     .add("database_id", dbId)
                     .add("error_msg", "Failed to divide job into loading task.")
                     .build(), e);
-            cancelJobWithoutCheck(new FailMsg(FailMsg.CancelType.ETL_RUN_FAIL, e.getMessage()), true);
-            return;
+            cancelAttemptOfPendingTask(attachment.getTaskId(),
+                    new FailMsg(FailMsg.CancelType.ETL_RUN_FAIL, e.getMessage()));
+        }
+    }
+
+    /**
+     * Cancel the job for a failure of the attempt that pending task {@code pendingTaskId} started. A retry replaces
+     * the pending task, so if it is no longer registered, the failure belongs to a replaced attempt and says nothing
+     * about the current one: it is only logged.
+     */
+    private void cancelAttemptOfPendingTask(long pendingTaskId, FailMsg failMsg) {
+        writeLock();
+        try {
+            if (isTxnDone() || !idToTasks.containsKey(pendingTaskId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", pendingTaskId)
+                        .add("state", state)
+                        .add("error_msg", "ignore the failure of a previous attempt: " + failMsg.getMsg())
+                        .build());
+                return;
+            }
+            unprotectedExecuteCancel(failMsg, true, true);
+        } finally {
+            writeUnlock();
         }
     }
 
@@ -309,12 +343,27 @@ public class BrokerLoadJob extends BulkLoadJob {
         firePreSplitHooks(context, db, brokerDesc, computeResource, perTableInputs, sessionVariables,
                 this::isTxnDone, currentPreSplitProfile);
 
-        if (!beginTransaction()) {
+        long attemptTxnId = beginTransaction(attachment.getTaskId());
+        if (attemptTxnId == 0L) {
             return;
         }
-        buildLoadingTasksUnderReadLock(db, perTableInputs, brokerDesc, currentPreSplitProfile);
-        // Submit outside the DB lock; submit() can block when the loading-task scheduler queue is full.
-        for (LoadTask loadTask : newLoadingTasks) {
+        List<LoadLoadingTask> attemptTasks =
+                buildLoadingTasksUnderReadLock(db, perTableInputs, brokerDesc, currentPreSplitProfile, attemptTxnId);
+        if (!registerLoadingTasks(attemptTxnId, attemptTasks)) {
+            return;
+        }
+        // Submit outside the DB lock; submit() can block when the loading-task scheduler queue is full. Submit this
+        // attempt's own tasks: newLoadingTasks is shared with any retry that replaces this attempt meanwhile.
+        for (LoadTask loadTask : attemptTasks) {
+            // A retry can replace this attempt while submit() blocks. Its remaining tasks would run against the
+            // aborted transaction, and the retry, which cancels the registered tasks, can no longer reach them.
+            if (!isCurrentAttempt(attemptTxnId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("txn_id", attemptTxnId)
+                        .add("error_msg", "stop submitting the loading tasks of a previous attempt")
+                        .build());
+                return;
+            }
             submitTask(GlobalStateMgr.getCurrentState().getLoadingLoadTaskScheduler(), loadTask);
         }
     }
@@ -403,19 +452,23 @@ public class BrokerLoadJob extends BulkLoadJob {
 
     /**
      * Call {@link #beginTxn()} and transition {@code PENDING → LOADING}
-     * atomically under the job write lock. Returns {@code false} when:
+     * atomically under the job write lock, for the attempt whose pending task
+     * {@code pendingTaskId} finished. Returns the transaction id, or {@code 0}
+     * when:
      * <ul>
      *   <li>the job is no longer {@code PENDING} (a concurrent timeout or user
      *       cancel reached a final state while we waited on the pre-split hook
      *       — beginning a txn at that point would leak it because the GTM
      *       callback was already deregistered);</li>
+     *   <li>the pending task is no longer registered: a retry replaced its
+     *       attempt, and the job is {@code PENDING} again for the next one;</li>
      *   <li>{@code beginTxn} rejects the load (label collision, quota, etc.)
      *       — the job is cancelled before returning.</li>
      * </ul>
-     * Caller must stop processing when this returns {@code false}. See
+     * Caller must stop processing when this returns {@code 0}. See
      * {@link #unprotectedExecute()} for the deferred-{@code beginTxn} rationale.
      */
-    private boolean beginTransaction() {
+    private long beginTransaction(long pendingTaskId) {
         writeLock();
         try {
             if (state != JobState.PENDING) {
@@ -424,11 +477,18 @@ public class BrokerLoadJob extends BulkLoadJob {
                         .add("msg", "broker load job is no longer PENDING after pre-split hook; "
                                 + "skip beginTxn and transition")
                         .build());
-                return false;
+                return 0L;
+            }
+            if (!idToTasks.containsKey(pendingTaskId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", pendingTaskId)
+                        .add("error_msg", "the pending task belongs to a previous attempt; skip beginTxn")
+                        .build());
+                return 0L;
             }
             beginTxn();
             unprotectedUpdateState(JobState.LOADING);
-            return true;
+            return transactionId;
         } catch (LabelAlreadyUsedException | RunningTxnExceedException | AnalysisException
                 | DuplicatedRequestException transactionFailure) {
             LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
@@ -440,7 +500,7 @@ public class BrokerLoadJob extends BulkLoadJob {
             unprotectedExecuteCancel(
                     new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, transactionFailure.getMessage()),
                     true, true);
-            return false;
+            return 0L;
         } finally {
             writeUnlock();
         }
@@ -469,11 +529,15 @@ public class BrokerLoadJob extends BulkLoadJob {
      * the freshly-acquired READ lock and identity-check against the snapshot —
      * if the table was dropped or replaced by DROP/CREATE under the same id,
      * fail the load cleanly rather than planning against the wrong object.
+     *
+     * <p>The tasks are built for {@code attemptTxnId} and returned, not
+     * registered: {@link #registerLoadingTasks} registers them as one step.
      */
-    private void buildLoadingTasksUnderReadLock(
+    private List<LoadLoadingTask> buildLoadingTasksUnderReadLock(
             Database db, List<PreSplitHookInput> perTableInputs, BrokerDesc brokerDesc,
-            PreSplitProfile currentPreSplitProfile) throws StarRocksException {
+            PreSplitProfile currentPreSplitProfile, long attemptTxnId) throws StarRocksException {
         TPartialUpdateMode partialUpdateThriftMode = resolvePartialUpdateThriftMode(partialUpdateMode);
+        List<LoadLoadingTask> tasks = Lists.newArrayList();
         Locker locker = new Locker();
         locker.lockDatabase(db.getId(), LockType.READ);
         try {
@@ -497,7 +561,7 @@ public class BrokerLoadJob extends BulkLoadJob {
                         .setJobDeadlineMs(getDeadlineMs())
                         .setExecMemLimit(loadMemLimit)
                         .setStrictMode(strictMode)
-                        .setTxnId(transactionId)
+                        .setTxnId(attemptTxnId)
                         .setCallback(this)
                         .setTimezone(timezone).setTimeoutS(timeoutSecond)
                         .setCreateTimestamp(createTimestamp)
@@ -519,13 +583,40 @@ public class BrokerLoadJob extends BulkLoadJob {
                         .build();
 
                 task.prepare();
-
-                idToTasks.put(task.getSignature(), task);
-                loadIds.add(DebugUtil.printId(loadId));
-                newLoadingTasks.add(task);
+                tasks.add(task);
             }
         } finally {
             locker.unLockDatabase(db.getId(), LockType.READ);
+        }
+        return tasks;
+    }
+
+    /**
+     * Register the loading tasks built for transaction {@code attemptTxnId}, all at once under the job write lock,
+     * if the job is still loading in that transaction. Building runs without the job lock and a retry can replace
+     * the attempt meanwhile. Registering then would let a previous attempt's tasks count toward the next attempt,
+     * and registering one task at a time would let the first of them finish, and complete the attempt, before the
+     * rest are registered. Returns {@code false} when the attempt was replaced; its tasks must not be submitted.
+     */
+    private boolean registerLoadingTasks(long attemptTxnId, List<LoadLoadingTask> tasks) {
+        writeLock();
+        try {
+            if (transactionId != attemptTxnId || state != JobState.LOADING) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("txn_id", attemptTxnId)
+                        .add("state", state)
+                        .add("error_msg", "discard the loading tasks of a previous attempt")
+                        .build());
+                return false;
+            }
+            for (LoadLoadingTask task : tasks) {
+                idToTasks.put(task.getSignature(), task);
+                loadIds.add(DebugUtil.printId(task.getLoadId()));
+                newLoadingTasks.add(task);
+            }
+            return true;
+        } finally {
+            writeUnlock();
         }
     }
 
@@ -717,6 +808,15 @@ public class BrokerLoadJob extends BulkLoadJob {
     }
 
     /**
+     * A retry clears idToTasks and registers the next attempt's tasks, both under the job write lock, so a task
+     * that is not registered belongs to an attempt that a retry has replaced. A cancel clears idToTasks as well.
+     */
+    @Override
+    public boolean isTaskOfCurrentAttempt(long taskId) {
+        return idToTasks.containsKey(taskId);
+    }
+
+    /**
      * Drive the retry path directly when the broker pending task fails BEFORE
      * {@link #beginTxn()} runs (during the pre-split hook window). No GTM
      * record exists to abort, so {@code afterAborted} cannot drive retry —
@@ -769,6 +869,13 @@ public class BrokerLoadJob extends BulkLoadJob {
     }
 
     private void onLoadingTaskFinished(BrokerLoadingTaskAttachment attachment) {
+        // The commit below runs after the job lock is released and may sleep on commit throttling. A retry can
+        // replace this attempt meanwhile, so commit with the transaction, commit infos and data quality of the
+        // attempt that made the decision, never with whatever the job holds when the commit runs.
+        long attemptTxnId;
+        List<TabletCommitInfo> attemptCommitInfos;
+        List<TabletFailInfo> attemptFailInfos;
+        boolean attemptDataQualified;
         writeLock();
         try {
             // check if job has been cancelled
@@ -788,6 +895,19 @@ public class BrokerLoadJob extends BulkLoadJob {
                 return;
             }
 
+            // A retry clears idToTasks, but cancelling the previous attempt's coordinators does not
+            // stop a loading task that is about to finish, so it can still report here. Its commit
+            // infos belong to the aborted transaction. Counting it would commit the current
+            // transaction before the current attempt's own loading tasks finish, and publish would
+            // then fail with "rowset not found" on every replica.
+            if (!idToTasks.containsKey(attachment.getTaskId())) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("task_id", attachment.getTaskId())
+                        .add("txn_id", transactionId)
+                        .add("error_msg", "ignore the loading task of a previous attempt").build());
+                return;
+            }
+
             // update loading status
             finishedTaskIds.add(attachment.getTaskId());
             updateLoadingStatus(attachment);
@@ -796,23 +916,27 @@ public class BrokerLoadJob extends BulkLoadJob {
             if (finishedTaskIds.size() != idToTasks.size()) {
                 return;
             }
+            attemptTxnId = transactionId;
+            attemptCommitInfos = Lists.newArrayList(commitInfos);
+            attemptFailInfos = Lists.newArrayList(failInfos);
+            // A retry resets the loading counters, so read them under the lock as well.
+            attemptDataQualified = checkDataQuality();
         } finally {
             writeUnlock();
         }
 
         if (LOG.isDebugEnabled()) {
             LOG.debug(new LogBuilder(LogKey.LOAD_JOB, id)
-                    .add("commit_infos", Joiner.on(",").join(commitInfos))
+                    .add("commit_infos", Joiner.on(",").join(attemptCommitInfos))
                     .build());
         }
 
         // check data quality
-        if (!checkDataQuality()) {
-            cancelJobWithoutCheck(
+        if (!attemptDataQualified) {
+            cancelAttempt(attemptTxnId,
                     new FailMsg(FailMsg.CancelType.ETL_QUALITY_UNSATISFIED,
                             DataQualityException.QUALITY_FAIL_MSG +
-                                    ". You can find detailed error message from running `TrackingSQL`."),
-                    true);
+                                    ". You can find detailed error message from running `TrackingSQL`."));
             return;
         }
         Database db = null;
@@ -823,31 +947,68 @@ public class BrokerLoadJob extends BulkLoadJob {
                     .add("database_id", dbId)
                     .add("error_msg", "db has been deleted when job is loading")
                     .build(), e);
-            cancelJobWithoutCheck(new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, e.getMessage()), true);
+            cancelAttempt(attemptTxnId, new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, e.getMessage()));
             return;
         }
         while (true) {
+            if (!isCurrentAttempt(attemptTxnId)) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("txn_id", attemptTxnId)
+                        .add("error_msg", "skip committing the transaction of a previous attempt")
+                        .build());
+                return;
+            }
             try {
-                commitTransactionUnderDatabaseLock(db);
+                commitTransactionUnderDatabaseLock(db, attemptTxnId, attemptCommitInfos, attemptFailInfos);
                 break;
             } catch (CommitRateExceededException e) {
                 // Sleep and retry.
                 ThreadUtil.sleepAtLeastIgnoreInterrupts(Math.max(e.getAllowCommitTime() - System.currentTimeMillis(), 0));
             } catch (StarRocksException e) {
-                cancelJobWithoutCheck(new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, e.getMessage()), true);
+                cancelAttempt(attemptTxnId, new FailMsg(FailMsg.CancelType.LOAD_RUN_FAIL, e.getMessage()));
                 break;
             }
         }
     }
 
-    private void commitTransactionUnderDatabaseLock(Database db) throws StarRocksException {
+    private boolean isCurrentAttempt(long attemptTxnId) {
+        readLock();
+        try {
+            return transactionId == attemptTxnId && !isTxnDone();
+        } finally {
+            readUnlock();
+        }
+    }
+
+    /**
+     * Cancel the job for a failure that belongs to the attempt of transaction {@code attemptTxnId}. If a retry has
+     * already replaced that attempt, the failure says nothing about the current attempt and is only logged.
+     */
+    private void cancelAttempt(long attemptTxnId, FailMsg failMsg) {
+        writeLock();
+        try {
+            if (transactionId != attemptTxnId || isTxnDone()) {
+                LOG.warn(new LogBuilder(LogKey.LOAD_JOB, id)
+                        .add("txn_id", attemptTxnId)
+                        .add("error_msg", "ignore the failure of a previous attempt: " + failMsg.getMsg())
+                        .build());
+                return;
+            }
+            unprotectedExecuteCancel(failMsg, true, true);
+        } finally {
+            writeUnlock();
+        }
+    }
+
+    private void commitTransactionUnderDatabaseLock(Database db, long txnId, List<TabletCommitInfo> txnCommitInfos,
+                                                    List<TabletFailInfo> txnFailInfos) throws StarRocksException {
         LOG.info(new LogBuilder(LogKey.LOAD_JOB, id)
-                .add("txn_id", transactionId)
+                .add("txn_id", txnId)
                 .add("msg", "Load job try to commit txn")
                 .build());
         // Update the write duration before committing the transaction.
         GlobalTransactionMgr transactionMgr = GlobalStateMgr.getCurrentState().getGlobalTransactionMgr();
-        TransactionState transactionState = transactionMgr.getTransactionState(dbId, transactionId);
+        TransactionState transactionState = transactionMgr.getTransactionState(dbId, txnId);
         if (transactionState != null) {
             transactionState.setWriteDurationMs(writeDurationMs);
         }
@@ -856,7 +1017,7 @@ public class BrokerLoadJob extends BulkLoadJob {
         Locker locker = new Locker();
         locker.lockTablesWithIntensiveDbLock(db.getId(), tableIdList, LockType.WRITE);
         try {
-            transactionMgr.commitTransaction(dbId, transactionId, commitInfos, failInfos,
+            transactionMgr.commitTransaction(dbId, txnId, txnCommitInfos, txnFailInfos,
                     new LoadJobFinalOperation(id, loadingStatus, progress, loadStartTimestamp, finishTimestamp, state,
                             failMsg));
 

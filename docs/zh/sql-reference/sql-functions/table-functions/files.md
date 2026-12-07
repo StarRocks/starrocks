@@ -1062,6 +1062,8 @@ unload_data_param ::=
     "partition_by" = "<column_name> [, ...]",
     "single" = { "true" | "false" } ,
     "target_max_file_size" = "<int>",
+    "file_name_prefix" = "<file_name_prefix>",
+    "allow_overwrite" = { "true" | "false" },
     "csv.column_separator" = "<column_separator>",
     "csv.row_delimiter" = "<row_delimiter>",
     "csv.include_header" = { "true" | "false" },
@@ -1075,11 +1077,17 @@ unload_data_param ::=
 | `partition_by`     | No           | 用于将数据文件分区到不同存储路径的列列表。多个列用逗号（,）分隔。`FILES()` 提取指定列的键/值信息，并将数据文件存储在具有提取键/值对的存储路径下。有关进一步说明，请参见示例 7。 |
 | `single`           | No           | 是否将数据导出到单个文件。有效值：<ul><li>`true`：数据存储在单个数据文件中。</li><li>`false`（默认）：如果导出数据量超过 512 MB，数据将存储在多个文件中。</li></ul>                  |
 | `target_max_file_size` | No           | 要导出的批次中每个文件的最大大小（此值仅为系统尽力达成的目标，不代表实际结果）。单位：字节。默认值：1073741824（1 GB）。当要导出的数据大小超过此值时，数据将被分割成多个文件，并且每个文件的大小不会显著超过此值。引入于 v3.2.7。 |
+| `file_name_prefix` | No           | 导出文件的文件名前缀。默认情况下，文件名以查询 ID 开头。如果指定此参数，`path` 指定的目录（如果指定了 `partition_by`，则为每个分区目录）中的文件在 `single` 为 `true` 时命名为 `<file_name_prefix><n>.<扩展名>`，否则命名为 `<file_name_prefix><instance>_<driver>_<n>.<扩展名>`。只能包含字母、数字、下划线（`_`）、连字符（`-`）和英文句点（`.`）。指定此参数时，`path` 中的目录不能包含 `*`、`?`、`[`、`]`、`{`、`}`、`\` 或连续的斜杠（`//`），`partition_by` 的列名不能包含 `/`。如果这些目录中已存在文件名以该前缀开头的文件，导出会在写入任何数据之前失败，除非 `allow_overwrite` 为 `true`。对于 `file://` 路径，只有导出写入的文件已存在时才会失败。如果另一个 `path` 相同且前缀重叠的导出正在运行，导出也会失败。 |
+| `allow_overwrite`  | No           | 导出是否可以替换与其写入的文件同名的已有文件。文件名以 `file_name_prefix` 开头、但本次导出不会写入的文件会保留。有效值：`true` 和 `false`（默认）。仅当同时指定了 `file_name_prefix` 时才能设置为 `true`。如果为 `false`，FE 节点会在导出开始前列举目标目录（`file://` 路径除外），因此需要有列举 `path` 的权限。 |
 | `csv.column_separator` | No       | CSV 格式导出文件中使用的列分隔符。默认值：`\t`。仅在 `format` 为 `csv` 时生效。                           |
 | `csv.row_delimiter` | No          | CSV 格式导出文件中使用的行分隔符。默认值：`\n`。仅在 `format` 为 `csv` 时生效。                          |
 | `csv.include_header` | No         | 是否在 CSV 格式导出文件的首行输出列名。有效值：`true`、`false`（默认）。仅在 `format` 为 `csv` 时生效。 |
 | `csv.enclose`      | No           | CSV 格式导出文件中用于包裹每个字段值的字符。指定该参数后，所有非 NULL 字段值将被该字符包裹，字段值内出现的 enclose/escape 字符将使用 `csv.escape` 字符进行转义。NULL 值输出为 `\N`，不进行包裹。类型：单字节 ASCII 字符。多字符或多字节（非 ASCII）的值会被语义层拒绝。默认值：`NONE`（禁用）。仅在 `format` 为 `csv` 时生效。 |
 | `csv.escape`       | No           | 用于转义 enclose 字符和 escape 字符自身的字符。类型：单字节 ASCII 字符。多字符或多字节（非 ASCII）的值会被语义层拒绝。默认值：`NONE`。常见组合：<ul><li>`"csv.enclose"="\""`, `"csv.escape"="\""`：RFC 4180 风格（双引号重复）。</li><li>`"csv.enclose"="\""`, `"csv.escape"="\\"`：反斜杠转义风格。</li></ul>**注意**<br />将 RFC 4180 双引号重复格式的输出（即 `escape` 与 `enclose` 相同）重新导入到 StarRocks 时，读端只需设置 `csv.enclose`，不要设置 `csv.escape`。StarRocks 的 CSV reader 通过其 ENCLOSE 状态原生处理双引号重复。 |
+
+:::product oss enterprise
+关于 `file_name_prefix` 和 `allow_overwrite` 如何命名和替换导出文件，请参阅[自定义导出文件名](../../../unloading/unload_using_insert_into_files.md#自定义导出文件名)。
+:::
 
 ## 示例
 

@@ -44,6 +44,11 @@ CONF_String(ssl_private_key_path, "");
 // These connections are created during the first few access and will be used thereafter
 CONF_Int32(brpc_max_connections_per_server, "1");
 
+// How an exchange sink picks the bRPC stub (connection) that sends each RPC to a peer. "round_robin" sends every
+// RPC of a channel on the stub the channel got when it was created; BrpcStubCache hands stubs out in round-robin
+// order. Read when a query's exchange sink is created, so a change applies to queries started afterwards.
+CONF_mString_enum(brpc_stub_selection_policy, "round_robin", "round_robin");
+
 // BRPC stub cache expire configurations
 // The expire time of BRPC stub cache, default 60 minutes.
 CONF_mInt32(brpc_stub_expire_s, "3600"); // 60 minutes

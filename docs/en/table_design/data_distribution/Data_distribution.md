@@ -817,6 +817,8 @@ The range-based distribution semantic is different from the default semantic in 
 
 #### Target tablet size
 
+The table property `tablet_reshard_target_size` is supported from v4.2.1 onwards.
+
 Automatic tablet split and merge keep the tablets of a range-distributed table around a target size. By default, every table uses the FE configuration `tablet_reshard_target_size` (Default: 10 GB). To give a table its own target size, set the table property `tablet_reshard_target_size` (Unit: bytes) to a positive integer when you create the table, or change it with `ALTER TABLE ... SET`. The table property has the same name as the FE configuration and is supported only on range-distributed tables. On any other table, the statement fails with `tablet_reshard_target_size is only supported for range-distributed tables`.
 
 ```SQL
@@ -912,10 +914,10 @@ In addition to the colocation group, you must also specify the colocated columns
 - The colocated columns must be a prefix of the sort columns.
 - Tables in the same colocation group must have the same type, number, and order of colocated columns.
 - The type of a colocated column cannot be changed after the table is created, including increasing the length of a VARCHAR column.
-- You can change the sort key online after the table is created (`ALTER TABLE ... ORDER BY`, adding or dropping a key column, or widening an integer sort-key column), as long as the new sort key still starts with the colocated columns, in the same order and with the same types. A change that drops, reorders, or changes the type of a colocated column is rejected. The table stays in its colocation group and keeps using Colocate Join.
+- From v4.2.1 onwards, you can change the sort key online after the table is created (`ALTER TABLE ... ORDER BY`, adding or dropping a key column, or widening an integer sort-key column), as long as the new sort key still starts with the colocated columns, in the same order and with the same types. A change that drops, reorders, or changes the type of a colocated column is rejected. The table stays in its colocation group and keeps using Colocate Join.
 - Default colocated columns are the sort columns.
 - If `colocate_with` specifies only the colocation group and a sort key change makes the sort key longer than the colocated columns, StarRocks rewrites the property to the explicit form `<colocation_group>:<colocated_column>[,<colocated_column>]`, which `SHOW CREATE TABLE` returns from then on.
-- Rollups and synchronous materialized views are supported, as long as the sort key of the rollup or view starts with the colocated columns, in the same order and with the same types. A rollup defined in `CREATE TABLE ... ROLLUP (...)` is sorted by its key columns, and an `ORDER BY` written in it is not used, so its key columns must start with the colocated columns. The sort key of a synchronous materialized view is its leading non-aggregated columns, in `SELECT` order. For a view without `GROUP BY`, aggregation, or `DISTINCT`, the sort key is a prefix of the `SELECT` list (at most three columns and 36 bytes; it ends with the first VARCHAR column, or before the first column whose type cannot be a key, such as FLOAT or DOUBLE), and `ORDER BY` does not change it. To choose the sort key of such a projection, use `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)` instead. The sort key changes described above are not supported on a table that has a rollup or synchronous materialized view.
+- From v4.2.1 onwards, rollups and synchronous materialized views are supported, as long as the sort key of the rollup or view starts with the colocated columns, in the same order and with the same types. A rollup defined in `CREATE TABLE ... ROLLUP (...)` is sorted by its key columns, and an `ORDER BY` written in it is not used, so its key columns must start with the colocated columns. The sort key of a synchronous materialized view is its leading non-aggregated columns, in `SELECT` order. For a view without `GROUP BY`, aggregation, or `DISTINCT`, the sort key is a prefix of the `SELECT` list (at most three columns and 36 bytes; it ends with the first VARCHAR column, or before the first column whose type cannot be a key, such as FLOAT or DOUBLE), and `ORDER BY` does not change it. To choose the sort key of such a projection, use `ALTER TABLE ... ADD ROLLUP ... ORDER BY (...)` instead. The sort key changes described above are not supported on a table that has a rollup or synchronous materialized view.
 :::
 
 ```SQL
@@ -1211,7 +1213,7 @@ After creating a table, you can execute [SHOW PARTITIONS](../../sql-reference/sq
 
 > **NOTICE**
 >
-> StarRocks's shared-data mode currently does not support this feature.
+> In shared-data mode, use `ALTER TABLE ... DISTRIBUTED BY HASH(...) BUCKETS <num>` to change only the bucket count. Specify the existing hash columns in their original order.
 
 As query patterns and data volume evolve in business scenarios, the configurations specified at table creation, such as the bucketing method, the number of buckets, and the sort key, may no longer be suitable for the new business scenario and even may cause query performance to decrease. At this point, you can use `ALTER TABLE` to modify the bucketing method, the number of buckets, and the sort key to optimize data distribution. For example:
 

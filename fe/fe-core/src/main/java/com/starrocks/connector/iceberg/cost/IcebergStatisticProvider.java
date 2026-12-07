@@ -141,7 +141,9 @@ public class IcebergStatisticProvider {
                     for (PartitionField partitionField : nativeTable.spec().fields()) {
                         int sourceId = partitionField.sourceId();
                         int fieldId = partitionField.fieldId();
-                        if (partitionFieldIdToValue.containsKey(fieldId)) {
+                        // only an identity partition value is a value of the source column; bucket(16, id) has 16
+                        // values for a column of any number of distinct values
+                        if (partitionField.transform().isIdentity() && partitionFieldIdToValue.containsKey(fieldId)) {
                             partitionSourceIdToNdv.put(sourceId, (long) partitionFieldIdToValue.get(fieldId).size());
                         }
                     }

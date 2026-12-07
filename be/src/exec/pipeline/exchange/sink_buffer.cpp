@@ -29,6 +29,7 @@
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc_helper.h"
 #include "common/config_exec_flow_fwd.h"
+#include "common/config_network_fwd.h"
 #include "exec/exec_env.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/fragment_context_cancel.h"
@@ -54,6 +55,7 @@ SinkBuffer::SinkBuffer(FragmentContext* fragment_ctx, const std::vector<TPlanFra
           _is_dest_merge(is_dest_merge),
           _buffered_mem_usage(std::make_unique<MemTracker>()),
           _rpc_http_min_size(fragment_ctx->runtime_state()->get_rpc_http_min_size()),
+          _stub_selection_policy(_stub_selection_policy_from_config()),
           _sent_audit_stats_frequency_upper_limit(
                   std::max((int64_t)64, BitUtil::RoundUpToPowerOfTwo(fragment_ctx->total_dop() * 4))) {
     for (const auto& dest : destinations) {
@@ -224,6 +226,19 @@ void SinkBuffer::update_profile(RuntimeProfile* profile) {
 
     COUNTER_SET(network_timer, _network_time());
     COUNTER_SET(overall_timer, _last_receive_time - _first_send_time);
+
+    // The most RPCs and bytes, from this or any other query or load, already in flight on the bRPC stub when this
+    // exchange sent an RPC. These are peaks, so merge them like PeakRequestBytes rather than summing them across
+    // instances.
+    RuntimeProfile::Counter* peak_connection_in_flight_counter =
+            profile->add_counter("PeakConnectionInFlightRpcNum", TUnit::UNIT,
+                                 RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    RuntimeProfile::Counter* peak_connection_in_flight_bytes_counter =
+            profile->add_counter("PeakConnectionInFlightBytes", TUnit::BYTES,
+                                 RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    COUNTER_SET(peak_connection_in_flight_counter, _peak_connection_in_flight_rpc.load(std::memory_order_relaxed));
+    COUNTER_SET(peak_connection_in_flight_bytes_counter,
+                _peak_connection_in_flight_bytes.load(std::memory_order_relaxed));
 
     const int64_t buffer_full_time = _full_time.load();
     const int64_t pending_finish_time = MonotonicNanos() - _pending_timestamp;
@@ -578,9 +593,36 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
-        request.brpc_stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
+        auto stub = _select_stub(request);
+        // A snapshot taken just before the send; other senders on the same stub may change it concurrently, which
+        // is acceptable for a diagnostic counter.
+        update_peak(_peak_connection_in_flight_rpc, stub->num_in_flight_rpcs());
+        update_peak(_peak_connection_in_flight_bytes, stub->num_in_flight_payload_bytes());
+        stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
     }
     return Status::OK();
+}
+
+SinkBuffer::StubSelectionPolicy SinkBuffer::_stub_selection_policy_from_config() {
+    // The config only accepts the policies handled here, so any other value cannot reach this point.
+    const std::string policy = config::brpc_stub_selection_policy.value();
+    if (policy != "round_robin") {
+        LOG(WARNING) << "unknown brpc_stub_selection_policy " << policy << ", use round_robin";
+    }
+    return StubSelectionPolicy::ROUND_ROBIN;
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub(const TransmitChunkInfo& request) const {
+    switch (_stub_selection_policy) {
+    case StubSelectionPolicy::ROUND_ROBIN:
+        return _select_stub_round_robin(request);
+    }
+    return _select_stub_round_robin(request);
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_round_robin(
+        const TransmitChunkInfo& request) const {
+    return request.brpc_stub;
 }
 
 } // namespace starrocks::pipeline

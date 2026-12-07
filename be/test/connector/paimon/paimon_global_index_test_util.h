@@ -54,7 +54,7 @@ public:
         if (!status.ok()) {
             return status.status();
         }
-        return status.value()->GetLen();
+        return status.value().GetLen();
     }
     std::string ToPath(const std::string& name) const override { return _root + "/" + name; }
     paimon::Result<std::unique_ptr<paimon::InputStream>> GetInputStream(const std::string& path) const override {
@@ -116,7 +116,7 @@ public:
             const std::shared_ptr<paimon::VectorSearch>&) override {
         return paimon::Status::Invalid("unused vector search");
     }
-    paimon::Result<std::shared_ptr<paimon::GlobalIndexResult>> VisitFullTextSearch(
+    paimon::Result<std::shared_ptr<paimon::ScoredGlobalIndexResult>> VisitFullTextSearch(
             const std::shared_ptr<paimon::FullTextSearch>&) override {
         return paimon::Status::Invalid("unused full-text search");
     }

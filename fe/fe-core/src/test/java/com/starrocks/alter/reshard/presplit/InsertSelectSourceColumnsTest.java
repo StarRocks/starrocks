@@ -1413,7 +1413,7 @@ public class InsertSelectSourceColumnsTest {
 
         Assertions.assertNotNull(resolved);
         Assertions.assertEquals(
-                "if(`ts` >= (CAST('2026-09-22 00:00:00' AS DATETIME)), 'recent', 'old')",
+                "if(`ts` >= DATETIME '2026-09-22 00:00:00', 'recent', 'old')",
                 resolved.targetToExpressionSql().get("region"));
     }
 
@@ -1426,7 +1426,7 @@ public class InsertSelectSourceColumnsTest {
                 "k, current_date() AS dt", /*byName*/ true, targetCols, col("k"));
 
         Assertions.assertNotNull(resolved);
-        Assertions.assertEquals(Map.of("dt", "CAST('2026-09-23' AS DATE)"), resolved.targetToConstantSql());
+        Assertions.assertEquals(Map.of("dt", "DATE '2026-09-23'"), resolved.targetToConstantSql());
         Assertions.assertTrue(resolved.targetToExpressionSql().isEmpty());
         Assertions.assertFalse(InsertSelectSourceColumns.sortKeySampleable(List.of(dateCol("dt")), resolved));
     }
@@ -1561,7 +1561,7 @@ public class InsertSelectSourceColumnsTest {
                 "account_id, '2025-11-15 10:00:00' AS activity_date", target,
                 List.of(ACCOUNT_ID, ACTIVITY_MONTH), col("account_id"));
 
-        Assertions.assertEquals("CAST('2025-11-01 00:00:00' AS DATETIME)",
+        Assertions.assertEquals("DATETIME '2025-11-01 00:00:00'",
                 resolved.targetToConstantSql().get("activity_date_month"));
         Assertions.assertFalse(resolved.targetToExpressionSql().containsKey("activity_date_month"));
     }
