@@ -46,6 +46,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -1621,6 +1622,27 @@ public class QueryCacheTest {
             Assertions.assertTrue(getCachedFragment(sql).isPresent());
         } finally {
             partition.removeSubPartition(emptySubPartitionId);
+        }
+    }
+
+    // A group-by-only aggregation with a small LIMIT gets the limit pushed down to its local aggregation, the cache
+    // point. Every driver stops there at limit groups, so the cached per-tablet result depends on the limit, and
+    // queries that differ only in it must not share cache entries.
+    @Test
+    public void testLocalAggregationLimitInDigest() {
+        String[][] queries = {
+                {"select distinct v1 from t0 limit 10", "select distinct v1 from t0 limit 20"},
+                {"select v1 from t0 group by v1 limit 10", "select v1 from t0 group by v1 limit 20"},
+        };
+        for (String[] pair : queries) {
+            Optional<PlanFragment> frag10 = getCachedFragment(pair[0]);
+            Optional<PlanFragment> frag20 = getCachedFragment(pair[1]);
+            Assertions.assertTrue(frag10.isPresent() && frag20.isPresent(), pair[0]);
+            Assertions.assertFalse(Arrays.equals(frag10.get().getCacheParam().getDigest(),
+                    frag20.get().getCacheParam().getDigest()), pair[0]);
+            Optional<PlanFragment> again = getCachedFragment(pair[0]);
+            Assertions.assertArrayEquals(frag10.get().getCacheParam().getDigest(),
+                    again.get().getCacheParam().getDigest(), pair[0]);
         }
     }
 }
