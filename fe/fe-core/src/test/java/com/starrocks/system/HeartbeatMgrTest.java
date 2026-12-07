@@ -318,7 +318,7 @@ public class HeartbeatMgrTest {
         TUniqueId processE = new TUniqueId(5L, 5L);
 
         HeartbeatMgr mgr = newParkedHeartbeatMgr();
-        mgr.restartAbortExecutor = MoreExecutors.newDirectExecutorService();
+        mgr.restartAbortExecutor.set(MoreExecutors.newDirectExecutorService());
         // the first answer in this leader term
         handleBackendHeartbeat(mgr, processA);
         handleBackendHeartbeat(mgr, processA);
@@ -338,7 +338,7 @@ public class HeartbeatMgrTest {
         // A new leader term starts without the processes seen in the last one.
         mgr.start();
         stopAndAwaitQuiesced(mgr);
-        mgr.restartAbortExecutor = MoreExecutors.newDirectExecutorService();
+        mgr.restartAbortExecutor.set(MoreExecutors.newDirectExecutorService());
         handleBackendHeartbeat(mgr, processD);
         handleBackendHeartbeat(mgr, processE);
 

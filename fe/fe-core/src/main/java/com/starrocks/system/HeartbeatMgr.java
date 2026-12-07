@@ -96,7 +96,7 @@ public class HeartbeatMgr extends LeaderDaemon {
     volatile ExecutorService executor;
     // Aborts the transactions that a restarted node's old process left behind, off the heartbeat thread.
     // Package-private so same-package tests can run it in place.
-    volatile ExecutorService restartAbortExecutor;
+    final AtomicReference<ExecutorService> restartAbortExecutor = new AtomicReference<>();
     // Node id -> the process uid that the node last answered a heartbeat with in this leader term.
     private final Map<Long, TUniqueId> nodeProcessUids = new ConcurrentHashMap<>();
 
@@ -114,10 +114,11 @@ public class HeartbeatMgr extends LeaderDaemon {
             executor = ThreadPoolManager.newDaemonFixedThreadPool(Config.heartbeat_mgr_threads_num,
                     Config.heartbeat_mgr_blocking_queue_size, "heartbeat-mgr-pool", needRegisterMetric);
         }
-        if (restartAbortExecutor == null || restartAbortExecutor.isShutdown()) {
+        ExecutorService abortPool = restartAbortExecutor.get();
+        if (abortPool == null || abortPool.isShutdown()) {
             // Unbounded, so that the heartbeat thread never waits for it. A task is a node and a process uid.
-            restartAbortExecutor = ThreadPoolManager.newDaemonFixedThreadPoolWithUnboundedQueue(1,
-                    "coordinator-restart-abort", false);
+            restartAbortExecutor.set(ThreadPoolManager.newDaemonFixedThreadPoolWithUnboundedQueue(1,
+                    "coordinator-restart-abort", false));
         }
         nodeProcessUids.clear();
         super.start();
@@ -131,8 +132,7 @@ public class HeartbeatMgr extends LeaderDaemon {
         shutdownNowAndAwaitTermination("HeartbeatMgr.executor", executor);
         // Null for consistency with the other pool-owning daemons; start() lazily rebuilds either way.
         executor = null;
-        shutdownNowAndAwaitTermination("HeartbeatMgr.restartAbortExecutor", restartAbortExecutor);
-        restartAbortExecutor = null;
+        shutdownNowAndAwaitTermination("HeartbeatMgr.restartAbortExecutor", restartAbortExecutor.getAndSet(null));
     }
 
     public void setLeader(int clusterId, String token, long epoch) {
@@ -330,7 +330,7 @@ public class HeartbeatMgr extends LeaderDaemon {
             return;
         }
         TUniqueId oldProcessUid = nodeProcessUids.put(node.getId(), processUid);
-        ExecutorService pool = restartAbortExecutor;
+        ExecutorService pool = restartAbortExecutor.get();
         if (oldProcessUid == null || oldProcessUid.equals(processUid) || pool == null) {
             return;
         }
@@ -340,8 +340,8 @@ public class HeartbeatMgr extends LeaderDaemon {
             try {
                 GlobalStateMgr.getCurrentState().getGlobalTransactionMgr()
                         .abortTxnWhenCoordinateBeRestart(backendId, host, oldProcessUid);
-            } catch (Throwable t) {
-                LOG.warn("failed to abort the transactions of the old process of restarted coordinate BE {}", host, t);
+            } catch (Exception e) {
+                LOG.warn("failed to abort the transactions of the old process of restarted coordinate BE {}", host, e);
             }
         });
     }
