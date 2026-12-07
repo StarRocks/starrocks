@@ -18,13 +18,9 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
-<<<<<<< HEAD
 import com.starrocks.analysis.TableName;
 import com.starrocks.catalog.Database;
-=======
-import com.starrocks.catalog.TableName;
 import com.starrocks.common.AnalysisException;
->>>>>>> 2d9217a ([BugFix] Reject data-volume values that overflow on unit conversion (#82385))
 import com.starrocks.common.CloseableLock;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -116,13 +112,10 @@ public class Pipe implements GsonPostProcessable {
     private ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
     private Map<Long, PipeTaskDesc> runningTasks = new HashMap<>();
     private ErrorInfo lastErrorInfo = new ErrorInfo();
-<<<<<<< HEAD
     private int failedTaskExecutionCount = 0;
-=======
     // Not persisted. Image load and ALTER replay set it from the stored batch_size string, and
     // applying a valid batch_size clears it, so every FE shows the same message.
     private transient String ignoredBatchSizeError;
->>>>>>> 2d9217a ([BugFix] Reject data-volume values that overflow on unit conversion (#82385))
     private int pollIntervalSecond = Config.pipe_default_poll_interval_s;
     private long lastPolledTime = 0;
     private boolean recovered = false;
@@ -207,7 +200,6 @@ public class Pipe implements GsonPostProcessable {
         }
     }
 
-<<<<<<< HEAD
     /**
      * Poll event from data source
      */
@@ -469,8 +461,6 @@ public class Pipe implements GsonPostProcessable {
         LOG.warn("pipe {} execute task {} failed: {}", this, task, error);
     }
 
-    private void recordPipeError(String error) {
-=======
     private void applyBatchSize(String value, boolean replay) {
         if (!replay) {
             pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
@@ -491,7 +481,6 @@ public class Pipe implements GsonPostProcessable {
     }
 
     void recordPipeError(String error) {
->>>>>>> 2d9217a ([BugFix] Reject data-volume values that overflow on unit conversion (#82385))
         lastErrorInfo.errorMessage = error;
         lastErrorInfo.errorTime = LocalDateTime.now(ZoneId.systemDefault());
     }
