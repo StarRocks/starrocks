@@ -274,6 +274,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: BRPC stub キャッシュの有効期限。デフォルトは60分です。
 - 導入バージョン: -
 
+### brpc_stub_selection_policy
+
+- デフォルト: round_robin
+- タイプ: String
+- 単位: -
+- 変更可能: はい
+- 説明: リモート BE への bRPC 接続が複数ある場合（`brpc_max_connections_per_server` を参照）、Exchange が各 RPC を送信する接続の選び方。有効な値: `round_robin`。Exchange チャネルのすべての RPC を、そのチャネルの作成時に割り当てられた接続で送信します。各チャネルにはラウンドロビン方式で接続が割り当てられます。変更は、その後に開始するクエリに適用されます。
+- 導入バージョン: -
+
 ### compress_rowbatches
 
 - デフォルト: true

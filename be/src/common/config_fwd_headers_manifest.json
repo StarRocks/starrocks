@@ -596,6 +596,7 @@
         "be_port",
         "brpc_port",
         "brpc_max_connections_per_server",
+        "brpc_stub_selection_policy",
         "brpc_stub_expire_s",
         "brpc_failed_channel_reset_interval_s",
         "enable_resolve_hostname_to_ip_in_load_error_url",

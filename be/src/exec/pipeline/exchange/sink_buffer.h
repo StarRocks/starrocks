@@ -125,6 +125,17 @@ private:
     // send by rpc or http
     Status _send_rpc(DisposableClosure<PTransmitChunkResult, ClosureContext>* closure, const TransmitChunkInfo& req);
 
+    // How a request picks the bRPC stub that sends it; see config::brpc_stub_selection_policy.
+    enum class StubSelectionPolicy {
+        // Send on the stub the channel got at Channel::init, which BrpcStubCache hands out in round-robin order.
+        ROUND_ROBIN,
+    };
+    static StubSelectionPolicy _stub_selection_policy_from_config();
+
+    // Pick the stub that sends the request, by the policy read when this sink buffer was created.
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub(const TransmitChunkInfo& request) const;
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub_round_robin(const TransmitChunkInfo& request) const;
+
     // Roughly estimate network time which is defined as the time between sending a and receiving a packet,
     // and the processing time of both sides are excluded
     // For each destination, we may send multiply packages at the same time, and the time is
@@ -232,6 +243,9 @@ private:
     int64_t _first_send_time = -1;
     int64_t _last_receive_time = -1;
     int64_t _rpc_http_min_size = 0;
+
+    // Read once, so that a runtime change of the config does not switch policies in the middle of a query.
+    const StubSelectionPolicy _stub_selection_policy;
 
     std::atomic<int64_t> _request_sequence = 0;
     int64_t _sent_audit_stats_frequency = 1;
