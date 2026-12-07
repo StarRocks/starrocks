@@ -42,6 +42,15 @@ public:
 
     int64_t connection_group() const { return _connection_group.load(); }
 
+<<<<<<< HEAD
+=======
+    // In-flight RPCs and payload bytes through this stub. See BrpcConnectionLoad.
+    int64_t num_in_flight_rpcs() const { return _connection_load->num_in_flight_rpcs(); }
+    int64_t num_in_flight_payload_bytes() const { return _connection_load->num_in_flight_payload_bytes(); }
+
+    const butil::EndPoint& endpoint() const { return _endpoint; }
+
+>>>>>>> db07072 ([Refactor] Let callers hold a BrpcStubCache pool per endpoint (#85926))
 private:
     std::shared_ptr<starrocks::PInternalService_Stub> _stub;
     const butil::EndPoint _endpoint;
