@@ -101,7 +101,7 @@ public class PipeRepo {
             }
 
             if (alterPipeLog.getChangeProps() != null) {
-                pipe.processProperties(alterPipeLog.getChangeProps());
+                pipe.replayProperties(alterPipeLog.getChangeProps());
             }
 
             if (alterPipeLog.getLoadStatus() != null) {

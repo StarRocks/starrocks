@@ -20,6 +20,7 @@ import com.google.gson.Gson;
 import com.google.gson.annotations.SerializedName;
 import com.starrocks.analysis.TableName;
 import com.starrocks.catalog.Database;
+import com.starrocks.common.AnalysisException;
 import com.starrocks.common.CloseableLock;
 import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
@@ -112,6 +113,9 @@ public class Pipe implements GsonPostProcessable {
     private Map<Long, PipeTaskDesc> runningTasks = new HashMap<>();
     private ErrorInfo lastErrorInfo = new ErrorInfo();
     private int failedTaskExecutionCount = 0;
+    // Not persisted. Image load and ALTER replay set it from the stored batch_size string, and
+    // applying a valid batch_size clears it, so every FE shows the same message.
+    private transient String ignoredBatchSizeError;
     private int pollIntervalSecond = Config.pipe_default_poll_interval_s;
     private long lastPolledTime = 0;
     private boolean recovered = false;
@@ -142,6 +146,19 @@ public class Pipe implements GsonPostProcessable {
     }
 
     public void processProperties(Map<String, String> properties) {
+        applyProperties(properties, false);
+    }
+
+    /**
+     * Image load and ALTER PIPE replay. An older FE may have stored a batch_size that no longer
+     * parses, such as one that overflows a long. It is ignored with an error instead of failing
+     * startup.
+     */
+    void replayProperties(Map<String, String> properties) {
+        applyProperties(properties, true);
+    }
+
+    private void applyProperties(Map<String, String> properties, boolean replay) {
         for (Map.Entry<String, String> entry : properties.entrySet()) {
             String key = entry.getKey().toLowerCase();
             String value = entry.getValue();
@@ -155,7 +172,7 @@ public class Pipe implements GsonPostProcessable {
                     break;
                 }
                 case PipeAnalyzer.PROPERTY_BATCH_SIZE: {
-                    pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
+                    applyBatchSize(value, replay);
                     break;
                 }
                 case PipeAnalyzer.PROPERTY_BATCH_FILES: {
@@ -444,7 +461,26 @@ public class Pipe implements GsonPostProcessable {
         LOG.warn("pipe {} execute task {} failed: {}", this, task, error);
     }
 
-    private void recordPipeError(String error) {
+    private void applyBatchSize(String value, boolean replay) {
+        if (!replay) {
+            pipeSource.setBatchSize(ParseUtil.parseDataVolumeStr(value));
+            ignoredBatchSizeError = null;
+            return;
+        }
+        try {
+            pipeSource.setBatchSize(ParseUtil.analyzeDataVolume(value));
+            ignoredBatchSizeError = null;
+        } catch (AnalysisException e) {
+            // The raw string stays in the properties; only the effective batch size falls back.
+            pipeSource.setBatchSize(DEFAULT_BATCH_SIZE);
+            ignoredBatchSizeError = String.format(
+                    "batch_size '%s' is ignored and the default 1GB is used: %s. Fix it with ALTER PIPE",
+                    value, e.getMessage());
+            LOG.error("pipe {}: {}", name, ignoredBatchSizeError);
+        }
+    }
+
+    void recordPipeError(String error) {
         lastErrorInfo.errorMessage = error;
         lastErrorInfo.errorTime = LocalDateTime.now(ZoneId.systemDefault());
     }
@@ -694,6 +730,27 @@ public class Pipe implements GsonPostProcessable {
     }
 
     /**
+     * The LAST_ERROR column of SHOW PIPES and information_schema.pipes. An ignored batch_size
+     * comes first and the latest runtime error follows it, so neither hides the other.
+     */
+    public String getLastErrorJson() {
+        String ignored = ignoredBatchSizeError;
+        if (ignored == null) {
+            return lastErrorInfo.toJson();
+        }
+        ErrorInfo shown = new ErrorInfo();
+        shown.errorMessage = StringUtils.isEmpty(lastErrorInfo.errorMessage)
+                ? ignored
+                : ignored + "; " + lastErrorInfo.errorMessage;
+        shown.errorTime = lastErrorInfo.errorTime;
+        return shown.toJson();
+    }
+
+    String getIgnoredBatchSizeError() {
+        return ignoredBatchSizeError;
+    }
+
+    /**
      * Unix timestamp in seconds
      */
     public long getCreatedTime() {
@@ -743,7 +800,7 @@ public class Pipe implements GsonPostProcessable {
         this.lock = new ReentrantReadWriteLock();
         this.lastErrorInfo = new ErrorInfo();
         pipeSource.initPipeId(id);
-        processProperties(this.properties);
+        replayProperties(this.properties);
     }
 
     public String toJson() {
