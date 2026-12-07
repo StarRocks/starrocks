@@ -57,7 +57,6 @@ public class ScalarOperatorRewriter {
             new ExtractCommonPredicateRule(),
             new ArithmeticCommutativeRule(),
             new ConvertTimeZonePredicateRule(),
-
             ConsolidateLikesRule.INSTANCE
     );
 
