@@ -20,11 +20,7 @@
 #include <map>
 #include <mutex>
 #include <sstream>
-<<<<<<< HEAD
-=======
 #include <string>
-#include <unordered_map>
->>>>>>> dd54b91c2c7... [Enhancement][RB-2217] Do not log a warning for every extended column path of every tablet (#68905)
 #include <vector>
 
 #include "base/testutil/assert.h"
@@ -77,12 +73,8 @@
 #include "storage/rowset/short_key_range_option.h"
 #include "storage/tablet_schema.h"
 #include "storage_primitive/vector_search_option.h"
-<<<<<<< HEAD
-=======
-#include "types/datum.h"
 #include "types/json_value.h"
 #include "types/type_descriptor.h"
->>>>>>> dd54b91c2c7... [Enhancement][RB-2217] Do not log a warning for every extended column path of every tablet (#68905)
 
 // Query-local range task validation.
 #include "storage/query/range_group_task.h"
