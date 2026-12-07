@@ -32,6 +32,32 @@ import java.time.ZoneOffset;
 
 public class IcebergPredicateSqlTest extends PlanTestBase {
     @Test
+    public void testTrinoIntegralScientificPredicatesReachIceberg() throws Exception {
+        String previousDialect = connectContext.getSessionVariable().getSqlDialect();
+        try {
+            connectContext.getSessionVariable().setSqlDialect("trino");
+            // Use the existing BIGINT fixture to exercise parsing and the full scalar rewrite pipeline.
+            // Then convert its optimized scan predicate with the same Iceberg LONG column types.
+            OptExpression plan = getExecPlan("SELECT * FROM t0 WHERE v1 = 8.094E4 "
+                    + "AND v2 IN (2.1E1, 2.3E1, 2.5E1, 3.2E1, 5.9E1) AND v3 > 0E0").getPhysicalPlan();
+            ScalarOperator predicate = scanPredicate(plan);
+            Assertions.assertNotNull(predicate);
+            Assertions.assertFalse(predicate.toString().contains("cast"), predicate.toString());
+            Schema schema = new Schema(Types.NestedField.optional(1, "v1", Types.LongType.get()),
+                    Types.NestedField.optional(2, "v2", Types.LongType.get()),
+                    Types.NestedField.optional(3, "v3", Types.LongType.get()));
+            Expression actual = new ScalarOperatorToIcebergExpr().convert(Utils.extractConjuncts(predicate),
+                    new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct()));
+            String filter = actual.toString();
+            Assertions.assertTrue(filter.contains(Expressions.equal("v1", 80940L).toString()), filter);
+            Assertions.assertTrue(filter.contains(Expressions.in("v2", 21L, 23L, 25L, 32L, 59L).toString()), filter);
+            Assertions.assertTrue(filter.contains(Expressions.greaterThan("v3", 0L).toString()), filter);
+        } finally {
+            connectContext.getSessionVariable().setSqlDialect(previousDialect);
+        }
+    }
+
+    @Test
     public void testTrinoTimestampCastBoundsReachIceberg() throws Exception {
         String previousDialect = connectContext.getSessionVariable().getSqlDialect();
         starRocksAssert.withTable("CREATE TABLE timestamp_cast_predicate (ts DATETIME) "
