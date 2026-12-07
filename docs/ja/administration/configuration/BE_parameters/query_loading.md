@@ -912,15 +912,6 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: 有効にすると、StarRocksは「[E1008]Reached timeout」に一致するbrpcタイムアウトの後、BE OlapTableSink/NodeChannelから自動ロード診断を試行します。コードは`PLoadDiagnoseRequest`を作成し、リモートのLoadChannelにRPCを送信してプロファイルやスタックトレースを収集します（`load_diagnose_rpc_timeout_profile_threshold_ms`と`load_diagnose_rpc_timeout_stack_trace_threshold_ms`で制御）。診断RPCは`load_diagnose_send_rpc_timeout_ms`をタイムアウトとして使用します。診断リクエストがすでに進行中の場合、診断はスキップされます。これを有効にすると、ターゲットノードで追加のRPCとプロファイリング作業が発生します。追加のオーバーヘッドを避けるため、機密性の高い本番ワークロードでは無効にしてください。
 - 導入バージョン: v3.5.0
 
-### enable_load_segment_parallel
-
-- デフォルト: false
-- タイプ: ブール
-- 単位: -
-- 変更可能: いいえ
-- Description: 有効にすると、StarRocksのバックグラウンドスレッドプール（ExecEnv::load_segment_thread_pool）を使用して、rowsetセグメントのロードが並行して実行されます。Rowset::load_segmentsは、セグメントごとのタスクをこのプールに送信し、送信が失敗した場合はシリアルロードにフォールバックして警告をログに記録します。rowset自体は常に1つずつ読み取られます。これを有効にすると、CPU/IOの並行性とメモリ負荷が増加する代わりに、大規模なrowsetの読み取り/ロードレイテンシを削減できます。注：並行ロードはセグメントのロード完了順序を変更する可能性があり、部分的なコンパクションを妨げます（コードは`_parallel_load`をチェックし、有効な場合は部分的なコンパクションを無効にします）。セグメントの順序に依存する操作への影響を考慮してください。
-- 導入バージョン: v3.3.0, v3.4.0, v3.5.0
-
 ### enable_streaming_load_thread_pool
 
 - デフォルト: true

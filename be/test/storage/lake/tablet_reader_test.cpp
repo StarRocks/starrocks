@@ -215,29 +215,24 @@ TEST_F(LakeDuplicateTabletReaderTest, test_issue_75203_physical_split_transient_
     _tablet_metadata->set_version(2);
     CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
 
-    // 2. Enable parallel segment load so the injectable sync point fires.
-    auto old_parallel = config::enable_load_segment_parallel;
-    config::enable_load_segment_parallel = true;
-    DeferOp restore_cfg([&]() { config::enable_load_segment_parallel = old_parallel; });
-
-    // 3. Fail the FIRST segment-load attempt, succeed after: the #75203 non-idempotency window.
+    // 2. Fail the FIRST segment-load attempt, succeed after: the #75203 non-idempotency window.
     std::atomic<int> load_calls{0};
     SyncPoint::GetInstance()->EnableProcessing();
-    SyncPoint::GetInstance()->SetCallBack("Rowset::load_segments::parallel_load", [&](void* arg) {
+    SyncPoint::GetInstance()->SetCallBack("Rowset::load_segments::load_segment", [&](void* arg) {
         if (load_calls.fetch_add(1) == 0) {
             *reinterpret_cast<Status*>(arg) = Status::IOError("injected transient segment load failure (#75203)");
         }
     });
     DeferOp clear_sp([]() {
-        SyncPoint::GetInstance()->ClearCallBack("Rowset::load_segments::parallel_load");
+        SyncPoint::GetInstance()->ClearCallBack("Rowset::load_segments::load_segment");
         SyncPoint::GetInstance()->DisableProcessing();
     });
 
-    // 4. Fresh lake rowsets (empty _segments, so the first checked load actually hits object storage).
+    // 3. Fresh lake rowsets (empty _segments, so the first checked load actually hits object storage).
     auto rowsets = Rowset::get_rowsets(_tablet_mgr.get(), _tablet_metadata);
     ASSERT_FALSE(rowsets.empty());
 
-    // 5. Build a PhysicalSplitMorselQueue over the tablet + rowset (physical split; small
+    // 4. Build a PhysicalSplitMorselQueue over the tablet + rowset (physical split; small
     //    splitted_scan_rows forces the split walk).
     TScanRange scan_range;
     TInternalScanRange internal_scan_range;
@@ -259,7 +254,7 @@ TEST_F(LakeDuplicateTabletReaderTest, test_issue_75203_physical_split_transient_
     queue.set_tablet_rowsets(tablet_rowsets);
     queue.set_tablet_schema(_tablet_schema);
 
-    // 6. Without the fix this crashes (@0x0) in has_more(); with the fix the transient failure
+    // 5. Without the fix this crashes (@0x0) in has_more(); with the fix the transient failure
     //    surfaces as its real Status from try_get(), no crash.
     auto result = queue.try_get();
     ASSERT_FALSE(result.ok());
@@ -841,146 +836,6 @@ TEST_F(LakeTabletReaderSpit, test_reader_split) {
 
         reader->close();
     }
-}
-
-class DISABLED_LakeLoadSegmentParallelTest : public TestBase {
-public:
-    DISABLED_LakeLoadSegmentParallelTest() : TestBase(kTestDirectory) {
-        _tablet_metadata = std::make_shared<TabletMetadata>();
-        _tablet_metadata->set_id(next_id());
-        _tablet_metadata->set_version(1);
-        //
-        //  | column | type | KEY | NULL |
-        //  +--------+------+-----+------+
-        //  |   c0   |  INT | YES |  NO  |
-        //  |   c1   |  INT | NO  |  NO  |
-        auto schema = _tablet_metadata->mutable_schema();
-        schema->set_id(next_id());
-        schema->set_num_short_key_columns(1);
-        schema->set_keys_type(DUP_KEYS);
-        schema->set_num_rows_per_row_block(65535);
-        auto c0 = schema->add_column();
-        {
-            c0->set_unique_id(next_id());
-            c0->set_name("c0");
-            c0->set_type("INT");
-            c0->set_is_key(true);
-            c0->set_is_nullable(false);
-        }
-        auto c1 = schema->add_column();
-        {
-            c1->set_unique_id(next_id());
-            c1->set_name("c1");
-            c1->set_type("INT");
-            c1->set_is_key(false);
-            c1->set_is_nullable(false);
-        }
-
-        _tablet_schema = TabletSchema::create(*schema);
-        _schema = std::make_shared<Schema>(ChunkHelper::convert_schema(_tablet_schema));
-    }
-
-    void SetUp() override {
-        clear_and_init_test_dir();
-        CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
-    }
-
-    void TearDown() override { remove_test_dir_ignore_error(); }
-
-protected:
-    constexpr static const char* const kTestDirectory = "test_lake_load_segment_parallel_test";
-
-    std::shared_ptr<TabletMetadata> _tablet_metadata;
-    std::shared_ptr<TabletSchema> _tablet_schema;
-    std::shared_ptr<Schema> _schema;
-};
-
-TEST_F(DISABLED_LakeLoadSegmentParallelTest, test_normal) {
-    std::vector<int> k0{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
-    std::vector<int> v0{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 41, 44};
-
-    std::vector<int> k1{30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41};
-    std::vector<int> v1{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
-
-    auto c0 = Int32Column::create();
-    auto c1 = Int32Column::create();
-    auto c2 = Int32Column::create();
-    auto c3 = Int32Column::create();
-    c0->append_numbers(k0.data(), k0.size() * sizeof(int));
-    c1->append_numbers(v0.data(), v0.size() * sizeof(int));
-    c2->append_numbers(k1.data(), k1.size() * sizeof(int));
-    c3->append_numbers(v1.data(), v1.size() * sizeof(int));
-
-    Chunk chunk0({std::move(c0), std::move(c1)}, _schema);
-    Chunk chunk1({std::move(c2), std::move(c3)}, _schema);
-
-    const int segment_rows = chunk0.num_rows() + chunk1.num_rows();
-
-    VersionedTablet tablet(_tablet_mgr.get(), _tablet_metadata);
-    {
-        int64_t txn_id = next_id();
-        // write rowset 1 with 2 segments
-        ASSIGN_OR_ABORT(auto writer, tablet.new_writer(kHorizontal, txn_id));
-        ASSERT_OK(writer->open());
-
-        // write rowset data
-        // segment #1
-        ASSERT_OK(writer->write(chunk0));
-        ASSERT_OK(writer->write(chunk1));
-        ASSERT_OK(writer->finish());
-
-        // segment #2
-        ASSERT_OK(writer->write(chunk0));
-        ASSERT_OK(writer->write(chunk1));
-        ASSERT_OK(writer->finish());
-
-        auto files = writer->files();
-        ASSERT_EQ(2, files.size());
-
-        // add rowset metadata
-        auto* rowset = _tablet_metadata->add_rowsets();
-        rowset->set_overlapped(true);
-        rowset->set_id(1);
-        auto* segs = rowset->mutable_segments();
-        auto* segs_size = rowset->mutable_segment_size();
-        for (auto& file : writer->files()) {
-            segs->Add(std::move(file.path));
-            segs_size->Add(std::move(file.size.value()));
-        }
-
-        writer->close();
-    }
-
-    // write tablet metadata
-    _tablet_metadata->set_version(2);
-    CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
-
-    // test reader
-    config::enable_load_segment_parallel = true;
-    auto reader = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema);
-    ASSERT_OK(reader->prepare());
-    TabletReaderParams params;
-    ASSERT_OK(reader->open(params));
-
-    auto read_chunk_ptr = ChunkHelper::new_chunk(*_schema, 1024);
-    for (int j = 0; j < 2; ++j) {
-        read_chunk_ptr->reset();
-        ASSERT_OK(reader->get_next(read_chunk_ptr.get()));
-        ASSERT_EQ(segment_rows, read_chunk_ptr->num_rows());
-        for (int i = 0, sz = k0.size(); i < sz; i++) {
-            EXPECT_EQ(k0[i], read_chunk_ptr->get(i)[0].get_int32());
-            EXPECT_EQ(v0[i], read_chunk_ptr->get(i)[1].get_int32());
-        }
-        for (int i = 0, sz = k1.size(); i < sz; i++) {
-            EXPECT_EQ(k1[i], read_chunk_ptr->get(k0.size() + i)[0].get_int32());
-            EXPECT_EQ(v1[i], read_chunk_ptr->get(k0.size() + i)[1].get_int32());
-        }
-    }
-
-    read_chunk_ptr->reset();
-    ASSERT_TRUE(reader->get_next(read_chunk_ptr.get()).is_end_of_file());
-
-    reader->close();
 }
 
 class LakeDuplicateTablet10kColumnReaderTest : public TestBase {

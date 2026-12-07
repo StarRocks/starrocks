@@ -902,15 +902,6 @@ When this value is set to less than `0`, the system uses the product of its abso
 - Description: When enabled, StarRocks will attempt an automated load diagnosis from BE OlapTableSink/NodeChannel after a brpc timeout matching "[E1008]Reached timeout". The code creates a `PLoadDiagnoseRequest` and sends an RPC to the remote LoadChannel to collect a profile and/or stack trace (controlled by `load_diagnose_rpc_timeout_profile_threshold_ms` and `load_diagnose_rpc_timeout_stack_trace_threshold_ms`). The diagnose RPC uses `load_diagnose_send_rpc_timeout_ms` as its timeout. Diagnosis is skipped if a diagnose request is already in progress. Enabling this produces additional RPCs and profiling work on target nodes; disable on sensitive production workloads to avoid extra overhead.
 - Introduced in: v3.5.0
 
-### enable_load_segment_parallel
-
-- Default: false
-- Type: Boolean
-- Unit: -
-- Is mutable: No
-- Description: When enabled, rowset segment loading is performed concurrently using a StarRocks background thread pool (ExecEnv::load_segment_thread_pool). Rowset::load_segments submits per-segment tasks to this pool, falling back to serial loading and logging a warning if submission fails. Rowsets themselves are always read one at a time. Enable this to reduce read/load latency for large rowsets at the cost of increased CPU/IO concurrency and memory pressure. Note: parallel loading can change the load completion order of segments and therefore prevents partial compaction (code checks `_parallel_load` and disables partial compaction when enabled); consider implications for operations that rely on segment order.
-- Introduced in: v3.3.0, v3.4.0, v3.5.0
-
 ### enable_streaming_load_thread_pool
 
 - Default: true
