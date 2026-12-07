@@ -161,6 +161,12 @@ public class ReduceCastRule extends TopDownScalarOperatorRewriteRule {
             return false;
         }
 
+        // x -> boolean maps every non-zero value to 1.
+        // e.g. cast(cast(2 as boolean) as int) must stay 1, not 2
+        if (child.isBoolean() && !grandChild.isBoolean()) {
+            return false;
+        }
+
         // cascaded cast cannot be reduced if middle type's size is smaller than two sides
         // e.g. cast(cast(smallint as tinyint) as int)
         if (parentSlotSize > childSlotSize && childSlotSize < grandChildSlotSize) {
