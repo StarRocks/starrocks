@@ -21,11 +21,19 @@ import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.common.FeConstants;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
+import com.starrocks.sql.optimizer.dump.DumpInfo;
 import com.starrocks.sql.optimizer.operator.logical.LogicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.statistic.BasicStatsMeta;
+import com.starrocks.statistic.StatsConstants;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterAll;
@@ -34,10 +42,16 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
+import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 /**
@@ -283,5 +297,142 @@ public class StatisticsCalcUtilsTest {
         return new LogicalOlapScanOperator(table, Map.of(ref, column), Map.of(column, ref), null, -1, null,
                 indexMetaId, partitionIds, null, false, Lists.newArrayList(), Lists.newArrayList(),
                 Lists.newArrayList(), false);
+    }
+
+    @Test
+    public void testUnknownColumnsProbeIgnoresSyntheticColumns() {
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("statistics_calc_utils_test", "test_partition_table");
+        ColumnRefOperator real = columnRefFactory.create("k1", IntegerType.INT, true);
+        ColumnRefOperator path = columnRefFactory.create("k2.a", VarcharType.VARCHAR, true);
+        Map<ColumnRefOperator, Column> columns = Map.of(real, table.getColumn("k1"),
+                path, new Column("k2.a", VarcharType.VARCHAR, true));
+        LogicalOlapScanOperator scan = new LogicalOlapScanOperator(table, columns, Map.of(), null, -1, null);
+        StatisticStorage storage = Mockito.mock(StatisticStorage.class);
+        AtomicBoolean unknown = new AtomicBoolean(false);
+        Mockito.when(storage.getColumnStatistics(Mockito.eq(table), Mockito.anyList())).thenAnswer(invocation -> {
+            List<String> names = invocation.getArgument(1);
+            Assertions.assertEquals(List.of("k1"), names);
+            return List.of(unknown.get() ? ColumnStatistic.unknown() : new ColumnStatistic(0, 30, 0, 4, 30));
+        });
+        StatisticStorage original = GlobalStateMgr.getCurrentState().getStatisticStorage();
+        GlobalStateMgr.getCurrentState().setStatisticStorage(storage);
+        try {
+            Assertions.assertFalse(Utils.hasUnknownColumnsStats(OptExpression.create(scan)));
+            unknown.set(true);
+            Assertions.assertTrue(Utils.hasUnknownColumnsStats(OptExpression.create(scan)));
+        } finally {
+            GlobalStateMgr.getCurrentState().setStatisticStorage(original);
+        }
+    }
+
+    @Test
+    public void testPartitionStatisticsExcludeSyntheticColumns() {
+        OlapTable table = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable("statistics_calc_utils_test", "test_partition_table");
+        ColumnRefOperator real = columnRefFactory.create("k1", IntegerType.INT, true);
+        ColumnRefOperator path = columnRefFactory.create("k2.a", VarcharType.VARCHAR, true);
+        Map<ColumnRefOperator, Column> columns = Map.of(real, table.getColumn("k1"),
+                path, new Column("k2.a", VarcharType.VARCHAR, true));
+        LogicalOlapScanOperator scan = new LogicalOlapScanOperator(table, columns, Map.of(), null, -1, null);
+        ColumnStatistic realStat = new ColumnStatistic(0, 30, 0, 4, 30);
+        Statistics.Builder tableStats = Statistics.builder().addColumnStatistic(real, realStat)
+                .addColumnStatistic(path, ColumnStatistic.unknown());
+        Map<Long, Optional<Long>> rows = new LinkedHashMap<>();
+        Map<Long, List<ColumnStatistic>> partitionStats = new LinkedHashMap<>();
+        table.getPartitions().forEach(partition -> {
+            rows.put(partition.getId(), Optional.of(100L));
+            partitionStats.put(partition.getId(), List.of(realStat));
+        });
+        StatisticStorage storage = Mockito.mock(StatisticStorage.class);
+        Mockito.when(storage.getColumnStatisticsOfPartitionLevel(Mockito.eq(table), Mockito.anyList(), Mockito.anyList()))
+                .thenAnswer(invocation -> {
+                    Assertions.assertEquals(List.of("k1"), invocation.getArgument(2));
+                    return partitionStats;
+                });
+        Mockito.when(storage.getTableStatistics(Mockito.eq(table.getId()), Mockito.anyCollection())).thenReturn(rows);
+        Map<Long, BasicStatsMeta> metas = GlobalStateMgr.getCurrentState().getAnalyzeMgr().getBasicStatsMetaMap();
+        long dbId = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("statistics_calc_utils_test").getId();
+        BasicStatsMeta previousMeta = metas.put(table.getId(), new BasicStatsMeta(dbId, table.getId(),
+                List.of("k1"), StatsConstants.AnalyzeType.FULL, LocalDateTime.now().plusDays(1), Map.of()));
+        StatisticStorage original = GlobalStateMgr.getCurrentState().getStatisticStorage();
+        GlobalStateMgr.getCurrentState().setStatisticStorage(storage);
+        try {
+            Map<Long, Statistics> result = StatisticsCalcUtils.getPartitionStatistics(scan, table, columns, tableStats);
+            Assertions.assertEquals(partitionStats.size(), result.size());
+            result.values().forEach(statistics -> {
+                Assertions.assertSame(realStat, statistics.getColumnStatistic(real));
+                Assertions.assertTrue(statistics.getColumnStatistic(path).isUnknown());
+                Assertions.assertEquals(100, statistics.getOutputRowCount());
+            });
+        } finally {
+            GlobalStateMgr.getCurrentState().setStatisticStorage(original);
+            if (previousMeta == null) {
+                metas.remove(table.getId());
+            } else {
+                metas.put(table.getId(), previousMeta);
+            }
+        }
+    }
+
+    @Test
+    public void testEstimateScanColumnsOnlyAsksStorageForTableColumns() throws Exception {
+        // GIVEN
+        // A scan that reads k1, v1 and a JSON path read as its own column (cbo_json_v2_rewrite does this), which is
+        // not a column of the table. The storage behaves like the cache loader: a name it cannot resolve fails the
+        // whole batch.
+        OlapTable table = (OlapTable) connectContext.getGlobalStateMgr()
+                .getLocalMetastore().getDb("statistics_calc_utils_test")
+                .getTable("test_partition_table");
+        ColumnRefOperator k1 = columnRefFactory.create("k1", IntegerType.INT, true);
+        ColumnRefOperator v1 = columnRefFactory.create("v1", IntegerType.BIGINT, true);
+        ColumnRefOperator path = columnRefFactory.create("k2.a", VarcharType.VARCHAR, true);
+        Map<ColumnRefOperator, Column> colRefToColumnMetaMap = new LinkedHashMap<>();
+        colRefToColumnMetaMap.put(k1, table.getColumn("k1"));
+        colRefToColumnMetaMap.put(path, new Column("k2.a", VarcharType.VARCHAR, true));
+        colRefToColumnMetaMap.put(v1, table.getColumn("v1"));
+
+        ColumnStatistic k1Stat = new ColumnStatistic(0, 30, 0, 4, 30);
+        ColumnStatistic v1Stat = new ColumnStatistic(1, 1000, 0, 8, 500);
+        List<List<String>> requested = new ArrayList<>();
+        StatisticStorage storage = Mockito.mock(StatisticStorage.class);
+        Mockito.when(storage.getColumnStatistics(Mockito.any(), Mockito.anyList())).thenAnswer(invocation -> {
+            List<String> names = invocation.getArgument(1);
+            requested.add(names);
+            List<ColumnStatistic> result = new ArrayList<>();
+            for (String name : names) {
+                if (table.getColumn(name) == null) {
+                    throw new IllegalStateException("Unknown column '" + name + "'");
+                }
+                result.add(name.equals("k1") ? k1Stat : v1Stat);
+            }
+            return result;
+        });
+        Histogram histogram = new Histogram(List.of(new Bucket(0, 30, 100L, 1L)), Map.of());
+        Mockito.when(storage.getHistogramStatistics(Mockito.any(), Mockito.anyList())).thenReturn(Map.of("k1", histogram));
+        DumpInfo originalDump = connectContext.getDumpInfo();
+        DumpInfo dump = Mockito.mock(DumpInfo.class);
+        connectContext.setDumpInfo(dump);
+        StatisticStorage original = GlobalStateMgr.getCurrentState().getStatisticStorage();
+        GlobalStateMgr.getCurrentState().setStatisticStorage(storage);
+        try {
+            // WHEN
+            Statistics statistics =
+                    StatisticsCalcUtils.estimateScanColumns(table, colRefToColumnMetaMap, optimizerContext).build();
+
+            // THEN
+            // Only the table's columns are asked for; they keep their statistics and the JSON path is unknown.
+            Assertions.assertEquals(List.of(List.of("k1", "v1")), requested);
+            Assertions.assertEquals(k1Stat.getDistinctValuesCount(),
+                    statistics.getColumnStatistic(k1).getDistinctValuesCount());
+            Assertions.assertSame(histogram, statistics.getColumnStatistic(k1).getHistogram());
+            Mockito.verify(dump).addTableStatistics(Mockito.eq(table), Mockito.eq("k1"),
+                    Mockito.argThat(stat -> stat.getHistogram() == histogram));
+            Assertions.assertSame(v1Stat, statistics.getColumnStatistic(v1));
+            Assertions.assertTrue(statistics.getColumnStatistic(path).isUnknown());
+        } finally {
+            GlobalStateMgr.getCurrentState().setStatisticStorage(original);
+            connectContext.setDumpInfo(originalDump);
+        }
     }
 }

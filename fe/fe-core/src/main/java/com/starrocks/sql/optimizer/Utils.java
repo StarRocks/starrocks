@@ -59,6 +59,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ReplaceColumnRefRewriter;
 import com.starrocks.sql.optimizer.rewrite.ScalarOperatorRewriter;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.StatisticsCalcUtils;
 import com.starrocks.sql.optimizer.statistics.StatisticsCalculator;
 import com.starrocks.type.FloatType;
 import com.starrocks.type.ScalarType;
@@ -423,11 +424,11 @@ public class Utils {
         Operator operator = root.getOp();
         if (operator instanceof LogicalScanOperator) {
             LogicalScanOperator scanOperator = (LogicalScanOperator) operator;
-            List<String> colNames =
-                    scanOperator.getColRefToColumnMetaMap().values().stream().map(Column::getName).collect(
-                            Collectors.toList());
             if (operator instanceof LogicalOlapScanOperator) {
                 Table table = scanOperator.getTable();
+                List<String> colNames = scanOperator.getColRefToColumnMetaMap().values().stream()
+                        .filter(column -> StatisticsCalcUtils.hasCollectableStatistics(table, column))
+                        .map(Column::getName).collect(Collectors.toList());
                 if (table instanceof OlapTable) {
                     if (KeysType.AGG_KEYS.equals(((OlapTable) table).getKeysType())) {
                         List<String> keyColumnNames =
