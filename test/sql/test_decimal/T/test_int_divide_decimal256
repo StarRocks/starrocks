@@ -1,0 +1,10 @@
+-- name: test_int_divide_decimal256
+-- DIV with a DECIMAL256 operand had no int_divide signature and failed with a NullPointerException (RB-1079).
+CREATE DATABASE test_int_divide_decimal256_${uuid0};
+USE test_int_divide_decimal256_${uuid0};
+CREATE TABLE t (k INT, c_int INT, d256 DECIMAL(76,12), d39 DECIMAL(39,0), d128 DECIMAL(38,9)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+INSERT INTO t VALUES (1, 7, 1.5, 2, 1.5), (2, -7, 2.25, -3, 2.25), (3, 100, -0.75, 7, -0.75), (4, NULL, NULL, NULL, NULL), (5, 1, 0, 0, 0);
+SELECT k, c_int DIV d256, d256 DIV d39, d256 DIV 2, c_int DIV d128 FROM t ORDER BY k;
+SELECT k, CAST(99999999999999999999999999999999999.5 AS DECIMAL(76,12)) DIV d39 FROM t WHERE k <= 3 ORDER BY k;
+SELECT typeof(c_int DIV d256) FROM t WHERE k = 1;
+DROP DATABASE test_int_divide_decimal256_${uuid0} FORCE;

@@ -1,0 +1,34 @@
+-- name: test_int_divide_decimal256
+CREATE DATABASE test_int_divide_decimal256_${uuid0};
+-- result:
+-- !result
+USE test_int_divide_decimal256_${uuid0};
+-- result:
+-- !result
+CREATE TABLE t (k INT, c_int INT, d256 DECIMAL(76,12), d39 DECIMAL(39,0), d128 DECIMAL(38,9)) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ("replication_num" = "1");
+-- result:
+-- !result
+INSERT INTO t VALUES (1, 7, 1.5, 2, 1.5), (2, -7, 2.25, -3, 2.25), (3, 100, -0.75, 7, -0.75), (4, NULL, NULL, NULL, NULL), (5, 1, 0, 0, 0);
+-- result:
+-- !result
+SELECT k, c_int DIV d256, d256 DIV d39, d256 DIV 2, c_int DIV d128 FROM t ORDER BY k;
+-- result:
+1	4	0	0	4
+2	-3	0	1	-3
+3	-133	0	0	-133
+4	None	None	None	None
+5	None	None	0	None
+-- !result
+SELECT k, CAST(99999999999999999999999999999999999.5 AS DECIMAL(76,12)) DIV d39 FROM t WHERE k <= 3 ORDER BY k;
+-- result:
+1	None
+2	None
+3	None
+-- !result
+SELECT typeof(c_int DIV d256) FROM t WHERE k = 1;
+-- result:
+bigint
+-- !result
+DROP DATABASE test_int_divide_decimal256_${uuid0} FORCE;
+-- result:
+-- !result
