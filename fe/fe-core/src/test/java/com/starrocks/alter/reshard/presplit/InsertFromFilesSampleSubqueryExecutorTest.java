@@ -878,7 +878,7 @@ class InsertFromFilesSampleSubqueryExecutorTest {
         InsertFromFilesSampleSubqueryExecutor executor = new InsertFromFilesSampleSubqueryExecutor(
                 (sql, computeResource, ignoredQueryTimeoutSeconds) -> {
                     capturedSql.append(sql);
-                    return List.of(jsonResultBatch("{\"data\":[\"A\",11,\"a\"]}"));
+                    return List.of(jsonResultBatch("{\"data\":[\"41\",11,\"a\"]}"));
                 });
 
         SampleSubqueryExecutor.SampleExecution execution = executor.execute(new SampleRequest(
@@ -893,7 +893,8 @@ class InsertFromFilesSampleSubqueryExecutorTest {
         Assertions.assertEquals(1, rows.size());
         Assertions.assertEquals("A", rows.get(0).sortKeyTuple().get(0).getStringValue());
         Assertions.assertEquals("a", rows.get(0).partitionSourceTuple().get(0).getStringValue());
-        Assertions.assertTrue(capturedSql.toString().contains("CAST('A' AS"), capturedSql.toString());
+        Assertions.assertTrue(capturedSql.toString().contains("hex(CAST(CAST('A' AS varchar) AS VARCHAR))"),
+                capturedSql.toString());
         Assertions.assertTrue(capturedSql.toString().contains("CAST('a' AS"), capturedSql.toString());
     }
 
