@@ -1285,7 +1285,8 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             case RIGHT_SEMI_JOIN:
                 // A semi join emits the matched rows of its preserved side, never more than that side. Set the row
                 // count here: adjustStatisticsByRowCount leaves the statistics as they are when one is unknown.
-                outputRowCount = Math.min(joinType.isLeftSemiJoin() ? leftRowCount : rightRowCount, innerRowCount);
+                double outputRowCount =
+                        Math.min(joinType.isLeftSemiJoin() ? leftRowCount : rightRowCount, innerRowCount);
                 joinStatsBuilder = Statistics.buildFrom(
                         StatisticsEstimateUtils.adjustStatisticsByRowCount(innerJoinStats, outputRowCount))
                         .setOutputRowCount(outputRowCount);
@@ -1366,7 +1367,6 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                 .setOutputRowCount(statistics.getOutputRowCount())
                 .setTableRowCountMayInaccurate(statistics.isTableRowCountMayInaccurate())
                 .setShadowColumns(statistics.getShadowColumns())
-                .setStatsSource(statistics.getStatsSource())
                 .addColumnStatisticsFromOtherStatistic(statistics, preservedColumns, true);
         statistics.getMultiColumnCombinedStats().forEach((columns, stats) -> {
             if (columns.stream().allMatch(preservedColumns::contains)) {
