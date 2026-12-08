@@ -76,6 +76,9 @@ public:
     std::shared_ptr<DataStreamRecvr> create_stream_recvr(RuntimeState* state);
     void close_stream_recvr();
 
+    // A LIMIT above this exchange in its fragment: deliver received chunks without batching.
+    void set_deliver_eagerly(bool deliver_eagerly) { _deliver_eagerly = deliver_eagerly; }
+
     SourceOperatorFactory::AdaptiveState adaptive_initial_state() const override { return AdaptiveState::ACTIVE; }
 
 private:
@@ -83,6 +86,7 @@ private:
     const int32_t _num_sender;
     const RecordDescriptor _record_desc;
     const bool _enable_pipeline_level_shuffle;
+    bool _deliver_eagerly = false;
     std::shared_ptr<DataStreamRecvr> _stream_recvr = nullptr;
     std::atomic<int64_t> _stream_recvr_cnt = 0;
 };

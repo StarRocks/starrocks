@@ -144,6 +144,7 @@
         "rpc_compress_ratio_threshold",
         "enable_rpc_compress_overflow_skip",
         "exchg_node_buffer_size_bytes",
+        "enable_exchange_eager_delivery_under_limit",
         "result_buffer_cancelled_interval_time",
         "es_scroll_keepalive",
         "es_http_timeout_ms",

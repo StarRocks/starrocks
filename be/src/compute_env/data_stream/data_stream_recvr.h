@@ -130,6 +130,9 @@ public:
 
     bool has_output_for_pipeline(const int32_t driver_sequence) const;
 
+    // See PipelineSenderQueue::set_deliver_eagerly. Only meaningful for a non-merging pipeline receiver.
+    void set_deliver_eagerly(bool deliver_eagerly);
+
     bool is_finished() const;
 
     bool is_data_ready();
