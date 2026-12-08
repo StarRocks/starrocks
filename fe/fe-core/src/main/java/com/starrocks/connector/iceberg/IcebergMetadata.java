@@ -205,6 +205,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -1582,7 +1583,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         Expression icebergPredicate = convertPredicate(icebergTable, residual.pushable);
         // Files whose bounds of a variant path exclude the comparison of a rewritten variant path are skipped.
         List<VariantBoundsPruner.PathPredicate> variantPredicates =
-                VariantBoundsPruner.extract(scalarOperators, nativeTbl.schema());
+                VariantBoundsPruner.extract(scalarOperators, icebergTable.getReadSchema());
 
         List<FileScanTask> icebergScanTasks = Lists.newArrayList();
         try (CloseableIterator<FileScanTask> iterator =
@@ -1747,7 +1748,7 @@ public class IcebergMetadata implements ConnectorMetadata {
                         icebergTable.hasPartitionTransformedEvolution());
             }
             List<VariantBoundsPruner.PathPredicate> variantPredicates =
-                    VariantBoundsPruner.extract(scalarOperators, icebergTable.getNativeTable().schema());
+                    VariantBoundsPruner.extract(scalarOperators, icebergTable.getReadSchema());
             if (!variantPredicates.isEmpty()) {
                 baseSource = filterByVariantBounds(baseSource, variantPredicates);
             }
@@ -2130,27 +2131,31 @@ public class IcebergMetadata implements ConnectorMetadata {
                     .planWith(planningExecutor);
         }
 
+        // The bounds of a variant column are needed to skip files by the comparisons of its paths. The paths are bound
+        // to the schema that the scan reads, which is not the latest schema of the table for a time travel.
+        Schema readSchema = icebergTable.getReadSchema();
+        List<String> variantColumns = VariantBoundsPruner.variantColumnNames(
+                VariantBoundsPruner.extract(Utils.extractConjuncts(params.getPredicate()), readSchema), readSchema);
+
         if (enableCollectColumnStats) {
             // Request the statistics of the given columns only (e.g. the min/max optimization), so the scan can be
-            // served from the manifest cache when it keeps them. Without stats columns (the column-statistics path),
-            // or when a name does not resolve against the scan schema, request all.
+            // served from the manifest cache when it keeps them, plus the variant columns that the predicate reads.
+            // Without stats columns (the column-statistics path), or when a name does not resolve against the scan
+            // schema, request all.
             Schema scanSchema = scan.schema();
-            if (statsColumnNames != null && !statsColumnNames.isEmpty() &&
-                    statsColumnNames.stream().allMatch(name -> scanSchema.findField(name) != null)) {
-                scan = (Scan) scan.includeColumnStats(statsColumnNames);
+            Set<String> requestedColumnNames = statsColumnNames;
+            if (requestedColumnNames != null && !requestedColumnNames.isEmpty() && !variantColumns.isEmpty()) {
+                requestedColumnNames = new LinkedHashSet<>(requestedColumnNames);
+                requestedColumnNames.addAll(variantColumns);
+            }
+            if (requestedColumnNames != null && !requestedColumnNames.isEmpty() &&
+                    requestedColumnNames.stream().allMatch(name -> scanSchema.findField(name) != null)) {
+                scan = (Scan) scan.includeColumnStats(requestedColumnNames);
             } else {
                 scan = (Scan) scan.includeColumnStats();
             }
-        }
-
-        if (!enableCollectColumnStats) {
-            // The bounds of a variant column are needed to skip files by the comparisons of its paths.
-            List<VariantBoundsPruner.PathPredicate> variantPredicates = VariantBoundsPruner.extract(
-                    Utils.extractConjuncts(params.getPredicate()), nativeTbl.schema());
-            List<String> variantColumns = VariantBoundsPruner.variantColumnNames(variantPredicates, nativeTbl.schema());
-            if (!variantColumns.isEmpty()) {
-                scan = (Scan) scan.includeColumnStats(variantColumns);
-            }
+        } else if (!variantColumns.isEmpty()) {
+            scan = (Scan) scan.includeColumnStats(variantColumns);
         }
 
         if (icebergPredicate.op() != Expression.Operation.TRUE) {
