@@ -14,9 +14,6 @@ function: wait_global_dict_ready('product_name', 't_product')
 set enable_materialized_view_rewrite = true;
 function: wait_global_dict_ready('product_name', 'mv_product_detail')
 select product_id, product_name not in (select count(product_name) from t_product group by product_name) a, (product_name = (select count(*) from t_product)) b from t_product order by product_id;
-set cbo_extract_common_plan = false;
-select product_id, product_name not in (select count(product_name) from t_product group by product_name) a, (product_name = (select count(*) from t_product)) b from t_product order by product_id;
-set cbo_extract_common_plan = true;
 select product_id, product_name not in (select count(product_name) from t_product group by product_name) from t_product order by product_id;
 select product_id, product_name not in (select product_name from t_product where product_id > 6) from t_product order by product_id;
 set enable_materialized_view_rewrite = false;

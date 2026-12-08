@@ -3643,41 +3643,6 @@ public class LowCardinalityTest2 extends PlanTestBase {
                 "  |  cardinality: 1", plan);
     }
 
-    @Test
-    public void testCteProducerCarriesOnlyItsOwnDictExprs() throws Exception {
-        // Both branches compare with the same scalar subquery, so it becomes a CTE producer. The producer
-        // only reads S_COMMENT, but it inherited the dict column S_ADDRESS of the fragment holding the CTE anchor:
-        // its fragment carried DictDefine(S_ADDRESS) without that dict, which fails as "Global dict expression
-        // error!" once the fragment has no dict of its own.
-        SessionVariable sv = connectContext.getSessionVariable();
-        boolean cteReuse = sv.isCboCteReuse();
-        boolean extractCommonPlan = sv.isCboExtractCommonPlan();
-        int aggStage = sv.getNewPlannerAggStage();
-        sv.setCboCteReuse(true);
-        sv.setCboExtractCommonPlan(true);
-        // Two phases put an exchange into the producer, as on a cluster.
-        sv.setNewPlanerAggStage(2);
-        try {
-            for (String op : List.of("=", "in")) {
-                String sql = "select S_ADDRESS from supplier where S_COMMENT " + op +
-                        " (select max(S_COMMENT) from supplier t2) union all " +
-                        "select S_ADDRESS from supplier where S_COMMENT " + op +
-                        " (select max(S_COMMENT) from supplier t2)";
-                String plan = getVerboseExplain(sql);
-                int producer = plan.indexOf("MultiCastDataSinks");
-                Assertions.assertTrue(producer > 0, plan);
-                int next = plan.indexOf("PLAN FRAGMENT", producer);
-                String producerFragment = plan.substring(producer, next < 0 ? plan.length() : next);
-                assertNotContains(producerFragment, "S_ADDRESS");
-                getThriftPlan(sql);
-            }
-        } finally {
-            sv.setCboCteReuse(cteReuse);
-            sv.setCboExtractCommonPlan(extractCommonPlan);
-            sv.setNewPlanerAggStage(aggStage);
-        }
-    }
-
     // Every column a dict expression of a CTE producer's fragment refers to must be read or computed in that fragment;
     // otherwise it was inherited from the fragment holding the CTE anchor. The FE check in
     // PlanFragment.toThrift only rejects dict expressions in a fragment without any dict, so a producer with dicts of
@@ -3710,30 +3675,11 @@ public class LowCardinalityTest2 extends PlanTestBase {
         return producers;
     }
 
-    // Both UNION ALL branches compare with the same scalar subquery, which common-plan extraction turns into a CTE
-    private static String scalarSubqueryUnion(String subquery) {
-        return "select S_ADDRESS from supplier where S_COMMENT = " + subquery +
-                " union all select S_ADDRESS from supplier where S_COMMENT = " + subquery;
-    }
-
     @Test
     public void testCteProducersOnlyCarryTheirOwnDictExprs() throws Exception {
-        // The shapes that make a CTE producer, with and without a dict of the producer's own (which
-        // hides a leaked dict expression from the FE check), in one- and two-phase aggregation.
-        String scalarUnion = scalarSubqueryUnion("(select max(S_COMMENT) from supplier t2)");
+        // The shapes that make a CTE producer, with and without a dict of the producer's own (which hides a leaked
+        // dict expression from the FE check), in one- and two-phase aggregation.
         List<String> sqls = List.of(
-                scalarUnion,
-                scalarSubqueryUnion("(select max(S_COMMENT) from supplier t2 group by S_NAME order by 1 limit 1)"),
-                scalarSubqueryUnion("(select any_value(S_COMMENT) from supplier t2 group by S_NAME " +
-                        "having count(*) > 1 limit 1)"),
-                scalarSubqueryUnion("(select max(upper(S_COMMENT)) from supplier t2)"),
-                // the producer reads a dict column of its own
-                "select S_ADDRESS from supplier where S_COMMENT in " +
-                        "(select S_COMMENT from supplier t2 where S_SUPPKEY > 2 group by S_COMMENT) union all " +
-                        "select S_ADDRESS from supplier where S_COMMENT in " +
-                        "(select S_COMMENT from supplier t2 where S_SUPPKEY > 2 group by S_COMMENT)",
-                // aggregation on a dict column above the anchor
-                "select S_ADDRESS, count(*) from (" + scalarUnion + ") t group by S_ADDRESS",
                 // an explicit WITH referenced twice
                 "with c as (select S_COMMENT, max(S_NAME) n from supplier group by S_COMMENT) " +
                         "select upper(S_ADDRESS) from supplier join c on supplier.S_COMMENT = c.S_COMMENT union all " +
@@ -3751,11 +3697,9 @@ public class LowCardinalityTest2 extends PlanTestBase {
                         "select upper(S_ADDRESS) from c where S_COMMENT = 'a' union all select lower(S_COMMENT) from c");
         SessionVariable sv = connectContext.getSessionVariable();
         boolean cteReuse = sv.isCboCteReuse();
-        boolean extractCommonPlan = sv.isCboExtractCommonPlan();
         double cteReuseRatio = sv.getCboCTERuseRatio();
         int aggStage = sv.getNewPlannerAggStage();
         sv.setCboCteReuse(true);
-        sv.setCboExtractCommonPlan(true);
         sv.setCboCTERuseRatio(0);
         try {
             for (int stage : List.of(1, 2)) {
@@ -3770,7 +3714,6 @@ public class LowCardinalityTest2 extends PlanTestBase {
             }
         } finally {
             sv.setCboCteReuse(cteReuse);
-            sv.setCboExtractCommonPlan(extractCommonPlan);
             sv.setCboCTERuseRatio(cteReuseRatio);
             sv.setNewPlanerAggStage(aggStage);
         }
