@@ -23,6 +23,7 @@
 #include <memory>
 #include <queue>
 #include <unordered_set>
+#include <vector>
 
 #include "base/brpc/disposable_closure.h"
 #include "base/phmap/phmap.h"
@@ -142,6 +143,11 @@ private:
     std::shared_ptr<PInternalService_RecoverableStub> _select_stub_round_robin(const TransmitChunkInfo& request) const;
     // Falls back to the request's stub, which the channel has held since Channel::init, if no stub can be selected.
     std::shared_ptr<PInternalService_RecoverableStub> _select_stub_least_loaded(const TransmitChunkInfo& request);
+    struct SinkContext;
+    // Least-loaded selection limited to the destination's own stubs, see config::brpc_max_stubs_per_exchange_channel.
+    // Returns nullptr if no stub can be selected.
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub_within_channel_limit(SinkContext& context,
+                                                                                      const butil::EndPoint& endpoint);
 
     // Roughly estimate network time which is defined as the time between sending a and receiving a packet,
     // and the processing time of both sides are excluded
@@ -203,6 +209,11 @@ private:
         // cache does not evict a pool that is held, so all queries sending to the destination share it. Only
         // touched under `mutex`, which _try_to_send_rpc and _send_rpc hold.
         std::shared_ptr<BrpcStubCache::StubPool> stub_pool;
+        // The stubs this destination has sent on under the least-loaded policy, at most _max_stubs_per_channel when
+        // that is positive. `next_stub` rotates the scan start so that idle stubs take turns. Only touched under
+        // `mutex`.
+        std::vector<std::shared_ptr<PInternalService_RecoverableStub>> stubs;
+        size_t next_stub = 0;
     };
     phmap::flat_hash_map<int64_t, std::unique_ptr<SinkContext>, StdHash<int64_t>> _sink_ctxs;
     SinkContext& sink_ctx(int64_t instance_id) { return *_sink_ctxs[instance_id]; }
@@ -259,6 +270,8 @@ private:
 
     // Read once, so that a runtime change of the config does not switch policies in the middle of a query.
     const StubSelectionPolicy _stub_selection_policy;
+    // config::brpc_max_stubs_per_exchange_channel, read once for the same reason; 0 or less means no limit.
+    const int32_t _max_stubs_per_channel;
 
     std::atomic<int64_t> _request_sequence = 0;
     int64_t _sent_audit_stats_frequency = 1;
