@@ -2957,9 +2957,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         //    Without ANALYZE statistics it gives the scan its real row count and column bounds, where the
         //    manifest-level estimate below is only as fine as one manifest's partition range.
         //    A snapshot with delete files is planned here too while they fit
-        //    Config.external_scan_stats_max_delete_files: a deletion vector is subtracted from its data file's
-        //    rows, so a DV table gets its exact live row count per file; position and equality deletes are left
-        //    in the count (an over-estimate).
+        //    Config.external_scan_stats_max_delete_files: the file-level path counts the data files' rows and
+        //    does not subtract delete files, so the row count is an over-estimate (the safe direction).
         // plan_mode=distributed collects metadata remotely with the session switch, which is off here, so it would
         // return no column metrics: keep that mode on the manifest-level estimate.
         if (!isIncrementalDelta && planMode(ConnectContext.get()) != PlanMode.DISTRIBUTED
@@ -3044,9 +3043,8 @@ public class IcebergMetadata implements ConnectorMetadata {
                 return false;
             }
             // Every planned task copies the delete files that match its data file, so delete files have their own
-            // budget: file-level planning pays per delete file too, not only per data file. A deletion vector is
-            // subtracted from its data file's rows on the file-level path; position and equality deletes are not,
-            // so their row count is an over-estimate (the safe direction for the optimizer).
+            // budget: file-level planning pays per delete file too, not only per data file. Delete files are not
+            // subtracted from the file-level row count, so it is an over-estimate (the safe direction).
             String deleteFiles = snapshot.summary().get(SnapshotSummary.TOTAL_DELETE_FILES_PROP);
             long deletes = deleteFiles == null ? 0 : Long.parseLong(deleteFiles);
             long maxDeleteFiles = Config.external_scan_stats_max_delete_files;

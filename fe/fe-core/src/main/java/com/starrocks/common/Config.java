@@ -3743,25 +3743,14 @@ public class Config extends ConfigBase {
     public static long external_analyzed_partition_stats_max_partitions = 100000;
 
     /**
-<<<<<<< HEAD
-=======
-     * How the statistics of an external table scan are chosen when the table also has ANALYZE statistics.
-     * "analyze": the ANALYZE statistics, refined with the per-partition ANALYZE rows. "hybrid": the row count and
-     * bounds from the table version's file-level metadata, with the value distribution (NDV, histogram) from ANALYZE;
-     * falls back to "analyze" wherever that merge does not apply.
-     */
-    @ConfField(mutable = true, comment = "hybrid | analyze")
-    public static String external_scan_stats_policy = "hybrid";
-
-    /**
      * The most delete files (position, equality or deletion vector) a snapshot may list and still get file-level
      * statistics through the auto path bounded by iceberg_column_statistics_auto_max_data_files. Every planned task
      * copies the delete files that match its data file, so a table with many delete files is expensive to plan at
-     * file level: above this budget the cheaper manifest-level row count is kept. Deletion vectors are subtracted
-     * from the file's rows on the file-level path; position and equality deletes leave the row count as it is (an
-     * over-estimate, the safe direction for the optimizer). Equality deletes are additionally bounded by a
-     * conservative match count, since one can apply to every data file in its partition; a snapshot with delete
-     * files but no equality delete count also keeps the manifest estimate. 0 disables file-level statistics for
+     * file level: above this budget the cheaper manifest-level row count is kept. Delete files are not subtracted
+     * from the file-level row count, so it is an over-estimate (the safe direction for the optimizer). Equality
+     * deletes are additionally bounded by a conservative match count, since one can apply to every data file in
+     * its partition; a snapshot with delete files but no equality delete count also keeps the manifest estimate.
+     * 0 disables file-level statistics for
      * snapshots with delete files, and a snapshot without delete files is not limited by this item.
      * The item is named for external scans generally so another table format can apply the same budget.
      */
@@ -3769,7 +3758,6 @@ public class Config extends ConfigBase {
     public static long external_scan_stats_max_delete_files = 100000L;
 
     /**
->>>>>>> e17980efb3b... [Enhancement][RB-1306] Estimate Iceberg scans with delete files at file granularity (#72627)
      * iceberg metadata cache dir
      */
     @ConfField
