@@ -67,6 +67,20 @@ TEST(TrimSpacesTest, handles_embedded_nul) {
     EXPECT_EQ(std::string("a\0b", 3), std::string(trim_spaces(input)));
 }
 
+TEST(TrimSpacesTest, handles_null_empty_view) {
+    const std::string_view empty_default{};
+    ASSERT_EQ(nullptr, empty_default.data());
+    ASSERT_EQ(0u, empty_default.size());
+    const std::string_view res_default = trim_spaces(empty_default);
+    EXPECT_TRUE(res_default.empty());
+    EXPECT_EQ(nullptr, res_default.data());
+
+    const std::string_view empty_null(nullptr, 0);
+    const std::string_view res_null = trim_spaces(empty_null);
+    EXPECT_TRUE(res_null.empty());
+    EXPECT_EQ(nullptr, res_null.data());
+}
+
 TEST(SkipCharSimdTest, NullAndEmptySlices) {
     EXPECT_EQ(nullptr, skip_leading_char<true>(nullptr, nullptr, ' '));
     EXPECT_EQ(nullptr, skip_trailing_char<true>(nullptr, nullptr, ' '));
