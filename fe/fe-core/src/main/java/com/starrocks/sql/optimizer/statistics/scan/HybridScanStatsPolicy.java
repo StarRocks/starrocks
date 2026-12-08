@@ -42,8 +42,8 @@ import java.util.Set;
  * statistics blacklist, single-table queries with {@code disable_table_stats_from_metadata_for_single_table}, tables
  * without ANALYZE statistics, a connector that returns no metadata statistics (for example with
  * {@code enable_get_stats_from_external_metadata} off), metadata coarser than partitions
- * ({@link Statistics#isPartitionGranularRowCount()}), and a scan whose predicate has a conjunct on a partition source column
- * that the metadata row count does not include exactly.
+ * ({@link Statistics#isPartitionGranularRowCount()}) for a scan with a predicate, and a scan whose predicate has a
+ * conjunct on a partition source column that the metadata row count does not include exactly.
  * <p>
  * A partition column predicate is either absorbed exactly by the metadata (an identity partition equality over the
  * planned files) or estimated by the per-partition ANALYZE rows of the analyze policy; the metadata row count of the
@@ -68,15 +68,17 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
             return fallback.estimate(request, sources);
         }
         // A partition count the check below would reject is not worth reading the manifests for.
-        Statistics metadata = ScanStatsPolicy.partitionMetadata(request, sources,
+        Statistics metadata = ScanStatsPolicy.fileMetadata(request, sources,
                 applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true));
         if (metadata == null) {
             metadata = sources.connectorMetadata(request);
         }
         if (metadata == null || metadata.getStatsSource() != Statistics.StatsSource.TABLE_METADATA
-                || Double.isNaN(metadata.getOutputRowCount()) || !metadata.isPartitionGranularRowCount()) {
+                || Double.isNaN(metadata.getOutputRowCount())
+                || (!metadata.isPartitionGranularRowCount() && request.predicate() != null)) {
             // A row count of coarser units (whole manifests) cannot tell the partitions inside one unit apart, where
-            // the per-partition ANALYZE rows can.
+            // the per-partition ANALYZE rows can. Without a predicate it counts the whole snapshot, which is current
+            // where the ANALYZE row count is as of its collection.
             return fallback.estimate(request, sources);
         }
         if (hasPartitionConjunctNotAbsorbed(request, metadata)) {

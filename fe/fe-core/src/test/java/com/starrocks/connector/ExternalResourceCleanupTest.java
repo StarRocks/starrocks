@@ -33,10 +33,8 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergCatalog;
 import com.starrocks.connector.iceberg.IcebergCatalogProperties;
 import com.starrocks.connector.iceberg.IcebergConnectorScanRangeSource;
-import com.starrocks.connector.iceberg.IcebergGetRemoteFilesParams;
 import com.starrocks.connector.iceberg.IcebergMORParams;
 import com.starrocks.connector.iceberg.IcebergMetadata;
-import com.starrocks.connector.iceberg.IcebergRemoteFileInfo;
 import com.starrocks.connector.iceberg.IcebergTableMORParams;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.connector.metastore.MetastoreTable;
@@ -73,7 +71,6 @@ import org.apache.iceberg.IncrementalAppendScan;
 import org.apache.iceberg.StarRocksIcebergTableScan;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.util.TableScanUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -476,41 +473,6 @@ public class ExternalResourceCleanupTest {
     }
 
     @Test
-    public void testIcebergMetadataUsesCachedSplitTasks() throws Exception {
-        ExecutorService exec = Executors.newSingleThreadExecutor();
-        IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
-        IcebergCatalogProperties catalogProps = new IcebergCatalogProperties(
-                java.util.Map.of(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, "hive"));
-        IcebergMetadata metadata = new IcebergMetadata("ice", new HdfsEnvironment(new java.util.HashMap<>()),
-                icebergCatalog, exec, catalogProps);
-
-        IcebergTable table = Mockito.mock(IcebergTable.class);
-        Mockito.when(table.getCatalogDBName()).thenReturn("db");
-        Mockito.when(table.getCatalogTableName()).thenReturn("tbl");
-
-        IcebergGetRemoteFilesParams.Builder builder = IcebergGetRemoteFilesParams.newBuilder();
-        builder.setTableVersionRange(TvrTableSnapshot.of(Optional.of(1L)));
-        builder.setPredicate(ConstantOperator.TRUE);
-        builder.setAllParams(IcebergTableMORParams.EMPTY);
-        builder.setParams(IcebergMORParams.EMPTY);
-        IcebergGetRemoteFilesParams params = (IcebergGetRemoteFilesParams) builder.build();
-        PredicateSearchKey key = PredicateSearchKey.of("db", "tbl", params);
-
-        FileScanTask task = Mockito.mock(FileScanTask.class);
-        Field splitField = IcebergMetadata.class.getDeclaredField("splitTasks");
-        splitField.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        Map<PredicateSearchKey, List<FileScanTask>> splitTasks =
-                (Map<PredicateSearchKey, List<FileScanTask>>) splitField.get(metadata);
-        splitTasks.put(key, List.of(task));
-
-        com.starrocks.connector.RemoteFileInfoSource source = metadata.getRemoteFilesAsync(table, params);
-        Assertions.assertTrue(source.hasMoreOutput());
-        IcebergRemoteFileInfo info = (IcebergRemoteFileInfo) source.getOutput();
-        Assertions.assertEquals(task, info.getFileScanTask());
-    }
-
-    @Test
     public void testIcebergMetadataEmptyVersionIterator() throws Exception {
         IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
         IcebergCatalogProperties catalogProps = new IcebergCatalogProperties(
@@ -764,86 +726,6 @@ public class ExternalResourceCleanupTest {
         Mockito.verify(icebergTable, Mockito.times(1)).clearMetadata();
         Mockito.verify(scanRangeSource, Mockito.times(1)).close();
         Assertions.assertNull(field.get(scanNode));
-    }
-
-    @Test
-    public void testIcebergMetadataIteratorThrowsIOException() throws Exception {
-        ExecutorService exec = Executors.newSingleThreadExecutor();
-        IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
-        IcebergCatalogProperties catalogProps = new IcebergCatalogProperties(
-                java.util.Map.of(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, "hive"));
-        IcebergMetadata metadata = new IcebergMetadata("ice", new HdfsEnvironment(new java.util.HashMap<>()),
-                icebergCatalog, exec, catalogProps);
-
-        IcebergTable table = Mockito.mock(IcebergTable.class);
-        org.apache.iceberg.Table nativeTbl = Mockito.mock(org.apache.iceberg.Table.class);
-        org.apache.iceberg.Schema schema = new org.apache.iceberg.Schema(List.of());
-        Mockito.when(nativeTbl.schema()).thenReturn(schema);
-        Mockito.when(nativeTbl.spec()).thenReturn(org.apache.iceberg.PartitionSpec.unpartitioned());
-        Mockito.when(table.getNativeTable()).thenReturn(nativeTbl);
-        Mockito.when(table.getCatalogDBName()).thenReturn("db");
-        Mockito.when(table.getCatalogTableName()).thenReturn("tbl");
-        Mockito.when(table.getIcebergMetricsReporter()).thenReturn(new IcebergMetricsReporter());
-
-        org.apache.iceberg.StarRocksIcebergTableScan tableScan =
-                Mockito.mock(org.apache.iceberg.StarRocksIcebergTableScan.class);
-        Mockito.when(icebergCatalog.getTableScan(Mockito.eq(nativeTbl), Mockito.any())).thenReturn(tableScan);
-        Mockito.when(tableScan.useSnapshot(Mockito.anyLong())).thenReturn(tableScan);
-        Mockito.when(tableScan.metricsReporter(Mockito.any())).thenReturn(tableScan);
-        Mockito.when(tableScan.planWith(Mockito.any())).thenReturn(tableScan);
-        Mockito.when(tableScan.includeColumnStats()).thenReturn(tableScan);
-        Mockito.when(tableScan.filter(Mockito.any())).thenReturn(tableScan);
-        Mockito.when(tableScan.targetSplitSize()).thenReturn(128L);
-        Mockito.when(tableScan.planFiles()).thenReturn(null);
-        Mockito.when(tableScan.getMetricsReporter()).thenReturn(new IcebergMetricsReporter());
-
-        Method collectMethod = IcebergMetadata.class.getDeclaredMethod(
-                "collectTableStatisticsAndCacheIcebergSplit", PredicateSearchKey.class, com.starrocks.catalog.Table.class,
-                com.starrocks.common.profile.Tracers.class, com.starrocks.qe.ConnectContext.class);
-        collectMethod.setAccessible(true);
-
-        IcebergGetRemoteFilesParams.Builder builder = IcebergGetRemoteFilesParams.newBuilder();
-        builder.setTableVersionRange(TvrTableSnapshot.of(Optional.of(1L)));
-        builder.setPredicate(ConstantOperator.TRUE);
-        builder.setAllParams(IcebergTableMORParams.EMPTY);
-        builder.setParams(IcebergMORParams.EMPTY);
-        IcebergGetRemoteFilesParams params = (IcebergGetRemoteFilesParams) builder.build();
-        PredicateSearchKey key = PredicateSearchKey.of("db", "tbl", params);
-
-        try (MockedStatic<TableScanUtil> tableScanUtilMock = Mockito.mockStatic(TableScanUtil.class)) {
-            CloseableIterable<FileScanTask> iterable = new CloseableIterable<>() {
-                @Override
-                public void close() throws IOException {
-                    // no-op
-                }
-
-                @Override
-                public org.apache.iceberg.io.CloseableIterator<FileScanTask> iterator() {
-                    return new org.apache.iceberg.io.CloseableIterator<>() {
-                        @Override
-                        public void close() throws IOException {
-                            // simulate close error; swallowed by iterator implementation
-                            throw new IOException("boom");
-                        }
-
-                        @Override
-                        public boolean hasNext() {
-                            return false;
-                        }
-
-                        @Override
-                        public FileScanTask next() {
-                            throw new NoSuchElementException();
-                        }
-                    };
-                }
-            };
-            tableScanUtilMock.when(() -> TableScanUtil.splitFiles(Mockito.any(), Mockito.anyLong()))
-                    .thenReturn(iterable);
-
-            // current implementation swallows close errors; just assert no exception bubbles up
-            Assertions.assertDoesNotThrow(() -> collectMethod.invoke(metadata, key, table, null, null));
-        }
     }
 
     @Test

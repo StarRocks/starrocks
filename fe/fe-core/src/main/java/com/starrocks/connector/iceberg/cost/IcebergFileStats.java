@@ -44,6 +44,9 @@ public class IcebergFileStats {
     private Map<Integer, Type.PrimitiveType> idToTypeMapping;
     private List<Types.NestedField> nonPartitionPrimitiveColumns;
     private long recordCount;
+    // Rows the counted files' deletion vectors delete. The bounds and null counts still describe the files' raw rows;
+    // only the live row count subtracts these.
+    private long deletionVectorRowCount;
     private long fileCount;
     private long size;
     private Map<Integer, Object> minValues;
@@ -120,6 +123,15 @@ public class IcebergFileStats {
 
     public long getRecordCount() {
         return recordCount;
+    }
+
+    // The rows the counted files leave after their deletion vectors, a lower bound of the rows the scan returns.
+    public long getLiveRecordCount() {
+        return Math.max(recordCount - deletionVectorRowCount, 0);
+    }
+
+    public void incrementDeletionVectorRowCount(long rows) {
+        this.deletionVectorRowCount += rows;
     }
 
     public long getSize() {

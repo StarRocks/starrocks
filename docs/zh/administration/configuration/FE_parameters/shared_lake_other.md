@@ -957,24 +957,6 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: Iceberg `rewrite_data_files` 提交时，如果 Iceberg 自身的提交重试（表属性 `commit.retry.num-retries`）全部输给其他写入方的并发提交（例如持续向表中追加数据的流式作业），在重新加载的表上再重试的次数。重试间隔从 1 秒开始指数退避，最长 30 秒。存在冲突的修改（例如对正在重写的文件的并发删除）不会重试。设置为 `0` 关闭此重试。整个提交仍需在 `iceberg_commit_queue_timeout_seconds` 内完成。
 - 引入版本: v4.2.1
 
-### `iceberg_column_statistics_auto_max_data_files`
-
-- 默认值: 50000
-- 类型: Long
-- 单位: 个
-- 是否可变: Yes
-- 描述: 如果 Iceberg 表的 snapshot 包含的数据文件数不超过该值（取 snapshot summary 的 `total-data-files`），并且这张表没有 ANALYZE 统计信息，则查询时会使用文件级统计信息：按选中文件得到真实行数以及列的上下界，效果等同于打开会话变量 `enable_iceberg_column_statistics`。更大的表仍使用开销较小的 manifest 级行数估算。文件级统计信息在规划线程上的开销约为每个数据文件 12 微秒；snapshot 中的 delete 文件数不超过 `external_scan_stats_max_delete_files` 时同样可以使用文件级统计信息，超过该 delete 预算的 snapshot 继续使用 manifest 级估算。设置为 `0` 关闭。
-- 引入版本: -
-
-### `iceberg_partition_stats_max_manifest_entries`
-
-- 默认值：50000
-- 类型：Long
-- 单位：个
-- 是否动态：是
-- 描述：Iceberg 分区级行数统计允许枚举的数据 manifest 物理 entry 数上限。读取数据 manifest 前，先累加分区裁剪后保留的 manifest 中新增、已有和已删除的 entry 数。非正值禁用此来源。由于每个未缓存的 manifest 都是一次单独的远端读取，此来源最多打开“预算 entry 数 / 500”个数据 manifest（默认 100 个）。自动文件级统计不可用、扫描不带 LIMIT 且快照没有 delete 文件时，才会尝试使用此来源。仅吸收能由分区值完全确定的谓词，时间 transform 部分命中等情况回退到现有统计来源。仍遵守 catalog 元数据统计开关和 session 单表统计开关。动态修改后生效，无需重启 FE。
-- 引入版本：-
-
 ### `iceberg_commit_queue_max_size`
 
 - 默认值: 1000
