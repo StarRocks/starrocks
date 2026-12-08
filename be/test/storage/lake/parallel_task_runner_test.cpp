@@ -281,10 +281,63 @@ TEST(ParallelTaskRunnerTest, join_fails_when_pool_shutdown_drops_queued_tasks) {
     runner.wait();
     auto st = runner.join();
     ASSERT_TRUE(st.is_aborted()) << st;
-    ASSERT_NE(std::string::npos, st.to_string().find("4 parallel tasks did not finish")) << st;
+    ASSERT_NE(std::string::npos, st.to_string().find("4 parallel tasks were cancelled")) << st;
     ASSERT_EQ(1, ran.load());
     // Still failing on a second join.
     ASSERT_TRUE(runner.join().is_aborted());
+}
+
+// The race that rules out waiting on the token alone: ThreadPool::shutdown() quiesces a token whose tasks
+// are only queued at once, waking its waiters, but cancels those tasks only after the pool's workers --
+// here busy with another token's task -- have exited. join() must wait for the cancellations rather than
+// return OK in between.
+TEST(ParallelTaskRunnerTest, join_waits_for_cancellations_that_follow_the_token_going_idle) {
+    auto pool = make_pool(1);
+    auto busy_token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
+    auto token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
+    std::atomic<bool> worker_busy{false};
+    std::atomic<bool> release_worker{false};
+    // Holds the only worker on another token, so this runner's tasks stay queued and its token has no
+    // running task when the pool shuts down.
+    ASSERT_OK(busy_token->submit_func([&]() {
+        worker_busy = true;
+        while (!release_worker) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }));
+    while (!worker_busy) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    std::atomic<int> ran{0};
+    ParallelTaskRunner runner(token.get());
+    for (int i = 0; i < 3; ++i) {
+        runner.run([&ran]() {
+            ran++;
+            return Status::OK();
+        });
+    }
+
+    std::thread shutdown_thread([&pool]() { pool->shutdown(); });
+    while (pool->is_pool_status_ok()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    // The token is quiesced now, but its tasks are cancelled only after the busy worker exits.
+    std::atomic<bool> joined{false};
+    Status st;
+    std::thread join_thread([&]() {
+        st = runner.join();
+        joined = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // EXPECT, not ASSERT: the threads below still have to be joined.
+    EXPECT_FALSE(joined.load());
+    release_worker = true;
+    shutdown_thread.join();
+    join_thread.join();
+
+    ASSERT_TRUE(st.is_aborted()) << st;
+    ASSERT_NE(std::string::npos, st.to_string().find("3 parallel tasks were cancelled")) << st;
+    ASSERT_EQ(0, ran.load());
 }
 
 // After shutdown the token refuses new tasks, and run() executes them inline. They did run, so they

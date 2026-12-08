@@ -57,19 +57,29 @@ void ParallelTaskRunner::run(std::function<Status()> task) {
     DeferOp undo_pending([&] {
         if (!accepted) {
             std::lock_guard<std::mutex> l(_mutex);
-            --_pending;
+            if (--_pending == 0) {
+                _all_done.notify_all();
+            }
         }
     });
-    auto st = _token->submit_func([this, shared]() {
-        // Pool workers do not inherit the caller's thread-local trace, so re-adopt it or every
-        // TRACE_COUNTER_* inside the task is silently dropped.
-        ADOPT_TRACE(_trace);
-        ScopedRemoteReadContext remote_read_scope(_remote_read);
-        Status task_st = (*shared)();
-        std::lock_guard<std::mutex> l(_mutex);
-        _status.update(task_st);
-        --_pending;
-    });
+    auto runnable = std::make_shared<CancellableRunnable>(
+            [this, shared]() {
+                bool completed = false;
+                // Last, after the trace and read-context scopes below have closed: once the task is marked
+                // done, join() may return and the runner may be destroyed.
+                DeferOp done([&] { task_done(completed); });
+                {
+                    // Pool workers do not inherit the caller's thread-local trace, so re-adopt it or every
+                    // TRACE_COUNTER_* inside the task is silently dropped.
+                    ADOPT_TRACE(_trace);
+                    ScopedRemoteReadContext remote_read_scope(_remote_read);
+                    record((*shared)());
+                }
+                completed = true;
+            },
+            // Called instead of the above when a shutdown of the pool or the token drops the queued task.
+            [this]() { task_done(false); });
+    auto st = _token->submit(std::move(runnable));
     accepted = st.ok();
     if (!st.ok()) {
         // A token only refuses while it is shutting down, and the work still has to happen, so run it
@@ -80,26 +90,41 @@ void ParallelTaskRunner::run(std::function<Status()> task) {
 }
 
 void ParallelTaskRunner::wait() {
-    if (_token != nullptr) {
-        // Cheap on an already-idle token, so no need to track whether we have waited before; that also
-        // keeps a runner reusable across two phases sharing one token.
-        _token->wait();
+    if (_token == nullptr) {
+        return;
     }
+    // Still waits on the token first: it returns once the token's running tasks are done, and it keeps
+    // the check that the caller is not a worker of the same pool, which would deadlock a shutdown below.
+    _token->wait();
+    // The token also goes idle when a shutdown drops its queued tasks, and ThreadPool::shutdown() cancels
+    // them only afterwards, once its workers have exited. Wait for those cancellations too, so join()
+    // sees them and no cancel() writes into a destroyed runner.
+    std::unique_lock<std::mutex> l(_mutex);
+    _all_done.wait(l, [this] { return _pending == 0; });
 }
 
 Status ParallelTaskRunner::join() {
     wait();
     std::lock_guard<std::mutex> l(_mutex);
-    if (_pending > 0) {
-        // wait() also returns once the pool or the token is shut down, and shutdown discards the queued
-        // tasks without running them. Returning OK would hand the caller results that were never
-        // computed: a null sstable that LakePersistentIndex::init dereferences, or a PK index rebuilt
-        // without the rows of the dropped segment scans, which then lets a publish commit duplicate keys.
-        // A task that threw on a pool that catches task exceptions lands here too.
-        _status.update(Status::Aborted(
-                fmt::format("{} parallel tasks did not finish, the thread pool was probably shut down", _pending)));
+    if (_not_completed > 0) {
+        // Returning OK would hand the caller results that were never computed: a null sstable that
+        // LakePersistentIndex::init dereferences, or a PK index rebuilt without the rows of the cancelled
+        // segment scans, which then lets a publish commit duplicate keys.
+        _status.update(Status::Aborted(fmt::format(
+                "{} parallel tasks were cancelled by a thread pool shutdown or did not complete", _not_completed)));
     }
     return _status;
+}
+
+void ParallelTaskRunner::task_done(bool completed) {
+    std::lock_guard<std::mutex> l(_mutex);
+    if (!completed) {
+        ++_not_completed;
+    }
+    // Notified under the lock: a waiter can only return, and destroy the runner, after this unlocks.
+    if (--_pending == 0) {
+        _all_done.notify_all();
+    }
 }
 
 void ParallelTaskRunner::record(const Status& st) {
