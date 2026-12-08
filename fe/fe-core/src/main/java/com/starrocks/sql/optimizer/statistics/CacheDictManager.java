@@ -18,11 +18,7 @@ import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-<<<<<<< HEAD
-=======
-import com.github.benmanes.caffeine.cache.Weigher;
 import com.google.common.annotations.VisibleForTesting;
->>>>>>> 81a43e7 ([Enhancement] Capture and replay the low-cardinality global dictionary in query dump (#76941))
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
@@ -94,7 +90,6 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
     private static final Set<ColumnIdentifier> NO_DICT_STRING_COLUMNS = Sets.newConcurrentHashSet();
     private static final Set<Long> FORBIDDEN_DICT_TABLE_IDS = Sets.newConcurrentHashSet();
 
-<<<<<<< HEAD
     // Thrash guard: per-column history of recent dictionary invalidation timestamps (millis). Used to
     // detect "rolling low-cardinality" columns whose dictionary keeps being invalidated and re-collected;
     // such columns are forbidden (added to NO_DICT_STRING_COLUMNS) so they stop wasting MetaScans.
@@ -110,7 +105,7 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
         long windowStartMs;
         int count;
     }
-=======
+
     // Global dicts seeded from a query dump during ReplayFromDump. On replay there is no BE to load a dict
     // from, so hasGlobalDict/getGlobalDict below short-circuit to a seeded dict when present -- reproducing the
     // dict-encoding optimization the dump captured. Keyed by the REPLAYED (newly assigned) tableId + column.
@@ -127,9 +122,6 @@ public class CacheDictManager implements IDictManager, MemoryTrackable {
     public static void clearReplayDicts() {
         REPLAY_DICTS.clear();
     }
-
-    public static final Integer LOW_CARDINALITY_THRESHOLD = Config.low_cardinality_threshold;
->>>>>>> 81a43e7 ([Enhancement] Capture and replay the low-cardinality global dictionary in query dump (#76941))
 
     private static final Cache<ColumnIdentifier, InvalidationWindow> DICT_INVALIDATION_HISTORY =
             Caffeine.newBuilder()

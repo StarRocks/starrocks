@@ -27,11 +27,8 @@ import com.starrocks.common.Pair;
 import com.starrocks.persist.gson.GsonUtils;
 
 import java.nio.ByteBuffer;
-<<<<<<< HEAD
-import java.util.Arrays;
-=======
 import java.nio.charset.StandardCharsets;
->>>>>>> 81a43e7 ([Enhancement] Capture and replay the low-cardinality global dictionary in query dump (#76941))
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Map;
 
