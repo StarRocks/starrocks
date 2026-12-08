@@ -22,6 +22,7 @@ import com.starrocks.common.StarRocksException;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.type.DateType;
+import com.starrocks.type.VarcharType;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -186,6 +187,25 @@ class DataTierFileSubsetTest {
         Assertions.assertTrue(subset.isSubset());
         Assertions.assertEquals(1, subset.partitionSourceBytes().size(), "the empty date gets no exact size");
         Assertions.assertEquals(8 * GIB, subset.partitionSourceBytes().get(0).bytes());
+    }
+
+    @Test
+    void aSmallPathValueDirectoryCanBeLeftOutOfASubset() throws Exception {
+        // Why a sort key read from the path declines a subset: the one file under p=b is never picked.
+        Config.tablet_pre_split_data_tier_scan_byte_limit = 4 * GIB;
+        Config.tablet_pre_split_data_tier_min_scan_files = 1;
+        List<TBrokerFileStatus> files = new ArrayList<>();
+        for (int i = 0; i < 15; i++) {
+            files.add(brokerFileStatus(String.format("s3://b/dt=1/p=a/f%02d.parquet", i), GIB));
+        }
+        files.add(brokerFileStatus("s3://b/dt=1/p=b/f0.parquet", 64L << 20));
+        Column dtColumn = new Column("dt", new VarcharType(8));
+
+        DataTierFileSubset subset = DataTierFileSubset.choose(files,
+                PathPartitionValues.of(List.of("dt", "p"), List.of(dtColumn)), false, false);
+
+        Assertions.assertEquals(DataTierFileSubset.Mode.SUBSET, subset.mode());
+        Assertions.assertTrue(subset.paths().stream().noneMatch(path -> path.contains("/p=b/")), subset.paths().toString());
     }
 
     @Test

@@ -17,12 +17,10 @@ package com.starrocks.alter.reshard.presplit;
 import com.google.common.annotations.VisibleForTesting;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.TableFunctionTable;
-import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.SqlUtils;
 import com.starrocks.load.BrokerFileGroup;
 import com.starrocks.sql.ast.BrokerDesc;
-import com.starrocks.sql.ast.ImportColumnDesc;
 import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.type.ScalarType;
 import com.starrocks.type.StringType;
@@ -36,6 +34,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 
 /**
  * Production data-tier {@link SampleSubqueryExecutor} for the Broker Load path.
@@ -58,7 +57,8 @@ import java.util.TreeMap;
  * <p>CSV is admitted alongside Parquet and ORC, but it needs one extra step.
  * Parquet and ORC name their own columns, so the sampler's {@code SELECT <key>}
  * and the load's own read both resolve by name and land on the same physical
- * column with nothing else declared. A CSV field has no name: Broker Load maps
+ * column; the sampler declares exactly the fields it reads, at their target types
+ * ({@link #buildPhysicalSchema}). A CSV field has no name: Broker Load maps
  * field <i>i</i> onto the <i>i</i>-th entry of the file group's {@code COLUMNS}
  * list, or — when there is no {@code COLUMNS} list — onto the <i>i</i>-th
  * loadable column of the target's base schema. The sampler pins that same
@@ -69,21 +69,25 @@ import java.util.TreeMap;
  * Parquet/ORC-only ({@link MetaTierFormat}) — a footer is the whole point
  * there — so a CSV load falls through to this tier.
  *
+ * <p>The load's column mapping -- its {@code SET} entries, the columns its {@code COLUMNS} lists leave
+ * to their defaults, {@code COLUMNS FROM PATH} and its {@code WHERE} clauses -- is resolved once by the
+ * hook ({@link BrokerLoadColumnMapping}) and carried in the {@link BrokerLoadScanContext}; this executor
+ * never reads it from the file groups. It projects a default-filled key as its constant and a key read
+ * from the path as a cast of its path column, and filters the sample with the translated {@code WHERE}.
+ *
  * <p>Sources the FILES table function or this sampler cannot honor are
- * rejected with {@link StarRocksException}; the coordinator maps that to
- * {@link SkipReason#SAMPLE_FAILED} and the load proceeds without pre-split.
+ * rejected with {@link PreSplitSourceUnsupportedException}, which is recorded as
+ * {@link SkipReason#UNSUPPORTED_LOAD_SOURCE}; the load proceeds without pre-split. A broken
+ * invariant (wrong context type, no {@link BrokerDesc}, no file groups, no files to sample)
+ * stays a plain {@link StarRocksException}, recorded as {@link SkipReason#SAMPLE_FAILED}.
  * Rejected shapes include broker-backed loads, missing/disagreeing file-group
  * formats, formats outside Parquet/ORC/CSV, file groups disagreeing on
- * {@code columns_from_path}, paths containing FILES's {@code ,} list separator,
- * empty file lists, and the column mappings
- * {@link #rejectKeyPerturbingFileGroups} screens out — a per-group {@code WHERE},
- * a negative load, a hadoop function, a {@code SET} / derived column, or a key
- * column that the mapping either supplies from the path or never names, or a partition column
- * the COLUMNS list leaves to its default.
- * (Example: {@code SET sort_key = upper(file_x)} would have the sampler read
- * the file's raw {@code sort_key} column instead of the mapped value the load
- * inserts.) CSV adds its own: file groups disagreeing on the positional field
- * layout or on the CSV dialect, a non-ASCII {@code enclose} / {@code escape}
+ * {@code columns_from_path}, file paths or {@code COLUMNS FROM PATH} names FILES
+ * would not read as written, broker properties FILES would read as scan options, and three shapes the
+ * scan context marks: files one FILES call cannot read as the load does (their formats, or the spelling,
+ * name or type of a column), a request none of whose key columns is read from the files, and a key read
+ * from the path when only a subset of the files is sampled. CSV adds its own: file groups disagreeing
+ * on the positional field layout or on the CSV dialect, a non-ASCII {@code enclose} / {@code escape}
  * byte, and a missing {@code COLUMNS} list with no base schema to fall back on.
  *
  * <p>A generated sort-key or partition column is projected as the expression the scan context carries for
@@ -107,39 +111,80 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
         super(ERROR_PREFIX, sampleQueryRunner);
     }
 
+    /** A decline of a source shape the data tier cannot sample the way the load reads it. */
+    private static PreSplitSourceUnsupportedException unsupportedSource(String message) {
+        return new PreSplitSourceUnsupportedException(SkipReason.UNSUPPORTED_LOAD_SOURCE, message);
+    }
+
     @Override
     protected Source resolveSource(SampleRequest request) throws StarRocksException {
         BrokerLoadScanContext context = requireBrokerLoadContext(request);
+        if (context.dataTierDeclineOrNull() != null) {
+            throw unsupportedSource(ERROR_PREFIX + context.dataTierDeclineOrNull());
+        }
         BrokerDesc brokerDesc = requireBrokerDesc(context);
         rejectIfBrokerBacked(brokerDesc);
-        // Resolve the format BEFORE the mapping guard: that guard admits an all-identity COLUMNS
-        // list, which the BE resolves by name on the self-describing formats but POSITIONALLY on
-        // CSV. Knowing the format up front is what lets the CSV branch below pin that position.
+        rejectBrokerPropertiesFilesWouldReadAsScanOptions(brokerDesc);
+        rejectRequestReadingNoKeyFromTheFiles(context, request);
+        // Resolve the format first; the CSV branch below needs it.
         String format = resolveSharedFormat(context.fileGroups());
-        rejectKeyPerturbingFileGroups(context.fileGroups(), sampledKeyColumns(request));
-        rejectUnreadPartitionColumns(context.fileGroups(), request.getPartitionSourceColumns());
 
         List<String> columnsFromPath = resolveSharedColumnsFromPath(context.fileGroups());
         // The load projects each partition source by its target column name, so a partition source is read
-        // from the path exactly when that name is one of the COLUMNS FROM PATH columns. A Broker Load cannot
-        // feed one with a literal.
+        // from the path exactly when that name is one of the COLUMNS FROM PATH columns, and from a literal when
+        // the load fills it with its default.
         List<Column> partitionSources = request.getPartitionSourceColumns();
         PathPartitionValues pathPartitions = PathPartitionValues.of(columnsFromPath, partitionSources);
+        Map<String, String> constants = context.targetToConstantSql();
+        Map<String, String> expressions = context.targetToExpressionSql();
         DataTierFileSubset files = DataTierFileSubset.choose(collectResolvedFiles(context.fileStatusesPerGroup()),
-                pathPartitions, DataTierFileSubset.partitionFromFileData(partitionSources, pathPartitions, Set.of()),
+                pathPartitions,
+                DataTierFileSubset.partitionFromFileData(partitionSources, pathPartitions, constants.keySet()),
                 /*requireExactFilesPaths=*/ false);
+        for (String path : files.paths()) {
+            if (!DataTierFileSubset.isExactFilesPath(path)) {
+                throw unsupportedSource(ERROR_PREFIX
+                        + "a file path is one FILES would not read as written (a ',', a glob character, "
+                        + "surrounding whitespace or a ':' in the path part)");
+            }
+        }
 
         Map<String, String> filesProperties = buildFilesProperties(
                 brokerDesc, String.join(",", files.paths()), format, columnsFromPath);
         if (FORMAT_CSV.equals(format)) {
             appendCsvProperties(filesProperties, context, request);
+        } else {
+            filesProperties.put(TableFunctionTable.PROPERTY_SCHEMA, buildPhysicalSchema(context, request, columnsFromPath));
+        }
+        if (files.mode() == DataTierFileSubset.Mode.SUBSET && !context.pathKeyColumns().isEmpty()) {
+            throw unsupportedSource(ERROR_PREFIX
+                    + "a sampled key is read from the file path " + context.pathKeyColumns()
+                    + ", and a subset of the files can miss a path value");
         }
         files.report(ERROR_PREFIX);
-        Map<String, String> constants = context.targetToConstantSql();
-        Map<String, String> expressions = context.targetToExpressionSql();
-        return new Source(filesProperties, files.totalBytes(), context.computeResource(), null,
-                fileColumnsByName(request, constants, expressions), constants, expressions,
-                files.scannedBytes(), files.partitionSourceBytes(), context.sessionSemantics());
+        return new Source(filesProperties, files.totalBytes(), context.computeResource(),
+                context.wherePredicateSqlOrNull(), fileColumnsByName(request, constants, expressions), constants,
+                expressions, files.scannedBytes(), files.partitionSourceBytes(), context.sessionSemantics());
+    }
+
+    /**
+     * Declines a request none of whose key columns is read from the files: each comes from the path or from a
+     * default. Its WHERE does not count, since the optimizer can fold it away ({@code TRUE OR v > 0}), and the
+     * scan could then keep no column of the files. Checked per request, because the single-partition pipeline
+     * samples each index with a request of its own; a request that fails the check declines the whole load, base
+     * index included.
+     */
+    private static void rejectRequestReadingNoKeyFromTheFiles(BrokerLoadScanContext context, SampleRequest request)
+            throws StarRocksException {
+        List<String> notReadFromFiles = context.sampledColumnsNotReadFromFiles();
+        List<Column> keyColumns = new ArrayList<>(sampledKeyColumns(request));
+        keyColumns.addAll(request.getPartitionSourceColumns());
+        for (Column column : keyColumns) {
+            if (!notReadFromFiles.contains(column.getName().toLowerCase())) {
+                return;
+            }
+        }
+        throw unsupportedSource(ERROR_PREFIX + "no key column this sample reads comes from the files");
     }
 
     /**
@@ -184,6 +229,29 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
         return byName;
     }
 
+    /**
+     * FILES parses its properties without regard to case, and a property it reads as a scan control can
+     * replace the file list, the format or the schema this executor writes, or turn the call into a file
+     * listing. A broker key that is one of those, or one that differs from another only in letter case
+     * (FILES would merge the two, the load keeps both), cannot be sampled faithfully. Only keys are named:
+     * a value can be a credential.
+     */
+    private static void rejectBrokerPropertiesFilesWouldReadAsScanOptions(BrokerDesc brokerDesc)
+            throws StarRocksException {
+        TreeSet<String> seen = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (String key : brokerDesc.getProperties().keySet()) {
+            if (TableFunctionTable.SCAN_CONTROL_PROPERTIES.contains(key)) {
+                throw unsupportedSource(ERROR_PREFIX
+                        + "broker property '" + key + "' is one FILES reads as a scan option");
+            }
+            if (!seen.add(key)) {
+                throw unsupportedSource(ERROR_PREFIX
+                        + "broker properties '" + seen.floor(key) + "' and '" + key
+                        + "' differ only in letter case, which FILES would merge into one");
+            }
+        }
+    }
+
     private static BrokerLoadScanContext requireBrokerLoadContext(SampleRequest request) throws StarRocksException {
         ScanContext scanContext = request.getScanContext();
         if (!(scanContext instanceof BrokerLoadScanContext brokerLoadContext)) {
@@ -206,7 +274,7 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
 
     private static void rejectIfBrokerBacked(BrokerDesc brokerDesc) throws StarRocksException {
         if (brokerDesc.hasBroker()) {
-            throw new StarRocksException(ERROR_PREFIX
+            throw unsupportedSource(ERROR_PREFIX
                     + "broker-backed sources are not supported — FILES uses FE-local Hadoop "
                     + "access which does not honor the broker's filesystem/auth");
         }
@@ -214,8 +282,7 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
 
     /**
      * The union of every key column this request will sample: the base sort key plus each visible
-     * rollup's own sort key. The mapping guard must clear all of them, not just the base — a rollup
-     * sort-key column supplied from the path is just as unsamplable as a base one.
+     * rollup's own sort key.
      */
     static List<Column> sampledKeyColumns(SampleRequest request) {
         List<Column> sampledKeyColumns = new ArrayList<>(request.getSortKey());
@@ -223,142 +290,6 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
             sampledKeyColumns.addAll(secondaryIndex.sortKey());
         }
         return sampledKeyColumns;
-    }
-
-    /**
-     * Rejects the file-group shapes whose column mapping would make the sampled key distribution
-     * diverge from the distribution the load actually writes. Shared with the meta-tier
-     * {@link BrokerLoadRowGroupStatisticsProvider} so both tiers agree on the supported window.
-     *
-     * <p>The test is deliberately narrower than "any column mapping at all". A {@code COLUMNS} list
-     * and {@code COLUMNS FROM PATH} are how a Broker Load <i>names</i> its source fields; neither
-     * changes a value by itself, and rejecting them outright left the ordinary
-     * "Parquet + partition directory" load with no pre-split on <i>either</i> tier. What still has
-     * to be rejected is a mapping that changes a sampled key column, or leaves one unpopulated:
-     *
-     * <ul>
-     *   <li>a per-group {@code WHERE}, a negative load, or a legacy hadoop function — these filter
-     *       or rewrite rows wholesale;</li>
-     *   <li>a non-identity {@link ImportColumnDesc} (a {@code SET} / derived column), because the
-     *       sampler reads the file's raw column while the load inserts the mapped value;</li>
-     *   <li>a {@code COLUMNS FROM PATH} name that is itself a sampled key column — its value lives
-     *       in the directory name, not in the file, so no footer or file scan can reproduce it;</li>
-     *   <li>a {@code COLUMNS} list that omits a sampled key column — the load then leaves that
-     *       column at its default while the sampler would read whatever the file carries.</li>
-     * </ul>
-     *
-     * <p>Admitting an all-identity {@code COLUMNS} list is sound because both tiers are
-     * Parquet/ORC-only ({@link #resolveSharedFormat} here, {@link MetaTierFormat} on the meta tier)
-     * and the BE resolves such a load's declared columns <b>by name</b>
-     * ({@code ParquetReaderWrap::column_indices} fails with "Column: X is not found in file" when a
-     * declared name is absent). The sampler's own {@code SELECT <key> FROM FILES(...)} is by name
-     * too, so both sides land on the same physical column. A CSV {@code COLUMNS} list is positional
-     * and would <i>not</i> be safe — which is why the caller resolves the format first.
-     */
-    static void rejectKeyPerturbingFileGroups(List<BrokerFileGroup> fileGroups, List<Column> sampledKeyColumns)
-            throws StarRocksException {
-        for (BrokerFileGroup fileGroup : fileGroups) {
-            if (fileGroup.getWhereExpr() != null) {
-                throw new StarRocksException(ERROR_PREFIX
-                        + "WHERE filter on file group is not supported "
-                        + "(sampler would observe rows the load will exclude)");
-            }
-            if (fileGroup.isNegative()) {
-                throw new StarRocksException(ERROR_PREFIX
-                        + "negative-load file groups are not supported");
-            }
-            Map<String, Pair<String, List<String>>> hadoopFunctions = fileGroup.getColumnToHadoopFunction();
-            if (hadoopFunctions != null && !hadoopFunctions.isEmpty()) {
-                throw new StarRocksException(ERROR_PREFIX
-                        + "legacy hadoop column functions on file group are not supported");
-            }
-            rejectRemappedKeyColumns(fileGroup, sampledKeyColumns);
-        }
-    }
-
-    private static void rejectRemappedKeyColumns(BrokerFileGroup fileGroup, List<Column> sampledKeyColumns)
-            throws StarRocksException {
-        List<ImportColumnDesc> columnExpressions = fileGroup.getColumnExprList();
-        if (columnExpressions != null) {
-            for (ImportColumnDesc columnExpression : columnExpressions) {
-                // isColumn() == expr is null == "this entry only names a source field".
-                if (!columnExpression.isColumn()) {
-                    throw new StarRocksException(ERROR_PREFIX + "SET clause / derived column \""
-                            + columnExpression.getColumnName() + "\" is not supported "
-                            + "(sampler would read the file's raw column, not the mapped value)");
-                }
-            }
-        }
-        List<String> columnsFromPath = fileGroup.getColumnsFromPath();
-        if (columnsFromPath != null) {
-            for (String pathColumn : columnsFromPath) {
-                if (namesAnyColumn(sampledKeyColumns, pathColumn)) {
-                    throw new StarRocksException(ERROR_PREFIX + "columns_from_path column \"" + pathColumn
-                            + "\" is a tablet key column; its value is in the directory name rather "
-                            + "than in the file, so tablet boundaries cannot be sampled from it");
-                }
-            }
-        }
-        // A COLUMNS list enumerates every field the load reads (file fields first, then the path
-        // columns). When one is present, a key column it does not name is never populated from the
-        // source: the load leaves it at its default while the sampler would read whatever the file
-        // happens to carry under that name, so the boundaries would describe the wrong values.
-        if (columnExpressions == null || columnExpressions.isEmpty()) {
-            return;
-        }
-        rejectUnnamedColumns(columnExpressions, sampledKeyColumns, "key",
-                "so the load does not populate it from the source");
-    }
-
-    /**
-     * Rejects a COLUMNS list that does not name a non-generated partition column. The load writes that
-     * column's default, while the sampler would read whatever the file carries under its name and pre-create
-     * partitions the load never writes. A partition read from the path passes: COLUMNS FROM PATH names are
-     * part of the COLUMNS list.
-     */
-    private static void rejectUnreadPartitionColumns(List<BrokerFileGroup> fileGroups, List<Column> partitionColumns)
-            throws StarRocksException {
-        for (BrokerFileGroup fileGroup : fileGroups) {
-            List<ImportColumnDesc> columnExpressions = fileGroup.getColumnExprList();
-            if (columnExpressions == null || columnExpressions.isEmpty()) {
-                continue;
-            }
-            rejectUnnamedColumns(columnExpressions, partitionColumns, "partition",
-                    "so the load writes its default rather than the file's value");
-        }
-    }
-
-    /**
-     * Throws when the COLUMNS list does not name one of {@code columns}. A generated column is skipped: it can
-     * never be named (Load rejects it), the hook already checked that the columns it reads are, and the sampler
-     * computes it from them.
-     */
-    private static void rejectUnnamedColumns(List<ImportColumnDesc> columnExpressions, List<Column> columns,
-                                             String kind, String consequence) throws StarRocksException {
-        for (Column column : columns) {
-            if (!column.isGeneratedColumn() && !namesImportedColumn(columnExpressions, column.getName())) {
-                throw new StarRocksException(ERROR_PREFIX + "COLUMNS list does not name " + kind + " column \""
-                        + column.getName() + "\", " + consequence);
-            }
-        }
-    }
-
-    private static boolean namesAnyColumn(List<Column> columns, String columnName) {
-        for (Column column : columns) {
-            if (column.getName().equalsIgnoreCase(columnName)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean namesImportedColumn(List<ImportColumnDesc> columnExpressions, String columnName) {
-        for (ImportColumnDesc columnExpression : columnExpressions) {
-            if (columnExpression.getColumnName().equalsIgnoreCase(columnName)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**
@@ -377,11 +308,25 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
             if (shared == null) {
                 shared = declared;
             } else if (!shared.equals(declared)) {
-                throw new StarRocksException(ERROR_PREFIX + "file groups disagree on columns_from_path: "
+                throw unsupportedSource(ERROR_PREFIX + "file groups disagree on columns_from_path: "
                         + shared + " vs " + declared);
             }
         }
-        return shared == null ? List.of() : shared;
+        if (shared == null) {
+            return List.of();
+        }
+        // FILES splits columns_from_path on commas and trims each name, while the load matches each
+        // declared name exactly.
+        List<String> readBack = new ArrayList<>();
+        for (String name : String.join(",", shared).split(",")) {
+            readBack.add(name.trim());
+        }
+        if (!shared.isEmpty() && !readBack.equals(shared)) {
+            throw unsupportedSource(ERROR_PREFIX
+                    + "a COLUMNS FROM PATH name is one FILES would not read back as declared "
+                    + "(a ',' or surrounding whitespace)");
+        }
+        return shared;
     }
 
     /**
@@ -403,20 +348,20 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
         for (BrokerFileGroup fileGroup : fileGroups) {
             String declaredFormat = fileGroup.getFileFormat();
             if (declaredFormat == null) {
-                throw new StarRocksException(ERROR_PREFIX
+                throw unsupportedSource(ERROR_PREFIX
                         + "file group has no declared format (extension inference is not supported by data tier)");
             }
             String normalizedFormat = declaredFormat.toLowerCase(Locale.ROOT);
             if (sharedFormat == null) {
                 sharedFormat = normalizedFormat;
             } else if (!sharedFormat.equals(normalizedFormat)) {
-                throw new StarRocksException(ERROR_PREFIX + "file groups disagree on format: \""
+                throw unsupportedSource(ERROR_PREFIX + "file groups disagree on format: \""
                         + sharedFormat + "\" vs \"" + normalizedFormat + "\"");
             }
         }
         if (!FORMAT_PARQUET.equals(sharedFormat) && !FORMAT_ORC.equals(sharedFormat)
                 && !FORMAT_CSV.equals(sharedFormat)) {
-            throw new StarRocksException(ERROR_PREFIX
+            throw unsupportedSource(ERROR_PREFIX
                     + "format \"" + sharedFormat + "\" is not yet supported (Parquet, ORC and CSV only)");
         }
         return sharedFormat;
@@ -442,8 +387,8 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
             Map<String, String> filesProperties, BrokerLoadScanContext context, SampleRequest request)
             throws StarRocksException {
         List<String> fileFieldNames = resolveSharedCsvFileFields(context);
-        filesProperties.put(TableFunctionTable.PROPERTY_SCHEMA,
-                buildCsvSchema(fileFieldNames, projectedColumnsByName(request, context.generatedColumnInputs())));
+        filesProperties.put(TableFunctionTable.PROPERTY_SCHEMA, buildCsvSchema(fileFieldNames,
+                projectedColumnsByName(request, context.generatedColumnInputs(), context.whereInputColumns())));
         appendCsvDialect(filesProperties, resolveSharedCsvDialect(context.fileGroups()));
     }
 
@@ -471,7 +416,7 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
             if (shared == null) {
                 shared = layout;
             } else if (!namesEqualIgnoringCase(shared, layout)) {
-                throw new StarRocksException(ERROR_PREFIX + "CSV file groups disagree on their column layout: "
+                throw unsupportedSource(ERROR_PREFIX + "CSV file groups disagree on their column layout: "
                         + shared + " vs " + layout + "; one FILES call declares one positional schema");
             }
         }
@@ -542,10 +487,11 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
     }
 
     /**
-     * Every column the sampling SELECT reads from the file -- the sampled keys, the partition sources, and
-     * the columns a sampled generated column is computed from.
+     * Every column the sampling SELECT reads from the file -- the sampled keys, the partition sources, the
+     * columns a sampled generated column is computed from, and the file columns the WHERE reads.
      */
-    private static Map<String, Column> projectedColumnsByName(SampleRequest request, List<Column> generatedColumnInputs) {
+    private static Map<String, Column> projectedColumnsByName(SampleRequest request, List<Column> generatedColumnInputs,
+                                                              List<Column> whereInputColumns) {
         Map<String, Column> byName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         for (Column column : sampledKeyColumns(request)) {
             byName.putIfAbsent(column.getName(), column);
@@ -556,7 +502,41 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
         for (Column column : generatedColumnInputs) {
             byName.putIfAbsent(column.getName(), column);
         }
+        for (Column column : whereInputColumns) {
+            byName.putIfAbsent(column.getName(), column);
+        }
         return byName;
+    }
+
+    /**
+     * The FILES {@code schema} of a Parquet or ORC sample: exactly the file fields it reads, each at its
+     * target column's type, so the scanner converts a native value the way it does for the load. A column the
+     * load fills with its default or computes is no file field, and neither is a {@code COLUMNS FROM PATH}
+     * name, even when the file also holds a field of that name: FILES appends the path columns itself, and
+     * would reject a name it sees twice. Parquet and ORC look a field up by its exact name, so each one is
+     * declared as the load spells it: as the first file group's {@code COLUMNS} entry names it (file groups
+     * that spell it differently already stopped the data tier), else by the column's own name.
+     */
+    private static String buildPhysicalSchema(BrokerLoadScanContext context, SampleRequest request,
+                                              List<String> columnsFromPath) {
+        Set<String> notFileFields = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        notFileFields.addAll(context.targetToConstantSql().keySet());
+        notFileFields.addAll(context.targetToExpressionSql().keySet());
+        notFileFields.addAll(columnsFromPath);
+        BrokerLoadColumnMapping.GroupColumns firstGroup = BrokerLoadColumnMapping.GroupColumns.of(context.fileGroups().get(0));
+        StringBuilder schema = new StringBuilder();
+        for (Column column : projectedColumnsByName(
+                request, context.generatedColumnInputs(), context.whereInputColumns()).values()) {
+            if (notFileFields.contains(column.getName())) {
+                continue;
+            }
+            if (schema.length() > 0) {
+                schema.append(", ");
+            }
+            schema.append(SqlUtils.getIdentSql(firstGroup.fileSpellingOf(column))).append(' ')
+                    .append(declaredTypeSql(column.getType()));
+        }
+        return schema.toString();
     }
 
     /** The CSV parsing options of one file group, compared as a unit across groups. */
@@ -577,7 +557,7 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
             if (shared == null) {
                 shared = dialect;
             } else if (!shared.equals(dialect)) {
-                throw new StarRocksException(ERROR_PREFIX + "CSV file groups disagree on parsing options: "
+                throw unsupportedSource(ERROR_PREFIX + "CSV file groups disagree on parsing options: "
                         + shared + " vs " + dialect);
             }
         }
@@ -625,7 +605,7 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
      */
     private static String asFilesOptionByte(byte optionByte, String optionName) throws StarRocksException {
         if (optionByte < 0) {
-            throw new StarRocksException(String.format(
+            throw unsupportedSource(String.format(
                     "%sCSV %s byte 0x%02x is outside ASCII and cannot be forwarded to FILES unchanged",
                     ERROR_PREFIX, optionName, optionByte & 0xFF));
         }
@@ -646,8 +626,7 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
 
     /**
      * Walks the load's resolved file-status snapshot, dropping directory entries and returning the
-     * files. A path containing {@code ,} is rejected because FILES has no escape syntax for its
-     * path-list separator.
+     * files.
      */
     private static List<TBrokerFileStatus> collectResolvedFiles(
             List<List<TBrokerFileStatus>> fileStatusesPerGroup) throws StarRocksException {
@@ -656,11 +635,6 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
             for (TBrokerFileStatus fileStatus : filesInGroup) {
                 if (fileStatus.isDir) {
                     continue;
-                }
-                if (fileStatus.path.indexOf(',') >= 0) {
-                    throw new StarRocksException(ERROR_PREFIX
-                            + "file path contains \",\" which FILES treats as a path-list separator: "
-                            + fileStatus.path);
                 }
                 files.add(fileStatus);
             }
@@ -674,9 +648,9 @@ final class BrokerLoadSampleSubqueryExecutor extends FilesSampleSubqueryExecutor
     /**
      * Broker properties (e.g. {@code fs.s3a.access.key}) pass through verbatim
      * — FILES and Broker Load share the same Hadoop {@code FileSystem}
-     * configuration surface. {@code path}, {@code format} and
-     * {@code columns_from_path} are appended last so a misconfigured
-     * BrokerDesc cannot silently override them.
+     * configuration surface. None of them can be read as a FILES scan control
+     * ({@link #rejectBrokerPropertiesFilesWouldReadAsScanOptions}, checked in
+     * {@link #resolveSource}), so the keys put here are the only ones FILES reads.
      */
     private static Map<String, String> buildFilesProperties(
             BrokerDesc brokerDesc, String commaSeparatedPaths, String format, List<String> columnsFromPath) {

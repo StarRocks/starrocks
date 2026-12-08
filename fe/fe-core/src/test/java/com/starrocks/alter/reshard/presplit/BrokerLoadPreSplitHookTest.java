@@ -17,11 +17,13 @@ package com.starrocks.alter.reshard.presplit;
 import com.starrocks.alter.reshard.TabletReshardUtils;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.MaterializedIndexMeta;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
+import com.starrocks.catalog.PartitionType;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.common.Config;
@@ -29,11 +31,15 @@ import com.starrocks.load.BrokerFileGroup;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.ast.BrokerDesc;
 import com.starrocks.sql.ast.ImportColumnDesc;
 import com.starrocks.sql.ast.expression.Expr;
+import com.starrocks.sql.ast.expression.InPredicate;
 import com.starrocks.sql.common.MetaUtils;
+import com.starrocks.sql.parser.SqlParser;
 import com.starrocks.thrift.TBrokerFileStatus;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -44,6 +50,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -367,7 +374,7 @@ public class BrokerLoadPreSplitHookTest {
         BrokerLoadPreSplitHook.maybeRunPreSplit(
                 context, database, target, mock(BrokerDesc.class),
                 fileGroups, fileStatuses, mock(ComputeResource.class), () -> false,
-                /*profile*/ null, sessionPreSplitEnabled);
+                /*profile*/ null, sessionPreSplitEnabled, /*partialUpdate*/ false, /*overlappingWriteScopes*/ false);
     }
 
     private static OlapTable singlePartitionOlapTable() {
@@ -625,13 +632,17 @@ public class BrokerLoadPreSplitHookTest {
     }
 
     private static Dispatched dispatched(ConnectContext context, OlapTable target, List<BrokerFileGroup> fileGroups) {
+        return dispatched(context, target, fileGroups, List.of(ACCOUNT_ID), /*partialUpdate*/ false,
+                /*overlappingWriteScopes*/ false);
+    }
+
+    private static Dispatched dispatched(ConnectContext context, OlapTable target, List<BrokerFileGroup> fileGroups,
+                                         List<Column> sortKey, boolean partialUpdate, boolean overlappingWriteScopes) {
         try (MockedStatic<MetaUtils> metaUtils = Mockito.mockStatic(MetaUtils.class);
                 MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
-            metaUtils.when(() -> MetaUtils.getRangeDistributionColumns(target)).thenReturn(List.of(ACCOUNT_ID));
-            metaUtils.when(() -> MetaUtils.getRangeDistributionColumns(target, BASE_INDEX_META_ID))
-                    .thenReturn(List.of(ACCOUNT_ID));
+            stubMetaUtils(metaUtils, target, sortKey);
 
-            invokeHook(context, target, fileGroups, List.of(List.<TBrokerFileStatus>of()), /*sessionPreSplitEnabled*/ true);
+            invokeHook(context, target, fileGroups, partialUpdate, overlappingWriteScopes, /*profile*/ null);
 
             ArgumentCaptor<PreSplitFlow.Prepared> prepared = ArgumentCaptor.forClass(PreSplitFlow.Prepared.class);
             ArgumentCaptor<PreSplitPartitionScope> scope = ArgumentCaptor.forClass(PreSplitPartitionScope.class);
@@ -639,6 +650,57 @@ public class BrokerLoadPreSplitHookTest {
                     any(), any(), scope.capture()), times(1));
             return new Dispatched(prepared.getValue(), scope.getValue());
         }
+    }
+
+    /**
+     * Runs the hook, which must not dispatch, and asserts that it bumped the {@code reason} bucket of the
+     * eligibility-skip counter exactly once. Returns the outcomes the load's PreSplit profile lists.
+     */
+    private static String declined(OlapTable target, List<BrokerFileGroup> fileGroups, List<Column> sortKey,
+                                   boolean partialUpdate, boolean overlappingWriteScopes, SkipReason reason) {
+        PreSplitProfile profile = new PreSplitProfile();
+        boolean savedHasInit = MetricRepo.hasInit;
+        MetricRepo.hasInit = true;
+        try (MockedStatic<MetaUtils> metaUtils = Mockito.mockStatic(MetaUtils.class);
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            stubMetaUtils(metaUtils, target, sortKey);
+            String label = reason.name().toLowerCase();
+            long baseline = MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED.getMetric(label).getValue();
+
+            invokeHook(mockConnectContextWithSessionPreSplit(true), target, fileGroups, partialUpdate,
+                    overlappingWriteScopes, profile);
+
+            flow.verify(() -> PreSplitFlow.dispatch(any(), any(), any(), any(), any(), any(), any()), never());
+            Assertions.assertEquals(baseline + 1L,
+                    MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED.getMetric(label).getValue().longValue(),
+                    "the decline must bump the " + label + " bucket once");
+        } finally {
+            MetricRepo.hasInit = savedHasInit;
+        }
+        return profile.toRuntimeProfile().getInfoString("Outcomes");
+    }
+
+    /**
+     * Stubs the sort key of {@code target}, keeping {@code buildIdToColumn} real: the column mapping reads a
+     * generated column's inputs through it.
+     */
+    private static void stubMetaUtils(MockedStatic<MetaUtils> metaUtils, OlapTable target, List<Column> sortKey) {
+        metaUtils.when(() -> MetaUtils.getRangeDistributionColumns(target)).thenReturn(sortKey);
+        metaUtils.when(() -> MetaUtils.getRangeDistributionColumns(target, BASE_INDEX_META_ID)).thenReturn(sortKey);
+        metaUtils.when(() -> MetaUtils.buildIdToColumn(any())).thenCallRealMethod();
+    }
+
+    /** Calls the long overload with the load's own opt-in and one empty file list per group. */
+    private static void invokeHook(ConnectContext context, OlapTable target, List<BrokerFileGroup> fileGroups,
+                                   boolean partialUpdate, boolean overlappingWriteScopes, PreSplitProfile profile) {
+        // Keep database and table resources distinct when the hook takes a real intensive READ lock.
+        Database database = mock(Database.class);
+        when(database.getId()).thenReturn(70_001L);
+        when(target.getId()).thenReturn(70_002L);
+        BrokerLoadPreSplitHook.maybeRunPreSplit(context, database, target, mock(BrokerDesc.class), fileGroups,
+                fileGroups.stream().map(fileGroup -> List.<TBrokerFileStatus>of()).toList(),
+                mock(ComputeResource.class), () -> false, profile, /*sessionPreSplitEnabled*/ true, partialUpdate,
+                overlappingWriteScopes);
     }
 
     @Test
@@ -700,12 +762,231 @@ public class BrokerLoadPreSplitHookTest {
             BrokerLoadPreSplitHook.maybeRunPreSplit(mockConnectContextWithSessionPreSplit(true), mock(Database.class),
                     target, mock(BrokerDesc.class), List.of(fileGroupNamingPartitions(1L), fileGroupNamingPartitions(9L)),
                     List.of(List.<TBrokerFileStatus>of(), List.<TBrokerFileStatus>of()), mock(ComputeResource.class),
-                    () -> false, profile, /*sessionPreSplitEnabled*/ null);
+                    () -> false, profile, /*sessionPreSplitEnabled*/ null, /*partialUpdate*/ false,
+                    /*overlappingWriteScopes*/ false);
 
             flow.verify(() -> PreSplitFlow.dispatch(any(), any(), any(), any(), any(), any(), any()), never());
             Assertions.assertEquals("SKIPPED: UNSUPPORTED_PARTITION_SCOPE",
                     profile.toRuntimeProfile().getInfoString("Outcomes"));
         }
+    }
+
+    // ---- the load's column mapping and write scopes ----
+
+    /** A table that passes the table-level checks, named t, whose base schema is {@code baseSchema}. */
+    private static OlapTable eligibleTable(Column... baseSchema) {
+        OlapTable target = tablePassingTableLevelGate();
+        when(target.getName()).thenReturn("t");
+        when(target.getBaseSchema()).thenReturn(List.of(baseSchema));
+        return target;
+    }
+
+    private static Column pathColumn() {
+        return new Column("p", TypeFactory.createVarcharType(16));
+    }
+
+    /**
+     * A Parquet file group as {@code DataDescription} builds it: the bare entries of its COLUMNS list, then each
+     * COLUMNS FROM PATH name as a bare entry, then the SET entries.
+     */
+    private static BrokerFileGroup parquetGroup(List<ImportColumnDesc> columns, List<String> fromPath, String whereSql) {
+        List<ImportColumnDesc> entries = new ArrayList<>();
+        columns.stream().filter(ImportColumnDesc::isColumn).forEach(entries::add);
+        fromPath.forEach(name -> entries.add(new ImportColumnDesc(name)));
+        columns.stream().filter(entry -> !entry.isColumn()).forEach(entries::add);
+        BrokerFileGroup fileGroup = mock(BrokerFileGroup.class);
+        when(fileGroup.getFileFormat()).thenReturn("parquet");
+        when(fileGroup.getColumnExprList()).thenReturn(entries);
+        when(fileGroup.getColumnsFromPath()).thenReturn(fromPath);
+        when(fileGroup.getWhereExpr()).thenReturn(whereSql == null ? null : parse(whereSql));
+        return fileGroup;
+    }
+
+    private static List<ImportColumnDesc> columns(String... names) {
+        return Arrays.stream(names).map(ImportColumnDesc::new).toList();
+    }
+
+    private static List<ImportColumnDesc> with(List<ImportColumnDesc> columns, ImportColumnDesc... more) {
+        List<ImportColumnDesc> all = new ArrayList<>(columns);
+        all.addAll(List.of(more));
+        return all;
+    }
+
+    private static ImportColumnDesc set(String name, String exprSql) {
+        return new ImportColumnDesc(name, parse(exprSql));
+    }
+
+    private static Expr parse(String sql) {
+        return SqlParser.parseSqlToExpr(sql, SqlModeHelper.MODE_DEFAULT);
+    }
+
+    @Test
+    public void hookCarriesATranslatedWhereIntoTheScanContext() {
+        BrokerLoadScanContext scanContext = dispatched(mockConnectContextWithSessionPreSplit(true),
+                eligibleTable(ACCOUNT_ID), List.of(parquetGroup(List.of(), List.of(), "account_id > 0"))).scanContext();
+
+        Assertions.assertEquals("`account_id` > 0", scanContext.wherePredicateSqlOrNull());
+        Assertions.assertEquals(List.of(ACCOUNT_ID), scanContext.whereInputColumns());
+    }
+
+    @Test
+    public void hookCarriesThePathColumnsThatForbidAFileSubset() {
+        Column p = pathColumn();
+        List<Column> sortKey = List.of(ACCOUNT_ID, p);
+        List<BrokerFileGroup> fileGroups = List.of(parquetGroup(columns("account_id"), List.of("p"), null));
+
+        Assertions.assertEquals(List.of("p"), dispatched(mockConnectContextWithSessionPreSplit(true),
+                eligibleTable(ACCOUNT_ID, p), fileGroups, sortKey, false, false).scanContext().pathKeyColumns());
+
+        // LIST-partitioned by p, one value per partition: a partition's files all hold its one path value.
+        OlapTable oneValueEach = listPartitionedBy(p, Map.of(1L, List.of("a"), 2L, List.of("b")));
+        Assertions.assertEquals(List.of(), dispatched(mockConnectContextWithSessionPreSplit(true),
+                oneValueEach, fileGroups, sortKey, false, false).scanContext().pathKeyColumns());
+
+        // A partition listing two values can lose one of them to a file subset.
+        OlapTable twoValuesInOne = listPartitionedBy(p, Map.of(1L, List.of("a", "b")));
+        Assertions.assertEquals(List.of("p"), dispatched(mockConnectContextWithSessionPreSplit(true),
+                twoValuesInOne, fileGroups, sortKey, false, false).scanContext().pathKeyColumns());
+    }
+
+    private static OlapTable listPartitionedBy(Column partitionColumn, Map<Long, List<String>> valuesByPartition) {
+        OlapTable table = eligibleTable(ACCOUNT_ID, partitionColumn);
+        ListPartitionInfo partitionInfo = mock(ListPartitionInfo.class);
+        when(partitionInfo.getType()).thenReturn(PartitionType.LIST);
+        when(partitionInfo.getPartitionColumns(any())).thenReturn(List.of(partitionColumn));
+        when(partitionInfo.getIdToValues()).thenReturn(valuesByPartition);
+        when(partitionInfo.getIdToMultiValues()).thenReturn(Map.of());
+        when(table.getPartitionInfo()).thenReturn(partitionInfo);
+        return table;
+    }
+
+    @Test
+    public void hookDeclinesOverlappingWriteScopesAfterTheTableChecks() {
+        String outcomes = declined(eligibleTable(ACCOUNT_ID), List.of(parquetGroup(List.of(), List.of(), null)),
+                List.of(ACCOUNT_ID), false, /*overlappingWriteScopes*/ true, SkipReason.UNSUPPORTED_LOAD_SOURCE);
+
+        Assertions.assertEquals("SKIPPED: UNSUPPORTED_LOAD_SOURCE", outcomes);
+    }
+
+    @Test
+    public void hookAdmitsASetOnAColumnNoIndexSortsBy() {
+        BrokerLoadScanContext scanContext = dispatched(mockConnectContextWithSessionPreSplit(true),
+                eligibleTable(ACCOUNT_ID, PresplitTestSupport.varcharColumn("d")),
+                List.of(parquetGroup(with(columns("account_id", "d"), set("d", "upper(d)")), List.of(), null)))
+                .scanContext();
+
+        Assertions.assertTrue(scanContext.targetToConstantSql().isEmpty());
+        Assertions.assertTrue(scanContext.targetToExpressionSql().isEmpty());
+        Assertions.assertNull(scanContext.wherePredicateSqlOrNull());
+    }
+
+    @Test
+    public void hookCarriesAPathSortKeyAsAnExpression() {
+        Column p = pathColumn();
+        BrokerLoadScanContext scanContext = dispatched(mockConnectContextWithSessionPreSplit(true),
+                eligibleTable(ACCOUNT_ID, p), List.of(parquetGroup(columns("account_id"), List.of("p"), null)),
+                List.of(ACCOUNT_ID, p), false, false).scanContext();
+
+        Assertions.assertEquals(Map.of("p", "`p`"), scanContext.targetToExpressionSql());
+        Assertions.assertEquals(List.of("p"), scanContext.sampledColumnsNotReadFromFiles());
+    }
+
+    @Test
+    public void hookCapturesTheSampleSessionOnceBeforeTheMapping() {
+        SessionVariable jobSession = new SessionVariable();
+        // An error-raising flag, which the sample session leaves off.
+        jobSession.setSqlMode(jobSession.getSqlMode() | SqlModeHelper.MODE_ERROR_IF_OVERFLOW);
+        long modeBefore = jobSession.getSqlMode();
+        ConnectContext context = mock(ConnectContext.class);
+        when(context.getSessionVariable()).thenReturn(jobSession);
+        List<Object> sampleSqlModes = new ArrayList<>();
+
+        BrokerLoadScanContext scanContext;
+        try (MockedStatic<BrokerLoadColumnMapping> ignored = Mockito.mockStatic(BrokerLoadColumnMapping.class,
+                invocation -> {
+                    Object result = invocation.callRealMethod();
+                    if (invocation.getMethod().getName().equals("resolve")) {
+                        sampleSqlModes.add(invocation.getArgument(11));
+                        // A SET sql_mode in the submitting session while the hook runs.
+                        jobSession.setSqlMode(modeBefore | SqlModeHelper.MODE_DOUBLE_LITERAL);
+                    }
+                    return result;
+                })) {
+            scanContext = dispatched(context, eligibleTable(ACCOUNT_ID),
+                    List.of(parquetGroup(List.of(), List.of(), "account_id > 0"))).scanContext();
+        }
+
+        Assertions.assertEquals(List.of(modeBefore & ~SampleSessionSemantics.ERROR_RAISING_SQL_MODES), sampleSqlModes);
+        Assertions.assertEquals(modeBefore, scanContext.sessionSemantics().sqlMode());
+    }
+
+    @Test
+    public void hookDeclinesAnInListTheSamplerWouldParseAsLargeBeforeDispatch() {
+        List<BrokerFileGroup> fileGroups = List.of(parquetGroup(List.of(), List.of(), "account_id IN (1, 2, 3)"));
+        Assertions.assertSame(InPredicate.class, fileGroups.get(0).getWhereExpr().getClass());
+
+        try (MockedStatic<AbstractSqlSampleSubqueryExecutor> executor =
+                Mockito.mockStatic(AbstractSqlSampleSubqueryExecutor.class)) {
+            executor.when(() -> AbstractSqlSampleSubqueryExecutor.sampleLargeInPredicateThreshold(any())).thenReturn(3);
+            Assertions.assertEquals("SKIPPED: UNSUPPORTED_LOAD_FILTER", declined(eligibleTable(ACCOUNT_ID), fileGroups,
+                    List.of(ACCOUNT_ID), false, false, SkipReason.UNSUPPORTED_LOAD_FILTER));
+
+            executor.when(() -> AbstractSqlSampleSubqueryExecutor.sampleLargeInPredicateThreshold(any())).thenReturn(4);
+            Assertions.assertEquals("`account_id` IN (1, 2, 3)", dispatched(mockConnectContextWithSessionPreSplit(true),
+                    eligibleTable(ACCOUNT_ID), fileGroups).scanContext().wherePredicateSqlOrNull());
+        }
+    }
+
+    @Test
+    public void hookDeclinesAWhereOnAColumnAGeneratedColumnReads() {
+        // The hook reads which columns generated columns read under the table lock.
+        OlapTable target = tablePassingTableLevelGate();
+        stubGeneratedSchema(target);
+
+        String outcomes = declined(target, List.of(parquetGroup(List.of(), List.of(), "activity_date IS NOT NULL")),
+                List.of(ACCOUNT_ID), false, false, SkipReason.UNSUPPORTED_LOAD_FILTER);
+
+        Assertions.assertEquals("SKIPPED: UNSUPPORTED_LOAD_FILTER", outcomes);
+    }
+
+    @Test
+    public void hookDeclinesANonBooleanGroupWhereBeforeDispatch() {
+        String outcomes = declined(eligibleTable(ACCOUNT_ID, PresplitTestSupport.bigintColumn("v")),
+                List.of(parquetGroup(List.of(), List.of(), "account_id"), parquetGroup(List.of(), List.of(), "v < 10")),
+                List.of(ACCOUNT_ID), false, false, SkipReason.UNSUPPORTED_LOAD_FILTER);
+
+        Assertions.assertEquals("SKIPPED: UNSUPPORTED_LOAD_FILTER", outcomes);
+    }
+
+    @Test
+    public void hookDeclinesASetOnASortKeyColumnBeforeDispatch() {
+        String outcomes = declined(eligibleTable(ACCOUNT_ID),
+                List.of(parquetGroup(with(columns("tmp"), set("account_id", "tmp + 1")), List.of(), null)),
+                List.of(ACCOUNT_ID), false, false, SkipReason.UNSUPPORTED_SAMPLED_PROJECTION);
+
+        Assertions.assertEquals("SKIPPED: UNSUPPORTED_SAMPLED_PROJECTION (account_id)", outcomes);
+    }
+
+    @Test
+    public void hookRecordsSourceMissingForANotNullKeyTheColumnsListOmits() {
+        Column b = PresplitTestSupport.bigintColumn("b");
+
+        declined(eligibleTable(ACCOUNT_ID, b), List.of(parquetGroup(columns("account_id"), List.of(), null)),
+                List.of(ACCOUNT_ID, b), false, false, SkipReason.SOURCE_MISSING_SAMPLED_COLUMN);
+    }
+
+    @Test
+    public void hookCarriesADefaultFilledKeyAsAConstantUnlessTheLoadIsAPartialUpdate() {
+        Column b = PresplitTestSupport.bigintColumn("b");
+        b.setDefaultValue("7");
+        List<BrokerFileGroup> fileGroups = List.of(parquetGroup(columns("account_id"), List.of(), null));
+
+        Assertions.assertEquals(Map.of("b", "'7'"), dispatched(mockConnectContextWithSessionPreSplit(true),
+                eligibleTable(ACCOUNT_ID, b), fileGroups, List.of(ACCOUNT_ID, b), false, false)
+                .scanContext().targetToConstantSql());
+
+        declined(eligibleTable(ACCOUNT_ID, b), fileGroups, List.of(ACCOUNT_ID, b), /*partialUpdate*/ true, false,
+                SkipReason.UNSUPPORTED_SAMPLED_PROJECTION);
     }
 
     private static void assertGeneratedColumnDeclined(BrokerFileGroup fileGroup) {

@@ -30,10 +30,14 @@ import com.starrocks.catalog.Variant;
 import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.DebugUtil;
+import com.starrocks.load.BrokerFileGroup;
 import com.starrocks.metric.LongCounterMetric;
 import com.starrocks.metric.Metric.MetricUnit;
 import com.starrocks.metric.MetricRepo;
+import com.starrocks.sql.ast.BrokerDesc;
+import com.starrocks.sql.ast.ImportColumnDesc;
 import com.starrocks.type.VarcharType;
+import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -51,11 +55,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.DUMMY_CONTEXT;
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.bigintColumn;
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.bigintTuple;
+import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.brokerFileStatus;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
@@ -579,6 +585,37 @@ public class DefaultPreSplitPipelineTest {
             Assertions.assertTrue(map.containsKey(OLD_TABLET_ID));
             Assertions.assertTrue(map.containsKey(ROLLUP_TABLET_ID));
         }
+    }
+
+    @Test
+    public void aBaseIndexWhoseKeysAreNotReadFromTheFilesStopsTheSinglePartitionPipeline() {
+        // COLUMNS (ts2) COLUMNS FROM PATH AS (ts): the base sorts by ts, which the load takes from the path, and the
+        // rollup by ts2, which it reads from the files. Footers carry neither path values nor the base key.
+        stubVisibleIndexMetas(BASE_INDEX_META_ID, ROLLUP_INDEX_META_ID);
+        BrokerFileGroup fileGroup = mock(BrokerFileGroup.class);
+        when(fileGroup.getFileFormat()).thenReturn("parquet");
+        when(fileGroup.getColumnsFromPath()).thenReturn(List.of("ts"));
+        when(fileGroup.getColumnExprList()).thenReturn(List.of(new ImportColumnDesc("ts2"), new ImportColumnDesc("ts")));
+        BrokerLoadScanContext scanContext = new BrokerLoadScanContext(new BrokerDesc(Map.of()), List.of(fileGroup),
+                List.of(List.of(brokerFileStatus("s3://b/ts=7/x.parquet", FILE_TOTAL_BYTES))), mock(ComputeResource.class),
+                "UTC", List.of(), Map.of(), Map.of("ts", "`ts`"), List.of(), SampleSessionSemantics.NONE, null, List.of(),
+                List.of("ts"), null, List.of("ts"));
+        MetaTierSampler metaTier = (request, requestedTabletCount) -> {
+            throw new MetaTierUnavailableException("test: no footer carries a path value");
+        };
+        AtomicInteger runnerCalls = new AtomicInteger();
+        Sampler dataTier = new ReservoirSampler(new BrokerLoadSampleSubqueryExecutor(
+                (sql, computeResource, queryTimeoutSeconds) -> {
+                    runnerCalls.incrementAndGet();
+                    return List.of();
+                }));
+        DefaultPreSplitPipeline pipeline = newPipeline(baseAndRollupTargets(), metaTier, dataTier, Clock.systemUTC());
+        SampleRequest request = new SampleRequest(scanContext, BASE_SORT_KEY, 16L * DebugUtil.MEGABYTE, 0L);
+
+        PreSplitSourceUnsupportedException thrown = Assertions.assertThrows(PreSplitSourceUnsupportedException.class,
+                () -> pipeline.preSubmit(request, ACTIVE_COMPUTE_NODES, PRE_SUBMIT_TIMEOUT));
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_LOAD_SOURCE, thrown.reason());
+        Assertions.assertEquals(0, runnerCalls.get(), "the base request declined; the rollup request was never built");
     }
 
     @Test
