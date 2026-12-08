@@ -273,7 +273,7 @@ inline void eval_offset_string_vec(const OffsetT1* __restrict off1, const uint8_
         const OffsetT2 o2 = off2[i];
         const auto len1 = static_cast<size_t>(off1[i + 1] - o1);
         const auto len2 = static_cast<size_t>(off2[i + 1] - o2);
-        const bool eq = (len1 == len2) && memequal(b1 + o1, len1, b2 + o2, len1);
+        const bool eq = (len1 == len2) && (len1 == 0 || memequal(b1 + o1, len1, b2 + o2, len1));
         dst[i] = static_cast<ResultT>(eq ^ IsNe);
     }
 }

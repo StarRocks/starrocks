@@ -290,4 +290,70 @@ TEST(OffsetStringCmpTest, ExplicitTemplateInstantiationCompatibility) {
     EXPECT_NE(OffsetStringWriteOp::AND, OffsetStringWriteOp::OR);
 }
 
+TEST(OffsetStringCmpTest, NullBasePtrAllEmptyStrings) {
+    // Empty-string columns can back offsets with a nullptr byte buffer.
+    // Neither const nor vec evaluation may pass nullptr to memcmp or dereference base_ptr.
+    const std::vector<uint32_t> empty_off32(17, 0);
+    const std::vector<uint64_t> empty_off64(17, 0);
+    const size_t n = 16;
+    std::vector<uint8_t> dst(n, 0xFF);
+
+    // Const evaluation with pat_size == 0 and base_ptr == nullptr.
+    Slice empty_pat("");
+    eval_offset_string_const<OffsetStringMatchMode::EQUALS>(empty_off32.data(), nullptr, 0, empty_pat, n, dst.data());
+    EXPECT_EQ(std::vector<uint8_t>(n, 1), dst);
+
+    eval_offset_string_const<OffsetStringMatchMode::NOT_EQUALS>(empty_off32.data(), nullptr, 0, empty_pat, n,
+                                                                dst.data());
+    EXPECT_EQ(std::vector<uint8_t>(n, 0), dst);
+
+    eval_offset_string_const<OffsetStringMatchMode::STARTS_WITH>(empty_off64.data(), nullptr, 0, empty_pat, n,
+                                                                 dst.data());
+    EXPECT_EQ(std::vector<uint8_t>(n, 1), dst);
+
+    eval_offset_string_const<OffsetStringMatchMode::ENDS_WITH>(empty_off64.data(), nullptr, 0, empty_pat, n,
+                                                               dst.data());
+    EXPECT_EQ(std::vector<uint8_t>(n, 1), dst);
+
+    // Const evaluation with pat_size > 0 and total_bytes == 0, base_ptr == nullptr.
+    Slice non_empty_pat("abc");
+    eval_offset_string_const<OffsetStringMatchMode::EQUALS>(empty_off32.data(), nullptr, 0, non_empty_pat, n,
+                                                            dst.data());
+    EXPECT_EQ(std::vector<uint8_t>(n, 0), dst);
+
+    eval_offset_string_const<OffsetStringMatchMode::NOT_EQUALS>(empty_off32.data(), nullptr, 0, non_empty_pat, n,
+                                                                dst.data());
+    EXPECT_EQ(std::vector<uint8_t>(n, 1), dst);
+
+    eval_offset_string_const<OffsetStringMatchMode::STARTS_WITH>(empty_off64.data(), nullptr, 0, non_empty_pat, n,
+                                                                 dst.data());
+    EXPECT_EQ(std::vector<uint8_t>(n, 0), dst);
+
+    eval_offset_string_const<OffsetStringMatchMode::ENDS_WITH>(empty_off64.data(), nullptr, 0, non_empty_pat, n,
+                                                               dst.data());
+    EXPECT_EQ(std::vector<uint8_t>(n, 0), dst);
+
+    // Vector-vector evaluation with both base1 and base2 == nullptr (all empty strings).
+    eval_offset_string_vec<false>(empty_off32.data(), nullptr, empty_off64.data(), nullptr, n, dst.data());
+    EXPECT_EQ(std::vector<uint8_t>(n, 1), dst);
+
+    eval_offset_string_vec<true>(empty_off64.data(), nullptr, empty_off32.data(), nullptr, n, dst.data());
+    EXPECT_EQ(std::vector<uint8_t>(n, 0), dst);
+
+    // Vector-vector evaluation with one nullptr empty column and one non-empty column.
+    const std::vector<std::string> mixed_rows = {"", "x", "", "yy"};
+    std::vector<uint32_t> mixed_off;
+    std::vector<uint8_t> mixed_bytes;
+    build_offset_buffer<uint32_t>(mixed_rows, 0, &mixed_off, &mixed_bytes);
+    std::vector<uint8_t> mixed_dst(mixed_rows.size(), 0xFF);
+
+    eval_offset_string_vec<false>(empty_off32.data(), nullptr, mixed_off.data(), mixed_bytes.data(), mixed_rows.size(),
+                                  mixed_dst.data());
+    EXPECT_EQ((std::vector<uint8_t>{1, 0, 1, 0}), mixed_dst);
+
+    eval_offset_string_vec<true>(mixed_off.data(), mixed_bytes.data(), empty_off64.data(), nullptr, mixed_rows.size(),
+                                 mixed_dst.data());
+    EXPECT_EQ((std::vector<uint8_t>{0, 1, 0, 1}), mixed_dst);
+}
+
 } // namespace starrocks
