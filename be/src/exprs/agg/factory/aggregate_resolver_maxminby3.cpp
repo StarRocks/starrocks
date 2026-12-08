@@ -29,7 +29,7 @@ void AggregateFuncResolver::register_maxminby3() {
     register_maxminby_for_outer<TYPE_JSON>(this, ret_types);
     register_maxminby_for_outer<TYPE_STRUCT>(this, ret_types);
     register_maxminby_for_outer<TYPE_MAP>(this, ret_types);
-    // a VARIANT value round-trips through Column::serialize like JSON (RB-1134)
+    // a VARIANT value round-trips through Column::serialize like JSON
     register_maxminby_for_outer<TYPE_VARIANT>(this, ret_types);
 }
 

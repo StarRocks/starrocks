@@ -37,7 +37,7 @@ struct MaxMinByDispatcherInner {
                               // allow-list of supported result types, not a list of types to skip.
                               // ret_type here is the value (the outer type of register_maxminby_for_outer),
                               // arg_type the ordering key. The value is kept serialized (Column::serialize),
-                              // so a VARIANT value works like JSON (RB-1134).
+                              // so a VARIANT value works like JSON.
                               lt_is_aggregate<ret_type> || lt_is_json<ret_type> || lt_is_collection<ret_type> ||
                               lt_is_variant<ret_type>)) {
             if constexpr (is_max_by) {

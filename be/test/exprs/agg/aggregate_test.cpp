@@ -23,12 +23,9 @@
 #include <string>
 #include <vector>
 
-<<<<<<< HEAD
-=======
 #include "column/column_helper.h"
 #include "column/variant_column.h"
 #include "column/variant_encoder.h"
->>>>>>> 0bcc490bd86... [BugFix][RB-1134] Register max_by / min_by with a VARIANT value (#72327)
 #include "common/config_exec_fwd.h"
 #include "exprs/agg/base_aggregate_test.h"
 #include "testutil/column_test_helper.h"
@@ -536,7 +533,7 @@ TEST_F(AggregateTest, test_min_by_v2) {
     test_min_by_helper(ctx, "min_by_v2");
 }
 
-// max_by / min_by with a VARIANT value (RB-1134): the value is kept serialized, so it must round-trip through
+// max_by / min_by with a VARIANT value: the value is kept serialized, so it must round-trip through
 // update, serialize / merge and finalize.
 static void test_max_min_by_variant_helper(FunctionContext* ctx, const char* name, int expected_row) {
     for (bool window : {false, true}) {

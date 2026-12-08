@@ -1,5 +1,5 @@
 -- name: test_max_min_by_variant
--- max_by / min_by with a VARIANT value failed with "Invalid window function plan" / "Invalid agg function plan" (RB-1134).
+-- max_by / min_by with a VARIANT value failed with "Invalid window function plan" / "Invalid agg function plan".
 CREATE DATABASE test_max_min_by_variant_${uuid0};
 USE test_max_min_by_variant_${uuid0};
 CREATE TABLE t1 (k INT NOT NULL, g INT, v INT, j JSON) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ("replication_num" = "1");
