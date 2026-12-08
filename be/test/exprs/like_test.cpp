@@ -21,6 +21,7 @@
 #include "exprs/function_call_expr.h"
 #include "exprs/like_predicate.h"
 #include "exprs/mock_vectorized_expr.h"
+#include "exprs/string_functions.h"
 #include "testutil/column_test_helper.h"
 
 namespace starrocks {
@@ -339,6 +340,119 @@ TEST_F(LikeTest, substringLikeOwnsItsNullColumn) {
 
     ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionContext::FunctionStateScope::FRAGMENT_LOCAL)
                         .ok());
+}
+
+TEST_F(LikeTest, constantPatternMatchesOwnTheirNullColumn) {
+    // Constant-pattern LIKE/REGEXP (starts_with, ends_with, equals) and StringFunctions::{starts_with,ends_with}
+    // must own their NULL columns rather than aliasing the haystack's NULL column (issue #84694).
+    const size_t num_rows = 20;
+    auto build_nullable_haystack = [&]() -> ColumnPtr {
+        auto haystack = BinaryColumn::create();
+        auto null = NullColumn::create();
+        for (size_t i = 0; i < num_rows; ++i) {
+            // rows 2, 5, 8, ... are NULL
+            null->append(i % 3 == 2);
+            haystack->append(i % 2 == 0 ? "test" : "other");
+        }
+        return NullableColumn::create(std::move(haystack), std::move(null));
+    };
+
+    auto build_no_null_haystack = [&]() -> ColumnPtr {
+        auto haystack = BinaryColumn::create();
+        for (size_t i = 0; i < num_rows; ++i) {
+            haystack->append(i % 2 == 0 ? "test" : "other");
+        }
+        return NullableColumn::create(std::move(haystack), NullColumn::create(num_rows, 0));
+    };
+
+    auto verify_owns_null_and_survives_filter = [&](const std::string& label, const ColumnPtr& haystack_column,
+                                                    const ColumnPtr& result) {
+        ASSERT_TRUE(result->is_nullable()) << label;
+        ASSERT_NE(down_cast<const NullableColumn*>(result.get())->null_column().get(),
+                  down_cast<const NullableColumn*>(haystack_column.get())->null_column().get())
+                << label;
+
+        Chunk chunk;
+        chunk.append_column(haystack_column, 0);
+        chunk.append_column(result, 1);
+        Filter filter(num_rows, 1);
+        for (size_t i = 0; i < num_rows; i += 4) {
+            filter[i] = 0;
+        }
+        chunk.filter(filter);
+
+        const auto& kept_haystack = chunk.get_column_by_slot_id(0);
+        const auto& kept_result = chunk.get_column_by_slot_id(1);
+        size_t row = 0;
+        for (size_t i = 0; i < num_rows; ++i) {
+            if (!filter[i]) {
+                continue;
+            }
+            ASSERT_EQ(i % 3 == 2, kept_haystack->is_null(row)) << label << " row " << i;
+            ASSERT_EQ(i % 3 == 2, kept_result->is_null(row)) << label << " row " << i;
+            if (i % 3 != 2) {
+                ASSERT_EQ(i % 2 == 0 ? "test" : "other", kept_haystack->get(row).get_slice().to_string())
+                        << label << " row " << i;
+                ASSERT_EQ(i % 2 == 0, kept_result->get(row).get_uint8()) << label << " row " << i;
+            }
+            ++row;
+        }
+        ASSERT_EQ(row, chunk.num_rows()) << label;
+    };
+
+    // LIKE constant starts_with, ends_with, equals
+    for (const std::string& pat : {"te%", "%st", "test"}) {
+        auto context = FunctionContext::create_test_context();
+        std::unique_ptr<FunctionContext> ctx(context);
+        ColumnPtr haystack_col = build_nullable_haystack();
+        Columns columns = {haystack_col, ColumnHelper::create_const_column<TYPE_VARCHAR>(pat, num_rows)};
+        context->set_constant_columns(columns);
+        ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+
+        ColumnPtr result = LikePredicate::like(context, columns).value();
+        verify_owns_null_and_survives_filter("LIKE " + pat, haystack_col, result);
+
+        Columns no_null_cols = {build_no_null_haystack(), columns[1]};
+        ColumnPtr no_null_res = LikePredicate::like(context, no_null_cols).value();
+        ASSERT_FALSE(no_null_res->is_nullable()) << "LIKE " << pat;
+
+        ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    }
+
+    // REGEXP constant starts_with, ends_with, equals
+    for (const std::string& pat : {"^te.*", ".*st$", "^test$"}) {
+        auto context = FunctionContext::create_test_context();
+        std::unique_ptr<FunctionContext> ctx(context);
+        ColumnPtr haystack_col = build_nullable_haystack();
+        Columns columns = {haystack_col, ColumnHelper::create_const_column<TYPE_VARCHAR>(pat, num_rows)};
+        context->set_constant_columns(columns);
+        ASSERT_TRUE(LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+
+        ColumnPtr result = LikePredicate::regex(context, columns).value();
+        verify_owns_null_and_survives_filter("REGEXP " + pat, haystack_col, result);
+
+        Columns no_null_cols = {build_no_null_haystack(), columns[1]};
+        ColumnPtr no_null_res = LikePredicate::regex(context, no_null_cols).value();
+        ASSERT_FALSE(no_null_res->is_nullable()) << "REGEXP " << pat;
+
+        ASSERT_TRUE(LikePredicate::regex_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    }
+
+    // StringFunctions::starts_with and ends_with with constant pattern
+    {
+        auto context = FunctionContext::create_test_context();
+        std::unique_ptr<FunctionContext> ctx(context);
+
+        ColumnPtr h1 = build_nullable_haystack();
+        Columns c1 = {h1, ColumnHelper::create_const_column<TYPE_VARCHAR>("te", num_rows)};
+        ColumnPtr r1 = StringFunctions::starts_with(context, c1).value();
+        verify_owns_null_and_survives_filter("starts_with", h1, r1);
+
+        ColumnPtr h2 = build_nullable_haystack();
+        Columns c2 = {h2, ColumnHelper::create_const_column<TYPE_VARCHAR>("st", num_rows)};
+        ColumnPtr r2 = StringFunctions::ends_with(context, c2).value();
+        verify_owns_null_and_survives_filter("ends_with", h2, r2);
+    }
 }
 
 TEST_F(LikeTest, patternEmptyLike) {

@@ -33,6 +33,8 @@
 namespace starrocks {
 
 class LikePredicate {
+    friend class LikeTest;
+
 public:
     // Like method
     static Status like_prepare(FunctionContext* context, FunctionContext::FunctionStateScope scope);

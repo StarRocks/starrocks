@@ -322,11 +322,10 @@ static StatusOr<ColumnPtr> evaluate_constant_pattern(const ColumnPtr& value_col,
     }
 
     const BinaryColumn* haystack = nullptr;
-    NullColumnPtr res_null = nullptr;
+    const NullableColumn* haystack_nullable = nullptr;
     if (value_col->is_nullable()) {
-        const auto* haystack_null = ColumnHelper::as_raw_column<NullableColumn>(value_col);
-        haystack = ColumnHelper::as_raw_column<BinaryColumn>(haystack_null->data_column());
-        res_null = haystack_null->null_column();
+        haystack_nullable = ColumnHelper::as_raw_column<NullableColumn>(value_col);
+        haystack = ColumnHelper::as_raw_column<BinaryColumn>(haystack_nullable->data_column());
     } else {
         haystack = ColumnHelper::as_raw_column<BinaryColumn>(value_col);
     }
@@ -345,6 +344,10 @@ static StatusOr<ColumnPtr> evaluate_constant_pattern(const ColumnPtr& value_col,
     });
 
     if (value_col->has_null()) {
+        // The result must own its NULL flags: if it shared the haystack's, a chunk holding both columns would
+        // filter that one NULL column twice and shift the flags of the haystack column. Copy them only here: a
+        // haystack without NULLs gets a non-nullable result and needs no copy.
+        auto res_null = NullColumn::static_pointer_cast(haystack_nullable->null_column()->clone());
         return NullableColumn::create(std::move(res), std::move(res_null));
     }
     return res;
