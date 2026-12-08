@@ -27,6 +27,11 @@ import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.transformer.ExpressionMapping;
 import com.starrocks.sql.optimizer.transformer.SqlToScalarOperatorTranslator;
+import com.starrocks.type.ArrayType;
+import com.starrocks.type.BooleanType;
+import com.starrocks.type.IntegerType;
+import com.starrocks.type.MapType;
+import com.starrocks.type.NullType;
 import com.starrocks.type.Type;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.Assertions;
@@ -427,6 +432,42 @@ public class AnalyzeExprTest {
         analyzeFail("select map<map<int,int>,int>{{1:3}:11}");
     }
 
+
+    @Test
+    public void testEmptyTypedCollectionLiteralKeepsDeclaredType() {
+        // Untyped empty literals keep the NULL placeholder and take their types from the context.
+        Assertions.assertEquals(ArrayType.ARRAY_NULL, firstOutputType("select []"));
+        Assertions.assertEquals(new MapType(NullType.NULL, NullType.NULL), firstOutputType("select map{}"));
+        Assertions.assertEquals(new MapType(NullType.NULL, NullType.NULL), firstOutputType("select map()"));
+        Assertions.assertEquals(new ArrayType(IntegerType.TINYINT), firstOutputType("select [] union all select [1]"));
+
+        // A typed empty literal has the same type as a typed non-empty one, and keeps it after rendering.
+        for (String[] literals : new String[][] {
+                {"ARRAY<INT>[]", "ARRAY<INT>[1]"},
+                {"ARRAY<ARRAY<DATE>>[]", "ARRAY<ARRAY<DATE>>[NULL]"},
+                {"MAP<INT, VARCHAR(10)>{}", "MAP<INT, VARCHAR(10)>{1:'a'}"},
+                {"MAP<VARCHAR(10), ARRAY<BIGINT>>{}", "MAP<VARCHAR(10), ARRAY<BIGINT>>{'a':[1]}"}}) {
+            String emptySql = "select " + literals[0];
+            Type declared = firstOutputType("select " + literals[1]);
+            Assertions.assertEquals(declared, firstOutputType(emptySql), emptySql);
+
+            String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView(emptySql));
+            Assertions.assertEquals(declared, firstOutputType(rendered), rendered);
+        }
+
+        // The declared type takes part in common type inference instead of being absorbed by the other side.
+        Assertions.assertEquals(new ArrayType(IntegerType.BIGINT),
+                firstOutputType("select ARRAY<BIGINT>[] union all select [1]"));
+        analyzeFail("select ARRAY<ARRAY<INT>>[] union all select [1]", "Incompatible return types");
+    }
+
+    @Test
+    public void testEmptyCollectionLiteralWithDeclaredBooleanType() {
+        // A declared BOOLEAN type is a real type, unlike the BOOLEAN stand-in once printed for a NULL type.
+        Assertions.assertEquals(new ArrayType(BooleanType.BOOLEAN), firstOutputType("select ARRAY<BOOLEAN>[]"));
+        Assertions.assertEquals(new MapType(IntegerType.INT, BooleanType.BOOLEAN),
+                firstOutputType("select MAP<INT,BOOLEAN>{}"));
+    }
 
     @Test
     public void testAnalyzeMapFunc() {
