@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="345" viewBox="0 0 940 345" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Hiragino Sans', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
+<rect width="940" height="345" fill="#ffffff"/>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6b7a"/></marker></defs>
+<text x="150" y="30" font-size="14" fill="#5f6b7a" text-anchor="middle" font-weight="bold">現在：CN 4 台</text>
+<text x="660" y="30" font-size="14" fill="#5f6b7a" text-anchor="middle" font-weight="bold">スケールアウト後：CN 8 台</text>
+<rect x="20" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="49.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN1</text>
+<rect x="29" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="49.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T1</text>
+<rect x="29" y="99" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="49.0" y="115" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T2</text>
+<rect x="88" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="117.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN2</text>
+<rect x="97" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="117.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T3</text>
+<rect x="97" y="99" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="117.0" y="115" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T4</text>
+<rect x="156" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="185.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN3</text>
+<rect x="165" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="185.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T5</text>
+<rect x="165" y="99" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="185.0" y="115" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T6</text>
+<rect x="224" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="253.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN4</text>
+<rect x="233" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="253.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T7</text>
+<rect x="233" y="99" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="253.0" y="115" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T8</text>
+<line x1="300" y1="87" x2="370" y2="87" stroke="#5f6b7a" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="390" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="419.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN1</text>
+<rect x="399" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="419.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T1</text>
+<rect x="458" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="487.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN2</text>
+<rect x="467" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="487.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T2</text>
+<rect x="526" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="555.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN3</text>
+<rect x="535" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="555.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T3</text>
+<rect x="594" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="623.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN4</text>
+<rect x="603" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="623.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T4</text>
+<rect x="662" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="691.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN5</text>
+<rect x="671" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="691.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T5</text>
+<rect x="730" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="759.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN6</text>
+<rect x="739" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="759.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T6</text>
+<rect x="798" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="827.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN7</text>
+<rect x="807" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="827.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T7</text>
+<rect x="866" y="45" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="895.0" y="63" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN8</text>
+<rect x="875" y="73" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="895.0" y="89" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T8</text>
+<text x="470" y="160" font-size="14" fill="#2e9d5b" text-anchor="middle" font-weight="bold">✓ バケット 8 個（CN 数の 2 倍）：スケールアウト後も各 CN にタブレットがある</text>
+<rect x="20" y="210" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="49.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN1</text>
+<rect x="29" y="238" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="49.0" y="254" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T1</text>
+<rect x="88" y="210" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="117.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN2</text>
+<rect x="97" y="238" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="117.0" y="254" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T2</text>
+<rect x="156" y="210" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="185.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN3</text>
+<rect x="165" y="238" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="185.0" y="254" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T3</text>
+<rect x="224" y="210" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="253.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN4</text>
+<rect x="233" y="238" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="253.0" y="254" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T4</text>
+<line x1="300" y1="252" x2="370" y2="252" stroke="#5f6b7a" stroke-width="2" marker-end="url(#ah)"/>
+<rect x="390" y="210" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="419.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN1</text>
+<rect x="399" y="238" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="419.0" y="254" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T1</text>
+<rect x="458" y="210" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="487.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN2</text>
+<rect x="467" y="238" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="487.0" y="254" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T2</text>
+<rect x="526" y="210" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="555.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN3</text>
+<rect x="535" y="238" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="555.0" y="254" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T3</text>
+<rect x="594" y="210" width="58" height="84" rx="6" fill="#ffffff" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="623.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN4</text>
+<rect x="603" y="238" width="40" height="22" rx="4" fill="#2f6fd6" stroke="#2f6fd6" stroke-width="1"/>
+<text x="623.0" y="254" font-size="11" fill="#ffffff" text-anchor="middle" font-weight="bold">T4</text>
+<rect x="662" y="210" width="58" height="84" rx="6" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="691.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN5</text>
+<text x="691.0" y="266" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">遊休</text>
+<rect x="730" y="210" width="58" height="84" rx="6" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="759.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN6</text>
+<text x="759.0" y="266" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">遊休</text>
+<rect x="798" y="210" width="58" height="84" rx="6" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="827.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN7</text>
+<text x="827.0" y="266" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">遊休</text>
+<rect x="866" y="210" width="58" height="84" rx="6" fill="#f2f4f7" stroke="#c9ced6" stroke-width="1.5"/>
+<text x="895.0" y="228" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="bold">CN8</text>
+<text x="895.0" y="266" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">遊休</text>
+<text x="470" y="325" font-size="14" fill="#d64545" text-anchor="middle" font-weight="bold">✗ バケット 4 個（CN 数と同じ）：スケールアウト後、半数の CN が遊休</text>
+</svg>

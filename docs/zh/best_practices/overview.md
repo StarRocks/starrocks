@@ -12,11 +12,12 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## 常规表设计
 
-三个指南涵盖：
+四个指南涵盖：
 
 - [分区](./partitioning.md)
 - [聚簇](./table_clustering.md)
 - [分桶](./bucketing.md)
+- [v4.1 建表最佳实践](./table_design_v41.md)
 
 了解以下内容：
 

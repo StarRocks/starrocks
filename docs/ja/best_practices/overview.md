@@ -12,11 +12,12 @@ products: [oss, enterprise, cloud, anywhere]
 
 ## 一般的なテーブル設計
 
-3つのガイドをカバー：
+4つのガイドをカバー：
 
 - [ Partitioning](./partitioning.md)
 - [ Clustering](./table_clustering.md)
 - [ Bucketing](./bucketing.md)
+- [v4.1 以降のテーブル設計のベストプラクティス](./table_design_v41.md)
 
 以下について学びます：
 

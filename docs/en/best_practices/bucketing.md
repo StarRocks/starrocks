@@ -32,7 +32,7 @@ Rows are assigned to tablets by hashing one or more columns. Tablet count is f
 
 ### Requirements
 - Must pick a stable, evenly, high‑cardinality key up front. The cardinality should typically be 1000 times more than the number of BE nodes to prevent data skew among hash buckets.
-- Choose an appropriate bucket size initially, ideally ranging between 1 to 10 GB. For shared-data clusters of v4.1 or later, which support large-capacity tablets, the bucket size should ideally range between 10 GB and 50 GB, and be no more than 100 GB.
+- Choose an appropriate bucket size initially, ideally ranging between 1 to 10 GB. For shared-data clusters of v4.1 or later, which support large-capacity tablets, the bucket size should ideally range between 10 GB and 50 GB, and be no more than 100 GB. For details on choosing the bucket count by cluster scale, see [Table design best practices for v4.1 and later](./table_design_v41.md).
 
 ### Strengths
 - Query locality – selective filters and joins touch fewer tablets.

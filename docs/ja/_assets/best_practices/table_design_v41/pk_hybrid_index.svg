@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="300" viewBox="0 0 900 300" font-family="'Helvetica Neue', Arial, 'PingFang SC', 'Hiragino Sans', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif">
+<rect width="900" height="300" fill="#ffffff"/>
+<defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#5f6b7a"/></marker></defs>
+<text x="30" y="38" font-size="15" fill="#5f6b7a" text-anchor="start" font-weight="bold">ハイブリッドインデックスなし</text>
+<rect x="30" y="52" width="300" height="54" rx="6" fill="#dbe7fb" stroke="#2f6fd6" stroke-width="1.5"/>
+<text x="180.0" y="74" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="bold">ロード / Compaction</text>
+<text x="180.0" y="94" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">セグメントを書き込む</text>
+<rect x="340" y="52" width="380" height="54" rx="6" fill="#fbefd2" stroke="#e0a020" stroke-width="1.5"/>
+<text x="530.0" y="74" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="bold">Publish</text>
+<text x="530.0" y="94" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">全キーをインデックスに書き込む</text>
+<text x="30" y="130" font-size="13" fill="#1f2933" text-anchor="start" font-weight="normal">Publish 時間がデータ量に比例 → 遅延が揺らぐ</text>
+<text x="30" y="178" font-size="15" fill="#2f6fd6" text-anchor="start" font-weight="bold">ハイブリッドインデックスあり（v4.1+）</text>
+<rect x="30" y="192" width="420" height="54" rx="6" fill="#dbe7fb" stroke="#2f6fd6" stroke-width="1.5"/>
+<text x="240.0" y="214" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="bold">ロード / Compaction</text>
+<text x="240.0" y="234" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">セグメントとインデックス SST を書き込む</text>
+<rect x="460" y="192" width="140" height="54" rx="6" fill="#dff3e6" stroke="#2e9d5b" stroke-width="1.5"/>
+<text x="530.0" y="214" font-size="13" fill="#1f2933" text-anchor="middle" font-weight="bold">Publish</text>
+<text x="530.0" y="234" font-size="12" fill="#5f6b7a" text-anchor="middle" font-weight="normal">SST を取り込む</text>
+<text x="30" y="270" font-size="13" fill="#1f2933" text-anchor="start" font-weight="normal">インデックスは Publish 前に並列で構築 → 遅延が安定</text>
+</svg>

@@ -12,11 +12,12 @@ These best practices are written by experienced database engineers. Designing fo
 
 ## General table design
 
-Three guides covering:
+Four guides covering:
 
 - [Partitioning](./partitioning.md)
 - [Clustering](./table_clustering.md)
 - [Bucketing](./bucketing.md)
+- [Table design best practices for v4.1 and later](./table_design_v41.md)
 
 Learn about:
 
