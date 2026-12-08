@@ -4100,6 +4100,102 @@ TEST_P(PersistentIndexTest, test_immutable_shard_bucket_uint8_overflow) {
     }
 }
 
+TEST_P(PersistentIndexTest, test_immutable_shard_full_last_page_trailing_empty_bucket) {
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
+    const std::string base_dir = "./test_immutable_shard_full_last_page_empty_bucket_" +
+                                 std::to_string(GetParam().enable_pindex_compression);
+    (void)fs::remove_all(base_dir);
+    ASSERT_OK(fs::create_directories(base_dir));
+    DeferOp cleanup([&]() { (void)fs::remove_all(base_dir); });
+
+    // Construct a 1-page fixed-length shard (key_size = 8, kv_len = 16, page_size = 4096,
+    // nbucket = 16, pack_size = 16, initial cur_packid = 4, page_pack_size_limit = 252):
+    // - buckets 0..13: 16 keys each -> 17 packs each (14 * 17 = 238 packs)
+    // - bucket 14:     13 keys      -> 14 packs
+    // - bucket 15:      0 keys      ->  0 packs
+    // Total = 252 packs == page_pack_size_limit, so cur_packid reaches 4 + 252 = 256
+    // when entering the trailing empty bucket 15 on the last (only) page.
+    constexpr size_t kKeySize = 8;
+    constexpr size_t kPageSize = 4096;
+    constexpr size_t kNBucket = 16;
+    constexpr size_t kTargetPerBucket[kNBucket] = {16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 13, 0};
+    constexpr size_t kTotalKeys = 14 * 16 + 13;
+
+    size_t bucket_counts[kNBucket] = {0};
+    std::vector<uint64_t> raw_keys;
+    std::vector<std::string> kv_bufs;
+    std::vector<IndexValue> values;
+    std::vector<KVRef> kv_refs;
+    std::vector<Slice> key_slices;
+    KeysInfo keys_info;
+
+    raw_keys.reserve(kTotalKeys);
+    kv_bufs.reserve(kTotalKeys);
+    values.reserve(kTotalKeys);
+    kv_refs.reserve(kTotalKeys);
+    key_slices.reserve(kTotalKeys);
+    keys_info.key_infos.reserve(kTotalKeys);
+
+    uint64_t missing_bucket15_key = 0;
+    uint64_t missing_bucket15_hash = 0;
+    bool have_missing_bucket15 = false;
+
+    for (uint64_t k = 0; raw_keys.size() < kTotalKeys || !have_missing_bucket15; k++) {
+        uint64_t h = key_index_hash(&k, kKeySize);
+        uint64_t bucket = (h >> 8) & (kNBucket - 1);
+        if (bucket == 15) {
+            if (!have_missing_bucket15) {
+                missing_bucket15_key = k;
+                missing_bucket15_hash = h;
+                have_missing_bucket15 = true;
+            }
+            continue;
+        }
+        if (bucket_counts[bucket] >= kTargetPerBucket[bucket]) {
+            continue;
+        }
+        bucket_counts[bucket]++;
+        size_t idx = raw_keys.size();
+        raw_keys.push_back(k);
+        IndexValue val(k * 11 + 5);
+        values.push_back(val);
+        std::string buf(kKeySize + kIndexValueSize, '\0');
+        memcpy(buf.data(), &k, kKeySize);
+        UNALIGNED_STORE64(buf.data() + kKeySize, val.get_value());
+        kv_bufs.push_back(std::move(buf));
+        kv_refs.emplace_back(reinterpret_cast<const uint8_t*>(kv_bufs.back().data()), h,
+                             static_cast<uint16_t>(kv_bufs.back().size()));
+        key_slices.emplace_back(reinterpret_cast<const uint8_t*>(&raw_keys.back()), kKeySize);
+        keys_info.key_infos.emplace_back(static_cast<uint32_t>(idx), h);
+    }
+
+    const std::string path = base_dir + "/idx_full_last_page_empty_bucket";
+    auto writer = std::make_unique<ImmutableIndexWriter>();
+    ASSERT_OK(writer->init(path, EditVersion(1, 0), false));
+    ASSERT_OK(writer->write_shard(kKeySize, /*npage_hint=*/1, kPageSize, kNBucket, kv_refs));
+    ASSERT_OK(writer->finish());
+
+    ASSIGN_OR_ABORT(auto rf, fs->new_random_access_file(path));
+    ASSIGN_OR_ABORT(auto idx, ImmutableIndex::load(std::move(rf), true));
+
+    std::vector<IndexValue> got(kTotalKeys);
+    KeysInfo found;
+    ASSERT_OK(idx->get(kTotalKeys, key_slices.data(), keys_info, got.data(), &found, kKeySize));
+    ASSERT_EQ(kTotalKeys, found.size());
+    for (size_t i = 0; i < kTotalKeys; i++) {
+        ASSERT_EQ(values[i], got[i]) << "i=" << i;
+    }
+
+    // Also probe the trailing empty bucket 15 to verify bucket_info.packid is valid on read.
+    Slice missing_slice(reinterpret_cast<const uint8_t*>(&missing_bucket15_key), kKeySize);
+    KeysInfo missing_info;
+    missing_info.key_infos.emplace_back(0, missing_bucket15_hash);
+    IndexValue missing_got = IndexValue(0);
+    KeysInfo missing_found;
+    ASSERT_OK(idx->get(1, &missing_slice, missing_info, &missing_got, &missing_found, kKeySize));
+    ASSERT_EQ(0, missing_found.size());
+}
+
 INSTANTIATE_TEST_SUITE_P(PersistentIndexTest, PersistentIndexTest,
                          ::testing::Values(PersistentIndexTestParam{true, false},
                                            PersistentIndexTestParam{false, true}));

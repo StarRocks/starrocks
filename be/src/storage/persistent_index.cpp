@@ -212,6 +212,7 @@ public:
         uint32_t pack_num = kPageSize / kPackSize;
         uint32_t pageid_off = pack_id / pack_num;
         uint32_t packid_in_page = pack_id % pack_num;
+        DCHECK_LT(pageid * _sub_page_num + pageid_off, _pages.size());
         return _pages[pageid * _sub_page_num + pageid_off].pack(packid_in_page);
     }
 
@@ -330,14 +331,12 @@ struct BucketToMove {
     uint32_t bucketid = 0;
     BucketToMove(uint32_t npack, uint32_t pageid, uint32_t bucketid)
             : npack(npack), pageid(pageid), bucketid(bucketid) {}
-    bool operator<(const BucketToMove& rhs) const { return npack < rhs.npack; }
 };
 
 struct MoveDest {
     uint32_t npack = 0;
     uint32_t pageid = 0;
     MoveDest(uint32_t npack, uint32_t pageid) : npack(npack), pageid(pageid) {}
-    bool operator<(const MoveDest& rhs) const { return npack < rhs.npack; }
 };
 
 static std::vector<int8_t> get_move_buckets(size_t target, size_t nbucket, const uint8_t* bucket_packs_in_page) {
@@ -740,6 +739,9 @@ StatusOr<std::unique_ptr<ImmutableIndexShard>> try_create_with_scratch(size_t ke
     const size_t fixlen_kv_len = key_size != 0 ? (key_size + kIndexValueSize) : 0;
     auto copy_bucket_to_page = [&](uint32_t bid, uint32_t dest_pageid, size_t cur_packid) {
         uint8_t num_kv = scratch.bucket_sizes[bid];
+        if (fixlen_kv_len != 0 && num_kv == 0) {
+            return;
+        }
         uint32_t off = scratch.bucket_offsets[bid];
         uint8_t* dest_pack = ret->pack_in_page(dest_pageid, cur_packid);
         if (fixlen_kv_len != 0) {
@@ -761,8 +763,8 @@ StatusOr<std::unique_ptr<ImmutableIndexShard>> try_create_with_scratch(size_t ke
             }
             auto& bucket_info = header.buckets[bucketid];
             bucket_info.pageid = pageid;
-            bucket_info.packid = cur_packid;
             bucket_info.size = scratch.bucket_sizes[bid];
+            bucket_info.packid = (fixlen_kv_len != 0 && bucket_info.size == 0) ? 0 : cur_packid;
             copy_bucket_to_page(bid, pageid, cur_packid);
             cur_packid += scratch.bucket_packs[bid];
             DCHECK(cur_packid <= page_size / pack_size);
