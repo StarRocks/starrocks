@@ -263,12 +263,8 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
             }
 
             int cteId = cteContext.registerCte(cteRelation.getCteMouldId());
-            int maxNumReferenceForceReuse = session.getSessionVariable().getCboCTEMaxNumReferenceForceReuse();
-            boolean forceReuseByReferenceCount =
-                    session.getSessionVariable().isCboCTEForceReuseByNumReferences() &&
-                            cteRelation.getRefs() > maxNumReferenceForceReuse;
-            // Force reuse for an explicit MATERIALIZED hint or when the reference-count threshold is exceeded.
-            if (cteRelation.getMaterializationHint() == MATERIALIZED || forceReuseByReferenceCount) {
+            cteContext.recordCteReferenceCount(cteId, cteRelation.getRefs());
+            if (cteRelation.getMaterializationHint() == MATERIALIZED) {
                 cteContext.addForceCTE(cteId);
             }
             LogicalCTEAnchorOperator anchorOperator = new LogicalCTEAnchorOperator(cteId);
@@ -886,11 +882,18 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
         OptExprBuilder consumeBuilder;
         List<ColumnRefOperator> outputColumns = new ArrayList<>();
         int forceReuseThreshold = session.getSessionVariable().getCboCTEForceReuseNodeCount();
+        int maxNumReferenceForceReuse = session.getSessionVariable().getCboCTEMaxNumReferenceForceReuse();
+        int cteReferenceCount = Optional.ofNullable(cteContext.getCteReferenceCount(cteId)).orElse(0);
+        boolean forceReuseByReferenceCount =
+                session.getSessionVariable().isCboCTEForceReuseByNumReferences() &&
+                        cteReferenceCount > maxNumReferenceForceReuse;
 
-        if (cteContext.isForceCTE(cteId) || (forceReuseThreshold > 0 && producerNodeCount >= forceReuseThreshold)) {
+        if (cteContext.isForceCTE(cteId) || forceReuseByReferenceCount ||
+                (forceReuseThreshold > 0 && producerNodeCount >= forceReuseThreshold)) {
             // Force materialization when
             // 1. the CTE is specified as MATERIALIZED in the query string, or
-            // 2. the CTE has excessive nodes
+            // 2. the CTE has excessive nodes, or
+            // 3. the CTE reference-count threshold is exceeded
             ExpressionMapping expressionMapping = cteContext.getCteExpressions().get(cteId);
             ImmutableMap.Builder<ColumnRefOperator, ColumnRefOperator> mapBuilder = ImmutableMap.builder();
 
