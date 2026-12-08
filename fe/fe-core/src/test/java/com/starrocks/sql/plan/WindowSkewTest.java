@@ -282,15 +282,21 @@ class WindowSkewTest extends PlanTestBase {
 
     @Test
     void testWindowWithComplexPartition() throws Exception {
-        setColumnStatForP(0.3);
+        OlapTable table = getOlapTable("window_skew_table");
+        final var statisticStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
+        final var skewedColumnStat = ColumnStatistic.builder().setNullsFraction(0.2).build();
+
+        statisticStorage.addColumnStatistic(table, "p", skewedColumnStat);
+        statisticStorage.getColumnStatistics(table, List.of("p", "s", "x"));
 
         // Partition by expression (case when) instead of direct column
         String sql = "select p, s, sum(x) " +
-                "over (partition by case when p is null then -1 else p end order by s) from " + TABLE_NAME;
+                "over (partition by case when p is null then -1 else p end order by s) from window_skew_table";
 
         String plan = getFragmentPlan(sql);
 
-        assertPlanHasNoUnionButAnalytic(plan);
+        assertNotContains(plan, "UNION");
+        assertContains(plan, "ANALYTIC");
     }
 
     @Test
