@@ -353,7 +353,7 @@ public final class PaimonReaderSelector {
             DataField field = fieldMaps(schema).names().get(name);
             String function = schema.options().getOrDefault("fields." + name + ".aggregate-function",
                     schema.options().getOrDefault("fields.default-aggregate-function", "last_non_null_value"));
-            if (field != null && !aggregateSupported(function, field.type())) {
+            if (field != null && !aggregateSupported(function, name, field.type())) {
                 return false;
             }
         }
@@ -398,6 +398,20 @@ public final class PaimonReaderSelector {
             DataField field = fieldMaps(schema).names().get(name);
             if (field != null && contains(field.type(), PaimonReaderSelector::isDeferredUnsupportedType)) {
                 return false;
+            }
+        }
+        // KeyValueTableRead initializes key/sequence comparators even when a split is raw-convertible.
+        if (!schema.primaryKeys().isEmpty()) {
+            Set<String> comparatorFields = new HashSet<>(schema.primaryKeys());
+            addNames(comparatorFields, schema.options().get("sequence.field"));
+            if ("partial-update".equals(schema.options().get("merge-engine"))) {
+                expandSequenceGroups(new HashSet<>(required), comparatorFields);
+            }
+            for (String name : comparatorFields) {
+                DataField field = fieldMaps(schema).names().get(name);
+                if (field != null && !isNativeComparableType(field.type())) {
+                    return false;
+                }
             }
         }
         return true;
@@ -448,21 +462,26 @@ public final class PaimonReaderSelector {
         required.addAll(schema.primaryKeys());
         addNames(required, schema.options().get("sequence.field"));
         // Sequence groups may depend on other groups. Expand until no dependencies remain.
-        int previousSize;
-        do {
-            previousSize = required.size();
-            schema.options().forEach((key, value) -> {
-                if (key.startsWith("fields.") && key.endsWith(".sequence-group") &&
-                        Arrays.stream(value.split(",")).map(String::trim).anyMatch(required::contains)) {
-                    String sequenceFields = key.substring("fields.".length(), key.length() - ".sequence-group".length());
-                    addNames(required, sequenceFields);
-                }
-            });
-        } while (required.size() != previousSize);
+        expandSequenceGroups(required, required);
         return required;
     }
 
-    private static boolean aggregateSupported(String function, DataType type) {
+    private void expandSequenceGroups(Set<String> closure, Set<String> sequenceGroupKeys) {
+        int previousSize;
+        do {
+            previousSize = closure.size();
+            schema.options().forEach((key, value) -> {
+                if (key.startsWith("fields.") && key.endsWith(".sequence-group") &&
+                        Arrays.stream(value.split(",")).map(String::trim).anyMatch(closure::contains)) {
+                    String sequenceFields = key.substring("fields.".length(), key.length() - ".sequence-group".length());
+                    addNames(closure, sequenceFields);
+                    addNames(sequenceGroupKeys, sequenceFields);
+                }
+            });
+        } while (closure.size() != previousSize);
+    }
+
+    private boolean aggregateSupported(String function, String fieldName, DataType type) {
         if (VALUE_AGGREGATES.contains(function)) {
             return true;
         }
@@ -472,14 +491,49 @@ public final class PaimonReaderSelector {
             case "sum", "product" -> numeric;
             case "bool_or", "bool_and" -> type.is(DataTypeRoot.BOOLEAN);
             case "listagg" -> type.isAnyOf(DataTypeRoot.CHAR, DataTypeRoot.VARCHAR);
-            case "min", "max" -> numeric || isTimestamp(type) || type.isAnyOf(
-                    DataTypeRoot.CHAR, DataTypeRoot.VARCHAR, DataTypeRoot.BINARY, DataTypeRoot.VARBINARY, DataTypeRoot.DATE);
+            case "min", "max" -> numeric || isNativeComparableType(type);
             case "collect" -> type.is(DataTypeRoot.ARRAY);
             case "merge_map" -> type.is(DataTypeRoot.MAP);
-            case "nested_update" -> type instanceof ArrayType arrayType && arrayType.getElementType() instanceof RowType;
-            case "hll_sketch", "theta_sketch" -> type.isAnyOf(DataTypeRoot.BINARY, DataTypeRoot.VARBINARY);
+            case "nested_update" -> supportsNestedUpdate(fieldName, type);
+            // paimon-cpp 0.4.0 FieldThetaSketchAgg only decodes CompactSketch, rejecting Java UpdateSketch bytes.
+            case "hll_sketch" -> type.isAnyOf(DataTypeRoot.BINARY, DataTypeRoot.VARBINARY);
             default -> false;
         };
+    }
+
+    private boolean supportsNestedUpdate(String fieldName, DataType type) {
+        if (!(type instanceof ArrayType arrayType && arrayType.getElementType() instanceof RowType rowType)) {
+            return false;
+        }
+        Set<String> nestedKeys = new HashSet<>();
+        addNames(nestedKeys, schema.options().get("fields." + fieldName + ".nested-key"));
+        Set<String> nestedSequences = new HashSet<>();
+        addNames(nestedSequences, schema.options().get("fields." + fieldName + ".nested-sequence-field"));
+        boolean hasNullStrategy = schema.options().containsKey("fields." + fieldName + ".nested-key-null-strategy");
+        if (nestedKeys.isEmpty() && (!nestedSequences.isEmpty() || hasNullStrategy)) {
+            return false;
+        }
+        if (nestedSequences.isEmpty()) {
+            return true;
+        }
+        Map<String, DataField> rowFields = new HashMap<>();
+        for (DataField field : rowType.getFields()) {
+            rowFields.put(field.name(), field);
+        }
+        for (String seqName : nestedSequences) {
+            DataField seqField = rowFields.get(seqName);
+            if (seqField == null || !isNativeComparableType(seqField.type())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isNativeComparableType(DataType type) {
+        return integralRank(type.getTypeRoot()) > 0 || isTimestamp(type) || type.isAnyOf(
+                DataTypeRoot.BOOLEAN, DataTypeRoot.FLOAT, DataTypeRoot.DOUBLE, DataTypeRoot.DECIMAL,
+                DataTypeRoot.CHAR, DataTypeRoot.VARCHAR, DataTypeRoot.BINARY, DataTypeRoot.VARBINARY,
+                DataTypeRoot.DATE);
     }
 
     private static boolean safeNativeEvolution(DataType old, DataType current) {

@@ -254,6 +254,41 @@ class PaimonReaderSelectorTest {
             assertAuto(selector(schema(1, type, false, Map.of()), "v"),
                     split("parquet", false, 1, false), JNI, TABLE_SCHEMA);
         }
+        // Raw-convertible primary-key splits still initialize SDK comparators after evolution.
+        var pkTimeOld = new TableSchema(0, List.of(
+                DataTypes.FIELD(0, "t", DataTypes.TIME(3).notNull()),
+                DataTypes.FIELD(1, "v", DataTypes.INT())),
+                1, List.of(), List.of("t"), Map.of(), "");
+        var pkTimeCurrent = new TableSchema(1, List.of(
+                DataTypes.FIELD(0, "t", DataTypes.TIME(3).notNull()),
+                DataTypes.FIELD(1, "v", DataTypes.BIGINT())),
+                1, List.of(), List.of("t"), Map.of(), "");
+        assertAuto(new PaimonReaderSelector(pkTimeCurrent, List.of("v"), id -> pkTimeOld),
+                split("parquet", true, 0, false), JNI, TABLE_SCHEMA);
+        var seqTimeOld = new TableSchema(0, List.of(
+                DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "t", DataTypes.TIME(3)),
+                DataTypes.FIELD(2, "v", DataTypes.INT())),
+                2, List.of(), List.of("id"), Map.of("sequence.field", "t"), "");
+        var seqTimeCurrent = new TableSchema(1, List.of(
+                DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "t", DataTypes.TIME(3)),
+                DataTypes.FIELD(2, "v", DataTypes.BIGINT())),
+                2, List.of(), List.of("id"), Map.of("sequence.field", "t"), "");
+        assertAuto(new PaimonReaderSelector(seqTimeCurrent, List.of("v"), id -> seqTimeOld),
+                split("parquet", true, 0, false), JNI, TABLE_SCHEMA);
+        var partialGroupCurrent = new TableSchema(1, List.of(
+                DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "t", DataTypes.TIME(3)),
+                DataTypes.FIELD(2, "v", DataTypes.BIGINT())),
+                2, List.of(), List.of("id"), Map.of("merge-engine", "partial-update",
+                        "fields.t.sequence-group", "v"), "");
+        assertAuto(new PaimonReaderSelector(partialGroupCurrent, List.of("v"), id -> new TableSchema(
+                0, List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                        DataTypes.FIELD(1, "t", DataTypes.TIME(3)),
+                        DataTypes.FIELD(2, "v", DataTypes.INT())),
+                2, List.of(), List.of("id"), partialGroupCurrent.options(), "")),
+                split("parquet", true, 0, false), JNI, TABLE_SCHEMA);
     }
 
     @Test
@@ -278,22 +313,21 @@ class PaimonReaderSelectorTest {
                 "collect", DataTypes.ARRAY(DataTypes.INT()),
                 "merge_map", DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT()),
                 "nested_update", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))),
-                "hll_sketch", DataTypes.VARBINARY(16),
-                "theta_sketch", DataTypes.VARBINARY(16));
+                "hll_sketch", DataTypes.VARBINARY(16));
         for (var entry : supportedByType.entrySet()) {
             var schema = schema(1, entry.getValue(), true,
                     Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", entry.getKey()));
             assertAuto(selector(schema, "v"), split("parquet", false, 1, false), NATIVE, NATIVE_SUPPORTED);
             assertAuto(selector(schema, "v"), split("avro", true, 1, false), NATIVE, NATIVE_SUPPORTED);
         }
-        // Mismatched types and unknown aggregate functions still fall back to JNI when merged.
+        // Mismatched types, UpdateSketch-capable theta_sketch, and unknown aggregate functions use JNI when merged.
         var mismatched = Map.of(
                 "product", DataTypes.STRING(),
                 "collect", DataTypes.INT(),
                 "merge_map", DataTypes.INT(),
                 "nested_update", DataTypes.ARRAY(DataTypes.INT()),
                 "hll_sketch", DataTypes.INT(),
-                "theta_sketch", DataTypes.INT(),
+                "theta_sketch", DataTypes.VARBINARY(16),
                 "rbm32", DataTypes.INT());
         for (var entry : mismatched.entrySet()) {
             var schema = schema(1, entry.getValue(), true,
@@ -302,6 +336,28 @@ class PaimonReaderSelectorTest {
             assertAuto(selector(schema, "id"), split("parquet", false, 1, false), NATIVE, NATIVE_SUPPORTED);
             assertAuto(selector(schema, "v"), split("avro", true, 1, false), NATIVE, NATIVE_SUPPORTED);
             assertAuto(selector(schema, "v"), split("parquet", true, 1, false), STARROCKS, RAW_FILES);
+        }
+        var nestedRowScalarSeq = DataTypes.ARRAY(DataTypes.ROW(
+                DataTypes.FIELD(2, "k", DataTypes.INT()),
+                DataTypes.FIELD(3, "seq", DataTypes.INT())));
+        assertAuto(selector(schema(1, nestedRowScalarSeq, true, Map.of(
+                "merge-engine", "aggregation", "fields.v.aggregate-function", "nested_update",
+                "fields.v.nested-key", "k", "fields.v.nested-sequence-field", "seq")), "v"),
+                split("parquet", false, 1, false), NATIVE, NATIVE_SUPPORTED);
+        var nestedRowArraySeq = DataTypes.ARRAY(DataTypes.ROW(
+                DataTypes.FIELD(2, "k", DataTypes.INT()),
+                DataTypes.FIELD(3, "seq", DataTypes.ARRAY(DataTypes.INT()))));
+        for (Map<String, String> opts : List.of(
+                Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", "nested_update",
+                        "fields.v.nested-key", "k", "fields.v.nested-sequence-field", "seq"),
+                Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", "nested_update",
+                        "fields.v.nested-key", "k", "fields.v.nested-sequence-field", "missing"),
+                Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", "nested_update",
+                        "fields.v.nested-sequence-field", "seq"),
+                Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", "nested_update",
+                        "fields.v.nested-key-null-strategy", "ignore"))) {
+            assertAuto(selector(schema(1, nestedRowArraySeq, true, opts), "v"),
+                    split("parquet", false, 1, false), JNI, MERGE_FUNCTION);
         }
         var schema = schema(1, DataTypes.INT(), true, Map.of("merge-engine", "aggregation",
                 "fields.default-aggregate-function", "rbm32", "fields.v.aggregate-function", "sum"));
