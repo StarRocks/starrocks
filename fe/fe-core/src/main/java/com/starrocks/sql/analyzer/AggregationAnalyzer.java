@@ -53,43 +53,8 @@ import com.starrocks.sql.ast.AstVisitor;
 import com.starrocks.sql.ast.DictionaryGetExpr;
 import com.starrocks.sql.ast.FieldReference;
 import com.starrocks.sql.ast.LambdaFunctionExpr;
+import com.starrocks.sql.ast.MapExpr;
 import com.starrocks.sql.ast.QueryStatement;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.ast.expression.AnalyticExpr;
-import com.starrocks.sql.ast.expression.ArithmeticExpr;
-import com.starrocks.sql.ast.expression.ArrayExpr;
-import com.starrocks.sql.ast.expression.ArrowExpr;
-import com.starrocks.sql.ast.expression.BetweenPredicate;
-import com.starrocks.sql.ast.expression.BinaryPredicate;
-import com.starrocks.sql.ast.expression.CaseExpr;
-import com.starrocks.sql.ast.expression.CastExpr;
-import com.starrocks.sql.ast.expression.CloneExpr;
-import com.starrocks.sql.ast.expression.CollectionElementExpr;
-import com.starrocks.sql.ast.expression.CompoundPredicate;
-import com.starrocks.sql.ast.expression.DictQueryExpr;
-import com.starrocks.sql.ast.expression.DictionaryGetExpr;
-import com.starrocks.sql.ast.expression.ExistsPredicate;
-import com.starrocks.sql.ast.expression.Expr;
-import com.starrocks.sql.ast.expression.ExprToSql;
-import com.starrocks.sql.ast.expression.FieldReference;
-import com.starrocks.sql.ast.expression.FunctionCallExpr;
-import com.starrocks.sql.ast.expression.GroupingFunctionCallExpr;
-import com.starrocks.sql.ast.expression.InPredicate;
-import com.starrocks.sql.ast.expression.InformationFunction;
-import com.starrocks.sql.ast.expression.IsNullPredicate;
-import com.starrocks.sql.ast.expression.LambdaFunctionExpr;
-import com.starrocks.sql.ast.expression.LikePredicate;
-import com.starrocks.sql.ast.expression.LiteralExpr;
-import com.starrocks.sql.ast.expression.MapExpr;
-import com.starrocks.sql.ast.expression.MatchExpr;
-import com.starrocks.sql.ast.expression.Parameter;
-import com.starrocks.sql.ast.expression.SlotRef;
-import com.starrocks.sql.ast.expression.SubfieldExpr;
-import com.starrocks.sql.ast.expression.Subquery;
-import com.starrocks.sql.ast.expression.TimestampArithmeticExpr;
-import com.starrocks.sql.ast.expression.VariableExpr;
->>>>>>> f1d982e ([BugFix] Allow map literals in the select list, HAVING and ORDER BY of aggregate queries (#84303))
 
 import java.util.List;
 import java.util.Map;
