@@ -33,14 +33,11 @@ import com.starrocks.connector.statistics.ConnectorTableColumnKey;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
 import com.starrocks.connector.statistics.ConnectorTableTriggerAnalyzeMgr;
 import com.starrocks.connector.statistics.StatisticsUtils;
-<<<<<<< HEAD
 import com.starrocks.ha.FrontendNodeType;
-=======
 import com.starrocks.metric.CounterMetric;
 import com.starrocks.metric.Metric;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.metric.StarRocksMetricRegistry;
->>>>>>> afd8d66 ([Enhancement] Expose statistics cache stats via metrics (if enabled) (#76044))
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.CreateDbStmt;

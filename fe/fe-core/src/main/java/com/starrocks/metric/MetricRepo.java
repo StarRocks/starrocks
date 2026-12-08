@@ -37,11 +37,8 @@ package com.starrocks.metric;
 import com.codahale.metrics.Histogram;
 import com.codahale.metrics.MetricRegistry;
 import com.codahale.metrics.SlidingTimeWindowArrayReservoir;
-<<<<<<< HEAD
-import com.google.common.annotations.VisibleForTesting;
-=======
 import com.github.benmanes.caffeine.cache.LoadingCache;
->>>>>>> afd8d66 ([Enhancement] Expose statistics cache stats via metrics (if enabled) (#76044))
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
@@ -1190,7 +1187,6 @@ public final class MetricRepo {
         }
     }
 
-<<<<<<< HEAD
     /**
      * Max number of journals that any alive follower/observer still has to replay to catch up
      * with the leader.
@@ -1215,7 +1211,8 @@ public final class MetricRepo {
             maxLag = Math.max(maxLag, leaderJournalId - fe.getReplayedJournalId());
         }
         return maxLag;
-=======
+    }
+
     private static void initStatisticsCacheMetrics() {
         final var storage = GlobalStateMgr.getCurrentState().getStatisticStorage();
         if (storage instanceof CachedStatisticStorage cachedStatisticStorage) {
@@ -1270,7 +1267,6 @@ public final class MetricRepo {
         };
         counter.addLabel(new MetricLabel("cache", cacheName));
         STARROCKS_METRIC_REGISTER.addMetric(counter);
->>>>>>> afd8d66 ([Enhancement] Expose statistics cache stats via metrics (if enabled) (#76044))
     }
 
     private static void initSystemMetrics() {
