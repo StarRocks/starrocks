@@ -376,7 +376,22 @@ auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row
         return Status::InternalError(fmt::format("not found lake rssid:{} in tablet_id:{}", rssid, _tablet_id));
     }
 
-    ASSIGN_OR_RETURN(auto segments, target->segments(_lake_io_opts));
+    // The rows are in one segment. When the rowset's segments are exactly its segment metas, open just that one:
+    // opening the whole rowset reads the footer of every segment of it, one after another, and reading it opens
+    // them again. Otherwise keep opening the rowset.
+    std::vector<SegmentPtr> segments;
+    const bool open_target_only = target->can_hold_segments();
+    if (open_target_only) {
+        if (target_segment_idx < 0 || target_segment_idx >= target->num_segments()) {
+            return Status::InternalError(
+                    fmt::format("invalid segment index:{} for lake rssid:{}", target_segment_idx, rssid));
+        }
+        segments.resize(target->num_segments());
+        ASSIGN_OR_RETURN(segments[target_segment_idx],
+                         target->load_segment_at(target_segment_idx, _lake_io_opts, &_stats));
+    } else {
+        ASSIGN_OR_RETURN(segments, target->segments(_lake_io_opts));
+    }
     if (target_segment_idx < 0 || target_segment_idx >= segments.size()) {
         return Status::InternalError(
                 fmt::format("invalid segment index:{} for lake rssid:{}", target_segment_idx, rssid));
@@ -416,7 +431,13 @@ auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row
     }
     rs_opts.rowid_range_option->add(target.get(), segment, rowid_range, true);
 
-    ASSIGN_OR_RETURN(auto iters, target->read(_read_schema, rs_opts));
+    std::vector<ChunkIteratorPtr> iters;
+    if (open_target_only) {
+        // Reads only the non-null prepared segment, the one opened above.
+        ASSIGN_OR_RETURN(iters, target->read(_read_schema, rs_opts, segments));
+    } else {
+        ASSIGN_OR_RETURN(iters, target->read(_read_schema, rs_opts));
+    }
     DCHECK_EQ(1, iters.size());
     if (iters.size() != 1) {
         return Status::InternalError("unexpected iterators from lake rowset");
