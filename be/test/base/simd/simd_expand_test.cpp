@@ -13,7 +13,9 @@
 // limitations under the License.
 
 #include <cstring>
+#include <ostream>
 #include <random>
+#include <type_traits>
 #include <vector>
 
 #include "base/simd/expand.h"
@@ -22,6 +24,54 @@
 #include "types/value_generator.h"
 
 namespace starrocks {
+
+namespace {
+
+struct Byte12 {
+    uint32_t a = 0;
+    uint32_t b = 0;
+    uint32_t c = 0;
+
+    bool operator==(const Byte12& rhs) const { return a == rhs.a && b == rhs.b && c == rhs.c; }
+};
+static_assert(sizeof(Byte12) == 12);
+static_assert(std::is_trivially_copyable_v<Byte12>);
+
+std::ostream& operator<<(std::ostream& os, const Byte12& v) {
+    return os << "Byte12{" << v.a << ", " << v.b << ", " << v.c << "}";
+}
+
+struct Byte16 {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+
+    bool operator==(const Byte16& rhs) const { return lo == rhs.lo && hi == rhs.hi; }
+};
+static_assert(sizeof(Byte16) == 16);
+static_assert(std::is_trivially_copyable_v<Byte16>);
+
+std::ostream& operator<<(std::ostream& os, const Byte16& v) {
+    return os << "Byte16{" << v.lo << ", " << v.hi << "}";
+}
+
+template <class CppType>
+CppType make_test_value(size_t i) {
+    if constexpr (std::is_same_v<CppType, Byte12>) {
+        return Byte12{static_cast<uint32_t>(i * 37 + 11), static_cast<uint32_t>(i * 101 + 3),
+                      static_cast<uint32_t>(i * 7 + 19)};
+    } else if constexpr (std::is_same_v<CppType, Byte16>) {
+        return Byte16{static_cast<uint64_t>(i * 37 + 11), static_cast<uint64_t>(i * 131 + 29)};
+    } else {
+        return static_cast<CppType>((i * 37) + 11);
+    }
+}
+
+template <class CppType>
+CppType make_zero_value() {
+    return CppType{};
+}
+
+} // namespace
 
 template <class CppType>
 void test_expand_load() {
@@ -190,13 +240,13 @@ void verify_expand_load_pattern(const std::vector<uint8_t>& nulls) {
     // Allocate src strictly to total_valid elements so ASan catches any out-of-bounds read.
     std::vector<CppType> src(total_valid);
     for (size_t i = 0; i < total_valid; ++i) {
-        src[i] = static_cast<CppType>((i * 37) + 11);
+        src[i] = make_test_value<CppType>(i);
     }
     const CppType* src_ptr = (total_valid == 0) ? nullptr : src.data();
 
     // 1. Test 4-argument overload
     {
-        std::vector<CppType> dst(count, static_cast<CppType>(0));
+        std::vector<CppType> dst(count, make_zero_value<CppType>());
         SIMD::Expand::expand_load(dst.data(), src_ptr, nulls.data(), count);
         size_t k = 0;
         for (size_t i = 0; i < count; ++i) {
@@ -211,7 +261,7 @@ void verify_expand_load_pattern(const std::vector<uint8_t>& nulls) {
 
     // 2. Test 5-argument overload (with precomputed total_valid)
     {
-        std::vector<CppType> dst(count, static_cast<CppType>(0));
+        std::vector<CppType> dst(count, make_zero_value<CppType>());
         SIMD::Expand::expand_load(dst.data(), src_ptr, nulls.data(), count, total_valid);
         size_t k = 0;
         for (size_t i = 0; i < count; ++i) {
@@ -226,8 +276,8 @@ void verify_expand_load_pattern(const std::vector<uint8_t>& nulls) {
 
     // 3. Test branchless reference overloads with strict src sizing
     {
-        std::vector<CppType> dst4(count, static_cast<CppType>(0));
-        std::vector<CppType> dst5(count, static_cast<CppType>(0));
+        std::vector<CppType> dst4(count, make_zero_value<CppType>());
+        std::vector<CppType> dst5(count, make_zero_value<CppType>());
         SIMD::Expand::expand_load_branchless(dst4.data(), src_ptr, nulls.data(), count);
         SIMD::Expand::expand_load_branchless(dst5.data(), src_ptr, nulls.data(), count, total_valid);
         size_t k = 0;
@@ -329,6 +379,277 @@ PARALLEL_TEST(ExpandTest, ComprehensiveOverloadsAndStrictBounds) {
     test_expand_load_comprehensive<int64_t>();
     test_expand_load_comprehensive<float>();
     test_expand_load_comprehensive<double>();
+    test_expand_load_comprehensive<Byte12>();
+    test_expand_load_comprehensive<Byte16>();
 }
+
+template <class SimdType>
+void test_direct_expand_load_simd() {
+    // count == 0 with nullptr buffers
+    SIMD::Expand::expand_load_simd(static_cast<SimdType*>(nullptr), static_cast<const SimdType*>(nullptr), nullptr, 0);
+    SIMD::Expand::expand_load_simd(static_cast<SimdType*>(nullptr), static_cast<const SimdType*>(nullptr), nullptr, 0,
+                                   0);
+
+    const size_t sizes[] = {0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 64, 129};
+    for (size_t count : sizes) {
+        // total_valid == 0 (all null, nullptr src)
+        {
+            std::vector<uint8_t> nulls(count, 1);
+            std::vector<SimdType> dst4(count, static_cast<SimdType>(77));
+            std::vector<SimdType> dst5(count, static_cast<SimdType>(77));
+            SIMD::Expand::expand_load_simd(dst4.data(), static_cast<const SimdType*>(nullptr), nulls.data(), count);
+            SIMD::Expand::expand_load_simd(dst5.data(), static_cast<const SimdType*>(nullptr), nulls.data(), count, 0);
+            for (size_t i = 0; i < count; ++i) {
+                ASSERT_EQ(static_cast<SimdType>(77), dst4[i]);
+                ASSERT_EQ(static_cast<SimdType>(77), dst5[i]);
+            }
+        }
+
+        // total_valid == count (all valid fast path)
+        {
+            std::vector<uint8_t> nulls(count, 0);
+            std::vector<SimdType> src(count);
+            for (size_t i = 0; i < count; ++i) {
+                src[i] = make_test_value<SimdType>(i);
+            }
+            const SimdType* src_ptr = (count == 0) ? nullptr : src.data();
+            std::vector<SimdType> dst4(count, 0);
+            std::vector<SimdType> dst5(count, 0);
+            SIMD::Expand::expand_load_simd(dst4.data(), src_ptr, nulls.data(), count);
+            SIMD::Expand::expand_load_simd(dst5.data(), src_ptr, nulls.data(), count, count);
+            for (size_t i = 0; i < count; ++i) {
+                ASSERT_EQ(src[i], dst4[i]);
+                ASSERT_EQ(src[i], dst5[i]);
+            }
+        }
+
+        // Sparse tail: 2 valid rows widely separated by null blocks
+        if (count >= 4) {
+            std::vector<uint8_t> nulls(count, 1);
+            nulls[0] = 0;
+            nulls[count - 1] = 0;
+            std::vector<SimdType> src{make_test_value<SimdType>(0), make_test_value<SimdType>(1)};
+            std::vector<SimdType> dst4(count, 0);
+            std::vector<SimdType> dst5(count, 0);
+            SIMD::Expand::expand_load_simd(dst4.data(), src.data(), nulls.data(), count);
+            SIMD::Expand::expand_load_simd(dst5.data(), src.data(), nulls.data(), count, 2);
+            ASSERT_EQ(src[0], dst4[0]);
+            ASSERT_EQ(src[1], dst4[count - 1]);
+            ASSERT_EQ(src[0], dst5[0]);
+            ASSERT_EQ(src[1], dst5[count - 1]);
+        }
+    }
+}
+
+PARALLEL_TEST(ExpandTest, DirectExpandLoadSimd) {
+    test_direct_expand_load_simd<int8_t>();
+    test_direct_expand_load_simd<int16_t>();
+    test_direct_expand_load_simd<int32_t>();
+    test_direct_expand_load_simd<int64_t>();
+}
+
+template <class CppType>
+void test_non_binary_null_bytes() {
+    const uint8_t null_markers[] = {2, 3, 42, 0x7f, 0x80, 0xfe, 0xff};
+    const size_t sizes[] = {1, 3, 4, 7, 8, 15, 16, 17, 32, 65, 128};
+    for (size_t count : sizes) {
+        // All-null using non-1 null markers
+        {
+            std::vector<uint8_t> nulls(count);
+            for (size_t i = 0; i < count; ++i) {
+                nulls[i] = null_markers[i % std::size(null_markers)];
+            }
+            verify_expand_load_pattern<CppType>(nulls);
+        }
+
+        // Mixed valid (0) and non-1 null bytes across SIMD block boundaries
+        {
+            std::vector<uint8_t> nulls(count);
+            for (size_t i = 0; i < count; ++i) {
+                nulls[i] = (i % 3 == 0) ? 0 : null_markers[i % std::size(null_markers)];
+            }
+            verify_expand_load_pattern<CppType>(nulls);
+
+            if constexpr (std::is_same_v<CppType, int8_t> || std::is_same_v<CppType, int16_t> ||
+                          std::is_same_v<CppType, int32_t> || std::is_same_v<CppType, int64_t>) {
+                size_t total_valid = 0;
+                for (uint8_t v : nulls) {
+                    total_valid += (v == 0);
+                }
+                std::vector<CppType> src(total_valid);
+                for (size_t i = 0; i < total_valid; ++i) {
+                    src[i] = make_test_value<CppType>(i);
+                }
+                std::vector<CppType> dst(count, 0);
+                SIMD::Expand::expand_load_simd(dst.data(), src.data(), nulls.data(), count, total_valid);
+                size_t k = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    if (nulls[i] == 0) {
+                        ASSERT_EQ(src[k++], dst[i]);
+                    }
+                }
+                ASSERT_EQ(total_valid, k);
+            }
+        }
+    }
+}
+
+PARALLEL_TEST(ExpandTest, NonBinaryNullBytes) {
+    test_non_binary_null_bytes<int8_t>();
+    test_non_binary_null_bytes<int16_t>();
+    test_non_binary_null_bytes<int32_t>();
+    test_non_binary_null_bytes<int64_t>();
+    test_non_binary_null_bytes<Byte12>();
+    test_non_binary_null_bytes<Byte16>();
+}
+
+template <class CppType>
+void test_expand_load_misaligned_untrimmed() {
+    std::mt19937 rng(12345);
+    for (size_t count : {1, 3, 7, 8, 16, 17, 33, 64, 129, 513}) {
+        for (size_t trailing_nulls : {size_t(0), size_t(1), size_t(7), size_t(16), size_t(33), count}) {
+            const size_t prefix = (trailing_nulls >= count) ? 0 : (count - trailing_nulls);
+            std::vector<uint8_t> nulls(count, 1);
+            std::vector<CppType> values;
+            for (size_t i = 0; i < prefix; ++i) {
+                nulls[i] = (rng() % 3 == 0) ? 1 : 0;
+                if (nulls[i] == 0) {
+                    values.push_back(make_test_value<CppType>(values.size()));
+                }
+            }
+            const size_t total_valid = values.size();
+
+            // Strictly sized misaligned buffer: 1 byte prefix + exact total_valid * sizeof(CppType), no extra padding.
+            std::vector<char> bytes(1 + total_valid * sizeof(CppType));
+            if (total_valid > 0) {
+                std::memcpy(bytes.data() + 1, values.data(), total_valid * sizeof(CppType));
+            }
+            const auto* src = (total_valid == 0) ? nullptr : reinterpret_cast<const CppType*>(bytes.data() + 1);
+
+            std::vector<CppType> dst4(count, make_zero_value<CppType>());
+            std::vector<CppType> dst5(count, make_zero_value<CppType>());
+            std::vector<CppType> dst_bl4(count, make_zero_value<CppType>());
+            std::vector<CppType> dst_bl5(count, make_zero_value<CppType>());
+
+            // Pass UNTRIMMED count directly — ASan catches any read past total_valid elements.
+            SIMD::Expand::expand_load(dst4.data(), src, nulls.data(), count);
+            SIMD::Expand::expand_load(dst5.data(), src, nulls.data(), count, total_valid);
+            SIMD::Expand::expand_load_branchless(dst_bl4.data(), src, nulls.data(), count);
+            SIMD::Expand::expand_load_branchless(dst_bl5.data(), src, nulls.data(), count, total_valid);
+
+            size_t k = 0;
+            for (size_t i = 0; i < count; ++i) {
+                if (nulls[i] == 0) {
+                    ASSERT_EQ(values[k], dst4[i]);
+                    ASSERT_EQ(values[k], dst5[i]);
+                    ASSERT_EQ(values[k], dst_bl4[i]);
+                    ASSERT_EQ(values[k], dst_bl5[i]);
+                    ++k;
+                }
+            }
+            ASSERT_EQ(total_valid, k);
+
+            if constexpr (std::is_same_v<CppType, int8_t> || std::is_same_v<CppType, int16_t> ||
+                          std::is_same_v<CppType, int32_t> || std::is_same_v<CppType, int64_t>) {
+                std::vector<CppType> dst_simd4(count, 0);
+                std::vector<CppType> dst_simd5(count, 0);
+                SIMD::Expand::expand_load_simd(dst_simd4.data(), src, nulls.data(), count);
+                SIMD::Expand::expand_load_simd(dst_simd5.data(), src, nulls.data(), count, total_valid);
+                size_t sk = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    if (nulls[i] == 0) {
+                        ASSERT_EQ(values[sk], dst_simd4[i]);
+                        ASSERT_EQ(values[sk], dst_simd5[i]);
+                        ++sk;
+                    }
+                }
+                ASSERT_EQ(total_valid, sk);
+            }
+        }
+    }
+}
+
+PARALLEL_TEST(ExpandTest, MisalignedUntrimmedStrictBounds) {
+    test_expand_load_misaligned_untrimmed<int8_t>();
+    test_expand_load_misaligned_untrimmed<int16_t>();
+    test_expand_load_misaligned_untrimmed<int32_t>();
+    test_expand_load_misaligned_untrimmed<int64_t>();
+    test_expand_load_misaligned_untrimmed<float>();
+    test_expand_load_misaligned_untrimmed<double>();
+    test_expand_load_misaligned_untrimmed<Byte12>();
+    test_expand_load_misaligned_untrimmed<Byte16>();
+}
+
+template <class CppType>
+void test_empty_count_null_pointers() {
+    SIMD::Expand::expand_load(static_cast<CppType*>(nullptr), static_cast<const CppType*>(nullptr), nullptr, 0);
+    SIMD::Expand::expand_load(static_cast<CppType*>(nullptr), static_cast<const CppType*>(nullptr), nullptr, 0, 0);
+    SIMD::Expand::expand_load_branchless(static_cast<CppType*>(nullptr), static_cast<const CppType*>(nullptr), nullptr,
+                                         0);
+    SIMD::Expand::expand_load_branchless(static_cast<CppType*>(nullptr), static_cast<const CppType*>(nullptr), nullptr,
+                                         0, 0);
+}
+
+PARALLEL_TEST(ExpandTest, EmptyCountNullPointers) {
+    test_empty_count_null_pointers<int8_t>();
+    test_empty_count_null_pointers<int16_t>();
+    test_empty_count_null_pointers<int32_t>();
+    test_empty_count_null_pointers<int64_t>();
+    test_empty_count_null_pointers<Byte12>();
+    test_empty_count_null_pointers<Byte16>();
+}
+
+#if GTEST_HAS_DEATH_TEST && !defined(NDEBUG)
+template <class SimdType>
+void expect_simd_total_valid_precondition_death() {
+    std::vector<uint8_t> nulls{0, 1, 0, 1};
+    std::vector<SimdType> src(8, static_cast<SimdType>(1));
+    std::vector<SimdType> dst(4, static_cast<SimdType>(0));
+
+    // count == 0 with non-zero total_valid
+    EXPECT_DEATH(SIMD::Expand::expand_load_simd(static_cast<SimdType*>(nullptr), static_cast<const SimdType*>(nullptr),
+                                                nullptr, 0, 1),
+                 "Check failed");
+    // total_valid > count
+    EXPECT_DEATH(SIMD::Expand::expand_load_simd(dst.data(), src.data(), nulls.data(), 4, 5), "Check failed");
+    // total_valid < actual valid count
+    EXPECT_DEATH(SIMD::Expand::expand_load_simd(dst.data(), src.data(), nulls.data(), 4, 1), "Check failed");
+    // total_valid == 0 when nulls has valid elements
+    EXPECT_DEATH(SIMD::Expand::expand_load_simd(dst.data(), src.data(), nulls.data(), 4, 0), "Check failed");
+}
+
+TEST(ExpandDeathTest, TotalValidPrecondition) {
+    testing::FLAGS_gtest_death_test_style = "threadsafe";
+
+    expect_simd_total_valid_precondition_death<int8_t>();
+    expect_simd_total_valid_precondition_death<int16_t>();
+    expect_simd_total_valid_precondition_death<int32_t>();
+    expect_simd_total_valid_precondition_death<int64_t>();
+
+    std::vector<uint8_t> nulls{0, 1, 0, 1};
+    std::vector<int32_t> src32(8, 1);
+    std::vector<int32_t> dst32(4, 0);
+    EXPECT_DEATH(SIMD::Expand::expand_load(static_cast<int32_t*>(nullptr), static_cast<const int32_t*>(nullptr),
+                                           nullptr, 0, 1),
+                 "Check failed");
+    EXPECT_DEATH(SIMD::Expand::expand_load(dst32.data(), src32.data(), nulls.data(), 4, 5), "Check failed");
+    EXPECT_DEATH(SIMD::Expand::expand_load(dst32.data(), src32.data(), nulls.data(), 4, 1), "Check failed");
+    EXPECT_DEATH(SIMD::Expand::expand_load(dst32.data(), src32.data(), nulls.data(), 4, 0), "Check failed");
+
+    EXPECT_DEATH(SIMD::Expand::expand_load_branchless(static_cast<int32_t*>(nullptr),
+                                                      static_cast<const int32_t*>(nullptr), nullptr, 0, 1),
+                 "Check failed");
+    EXPECT_DEATH(SIMD::Expand::expand_load_branchless(dst32.data(), src32.data(), nulls.data(), 4, 5), "Check failed");
+    EXPECT_DEATH(SIMD::Expand::expand_load_branchless(dst32.data(), src32.data(), nulls.data(), 4, 1), "Check failed");
+    EXPECT_DEATH(SIMD::Expand::expand_load_branchless(dst32.data(), src32.data(), nulls.data(), 4, 0), "Check failed");
+
+    std::vector<Byte12> src12(8, Byte12{1, 2, 3});
+    std::vector<Byte12> dst12(4);
+    EXPECT_DEATH(SIMD::Expand::expand_load(dst12.data(), src12.data(), nulls.data(), 4, 5), "Check failed");
+    EXPECT_DEATH(SIMD::Expand::expand_load(dst12.data(), src12.data(), nulls.data(), 4, 1), "Check failed");
+    EXPECT_DEATH(SIMD::Expand::expand_load_branchless(dst12.data(), src12.data(), nulls.data(), 4, 5), "Check failed");
+    EXPECT_DEATH(SIMD::Expand::expand_load_branchless(dst12.data(), src12.data(), nulls.data(), 4, 0), "Check failed");
+}
+#endif
 
 } // namespace starrocks

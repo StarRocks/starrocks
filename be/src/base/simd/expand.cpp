@@ -17,6 +17,7 @@
 #include <array>
 #include <cstring>
 
+#include "base/logging.h"
 #include "base/simd/multi_version.h"
 #include "base/simd/simd.h"
 
@@ -421,10 +422,11 @@ MFV_AVX512VLBW(void expand_load_selection_i64(int64_t* dst_data, const int64_t* 
 
 void expand_load_simd(int8_t* dst_data, const int8_t* src_data, const uint8_t* nulls, size_t count,
                       size_t total_valid) {
-    if (total_valid == 0) {
+    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
+    if (count == 0 || total_valid == 0) {
         return;
     }
-    if (total_valid >= count) {
+    if (total_valid == count) {
         std::memcpy(dst_data, src_data, count * sizeof(int8_t));
         return;
     }
@@ -471,15 +473,19 @@ void expand_load_simd(int8_t* dst_data, const int8_t* src_data, const uint8_t* n
 }
 
 void expand_load_simd(int8_t* dst_data, const int8_t* src_data, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+        return;
+    }
     expand_load_simd(dst_data, src_data, nulls, count, SIMD::count_zero(nulls, count));
 }
 
 void expand_load_simd(int16_t* dst_data, const int16_t* src_data, const uint8_t* nulls, size_t count,
                       size_t total_valid) {
-    if (total_valid == 0) {
+    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
+    if (count == 0 || total_valid == 0) {
         return;
     }
-    if (total_valid >= count) {
+    if (total_valid == count) {
         std::memcpy(dst_data, src_data, count * sizeof(int16_t));
         return;
     }
@@ -536,15 +542,19 @@ void expand_load_simd(int16_t* dst_data, const int16_t* src_data, const uint8_t*
 }
 
 void expand_load_simd(int16_t* dst_data, const int16_t* src_data, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+        return;
+    }
     expand_load_simd(dst_data, src_data, nulls, count, SIMD::count_zero(nulls, count));
 }
 
 void expand_load_simd(int32_t* dst_data, const int32_t* src_data, const uint8_t* nulls, size_t count,
                       size_t total_valid) {
-    if (total_valid == 0) {
+    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
+    if (count == 0 || total_valid == 0) {
         return;
     }
-    if (total_valid >= count) {
+    if (total_valid == count) {
         std::memcpy(dst_data, src_data, count * sizeof(int32_t));
         return;
     }
@@ -595,15 +605,19 @@ void expand_load_simd(int32_t* dst_data, const int32_t* src_data, const uint8_t*
 }
 
 void expand_load_simd(int32_t* dst_data, const int32_t* src_data, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+        return;
+    }
     expand_load_simd(dst_data, src_data, nulls, count, SIMD::count_zero(nulls, count));
 }
 
 void expand_load_simd(int64_t* dst_data, const int64_t* src_data, const uint8_t* nulls, size_t count,
                       size_t total_valid) {
-    if (total_valid == 0) {
+    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
+    if (count == 0 || total_valid == 0) {
         return;
     }
-    if (total_valid >= count) {
+    if (total_valid == count) {
         std::memcpy(dst_data, src_data, count * sizeof(int64_t));
         return;
     }
@@ -654,6 +668,9 @@ void expand_load_simd(int64_t* dst_data, const int64_t* src_data, const uint8_t*
 }
 
 void expand_load_simd(int64_t* dst_data, const int64_t* src_data, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+        return;
+    }
     expand_load_simd(dst_data, src_data, nulls, count, SIMD::count_zero(nulls, count));
 }
 

@@ -19,6 +19,7 @@
 #include <cstring>
 
 #include "base/hash/unaligned_access.h"
+#include "base/logging.h"
 #include "base/simd/simd.h"
 
 namespace SIMD::Expand {
@@ -55,7 +56,8 @@ void expand_load_simd(int64_t* dst_data, const int64_t* src_data, const uint8_t*
 template <class DataType>
 inline void expand_load_branchless(DataType* dst_data, const DataType* src_data, const uint8_t* nulls, size_t count,
                                    size_t total_valid) {
-    if (total_valid == 0) {
+    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
+    if (count == 0 || total_valid == 0) {
         return;
     }
     while (count > 0 && nulls[count - 1] != 0) {
@@ -70,12 +72,16 @@ inline void expand_load_branchless(DataType* dst_data, const DataType* src_data,
 
 template <class DataType>
 inline void expand_load_branchless(DataType* dst_data, const DataType* src_data, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+        return;
+    }
     expand_load_branchless(dst_data, src_data, nulls, count, SIMD::count_zero(nulls, count));
 }
 
 template <class DataType>
 void expand_load(DataType* dst_data, const DataType* src_data, const uint8_t* nulls, size_t count, size_t total_valid) {
-    if (total_valid == 0) {
+    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
+    if (count == 0 || total_valid == 0) {
         return;
     }
     if (total_valid == count) {
@@ -101,6 +107,9 @@ void expand_load(DataType* dst_data, const DataType* src_data, const uint8_t* nu
 
 template <class DataType>
 void expand_load(DataType* dst_data, const DataType* src_data, const uint8_t* nulls, size_t count) {
+    if (count == 0) {
+        return;
+    }
     expand_load(dst_data, src_data, nulls, count, SIMD::count_zero(nulls, count));
 }
 
