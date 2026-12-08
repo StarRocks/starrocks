@@ -742,6 +742,7 @@ public class ColocateTableBalancer extends LeaderDaemon {
 
     private static final class GroupMatchContext {
         Database db;
+        long expectedGroupEpoch;
         List<Set<Long>> backendBucketsSeq;
         OlapTable olapTable;
         Partition partition;
@@ -753,6 +754,9 @@ public class ColocateTableBalancer extends LeaderDaemon {
                                                       GroupMatchContext ctx) {
         ctx.db = globalStateMgr.getLocalMetastore().getDbIncludeRecycleBin(groupId.dbId);
         if (ctx.db == null) {
+            return RevalidateOutcome.ABORT_GROUP;
+        }
+        if (colocateIndex.getGroupStateEpoch(groupId) != ctx.expectedGroupEpoch) {
             return RevalidateOutcome.ABORT_GROUP;
         }
         List<Set<Long>> latestSeq = colocateIndex.getBackendsPerBucketSeqSet(groupId);
@@ -787,9 +791,23 @@ public class ColocateTableBalancer extends LeaderDaemon {
                                  GlobalStateMgr globalStateMgr,
                                  ColocateTableIndex colocateIndex,
                                  TabletScheduler tabletScheduler) {
+        return doMatchOneGroup(groupId, isUrgent, colocateIndex.getGroupStateEpoch(groupId),
+                globalStateMgr, colocateIndex, tabletScheduler);
+    }
+
+    private ColocateMatchResult doMatchOneGroup(GroupId groupId,
+                                 boolean isUrgent,
+                                 long expectedGroupEpoch,
+                                 GlobalStateMgr globalStateMgr,
+                                 ColocateTableIndex colocateIndex,
+                                 TabletScheduler tabletScheduler) {
         long checkStartTime = System.currentTimeMillis();
+        if (colocateIndex.getGroupStateEpoch(groupId) != expectedGroupEpoch) {
+            return new ColocateMatchResult(0, Status.UNKNOWN);
+        }
         List<Long> tableIds = colocateIndex.getAllTableIds(groupId);
         GroupMatchContext ctx = new GroupMatchContext();
+        ctx.expectedGroupEpoch = expectedGroupEpoch;
         ctx.db = globalStateMgr.getLocalMetastore().getDbIncludeRecycleBin(groupId.dbId);
         if (ctx.db == null) {
             return new ColocateMatchResult(0, Status.UNKNOWN);
@@ -1051,7 +1069,7 @@ public class ColocateTableBalancer extends LeaderDaemon {
             }
         } // end for tables
 
-        if (isAborted) {
+        if (isAborted || (isGroupStable && colocateIndex.getGroupStateEpoch(groupId) != ctx.expectedGroupEpoch)) {
             return new ColocateMatchResult(totalHeldTimeNs, Status.UNKNOWN);
         }
 
@@ -1068,11 +1086,27 @@ public class ColocateTableBalancer extends LeaderDaemon {
         return doMatchOneGroup(groupId, true, globalStateMgr, colocateIndex, tabletScheduler);
     }
 
+    private ColocateMatchResult matchOneGroupUrgent(GroupId groupId,
+                                     long expectedGroupEpoch,
+                                     GlobalStateMgr globalStateMgr,
+                                     ColocateTableIndex colocateIndex,
+                                     TabletScheduler tabletScheduler) {
+        return doMatchOneGroup(groupId, true, expectedGroupEpoch, globalStateMgr, colocateIndex, tabletScheduler);
+    }
+
     private ColocateMatchResult matchOneGroupNonUrgent(GroupId groupId,
                                         GlobalStateMgr globalStateMgr,
                                         ColocateTableIndex colocateIndex,
                                         TabletScheduler tabletScheduler) {
         return doMatchOneGroup(groupId, false, globalStateMgr, colocateIndex, tabletScheduler);
+    }
+
+    private ColocateMatchResult matchOneGroupNonUrgent(GroupId groupId,
+                                        long expectedGroupEpoch,
+                                        GlobalStateMgr globalStateMgr,
+                                        ColocateTableIndex colocateIndex,
+                                        TabletScheduler tabletScheduler) {
+        return doMatchOneGroup(groupId, false, expectedGroupEpoch, globalStateMgr, colocateIndex, tabletScheduler);
     }
 
     /*
@@ -1094,15 +1128,18 @@ public class ColocateTableBalancer extends LeaderDaemon {
                 break;
             }
             try {
+                long expectedGroupEpoch = colocateIndex.getGroupStateEpoch(groupId);
                 ColocateMatchResult urgentResult =
-                        matchOneGroupUrgent(groupId, globalStateMgr, colocateIndex, tabletScheduler);
+                        matchOneGroupUrgent(groupId, expectedGroupEpoch, globalStateMgr, colocateIndex,
+                                tabletScheduler);
                 lockTotalTime += urgentResult.lockTotalTime;
                 if (Thread.currentThread().isInterrupted()) {
                     break;
                 }
 
                 ColocateMatchResult nonUrgentResult =
-                        matchOneGroupNonUrgent(groupId, globalStateMgr, colocateIndex, tabletScheduler);
+                        matchOneGroupNonUrgent(groupId, expectedGroupEpoch, globalStateMgr, colocateIndex,
+                                tabletScheduler);
                 lockTotalTime += nonUrgentResult.lockTotalTime;
                 if (Thread.currentThread().isInterrupted()) {
                     break;
@@ -1111,7 +1148,10 @@ public class ColocateTableBalancer extends LeaderDaemon {
                 if (urgentResult.status == Status.UNSTABLE || nonUrgentResult.status == Status.UNSTABLE) {
                     colocateIndex.markGroupUnstable(groupId, true);
                 } else if (urgentResult.status == Status.STABLE && nonUrgentResult.status == Status.STABLE) {
-                    colocateIndex.markGroupStable(groupId, true);
+                    if (!colocateIndex.markGroupStableIfUnchanged(groupId, expectedGroupEpoch, true)) {
+                        LOG.info("Skip marking colocate group {} stable because group state changed during matching",
+                                groupId);
+                    }
                 }
             } catch (RuntimeException e) {
                 LOG.warn("Failed to match colocate group {}, skip it this round", groupId, e);
