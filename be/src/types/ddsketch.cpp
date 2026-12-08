@@ -581,7 +581,12 @@ Status parse_store_submessage(const uint8_t* p, const uint8_t* end, uint32_t* to
                     return Status::InvalidArgument("ddsketch: wire store exceeds maximum allowed bin entries (65536)");
                 }
                 *total_wire_entries += static_cast<uint32_t>(num_bins);
-                contiguous_counts.reserve(contiguous_counts.size() + static_cast<size_t>(num_bins));
+                const size_t needed = contiguous_counts.size() + static_cast<size_t>(num_bins);
+                if (needed > contiguous_counts.capacity()) {
+                    const size_t grown = std::min<size_t>(DDSketch::kMaxWireBins,
+                                                          std::max(needed, contiguous_counts.capacity() * 2));
+                    contiguous_counts.reserve(grown);
+                }
                 for (uint64_t i = 0; i < num_bins; ++i) {
                     double d = 0.0;
                     std::memcpy(&d, p, sizeof(double));

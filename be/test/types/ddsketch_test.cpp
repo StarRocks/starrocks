@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1910,6 +1911,58 @@ TEST_F(DDSketchTest, TestSumBitExactAcrossSparseAndDenseStores) {
         EXPECT_EQ(double_bits(sparse_neg.avg()), double_bits(dense_neg.avg()));
         EXPECT_EQ(double_bits(roundtrip.sum()), double_bits(dense_neg.sum()));
         EXPECT_EQ(double_bits(roundtrip.avg()), double_bits(dense_neg.avg()));
+    }
+}
+
+TEST_F(DDSketchTest, TestFragmentedPackedStoreLinearDecode) {
+    const double valid_gamma = (1.0 + 0.01) / (1.0 - 0.01);
+    const std::string valid_mapping = make_index_mapping_msg(valid_gamma);
+
+    // 1. 65,536 one-element packed contiguous_bin_counts fields (all zero counts) must decode cleanly in linear time.
+    {
+        std::string store;
+        store.reserve(DDSketch::kMaxWireBins * 10);
+        for (uint32_t i = 0; i < DDSketch::kMaxWireBins; ++i) {
+            append_tag(&store, 2, 2);
+            append_varint(&store, sizeof(double));
+            append_double_le(&store, 0.0);
+        }
+        std::string wire;
+        append_length_delimited(&wire, 1, valid_mapping);
+        append_length_delimited(&wire, 2, store);
+
+        DDSketch decoded;
+        const auto start = std::chrono::steady_clock::now();
+        Status st = decoded.deserialize(Slice(wire));
+        const auto elapsed_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_EQ(0ULL, decoded.total_count());
+        EXPECT_LT(elapsed_ms, 2000) << "Fragmented packed Store decode took " << elapsed_ms
+                                    << " ms (quadratic reserve regression)";
+    }
+
+    // 2. Fragmented packed fields with non-zero counts at offset 100 preserve counts accurately.
+    {
+        std::string store;
+        for (int i = 0; i < 100; ++i) {
+            append_tag(&store, 2, 2);
+            append_varint(&store, sizeof(double));
+            append_double_le(&store, (i == 0 || i == 99) ? 3.0 : 0.0);
+        }
+        append_tag(&store, 3, 0);
+        append_sint32_zigzag(&store, 100);
+
+        std::string wire;
+        append_length_delimited(&wire, 1, valid_mapping);
+        append_length_delimited(&wire, 2, store);
+
+        DDSketch decoded;
+        ASSERT_TRUE(decoded.deserialize(Slice(wire)).ok());
+        EXPECT_EQ(6ULL, decoded.total_count());
+        EXPECT_DOUBLE_EQ(decoded.bin_value(100), decoded.min_value());
+        EXPECT_DOUBLE_EQ(decoded.bin_value(199), decoded.max_value());
     }
 }
 
