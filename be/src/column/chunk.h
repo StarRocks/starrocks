@@ -350,7 +350,31 @@ public:
 private:
     void rebuild_cid_index();
 
-    bool _is_column_ptr_shared(const Column* col) const { return _column_ptr_set.contains(col); }
+    // _column_ptr_set records which slot holds which column, so that a column handed in twice is noticed. It
+    // can lag behind _columns, because columns() and get_column_by_*() hand out references that callers
+    // write through: a column put in place that way may not be recorded, and the entry of one taken out that
+    // way stays behind, possibly for an address that is later handed to a new column. An entry is therefore
+    // trusted only after checking the slot it names, so a column that is not in the chunk is never reported.
+    // If two slots hold the same column, which check_or_die() rejects, only one of them is recorded.
+    //
+    // Whether the table, as it stands, records |col| in a slot that holds it.
+    bool _is_column_tracked(const Column* col) const {
+        auto it = _column_ptr_set.find(col);
+        return it != _column_ptr_set.end() && it->second < _columns.size() && _columns[it->second].get() == col;
+    }
+    // Whether the table records |col| in a slot that holds it, after rebuilding the table if it is out of
+    // date and correcting the entry of |col| if it names the wrong slot.
+    bool _is_column_ptr_shared(const Column* col);
+    void _ensure_column_ptr_set() {
+        if (_column_ptr_set_stale) {
+            _rebuild_column_ptr_set();
+        }
+    }
+    void _rebuild_column_ptr_set();
+    void _track_column(size_t idx);
+    void _untrack_column(size_t idx);
+    void _set_column(size_t idx, ColumnPtr&& ptr);
+    void _remove_column(size_t idx);
     void _update_column_checked(size_t idx, const ColumnPtr& ptr);
     void _update_column_checked(size_t idx, ColumnPtr&& ptr);
     void _append_column_checked(size_t idx, const ColumnPtr& ptr);
@@ -368,7 +392,11 @@ private:
     // Chunk's columns should be unique, so we need to track the column ptrs to avoid duplicates.
     // key      : column address
     // value    : index in _columns
-    std::unordered_map<const Column*, size_t> _column_ptr_set;
+    phmap::flat_hash_map<const Column*, size_t, StdHash<const Column*>> _column_ptr_set;
+    // The table is out of date and is rebuilt by the next _is_column_ptr_shared(). Set where rebuilding at
+    // once could be wasted work: several columns replaced or removed in one step, a column removed from far
+    // in front of the end, or too many entries left behind.
+    bool _column_ptr_set_stale = false;
 };
 
 inline const ColumnPtr& Chunk::get_column_by_name(const std::string& column_name) const {
