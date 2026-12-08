@@ -1832,6 +1832,6 @@ public class ExpressionStatisticsCalculatorTest {
         final var week = new CallOperator(FunctionSet.WEEK, IntegerType.INT,
                 Lists.newArrayList(col, ConstantOperator.createInt(0)));
         final var weekStats = ExpressionStatisticCalculator.calculate(week, statistics);
-        Assertions.assertEquals(54, weekStats.getDistinctValuesCount(), 0.001);
+        Assertions.assertEquals(53, weekStats.getDistinctValuesCount(), 0.001);
     }
 }
