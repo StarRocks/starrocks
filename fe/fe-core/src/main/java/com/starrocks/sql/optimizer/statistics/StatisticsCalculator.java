@@ -26,11 +26,6 @@ import com.starrocks.catalog.BenchmarkTable;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.FileTable;
 import com.starrocks.catalog.FunctionSet;
-<<<<<<< HEAD
-import com.starrocks.catalog.IcebergTable;
-=======
-import com.starrocks.catalog.JDBCTable;
->>>>>>> 5fd4bd4826d... [Enhancement][RB-1306] Layer external scan statistics into policy, sources and combiner (#72615)
 import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
