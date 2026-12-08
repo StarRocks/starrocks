@@ -1665,17 +1665,10 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VariableMgr.VarAttr(name = BIG_QUERY_PROFILE_THRESHOLD)
     private String bigQueryProfileThreshold = "30s";
 
-<<<<<<< HEAD
-=======
     // -1 = use FE config profile_log_latency_threshold_ms; >= 0 = minimum latency (ms) to log to fe.profile.log
     @VariableMgr.VarAttr(name = PROFILE_LOG_LATENCY_THRESHOLD_MS, flag = VariableMgr.SESSION_ONLY)
     private long profileLogLatencyThresholdMs = -1;
 
-    // Profile output format version: 1 = legacy (separate MIN/MAX counters), 2 = compact (inline min/max)
-    @VariableMgr.VarAttr(name = PROFILE_FORMAT_VERSION)
-    private int profileFormatVersion = 1;
-
->>>>>>> 5d90e74 ([Feature] Add latency threshold for FE profile logging (#69396))
     @VariableMgr.VarAttr(name = RESOURCE_GROUP_ID, alias = RESOURCE_GROUP_ID_V2,
             show = RESOURCE_GROUP_ID_V2, flag = VariableMgr.INVISIBLE)
     private int resourceGroupId = 0;
