@@ -150,6 +150,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -1074,6 +1075,14 @@ public class OlapTable extends Table {
     }
 
     public Status doAfterRestore(MvRestoreContext mvRestoreContext) throws DdlException {
+        return doAfterRestore(mvRestoreContext, new HashSet<>());
+    }
+
+    /**
+     * @param rebuiltMvs the mvs already rebuilt in this restore. A restore job walks every restored table, and a
+     *                   base table also rebuilds its related mvs, so an mv must be skipped once it is rebuilt.
+     */
+    public Status doAfterRestore(MvRestoreContext mvRestoreContext, Set<MvId> rebuiltMvs) throws DdlException {
         // check table's partition existence, otherwise return error
         for (PhysicalPartition partition : getAllPhysicalPartitions()) {
             long physicalPartitionId = partition.getParentId();
@@ -1097,7 +1106,8 @@ public class OlapTable extends Table {
         }
 
         Map<MvId, MvBackupInfo> mvIdTableNameMap = mvRestoreContext.getMvIdToTableNameMap();
-        for (MvId mvId : relatedMaterializedViews) {
+        // Iterate a copy: rebuilding an mv replaces its remote MvId with the local one in this set.
+        for (MvId mvId : Lists.newArrayList(relatedMaterializedViews)) {
             // Find the associated mv if possible
             MvBackupInfo mvBackupInfo = mvIdTableNameMap.get(mvId);
             if (mvBackupInfo == null) {
@@ -1122,7 +1132,7 @@ public class OlapTable extends Table {
             }
             MaterializedView mv = (MaterializedView) mvTable;
             // Do this no matter whether mv is active or not to restore version map for mv rewrite.
-            mv.doAfterRestore(mvRestoreContext);
+            mv.doAfterRestore(mvRestoreContext, rebuiltMvs);
         }
         return Status.OK;
     }
@@ -2897,10 +2907,13 @@ public class OlapTable extends Table {
             return;
         }
         Map<Long, Range<PartitionKey>> tempRanges = rangeInfo.getIdToRange(true);
-        // temporary ranges never overlap each other, every one is checked against the others when it is created
+        // Another job's temporary partitions may hold the same ranges (RangePartitionInfo.tempRangeIndex), but only
+        // these are promoted, and they must not overlap each other either. An overwrite keeps one temporary partition
+        // per range (AlterTableClauseAnalyzer), but a request that runs at the same time as a rename of the formal
+        // partition can add a second one under another name.
         RangeMap<PartitionKey, String> promotedRanges = TreeRangeMap.create();
         Set<Long> replacedPartitionIds = Sets.newHashSet();
-        for (String tempPartitionName : tempPartitionNames) {
+        for (String tempPartitionName : Sets.newLinkedHashSet(tempPartitionNames)) {
             Partition tempPartition = tempPartitions.getPartition(tempPartitionName);
             if (tempPartition == null) {
                 continue;
@@ -2912,6 +2925,16 @@ public class OlapTable extends Table {
             }
             Range<PartitionKey> range = tempRanges.get(tempPartition.getId());
             if (range != null && !range.isEmpty()) {
+                Collection<String> overlapping = promotedRanges.subRangeMap(range).asMapOfRanges().values();
+                if (!overlapping.isEmpty()) {
+                    String otherName = overlapping.iterator().next();
+                    Range<PartitionKey> otherRange = tempRanges.get(tempPartitions.getPartition(otherName).getId());
+                    throw new DdlException(String.format(
+                            "temporary partition %s [%s, %s) overlaps temporary partition %s [%s, %s), "
+                                    + "which is swapped in with it",
+                            tempPartitionName, range.lowerEndpoint().toSql(), range.upperEndpoint().toSql(),
+                            otherName, otherRange.lowerEndpoint().toSql(), otherRange.upperEndpoint().toSql()));
+                }
                 promotedRanges.put(range, tempPartitionName);
             }
         }

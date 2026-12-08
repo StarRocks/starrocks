@@ -291,7 +291,7 @@ public class SamplingPredicateGateTest {
         Assertions.assertNotNull(folded);
         Assertions.assertTrue(safe(folded));
         // date_sub over a DATE yields DATETIME; the cast keeps the type the INSERT itself compares.
-        Assertions.assertEquals("`dt` >= (CAST('2026-09-16 00:00:00' AS DATETIME))",
+        Assertions.assertEquals("`dt` >= DATETIME '2026-09-16 00:00:00'",
                 SamplingPredicateGate.toSql(folded));
         // The sampler re-parses the rendered SQL, and it must still pass the gate there.
         Assertions.assertTrue(safe(whereOf(SamplingPredicateGate.toSql(folded))));
@@ -301,9 +301,9 @@ public class SamplingPredicateGateTest {
     public void foldUsesTheCallersTimeZone() {
         // 2026-09-23T20:00Z is already the 24th in Shanghai: the literal must be the day the
         // INSERT itself sees, not the ROOT sampling context's day.
-        Assertions.assertEquals("`dt` = (CAST('2026-09-23' AS DATE))",
+        Assertions.assertEquals("`dt` = DATE '2026-09-23'",
                 foldedSql("dt = current_date()", contextAt("2026-09-23T20:00:00Z", "UTC")));
-        Assertions.assertEquals("`dt` = (CAST('2026-09-24' AS DATE))",
+        Assertions.assertEquals("`dt` = DATE '2026-09-24'",
                 foldedSql("dt = current_date()", contextAt("2026-09-23T20:00:00Z", "Asia/Shanghai")));
         Assertions.assertEquals("`ts` > (CAST('1970-01-01 08:00:00' AS VARCHAR))",
                 foldedSql("ts > from_unixtime(0)", contextAt("2026-09-23T20:00:00Z", "Asia/Shanghai")));
@@ -312,7 +312,7 @@ public class SamplingPredicateGateTest {
     @Test
     public void nowFoldsToTheQueryStartTime() {
         // now() is fixed at plan time: the INSERT's planner folds it from the same start time.
-        Assertions.assertEquals("`ts` < (CAST('2026-09-23 18:30:05' AS DATETIME))",
+        Assertions.assertEquals("`ts` < DATETIME '2026-09-23 18:30:05'",
                 foldedSql("ts < now()", contextAt("2026-09-23T10:30:05Z", "Asia/Shanghai")));
     }
 
@@ -326,7 +326,7 @@ public class SamplingPredicateGateTest {
 
     @Test
     public void foldKeepsColumnDependentCallsAndFoldsTheirConstantArguments() {
-        Assertions.assertEquals("(date_trunc('day', `ts`)) = (CAST('2026-09-22 00:00:00' AS DATETIME))",
+        Assertions.assertEquals("(date_trunc('day', `ts`)) = DATETIME '2026-09-22 00:00:00'",
                 foldedSql("date_trunc('day', ts) = date_sub(current_date(), 1)",
                         contextAt("2026-09-23T10:00:00Z", "UTC")));
     }
@@ -380,9 +380,9 @@ public class SamplingPredicateGateTest {
     public void columnFreeProjectionFoldsAsAWholeInTheCallersContext() {
         // Unlike a WHERE clause, a projection need not be boolean: current_date() AS dt is the value
         // the INSERT writes, and it must be the user's day, not the ROOT sampling context's.
-        Assertions.assertEquals("CAST('2026-09-24' AS DATE)",
+        Assertions.assertEquals("DATE '2026-09-24'",
                 foldedProjectionSql("current_date()", contextAt("2026-09-23T20:00:00Z", "Asia/Shanghai")));
-        Assertions.assertEquals("CAST('2026-09-17' AS DATE)",
+        Assertions.assertEquals("DATE '2026-09-17'",
                 foldedProjectionSql("CAST('2026-09-17' AS DATE)", contextAt("2026-09-23T20:00:00Z", "UTC")));
     }
 
@@ -396,7 +396,7 @@ public class SamplingPredicateGateTest {
         ConnectContext ctx = contextAt("2026-09-23T10:00:00Z", "UTC");
         Assertions.assertEquals("date_trunc('day', `ts`)", foldedProjectionSql("date_trunc('day', ts)", ctx));
         String folded = foldedProjectionSql("if(ts >= date_sub(current_date(), 1), 'recent', 'old')", ctx);
-        Assertions.assertTrue(folded.contains("CAST('2026-09-22 00:00:00' AS DATETIME)"), folded);
+        Assertions.assertTrue(folded.contains("DATETIME '2026-09-22 00:00:00'"), folded);
         Assertions.assertTrue(safe(projectionOf(folded)), folded);
     }
 

@@ -69,6 +69,7 @@ import com.starrocks.connector.share.iceberg.IcebergPartitionUtils;
 import com.starrocks.connector.share.iceberg.IcebergTablePayload;
 import com.starrocks.connector.share.iceberg.SerializableTable;
 import com.starrocks.ha.FrontendNodeType;
+import com.starrocks.metric.ConnectorMetricsMgr;
 import com.starrocks.metric.LongCounterMetric;
 import com.starrocks.metric.Metric;
 import com.starrocks.metric.MetricLabel;
@@ -124,6 +125,7 @@ import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
+import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
 import com.starrocks.sql.optimizer.base.ConnectorSinkShuffleSpec;
@@ -199,6 +201,7 @@ import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
@@ -206,9 +209,11 @@ import org.apache.iceberg.UpdateProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.encryption.StarRocksKeyMetadata;
+import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NotFoundException;
+import org.apache.iceberg.exceptions.RESTException;
 import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.iceberg.hive.HiveTableOperations;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
@@ -217,12 +222,12 @@ import org.apache.iceberg.io.CloseableIterator;
 import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Types;
-import org.apache.iceberg.util.TableScanUtil;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.io.File;
@@ -263,6 +268,7 @@ import static com.starrocks.connector.iceberg.IcebergMetadata.COMPRESSION_CODEC;
 import static com.starrocks.connector.iceberg.IcebergMetadata.FILE_FORMAT;
 import static com.starrocks.connector.iceberg.IcebergMetadata.LOCATION_PROPERTY;
 import static com.starrocks.connector.iceberg.IcebergTableOperation.REMOVE_ORPHAN_FILES;
+import static com.starrocks.type.BooleanType.BOOLEAN;
 import static com.starrocks.type.DateType.DATE;
 import static com.starrocks.type.DateType.DATETIME;
 import static com.starrocks.type.IntegerType.INT;
@@ -292,6 +298,20 @@ public class IcebergMetadataTest extends TableTestBase {
         DEFAULT_CATALOG_PROPERTIES = new IcebergCatalogProperties(DEFAULT_CONFIG);
     }
 
+    // The stats tests below pin the manifest-level path of a small table; the file-level auto path has its own tests.
+    private long savedAutoMaxDataFiles;
+
+    @BeforeEach
+    public void disableAutoFileLevelStats() {
+        savedAutoMaxDataFiles = Config.iceberg_column_statistics_auto_max_data_files;
+        Config.iceberg_column_statistics_auto_max_data_files = 0;
+    }
+
+    @AfterEach
+    public void restoreAutoFileLevelStats() {
+        Config.iceberg_column_statistics_auto_max_data_files = savedAutoMaxDataFiles;
+    }
+
     @BeforeAll
     public static void beforeClass() throws Exception {
         connectContext = UtFrameUtils.createDefaultCtx();
@@ -311,6 +331,92 @@ public class IcebergMetadataTest extends TableTestBase {
                 Executors.newSingleThreadExecutor(), null);
         List<String> expectResult = Lists.newArrayList("db1", "db2");
         Assertions.assertEquals(expectResult, metadata.listDbNames(connectContext));
+    }
+
+    @Test
+    public void testTableVersionRangeRejectsLostCurrentSnapshot(@Mocked IcebergCatalog icebergCatalog) {
+        org.apache.iceberg.Table nativeTable = CachingIcebergCatalogTest.createTableWithBrokenLazySnapshots();
+        IcebergTable table = IcebergTable.builder()
+                .setSrTableName("t")
+                .setCatalogName(CATALOG_NAME)
+                .setCatalogDBName("db")
+                .setCatalogTableName("t")
+                .setFullSchema(IcebergApiConverter.toFullSchemas(nativeTable.schema()))
+                .setNativeTable(nativeTable)
+                .build();
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergCatalog,
+                Executors.newSingleThreadExecutor(), null);
+        long current = nativeTable.currentSnapshot().snapshotId();
+        Assertions.assertEquals(TvrTableSnapshot.of(Optional.of(current)),
+                metadata.getTableVersionRange("db", table, Optional.empty(), Optional.empty()));
+        Assertions.assertEquals(TvrTableSnapshot.of(Optional.of(current)), metadata.getCurrentTvrSnapshot("db", table));
+
+        Assertions.assertThrows(IllegalArgumentException.class, nativeTable::snapshots);
+        // A lost current snapshot must fail the query, not plan the table as empty.
+        StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> metadata.getTableVersionRange("db", table, Optional.empty(), Optional.empty()));
+        Assertions.assertTrue(e.getMessage().contains("lost its current snapshot"), e.getMessage());
+        // Nor may MV lineage read it as a table without a current snapshot.
+        e = Assertions.assertThrows(StarRocksConnectorException.class, () -> metadata.getCurrentTvrSnapshot("db", table));
+        Assertions.assertTrue(e.getMessage().contains("lost its current snapshot"), e.getMessage());
+    }
+
+    @Test
+    public void testTableVersionRangeReadsCurrentSnapshotOnce(@Mocked IcebergCatalog icebergCatalog) {
+        // Another query's failed lazy snapshot load lands right after the first read of the shared metadata.
+        TableMetadata lazy = CachingIcebergCatalogTest.createBrokenLazyMetadata();
+        long current = lazy.currentSnapshot().snapshotId();
+        // Armed only for the call under test, not for building the table.
+        AtomicInteger reads = new AtomicInteger(Integer.MIN_VALUE / 2);
+        TableOperations ops = Mockito.mock(TableOperations.class);
+        Mockito.when(ops.current()).thenAnswer(invocation -> {
+            if (reads.incrementAndGet() == 2) {
+                Assertions.assertThrows(IllegalArgumentException.class, lazy::snapshots);
+            }
+            return lazy;
+        });
+        org.apache.iceberg.Table nativeTable = new BaseTable(ops, "db.t");
+        IcebergTable table = IcebergTable.builder()
+                .setSrTableName("t")
+                .setCatalogName(CATALOG_NAME)
+                .setCatalogDBName("db")
+                .setCatalogTableName("t")
+                .setFullSchema(IcebergApiConverter.toFullSchemas(lazy.schema()))
+                .setNativeTable(nativeTable)
+                .build();
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergCatalog,
+                Executors.newSingleThreadExecutor(), null);
+        reads.set(0);
+        Assertions.assertEquals(TvrTableSnapshot.of(Optional.of(current)),
+                metadata.getTableVersionRange("db", table, Optional.empty(), Optional.empty()));
+    }
+
+    @Test
+    public void testMetadataTableScanRejectsLostCurrentSnapshot(@Mocked IcebergCatalog icebergCatalog) {
+        org.apache.iceberg.Table nativeTable = CachingIcebergCatalogTest.createTableWithBrokenLazySnapshots();
+        IcebergTable table = IcebergTable.builder()
+                .setSrTableName("t")
+                .setCatalogName(CATALOG_NAME)
+                .setCatalogDBName("db")
+                .setCatalogTableName("t")
+                .setFullSchema(IcebergApiConverter.toFullSchemas(nativeTable.schema()))
+                .setNativeTable(nativeTable)
+                .build();
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergCatalog,
+                Executors.newSingleThreadExecutor(), null);
+        new MockUp<IcebergMetadata>() {
+            @Mock
+            public com.starrocks.catalog.Table getTable(ConnectContext context, String dbName, String tblName) {
+                return table;
+            }
+        };
+        ConnectContext.set(connectContext);
+
+        Assertions.assertThrows(IllegalArgumentException.class, nativeTable::snapshots);
+        // An unversioned metadata table scan must not read a lost current snapshot as a table without snapshots.
+        StarRocksConnectorException e = Assertions.assertThrows(StarRocksConnectorException.class,
+                () -> metadata.getSerializedMetaSpec("db", "t", -1, null, MetadataTableType.FILES));
+        Assertions.assertTrue(e.getMessage().contains("lost its current snapshot"), e.getMessage());
     }
 
     @Test
@@ -1898,7 +2004,7 @@ public class IcebergMetadataTest extends TableTestBase {
                 Lists.newArrayList(appendCommitInfo(mockedNativeTableJ, "ts_month=2022-01")), null);
 
         Assertions.assertEquals(List.of(new TableName(CATALOG_NAME, "iceberg_db", "iceberg_table")), invalidated);
-        Assertions.assertEquals(List.of(Config.iceberg_commit_invalidate_other_fe_timeout_ms), timeouts);
+        Assertions.assertEquals(List.of(Config.external_table_commit_invalidate_other_fe_timeout_ms), timeouts);
         Assertions.assertEquals(List.of(true), committedWhenInvalidated);
     }
 
@@ -1953,7 +2059,7 @@ public class IcebergMetadataTest extends TableTestBase {
     private static List<String> notificationsOf(String dbName, String tableName) {
         return List.of("refresh " + CATALOG_NAME + "." + dbName + "." + tableName,
                 "drop " + CATALOG_NAME + "." + dbName + "." + tableName + "@"
-                        + Config.iceberg_commit_invalidate_other_fe_timeout_ms);
+                        + Config.external_table_commit_invalidate_other_fe_timeout_ms);
     }
 
     @Test
@@ -2055,6 +2161,39 @@ public class IcebergMetadataTest extends TableTestBase {
         return invalidated;
     }
 
+    // What a statement asks the other FEs, in call order: the background refresh it dispatches to them, as
+    // refreshOf(db, table), and the drop it waits for, as invalidationOf(db, table)
+    private static List<String> recordOtherFeRequests() {
+        List<String> requests = new ArrayList<>();
+        new MockUp<GlobalStateMgr>() {
+            @Mock
+            public Future<?> refreshOthersFeTableAsync(TableName tableName, List<String> partitionNames) {
+                requests.add("refresh " + tableName.getCatalog() + "." + tableName.getDb() + "." + tableName.getTbl());
+                return CompletableFuture.completedFuture(null);
+            }
+
+            @Mock
+            public void invalidateOthersFeTable(TableName tableName, int timeoutMs) {
+                requests.add(tableName.getCatalog() + "." + tableName.getDb() + "." + tableName.getTbl() + "@"
+                        + timeoutMs);
+            }
+        };
+        return requests;
+    }
+
+    private static String refreshOf(String dbName, String tableName) {
+        return "refresh " + CATALOG_NAME + "." + dbName + "." + tableName;
+    }
+
+    // IcebergMetadata's own cache of the native tables it has loaded
+    @SuppressWarnings("unchecked")
+    private static Map<TableIdentifier, org.apache.iceberg.Table> cachedNativeTables(IcebergMetadata metadata)
+            throws ReflectiveOperationException {
+        java.lang.reflect.Field field = IcebergMetadata.class.getDeclaredField("tables");
+        field.setAccessible(true);
+        return (Map<TableIdentifier, org.apache.iceberg.Table>) field.get(metadata);
+    }
+
     private static void mockCommitInfoFrontend() {
         new MockUp<NodeMgr>() {
             @Mock
@@ -2071,7 +2210,7 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     private static String invalidationOf(String dbName, String tableName) {
-        return CATALOG_NAME + "." + dbName + "." + tableName + "@" + Config.iceberg_commit_invalidate_other_fe_timeout_ms;
+        return CATALOG_NAME + "." + dbName + "." + tableName + "@" + Config.external_table_commit_invalidate_other_fe_timeout_ms;
     }
 
     @Test
@@ -2136,10 +2275,19 @@ public class IcebergMetadataTest extends TableTestBase {
         IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
                 Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
         mockCommitInfoFrontend();
+        AtomicBoolean durationRecorded = new AtomicBoolean(false);
+        new MockUp<ConnectorMetricsMgr>() {
+            @Mock
+            public void increaseDeleteDurationMs(String connectorType, long durationMs, String deleteType) {
+                durationRecorded.set(true);
+            }
+        };
         List<Integer> filesLeftWhenInvalidated = new ArrayList<>();
+        List<Boolean> durationRecordedWhenInvalidated = new ArrayList<>();
         List<String> invalidated = recordOtherFeInvalidations(() -> {
             mockedNativeTableB.refresh();
             filesLeftWhenInvalidated.add(Lists.newArrayList(mockedNativeTableB.newScan().planFiles()).size());
+            durationRecordedWhenInvalidated.add(durationRecorded.get());
         });
 
         StarRocksConnectorException exception = Assertions.assertThrows(StarRocksConnectorException.class,
@@ -2148,6 +2296,8 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertTrue(exception.getCause() instanceof CommitStateUnknownException);
         Assertions.assertEquals(List.of(invalidationOf("iceberg_db", "iceberg_table")), invalidated);
         Assertions.assertEquals(List.of(1), filesLeftWhenInvalidated);
+        // as on success, the delete duration does not include the wait for the other FEs
+        Assertions.assertEquals(List.of(true), durationRecordedWhenInvalidated);
     }
 
     @Test
@@ -2202,6 +2352,142 @@ public class IcebergMetadataTest extends TableTestBase {
         metadata.alterTable(new ConnectContext(), new AlterTableStmt(createTableRef(tableName),
                 Lists.newArrayList(new AddColumnClause(added, null, null, new HashMap<>()))));
         Assertions.assertEquals(List.of(invalidationOf("db", "tbl")), invalidated);
+    }
+
+    @Test
+    public void testAlterTableRenameInvalidatesBothNamesOnOtherFes(@Mocked IcebergHiveCatalog icebergHiveCatalog)
+            throws Exception {
+        // This FE or a peer may still cache a table that had the new name before, dropped by another engine. The
+        // peers get the background refresh of both names too, for when the wait misses them or is turned off.
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), null);
+        Map<TableIdentifier, org.apache.iceberg.Table> cached = cachedNativeTables(metadata);
+        cached.put(TableIdentifier.of("db", "newTbl"), mockedNativeTableA);
+        List<String> requests = recordOtherFeRequests();
+
+        metadata.alterTable(new ConnectContext(), new AlterTableStmt(createTableRef(new TableName("db", "tbl")),
+                Lists.newArrayList(new TableRenameClause("newTbl"))));
+
+        Assertions.assertAll(
+                () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "newTbl"))),
+                () -> Assertions.assertEquals(List.of(refreshOf("db", "tbl"), invalidationOf("db", "tbl"),
+                        refreshOf("db", "newTbl"), invalidationOf("db", "newTbl")), requests));
+    }
+
+    @Test
+    public void testAlterTableRenameThatFailsDropsBothNames(@Mocked IcebergHiveCatalog icebergHiveCatalog)
+            throws Exception {
+        // The rename may have landed although the statement fails: what this FE or a peer caches under either name
+        // can be stale. A rename is no commit, so nothing reports that as an unknown state: a REST catalog that
+        // applied it and answered 5xx fails the call with a RESTException, wrapped as IcebergRESTCatalog does
+        AtomicReference<RuntimeException> failure = new AtomicReference<>();
+        new MockUp<ConnectorAlterTableExecutor>() {
+            @Mock
+            public ShowResultSet execute() {
+                throw failure.get();
+            }
+        };
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), null);
+        Map<TableIdentifier, org.apache.iceberg.Table> cached = cachedNativeTables(metadata);
+        List<String> requests = recordOtherFeRequests();
+        AlterTableStmt rename = new AlterTableStmt(createTableRef(new TableName("db", "tbl")),
+                Lists.newArrayList(new TableRenameClause("newTbl")));
+
+        for (RuntimeException renameFailure : List.of(
+                new CommitStateUnknownException(new RuntimeException("503 from the catalog")),
+                new StarRocksConnectorException("Failed to rename table using REST Catalog",
+                        new RESTException("Server error: %s", "503 Service Unavailable")))) {
+            failure.set(renameFailure);
+            requests.clear();
+            cached.put(TableIdentifier.of("db", "tbl"), mockedNativeTableA);
+            cached.put(TableIdentifier.of("db", "newTbl"), mockedNativeTableA);
+
+            Assertions.assertSame(renameFailure, Assertions.assertThrows(RuntimeException.class,
+                    () -> metadata.alterTable(new ConnectContext(), rename)));
+
+            Assertions.assertAll(renameFailure.toString(),
+                    () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "tbl"))),
+                    () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "newTbl"))),
+                    () -> Assertions.assertEquals(List.of(refreshOf("db", "tbl"), invalidationOf("db", "tbl"),
+                            refreshOf("db", "newTbl"), invalidationOf("db", "newTbl")), requests));
+        }
+    }
+
+    @Test
+    public void testAlterTableLooksForAnUnknownCommitStateInTheCauseChain(
+            @Mocked IcebergHiveCatalog icebergHiveCatalog) throws Exception {
+        // A wrapped unknown state drops the cached table too, a failure known not to be applied does not. Either way
+        // the statement fails with the exception it got, also when that exception's causes form a loop.
+        AtomicReference<RuntimeException> failure = new AtomicReference<>();
+        new MockUp<ConnectorAlterTableExecutor>() {
+            @Mock
+            public ShowResultSet execute() {
+                throw failure.get();
+            }
+        };
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), null);
+        Map<TableIdentifier, org.apache.iceberg.Table> cached = cachedNativeTables(metadata);
+        List<String> requests = recordOtherFeRequests();
+        ColumnDef added = new ColumnDef("c1", new TypeDef(TypeFactory.createType(PrimitiveType.INT)), true);
+        AlterTableStmt stmt = new AlterTableStmt(createTableRef(new TableName("db", "tbl")),
+                Lists.newArrayList(new AddColumnClause(added, null, null, new HashMap<>())));
+        RuntimeException first = new RuntimeException("first");
+        RuntimeException loop = new RuntimeException("second", first);
+        first.initCause(loop);
+
+        RuntimeException wrapped = new StarRocksConnectorException("Failed to alter table",
+                new CommitStateUnknownException(new RuntimeException("503 from the catalog")));
+        failure.set(wrapped);
+        cached.put(TableIdentifier.of("db", "tbl"), mockedNativeTableA);
+        Assertions.assertSame(wrapped, Assertions.assertThrows(RuntimeException.class,
+                () -> metadata.alterTable(new ConnectContext(), stmt)));
+        Assertions.assertFalse(cached.containsKey(TableIdentifier.of("db", "tbl")));
+        Assertions.assertEquals(List.of(refreshOf("db", "tbl"), invalidationOf("db", "tbl")), requests);
+
+        for (RuntimeException otherFailure : List.of(new CommitFailedException("Commit conflict"), loop)) {
+            requests.clear();
+            failure.set(otherFailure);
+            cached.put(TableIdentifier.of("db", "tbl"), mockedNativeTableA);
+            Assertions.assertSame(otherFailure, Assertions.assertThrows(RuntimeException.class,
+                    () -> metadata.alterTable(new ConnectContext(), stmt)));
+            Assertions.assertTrue(cached.containsKey(TableIdentifier.of("db", "tbl")), otherFailure.toString());
+            Assertions.assertEquals(List.of(), requests, otherFailure.toString());
+        }
+    }
+
+    @Test
+    public void testAlterTableInvalidatesCachesWhenCommitStateIsUnknown() throws Exception {
+        // The ALTER may have been applied although its commit reported an unknown state, as in truncateTable
+        String dbName = "iceberg_db";
+        String tableName = "iceberg_table";
+        TestTables.TestTable stateUnknownTable = TestTables.tableWithCommitSucceedButStateUnknown(tableDir, "tb");
+        IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
+        Mockito.when(icebergCatalog.getTable(Mockito.any(), Mockito.eq(dbName), Mockito.eq(tableName)))
+                .thenReturn(stateUnknownTable);
+        Mockito.when(icebergCatalog.getIcebergCatalogType()).thenReturn(IcebergCatalogType.HIVE_CATALOG);
+        List<String> requests = recordOtherFeRequests();
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergCatalog,
+                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
+        Map<TableIdentifier, org.apache.iceberg.Table> cached = cachedNativeTables(metadata);
+        cached.put(TableIdentifier.of(dbName, tableName), stateUnknownTable);
+
+        ColumnDef added = new ColumnDef("c1", new TypeDef(TypeFactory.createType(PrimitiveType.INT)), true);
+        AlterTableStmt stmt = new AlterTableStmt(createTableRef(new TableName(CATALOG_NAME, dbName, tableName)),
+                Lists.newArrayList(new AddColumnClause(added, null, null, new HashMap<>())));
+        Exception exception = Assertions.assertThrows(Exception.class, () -> metadata.alterTable(connectContext, stmt));
+
+        stateUnknownTable.refresh();
+        Assertions.assertAll(
+                () -> Assertions.assertTrue(exception instanceof CommitStateUnknownException
+                        || exception.getCause() instanceof CommitStateUnknownException, exception.toString()),
+                () -> Assertions.assertNotNull(stateUnknownTable.schema().findField("c1"), "the ALTER was applied"),
+                () -> Assertions.assertFalse(cached.containsKey(TableIdentifier.of(dbName, tableName))),
+                () -> Mockito.verify(icebergCatalog).invalidateTableCache(dbName, tableName),
+                () -> Mockito.verify(icebergCatalog).invalidatePartitionCache(dbName, tableName),
+                () -> Assertions.assertEquals(List.of(refreshOf(dbName, tableName), invalidationOf(dbName, tableName)),
+                        requests));
     }
 
     @Test
@@ -3202,25 +3488,26 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertEquals(0.3 * 104, columnStatisticsNdv(metadata, icebergTable, id, deleted), 0.001);
     }
 
-    // An incremental delta takes no Puffin NDV, but keeps the partition-derived NDV of the files it scanned.
+    // An incremental delta takes no Puffin NDV, but keeps the partition-derived NDV of the files it scanned, for an
+    // identity partition column (k2); a bucket(16, data) partition says nothing about the NDV of `data`.
     @Test
     public void testColumnStatisticsDeltaKeepsPartitionNdv() {
-        mockedNativeTableA.newFastAppend().appendFile(FILE_A).commit();
-        long start = mockedNativeTableA.currentSnapshot().snapshotId();
-        mockedNativeTableA.newFastAppend()
-                .appendFile(DataFiles.builder(SPEC_A).withPath("/path/to/delta-0.parquet").withFileSizeInBytes(10)
-                        .withPartitionPath("data_bucket=0").withRecordCount(100).build())
-                .appendFile(DataFiles.builder(SPEC_A).withPath("/path/to/delta-1.parquet").withFileSizeInBytes(10)
-                        .withPartitionPath("data_bucket=1").withRecordCount(100).build())
+        mockedNativeTableB.newFastAppend().appendFile(FILE_B_3).commit();
+        long start = mockedNativeTableB.currentSnapshot().snapshotId();
+        mockedNativeTableB.newFastAppend()
+                .appendFile(DataFiles.builder(SPEC_B).withPath("/path/to/delta-0.parquet").withFileSizeInBytes(10)
+                        .withPartitionPath("k2=7").withRecordCount(100).build())
+                .appendFile(DataFiles.builder(SPEC_B).withPath("/path/to/delta-1.parquet").withFileSizeInBytes(10)
+                        .withPartitionPath("k2=8").withRecordCount(100).build())
                 .commit();
-        long end = mockedNativeTableA.currentSnapshot().snapshotId();
-        setPuffinStatistics(mockedNativeTableA, end, thetaBlob(end, 2, "50"));
+        long end = mockedNativeTableB.currentSnapshot().snapshotId();
+        setPuffinStatistics(mockedNativeTableB, end, thetaBlob(end, 2, "50"));
         IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "db_name",
-                "table_name", "", Lists.newArrayList(new Column("id", INT), new Column("data", VARCHAR)),
-                mockedNativeTableA, Maps.newHashMap());
-        ColumnRefOperator data = new ColumnRefOperator(4, VARCHAR, "data", true);
+                "table_name", "", Lists.newArrayList(new Column("k1", INT), new Column("k2", INT)),
+                mockedNativeTableB, Maps.newHashMap());
+        ColumnRefOperator k2 = new ColumnRefOperator(4, INT, "k2", true);
         // the two partitions of the 200 appended rows, not the Puffin NDV nor the 0.5 x rows estimate
-        Assertions.assertEquals(2.0, columnStatisticsNdv(newStatsMetadata(), icebergTable, data,
+        Assertions.assertEquals(2.0, columnStatisticsNdv(newStatsMetadata(), icebergTable, k2,
                 TvrTableDelta.of(TvrVersion.of(start), TvrVersion.of(end))), 0.001);
     }
 
@@ -3307,6 +3594,264 @@ public class IcebergMetadataTest extends TableTestBase {
         Statistics statistics = metadata.getTableStatistics(
                 context, icebergTable, colRefToColumnMetaMap, null, null, -1, delta);
         Assertions.assertEquals(2.0, statistics.getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testGetTableStatisticsFileLevelForSmallSnapshotWithSwitchOff() {
+        IcebergMetadata metadata = newStatsMetadata();
+        mockedNativeTableB.newFastAppend().appendFile(FILE_B_3).commit();
+        mockedNativeTableB.newFastAppend().appendFile(FILE_B_4).commit();
+        mockedNativeTableB.refresh();
+        List<Column> columns = Lists.newArrayList(new Column("k1", INT), new Column("k2", INT));
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", columns, mockedNativeTableB, Maps.newHashMap());
+        ColumnRefOperator k1 = new ColumnRefOperator(3, IntegerType.INT, "k1", true);
+        Map<ColumnRefOperator, Column> colMap = new HashMap<>();
+        colMap.put(k1, new Column("k1", IntegerType.INT));
+        TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(
+                mockedNativeTableB.currentSnapshot().snapshotId()));
+        long files = Long.parseLong(mockedNativeTableB.currentSnapshot().summary().get("total-data-files"));
+
+        new ConnectContext().setThreadLocalInfo();
+        Assertions.assertFalse(ConnectContext.get().getSessionVariable().enableIcebergColumnStatistics());
+
+        // the snapshot is within the limit: column bounds come from the data files although the switch is off
+        Config.iceberg_column_statistics_auto_max_data_files = files;
+        Statistics small = metadata.getTableStatistics(OptimizerFactory.mockContext(ConnectContext.get(), null),
+                icebergTable, colMap, null, null, -1, versionRange);
+        Assertions.assertFalse(small.getColumnStatistic(k1).isUnknown());
+        Assertions.assertEquals(1.0, small.getColumnStatistic(k1).getMinValue(), 0.001);
+        Assertions.assertEquals(2.0, small.getColumnStatistic(k1).getMaxValue(), 0.001);
+
+        // plan_mode=distributed collects metadata with the (off) session switch: stay on the manifest-level estimate
+        Config.iceberg_column_statistics_auto_max_data_files = files;
+        String planMode = ConnectContext.get().getSessionVariable().getPlanMode();
+        try {
+            ConnectContext.get().getSessionVariable().setPlanMode("distributed");
+            Statistics distributed = metadata.getTableStatistics(
+                    OptimizerFactory.mockContext(ConnectContext.get(), null),
+                    icebergTable, colMap, null, null, -1, versionRange);
+            Assertions.assertTrue(distributed.getColumnStatistic(k1).isUnknown());
+        } finally {
+            ConnectContext.get().getSessionVariable().setPlanMode(planMode);
+        }
+
+        // one file over the limit, or the limit off: the manifest-level estimate, no column bounds
+        for (long limit : new long[] {files - 1, 0, -1}) {
+            Config.iceberg_column_statistics_auto_max_data_files = limit;
+            Statistics large = metadata.getTableStatistics(OptimizerFactory.mockContext(ConnectContext.get(), null),
+                    icebergTable, colMap, null, null, -1, versionRange);
+            Assertions.assertTrue(large.getColumnStatistic(k1).isUnknown(), "limit " + limit);
+        }
+    }
+
+    @Test
+    public void testBucketPartitionValuesAreNotTheNdvOfTheSourceColumn() {
+        IcebergMetadata metadata = newStatsMetadata();
+        // bucket(16, data): two buckets seen, but "data" itself may have any number of distinct values
+        mockedNativeTableA.newFastAppend()
+                .appendFile(DataFiles.builder(SPEC_A).withPath("/path/to/bucket-0.parquet").withFileSizeInBytes(10)
+                        .withPartitionPath("data_bucket=0").withRecordCount(100).build())
+                .appendFile(DataFiles.builder(SPEC_A).withPath("/path/to/bucket-1.parquet").withFileSizeInBytes(10)
+                        .withPartitionPath("data_bucket=1").withRecordCount(100).build())
+                .commit();
+        mockedNativeTableA.refresh();
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", Lists.newArrayList(new Column("id", INT), new Column("data", StringType.STRING)),
+                mockedNativeTableA, Maps.newHashMap());
+        ColumnRefOperator data = new ColumnRefOperator(3, StringType.STRING, "data", true);
+        Map<ColumnRefOperator, Column> colMap = new HashMap<>();
+        colMap.put(data, new Column("data", StringType.STRING));
+        TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(
+                mockedNativeTableA.currentSnapshot().snapshotId()));
+        new ConnectContext().setThreadLocalInfo();
+        ConnectContext.get().getSessionVariable().setEnableIcebergColumnStatistics(true);
+        Assertions.assertTrue(ConnectContext.get().getSessionVariable().enableReadIcebergPuffinNdv());
+
+        Statistics statistics = metadata.getTableStatistics(OptimizerFactory.mockContext(ConnectContext.get(), null),
+                icebergTable, colMap, null, null, -1, versionRange);
+        // the 0.5 x rows estimate of the 200 rows, not the 2 buckets
+        Assertions.assertEquals(100.0, statistics.getColumnStatistic(data).getDistinctValuesCount(), 0.001);
+    }
+
+    @Test
+    public void testTableStatisticsReportAppliedConjunctsSkippingLeafConjuncts() {
+        // identity partition k2: the k2 equality is applied; a constant or a bare boolean column is never asked about
+        mockedNativeTableB.newFastAppend().appendFile(FILE_B_1).appendFile(FILE_B_2).commit();
+        mockedNativeTableB.refresh();
+        List<Column> columns = Lists.newArrayList(new Column("k1", INT), new Column("k2", INT));
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", columns, mockedNativeTableB, Maps.newHashMap());
+        ColumnRefOperator k2 = new ColumnRefOperator(2, INT, "k2", true);
+        Map<ColumnRefOperator, Column> colMap = new HashMap<>();
+        colMap.put(k2, new Column("k2", INT));
+        ScalarOperator k2Eq = new BinaryPredicateOperator(BinaryType.EQ, k2, ConstantOperator.createInt(2));
+        ScalarOperator bareBoolean = new ColumnRefOperator(9, BOOLEAN, "flag", true);
+        OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
+        TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(mockedNativeTableB.currentSnapshot().snapshotId()));
+        for (ScalarOperator predicate : List.of(ConstantOperator.TRUE, ConstantOperator.FALSE, bareBoolean,
+                Utils.compoundAnd(k2Eq, bareBoolean), Utils.compoundAnd(k2Eq, ConstantOperator.TRUE))) {
+            Statistics statistics = newStatsMetadata().getTableStatistics(context, icebergTable, colMap, null,
+                    predicate, -1, versionRange);
+            Assertions.assertEquals(Statistics.StatsSource.TABLE_METADATA, statistics.getStatsSource(),
+                    predicate.toString());
+            List<ScalarOperator> expected = Utils.extractConjuncts(predicate).contains(k2Eq) ? List.of(k2Eq) : List.of();
+            Assertions.assertEquals(expected, statistics.getAppliedConjuncts(), predicate.toString());
+        }
+    }
+
+    private static Snapshot commitAfter(TestTables.TestTable table, Snapshot previous, Runnable commit) {
+        // a later snapshot carries a later timestamp than the one ANALYZE is dated at
+        while (System.currentTimeMillis() <= previous.timestampMillis()) {
+            Thread.onSpinWait();
+        }
+        commit.run();
+        return table.currentSnapshot();
+    }
+
+    private static DataFile dataFile(PartitionSpec spec, String name, long records) {
+        return DataFiles.builder(spec).withPath("/path/to/" + name + ".parquet").withFileSizeInBytes(20)
+                .withRecordCount(records).build();
+    }
+
+    private IcebergMetadata newChangesMetadata() {
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        return new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
+    }
+
+    private static TvrVersionRange at(Snapshot snapshot) {
+        return TvrTableSnapshot.of(Optional.of(snapshot.snapshotId()));
+    }
+
+    @Test
+    public void testPartitionSourceColumnNamesCoverEveryPartitionSpec() {
+        Schema schema = new Schema(required(1, "K1", Types.IntegerType.get()), required(2, "k2", Types.IntegerType.get()));
+        TestTables.TestTable table = create(schema, PartitionSpec.builderFor(schema).identity("k2").build(),
+                "tbPartitionSourceColumns", 2);
+        IcebergTable icebergTable = new IcebergTable(6, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", Lists.newArrayList(), table, Maps.newHashMap());
+        Assertions.assertEquals(Set.of("k2"), icebergTable.getPartitionSourceColumnNames());
+        Assertions.assertEquals(Set.of("k2"), icebergTable.getIdentityPartitionColumnNames());
+        // after evolving to bucket(K1), files of the older spec are still partitioned by k2, but k2 no longer holds
+        // one value per partition in every spec
+        table.updateSpec().removeField("k2").addField(org.apache.iceberg.expressions.Expressions.bucket("K1", 4))
+                .commit();
+        Assertions.assertEquals(Set.of("k1", "k2"), icebergTable.getPartitionSourceColumnNames());
+        Assertions.assertEquals(Set.of(), icebergTable.getIdentityPartitionColumnNames());
+    }
+
+    @Test
+    public void testGetChangesSinceAnalyze() {
+        IcebergMetadata metadata = newChangesMetadata();
+        Schema schema = new Schema(required(1, "k1", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        TestTables.TestTable table = create(schema, spec, "tbChangesSinceAnalyze", 2);
+        DataFile first = dataFile(spec, "changes-first", 3);
+        table.newAppend().appendFile(first).commit();
+        IcebergTable icebergTable = new IcebergTable(3, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", Lists.newArrayList(), table, Maps.newHashMap());
+        Snapshot analyzedSnapshot = table.currentSnapshot();
+        // ANALYZE wrote its statistics when the first snapshot was committed
+        long analyzedAt = analyzedSnapshot.timestampMillis();
+        Assertions.assertTrue(metadata.getChangesSinceAnalyze(icebergTable, at(analyzedSnapshot), analyzedAt)
+                .isUnchanged());
+
+        // appends since: their added records
+        Snapshot appended = commitAfter(table, analyzedSnapshot,
+                () -> table.newAppend().appendFile(dataFile(spec, "changes-appended", 2)).commit());
+        Assertions.assertEquals(2, metadata.getChangesSinceAnalyze(icebergTable, at(appended), analyzedAt)
+                .appendedRows());
+        // the version read, not the current one
+        Assertions.assertTrue(metadata.getChangesSinceAnalyze(icebergTable, at(analyzedSnapshot), analyzedAt)
+                .isUnchanged());
+
+        // a compaction rewrites files without changing rows
+        Snapshot rewritten = commitAfter(table, appended, () -> table.newRewrite()
+                .rewriteFiles(Set.of(first), Set.of(dataFile(spec, "changes-compacted", 3))).commit());
+        Assertions.assertEquals(2, metadata.getChangesSinceAnalyze(icebergTable, at(rewritten), analyzedAt)
+                .appendedRows());
+
+        // an overwrite, even one keeping the row count, changes which partitions hold the rows
+        Snapshot overwritten = commitAfter(table, rewritten, () -> table.newOverwrite()
+                .deleteFile(dataFile(spec, "changes-appended", 2)).addFile(dataFile(spec, "changes-swapped", 2))
+                .commit());
+        Assertions.assertTrue(metadata.getChangesSinceAnalyze(icebergTable, at(overwritten), analyzedAt)
+                .isUnknown());
+
+        // the history ends before ANALYZE (an ANALYZE older than the table's first snapshot kept)
+        Assertions.assertTrue(metadata.getChangesSinceAnalyze(icebergTable, at(appended), analyzedAt - 1).isUnknown());
+        // an incremental read, no snapshot
+        Assertions.assertTrue(metadata.getChangesSinceAnalyze(icebergTable,
+                TvrTableDelta.of(TvrVersion.of(analyzedSnapshot.snapshotId()), TvrVersion.of(appended.snapshotId())),
+                analyzedAt).isUnknown());
+        Assertions.assertTrue(metadata.getChangesSinceAnalyze(icebergTable, TvrTableSnapshot.empty(), analyzedAt)
+                .isUnknown());
+    }
+
+    @Test
+    public void testChangesSinceAnalyzeOnlyLookAfterIt() {
+        // ANALYZE is not bound to one snapshot: deletes and overwrites committed before it wrote its statistics are
+        // part of what it measured, whatever snapshot it read
+        IcebergMetadata metadata = newChangesMetadata();
+        Schema schema = new Schema(required(1, "k1", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        TestTables.TestTable table = create(schema, spec, "tbChangesSinceAnalyzeBefore", 2);
+        DataFile data = dataFile(spec, "changes-before-data", 3);
+        table.newAppend().appendFile(data).commit();
+        table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                .withPath("/path/to/changes-before-pos.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(10).withRecordCount(1).build()).commit();
+        Snapshot overwritten = commitAfter(table, table.currentSnapshot(), () -> table.newOverwrite().deleteFile(data)
+                .addFile(dataFile(spec, "changes-before-swapped", 3)).commit());
+        IcebergTable icebergTable = new IcebergTable(4, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", Lists.newArrayList(), table, Maps.newHashMap());
+        Assertions.assertTrue(metadata.getChangesSinceAnalyze(icebergTable, at(overwritten),
+                overwritten.timestampMillis()).isUnchanged());
+        Snapshot appended = commitAfter(table, overwritten,
+                () -> table.newAppend().appendFile(dataFile(spec, "changes-before-appended", 5)).commit());
+        Assertions.assertEquals(5, metadata.getChangesSinceAnalyze(icebergTable, at(appended),
+                overwritten.timestampMillis()).appendedRows());
+    }
+
+    @Test
+    public void testIsSmallSnapshotForFileLevelStats() {
+        mockedNativeTableB.newFastAppend().appendFile(FILE_B_3).commit();
+        mockedNativeTableB.refresh();
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", Lists.newArrayList(), mockedNativeTableB, Maps.newHashMap());
+        long files = Long.parseLong(mockedNativeTableB.currentSnapshot().summary().get("total-data-files"));
+        TvrVersionRange current = TvrTableSnapshot.of(Optional.of(mockedNativeTableB.currentSnapshot().snapshotId()));
+
+        Config.iceberg_column_statistics_auto_max_data_files = files;
+        Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, current));
+        Config.iceberg_column_statistics_auto_max_data_files = files - 1;
+        Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, current));
+        Config.iceberg_column_statistics_auto_max_data_files = 0;
+        Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, current));
+
+        // no snapshot to read the size from keeps the manifest-level estimate
+        Config.iceberg_column_statistics_auto_max_data_files = Long.MAX_VALUE;
+        Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable,
+                TvrTableSnapshot.of(Optional.of(123456789L))));
+        Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, TvrTableSnapshot.empty()));
+
+        // a snapshot with delete files is not bounded by its data file count (every task copies its delete files)
+        Schema v2Schema = new Schema(required(1, "k1", Types.IntegerType.get()));
+        PartitionSpec v2Spec = PartitionSpec.unpartitioned();
+        TestTables.TestTable v2Table = create(v2Schema, v2Spec, "tbSmallSnapshotDeletes", 2);
+        v2Table.newAppend().appendFile(DataFiles.builder(v2Spec).withPath("/path/to/small-snapshot-data.parquet")
+                .withFileSizeInBytes(20).withRecordCount(3).build()).commit();
+        IcebergTable v2IcebergTable = new IcebergTable(2, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", Lists.newArrayList(), v2Table, Maps.newHashMap());
+        Config.iceberg_column_statistics_auto_max_data_files = 10;
+        Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable,
+                TvrTableSnapshot.of(Optional.of(v2Table.currentSnapshot().snapshotId()))));
+        v2Table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(v2Spec).ofEqualityDeletes(1)
+                .withPath("/path/to/small-snapshot-eq.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(10).withRecordCount(1).build()).commit();
+        Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable,
+                TvrTableSnapshot.of(Optional.of(v2Table.currentSnapshot().snapshotId()))));
     }
 
     @Test
@@ -5320,6 +5865,113 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertEquals(FILE_A.specId(), Iterables.getOnlyElement(oldFileTask.deletes()).specId());
     }
 
+    @Test
+    public void testPositionDeleteUsesReferencedDataFilePartitionWithinSameSpec() throws Exception {
+        // Reproduces the timestamptz month-boundary mismatch (and any legacy mispartitioned file)
+        // within a single partition spec: the data file lives in month 2026-02 (673), while BE
+        // recomputed the delete file path into month 2026-03 (674). Commit must bind the delete
+        // file to the referenced data file's own partition (673) so all engines (including Iceberg
+        // 1.4.3 that indexes deletes by (spec_id, partition)) apply it.
+        org.apache.iceberg.Schema tsSchema = new org.apache.iceberg.Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "visit_start_time", Types.TimestampType.withZone())
+        );
+        PartitionSpec monthSpec = PartitionSpec.builderFor(tsSchema).month("visit_start_time").build();
+        TestTables.TestTable table = create(tsSchema, monthSpec, "ta_v2_timestamptz_pos_delete", 2);
+
+        DataFile febDataFile = DataFiles.builder(monthSpec)
+                .withPath(table.location() + "/data/visit_start_time_month=2026-02/data.parquet")
+                .withFileSizeInBytes(100)
+                .withPartition(IcebergPartitionData.partitionDataFromPath(
+                        "visit_start_time_month=2026-02", "0", monthSpec))
+                .withRecordCount(2)
+                .build();
+        table.newFastAppend().appendFile(febDataFile).commit();
+
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT,
+                new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG),
+                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
+        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
+                "iceberg_table", "", Lists.newArrayList(), table, Maps.newHashMap());
+        new Expectations(metadata) {
+            {
+                metadata.getTable((ConnectContext) any, anyString, anyString);
+                result = icebergTable;
+                minTimes = 0;
+            }
+        };
+        new MockUp<NodeMgr>() {
+            @Mock
+            public Frontend getMySelf() {
+                return new Frontend(FrontendNodeType.LEADER, "test-fe", "127.0.0.1", 9010);
+            }
+        };
+        new MockUp<Frontend>() {
+            @Mock
+            public String getFeVersion() {
+                return "test-version";
+            }
+        };
+
+        String wrongMarchDir = table.location() + "/data/visit_start_time_month=2026-03/";
+        TIcebergDataFile deleteFile = new TIcebergDataFile();
+        deleteFile.setPath(wrongMarchDir + "delete.parquet");
+        deleteFile.setFormat("parquet");
+        deleteFile.setRecord_count(1);
+        deleteFile.setFile_size_in_bytes(100);
+        deleteFile.setPartition_path(wrongMarchDir);
+        deleteFile.setPartition_null_fingerprint("0");
+        deleteFile.setFile_content(TIcebergFileContent.POSITION_DELETES);
+        deleteFile.setReferenced_data_file(febDataFile.location());
+        deleteFile.setColumn_stats(new TIcebergColumnStats());
+
+        TSinkCommitInfo commitInfo = new TSinkCommitInfo();
+        commitInfo.setIceberg_data_file(deleteFile);
+        IcebergMetadata.IcebergSinkExtra extra = new IcebergMetadata.IcebergSinkExtra();
+        extra.setWriteSpecId(monthSpec.specId());
+        extra.setBaseSnapshotId(table.currentSnapshot().snapshotId());
+
+        metadata.finishSink("iceberg_db", "iceberg_table", Lists.newArrayList(commitInfo), null, extra, connectContext);
+        table.refresh();
+
+        FileScanTask task = Iterables.getOnlyElement(table.newScan().planFiles());
+        DeleteFile committed = Iterables.getOnlyElement(task.deletes());
+        Assertions.assertEquals(febDataFile.specId(), committed.specId());
+        Assertions.assertEquals(febDataFile.partition(), committed.partition());
+    }
+
+    @Test
+    public void testRowDeltaPositionDeleteUsesReferencedDataFilePartitionWhenPartitionUpdated() throws Exception {
+        // Simulates an UPDATE/MERGE that moves a row from data_bucket=0 to data_bucket=2:
+        // BE's row-delta sink emits the delete file with the new partition path (data_bucket=2),
+        // but the committed delete file must stay in FILE_A's original partition (data_bucket=0).
+        TestTables.TestTable table = create(SCHEMA_A, SPEC_A, "ta_v2_update_partition_col", 2);
+        table.newFastAppend().appendFile(FILE_A).commit();
+
+        TIcebergDataFile newDataFile = new TIcebergDataFile();
+        newDataFile.setPath(table.location() + "/data/data_bucket=2/updated.parquet");
+        newDataFile.setFormat("parquet");
+        newDataFile.setRecord_count(1);
+        newDataFile.setSplit_offsets(Lists.newArrayList(4L));
+        newDataFile.setPartition_path(table.location() + "/data/data_bucket=2/");
+        newDataFile.setFile_size_in_bytes(100);
+        newDataFile.setPartition_null_fingerprint("0");
+        newDataFile.setColumn_stats(new TIcebergColumnStats());
+
+        commitPositionDeleteOfFileA(table, table.spec().specId(), "data_bucket=2/", "0", newDataFile);
+
+        FileScanTask oldFileTask = Iterables.getOnlyElement(Iterables.filter(table.newScan().planFiles(),
+                task -> task.file().location().equals(FILE_A.location())));
+        DeleteFile committedDelete = Iterables.getOnlyElement(oldFileTask.deletes());
+        Assertions.assertEquals(FILE_A.specId(), committedDelete.specId());
+        Assertions.assertEquals(FILE_A.partition(), committedDelete.partition());
+
+        FileScanTask newFileTask = Iterables.getOnlyElement(Iterables.filter(table.newScan().planFiles(),
+                task -> task.file().location().equals(newDataFile.getPath())));
+        Assertions.assertEquals(2, newFileTask.file().partition().get(0, Integer.class));
+        Assertions.assertTrue(newFileTask.deletes().isEmpty());
+    }
+
     private void commitPositionDeleteOfFileA(TestTables.TestTable table, int writeSpecId, String relativePartitionPath,
                                              String nullFingerprint, TIcebergDataFile... newDataFiles)
             throws Exception {
@@ -6694,7 +7346,7 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     @Test
-    public void testSplitFileScanTaskUsesTableScanUtilForNonPositionDeleteTasks() throws Exception {
+    public void testSplitFileScanTaskMergesSmallSplitsWithoutPositionDeletes() throws Exception {
         IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
         IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
                 Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
@@ -6703,23 +7355,95 @@ public class IcebergMetadataTest extends TableTestBase {
         DeleteFile deleteFile = Mockito.mock(DeleteFile.class);
         Mockito.when(deleteFile.content()).thenReturn(FileContent.EQUALITY_DELETES);
         Mockito.when(task.deletes()).thenReturn(List.of(deleteFile));
+        Mockito.when(task.start()).thenReturn(0L);
+        Mockito.when(task.length()).thenReturn(180L);
 
-        CloseableIterable<FileScanTask> expectedIterable = CloseableIterable.withNoopClose(List.of(task));
+        FileScanTask splitTask1 = Mockito.mock(FileScanTask.class);
+        Mockito.when(splitTask1.start()).thenReturn(4L);
+        Mockito.when(splitTask1.length()).thenReturn(60L);
+        FileScanTask splitTask2 = Mockito.mock(FileScanTask.class);
+        Mockito.when(splitTask2.start()).thenReturn(64L);
+        Mockito.when(splitTask2.length()).thenReturn(60L);
+        FileScanTask splitTask3 = Mockito.mock(FileScanTask.class);
+        Mockito.when(splitTask3.start()).thenReturn(124L);
+        Mockito.when(splitTask3.length()).thenReturn(56L);
+        Mockito.when(task.split(128L)).thenReturn(List.of(splitTask1, splitTask2, splitTask3));
+
+        List<FileScanTask> actualTasks = invokeSplitFileScanTask(metadata, task, 128L);
+
+        // 60 + 60 fits in 128; adding 56 would not
+        Assertions.assertEquals(2, actualTasks.size());
+        Assertions.assertEquals(4L, actualTasks.get(0).start());
+        Assertions.assertEquals(120L, actualTasks.get(0).length());
+        Assertions.assertEquals(124L, actualTasks.get(1).start());
+        Assertions.assertEquals(56L, actualTasks.get(1).length());
+        Assertions.assertSame(task.deletes(), actualTasks.get(0).deletes());
+    }
+
+    // Iceberg splits a Parquet file into one task per split offset (row group) whatever the target size; a small file
+    // with several row groups must become one scan range.
+    @Test
+    public void testSplitFileScanTaskMergesRowGroupsOfSmallFile() throws Exception {
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
+        FileScanTask task = planRowGroupFile(mockedNativeTableA, 1000L, List.of(4L, 300L, 600L));
+        long targetSplitSize = 64L * 1024 * 1024;
+        Assertions.assertEquals(3, Lists.newArrayList(task.split(targetSplitSize)).size());
+
+        List<FileScanTask> actualTasks = invokeSplitFileScanTask(metadata, task, targetSplitSize);
+
+        Assertions.assertEquals(1, actualTasks.size());
+        Assertions.assertEquals(4L, actualTasks.get(0).start());
+        Assertions.assertEquals(996L, actualTasks.get(0).length());
+        Assertions.assertSame(task.file(), actualTasks.get(0).file());
+    }
+
+    // Only small row groups are merged, up to 4 MB: bigger ones keep a scan range each so that they are scanned in
+    // parallel, even when the file is far below the target split size.
+    @Test
+    public void testSplitFileScanTaskKeepsBigRowGroupsApart() throws Exception {
+        IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
+        IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
+                Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES);
+        long mb = 1024L * 1024;
+        // row groups: three of 1 MB, one of 5 MB, one of 4 MB
+        FileScanTask task = planRowGroupFile(mockedNativeTableA, 12 * mb, List.of(4L, mb, 2 * mb, 3 * mb, 8 * mb));
+
+        List<FileScanTask> actualTasks = invokeSplitFileScanTask(metadata, task, 64 * mb);
+
+        Assertions.assertEquals(3, actualTasks.size());
+        Assertions.assertEquals(4L, actualTasks.get(0).start());
+        Assertions.assertEquals(3 * mb - 4, actualTasks.get(0).length());
+        Assertions.assertEquals(3 * mb, actualTasks.get(1).start());
+        Assertions.assertEquals(5 * mb, actualTasks.get(1).length());
+        Assertions.assertEquals(8 * mb, actualTasks.get(2).start());
+        Assertions.assertEquals(4 * mb, actualTasks.get(2).length());
+    }
+
+    private static FileScanTask planRowGroupFile(org.apache.iceberg.Table table, long fileSize, List<Long> splitOffsets) {
+        DataFile file = DataFiles.builder(table.spec())
+                .withPath("/path/to/row-groups.parquet")
+                .withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(fileSize)
+                .withPartitionPath("data_bucket=0")
+                .withRecordCount(3000)
+                .withSplitOffsets(splitOffsets)
+                .build();
+        table.newAppend().appendFile(file).commit();
+        List<FileScanTask> tasks = Lists.newArrayList(table.newScan().planFiles());
+        Assertions.assertEquals(1, tasks.size());
+        return tasks.get(0);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<FileScanTask> invokeSplitFileScanTask(IcebergMetadata metadata, FileScanTask task,
+                                                              long targetSplitSize) throws Exception {
         Method splitMethod = IcebergMetadata.class.getDeclaredMethod("splitFileScanTask",
                 FileScanTask.class, long.class);
         splitMethod.setAccessible(true);
-
-        try (MockedStatic<TableScanUtil> tableScanUtilMock = Mockito.mockStatic(TableScanUtil.class)) {
-            tableScanUtilMock.when(() -> TableScanUtil.splitFiles(Mockito.any(), Mockito.eq(128L)))
-                    .thenReturn(expectedIterable);
-
-            CloseableIterable<FileScanTask> actualIterable =
-                    (CloseableIterable<FileScanTask>) splitMethod.invoke(metadata, task, 128L);
-
-            Assertions.assertSame(expectedIterable, actualIterable);
-            tableScanUtilMock.verify(() -> TableScanUtil.splitFiles(Mockito.any(), Mockito.eq(128L)),
-                    Mockito.times(1));
-        }
+        return Lists.newArrayList(
+                (CloseableIterable<FileScanTask>) splitMethod.invoke(metadata, task, targetSplitSize));
     }
 
     private CreateTableStmt buildIcebergCreateTableStmt(String dbName, String tableName,

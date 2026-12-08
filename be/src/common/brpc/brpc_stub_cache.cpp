@@ -14,9 +14,13 @@
 
 #include "common/brpc/brpc_stub_cache.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "base/failpoint/fail_point.h"
 #include "base/metrics.h"
 #include "base/time/time.h"
+#include "common/config_exec_flow_fwd.h"
 #include "common/config_network_fwd.h"
 #include "gen_cpp/internal_service.pb.h"
 #ifndef __APPLE__
@@ -24,6 +28,8 @@
 #endif
 
 namespace starrocks {
+
+DEFINE_FAIL_POINT(brpc_stub_cache_create_stub_failed);
 
 namespace {
 
@@ -171,16 +177,17 @@ BrpcStubCache::~BrpcStubCache() {
 }
 
 void BrpcStubCache::reset_failed_channels() {
-    std::vector<std::pair<butil::EndPoint, std::vector<std::shared_ptr<PInternalService_RecoverableStub>>>> pools;
+    std::vector<std::pair<butil::EndPoint, std::shared_ptr<StubPool>>> pools;
     {
         std::lock_guard<SpinLock> l(_lock);
         pools.reserve(_stub_map.size());
         for (auto& entry : _stub_map) {
-            pools.emplace_back(entry.first, entry.second->_stubs);
+            pools.emplace_back(entry.first, entry.second);
         }
     }
-    // Reset outside the lock
-    for (const auto& [endpoint, stubs] : pools) {
+    // Snapshot each pool without holding the cache lock, then reset outside both locks.
+    for (const auto& [endpoint, pool] : pools) {
+        const auto stubs = pool->snapshot_stubs();
         size_t num_reset = 0;
         for (const auto& stub : stubs) {
             if (stub->reset_channel_if_failed()) {
@@ -204,7 +211,7 @@ bool BrpcStubCache::replace_cleanup_task_locked(const butil::EndPoint& endpoint,
     return false;
 }
 
-std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::get_stub(const butil::EndPoint& endpoint) {
+std::shared_ptr<BrpcStubCache::StubPool> BrpcStubCache::get_or_create_pool(const butil::EndPoint& endpoint) {
     std::lock_guard<SpinLock> l(_lock);
 
     auto stub_pool = _stub_map.seek(endpoint);
@@ -221,13 +228,17 @@ std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::get_stub(const 
         if (!status.ok()) {
             LOG(WARNING) << "Failed to schedule brpc cleanup task: " << endpoint;
             _stub_map.erase(endpoint);
-            return new_pool->get_or_create(endpoint);
+            return new_pool;
         }
     } else {
         (*stub_pool)->_cleanup_task->renew_deadline_locked(absolute_deadline_us(config::brpc_stub_expire_s));
     }
 
-    return (*stub_pool)->get_or_create(endpoint);
+    return *stub_pool;
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::get_stub(const butil::EndPoint& endpoint) {
+    return get_or_create_pool(endpoint)->get_or_create(endpoint);
 }
 
 std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::get_stub(const TNetworkAddress& taddr) {
@@ -254,6 +265,11 @@ std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::get_stub(const 
     return get_stub(endpoint);
 }
 
+StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> BrpcStubCache::acquire_least_loaded_stub(
+        const butil::EndPoint& endpoint) {
+    return get_or_create_pool(endpoint)->acquire_least_loaded(endpoint);
+}
+
 BrpcStubCache::StubPool::StubPool() {
     _stubs.reserve(config::brpc_max_connections_per_server);
 }
@@ -263,21 +279,73 @@ BrpcStubCache::StubPool::~StubPool() {
     _cleanup_task.reset();
 }
 
+std::vector<std::shared_ptr<PInternalService_RecoverableStub>> BrpcStubCache::StubPool::snapshot_stubs() {
+    std::lock_guard l(_mutex);
+    return _stubs;
+}
+
 std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::StubPool::get_or_create(
         const butil::EndPoint& endpoint) {
+    std::lock_guard l(_mutex);
     if (UNLIKELY(_stubs.size() < config::brpc_max_connections_per_server)) {
-        auto stub =
-                std::make_shared<PInternalService_RecoverableStub>(endpoint, "", static_cast<int64_t>(_stubs.size()));
-        if (!stub->reset_channel().ok()) {
-            return nullptr;
-        }
-        _stubs.push_back(stub);
-        return stub;
+        return _create_stub_locked(endpoint);
     }
     if (++_idx >= config::brpc_max_connections_per_server) {
         _idx = 0;
     }
     return _stubs[_idx];
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> BrpcStubCache::StubPool::_create_stub_locked(
+        const butil::EndPoint& endpoint) {
+    FAIL_POINT_TRIGGER_RETURN(brpc_stub_cache_create_stub_failed, nullptr);
+    auto stub = std::make_shared<PInternalService_RecoverableStub>(endpoint, "", static_cast<int64_t>(_stubs.size()));
+    if (!stub->reset_channel().ok()) {
+        return nullptr;
+    }
+    _stubs.push_back(stub);
+    return stub;
+}
+
+StatusOr<std::shared_ptr<PInternalService_RecoverableStub>> BrpcStubCache::StubPool::acquire_least_loaded(
+        const butil::EndPoint& endpoint) {
+    std::lock_guard l(_mutex);
+    const size_t size = _stubs.size();
+    size_t selected = 0;
+    int64_t minimum = std::numeric_limits<int64_t>::max();
+    const int64_t batch_bytes = std::max<int64_t>(config::max_transmit_batched_bytes, 1);
+    if (size > 0) {
+        const size_t start = static_cast<size_t>(_last_least_loaded_idx + 1) % size;
+        for (size_t offset = 0; offset < size; ++offset) {
+            const size_t index = (start + offset) % size;
+            const int64_t in_flight = _stubs[index]->num_in_flight_rpcs();
+            if (in_flight == 0) {
+                _last_least_loaded_idx = static_cast<int64_t>(index);
+                return _stubs[index];
+            }
+            const int64_t load = in_flight + _stubs[index]->num_in_flight_payload_bytes() / batch_bytes;
+            if (load < minimum) {
+                minimum = load;
+                selected = index;
+            }
+        }
+    }
+
+    if (size < config::brpc_max_connections_per_server) {
+        auto stub = _create_stub_locked(endpoint);
+        if (stub != nullptr) {
+            _last_least_loaded_idx = static_cast<int64_t>(size);
+            return stub;
+        }
+        LOG(WARNING) << "Failed to create bRPC stub on contention for endpoint: " << endpoint;
+    }
+
+    if (_stubs.empty()) {
+        return Status::ServiceUnavailable("empty bRPC stub pool");
+    }
+    // If no idle stub exists and the pool cannot grow, reuse the least-loaded busy stub.
+    _last_least_loaded_idx = static_cast<int64_t>(selected);
+    return _stubs[selected];
 }
 
 void HttpBrpcStubCache::initialize(BthreadTimer* timer) {

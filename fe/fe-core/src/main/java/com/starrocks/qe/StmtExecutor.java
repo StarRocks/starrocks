@@ -62,6 +62,7 @@ import com.starrocks.catalog.PartitionAccessTimeMgr;
 import com.starrocks.catalog.ResourceGroup;
 import com.starrocks.catalog.ResourceGroupClassifier;
 import com.starrocks.catalog.Table;
+import com.starrocks.catalog.TableFunctionTable;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.common.AnalysisException;
@@ -152,6 +153,7 @@ import com.starrocks.qe.recursivecte.RecursiveCTEAstCheck;
 import com.starrocks.qe.recursivecte.RecursiveCTEExecutor;
 import com.starrocks.qe.scheduler.Coordinator;
 import com.starrocks.qe.scheduler.FeExecuteCoordinator;
+import com.starrocks.qe.scheduler.PlanSizeLimit;
 import com.starrocks.qe.scheduler.dag.ExecutionFragment;
 import com.starrocks.qe.scheduler.dag.FragmentInstance;
 import com.starrocks.qe.scheduler.dag.JobSpec;
@@ -350,6 +352,9 @@ public class StmtExecutor {
     private static final Gson GSON = new Gson();
 
     private static final AtomicLong STMT_ID_GENERATOR = new AtomicLong(0);
+    // How long an unload with file_name_prefix waits for its writers to stop before it gives up its claim on the
+    // path and prefix, see releaseFileNamePrefixOnceWritersStop.
+    private static final long FILE_NAME_PREFIX_RELEASE_WAIT_MS = 30_000L;
     // Timers named by fixed strings in the planner and scheduler.
     private static final List<String> PLANNER_STAGE_TIMERS = List.of(
             "Parser", "Total", "Analyzer", "Lock", "Transformer", "Optimizer", "ExecPlanBuild", "Prepare", "Deploy");
@@ -1397,6 +1402,9 @@ public class StmtExecutor {
                 context.getState().setErrType(QueryState.ErrType.IGNORE_ERR);
             } else if (e instanceof SqlBlacklistedException) {
                 context.getState().setErrType(QueryState.ErrType.BLACKLISTED);
+            } else if (e instanceof PlanSizeLimit.ExceededException) {
+                // Raised after planning but caused by the query itself, not by the cluster.
+                context.getState().setErrType(QueryState.ErrType.ANALYSIS_ERR);
             } else if (e instanceof TimeoutException) {
                 context.getState().setErrType(QueryState.ErrType.EXEC_TIME_OUT);
             } else if (e instanceof NoAliveBackendException) {
@@ -3794,6 +3802,7 @@ public class StmtExecutor {
         long estimateScanFileSize = 0;
         TransactionStatus txnStatus = TransactionStatus.ABORTED;
         boolean insertError = false;
+        boolean fileNamePrefixClaimed = false;
         String trackingSql = "";
         try {
             coord = getCoordinatorFactory().createInsertScheduler(
@@ -3867,6 +3876,9 @@ public class StmtExecutor {
                 return;
             }
 
+            if (targetTable instanceof TableFunctionTable) {
+                fileNamePrefixClaimed = ((TableFunctionTable) targetTable).claimFileNamePrefix();
+            }
             coord.exec();
             coord.setTopProfileSupplier(this::buildTopLevelProfile);
             coord.setExecPlan(execPlan);
@@ -4235,6 +4247,10 @@ public class StmtExecutor {
             }
             throw new StarRocksException(t.getMessage(), t);
         } finally {
+            if (fileNamePrefixClaimed) {
+                // before unregisterQuery: the final reports of the writers it waits for go through the registry
+                releaseFileNamePrefixOnceWritersStop((TableFunctionTable) targetTable);
+            }
             QeProcessorImpl.INSTANCE.unregisterQuery(context.getExecutionId());
             if (insertError) {
                 try {
@@ -4303,6 +4319,31 @@ public class StmtExecutor {
         }
         // filterRows may be overflow when to convert it into int, use `saturatedCast` to avoid overflow
         context.getState().setOk(loadedRows, Ints.saturatedCast(filteredRows), sb.toString());
+    }
+
+    /**
+     * The files of an unload with file_name_prefix carry no query id, and a cancelled sink deletes the files it
+     * committed by name. A failed, timed-out or killed unload has only asked its backends to stop, so its claim on
+     * the path and prefix is held until every writer has stopped: an unload started right after it would otherwise
+     * write files that these writers still replace or delete. After a successful unload the writers have stopped
+     * already and nothing is waited for. The wait is bounded so that the statement returns even when a backend
+     * cannot be reached; the claim is released then although such a writer may still run.
+     */
+    private void releaseFileNamePrefixOnceWritersStop(TableFunctionTable table) {
+        try {
+            if (coord != null && !coord.waitForTableFunctionTableSinksToStop(FILE_NAME_PREFIX_RELEASE_WAIT_MS)) {
+                LOG.warn("release file_name_prefix \"{}\" under \"{}\" of query {} while some writers have not " +
+                                "reported that they stopped after {}ms", table.getFileNamePrefix(), table.getPath(),
+                        DebugUtil.printId(context.getExecutionId()), FILE_NAME_PREFIX_RELEASE_WAIT_MS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            LOG.warn("release file_name_prefix \"{}\" under \"{}\" of query {} without waiting for its writers: " +
+                            "interrupted", table.getFileNamePrefix(), table.getPath(),
+                    DebugUtil.printId(context.getExecutionId()));
+        } finally {
+            table.releaseFileNamePrefix();
+        }
     }
 
     private void abortPaimonSink(String catalogName, String dbName, String tableName) {

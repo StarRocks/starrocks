@@ -75,10 +75,16 @@ public class KafkaTaskInfo extends RoutineLoadTaskInfo {
     // offset is the latest existing message offset + 1
     private Map<Integer, Long> latestPartOffset;
 
+    // A task keeps the execution mode its job had when the task was created. ALTER needs the job PAUSED, which drops its
+    // tasks; the executor of a dropped coordinated round may still be finishing it, see
+    // RoutineLoadJob.markCoordinatedRoundStarted.
+    private final boolean coordinated;
+
     public KafkaTaskInfo(UUID id, RoutineLoadJob job, long taskScheduleIntervalMs, long timeToExecuteMs,
                          Map<Integer, Long> partitionIdToOffset, long taskTimeoutMs) {
         super(id, job, taskScheduleIntervalMs, timeToExecuteMs, taskTimeoutMs);
         this.partitionIdToOffset = partitionIdToOffset;
+        this.coordinated = job.getExecutionMode() == RoutineLoadExecutionMode.COORDINATED;
     }
 
     public KafkaTaskInfo(long timeToExecuteMs, KafkaTaskInfo kafkaTaskInfo, Map<Integer, Long> partitionIdToOffset,
@@ -91,10 +97,21 @@ public class KafkaTaskInfo extends RoutineLoadTaskInfo {
         super(UUIDUtil.genUUID(), kafkaTaskInfo.getJob(), kafkaTaskInfo.getTaskScheduleIntervalMs(), timeToExecuteMs,
                 kafkaTaskInfo.getBeId(), tastTimeoutMs);
         this.partitionIdToOffset = partitionIdToOffset;
+        this.coordinated = kafkaTaskInfo.isCoordinated();
+    }
+
+    @Override
+    public boolean isCoordinated() {
+        return coordinated;
     }
 
     public List<Integer> getPartitions() {
         return new ArrayList<>(partitionIdToOffset.keySet());
+    }
+
+    // partition -> the offset to consume from
+    public Map<Integer, Long> getPartitionIdToOffset() {
+        return partitionIdToOffset;
     }
 
     // checkReadyToExecuteFast compares the local latest partition offset and the consumed offset.
@@ -234,6 +251,9 @@ public class KafkaTaskInfo extends RoutineLoadTaskInfo {
         result.append("Progress:").append(gson.toJson(partitionIdToOffset));
         result.append(",");
         result.append("LatestOffset:").append(gson.toJson(latestPartOffset));
+        if (isExecutedCoordinated()) {
+            result.append(",").append("Nodes:").append(gson.toJson(getInstanceNodeIds()));
+        }
         return result.toString();
     }
 

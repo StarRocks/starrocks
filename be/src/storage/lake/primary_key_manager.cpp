@@ -62,6 +62,7 @@
 #include "storage/tablet_schema.h"
 #include "storage/tablet_updates.h"
 #include "storage/utils.h"
+#include "storage_primitive/flat_json_config.h"
 #include "storage_primitive/primary_key_encoder.h"
 
 namespace starrocks::lake {
@@ -116,8 +117,7 @@ static Status apply_opcompaction_to_metadata(const TabletMetadata& metadata, con
 PrimaryKeyManager::PrimaryKeyManager(std::shared_ptr<LocationProvider> location_provider, MemTracker* mem_tracker)
         : _index_cache(std::numeric_limits<size_t>::max()),
           _update_state_cache(std::numeric_limits<size_t>::max()),
-          _location_provider(std::move(location_provider)),
-          _pk_index_shards(config::pk_index_map_shard_size) {
+          _location_provider(std::move(location_provider)) {
     _primary_key_mem_tracker = mem_tracker;
     const int64_t preload_mem_limit = _calc_preload_mem_limit();
     _update_state_mem_tracker =
@@ -134,10 +134,6 @@ PrimaryKeyManager::PrimaryKeyManager(std::shared_ptr<LocationProvider> location_
 PrimaryKeyManager::~PrimaryKeyManager() {
     _index_cache.clear();
     _update_state_cache.clear();
-}
-
-PrimaryKeyManager::PkIndexShard& PrimaryKeyManager::_get_pk_index_shard(int64_t tabletId) {
-    return _pk_index_shards[tabletId & (config::pk_index_map_shard_size - 1)];
 }
 
 inline std::string cache_key(uint32_t tablet_id, int64_t txn_id) {
@@ -312,9 +308,6 @@ StatusOr<TabletMetadataPtr> PrimaryKeyManager::flush_pk_memtable(const TabletMet
     }
     const int64_t tablet_id = metadata->id();
     const int64_t base_version = metadata->version();
-
-    lock_shard_pk_index_shard(tablet_id);
-    DeferOp unlock_shard([&] { unlock_shard_pk_index_shard(tablet_id); });
 
     // Single mutable deep-copy of metadata. The MetaFileBuilder requires a
     // MutableTabletMetadataPtr, and LakePersistentIndex::commit writes the
@@ -546,7 +539,12 @@ Status PrimaryKeyManager::publish_primary_key_tablet(const TxnLogPB_OpWrite& op_
     bool skip_early_sst_compact = false;
     const bool is_row_mode_partial_update =
             op_write.has_txn_meta() && op_write.rewrite_segments_meta_size() > 0 && op_write.rowset().num_rows() > 0;
-    const bool use_parallel_partial_update = is_row_mode_partial_update && local_segments > 1;
+    // A flexible partial update (flexible_row) publishes its segments one by one: a segment whose rows repeat
+    // a key of an earlier segment of this load must read that segment's merged row as the current value of
+    // the columns its own rows do not declare, which only exists once the earlier segment is in the index.
+    const bool flexible_partial_update = op_write.has_txn_meta() && op_write.txn_meta().flexible_partial_update();
+    const bool use_parallel_partial_update =
+            is_row_mode_partial_update && local_segments > 1 && !flexible_partial_update;
 
     // 2. Process segments in batches. In parallel mode, each batch runs Phase 1 (parallel
     // load+rewrite) then Phase 2 (sequential _do_update), releasing upserts per batch to
@@ -988,6 +986,13 @@ Status PrimaryKeyManager::_handle_column_upsert_mode(const TxnLogPB_OpWrite& op_
                 static_cast<size_t>(std::max<int32_t>(1, config::column_mode_partial_update_insert_batch_size));
 
         SegmentWriterOptions wopts;
+        // The inserted rows are written as a full-schema segment (writer.init() below takes every
+        // column), so a JSON column's physical form is re-derived here. |metadata| is the
+        // version-pinned publish metadata, so this is the table's own config, not a cache probe.
+        if (metadata->has_flat_json_config()) {
+            wopts.flat_json_config = std::make_shared<FlatJsonConfig>();
+            wopts.flat_json_config->update(metadata->flat_json_config());
+        }
         WritableFileOptions fopts{.sync_on_close = true, .mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE};
         if (config::enable_transparent_data_encryption) {
             ASSIGN_OR_RETURN(auto pair, KeyCache::instance().create_encryption_meta_pair_using_current_kek());
@@ -2001,9 +2006,8 @@ Status PrimaryKeyManager::get_column_values(const RowsetUpdateStateParams& param
             // stays at zero, and the delete vectors and schemas sharing the cache get flushed out
             // with it. Going through TabletManager::load_segment anyway would also be strictly more
             // expensive than the static open, because it hands the Segment a TabletManager and every
-            // column index load then calls update_cache_size(), which walks all of the segment's
-            // column readers and takes a cache lock. The static open leaves that pointer null and
-            // skips the whole accounting path.
+            // column index load then calls update_cache_size(), which takes a cache lock. The static
+            // open leaves that pointer null and skips the whole accounting path.
             //
             // Comparing the cache's own usage against its capacity does NOT work as a signal -- an LRU
             // evicts to stay under capacity, so it reports room even while it thrashes.

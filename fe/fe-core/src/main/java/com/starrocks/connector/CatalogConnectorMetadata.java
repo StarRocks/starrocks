@@ -35,6 +35,7 @@ import com.starrocks.connector.informationschema.InformationSchemaMetadata;
 import com.starrocks.connector.metadata.MetadataTable;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.metadata.TableMetaMetadata;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.connector.unified.UnifiedMetadata;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
@@ -279,6 +280,11 @@ public class CatalogConnectorMetadata implements ConnectorMetadata, DelegatingCo
     @Override
     public Map<String, Pair<Double, Double>> getPartitionSourceColumnRanges(Table table, TvrVersionRange version) {
         return normal.getPartitionSourceColumnRanges(table, version);
+    }
+
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis) {
+        return normal.getChangesSinceAnalyze(table, version, analyzedAtMillis);
     }
 
     @Override

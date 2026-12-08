@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.IcebergView;
 import com.starrocks.common.DdlException;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.hive.RemoteFileInputFormat;
@@ -65,6 +66,9 @@ import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
 import org.apache.iceberg.util.StructProjection;
+import org.apache.iceberg.view.SQLViewRepresentation;
+import org.apache.iceberg.view.View;
+import org.apache.iceberg.view.ViewVersion;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -100,6 +104,30 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class IcebergApiConverterTest {
+
+    @Test
+    public void testToViewCopiesPropertiesForEachWrapper() {
+        View source = mock(View.class);
+        ViewVersion version = mock(ViewVersion.class);
+        SQLViewRepresentation sql = mock(SQLViewRepresentation.class);
+        Map<String, String> properties = Map.of("comment", "original");
+        when(source.name()).thenReturn("v");
+        when(source.properties()).thenReturn(properties);
+        when(source.schema()).thenReturn(new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())));
+        when(source.currentVersion()).thenReturn(version);
+        when(source.sqlFor("starrocks")).thenReturn(sql);
+        when(sql.sql()).thenReturn("SELECT 1 AS id");
+        when(version.defaultNamespace()).thenReturn(Namespace.of("db"));
+
+        IcebergView first = IcebergApiConverter.toView("catalog", "db", source);
+        IcebergView second = IcebergApiConverter.toView("catalog", "db", source);
+        first.getProperties().put("comment", "wrapper-only");
+        first.getFullSchema().get(0).setName("wrapper-only");
+        assertEquals("original", second.getProperties().get("comment"));
+        assertEquals("original", second.getComment());
+        assertEquals("original", source.properties().get("comment"));
+        assertEquals("id", second.getFullSchema().get(0).getName());
+    }
 
     @Test
     public void testGetHdfsFileFormat() {
@@ -1529,6 +1557,184 @@ public class IcebergApiConverterTest {
         assertEquals("5", IcebergApiConverter.toInitialDefaultValueString(schema.findField("c_both")));
         assertNull(IcebergApiConverter.toInitialDefaultValueString(schema.findField("c_write_only")));
         assertEquals("5", IcebergApiConverter.toInitialDefaultValueString(schema.findField("c_initial_only")));
+    }
+
+    @Test
+    public void testGetTIcebergSchemaPreservesIsAdjustedToUtc() {
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "ts_tz", Types.TimestampType.withZone()),
+                Types.NestedField.optional(2, "ts_ntz", Types.TimestampType.withoutZone()),
+                Types.NestedField.optional(3, "s", Types.StructType.of(
+                        Types.NestedField.optional(4, "nested_tz", Types.TimestampType.withZone()),
+                        Types.NestedField.optional(5, "nested_ntz", Types.TimestampType.withoutZone()))),
+                Types.NestedField.optional(6, "arr_tz", Types.ListType.ofOptional(7, Types.TimestampType.withZone()))
+        );
+
+        TIcebergSchema tSchema = IcebergApiConverter.getTIcebergSchema(schema);
+        List<TIcebergSchemaField> fields = tSchema.getFields();
+        assertTrue(fields.get(0).isSetIs_adjusted_to_utc() && fields.get(0).isIs_adjusted_to_utc());
+        assertFalse(fields.get(1).isSetIs_adjusted_to_utc() && fields.get(1).isIs_adjusted_to_utc());
+
+        List<TIcebergSchemaField> structChildren = fields.get(2).getChildren();
+        assertTrue(structChildren.get(0).isSetIs_adjusted_to_utc() && structChildren.get(0).isIs_adjusted_to_utc());
+        assertFalse(structChildren.get(1).isSetIs_adjusted_to_utc() && structChildren.get(1).isIs_adjusted_to_utc());
+
+        TIcebergSchemaField elemField = fields.get(3).getChildren().get(0);
+        assertTrue(elemField.isSetIs_adjusted_to_utc() && elemField.isIs_adjusted_to_utc());
+    }
+
+    @Test
+    public void testToPartitionFieldTimestamptz() {
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "ts_tz", Types.TimestampType.withZone()),
+                Types.NestedField.optional(2, "ts_ntz", Types.TimestampType.withoutZone())
+        );
+        List<PartitionSpec> tzSpecs = List.of(
+                PartitionSpec.builderFor(schema).identity("ts_tz").build(),
+                PartitionSpec.builderFor(schema).year("ts_tz").build(),
+                PartitionSpec.builderFor(schema).month("ts_tz").build(),
+                PartitionSpec.builderFor(schema).day("ts_tz").build(),
+                PartitionSpec.builderFor(schema).hour("ts_tz").build(),
+                PartitionSpec.builderFor(schema).bucket("ts_tz", 8).build());
+        List<String> expectedTzSinkExprs = List.of(
+                "__iceberg_transform_timestamptz_identity(`ts_tz`)",
+                "__iceberg_transform_timestamptz_year(`ts_tz`)",
+                "__iceberg_transform_timestamptz_month(`ts_tz`)",
+                "__iceberg_transform_timestamptz_day(`ts_tz`)",
+                "__iceberg_transform_timestamptz_hour(`ts_tz`)",
+                "__iceberg_transform_timestamptz_bucket(`ts_tz`, 8)");
+        List<String> expectedTzDisplayExprs = List.of(
+                "`ts_tz`",
+                "year(`ts_tz`)",
+                "month(`ts_tz`)",
+                "day(`ts_tz`)",
+                "hour(`ts_tz`)",
+                "bucket(`ts_tz`, 8)");
+        for (int i = 0; i < tzSpecs.size(); i++) {
+            assertEquals(List.of(expectedTzSinkExprs.get(i)),
+                    IcebergApiConverter.toPartitionFields(tzSpecs.get(i), schema, true));
+            // Display mode (withTransfomPrefix=false, used by SHOW CREATE TABLE) must stay unchanged.
+            assertEquals(List.of(expectedTzDisplayExprs.get(i)),
+                    IcebergApiConverter.toPartitionFields(tzSpecs.get(i), schema, false));
+        }
+
+        List<PartitionSpec> ntzSpecs = List.of(
+                PartitionSpec.builderFor(schema).identity("ts_ntz").build(),
+                PartitionSpec.builderFor(schema).month("ts_ntz").build(),
+                PartitionSpec.builderFor(schema).bucket("ts_ntz", 8).build());
+        List<String> expectedNtzSinkExprs = List.of(
+                "`ts_ntz`",
+                "__iceberg_transform_month(`ts_ntz`)",
+                "__iceberg_transform_bucket(`ts_ntz`, 8)");
+        for (int i = 0; i < ntzSpecs.size(); i++) {
+            assertEquals(List.of(expectedNtzSinkExprs.get(i)),
+                    IcebergApiConverter.toPartitionFields(ntzSpecs.get(i), schema, true));
+        }
+    }
+
+    @Test
+    public void testGetSessionTimestamptzWriteDefaultValue() {
+        long utcMicros = ((Number) org.apache.iceberg.expressions.Literal.of("2026-01-01T10:00:00Z")
+                .to(Types.TimestampType.withZone()).value()).longValue();
+        long ntzMicros = ((Number) org.apache.iceberg.expressions.Literal.of("2026-01-01T10:00:00")
+                .to(Types.TimestampType.withoutZone()).value()).longValue();
+        Schema schema = new Schema(
+                Types.NestedField.optional("ts_tz")
+                        .withId(1)
+                        .ofType(Types.TimestampType.withZone())
+                        .withWriteDefault(org.apache.iceberg.expressions.Literal.of(utcMicros))
+                        .build(),
+                Types.NestedField.optional("ts_ntz")
+                        .withId(2)
+                        .ofType(Types.TimestampType.withoutZone())
+                        .withWriteDefault(org.apache.iceberg.expressions.Literal.of(ntzMicros))
+                        .build(),
+                Types.NestedField.optional(3, "ts_no_default", Types.TimestampType.withZone()));
+
+        assertEquals("2026-01-01 18:00:00.000000",
+                IcebergApiConverter.getSessionTimestamptzWriteDefaultValue(
+                        schema, "ts_tz", java.time.ZoneId.of("Asia/Shanghai")));
+        assertEquals("2026-01-01 05:00:00.000000",
+                IcebergApiConverter.getSessionTimestamptzWriteDefaultValue(
+                        schema, "ts_tz", java.time.ZoneId.of("-05:00")));
+        assertEquals("2026-01-01 10:00:00.000000",
+                IcebergApiConverter.getSessionTimestamptzWriteDefaultValue(
+                        schema, "ts_tz", java.time.ZoneId.of("UTC")));
+        assertNull(IcebergApiConverter.getSessionTimestamptzWriteDefaultValue(
+                schema, "ts_ntz", java.time.ZoneId.of("Asia/Shanghai")));
+        assertNull(IcebergApiConverter.getSessionTimestamptzWriteDefaultValue(
+                schema, "ts_no_default", java.time.ZoneId.of("Asia/Shanghai")));
+
+        // DST fall-back overlap in America/New_York on 2026-11-01: 05:30Z (-04:00, earlier occurrence)
+        // round-trips accurately, whereas 06:30Z (-05:00, second occurrence) cannot be distinguished from
+        // 05:30Z in offset-less DATETIME and must be rejected rather than silently shifted.
+        long earlierOverlapMicros = ((Number) org.apache.iceberg.expressions.Literal.of("2026-11-01T05:30:00Z")
+                .to(Types.TimestampType.withZone()).value()).longValue();
+        long laterOverlapMicros = ((Number) org.apache.iceberg.expressions.Literal.of("2026-11-01T06:30:00Z")
+                .to(Types.TimestampType.withZone()).value()).longValue();
+        Schema overlapSchema = new Schema(
+                Types.NestedField.optional("ts_earlier")
+                        .withId(10)
+                        .ofType(Types.TimestampType.withZone())
+                        .withWriteDefault(org.apache.iceberg.expressions.Literal.of(earlierOverlapMicros))
+                        .build(),
+                Types.NestedField.optional("ts_later")
+                        .withId(11)
+                        .ofType(Types.TimestampType.withZone())
+                        .withWriteDefault(org.apache.iceberg.expressions.Literal.of(laterOverlapMicros))
+                        .build());
+        assertEquals("2026-11-01 01:30:00.000000",
+                IcebergApiConverter.getSessionTimestamptzWriteDefaultValue(
+                        overlapSchema, "ts_earlier", java.time.ZoneId.of("America/New_York")));
+        assertEquals("2026-11-01 06:30:00.000000",
+                IcebergApiConverter.getSessionTimestamptzWriteDefaultValue(
+                        overlapSchema, "ts_later", java.time.ZoneId.of("UTC")));
+        Assertions.assertThrows(com.starrocks.sql.analyzer.SemanticException.class,
+                () -> IcebergApiConverter.getSessionTimestamptzWriteDefaultValue(
+                        overlapSchema, "ts_later", java.time.ZoneId.of("America/New_York")));
+
+        // Out-of-range localized DATETIME (outside [0000, 9999]) must also be rejected rather than
+        // allowing non-throwing string-to-datetime casts to silently materialize NULL.
+        long maxBoundaryMicros = ((Number) org.apache.iceberg.expressions.Literal.of("9999-12-31T23:59:59Z")
+                .to(Types.TimestampType.withZone()).value()).longValue();
+        long minBoundaryMicros = ((Number) org.apache.iceberg.expressions.Literal.of("0000-01-01T00:00:00Z")
+                .to(Types.TimestampType.withZone()).value()).longValue();
+        Schema rangeSchema = new Schema(
+                Types.NestedField.optional("ts_max")
+                        .withId(20)
+                        .ofType(Types.TimestampType.withZone())
+                        .withWriteDefault(org.apache.iceberg.expressions.Literal.of(maxBoundaryMicros))
+                        .build(),
+                Types.NestedField.optional("ts_min")
+                        .withId(21)
+                        .ofType(Types.TimestampType.withZone())
+                        .withWriteDefault(org.apache.iceberg.expressions.Literal.of(minBoundaryMicros))
+                        .build());
+        Assertions.assertThrows(com.starrocks.sql.analyzer.SemanticException.class,
+                () -> IcebergApiConverter.getSessionTimestamptzWriteDefaultValue(
+                        rangeSchema, "ts_max", java.time.ZoneId.of("Asia/Shanghai")));
+        Assertions.assertThrows(com.starrocks.sql.analyzer.SemanticException.class,
+                () -> IcebergApiConverter.getSessionTimestamptzWriteDefaultValue(
+                        rangeSchema, "ts_min", java.time.ZoneId.of("-05:00")));
+
+        // Verify resolveInsertDefaultValue delegates cleanly and falls back to column default for non-Iceberg tables.
+        com.starrocks.catalog.Column tzCol = new com.starrocks.catalog.Column(
+                "ts_tz", com.starrocks.type.DateType.DATETIME, false, null, "2026-01-01 10:00", "");
+        com.starrocks.catalog.Column fallbackCol = new com.starrocks.catalog.Column(
+                "ts_other", com.starrocks.type.DateType.DATETIME, false, null, "2026-01-01 10:00", "");
+        org.apache.iceberg.Table nativeTable = org.mockito.Mockito.mock(org.apache.iceberg.Table.class);
+        org.mockito.Mockito.when(nativeTable.schema()).thenReturn(schema);
+        com.starrocks.catalog.IcebergTable icebergTable = new com.starrocks.catalog.IcebergTable(
+                1L, "t", "iceberg_cat", "res", "db", "t", "", List.of(tzCol), nativeTable, Map.of());
+        com.starrocks.qe.ConnectContext session = new com.starrocks.qe.ConnectContext();
+        session.getSessionVariable().setTimeZone("Asia/Shanghai");
+        assertEquals("2026-01-01 18:00:00.000000",
+                IcebergApiConverter.resolveInsertDefaultValue(icebergTable, tzCol, session));
+        assertEquals("2026-01-01 10:00",
+                IcebergApiConverter.resolveInsertDefaultValue(icebergTable, fallbackCol, session));
+        com.starrocks.catalog.Table nonIcebergTable = org.mockito.Mockito.mock(com.starrocks.catalog.Table.class);
+        assertEquals("2026-01-01 10:00",
+                IcebergApiConverter.resolveInsertDefaultValue(nonIcebergTable, tzCol, session));
     }
 
 }

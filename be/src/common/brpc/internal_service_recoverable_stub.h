@@ -16,6 +16,7 @@
 
 #include "base/brpc/recoverable_closure.h"
 #include "base/status.h"
+#include "common/brpc/brpc_connection_load.h"
 #include "gen_cpp/internal_service.pb.h"
 
 namespace starrocks {
@@ -42,8 +43,24 @@ public:
 
     int64_t connection_group() const { return _connection_group.load(); }
 
+    // In-flight RPCs and payload bytes through this stub. See BrpcConnectionLoad.
+    int64_t num_in_flight_rpcs() const { return _connection_load->num_in_flight_rpcs(); }
+    int64_t num_in_flight_payload_bytes() const { return _connection_load->num_in_flight_payload_bytes(); }
+
+    const butil::EndPoint& endpoint() const { return _endpoint; }
+
+#ifdef BE_TEST
+    // Counts an RPC as in flight without sending one, so tests can make a stub look busy.
+    BrpcConnectionLoadGuard reserve_for_test(int64_t payload_bytes = 0) {
+        return _connection_load->reserve(payload_bytes);
+    }
+#endif
+
 private:
+    friend class RecoverableChannel;
+
     std::shared_ptr<starrocks::PInternalService_Stub> _stub;
+    std::shared_ptr<BrpcConnectionLoad> _connection_load;
     const butil::EndPoint _endpoint;
     std::atomic<int64_t> _connection_group = 0;
     // Distinguishes stubs that share the same endpoint.

@@ -32,6 +32,7 @@ import com.starrocks.load.RoutineLoadDesc;
 import com.starrocks.load.routineload.KafkaProgress;
 import com.starrocks.load.routineload.LoadDataSourceType;
 import com.starrocks.load.routineload.PulsarRoutineLoadJob;
+import com.starrocks.load.routineload.RoutineLoadExecutionMode;
 import com.starrocks.load.routineload.RoutineLoadJob;
 import com.starrocks.load.routineload.RoutineLoadPropertyNames;
 import com.starrocks.persist.OriginStatementInfo;
@@ -176,6 +177,7 @@ public class CreateRoutineLoadStmt extends DdlStmt {
             .add(TASK_TIMEOUT_SECOND)
             .add(PropertyAnalyzer.PROPERTIES_WAREHOUSE)
             .addAll(RoutineLoadPropertyNames.LEGACY_NAMES.keySet())
+            .add(RoutineLoadExecutionMode.PROPERTY)
             .build();
 
     private static final ImmutableSet<String> KAFKA_PROPERTIES_SET = new ImmutableSet.Builder<String>()
@@ -216,6 +218,7 @@ public class CreateRoutineLoadStmt extends DdlStmt {
     private long taskTimeoutSecond;
     // the descriptive property names the statement used, with normalized values; see RoutineLoadPropertyNames
     private Map<String, String> descriptivePropertyValues = Maps.newHashMap();
+    private RoutineLoadExecutionMode executionMode = RoutineLoadExecutionMode.CLASSIC;
     private long logRejectedRecordNum = 0;
     private boolean strictMode = true;
     private String timezone = TimeUtils.DEFAULT_TIME_ZONE;
@@ -266,7 +269,6 @@ public class CreateRoutineLoadStmt extends DdlStmt {
 
     public static final Predicate<Long> DESIRED_CONCURRENT_NUMBER_PRED = (v) -> v > 0L;
     public static final Predicate<Long> MAX_ERROR_NUMBER_PRED = (v) -> v >= 0L;
-    public static final Predicate<Long> MAX_BATCH_INTERVAL_PRED = (v) -> v >= 5;
     public static final Predicate<Long> MAX_BATCH_ROWS_PRED = (v) -> v >= 200000;
     public static final Predicate<Long> LOG_REJECTED_RECORD_NUM_PRED = (v) -> v >= -1L;
 
@@ -308,6 +310,10 @@ public class CreateRoutineLoadStmt extends DdlStmt {
 
     public Map<String, String> getDescriptivePropertyValues() {
         return descriptivePropertyValues;
+    }
+
+    public RoutineLoadExecutionMode getExecutionMode() {
+        return executionMode;
     }
 
     public boolean isTrimspace() {
@@ -575,9 +581,24 @@ public class CreateRoutineLoadStmt extends DdlStmt {
         return routineLoadDesc;
     }
 
+    // A Kafka job without execution_mode takes the configured default; only Kafka jobs can run coordinated.
+    private RoutineLoadExecutionMode analyzeExecutionMode(String value) throws AnalysisException {
+        boolean kafka = LoadDataSourceType.KAFKA.name().equals(typeName);
+        if (value == null) {
+            return kafka ? RoutineLoadExecutionMode.defaultForNewJob() : RoutineLoadExecutionMode.CLASSIC;
+        }
+        RoutineLoadExecutionMode mode = RoutineLoadExecutionMode.parse(value);
+        if (mode == RoutineLoadExecutionMode.COORDINATED && !kafka) {
+            throw new AnalysisException(RoutineLoadExecutionMode.PROPERTY + " coordinated supports only Kafka");
+        }
+        return mode;
+    }
+
     public void checkJobProperties() throws StarRocksException {
+        // the execution mode decides the bounds and defaults of the load interval below
+        executionMode = analyzeExecutionMode(this.jobProperties.get(RoutineLoadExecutionMode.PROPERTY));
         // The checks below read the legacy names; a descriptive name is resolved into its legacy name first.
-        Map<String, String> jobProperties = RoutineLoadPropertyNames.resolve(this.jobProperties);
+        Map<String, String> jobProperties = RoutineLoadPropertyNames.resolve(this.jobProperties, executionMode);
         descriptivePropertyValues = RoutineLoadPropertyNames.descriptiveValues(jobProperties);
 
         Optional<String> optional = jobProperties.keySet().stream().filter(
@@ -608,9 +629,10 @@ public class CreateRoutineLoadStmt extends DdlStmt {
             }
         }
 
+        long minLoadIntervalSecond = executionMode.getMinLoadIntervalSecond();
         maxBatchIntervalS = Util.getLongPropertyOrDefault(jobProperties.get(MAX_BATCH_INTERVAL_SEC_PROPERTY),
-                RoutineLoadJob.DEFAULT_TASK_SCHED_INTERVAL_SECOND, MAX_BATCH_INTERVAL_PRED,
-                MAX_BATCH_INTERVAL_SEC_PROPERTY + " should >= 5");
+                executionMode.getDefaultLoadIntervalSecond(), v -> v >= minLoadIntervalSecond,
+                MAX_BATCH_INTERVAL_SEC_PROPERTY + " should >= " + minLoadIntervalSecond);
 
         maxBatchRows = Util.getLongPropertyOrDefault(jobProperties.get(MAX_BATCH_ROWS_PROPERTY),
                 RoutineLoadJob.DEFAULT_MAX_BATCH_ROWS, MAX_BATCH_ROWS_PRED,

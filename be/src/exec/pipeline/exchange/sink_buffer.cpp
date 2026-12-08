@@ -17,8 +17,10 @@
 #include <bthread/bthread.h>
 #include <fmt/std.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <limits>
 #include <mutex>
 #include <string_view>
 
@@ -29,6 +31,8 @@
 #include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc_helper.h"
 #include "common/config_exec_flow_fwd.h"
+#include "common/config_network_fwd.h"
+#include "common/config_rpc_client_fwd.h"
 #include "exec/exec_env.h"
 #include "exec/pipeline/fragment_context.h"
 #include "exec/pipeline/fragment_context_cancel.h"
@@ -54,6 +58,8 @@ SinkBuffer::SinkBuffer(FragmentContext* fragment_ctx, const std::vector<TPlanFra
           _is_dest_merge(is_dest_merge),
           _buffered_mem_usage(std::make_unique<MemTracker>()),
           _rpc_http_min_size(fragment_ctx->runtime_state()->get_rpc_http_min_size()),
+          _stub_selection_policy(_stub_selection_policy_from_config()),
+          _max_stubs_per_channel(config::brpc_max_stubs_per_exchange_channel),
           _sent_audit_stats_frequency_upper_limit(
                   std::max((int64_t)64, BitUtil::RoundUpToPowerOfTwo(fragment_ctx->total_dop() * 4))) {
     for (const auto& dest : destinations) {
@@ -224,6 +230,19 @@ void SinkBuffer::update_profile(RuntimeProfile* profile) {
 
     COUNTER_SET(network_timer, _network_time());
     COUNTER_SET(overall_timer, _last_receive_time - _first_send_time);
+
+    // The most RPCs and bytes, from this or any other query or load, already in flight on the bRPC stub when this
+    // exchange sent an RPC. These are peaks, so merge them like PeakRequestBytes rather than summing them across
+    // instances.
+    RuntimeProfile::Counter* peak_connection_in_flight_counter =
+            profile->add_counter("PeakConnectionInFlightRpcNum", TUnit::UNIT,
+                                 RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    RuntimeProfile::Counter* peak_connection_in_flight_bytes_counter =
+            profile->add_counter("PeakConnectionInFlightBytes", TUnit::BYTES,
+                                 RuntimeProfile::Counter::create_strategy(TCounterAggregateType::AVG));
+    COUNTER_SET(peak_connection_in_flight_counter, _peak_connection_in_flight_rpc.load(std::memory_order_relaxed));
+    COUNTER_SET(peak_connection_in_flight_bytes_counter,
+                _peak_connection_in_flight_bytes.load(std::memory_order_relaxed));
 
     const int64_t buffer_full_time = _full_time.load();
     const int64_t pending_finish_time = MonotonicNanos() - _pending_timestamp;
@@ -578,9 +597,117 @@ Status SinkBuffer::_send_rpc(DisposableClosure<PTransmitChunkResult, ClosureCont
         res.value()->transmit_chunk_via_http(&closure->cntl, nullptr, &closure->result, closure);
     } else {
         closure->cntl.request_attachment().append(request.attachment);
-        request.brpc_stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
+        auto stub = _select_stub(request);
+        // A snapshot taken just before the send; other senders on the same stub may change it concurrently, which
+        // is acceptable for a diagnostic counter.
+        update_peak(_peak_connection_in_flight_rpc, stub->num_in_flight_rpcs());
+        update_peak(_peak_connection_in_flight_bytes, stub->num_in_flight_payload_bytes());
+        stub->transmit_chunk(&closure->cntl, request.params.get(), &closure->result, closure);
     }
     return Status::OK();
+}
+
+SinkBuffer::StubSelectionPolicy SinkBuffer::_stub_selection_policy_from_config() {
+    // The config only accepts the policies handled here, so any other value cannot reach this point.
+    const std::string policy = config::brpc_stub_selection_policy.value();
+    if (policy == "least_loaded") {
+        // Picking among stubs only matters when a peer can have more than one single connection: with one
+        // connection there is nothing to pick from, and pooled or short connections do not share a connection
+        // between RPCs.
+        if (config::brpc_connection_type == "single" && config::brpc_max_connections_per_server > 1) {
+            return StubSelectionPolicy::LEAST_LOADED;
+        }
+        return StubSelectionPolicy::ROUND_ROBIN;
+    }
+    if (policy != "round_robin") {
+        LOG(WARNING) << "unknown brpc_stub_selection_policy " << policy << ", use round_robin";
+    }
+    return StubSelectionPolicy::ROUND_ROBIN;
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub(const TransmitChunkInfo& request) {
+    switch (_stub_selection_policy) {
+    case StubSelectionPolicy::ROUND_ROBIN:
+        return _select_stub_round_robin(request);
+    case StubSelectionPolicy::LEAST_LOADED:
+        return _select_stub_least_loaded(request);
+    }
+    return _select_stub_round_robin(request);
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_round_robin(
+        const TransmitChunkInfo& request) const {
+    return request.brpc_stub;
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_least_loaded(
+        const TransmitChunkInfo& request) {
+    auto& context = sink_ctx(request.fragment_instance_id.lo);
+    const auto& endpoint = request.brpc_stub->endpoint();
+    if (context.stub_pool == nullptr) {
+        auto* cache = _fragment_ctx->runtime_state()->query_execution_services()->rpc->brpc_stub_cache;
+        if (cache != nullptr) {
+            context.stub_pool = cache->get_or_create_pool(endpoint);
+        }
+    }
+    if (context.stub_pool == nullptr) {
+        LOG(WARNING) << "no bRPC stub cache to select a stub for " << endpoint << ", use the channel's stub";
+        return _select_stub_round_robin(request);
+    }
+    if (_max_stubs_per_channel > 0) {
+        auto stub = _select_stub_within_channel_limit(context, endpoint);
+        if (stub == nullptr) {
+            LOG(WARNING) << "failed to select a bRPC stub for " << endpoint << ", use the channel's stub";
+            return _select_stub_round_robin(request);
+        }
+        return stub;
+    }
+    auto selected = context.stub_pool->acquire_least_loaded(endpoint);
+    if (!selected.ok()) {
+        LOG(WARNING) << "failed to select a bRPC stub for " << endpoint << ": " << selected.status()
+                     << ", use the channel's stub";
+        return _select_stub_round_robin(request);
+    }
+    return std::move(selected).value();
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_within_channel_limit(
+        SinkContext& context, const butil::EndPoint& endpoint) {
+    auto& own = context.stubs;
+    const int64_t batch_bytes = std::max<int64_t>(config::max_transmit_batched_bytes, 1);
+    // An idle stub of our own first, then remember the least-loaded busy one, with the same load as
+    // BrpcStubCache::StubPool::acquire_least_loaded.
+    std::shared_ptr<PInternalService_RecoverableStub> least_loaded;
+    int64_t minimum = std::numeric_limits<int64_t>::max();
+    for (size_t offset = 0; offset < own.size(); ++offset) {
+        const size_t index = (context.next_stub + offset) % own.size();
+        const auto& stub = own[index];
+        const int64_t in_flight = stub->num_in_flight_rpcs();
+        if (in_flight == 0) {
+            context.next_stub = index + 1;
+            return stub;
+        }
+        const int64_t load = in_flight + stub->num_in_flight_payload_bytes() / batch_bytes;
+        if (load < minimum) {
+            minimum = load;
+            least_loaded = stub;
+        }
+    }
+    if (own.size() >= static_cast<size_t>(_max_stubs_per_channel)) {
+        return least_loaded;
+    }
+    // All of our own stubs are busy and we may take one more: the least-loaded stub of the whole pool, which is an
+    // idle or a new one unless every stub of the pool is busy and the pool cannot grow.
+    auto selected = context.stub_pool->acquire_least_loaded(endpoint);
+    if (!selected.ok()) {
+        LOG(WARNING) << "failed to take another bRPC stub for " << endpoint << ": " << selected.status();
+        return least_loaded;
+    }
+    auto stub = std::move(selected).value();
+    if (std::find(own.begin(), own.end(), stub) == own.end()) {
+        own.push_back(stub);
+    }
+    return stub;
 }
 
 } // namespace starrocks::pipeline

@@ -25,6 +25,12 @@ products: [oss, enterprise, cloud, anywhere]
 
 对于 Parquet 数据文件，可以通过 Iceberg 表属性 `write.parquet.compression-level` 设置整数压缩级别。ZSTD 支持 -131072 至 22，GZIP 支持 -1 至 9，Brotli 支持 0 至 11。其他压缩算法不支持显式设置级别。无效值会导致写入失败。未设置该属性时，Parquet 写入器使用所选压缩算法的默认级别。此级别不适用于位置删除文件。
 
+:::caution
+
+自 v4.2.1 起，StarRocks 会依据会话时区将 Iceberg `timestamptz`（`TIMESTAMP WITH TIME ZONE`）列及其分区转换统一以 UTC 编码写入。由于 StarRocks 内部使用不带偏移量的 `DATETIME` 表示 `timestamptz`，在夏令时（DST）回拨重叠时段内对应同一本地时间的两个不同 UTC 时刻（例如 `America/New_York` 时区下的 `2026-11-01 05:30Z` 与 `06:30Z`），在 `INSERT ... SELECT` 过程中会物化为相同的本地 `DATETIME` 并按较早时刻写入；如需跨 DST 回拨准确保留原始时刻，请设置 `time_zone = 'UTC'`。滚动升级至包含该修复的版本时，请先升级 BE 节点再升级 FE 节点，否则已升级的 FE 可能会将 `__iceberg_transform_timestamptz_identity` 下发至旧版本 BE，导致写入按 `timestamptz` 分区的 Iceberg 表失败。如果此前写入作业中存在通过 `CONVERT_TZ(..., 'UTC')` 手动转换时区的临时规避写法，请在升级完成后移除，以免发生重复时区转换。
+
+:::
+
 ### 语法
 
 ```SQL

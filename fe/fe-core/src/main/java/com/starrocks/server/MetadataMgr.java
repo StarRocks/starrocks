@@ -15,7 +15,6 @@
 package com.starrocks.server;
 
 import com.google.api.client.util.Lists;
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.cache.CacheBuilder;
@@ -25,7 +24,6 @@ import com.google.common.cache.RemovalCause;
 import com.google.common.cache.RemovalListener;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Maps;
 import com.starrocks.catalog.BaseTableInfo;
 import com.starrocks.catalog.BasicTable;
 import com.starrocks.catalog.Column;
@@ -43,10 +41,8 @@ import com.starrocks.common.Config;
 import com.starrocks.common.DdlException;
 import com.starrocks.common.ErrorCode;
 import com.starrocks.common.ErrorReport;
-import com.starrocks.common.FeConstants;
 import com.starrocks.common.MaterializedViewExceptions;
 import com.starrocks.common.MetaNotFoundException;
-import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
@@ -72,7 +68,6 @@ import com.starrocks.connector.iceberg.Partition;
 import com.starrocks.connector.metadata.MetadataTable;
 import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
-import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
 import com.starrocks.sql.analyzer.FeNameFormat;
@@ -94,7 +89,11 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.statistic.StatisticUtils;
+import com.starrocks.sql.optimizer.statistics.scan.AnalyzeScanStatsPolicy;
+import com.starrocks.sql.optimizer.statistics.scan.HybridScanStatsPolicy;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPolicy;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsResult;
 import com.starrocks.thrift.TSinkCommitInfo;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DeleteFile;
@@ -107,7 +106,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -143,6 +141,9 @@ public class MetadataMgr {
 
     private final LocalMetastore localMetastore;
     private final TemporaryTableMgr temporaryTableMgr;
+    // where the statistics of an external table scan come from (see ScanStatsPolicy), by Config.external_scan_stats_policy
+    private final ScanStatsPolicy analyzeScanStatsPolicy = new AnalyzeScanStatsPolicy();
+    private final ScanStatsPolicy hybridScanStatsPolicy = new HybridScanStatsPolicy();
     private final ConnectorMgr connectorMgr;
     private final ConnectorTblMetaInfoMgr connectorTblMetaInfoMgr;
 
@@ -793,10 +794,21 @@ public class MetadataMgr {
                                          ScalarOperator predicate,
                                          long limit,
                                          TvrVersionRange versionRange) {
-        Statistics statistics = computeTableStatistics(session, catalogName, table, columns, partitionKeys,
+        ScanStatsRequest request = new ScanStatsRequest(session, catalogName, table, columns, partitionKeys,
                 predicate, limit, versionRange);
-        captureExternalTableStatisticsToDump(session, catalogName, table, statistics);
-        return statistics;
+        ScanStatsPolicy policy = "analyze".equalsIgnoreCase(Config.external_scan_stats_policy)
+                ? analyzeScanStatsPolicy : hybridScanStatsPolicy;
+        ScanStatsResult result = policy.estimate(request, new MetadataScanStatsSources(this));
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("statistics of {}.{}: {}", catalogName, table.getName(), result.decisions());
+        }
+        if (result.usedAnalyze()) {
+            captureAnalyzedColumnRowCountsToDump(session, catalogName, table, columns);
+        }
+        // The dump records the table version's statistics, not the scan's: statistics refined with the scan's
+        // partition conjuncts would have them applied again by a replay (that plans with the table's row count).
+        captureExternalTableStatisticsToDump(session, catalogName, table, result.tableStatistics());
+        return result.scanStatistics();
     }
 
     // Capture external-table statistics into the query dump at this single choke point -- it covers both the
@@ -854,113 +866,6 @@ public class MetadataMgr {
             LOG.warn("failed to capture iceberg partitions for dump: {}.{}",
                     table.getCatalogDBName(), table.getCatalogTableName(), e);
         }
-    }
-
-    private Statistics computeTableStatistics(OptimizerContext session,
-                                         String catalogName,
-                                         Table table,
-                                         Map<ColumnRefOperator, Column> columns,
-                                         List<PartitionKey> partitionKeys,
-                                         ScalarOperator predicate,
-                                         long limit,
-                                         TvrVersionRange versionRange) {
-        // FIXME: In testing env, `_statistics_.external_column_statistics` is not created, ignore query columns stats from it.
-        // Get basic/histogram stats from internal statistics.
-        Statistics internalStatistics = FeConstants.runningUnitTest ? null :
-                getTableStatisticsFromInternalStatistics(table, columns,
-                        session.getOptimizerOptions().isQueryTriggerAnalyzeEnabled());
-        if (internalStatistics == null ||
-                internalStatistics.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
-            // Get basic stats from connector metadata.
-            // Avoid `analyze table` to collect table statistics from metadata.
-            if (StatisticUtils.statisticTableBlackListCheck(table.getId())) {
-                return internalStatistics;
-            } else if (session.getSessionVariable().disableTableStatsFromMetadataForSingleTable() &&
-                    session.getSourceTablesCount() == 1) {
-                return StatisticsUtils.buildDefaultStatistics(columns.keySet());
-            } else {
-                Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(catalogName);
-                Statistics connectorBasicStats = connectorMetadata.map(metadata -> metadata.getTableStatistics(
-                        session, table, columns, partitionKeys, predicate, limit, versionRange)).orElse(null);
-                if (connectorBasicStats != null && internalStatistics != null &&
-                        internalStatistics.getColumnStatistics().values().stream().anyMatch(
-                                columnStatistic -> columnStatistic.getHistogram() != null)) {
-                    // combine connector metadata basic stats and histogram from internal stats
-                    Map<ColumnRefOperator, ColumnStatistic> internalColumnStatsMap = internalStatistics.getColumnStatistics();
-                    Map<ColumnRefOperator, ColumnStatistic> combinedColumnStatsMap = Maps.newHashMap();
-                    connectorBasicStats.getColumnStatistics().forEach((key, value) -> {
-                        if (internalColumnStatsMap.containsKey(key)) {
-                            combinedColumnStatsMap.put(key, ColumnStatistic.buildFrom(value).
-                                    setHistogram(internalColumnStatsMap.get(key).getHistogram()).build());
-                        } else {
-                            combinedColumnStatsMap.put(key, value);
-                        }
-                    });
-
-                    return Statistics.builder().addColumnStatistics(combinedColumnStatsMap).
-                            setOutputRowCount(connectorBasicStats.getOutputRowCount())
-                            .setStatsSource(Statistics.StatsSource.TABLE_METADATA).build();
-                } else {
-                    // A connector serving ANALYZE statistics (query dump replay) keeps that stats source, so the
-                    // partition predicate stays in the selectivity like the internal-statistics branch below.
-                    return connectorBasicStats;
-                }
-            }
-        } else {
-            captureAnalyzedColumnRowCountsToDump(session, catalogName, table, columns);
-            return widenWithPartitionSourceRanges(catalogName, table, columns, internalStatistics, versionRange);
-        }
-    }
-
-    // ANALYZE min/max are a snapshot of the last collection: partitions ingested since then lie outside them, and a
-    // predicate selecting only those would be estimated at 0 rows. Widen each partition source column to the range
-    // the table version's partitions cover, as table metadata reports it. Row count and NDV stay the ANALYZE values.
-    // The widened statistics are what a query dump records, so replay (without table metadata) sees the same.
-    private Statistics widenWithPartitionSourceRanges(String catalogName, Table table,
-                                                      Map<ColumnRefOperator, Column> columns,
-                                                      Statistics statistics, TvrVersionRange versionRange) {
-        Map<String, Pair<Double, Double>> ranges;
-        try {
-            ranges = getOptionalMetadata(catalogName)
-                    .map(metadata -> metadata.getPartitionSourceColumnRanges(table, versionRange))
-                    .orElse(Map.of());
-        } catch (Exception e) {
-            LOG.warn("Failed to get partition source column ranges of {}.{}", catalogName, table.getName(), e);
-            return statistics;
-        }
-        return widenColumnRanges(statistics, columns, ranges);
-    }
-
-    // Only widens: a range never narrows ANALYZE min/max, and a column without ANALYZE statistics is left alone.
-    @VisibleForTesting
-    static Statistics widenColumnRanges(Statistics statistics, Map<ColumnRefOperator, Column> columns,
-                                        Map<String, Pair<Double, Double>> ranges) {
-        if (ranges.isEmpty()) {
-            return statistics;
-        }
-        Statistics.Builder builder = null;
-        for (Map.Entry<ColumnRefOperator, ColumnStatistic> entry : statistics.getColumnStatistics().entrySet()) {
-            ColumnStatistic stat = entry.getValue();
-            Column column = columns.get(entry.getKey());
-            if (stat.isUnknown() || column == null) {
-                continue;
-            }
-            Pair<Double, Double> range = ranges.get(column.getName().toLowerCase(Locale.ROOT));
-            if (range == null) {
-                continue;
-            }
-            double min = Math.min(stat.getMinValue(), range.first);
-            double max = Math.max(stat.getMaxValue(), range.second);
-            if (min == stat.getMinValue() && max == stat.getMaxValue()) {
-                continue;
-            }
-            if (builder == null) {
-                builder = Statistics.buildFrom(statistics);
-            }
-            builder.addColumnStatistic(entry.getKey(),
-                    ColumnStatistic.buildFrom(stat).setMinValue(min).setMaxValue(max).build());
-        }
-        return builder == null ? statistics : builder.build();
     }
 
     public Statistics getTableStatistics(OptimizerContext session,

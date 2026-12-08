@@ -46,6 +46,9 @@ function: refresh_mv_manual("${db_name}", "test_mv0")
 -- result:
 True
 -- !result
+set materialized_view_rewrite_mode = "force";
+-- result:
+-- !result
 function: print_hit_materialized_view("select count(*) from t1", "test_mv0")
 -- result:
 True

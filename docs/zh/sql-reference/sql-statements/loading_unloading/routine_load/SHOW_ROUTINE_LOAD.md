@@ -14,7 +14,7 @@ import RoutineLoadPrivNote from '../../../../_assets/commonMarkdown/RoutineLoadP
 
 <RoutineLoadPrivNote />
 
-对 Routine Load 作业的目标表拥有至少一项权限，或者拥有 OPERATE 权限时，SHOW ROUTINE LOAD 会显示该作业。如果没有目标表的 SELECT 权限，`JobProperties`、`DataSourceProperties`、`CustomProperties`、`ErrorLogUrls`、`TrackingSQL` 和 `OtherMsg` 为 NULL，`ReasonOfStateChanged` 只保留错误码。`root` 用户可以看到所有 Routine Load 作业的完整信息。目标表已被删除的 Routine Load 作业，只有 `root` 用户能看到完整信息，拥有 OPERATE 权限的用户看到的是隐藏上述字段后的信息。
+自 v4.2.1 起，对 Routine Load 作业的目标表拥有至少一项权限，或者拥有 OPERATE 权限时，SHOW ROUTINE LOAD 会显示该作业。如果没有目标表的 SELECT 权限，`JobProperties`、`DataSourceProperties`、`CustomProperties`、`ErrorLogUrls`、`TrackingSQL` 和 `OtherMsg` 为 NULL，`ReasonOfStateChanged` 只保留错误码。`root` 用户可以看到所有 Routine Load 作业的完整信息。目标表已被删除的 Routine Load 作业，只有 `root` 用户能看到完整信息，拥有 OPERATE 权限的用户看到的是隐藏上述字段后的信息。
 
 ## 语法
 
@@ -60,7 +60,7 @@ SHOW [ALL] ROUTINE LOAD [ FOR [<db_name>.]<job_name> | FROM <db_name> ]
 | JobProperties        | 导入作业属性。比如消费分区、列映射关系。                     |
 | DataSourceProperties | 数据源属性。比如 Topic、Kafka 集群中 Broker 的地址和端口列表。 |
 | CustomProperties     | 导入作业中自定义的更多数据源相关属性。                       |
-| Statistic            | 导入数据的指标，比如成功导入数据行、总数据行、已接受的数据量。 |
+| Statistic            | 导入数据的指标，比如成功导入数据行、总数据行、已接受的数据量。Kafka 作业还会显示 `executionMode`（作业的执行方式）、`executionPath`（最近一轮实际使用的执行方式）和 `currentParallelism`（最近一轮的实例数）；`coordinated` 执行方式下还会显示 `effectiveLoadIntervalMs`（当前有效间隔，含失败后的重试等待）和 `consecutiveFailures`（连续失败次数）。 |
 | Progress             | 导入作业消费 Topic 中各个分区消息的进度（以位点进行衡量）。           |
 | TimestampProgress    | 导入作业消费 Topic 中各个分区消息的进度（以时间戳进行衡量）。         |
 | ReasonOfStateChanged | 导致导入作业处于 `CANCELLED` 或者 `PAUSED` 状态的原因。      |

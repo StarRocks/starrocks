@@ -714,6 +714,7 @@ products: [oss, enterprise, cloud, anywhere]
 | `source_missing_sampled_column` | 导入中没有某个采样列对应的源列或字面量，例如 `FILES()` 的文件里没有该列，或 INSERT 的目标列清单省略了它。 |
 | `unsupported_sampled_projection` | 某个采样列来自采样器无法重现的表达式（如 `from_unixtime(ts)` 或 NULL），或来自类型下推时按其他列类型读取的 `FILES()` 列。 |
 | `unsupported_generated_column` | 某个采样列是采样器无法计算的生成列。FE 日志会记录列名和具体原因。 |
+| `unsupported_source_shape` | INSERT 已开启预分裂（会话变量 `enable_tablet_pre_split` 已开启，且 FE 参数 `enable_tablet_pre_split_for_insert_from_files` 和 `enable_tablet_pre_split_for_insert_from_table` 至少开启一个）且目标表符合条件，但采样器无法读取该 INSERT 的查询。向非分区表或手动 Range 分区表执行普通 INSERT 时，还要求本次可写入的分区中至少有一个没有数据且只有一个 tablet；对非分区表执行 INSERT OVERWRITE 时，要求其临时分区满足这一条件。不满足时改为计入对应的分区原因（如 `partition_not_empty`）。预分裂本就不会处理的语句不计入此项：写入手动 List 分区表或按表达式手动创建 Range 分区的表的 INSERT、对非分区表指定分区的普通 INSERT，以及目标列清单省略了排序键中某个非生成列的 INSERT。采样器只支持直接从 `FILES()` 或单张表读数据的单个简单 SELECT，带 UNION、JOIN、CTE、FROM 子查询、DISTINCT、GROUP BY、HAVING、ORDER BY、LIMIT 等的查询，以及整体加了括号的查询，都计入此项。物化视图刷新时执行的 INSERT OVERWRITE 按同样的规则计入，增量物化视图除外。不计入的情况：`INSERT ... VALUES`、不带 FROM 的 SELECT，以及只由这些构成的子查询或集合运算（如 UNION ALL）。在 FROM 中读取 CTE 的查询，即使 CTE 里只有这类数据，也会计入。 |
 
 一次导入写多个分区时，逐分区记录的取值：
 

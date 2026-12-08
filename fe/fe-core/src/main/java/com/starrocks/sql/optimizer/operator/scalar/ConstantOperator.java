@@ -16,6 +16,7 @@ package com.starrocks.sql.optimizer.operator.scalar;
 
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SqlModeHelper;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.common.ErrorType;
@@ -45,9 +46,16 @@ import java.text.DecimalFormat;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.time.temporal.ChronoField;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Function;
@@ -92,6 +100,22 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
 
     private static final BigInteger MAX_LARGE_INT = new BigInteger("2").pow(127).subtract(BigInteger.ONE);
     private static final BigInteger MIN_LARGE_INT = new BigInteger("2").pow(128).multiply(BigInteger.valueOf(-1));
+
+    private static final DateTimeFormatter SQL_DATETIME_WITH_OFFSET_FORMATTER = new DateTimeFormatterBuilder()
+            .appendValue(ChronoField.YEAR, 4)
+            .appendPattern("-MM-dd HH:mm:ss")
+            .optionalStart()
+            .appendFraction(ChronoField.NANO_OF_SECOND, 1, 6, true)
+            .optionalEnd()
+            .appendOffset("+HH:MM", "+00:00")
+            .toFormatter(Locale.ROOT)
+            .withResolverStyle(ResolverStyle.STRICT);
+
+    private static final DateTimeFormatter SQL_DATE_WITH_UTC_FORMATTER = new DateTimeFormatterBuilder()
+            .appendValue(ChronoField.YEAR, 4)
+            .appendPattern("-MM-dd 'UTC'")
+            .toFormatter(Locale.ROOT)
+            .withResolverStyle(ResolverStyle.STRICT);
 
     private static void requiredValid(LocalDateTime dateTime) throws SemanticException {
         if (null == dateTime || dateTime.isBefore(MIN_DATETIME) || dateTime.isAfter(MAX_DATETIME)) {
@@ -617,7 +641,11 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
                         // (e.g. 11111 -> 2001-11-11); fold only YYYYMMDD and YYYYMMDDHHMMSS, where both agree.
                         return Optional.empty();
                     }
-                    LocalDateTime dateTime = DateUtils.parseStrictDateTime(dateStr);
+                    if (type.isStringType() && DateUtils.isDateWithBadTimeSeparatorLikeBE(childString)) {
+                        // The BE casts it to NULL; the zone-aware parsers below would accept e.g. a lowercase 't'.
+                        return Optional.empty();
+                    }
+                    LocalDateTime dateTime = parseDateTimeForCast(dateStr);
                     if (DateType.DATE.equals(desc)) {
                         dateTime = dateTime.truncatedTo(ChronoUnit.DAYS);
                     }
@@ -655,6 +683,36 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
 
     private static boolean isNumericDateLiteral(String str) {
         return (str.length() == 8 || str.length() == 14) && str.chars().allMatch(c -> c >= '0' && c <= '9');
+    }
+
+    private static LocalDateTime parseDateTimeForCast(String dateStr) {
+        try {
+            return DateUtils.parseStrictDateTime(dateStr);
+        } catch (DateTimeParseException e) {
+            return parseDateTimeWithOffsetForCast(dateStr);
+        }
+    }
+
+    private static LocalDateTime parseDateTimeWithOffsetForCast(String dateStr) {
+        // The BE string cast preserves wall-clock fields and ignores the numeric offset. Only add
+        // SQL space-separated numeric-offset and UTC forms here; retain the existing ISO/T behavior.
+        // Limit fractions to microseconds so folding cannot introduce precision the BE does not keep.
+        // Date-only UTC is midnight in wall-clock fields, not an instant converted in the JVM zone.
+        // Keep its strict format separate: making the datetime fields optional would accept new forms.
+        LocalDateTime dateTime;
+        if (dateStr.length() == 14 && dateStr.endsWith(" UTC")) {
+            dateTime = LocalDate.parse(dateStr, SQL_DATE_WITH_UTC_FORMATTER).atStartOfDay();
+        } else {
+            // UTC is a fixed zero offset. Validate the entire datetime prefix; do not accept other zones.
+            String value = dateStr.endsWith(" UTC")
+                    ? dateStr.substring(0, dateStr.length() - " UTC".length()) + "+00:00" : dateStr;
+            dateTime = OffsetDateTime.parse(value, SQL_DATETIME_WITH_OFFSET_FORMATTER).toLocalDateTime();
+        }
+        // Java treats year zero as a leap year, while the BE parser does not. Leave it to the BE.
+        if (dateTime.getYear() < 1 || dateTime.getYear() > 9999) {
+            throw new DateTimeParseException("Year outside supported cast range", dateStr, 0);
+        }
+        return dateTime;
     }
 
     /**
@@ -701,6 +759,13 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         if (isNull()) {
             return Optional.of(ConstantOperator.createNull(desc));
         }
+        // The BE casts these strings to NULL. Fold only explicit casts: an implicit cast may be the
+        // sink adaptation of an INSERT, where the BE must see the failed cast to apply strict mode.
+        // Keep the cast when the SQL mode turns a failed date cast into an error.
+        if ((desc.isDate() || desc.isDatetime()) && type.isStringType() && !failedDateCastMustError()
+                && DateUtils.isDateWithBadTimeSeparatorLikeBE(getVarchar())) {
+            return Optional.of(ConstantOperator.createNull(desc));
+        }
         Optional<ConstantOperator> result = castTo(desc);
         if (!desc.isChar() || ((ScalarType) desc).getLength() < 0) {
             return result;
@@ -708,6 +773,12 @@ public final class ConstantOperator extends ScalarOperator implements Comparable
         int maxChars = ((ScalarType) desc).getLength();
         return result.map(value -> value.isNull() ? value :
                 ConstantOperator.createChar(truncateToCodePoints(value.getVarchar(), maxChars), desc));
+    }
+
+    private static boolean failedDateCastMustError() {
+        ConnectContext ctx = ConnectContext.get();
+        return ctx != null && (ctx.getSessionVariable().getSqlMode()
+                & (SqlModeHelper.MODE_ALLOW_THROW_EXCEPTION | SqlModeHelper.MODE_FORBID_INVALID_DATE)) != 0;
     }
 
     // Truncate to the first maxChars Unicode code points (MySQL CHAR(N) semantics). ASCII fast paths first.

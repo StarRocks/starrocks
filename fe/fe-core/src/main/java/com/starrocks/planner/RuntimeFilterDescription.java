@@ -603,6 +603,15 @@ public class RuntimeFilterDescription {
     }
 
     public TRuntimeFilterDescription toThrift() {
+        return toThrift(null);
+    }
+
+    /**
+     * @param probeNodeId the probe node this description is sent with, or null for the build side. A probe node only
+     *                    reads its own target and partition-by exprs, so it gets only those: one filter can probe
+     *                    thousands of scans, and copying every target expr into each of them is quadratic.
+     */
+    private TRuntimeFilterDescription toThrift(Integer probeNodeId) {
         TRuntimeFilterDescription t = new TRuntimeFilterDescription();
         t.setFilter_id(filterId);
         if (buildExpr != null) {
@@ -610,7 +619,9 @@ public class RuntimeFilterDescription {
         }
         t.setExpr_order(exprOrder);
         for (Map.Entry<Integer, Expr> entry : nodeIdToProbeExpr.entrySet()) {
-            t.putToPlan_node_id_to_target_expr(entry.getKey(), ExprToThrift.treeToThrift(entry.getValue()));
+            if (probeNodeId == null || probeNodeId.equals(entry.getKey())) {
+                t.putToPlan_node_id_to_target_expr(entry.getKey(), ExprToThrift.treeToThrift(entry.getValue()));
+            }
         }
         t.setHas_remote_targets(hasRemoteTargets);
         t.setBuild_plan_node_id(buildPlanNodeId);
@@ -647,6 +658,9 @@ public class RuntimeFilterDescription {
         }
         if (isCanUsePartitionByExprs()) {
             for (Map.Entry<Integer, List<Expr>> entry : nodeIdToParitionByExprs.entrySet()) {
+                if (probeNodeId != null && !probeNodeId.equals(entry.getKey())) {
+                    continue;
+                }
                 if (entry.getValue() != null && !entry.getValue().isEmpty()) {
                     t.putToPlan_node_id_to_partition_by_exprs(entry.getKey(),
                             ExprToThrift.treesToThrift(entry.getValue()));
@@ -679,6 +693,15 @@ public class RuntimeFilterDescription {
         List<TRuntimeFilterDescription> result = new ArrayList<>();
         for (RuntimeFilterDescription rf : rfList) {
             result.add(rf.toThrift());
+        }
+        return result;
+    }
+
+    static List<TRuntimeFilterDescription> toThriftProbeRuntimeFilterDescriptions(List<RuntimeFilterDescription> rfList,
+                                                                                 int probeNodeId) {
+        List<TRuntimeFilterDescription> result = new ArrayList<>();
+        for (RuntimeFilterDescription rf : rfList) {
+            result.add(rf.toThrift(probeNodeId));
         }
         return result;
     }

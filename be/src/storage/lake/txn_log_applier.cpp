@@ -582,10 +582,6 @@ public:
         }
         RETURN_IF_ERROR(check_rebuild_index());
 
-        // At this point, all logs contain only op_write operations
-        _tablet.primary_key_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.primary_key_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
         // The batch's rowset reaches _metadata only in set_final_rowset, after every log is applied, so recover
         // cannot see any part of the batch whichever flag the failure raised. Roll back to the state before the
         // batch, recover from it, and apply the whole batch again. The rollback needs a snapshot because a
@@ -619,9 +615,6 @@ public:
         // persistent index, which had to be loaded so that its index version could be updated -- went
         // away with the LOCAL implementation itself.
         if (_index_entry == nullptr && _has_no_op_apply) {
-            // get lock to avoid gc
-            _tablet.primary_key_mgr()->lock_shard_pk_index_shard(_tablet.id());
-            DeferOp defer([&]() { _tablet.primary_key_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
             RETURN_IF_ERROR(prepare_primary_index());
         }
 
@@ -719,7 +712,7 @@ private:
         return Status::OK();
     }
 
-    // Apply the op_writes of a multi-statement transaction as one rowset. The caller holds the pk index shard lock.
+    // Apply the op_writes of a multi-statement transaction as one rowset.
     Status batch_apply_write_logs(const TxnLogVector& txn_logs) {
         RETURN_IF_ERROR(prepare_primary_index());
 
@@ -744,10 +737,6 @@ private:
 
     Status apply_write_log(const TxnLogPB_OpWrite& op_write, int64_t txn_id) {
         RETURN_IF_ERROR(update_metadata_schema(op_write, txn_id, _metadata, _tablet.tablet_mgr()));
-        // get lock to avoid gc
-        _tablet.primary_key_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.primary_key_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
         // Ask the segments, not just the rowset-level count: a cross publish apportions that count
         // across the siblings, so a rowset whose segments hold this tablet's rows can arrive with
         // num_rows == 0, and skipping on it drops those segments -- the rows are gone while the
@@ -767,10 +756,6 @@ private:
     }
 
     Status apply_compaction_log(const TxnLogPB_OpCompaction& op_compaction, int64_t txn_id) {
-        // get lock to avoid gc
-        _tablet.primary_key_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.primary_key_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
         if (op_compaction.input_rowsets().empty()) {
             DCHECK(!op_compaction.has_output_rowset() || op_compaction.output_rowset().num_rows() == 0);
             // Apply the compaction operation to the cloud native pk index.
@@ -794,10 +779,6 @@ private:
     // Each subtask has its own OpCompaction with independent input/output rowsets and lcrm file.
     // Reuses publish_primary_compaction for each subtask, with pre-check to skip failed subtasks.
     Status apply_parallel_compaction_log(const TxnLogPB_OpParallelCompaction& op_parallel, int64_t txn_id) {
-        // get lock to avoid gc
-        _tablet.primary_key_mgr()->lock_shard_pk_index_shard(_tablet.id());
-        DeferOp defer([&]() { _tablet.primary_key_mgr()->unlock_shard_pk_index_shard(_tablet.id()); });
-
         RETURN_IF_ERROR(prepare_primary_index());
 
         bool applied_rowsets = false;

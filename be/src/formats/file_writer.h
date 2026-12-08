@@ -54,6 +54,14 @@ public:
     virtual Status init() = 0;
 
     virtual StatusOr<WriterAndStream> create(const std::string& path) const = 0;
+
+    // Whether create() truncates a file that already exists at the path. By default the path must not have a file
+    // yet, which file systems that can tell, such as HDFS and local disks, enforce with an AlreadyExist error.
+    void set_overwrite_existing(bool overwrite_existing) { _overwrite_existing = overwrite_existing; }
+    bool overwrite_existing() const { return _overwrite_existing; }
+
+private:
+    bool _overwrite_existing = false;
 };
 
 class UnknownFileWriterFactory : public FileWriterFactory {

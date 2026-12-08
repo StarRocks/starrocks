@@ -549,7 +549,9 @@ public class ExpressionAnalyzer {
                 } catch (AnalysisException e) {
                     throw new SemanticException(e.getMessage());
                 }
-            } else {
+            } else if (node.getType() == null) {
+                // An untyped [] takes its element type from the context: NULL can be cast to any type.
+                // A typed ARRAY<T>[] keeps the type the parser set.
                 node.setType(ArrayType.ARRAY_NULL);
             }
             return null;
@@ -588,7 +590,9 @@ public class ExpressionAnalyzer {
                 } catch (AnalysisException e) {
                     throw new SemanticException(e.getMessage());
                 }
-            } else {
+            } else if (node.getType() == null || !node.getType().isMapType()) {
+                // An untyped map{} or map() only carries the ANY_MAP placeholder and takes its types from the
+                // context. A typed MAP<K, V>{} keeps the type the parser set.
                 node.setType(new MapType(NullType.NULL, NullType.NULL));
             }
             return null;

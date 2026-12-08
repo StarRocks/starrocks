@@ -251,7 +251,7 @@ public class HiveMetadata implements ConnectorMetadata {
         LOG.info("Tell the other FEs that hive table {}.{}.{} changed, partitions {}", tableName.getCatalog(),
                 tableName.getDb(), tableName.getTbl(), partitionNames);
         GlobalStateMgr.getCurrentState().notifyOthersFeTableChanged(tableName, partitionNames,
-                Config.hive_commit_invalidate_other_fe_timeout_ms);
+                Config.external_table_commit_invalidate_other_fe_timeout_ms);
     }
 
     private void notifyOthersFeTableChanged(HiveTable table) {

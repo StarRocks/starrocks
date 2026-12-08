@@ -189,10 +189,11 @@ public class DateUtilsTest {
                 {"2026-11-18 12 :00:00", null},
                 {"2026 -11-18", null},
                 {"abc", null},
-                // the BE ignores the rest of these strings; the FE does not fold them
+                // the BE casts these to NULL: only 'T' or spaces may follow the date
                 {"2026-11-18abc", null},
                 {"2026-11-18X12:00:00", null},
                 {"2026-11-18--12::00::00", null},
+                // the BE ignores the rest of these strings; the FE does not fold them
                 {"2026-11-18 12:00:00abc", null},
                 {"2026-11-18 12:00:00Zabc", null},
                 {"2026-11-18 12:00:00.123abc", null},
@@ -211,6 +212,19 @@ public class DateUtilsTest {
                 Assertions.assertEquals(LocalDateTime.parse(testCase[1]), DateUtils.parseStrictDateTime(testCase[0]),
                         testCase[0]);
             }
+        }
+    }
+
+    @Test
+    public void testIsDateWithBadTimeSeparatorLikeBE() {
+        for (String str : new String[] {"2026-11-18abc", "2026-11-18X12:00:00", "2026-11-18--12::00::00",
+                "2026-11-18-", "2026-11-18.123", "  2026-11-18X  "}) {
+            Assertions.assertTrue(DateUtils.isDateWithBadTimeSeparatorLikeBE(str), str);
+        }
+        for (String str : new String[] {"2026-11-18", "2026-11-18 ", "2026-11-18T", "2026-11-18 12:00:00",
+                "2026-11-18T12:00:00", "2026-11-18\t12:00:00", "2026-11-31X", "2026/11/18 12:00:00",
+                "26-11-18X", "20261118120000", "2026-11-18é", "2026年11月18", "2026－11－18X", "abc", ""}) {
+            Assertions.assertFalse(DateUtils.isDateWithBadTimeSeparatorLikeBE(str), str);
         }
     }
 

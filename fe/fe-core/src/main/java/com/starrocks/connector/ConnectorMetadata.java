@@ -34,6 +34,7 @@ import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.metadata.MetadataTableType;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
@@ -288,6 +289,17 @@ public interface ConnectorMetadata {
     default Map<String, Pair<Double, Double>> getPartitionSourceColumnRanges(Table table,
                                                                           TvrVersionRange tableVersionRange) {
         return Map.of();
+    }
+
+    /**
+     * What the table version holds beyond the table as it was when ANALYZE wrote its statistics
+     * ({@code analyzedAtMillis}, epoch milliseconds), from the format's own history and without reading data files.
+     * ANALYZE is not bound to one version (a long one may read across commits), so this only tells the writes after
+     * that time apart; {@link TableChangesSince#UNKNOWN} when the history cannot tell them.
+     */
+    default TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange tableVersionRange,
+                                                     long analyzedAtMillis) {
+        return TableChangesSince.UNKNOWN;
     }
 
     default boolean prepareMetadata(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {

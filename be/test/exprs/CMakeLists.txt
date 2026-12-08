@@ -35,6 +35,7 @@ set(EXPR_TEST_FILES
     function_context_core_test.cpp
     expr_test.cpp
     expr_factory_core_test.cpp
+    column_access_path_resolver_test.cpp
     expr_context_core_test.cpp
     binary_function_test.cpp
     binary_functions_test.cpp
@@ -102,6 +103,7 @@ set(EXPR_TEST_FILES
     string_fn_substr_test.cpp
     string_fn_test.cpp
     string_fn_trim_test.cpp
+    string_fn_url_decode_test.cpp
     string_fn_url_extract_parameter_test.cpp
     file_functions_test.cpp
     struct_functions_test.cpp

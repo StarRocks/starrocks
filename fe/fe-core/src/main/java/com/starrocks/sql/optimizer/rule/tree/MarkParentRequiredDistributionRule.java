@@ -17,8 +17,6 @@ package com.starrocks.sql.optimizer.rule.tree;
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalHashAggregateOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalHiveScanOperator;
-import com.starrocks.sql.optimizer.operator.physical.PhysicalIcebergScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalOlapScanOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalTopNOperator;
 import com.starrocks.sql.optimizer.task.TaskContext;
@@ -145,22 +143,5 @@ public class MarkParentRequiredDistributionRule implements TreeRewriteRule {
             return existGlobalDict;
         }
 
-        @Override
-        public Boolean visitPhysicalHiveScan(OptExpression optExpression, Boolean existRequiredDistribution) {
-            PhysicalHiveScanOperator scanOperator = (PhysicalHiveScanOperator) optExpression.getOp();
-            boolean existGlobalDict = considerGlobalDict && (CollectionUtils.isNotEmpty(scanOperator.getGlobalDicts()) ||
-                    MapUtils.isNotEmpty(scanOperator.getGlobalDictsExpr()));
-            optExpression.setExistRequiredDistribution(existRequiredDistribution || existGlobalDict);
-            return existGlobalDict;
-        }
-
-        @Override
-        public Boolean visitPhysicalIcebergScan(OptExpression optExpression, Boolean existRequiredDistribution) {
-            PhysicalIcebergScanOperator scanOperator = (PhysicalIcebergScanOperator) optExpression.getOp();
-            boolean existGlobalDict = considerGlobalDict && (CollectionUtils.isNotEmpty(scanOperator.getGlobalDicts()) ||
-                    MapUtils.isNotEmpty(scanOperator.getGlobalDictsExpr()));
-            optExpression.setExistRequiredDistribution(existRequiredDistribution || existGlobalDict);
-            return existGlobalDict;
-        }
     }
 }

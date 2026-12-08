@@ -60,6 +60,7 @@
 #include "exprs/math_functions.h"
 #include "exprs/regexp_split.h"
 #include "exprs/unary_function.h"
+#include "gutil/strings/escaping.h"
 #include "gutil/strings/fastmem.h"
 #include "gutil/strings/strip.h"
 #include "gutil/strings/substitute.h"
@@ -2811,7 +2812,11 @@ DEFINE_STRING_UNARY_FN_WITH_IMPL(url_decodeImpl, str) {
     return StringFunctions::url_decode_func(str.to_string());
 }
 
-static Status url_decode_slice(const char* value, size_t len, std::string* to) {
+enum class UrlDecodeResult { OK, INCOMPLETE_ENCODING, ILLEGAL_HEX };
+
+// Keep expected TRY failures free of exception and Status construction overhead.
+static UrlDecodeResult try_url_decode_slice(const char* value, size_t len, std::string* to,
+                                            size_t* error_pos = nullptr) {
     to->clear();
     to->reserve(len);
     for (size_t i = 0; i < len; i++) {
@@ -2821,35 +2826,37 @@ static Status url_decode_slice(const char* value, size_t len, std::string* to) {
             // slice is not NUL-terminated for column input (e.g. url_extract_parameter), so this
             // is an out-of-bounds read of adjacent memory whose result depends on neighbouring data.
             if (i + 2 >= len) {
-                return Status::RuntimeError("decode string contains an incomplete percent-encoding");
+                return UrlDecodeResult::INCOMPLETE_ENCODING;
             }
             char l = value[i + 1];
             char r = value[i + 2];
-            if ((l < 'A' || l > 'F') && (l < '0' || l > '9')) {
-                return Status::RuntimeError(
-                        strings::Substitute("decode string contains illegal hex chars: $0$1", l, r));
+            if (!ascii_isxdigit(l) || !ascii_isxdigit(r)) {
+                if (error_pos != nullptr) {
+                    *error_pos = i;
+                }
+                return UrlDecodeResult::ILLEGAL_HEX;
             }
-            if ((r < 'A' || r > 'F') && (r < '0' || r > '9')) {
-                return Status::RuntimeError(
-                        strings::Substitute("decode string contains illegal hex chars: $0$1", l, r));
-            }
-            // if l in 'A'..'F', then l-'A' > 0; otherwise l-'A' < 0; we arithmetic shift right 8 bit
-            // yields mask, so all bits of mask are 0 if l in 'A'..'F', all bits are 1 if l in '0'..'9'
-            auto mask = (l - 'A') >> 8;
-            // so mask is all zeros, we choose l - '0'; otherwise we choose l - 'A' + 10; the result is the
-            // just the value that '0..9','A'..'F' represent in hexadecimal.
-            auto ch = ((l - 'A' + 10) & (~mask)) + ((l - '0') & mask);
-            // use the same way get the value of r in hexadecimal
-            mask = (r - 'A') >> 8;
-            // finally, high*16 + low is the value the string represent.
-            ch = (ch << 4) + ((r - 'A' + 10) & (~mask)) + ((r - '0') & mask);
-            to->push_back(ch);
+            to->push_back(static_cast<char>((strings::hex_digit_to_int(l) << 4) | strings::hex_digit_to_int(r)));
             i = i + 2;
         } else {
             to->push_back(value[i]);
         }
     }
-    return Status::OK();
+    return UrlDecodeResult::OK;
+}
+
+static Status url_decode_slice(const char* value, size_t len, std::string* to) {
+    size_t error_pos = 0;
+    switch (try_url_decode_slice(value, len, to, &error_pos)) {
+    case UrlDecodeResult::OK:
+        return Status::OK();
+    case UrlDecodeResult::INCOMPLETE_ENCODING:
+        return Status::RuntimeError("decode string contains an incomplete percent-encoding");
+    case UrlDecodeResult::ILLEGAL_HEX:
+        return Status::RuntimeError(strings::Substitute("decode string contains illegal hex chars: $0$1",
+                                                        value[error_pos + 1], value[error_pos + 2]));
+    }
+    __builtin_unreachable();
 }
 
 std::string StringFunctions::url_decode_func(const std::string& value) {
@@ -2864,6 +2871,33 @@ std::string StringFunctions::url_decode_func(const std::string& value) {
 
 StatusOr<ColumnPtr> StringFunctions::url_decode(FunctionContext* context, const starrocks::Columns& columns) {
     return VectorizedStringStrictUnaryFunction<url_decodeImpl>::evaluate<TYPE_VARCHAR, TYPE_VARCHAR>(columns[0]);
+}
+
+StatusOr<ColumnPtr> StringFunctions::try_url_decode(FunctionContext* context, const Columns& columns) {
+    RETURN_IF_COLUMNS_ONLY_NULL(columns);
+    const size_t num_rows = columns[0]->size();
+    const bool is_const = columns[0]->is_constant();
+    const size_t size = is_const ? 1 : num_rows;
+    ColumnViewer<TYPE_VARCHAR> viewer(columns[0]);
+    ColumnBuilder<TYPE_VARCHAR> builder(size);
+    std::string decoded;
+    for (size_t row = 0; row < size; ++row) {
+        if (viewer.is_null(row)) {
+            builder.append_null();
+            continue;
+        }
+        const Slice value = viewer.value(row);
+        if (try_url_decode_slice(value.data, value.size, &decoded) == UrlDecodeResult::OK) {
+            builder.append(Slice(decoded));
+        } else {
+            builder.append_null();
+        }
+    }
+    auto result = builder.build(is_const);
+    if (is_const) {
+        result->resize(num_rows);
+    }
+    RETURN_COLUMN(std::move(result), "try_url_decode");
 }
 
 DEFINE_STRING_UNARY_FN_WITH_IMPL(sm3Impl, str) {

@@ -16,7 +16,9 @@
 
 #include <gtest/gtest.h>
 
+#include <numeric>
 #include <optional>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -1226,6 +1228,210 @@ TEST_F(RangeRouterTest, RouteByPreEvaluatedColumnsSingleRange) {
     for (int64_t id : routed_ids) {
         ASSERT_EQ(42, id);
     }
+}
+
+namespace {
+
+// Ranges (-inf, cuts[0]), [cuts[0], cuts[1]), ..., [cuts.back(), +inf).
+std::vector<TTabletRange> ranges_cut_at(const std::vector<std::vector<TVariant>>& cuts) {
+    std::vector<TTabletRange> ranges(cuts.size() + 1);
+    for (size_t i = 0; i < cuts.size(); ++i) {
+        TTuple cut;
+        cut.__set_values(cuts[i]);
+        ranges[i].__set_upper_bound(cut);
+        ranges[i].__set_upper_bound_included(false);
+        ranges[i + 1].__set_lower_bound(cut);
+        ranges[i + 1].__set_lower_bound_included(true);
+    }
+    return ranges;
+}
+
+// A CHAR column whose values are padded with NULs to |width|, the way OlapTableSink pads a CHAR slot
+// before the rows are routed. std::nullopt is a NULL and makes the column nullable.
+ColumnPtr make_padded_char_column(const std::vector<std::optional<std::string>>& values, size_t width) {
+    bool has_null = false;
+    for (const auto& v : values) has_null |= !v.has_value();
+    MutableColumnPtr column =
+            has_null ? MutableColumnPtr(NullableColumn::create(BinaryColumn::create(), NullColumn::create()))
+                     : MutableColumnPtr(BinaryColumn::create());
+    for (const auto& v : values) {
+        if (!v.has_value()) {
+            column->append_nulls(1);
+            continue;
+        }
+        std::string padded = *v;
+        padded.resize(width, '\0');
+        column->append_datum(Datum(Slice(padded)));
+    }
+    return column;
+}
+
+ColumnPtr make_int_column(const std::vector<int32_t>& values) {
+    auto column = FixedLengthColumn<int32_t>::create();
+    for (auto v : values) column->append(v);
+    return column;
+}
+
+std::vector<uint16_t> all_rows(size_t n) {
+    std::vector<uint16_t> rows(n);
+    std::iota(rows.begin(), rows.end(), 0);
+    return rows;
+}
+
+// Routes a (CHAR, INT) chunk through the slot-descriptor entry point.
+std::vector<int64_t> route_char_int_chunk(RangeRouter* router, const ColumnPtr& c1, const ColumnPtr& c2,
+                                          const TypeDescriptor& char_type, const std::vector<uint16_t>& rows,
+                                          const std::vector<int64_t>& tablet_ids) {
+    Chunk chunk;
+    chunk.append_column(c1, 0);
+    chunk.append_column(c2, 1);
+    SlotDescriptor slot1(0, "c1", char_type);
+    SlotDescriptor slot2(1, "c2", TYPE_INT_DESC);
+    std::vector<SlotDescriptor*> slots{&slot1, &slot2};
+    chunk.set_slot_id_to_index(slot1.id(), 0);
+    chunk.set_slot_id_to_index(slot2.id(), 1);
+    std::vector<int64_t> routed;
+    CHECK_OK(router->route_chunk_rows(&chunk, slots, rows, tablet_ids, &routed));
+    return routed;
+}
+
+} // namespace
+
+// The range bounds are parsed with their CHAR values cut at the first NUL, while the sink pads a
+// CHAR slot with NULs before routing. A padded "b" must still compare equal to the bound "b", so
+// that the INT column decides: ("b", 600) belongs before the cut ("b", 632).
+TEST_F(RangeRouterTest, CompositeCharCutRoutesPaddedRowsByValue) {
+    const TypeDescriptor char4 = TypeDescriptor::create_char_type(4);
+    RangeRouter router;
+    ASSERT_OK(router.init(ranges_cut_at({{make_char_variant("b"), make_int_variant(632)}}), {char4, TYPE_INT_DESC}));
+    auto c1 = make_padded_char_column({"a", "b", "b", "b", "c"}, 4);
+    auto c2 = make_int_column({900, 600, 632, 700, 0});
+    EXPECT_EQ((std::vector<int64_t>{100, 100, 200, 200, 200}),
+              route_char_int_chunk(&router, c1, c2, char4, all_rows(5), {100, 200}));
+    // The values sent on to storage keep their padding.
+    for (size_t i = 0; i < c1->size(); ++i) {
+        EXPECT_EQ(4u, c1->get(i).get_slice().size) << "row " << i;
+    }
+}
+
+// The per-index distribution expressions route by evaluated key columns, where a CHAR SlotRef is
+// typed VARCHAR but still holds the padded bytes. The bound's declared CHAR type decides.
+TEST_F(RangeRouterTest, CompositeCharCutRoutesPaddedKeyColumnsByValue) {
+    RangeRouter router;
+    ASSERT_OK(router.init(ranges_cut_at({{make_char_variant("b"), make_int_variant(632)}}),
+                          {TYPE_VARCHAR_DESC, TYPE_INT_DESC}));
+    std::vector<ColumnPtr> key_columns{make_padded_char_column({"a", "b", "b", "b", "c"}, 4),
+                                       make_int_column({900, 600, 632, 700, 0})};
+    std::vector<int64_t> routed;
+    ASSERT_OK(router.route_chunk_rows(key_columns, all_rows(5), {100, 200}, &routed));
+    EXPECT_EQ((std::vector<int64_t>{100, 100, 200, 200, 200}), routed);
+}
+
+// One partition's rows: a non-contiguous subset, answered in the order asked.
+TEST_F(RangeRouterTest, CompositeCharCutRoutesASubsetOfRows) {
+    const TypeDescriptor char4 = TypeDescriptor::create_char_type(4);
+    RangeRouter router;
+    ASSERT_OK(router.init(ranges_cut_at({{make_char_variant("b"), make_int_variant(632)}}), {char4, TYPE_INT_DESC}));
+    auto c1 = make_padded_char_column({"a", "b", "b", "b", "c"}, 4);
+    auto c2 = make_int_column({900, 600, 632, 700, 0});
+    EXPECT_EQ((std::vector<int64_t>{200, 100, 200}),
+              route_char_int_chunk(&router, c1, c2, char4, {4, 1, 3}, {100, 200}));
+}
+
+TEST_F(RangeRouterTest, NullableCharRoutingColumnSortsNullsFirst) {
+    const TypeDescriptor char4 = TypeDescriptor::create_char_type(4);
+    RangeRouter router;
+    ASSERT_OK(router.init(ranges_cut_at({{make_char_variant("b"), make_int_variant(632)}}), {char4, TYPE_INT_DESC}));
+    auto c1 = make_padded_char_column({std::nullopt, "b", "b"}, 4);
+    auto c2 = make_int_column({700, 600, 700});
+    EXPECT_EQ((std::vector<int64_t>{100, 100, 200}),
+              route_char_int_chunk(&router, c1, c2, char4, all_rows(3), {100, 200}));
+}
+
+// The first cut's CHAR value is a NULL, so the column is known to be CHAR only from that NULL's
+// declared type; the later cut ("b", 632) must still be compared by value.
+TEST_F(RangeRouterTest, CharCutWithNullValueRoutesPaddedRows) {
+    const TypeDescriptor char4 = TypeDescriptor::create_char_type(4);
+    RangeRouter router;
+    ASSERT_OK(router.init(ranges_cut_at({{make_null_variant(char4), make_int_variant(5)},
+                                         {make_char_variant("b"), make_int_variant(632)}}),
+                          {char4, TYPE_INT_DESC}));
+    auto c1 = make_padded_char_column({std::nullopt, std::nullopt, "b", "b"}, 4);
+    auto c2 = make_int_column({4, 5, 600, 632});
+    EXPECT_EQ((std::vector<int64_t>{100, 200, 200, 300}),
+              route_char_int_chunk(&router, c1, c2, char4, all_rows(4), {100, 200, 300}));
+}
+
+// An empty CHAR value in a column that never allocated its byte buffer sorts before any other.
+TEST_F(RangeRouterTest, EmptyCharValueRoutesBeforeOtherValues) {
+    RangeRouter router;
+    ASSERT_OK(router.init(ranges_cut_at({{make_char_variant("b"), make_int_variant(632)}}),
+                          {TYPE_VARCHAR_DESC, TYPE_INT_DESC}));
+    auto c1 = BinaryColumn::create();
+    c1->append_default();
+    std::vector<ColumnPtr> key_columns{std::move(c1), make_int_column({9})};
+    std::vector<int64_t> routed;
+    ASSERT_OK(router.route_chunk_rows(key_columns, all_rows(1), {100, 200}, &routed));
+    EXPECT_EQ((std::vector<int64_t>{100}), routed);
+}
+
+TEST_F(RangeRouterTest, SingleColumnCharCutRoutesPaddedRows) {
+    const TypeDescriptor char4 = TypeDescriptor::create_char_type(4);
+    RangeRouter router;
+    ASSERT_OK(router.init(ranges_cut_at({{make_char_variant("b")}}), {char4}));
+    std::vector<ColumnPtr> key_columns{make_padded_char_column({"a", "b", "c"}, 4)};
+    std::vector<int64_t> routed;
+    ASSERT_OK(router.route_chunk_rows(key_columns, all_rows(3), {100, 200}, &routed));
+    EXPECT_EQ((std::vector<int64_t>{100, 200, 200}), routed);
+}
+
+// Only CHAR values are cut at a NUL: a VARCHAR value may hold NUL bytes and compares as is.
+TEST_F(RangeRouterTest, VarcharValuesWithNulBytesAreNotCut) {
+    const std::string b_nul("b\0", 2);
+    RangeRouter router;
+    ASSERT_OK(router.init(ranges_cut_at({{make_varchar_variant(b_nul), make_int_variant(5)}}),
+                          {TYPE_VARCHAR_DESC, TYPE_INT_DESC}));
+    auto c1 = BinaryColumn::create();
+    c1->append_string("b");
+    c1->append_string(b_nul);
+    c1->append_string(b_nul);
+    std::vector<ColumnPtr> key_columns{std::move(c1), make_int_column({9, 4, 5})};
+    std::vector<int64_t> routed;
+    ASSERT_OK(router.route_chunk_rows(key_columns, all_rows(3), {100, 200}, &routed));
+    EXPECT_EQ((std::vector<int64_t>{100, 100, 200}), routed);
+}
+
+// With a CHAR column in the key the CHAR-aware comparison is used, but it still cuts only the CHAR
+// column: the VARCHAR column after it compares its NUL bytes as they are.
+TEST_F(RangeRouterTest, VarcharNextToACharColumnIsNotCut) {
+    const std::string b_nul("b\0", 2);
+    RangeRouter router;
+    ASSERT_OK(router.init(ranges_cut_at({{make_char_variant("a"), make_varchar_variant(b_nul), make_int_variant(5)}}),
+                          {TYPE_VARCHAR_DESC, TYPE_VARCHAR_DESC, TYPE_INT_DESC}));
+    auto c2 = BinaryColumn::create();
+    c2->append_string("b");
+    c2->append_string(b_nul);
+    c2->append_string(b_nul);
+    std::vector<ColumnPtr> key_columns{make_padded_char_column({"a", "a", "a"}, 4), std::move(c2),
+                                       make_int_column({9, 4, 5})};
+    std::vector<int64_t> routed;
+    ASSERT_OK(router.route_chunk_rows(key_columns, all_rows(3), {100, 200}, &routed));
+    EXPECT_EQ((std::vector<int64_t>{100, 100, 200}), routed);
+}
+
+// Routing does not depend on the width recorded with the bound: a CHAR(4) bound and rows padded to
+// 8 bytes route as rows padded to 4 do.
+TEST_F(RangeRouterTest, CharSlotWiderThanBoundRoutesTheSame) {
+    TVariant b_char4;
+    b_char4.__set_type(TypeDescriptor::create_char_type(4).to_thrift());
+    b_char4.__set_value("b");
+    const TypeDescriptor char8 = TypeDescriptor::create_char_type(8);
+    RangeRouter router;
+    ASSERT_OK(router.init(ranges_cut_at({{b_char4, make_int_variant(632)}}), {char8, TYPE_INT_DESC}));
+    auto c1 = make_padded_char_column({"a", "b", "b", "b", "c"}, 8);
+    auto c2 = make_int_column({900, 600, 632, 700, 0});
+    EXPECT_EQ((std::vector<int64_t>{100, 100, 200, 200, 200}),
+              route_char_int_chunk(&router, c1, c2, char8, all_rows(5), {100, 200}));
 }
 
 } // namespace starrocks

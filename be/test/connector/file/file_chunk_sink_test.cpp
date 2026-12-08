@@ -22,13 +22,16 @@
 #include <thread>
 
 #include "base/testutil/assert.h"
+#include "base/uid_util.h"
 #include "base/utility/defer_op.h"
+#include "connector/common/partition_chunk_writer.h"
 #include "connector/common/partitioned_connector_chunk_sink.h"
 #include "connector/common/utils.h"
 #include "connector_primitive/sink_memory_manager.h"
 #include "formats/file_writer.h"
 #include "formats/io/async_flush_stream_poller.h"
 #include "formats/utils.h"
+#include "gutil/casts.h"
 #include "runtime/runtime_state.h"
 
 namespace starrocks::connector {
@@ -187,6 +190,60 @@ TEST_F(FileChunkSinkTest, test_factory) {
         auto sink = provider.create_sink(0).value();
         EXPECT_EQ(sink->op_mem_mgr(), nullptr);
         EXPECT_ERROR(sink->init(&poller, nullptr, &mgr));
+    }
+}
+
+TEST_F(FileChunkSinkTest, test_file_name_prefix) {
+    _runtime_state->set_be_number(2);
+    // the location of the first file that the sink of driver 3 writes
+    auto first_location = [this](const std::string& file_name_prefix, bool write_single_file) {
+        auto sink_ctx = std::make_shared<connector::FileChunkSinkContext>();
+        sink_ctx->path = "/path/to/directory/";
+        sink_ctx->file_name_prefix = file_name_prefix;
+        sink_ctx->write_single_file = write_single_file;
+        sink_ctx->column_names = {"k1"};
+        sink_ctx->format = formats::CSV;
+        sink_ctx->compression_type = TCompressionType::NO_COMPRESSION;
+        sink_ctx->column_evaluators = ColumnSlotIdEvaluator::from_types({TYPE_INT_DESC});
+        sink_ctx->runtime_state = _runtime_state.get();
+        FileChunkSinkProvider provider(sink_ctx);
+        auto sink = provider.create_sink(3).value();
+        auto* factory = down_cast<BufferPartitionChunkWriterFactory*>(
+                down_cast<FileChunkSink*>(sink.get())->_partition_chunk_writer_factory.get());
+        return factory->_ctx->location_provider->get();
+    };
+
+    EXPECT_EQ("/path/to/directory/orders_0.csv", first_location("orders_", true));
+    EXPECT_EQ("/path/to/directory/orders_2_3_0.csv", first_location("orders_", false));
+    // without a prefix, the names still start with the query id
+    EXPECT_EQ(fmt::format("/path/to/directory/{}_2_3_0.csv", print_id(_runtime_state->query_id())),
+              first_location("", false));
+    EXPECT_EQ(fmt::format("/path/to/directory/{}_2_3_0.csv", print_id(_runtime_state->query_id())),
+              first_location("", true));
+}
+
+TEST_F(FileChunkSinkTest, test_allow_overwrite) {
+    // whether the writers of a sink may truncate a file that already has the name, see allow_overwrite
+    auto overwrites_existing = [this](const std::string& format, bool allow_overwrite) {
+        auto sink_ctx = std::make_shared<connector::FileChunkSinkContext>();
+        sink_ctx->path = "/path/to/directory/";
+        sink_ctx->file_name_prefix = "orders_";
+        sink_ctx->allow_overwrite = allow_overwrite;
+        sink_ctx->column_names = {"k1"};
+        sink_ctx->format = format;
+        sink_ctx->compression_type = TCompressionType::NO_COMPRESSION;
+        sink_ctx->column_evaluators = ColumnSlotIdEvaluator::from_types({TYPE_INT_DESC});
+        sink_ctx->runtime_state = _runtime_state.get();
+        FileChunkSinkProvider provider(sink_ctx);
+        auto sink = provider.create_sink(3).value();
+        auto* factory = down_cast<BufferPartitionChunkWriterFactory*>(
+                down_cast<FileChunkSink*>(sink.get())->_partition_chunk_writer_factory.get());
+        return factory->_ctx->file_writer_factory->overwrite_existing();
+    };
+
+    for (const auto& format : {formats::CSV, formats::PARQUET, formats::ORC}) {
+        EXPECT_FALSE(overwrites_existing(format, false)) << format;
+        EXPECT_TRUE(overwrites_existing(format, true)) << format;
     }
 }
 

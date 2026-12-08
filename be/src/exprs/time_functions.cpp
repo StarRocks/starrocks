@@ -974,14 +974,21 @@ template <TimeUnit UNIT>
 TimestampValue timestamp_add(TimestampValue tsv, int count) {
     return tsv.add<UNIT>(count);
 }
+
+template <TimeUnit UNIT>
+TimestampValue timestamp_sub(TimestampValue tsv, int count) {
+    // Negate in 64 bits: -INT_MIN does not fit in an int.
+    return tsv.add<UNIT>(-static_cast<int64_t>(count));
+}
+
 #define DEFINE_TIME_ADD_FN(FN, UNIT)                                                                               \
     DEFINE_BINARY_FUNCTION_WITH_IMPL(FN##Impl, timestamp, value) { return timestamp_add<UNIT>(timestamp, value); } \
                                                                                                                    \
     DEFINE_TIME_CALC_FN(FN, TYPE_DATETIME, TYPE_INT, TYPE_DATETIME);
 
-#define DEFINE_TIME_SUB_FN(FN, UNIT)                                                                                \
-    DEFINE_BINARY_FUNCTION_WITH_IMPL(FN##Impl, timestamp, value) { return timestamp_add<UNIT>(timestamp, -value); } \
-                                                                                                                    \
+#define DEFINE_TIME_SUB_FN(FN, UNIT)                                                                               \
+    DEFINE_BINARY_FUNCTION_WITH_IMPL(FN##Impl, timestamp, value) { return timestamp_sub<UNIT>(timestamp, value); } \
+                                                                                                                   \
     DEFINE_TIME_CALC_FN(FN, TYPE_DATETIME, TYPE_INT, TYPE_DATETIME);
 
 #define DEFINE_TIME_ADD_AND_SUB_FN(FN_PREFIX, UNIT) \
@@ -3470,6 +3477,38 @@ StatusOr<ColumnPtr> TimeFunctions::iceberg_timestamptz_hours_since_epoch_datetim
                                                                                   const starrocks::Columns& columns) {
     return evaluate_iceberg_timestamptz_transform(
             context, columns, [](const TimestampValue& timestamp) { return iceberg_hours_since_epoch(timestamp); });
+}
+
+StatusOr<ColumnPtr> TimeFunctions::iceberg_timestamptz_identity_datetime(FunctionContext* context,
+                                                                         const starrocks::Columns& columns) {
+    DCHECK_EQ(columns.size(), 1);
+
+    auto datetime_viewer = ColumnViewer<TYPE_DATETIME>(columns[0]);
+    auto size = columns[0]->size();
+    ColumnBuilder<TYPE_DATETIME> result(size);
+    bool use_utc_fast_path =
+            should_use_iceberg_timestamptz_utc_fast_path(get_iceberg_timestamptz_session_timezone(context));
+
+    for (int row = 0; row < size; ++row) {
+        if (datetime_viewer.is_null(row)) {
+            result.append_null();
+            continue;
+        }
+        if (use_utc_fast_path) {
+            result.append(datetime_viewer.value(row));
+            continue;
+        }
+        TimestampValue normalized_timestamp;
+        if (!normalize_iceberg_timestamptz_to_utc(context, datetime_viewer.value(row), &normalized_timestamp) ||
+            !normalized_timestamp.is_valid()) {
+            return Status::InvalidArgument(
+                    fmt::format("Iceberg timestamptz value '{}' cannot be represented in UTC within DATETIME range",
+                                datetime_viewer.value(row).to_string()));
+        }
+        result.append(normalized_timestamp);
+    }
+
+    return result.build(ColumnHelper::is_all_const(columns));
 }
 
 // used as start point of time_slice.

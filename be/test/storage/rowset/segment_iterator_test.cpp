@@ -17,6 +17,7 @@
 #include <fmt/core.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <set>
 #include <string>
@@ -45,6 +46,7 @@
 #include "storage/olap_common.h"
 #include "storage/options.h"
 #include "storage/rowset/column_iterator.h"
+#include "storage/rowset/column_reader.h"
 #include "storage/rowset/segment.h"
 #include "storage/rowset/segment_options.h"
 #include "storage/rowset/segment_writer.h"
@@ -2949,6 +2951,419 @@ TEST_F(SegmentIteratorTest, GroupedRowidChildrenPreserveSparseQueryAndOwnershipI
     EXPECT_EQ((std::vector<int64_t>{24}), read_rows());
     opts.rowid_range_option = std::make_shared<SparseRange<>>();
     EXPECT_TRUE(read_rows().empty());
+}
+
+// Predicate late materialization orders the predicate columns by evaluate time per filtered-out row.
+TEST(PredicateColumnOrderScoreTest, CheapPredicateBeforeSlightlyMoreSelectiveExpensiveOne) {
+    // SSB Q2.2: s_region = 'ASIA' is a cheap equality keeping 20% of the rows; the p_brand range becomes two large
+    // IN lists (a hash lookup per row each) and keeps 0.8%. Selectivity alone would put p_brand first.
+    const double cheap = predicate_column_order_score(/*evaluate_ns=*/2000, /*selectivity=*/0.2);
+    const double expensive = predicate_column_order_score(/*evaluate_ns=*/20000, /*selectivity=*/0.008);
+    EXPECT_LT(cheap, expensive);
+
+    // At the same cost the more selective predicate still goes first.
+    EXPECT_LT(predicate_column_order_score(5000, 0.01), predicate_column_order_score(5000, 0.5));
+    // A much more selective predicate wins over a slightly cheaper one.
+    EXPECT_LT(predicate_column_order_score(3000, 0.001), predicate_column_order_score(2000, 0.9));
+}
+
+TEST(PredicateColumnOrderScoreTest, EdgeCases) {
+    // A predicate that filters nothing goes last, whatever it costs.
+    EXPECT_TRUE(std::isinf(predicate_column_order_score(1, 1.0)));
+    EXPECT_LT(predicate_column_order_score(1e9, 0.99), predicate_column_order_score(1, 1.0));
+    // A predicate that filters everything is ranked by its cost alone.
+    EXPECT_DOUBLE_EQ(1000, predicate_column_order_score(1000, 0.0));
+    // A zero measured time (below the clock's resolution) still keeps the selectivity order.
+    EXPECT_LT(predicate_column_order_score(0, 0.1), predicate_column_order_score(0, 0.5));
+}
+
+namespace {
+
+// Records, for every file opened, the read buffer asked for and the pages read through the file, and fails the reads
+// that cover the byte at `fail_read_at`.
+class BufferRecordingFileSystem final : public MemoryFileSystem {
+public:
+    struct Open {
+        int64_t buffer_size = 0;
+        // (offset, size) of every positioned read; PageIO reads a page in one.
+        std::vector<std::pair<int64_t, int64_t>> reads;
+    };
+
+    using MemoryFileSystem::new_random_access_file;
+    StatusOr<std::unique_ptr<RandomAccessFile>> new_random_access_file(const RandomAccessFileOptions& opts,
+                                                                       const std::string& path) override {
+        ASSIGN_OR_RETURN(auto file, MemoryFileSystem::new_random_access_file(opts, path));
+        auto open = std::make_shared<Open>();
+        open->buffer_size = opts.buffer_size;
+        opens.push_back(open);
+        auto stream = std::make_shared<RecordingStream>(std::move(file), std::move(open), &fail_read_at);
+        return std::make_unique<RandomAccessFile>(std::move(stream), path);
+    }
+
+    std::vector<std::shared_ptr<Open>> opens;
+    // The offset of a byte no read may cover; -1 for none.
+    int64_t fail_read_at = -1;
+
+private:
+    class RecordingStream final : public io::SeekableInputStreamWrapper {
+    public:
+        RecordingStream(std::unique_ptr<RandomAccessFile> file, std::shared_ptr<Open> open, const int64_t* fail_read_at)
+                : SeekableInputStreamWrapper(std::move(file)), _open(std::move(open)), _fail_read_at(fail_read_at) {}
+        Status read_at_fully(int64_t offset, void* out, int64_t count) override {
+            RETURN_IF_ERROR(_record(offset, count));
+            return SeekableInputStreamWrapper::read_at_fully(offset, out, count);
+        }
+        StatusOr<int64_t> read_at(int64_t offset, void* out, int64_t count) override {
+            RETURN_IF_ERROR(_record(offset, count));
+            return SeekableInputStreamWrapper::read_at(offset, out, count);
+        }
+
+    private:
+        Status _record(int64_t offset, int64_t count) {
+            _open->reads.emplace_back(offset, count);
+            if (offset <= *_fail_read_at && *_fail_read_at < offset + count) {
+                return Status::IOError(fmt::format("injected read error at {}", *_fail_read_at));
+            }
+            return Status::OK();
+        }
+
+        std::shared_ptr<Open> _open;
+        const int64_t* _fail_read_at;
+    };
+};
+
+// The ordinal index pages of `reader` and of its sub readers, leaving out those that are a column's only data page.
+void collect_ordinal_index_pages(const ColumnReader* reader, std::set<std::pair<int64_t, int64_t>>* pages) {
+    const auto& roots = reader->index_root_pages();
+    if (roots.ordinal.size > 0 && !roots.ordinal_root_is_data) {
+        pages->emplace(roots.ordinal.offset, roots.ordinal.size);
+    }
+    if (reader->sub_readers() != nullptr) {
+        for (const auto& sub_reader : *reader->sub_readers()) {
+            collect_ordinal_index_pages(sub_reader.get(), pages);
+        }
+    }
+}
+
+// Reads every row of `segment` through `read_schema` as a compaction pass does, each column stream opened with
+// `buffer_size`, and hands each row to `check`.
+template <typename Check>
+Status read_segment_rows(const std::shared_ptr<Segment>& segment, const std::shared_ptr<FileSystem>& fs,
+                         const TabletSchemaSPtr& read_schema, int64_t buffer_size, const Check& check,
+                         int32_t* num_rows) {
+    OlapReaderStatistics stats;
+    SegmentReadOptions opts;
+    opts.fs = fs;
+    opts.stats = &stats;
+    opts.use_page_cache = false;
+    opts.tablet_schema = read_schema;
+    opts.lake_io_opts.buffer_size = buffer_size;
+    ASSIGN_OR_RETURN(auto iter, segment->new_iterator(ChunkHelper::convert_schema(read_schema), opts));
+    DeferOp close_iter([&] { iter->close(); });
+    RETURN_IF_ERROR(iter->init_encoded_schema(EMPTY_GLOBAL_DICTMAPS));
+    auto out = ChunkFactory::new_chunk(iter->schema(), 128);
+    *num_rows = 0;
+    while (true) {
+        out->reset();
+        auto st = iter->get_next(out.get());
+        if (st.is_end_of_file()) {
+            return Status::OK();
+        }
+        RETURN_IF_ERROR(st);
+        for (size_t r = 0; r < out->num_rows(); ++r) {
+            check((*num_rows)++, out->get(r));
+        }
+    }
+}
+
+} // namespace
+
+// A compaction pass sizes one read buffer for every column stream it opens (LakeIOOptions::buffer_size), and when the
+// data cache does not hold the file a stream fetches a whole buffer at each miss. So each stream gets no more than the
+// pages of its column. A column without sub columns has its ordinal index read through a file of its own, never
+// through its stream. A column with sub columns whose ordinal indexes are not loaded yet keeps the whole buffer and
+// loads them through its stream, where one fetch takes adjacent index pages; once they are loaded, its stream gets no
+// more than its pages either. A full read goes through every page of a column, so the pages a stream read add up to
+// what its buffer may hold.
+TEST_F(SegmentIteratorTest, ColumnStreamBufferIsCutToColumnPages) {
+    auto fs = std::make_shared<BufferRecordingFileSystem>();
+    ASSERT_OK(fs->create_dir(kSegmentDir));
+    // Small pages, so that a few thousand rows give every column several of them.
+    const auto saved_page_size = config::data_page_size;
+    config::data_page_size = 1024;
+    DeferOp restore([&] { config::data_page_size = saved_page_size; });
+
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_next_column_unique_id(6);
+    auto add_column = [&](int32_t uid, const std::string& name, const std::string& type, bool nullable,
+                          int32_t length) {
+        auto* column = schema_pb.add_column();
+        column->set_unique_id(uid);
+        column->set_name(name);
+        column->set_type(type);
+        column->set_is_key(uid == 0);
+        column->set_is_nullable(nullable);
+        column->set_length(length);
+        if (uid == 0) {
+            column->set_index_length(length);
+        }
+        column->set_aggregation("NONE");
+        return column;
+    };
+    add_column(0, "k", "INT", false, 4);
+    add_column(1, "v_bigint", "BIGINT", true, 8);
+    // Dictionary encoded: the dictionary page is read after the first data page.
+    add_column(2, "v_varchar", "VARCHAR", true, 64);
+    auto* element = add_column(3, "v_array", "ARRAY", true, 24)->add_children_columns();
+    element->set_unique_id(4);
+    element->set_name("element");
+    element->set_type("INT");
+    element->set_is_key(false);
+    element->set_is_nullable(true);
+    element->set_length(4);
+    element->set_aggregation("NONE");
+    auto write_schema = TabletSchema::create(schema_pb);
+    // Added after the segment was written, so it is read as its default value.
+    add_column(5, "v_added", "INT", true, 4)->set_default_value("7");
+    auto read_schema = TabletSchema::create(schema_pb);
+
+    std::vector<std::string> words;
+    for (int i = 0; i < 64; ++i) {
+        words.push_back("word_" + std::to_string(i));
+    }
+    auto bigint_of = [](int32_t i) { return i % 7 == 0 ? Datum() : Datum(int64_t{i} * 1000003); };
+    auto varchar_of = [&](int32_t i) { return i % 11 == 0 ? Datum() : Datum(Slice(words[i % words.size()])); };
+    auto array_of = [](int32_t i) {
+        if (i % 13 == 0) {
+            return Datum();
+        }
+        DatumArray elements;
+        for (int32_t e = 0; e < i % 4; ++e) {
+            elements.emplace_back(Datum(i + e));
+        }
+        return Datum(elements);
+    };
+    auto check_row = [&](int32_t row, const DatumTuple& values) {
+        ASSERT_EQ(row, values[0].get_int32());
+        const auto bigint = bigint_of(row);
+        ASSERT_EQ(bigint.is_null(), values[1].is_null());
+        if (!bigint.is_null()) {
+            ASSERT_EQ(bigint.get_int64(), values[1].get_int64());
+        }
+        const auto varchar = varchar_of(row);
+        ASSERT_EQ(varchar.is_null(), values[2].is_null());
+        if (!varchar.is_null()) {
+            ASSERT_EQ(varchar.get_slice(), values[2].get_slice());
+        }
+        const auto array = array_of(row);
+        ASSERT_EQ(array.is_null(), values[3].is_null());
+        if (!array.is_null()) {
+            ASSERT_EQ(array.get_array().size(), values[3].get_array().size());
+            for (size_t e = 0; e < array.get_array().size(); ++e) {
+                ASSERT_EQ(array.get_array()[e].get_int32(), values[3].get_array()[e].get_int32());
+            }
+        }
+        ASSERT_EQ(7, values[4].get_int32());
+    };
+
+    // One data page per column, then several.
+    for (int32_t num_rows : {50, 2000}) {
+        SCOPED_TRACE(num_rows);
+        const std::string path = kSegmentDir + "/stream_buffer_" + std::to_string(num_rows);
+        auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(write_schema), num_rows);
+        for (int32_t i = 0; i < num_rows; ++i) {
+            chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+            chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(bigint_of(i));
+            chunk->get_column_by_index(2)->as_mutable_ptr()->append_datum(varchar_of(i));
+            chunk->get_column_by_index(3)->as_mutable_ptr()->append_datum(array_of(i));
+        }
+        (void)test::write_and_open_segment(fs, path, write_schema, *chunk, 128);
+
+        for (int64_t buffer_size : {int64_t{1} << 20, int64_t{4096}, int64_t{-1}}) {
+            SCOPED_TRACE(buffer_size);
+            // Fresh column readers, none of whose ordinal indexes is loaded yet.
+            ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{path}, 0, write_schema));
+            std::set<std::pair<int64_t, int64_t>> scalar_index_pages;
+            for (int32_t uid = 0; uid < 3; ++uid) {
+                collect_ordinal_index_pages(segment->column_with_uid(uid), &scalar_index_pages);
+            }
+            std::set<std::pair<int64_t, int64_t>> array_index_pages;
+            collect_ordinal_index_pages(segment->column_with_uid(3), &array_index_pages);
+            // With a single data page, a column's ordinal index is made from the footer.
+            ASSERT_EQ(num_rows > 50, !scalar_index_pages.empty());
+            ASSERT_EQ(num_rows > 50, !array_index_pages.empty());
+            ASSERT_EQ(scalar_index_pages.empty(), segment->column_with_uid(0)->read_footprint().has_value());
+            ASSERT_EQ(array_index_pages.empty(), segment->column_with_uid(3)->read_footprint().has_value());
+
+            // The first read finds no ordinal index of the segment loaded, the second finds all of them loaded.
+            for (bool loaded : {false, true}) {
+                SCOPED_TRACE(loaded);
+                fs->opens.clear();
+                int32_t rows_read = 0;
+                ASSERT_OK(read_segment_rows(segment, fs, read_schema, buffer_size, check_row, &rows_read));
+                ASSERT_EQ(num_rows, rows_read);
+
+                if (buffer_size <= 0) {
+                    // A read that sizes no buffer opens one file per column, each with that size, as before.
+                    EXPECT_EQ(5u, fs->opens.size());
+                    for (const auto& open : fs->opens) {
+                        EXPECT_EQ(buffer_size, open->buffer_size);
+                    }
+                    continue;
+                }
+                int64_t column_streams = 0;
+                int64_t default_streams = 0;
+                int64_t index_files = 0;
+                int64_t whole_buffer_streams = 0;
+                for (const auto& open : fs->opens) {
+                    const std::set<std::pair<int64_t, int64_t>> pages(open->reads.begin(), open->reads.end());
+                    if (open->buffer_size == 0) {
+                        if (pages.empty()) {
+                            ++default_streams;
+                        } else {
+                            // Read page by page: the ordinal index of each column without sub columns once, and
+                            // nothing else.
+                            ++index_files;
+                            EXPECT_EQ(scalar_index_pages, pages);
+                            EXPECT_EQ(pages.size(), open->reads.size());
+                        }
+                        continue;
+                    }
+                    ++column_streams;
+                    int64_t page_bytes = 0;
+                    size_t array_index_reads = 0;
+                    for (const auto& page : pages) {
+                        EXPECT_EQ(0u, scalar_index_pages.count(page)) << "ordinal index read at " << page.first;
+                        if (array_index_pages.count(page) > 0) {
+                            ++array_index_reads;
+                        } else {
+                            page_bytes += page.second;
+                        }
+                    }
+                    if (array_index_reads > 0) {
+                        // The stream of the ARRAY column, through which its iterator loaded the ordinal indexes of
+                        // all the sub columns: the whole buffer.
+                        ++whole_buffer_streams;
+                        EXPECT_EQ(array_index_pages.size(), array_index_reads);
+                        EXPECT_EQ(buffer_size, open->buffer_size);
+                    } else {
+                        EXPECT_EQ(std::min(buffer_size, page_bytes), open->buffer_size);
+                    }
+                }
+                EXPECT_EQ(4, column_streams);
+                EXPECT_EQ(1, default_streams);
+                const bool first_multi_page_read = !loaded && num_rows > 50;
+                EXPECT_EQ(first_multi_page_read ? 1 : 0, index_files);
+                EXPECT_EQ(first_multi_page_read ? 1 : 0, whole_buffer_streams);
+                EXPECT_TRUE(segment->column_with_uid(0)->read_footprint().has_value());
+                EXPECT_TRUE(segment->column_with_uid(3)->read_footprint().has_value());
+            }
+        }
+    }
+}
+
+// A field dropped from a STRUCT column (fast schema evolution) stays in the segments written before, and a read
+// through the new schema skips it. Sizing the stream buffer of the column leaves the ordinal index of the dropped
+// field unread too, so a read error there does not fail a read -- a compaction -- that does not need the field. A read
+// error in the ordinal index of a field the read needs still fails it.
+TEST_F(SegmentIteratorTest, ColumnStreamBufferLeavesDroppedStructFieldUnread) {
+    auto fs = std::make_shared<BufferRecordingFileSystem>();
+    ASSERT_OK(fs->create_dir(kSegmentDir));
+    // Small pages, so that each field has several of them and an ordinal index page of its own.
+    const auto saved_page_size = config::data_page_size;
+    config::data_page_size = 1024;
+    DeferOp restore([&] { config::data_page_size = saved_page_size; });
+
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_next_column_unique_id(4);
+    auto* key = schema_pb.add_column();
+    key->set_unique_id(0);
+    key->set_name("k");
+    key->set_type("INT");
+    key->set_is_key(true);
+    key->set_is_nullable(false);
+    key->set_length(4);
+    key->set_index_length(4);
+    key->set_aggregation("NONE");
+    auto* s = schema_pb.add_column();
+    s->set_unique_id(1);
+    s->set_name("s");
+    s->set_type("STRUCT");
+    s->set_is_key(false);
+    s->set_is_nullable(true);
+    s->set_aggregation("NONE");
+    for (const auto& [uid, name] : {std::pair<int32_t, std::string>{2, "a"}, std::pair<int32_t, std::string>{3, "b"}}) {
+        auto* field = s->add_children_columns();
+        field->set_unique_id(uid);
+        field->set_name(name);
+        field->set_type("INT");
+        field->set_is_key(false);
+        field->set_is_nullable(true);
+        field->set_length(4);
+        field->set_aggregation("NONE");
+    }
+    auto write_schema = TabletSchema::create(schema_pb);
+    // ALTER TABLE ... MODIFY COLUMN s DROP FIELD b
+    s->mutable_children_columns()->RemoveLast();
+    auto read_schema = TabletSchema::create(schema_pb);
+
+    const int32_t num_rows = 2000;
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(write_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(DatumStruct{Datum(i * 3), Datum(i * 5)}));
+    }
+    const std::string path = kSegmentDir + "/dropped_struct_field";
+    (void)test::write_and_open_segment(fs, path, write_schema, *chunk, 128);
+
+    // The offsets of the ordinal index pages of a and b.
+    int64_t field_index_offsets[2];
+    {
+        ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{path}, 0, write_schema));
+        const auto* sub_readers = segment->column_with_uid(1)->sub_readers();
+        // a, b and the null flags of the STRUCT.
+        ASSERT_EQ(3u, sub_readers->size());
+        for (int f = 0; f < 2; ++f) {
+            const auto& roots = (*sub_readers)[f]->index_root_pages();
+            ASSERT_FALSE(roots.ordinal_root_is_data);
+            field_index_offsets[f] = roots.ordinal.offset;
+        }
+    }
+
+    for (int failing_field : {1, 0}) {
+        SCOPED_TRACE(failing_field);
+        // Fresh column readers, as a compaction opens an input segment with the schema it was written with.
+        ASSIGN_OR_ABORT(auto segment, Segment::open(fs, FileInfo{path}, 0, write_schema));
+        fs->opens.clear();
+        fs->fail_read_at = field_index_offsets[failing_field];
+        DeferOp no_more_failures([&] { fs->fail_read_at = -1; });
+        int32_t rows_read = 0;
+        auto st = read_segment_rows(
+                segment, fs, read_schema, int64_t{1} << 20,
+                [&](int32_t row, const DatumTuple& values) {
+                    ASSERT_EQ(row, values[0].get_int32());
+                    ASSERT_FALSE(values[1].is_null());
+                    ASSERT_EQ(1u, values[1].get_struct().size());
+                    ASSERT_EQ(row * 3, values[1].get_struct()[0].get_int32());
+                },
+                &rows_read);
+        if (failing_field == 0) {
+            EXPECT_FALSE(st.ok());
+            continue;
+        }
+        ASSERT_OK(st);
+        EXPECT_EQ(num_rows, rows_read);
+        for (const auto& open : fs->opens) {
+            for (const auto& [offset, size] : open->reads) {
+                EXPECT_FALSE(offset <= field_index_offsets[1] && field_index_offsets[1] < offset + size)
+                        << "ordinal index of the dropped field read at " << offset;
+            }
+        }
+    }
 }
 
 } // namespace starrocks
