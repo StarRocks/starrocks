@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "common/logging.h"
+
 namespace starrocks {
 
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "DDSketch requires a little-endian architecture");
@@ -686,6 +688,7 @@ void CollapsingLowestDenseStore::_promote_sparse_to_dense() {
     const int32_t min_idx = _sparse_bins.front().index;
     const int32_t max_idx = _sparse_bins.back().index;
     const size_t len = static_cast<size_t>(static_cast<int64_t>(max_idx) - static_cast<int64_t>(min_idx) + 1);
+    DCHECK_LE(len, _max_bins);
     _offset = min_idx;
     if (len > _bins.capacity()) {
         _bins.reserve(stepped_capacity(len, _max_bins));
@@ -775,6 +778,19 @@ void CollapsingLowestDenseStore::init_from_packed_doubles(int32_t trimmed_offset
                                                           size_t nonzero_count) {
     clear();
     if (total_count == 0 || trimmed_len == 0) {
+        return;
+    }
+    if (trimmed_len > _max_bins) {
+        for (size_t i = 0; i < trimmed_len; ++i) {
+            double d = 0.0;
+            std::memcpy(&d, trimmed_packed_doubles + i * sizeof(double), sizeof(double));
+            if (d != 0.0) {
+                const int32_t idx =
+                        static_cast<int32_t>(static_cast<int64_t>(trimmed_offset) + static_cast<int64_t>(i));
+                add(idx, static_cast<uint64_t>(d));
+            }
+        }
+        trim();
         return;
     }
     _offset = trimmed_offset;
@@ -973,10 +989,11 @@ void CollapsingLowestDenseStore::add(int32_t index, uint64_t count) {
         return;
     }
 
+    DCHECK_LE(_bins.size(), _max_bins);
     const int64_t max_bins_i64 = static_cast<int64_t>(_max_bins);
     if (idx < cur_min) {
         const int64_t new_min = std::max(idx, cur_max - max_bins_i64 + 1);
-        if (new_min == cur_min) {
+        if (new_min >= cur_min) {
             _bins[0] += count;
             _total_count += count;
             return;
@@ -2195,8 +2212,13 @@ Status DDSketch::deserialize(const Slice& src) {
     CollapsingLowestDenseStore new_pos(target_max_bins);
     CollapsingLowestDenseStore new_neg(target_max_bins);
     if (pos_submsg_count == 1 && fast_pos.valid) {
-        new_pos.init_from_packed_doubles(fast_pos.trimmed_offset, fast_pos.trimmed_packed_doubles, fast_pos.trimmed_len,
-                                         fast_pos.total_count, fast_pos.nonzero_count);
+        if (fast_pos.trimmed_len <= target_max_bins) {
+            new_pos.init_from_packed_doubles(fast_pos.trimmed_offset, fast_pos.trimmed_packed_doubles,
+                                             fast_pos.trimmed_len, fast_pos.total_count, fast_pos.nonzero_count);
+        } else {
+            new_pos.merge_from_packed_doubles(fast_pos.trimmed_offset, fast_pos.trimmed_packed_doubles,
+                                              fast_pos.trimmed_len, fast_pos.total_count, fast_pos.nonzero_count);
+        }
     } else {
         Status st = build_store_from_entries(&pos_entries, &new_pos);
         if (!st.ok()) {
@@ -2204,8 +2226,13 @@ Status DDSketch::deserialize(const Slice& src) {
         }
     }
     if (neg_submsg_count == 1 && fast_neg.valid) {
-        new_neg.init_from_packed_doubles(fast_neg.trimmed_offset, fast_neg.trimmed_packed_doubles, fast_neg.trimmed_len,
-                                         fast_neg.total_count, fast_neg.nonzero_count);
+        if (fast_neg.trimmed_len <= target_max_bins) {
+            new_neg.init_from_packed_doubles(fast_neg.trimmed_offset, fast_neg.trimmed_packed_doubles,
+                                             fast_neg.trimmed_len, fast_neg.total_count, fast_neg.nonzero_count);
+        } else {
+            new_neg.merge_from_packed_doubles(fast_neg.trimmed_offset, fast_neg.trimmed_packed_doubles,
+                                              fast_neg.trimmed_len, fast_neg.total_count, fast_neg.nonzero_count);
+        }
     } else {
         Status st = build_store_from_entries(&neg_entries, &new_neg);
         if (!st.ok()) {

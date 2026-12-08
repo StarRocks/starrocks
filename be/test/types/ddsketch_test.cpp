@@ -1374,4 +1374,124 @@ TEST_F(DDSketchTest, TestCanonicalCapacityAndCollapsingPartitionInvariance) {
     }
 }
 
+TEST_F(DDSketchTest, TestDuplicateIndexMappingTighterMaxBinsCollapse) {
+    const double gamma_0001 = (1.0 + 0.001) / (1.0 - 0.001);
+    const double gamma_001 = (1.0 + 0.01) / (1.0 - 0.01);
+
+    auto make_packed_store = [](int32_t offset, const std::vector<double>& counts) {
+        std::string store;
+        append_tag(&store, 2, 2);
+        append_varint(&store, static_cast<uint64_t>(counts.size()) * sizeof(double));
+        for (double c : counts) {
+            append_double_le(&store, c);
+        }
+        append_tag(&store, 3, 0);
+        append_sint32_zigzag(&store, offset);
+        return store;
+    };
+
+    // 1. Dense positive_values (5000 nonzero bins) with duplicate Field 1: alpha=0.001 then alpha=0.01
+    {
+        std::vector<double> counts(5000, 1.0);
+        std::string wire;
+        append_length_delimited(&wire, 1, make_index_mapping_msg(gamma_0001));
+        append_length_delimited(&wire, 2, make_packed_store(100, counts));
+        append_length_delimited(&wire, 1, make_index_mapping_msg(gamma_001));
+
+        DDSketch decoded;
+        ASSERT_TRUE(decoded.deserialize(Slice(wire)).ok());
+        EXPECT_EQ(2048U, decoded.max_bins());
+        EXPECT_EQ(5000ULL, decoded.total_count());
+        // Lower bins [100..3052] must collapse into bin 5099 - 2048 + 1 = 3052.
+        EXPECT_DOUBLE_EQ(decoded.bin_value(3052), decoded.min_value());
+        EXPECT_DOUBLE_EQ(decoded.bin_value(5099), decoded.max_value());
+
+        // Subsequent add() and merge() at an index below cur_min must safely collapse without overflow.
+        decoded.add(1.0);
+        EXPECT_EQ(5001ULL, decoded.total_count());
+        EXPECT_DOUBLE_EQ(decoded.bin_value(3052), decoded.min_value());
+
+        DDSketch small(0.01);
+        small.add(0.5);
+        ASSERT_TRUE(decoded.merge(small).ok());
+        EXPECT_EQ(5002ULL, decoded.total_count());
+        EXPECT_DOUBLE_EQ(decoded.bin_value(3052), decoded.min_value());
+    }
+
+    // 2. Dense negative_values (5000 nonzero bins) with duplicate Field 1: alpha=0.001 then alpha=0.01
+    {
+        std::vector<double> counts(5000, 1.0);
+        std::string wire;
+        append_length_delimited(&wire, 1, make_index_mapping_msg(gamma_0001));
+        append_length_delimited(&wire, 3, make_packed_store(100, counts));
+        append_length_delimited(&wire, 1, make_index_mapping_msg(gamma_001));
+
+        DDSketch decoded;
+        ASSERT_TRUE(decoded.deserialize(Slice(wire)).ok());
+        EXPECT_EQ(2048U, decoded.max_bins());
+        EXPECT_EQ(5000ULL, decoded.total_count());
+        EXPECT_DOUBLE_EQ(-decoded.bin_value(5099), decoded.min_value());
+        EXPECT_DOUBLE_EQ(-decoded.bin_value(3052), decoded.max_value());
+
+        decoded.add(-1.0);
+        EXPECT_EQ(5001ULL, decoded.total_count());
+        EXPECT_DOUBLE_EQ(-decoded.bin_value(3052), decoded.max_value());
+
+        DDSketch small_neg(0.01);
+        small_neg.add(-0.5);
+        ASSERT_TRUE(decoded.merge(small_neg).ok());
+        EXPECT_EQ(5002ULL, decoded.total_count());
+        EXPECT_DOUBLE_EQ(-decoded.bin_value(3052), decoded.max_value());
+    }
+
+    // 3. Sparse-eligible payload (nonzero_count == 2 <= 16, span == 5000 > 2048) with duplicate Field 1
+    {
+        std::vector<double> counts(5000, 0.0);
+        counts.front() = 10.0;
+        counts.back() = 20.0;
+        std::string wire;
+        append_length_delimited(&wire, 1, make_index_mapping_msg(gamma_0001));
+        append_length_delimited(&wire, 2, make_packed_store(100, counts));
+        append_length_delimited(&wire, 1, make_index_mapping_msg(gamma_001));
+
+        DDSketch decoded;
+        ASSERT_TRUE(decoded.deserialize(Slice(wire)).ok());
+        EXPECT_EQ(2048U, decoded.max_bins());
+        EXPECT_EQ(30ULL, decoded.total_count());
+        EXPECT_DOUBLE_EQ(decoded.bin_value(3052), decoded.min_value());
+        EXPECT_DOUBLE_EQ(decoded.bin_value(5099), decoded.max_value());
+
+        decoded.add(1.0);
+        EXPECT_EQ(31ULL, decoded.total_count());
+        EXPECT_DOUBLE_EQ(decoded.bin_value(3052), decoded.min_value());
+    }
+
+    // 4. Direct CollapsingLowestDenseStore::init_from_packed_doubles invariant enforcement
+    {
+        std::vector<double> dense_counts(200, 1.0);
+        CollapsingLowestDenseStore dense_store(64);
+        dense_store.init_from_packed_doubles(10, reinterpret_cast<const uint8_t*>(dense_counts.data()),
+                                             dense_counts.size(), 200, 200);
+        EXPECT_LE(dense_store.bins().size(), 64U);
+        EXPECT_EQ(200ULL, dense_store.total_count());
+        EXPECT_EQ(209 - 64 + 1, dense_store.min_index());
+        EXPECT_EQ(209, dense_store.max_index());
+        dense_store.add(dense_store.min_index() - 10, 5);
+        EXPECT_LE(dense_store.bins().size(), 64U);
+        EXPECT_EQ(205ULL, dense_store.total_count());
+
+        std::vector<double> sparse_counts(200, 0.0);
+        sparse_counts.front() = 3.0;
+        sparse_counts.back() = 7.0;
+        CollapsingLowestDenseStore sparse_store(64);
+        sparse_store.init_from_packed_doubles(10, reinterpret_cast<const uint8_t*>(sparse_counts.data()),
+                                              sparse_counts.size(), 10, 2);
+        EXPECT_LE(sparse_store.max_index() - sparse_store.min_index() + 1, 64);
+        EXPECT_EQ(10ULL, sparse_store.total_count());
+        sparse_store.add(sparse_store.min_index() - 10, 2);
+        EXPECT_LE(sparse_store.max_index() - sparse_store.min_index() + 1, 64);
+        EXPECT_EQ(12ULL, sparse_store.total_count());
+    }
+}
+
 } // namespace starrocks
