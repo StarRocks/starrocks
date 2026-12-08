@@ -146,8 +146,8 @@ private:
     struct SinkContext;
     // Least-loaded selection limited to the destination's own stubs, see config::brpc_max_stubs_per_exchange_channel.
     // Returns nullptr if no stub can be selected.
-    std::shared_ptr<PInternalService_RecoverableStub> _select_stub_within_channel_limit(SinkContext& context,
-                                                                                      const butil::EndPoint& endpoint);
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub_within_channel_limit(
+            SinkContext& context, const butil::EndPoint& endpoint);
 
     // Roughly estimate network time which is defined as the time between sending a and receiving a packet,
     // and the processing time of both sides are excluded
