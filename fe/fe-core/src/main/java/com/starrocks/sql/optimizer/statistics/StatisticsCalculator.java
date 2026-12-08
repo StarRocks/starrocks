@@ -24,10 +24,8 @@ import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.BenchmarkTable;
 import com.starrocks.catalog.Column;
-import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.FileTable;
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
@@ -42,18 +40,17 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
-import com.starrocks.connector.PartitionCastPredicatePruner;
 import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.RemoteFileDesc;
 import com.starrocks.connector.benchmark.BenchmarkRowCountCalculator;
 import com.starrocks.connector.benchmark.RowCountEstimate;
-import com.starrocks.connector.delta.DeltaLakeMetadata;
-import com.starrocks.connector.delta.ScalarOperationToDeltaLakeExpr;
 import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.connector.iceberg.IcebergMORParams;
+<<<<<<< HEAD
 import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
+=======
+>>>>>>> 34be0e5 ([Enhancement] Layer external scan statistics into policy, sources and combiner (#86134))
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
-import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.RowCountEstimator;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.qe.ConnectContext;
@@ -168,25 +165,19 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalValuesOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
-import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
-import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
-import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
+import com.starrocks.sql.optimizer.statistics.scan.ScanAppliedConjuncts;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.columns.PredicateColumnsMgr;
 import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.type.DateType;
-import io.delta.kernel.internal.actions.Metadata;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
-import org.apache.commons.lang3.StringUtils;
-import org.apache.iceberg.PartitionField;
-import org.apache.iceberg.PartitionSpec;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -201,7 +192,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.optimizer.statistics.ColumnStatistic.buildFrom;
@@ -2604,18 +2594,25 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return visitOperator(node, context);
     }
 
+<<<<<<< HEAD
     // Avoid filtering rows twice with partition-column conjuncts that the scan's row count already reflects.
     // The decision is made per scan from its own statistics, never from query-wide state:
     // - OLAP list partition: the row count is the sum of the selected partitions.
     // - Iceberg / Delta Lake: the row count comes from the files (or manifests) planned with the scan predicate
     //   (TABLE_METADATA, not ANALYZE full-table or default statistics), and only conjuncts that prune whole
     //   partitions in that planning are removed.
+=======
+    // The scan predicate without the conjuncts whose selectivity the scan's row count already includes, so a partition
+    // conjunct is not applied twice. Which conjuncts those are is decided in one place, ScanAppliedConjuncts, per scan
+    // from its own statistics and by the table format's own resolver.
+>>>>>>> 34be0e5 ([Enhancement] Layer external scan statistics into policy, sources and combiner (#86134))
     @VisibleForTesting
     public ScalarOperator removePartitionPredicate(ScalarOperator predicate, Operator operator,
                                                    Statistics scanStatistics) {
         if (predicate == null) {
             return null;
         }
+<<<<<<< HEAD
         if (operator instanceof LogicalScanOperator && scanStatistics != null
                 && scanStatistics.getStatsSource() == Statistics.StatsSource.ANALYZE_PARTITIONS) {
             // the row count applied exactly the conjuncts PartitionAnalyzedRows handles
@@ -2649,28 +2646,17 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
                 return predicate;
             }
         } else {
+=======
+        SessionVariable sessionVariable = optimizerContext == null ? null : optimizerContext.getSessionVariable();
+        List<ScalarOperator> applied =
+                ScanAppliedConjuncts.resolve(operator, predicate, scanStatistics, sessionVariable);
+        if (applied.isEmpty()) {
+>>>>>>> 34be0e5 ([Enhancement] Layer external scan statistics into policy, sources and combiner (#86134))
             return predicate;
         }
-
-        LogicalScanOperator scanOperator = operator.cast();
-        Set<String> partitionColNames = new HashSet<>();
-        scanOperator.getTable().getPartitionColumnNames().forEach(name -> partitionColNames.add(
-                StringUtils.lowerCase(name)));
-        ListPartitionPruner.deduceGenerateColumns(scanOperator).forEach(name -> partitionColNames.add(
-                StringUtils.lowerCase(name)));
-
-        List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
-        List<ScalarOperator> newPredicates = Lists.newArrayList();
-        for (ScalarOperator scalarOperator : conjuncts) {
-            if (ListPartitionPruner.canPruneWithConjunct(scalarOperator) &&
-                    isPartitionCol(scalarOperator.getChild(0), partitionColNames) &&
-                    prunedByScan.test(scalarOperator)) {
-                // drop this predicate
-            } else {
-                newPredicates.add(scalarOperator);
-            }
-        }
-        return newPredicates.isEmpty() ? ConstantOperator.TRUE : Utils.compoundAnd(newPredicates);
+        List<ScalarOperator> kept = Utils.extractConjuncts(predicate).stream()
+                .filter(conjunct -> !applied.contains(conjunct)).collect(Collectors.toList());
+        return kept.isEmpty() ? ConstantOperator.TRUE : Utils.compoundAnd(kept);
     }
 
     // The row count already reflects the removed partition conjuncts, but their columns still get the refinement the
@@ -2753,6 +2739,7 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return count;
     }
 
+<<<<<<< HEAD
     // Iceberg prunes by partition transform: a conjunct on the source column of a bucket / truncate / time transform
     // only narrows the row count to whole transformed partitions (a range on a bucket column does not prune at all),
     // so only conjuncts on columns that are identity-partitioned in every partition spec are removed. Conjuncts the
@@ -2864,6 +2851,8 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return false;
     }
 
+=======
+>>>>>>> 34be0e5 ([Enhancement] Layer external scan statistics into policy, sources and combiner (#86134))
     private long extractDistinctPartitionValues(ListPartitionInfo listPartitionInfo, Collection<Long> selectedPartitionId,
                                                 int partitionColIdx) {
         Set<String> distinctValues = Sets.newHashSet();

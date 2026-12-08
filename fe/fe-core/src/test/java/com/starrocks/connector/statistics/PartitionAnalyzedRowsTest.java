@@ -318,6 +318,84 @@ public class PartitionAnalyzedRowsTest {
         assertTrue(Double.isNaN(est(List.of(ge(TS, "2026-10-28T00:00:00")), stats, range)));
     }
 
+    private static double estSince(List<ScalarOperator> conjuncts, Map<String, ConnectorTableColumnStats> stats,
+                                   Map<String, Pair<Double, Double>> ranges, Map<String, Double> granules,
+                                   TableChangesSince changes) {
+        return PartitionAnalyzedRows.estimate(conjuncts, PARTITION_COLUMNS, stats, ranges, granules, Double.NaN,
+                changes);
+    }
+
+    @Test
+    public void testUnchangedTableAnswersThroughHolesAndPastAnalyzedPartitions() {
+        // the late row a year later, as in testPartitionsSpanWholeDays: nothing was written since ANALYZE, so the hole
+        // holds no partition and the open range is the second day plus the late row
+        double[] min = {seconds("2026-10-27T00:10:00"), seconds("2026-10-28T00:20:00"), seconds("2027-10-28T11:20:00")};
+        double[] max = {seconds("2026-10-27T23:50:00"), seconds("2026-10-28T23:50:00"), seconds("2027-10-28T11:20:00")};
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {300, 400, 1}, new long[3],
+                new double[] {300, 400, 1}, min, max, null, null, 9);
+        Map<String, ConnectorTableColumnStats> stats = byColumn("event_ts", stats(summary, 701));
+        Map<String, Pair<Double, Double>> range = Map.of("event_ts",
+                Pair.create(seconds("2026-10-27T00:00:00"), seconds("2027-10-28T23:59:59")));
+        Map<String, Double> granules = Map.of("event_ts", DAY);
+        List<ScalarOperator> open = List.of(ge(TS, "2026-10-28T00:00:00"));
+        assertEquals(401, estSince(open, stats, range, granules, TableChangesSince.UNCHANGED), 1.0);
+        // without the format's word for it a partition may have been written into the hole since
+        assertTrue(Double.isNaN(estSince(open, stats, range, granules, TableChangesSince.UNKNOWN)));
+        // a window inside the hole: no analyzed partition matches, and nothing was written since
+        List<ScalarOperator> hole = List.of(ge(TS, "2027-01-01T00:00:00"), lt(TS, "2027-02-01T00:00:00"));
+        assertEquals(1, estSince(hole, stats, range, granules, TableChangesSince.UNCHANGED), 0.001);
+        assertTrue(Double.isNaN(estSince(hole, stats, range, granules, TableChangesSince.UNKNOWN)));
+    }
+
+    @Test
+    public void testRowsAppendedSinceAnalyzeCountWhereThePredicateMayReachThem() {
+        // three analyzed days of 100 rows; 50 rows were appended since, into a day after them
+        Map<String, ConnectorTableColumnStats> stats = byColumn("event_ts", dayStats(100, 100, 100));
+        Map<String, Pair<Double, Double>> grown = Map.of("event_ts",
+                Pair.create(seconds("2026-10-01T00:00:00"), seconds("2026-10-04T23:59:59")));
+        Map<String, Double> granules = Map.of("event_ts", DAY);
+        TableChangesSince appended = TableChangesSince.appended(50);
+        // the last analyzed day and whatever was appended past it
+        assertEquals(150, estSince(List.of(ge(TS, "2026-10-03T00:00:00")), stats, grown, granules, appended), 1.0);
+        // only the new day: the analyzed partitions contribute nothing, the appended rows bound it
+        assertEquals(50, estSince(List.of(ge(TS, "2026-10-04T00:00:00")), stats, grown, granules, appended), 1.0);
+        // a window inside the analyzed days does not take the new rows
+        assertEquals(100, estSince(List.of(ge(TS, "2026-10-02T00:00:00"), lt(TS, "2026-10-03T00:00:00")),
+                stats, grown, granules, appended), 1.0);
+        // the table's last value is still reached by a bound at it
+        assertEquals(50, estSince(List.of(ge(TS, "2026-10-04T23:59:59")), stats, grown, granules, appended), 1.0);
+        // past the table's current range nothing can be selected, appended or not: the aggregate answers
+        assertTrue(Double.isNaN(estSince(List.of(ge(TS, "2026-12-01T00:00:00")), stats, grown, granules, appended)));
+        assertTrue(Double.isNaN(estSince(List.of(new BinaryPredicateOperator(BinaryType.GT, TS,
+                ConstantOperator.createDatetime(LocalDateTime.parse("2026-10-04T23:59:59")))), stats, grown, granules,
+                appended)));
+        // an overwrite, a delete or no history: no answer
+        assertTrue(Double.isNaN(estSince(List.of(ge(TS, "2026-10-03T00:00:00")), stats, grown, granules,
+                TableChangesSince.UNKNOWN)));
+    }
+
+    @Test
+    public void testSeveralPartitionColumnsNeedAnUnchangedTable() {
+        // [tenant_id, day] as in testTwoPartitionColumns
+        long[] rows = {300, 500, 40};
+        double day0 = seconds("2026-10-01T00:00:00");
+        double[] tsMin = {day0, day0 + DAY, day0 + DAY};
+        double[] tsMax = {day0 + DAY - 1, day0 + 2 * DAY - 1, day0 + 2 * DAY - 1};
+        Map<String, ConnectorTableColumnStats> stats = new HashMap<>();
+        stats.put("event_ts", stats(new ConnectorPartitionSummary(rows, new long[3], new double[] {300, 500, 40},
+                tsMin, tsMax, null, null, 9), 840));
+        stats.put("tenant_id", stats(new ConnectorPartitionSummary(rows, new long[3], new double[] {1, 1, 1},
+                new double[] {50, 50, 7}, new double[] {50, 50, 7}, null, null, 9), 840));
+        Map<String, Double> granules = Map.of("event_ts", DAY, "tenant_id", 0.0);
+        List<ScalarOperator> tenant50 = List.of(eq(TENANT, 50));
+        assertEquals(800, estSince(tenant50, stats, Map.of(), granules, TableChangesSince.UNCHANGED), 0.5);
+        assertEquals(500, estSince(List.of(eq(TENANT, 50), ge(TS, "2026-10-02T00:00:00")), stats, Map.of(), granules,
+                TableChangesSince.UNCHANGED), 0.5);
+        // a (tenant, day) appended since may lie inside both columns' analyzed values: no answer
+        assertTrue(Double.isNaN(estSince(tenant50, stats, Map.of(), granules, TableChangesSince.appended(60))));
+        assertTrue(Double.isNaN(estSince(tenant50, stats, Map.of(), granules, TableChangesSince.UNKNOWN)));
+    }
+
     @Test
     public void testStringEquality() {
         long[] rows = {100, 50};
