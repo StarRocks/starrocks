@@ -215,9 +215,12 @@ protected:
     std::vector<CSVColumn> _columns;
 
 private:
-    // more_rows() with (kSimd) or without the SIMD skips compiled in.
+    // more_rows() with (kSimd) or without the SIMD skips compiled in. Each copy starts on a cache
+    // line: where the loops of the state machine fall within a cache line then depends on this
+    // function alone, not on how much code the linker happens to put before it. Without this the
+    // same instructions ran up to 1.6% slower or faster from one build to the next.
     template <bool kSimd>
-    Status _more_rows();
+    CACHELINE_ALIGNED Status _more_rows();
 
     Status _expand_buffer();
     Status _expand_buffer_loosely();
@@ -276,6 +279,8 @@ private:
     // Kept out of line: inlined into more_rows() at each place that skips, it would bloat the
     // state machine.
     ATTRIBUTE_NOINLINE size_t _plain_run_length_slow(bool in_enclose);
+    // The window reset and buffInit() for the copy of more_rows() with SIMD.
+    ATTRIBUTE_NOINLINE Status _buff_init_simd();
 
     // Also forgets what was derived from the window: _scalar_until and the chain of calls.
     void _invalidate_special_window() {
@@ -305,7 +310,7 @@ private:
     // Used by more_rows() only. Positions of the bytes that may trigger a state transition within
     // _buff[_special_win_begin, _special_win_end), one bit per byte; begin == end means no window.
     // The masks are valid only while those bytes stay where they are and the parse options do not
-    // change. more_rows() drops the window on entry, before buffInit() compacts the buffer, and
+    // change. more_rows() drops the window on entry (_buff_init_simd), where it compacts the buffer, and
     // again on every refill (readMore). Code that runs between two more_rows() calls may move the
     // bytes or the read position (next_record(Record*), a subclass resetting the buffer) without
     // dropping the window: the drop on entry is what makes that safe, so it must stay.

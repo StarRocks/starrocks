@@ -127,6 +127,12 @@ Status CSVReader::buffInit() {
     return Status::OK();
 }
 
+Status CSVReader::_buff_init_simd() {
+    // buffInit() compacts the buffer, which moves the bytes the window describes.
+    _invalidate_special_window();
+    return buffInit();
+}
+
 Status CSVReader::readMore(bool expandBuffer) {
     // A window never reaches past the limit it was computed at, and a refill here keeps the bytes
     // before that limit at their offsets, so the window would stay correct. It is dropped anyway,
@@ -263,13 +269,14 @@ Status CSVReader::_more_rows() {
     }
     _read_timeout = Status::OK();
     Status status = Status::OK();
-    // The buffer is compacted next, which moves the bytes the window describes. Not done inside
-    // buffInit(): the larger buffInit() is no longer inlined here, and that changes the code of
-    // the copy without SIMD too.
+    // Each copy keeps the code it was measured with: the one without SIMD has buffInit() inlined
+    // as it always was, the one with SIMD calls it out of line together with the window reset.
+    // Inlining it there as well changes how the whole state machine is laid out.
     if constexpr (kSimd) {
-        _invalidate_special_window();
+        status = _buff_init_simd();
+    } else {
+        status = buffInit();
     }
-    status = buffInit();
     if (!status.ok()) {
         return status;
     }
