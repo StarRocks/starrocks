@@ -5870,8 +5870,11 @@ public class Config extends ConfigBase {
     public static long tablet_pre_split_pre_submit_timeout_seconds = 300L;
 
     @ConfField(mutable = true, comment = "Maximum time the coordinator will wait for an admitted "
-            + "Sample-Based Tablet Pre-Split reshard job to reach FINISHED. Both INSERT-from-FILES "
-            + "and Broker Load synchronously wait and on expiry proceed without abort — the load "
+            + "Sample-Based Tablet Pre-Split reshard job. Broker Load and an INSERT OVERWRITE that "
+            + "runs as a dynamic overwrite wait only until the job's new tablet layout is installed; "
+            + "other "
+            + "loads wait for it to reach FINISHED. All wait synchronously and on expiry proceed "
+            + "without abort — the load "
             + "then plans against the currently visible tablet layout (still the original layout "
             + "if the daemon has not yet transitioned, or partially / fully post-split if the "
             + "daemon raced past the wait), and the hard-cap counter records the timeout. The "
