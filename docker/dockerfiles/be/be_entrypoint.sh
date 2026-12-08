@@ -4,9 +4,6 @@
 # There're several ENV variables used in the BE entrypoint script:
 # * COREDUMP_ENABLED: when it's set to true and BE process is crashed, a coredump is generated and the BE process would be restarted;
 # * DEBUG_MODE: when it's set to true, BE process is restarted always;
-<<<<<<< HEAD
-=======
-# * BE_RESTART_WAIT_SECONDS: restart delay in seconds, defaults to 5;
 # Without COREDUMP_ENABLED and DEBUG_MODE (production mode), this script replaces itself with the BE process.
 
 # Kubernetes and `docker stop` send SIGTERM to the container's PID 1 only, and a PID 1 that has no handler for it
@@ -16,7 +13,6 @@
 if [[ $$ -eq 1 && -x /usr/bin/tini-static ]] ; then
     exec /usr/bin/tini-static -- /bin/bash "$0" "$@"
 fi
->>>>>>> f44e88b ([BugFix] Exec starrocks_be under tini in the BE and CN entrypoints (#86173))
 
 HOST_TYPE=${HOST_TYPE:-"IP"}
 FE_QUERY_PORT=${FE_QUERY_PORT:-9030}
