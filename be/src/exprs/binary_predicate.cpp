@@ -107,30 +107,31 @@ struct BinaryPredFunc {
     }
 
     template <typename ResultType, typename OffsetT>
-    static void eval_binary_vector_const(const OffsetT* __restrict offsets, const uint8_t* __restrict lhs_base,
-                                         size_t lhs_total_bytes, const Slice& rhs, int size, ResultType* __restrict dst)
-        requires(std::is_same_v<CMP, std::equal_to<Slice>> || std::is_same_v<CMP, std::not_equal_to<Slice>>)
-    {
+    static void eval_binary_vector_const(
+            const OffsetT* __restrict offsets, const uint8_t* __restrict lhs_base, size_t lhs_total_bytes,
+            const Slice& rhs, int size,
+            ResultType* __restrict dst) requires(std::is_same_v<CMP, std::equal_to<Slice>> ||
+                                                 std::is_same_v<CMP, std::not_equal_to<Slice>>) {
         BinaryStringEqNeKernel<std::is_same_v<CMP, std::not_equal_to<Slice>>>::template eval_binary_vector_const<
                 ResultType, OffsetT>(offsets, lhs_base, lhs_total_bytes, rhs, size, dst);
     }
 
     template <typename ResultType, typename OffsetT>
-    static void eval_binary_const_vector(const Slice& lhs, const OffsetT* __restrict offsets,
-                                         const uint8_t* __restrict rhs_base, size_t rhs_total_bytes, int size,
-                                         ResultType* __restrict dst)
-        requires(std::is_same_v<CMP, std::equal_to<Slice>> || std::is_same_v<CMP, std::not_equal_to<Slice>>)
-    {
+    static void eval_binary_const_vector(
+            const Slice& lhs, const OffsetT* __restrict offsets, const uint8_t* __restrict rhs_base,
+            size_t rhs_total_bytes, int size,
+            ResultType* __restrict dst) requires(std::is_same_v<CMP, std::equal_to<Slice>> ||
+                                                 std::is_same_v<CMP, std::not_equal_to<Slice>>) {
         BinaryStringEqNeKernel<std::is_same_v<CMP, std::not_equal_to<Slice>>>::template eval_binary_const_vector<
                 ResultType, OffsetT>(lhs, offsets, rhs_base, rhs_total_bytes, size, dst);
     }
 
     template <typename ResultType, typename OffsetT1, typename OffsetT2>
-    static void eval_binary_vector_vector(const OffsetT1* __restrict off1, const uint8_t* __restrict base1,
-                                          const OffsetT2* __restrict off2, const uint8_t* __restrict base2, int size,
-                                          ResultType* __restrict dst)
-        requires(std::is_same_v<CMP, std::equal_to<Slice>> || std::is_same_v<CMP, std::not_equal_to<Slice>>)
-    {
+    static void eval_binary_vector_vector(
+            const OffsetT1* __restrict off1, const uint8_t* __restrict base1, const OffsetT2* __restrict off2,
+            const uint8_t* __restrict base2, int size,
+            ResultType* __restrict dst) requires(std::is_same_v<CMP, std::equal_to<Slice>> ||
+                                                 std::is_same_v<CMP, std::not_equal_to<Slice>>) {
         BinaryStringEqNeKernel<std::is_same_v<CMP, std::not_equal_to<Slice>>>::template eval_binary_vector_vector<
                 ResultType, OffsetT1, OffsetT2>(off1, base1, off2, base2, size, dst);
     }
@@ -452,13 +453,14 @@ public:
         ASSIGN_OR_RETURN(auto l, _children[0]->evaluate_checked(context, ptr));
         ASSIGN_OR_RETURN(auto r, _children[1]->evaluate_checked(context, ptr));
 
+        const size_t max_size = std::max(l->size(), r->size());
         if (l->only_null() && r->only_null()) {
-            return ColumnHelper::create_const_column<TYPE_BOOLEAN>(true, l->size());
+            return ColumnHelper::create_const_column<TYPE_BOOLEAN>(true, max_size);
         }
 
-        auto eval_is_null = [](const ColumnPtr& col) -> ColumnPtr {
+        auto eval_is_null = [max_size](const ColumnPtr& col) -> ColumnPtr {
             if (!col->is_nullable() || !col->has_null()) {
-                return ColumnHelper::create_const_column<TYPE_BOOLEAN>(false, col->size());
+                return ColumnHelper::create_const_column<TYPE_BOOLEAN>(false, max_size);
             }
             const auto* nullable = ColumnHelper::as_raw_column<NullableColumn>(col);
             const size_t n = col->size();
@@ -485,20 +487,24 @@ public:
             return res;
         }
 
-        const size_t size = l->size();
         auto mut_res = Column::mutate(std::move(res));
+        const size_t size = mut_res->size();
         uint8_t* dst = ColumnHelper::cast_to_raw<TYPE_BOOLEAN>(mut_res.get())->get_data().data();
         if (l->has_null() && !r->has_null()) {
+            DCHECK_EQ(size, l->size());
             const uint8_t* n1 = ColumnHelper::as_raw_column<NullableColumn>(l)->immutable_null_column_data().data();
             for (size_t i = 0; i < size; ++i) {
                 dst[i] &= static_cast<uint8_t>(n1[i] == 0);
             }
         } else if (!l->has_null() && r->has_null()) {
+            DCHECK_EQ(size, r->size());
             const uint8_t* n2 = ColumnHelper::as_raw_column<NullableColumn>(r)->immutable_null_column_data().data();
             for (size_t i = 0; i < size; ++i) {
                 dst[i] &= static_cast<uint8_t>(n2[i] == 0);
             }
         } else {
+            DCHECK_EQ(size, l->size());
+            DCHECK_EQ(size, r->size());
             const uint8_t* n1 = ColumnHelper::as_raw_column<NullableColumn>(l)->immutable_null_column_data().data();
             const uint8_t* n2 = ColumnHelper::as_raw_column<NullableColumn>(r)->immutable_null_column_data().data();
             for (size_t i = 0; i < size; ++i) {

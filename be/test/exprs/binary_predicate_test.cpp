@@ -18,10 +18,12 @@
 #include <gtest/gtest.h>
 
 #include "column/fixed_length_column.h"
+#include "column/json_column.h"
 #include "exprs/binary_function.h"
 #include "exprs/exprs_test_helper.h"
 #include "exprs/mock_vectorized_expr.h"
 #include "runtime/runtime_state.h"
+#include "types/json_value.h"
 
 namespace starrocks {
 
@@ -925,6 +927,183 @@ TEST_F(VectorizedBinaryPredicateStringTest, nullSafeEqShortCircuitAndUnderlyingB
         EXPECT_EQ(0, res_data[1]);
         EXPECT_EQ(1, res_data[2]);
         EXPECT_EQ(0, res_data[3]);
+    }
+}
+
+TEST_F(VectorizedBinaryPredicateStringTest, nullSafeEqOneRowConstLhsWithMultiRowNullableRhsAndNonVarcharTypes) {
+    auto eval_eq_for_null = [&](TPrimitiveType::type child_type, const ColumnPtr& lhs,
+                                const ColumnPtr& rhs) -> ColumnPtr {
+        TExprNode node = expr_node;
+        node.opcode = TExprOpcode::EQ_FOR_NULL;
+        node.child_type = child_type;
+        std::unique_ptr<Expr> expr(VectorizedBinaryPredicateFactory::from_thrift(node));
+        MockExpr e_lhs(node, lhs);
+        MockExpr e_rhs(node, rhs);
+        expr->add_child(&e_lhs);
+        expr->add_child(&e_rhs);
+        return expr->evaluate(nullptr, nullptr);
+    };
+
+    // 1. VARCHAR: 1-row ConstColumn LHS <=> 5-row NullableColumn RHS where NULL rows hold matching bytes.
+    {
+        auto rhs_data = BinaryColumn::create();
+        rhs_data->append("target_str"); // row 0: non-null, match -> 1
+        rhs_data->append("target_str"); // row 1: NULL, underlying bytes match -> 0
+        rhs_data->append("target_str"); // row 2: NULL, underlying bytes match -> 0
+        rhs_data->append("target_str"); // row 3: non-null, match -> 1
+        rhs_data->append("other_str");  // row 4: NULL, differs -> 0
+        auto rhs_null = NullColumn::create();
+        rhs_null->append(0);
+        rhs_null->append(1);
+        rhs_null->append(1);
+        rhs_null->append(0);
+        rhs_null->append(1);
+        ColumnPtr rhs_nullable = NullableColumn::create(std::move(rhs_data), std::move(rhs_null));
+
+        ColumnPtr lhs_const_1 = ColumnHelper::create_const_column<TYPE_VARCHAR>("target_str", 1);
+        ColumnPtr res = eval_eq_for_null(TPrimitiveType::VARCHAR, lhs_const_1, rhs_nullable);
+        ASSERT_FALSE(res->is_nullable());
+        ASSERT_EQ(5, res->size());
+        const auto& d = BooleanColumn::static_pointer_cast(res)->get_data();
+        EXPECT_EQ(1, d[0]);
+        EXPECT_EQ(0, d[1]);
+        EXPECT_EQ(0, d[2]);
+        EXPECT_EQ(1, d[3]);
+        EXPECT_EQ(0, d[4]);
+
+        // Symmetric: 5-row NullableColumn LHS <=> 1-row ConstColumn RHS.
+        ColumnPtr res_rev = eval_eq_for_null(TPrimitiveType::VARCHAR, rhs_nullable, lhs_const_1);
+        ASSERT_FALSE(res_rev->is_nullable());
+        ASSERT_EQ(5, res_rev->size());
+        const auto& d_rev = BooleanColumn::static_pointer_cast(res_rev)->get_data();
+        EXPECT_EQ(1, d_rev[0]);
+        EXPECT_EQ(0, d_rev[1]);
+        EXPECT_EQ(0, d_rev[2]);
+        EXPECT_EQ(1, d_rev[3]);
+        EXPECT_EQ(0, d_rev[4]);
+
+        // 1-row only_null() <=> 5-row only_null() and 1-row ConstColumn <=> 5-row only_null() preserve max size.
+        ColumnPtr only_null_1 = ColumnHelper::create_const_null_column(1);
+        ColumnPtr only_null_5 = ColumnHelper::create_const_null_column(5);
+        ColumnPtr res_nn = eval_eq_for_null(TPrimitiveType::VARCHAR, only_null_1, only_null_5);
+        ASSERT_TRUE(res_nn->is_constant());
+        ASSERT_EQ(5, res_nn->size());
+        EXPECT_TRUE(res_nn->get(0).get_uint8());
+
+        ColumnPtr res_cn = eval_eq_for_null(TPrimitiveType::VARCHAR, lhs_const_1, only_null_5);
+        ASSERT_TRUE(res_cn->is_constant());
+        ASSERT_EQ(5, res_cn->size());
+        EXPECT_FALSE(res_cn->get(0).get_uint8());
+
+        ColumnPtr res_nc = eval_eq_for_null(TPrimitiveType::VARCHAR, only_null_5, lhs_const_1);
+        ASSERT_TRUE(res_nc->is_constant());
+        ASSERT_EQ(5, res_nc->size());
+        EXPECT_FALSE(res_nc->get(0).get_uint8());
+    }
+
+    // 2. VARBINARY with embedded NUL bytes: 1-row ConstColumn LHS <=> 4-row NullableColumn RHS + Nullable <=> Nullable.
+    {
+        const std::string bin_target("ab\0cd", 5);
+        const std::string bin_other("ab\0cx", 5);
+        auto rhs_data = BinaryColumn::create();
+        rhs_data->append(Slice(bin_target)); // row 0: non-null, match -> 1
+        rhs_data->append(Slice(bin_target)); // row 1: NULL, underlying bytes match -> 0
+        rhs_data->append(Slice(bin_other));  // row 2: NULL, differs after NUL -> 0
+        rhs_data->append(Slice(bin_other));  // row 3: non-null, differs after NUL -> 0
+        auto rhs_null = NullColumn::create();
+        rhs_null->append(0);
+        rhs_null->append(1);
+        rhs_null->append(1);
+        rhs_null->append(0);
+        ColumnPtr rhs_nullable = NullableColumn::create(std::move(rhs_data), std::move(rhs_null));
+
+        ColumnPtr lhs_const_1 = ColumnHelper::create_const_column<TYPE_VARBINARY>(Slice(bin_target), 1);
+        ColumnPtr res = eval_eq_for_null(TPrimitiveType::VARBINARY, lhs_const_1, rhs_nullable);
+        ASSERT_FALSE(res->is_nullable());
+        ASSERT_EQ(4, res->size());
+        const auto& d = BooleanColumn::static_pointer_cast(res)->get_data();
+        EXPECT_EQ(1, d[0]);
+        EXPECT_EQ(0, d[1]);
+        EXPECT_EQ(0, d[2]);
+        EXPECT_EQ(0, d[3]);
+
+        // Nullable VARBINARY <=> Nullable VARBINARY
+        auto lhs_data = BinaryColumn::create();
+        lhs_data->append(Slice(bin_target)); // row 0: both non-null, equal -> 1
+        lhs_data->append(Slice(bin_target)); // row 1: lhs non-null, rhs NULL -> 0
+        lhs_data->append(Slice(bin_target)); // row 2: both NULL (different underlying bytes) -> 1
+        lhs_data->append(Slice(bin_other));  // row 3: both non-null, equal -> 1
+        auto lhs_null = NullColumn::create();
+        lhs_null->append(0);
+        lhs_null->append(0);
+        lhs_null->append(1);
+        lhs_null->append(0);
+        ColumnPtr lhs_nullable = NullableColumn::create(std::move(lhs_data), std::move(lhs_null));
+
+        ColumnPtr res_vv = eval_eq_for_null(TPrimitiveType::VARBINARY, lhs_nullable, rhs_nullable);
+        ASSERT_FALSE(res_vv->is_nullable());
+        ASSERT_EQ(4, res_vv->size());
+        const auto& d_vv = BooleanColumn::static_pointer_cast(res_vv)->get_data();
+        EXPECT_EQ(1, d_vv[0]);
+        EXPECT_EQ(0, d_vv[1]);
+        EXPECT_EQ(1, d_vv[2]);
+        EXPECT_EQ(1, d_vv[3]);
+    }
+
+    // 3. TYPE_JSON: 1-row ConstColumn LHS <=> 4-row NullableColumn RHS (including default-constructed JsonValue under NULL).
+    {
+        JsonValue j1;
+        JsonValue j2;
+        JsonValue j_default;
+        ASSERT_TRUE(JsonValue::parse(R"({"a": 1})", &j1).ok());
+        ASSERT_TRUE(JsonValue::parse(R"({"a": 2})", &j2).ok());
+
+        auto rhs_data = JsonColumn::create();
+        rhs_data->append(&j1);        // row 0: non-null, match -> 1
+        rhs_data->append(&j1);        // row 1: NULL, underlying JSON matches -> 0
+        rhs_data->append(&j_default); // row 2: NULL, default-constructed JsonValue -> 0
+        rhs_data->append(&j2);        // row 3: non-null, differs -> 0
+        auto rhs_null = NullColumn::create();
+        rhs_null->append(0);
+        rhs_null->append(1);
+        rhs_null->append(1);
+        rhs_null->append(0);
+        ColumnPtr rhs_nullable = NullableColumn::create(std::move(rhs_data), std::move(rhs_null));
+
+        auto const_data = JsonColumn::create();
+        const_data->append(&j1);
+        ColumnPtr lhs_const_1 = ConstColumn::create(std::move(const_data), 1);
+
+        ColumnPtr res = eval_eq_for_null(TPrimitiveType::JSON, lhs_const_1, rhs_nullable);
+        ASSERT_FALSE(res->is_nullable());
+        ASSERT_EQ(4, res->size());
+        const auto& d = BooleanColumn::static_pointer_cast(res)->get_data();
+        EXPECT_EQ(1, d[0]);
+        EXPECT_EQ(0, d[1]);
+        EXPECT_EQ(0, d[2]);
+        EXPECT_EQ(0, d[3]);
+
+        // Nullable JSON <=> Nullable JSON with default-constructed JsonValue under NULL
+        auto lhs_data = JsonColumn::create();
+        lhs_data->append(&j1);        // row 0: both non-null, equal -> 1
+        lhs_data->append(&j1);        // row 1: lhs non-null, rhs NULL -> 0
+        lhs_data->append(&j2);        // row 2: both NULL (different underlying JsonValues) -> 1
+        lhs_data->append(&j_default); // row 3: lhs NULL, rhs non-null -> 0
+        auto lhs_null = NullColumn::create();
+        lhs_null->append(0);
+        lhs_null->append(0);
+        lhs_null->append(1);
+        lhs_null->append(1);
+        ColumnPtr lhs_nullable = NullableColumn::create(std::move(lhs_data), std::move(lhs_null));
+
+        ColumnPtr res_vv = eval_eq_for_null(TPrimitiveType::JSON, lhs_nullable, rhs_nullable);
+        ASSERT_FALSE(res_vv->is_nullable());
+        ASSERT_EQ(4, res_vv->size());
+        const auto& d_vv = BooleanColumn::static_pointer_cast(res_vv)->get_data();
+        EXPECT_EQ(1, d_vv[0]);
+        EXPECT_EQ(0, d_vv[1]);
+        EXPECT_EQ(1, d_vv[2]);
+        EXPECT_EQ(0, d_vv[3]);
     }
 }
 
