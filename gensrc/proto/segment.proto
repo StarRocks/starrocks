@@ -453,4 +453,7 @@ message BuiltinInvertedIndexPB {
     optional bytes placeholder_3 = 3;
     optional bytes placeholder_4 = 4;
     optional BuiltinInvertedIndexExtPB ext = 5;
+    // Tags 7 and 8 are allocated to downstream segment metadata.
+    optional bool placeholder_7 = 7;
+    optional bytes placeholder_8 = 8;
 }
