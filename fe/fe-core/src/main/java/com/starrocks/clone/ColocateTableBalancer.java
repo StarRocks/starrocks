@@ -755,8 +755,8 @@ public class ColocateTableBalancer extends LeaderDaemon {
         if (ctx.db == null) {
             return RevalidateOutcome.ABORT_GROUP;
         }
-        ctx.backendBucketsSeq = colocateIndex.getBackendsPerBucketSeqSet(groupId);
-        if (ctx.backendBucketsSeq.isEmpty()) {
+        List<Set<Long>> latestSeq = colocateIndex.getBackendsPerBucketSeqSet(groupId);
+        if (latestSeq.isEmpty() || !latestSeq.equals(ctx.backendBucketsSeq)) {
             return RevalidateOutcome.ABORT_GROUP;
         }
         Table table = globalStateMgr.getLocalMetastore().getTableIncludeRecycleBin(ctx.db, tableId);
