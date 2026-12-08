@@ -2132,17 +2132,20 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
 
         // The bounds of a variant column are needed to skip files by the comparisons of its paths. The paths are bound
-        // to the schema that the scan reads, which is not the latest schema of the table for a time travel.
-        Schema readSchema = icebergTable.getReadSchema();
+        // to the schema that the scan reads, which is not the latest schema of the table for a time travel, while the
+        // statistics are requested by name against the schema of the scan, which an incremental scan takes from the
+        // current table. So the paths keep their field ids and each id is resolved to a name in the schema of the scan;
+        // a field that it does not have is left out, and the request of the caller stays as it is.
+        Schema scanSchema = scan.schema();
         List<String> variantColumns = VariantBoundsPruner.variantColumnNames(
-                VariantBoundsPruner.extract(Utils.extractConjuncts(params.getPredicate()), readSchema), readSchema);
+                VariantBoundsPruner.extract(Utils.extractConjuncts(params.getPredicate()), icebergTable.getReadSchema()),
+                scanSchema);
 
         if (enableCollectColumnStats) {
             // Request the statistics of the given columns only (e.g. the min/max optimization), so the scan can be
             // served from the manifest cache when it keeps them, plus the variant columns that the predicate reads.
             // Without stats columns (the column-statistics path), or when a name does not resolve against the scan
             // schema, request all.
-            Schema scanSchema = scan.schema();
             Set<String> requestedColumnNames = statsColumnNames;
             if (requestedColumnNames != null && !requestedColumnNames.isEmpty() && !variantColumns.isEmpty()) {
                 requestedColumnNames = new LinkedHashSet<>(requestedColumnNames);

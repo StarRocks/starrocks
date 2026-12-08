@@ -105,7 +105,9 @@ public final class VariantBoundsPruner {
     }
 
     /**
-     * The names of the variant columns that the predicates read, for the scan to keep their bounds.
+     * The names of the variant columns that the predicates read, for the scan to keep their bounds. The names are
+     * resolved by field id in {@code schema}, which is the schema that the statistics are requested against and may
+     * differ from the schema that the predicates were bound to: a field that it does not have is left out.
      */
     public static List<String> variantColumnNames(List<PathPredicate> predicates, Schema schema) {
         List<String> names = new ArrayList<>();

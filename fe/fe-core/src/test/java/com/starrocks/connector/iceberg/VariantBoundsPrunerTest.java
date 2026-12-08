@@ -214,6 +214,34 @@ public class VariantBoundsPrunerTest {
                 VariantBoundsPruner.extract(ImmutableList.of(excluded), readSchema), readSchema));
     }
 
+    // An incremental scan requests the statistics by name against the current schema of the table, while the paths are
+    // bound to the schema that the query reads. The names are resolved by field id, so a renamed column is requested by
+    // its new name, a reused old name is not mistaken for the field, and a dropped field is left out.
+    @Test
+    public void testStatisticsAreRequestedByNameInTheSchemaOfTheScan() {
+        Schema readSchema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "old", Types.VariantType.get()));
+        Schema renamedAndReused = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "renamed", Types.VariantType.get()),
+                Types.NestedField.optional(3, "old", Types.VariantType.get()));
+        Schema dropped = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(3, "other", Types.VariantType.get()));
+        ScalarOperator conjunct = compare(BinaryType.GT, pathRef("old.a", IntegerType.BIGINT),
+                ConstantOperator.createBigint(5));
+        List<VariantBoundsPruner.PathPredicate> predicates =
+                VariantBoundsPruner.extract(ImmutableList.of(conjunct), readSchema);
+        assertEquals(2, predicates.get(0).getVariantFieldId());
+        // the same name binds to another field in the current schema, which is why the ids are kept
+        assertEquals(3, VariantBoundsPruner.extract(ImmutableList.of(conjunct), renamedAndReused).get(0)
+                .getVariantFieldId());
+        assertEquals(List.of("renamed"), VariantBoundsPruner.variantColumnNames(predicates, renamedAndReused));
+        assertEquals(List.of("old"), VariantBoundsPruner.variantColumnNames(predicates, readSchema));
+        assertEquals(List.of(), VariantBoundsPruner.variantColumnNames(predicates, dropped));
+    }
+
     @Test
     public void testAllConjunctsMustMatch() {
         DataFile file = file(ImmutableMap.of("$['a']", Variants.of(10), "$['b']", Variants.of(100)),
