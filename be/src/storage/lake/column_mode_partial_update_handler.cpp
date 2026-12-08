@@ -613,7 +613,7 @@ Status ColumnModePartialUpdateHandler::execute(const RowsetUpdateStateParams& pa
 
         if (token) {
             TRACE_COUNTER_SCOPE_LATENCY_US("pcu_parallel_dcg_wait_us");
-            token->wait();
+            RETURN_IF_ERROR(token->wait_and_check_dropped());
         }
         RETURN_IF_ERROR(shared_status);
     }
