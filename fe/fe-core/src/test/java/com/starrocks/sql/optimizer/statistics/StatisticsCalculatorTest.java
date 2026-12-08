@@ -1347,14 +1347,12 @@ public class StatisticsCalculatorTest {
         return group;
     }
 
-<<<<<<< HEAD
-=======
     // A semi join is never estimated above its preserved side, also when a column statistic is unknown (here the
     // preserved key, like a REPLACE column of an aggregate table), and it outputs the preserved side's columns only.
     @Test
     public void testSemiJoinEstimateCappedAtPreservedSide() {
-        final var preservedKey = columnRefFactory.create("preserved_key", IntegerType.BIGINT, true);
-        final var otherKey = columnRefFactory.create("other_key", IntegerType.BIGINT, true);
+        final var preservedKey = columnRefFactory.create("preserved_key", Type.BIGINT, true);
+        final var otherKey = columnRefFactory.create("other_key", Type.BIGINT, true);
         Group preserved = joinChild(0, 1, ImmutableMap.of(preservedKey, ColumnStatistic.unknown()));
         Group other = joinChild(1, 12, ImmutableMap.of(otherKey, ColumnStatistic.unknown()));
 
@@ -1372,10 +1370,10 @@ public class StatisticsCalculatorTest {
     // An unknown statistic of a column of the other side no longer keeps the preserved side's NDVs above the row count
     @Test
     public void testSemiJoinFitsPreservedNdvDespiteUnknownOtherColumn() {
-        final var preservedKey = columnRefFactory.create("preserved_key", IntegerType.BIGINT, true);
-        final var preservedValue = columnRefFactory.create("preserved_value", IntegerType.BIGINT, true);
-        final var otherKey = columnRefFactory.create("other_key", IntegerType.BIGINT, true);
-        final var otherValue = columnRefFactory.create("other_value", IntegerType.BIGINT, true);
+        final var preservedKey = columnRefFactory.create("preserved_key", Type.BIGINT, true);
+        final var preservedValue = columnRefFactory.create("preserved_value", Type.BIGINT, true);
+        final var otherKey = columnRefFactory.create("other_key", Type.BIGINT, true);
+        final var otherValue = columnRefFactory.create("other_value", Type.BIGINT, true);
         Group preserved = joinChild(0, 100, ImmutableMap.of(
                 preservedKey, new ColumnStatistic(1, 100, 0, 8, 100),
                 preservedValue, new ColumnStatistic(1, 100, 0, 8, 100)));
@@ -1392,197 +1390,6 @@ public class StatisticsCalculatorTest {
                 leftSemi.toString());
     }
 
-    /**
-     * The unknown side's row count may itself be a guess (e.g. a dimension filtered on an unknown column with the
-     * default selectivity). Borrowing the known side's NDV must then not push the estimate below the unknown-stats
-     * fallback max(L, R): 1e6 * 1e4 / 1e5 = 1e5 would be lower, so the estimate stays at 1e6.
-     */
-    @Test
-    public void testBorrowedJoinEstimateNeverBelowUnknownFallback() {
-        final var factKey = columnRefFactory.create("fact_key", IntegerType.BIGINT, true);
-        final var dimKey = columnRefFactory.create("dim_key", IntegerType.BIGINT, true);
-        Group fact = joinChild(0, 1_000_000, ImmutableMap.of(factKey, new ColumnStatistic(1, 100000, 0, 8, 100000)));
-        Group dim = joinChild(1, 10_000, ImmutableMap.of(dimKey, ColumnStatistic.unknown()));
-
-        Statistics stats = estimateJoin(JoinOperator.INNER_JOIN,
-                new BinaryPredicateOperator(BinaryType.EQ, factKey, dimKey), fact, dim);
-        Assertions.assertEquals(1_000_000, stats.getOutputRowCount(), 1);
-        // the column statistics are still the borrowed ones
-        Assertions.assertFalse(stats.getColumnStatistic(dimKey).isUnknown());
-
-        // dimension on the left side, same answer
-        stats = estimateJoin(JoinOperator.INNER_JOIN,
-                new BinaryPredicateOperator(BinaryType.EQ, dimKey, factKey), dim, fact);
-        Assertions.assertEquals(1_000_000, stats.getOutputRowCount(), 1);
-    }
-
-    /**
-     * One unknown column equated to two known columns borrows the smaller NDV (the larger estimate) whatever the
-     * predicate order. With NDV 100 borrowed, the driving predicate is the one against NDV 1000:
-     * 10000 * 5000 / 1000 = 50000, damped by 0.9 for the second predicate = 45000.
-     */
-    @Test
-    public void testBorrowFromSeveralKnownColumnsIsOrderIndependent() {
-        final var leftKey = columnRefFactory.create("left_key", IntegerType.BIGINT, true);
-        final var rightNdv100 = columnRefFactory.create("right_ndv100", IntegerType.BIGINT, true);
-        final var rightNdv1000 = columnRefFactory.create("right_ndv1000", IntegerType.BIGINT, true);
-        Group left = joinChild(0, 10000, ImmutableMap.of(leftKey, ColumnStatistic.unknown()));
-        Group right = joinChild(1, 5000, ImmutableMap.of(
-                rightNdv100, new ColumnStatistic(1, 100, 0, 8, 100),
-                rightNdv1000, new ColumnStatistic(1, 1000, 0, 8, 1000)));
-
-        BinaryPredicateOperator eq100 = new BinaryPredicateOperator(BinaryType.EQ, leftKey, rightNdv100);
-        BinaryPredicateOperator eq1000 = new BinaryPredicateOperator(BinaryType.EQ, leftKey, rightNdv1000);
-        Statistics first = estimateJoin(JoinOperator.INNER_JOIN,
-                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, eq100, eq1000), left, right);
-        Statistics second = estimateJoin(JoinOperator.INNER_JOIN,
-                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND, eq1000, eq100), left, right);
-        Assertions.assertEquals(first.getOutputRowCount(), second.getOutputRowCount(), 1e-6);
-        Assertions.assertEquals(first.getColumnStatistic(leftKey).getDistinctValuesCount(),
-                second.getColumnStatistic(leftKey).getDistinctValuesCount(), 1e-6);
-        Assertions.assertEquals(45000, first.getOutputRowCount(), 1);
-        Assertions.assertEquals(100, first.getColumnStatistic(leftKey).getDistinctValuesCount(), 0);
-    }
-
-    /**
-     * LEFT JOIN whose left (preserved) key is unknown: the inner part is L * R / ndv(known) = 500000, the output
-     * keeps it since it is above L. Every left row is expected to match and the left key's null fraction is unknown,
-     * so the right side's columns get no null fraction.
-     */
-    @Test
-    public void testLeftJoinUnknownLeftKeyBorrowsKnownSide() {
-        final var leftKey = columnRefFactory.create("left_key", IntegerType.BIGINT, true);
-        final var rightKey = columnRefFactory.create("right_key", IntegerType.BIGINT, true);
-        final var rightVal = columnRefFactory.create("right_val", IntegerType.BIGINT, true);
-        Group left = joinChild(0, 10000, ImmutableMap.of(leftKey, ColumnStatistic.unknown()));
-        Group right = joinChild(1, 5000, ImmutableMap.of(
-                rightKey, new ColumnStatistic(1, 100, 0, 8, 100),
-                rightVal, new ColumnStatistic(1, 5000, 0, 8, 5000)));
-
-        Statistics stats = estimateJoin(JoinOperator.LEFT_OUTER_JOIN,
-                new BinaryPredicateOperator(BinaryType.EQ, leftKey, rightKey), left, right);
-        Assertions.assertEquals(500000, stats.getOutputRowCount(), 1);
-        Assertions.assertEquals(0, stats.getColumnStatistic(rightVal).getNullsFraction(), 0);
-    }
-
-    /**
-     * When the UK/FK estimate wins, it must still carry the statistics the unknown FK key borrowed, or the joins above
-     * see the key as unknown again. fact.fk (unknown, 10000 rows) = dim.uk (NDV 100, 1000 rows): the NDV estimate is
-     * 10000 * 1000 / 100 = 100000, the UK/FK estimate 10000 wins, and fact.fk keeps the borrowed NDV 100.
-     */
-    @Test
-    public void testUKFKEstimateKeepsBorrowedKeyStatistics() {
-        final var fk = columnRefFactory.create("fk", IntegerType.BIGINT, true);
-        final var uk = columnRefFactory.create("uk", IntegerType.BIGINT, true);
-        OptExpression fact = new OptExpression(new LogicalValuesOperator(List.of(fk)));
-        fact.setLogicalProperty(new LogicalProperty(new ColumnRefSet(List.of(fk))));
-        fact.setStatistics(Statistics.builder().setOutputRowCount(10000)
-                .addColumnStatistics(ImmutableMap.of(fk, ColumnStatistic.unknown())).build());
-        OptExpression dim = new OptExpression(new LogicalValuesOperator(List.of(uk)));
-        dim.setLogicalProperty(new LogicalProperty(new ColumnRefSet(List.of(uk))));
-        dim.setStatistics(Statistics.builder().setOutputRowCount(1000)
-                .addColumnStatistics(ImmutableMap.of(uk, new ColumnStatistic(1, 100, 0, 8, 100))).build());
-        BinaryPredicateOperator predicate = new BinaryPredicateOperator(BinaryType.EQ, fk, uk);
-        OptExpression join = OptExpression.create(new LogicalJoinOperator(JoinOperator.INNER_JOIN, predicate), fact, dim);
-        UKFKConstraints constraints = new UKFKConstraints();
-        constraints.setJoinProperty(new UKFKConstraints.JoinProperty(predicate, null, null, uk, fk, false));
-        join.setConstraints(constraints);
-        new MockUp<UKFKConstraintsCollector>() {
-            @Mock
-            public void collectColumnConstraints(OptExpression root) {
-            }
-        };
-
-        boolean ukfk = connectContext.getSessionVariable().isEnableUKFKOpt();
-        connectContext.getSessionVariable().setEnableUKFKOpt(true);
-        try {
-            ExpressionContext ctx = new ExpressionContext(join);
-            new StatisticsCalculator(ctx, columnRefFactory, optimizerContext).estimatorStats();
-            Assertions.assertEquals(10000, ctx.getStatistics().getOutputRowCount(), 1);
-            ColumnStatistic fkStat = ctx.getStatistics().getColumnStatistic(fk);
-            Assertions.assertFalse(fkStat.isUnknown());
-            Assertions.assertEquals(100, fkStat.getDistinctValuesCount(), 0);
-        } finally {
-            connectContext.getSessionVariable().setEnableUKFKOpt(ukfk);
-        }
-    }
-
-    /**
-     * Two keys, one known on both sides (ndv 50) and one unknown on the left (borrows ndv 100 from the right): the
-     * borrowed key now takes part in the estimate instead of the whole join falling back to max(L, R) = 10000. The
-     * borrowed key drives: 10000 * 5000 / 100 = 500000, damped by 0.9 for the second key = 450000.
-     */
-    @Test
-    public void testTwoKeysOneKnownOneUnknown() {
-        final var leftUnknown = columnRefFactory.create("left_unknown", IntegerType.BIGINT, true);
-        final var leftKnown = columnRefFactory.create("left_known", IntegerType.BIGINT, true);
-        final var rightA = columnRefFactory.create("right_a", IntegerType.BIGINT, true);
-        final var rightB = columnRefFactory.create("right_b", IntegerType.BIGINT, true);
-        Group left = joinChild(0, 10000, ImmutableMap.of(
-                leftUnknown, ColumnStatistic.unknown(),
-                leftKnown, new ColumnStatistic(1, 50, 0, 8, 50)));
-        Group right = joinChild(1, 5000, ImmutableMap.of(
-                rightA, new ColumnStatistic(1, 100, 0, 8, 100),
-                rightB, new ColumnStatistic(1, 50, 0, 8, 50)));
-
-        Statistics stats = estimateJoin(JoinOperator.INNER_JOIN,
-                new CompoundPredicateOperator(CompoundPredicateOperator.CompoundType.AND,
-                        new BinaryPredicateOperator(BinaryType.EQ, leftUnknown, rightA),
-                        new BinaryPredicateOperator(BinaryType.EQ, leftKnown, rightB)), left, right);
-        Assertions.assertEquals(450000, stats.getOutputRowCount(), 1);
-        Assertions.assertEquals(100, stats.getColumnStatistic(leftUnknown).getDistinctValuesCount(), 0);
-    }
-
-    /**
-     * Unknown stats fallback path: FULL OUTER JOIN where one side has UNKNOWN key stats.
-     * Both sides' non-join columns should get elevated null fractions.
-     */
-    @Test
-    public void testFullOuterJoinUnknownStatsUsesNullKeyFallback() {
-        // GIVEN
-        final var leftKey = columnRefFactory.create("left_key", IntegerType.BIGINT, true);
-        final var leftVal = columnRefFactory.create("left_val", IntegerType.BIGINT, true);
-        final var rightKey = columnRefFactory.create("right_key", IntegerType.BIGINT, true);
-        final var rightVal = columnRefFactory.create("right_val", IntegerType.BIGINT, true);
-
-        // Left: 1000 rows, 80% null fraction on key
-        final double leftKeyNullFraction = 0.80;
-        final var leftBuilder = Statistics.builder();
-        leftBuilder.setOutputRowCount(1000);
-        leftBuilder.addColumnStatistics(ImmutableMap.of(
-                leftKey, new ColumnStatistic(1, 1000, leftKeyNullFraction, 8, 200),
-                leftVal, new ColumnStatistic(0, 100, 0.01, 8, 50)));
-        final var leftGroup = new Group(0);
-        leftGroup.setStatistics(leftBuilder.build());
-        leftGroup.setLogicalProperty(new LogicalProperty(new ColumnRefSet(Lists.newArrayList(leftKey, leftVal))));
-
-        // Right: 500 rows, UNKNOWN stats on key
-        final var rightBuilder = Statistics.builder();
-        rightBuilder.setOutputRowCount(500);
-        rightBuilder.addColumnStatistics(ImmutableMap.of(
-                rightKey, ColumnStatistic.unknown(),
-                rightVal, new ColumnStatistic(0, 100, 0.02, 8, 30)));
-        final var rightGroup = new Group(1);
-        rightGroup.setStatistics(rightBuilder.build());
-        rightGroup.setLogicalProperty(new LogicalProperty(new ColumnRefSet(Lists.newArrayList(rightKey, rightVal))));
-
-        final var joinPred = new BinaryPredicateOperator(BinaryType.EQ, leftKey, rightKey);
-        final var joinOp = new LogicalJoinOperator(JoinOperator.FULL_OUTER_JOIN, joinPred);
-        final var groupExpr = new GroupExpression(joinOp, Lists.newArrayList(leftGroup, rightGroup));
-        groupExpr.setGroup(new Group(2));
-
-        final var ctx = new ExpressionContext(groupExpr);
-
-        // WHEN
-        new StatisticsCalculator(ctx, columnRefFactory, optimizerContext).estimatorStats();
-        final var rightValStat = ctx.getStatistics().getColumnStatistic(rightVal);
-
-        // THEN — right side is nullable from left's perspective, and left key has 80% nulls
-        // With unknown stats fallback, the right-side null fraction should reflect the left key's null fraction
-        Assertions.assertTrue(rightValStat.getNullsFraction() >= leftKeyNullFraction - 0.05);
-    }
-
->>>>>>> fcea76d ([BugFix] Keep a semi join estimate within its preserved side and drop the other side's columns (#86029))
     private static File newFolder(File root, String... subDirs) throws IOException {
         String subFolder = String.join("/", subDirs);
         File result = new File(root, subFolder);
