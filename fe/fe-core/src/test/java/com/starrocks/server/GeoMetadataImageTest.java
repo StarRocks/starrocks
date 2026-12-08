@@ -21,6 +21,13 @@ import com.starrocks.common.Config;
 import com.starrocks.common.io.Text;
 import com.starrocks.persist.ImageWriter;
 import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.analyzer.Analyzer;
+import com.starrocks.sql.ast.CreateViewStmt;
+import com.starrocks.sql.ast.QueryStatement;
+import com.starrocks.sql.ast.expression.ArrayExpr;
+import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.type.ArrayType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.type.PrimitiveType;
@@ -47,6 +54,7 @@ import java.util.zip.CRC32;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -106,6 +114,55 @@ class GeoMetadataImageTest {
         assertEquals(kind, loadedType().getPrimitiveType());
         assertEquals(IMAGE_ID, state.getImageJournalId());
         assertEquals(IMAGE_ID, state.getReplayedJournalId());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PrimitiveType.class, names = {"GEOGRAPHY", "GEOMETRY"})
+    void testImageRestoresGeoArrayInViewSql(PrimitiveType kind) throws Exception {
+        boolean geometry = kind == PrimitiveType.GEOMETRY;
+        String constructor = geometry ? "ST_GeomFromText('POINT (1 2)', 'EPSG:03857')"
+                : "ST_GeogFromText('POINT (1 2)')";
+        String expectedSql = geometry
+                ? "SELECT cardinality(ARRAY<GEOMETRY('EPSG:03857')>["
+                        + "st_geomfromtext('POINT (1 2)', 'EPSG:03857')]) AS `n`"
+                : "SELECT cardinality(ARRAY<GEOGRAPHY>[st_geogfromtext('POINT (1 2)')]) AS `n`";
+        GeoTypeDescriptor expected = geometry
+                ? new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOMETRY,
+                        GeoTypeDescriptor.EdgeAlgorithm.PLANAR, "EPSG:03857", 3857)
+                : new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOGRAPHY,
+                        GeoTypeDescriptor.EdgeAlgorithm.SPHERICAL, "OGC:CRS84", 4326);
+
+        Database db = new Database(10001, "geo_image");
+        state.getLocalMetastore().unprotectCreateDb(db);
+        ConnectContext context = new ConnectContext(null);
+        context.setGlobalStateMgr(state);
+        context.setDatabase(db.getFullName());
+        long sqlMode = context.getSessionVariable().getSqlMode();
+        CreateViewStmt create = (CreateViewStmt) SqlParser.parseSingleStatement(
+                "CREATE VIEW v_geo AS SELECT cardinality([" + constructor + "]) AS n", sqlMode);
+        Analyzer.analyze(create, context);
+        String savedSql = create.getInlineViewDef();
+        assertEquals(expectedSql, savedSql);
+        View view = new View(10002, "v_geo", create.getColumns());
+        view.setInlineViewDefWithSqlMode(savedSql, sqlMode);
+        db.registerTableUnlocked(view);
+
+        state.saveImage(new ImageWriter(imageDirectory.toString(), IMAGE_ID), imageFile.toFile());
+        assertChecksumMatches();
+        loadIntoFreshState();
+        context.setGlobalStateMgr(state);
+        View loaded = assertInstanceOf(View.class, state.getLocalMetastore().getTable("geo_image", "v_geo"));
+        assertEquals(savedSql, loaded.getInlineViewDef());
+        QueryStatement query = loaded.getQueryStatement();
+        Analyzer.analyze(query, context);
+        ArrayExpr array = assertInstanceOf(ArrayExpr.class, query.getQueryRelation().getOutputExpression().get(0)
+                .getChild(0));
+        GeoType item = assertInstanceOf(GeoType.class, ((ArrayType) array.getType()).getItemType());
+        assertEquals(kind, item.getPrimitiveType());
+        assertEquals(expected, item.getGeoDescriptor());
+        assertEquals(item, array.getChild(0).getType());
+        QueryStatement read = (QueryStatement) SqlParser.parseSingleStatement("SELECT n FROM v_geo", sqlMode);
+        Analyzer.analyze(read, context);
     }
 
     @ParameterizedTest
