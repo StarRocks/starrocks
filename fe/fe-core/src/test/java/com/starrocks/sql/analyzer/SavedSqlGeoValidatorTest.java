@@ -217,7 +217,8 @@ class SavedSqlGeoValidatorTest {
         assertEquals(saved, mv.getSimpleDefineSql());
         assertEquals(saved, mv.getOriginalViewDefineSql());
         QueryStatement query = (QueryStatement) analyze(saved);
-        Expr array = query.getQueryRelation().getOutputExpression().getLast().getChild(0);
+        List<Expr> outputs = query.getQueryRelation().getOutputExpression();
+        Expr array = outputs.get(outputs.size() - 1).getChild(0);
         ArrayType arrayType = assertInstanceOf(ArrayType.class, array.getType());
         GeoType item = assertInstanceOf(GeoType.class, arrayType.getItemType());
         assertEquals(descriptor, item.getGeoDescriptor());
