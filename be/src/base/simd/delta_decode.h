@@ -42,12 +42,20 @@ static inline bool contains_negative_value(const int32_t* data, size_t size) {
         if (_mm256_movemask_ps(_mm256_castsi256_ps(v))) return true;
     }
 #elif defined(__ARM_NEON) && defined(__aarch64__)
-    for (; i + 32 <= size; i += 32) {
-        int32x4_t v0 = vorrq_s32(vld1q_s32(data + i), vld1q_s32(data + i + 4));
-        int32x4_t v1 = vorrq_s32(vld1q_s32(data + i + 8), vld1q_s32(data + i + 12));
-        int32x4_t v2 = vorrq_s32(vld1q_s32(data + i + 16), vld1q_s32(data + i + 20));
-        int32x4_t v3 = vorrq_s32(vld1q_s32(data + i + 24), vld1q_s32(data + i + 28));
-        int32x4_t acc = vorrq_s32(vorrq_s32(v0, v1), vorrq_s32(v2, v3));
+    // Check vminvq_s32 once per 256 elements (1 KiB) to amortize horizontal reduction and branch
+    // overhead on the all-non-negative hot path while still exiting early on huge corrupt buffers.
+    for (; i + 256 <= size; i += 256) {
+        int32x4_t v_or0 = vld1q_s32(data + i);
+        int32x4_t v_or1 = vld1q_s32(data + i + 4);
+        int32x4_t v_or2 = vld1q_s32(data + i + 8);
+        int32x4_t v_or3 = vld1q_s32(data + i + 12);
+        for (size_t j = 16; j < 256; j += 16) {
+            v_or0 = vorrq_s32(v_or0, vld1q_s32(data + i + j));
+            v_or1 = vorrq_s32(v_or1, vld1q_s32(data + i + j + 4));
+            v_or2 = vorrq_s32(v_or2, vld1q_s32(data + i + j + 8));
+            v_or3 = vorrq_s32(v_or3, vld1q_s32(data + i + j + 12));
+        }
+        int32x4_t acc = vorrq_s32(vorrq_s32(v_or0, v_or1), vorrq_s32(v_or2, v_or3));
         if (vminvq_s32(acc) < 0) return true;
     }
     if (i + 8 <= size) {

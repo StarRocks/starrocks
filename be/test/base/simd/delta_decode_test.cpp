@@ -288,12 +288,64 @@ TEST_F(DeltaDecodeTest, ContainsNegativeValueBenchmarkRegimes) {
         EXPECT_FALSE(contains_negative_value_scalar(buf.data(), n));
         EXPECT_FALSE(contains_negative_value(buf.data(), n));
 
-        for (int pos : {0, 31, 32, n - 1}) {
-            buf[pos] = -1;
-            EXPECT_TRUE(contains_negative_value_scalar(buf.data(), n)) << "n=" << n << " pos=" << pos;
-            EXPECT_TRUE(contains_negative_value(buf.data(), n)) << "n=" << n << " pos=" << pos;
+        for (int pos : {0, 31, 32, 255, 256, 257, n - 1}) {
+            for (int32_t neg : {-1, INT32_MIN}) {
+                buf[pos] = neg;
+                EXPECT_TRUE(contains_negative_value_scalar(buf.data(), n)) << "n=" << n << " pos=" << pos;
+                EXPECT_TRUE(contains_negative_value(buf.data(), n)) << "n=" << n << " pos=" << pos;
+            }
             buf[pos] = 42;
         }
+    }
+}
+
+TEST_F(DeltaDecodeTest, ContainsNegativeValueStrideBoundaries) {
+    const std::vector<size_t> sizes = {0,   1,   7,   8,   15,  16,  31,  32,  33,  254,
+                                       255, 256, 257, 263, 264, 265, 511, 512, 513, 1024};
+    for (size_t n : sizes) {
+        // All-zero buffer must return false.
+        std::vector<int32_t> zeros(n, 0);
+        EXPECT_FALSE(contains_negative_value_scalar(zeros.data(), static_cast<int>(n))) << "n=" << n;
+        EXPECT_FALSE(contains_negative_value(zeros.data(), n)) << "n=" << n;
+
+        // All-positive buffer (including INT32_MAX) must return false.
+        std::vector<int32_t> buf(n);
+        for (size_t i = 0; i < n; ++i) {
+            buf[i] = (i % 3 == 0) ? INT32_MAX : static_cast<int32_t>(i + 1);
+        }
+        EXPECT_FALSE(contains_negative_value_scalar(buf.data(), static_cast<int>(n))) << "n=" << n;
+        EXPECT_FALSE(contains_negative_value(buf.data(), n)) << "n=" << n;
+
+        if (n == 0) {
+            continue;
+        }
+        for (size_t pos : {size_t{0}, size_t{31}, size_t{32}, size_t{255}, size_t{256}, size_t{257}, n - 1}) {
+            if (pos >= n) {
+                continue;
+            }
+            int32_t saved = buf[pos];
+            for (int32_t neg : {-1, INT32_MIN}) {
+                buf[pos] = neg;
+                EXPECT_TRUE(contains_negative_value_scalar(buf.data(), static_cast<int>(n)))
+                        << "n=" << n << " pos=" << pos;
+                EXPECT_TRUE(contains_negative_value(buf.data(), n)) << "n=" << n << " pos=" << pos;
+            }
+            buf[pos] = saved;
+            EXPECT_FALSE(contains_negative_value(buf.data(), n)) << "n=" << n << " pos=" << pos;
+        }
+    }
+
+    // Exhaustively test every single index across the 256-element stride and tail boundaries.
+    for (size_t n : {size_t{255}, size_t{256}, size_t{257}, size_t{264}, size_t{265}, size_t{512}}) {
+        std::vector<int32_t> buf(n, 0);
+        for (size_t pos = 0; pos < n; ++pos) {
+            buf[pos] = -1;
+            EXPECT_TRUE(contains_negative_value(buf.data(), n)) << "n=" << n << " pos=" << pos;
+            buf[pos] = INT32_MIN;
+            EXPECT_TRUE(contains_negative_value(buf.data(), n)) << "n=" << n << " pos=" << pos;
+            buf[pos] = 0;
+        }
+        EXPECT_FALSE(contains_negative_value(buf.data(), n)) << "n=" << n;
     }
 }
 
