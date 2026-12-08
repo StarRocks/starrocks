@@ -391,18 +391,7 @@ public:
         } else {
             auto nc = down_cast<NullableColumn*>(column);
             RETURN_IF_ERROR(_data_decoder->read_by_rowids(_first_ordinal, rowids, count, nc->data_column_raw_ptr()));
-<<<<<<< HEAD
-            std::vector<uint8_t> null_flags;
-            for (size_t i = 0; i < *count; i++) {
-                ordinal_t ord = rowids[i] - _first_ordinal;
-                DCHECK_LT(ord, _num_rows);
-                null_flags.emplace_back(_null_flags[ord]);
-            }
-            nc->null_column_raw_ptr()->append_numbers(null_flags.data(), null_flags.size());
-            nc->update_has_null();
-=======
             RETURN_IF_ERROR(_append_null_flags_by_rowids(nc, rowids, *count));
->>>>>>> 2760849 ([Enhancement] Decode only the touched blocks of null flags in large data pages (#85629))
         }
         return Status::OK();
     }
@@ -428,19 +417,8 @@ public:
             auto nc = down_cast<NullableColumn*>(column);
             RETURN_IF_ERROR(
                     _data_decoder->read_dict_codes_by_rowids(_first_ordinal, rowids, count, nc->data_column_raw_ptr()));
-<<<<<<< HEAD
-            std::vector<uint8_t> null_flags;
-            for (size_t i = 0; i < *count; i++) {
-                ordinal_t ord = rowids[i] - _first_ordinal;
-                DCHECK_LT(ord, _num_rows);
-                null_flags.emplace_back(_null_flags[ord]);
-            }
-            nc->null_column_raw_ptr()->append_numbers(null_flags.data(), null_flags.size());
-            nc->update_has_null();
-=======
             RETURN_IF_ERROR(_decode_all_null_flags());
             RETURN_IF_ERROR(_append_null_flags_by_rowids(nc, rowids, *count));
->>>>>>> 2760849 ([Enhancement] Decode only the touched blocks of null flags in large data pages (#85629))
         }
         return Status::OK();
     }
@@ -482,40 +460,28 @@ public:
     }
 
 private:
-<<<<<<< HEAD
-=======
-    // Gather the null flags of |rowids| straight into the null column of |nc|, avoiding a per-row
-    // growing temporary vector.
     Status _append_null_flags_by_rowids(NullableColumn* nc, const rowid_t* rowids, size_t count) {
-        auto& null_data = nc->null_column_raw_ptr()->get_data();
-        const size_t old_size = null_data.size();
-        raw::stl_vector_resize_uninitialized(&null_data, old_size + count);
-        uint8_t* dst = null_data.data() + old_size;
+        std::vector<uint8_t> null_flags;
         if (!_null_block_decoder.has_value()) {
-            const uint8_t* src = _null_flags.data();
             for (size_t i = 0; i < count; i++) {
                 ordinal_t ord = rowids[i] - _first_ordinal;
                 DCHECK_LT(ord, _num_rows);
-                dst[i] = src[ord];
+                null_flags.emplace_back(_null_flags[ord]);
             }
         } else {
             // A page that keeps its null flags compressed decodes the blocks of the rows it reads.
             for (size_t i = 0; i < count; i++) {
                 ordinal_t ord = rowids[i] - _first_ordinal;
                 DCHECK_LT(ord, _num_rows);
-                auto flag = _null_flags_of(ord, 1);
-                if (!flag.ok()) {
-                    null_data.resize(old_size);
-                    return flag.status();
-                }
-                dst[i] = *flag.value();
+                ASSIGN_OR_RETURN(const uint8_t* flag, _null_flags_of(ord, 1));
+                null_flags.emplace_back(*flag);
             }
         }
+        nc->null_column_raw_ptr()->append_numbers(null_flags.data(), null_flags.size());
         nc->update_has_null();
         return Status::OK();
     }
 
->>>>>>> 2760849 ([Enhancement] Decode only the touched blocks of null flags in large data pages (#85629))
     friend Status parse_page_v2(std::unique_ptr<ParsedPage>* result, PageHandle handle, const Slice& body,
                                 const DataPageFooterPB& footer, const EncodingInfo* encoding,
                                 const PagePointer& page_pointer, uint32_t page_index);
