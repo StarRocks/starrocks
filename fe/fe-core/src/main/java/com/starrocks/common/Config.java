@@ -2552,6 +2552,15 @@ public class Config extends ConfigBase {
     public static long routine_load_task_timeout_second = 60;
 
     /**
+     * The execution mode of a new Kafka routine load job that does not set execution_mode. "coordinated" loads each
+     * round of the job as one transaction planned and committed by FE and executed on several nodes; "classic" loads
+     * each task on one BE. Changing it does not affect existing jobs.
+     */
+    @ConfField(mutable = true, comment = "The execution mode of a new Kafka routine load job that does not set " +
+            "execution_mode: coordinated or classic")
+    public static String routine_load_default_execution_mode = "classic";
+
+    /**
      * The upper bound of the retry wait of a coordinated routine load job after consecutive failed rounds. The wait
      * doubles from 1s with each failure. While the failed rounds all ran out of time, the wait stays within the job's
      * max_consume_duration, or 1s if that is shorter. The next round starts after this wait or the job's load_interval,
@@ -3741,6 +3750,15 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = true)
     public static long external_analyzed_partition_stats_max_partitions = 100000;
+
+    /**
+     * How the statistics of an external table scan are chosen when the table also has ANALYZE statistics.
+     * "analyze": the ANALYZE statistics, refined with the per-partition ANALYZE rows. "hybrid": the row count and
+     * bounds from the table version's file-level metadata, with the value distribution (NDV, histogram) from ANALYZE;
+     * falls back to "analyze" wherever that merge does not apply.
+     */
+    @ConfField(mutable = true, comment = "hybrid | analyze")
+    public static String external_scan_stats_policy = "hybrid";
 
     /**
      * The most delete files (position, equality or deletion vector) a snapshot may list and still get file-level

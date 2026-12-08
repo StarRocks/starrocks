@@ -682,6 +682,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 一个 snapshot 最多可以包含多少个 delete 文件（position delete、equality delete 或 deletion vector），同时还允许通过 `iceberg_column_statistics_auto_max_data_files` 描述的自动路径使用文件级统计信息。文件级规划会为每个被规划的数据文件复制与其匹配的 delete 文件，因此开销同时随 delete 文件数增长；超过该上限的 snapshot 继续使用开销较小的 manifest 级行数估算。文件级路径统计的是数据文件的行数，不会扣除 delete 文件，因此行数是高估（对优化器来说是安全的方向）。equality delete 还会按其可能匹配的数据文件数做保守限制：一个 equality delete 文件会作用于其分区内的所有数据文件，超过该上限、或者 snapshot 有 delete 文件但没有报告 equality delete 计数时，继续使用 manifest 级估算。设置为 `0` 时，对包含 delete 文件的 snapshot 关闭文件级统计信息；不含 delete 文件的 snapshot 不受该配置项限制。该配置项以通用外表扫描命名，其它表格式也可以使用同一上限。
 - 引入版本: -
 
+### `external_scan_stats_policy`
+
+- 默认值: hybrid
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 对于已经收集（`ANALYZE`）统计信息的外表，优化器估算扫描统计信息所用的策略。取值：`hybrid` 的行数取自所读快照的文件级表格式元数据（目前为 Iceberg），列分布（NDV、NULL 比例、直方图）取自收集的统计信息；对其它表格式、元数据不是文件级、或者分区列上的谓词不能被分区裁剪完全吸收时，退回 `analyze`。`analyze` 使用收集的统计信息估算行数，分区列上的谓词用分区级统计信息估算。
+- 引入版本: -
+
 ### `histogram_batch_insert_buffer_size`
 
 - 默认值: 20971520
@@ -1601,6 +1610,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: 内部系统表 `_statistics_.rejected_records` 保留的每日分区数。该值会被传递给 `TableKeeper`（下限为 1），并在每次 keeper 调度时被反写到目标表的 `partition_live_number` 属性。当需要将拒绝行历史保留更久（用于审计或更长时间窗口的回放）或存储预算紧张时，可调整此值。该值只影响新建的每日分区及 keeper 的 TTL 对齐，不会使已被清理的分区恢复。
 - 引入版本: v4.2.0
+
+### `routine_load_default_execution_mode`
+
+- 默认值: classic
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 未设置作业属性 `execution_mode` 的新建 Kafka Routine Load 作业所用的执行方式。取值：`coordinated` 和 `classic`。`coordinated` 方式下，作业的每一轮在一个事务中导入有新数据的分区，由多个节点执行、FE 提交；`classic` 方式下，作业的每个任务在一个 BE 上导入部分分区。修改该参数不影响已有作业。该参数出现之前创建的作业按 `classic` 方式运行。
+- 引入版本: -
 
 ### `routine_load_max_backoff_interval_second`
 

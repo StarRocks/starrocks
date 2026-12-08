@@ -1,0 +1,59 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.sql.optimizer.statistics.scan;
+
+import com.starrocks.common.Pair;
+import com.starrocks.sql.optimizer.statistics.Statistics;
+
+import java.util.Map;
+import java.util.function.Supplier;
+
+/**
+ * The places the statistics of an external table scan can come from (layer 2). Each method reads one source and
+ * answers only what that source knows; it decides nothing about which source to use (that is the
+ * {@link ScanStatsPolicy}) and does not combine sources (that is {@link ScanStatsCombiner}).
+ */
+public interface ScanStatsSources {
+    /**
+     * Whole-table ANALYZE statistics of the requested columns ({@link Statistics.StatsSource#ANALYZE}), or null
+     * when the statistics storage is not available.
+     */
+    Statistics analyzed(ScanStatsRequest request);
+
+    /**
+     * Statistics the table format computes from its own metadata for the scan (files, manifests, partitions,
+     * splits), or null when the catalog has no connector.
+     */
+    Statistics connectorMetadata(ScanStatsRequest request);
+
+    /**
+     * The value range each partition source column covers in the queried table version, by lower-case column name,
+     * read from table metadata. Empty when the format does not report it.
+     */
+    Map<String, Pair<Double, Double>> partitionSourceColumnRanges(ScanStatsRequest request);
+
+    /**
+     * The scan row count estimated from the per-partition ANALYZE rows of the partition source columns, given the
+     * whole-table statistics; NaN when those rows cannot answer for the scan predicate. The ranges are read only
+     * when the rows can be used.
+     */
+    double analyzedPartitionRows(ScanStatsRequest request, Statistics analyzed,
+                                 Supplier<Map<String, Pair<Double, Double>>> partitionSourceColumnRanges);
+
+    /**
+     * Whether the table's statistics must come from ANALYZE only (the statistics blacklist).
+     */
+    boolean isMetadataStatisticsBlocked(ScanStatsRequest request);
+}

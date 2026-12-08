@@ -75,6 +75,8 @@ FROM data_source
 
   - `max_batch_size`
 
+  - `execution_mode`
+
   - `jsonpaths`
 
   - `json_root`

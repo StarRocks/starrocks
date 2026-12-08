@@ -85,6 +85,7 @@ import com.starrocks.connector.metadata.MetadataTableType;
 import com.starrocks.connector.share.iceberg.IcebergTablePayload;
 import com.starrocks.connector.share.iceberg.SerializableTable;
 import com.starrocks.connector.statistics.StatisticsUtils;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.metric.ConnectorMetricsMgr;
 import com.starrocks.metric.MetricRepo;
@@ -110,6 +111,7 @@ import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
+import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
 import com.starrocks.sql.optimizer.statistics.Statistics;
 import com.starrocks.statistic.AnalyzeMgr;
 import com.starrocks.statistic.StatisticUtils;
@@ -228,6 +230,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -2916,9 +2919,36 @@ public class IcebergMetadata implements ConnectorMetadata {
                                          long limit,
                                          TvrVersionRange version) {
         // Statistics read manifests in the optimizer, before any scan plans: the I/O goes to the table.
+        Statistics statistics;
         try (IcebergPlanningIoStats.Scope ignored = enterTableIo(table)) {
-            return getTableStatisticsInternal(session, table, columns, partitionKeys, predicate, limit, version);
+            statistics = getTableStatisticsInternal(session, table, columns, partitionKeys, predicate, limit, version);
         }
+        return withAppliedConjuncts((IcebergTable) table, predicate, statistics);
+    }
+
+    // Report, with the statistics, the conjuncts their row count already includes. They are decided here, from the
+    // statistics this connector computed, so a caller that merges in statistics from elsewhere (ANALYZE column
+    // statistics) cannot change the answer.
+    private static Statistics withAppliedConjuncts(IcebergTable table, ScalarOperator predicate,
+                                                   Statistics statistics) {
+        if (predicate == null || statistics == null
+                || statistics.getStatsSource() != Statistics.StatsSource.TABLE_METADATA) {
+            return statistics;
+        }
+        Predicate<ScalarOperator> applied = IcebergAppliedConjunctResolver.appliedBy(table, statistics);
+        List<ScalarOperator> conjuncts = applied == null ? List.of()
+                : Utils.extractConjuncts(predicate).stream()
+                .filter(conjunct -> ListPartitionPruner.canPruneWithConjunct(conjunct) && applied.test(conjunct))
+                .collect(Collectors.toList());
+        return Statistics.buildFrom(statistics).setAppliedConjuncts(conjuncts).build();
+    }
+
+    // Statistics counted from the planned data files: their row count resolves partitions inside one manifest.
+    private static Statistics fileGranular(Statistics statistics) {
+        if (statistics == null || statistics.getStatsSource() != Statistics.StatsSource.TABLE_METADATA) {
+            return statistics;
+        }
+        return Statistics.buildFrom(statistics).setFileGranularRowCount(true).build();
     }
 
     private Statistics getTableStatisticsInternal(OptimizerContext session,
@@ -2948,7 +2978,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         //    handles both full-table and delta internally.  Cost: O(files) planFiles + per-column
         //    metadata collection.  Accuracy: best (NDV + min/max).
         if (enableColumnStats) {
-            return getFullTableStatisticsFromPlanFiles(icebergTable, columns, session, predicate, limit, version);
+            return fileGranular(
+                    getFullTableStatisticsFromPlanFiles(icebergTable, columns, session, predicate, limit, version));
         }
         //
         // A'. A small whole-table snapshot is planned like A even when the switch is off: the file-level
@@ -2963,7 +2994,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         // return no column metrics: keep that mode on the manifest-level estimate.
         if (!isIncrementalDelta && planMode(ConnectContext.get()) != PlanMode.DISTRIBUTED
                 && isSmallSnapshotForFileLevelStats(icebergTable, version)) {
-            return getFullTableStatisticsFromPlanFiles(icebergTable, columns, session, predicate, limit, version);
+            return fileGranular(
+                    getFullTableStatisticsFromPlanFiles(icebergTable, columns, session, predicate, limit, version));
         }
         //
         // B. Incremental delta (append-only, column-stats off):
@@ -2972,7 +3004,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         //    / existingRows unreliable for a snapshot range. Delta files are few by definition,
         //    so O(files) plan cost is acceptable; accuracy is required.
         if (isIncrementalDelta) {
-            return getCardinalityFromPlanFiles(icebergTable, columns, predicate, limit, version);
+            return fileGranular(getCardinalityFromPlanFiles(icebergTable, columns, predicate, limit, version));
         }
         //
         // C. Whole-table snapshot (default, column-stats off, non-delta):
@@ -3008,7 +3040,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             long rowCount = getManifestPrunedRowCount(icebergTable, predicate, version);
             if (rowCount < 0) {
                 // Manifest row-count metadata incomplete → fall back to planFiles.
-                return getCardinalityFromPlanFiles(icebergTable, columns, predicate, limit, version);
+                return fileGranular(getCardinalityFromPlanFiles(icebergTable, columns, predicate, limit, version));
             }
             return statisticProvider.buildRowCountStatistics(columns, rowCount);
         }
@@ -3157,6 +3189,46 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
         try (IcebergPlanningIoStats.Scope ignored = enterTableIo(table)) {
             return getPartitionSourceColumnRangesInternal(table, version);
+        }
+    }
+
+    // From the snapshot read back along its parents, the snapshots committed after ANALYZE wrote its statistics: appends
+    // (rows: their added records) and file rewrites (compaction, rows unchanged) are told apart; any other operation, or
+    // a parent no longer in the metadata before reaching that time, cannot be told.
+    //
+    // ANALYZE is not taken to have read one snapshot: one running across commits, or a snapshot committed just before
+    // it finished, makes its statistics a little older or newer than the history assumes. That skews the estimate by
+    // at most the rows those commits changed, as any statistics of a table written since are skewed.
+    @Override
+    public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis) {
+        if (!(table instanceof IcebergTable icebergTable) || version == null || version.isEmpty()
+                || !version.end().isPresent()
+                || (version instanceof TvrTableDelta && version.start() != null && version.start().isPresent())) {
+            return TableChangesSince.UNKNOWN;
+        }
+        try {
+            org.apache.iceberg.Table nativeTable = icebergTable.getNativeTable();
+            long appended = 0;
+            Snapshot snapshot = nativeTable.snapshot(version.end().get());
+            while (snapshot != null && snapshot.timestampMillis() > analyzedAtMillis) {
+                String operation = snapshot.operation();
+                if (DataOperations.APPEND.equals(operation)) {
+                    String added = snapshot.summary() == null ? null
+                            : snapshot.summary().get(SnapshotSummary.ADDED_RECORDS_PROP);
+                    if (added == null) {
+                        return TableChangesSince.UNKNOWN;
+                    }
+                    appended += Long.parseLong(added);
+                } else if (!DataOperations.REPLACE.equals(operation)) {
+                    return TableChangesSince.UNKNOWN;
+                }
+                snapshot = snapshot.parentId() == null ? null : nativeTable.snapshot(snapshot.parentId());
+            }
+            // the history ran out before reaching ANALYZE: what was written in between is not known
+            return snapshot == null ? TableChangesSince.UNKNOWN : TableChangesSince.appended(appended);
+        } catch (Exception e) {
+            LOG.debug("Failed to read the changes of {} since ANALYZE", table.getName(), e);
+            return TableChangesSince.UNKNOWN;
         }
     }
 

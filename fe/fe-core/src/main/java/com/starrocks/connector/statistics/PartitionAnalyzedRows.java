@@ -237,6 +237,26 @@ public final class PartitionAnalyzedRows {
                                   Map<String, ConnectorTableColumnStats> stats,
                                   Map<String, Pair<Double, Double>> tableRanges, Map<String, Double> granules,
                                   double scanRowCount) {
+        return estimate(conjuncts, partitionColumns, stats, tableRanges, granules, scanRowCount,
+                TableChangesSince.UNKNOWN);
+    }
+
+    /**
+     * {@link #estimate(List, Set, Map, Map, Map, double)} that also knows what the table version holds beyond the
+     * version ANALYZE read, as the table format tells it.
+     * <ul>
+     *   <li>{@link TableChangesSince#isUnchanged() unchanged}: no partition was added since ANALYZE, so a bound past
+     *       or between the analyzed partitions selects nothing more, and a table partitioned by several columns can
+     *       be answered (otherwise a partition added inside every column's analyzed values would go unnoticed).</li>
+     *   <li>{@link TableChangesSince#appendedRows() appended}: a bound that may reach a partition ANALYZE has not seen,
+     *       and still meets the table's current range, adds the appended rows (an upper bound of what it can select
+     *       there) to the analyzed partitions' share.</li>
+     * </ul>
+     */
+    public static double estimate(List<ScalarOperator> conjuncts, Set<String> partitionColumns,
+                                  Map<String, ConnectorTableColumnStats> stats,
+                                  Map<String, Pair<Double, Double>> tableRanges, Map<String, Double> granules,
+                                  double scanRowCount, TableChangesSince changes) {
         List<Constraint> constraints = new ArrayList<>();
         for (ScalarOperator conjunct : conjuncts) {
             Constraint constraint = constraintOf(conjunct, partitionColumns);
@@ -296,12 +316,25 @@ public final class PartitionAnalyzedRows {
         if (work > MAX_POINT_PARTITION_COMPARISONS) {
             return Double.NaN;
         }
-        for (Constraint constraint : constraints) {
-            ConnectorPartitionSummary summary = summaries.get(constraint.column);
-            double granule = granules.getOrDefault(constraint.column, 0.0);
-            if (constraint.isString ? !stringPointsCovered(constraint, summary)
-                    : !numericCovered(constraint, summary.spans(granule, constraint.isDate, constraint.isIntegral),
-                            tableRanges.get(constraint.column))) {
+        boolean unchanged = changes.isUnchanged();
+        long addedRows = changes.appendedRows();
+        // one granule per column the table is partitioned by
+        if (granules.size() > 1 && !unchanged) {
+            return Double.NaN;
+        }
+        boolean reachesUnanalyzed = false;
+        if (!unchanged) {
+            for (Constraint constraint : constraints) {
+                ConnectorPartitionSummary summary = summaries.get(constraint.column);
+                double granule = granules.getOrDefault(constraint.column, 0.0);
+                if (constraint.isString ? !stringPointsCovered(constraint, summary)
+                        : !numericCovered(constraint, summary.spans(granule, constraint.isDate, constraint.isIntegral),
+                                tableRanges.get(constraint.column))) {
+                    reachesUnanalyzed = true;
+                }
+            }
+            // rows appended since can only be selected by a predicate that still meets the table's current range
+            if (reachesUnanalyzed && (addedRows <= 0 || !meetsTableRanges(constraints, tableRanges))) {
                 return Double.NaN;
             }
         }
@@ -329,7 +362,34 @@ public final class PartitionAnalyzedRows {
                 total += Math.max(rows, 1);
             }
         }
-        return total > 0 ? total : Double.NaN;
+        if (reachesUnanalyzed) {
+            total += addedRows;
+        }
+        if (total > 0) {
+            return total;
+        }
+        // no analyzed partition matches: with no write since ANALYZE, nothing else can either
+        return unchanged ? 1 : Double.NaN;
+    }
+
+    // Whether every numeric constraint can select a value inside the table's current range of its column (a column
+    // without a known range can). A string constraint has no range to check.
+    private static boolean meetsTableRanges(List<Constraint> constraints, Map<String, Pair<Double, Double>> ranges) {
+        for (Constraint constraint : constraints) {
+            Pair<Double, Double> range = ranges.get(constraint.column);
+            if (constraint.isString || range == null) {
+                continue;
+            }
+            if (constraint.points != null) {
+                if (Arrays.stream(constraint.points).noneMatch(p -> p >= range.first && p <= range.second)) {
+                    return false;
+                }
+            } else if ((constraint.loOpen ? constraint.lo >= range.second : constraint.lo > range.second)
+                    || (constraint.hiOpen ? constraint.hi <= range.first : constraint.hi < range.first)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // A double tells integers apart up to 2^53, and ANALYZE keeps a character column's min / max cut to a prefix:

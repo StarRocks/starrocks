@@ -72,11 +72,18 @@ CONF_Int32(brpc_max_connections_per_server, "1");
 // when brpc_connection_type is "single" and brpc_max_connections_per_server is greater than 1, and is
 // "round_robin" otherwise. Read when a query's exchange sink is created, so a change applies to queries started
 // afterwards.
-// Known bad case of "least_loaded": a channel is not tied to one stub, so every large exchange spreads its RPCs over
-// all stubs of the peer. When brpc_max_connections_per_server is small for the number of concurrent large queries,
-// they keep every connection busy, and a small query finds no lightly loaded connection and can be slower than with
-// "round_robin". Limiting the number of stubs one channel can use would avoid this; it is not implemented yet.
+// Known bad case of "least_loaded": a channel is not tied to one stub, and brpc_max_stubs_per_exchange_channel limits
+// how many stubs it uses. When the number of concurrent large queries times that limit reaches
+// brpc_max_connections_per_server, they keep every connection busy, and a small query finds no lightly loaded
+// connection and can be slower than with "round_robin".
 CONF_mString_enum(brpc_stub_selection_policy, "round_robin", "round_robin,least_loaded");
+// Under the "least_loaded" policy, the most stubs one exchange channel (a sink's destination fragment instance) sends
+// its RPCs on. A channel uses an idle stub of its own first, takes another one from the peer's pool only while all of
+// its own are busy, and once it holds this many, sends on the least-loaded one of its own. This keeps a large exchange
+// on a few connections of the peer, so that the other connections stay free for small queries. 0 means no limit: every
+// RPC goes to the least-loaded stub of the whole pool, which spreads a large exchange over all connections of the peer.
+// Read when a query's exchange sink is created.
+CONF_mInt32(brpc_max_stubs_per_exchange_channel, "2");
 // BRPC stub cache expire configurations
 // The expire time of BRPC stub cache, default 60 minutes.
 CONF_mInt32(brpc_stub_expire_s, "3600"); // 60 minutes

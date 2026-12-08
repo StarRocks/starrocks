@@ -94,6 +94,17 @@ public class AnalyzeAggregateTest {
     }
 
     @Test
+    public void testUserVariableInAggregateQuery() {
+        // A user variable is a constant, like a system variable, so a grouped query may use it anywhere.
+        analyzeSuccess("select count(*), @v from t0");
+        analyzeSuccess("select v1, @v from t0 group by v1");
+        analyzeSuccess("select v1 from t0 group by v1 having v1 > @v");
+        analyzeSuccess("select v1 from t0 group by v1 order by v1 + @v");
+        analyzeSuccess("select count(*), @@sql_mode, @v from t0");
+        analyzeFail("select count(*), v2 + @v from t0", "GROUP BY clause");
+    }
+
+    @Test
     public void testStructFieldIsSubjectToGroupBy() {
         // A field of a struct-valued expression is constant within a group exactly when the struct is. The check
         // used to reject every such field access, even when the struct was built from aggregates.

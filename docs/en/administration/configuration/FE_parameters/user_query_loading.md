@@ -683,6 +683,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The maximum number of delete files (position deletes, equality deletes, or deletion vectors) a snapshot may list and still get file-level statistics through the automatic path described in `iceberg_column_statistics_auto_max_data_files`. File-level planning copies the delete files that match each planned data file, so its cost grows with the delete file count as well as with the data file count; a snapshot above this budget keeps the cheaper manifest-level row count estimate. The file-level path counts the data files' rows and does not subtract delete files, so the row count is an over-estimate (the safe direction for the optimizer). Equality deletes are also bounded conservatively by how many data files they can match, because one equality delete file applies to every data file in its partition; above that bound, or when a snapshot with delete files does not report its equality delete count, the manifest estimate is kept. `0` disables file-level statistics for snapshots that have delete files; a snapshot without delete files is not limited by this item. The item is named for external scans generally because another table format can apply the same budget.
 - Introduced in: -
 
+### `external_scan_stats_policy`
+
+- Default: hybrid
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: The policy the optimizer uses to estimate scan statistics of external tables that have collected (`ANALYZE`) statistics. Valid values: `hybrid` takes the row count from file-level table-format metadata of the snapshot being read (currently Iceberg) and the column distributions (NDV, null fraction, histogram) from collected statistics; it falls back to `analyze` for other table formats, when metadata is not file-level, or when a predicate on a partition column is not fully absorbed by partition pruning. `analyze` estimates row counts from collected statistics, using per-partition statistics for predicates on partition columns.
+- Introduced in: -
+
 ### `histogram_batch_insert_buffer_size`
 
 - Default: 20971520
@@ -1602,6 +1611,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Is mutable: Yes
 - Description: Number of daily partitions to keep in the internal `_statistics_.rejected_records` system table. The value is passed to `TableKeeper` (clamped to a minimum of 1) and reconciled into the target table's `partition_live_number` property on every keeper tick. Adjust this value when you need rejected row history beyond the default week (for audit or longer replay windows) or when storage budgets are tight. The value only affects new daily partitions and the keeper's TTL reconciliation; it does not retroactively restore already-dropped partitions.
 - Introduced in: v4.2.0
+
+### `routine_load_default_execution_mode`
+
+- Default: classic
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: The execution mode of a new Kafka Routine Load job that does not set the job property `execution_mode`. Valid values: `coordinated` and `classic`. In `coordinated` mode, each round of the job loads the partitions with new data in one transaction, executed on several nodes and committed by the FE. In `classic` mode, each task of the job loads some of the partitions on one BE. Changing this value does not affect existing jobs. Jobs created before this parameter existed run in `classic` mode.
+- Introduced in: -
 
 ### `routine_load_max_backoff_interval_second`
 

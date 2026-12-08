@@ -58,7 +58,7 @@ You can add the `\G` option to the statement (such as `SHOW ROUTINE LOAD FOR <jo
 | JobProperties        | The properties of the load job, such as partitions to be consumed and column mapping. |
 | DataSourceProperties | The properties of the data source, such as Topic and the list of addresses and ports of brokers in the Kafka cluster. |
 | CustomProperties     | The additional data source-related properties defined in the load job. |
-| Statistic            | The statistic of loading data, such as successfully loaded rows, total rows, and received data volume. |
+| Statistic            | The statistic of loading data, such as successfully loaded rows, total rows, and received data volume. For a Kafka job, it also shows `executionMode` (the execution mode of the job), `executionPath` (the way the last round ran), and `currentParallelism` (the number of instances of the last round); in the `coordinated` execution mode, it also shows `effectiveLoadIntervalMs` (the current interval, including the retry wait after failures) and `consecutiveFailures`. |
 | Progress             | The progress (measured in the offset) of consuming messages in partitions of the topic. |
 | TimestampProgress    | The progress (measured in the timestamp) of consuming messages in partitions of the topic. |
 | ReasonOfStateChanged | The reasons for the load job being in CANCELLED or PAUSED state. |
