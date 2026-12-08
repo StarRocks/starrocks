@@ -834,11 +834,6 @@ public class IcebergTable extends Table {
     }
 
     @Override
-    public boolean supportPreCollectMetadata() {
-        return true;
-    }
-
-    @Override
     public boolean isTemporal() {
         return true;
     }

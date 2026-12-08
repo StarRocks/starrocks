@@ -24,7 +24,6 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
-import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
@@ -33,7 +32,6 @@ import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.ConnectorTableVersion;
 import com.starrocks.connector.DelegatingConnectorMetadata;
 import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.MetaPreparationItem;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.RemoteFileInfoSource;
@@ -322,12 +320,6 @@ public class UnifiedMetadata implements ConnectorMetadata, DelegatingConnectorMe
     @Override
     public TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange version, long analyzedAtMillis) {
         return metadataOfTable(table).getChangesSinceAnalyze(table, version, analyzedAtMillis);
-    }
-
-    @Override
-    public boolean prepareMetadata(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {
-        ConnectorMetadata metadata = metadataOfTable(item.getTable());
-        return metadata.prepareMetadata(item, tracers, connectContext);
     }
 
     @Override

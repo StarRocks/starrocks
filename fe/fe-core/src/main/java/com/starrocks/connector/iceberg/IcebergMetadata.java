@@ -61,7 +61,6 @@ import com.starrocks.connector.DatabaseTableName;
 import com.starrocks.connector.DelegatingConnectorMetadata;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.HdfsEnvironment;
-import com.starrocks.connector.MetaPreparationItem;
 import com.starrocks.connector.PartitionCastPredicatePruner;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.PartitionUtil;
@@ -1373,6 +1372,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         return new ArrayList<>(ans);
     }
 
+<<<<<<< HEAD
     @Override
     public boolean prepareMetadata(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {
         try (IcebergPlanningIoStats.Scope ignored = enterTableIo(item.getTable())) {
@@ -1417,6 +1417,8 @@ public class IcebergMetadata implements ConnectorMetadata {
         return true;
     }
 
+=======
+>>>>>>> 0ce96f905fc... [Refactor][RB-1306] Remove the parallel prepare metadata path (#72824)
     @Override
     public SerializedMetaSpec getSerializedMetaSpec(String dbName, String tableName, long snapshotId, String serializedPredicate,
                                                     MetadataTableType metadataTableType) {
