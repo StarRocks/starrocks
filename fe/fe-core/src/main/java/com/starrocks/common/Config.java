@@ -3761,6 +3761,21 @@ public class Config extends ConfigBase {
     public static String external_scan_stats_policy = "hybrid";
 
     /**
+     * The most delete files (position, equality or deletion vector) a snapshot may list and still get file-level
+     * statistics through the auto path bounded by iceberg_column_statistics_auto_max_data_files. Every planned task
+     * copies the delete files that match its data file, so a table with many delete files is expensive to plan at
+     * file level: above this budget the cheaper manifest-level row count is kept. Delete files are not subtracted
+     * from the file-level row count, so it is an over-estimate (the safe direction for the optimizer). Equality
+     * deletes are additionally bounded by a conservative match count, since one can apply to every data file in
+     * its partition; a snapshot with delete files but no equality delete count also keeps the manifest estimate.
+     * 0 disables file-level statistics for
+     * snapshots with delete files, and a snapshot without delete files is not limited by this item.
+     * The item is named for external scans generally so another table format can apply the same budget.
+     */
+    @ConfField(mutable = true)
+    public static long external_scan_stats_max_delete_files = 100000L;
+
+    /**
      * iceberg metadata cache dir
      */
     @ConfField

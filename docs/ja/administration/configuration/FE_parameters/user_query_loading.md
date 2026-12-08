@@ -664,6 +664,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 説明：式で許可される子式の最大数。
 - 導入時期：-
 
+### `external_scan_stats_max_delete_files`
+
+- デフォルト：100000
+- タイプ：Long
+- 単位：個
+- 変更可能：Yes
+- 説明：スナップショットが含むことができ、かつ `iceberg_column_statistics_auto_max_data_files` で説明されている自動パスでファイルレベルの統計を使用できる delete ファイル (position delete、equality delete、または deletion vector) の最大数。ファイルレベルの計画では、計画される各データファイルに一致する delete ファイルがコピーされるため、コストはデータファイル数だけでなく delete ファイル数にも比例して増加します。この上限を超えるスナップショットは、よりコストの低い manifest レベルの行数推定を使い続けます。ファイルレベルのパスではデータファイルの行数を数え、delete ファイルは差し引かないため、行数は過大に見積もられます（オプティマイザーにとって安全な方向です）。equality delete は、一致し得るデータファイル数によっても保守的に制限されます。1 つの equality delete ファイルはそのパーティション内のすべてのデータファイルに適用されるため、この上限を超える場合、または delete ファイルを含むスナップショットが equality delete の件数を報告しない場合は、manifest レベルの推定を使い続けます。`0` に設定すると、delete ファイルを含むスナップショットに対してファイルレベルの統計を無効にします。delete ファイルを含まないスナップショットはこの項目の制限を受けません。この項目は外部スキャン全般向けの名前であり、他のテーブルフォーマットも同じ上限を適用できます。
+- 導入時期：-
+
 ### `external_scan_stats_policy`
 
 - デフォルト：hybrid
