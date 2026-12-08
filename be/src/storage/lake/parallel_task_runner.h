@@ -14,7 +14,6 @@
 
 #pragma once
 
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -53,10 +52,7 @@ namespace starrocks::lake {
 //
 // A task the token accepted but never ran fails join(). ThreadPool::shutdown() and
 // ThreadPoolToken::shutdown() discard queued tasks without running them and still let the token's
-// wait() return. Each task is therefore submitted as a CancellableRunnable, like the publish tasks in
-// LakeServiceImpl: it reports back whether it ran or was cancelled, and wait() returns only once every
-// accepted task has done one or the other. Waiting on the token alone is not enough, because
-// ThreadPool::shutdown() wakes the token's waiters before it cancels the tasks it dropped.
+// wait() return, so without this check join() would report OK for work that never happened.
 //
 // A task that fails does not cancel the tasks after it: several callers depend on side effects --
 // releasing per-segment state, accumulating IO stats -- that must still happen on a publish that is
@@ -84,21 +80,16 @@ public:
     void run(std::function<Status()> task);
 
     // Wait for every task submitted so far and return the first error, or OK. Idempotent. Returns
-    // Aborted when some task the token accepted did not run to completion: one a pool or token shutdown
-    // cancelled, or one that threw on a pool that catches task exceptions.
+    // Aborted when some task the token accepted never finished, such as one dropped by a pool shutdown.
     Status join();
 
-    // Wait until every task submitted so far has run or been cancelled, and nothing else: it builds no
-    // status, so it does not allocate. For cleanup that only needs the tasks gone before their captured
-    // state is destroyed (the destructor, scope guards that run while unwinding); callers that use the
-    // results call join().
+    // Wait for every task submitted so far, and nothing else: it builds no status, so it does not
+    // allocate. For cleanup that only needs the tasks gone before their captured state is destroyed
+    // (the destructor, scope guards that run while unwinding); callers that use the results call join().
     void wait();
 
 private:
     void record(const Status& st);
-    // Marks one accepted task as gone: it ran (`completed`), was cancelled, or threw. Allocates nothing,
-    // because it also runs from Runnable::cancel(), whose exceptions the pool swallows.
-    void task_done(bool completed);
 
     ThreadPoolToken* _token;
     // The caller thread's trace, re-adopted inside each submitted task. Null when the caller is not
@@ -107,14 +98,10 @@ private:
     // The caller thread's remote read context, likewise; unset when the caller has none.
     RemoteReadContext _remote_read;
     std::mutex _mutex;
-    // Signalled when _pending drops to zero.
-    std::condition_variable _all_done;
     Status _status;
-    // Tasks the token accepted that have neither run nor been cancelled yet. Guarded by _mutex.
+    // Tasks the token accepted that have not finished yet. Guarded by _mutex. Still positive once the
+    // token's wait() has returned only if the pool dropped some of them.
     int64_t _pending = 0;
-    // Accepted tasks that did not run to completion: cancelled by a shutdown, or ended by an exception.
-    // Guarded by _mutex.
-    int64_t _not_completed = 0;
 };
 
 } // namespace starrocks::lake
