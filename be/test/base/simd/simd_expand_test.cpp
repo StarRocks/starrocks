@@ -599,6 +599,58 @@ PARALLEL_TEST(ExpandTest, EmptyCountNullPointers) {
     test_empty_count_null_pointers<Byte16>();
 }
 
+template <class CppType>
+void test_branchless_fast_paths() {
+    const CppType sentinel = make_test_value<CppType>(999);
+    for (size_t count : {size_t(0), size_t(1), size_t(7), size_t(16), size_t(65)}) {
+        // 4-arg all-null (trailing-null trim reduces count to 0 without touching src or dst)
+        {
+            std::vector<uint8_t> nulls(count, 0xff);
+            std::vector<CppType> dst4(count, sentinel);
+            std::vector<CppType> dst5(count, sentinel);
+            SIMD::Expand::expand_load_branchless(dst4.data(), static_cast<const CppType*>(nullptr), nulls.data(),
+                                                 count);
+            SIMD::Expand::expand_load_branchless(dst5.data(), static_cast<const CppType*>(nullptr), nulls.data(), count,
+                                                 0);
+            for (size_t i = 0; i < count; ++i) {
+                ASSERT_EQ(sentinel, dst4[i]);
+                ASSERT_EQ(sentinel, dst5[i]);
+            }
+        }
+
+        // 5-arg all-valid memcpy fast path with misaligned strict-bounds src
+        {
+            std::vector<uint8_t> nulls(count, 0);
+            std::vector<CppType> values(count);
+            for (size_t i = 0; i < count; ++i) {
+                values[i] = make_test_value<CppType>(i);
+            }
+            std::vector<char> bytes(1 + count * sizeof(CppType));
+            if (count > 0) {
+                std::memcpy(bytes.data() + 1, values.data(), count * sizeof(CppType));
+            }
+            const auto* src = (count == 0) ? nullptr : reinterpret_cast<const CppType*>(bytes.data() + 1);
+            std::vector<CppType> dst4(count, sentinel);
+            std::vector<CppType> dst5(count, sentinel);
+            SIMD::Expand::expand_load_branchless(dst4.data(), src, nulls.data(), count);
+            SIMD::Expand::expand_load_branchless(dst5.data(), src, nulls.data(), count, count);
+            for (size_t i = 0; i < count; ++i) {
+                ASSERT_EQ(values[i], dst4[i]);
+                ASSERT_EQ(values[i], dst5[i]);
+            }
+        }
+    }
+}
+
+PARALLEL_TEST(ExpandTest, BranchlessFastPaths) {
+    test_branchless_fast_paths<int8_t>();
+    test_branchless_fast_paths<int16_t>();
+    test_branchless_fast_paths<int32_t>();
+    test_branchless_fast_paths<int64_t>();
+    test_branchless_fast_paths<Byte12>();
+    test_branchless_fast_paths<Byte16>();
+}
+
 #if GTEST_HAS_DEATH_TEST && !defined(NDEBUG)
 template <class SimdType>
 void expect_simd_total_valid_precondition_death() {

@@ -54,12 +54,7 @@ void expand_load_simd(int64_t* dst_data, const int64_t* src_data, const uint8_t*
                       size_t total_valid);
 
 template <class DataType>
-inline void expand_load_branchless(DataType* dst_data, const DataType* src_data, const uint8_t* nulls, size_t count,
-                                   size_t total_valid) {
-    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
-    if (count == 0 || total_valid == 0) {
-        return;
-    }
+inline void expand_load_branchless(DataType* dst_data, const DataType* src_data, const uint8_t* nulls, size_t count) {
     while (count > 0 && nulls[count - 1] != 0) {
         --count;
     }
@@ -71,11 +66,17 @@ inline void expand_load_branchless(DataType* dst_data, const DataType* src_data,
 }
 
 template <class DataType>
-inline void expand_load_branchless(DataType* dst_data, const DataType* src_data, const uint8_t* nulls, size_t count) {
-    if (count == 0) {
+inline void expand_load_branchless(DataType* dst_data, const DataType* src_data, const uint8_t* nulls, size_t count,
+                                   size_t total_valid) {
+    DCHECK_EQ(total_valid, count == 0 ? size_t{0} : SIMD::count_zero(nulls, count));
+    if (count == 0 || total_valid == 0) {
         return;
     }
-    expand_load_branchless(dst_data, src_data, nulls, count, SIMD::count_zero(nulls, count));
+    if (total_valid == count) {
+        std::memcpy(dst_data, src_data, count * sizeof(DataType));
+        return;
+    }
+    expand_load_branchless(dst_data, src_data, nulls, count);
 }
 
 template <class DataType>
