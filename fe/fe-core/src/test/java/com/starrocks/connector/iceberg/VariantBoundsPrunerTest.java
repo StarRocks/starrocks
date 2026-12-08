@@ -84,6 +84,12 @@ public class VariantBoundsPrunerTest {
         return VariantBoundsPruner.mayMatch(file, predicates);
     }
 
+    private static boolean mayMatch(Schema schema, DataFile file, ScalarOperator... conjuncts) {
+        List<VariantBoundsPruner.PathPredicate> predicates =
+                VariantBoundsPruner.extract(ImmutableList.copyOf(conjuncts), schema);
+        return VariantBoundsPruner.mayMatch(file, predicates);
+    }
+
     private static BinaryPredicateOperator compare(BinaryType type, ScalarOperator left, ScalarOperator right) {
         return new BinaryPredicateOperator(type, left, right);
     }
@@ -161,6 +167,51 @@ public class VariantBoundsPrunerTest {
                 .withFileSizeInBytes(10).withRecordCount(1).build();
         assertTrue(mayMatch(noBounds, compare(BinaryType.GT, pathRef("v.userId", IntegerType.BIGINT),
                 ConstantOperator.createBigint(1000))));
+    }
+
+    // Iceberg and the backend order strings by their UTF-8 bytes. U+1F600 is the pair of UTF-16 code units D83D DE00,
+    // which sorts before U+E000 as a Java string but after it as UTF-8 (F0 9F 98 80 against EE 80 80).
+    @Test
+    public void testStringBoundsAreComparedAsUtf8Bytes() {
+        String emoji = new String(Character.toChars(0x1F600));
+        String privateUse = new String(Character.toChars(0xE000));
+        DataFile file = file(ImmutableMap.of("$['name']", Variants.of(emoji)),
+                ImmutableMap.of("$['name']", Variants.of(emoji)));
+        ColumnRefOperator name = pathRef("v.name", VarcharType.VARCHAR);
+        // every value is above U+E000, so a comparison with "greater than" keeps the file and "less than" drops it
+        assertTrue(mayMatch(file, compare(BinaryType.GT, name, ConstantOperator.createVarchar(privateUse))));
+        assertTrue(mayMatch(file, compare(BinaryType.GE, name, ConstantOperator.createVarchar(privateUse))));
+        assertFalse(mayMatch(file, compare(BinaryType.LT, name, ConstantOperator.createVarchar(privateUse))));
+        assertFalse(mayMatch(file, compare(BinaryType.EQ, name, ConstantOperator.createVarchar(privateUse))));
+        assertTrue(mayMatch(file, compare(BinaryType.EQ, name, ConstantOperator.createVarchar(emoji))));
+        // a range that straddles the two characters
+        DataFile straddling = file(ImmutableMap.of("$['name']", Variants.of(privateUse)),
+                ImmutableMap.of("$['name']", Variants.of(emoji)));
+        assertTrue(mayMatch(straddling, compare(BinaryType.EQ, name, ConstantOperator.createVarchar(emoji))));
+        assertTrue(mayMatch(straddling, compare(BinaryType.EQ, name, ConstantOperator.createVarchar(privateUse))));
+    }
+
+    // A time travel binds the path to the historical schema. If a column was renamed since, the same name is another
+    // field in the latest schema, whose bounds must not be used.
+    @Test
+    public void testFieldIdIsResolvedAgainstTheGivenSchema() {
+        Schema readSchema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "v", Types.VariantType.get()),
+                Types.NestedField.optional(3, "w", Types.VariantType.get()));
+        Schema latestSchema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "w", Types.VariantType.get()),
+                Types.NestedField.optional(3, "v", Types.VariantType.get()));
+        // the bounds of field 2 only: a = 10 .. 20
+        DataFile file = file(ImmutableMap.of("$['a']", Variants.of(10)), ImmutableMap.of("$['a']", Variants.of(20)));
+        ScalarOperator excluded = compare(BinaryType.GT, pathRef("v.a", IntegerType.BIGINT),
+                ConstantOperator.createBigint(500));
+        assertFalse(mayMatch(readSchema, file, excluded));
+        // against the latest schema `v` is field 3, which has no bounds: the file is kept
+        assertTrue(mayMatch(latestSchema, file, excluded));
+        assertEquals(List.of("v"), VariantBoundsPruner.variantColumnNames(
+                VariantBoundsPruner.extract(ImmutableList.of(excluded), readSchema), readSchema));
     }
 
     @Test

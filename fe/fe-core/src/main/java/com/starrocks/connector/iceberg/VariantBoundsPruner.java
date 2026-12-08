@@ -35,8 +35,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -230,18 +232,31 @@ public final class VariantBoundsPruner {
                                    ConstantOperator upper, ConstantOperator constant) {
         switch (type) {
             case EQ:
-                return lower.compareTo(constant) <= 0 && constant.compareTo(upper) <= 0;
+                return compare(lower, constant) <= 0 && compare(constant, upper) <= 0;
             case LT:
-                return lower.compareTo(constant) < 0;
+                return compare(lower, constant) < 0;
             case LE:
-                return lower.compareTo(constant) <= 0;
+                return compare(lower, constant) <= 0;
             case GT:
-                return upper.compareTo(constant) > 0;
+                return compare(upper, constant) > 0;
             case GE:
-                return upper.compareTo(constant) >= 0;
+                return compare(upper, constant) >= 0;
             default:
                 return true;
         }
+    }
+
+    /**
+     * Compares two values in the order of the bounds. Iceberg and the backend order strings by their UTF-8 bytes, while
+     * {@link ConstantOperator#compareTo} orders Java strings by UTF-16 code units, which disagree for the characters
+     * outside the basic multilingual plane against U+E000..U+FFFF. A string is therefore compared as unsigned bytes.
+     */
+    private static int compare(ConstantOperator left, ConstantOperator right) {
+        if (left.getType().isVarchar() && right.getType().isVarchar()) {
+            return Arrays.compareUnsigned(left.getVarchar().getBytes(StandardCharsets.UTF_8),
+                    right.getVarchar().getBytes(StandardCharsets.UTF_8));
+        }
+        return left.compareTo(right);
     }
 
     private static VariantValue boundValue(ByteBuffer buffer, String boundKey) {
