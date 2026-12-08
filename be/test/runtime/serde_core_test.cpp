@@ -1027,7 +1027,7 @@ PARALLEL_TEST(ColumnArraySerdeTest, array_column) {
 
 static Status verify_streamvbyte_serde_roundtrip(const Column& src, Column* dst, bool sorted, int encode_level) {
     std::vector<uint8_t> buffer(ColumnArraySerde::max_serialized_size(src, encode_level));
-    ASSIGN_OR_RETURN(uint8_t* end_ptr, ColumnArraySerde::serialize(src, buffer.data(), sorted, encode_level));
+    ASSIGN_OR_RETURN(uint8_t * end_ptr, ColumnArraySerde::serialize(src, buffer.data(), sorted, encode_level));
     if (static_cast<size_t>(end_ptr - buffer.data()) > buffer.size()) {
         return Status::InternalError("serialized size exceeds max_serialized_size");
     }
@@ -1243,7 +1243,7 @@ TEST(ColumnArraySerdeTest, streamvbyte_golden_wire_determinism) {
                                            size_t v051_payload_size, bool sorted) {
         // 1. Verify current serializer emits the exact 0.5.1 wire bytes.
         std::vector<uint8_t> serde_buf(ColumnArraySerde::max_serialized_size(expected_col, kEncodeLevel));
-        ASSIGN_OR_ABORT(uint8_t* write_end,
+        ASSIGN_OR_ABORT(uint8_t * write_end,
                         ColumnArraySerde::serialize(expected_col, serde_buf.data(), sorted, kEncodeLevel));
         ASSERT_EQ(kCount * sizeof(int32_t), decode_fixed32_le(serde_buf.data()));
         ASSERT_EQ(v051_payload_size, decode_fixed64_le(serde_buf.data() + sizeof(uint32_t)));
@@ -1388,7 +1388,7 @@ TEST(ColumnArraySerdeTest, corrupted_payload_bounds_check) {
     }
 
     std::vector<uint8_t> buffer(ColumnArraySerde::max_serialized_size(*col, kEncodeLevel) + 32, 0);
-    ASSIGN_OR_ABORT(uint8_t* write_end, ColumnArraySerde::serialize(*col, buffer.data(), false, kEncodeLevel));
+    ASSIGN_OR_ABORT(uint8_t * write_end, ColumnArraySerde::serialize(*col, buffer.data(), false, kEncodeLevel));
     const size_t serialized_bytes = static_cast<size_t>(write_end - buffer.data());
     const uint64_t compressed_bytes = decode_fixed64_le(buffer.data() + sizeof(uint32_t));
 
