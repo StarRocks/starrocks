@@ -883,8 +883,15 @@ public class ColocateTableBalancer extends LeaderDaemon {
                     // Here we only get VISIBLE indexes. All other indexes are not queryable.
                     // So it does not matter if tablets of other indexes are not matched.
                     for (MaterializedIndex index : physicalPartition.getLatestMaterializedIndices(IndexExtState.VISIBLE)) {
+                        List<Long> tabletIds = index.getTabletIdsInOrder();
                         if (physicalPartition.getIndex(index.getId()) != index
-                                || ctx.backendBucketsSeq.size() != index.getTablets().size()) {
+                                || ctx.backendBucketsSeq.size() != index.getTablets().size()
+                                || ctx.backendBucketsSeq.size() != tabletIds.size()) {
+                            LOG.warn("Abort matching colocate group {} on table {} partition {} index {}: "
+                                            + "index replaced or bucket count mismatch "
+                                            + "(seqSize={}, indexTablets={}, snapshotTablets={})",
+                                    groupId, tableId, partitionId, index.getId(),
+                                    ctx.backendBucketsSeq.size(), index.getTablets().size(), tabletIds.size());
                             isAborted = true;
                             break TABLE;
                         }
@@ -892,11 +899,14 @@ public class ColocateTableBalancer extends LeaderDaemon {
                         BalanceStat balanceStat = BalanceStat.BALANCED_STAT;
 
                         int idx = 0;
-                        for (Long tabletId : index.getTabletIdsInOrder()) {
+                        for (Long tabletId : tabletIds) {
                             LocalTablet tablet = (LocalTablet) index.getTablet(tabletId);
                             if (tablet == null) {
-                                idx++;
-                                continue;
+                                LOG.warn("Abort matching colocate group {} on table {} partition {} index {}: "
+                                                + "tablet {} missing at bucket {}",
+                                        groupId, tableId, partitionId, index.getId(), tabletId, idx);
+                                isAborted = true;
+                                break TABLE;
                             }
                             Set<Long> bucketSeq = ctx.backendBucketsSeq.get(idx);
 
@@ -998,7 +1008,15 @@ public class ColocateTableBalancer extends LeaderDaemon {
                                             physicalPartition = ctx.partition.getDefaultPhysicalPartition();
                                             visibleVersion = physicalPartition.getVisibleVersion();
                                             if (physicalPartition.getIndex(index.getId()) != index
-                                                    || ctx.backendBucketsSeq.size() != index.getTablets().size()) {
+                                                    || ctx.backendBucketsSeq.size() != index.getTablets().size()
+                                                    || ctx.backendBucketsSeq.size() != tabletIds.size()) {
+                                                LOG.warn("Abort matching colocate group {} after yield on table {} "
+                                                                + "partition {} index {}: index replaced or bucket "
+                                                                + "count mismatch (seqSize={}, indexTablets={}, "
+                                                                + "snapshotTablets={})",
+                                                        groupId, tableId, partitionId, index.getId(),
+                                                        ctx.backendBucketsSeq.size(), index.getTablets().size(),
+                                                        tabletIds.size());
                                                 isAborted = true;
                                                 break TABLE;
                                             }
