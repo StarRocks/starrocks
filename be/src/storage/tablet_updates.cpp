@@ -371,6 +371,7 @@ Status TabletUpdates::_load_from_pb(const TabletUpdatesPB& tablet_updates_pb) {
         DCHECK_LE(stats->num_dels, stats->num_rows) << " tabletid:" << _tablet.tablet_id() << " rowset:" << rsid;
         _calc_compaction_score(stats.get());
         std::lock_guard lg(_rowset_stats_lock);
+        stats->compaction_level = _calc_compaction_level_unlocked(stats.get());
         _rowset_stats.emplace(rsid, std::move(stats));
     }
     del_vector_cardinality_by_rssid.clear();
@@ -804,6 +805,7 @@ Status TabletUpdates::_rowset_commit_unlocked(int64_t version, const RowsetShare
         _calc_compaction_score(rowset_stats.get());
 
         std::lock_guard lg(_rowset_stats_lock);
+        rowset_stats->compaction_level = _calc_compaction_level_unlocked(rowset_stats.get());
         _rowset_stats.emplace(rowsetid, std::move(rowset_stats));
     }
     VLOG(2) << "rowset commit finished: " << _debug_string(false, true);
@@ -1273,6 +1275,7 @@ Status TabletUpdates::_apply_column_partial_update_commit(const EditVersionInfo&
             _calc_compaction_score(rowset_stats.get());
 
             std::lock_guard lg(_rowset_stats_lock);
+            rowset_stats->compaction_level = _calc_compaction_level_unlocked(rowset_stats.get());
             _rowset_stats[rowset_id] = std::move(rowset_stats);
         }
         // 5. apply memory
@@ -1866,7 +1869,7 @@ Status TabletUpdates::_apply_normal_rowset_commit(const EditVersionInfo& version
                 LOG(ERROR) << msg;
             } else {
                 iter->second->num_dels += new_delete.second.size();
-                _calc_compaction_score(iter->second.get());
+                _calc_compaction_score_and_level_unlocked(iter->second.get());
                 DCHECK_LE(iter->second->num_dels, iter->second->num_rows);
             }
         }
@@ -1879,7 +1882,7 @@ Status TabletUpdates::_apply_normal_rowset_commit(const EditVersionInfo& version
         } else {
             iter->second->byte_size = full_rowset_size;
             iter->second->row_size = full_row_size;
-            iter->second->compaction_level = _calc_compaction_level(iter->second.get());
+            iter->second->compaction_level = _calc_compaction_level_unlocked(iter->second.get());
         }
         _invalidate_compaction_score_cache_unlocked();
     }
@@ -2352,6 +2355,7 @@ Status TabletUpdates::_commit_compaction(std::unique_ptr<CompactionInfo>* pinfo,
         _calc_compaction_score(rowset_stats.get());
 
         std::lock_guard lg(_rowset_stats_lock);
+        rowset_stats->compaction_level = _calc_compaction_level_unlocked(rowset_stats.get());
         _rowset_stats.emplace(rowsetid, std::move(rowset_stats));
     }
     LOG(INFO) << "commit compaction tablet:" << _tablet.tablet_id() << " gtid:" << edit_version_info_ptr->gtid
@@ -2665,11 +2669,12 @@ Status TabletUpdates::_apply_compaction_commit(const EditVersionInfo& version_in
         } else {
             DCHECK_EQ(iter->second->num_dels, 0);
             iter->second->num_dels += total_deletes;
-            _calc_compaction_score(iter->second.get());
+            _calc_compaction_score_and_level_unlocked(iter->second.get());
             DCHECK_EQ(iter->second->num_dels, _get_rowset_num_deletes(rowset_id));
             DCHECK_EQ(iter->second->num_rows, total_rows);
             DCHECK_LE(iter->second->num_dels, iter->second->num_rows);
         }
+        _invalidate_compaction_score_cache_unlocked();
     }
     size_t row_before = 0;
     size_t row_after = 0;
@@ -3809,20 +3814,30 @@ TabletUpdates::LevelConfig TabletUpdates::_current_level_config() {
     };
 }
 
+int32_t TabletUpdates::_calc_compaction_level_unlocked(const RowsetStats* stats) const {
+    const LevelConfig level_cfg = _has_rowset_stats_level_cfg ? _rowset_stats_level_cfg : _current_level_config();
+    return _calc_compaction_level(stats, level_cfg);
+}
+
+void TabletUpdates::_calc_compaction_score_and_level_unlocked(RowsetStats* stats) {
+    _calc_compaction_score(stats);
+    stats->compaction_level = _calc_compaction_level_unlocked(stats);
+}
+
 void TabletUpdates::_refresh_rowset_stats_levels_unlocked(const LevelConfig& level_cfg) {
-    if (_rowset_stats_level_cfg == level_cfg) {
+    if (_has_rowset_stats_level_cfg && _rowset_stats_level_cfg == level_cfg) {
         return;
     }
     for (auto& [rsid, stat] : _rowset_stats) {
         stat->compaction_level = _calc_compaction_level(stat.get(), level_cfg);
     }
     _rowset_stats_level_cfg = level_cfg;
+    _has_rowset_stats_level_cfg = true;
 }
 
 void TabletUpdates::_calc_compaction_score(RowsetStats* stats) {
     if (stats->num_rows == 0) {
         stats->compaction_score = config::update_compaction_size_threshold;
-        stats->compaction_level = _calc_compaction_level(stats);
         return;
     }
     // TODO(cbl): estimate read/write cost, currently just use fixed value
@@ -3833,7 +3848,6 @@ void TabletUpdates::_calc_compaction_score(RowsetStats* stats) {
     stats->compaction_score =
             config::update_compaction_size_threshold * (stats->num_segments > 1 ? stats->num_segments - 1 : 1) +
             (cost_record_read + cost_record_write) * delete_bytes - cost_record_write * stats->byte_size;
-    stats->compaction_level = _calc_compaction_level(stats);
 }
 
 size_t TabletUpdates::_get_rowset_num_deletes(uint32_t rowsetid) {
@@ -5364,7 +5378,7 @@ Status TabletUpdates::load_snapshot(const SnapshotMeta& snapshot_meta, bool rest
             stats->byte_size = rowset->data_disk_size();
             stats->num_dels = _get_rowset_num_deletes(*rowset);
             stats->partial_update_by_column = rowset->is_column_mode_partial_update();
-            _calc_compaction_score(stats.get());
+            _calc_compaction_score_and_level_unlocked(stats.get());
             _rowset_stats.emplace(rid, std::move(stats));
         }
 
@@ -6064,6 +6078,7 @@ Status TabletUpdates::recover() {
         stats->partial_update_by_column = rowset->is_column_mode_partial_update();
         DCHECK_LE(stats->num_dels, stats->num_rows) << " tabletid:" << _tablet.tablet_id() << " rowset:" << rsid;
         _calc_compaction_score(stats.get());
+        stats->compaction_level = _calc_compaction_level(stats.get());
         _rowset_stats[rsid] = std::move(stats);
     }
     l2.unlock();
@@ -6183,6 +6198,7 @@ Status TabletUpdates::skip_apply(int64_t* txn_id, EditVersion* version) {
             auto stats = std::make_unique<RowsetStats>();
             _calc_compaction_score(stats.get());
             std::lock_guard lg(_rowset_stats_lock);
+            stats->compaction_level = _calc_compaction_level_unlocked(stats.get());
             _rowset_stats[rowset_id] = std::move(stats);
         }
         skipped_info = std::make_unique<EditVersionInfo>(*next);

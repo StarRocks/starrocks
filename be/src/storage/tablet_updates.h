@@ -631,6 +631,10 @@ private:
     static LevelConfig _current_level_config();
     static int64_t _scale_compaction_score(int64_t raw_score);
     // Requires |_rowset_stats_lock| held.
+    int32_t _calc_compaction_level_unlocked(const RowsetStats* stats) const;
+    // Requires |_rowset_stats_lock| held.
+    void _calc_compaction_score_and_level_unlocked(RowsetStats* stats);
+    // Requires |_rowset_stats_lock| held.
     void _refresh_rowset_stats_levels_unlocked(const LevelConfig& level_cfg);
     // Requires |_rowset_stats_lock| held.
     int64_t _calc_raw_compaction_score_unlocked(const std::vector<uint32_t>& rowsets, bool size_tiered_enabled,
@@ -642,9 +646,13 @@ private:
     void _invalidate_compaction_score_cache_unlocked();
     // Requires |_rowset_stats_lock| held. Forces full RowsetStats::compaction_level recomputation
     // on the next refresh (used only on rebuild/clear paths, not routine applies).
-    void _invalidate_rowset_stats_level_cfg_unlocked() { _rowset_stats_level_cfg = {}; }
+    void _invalidate_rowset_stats_level_cfg_unlocked() {
+        _has_rowset_stats_level_cfg = false;
+        _rowset_stats_level_cfg = {};
+    }
 
     // Protected by |_rowset_stats_lock|.
+    bool _has_rowset_stats_level_cfg = false;
     LevelConfig _rowset_stats_level_cfg;
 
     // Monotonically incremented under |_lock| whenever the applied version / rowset set changes.

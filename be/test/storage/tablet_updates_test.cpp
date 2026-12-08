@@ -5925,6 +5925,207 @@ TEST_F(TabletUpdatesTest, test_normal_apply_preserves_level_cfg_and_skips_full_l
     }
 }
 
+TEST_F(TabletUpdatesTest, test_compaction_level_aba_config_flip_no_drift) {
+    const int64_t old_size_threshold = config::update_compaction_size_threshold;
+    const bool old_size_tiered = config::enable_pk_size_tiered_compaction_strategy;
+    const int64_t old_min_level_size = config::size_tiered_min_level_size;
+    const int64_t old_level_multiple = config::size_tiered_level_multiple;
+    const int64_t old_level_num = config::size_tiered_level_num;
+    const int64_t old_min_interval = config::update_compaction_per_tablet_min_interval_seconds;
+    DeferOp restore([&] {
+        SyncPoint::GetInstance()->ClearCallBack("TabletUpdates::_apply_normal_rowset_commit:before_update_total_stats");
+        SyncPoint::GetInstance()->DisableProcessing();
+        config::update_compaction_size_threshold = old_size_threshold;
+        config::enable_pk_size_tiered_compaction_strategy = old_size_tiered;
+        config::size_tiered_min_level_size = old_min_level_size;
+        config::size_tiered_level_multiple = old_level_multiple;
+        config::size_tiered_level_num = old_level_num;
+        config::update_compaction_per_tablet_min_interval_seconds = old_min_interval;
+    });
+
+    config::update_compaction_per_tablet_min_interval_seconds = 0;
+    config::enable_pk_size_tiered_compaction_strategy = true;
+    config::size_tiered_min_level_size = 131072; // Config A: ~10KB rowsets map to level 0.
+    config::size_tiered_level_multiple = 5;
+    config::size_tiered_level_num = 7;
+
+    auto* tablet_mgr = StorageEngine::instance()->tablet_manager();
+    const int64_t tid = 100360;
+    auto tablet = create_tablet(tid, static_cast<int32_t>(tid));
+    ASSERT_NE(nullptr, tablet);
+    tablet->set_enable_persistent_index(false);
+    DeferOp cleanup([&] {
+        tablet->updates()->wait_apply_done();
+        (void)tablet_mgr->drop_tablet(tid, kKeepMetaAndFiles);
+        (void)TabletMetaManager::remove(tablet->data_dir(), tid);
+        (void)fs::remove_all(tablet->schema_hash_path());
+    });
+
+    auto* u = tablet->updates();
+    auto make_keys = [](int64_t start, int count) {
+        std::vector<int64_t> keys;
+        keys.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            keys.push_back(start + i);
+        }
+        return keys;
+    };
+
+    // Commit and apply R1 under Config A so _rowset_stats_level_cfg == Config A and R1 is level 0.
+    ASSERT_OK(tablet->rowset_commit(2, create_rowset(tablet, make_keys(0, 1000))));
+    u->wait_apply_done();
+    ASSERT_EQ(-1, u->get_compaction_score());
+    {
+        std::lock_guard lg(u->_rowset_stats_lock);
+        ASSERT_EQ(1, u->_rowset_stats.size());
+        EXPECT_EQ(0, u->_rowset_stats.begin()->second->compaction_level);
+    }
+
+    // Pause R2 apply right before _update_total_stats() so R2 is committed and applied under Config B,
+    // then revert config back to Config A before _update_total_stats() executes (A -> B -> A ABA).
+    std::mutex sp_mu;
+    std::condition_variable sp_cv;
+    bool entered = false;
+    bool release = false;
+
+    SyncPoint::GetInstance()->EnableProcessing();
+    SyncPoint::GetInstance()->SetCallBack("TabletUpdates::_apply_normal_rowset_commit:before_update_total_stats",
+                                          [&](void*) {
+                                              std::unique_lock lk(sp_mu);
+                                              entered = true;
+                                              sp_cv.notify_all();
+                                              sp_cv.wait(lk, [&] { return release; });
+                                          });
+
+    config::size_tiered_min_level_size = 64; // Config B: ~10KB rowset maps to level > 0.
+    ASSERT_OK(tablet->rowset_commit(3, create_rowset(tablet, make_keys(10000, 1000))));
+
+    {
+        std::unique_lock lk(sp_mu);
+        sp_cv.wait(lk, [&] { return entered; });
+    }
+
+    // Revert to Config A before _update_total_stats() runs.
+    config::size_tiered_min_level_size = 131072;
+    {
+        std::lock_guard lk(sp_mu);
+        release = true;
+    }
+    sp_cv.notify_all();
+    u->wait_apply_done();
+
+    // Every rowset's compaction_level must match Config A (level 0), and compaction score must match reference (> 0).
+    const int64_t ref_score = calc_reference_compaction_score(u);
+    ASSERT_GT(ref_score, 0);
+    EXPECT_EQ(ref_score, u->get_compaction_score());
+    {
+        std::lock_guard lg(u->_rowset_stats_lock);
+        ASSERT_EQ(2, u->_rowset_stats.size());
+        for (const auto& [rsid, stat] : u->_rowset_stats) {
+            EXPECT_EQ(u->_calc_compaction_level(stat.get()), stat->compaction_level) << "rowset=" << rsid;
+        }
+    }
+
+    // Also test ABA when an apply updates deletes on an existing rowset (overlapping keys).
+    {
+        std::lock_guard lk(sp_mu);
+        entered = false;
+        release = false;
+    }
+    config::size_tiered_min_level_size = 64; // Config B
+    ASSERT_OK(tablet->rowset_commit(4, create_rowset(tablet, make_keys(0, 200))));
+    {
+        std::unique_lock lk(sp_mu);
+        sp_cv.wait(lk, [&] { return entered; });
+    }
+    config::size_tiered_min_level_size = 131072; // Back to Config A
+    {
+        std::lock_guard lk(sp_mu);
+        release = true;
+    }
+    sp_cv.notify_all();
+    u->wait_apply_done();
+
+    EXPECT_EQ(calc_reference_compaction_score(u), u->get_compaction_score());
+    {
+        std::lock_guard lg(u->_rowset_stats_lock);
+        for (const auto& [rsid, stat] : u->_rowset_stats) {
+            EXPECT_EQ(u->_calc_compaction_level(stat.get()), stat->compaction_level) << "rowset=" << rsid;
+        }
+    }
+}
+
+TEST_F(TabletUpdatesTest, test_compaction_level_zero_config_sentinel_collision) {
+    const int64_t old_size_threshold = config::update_compaction_size_threshold;
+    const bool old_size_tiered = config::enable_pk_size_tiered_compaction_strategy;
+    const int64_t old_min_level_size = config::size_tiered_min_level_size;
+    const int64_t old_level_multiple = config::size_tiered_level_multiple;
+    const int64_t old_level_num = config::size_tiered_level_num;
+    const int64_t old_min_interval = config::update_compaction_per_tablet_min_interval_seconds;
+    DeferOp restore([&] {
+        config::update_compaction_size_threshold = old_size_threshold;
+        config::enable_pk_size_tiered_compaction_strategy = old_size_tiered;
+        config::size_tiered_min_level_size = old_min_level_size;
+        config::size_tiered_level_multiple = old_level_multiple;
+        config::size_tiered_level_num = old_level_num;
+        config::update_compaction_per_tablet_min_interval_seconds = old_min_interval;
+    });
+
+    config::update_compaction_per_tablet_min_interval_seconds = 0;
+    config::enable_pk_size_tiered_compaction_strategy = true;
+    config::size_tiered_min_level_size = 64;
+    config::size_tiered_level_multiple = 5;
+    config::size_tiered_level_num = 7;
+
+    auto* tablet_mgr = StorageEngine::instance()->tablet_manager();
+    const int64_t tid = 100361;
+    auto tablet = create_tablet(tid, static_cast<int32_t>(tid));
+    ASSERT_NE(nullptr, tablet);
+    tablet->set_enable_persistent_index(false);
+    DeferOp cleanup([&] {
+        tablet->updates()->wait_apply_done();
+        (void)tablet_mgr->drop_tablet(tid, kKeepMetaAndFiles);
+        (void)TabletMetaManager::remove(tablet->data_dir(), tid);
+        (void)fs::remove_all(tablet->schema_hash_path());
+    });
+
+    auto* u = tablet->updates();
+    auto make_keys = [](int64_t start, int count) {
+        std::vector<int64_t> keys;
+        keys.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            keys.push_back(start + i);
+        }
+        return keys;
+    };
+
+    // Commit two rowsets of substantially different sizes so they fall into distinct compaction levels under {64, 5, 7}.
+    ASSERT_OK(tablet->rowset_commit(2, create_rowset(tablet, make_keys(0, 50))));
+    ASSERT_OK(tablet->rowset_commit(3, create_rowset(tablet, make_keys(10000, 5000))));
+    u->wait_apply_done();
+    ASSERT_EQ(-1, u->get_compaction_score());
+
+    // Recover rebuilds _rowset_stats under {64, 5, 7} (distinct non-zero levels) and invalidates level cfg.
+    u->set_error("ut_zero_cfg_sentinel");
+    ASSERT_OK(u->recover());
+
+    // Switch live level config to {0, 0, 0}, which collides with a zero-initialized LevelConfig sentinel.
+    // Under {0, 0, 0}, both non-empty rowsets map to level 0, so compaction score must become > 0.
+    config::size_tiered_min_level_size = 0;
+    config::size_tiered_level_multiple = 0;
+    config::size_tiered_level_num = 0;
+
+    const int64_t ref_score = calc_reference_compaction_score(u);
+    ASSERT_GT(ref_score, 0);
+    EXPECT_EQ(ref_score, u->get_compaction_score());
+    {
+        std::lock_guard lg(u->_rowset_stats_lock);
+        for (const auto& [rsid, stat] : u->_rowset_stats) {
+            EXPECT_EQ(0, stat->compaction_level) << "rowset=" << rsid;
+        }
+    }
+}
+
 // Full/non-full input selection, light publish and index rebuild are independent
 // inputs. In particular, the two config switches must not reset an index that
 // the light conflict resolver subsequently updates with replace().
