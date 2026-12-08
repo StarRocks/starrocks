@@ -67,8 +67,16 @@ CONF_String(ssl_private_key_path, "");
 CONF_Int32(brpc_max_connections_per_server, "1");
 // How an exchange sink picks the bRPC stub (connection) that sends each RPC to a peer. "round_robin" sends every
 // RPC of a channel on the stub the channel got when it was created; BrpcStubCache hands stubs out in round-robin
-// order. Read when a query's exchange sink is created, so a change applies to queries started afterwards.
-CONF_mString_enum(brpc_stub_selection_policy, "round_robin", "round_robin");
+// order. "least_loaded" sends each RPC on the stub of the peer with the fewest RPCs and bytes in flight, and
+// creates another stub while all of them are busy, up to brpc_max_connections_per_server; it only takes effect
+// when brpc_connection_type is "single" and brpc_max_connections_per_server is greater than 1, and is
+// "round_robin" otherwise. Read when a query's exchange sink is created, so a change applies to queries started
+// afterwards.
+// Known bad case of "least_loaded": a channel is not tied to one stub, so every large exchange spreads its RPCs over
+// all stubs of the peer. When brpc_max_connections_per_server is small for the number of concurrent large queries,
+// they keep every connection busy, and a small query finds no lightly loaded connection and can be slower than with
+// "round_robin". Limiting the number of stubs one channel can use would avoid this; it is not implemented yet.
+CONF_mString_enum(brpc_stub_selection_policy, "round_robin", "round_robin,least_loaded");
 // BRPC stub cache expire configurations
 // The expire time of BRPC stub cache, default 60 minutes.
 CONF_mInt32(brpc_stub_expire_s, "3600"); // 60 minutes
