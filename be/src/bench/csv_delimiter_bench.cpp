@@ -38,6 +38,12 @@ public:
     BenchCSVReader(const CSVParseOptions& opts, const std::string& data, size_t max_read_chunk = SIZE_MAX)
             : CSVReader(opts), _data(data), _max_read_chunk(max_read_chunk) {}
 
+    void reset() {
+        _offset = 0;
+        _buff.set_position_offset(0);
+        _buff.set_limit_offset(0);
+    }
+
 protected:
     Status _fill_buffer() override {
         DCHECK(_buff.free_space() > 0);
@@ -191,6 +197,7 @@ const std::string& get_singlebyte_dataset_by_rows(size_t num_rows) {
 
 void run_v1_scan_bench(benchmark::State& state, const std::string& data, const CSVParseOptions& opts,
                        size_t max_read_chunk = SIZE_MAX) {
+    BenchCSVReader reader(opts, data, max_read_chunk);
     CSVReader::Record record;
     CSVReader::Fields fields;
     fields.reserve(8);
@@ -198,7 +205,7 @@ void run_v1_scan_bench(benchmark::State& state, const std::string& data, const C
     size_t total_fields = 0;
 
     for (auto _ : state) {
-        BenchCSVReader reader(opts, data, max_read_chunk);
+        reader.reset();
         size_t iter_rows = 0;
         size_t iter_fields = 0;
         while (true) {
