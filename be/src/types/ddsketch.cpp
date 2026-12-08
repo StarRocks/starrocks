@@ -1999,11 +1999,12 @@ double DDSketch::avg() const {
 }
 
 uint64_t DDSketch::serialize_size() const {
-    const double eff_offset = _mapping_initialized ? _index_offset : 0.0;
-    const uint32_t eff_interp = _mapping_initialized ? _interpolation : kInterpolationNone;
-    size_t mapping_body_len = (eff_offset != 0.0) ? 18 : 9;
-    if (eff_interp != kInterpolationNone) {
-        mapping_body_len += 1 + varint_size(eff_interp);
+    if (!_mapping_initialized) {
+        return 0;
+    }
+    size_t mapping_body_len = (_index_offset != 0.0) ? 18 : 9;
+    if (_interpolation != kInterpolationNone) {
+        mapping_body_len += 1 + varint_size(_interpolation);
     }
     // Field 1: tag (1) + varint(mapping_body_len) (1) + mapping_body_len
     uint64_t total_len = 1 + varint_size(mapping_body_len) + mapping_body_len;
@@ -2023,28 +2024,27 @@ uint64_t DDSketch::serialize_size() const {
 }
 
 size_t DDSketch::serialize(uint8_t* writer) const {
+    if (!_mapping_initialized) {
+        return 0;
+    }
     uint8_t* p = writer;
-    const double default_gamma = (1.0 + kDefaultRelativeAccuracy) / (1.0 - kDefaultRelativeAccuracy);
-    const double eff_gamma = _mapping_initialized ? _gamma : default_gamma;
-    const double eff_offset = _mapping_initialized ? _index_offset : 0.0;
-    const uint32_t eff_interp = _mapping_initialized ? _interpolation : kInterpolationNone;
-    size_t mapping_body_len = (eff_offset != 0.0) ? 18 : 9;
-    if (eff_interp != kInterpolationNone) {
-        mapping_body_len += 1 + varint_size(eff_interp);
+    size_t mapping_body_len = (_index_offset != 0.0) ? 18 : 9;
+    if (_interpolation != kInterpolationNone) {
+        mapping_body_len += 1 + varint_size(_interpolation);
     }
 
     // Field 1: IndexMapping (tag 0x0a)
     *p++ = 0x0a;
     p = write_varint(p, mapping_body_len);
     *p++ = 0x09; // Field 1: double gamma
-    p = write_double_le(p, eff_gamma);
-    if (eff_offset != 0.0) {
+    p = write_double_le(p, _gamma);
+    if (_index_offset != 0.0) {
         *p++ = 0x11; // Field 2: double index_offset
-        p = write_double_le(p, eff_offset);
+        p = write_double_le(p, _index_offset);
     }
-    if (eff_interp != kInterpolationNone) {
+    if (_interpolation != kInterpolationNone) {
         *p++ = 0x18; // Field 3: Interpolation interpolation
-        p = write_varint(p, eff_interp);
+        p = write_varint(p, _interpolation);
     }
 
     // Field 2: Store positive_values (tag 0x12)

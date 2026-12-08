@@ -98,8 +98,8 @@ public:
     static uint32_t default_max_bins_for_accuracy(double relative_accuracy);
     static uint32_t default_max_bins_for_mapping(double gamma, uint32_t interpolation);
 
-    // Default constructor leaves _mapping_initialized = false (adopts first merged initialized sketch,
-    // or initializes with kDefaultRelativeAccuracy = 0.01 on first add() or serialize()).
+    // Default constructor leaves _mapping_initialized = false (neutral empty state: serializes as 0 bytes,
+    // adopts first merged initialized sketch, or initializes with kDefaultRelativeAccuracy = 0.01 on first add()).
     DDSketch();
     explicit DDSketch(double relative_accuracy, uint32_t max_bins = 0);
 

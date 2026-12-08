@@ -325,10 +325,15 @@ TEST_F(DDSketchTest, TestNegativeZeroAndNonFiniteValues) {
 }
 
 TEST_F(DDSketchTest, TestProtobufWireCompatibility) {
-    // 1. Default empty sketch serializes canonical 11-byte IndexMapping (0x0a 0x09 0x09 <8-byte LE gamma>)
+    // 1. Explicitly initialized empty sketch serializes canonical 11-byte IndexMapping
+    // (0x0a 0x09 0x09 <8-byte LE gamma>), whereas untouched default DDSketch() serializes 0 bytes.
     {
-        DDSketch empty_sketch;
-        EXPECT_FALSE(empty_sketch.is_mapping_initialized());
+        DDSketch untouched;
+        EXPECT_FALSE(untouched.is_mapping_initialized());
+        EXPECT_TRUE(serialize_sketch(untouched).empty());
+
+        DDSketch empty_sketch(0.01);
+        EXPECT_TRUE(empty_sketch.is_mapping_initialized());
         std::string bytes = serialize_sketch(empty_sketch);
         ASSERT_EQ(11U, bytes.size());
         EXPECT_EQ('\x0a', bytes[0]);
@@ -1676,6 +1681,58 @@ TEST_F(DDSketchTest, TestUnweightedAddAndBatchCountLimit) {
 
         // Empty batch is always OK.
         EXPECT_TRUE(sketch.add_batch(nullptr, 0).ok());
+    }
+}
+
+TEST_F(DDSketchTest, TestNeutralEmptySketchSerialization) {
+    // 1. Untouched default DDSketch() serializes as 0 bytes (neutral empty state) and merges cleanly into 0.02 target.
+    {
+        DDSketch empty_default;
+        EXPECT_FALSE(empty_default.is_mapping_initialized());
+        EXPECT_EQ(0ULL, empty_default.serialize_size());
+        std::string empty_wire = serialize_sketch(empty_default);
+        EXPECT_TRUE(empty_wire.empty());
+
+        DDSketch target(0.02);
+        ASSERT_TRUE(target.add(10.0).ok());
+        ASSERT_TRUE(target.merge(empty_default).ok());
+        ASSERT_TRUE(target.merge_serialized(Slice(empty_wire)).ok());
+        EXPECT_NEAR(0.02, target.relative_accuracy(), 1e-12);
+        EXPECT_EQ(1ULL, target.total_count());
+
+        DDSketch restored;
+        ASSERT_TRUE(restored.deserialize(Slice(empty_wire)).ok());
+        EXPECT_FALSE(restored.is_mapping_initialized());
+        EXPECT_TRUE(restored.is_empty());
+
+        // Merging a serialized neutral sketch into an uninitialized target keeps target uninitialized.
+        DDSketch uninit_target;
+        ASSERT_TRUE(uninit_target.merge_serialized(Slice(empty_wire)).ok());
+        EXPECT_FALSE(uninit_target.is_mapping_initialized());
+    }
+
+    // 2. Explicitly initialized empty DDSketch(0.01) still serializes its 11-byte IndexMapping and is rejected by 0.02.
+    {
+        DDSketch init_empty(0.01);
+        EXPECT_TRUE(init_empty.is_mapping_initialized());
+        std::string init_wire = serialize_sketch(init_empty);
+        ASSERT_EQ(11U, init_wire.size());
+        EXPECT_EQ('\x0a', init_wire[0]);
+        EXPECT_EQ('\x09', init_wire[1]);
+        EXPECT_EQ('\x09', init_wire[2]);
+
+        DDSketch target(0.02);
+        ASSERT_TRUE(target.add(10.0).ok());
+        Status st = target.merge_serialized(Slice(init_wire));
+        EXPECT_TRUE(st.is_invalid_argument());
+        EXPECT_NE(st.message().find("ddsketch_combine: cannot merge sketches with incompatible IndexMapping"),
+                  std::string::npos);
+
+        DDSketch restored;
+        ASSERT_TRUE(restored.deserialize(Slice(init_wire)).ok());
+        EXPECT_TRUE(restored.is_mapping_initialized());
+        EXPECT_TRUE(restored.is_empty());
+        EXPECT_NEAR(0.01, restored.relative_accuracy(), 1e-12);
     }
 }
 
