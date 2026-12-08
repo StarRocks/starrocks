@@ -16,20 +16,13 @@
 
 #include <atomic>
 
-<<<<<<< HEAD:be/src/runtime/sender_queue.cpp
-=======
-#include "base/compression/block_compression.h"
-#include "base/string/faststring.h"
-#include "base/testutil/sync_point.h"
-#include "base/time/time.h"
-#include "base/uid_util.h"
->>>>>>> c746b0a ([BugFix] Fix use-after-free when an exchange receiver builds chunk meta after its fragment is torn down (#86032)):be/src/compute_env/data_stream/sender_queue.cpp
 #include "column/chunk.h"
 #include "gen_cpp/data.pb.h"
 #include "gen_cpp/internal_service.pb.h"
 #include "runtime/current_thread.h"
 #include "runtime/data_stream_recvr.h"
 #include "runtime/exec_env.h"
+#include "testutil/sync_point.h"
 #include "util/compression/block_compression.h"
 #include "util/faststring.h"
 #include "util/logging.h"
