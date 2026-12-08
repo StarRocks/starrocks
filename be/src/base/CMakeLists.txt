@@ -63,6 +63,7 @@ ADD_BE_LIB(Base
   path/path_builder.cpp
   path/path_util.cpp
   random/random.cc
+  simd/byte_stream_split.cpp
   simd/expand.cpp
   simd/filter.cpp
   simd/rle_simd.cpp
