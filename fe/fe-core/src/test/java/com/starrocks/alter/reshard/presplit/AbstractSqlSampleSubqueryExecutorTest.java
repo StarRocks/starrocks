@@ -16,6 +16,7 @@ package com.starrocks.alter.reshard.presplit;
 
 import com.google.common.collect.Lists;
 import com.starrocks.catalog.Column;
+import com.starrocks.catalog.NullVariant;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Variant;
 import com.starrocks.common.StarRocksException;
@@ -26,6 +27,7 @@ import com.starrocks.sql.StatementPlanner;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.TResultSinkType;
+import com.starrocks.type.TypeFactory;
 import com.starrocks.type.VarcharType;
 import com.starrocks.warehouse.cngroup.ComputeResource;
 import org.junit.jupiter.api.Assertions;
@@ -33,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
@@ -319,6 +322,128 @@ class AbstractSqlSampleSubqueryExecutorTest {
                 "no secondary specs -> empty secondaryIndexTuples, never null");
         Assertions.assertEquals("10", rows.get(0).sortKeyTuple().get(0).getStringValue());
         Assertions.assertEquals("20", rows.get(0).partitionSourceTuple().get(0).getStringValue());
+    }
+
+    // ---------------------------------------------------------------------------
+    // String-family keys: projected as hex so the exact bytes survive the JSON result.
+    // ---------------------------------------------------------------------------
+
+    @Test
+    void stringKeysAreSampledAsHexAndDecodedToTheirExactBytes() throws Exception {
+        // A VARBINARY, a VARCHAR and a BIGINT base key, a VARCHAR rollup key, and the VARCHAR base key again as the
+        // partition source. The partition source is read as raw text, so it gets a trailing cell of its own.
+        Column binaryKey = new Column("vb", TypeFactory.createVarbinary(16));
+        Column textKey = new Column("vc", TypeFactory.createVarcharType(32));
+        Column rollupKey = new Column("s", TypeFactory.createVarcharType(8));
+        SampleRequest request = partitionRequest("db", "tbl", "p1",
+                List.of("vb", "vc", "n"), List.of(new SecondaryIndexSpec(101L, List.of(rollupKey))), List.of("vc"), 0L,
+                List.of(binaryKey, textKey, bigintColumn("n")), List.of(textKey));
+        StringBuilder capturedSql = new StringBuilder();
+        InternalPartitionSampleSubqueryExecutor executor = new InternalPartitionSampleSubqueryExecutor(
+                (sql, computeResource, ignoredTimeout) -> {
+                    capturedSql.append(sql);
+                    return List.of(jsonResultBatch("{\"data\":[\"85D6E9C8\", \"6162\", \"42\", \"\", \"ab\"]}"));
+                });
+
+        List<SampleRow> rows = Lists.newArrayList(executor.execute(request).rows());
+
+        Assertions.assertEquals("SELECT hex(CAST(`vb` AS VARCHAR)), hex(CAST(`vc` AS VARCHAR)), `n`, "
+                + "hex(CAST(`s` AS VARCHAR)), `vc` FROM `db`.`tbl` PARTITION (`p1`)"
+                + " WHERE rand(0) < 1.0 ORDER BY rand(6510615555426900570) LIMIT 200000", capturedSql.toString());
+        Assertions.assertEquals(1, rows.size());
+        SampleRow row = rows.get(0);
+        Assertions.assertArrayEquals(new byte[] {(byte) 0x85, (byte) 0xD6, (byte) 0xE9, (byte) 0xC8},
+                row.sortKeyTuple().get(0).getBytesValue(), "bytes that are not valid UTF-8 are kept exactly");
+        Assertions.assertArrayEquals("ab".getBytes(StandardCharsets.UTF_8), row.sortKeyTuple().get(1).getBytesValue());
+        Assertions.assertEquals("42", row.sortKeyTuple().get(2).getStringValue());
+        Assertions.assertEquals(1, row.secondaryIndexTuples().size());
+        Assertions.assertEquals(101L, row.secondaryIndexTuples().get(0).indexMetaId());
+        Assertions.assertArrayEquals(new byte[0], row.secondaryIndexTuples().get(0).values().get(0).getBytesValue());
+        Assertions.assertEquals("ab", row.partitionSourceTuple().get(0).getStringValue());
+
+        InternalPartitionSampleSubqueryExecutor shortRowExecutor = new InternalPartitionSampleSubqueryExecutor(
+                (sql, computeResource, ignoredTimeout) -> List.of(
+                        jsonResultBatch("{\"data\":[\"85D6E9C8\", \"6162\", \"42\", \"\"]}")));
+        StarRocksException shortRow = Assertions.assertThrows(StarRocksException.class,
+                () -> shortRowExecutor.execute(request));
+        Assertions.assertTrue(shortRow.getMessage().contains("expected 5 projected column(s)"), shortRow.getMessage());
+    }
+
+    @Test
+    void charKeyIsSampledAsHexOfAnUnboundedVarchar() throws Exception {
+        StringBuilder capturedSql = new StringBuilder();
+        InternalPartitionSampleSubqueryExecutor executor = new InternalPartitionSampleSubqueryExecutor(
+                (sql, computeResource, ignoredTimeout) -> {
+                    capturedSql.append(sql);
+                    return List.of();
+                });
+
+        executor.execute(partitionRequest("db", "tbl", "p1", List.of("c"), List.of(), List.of(), 0L,
+                List.of(new Column("c", TypeFactory.createCharType(4))), List.of()));
+
+        String sql = capturedSql.toString();
+        Assertions.assertTrue(sql.startsWith("SELECT hex(CAST(`c` AS VARCHAR)) FROM"), sql);
+        Assertions.assertFalse(sql.toLowerCase().contains("char("), "no CHAR(n) cast may truncate the value: " + sql);
+    }
+
+    @Test
+    void charKeyEndsAtItsFirstNulWhenDecoded() throws Exception {
+        Column charKey = new Column("c", TypeFactory.createCharType(4));
+        InternalPartitionSampleSubqueryExecutor executor = new InternalPartitionSampleSubqueryExecutor(
+                (sql, computeResource, ignoredTimeout) -> List.of(jsonResultBatch("{\"data\":[\"610062\"]}")));
+
+        List<SampleRow> rows = Lists.newArrayList(executor.execute(
+                partitionRequest("db", "tbl", "p1", List.of("c"), List.of(), List.of(), 0L,
+                        List.of(charKey), List.of())).rows());
+
+        Assertions.assertEquals(1, rows.size());
+        Assertions.assertArrayEquals(new byte[] {0x61}, rows.get(0).sortKeyTuple().get(0).getBytesValue());
+    }
+
+    @Test
+    void aStringKeyCellThatIsNotHexFailsTheSample() {
+        // Not hex text, a JSON number, and a one-element array: none is a hex string, so none is a sampled value.
+        for (String cell : List.of("\"ZZ\"", "42", "[\"41\"]")) {
+            InternalPartitionSampleSubqueryExecutor executor = new InternalPartitionSampleSubqueryExecutor(
+                    (sql, computeResource, ignoredTimeout) -> List.of(jsonResultBatch("{\"data\":[" + cell + "]}")));
+
+            StarRocksException failure = Assertions.assertThrows(StarRocksException.class,
+                    () -> executor.execute(stringKeyRequest(new Column("k", TypeFactory.createVarcharType(8)))),
+                    cell);
+            Assertions.assertTrue(failure.getMessage().contains("failed to coerce sample value for sort-key column k"),
+                    failure.getMessage());
+        }
+    }
+
+    @Test
+    void lowercaseHexDecodesToTheSameBytes() throws Exception {
+        InternalPartitionSampleSubqueryExecutor executor = new InternalPartitionSampleSubqueryExecutor(
+                (sql, computeResource, ignoredTimeout) -> List.of(jsonResultBatch("{\"data\":[\"6a6B\"]}")));
+
+        List<SampleRow> rows = Lists.newArrayList(executor.execute(
+                stringKeyRequest(new Column("k", TypeFactory.createVarcharType(8)))).rows());
+
+        Assertions.assertArrayEquals("jk".getBytes(StandardCharsets.UTF_8), rows.get(0).sortKeyTuple().get(0).getBytesValue());
+    }
+
+    @Test
+    void aNullStringKeyCellKeepsTheNullHandling() throws Exception {
+        InternalPartitionSampleSubqueryExecutor executor = new InternalPartitionSampleSubqueryExecutor(
+                (sql, computeResource, ignoredTimeout) -> List.of(jsonResultBatch("{\"data\":[null]}")));
+
+        List<SampleRow> rows = Lists.newArrayList(executor.execute(
+                stringKeyRequest(new Column("k", TypeFactory.createVarcharType(8), /*isAllowNull=*/ true))).rows());
+        Assertions.assertInstanceOf(NullVariant.class, rows.get(0).sortKeyTuple().get(0));
+
+        StarRocksException failure = Assertions.assertThrows(StarRocksException.class,
+                () -> executor.execute(stringKeyRequest(new Column("k", TypeFactory.createVarcharType(8)))));
+        Assertions.assertTrue(failure.getMessage().contains("null value for non-nullable sort-key column k"),
+                failure.getMessage());
+    }
+
+    private static SampleRequest stringKeyRequest(Column sortKeyColumn) {
+        return partitionRequest("db", "tbl", "p1", List.of(sortKeyColumn.getName()), List.of(), List.of(), 0L,
+                List.of(sortKeyColumn), List.of());
     }
 
     private static SampleRequest partitionRequest(
