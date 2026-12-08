@@ -684,6 +684,10 @@ Status StreamLoadAction::_process_put(HttpRequest* http_req, StreamLoadContext* 
         LOG(WARNING) << "plan streaming load failed. errmsg=" << plan_status.message() << ctx->brief();
         return plan_status;
     }
+<<<<<<< HEAD
+=======
+    RETURN_IF_ERROR(check_planned_as_flexible_partial_update(request, ctx->put_result.params));
+>>>>>>> 3cb4997 ([Enhancement] Support flexible partial update on transaction stream load without channels (#86089))
     VLOG(3) << "params is " << thrift_plan_debug_string(ctx->put_result.params);
     // if we not use streaming, we must download total content before we begin
     // to process this load

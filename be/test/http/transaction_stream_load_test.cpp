@@ -144,6 +144,35 @@ public:
         }
     }
 
+<<<<<<< HEAD
+=======
+    // One partial_update_mode header probe. `partial_update` / `format` are the sibling headers the
+    // parser consults for the auto token; nullptr leaves the header out of the request.
+    struct PartialUpdateModeCase {
+        const char* mode;
+        const char* partial_update;
+        const char* format;
+        bool expect_ok;
+        bool expect_mode_set;
+        TPartialUpdateMode::type expect_mode;
+        bool expect_flexible;
+        // Expected "Status" (TStatusCode name) and a substring of "Message", only when !expect_ok.
+        const char* expect_status;
+        const char* expect_message;
+    };
+    // A non-negative `channel_id` makes the context a channel context, as for a transaction the FE plans itself.
+    void run_partial_update_mode_case(const PartialUpdateModeCase& tc, int channel_id = -1);
+    // Makes the mocked FE return a plan whose table sink is marked flexible, as a flexible-aware FE does.
+    static void mark_plan_flexible(TStreamLoadPutResult* result) {
+        auto& sink = result->params.fragment.output_sink.olap_table_sink;
+        sink.__set_flexible_partial_update(true);
+        result->params.fragment.output_sink.__isset.olap_table_sink = true;
+        result->params.fragment.__isset.output_sink = true;
+        result->params.__isset.fragment = true;
+        result->__isset.params = true;
+    }
+
+>>>>>>> 3cb4997 ([Enhancement] Support flexible partial update on transaction stream load without channels (#86089))
 protected:
     ExecEnv _env;
     ComputeEnv _compute_env;
@@ -155,6 +184,81 @@ protected:
     bool _owns_platform_env = false;
 };
 
+<<<<<<< HEAD
+=======
+void TransactionStreamLoadActionTest::run_partial_update_mode_case(const PartialUpdateModeCase& tc, int channel_id) {
+    k_response_str = "";
+    k_stream_load_put_result = TStreamLoadPutResult();
+    if (tc.expect_flexible) {
+        mark_plan_flexible(&k_stream_load_put_result);
+    }
+    TransactionStreamLoadAction action(&_env, &_stream_load_orchestrator, _transaction_mgr.get());
+    auto ctx = new StreamLoadContext(_env.load_stream_mgr());
+    ctx->ref();
+    ctx->db = "db";
+    ctx->table = "tbl";
+    ctx->label = "partial_update_mode";
+    ctx->body_sink = std::make_shared<StreamLoadPipe>();
+    if (channel_id >= 0) {
+        ctx->channel_id = channel_id;
+        // A channel context keeps the format of its plan, and every request has to name the same one.
+        ctx->format = TFileFormatType::FORMAT_JSON;
+    }
+    bool remove_from_stream_context_mgr = false;
+    DeferOp defer([&]() {
+        if (remove_from_stream_context_mgr) {
+            _env.stream_context_mgr()->remove(ctx->label);
+        }
+        if (ctx->unref()) {
+            delete ctx;
+        }
+    });
+    ASSERT_OK((_env.stream_context_mgr())->put(ctx->label, ctx));
+    remove_from_stream_context_mgr = true;
+
+    HttpRequest request(_evhttp_req);
+    request.set_handler(&action);
+    request._headers.emplace(HttpHeaders::AUTHORIZATION, "Basic cm9vdDo=");
+    request._headers.emplace(HttpHeaders::CONTENT_LENGTH, "3");
+    request._headers.emplace(HTTP_DB_KEY, ctx->db);
+    request._headers.emplace(HTTP_TABLE_KEY, ctx->table);
+    request._headers.emplace(HTTP_LABEL_KEY, ctx->label);
+    request._headers.emplace(HTTP_PARTIAL_UPDATE_MODE, tc.mode);
+    if (tc.partial_update != nullptr) {
+        request._headers.emplace(HTTP_PARTIAL_UPDATE, tc.partial_update);
+    }
+    if (tc.format != nullptr) {
+        request._headers.emplace(HTTP_FORMAT_KEY, tc.format);
+    }
+
+    if (!tc.expect_ok) {
+        ASSERT_EQ(-1, action.on_header(&request)) << tc.mode;
+        rapidjson::Document doc;
+        doc.Parse(k_response_str.c_str());
+        ASSERT_STREQ(tc.expect_status, doc["Status"].GetString()) << tc.mode;
+        ASSERT_NE(nullptr, std::strstr(doc["Message"].GetString(), tc.expect_message))
+                << tc.mode << " -> " << doc["Message"].GetString();
+        return;
+    }
+
+    ASSERT_EQ(0, action.on_header(&request)) << tc.mode << " -> " << k_response_str;
+    // Releases the context lock and sends the reply, as the real request flow does.
+    action.handle(&request);
+    rapidjson::Document doc;
+    doc.Parse(k_response_str.c_str());
+    ASSERT_STREQ("OK", doc["Status"].GetString()) << tc.mode << " -> " << k_response_str;
+    // _exec_plan_fragment caches the parsed plan request on the context.
+    EXPECT_EQ(tc.expect_mode_set, ctx->request.__isset.partial_update_mode) << tc.mode;
+    if (tc.expect_mode_set) {
+        EXPECT_EQ(tc.expect_mode, ctx->request.partial_update_mode) << tc.mode;
+    }
+    EXPECT_EQ(tc.expect_flexible, ctx->request.__isset.flexible_partial_update) << tc.mode;
+    if (tc.expect_flexible) {
+        EXPECT_TRUE(ctx->request.flexible_partial_update) << tc.mode;
+    }
+}
+
+>>>>>>> 3cb4997 ([Enhancement] Support flexible partial update on transaction stream load without channels (#86089))
 // `need_auth() == false` for both handlers is pinned in handler_required_privilege_test.cpp
 // (BeHandlerNeedAuthTest.transaction_endpoints_skip_framework_auth). This file focuses on
 // the txn dispatch semantics under various auth/label combinations below.
@@ -1862,4 +1966,163 @@ TEST_F(TransactionStreamLoadActionTest, csv_format_headers_must_match_across_loa
     }
 }
 
+<<<<<<< HEAD
+=======
+// With enable_flexible_partial_update off, flexible_row is refused instead of being ignored and run as a plain
+// partial update that overwrites the columns a row omits with NULL. The column-mode token is refused either way.
+// The other tokens behave as before, an unknown one is still ignored, and none of them sets the flexible bit.
+TEST_F(TransactionStreamLoadActionTest, partial_update_mode_flexible_disabled) {
+    const bool saved = config::enable_flexible_partial_update;
+    config::enable_flexible_partial_update = false;
+    DeferOp restore([saved]() { config::enable_flexible_partial_update = saved; });
+
+    PartialUpdateModeCase test_cases[] = {
+            {"row", "true", "json", true, true, TPartialUpdateMode::ROW_MODE, false, nullptr, nullptr},
+            {"column", "true", "json", true, true, TPartialUpdateMode::COLUMN_UPSERT_MODE, false, nullptr, nullptr},
+            {"auto", "true", "json", true, true, TPartialUpdateMode::AUTO_MODE, false, nullptr, nullptr},
+            {"unknown_mode", "true", "json", true, false, TPartialUpdateMode::UNKNOWN_MODE, false, nullptr, nullptr},
+            {"flexible", "true", "json", false, false, TPartialUpdateMode::UNKNOWN_MODE, false, "NOT_IMPLEMENTED_ERROR",
+             "partial_update_mode=flexible (flexible partial update in column mode) is not supported yet"},
+            {"flexible_row", "true", "json", false, false, TPartialUpdateMode::UNKNOWN_MODE, false,
+             "NOT_IMPLEMENTED_ERROR", "partial_update_mode=flexible_row requires enable_flexible_partial_update"},
+    };
+    for (const auto& tc : test_cases) {
+        ASSERT_NO_FATAL_FAILURE(run_partial_update_mode_case(tc)) << tc.mode;
+    }
+}
+
+// With enable_flexible_partial_update on, flexible_row is row mode plus the flexible bit, as on the stream load
+// endpoint, and the other tokens do not get the bit.
+TEST_F(TransactionStreamLoadActionTest, partial_update_mode_flexible_enabled) {
+    const bool saved = config::enable_flexible_partial_update;
+    config::enable_flexible_partial_update = true;
+    DeferOp restore([saved]() { config::enable_flexible_partial_update = saved; });
+
+    PartialUpdateModeCase test_cases[] = {
+            {"flexible_row", "true", "json", true, true, TPartialUpdateMode::ROW_MODE, true, nullptr, nullptr},
+            {"flexible", "true", "json", false, false, TPartialUpdateMode::UNKNOWN_MODE, false, "NOT_IMPLEMENTED_ERROR",
+             "partial_update_mode=flexible (flexible partial update in column mode) is not supported yet"},
+            {"row", "true", "json", true, true, TPartialUpdateMode::ROW_MODE, false, nullptr, nullptr},
+            {"column", "true", "json", true, true, TPartialUpdateMode::COLUMN_UPSERT_MODE, false, nullptr, nullptr},
+            {"auto", "true", "json", true, true, TPartialUpdateMode::AUTO_MODE, false, nullptr, nullptr},
+            // Matching stays exact: a miscased token is an unknown token, which is ignored.
+            {"Flexible_Row", "true", "json", true, false, TPartialUpdateMode::UNKNOWN_MODE, false, nullptr, nullptr},
+    };
+    for (const auto& tc : test_cases) {
+        ASSERT_NO_FATAL_FAILURE(run_partial_update_mode_case(tc)) << tc.mode;
+    }
+}
+
+// An FE that does not know about flexible partial update ignores the flexible bit and returns a plain partial
+// update plan, which would overwrite the columns a row omits with NULL. The load is refused unless the plan's
+// table sink says it is flexible. expect_flexible = false leaves the mocked plan unmarked.
+TEST_F(TransactionStreamLoadActionTest, flexible_partial_update_requires_a_flexible_plan) {
+    const bool saved = config::enable_flexible_partial_update;
+    config::enable_flexible_partial_update = true;
+    DeferOp restore([saved]() { config::enable_flexible_partial_update = saved; });
+
+    const PartialUpdateModeCase tc{"flexible_row",
+                                   "true",
+                                   "json",
+                                   false,
+                                   false,
+                                   TPartialUpdateMode::UNKNOWN_MODE,
+                                   false,
+                                   "NOT_IMPLEMENTED_ERROR",
+                                   "the FE did not plan this load as a flexible partial update"};
+    ASSERT_NO_FATAL_FAILURE(run_partial_update_mode_case(tc));
+}
+
+// A channel context belongs to a load the FE plans itself (a transaction with channels, or a table of a multi-table
+// transaction), whose scanners can run on several nodes under one txn_id. Both tokens stay refused there, whatever
+// the config, and the other tokens behave as before.
+TEST_F(TransactionStreamLoadActionTest, partial_update_mode_flexible_rejected_on_channel_context) {
+    const bool saved = config::enable_flexible_partial_update;
+    DeferOp restore([saved]() { config::enable_flexible_partial_update = saved; });
+
+    PartialUpdateModeCase test_cases[] = {
+            {"row", "true", "json", true, true, TPartialUpdateMode::ROW_MODE, false, nullptr, nullptr},
+            {"flexible", "true", "json", false, false, TPartialUpdateMode::UNKNOWN_MODE, false, "NOT_IMPLEMENTED_ERROR",
+             "partial_update_mode=flexible is not supported by a transaction stream load with channels"},
+            {"flexible_row", "true", "json", false, false, TPartialUpdateMode::UNKNOWN_MODE, false,
+             "NOT_IMPLEMENTED_ERROR",
+             "partial_update_mode=flexible_row is not supported by a transaction stream load with channels"},
+    };
+    for (bool enabled : {false, true}) {
+        config::enable_flexible_partial_update = enabled;
+        for (const auto& tc : test_cases) {
+            ASSERT_NO_FATAL_FAILURE(run_partial_update_mode_case(tc, /*channel_id=*/0))
+                    << tc.mode << " enabled=" << enabled;
+        }
+    }
+}
+
+// Every load call of a transaction feeds the plan of the first call. A later call that switches between flexible_row
+// and another mode is refused: its rows would be parsed and applied with the semantics of the first call's plan.
+TEST_F(TransactionStreamLoadActionTest, flexible_partial_update_mode_cannot_change_within_a_transaction) {
+    const bool saved = config::enable_flexible_partial_update;
+    config::enable_flexible_partial_update = true;
+    DeferOp restore([saved]() { config::enable_flexible_partial_update = saved; });
+
+    const std::pair<const char*, const char*> mode_changes[] = {{"flexible_row", "row"}, {"row", "flexible_row"}};
+    for (const auto& [first_mode, second_mode] : mode_changes) {
+        k_stream_load_put_result = TStreamLoadPutResult();
+        if (std::strcmp(first_mode, "flexible_row") == 0) {
+            mark_plan_flexible(&k_stream_load_put_result);
+        }
+        TransactionStreamLoadAction action(&_env, &_stream_load_orchestrator, _transaction_mgr.get());
+        auto ctx = new StreamLoadContext(_env.load_stream_mgr());
+        ctx->ref();
+        ctx->db = "db";
+        ctx->table = "tbl";
+        ctx->label = "flexible_mode_change";
+        ctx->body_sink = std::make_shared<StreamLoadPipe>();
+        bool remove_from_stream_context_mgr = false;
+        DeferOp defer([&]() {
+            if (remove_from_stream_context_mgr) {
+                _env.stream_context_mgr()->remove(ctx->label);
+            }
+            if (ctx->unref()) {
+                delete ctx;
+            }
+        });
+        ASSERT_OK((_env.stream_context_mgr())->put(ctx->label, ctx));
+        remove_from_stream_context_mgr = true;
+
+        auto add_headers = [&](HttpRequest* request, const char* mode) {
+            request->set_handler(&action);
+            request->_headers.emplace(HttpHeaders::AUTHORIZATION, "Basic cm9vdDo=");
+            request->_headers.emplace(HttpHeaders::CONTENT_LENGTH, "3");
+            request->_headers.emplace(HTTP_DB_KEY, ctx->db);
+            request->_headers.emplace(HTTP_TABLE_KEY, ctx->table);
+            request->_headers.emplace(HTTP_LABEL_KEY, ctx->label);
+            request->_headers.emplace(HTTP_FORMAT_KEY, "json");
+            request->_headers.emplace(HTTP_PARTIAL_UPDATE, "true");
+            request->_headers.emplace(HTTP_PARTIAL_UPDATE_MODE, mode);
+        };
+
+        {
+            k_response_str = "";
+            HttpRequest first(_evhttp_req);
+            add_headers(&first, first_mode);
+            ASSERT_EQ(0, action.on_header(&first)) << first_mode << " -> " << k_response_str;
+            action.handle(&first);
+            rapidjson::Document doc;
+            doc.Parse(k_response_str.c_str());
+            ASSERT_STREQ("OK", doc["Status"].GetString()) << first_mode << " -> " << k_response_str;
+        }
+        {
+            k_response_str = "";
+            HttpRequest second(_evhttp_req);
+            add_headers(&second, second_mode);
+            ASSERT_EQ(-1, action.on_header(&second)) << second_mode;
+            rapidjson::Document doc;
+            doc.Parse(k_response_str.c_str());
+            ASSERT_NE(nullptr, std::strstr(doc["Message"].GetString(), "load request not equal last"))
+                    << first_mode << " then " << second_mode << " -> " << k_response_str;
+        }
+    }
+}
+
+>>>>>>> 3cb4997 ([Enhancement] Support flexible partial update on transaction stream load without channels (#86089))
 } // namespace starrocks
