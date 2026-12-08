@@ -145,8 +145,21 @@ void ThreadPoolToken::shutdown() {
     std::unique_lock l(_pool->_lock);
     _pool->check_not_pool_thread_unlocked();
 
+<<<<<<< HEAD
     to_release = std::move(_entries);
     _pool->_total_queued_tasks -= to_release.size();
+=======
+    if (!_entries.empty()) {
+        // Built empty first, which allocates and may throw while nothing has changed yet, and then filled by move
+        // assignment, which allocates nothing: the tasks move over whole or not at all. Moving them in by
+        // construction would allocate once per priority, and a failure halfway would destroy the tasks already
+        // moved without cancelling them.
+        to_release.emplace();
+        *to_release = std::move(_entries);
+        _pool->_total_queued_tasks -= to_release->size();
+        _num_dropped_tasks += to_release->size();
+    }
+>>>>>>> d1dac8f ([BugFix] Fail ParallelTaskRunner::join() when a pool shutdown drops queued tasks (#86034))
 
     switch (state()) {
     case State::IDLE:
@@ -191,6 +204,17 @@ void ThreadPoolToken::wait() {
     std::unique_lock l(_pool->_lock);
     _pool->check_not_pool_thread_unlocked();
     _not_running_cond.wait(l, [&]() { return !is_active(); });
+}
+
+Status ThreadPoolToken::wait_and_check_dropped() {
+    std::unique_lock l(_pool->_lock);
+    _pool->check_not_pool_thread_unlocked();
+    _not_running_cond.wait(l, [&]() { return !is_active(); });
+    if (_num_dropped_tasks > 0) {
+        return Status::Aborted(Substitute("$0 queued tasks were dropped by a thread pool shutdown without running",
+                                          _num_dropped_tasks));
+    }
+    return Status::OK();
 }
 
 bool ThreadPoolToken::wait_for(const MonoDelta& delta) {
@@ -332,7 +356,12 @@ void ThreadPool::shutdown() {
     _queue.clear();
     for (auto* t : _tokens) {
         if (!t->_entries.empty()) {
+<<<<<<< HEAD
             to_release.emplace_back(std::move(t->_entries));
+=======
+            t->_num_dropped_tasks += t->_entries.size();
+            to_release[queues_released++] = std::move(t->_entries);
+>>>>>>> d1dac8f ([BugFix] Fail ParallelTaskRunner::join() when a pool shutdown drops queued tasks (#86034))
         }
         switch (t->state()) {
         case ThreadPoolToken::State::IDLE:
