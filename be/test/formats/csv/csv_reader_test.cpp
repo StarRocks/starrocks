@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <random>
 
@@ -902,9 +903,12 @@ TEST_F(CSVReaderTest, test_split_record_long_fields) {
 TEST_F(CSVReaderTest, test_split_record_simd_matches_memchr) {
     std::mt19937_64 rng(20261201);
     size_t total_fields = 0;
-    for (int iter = 0; iter < 1000; ++iter) {
+    for (int iter = 0; iter < 1500; ++iter) {
+        // The last 500 inputs have bytes of 0x80 and above, as UTF-8 text has, in the fields and
+        // as the delimiter. The vector compares must treat them as the plain compare does.
+        const bool high_bytes = iter >= 1000;
         starrocks::CSVParseOptions options = _parse_options;
-        options.column_delimiter = rng() % 2 == 0 ? "," : "\t";
+        options.column_delimiter = rng() % 2 == 0 ? (high_bytes ? "\xe4" : ",") : (high_bytes ? "\xff" : "\t");
         options.trim_space = rng() % 3 == 0;
         const char delimiter = options.column_delimiter[0];
         const size_t delimiter_one_in = 1 + rng() % 300;
@@ -914,6 +918,9 @@ TEST_F(CSVReaderTest, test_split_record_simd_matches_memchr) {
         for (size_t i = 0; i < size; ++i) {
             const auto r = rng();
             data[i] = r % delimiter_one_in == 0 ? delimiter : (r % 7 == 1 ? ' ' : static_cast<char>('a' + r % 26));
+            if (high_bytes && data[i] != delimiter && r % 5 == 2) {
+                data[i] = static_cast<char>(0x80 + (r >> 8) % 128);
+            }
         }
         starrocks::CSVReader::Record record{data.get(), size};
         starrocks::CSVReader::Fields with_simd;
@@ -1033,24 +1040,74 @@ TEST_F(CSVReaderTest, test_more_rows_simd_csv_matches_bytewise) {
     // treats specially.
     const std::string column_delimiters[] = {",", "|", "\t", "ab", "\"", "\\", " "};
     const char special[] = {',', '"', '\n', '\\', '\r', ' ', 'a', 'b', '|', '\t', '\0'};
+    // For the inputs with bytes of 0x80 and above: delimiters of UTF-8 characters (a fullwidth
+    // comma, an ideograph), single such bytes, and a row and a column delimiter that begin with
+    // the same byte. The special bytes are the bytes of these delimiters, so that the input has
+    // their first bytes without the rest too.
+    const std::string high_row_delimiters[] = {"\n", "\r\n", "\xff", "\xe4\xb8\x80"};
+    const std::string high_column_delimiters[] = {",", "\xef\xbc\x8c", "\xe4", "\x80\x81", "\xe4\xb8\xad"};
+    const char high_special[] = {',',    '"',    '\n',   '\\',   '\r',   ' ',    '\xef', '\xbc',
+                                 '\x8c', '\xe4', '\xb8', '\x80', '\x81', '\xad', '\xff', '\0'};
     std::mt19937_64 rng(20261119);
     size_t total_rows = 0;
     size_t total_timeouts = 0;
     size_t limited_runs = 0;
-    for (int iter = 0; iter < 4000; ++iter) {
+    // Rows after the first one of an input whose row delimiter has several bytes, and columns
+    // after the first one of a row whose column delimiter has several bytes: each of them takes a
+    // delimiter that was found.
+    size_t multibyte_rows = 0;
+    size_t multibyte_columns = 0;
+    // Whole plain 64-byte blocks skipped while reading the long inputs.
+    size_t long_plain_blocks = 0;
+    bool count_plain_blocks = false;
+    auto* sync_point = starrocks::SyncPoint::GetInstance();
+    sync_point->SetCallBack("CSVReader::_plain_run_length_slow:plain_block",
+                            [&](void*) { long_plain_blocks += count_plain_blocks; });
+    sync_point->EnableProcessing();
+    starrocks::DeferOp clear_sync_points([&] {
+        sync_point->ClearCallBack("CSVReader::_plain_run_length_slow:plain_block");
+        sync_point->DisableProcessing();
+    });
+    for (int iter = 0; iter < 6000; ++iter) {
+        // The last 2000 inputs have bytes of 0x80 and above, and every fourth of them is long
+        // with few special bytes, so that columns span many 64-byte blocks.
+        const bool high_bytes = iter >= 4000;
+        const bool long_columns = high_bytes && iter % 4 == 0;
         starrocks::CSVParseOptions options;
-        options.row_delimiter = row_delimiters[rng() % std::size(row_delimiters)];
-        options.column_delimiter = column_delimiters[rng() % std::size(column_delimiters)];
+        if (high_bytes) {
+            options.row_delimiter = high_row_delimiters[rng() % std::size(high_row_delimiters)];
+            options.column_delimiter = high_column_delimiters[rng() % std::size(high_column_delimiters)];
+        } else {
+            options.row_delimiter = row_delimiters[rng() % std::size(row_delimiters)];
+            options.column_delimiter = column_delimiters[rng() % std::size(column_delimiters)];
+        }
         options.trim_space = rng() % 3 == 0;
         const int enclose_escape = rng() % 3;
         options.enclose = enclose_escape != 1 ? '"' : 0;
         options.escape = enclose_escape != 0 ? '\\' : 0;
 
         // From input made of special bytes only to long runs of plain bytes.
-        const size_t special_one_in = 1 + rng() % 24;
-        std::string data(rng() % 600, 'x');
-        for (auto& ch : data) {
-            ch = rng() % special_one_in == 0 ? special[rng() % sizeof(special)] : static_cast<char>('d' + rng() % 20);
+        const size_t special_one_in = 1 + rng() % (long_columns ? 400 : 24);
+        std::string data(rng() % (long_columns ? 3000 : 600), 'x');
+        if (high_bytes) {
+            for (size_t i = 0; i < data.size(); ++i) {
+                if (rng() % special_one_in != 0) {
+                    data[i] = rng() % 3 == 0 ? static_cast<char>(0x80 + rng() % 128)
+                                             : static_cast<char>('d' + rng() % 20);
+                } else if (rng() % 3 != 0) {
+                    data[i] = high_special[rng() % sizeof(high_special)];
+                } else {
+                    // A whole delimiter: one of three bytes rarely comes up by chance.
+                    const std::string& delimiter = rng() % 2 == 0 ? options.column_delimiter : options.row_delimiter;
+                    data.replace(i, std::min(delimiter.size(), data.size() - i), delimiter, 0, data.size() - i);
+                    i += std::min(delimiter.size(), data.size() - i) - 1;
+                }
+            }
+        } else {
+            for (auto& ch : data) {
+                ch = rng() % special_one_in == 0 ? special[rng() % sizeof(special)]
+                                                 : static_cast<char>('d' + rng() % 20);
+            }
         }
         const size_t max_chunk = 1 + rng() % 200;
         const size_t buffer_size = 16 + rng() % 300;
@@ -1061,6 +1118,7 @@ TEST_F(CSVReaderTest, test_more_rows_simd_csv_matches_bytewise) {
         const size_t max_calls = 8 * (data.size() + 1) + 16;
 
         Parsed parsed[2];
+        count_plain_blocks = long_columns;
         for (bool simd : {false, true}) {
             auto reader = make_reader<Reader>(simd, options, data, max_chunk, buffer_size);
             if (timeouts) {
@@ -1074,12 +1132,25 @@ TEST_F(CSVReaderTest, test_more_rows_simd_csv_matches_bytewise) {
         total_rows += parsed[0].rows.size();
         total_timeouts += parsed[0].timeouts_at_row.size();
         limited_runs += limit > 0;
+        if (high_bytes && options.row_delimiter.size() > 1 && !parsed[0].rows.empty()) {
+            multibyte_rows += parsed[0].rows.size() - 1;
+        }
+        if (high_bytes && options.column_delimiter.size() > 1) {
+            for (const auto& row : parsed[0].rows) {
+                multibyte_columns += row.columns.size() - 1;
+            }
+        }
     }
     // The inputs must actually have produced rows, timeouts and limited runs for the comparison
     // to mean anything.
     EXPECT_GT(total_rows, 4000u);
     EXPECT_GT(total_timeouts, 1000u);
     EXPECT_GT(limited_runs, 500u);
+    // And the delimiters of several bytes must have been found, and the long inputs must have had
+    // whole plain blocks to skip.
+    EXPECT_GT(multibyte_rows, 1000u);
+    EXPECT_GT(multibyte_columns, 1000u);
+    EXPECT_GT(long_plain_blocks, 1000u);
 }
 
 } // namespace starrocks::csv
