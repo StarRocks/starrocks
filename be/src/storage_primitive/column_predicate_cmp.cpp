@@ -16,12 +16,14 @@
 #include <functional>
 #include <vector>
 
+#include "base/string/offset_string_cmp.h"
 #include "base/string/string_parser.hpp"
 #include "column/column.h" // Column
 #include "column/column_helper.h"
 #include "column/raw_data_visitor.h"
 #include "common/bloom_filter.h"
 #include "common/column_id.h"
+#include "common/compiler_util.h"
 #include "common/object_pool.h"
 #include "storage_primitive/bitmap_index_iterator.h"
 #include "storage_primitive/column_predicate_factory.h"
@@ -722,11 +724,117 @@ protected:
     ValueType _value;
 };
 
+namespace {
+
+inline const BinaryColumn* unwrap_binary_column(const Column* column, const uint8_t** is_null) {
+    if (UNLIKELY(column->is_constant())) {
+        return nullptr;
+    }
+    *is_null = nullptr;
+    const Column* data_col = column;
+    if (column->is_nullable()) {
+        const auto* nullable_col = down_cast<const NullableColumn*>(column);
+        data_col = nullable_col->data_column().get();
+        if (nullable_col->has_null()) {
+            *is_null = nullable_col->immutable_null_column_data().data();
+        }
+    }
+    if (UNLIKELY(!data_col->is_binary())) {
+        return nullptr;
+    }
+    return down_cast<const BinaryColumn*>(data_col);
+}
+
+template <OffsetStringMatchMode Mode, OffsetStringWriteOp WriteOp>
+inline bool try_eval_binary_offset_cmp(const Column* column, const Slice& value, uint8_t* selection, uint16_t from,
+                                       uint16_t to) {
+    if (from >= to) {
+        return true;
+    }
+    const uint8_t* is_null = nullptr;
+    const BinaryColumn* binary_col = unwrap_binary_column(column, &is_null);
+    if (UNLIKELY(binary_col == nullptr)) {
+        return false;
+    }
+    const auto bytes = binary_col->get_immutable_bytes();
+    const size_t num_rows = static_cast<size_t>(to - from);
+    binary_col->get_offset().visit_storage([&](const auto& offsets) {
+        eval_offset_string_const_op<Mode, WriteOp>(offsets.data() + from, bytes.data(), bytes.size(), value, num_rows,
+                                                   selection + from, is_null != nullptr ? is_null + from : nullptr);
+    });
+    return true;
+}
+
+template <OffsetStringMatchMode Mode>
+inline bool try_eval_binary_offset_cmp_selected(const Column* column, const Slice& value, uint16_t* sel,
+                                                uint16_t sel_size, uint16_t* new_size) {
+    if (sel_size == 0) {
+        *new_size = 0;
+        return true;
+    }
+    const uint8_t* is_null = nullptr;
+    const BinaryColumn* binary_col = unwrap_binary_column(column, &is_null);
+    if (UNLIKELY(binary_col == nullptr)) {
+        return false;
+    }
+    const auto bytes = binary_col->get_immutable_bytes();
+    *new_size = binary_col->get_offset().visit_storage([&](const auto& offsets) -> uint16_t {
+        return eval_offset_string_const_selected<Mode>(offsets.data(), bytes.data(), bytes.size(), value, sel, sel_size,
+                                                       is_null);
+    });
+    return true;
+}
+
+} // namespace
+
+// Vectorized EQ/NE base class dispatching BinaryColumn evaluation to offset_string_cmp.h
+// while keeping _zero_padded_str untouched for index seeks and value() metadata.
+template <LogicalType field_type, class Eval, OffsetStringMatchMode Mode>
+class BinaryColumnOffsetCmpBase : public BinaryColumnPredicateCmpBase<field_type, Eval> {
+public:
+    using Base = BinaryColumnPredicateCmpBase<field_type, Eval>;
+    using Base::Base;
+
+    bool can_vectorized() const override { return true; }
+
+    Status evaluate(const Column* column, uint8_t* selection, uint16_t from, uint16_t to) const override {
+        return _eval_op<OffsetStringWriteOp::ASSIGN, ColumnPredicateAssignOp>(column, selection, from, to);
+    }
+
+    Status evaluate_and(const Column* column, uint8_t* selection, uint16_t from, uint16_t to) const override {
+        return _eval_op<OffsetStringWriteOp::AND, ColumnPredicateAndOp>(column, selection, from, to);
+    }
+
+    Status evaluate_or(const Column* column, uint8_t* selection, uint16_t from, uint16_t to) const override {
+        return _eval_op<OffsetStringWriteOp::OR, ColumnPredicateOrOp>(column, selection, from, to);
+    }
+
+    StatusOr<uint16_t> evaluate_branchless(const Column* column, uint16_t* sel, uint16_t sel_size) const override {
+        uint16_t new_size = 0;
+        if (LIKELY(try_eval_binary_offset_cmp_selected<Mode>(column, this->_value, sel, sel_size, &new_size))) {
+            return new_size;
+        }
+        return Base::evaluate_branchless(column, sel, sel_size);
+    }
+
+private:
+    template <OffsetStringWriteOp WriteOp, typename FallbackOp>
+    Status _eval_op(const Column* column, uint8_t* selection, uint16_t from, uint16_t to) const {
+        const bool handled = try_eval_binary_offset_cmp<Mode, WriteOp>(column, this->_value, selection, from, to);
+        if (LIKELY(handled)) {
+            return Status::OK();
+        }
+        Base::template t_evaluate<FallbackOp>(column, selection, from, to);
+        return Status::OK();
+    }
+};
+
 template <LogicalType field_type>
-class BinaryColumnEqPredicate final : public BinaryColumnPredicateCmpBase<field_type, EqEval<field_type>> {
+class BinaryColumnEqPredicate final
+        : public BinaryColumnOffsetCmpBase<field_type, EqEval<field_type>, OffsetStringMatchMode::EQUALS> {
 public:
     using ValueType = Slice;
-    using Base = BinaryColumnPredicateCmpBase<field_type, std::equal_to<ValueType>>;
+    using Base = BinaryColumnOffsetCmpBase<field_type, EqEval<field_type>, OffsetStringMatchMode::EQUALS>;
 
     BinaryColumnEqPredicate(const TypeInfoPtr& type_info, ColumnId id, ValueType value)
             : Base(PredicateType::kEQ, type_info, id, value) {}
@@ -976,13 +1084,14 @@ public:
 };
 
 template <LogicalType field_type>
-class BinaryColumnNePredicate final : public BinaryColumnPredicateCmpBase<field_type, NeEval<field_type>> {
+class BinaryColumnNePredicate final
+        : public BinaryColumnOffsetCmpBase<field_type, NeEval<field_type>, OffsetStringMatchMode::NOT_EQUALS> {
 public:
     using ValueType = Slice;
-    using Base = BinaryColumnPredicateCmpBase<field_type, std::not_equal_to<ValueType>>;
+    using Base = BinaryColumnOffsetCmpBase<field_type, NeEval<field_type>, OffsetStringMatchMode::NOT_EQUALS>;
 
     BinaryColumnNePredicate(const TypeInfoPtr& type_info, ColumnId id, ValueType value)
-            : Base(PredicateType::kNE, type_info, id, value), _is_empty_string(value.empty()) {}
+            : Base(PredicateType::kNE, type_info, id, value) {}
 
     bool zone_map_filter(const ZoneMapDetail& detail) const override { return true; }
 
@@ -1009,52 +1118,6 @@ public:
         return Status::OK();
 #endif
     }
-
-    // Optimized evaluate_branchless for empty string comparison
-    StatusOr<uint16_t> evaluate_branchless(const Column* column, uint16_t* sel, uint16_t sel_size) const override {
-        if (!_is_empty_string) {
-            // For non-empty string, use base class implementation
-            return Base::evaluate_branchless(column, sel, sel_size);
-        }
-
-        // Fast path for col != ''
-        // Only need to check if length > 0, no need to compare actual data
-        const BinaryColumn* binary_column;
-        if (column->is_nullable()) {
-            binary_column =
-                    down_cast<const BinaryColumn*>(down_cast<const NullableColumn*>(column)->data_column().get());
-        } else {
-            binary_column = down_cast<const BinaryColumn*>(column);
-        }
-
-        return binary_column->get_offset().visit_storage([&](const auto& offsets) -> StatusOr<uint16_t> {
-            const auto* offset_data = offsets.data();
-            uint16_t new_size = 0;
-
-            if (!column->has_null()) {
-                // Non-nullable column: just check length != 0
-                for (uint16_t i = 0; i < sel_size; ++i) {
-                    uint16_t data_idx = sel[i];
-                    auto len = offset_data[data_idx + 1] - offset_data[data_idx];
-                    sel[new_size] = data_idx;
-                    new_size += (len != 0); // Branchless: increment only if len > 0
-                }
-            } else {
-                // Nullable column: check not null AND length != 0
-                const uint8_t* is_null = down_cast<const NullableColumn*>(column)->immutable_null_column_data().data();
-                for (uint16_t i = 0; i < sel_size; ++i) {
-                    uint16_t data_idx = sel[i];
-                    auto len = offset_data[data_idx + 1] - offset_data[data_idx];
-                    sel[new_size] = data_idx;
-                    new_size += (!is_null[data_idx]) & (len != 0); // Branchless
-                }
-            }
-            return new_size;
-        });
-    }
-
-private:
-    const bool _is_empty_string;
 };
 
 ColumnPredicate* new_column_ne_predicate(const TypeInfoPtr& type_info, ColumnId id, const Slice& operand) {
