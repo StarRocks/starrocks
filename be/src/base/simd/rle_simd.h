@@ -205,15 +205,27 @@ void simd_widen_int16_to_int32(int32_t* __restrict dest, const int16_t* __restri
 // through to a scalar loop the compiler can auto-vectorise.
 // ============================================================================
 
+namespace detail {
+// Exact-type checks for strict-aliasing-safe reinterpret_cast dispatch.
+// Per C++ [basic.lval]/11.3, signed/unsigned counterparts of the same integer type
+// (e.g. int32_t and uint32_t, int64_t and uint64_t) may alias each other, whereas
+// distinct integral types of the same width (e.g. char32_t, wchar_t, or long long
+// vs long on LP64) may not.
+template <typename T>
+inline constexpr bool kIsExactInt32OrUint32 =
+        std::is_same_v<std::remove_cv_t<T>, int32_t> || std::is_same_v<std::remove_cv_t<T>, uint32_t>;
+
+template <typename T>
+inline constexpr bool kIsExactInt64OrUint64 =
+        std::is_same_v<std::remove_cv_t<T>, int64_t> || std::is_same_v<std::remove_cv_t<T>, uint64_t>;
+} // namespace detail
+
 template <typename T>
 inline void simd_minmax(const T* __restrict data, int32_t count, T& out_min, T& out_max) {
-    if constexpr (sizeof(T) == 4 && std::is_integral_v<T> && std::is_signed_v<T>) {
-        int32_t mn = std::numeric_limits<int32_t>::max();
-        int32_t mx = std::numeric_limits<int32_t>::min();
-        simd_minmax_int32(reinterpret_cast<const int32_t*>(data), count, mn, mx);
-        out_min = static_cast<T>(mn);
-        out_max = static_cast<T>(mx);
-    } else if constexpr (std::is_same_v<std::remove_cv_t<T>, uint32_t>) {
+    using RawT = std::remove_cv_t<T>;
+    if constexpr (std::is_same_v<RawT, int32_t>) {
+        simd_minmax_int32(data, count, out_min, out_max);
+    } else if constexpr (std::is_same_v<RawT, uint32_t>) {
         simd_minmax_uint32(data, count, out_min, out_max);
     } else {
         T mn = std::numeric_limits<T>::max();
@@ -234,19 +246,18 @@ inline void simd_dict_gather(DstT* __restrict dst, const SrcT* __restrict dict, 
                              int32_t count) {
     using RawDstT = std::remove_cv_t<DstT>;
     using RawSrcT = std::remove_cv_t<SrcT>;
-    if constexpr (sizeof(IdxT) == 4 && std::is_integral_v<IdxT> && sizeof(DstT) == sizeof(SrcT) &&
-                  std::is_trivially_copyable_v<DstT> && std::is_trivially_copyable_v<SrcT>) {
+    if constexpr (detail::kIsExactInt32OrUint32<IdxT>) {
         if constexpr (std::is_same_v<RawDstT, float> && std::is_same_v<RawSrcT, float>) {
             simd_dict_gather_float(dst, dict, reinterpret_cast<const uint32_t*>(indices), count);
             return;
         } else if constexpr (std::is_same_v<RawDstT, double> && std::is_same_v<RawSrcT, double>) {
             simd_dict_gather_double(dst, dict, reinterpret_cast<const uint32_t*>(indices), count);
             return;
-        } else if constexpr (sizeof(SrcT) == 4 && std::is_integral_v<DstT> && std::is_integral_v<SrcT>) {
+        } else if constexpr (detail::kIsExactInt32OrUint32<RawDstT> && detail::kIsExactInt32OrUint32<RawSrcT>) {
             simd_dict_gather_int32(reinterpret_cast<int32_t*>(dst), reinterpret_cast<const int32_t*>(dict),
                                    reinterpret_cast<const uint32_t*>(indices), count);
             return;
-        } else if constexpr (sizeof(SrcT) == 8 && std::is_integral_v<DstT> && std::is_integral_v<SrcT>) {
+        } else if constexpr (detail::kIsExactInt64OrUint64<RawDstT> && detail::kIsExactInt64OrUint64<RawSrcT>) {
             simd_dict_gather_int64(reinterpret_cast<int64_t*>(dst), reinterpret_cast<const int64_t*>(dict),
                                    reinterpret_cast<const uint32_t*>(indices), count);
             return;

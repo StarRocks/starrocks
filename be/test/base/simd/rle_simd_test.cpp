@@ -458,6 +458,52 @@ PARALLEL_TEST(RleSimdTest, simd_minmax_template_type_safety) {
         ASSERT_FLOAT_EQ(got_max, -0.125f);
     }
 
+    // double with mixed and all-negative values (max must use lowest(), not +DBL_MIN).
+    for (int32_t n : kRleTestSizes) {
+        if (n == 0) continue;
+        std::vector<double> data(n);
+        for (int32_t i = 0; i < n; ++i) {
+            data[i] = static_cast<double>(i - n / 2) * 1.125 - 0.375;
+        }
+        double got_min = 0.0, got_max = 0.0;
+        simd_minmax<double>(data.data(), n, got_min, got_max);
+        ASSERT_DOUBLE_EQ(got_min, *std::min_element(data.begin(), data.end())) << "n=" << n;
+        ASSERT_DOUBLE_EQ(got_max, *std::max_element(data.begin(), data.end())) << "n=" << n;
+    }
+    {
+        std::vector<double> neg_doubles = {-1000.5, -42.25, -3.75, -0.0625, -19.0};
+        double got_min = 0.0, got_max = 0.0;
+        simd_minmax<double>(neg_doubles.data(), static_cast<int32_t>(neg_doubles.size()), got_min, got_max);
+        ASSERT_DOUBLE_EQ(got_min, -1000.5);
+        ASSERT_DOUBLE_EQ(got_max, -0.0625);
+    }
+
+    // int32_t via simd_minmax<int32_t> template wrapper.
+    for (int32_t n : kRleTestSizes) {
+        std::vector<int32_t> data(n);
+        for (int32_t i = 0; i < n; ++i) {
+            data[i] = (i % 2 == 0) ? (i * 1000 - 50000) : (std::numeric_limits<int32_t>::max() - i * 17);
+        }
+        int32_t got_min = 0, got_max = 0;
+        simd_minmax<int32_t>(data.data(), n, got_min, got_max);
+        if (n == 0) {
+            ASSERT_EQ(got_min, std::numeric_limits<int32_t>::max());
+            ASSERT_EQ(got_max, std::numeric_limits<int32_t>::min());
+        } else {
+            ASSERT_EQ(got_min, *std::min_element(data.begin(), data.end())) << "n=" << n;
+            ASSERT_EQ(got_max, *std::max_element(data.begin(), data.end())) << "n=" << n;
+        }
+    }
+
+    // Distinct 4-byte integral type (wchar_t) must stay on the typed scalar path without strict-aliasing UB.
+    {
+        std::vector<wchar_t> data = {L'z', L'a', L'm', L'0', L'~'};
+        wchar_t got_min = 0, got_max = 0;
+        simd_minmax<wchar_t>(data.data(), static_cast<int32_t>(data.size()), got_min, got_max);
+        ASSERT_EQ(got_min, *std::min_element(data.begin(), data.end()));
+        ASSERT_EQ(got_max, *std::max_element(data.begin(), data.end()));
+    }
+
     // uint32_t with values > INT32_MAX must compare as unsigned, not wrap negative via int32_t.
     for (int32_t n : kRleTestSizes) {
         if (n == 0) continue;
@@ -552,6 +598,18 @@ PARALLEL_TEST(RleSimdTest, simd_dict_gather_float) {
         }
         ASSERT_EQ(dest.back(), -7.5f) << "n=" << n;
     }
+    // Default scalar variant directly.
+    {
+        float dict[8] = {1.5f, -2.5f, 3.25f, -4.75f, 5.0f, -6.125f, 7.5f, -8.25f};
+        uint32_t indices[5] = {7, 0, 3, 5, 2};
+        float dest[5] = {0.0f};
+        simd_dict_gather_float_default(dest, dict, indices, 5);
+        EXPECT_FLOAT_EQ(dest[0], -8.25f);
+        EXPECT_FLOAT_EQ(dest[1], 1.5f);
+        EXPECT_FLOAT_EQ(dest[2], -4.75f);
+        EXPECT_FLOAT_EQ(dest[3], -6.125f);
+        EXPECT_FLOAT_EQ(dest[4], 3.25f);
+    }
 }
 
 PARALLEL_TEST(RleSimdTest, simd_dict_gather_double) {
@@ -570,6 +628,18 @@ PARALLEL_TEST(RleSimdTest, simd_dict_gather_double) {
             ASSERT_EQ(dest[i], dict[indices[i]]) << "n=" << n << " i=" << i;
         }
         ASSERT_EQ(dest.back(), -9.5) << "n=" << n;
+    }
+    // Default scalar variant directly.
+    {
+        double dict[8] = {1.5, -2.5, 3.25, -4.75, 5.0, -6.125, 7.5, -8.25};
+        uint32_t indices[5] = {7, 0, 3, 5, 2};
+        double dest[5] = {0.0};
+        simd_dict_gather_double_default(dest, dict, indices, 5);
+        EXPECT_DOUBLE_EQ(dest[0], -8.25);
+        EXPECT_DOUBLE_EQ(dest[1], 1.5);
+        EXPECT_DOUBLE_EQ(dest[2], -4.75);
+        EXPECT_DOUBLE_EQ(dest[3], -6.125);
+        EXPECT_DOUBLE_EQ(dest[4], 3.25);
     }
 }
 
@@ -592,13 +662,39 @@ static void test_simd_dict_gather_template(DstT sentinel) {
         simd_dict_gather(dst.data(), dict.data(), indices.data(), n);
 
         for (int32_t i = 0; i < n; ++i) {
-            ASSERT_EQ(dst[i], static_cast<DstT>(dict[indices[i]])) << "n=" << n << " i=" << i;
+            if constexpr (std::is_same_v<DstT, char32_t>) {
+                ASSERT_EQ(static_cast<uint32_t>(dst[i]), static_cast<uint32_t>(dict[indices[i]]))
+                        << "n=" << n << " i=" << i;
+            } else {
+                ASSERT_EQ(dst[i], static_cast<DstT>(dict[indices[i]])) << "n=" << n << " i=" << i;
+            }
         }
-        ASSERT_EQ(dst.back(), sentinel) << "n=" << n << " sentinel overwritten";
+        if constexpr (std::is_same_v<DstT, char32_t>) {
+            ASSERT_EQ(static_cast<uint32_t>(dst.back()), static_cast<uint32_t>(sentinel))
+                    << "n=" << n << " sentinel overwritten";
+        } else {
+            ASSERT_EQ(dst.back(), sentinel) << "n=" << n << " sentinel overwritten";
+        }
     }
 }
 
 PARALLEL_TEST(RleSimdTest, simd_dict_gather_template_dispatch) {
+    // Compile-time strict-aliasing dispatch constraints: only exact int32_t/uint32_t and
+    // int64_t/uint64_t (which may alias each other per [basic.lval]/11.3) qualify for
+    // integer SIMD fast-path reinterpret_cast. Distinct integral types like char32_t,
+    // wchar_t, and (on LP64) long long must stay on the typed scalar loop.
+    static_assert(detail::kIsExactInt32OrUint32<int32_t>);
+    static_assert(detail::kIsExactInt32OrUint32<uint32_t>);
+    static_assert(!detail::kIsExactInt32OrUint32<char32_t>);
+    static_assert(!detail::kIsExactInt32OrUint32<wchar_t>);
+    static_assert(!detail::kIsExactInt32OrUint32<uint16_t>);
+    static_assert(!detail::kIsExactInt32OrUint32<float>);
+    static_assert(detail::kIsExactInt64OrUint64<int64_t>);
+    static_assert(detail::kIsExactInt64OrUint64<uint64_t>);
+    static_assert(detail::kIsExactInt64OrUint64<long long> == std::is_same_v<long long, int64_t>);
+    static_assert(detail::kIsExactInt64OrUint64<unsigned long long> == std::is_same_v<unsigned long long, uint64_t>);
+    static_assert(!detail::kIsExactInt64OrUint64<double>);
+
     // Same-type 4-byte and 8-byte fast paths (both uint32_t and int32_t index types)
     test_simd_dict_gather_template<int32_t, int32_t, uint32_t>(static_cast<int32_t>(0x7F7F7F7F));
     test_simd_dict_gather_template<int32_t, int32_t, int32_t>(static_cast<int32_t>(0x7F7F7F7F));
@@ -610,11 +706,20 @@ PARALLEL_TEST(RleSimdTest, simd_dict_gather_template_dispatch) {
     test_simd_dict_gather_template<double, double, uint32_t>(-99.125);
     test_simd_dict_gather_template<double, double, int32_t>(-99.125);
 
+    // Distinct integral types and non-32-bit index types must fall back cleanly without aliasing UB.
+    test_simd_dict_gather_template<long long, long long, uint32_t>(0x1122334455667788LL);
+    test_simd_dict_gather_template<unsigned long long, unsigned long long, uint32_t>(0x8877665544332211ULL);
+    test_simd_dict_gather_template<char32_t, char32_t, uint32_t>(U'Z');
+    test_simd_dict_gather_template<int32_t, int32_t, uint16_t>(0x12345678);
+    test_simd_dict_gather_template<int32_t, int32_t, uint64_t>(0x12345678);
+    test_simd_dict_gather_template<int32_t, int32_t, char32_t>(0x12345678);
+
     // Cross-width and cross-category DstT != SrcT fallback paths (must convert, never corrupt memory)
     test_simd_dict_gather_template<int64_t, int32_t, uint32_t>(0x1122334455667788LL);
     test_simd_dict_gather_template<int32_t, int16_t, uint32_t>(0x13572468);
     test_simd_dict_gather_template<double, float, uint32_t>(-123.75);
     test_simd_dict_gather_template<float, int32_t, uint32_t>(-456.5f);
+    test_simd_dict_gather_template<int32_t, float, uint32_t>(-12345);
     test_simd_dict_gather_template<double, int64_t, uint32_t>(-789.25);
 }
 
