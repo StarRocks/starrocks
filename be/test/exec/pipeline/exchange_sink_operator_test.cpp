@@ -824,9 +824,14 @@ TEST_F(SinkBufferConnectionLoadTest, least_loaded_selects_least_loaded_stub) {
 TEST_F(SinkBufferConnectionLoadTest, least_loaded_keeps_request_stub_without_multiple_single_connections) {
     config::brpc_stub_selection_policy = "least_loaded";
 
-    // There is no stub cache, so an RPC sent by the least-loaded policy would fail. A single connection per server,
-    // or pooled and short connections, keep the round-robin policy, which sends on the request's stub.
+    // A single connection per server, or pooled and short connections, keep the round-robin policy, which sends on
+    // the request's stub. The request's stub is not in the stub cache, so if the least-loaded policy took effect, it
+    // would send on a stub of the cache's pool instead, and the request's stub would have nothing in flight.
+    BthreadTimer timer;
+    ASSERT_OK(timer.start());
+    BrpcStubCache cache(&timer);
     RpcServices rpc_services;
+    rpc_services.brpc_stub_cache = &cache;
     QueryExecutionServices query_execution_services = _exec_env->query_execution_services();
     query_execution_services.rpc = &rpc_services;
     _runtime_state->set_query_execution_services(&query_execution_services);
@@ -862,6 +867,8 @@ TEST_F(SinkBufferConnectionLoadTest, least_loaded_keeps_request_stub_without_mul
         ASSERT_OK(buffer->add_request(request));
         ASSERT_TRUE(service.received.wait_for(std::chrono::seconds(10)));
         EXPECT_EQ(1, stub->num_in_flight_rpcs());
+        // No stub was selected from, or created in, the cache's pool for this endpoint.
+        EXPECT_TRUE(cache.get_or_create_pool(stub->endpoint())->snapshot_stubs().empty());
 
         cancel_and_wait({buffer});
         EXPECT_EQ(0, stub->num_in_flight_rpcs());
