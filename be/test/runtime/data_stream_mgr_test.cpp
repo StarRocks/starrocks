@@ -16,19 +16,19 @@
 
 #include <gtest/gtest.h>
 
-#include "base/testutil/assert.h"
-#include "base/testutil/sync_point.h"
-#include "base/utility/defer_op.h"
 #include "column/chunk.h"
 #include "column/column_helper.h"
-#include "common/config_exec_flow_fwd.h"
-#include "compute_env/data_stream/data_stream_recvr.h"
+#include "column/datum.h"
+#include "common/config.h"
 #include "gen_cpp/internal_service.pb.h"
+#include "runtime/data_stream_recvr.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
-#include "runtime/serde/protobuf_chunk_serde.h"
-#include "types/datum.h"
+#include "serde/protobuf_serde.h"
+#include "testutil/assert.h"
+#include "testutil/sync_point.h"
+#include "util/defer_op.h"
 
 namespace starrocks {
 
@@ -91,7 +91,7 @@ TEST(DataStreamMgr, transmit_chunk_after_receiver_fragment_torn_down) {
     const SlotId slot0 = tuple_desc->slots()[0]->id();
     const SlotId slot1 = tuple_desc->slots()[1]->id();
 
-    auto recvr = mgr->create_recvr(runtime_state.get(), RecordDescriptor(tuple_desc), finst_id, node_id,
+    auto recvr = mgr->create_recvr(runtime_state.get(), RowDescriptor(tuple_desc), finst_id, node_id,
                                    /*num_senders*/ 1, config::exchg_node_buffer_size_bytes, /*is_merging*/ false,
                                    std::make_shared<QueryStatisticsRecvr>(), /*is_pipeline*/ true,
                                    /*degree_of_parallelism*/ 1, /*keep_order*/ false);
