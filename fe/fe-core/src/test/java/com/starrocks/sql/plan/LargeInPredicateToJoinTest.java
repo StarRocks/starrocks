@@ -315,7 +315,7 @@ public class LargeInPredicateToJoinTest extends PlanTestBase {
                 "  |  build runtime filters:\n" +
                 "  |  - filter_id = 0, build_expr = (4: const_value), remote = false\n" +
                 "  |  output columns: 1, 2, 3\n" +
-                "  |  cardinality: 4");
+                "  |  cardinality: 1");
         assertContains(plan, "0:OlapScanNode\n" +
                 "     table: t0, rollup: t0\n" +
                 "     preAggregation: on\n" +
