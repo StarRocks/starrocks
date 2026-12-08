@@ -165,7 +165,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 
 ### `external_analyzed_partition_stats_max_partitions`
 
-- 默认值: 100000
+- 默认值: 200000
 - 类型: Long
 - 是否可变: Yes
 - 描述: FE 在外部表的列统计旁保存的、由 ANALYZE 收集的分区级行数和取值范围所覆盖的最大分区数，用于估算分区列上的谓词所选中的行数。目前对 Iceberg 表生效。已分析的分区数超过该值的表，或使用 SAMPLE 分析的列，按整表统计信息进行规划。设置为 `0` 可关闭分区级估算。

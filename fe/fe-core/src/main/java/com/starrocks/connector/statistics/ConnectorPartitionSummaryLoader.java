@@ -60,42 +60,59 @@ public final class ConnectorPartitionSummaryLoader {
                String min, String max) {
     }
 
+    // Rows one load reads at most, over all its columns (a row per partition and column): room for two columns at
+    // the default partition limit.
+    static final long MAX_ROWS_PER_LOAD = 400_000L;
+
     /**
      * The summary of each of {@code columns} that has statistics rows; a column with more partitions than
-     * {@link Config#external_analyzed_partition_stats_max_partitions} or whose rows cannot be read is left out, and
-     * so is every column when the query fails: the aggregate alone still plans the table.
+     * {@link Config#external_analyzed_partition_stats_max_partitions} or whose rows cannot be read is left out: the
+     * aggregate alone still plans the table.
+     *
+     * <p>Each column is read by its own query, so one column with too many partitions costs only its own summary
+     * instead of every column of the load. The rows one load reads in total stay within {@link #MAX_ROWS_PER_LOAD}:
+     * a column that would take more than what is left is left out.
      */
-    // Rows one load reads at most (a row per partition and column).
-    static final long MAX_ROWS_PER_LOAD = 200_000L;
-
     public static Map<String, ConnectorPartitionSummary> load(ConnectContext context, Table table, String tableUUID,
                                                               List<String> columns) {
+        return load(context, table, tableUUID, columns, MAX_ROWS_PER_LOAD);
+    }
+
+    @VisibleForTesting
+    static Map<String, ConnectorPartitionSummary> load(ConnectContext context, Table table, String tableUUID,
+                                                       List<String> columns, long maxRowsPerLoad) {
         long maxPartitions = Config.external_analyzed_partition_stats_max_partitions;
         if (maxPartitions <= 0 || columns.isEmpty()) {
             return Map.of();
         }
-        try {
-            long limit = Math.min(maxPartitions * columns.size(), MAX_ROWS_PER_LOAD) + 1;
-            String sql = StatisticSQLBuilder.buildQueryExternalPartitionSummarySQL(tableUUID, columns, limit);
-            List<Row> rows = new ArrayList<>();
-            List<TResultBatch> batches = SimpleExecutor.getRepoExecutor().executeDQL(sql, context);
-            for (TResultBatch batch : ListUtils.emptyIfNull(batches)) {
-                for (ByteBuffer buffer : batch.getRows()) {
-                    String json = Unpooled.copiedBuffer(buffer).toString(StandardCharsets.UTF_8);
-                    JsonArray data = JsonParser.parseString(json).getAsJsonObject().get("data").getAsJsonArray();
-                    rows.add(new Row(string(data, 0), string(data, 1), number(data, 2), number(data, 3),
-                            number(data, 4), string(data, 5), string(data, 6)));
+        Map<String, ConnectorPartitionSummary> result = new HashMap<>();
+        long remainingRows = maxRowsPerLoad;
+        for (String column : columns) {
+            long columnLimit = Math.min(maxPartitions, remainingRows);
+            if (columnLimit <= 0) {
+                break;
+            }
+            try {
+                // one row past the limit tells a column that is over it from one that is exactly at it
+                String sql = StatisticSQLBuilder.buildQueryExternalPartitionSummarySQL(tableUUID, List.of(column),
+                        columnLimit + 1);
+                List<Row> rows = new ArrayList<>();
+                List<TResultBatch> batches = SimpleExecutor.getRepoExecutor().executeDQL(sql, context);
+                for (TResultBatch batch : ListUtils.emptyIfNull(batches)) {
+                    for (ByteBuffer buffer : batch.getRows()) {
+                        String json = Unpooled.copiedBuffer(buffer).toString(StandardCharsets.UTF_8);
+                        JsonArray data = JsonParser.parseString(json).getAsJsonObject().get("data").getAsJsonArray();
+                        rows.add(new Row(string(data, 0), string(data, 1), number(data, 2), number(data, 3),
+                                number(data, 4), string(data, 5), string(data, 6)));
+                    }
                 }
+                remainingRows -= rows.size();
+                result.putAll(build(table, rows, columnLimit));
+            } catch (Exception e) {
+                LOG.warn("Failed to load the per-partition statistics of {}.{}", table.getName(), column, e);
             }
-            if (rows.size() > MAX_ROWS_PER_LOAD) {
-                // the rows are materialized on the FE before any summary is built: past the cap keep none
-                return Map.of();
-            }
-            return build(table, rows, maxPartitions);
-        } catch (Exception e) {
-            LOG.warn("Failed to load the per-partition statistics of {}", table.getName(), e);
-            return Map.of();
         }
+        return result;
     }
 
     // rows come ordered by (column_name, partition_name)
