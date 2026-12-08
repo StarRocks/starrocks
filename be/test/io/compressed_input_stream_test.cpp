@@ -186,6 +186,54 @@ TEST_F(CompressedInputStreamTest, test_lz4_empty_source) {
     ASSERT_EQ(0, nread);
 }
 
+// Empty source with a small compressed buffer must not surface the LZ4 header error.
+TEST_F(CompressedInputStreamTest, test_LZ4F_empty_input) {
+    auto f = std::make_shared<CompressedInputStream>(std::make_shared<StringInputStream>(std::string()),
+                                                     LZ4F_decompressor(), 1024);
+    std::string buf(1024, '\0');
+    auto res = f->read(buf.data(), buf.size());
+    ASSERT_TRUE(res.ok() || res.status().is_end_of_file()) << res.status();
+}
+
+// Reading again after an empty source already hit EOF stays at EOF (no decompress call, no error).
+TEST_F(CompressedInputStreamTest, test_lz4_empty_source_repeated_read) {
+    auto f = std::make_shared<CompressedInputStream>(std::make_shared<StringInputStream>(std::string()),
+                                                     LZ4F_decompressor());
+    std::string buf(1024, '\0');
+    for (int i = 0; i < 3; i++) {
+        ASSIGN_OR_ABORT(auto nread, f->read(buf.data(), buf.size()));
+        ASSERT_EQ(0, nread);
+    }
+}
+
+// The empty-source shortcut must not hide real corruption: a truncated LZ4 header
+// (non-empty, shorter than the minimum header) still fails.
+TEST_F(CompressedInputStreamTest, test_lz4_truncated_header_still_fails) {
+    std::string frame = gen_normal_frame();
+    auto f = std::make_shared<CompressedInputStream>(std::make_shared<StringInputStream>(frame.substr(0, 3)),
+                                                     LZ4F_decompressor());
+    std::string buf(1024, '\0');
+    auto res = f->read(buf.data(), buf.size());
+    ASSERT_FALSE(res.ok());
+    ASSERT_FALSE(res.status().is_end_of_file());
+}
+
+// Normal data followed by EOF still decompresses fully and then returns 0 repeatedly.
+TEST_F(CompressedInputStreamTest, test_lz4_data_then_repeated_eof) {
+    const std::string data = "StarRocks merge commit";
+    auto f = std::make_shared<CompressedInputStream>(LZ4F_compress_to_file(Slice(data)), LZ4F_decompressor());
+    std::string out;
+    std::string buf(1024, '\0');
+    ASSIGN_OR_ABORT(auto nread, f->read(buf.data(), buf.size()));
+    while (nread > 0) {
+        out.append(buf.data(), nread);
+        ASSIGN_OR_ABORT(nread, f->read(buf.data(), buf.size()));
+    }
+    ASSERT_EQ(data, out);
+    ASSIGN_OR_ABORT(nread, f->read(buf.data(), buf.size()));
+    ASSERT_EQ(0, nread);
+}
+
 // NOLINTNEXTLINE
 TEST_F(CompressedInputStreamTest, test_LZ4F) {
     const size_t K1 = 1024;
