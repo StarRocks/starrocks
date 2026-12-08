@@ -484,7 +484,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 ARRAY_AGG(VARCHAR_COL ORDER BY VARCHAR_COL, INTEGER_COL)
                 FROM T
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         Assertions.assertTrue(plan.contains("  2:Decode\n" +
                 "  |  <dict id 7> : <string id 5>\n" +
                 "  |  cardinality: 1\n" +
@@ -503,7 +503,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 ARRAY_AGG(VARCHAR_COL ORDER BY VARCHAR_COL, INTEGER_COL)
                 FROM T
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         Assertions.assertTrue(plan.contains("  4:Decode\n" +
                 "  |  <dict id 7> : <string id 5>\n" +
                 "  |  cardinality: 1\n" +
@@ -522,7 +522,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 FROM T
                 GROUP BY KEY_COL 
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         Assertions.assertTrue(plan.contains("Global Dict Exprs:\n" +
                 "    7: DictDefine(6: VARCHAR_COL, [<place-holder>])\n" +
                 "\n" +
@@ -548,7 +548,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 ARRAY_AGG(DISTINCT VARCHAR_COL ORDER BY VARCHAR_COL, INTEGER_COL)
                 FROM T
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         Assertions.assertTrue(plan.contains("7:Decode\n" +
                 "  |  <dict id 7> : <string id 5>\n" +
                 "  |  cardinality: 1\n" +
@@ -566,7 +566,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 UPPER(ARRAY_AGG(DISTINCT VARCHAR_COL ORDER BY VARCHAR_COL, INTEGER_COL)[1])
                 FROM T
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         Assertions.assertTrue(plan.contains("Global Dict Exprs:\n" +
                 "    9: DictDefine(8: VARCHAR_COL, [<place-holder>])\n" +
                 "\n" +
@@ -590,7 +590,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 from T
                 order by 1;
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         Assertions.assertTrue(plan.contains("  6:AGGREGATE (merge finalize)\n" +
                 "  |  aggregate: array_agg[([8: array_agg, struct<col1 array<int(11)>, col2 array<int(11)>>, true]);" +
                 " args: INT,INT; result: ARRAY<INT>; args nullable: true; result nullable: true], " +
