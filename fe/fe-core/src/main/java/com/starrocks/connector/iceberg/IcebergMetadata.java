@@ -2956,6 +2956,10 @@ public class IcebergMetadata implements ConnectorMetadata {
         //    Config.iceberg_column_statistics_auto_max_data_files files (read from the snapshot summary, no I/O).
         //    Without ANALYZE statistics it gives the scan its real row count and column bounds, where the
         //    manifest-level estimate below is only as fine as one manifest's partition range.
+        //    A snapshot with delete files is planned here too while they fit
+        //    Config.external_scan_stats_max_delete_files: a deletion vector is subtracted from its data file's
+        //    rows, so a DV table gets its exact live row count per file; position and equality deletes are left
+        //    in the count (an over-estimate).
         // plan_mode=distributed collects metadata remotely with the session switch, which is off here, so it would
         // return no column metrics: keep that mode on the manifest-level estimate.
         if (!isIncrementalDelta && planMode(ConnectContext.get()) != PlanMode.DISTRIBUTED
@@ -3011,12 +3015,19 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
     }
 
+    // An equality delete file applies to every data file in its partition, so file-level planning copies it once
+    // per data file; the data and delete file budgets do not bound that product. Equality deletes are rare, so stay
+    // conservative (about 200 MB of copied delete metadata) and keep the manifest-level estimate above it.
+    private static final long MAX_EQUALITY_DELETE_MATCHES = 1_000_000L;
+
     // True when the snapshot of the version lists at most Config.iceberg_column_statistics_auto_max_data_files data
-    // files. A snapshot without a total-data-files summary counts as large, so it keeps the manifest-level estimate.
+    // files, at most Config.external_scan_stats_max_delete_files delete files, and its equality deletes match at most
+    // MAX_EQUALITY_DELETE_MATCHES data files. A snapshot without a total-data-files summary, or with delete files but
+    // no total-equality-deletes summary, counts as large, so it keeps the manifest-level estimate.
     @VisibleForTesting
     static boolean isSmallSnapshotForFileLevelStats(IcebergTable icebergTable, TvrVersionRange version) {
-        long maxFiles = Config.iceberg_column_statistics_auto_max_data_files;
-        if (maxFiles <= 0 || version == null || !version.end().isPresent()) {
+        long maxDataFiles = Config.iceberg_column_statistics_auto_max_data_files;
+        if (maxDataFiles <= 0 || version == null || !version.end().isPresent()) {
             return false;
         }
         Snapshot snapshot = icebergTable.getNativeTable().snapshot(version.end().get());
@@ -3027,11 +3038,31 @@ public class IcebergMetadata implements ConnectorMetadata {
         if (totalFiles == null) {
             return false;
         }
-        // Every planned task copies the delete files that match its data file, so a snapshot with delete files
-        // is not bounded by its data file count: leave it on the manifest-level estimate.
-        String deleteFiles = snapshot.summary().get(SnapshotSummary.TOTAL_DELETE_FILES_PROP);
         try {
-            return Long.parseLong(totalFiles) <= maxFiles && (deleteFiles == null || Long.parseLong(deleteFiles) == 0);
+            long dataFiles = Long.parseLong(totalFiles);
+            if (dataFiles > maxDataFiles) {
+                return false;
+            }
+            // Every planned task copies the delete files that match its data file, so delete files have their own
+            // budget: file-level planning pays per delete file too, not only per data file. A deletion vector is
+            // subtracted from its data file's rows on the file-level path; position and equality deletes are not,
+            // so their row count is an over-estimate (the safe direction for the optimizer).
+            String deleteFiles = snapshot.summary().get(SnapshotSummary.TOTAL_DELETE_FILES_PROP);
+            long deletes = deleteFiles == null ? 0 : Long.parseLong(deleteFiles);
+            long maxDeleteFiles = Config.external_scan_stats_max_delete_files;
+            if (deletes > 0 && (maxDeleteFiles <= 0 || deletes > maxDeleteFiles)) {
+                return false;
+            }
+            // Each equality delete row is copied once per data file it can match. Bound the product from the
+            // snapshot summary (the row count is an upper bound on the file count) before planning anything.
+            String equalityDeleteRows = snapshot.summary().get(SnapshotSummary.TOTAL_EQ_DELETES_PROP);
+            if (deletes > 0 && equalityDeleteRows == null) {
+                // Delete files are listed but the equality delete count is not: treat the match count as unknown
+                // and keep the manifest-level estimate instead of assuming there are no equality deletes.
+                return false;
+            }
+            long equalityDeletes = equalityDeleteRows == null ? 0 : Long.parseLong(equalityDeleteRows);
+            return equalityDeletes == 0 || dataFiles <= MAX_EQUALITY_DELETE_MATCHES / equalityDeletes;
         } catch (NumberFormatException e) {
             return false;
         }
