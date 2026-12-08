@@ -28,9 +28,12 @@ import com.starrocks.catalog.Replica;
 import com.starrocks.catalog.Tablet;
 import com.starrocks.clone.ColocateMatchResult.Status;
 import com.starrocks.common.Config;
+import com.starrocks.common.ErrorCode;
+import com.starrocks.common.ErrorReportException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.common.lock.LockTestUtils;
+import com.starrocks.common.util.concurrent.lock.LockInterruptException;
 import com.starrocks.common.util.concurrent.lock.LockManager;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.Locker;
@@ -964,6 +967,140 @@ public class ColocateTableBalancerLockTest {
         } finally {
             colocateIndex.removeTable(incomingTbl.getId(), incomingTbl, false);
             colocateIndex.removeTable(existingTbl.getId(), existingTbl, false);
+        }
+    }
+
+    @Test
+    public void testMatchGroupsUnwindsWhenStopRequestedAndLockInterruptClearedInterruptBit() throws Exception {
+        starRocksAssert.withDatabase("db_demote_lock_intr").useDatabase("db_demote_lock_intr")
+                .withTable("CREATE TABLE db_demote_lock_intr.t_demote_1(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_demote_1');")
+                .withTable("CREATE TABLE db_demote_lock_intr.t_demote_2(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_demote_2');");
+
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        Database db = globalStateMgr.getLocalMetastore().getDb("db_demote_lock_intr");
+        OlapTable t1 = (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_demote_1");
+        OlapTable t2 = (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_demote_2");
+        ColocateTableIndex colocateIndex = globalStateMgr.getColocateTableIndex();
+        GroupId group1 = colocateIndex.getGroup(t1.getId());
+        GroupId group2 = colocateIndex.getGroup(t2.getId());
+
+        ColocateTableBalancer localBalancer = Deencapsulation.newInstance(ColocateTableBalancer.class, 20000L);
+        try {
+            // Keep group2 healthy but marked unstable so scanning it would mark it stable.
+            colocateIndex.markGroupUnstable(group2, false);
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(group2));
+
+            Set<GroupId> scannedGroupIds = new java.util.HashSet<>();
+            new MockUp<ColocateTableIndex>() {
+                @Mock
+                public Set<GroupId> getAllGroupIds() {
+                    java.util.LinkedHashSet<GroupId> ordered = new java.util.LinkedHashSet<>();
+                    ordered.add(group1);
+                    ordered.add(group2);
+                    return ordered;
+                }
+
+                @Mock
+                public List<Long> getAllTableIds(mockit.Invocation inv, GroupId gid) {
+                    scannedGroupIds.add(gid);
+                    return inv.proceed(gid);
+                }
+            };
+
+            // Simulate leader demotion interrupting LockManager.lock(): stopBestEffort() sets isStopRequested=true,
+            // Object.wait() consumes the interrupt bit, LockManager throws LockInterruptException, and Locker
+            // converts it to ErrorReportException without restoring Thread.currentThread().isInterrupted().
+            new MockUp<YieldableLock>() {
+                @Mock
+                public YieldableLock lockTableWithIntensiveDbLock(mockit.Invocation inv,
+                                                                  long dbId, long tableId, LockType lockType) {
+                    if (tableId == t1.getId()) {
+                        localBalancer.stopBestEffort();
+                        Thread.interrupted();
+                        throw ErrorReportException.report(ErrorCode.ERR_LOCK_ERROR, "");
+                    }
+                    return inv.proceed(dbId, tableId, lockType);
+                }
+            };
+
+            Deencapsulation.invoke(localBalancer, "matchGroups");
+
+            Assertions.assertFalse(Thread.currentThread().isInterrupted(),
+                    "Interrupt bit was consumed by LockManager/Locker conversion");
+            Assertions.assertTrue(localBalancer.isStopRequested());
+            Assertions.assertFalse(scannedGroupIds.contains(group2),
+                    "Stopped daemon must unwind immediately without scanning subsequent groups");
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(group2),
+                    "Subsequent group must not be marked stable after demotion");
+        } finally {
+            Thread.interrupted();
+            colocateIndex.removeTable(t1.getId(), t1, false);
+            colocateIndex.removeTable(t2.getId(), t2, false);
+        }
+    }
+
+    @Test
+    public void testMatchGroupsUnwindsOnWrappedLockInterruptException() throws Exception {
+        starRocksAssert.withDatabase("db_wrapped_lock_intr").useDatabase("db_wrapped_lock_intr")
+                .withTable("CREATE TABLE db_wrapped_lock_intr.t_wrap_1(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_wrap_1');")
+                .withTable("CREATE TABLE db_wrapped_lock_intr.t_wrap_2(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_wrap_2');");
+
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        Database db = globalStateMgr.getLocalMetastore().getDb("db_wrapped_lock_intr");
+        OlapTable t1 = (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_wrap_1");
+        OlapTable t2 = (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_wrap_2");
+        ColocateTableIndex colocateIndex = globalStateMgr.getColocateTableIndex();
+        GroupId group1 = colocateIndex.getGroup(t1.getId());
+        GroupId group2 = colocateIndex.getGroup(t2.getId());
+
+        ColocateTableBalancer localBalancer = Deencapsulation.newInstance(ColocateTableBalancer.class, 20000L);
+        try {
+            colocateIndex.markGroupUnstable(group2, false);
+            Set<GroupId> scannedGroupIds = new java.util.HashSet<>();
+            new MockUp<ColocateTableIndex>() {
+                @Mock
+                public Set<GroupId> getAllGroupIds() {
+                    java.util.LinkedHashSet<GroupId> ordered = new java.util.LinkedHashSet<>();
+                    ordered.add(group1);
+                    ordered.add(group2);
+                    return ordered;
+                }
+
+                @Mock
+                public List<Long> getAllTableIds(mockit.Invocation inv, GroupId gid) {
+                    scannedGroupIds.add(gid);
+                    return inv.proceed(gid);
+                }
+            };
+
+            new MockUp<YieldableLock>() {
+                @Mock
+                public YieldableLock lockTableWithIntensiveDbLock(mockit.Invocation inv,
+                                                                  long dbId, long tableId, LockType lockType) {
+                    if (tableId == t1.getId()) {
+                        throw new RuntimeException(new LockInterruptException(new InterruptedException("demoted")));
+                    }
+                    return inv.proceed(dbId, tableId, lockType);
+                }
+            };
+
+            Deencapsulation.invoke(localBalancer, "matchGroups");
+
+            Assertions.assertFalse(scannedGroupIds.contains(group2),
+                    "Wrapped LockInterruptException must unwind matchGroups without scanning subsequent groups");
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(group2),
+                    "Subsequent group must stay unstable after LockInterruptException unwind");
+        } finally {
+            colocateIndex.removeTable(t1.getId(), t1, false);
+            colocateIndex.removeTable(t2.getId(), t2, false);
         }
     }
 }

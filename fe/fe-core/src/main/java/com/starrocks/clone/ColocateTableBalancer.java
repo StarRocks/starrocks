@@ -57,6 +57,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
 import com.starrocks.common.Pair;
 import com.starrocks.common.util.LeaderDaemon;
+import com.starrocks.common.util.concurrent.lock.LockInterruptException;
 import com.starrocks.common.util.concurrent.lock.LockType;
 import com.starrocks.common.util.concurrent.lock.YieldableLock;
 import com.starrocks.persist.ColocatePersistInfo;
@@ -733,6 +734,19 @@ public class ColocateTableBalancer extends LeaderDaemon {
                 tablet.getId(), tablet.getReplicaInfos(), bucketSeq);
     }
 
+    private boolean shouldStopMatching() {
+        return isStopRequested() || Thread.currentThread().isInterrupted();
+    }
+
+    private static boolean hasInterruptCause(Throwable t) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (cur instanceof LockInterruptException || cur instanceof InterruptedException) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private enum RevalidateOutcome {
         OK,
         ABORT_GROUP,
@@ -829,7 +843,7 @@ public class ColocateTableBalancer extends LeaderDaemon {
         long totalHeldTimeNs = 0L;
         TABLE:
         for (Long tableId : tableIds) {
-            if (Thread.currentThread().isInterrupted()) {
+            if (shouldStopMatching()) {
                 isAborted = true;
                 break TABLE;
             }
@@ -856,7 +870,7 @@ public class ColocateTableBalancer extends LeaderDaemon {
                         .stream().map(Partition::getId).collect(Collectors.toList());
                 PARTITION:
                 for (Long partitionId : partitionIds) {
-                    if (Thread.currentThread().isInterrupted()) {
+                    if (shouldStopMatching()) {
                         isAborted = true;
                         break TABLE;
                     }
@@ -1002,7 +1016,7 @@ public class ColocateTableBalancer extends LeaderDaemon {
                                                     bucketSeq);
                                         }
 
-                                        if (Thread.currentThread().isInterrupted()) {
+                                        if (shouldStopMatching()) {
                                             isAborted = true;
                                             break TABLE;
                                         }
@@ -1124,7 +1138,7 @@ public class ColocateTableBalancer extends LeaderDaemon {
         // check each group
         Set<GroupId> groupIds = colocateIndex.getAllGroupIds();
         for (GroupId groupId : groupIds) {
-            if (Thread.currentThread().isInterrupted()) {
+            if (shouldStopMatching()) {
                 break;
             }
             try {
@@ -1133,7 +1147,7 @@ public class ColocateTableBalancer extends LeaderDaemon {
                         matchOneGroupUrgent(groupId, expectedGroupEpoch, globalStateMgr, colocateIndex,
                                 tabletScheduler);
                 lockTotalTime += urgentResult.lockTotalTime;
-                if (Thread.currentThread().isInterrupted()) {
+                if (shouldStopMatching()) {
                     break;
                 }
 
@@ -1141,7 +1155,7 @@ public class ColocateTableBalancer extends LeaderDaemon {
                         matchOneGroupNonUrgent(groupId, expectedGroupEpoch, globalStateMgr, colocateIndex,
                                 tabletScheduler);
                 lockTotalTime += nonUrgentResult.lockTotalTime;
-                if (Thread.currentThread().isInterrupted()) {
+                if (shouldStopMatching()) {
                     break;
                 }
 
@@ -1154,10 +1168,11 @@ public class ColocateTableBalancer extends LeaderDaemon {
                     }
                 }
             } catch (RuntimeException e) {
-                LOG.warn("Failed to match colocate group {}, skip it this round", groupId, e);
-                if (Thread.currentThread().isInterrupted()) {
+                if (shouldStopMatching() || hasInterruptCause(e)) {
+                    LOG.info("Stop matching colocate groups after cancellation on group {}", groupId, e);
                     break;
                 }
+                LOG.warn("Failed to match colocate group {}, skip it this round", groupId, e);
             }
         } // end for groups
 
