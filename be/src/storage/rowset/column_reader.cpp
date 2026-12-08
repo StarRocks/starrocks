@@ -254,6 +254,16 @@ Status ColumnReader::_init(ColumnMetaPB* meta, const TabletColumn* column) {
                 break;
             case BUILTIN_INVERTED_INDEX:
                 _builtin_inverted_index_meta.reset(index_meta->release_builtin_inverted_index());
+                if (_builtin_inverted_index_meta->has_bitmap_index()) {
+                    IndexRootPages gin_roots;
+                    set_bitmap_index_root_pages(_builtin_inverted_index_meta->bitmap_index(), &gin_roots);
+                    _index_root_pages.gin_dict_value = gin_roots.bitmap_dict_value;
+                    _index_root_pages.gin_dict_value_root_is_data = gin_roots.bitmap_dict_value_root_is_data;
+                    _index_root_pages.gin_dict_ordinal = gin_roots.bitmap_dict_ordinal;
+                    _index_root_pages.gin_dict_ordinal_root_is_data = gin_roots.bitmap_dict_ordinal_root_is_data;
+                    _index_root_pages.gin_bitmap_ordinal = gin_roots.bitmap_ordinal;
+                    _index_root_pages.gin_bitmap_ordinal_root_is_data = gin_roots.bitmap_ordinal_root_is_data;
+                }
                 MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker(),
                                          _builtin_inverted_index_meta->SpaceUsedLong());
                 _meta_mem_usage.fetch_add(_builtin_inverted_index_meta->SpaceUsedLong(), std::memory_order_relaxed);

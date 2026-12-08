@@ -47,6 +47,7 @@
 #include "storage/column_predicate_rewriter.h"
 #include "storage/delta_column_group.h"
 #include "storage/flat_json_metrics.h"
+#include "storage/index/inverted/inverted_index_option.h"
 #include "storage/json_path_deriver.h"
 #include "storage/lake/index_delta_group_loader.h"
 #include "storage/lake/index_file_reader.h"
@@ -691,6 +692,7 @@ static void warm_idg_indexes(PreparedTabletReadState* state, const TabletSchema&
 // segment without sort key bounds, is warmed as before.
 static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSchema& tablet_schema,
                                   const TabletMetadataPtr& tablet_metadata, const std::vector<ColumnId>& predicate_cids,
+                                  const std::vector<ColumnId>& gin_cids,
                                   const std::vector<std::pair<ColumnId, IndexType>>& idg_indexes,
                                   const std::vector<ColumnId>& read_cids, const PredicateTree* prune_tree,
                                   const LakeIOOptions& query_io_opts, const std::atomic<bool>* is_cancelled,
@@ -780,6 +782,19 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                         add_bitmap_root(roots.bitmap_dict_ordinal, roots.bitmap_dict_ordinal_root_is_data);
                         add_bitmap_root(roots.bitmap_ordinal, roots.bitmap_ordinal_root_is_data);
                     }
+                }
+            }
+            for (ColumnId cid : gin_cids) {
+                if (const auto* reader = reader_of(cid); reader != nullptr) {
+                    // As for a bitmap index: the lookups of each segment load these roots before anything else.
+                    const auto& roots = reader->index_root_pages();
+                    const bool loaded = reader->has_loaded_inverted_index();
+                    auto add_gin_root = [&](const PagePointer& pp, bool root_is_data) {
+                        add_unloaded(pp, loaded && !root_is_data, false);
+                    };
+                    add_gin_root(roots.gin_dict_value, roots.gin_dict_value_root_is_data);
+                    add_gin_root(roots.gin_dict_ordinal, roots.gin_dict_ordinal_root_is_data);
+                    add_gin_root(roots.gin_bitmap_ordinal, roots.gin_bitmap_ordinal_root_is_data);
                 }
             }
             for (ColumnId cid : read_cids) {
@@ -1499,8 +1514,29 @@ void TabletReader::warm_index_pages(PreparedTabletReadState* state, const Tablet
             }
         }
     }
-    warm_prepared_indexes(state, *options.tablet_schema, _tablet_metadata, predicate_cids, idg_indexes, read_cids,
-                          SegmentMetadataFilter::filter_tree(options), lake_io_opts,
+    // The columns whose builtin inverted index a predicate is answered by: a MATCH (an expression predicate) on a
+    // column with one, or any predicate on one that is not tokenized, as SegmentIterator::_apply_inverted_index uses.
+    std::vector<ColumnId> gin_cids;
+    if (options.enable_gin_filter) {
+        for (const auto& [cid, preds] : options.pred_tree.get_all_column_predicate_map()) {
+            if (cid >= options.tablet_schema->num_columns()) {
+                continue;
+            }
+            std::shared_ptr<TabletIndex> index_meta;
+            const auto uid = options.tablet_schema->column(cid).unique_id();
+            if (!options.tablet_schema->get_indexes_for_column(uid, GIN, index_meta).ok() || index_meta == nullptr ||
+                !is_builtin_inverted_index(*index_meta)) {
+                continue;
+            }
+            if (!is_tokenized_from_properties(index_meta->index_properties()) ||
+                std::any_of(preds.begin(), preds.end(),
+                            [](const auto* p) { return p->type() == PredicateType::kExpr; })) {
+                gin_cids.push_back(cid);
+            }
+        }
+    }
+    warm_prepared_indexes(state, *options.tablet_schema, _tablet_metadata, predicate_cids, gin_cids, idg_indexes,
+                          read_cids, SegmentMetadataFilter::filter_tree(options), lake_io_opts,
                           params.runtime_state != nullptr ? &params.runtime_state->cancelled_ref() : nullptr, &_stats);
 }
 

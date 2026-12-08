@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -25,6 +26,7 @@
 #include "exec/exec_env.h"
 #include "fs/fs_memory.h"
 #include "gen_cpp/segment.pb.h"
+#include "io/seekable_input_stream.h"
 #include "roaring/roaring.hh"
 #include "runtime/mem_tracker.h"
 #include "storage/index/inverted/builtin/builtin_inverted_index_iterator.h"
@@ -40,6 +42,47 @@
 #include "storage_primitive/column_predicate_factory.h"
 
 namespace starrocks {
+
+class FakeGinWarmHandle final : public io::CacheWarmHandle {
+public:
+    size_t submitted_blocks() const override { return 1; }
+    size_t pending_blocks() const override { return 0; }
+};
+
+// Records, in order, the page reads ('r') and the background fill requests ('w') of an index by offset.
+class RecordingGinInputStream final : public io::SeekableInputStreamWrapper {
+public:
+    explicit RecordingGinInputStream(std::shared_ptr<io::SeekableInputStream> stream)
+            : SeekableInputStreamWrapper(stream.get(), kDontTakeOwnership), _stream(std::move(stream)) {}
+
+    Status read_at_fully(int64_t offset, void* out, int64_t count) override {
+        events.emplace_back('r', offset);
+        return SeekableInputStreamWrapper::read_at_fully(offset, out, count);
+    }
+
+    StatusOr<std::shared_ptr<io::CacheWarmHandle>> warm_cache_async(int64_t offset, size_t length,
+                                                                    bool urgent) override {
+        events.emplace_back('w', offset);
+        return std::make_shared<FakeGinWarmHandle>();
+    }
+
+    // The position of the first event of |kind| at |offset|, or events.size() if there is none.
+    size_t first(char kind, int64_t offset) const {
+        for (size_t i = 0; i < events.size(); i++) {
+            if (events[i] == std::make_pair(kind, offset)) return i;
+        }
+        return events.size();
+    }
+
+    size_t count(char kind) const {
+        return std::count_if(events.begin(), events.end(), [kind](const auto& e) { return e.first == kind; });
+    }
+
+    std::vector<std::pair<char, int64_t>> events;
+
+private:
+    std::shared_ptr<io::SeekableInputStream> _stream;
+};
 
 class BuiltinInvertedIndexTest : public testing::Test {
 public:
@@ -1451,6 +1494,158 @@ TEST_F(BuiltinInvertedIndexTest, test_numeric_ne_and_not_in_seek_drop_null_rows)
     preds.emplace_back(new_column_not_in_predicate(type_info, 0, {"9"}));
     for (const auto& pred : preds) {
         expect_seek_keeps_evaluated_rows(*pred, *column, &iter);
+    }
+}
+
+
+// Writes a builtin inverted index of |values| with the english parser and, if |gram_num| > 0, an ngram index.
+static void write_english_gin(MemoryFileSystem* fs, const std::string& file_name, const std::vector<std::string>& values,
+                              int32_t gram_num, TabletIndex* tablet_index, ColumnMetaPB* meta) {
+    tablet_index->add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_ENGLISH);
+    if (gram_num > 0) {
+        tablet_index->add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, std::to_string(gram_num));
+    }
+    std::vector<Slice> slices(values.begin(), values.end());
+    ASSIGN_OR_ABORT(auto wfile, fs->new_writable_file(file_name));
+    std::unique_ptr<InvertedWriter> writer;
+    ASSERT_OK(BuiltinInvertedWriter::create(get_type_info(TYPE_VARCHAR), tablet_index, &writer));
+    ASSERT_OK(writer->init());
+    writer->add_values(slices.data(), slices.size());
+    writer->add_nulls(0);
+    ASSERT_OK(writer->finish(wfile.get(), meta));
+    ASSERT_TRUE(wfile->close().ok());
+}
+
+// The load of the index leaves the ngram index to the first wildcard query, the only lookup that reads it, and the
+// memory it then takes is tracked like the rest of the index.
+TEST_F(BuiltinInvertedIndexTest, ngram_index_is_loaded_by_the_first_wildcard_query) {
+    auto* tracker = RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker();
+    const int64_t baseline = tracker != nullptr ? tracker->consumption() : 0;
+
+    const std::vector<std::string> values = {"hello world", "hello", "world", "other"};
+    TabletIndex tablet_index;
+    ColumnMetaPB meta;
+    const std::string file_name = kTestDir + "/lazy_ngram";
+    write_english_gin(_fs.get(), file_name, values, 3, &tablet_index, &meta);
+    ASSERT_TRUE(meta.indexes(0).builtin_inverted_index().bitmap_index().has_ngram_dict_column());
+
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    _opts.read_file = rfile.get();
+    _opts.segment_rows = values.size();
+    {
+        auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
+        std::unique_ptr<InvertedReader> reader;
+        ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
+        BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+        ASSERT_OK(reader->load(_opts, &builtin_meta));
+        auto* builtin_reader = static_cast<BuiltinInvertedReader*>(reader.get());
+        const BitmapIndexReader* bitmap_index = builtin_reader->_bitmap_index.get();
+        EXPECT_FALSE(bitmap_index->ngram_loaded());
+        EXPECT_GT(bitmap_index->ngram_bitmap_nums(), 0);
+        if (tracker != nullptr) {
+            EXPECT_EQ(tracker->consumption() - baseline, static_cast<int64_t>(builtin_reader->mem_usage()));
+        }
+
+        InvertedIndexIterator* raw = nullptr;
+        ASSERT_OK(reader->new_iterator(tablet_index_sp, &raw, _opts));
+        std::unique_ptr<InvertedIndexIterator> iter(raw);
+        {
+            roaring::Roaring bitmap;
+            Slice query("hello world");
+            ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_ALL_QUERY, &bitmap));
+            EXPECT_EQ(roaring::Roaring::bitmapOf(1, 0), bitmap);
+        }
+        {
+            // A term no row has: no row has all the terms.
+            roaring::Roaring bitmap;
+            Slice query("hello nowhere");
+            ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_ALL_QUERY, &bitmap));
+            EXPECT_TRUE(bitmap.isEmpty());
+            ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_ANY_QUERY, &bitmap));
+            EXPECT_EQ(roaring::Roaring::bitmapOf(2, 0, 1), bitmap);
+        }
+        EXPECT_FALSE(bitmap_index->ngram_loaded());
+
+        {
+            roaring::Roaring bitmap;
+            Slice query("%orl%");
+            ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY,
+                                                     &bitmap));
+            EXPECT_EQ(roaring::Roaring::bitmapOf(2, 0, 2), bitmap);
+        }
+        EXPECT_TRUE(bitmap_index->ngram_loaded());
+        if (tracker != nullptr) {
+            EXPECT_EQ(tracker->consumption() - baseline, static_cast<int64_t>(builtin_reader->mem_usage()));
+        }
+
+        // Another iterator uses the loaded ngram index.
+        InvertedIndexIterator* raw2 = nullptr;
+        ASSERT_OK(reader->new_iterator(tablet_index_sp, &raw2, _opts));
+        std::unique_ptr<InvertedIndexIterator> iter2(raw2);
+        roaring::Roaring bitmap;
+        Slice query("%ell%");
+        ASSERT_OK(iter2->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_WILDCARD_QUERY, &bitmap));
+        EXPECT_EQ(roaring::Roaring::bitmapOf(2, 0, 1), bitmap);
+    }
+    if (tracker != nullptr) {
+        EXPECT_EQ(tracker->consumption(), baseline);
+    }
+}
+
+// A MATCH of several terms asks for the dictionary pages of all of them before it reads any, and for the bitmap pages
+// of all the terms found before it reads any bitmap. A single term asks for nothing: there is no read to overlap.
+TEST_F(BuiltinInvertedIndexTest, match_asks_for_the_pages_of_all_terms_before_reading_them) {
+    const std::vector<std::string> values = {"hello world", "hello", "world", "other"};
+    TabletIndex tablet_index;
+    ColumnMetaPB meta;
+    const std::string file_name = kTestDir + "/match_prefetch";
+    write_english_gin(_fs.get(), file_name, values, 0, &tablet_index, &meta);
+    const auto& bitmap_meta = meta.indexes(0).builtin_inverted_index().bitmap_index();
+    const int64_t dict_page = bitmap_meta.dict_column().value_index_meta().root_page().offset();
+    const int64_t bitmap_page = bitmap_meta.bitmap_column().ordinal_index_meta().root_page().offset();
+    ASSERT_TRUE(bitmap_meta.dict_column().value_index_meta().is_root_data_page());
+    ASSERT_TRUE(bitmap_meta.bitmap_column().ordinal_index_meta().is_root_data_page());
+
+    ASSIGN_OR_ABORT(auto rfile, _fs->new_random_access_file(file_name));
+    RecordingGinInputStream stream(rfile->stream());
+    _opts.read_file = &stream;
+    _opts.use_page_cache = false;
+    _opts.prefetch_bitmap_index_pages = true;
+    _opts.segment_rows = values.size();
+
+    auto tablet_index_sp = std::make_shared<TabletIndex>(tablet_index);
+    std::unique_ptr<InvertedReader> reader;
+    ASSERT_OK(BuiltinInvertedReader::create(tablet_index_sp, TYPE_VARCHAR, &reader));
+    BuiltinInvertedIndexPB builtin_meta = meta.indexes(0).builtin_inverted_index();
+    ASSERT_OK(reader->load(_opts, &builtin_meta));
+
+    {
+        InvertedIndexIterator* raw = nullptr;
+        ASSERT_OK(reader->new_iterator(tablet_index_sp, &raw, _opts));
+        std::unique_ptr<InvertedIndexIterator> iter(raw);
+        stream.events.clear();
+        roaring::Roaring bitmap;
+        Slice query("hello");
+        ASSERT_OK(iter->read_from_inverted_index("c0", &query, InvertedIndexQueryType::MATCH_ALL_QUERY, &bitmap));
+        EXPECT_EQ(roaring::Roaring::bitmapOf(2, 0, 1), bitmap);
+        EXPECT_EQ(0, stream.count('w'));
+    }
+    for (auto type : {InvertedIndexQueryType::MATCH_ALL_QUERY, InvertedIndexQueryType::MATCH_ANY_QUERY}) {
+        InvertedIndexIterator* raw = nullptr;
+        ASSERT_OK(reader->new_iterator(tablet_index_sp, &raw, _opts));
+        std::unique_ptr<InvertedIndexIterator> iter(raw);
+        stream.events.clear();
+        roaring::Roaring bitmap;
+        Slice query("hello world");
+        ASSERT_OK(iter->read_from_inverted_index("c0", &query, type, &bitmap));
+        EXPECT_EQ(type == InvertedIndexQueryType::MATCH_ALL_QUERY ? roaring::Roaring::bitmapOf(1, 0)
+                                                                  : roaring::Roaring::bitmapOf(3, 0, 1, 2),
+                  bitmap);
+        // Each page is asked for once, before its first read.
+        EXPECT_EQ(2, stream.count('w'));
+        EXPECT_LT(stream.first('w', dict_page), stream.first('r', dict_page));
+        EXPECT_LT(stream.first('w', bitmap_page), stream.first('r', bitmap_page));
+        EXPECT_LT(stream.first('r', bitmap_page), stream.events.size());
     }
 }
 

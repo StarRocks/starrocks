@@ -91,6 +91,9 @@ void BitmapIndexReader::_reset() {
     _bitmap_column_reader.reset();
     _ngram_bitmap_column_reader.reset();
     _ngram_dict_column_reader.reset();
+    _ngram_dict_meta.reset();
+    _ngram_bitmap_meta.reset();
+    _ngram_bitmap_nums = 0;
     _has_null = false;
 }
 
@@ -103,18 +106,44 @@ Status BitmapIndexReader::_do_load(const IndexReadOptions& opts, const BitmapInd
     _bitmap_column_reader = std::make_unique<IndexedColumnReader>(bitmap_meta);
     RETURN_IF_ERROR(_dict_column_reader->load(opts));
     RETURN_IF_ERROR(_bitmap_column_reader->load(opts));
+    // The ngram columns are loaded by load_ngram(), on the first lookup that needs them.
+    _ngram_dict_column_reader = nullptr;
+    _ngram_bitmap_column_reader = nullptr;
     if (meta.has_ngram_dict_column() && meta.has_ngram_bitmap_column()) {
-        const IndexedColumnMetaPB& ngram_dict_meta = meta.ngram_dict_column();
-        const IndexedColumnMetaPB& ngram_bitmap_meta = meta.ngram_bitmap_column();
-        _ngram_dict_column_reader = std::make_unique<IndexedColumnReader>(ngram_dict_meta);
-        _ngram_bitmap_column_reader = std::make_unique<IndexedColumnReader>(ngram_bitmap_meta);
-        RETURN_IF_ERROR(_ngram_dict_column_reader->load(opts));
-        RETURN_IF_ERROR(_ngram_bitmap_column_reader->load(opts));
-    } else {
-        _ngram_dict_column_reader = nullptr;
-        _ngram_bitmap_column_reader = nullptr;
+        _ngram_dict_meta = std::make_unique<IndexedColumnMetaPB>(meta.ngram_dict_column());
+        _ngram_bitmap_meta = std::make_unique<IndexedColumnMetaPB>(meta.ngram_bitmap_column());
+        _ngram_bitmap_nums = meta.ngram_bitmap_column().num_values();
     }
     return Status::OK();
+}
+
+Status BitmapIndexReader::load_ngram(const IndexReadOptions& opts) {
+    if (_ngram_dict_meta == nullptr) {
+        return Status::OK();
+    }
+    return success_once(
+                   _ngram_load_once,
+                   [&]() -> Status {
+                       auto dict_reader = std::make_unique<IndexedColumnReader>(*_ngram_dict_meta);
+                       auto bitmap_reader = std::make_unique<IndexedColumnReader>(*_ngram_bitmap_meta);
+                       RETURN_IF_ERROR(dict_reader->load(opts));
+                       RETURN_IF_ERROR(bitmap_reader->load(opts));
+                       _ngram_dict_column_reader = std::move(dict_reader);
+                       _ngram_bitmap_column_reader = std::move(bitmap_reader);
+                       // mem_usage() counts the readers once this returns. Whoever releases mem_usage() on destruction has
+                       // consumed it after load(): this reader for the bitmap index tracker, or BuiltinInvertedReader, its
+                       // only user that keeps the tracking, for the builtin inverted index tracker.
+                       const size_t bytes =
+                               _ngram_dict_column_reader->mem_usage() + _ngram_bitmap_column_reader->mem_usage();
+                       if (_owned_mem_tracker) {
+                           MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->bitmap_index_mem_tracker(), bytes);
+                       } else {
+                           MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker(),
+                                                    bytes);
+                       }
+                       return Status::OK();
+                   })
+            .status();
 }
 
 Status BitmapIndexReader::new_iterator(const IndexReadOptions& opts, BitmapIndexIterator** iterator) {
@@ -127,16 +156,9 @@ Status BitmapIndexReader::new_iterator(const IndexReadOptions& opts, BitmapIndex
 Status BitmapIndexReader::new_iterator(const IndexReadOptions& opts, SegmentBitmapIndexIterator** iterator) {
     std::unique_ptr<IndexedColumnIterator> dict_iter;
     std::unique_ptr<IndexedColumnIterator> bitmap_iter;
-    std::unique_ptr<IndexedColumnIterator> ngram_dict_iter = nullptr;
-    std::unique_ptr<IndexedColumnIterator> ngram_bitmap_iter = nullptr;
     RETURN_IF_ERROR(_dict_column_reader->new_iterator(opts, &dict_iter));
     RETURN_IF_ERROR(_bitmap_column_reader->new_iterator(opts, &bitmap_iter));
-    if (_ngram_dict_column_reader != nullptr && _ngram_bitmap_column_reader != nullptr) {
-        RETURN_IF_ERROR(_ngram_dict_column_reader->new_iterator(opts, &ngram_dict_iter));
-        RETURN_IF_ERROR(_ngram_bitmap_column_reader->new_iterator(opts, &ngram_bitmap_iter));
-    }
-    *iterator = new SegmentBitmapIndexIterator(this, std::move(dict_iter), std::move(bitmap_iter),
-                                               std::move(ngram_dict_iter), std::move(ngram_bitmap_iter), _has_null,
+    *iterator = new SegmentBitmapIndexIterator(this, opts, std::move(dict_iter), std::move(bitmap_iter), _has_null,
                                                bitmap_nums(), opts.idg_bitmap_file_missing);
     if (opts.prefetch_bitmap_index_pages && opts.read_file != nullptr) {
         (*iterator)->enable_prefetch(opts.read_file, opts.use_page_cache, opts.stats);
@@ -158,9 +180,6 @@ Status SegmentBitmapIndexIterator::seek_dict_by_ngram(const void* value, roaring
         return Status::OK();
     }
 
-    if (_ngram_dict_column_iter == nullptr || _ngram_bitmap_column_iter == nullptr) {
-        return Status::InternalError("ngram bitmap index reader is not opened.");
-    }
     if (_reader->type_info()->type() != TYPE_VARCHAR && _reader->type_info()->type() != TYPE_CHAR) {
         return Status::NotSupported("ngram seek for dictionary only support string/char type in bitmap index");
     }
@@ -177,6 +196,7 @@ Status SegmentBitmapIndexIterator::seek_dict_by_ngram(const void* value, roaring
         return Status::OK();
     }
 
+    RETURN_IF_ERROR(_init_ngram_iterators());
     std::vector<Slice> ngrams;
     ngrams.reserve(slice_gram_num - gram_num + 1);
 
@@ -294,8 +314,21 @@ StatusOr<Buffer<rowid_t>> SegmentBitmapIndexIterator::filter_dict_by_predicate(
     return std::move(hit_rowids);
 }
 
+Status SegmentBitmapIndexIterator::_init_ngram_iterators() const {
+    if (_ngram_dict_column_iter != nullptr && _ngram_bitmap_column_iter != nullptr) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(_reader->load_ngram(_opts));
+    if (_reader->_ngram_dict_column_reader == nullptr || _reader->_ngram_bitmap_column_reader == nullptr) {
+        return Status::InternalError("ngram bitmap index reader is not opened.");
+    }
+    RETURN_IF_ERROR(_reader->_ngram_dict_column_reader->new_iterator(_opts, &_ngram_dict_column_iter));
+    return _reader->_ngram_bitmap_column_reader->new_iterator(_opts, &_ngram_bitmap_column_iter);
+}
+
 Status SegmentBitmapIndexIterator::next_batch_ngram(rowid_t ordinal, size_t* n, Column* column) const {
-    if (_ngram_dict_column_iter != nullptr) {
+    if (_reader->ngram_bitmap_nums() > 0) {
+        RETURN_IF_ERROR(_init_ngram_iterators());
         if (!(0 <= ordinal && ordinal < _reader->ngram_bitmap_nums())) {
             return Status::InvalidArgument("ordinal is out of range while reading ngram bitmap");
         }
@@ -307,7 +340,8 @@ Status SegmentBitmapIndexIterator::next_batch_ngram(rowid_t ordinal, size_t* n, 
 }
 
 Status SegmentBitmapIndexIterator::read_ngram_bitmap(rowid_t ordinal, Roaring* result) const {
-    if (_ngram_bitmap_column_iter != nullptr) {
+    if (_reader->ngram_bitmap_nums() > 0) {
+        RETURN_IF_ERROR(_init_ngram_iterators());
         if (!(0 <= ordinal && ordinal < _reader->ngram_bitmap_nums())) {
             return Status::InvalidArgument("ordinal is out of range while reading ngram bitmap");
         }

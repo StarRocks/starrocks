@@ -85,13 +85,16 @@ public:
 
     int32_t gram_num() const { return _gram_num; }
 
+    // REQUIRES: the index data has been successfully `load()`ed into memory. Known without loading the ngram index.
+    int64_t ngram_bitmap_nums() const { return _ngram_bitmap_nums; }
+
+    // Loads the roots of the ngram dictionary and of its bitmaps, which load() leaves to the first lookup that needs
+    // them: only a wildcard query does, and the other lookups should not wait for their pages. Thread-safe; only the
+    // first successful call reads anything. A no-op without an ngram index.
     // REQUIRES: the index data has been successfully `load()`ed into memory.
-    int64_t ngram_bitmap_nums() const {
-        if (_ngram_bitmap_column_reader != nullptr) {
-            return _ngram_bitmap_column_reader->num_values();
-        }
-        return 0;
-    }
+    Status load_ngram(const IndexReadOptions& opts);
+
+    bool ngram_loaded() const { return invoked(_ngram_load_once); }
 
     const TypeInfoPtr& type_info() { return _typeinfo; }
 
@@ -105,11 +108,17 @@ public:
         if (_bitmap_column_reader != nullptr) {
             size += _bitmap_column_reader->mem_usage();
         }
-        if (_ngram_dict_column_reader != nullptr) {
-            size += _ngram_dict_column_reader->mem_usage();
+        if (_ngram_dict_meta != nullptr) {
+            size += _ngram_dict_meta->SpaceUsedLong() + _ngram_bitmap_meta->SpaceUsedLong();
         }
-        if (_ngram_bitmap_column_reader != nullptr) {
-            size += _ngram_bitmap_column_reader->mem_usage();
+        // The ngram readers are set once, by load_ngram().
+        if (ngram_loaded()) {
+            if (_ngram_dict_column_reader != nullptr) {
+                size += _ngram_dict_column_reader->mem_usage();
+            }
+            if (_ngram_bitmap_column_reader != nullptr) {
+                size += _ngram_bitmap_column_reader->mem_usage();
+            }
         }
         return size;
     }
@@ -124,11 +133,16 @@ private:
     int32_t _gram_num;
 
     OnceFlag _load_once;
+    OnceFlag _ngram_load_once;
     TypeInfoPtr _typeinfo;
     std::unique_ptr<IndexedColumnReader> _dict_column_reader;
     std::unique_ptr<IndexedColumnReader> _bitmap_column_reader;
     std::unique_ptr<IndexedColumnReader> _ngram_dict_column_reader;
     std::unique_ptr<IndexedColumnReader> _ngram_bitmap_column_reader;
+    // The metas of the ngram columns, set by load() for load_ngram().
+    std::unique_ptr<IndexedColumnMetaPB> _ngram_dict_meta;
+    std::unique_ptr<IndexedColumnMetaPB> _ngram_bitmap_meta;
+    int64_t _ngram_bitmap_nums = 0;
     bool _has_null = false;
     // if _owned_mem_tracker == false, means there is a parent class holding BitmapIndexReader and
     // the memory usage of BitmapIndexReader is tracked by the parent class.
@@ -139,16 +153,15 @@ class SegmentBitmapIndexIterator : public BitmapIndexIterator {
 public:
     using DictPredicate = std::function<StatusOr<ColumnPtr>(const Column&)>;
 
-    SegmentBitmapIndexIterator(BitmapIndexReader* reader, std::unique_ptr<IndexedColumnIterator> dict_iter,
-                               std::unique_ptr<IndexedColumnIterator> bitmap_iter,
-                               std::unique_ptr<IndexedColumnIterator> ngram_dict_iter,
-                               std::unique_ptr<IndexedColumnIterator> ngram_bitmap_iter, bool has_null,
-                               rowid_t num_bitmap, std::shared_ptr<bool> file_missing = nullptr)
+    // |opts| are the options the ngram iterators are created with, on the first lookup that needs them.
+    SegmentBitmapIndexIterator(BitmapIndexReader* reader, const IndexReadOptions& opts,
+                               std::unique_ptr<IndexedColumnIterator> dict_iter,
+                               std::unique_ptr<IndexedColumnIterator> bitmap_iter, bool has_null, rowid_t num_bitmap,
+                               std::shared_ptr<bool> file_missing = nullptr)
             : _reader(reader),
+              _opts(opts),
               _dict_column_iter(std::move(dict_iter)),
               _bitmap_column_iter(std::move(bitmap_iter)),
-              _ngram_dict_column_iter(std::move(ngram_dict_iter)),
-              _ngram_bitmap_column_iter(std::move(ngram_bitmap_iter)),
               _has_null(has_null),
               _num_bitmap(num_bitmap),
               _file_missing(std::move(file_missing)) {}
@@ -241,14 +254,19 @@ private:
 
     void _prefetch_page(const PagePointer& page);
 
+    // Loads the ngram index of the reader and creates the ngram iterators, once. Fails if the index has none.
+    Status _init_ngram_iterators() const;
+
     // kMaxPrefetchBitmapPages; tests lower it, since an index with that many bitmap pages is too large for them.
     size_t _max_prefetch_bitmap_pages = kMaxPrefetchBitmapPages;
 
     BitmapIndexReader* _reader;
+    IndexReadOptions _opts;
     std::unique_ptr<IndexedColumnIterator> _dict_column_iter;
     std::unique_ptr<IndexedColumnIterator> _bitmap_column_iter;
-    std::unique_ptr<IndexedColumnIterator> _ngram_dict_column_iter;
-    std::unique_ptr<IndexedColumnIterator> _ngram_bitmap_column_iter;
+    // Created by _init_ngram_iterators().
+    mutable std::unique_ptr<IndexedColumnIterator> _ngram_dict_column_iter;
+    mutable std::unique_ptr<IndexedColumnIterator> _ngram_bitmap_column_iter;
     bool _has_null;
     rowid_t _num_bitmap;
     rowid_t _current_rowid{0};

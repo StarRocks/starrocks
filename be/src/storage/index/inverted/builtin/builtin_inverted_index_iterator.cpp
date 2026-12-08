@@ -116,14 +116,82 @@ std::string get_next_prefix(const Slice& prefix_s) {
     return "";
 }
 
-Status BuiltinInvertedIndexIterator::_equal_query(const Slice* search_query, roaring::Roaring* bitmap) {
+StatusOr<std::optional<rowid_t>> BuiltinInvertedIndexIterator::_seek_term(const Slice& term) {
     bool exact_match = false;
-    Status st = _bitmap_itr->seek_dictionary(search_query, &exact_match);
+    Status st = _bitmap_itr->seek_dictionary(&term, &exact_match);
     if (st.ok() && exact_match) {
-        rowid_t ordinal = _bitmap_itr->current_ordinal();
-        RETURN_IF_ERROR(_bitmap_itr->read_bitmap(ordinal, bitmap));
+        return std::optional<rowid_t>(_bitmap_itr->current_ordinal());
     } else if (!st.ok() && !st.is_not_found()) {
         return st;
+    }
+    return std::optional<rowid_t>();
+}
+
+void BuiltinInvertedIndexIterator::_prefetch_bitmaps(const Buffer<rowid_t>& ordinals) {
+    if (ordinals.size() <= 1) {
+        // A single bitmap is read right away: there is nothing to overlap its read with.
+        return;
+    }
+    // Runs of consecutive ordinals, such as those of a prefix, make one range each.
+    SparseRange<> ranges;
+    rowid_t begin = ordinals[0];
+    rowid_t end = begin + 1;
+    for (size_t i = 1; i < ordinals.size(); i++) {
+        if (ordinals[i] == end) {
+            end++;
+        } else {
+            ranges.add(Range<>(begin, end));
+            begin = ordinals[i];
+            end = begin + 1;
+        }
+    }
+    ranges.add(Range<>(begin, end));
+    _bitmap_itr->prefetch_bitmap_pages(ranges);
+}
+
+Status BuiltinInvertedIndexIterator::_term_query(const std::vector<std::string>& terms, bool match_all,
+                                                 roaring::Roaring* bitmap) {
+    // The dictionary pages of all the terms, then the bitmap pages of all the terms found, are asked for at once (if
+    // the iterator prefetches at all), so that a cold lookup waits for two rounds of reads, not two per term.
+    if (terms.size() > 1) {
+        for (const auto& term : terms) {
+            Slice s(term);
+            _bitmap_itr->prefetch_dictionary_page(&s);
+        }
+    }
+    Buffer<rowid_t> ordinals;
+    ordinals.reserve(terms.size());
+    for (const auto& term : terms) {
+        ASSIGN_OR_RETURN(auto ordinal, _seek_term(Slice(term)));
+        if (ordinal.has_value()) {
+            ordinals.push_back(*ordinal);
+        } else if (match_all) {
+            // A term no row has: no row has all of them.
+            return Status::OK();
+        }
+    }
+    _prefetch_bitmaps(ordinals);
+    bool first = true;
+    roaring::Roaring roaring;
+    for (rowid_t ordinal : ordinals) {
+        roaring.clear();
+        RETURN_IF_ERROR(_bitmap_itr->read_bitmap(ordinal, &roaring));
+        if (first) {
+            *bitmap = std::move(roaring);
+            first = false;
+        } else if (match_all) {
+            *bitmap &= roaring;
+        } else {
+            *bitmap |= roaring;
+        }
+    }
+    return Status::OK();
+}
+
+Status BuiltinInvertedIndexIterator::_equal_query(const Slice* search_query, roaring::Roaring* bitmap) {
+    ASSIGN_OR_RETURN(auto ordinal, _seek_term(*search_query));
+    if (ordinal.has_value()) {
+        RETURN_IF_ERROR(_bitmap_itr->read_bitmap(*ordinal, bitmap));
     }
     return Status::OK();
 }
@@ -190,6 +258,7 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
 
         Buffer<rowid_t> hit_rowids(upper.first - lower.first);
         std::iota(hit_rowids.begin(), hit_rowids.end(), lower.first);
+        _prefetch_bitmaps(hit_rowids);
         RETURN_IF_ERROR(_bitmap_itr->read_union_bitmap(hit_rowids, bitmap));
         return Status::OK();
     }
@@ -304,6 +373,7 @@ Status BuiltinInvertedIndexIterator::_wildcard_query(const Slice* search_query, 
         ASSIGN_OR_RETURN(hit_rowids, _bitmap_itr->filter_dict_by_predicate(&filtered_key_words, predicate));
         _stats->gin_predicate_dict_filtered = filtered_key_words.cardinality() - hit_rowids.size();
     }
+    _prefetch_bitmaps(hit_rowids);
     return _bitmap_itr->read_union_bitmap(hit_rowids, bitmap);
 }
 
@@ -329,24 +399,7 @@ Status BuiltinInvertedIndexIterator::read_from_inverted_index(const std::string_
         if (predicates.empty()) {
             return Status::OK();
         }
-        bool first = true;
-        roaring::Roaring roaring;
-        for (const auto& predicate : predicates) {
-            roaring.clear();
-            Slice s(predicate);
-            RETURN_IF_ERROR(_equal_query(&s, &roaring));
-
-            if (first) {
-                *bitmap = std::move(roaring);
-                first = false;
-            } else if (query_type == InvertedIndexQueryType::MATCH_ALL_QUERY) {
-                *bitmap &= roaring;
-            } else if (query_type == InvertedIndexQueryType::MATCH_ANY_QUERY) {
-                *bitmap |= roaring;
-            } else {
-                DCHECK(false) << "do not support query type";
-            }
-        }
+        RETURN_IF_ERROR(_term_query(predicates, query_type == InvertedIndexQueryType::MATCH_ALL_QUERY, bitmap));
         break;
     }
     default:

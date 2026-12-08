@@ -5057,6 +5057,7 @@ Status SegmentIterator::_init_inverted_index_iterators() {
 
     _inverted_index_ctx->inverted_index_iterators.resize(ChunkSchemaHelper::max_column_id(_schema) + 1, nullptr);
     std::unordered_map<ColumnId, ColumnUID> cid_2_ucid;
+    const bool prefetch = _should_prefetch_bitmap_index_pages();
 
     for (const auto& field : _schema.fields()) {
         if (field->is_virtual()) {
@@ -5082,6 +5083,8 @@ Status SegmentIterator::_init_inverted_index_iterators() {
         index_opts.read_file = _column_files[cid].get();
         index_opts.stats = _opts.stats;
         index_opts.segment_rows = num_rows();
+        // A builtin inverted index is a bitmap index over the tokens: its lookups ask for their pages the same way.
+        index_opts.prefetch_bitmap_index_pages = prefetch;
 
         if (_inverted_index_ctx->inverted_index_iterators[cid] == nullptr) {
             // Column-mode partial update rewrites a column into a delta column group

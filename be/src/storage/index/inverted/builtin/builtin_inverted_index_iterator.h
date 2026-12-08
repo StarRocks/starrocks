@@ -17,6 +17,7 @@
 #include <CLucene.h>
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "base/string/slice.h"
@@ -46,6 +47,15 @@ private:
     Status _tokenize_query_by_parser(const Slice& query, std::vector<std::string>* tokens);
 
     Status _equal_query(const Slice* search_query, roaring::Roaring* bit_map);
+
+    // The dictionary ordinal of |term|, or none if no row has it.
+    StatusOr<std::optional<rowid_t>> _seek_term(const Slice& term);
+
+    // The rows that have all (|match_all|) or any of |terms|.
+    Status _term_query(const std::vector<std::string>& terms, bool match_all, roaring::Roaring* bit_map);
+
+    // Asks for the pages of the bitmaps at |ordinals| ahead of reading them, if the iterator prefetches.
+    void _prefetch_bitmaps(const Buffer<rowid_t>& ordinals);
 
     Status _wildcard_query(const Slice* search_query, roaring::Roaring* bit_map);
 
