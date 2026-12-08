@@ -4377,15 +4377,7 @@ struct MergeKVRef {
 };
 static_assert(sizeof(MergeKVRef) == sizeof(KVRef));
 
-template <size_t KeySize>
 struct MergeKVRefEq {
-    bool operator()(const MergeKVRef& lhs, const MergeKVRef& rhs) const {
-        return lhs.hash == rhs.hash && memcmp(lhs.kv_pos, rhs.kv_pos, KeySize) == 0;
-    }
-};
-
-template <>
-struct MergeKVRefEq<0> {
     bool operator()(const MergeKVRef& lhs, const MergeKVRef& rhs) const {
         return lhs.hash == rhs.hash && lhs.size == rhs.size &&
                memcmp(lhs.kv_pos, rhs.kv_pos, lhs.size - kIndexValueSize) == 0;
@@ -4397,16 +4389,6 @@ struct MergeKVRefHash {
 };
 
 constexpr size_t kMergePrefetchDistance = 16;
-
-size_t compute_merge_reserve_size(const std::vector<KVRef>& l0_kvs, const std::vector<std::vector<KVRef>>& l1_kvs,
-                                  size_t estimated_size) {
-    DCHECK(!l1_kvs.empty());
-    size_t total_input_kvs = l0_kvs.size();
-    for (const auto& l1 : l1_kvs) {
-        total_input_kvs += l1.size();
-    }
-    return std::min(std::max(estimated_size, l1_kvs[0].size()), total_input_kvs);
-}
 
 template <size_t KeySize = 0, class Set>
 inline void prefetch_merge_kv(const Set& kvs_set, const std::vector<KVRef>& vec, size_t idx) {
@@ -4421,6 +4403,18 @@ inline void prefetch_merge_kv(const Set& kvs_set, const std::vector<KVRef>& vec,
 }
 
 } // namespace
+
+size_t compute_merge_reserve_size(const std::vector<KVRef>& l0_kvs, const std::vector<std::vector<KVRef>>& l1_kvs,
+                                  size_t estimated_size) {
+    DCHECK(!l1_kvs.empty());
+    size_t total_input_kvs = l0_kvs.size();
+    size_t max_l1_size = 0;
+    for (const auto& l1 : l1_kvs) {
+        total_input_kvs += l1.size();
+        max_l1_size = std::max(max_l1_size, l1.size());
+    }
+    return std::min(std::max(estimated_size, max_l1_size), total_input_kvs);
+}
 
 template <size_t KeySize>
 Status merge_shard_kvs_fixed_len(std::vector<KVRef>& l0_kvs, std::vector<std::vector<KVRef>>& l1_kvs,
@@ -4489,7 +4483,7 @@ Status merge_shard_kvs_var_len(std::vector<KVRef>& l0_kvs, std::vector<std::vect
     if (UNLIKELY(l1_kvs.empty())) {
         return Status::InternalError("l1_kvs is empty");
     }
-    phmap::flat_hash_set<MergeKVRef, MergeKVRefHash, MergeKVRefEq<0>> kvs_set;
+    phmap::flat_hash_set<MergeKVRef, MergeKVRefHash, MergeKVRefEq> kvs_set;
     kvs_set.reserve(compute_merge_reserve_size(l0_kvs, l1_kvs, estimate_size));
     for (size_t j = 0; j < l1_kvs[0].size(); j++) {
         prefetch_merge_kv(kvs_set, l1_kvs[0], j);
@@ -4635,7 +4629,7 @@ Status merge_shard_kvs_var_len_with_delete(std::vector<KVRef>& l0_kvs, std::vect
     if (UNLIKELY(l1_kvs.empty())) {
         return Status::InternalError("l1_kvs is empty");
     }
-    phmap::flat_hash_set<MergeKVRef, MergeKVRefHash, MergeKVRefEq<0>> kvs_set;
+    phmap::flat_hash_set<MergeKVRef, MergeKVRefHash, MergeKVRefEq> kvs_set;
     kvs_set.reserve(compute_merge_reserve_size(l0_kvs, l1_kvs, estimate_size));
     for (auto& l1_kv : l1_kvs) {
         for (size_t j = 0; j < l1_kv.size(); j++) {

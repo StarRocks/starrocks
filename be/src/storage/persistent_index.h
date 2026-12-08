@@ -152,6 +152,8 @@ struct KVRef {
     KVRef(const uint8_t* kv_pos, uint64_t hash, uint16_t size) : kv_pos(kv_pos), hash(hash), size(size) {}
 };
 
+size_t compute_merge_reserve_size(const std::vector<KVRef>& l0_kvs, const std::vector<std::vector<KVRef>>& l1_kvs,
+                                  size_t estimated_size);
 Status merge_shard_kvs(size_t key_size, std::vector<KVRef>& l0_kvs, std::vector<std::vector<KVRef>>& l1_kvs,
                        size_t estimated_size, std::vector<KVRef>& ret);
 Status merge_shard_kvs_with_delete(size_t key_size, std::vector<KVRef>& l0_kvs, std::vector<std::vector<KVRef>>& l1_kvs,

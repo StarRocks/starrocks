@@ -4458,4 +4458,155 @@ TEST(PersistentIndexMergeShardKvsTest, FixedLenLargeKey64BAndSkewedReserve) {
     }
 }
 
+TEST(PersistentIndexMergeShardKvsTest, ComputeMergeReserveSizeUsesMaxL1Layer) {
+    // Skewed layers: l1_kvs[0] empty, l1_kvs[1] has 500 entries, estimated_size == 0
+    {
+        std::vector<KVRef> l0_kvs;
+        std::vector<std::vector<KVRef>> l1_kvs(2);
+        l1_kvs[1].resize(500);
+        ASSERT_EQ(compute_merge_reserve_size(l0_kvs, l1_kvs, 0), 500);
+    }
+
+    // Multiple L1 layers where a later layer dominates estimated_size, plus clamping at total_input_kvs
+    {
+        std::vector<KVRef> l0_kvs(50);
+        std::vector<std::vector<KVRef>> l1_kvs(3);
+        l1_kvs[0].resize(10);
+        l1_kvs[1].resize(500);
+        l1_kvs[2].resize(120);
+        // total_input_kvs = 50 + 10 + 500 + 120 = 680, max_l1_size = 500
+        ASSERT_EQ(compute_merge_reserve_size(l0_kvs, l1_kvs, 200), 500);
+        ASSERT_EQ(compute_merge_reserve_size(l0_kvs, l1_kvs, 520), 520);
+        ASSERT_EQ(compute_merge_reserve_size(l0_kvs, l1_kvs, 10000), 680);
+    }
+
+    // All empty inputs clamp overestimate to 0
+    {
+        std::vector<KVRef> l0_kvs;
+        std::vector<std::vector<KVRef>> l1_kvs(1);
+        ASSERT_EQ(compute_merge_reserve_size(l0_kvs, l1_kvs, 100), 0);
+    }
+
+    // Boundary fixed key sizes (1 and 8) with empty l1_kvs[0], populated l1_kvs[1], and estimated_size == 0
+    for (size_t key_size : {size_t{1}, size_t{8}}) {
+        const size_t num_keys = key_size == 1 ? 256 : 500;
+        for (bool with_delete : {false, true}) {
+            MergeShardKVArena arena;
+            std::vector<std::vector<KVRef>> l1_kvs(2);
+            std::vector<KVRef> l0_kvs;
+            std::unordered_map<std::string, std::pair<const uint8_t*, uint64_t>> expected;
+            expected.reserve(num_keys);
+
+            auto make_key = [key_size](size_t idx) {
+                std::string k(key_size, '\0');
+                if (key_size == 1) {
+                    k[0] = static_cast<char>(idx);
+                } else {
+                    UNALIGNED_STORE64(k.data(), static_cast<uint64_t>(idx) ^ 0x9e3779b97f4a7c15ULL);
+                }
+                return k;
+            };
+
+            for (size_t i = 0; i < num_keys; ++i) {
+                std::string k = make_key(i);
+                uint64_t v = 1000ULL + i;
+                KVRef ref = arena.add(k, v);
+                l1_kvs[1].push_back(ref);
+                expected[k] = std::make_pair(ref.kv_pos, v);
+            }
+
+            // Upsert first 32 keys and delete next 16 keys in l0_kvs
+            for (size_t i = 0; i < 32; ++i) {
+                std::string k = make_key(i);
+                uint64_t v = 50000ULL + i;
+                KVRef ref = arena.add(k, v);
+                l0_kvs.push_back(ref);
+                expected[k] = std::make_pair(ref.kv_pos, v);
+            }
+            for (size_t i = 32; i < 48; ++i) {
+                std::string k = make_key(i);
+                KVRef ref = arena.add(k, NullIndexValue);
+                l0_kvs.push_back(ref);
+                if (with_delete) {
+                    expected[k] = std::make_pair(ref.kv_pos, NullIndexValue);
+                } else {
+                    expected.erase(k);
+                }
+            }
+
+            std::vector<KVRef> ret;
+            if (with_delete) {
+                ASSERT_OK(merge_shard_kvs_with_delete(key_size, l0_kvs, l1_kvs, 0, ret));
+            } else {
+                ASSERT_OK(merge_shard_kvs(key_size, l0_kvs, l1_kvs, 0, ret));
+            }
+
+            ASSERT_EQ(ret.size(), expected.size());
+            for (const auto& kv : ret) {
+                ASSERT_EQ(kv.size, key_size + kIndexValueSize);
+                std::string k = kv_key(kv, key_size);
+                auto it = expected.find(k);
+                ASSERT_NE(it, expected.end());
+                ASSERT_EQ(kv.kv_pos, it->second.first);
+                ASSERT_EQ(kv_val(kv, key_size), it->second.second);
+                expected.erase(it);
+            }
+            ASSERT_TRUE(expected.empty());
+        }
+    }
+
+    // Var-len (key_size == 0) with empty key (kv.size == kIndexValueSize == 8), empty l1_kvs[0],
+    // 500 entries in l1_kvs[1], and estimated_size == 0
+    for (bool with_delete : {false, true}) {
+        MergeShardKVArena arena;
+        std::vector<std::vector<KVRef>> l1_kvs(2);
+        std::vector<KVRef> l0_kvs;
+        std::unordered_map<std::string, std::pair<const uint8_t*, uint64_t>> expected;
+
+        // Empty var-len key at exact boundary kv.size == kIndexValueSize (8)
+        const KVRef empty_key_l1 = arena.add("", 42);
+        ASSERT_EQ(empty_key_l1.size, kIndexValueSize);
+        l1_kvs[1].push_back(empty_key_l1);
+        expected[""] = std::make_pair(empty_key_l1.kv_pos, 42);
+
+        for (size_t i = 1; i < 500; ++i) {
+            std::string k = "skewed_var_key_" + std::to_string(i);
+            uint64_t v = 2000ULL + i;
+            KVRef ref = arena.add(k, v);
+            l1_kvs[1].push_back(ref);
+            expected[k] = std::make_pair(ref.kv_pos, v);
+        }
+
+        // Upsert empty key in l0_kvs
+        const KVRef empty_key_l0 = arena.add("", 99);
+        ASSERT_EQ(empty_key_l0.size, kIndexValueSize);
+        l0_kvs.push_back(empty_key_l0);
+        expected[""] = std::make_pair(empty_key_l0.kv_pos, 99);
+
+        std::vector<KVRef> ret;
+        if (with_delete) {
+            ASSERT_OK(merge_shard_kvs_with_delete(0, l0_kvs, l1_kvs, 0, ret));
+        } else {
+            ASSERT_OK(merge_shard_kvs(0, l0_kvs, l1_kvs, 0, ret));
+        }
+
+        ASSERT_EQ(ret.size(), expected.size());
+        bool saw_empty_key = false;
+        for (const auto& kv : ret) {
+            std::string k = kv_key(kv, 0);
+            if (k.empty()) {
+                saw_empty_key = true;
+                ASSERT_EQ(kv.size, kIndexValueSize);
+            }
+            auto it = expected.find(k);
+            ASSERT_NE(it, expected.end());
+            ASSERT_EQ(kv.kv_pos, it->second.first);
+            ASSERT_EQ(kv_val(kv, 0), it->second.second);
+            expected.erase(it);
+        }
+        ASSERT_TRUE(saw_empty_key);
+        ASSERT_TRUE(expected.empty());
+    }
+}
+
 } // namespace starrocks
