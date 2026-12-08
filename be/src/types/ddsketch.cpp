@@ -1235,7 +1235,7 @@ double DDSketch::_mapping_exp(double value) const {
 void DDSketch::_init_mapping_from_gamma(double gamma, double index_offset, uint32_t interpolation) {
     _interpolation = interpolation;
     _gamma = gamma;
-    _index_offset = index_offset;
+    _index_offset = (index_offset == 0.0) ? 0.0 : index_offset;
     const double log_gamma = std::log1p(_gamma - 1.0);
     if (_interpolation == kInterpolationCubic) {
         _multiplier = std::log(2.0) / log_gamma;
@@ -1441,7 +1441,7 @@ Status DDSketch::merge(const DDSketch& other) {
         return Status::OK();
     }
 
-    const bool gamma_compatible = std::abs(_gamma - other._gamma) <= 1e-12 * _gamma;
+    const bool gamma_compatible = std::abs(_gamma - other._gamma) <= 1e-12 * std::min(_gamma, other._gamma);
     const bool offset_compatible = std::abs(_index_offset - other._index_offset) <= 1e-12;
     const bool interp_compatible = (_interpolation == other._interpolation);
     if (!gamma_compatible || !offset_compatible || !interp_compatible) {
@@ -1452,6 +1452,12 @@ Status DDSketch::merge(const DDSketch& other) {
     const uint64_t other_total = other.total_count();
     if (other_total > kMaxExactDoubleCount || total_count() > kMaxExactDoubleCount - other_total) {
         return Status::InvalidArgument("ddsketch: merged total count exceeds 2^53");
+    }
+
+    const double canonical_gamma = std::min(_gamma, other._gamma);
+    const double canonical_offset = std::min(_index_offset, other._index_offset);
+    if (canonical_gamma != _gamma || canonical_offset != _index_offset) {
+        _init_mapping_from_gamma(canonical_gamma, canonical_offset, _interpolation);
     }
 
     _zero_count += other._zero_count;
@@ -1557,7 +1563,7 @@ Status DDSketch::merge_serialized(const Slice& src) {
         _positive_store = CollapsingLowestDenseStore(target_max_bins);
         _negative_store = CollapsingLowestDenseStore(target_max_bins);
     } else {
-        const bool gamma_compatible = std::abs(_gamma - parsed_gamma) <= 1e-12 * _gamma;
+        const bool gamma_compatible = std::abs(_gamma - parsed_gamma) <= 1e-12 * std::min(_gamma, parsed_gamma);
         const bool offset_compatible = std::abs(_index_offset - parsed_offset) <= 1e-12;
         const bool interp_compatible = (_interpolation == parsed_interpolation);
         if (!gamma_compatible || !offset_compatible || !interp_compatible) {
@@ -1566,6 +1572,11 @@ Status DDSketch::merge_serialized(const Slice& src) {
         }
         if (total_count() > kMaxExactDoubleCount - other_total) {
             return Status::InvalidArgument("ddsketch: merged total count exceeds 2^53");
+        }
+        const double canonical_gamma = std::min(_gamma, parsed_gamma);
+        const double canonical_offset = std::min(_index_offset, parsed_offset);
+        if (canonical_gamma != _gamma || canonical_offset != _index_offset) {
+            _init_mapping_from_gamma(canonical_gamma, canonical_offset, _interpolation);
         }
     }
 

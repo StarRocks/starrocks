@@ -1736,4 +1736,103 @@ TEST_F(DDSketchTest, TestNeutralEmptySketchSerialization) {
     }
 }
 
+TEST_F(DDSketchTest, TestMergeMappingCanonicalization) {
+    auto double_bits = [](double v) -> uint64_t {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(double));
+        return bits;
+    };
+
+    auto make_sketch_with_mapping = [](double gamma, double offset, uint32_t interp, double value) {
+        std::string wire;
+        append_length_delimited(&wire, 1, make_index_mapping_msg(gamma, offset, interp));
+        DDSketch sk;
+        EXPECT_TRUE(sk.deserialize(Slice(wire)).ok());
+        EXPECT_TRUE(sk.add(value).ok());
+        return sk;
+    };
+
+    // 1. Java (1.0200022828058626) and Go (1.0200022828058628) CUBIC fixture gammas at value = 1000.0
+    {
+        const double java_gamma = 1.0200022828058626;
+        const double go_gamma = 1.0200022828058628;
+        ASSERT_NE(double_bits(java_gamma), double_bits(go_gamma));
+
+        DDSketch a = make_sketch_with_mapping(java_gamma, 0.0, DDSketch::kInterpolationCubic, 1000.0);
+        DDSketch b = make_sketch_with_mapping(go_gamma, 0.0, DDSketch::kInterpolationCubic, 1000.0);
+        const std::string wire_a = serialize_sketch(a);
+        const std::string wire_b = serialize_sketch(b);
+
+        // In-memory merge: A.merge(B) vs B.merge(A)
+        DDSketch ab = a;
+        ASSERT_TRUE(ab.merge(b).ok());
+        DDSketch ba = b;
+        ASSERT_TRUE(ba.merge(a).ok());
+
+        EXPECT_EQ(serialize_sketch(ab), serialize_sketch(ba));
+        EXPECT_EQ(double_bits(ab.gamma()), double_bits(ba.gamma()));
+        EXPECT_EQ(double_bits(ab.quantile(0.5)), double_bits(ba.quantile(0.5)));
+        EXPECT_EQ(double_bits(ab.sum()), double_bits(ba.sum()));
+        EXPECT_EQ(double_bits(ab.avg()), double_bits(ba.avg()));
+
+        // Serialized merge: A.merge_serialized(ser(B)) vs B.merge_serialized(ser(A))
+        DDSketch ab_ser = a;
+        ASSERT_TRUE(ab_ser.merge_serialized(Slice(wire_b)).ok());
+        DDSketch ba_ser = b;
+        ASSERT_TRUE(ba_ser.merge_serialized(Slice(wire_a)).ok());
+
+        EXPECT_EQ(serialize_sketch(ab), serialize_sketch(ab_ser));
+        EXPECT_EQ(serialize_sketch(ab_ser), serialize_sketch(ba_ser));
+        EXPECT_EQ(double_bits(ab_ser.quantile(0.5)), double_bits(ba_ser.quantile(0.5)));
+        EXPECT_EQ(double_bits(ab_ser.sum()), double_bits(ba_ser.sum()));
+    }
+
+    // 2. Compatible index_offset jitter within 1e-12: commutativity & 3-way associativity
+    {
+        const double base_gamma = (1.0 + 0.01) / (1.0 - 0.01);
+        DDSketch a = make_sketch_with_mapping(base_gamma, 10.0, DDSketch::kInterpolationNone, 42.0);
+        DDSketch b =
+                make_sketch_with_mapping(base_gamma * (1.0 + 1e-14), 10.0 + 1e-13, DDSketch::kInterpolationNone, 100.0);
+        DDSketch c =
+                make_sketch_with_mapping(base_gamma * (1.0 + 2e-14), 10.0 + 2e-13, DDSketch::kInterpolationNone, 250.0);
+
+        DDSketch left = c;
+        ASSERT_TRUE(left.merge(b).ok());
+        ASSERT_TRUE(left.merge(a).ok());
+
+        DDSketch right = a;
+        ASSERT_TRUE(right.merge(c).ok());
+        ASSERT_TRUE(right.merge(b).ok());
+
+        EXPECT_EQ(serialize_sketch(left), serialize_sketch(right));
+        EXPECT_EQ(double_bits(left.gamma()), double_bits(right.gamma()));
+        EXPECT_EQ(double_bits(left.index_offset()), double_bits(right.index_offset()));
+        EXPECT_EQ(double_bits(left.quantile(0.5)), double_bits(right.quantile(0.5)));
+
+        // Also test serialized path with non-zero offset jitter
+        DDSketch ser_cb = c;
+        ASSERT_TRUE(ser_cb.merge_serialized(Slice(serialize_sketch(b))).ok());
+        ASSERT_TRUE(ser_cb.merge_serialized(Slice(serialize_sketch(a))).ok());
+        EXPECT_EQ(serialize_sketch(left), serialize_sketch(ser_cb));
+    }
+
+    // 3. Overflow rejection must NOT mutate receiver's gamma/index_offset
+    {
+        const double java_gamma = 1.0200022828058626;
+        const double go_gamma = 1.0200022828058628;
+        std::string wire_go;
+        append_length_delimited(&wire_go, 1, make_index_mapping_msg(go_gamma, 0.0, DDSketch::kInterpolationCubic));
+        DDSketch receiver;
+        ASSERT_TRUE(receiver.deserialize(Slice(wire_go)).ok());
+        ASSERT_TRUE(receiver.add_weighted(1000.0, static_cast<int64_t>(DDSketch::kMaxExactDoubleCount)).ok());
+
+        DDSketch incoming = make_sketch_with_mapping(java_gamma, 0.0, DDSketch::kInterpolationCubic, 1000.0);
+        EXPECT_TRUE(receiver.merge(incoming).is_invalid_argument());
+        EXPECT_EQ(double_bits(go_gamma), double_bits(receiver.gamma()));
+
+        EXPECT_TRUE(receiver.merge_serialized(Slice(serialize_sketch(incoming))).is_invalid_argument());
+        EXPECT_EQ(double_bits(go_gamma), double_bits(receiver.gamma()));
+    }
+}
+
 } // namespace starrocks
