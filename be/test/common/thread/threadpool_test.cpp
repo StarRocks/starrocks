@@ -1004,39 +1004,50 @@ TEST_F(ThreadPoolTest, ThreadPoolShutdownWithTaskAbandoned) {
     EXPECT_EQ(cancel_count + run_count, task_num * 2);
 }
 
-// ThreadPool::shutdown() discards the tasks still queued on a token and then lets the token's wait() return as
-// usual, which callers took to mean every task ran (#84549). wait_and_check_dropped() must report the dropped ones.
+// ThreadPool::shutdown() discards the tasks still queued on a token and quiesces the token at once, waking its
+// waiters, but cancels those tasks only after the pool's workers have exited. wait_and_check_dropped() must already
+// report them then: a waiter that saw OK in between would use results that were never computed (#84549).
 TEST_F(ThreadPoolTest, TokenWaitAndCheckDroppedAfterPoolShutdown) {
     ASSERT_TRUE(rebuild_pool_with_min_max(1, 1).ok());
+    auto busy_token = _pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
     auto token = _pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
     CountDownLatch started(1), release(1);
-    std::atomic<int> ran{0};
-    // Holds the only worker, so the tasks below stay queued.
-    ASSERT_TRUE(token->submit_func([&] {
-                         started.count_down();
-                         release.wait();
-                         ++ran;
-                     }).ok());
+    // Holds the only worker on another token: the tasks below stay queued, and the token under test has no running
+    // task, so the shutdown quiesces it at once and then waits for this worker before it cancels anything.
+    ASSERT_TRUE(busy_token
+                        ->submit_func([&] {
+                            started.count_down();
+                            release.wait();
+                        })
+                        .ok());
     started.wait();
+    std::atomic<int> ran{0};
+    std::atomic<int> cancelled{0};
     for (int i = 0; i < 4; ++i) {
-        ASSERT_TRUE(token->submit_func([&] { ++ran; }).ok());
+        ASSERT_TRUE(token->submit(std::make_shared<CancellableRunnable>([&] { ++ran; }, [&] { ++cancelled; })).ok());
     }
 
-    // shutdown() waits for the running task, so it has to run on another thread.
     std::thread stop_async([&] { _pool->shutdown(); });
     // The pool status changes in the same critical section that discards the queued tasks.
     Awaitility().timeout(10 * 1000 * 1000).until([&] { return !_pool->is_pool_status_ok(); });
+    // The shutdown is still waiting for the busy worker, so nothing has been cancelled yet.
+    auto st = token->wait_and_check_dropped();
+    // EXPECT, not ASSERT: the shutdown thread still has to be released and joined.
+    EXPECT_EQ(0, cancelled.load());
     release.count_down();
     stop_async.join();
 
-    auto st = token->wait_and_check_dropped();
     ASSERT_TRUE(st.is_aborted()) << st;
     ASSERT_NE(std::string::npos, st.to_string().find("4 queued tasks were dropped")) << st;
-    ASSERT_EQ(1, ran.load());
+    ASSERT_EQ(0, ran.load());
+    ASSERT_EQ(4, cancelled.load());
 }
 
+// ThreadPoolToken::shutdown() likewise quiesces the token before it cancels the tasks it discarded. The cancellation
+// is held open here, and wait_and_check_dropped() must already fail while it is.
 TEST_F(ThreadPoolTest, TokenWaitAndCheckDroppedAfterTokenShutdown) {
     ASSERT_TRUE(rebuild_pool_with_min_max(1, 1).ok());
+    auto busy_token = _pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
     auto token = _pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
     std::atomic<int> ran{0};
     for (int i = 0; i < 3; ++i) {
@@ -1047,25 +1058,33 @@ TEST_F(ThreadPoolTest, TokenWaitAndCheckDroppedAfterTokenShutdown) {
     ASSERT_EQ(3, ran.load());
 
     CountDownLatch started(1), release(1);
-    ASSERT_TRUE(token->submit_func([&] {
-                         started.count_down();
-                         release.wait();
-                         ++ran;
-                     }).ok());
+    // Holds the only worker on another token, so the task below stays queued on the token under test.
+    ASSERT_TRUE(busy_token
+                        ->submit_func([&] {
+                            started.count_down();
+                            release.wait();
+                        })
+                        .ok());
     started.wait();
-    ASSERT_TRUE(token->submit_func([&] { ++ran; }).ok());
-    ASSERT_EQ(1, _pool->num_queued_tasks());
-    // ThreadPoolToken::shutdown() also waits for the running task. It takes the queued task off the pool's count
-    // in the same critical section that discards it.
-    std::thread stop_async([&] { token->shutdown(); });
-    Awaitility().timeout(10 * 1000 * 1000).until([&] { return _pool->num_queued_tasks() == 0; });
-    release.count_down();
-    stop_async.join();
+    CountDownLatch cancel_entered(1), cancel_release(1);
+    ASSERT_TRUE(token->submit(std::make_shared<CancellableRunnable>([&] { ++ran; },
+                                                                    [&] {
+                                                                        cancel_entered.count_down();
+                                                                        cancel_release.wait();
+                                                                    }))
+                        .ok());
 
+    std::thread stop_async([&] { token->shutdown(); });
+    // shutdown() has quiesced the token and released the pool lock, and is now inside the dropped task's cancel().
+    cancel_entered.wait();
     auto st = token->wait_and_check_dropped();
+    cancel_release.count_down();
+    stop_async.join();
+    release.count_down();
+
     ASSERT_TRUE(st.is_aborted()) << st;
     ASSERT_NE(std::string::npos, st.to_string().find("1 queued tasks were dropped")) << st;
-    ASSERT_EQ(4, ran.load());
+    ASSERT_EQ(3, ran.load());
 }
 
 /*
