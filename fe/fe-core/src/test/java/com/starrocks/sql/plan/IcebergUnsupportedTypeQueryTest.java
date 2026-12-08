@@ -55,7 +55,7 @@ public class IcebergUnsupportedTypeQueryTest extends ConnectorPlanTestBase {
         assertContains(planQuery(sql, TExplainLevel.NORMAL), "IcebergScanNode");
 
         assertContains(planQuery("SELECT ST_AsText(geom_struct.shape)" + from, TExplainLevel.VERBOSE),
-                "ColumnAccessPath: [/geom_struct/shape]", "struct<`shape` GEOMETRY>");
+                "ColumnAccessPath: [/geom_struct/shape]", "struct<`shape` GEOMETRY('EPSG:3857')>");
         assertContains(planQuery("SELECT geom_struct.label" + from, TExplainLevel.VERBOSE),
                 "ColumnAccessPath: [/geom_struct/label]", "struct<`label` varchar");
     }

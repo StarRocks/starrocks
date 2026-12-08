@@ -14,10 +14,16 @@
 
 package com.starrocks.sql.analyzer;
 
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.MaterializedView;
+import com.starrocks.catalog.Table;
+import com.starrocks.catalog.View;
 import com.starrocks.common.AnalysisException;
 import com.starrocks.common.Config;
+import com.starrocks.persist.gson.GsonUtils;
+import com.starrocks.persist.proto.ColumnPB;
 import com.starrocks.qe.ConnectContext;
+import com.starrocks.sql.ast.CreateViewStmt;
 import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.QueryPeriod;
 import com.starrocks.sql.ast.QueryStatement;
@@ -33,10 +39,14 @@ import com.starrocks.sql.ast.expression.IntervalLiteral;
 import com.starrocks.sql.ast.expression.NamedArgument;
 import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.pipe.CreatePipeStmt;
+import com.starrocks.sql.parser.SqlParser;
+import com.starrocks.type.GeoType;
+import com.starrocks.type.GeoTypeDescriptor;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -47,8 +57,10 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -82,6 +94,53 @@ class SavedSqlGeoValidatorTest {
     @AfterAll
     static void restoreConfig() {
         Config.enable_udf = oldEnableUdf;
+    }
+
+    @Test
+    void checksSavedSqlWithRestoredKarneyGeography() throws Exception {
+        // Match the GEOGRAPHY fixture from CatalogTypeProtoTest.testNativeGeoDescriptorsSurviveV2AndV3.
+        GeoTypeDescriptor descriptor = new GeoTypeDescriptor(GeoTypeDescriptor.LogicalType.GEOGRAPHY,
+                GeoTypeDescriptor.EdgeAlgorithm.KARNEY, "EPSG:4326", 4326);
+        Column source = new Column("g", GeoType.createGeographyType(descriptor), true);
+        var metastore = context.getGlobalStateMgr().getLocalMetastore();
+        int variant = 0;
+        for (Column restored : List.of(GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(source), Column.class),
+                Column.fromProto(ColumnPB.parseFrom(source.toProto().toByteArray())))) {
+            int suffix = variant++;
+            String tableName = "karney_src_" + suffix;
+            sql.withTable("CREATE TABLE " + tableName + "(id INT NOT NULL, g VARCHAR(80))" + TABLE_OPTIONS);
+            Table table = metastore.getTable("saved_geo", tableName);
+            // Seed FE catalog metadata only. Native GEO columns are not admitted by CREATE TABLE.
+            table.getColumn("g").setType(restored.getType());
+            assertEquals(descriptor, assertInstanceOf(GeoType.class, restored.getType()).getGeoDescriptor());
+
+            String from = " FROM " + tableName;
+            String nestedQuery = "SELECT cardinality([g]) AS n" + from;
+            var query = (QueryStatement) analyze(nestedQuery);
+            assertTrue(AstToSQLBuilder.toSQL(query).contains("ARRAY<GEOGRAPHY>"));
+            CreateViewStmt nested = (CreateViewStmt) SqlParser.parseSingleStatement(
+                    "CREATE VIEW blocked_karney AS " + nestedQuery, context.getSessionVariable().getSqlMode());
+            assertEquals(ERROR, assertThrows(SemanticException.class,
+                    () -> Analyzer.analyze(nested, context)).getDetailMsg());
+            assertNull(nested.getInlineViewDef());
+            assertNull(metastore.getTable("saved_geo", "blocked_karney"));
+
+            String viewName = "scalar_karney_" + suffix;
+            sql.ddl("CREATE VIEW " + viewName + " AS SELECT g" + from);
+            View view = assertInstanceOf(View.class, metastore.getTable("saved_geo", viewName));
+            assertFalse(view.getInlineViewDef().contains("GEOGRAPHY"), view.getInlineViewDef());
+            QueryStatement replay = view.getQueryStatement();
+            Analyzer.analyze(replay, context);
+            Expr output = replay.getQueryRelation().getOutputExpression().get(0);
+            assertEquals(descriptor, assertInstanceOf(GeoType.class, output.getType()).getGeoDescriptor());
+
+            CreateViewStmt cast = (CreateViewStmt) SqlParser.parseSingleStatement(
+                    "CREATE VIEW cast_karney AS SELECT CAST(g AS GEOGRAPHY) AS g" + from,
+                    context.getSessionVariable().getSqlMode());
+            assertTrue(assertThrows(SemanticException.class, () -> Analyzer.analyze(cast, context))
+                    .getDetailMsg().contains("Invalid type cast"));
+            assertNull(cast.getInlineViewDef());
+        }
     }
 
     @ParameterizedTest
