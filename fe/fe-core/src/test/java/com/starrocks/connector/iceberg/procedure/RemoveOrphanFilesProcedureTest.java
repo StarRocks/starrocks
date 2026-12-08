@@ -838,7 +838,7 @@ public class RemoveOrphanFilesProcedureTest {
                 MockedStatic<org.apache.iceberg.ReachableFileUtil> reachableUtil =
                         mockStatic(org.apache.iceberg.ReachableFileUtil.class);
                 MockedStatic<FileSystem> fsStatic = mockStatic(FileSystem.class)) {
-            manifestFiles.when(() -> ManifestFiles.read(any(ManifestFile.class), any(FileIO.class), anyMap()))
+            manifestFiles.when(() -> ManifestFiles.read(any(ManifestFile.class), any(FileIO.class)))
                     .thenReturn(manifestReader);
             reachableUtil.when(() -> org.apache.iceberg.ReachableFileUtil.metadataFileLocations(
                     any(Table.class), eq(false)))
