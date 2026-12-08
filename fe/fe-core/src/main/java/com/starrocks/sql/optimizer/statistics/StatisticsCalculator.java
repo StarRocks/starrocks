@@ -24,10 +24,8 @@ import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import com.starrocks.catalog.BenchmarkTable;
 import com.starrocks.catalog.Column;
-import com.starrocks.catalog.DeltaLakeTable;
 import com.starrocks.catalog.FileTable;
 import com.starrocks.catalog.FunctionSet;
-import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
@@ -42,18 +40,13 @@ import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
-import com.starrocks.connector.PartitionCastPredicatePruner;
 import com.starrocks.connector.PartitionUtil;
 import com.starrocks.connector.RemoteFileDesc;
 import com.starrocks.connector.benchmark.BenchmarkRowCountCalculator;
 import com.starrocks.connector.benchmark.RowCountEstimate;
-import com.starrocks.connector.delta.DeltaLakeMetadata;
-import com.starrocks.connector.delta.ScalarOperationToDeltaLakeExpr;
 import com.starrocks.connector.hive.HiveStorageFormat;
 import com.starrocks.connector.iceberg.IcebergMORParams;
-import com.starrocks.connector.iceberg.ScalarOperatorToIcebergExpr;
 import com.starrocks.connector.statistics.ConnectorTableColumnStats;
-import com.starrocks.connector.statistics.PartitionAnalyzedRows;
 import com.starrocks.connector.statistics.RowCountEstimator;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.qe.ConnectContext;
@@ -168,25 +161,19 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalValuesOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.BinaryPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
-import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
 import com.starrocks.sql.optimizer.operator.scalar.InPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.PredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.operator.scalar.SubfieldOperator;
-import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
-import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
+import com.starrocks.sql.optimizer.statistics.scan.ScanAppliedConjuncts;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.statistic.columns.PredicateColumnsMgr;
 import com.starrocks.thrift.TBrokerFileStatus;
 import com.starrocks.type.DateType;
-import io.delta.kernel.internal.actions.Metadata;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.collections4.MapUtils;
-import org.apache.commons.lang3.StringUtils;
-import org.apache.iceberg.PartitionField;
-import org.apache.iceberg.PartitionSpec;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -201,7 +188,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
-import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static com.starrocks.sql.optimizer.statistics.ColumnStatistic.buildFrom;
@@ -2604,73 +2590,24 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return visitOperator(node, context);
     }
 
-    // Avoid filtering rows twice with partition-column conjuncts that the scan's row count already reflects.
-    // The decision is made per scan from its own statistics, never from query-wide state:
-    // - OLAP list partition: the row count is the sum of the selected partitions.
-    // - Iceberg / Delta Lake: the row count comes from the files (or manifests) planned with the scan predicate
-    //   (TABLE_METADATA, not ANALYZE full-table or default statistics), and only conjuncts that prune whole
-    //   partitions in that planning are removed.
+    // The scan predicate without the conjuncts whose selectivity the scan's row count already includes, so a partition
+    // conjunct is not applied twice. Which conjuncts those are is decided in one place, ScanAppliedConjuncts, per scan
+    // from its own statistics and by the table format's own resolver.
     @VisibleForTesting
     public ScalarOperator removePartitionPredicate(ScalarOperator predicate, Operator operator,
                                                    Statistics scanStatistics) {
         if (predicate == null) {
             return null;
         }
-        if (operator instanceof LogicalScanOperator && scanStatistics != null
-                && scanStatistics.getStatsSource() == Statistics.StatsSource.ANALYZE_PARTITIONS) {
-            // the row count applied exactly the conjuncts PartitionAnalyzedRows handles
-            Set<String> partitionColumns =
-                    ((LogicalScanOperator) operator).getTable().getPartitionColumnGranules().keySet();
-            List<ScalarOperator> kept = Lists.newArrayList();
-            for (ScalarOperator conjunct : Utils.extractConjuncts(predicate)) {
-                if (!PartitionAnalyzedRows.isHandled(conjunct, partitionColumns)) {
-                    kept.add(conjunct);
-                }
-            }
-            return kept.isEmpty() ? ConstantOperator.TRUE : Utils.compoundAnd(kept);
-        }
-        Predicate<ScalarOperator> prunedByScan;
-        if (isOlapScanListPartitionTable(operator)) {
-            prunedByScan = conjunct -> true;
-        } else if (operator instanceof LogicalIcebergScanOperator) {
-            if (scanStatistics == null || scanStatistics.getStatsSource() != Statistics.StatsSource.TABLE_METADATA) {
-                return predicate;
-            }
-            prunedByScan = icebergPushedConjunct((LogicalIcebergScanOperator) operator);
-            if (prunedByScan == null) {
-                return predicate;
-            }
-        } else if (operator instanceof LogicalDeltaLakeScanOperator) {
-            if (scanStatistics == null || scanStatistics.getStatsSource() != Statistics.StatsSource.TABLE_METADATA) {
-                return predicate;
-            }
-            prunedByScan = deltaLakePushedConjunct((LogicalDeltaLakeScanOperator) operator);
-            if (prunedByScan == null) {
-                return predicate;
-            }
-        } else {
+        SessionVariable sessionVariable = optimizerContext == null ? null : optimizerContext.getSessionVariable();
+        List<ScalarOperator> applied =
+                ScanAppliedConjuncts.resolve(operator, predicate, scanStatistics, sessionVariable);
+        if (applied.isEmpty()) {
             return predicate;
         }
-
-        LogicalScanOperator scanOperator = operator.cast();
-        Set<String> partitionColNames = new HashSet<>();
-        scanOperator.getTable().getPartitionColumnNames().forEach(name -> partitionColNames.add(
-                StringUtils.lowerCase(name)));
-        ListPartitionPruner.deduceGenerateColumns(scanOperator).forEach(name -> partitionColNames.add(
-                StringUtils.lowerCase(name)));
-
-        List<ScalarOperator> conjuncts = Utils.extractConjuncts(predicate);
-        List<ScalarOperator> newPredicates = Lists.newArrayList();
-        for (ScalarOperator scalarOperator : conjuncts) {
-            if (ListPartitionPruner.canPruneWithConjunct(scalarOperator) &&
-                    isPartitionCol(scalarOperator.getChild(0), partitionColNames) &&
-                    prunedByScan.test(scalarOperator)) {
-                // drop this predicate
-            } else {
-                newPredicates.add(scalarOperator);
-            }
-        }
-        return newPredicates.isEmpty() ? ConstantOperator.TRUE : Utils.compoundAnd(newPredicates);
+        List<ScalarOperator> kept = Utils.extractConjuncts(predicate).stream()
+                .filter(conjunct -> !applied.contains(conjunct)).collect(Collectors.toList());
+        return kept.isEmpty() ? ConstantOperator.TRUE : Utils.compoundAnd(kept);
     }
 
     // The row count already reflects the removed partition conjuncts, but their columns still get the refinement the
@@ -2751,117 +2688,6 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
             }
         }
         return count;
-    }
-
-    // Iceberg prunes by partition transform: a conjunct on the source column of a bucket / truncate / time transform
-    // only narrows the row count to whole transformed partitions (a range on a bucket column does not prune at all),
-    // so only conjuncts on columns that are identity-partitioned in every partition spec are removed. Conjuncts the
-    // Iceberg expression converter rejects are kept. A string-to-temporal cast on an identity string partition column
-    // is not converted, but the connector prunes with it outside the converted predicate (the partition residual of
-    // ExternalScanPredicates.splitStringPartitionCast). It is removed only when that residual prunes on both the
-    // manifest and the file path: the CAST(c AS DATETIME) <op> <temporal const> shape the manifest range check
-    // handles, on a table without partition transform evolution (whose file partition values are not read).
-    private static Predicate<ScalarOperator> icebergPushedConjunct(LogicalIcebergScanOperator scan) {
-        IcebergTable table = (IcebergTable) scan.getTable();
-        org.apache.iceberg.Table nativeTable;
-        try {
-            nativeTable = table.getNativeTable();
-        } catch (Exception e) {
-            return null;
-        }
-        if (nativeTable == null) {
-            return null;
-        }
-        org.apache.iceberg.Schema schema = nativeTable.schema();
-        Set<String> identityColumns = null;
-        for (PartitionSpec spec : nativeTable.specs().values()) {
-            Set<String> specIdentityColumns = new HashSet<>();
-            for (PartitionField field : spec.fields()) {
-                String name = field.transform().isIdentity() ? schema.findColumnName(field.sourceId()) : null;
-                if (name != null) {
-                    specIdentityColumns.add(StringUtils.lowerCase(name));
-                }
-            }
-            if (identityColumns == null) {
-                identityColumns = specIdentityColumns;
-            } else {
-                identityColumns.retainAll(specIdentityColumns);
-            }
-        }
-        if (identityColumns == null || identityColumns.isEmpty()) {
-            return null;
-        }
-        Set<String> identityPartitionColumns = identityColumns;
-        boolean castResidualPrunes = !table.hasPartitionTransformedEvolution();
-        ScalarOperatorToIcebergExpr.IcebergContext context =
-                new ScalarOperatorToIcebergExpr.IcebergContext(schema.asStruct());
-        ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
-        return conjunct -> {
-            ScalarOperator column = conjunct.getChild(0);
-            if (!column.isColumnRef() && !(column instanceof CastOperator && column.getChild(0).isColumnRef())) {
-                return false;
-            }
-            ColumnRefOperator ref = column.isColumnRef() ? (ColumnRefOperator) column : column.getChild(0).cast();
-            if (!identityPartitionColumns.contains(StringUtils.lowerCase(ref.getName()))) {
-                return false;
-            }
-            if (ExternalScanPredicates.containsStringToTemporalCast(conjunct)) {
-                // the cast column is the identity partition column checked above, the other side a constant
-                return castResidualPrunes && PartitionCastPredicatePruner.isRangePrunable(conjunct);
-            }
-            return converter.convertStrict(List.of(conjunct), context) != null;
-        };
-    }
-
-    // Conjuncts not converted into the kernel scan predicate (non-identity cast, long or large IN list, unsupported
-    // literal ...) do not prune files, so the row count still includes the rows they filter out. The exception is a
-    // string-to-temporal cast on string partition columns, which the connector prunes files with separately.
-    private static Predicate<ScalarOperator> deltaLakePushedConjunct(LogicalDeltaLakeScanOperator scan) {
-        DeltaLakeTable table = (DeltaLakeTable) scan.getTable();
-        if (table.getDeltaSnapshot() == null) {
-            return null;
-        }
-        Metadata metadata = table.getDeltaMetadata();
-        ScalarOperationToDeltaLakeExpr.DeltaLakeContext context =
-                new ScalarOperationToDeltaLakeExpr.DeltaLakeContext(metadata.getSchema(),
-                        metadata.getPartitionColNames());
-        ScalarOperationToDeltaLakeExpr converter = new ScalarOperationToDeltaLakeExpr();
-        // A string-to-temporal cast on string partition columns is not converted, but DeltaLakeMetadata evaluates it
-        // against each file's partition values when planning (ExternalScanPredicates.splitStringPartitionCast), so the
-        // row count already reflects it.
-        Set<String> stringPartitionColumns =
-                DeltaLakeMetadata.identityStringPartitionColumns(table, metadata.getPartitionColNames());
-        return conjunct -> {
-            if (ExternalScanPredicates.containsStringToTemporalCast(conjunct)) {
-                List<ColumnRefOperator> refs = conjunct.getColumnRefs();
-                return !refs.isEmpty() && refs.stream().allMatch(r ->
-                        stringPartitionColumns.contains(StringUtils.lowerCase(r.getName())));
-            }
-            return converter.canConvert(conjunct, context);
-        };
-    }
-
-    // NOTE: Why list partition ?
-    // The list partition only have one unique value for each partition, but range partition doesn't.
-    // So only the partition-predicate of list partition can be removed without affect the cardinality estimation
-    private boolean isOlapScanListPartitionTable(Operator operator) {
-        if (!(operator instanceof LogicalOlapScanOperator)) {
-            return false;
-        }
-        LogicalOlapScanOperator scan = operator.cast();
-        OlapTable table = (OlapTable) scan.getTable();
-        return table.getPartitionInfo().isListPartition();
-    }
-
-    private boolean isPartitionCol(ScalarOperator scalarOperator, Collection<String> partitionColumns) {
-        if (scalarOperator.isColumnRef()) {
-            String colName = ((ColumnRefOperator) scalarOperator).getName();
-            return partitionColumns.contains(StringUtils.lowerCase(colName));
-        } else if (scalarOperator instanceof CastOperator && scalarOperator.getChild(0).isColumnRef()) {
-            String colName = ((ColumnRefOperator) scalarOperator.getChild(0)).getName();
-            return partitionColumns.contains(StringUtils.lowerCase(colName));
-        }
-        return false;
     }
 
     private long extractDistinctPartitionValues(ListPartitionInfo listPartitionInfo, Collection<Long> selectedPartitionId,

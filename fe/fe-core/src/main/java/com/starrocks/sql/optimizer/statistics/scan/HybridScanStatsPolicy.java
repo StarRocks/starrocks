@@ -1,0 +1,130 @@
+// Copyright 2021-present StarRocks, Inc. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package com.starrocks.sql.optimizer.statistics.scan;
+
+import com.starrocks.catalog.Column;
+import com.starrocks.common.Pair;
+import com.starrocks.sql.optimizer.Utils;
+import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
+import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
+import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
+import com.starrocks.sql.optimizer.statistics.Statistics;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * Plans the row count of a scan from the table version's own metadata even when the table has ANALYZE statistics,
+ * and takes from ANALYZE only what metadata cannot measure: the value distribution (NDV, histogram, average size).
+ * <p>
+ * Table metadata describes the version being read and is planned with the scan predicate, so it needs no freshness
+ * checks and applies partition conjuncts exactly where the format can. ANALYZE describes the table as of its last
+ * collection and as a whole. The per-partition ANALYZE row count is therefore not used.
+ * <p>
+ * Everything else follows {@link AnalyzeScanStatsPolicy}: tables other than Iceberg, incremental reads, the
+ * statistics blacklist, single-table queries with {@code disable_table_stats_from_metadata_for_single_table}, tables
+ * without ANALYZE statistics, a connector that returns no metadata statistics (for example with
+ * {@code enable_get_stats_from_external_metadata} off), and metadata whose row count was not counted per file
+ * ({@link Statistics#isFileGranularRowCount()}), and a scan whose predicate has a conjunct on a partition source column
+ * that the metadata row count does not include exactly.
+ * <p>
+ * A partition column predicate is either absorbed exactly by the metadata (an identity partition equality over the
+ * planned files) or estimated by the per-partition ANALYZE rows of the analyze policy; the metadata row count of the
+ * pruned partitions is never combined with a whole-table distribution of the column, which describes other rows.
+ */
+public class HybridScanStatsPolicy implements ScanStatsPolicy {
+    private static final Logger LOG = LogManager.getLogger(HybridScanStatsPolicy.class);
+
+    private final ScanStatsPolicy fallback = new AnalyzeScanStatsPolicy();
+
+    @Override
+    public ScanStatsResult estimate(ScanStatsRequest request, ScanStatsSources sources) {
+        // Only Iceberg reports a per-file row count; another format's metadata would be read and thrown away.
+        if (!request.table().isIcebergTable() || request.isIncrementalRead()
+                || sources.isMetadataStatisticsBlocked(request)
+                || (request.session().getSessionVariable().disableTableStatsFromMetadataForSingleTable()
+                && request.session().getSourceTablesCount() == 1)) {
+            return fallback.estimate(request, sources);
+        }
+        Statistics analyzed = sources.analyzed(request);
+        if (analyzed == null || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
+            return fallback.estimate(request, sources);
+        }
+        Statistics metadata = sources.connectorMetadata(request);
+        if (metadata == null || metadata.getStatsSource() != Statistics.StatsSource.TABLE_METADATA
+                || Double.isNaN(metadata.getOutputRowCount()) || !metadata.isFileGranularRowCount()) {
+            // A row count of coarser units (whole manifests) cannot tell the partitions inside one unit apart, where
+            // the per-partition ANALYZE rows can.
+            return fallback.estimate(request, sources);
+        }
+        if (hasPartitionConjunctNotAbsorbed(request, metadata)) {
+            // The metadata only pruned by it (whole day partitions for an hour range or an IN list, the NULL partition
+            // for IS NULL, a bucket): its selectivity inside the kept partitions is for the per-partition ANALYZE rows
+            // to estimate, as the analyze policy does. The metadata row count with a whole-table distribution would
+            // apply it twice.
+            return fallback.estimate(request, sources);
+        }
+        Map<String, Pair<Double, Double>> ranges;
+        try {
+            ranges = sources.partitionSourceColumnRanges(request);
+        } catch (Exception e) {
+            LOG.warn("Failed to get partition source column ranges of {}.{}", request.catalogName(),
+                    request.table().getName(), e);
+            ranges = Map.of();
+        }
+        List<String> decisions = new ArrayList<>();
+        decisions.add("table metadata row count with the ANALYZE value distribution");
+        Statistics merged = ScanStatsCombiner.metadataWithAnalyzedDistribution(metadata, analyzed, request.columns(),
+                ranges);
+        // Like other metadata statistics, the dump records them as planned: replay serves them back as they are.
+        return new ScanStatsResult(merged, merged, false, decisions);
+    }
+
+    // Whether a conjunct on a partition source column is not absorbed exactly by the metadata row count. Exactly means
+    // reported as applied and on identity partition columns only: an applied range on a transformed column (a day) is
+    // an interpolation over whole partitions, not the rows that match. A conjunct derived only to help pruning is never
+    // estimated, so it does not count.
+    static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, Statistics metadata) {
+        if (request.predicate() == null) {
+            return false;
+        }
+        Set<String> partitionColumns = request.table().getPartitionSourceColumnNames();
+        if (partitionColumns.isEmpty()) {
+            return false;
+        }
+        Set<String> identityColumns = request.table().getIdentityPartitionColumnNames();
+        List<ScalarOperator> applied = metadata.getAppliedConjuncts() == null ? List.of()
+                : metadata.getAppliedConjuncts();
+        for (ScalarOperator conjunct : Utils.extractConjuncts(request.predicate())) {
+            if (conjunct.isNotEvalEstimate()) {
+                continue;
+            }
+            boolean absorbed = applied.contains(conjunct);
+            for (ColumnRefOperator ref : Utils.extractColumnRef(conjunct)) {
+                Column column = request.columns().get(ref);
+                String name = (column != null ? column.getName() : ref.getName()).toLowerCase(Locale.ROOT);
+                if (partitionColumns.contains(name) && !(absorbed && identityColumns.contains(name))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+}

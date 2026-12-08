@@ -664,6 +664,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 表达式中允许的最大子表达式数量。
 - 引入版本: -
 
+### `external_scan_stats_policy`
+
+- 默认值: hybrid
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 对于已经收集（`ANALYZE`）统计信息的外表，优化器估算扫描统计信息所用的策略。取值：`hybrid` 的行数取自所读快照的文件级表格式元数据（目前为 Iceberg），列分布（NDV、NULL 比例、直方图）取自收集的统计信息；对其它表格式、元数据不是文件级、或者分区列上的谓词不能被分区裁剪完全吸收时，退回 `analyze`。`analyze` 使用收集的统计信息估算行数，分区列上的谓词用分区级统计信息估算。
+- 引入版本: -
+
 ### `histogram_batch_insert_buffer_size`
 
 - 默认值: 20971520

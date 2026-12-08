@@ -92,8 +92,10 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -370,6 +372,42 @@ public class IcebergTable extends Table {
     @Override
     public Map<String, Double> getPartitionColumnGranules() {
         return IcebergPartitionSourceRanges.granules(this);
+    }
+
+    @Override
+    public Set<String> getIdentityPartitionColumnNames() {
+        Set<String> identity = null;
+        Schema schema = getReadSchema();
+        for (PartitionSpec spec : getNativeTable().specs().values()) {
+            Set<String> names = new HashSet<>();
+            for (PartitionField field : spec.fields()) {
+                String name = schema.findColumnName(field.sourceId());
+                if (name != null && field.transform().isIdentity()) {
+                    names.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+            if (identity == null) {
+                identity = names;
+            } else {
+                identity.retainAll(names);
+            }
+        }
+        return identity == null ? Set.of() : identity;
+    }
+
+    @Override
+    public Set<String> getPartitionSourceColumnNames() {
+        Set<String> names = new HashSet<>();
+        Schema schema = getReadSchema();
+        for (PartitionSpec spec : getNativeTable().specs().values()) {
+            for (PartitionField field : spec.fields()) {
+                String name = schema.findColumnName(field.sourceId());
+                if (name != null && !field.transform().isVoid()) {
+                    names.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        return names;
     }
 
     public List<String> getPartitionColumnNames() {
