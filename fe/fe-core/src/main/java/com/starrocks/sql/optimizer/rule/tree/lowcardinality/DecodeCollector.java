@@ -1642,8 +1642,11 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                 }
 
                 // whole expression support dictionary, define new dict column
-                // only support varchar/array<varchar> column
-                if (exprs.contains(value) && supportLowCardinality(value.getType())) {
+                // only support varchar/array<varchar> column. The output column has to be one too: the JSON path
+                // rewrite assigns the VARCHAR sub-column to the CHAR output of CAST(j->'$.k' AS CHAR), and
+                // DecodeContext does not handle a CHAR dict column
+                if (exprs.contains(value) && supportLowCardinality(value.getType())
+                        && supportLowCardinality(key.getType())) {
                     setDefineExpr(key, value, 0);
                     info.outputStringColumns.union(key.getId());
                 }
@@ -1849,6 +1852,13 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                     if (!newChild.isConstant()) {
                         if (newChild.isColumnRef()) {
                             int idx = FunctionSet.NAMED_STRUCT.equals(call.getFnName()) ? i / 2 : i;
+                            // the field has to support low cardinality too, like a projection output: the JSON path
+                            // rewrite passes the VARCHAR sub-column to the CHAR field of
+                            // named_struct('k', CAST(j->'$.k' AS CHAR)), and a CHAR field cannot hold the codes.
+                            // Decode the arguments instead of encoding the struct
+                            if (!supportLowCardinality(structType.getField(idx).getType())) {
+                                return forbidden(newChildren, call);
+                            }
                             fieldMap.put(structType.getField(idx).getName(), (ColumnRefOperator) newChild);
                         }
                     }
