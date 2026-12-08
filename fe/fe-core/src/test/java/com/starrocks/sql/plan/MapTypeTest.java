@@ -15,6 +15,7 @@
 package com.starrocks.sql.plan;
 
 import com.starrocks.utframe.StarRocksAssert;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -83,4 +84,50 @@ public class MapTypeTest extends PlanTestBase {
                 "  |  group by: \n" +
                 "  |  limit: 1");
     }
+<<<<<<< HEAD
+=======
+
+    @Test
+    public void testIsNullOnMapLiteralWithNullType() throws Exception {
+        // map{} is MAP<NULL_TYPE, NULL_TYPE>; the strict lookup found no map_size signature for it
+        String[] sqls = {
+                "select map{} is null",
+                "select map{} is not null",
+                "select map{1:NULL} is null",
+                "select map{NULL:'a'} is null",
+                "select count(*) from test_map where map{} is null",
+                "select map{} is null from test_map",
+        };
+        for (String sql : sqls) {
+            getFragmentPlan(sql);
+        }
+        String plan = getFragmentPlan("select map{1:'a'} is null from test_map");
+        assertContains(plan, "map_size");
+        // the NULL_TYPE literals are rewritten to map_size as well, cast to the generated argument type
+        plan = getFragmentPlan("select map{} is null, map{1:NULL} is not null from test_map");
+        assertContains(plan, "map_size(CAST(map{} AS MAP<BOOLEAN,BOOLEAN>)) IS NULL");
+        assertContains(plan, "map_size(CAST(map{1:NULL} AS MAP<TINYINT,BOOLEAN>)) IS NOT NULL");
+    }
+
+    @Test
+    public void testMapLiteralInAggregateQuery() throws Exception {
+        String[] sqls = {
+                "select count(*), map{1:'a'} from test_map",
+                "select c0, map{1:'a'} from test_map group by c0",
+                "select c0 from test_map group by c0 having map{1:'a'} is not null",
+                "select c0 from test_map group by c0 having map_size(map{1:'a'}) > 0",
+                "select c0 from test_map group by c0 order by map_size(map{1:'a'})",
+                "select c0, map{c0:'a'} from test_map group by c0",
+        };
+        for (String sql : sqls) {
+            getFragmentPlan(sql);
+        }
+        try {
+            getFragmentPlan("select count(*), map{c0:'a'} from test_map");
+            Assertions.fail("map on a non-grouped column must be rejected");
+        } catch (Exception e) {
+            assertContains(e.getMessage(), "GROUP BY clause");
+        }
+    }
+>>>>>>> f1d982e ([BugFix] Allow map literals in the select list, HAVING and ORDER BY of aggregate queries (#84303))
 }
