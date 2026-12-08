@@ -34,7 +34,6 @@ import com.starrocks.connector.CatalogConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.MetaPreparationItem;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.RemoteFileInfo;
 import com.starrocks.connector.delta.DeltaLakeMetadata;
@@ -470,11 +469,6 @@ public class UnifiedMetadataTest {
                 times = 1;
             }
 
-            {
-                icebergMetadata.prepareMetadata((MetaPreparationItem) any, null, null);
-                result = true;
-                times = 1;
-            }
         };
 
         Table table = unifiedMetadata.getTable(new ConnectContext(), "test_db", "test_tbl");
@@ -492,8 +486,6 @@ public class UnifiedMetadataTest {
         unifiedMetadata.finishSink("test_db", "test_tbl", ImmutableList.of(), null);
         createTableStmt.setEngineName("iceberg");
         assertTrue(unifiedMetadata.createTable(connectContext, createTableStmt));
-        Assert.assertTrue(unifiedMetadata.prepareMetadata(new MetaPreparationItem(icebergTable, null,
-                -1, TvrTableSnapshot.empty()), null, null));
         Assert.assertNotNull(unifiedMetadata.getSerializedMetaSpec("test_db", "test_tbl", -1, null, null));
     }
 

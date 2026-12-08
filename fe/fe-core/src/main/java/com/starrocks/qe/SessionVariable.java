@@ -3539,10 +3539,12 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
     @VarAttr(name = CROSS_JOIN_COST_PENALTY, flag = VariableMgr.INVISIBLE)
     private long crossJoinCostPenalty = 1000000;
 
-    @VarAttr(name = CBO_PREPARE_METADATA_THREAD_POOL_SIZE)
+    // Deprecated: parallel metadata preparation was removed. Kept as no-ops so existing SET statements and
+    // SET_VAR hints still work.
+    @VarAttr(name = CBO_PREPARE_METADATA_THREAD_POOL_SIZE, flag = VariableMgr.INVISIBLE)
     private int prepareMetadataPoolSize = 16;
 
-    @VarAttr(name = CBO_ENABLE_PARALLEL_PREPARE_METADATA)
+    @VarAttr(name = CBO_ENABLE_PARALLEL_PREPARE_METADATA, flag = VariableMgr.INVISIBLE)
     private boolean enableParallelPrepareMetadata = false;
 
     // The percentage of rows that need to be contained in MCVs so that MCV propagation through operators is enabled
@@ -3574,22 +3576,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableVectorIndexRefine(boolean enableVectorIndexRefine) {
         this.enableVectorIndexRefine = enableVectorIndexRefine;
-    }
-
-    public int getPrepareMetadataPoolSize() {
-        return prepareMetadataPoolSize;
-    }
-
-    public void setPrepareMetadataPoolSize(int prepareMetadataPoolSize) {
-        this.prepareMetadataPoolSize = prepareMetadataPoolSize;
-    }
-
-    public boolean enableParallelPrepareMetadata() {
-        return enableParallelPrepareMetadata;
-    }
-
-    public void setEnableParallelPrepareMetadata(boolean enableParallelPrepareMetadata) {
-        this.enableParallelPrepareMetadata = enableParallelPrepareMetadata;
     }
 
     public void setAnnParams(String annParams) {

@@ -61,7 +61,6 @@ import com.starrocks.connector.DatabaseTableName;
 import com.starrocks.connector.DelegatingConnectorMetadata;
 import com.starrocks.connector.GetRemoteFilesParams;
 import com.starrocks.connector.HdfsEnvironment;
-import com.starrocks.connector.MetaPreparationItem;
 import com.starrocks.connector.PartitionCastPredicatePruner;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.PartitionUtil;
@@ -1357,13 +1356,6 @@ public class IcebergMetadata implements ConnectorMetadata {
         List<Partition> ans =
                 icebergCatalog.getPartitionsByNames((IcebergTable) table, snapshotId, null, partitionNames);
         return new ArrayList<>(ans);
-    }
-
-    // The data files are not planned ahead of the scan: each scan plans its own, incrementally where it can, and
-    // keeps nothing after it.
-    @Override
-    public boolean prepareMetadata(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {
-        return true;
     }
 
     @Override
