@@ -338,10 +338,10 @@ SET cbo_cte_max_num_reference_force_reuse = 32;
 ### cbo_cte_max_num_reference_force_reuse
 
 * **Scope**: Session
-* **Description**: The reference-count threshold for the CTE reuse rule. When the rule is enabled, CTEs referenced more times than this value are forced to reuse. With the default value of `32`, this applies to CTEs with 33 or more references. Values `0` and `1` are valid aggressive settings that force reuse for multiply referenced CTEs. Negative values are rejected.
+* **Description**: The reference-count threshold for the CTE reuse rule. When the rule is enabled, CTEs referenced more times than this value are forced to reuse. With the default value of `32`, this applies to CTEs with 33 or more references. Thresholds at or below `1` force reuse for multiply referenced CTEs that reach this rule. Negative values behave the same as `0`.
 * **Default**: 32
 * **Data type**: Int
-* **Range**: 0 to 2147483647
+* **Range**: -2147483648 to 2147483647
 
 ### cbo_cte_reuse
 

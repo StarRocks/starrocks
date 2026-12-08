@@ -726,7 +726,7 @@ public class CTEPlanTest extends PlanTestBase {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0, 1})
+    @ValueSource(ints = {-1, 0, 1})
     public void testForceReuseCTEByReferenceCountWithAggressiveThreshold(int threshold) throws Exception {
         String sql = "WITH x AS (SELECT * FROM t0) " +
                 "SELECT * FROM x UNION ALL SELECT * FROM x UNION ALL SELECT * FROM x";
