@@ -107,10 +107,9 @@ public:
     void reinit(double relative_accuracy, uint32_t max_bins = 0);
     void clear();
 
-    void add(double value);
-    void add_batch(const double* values, size_t count);
+    Status add(double value);
+    Status add_batch(const double* values, size_t count);
     Status add_weighted(double value, int64_t weight);
-    void add(double value, double weight);
     Status merge(const DDSketch& other);
     Status merge_serialized(const Slice& src);
 

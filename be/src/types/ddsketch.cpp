@@ -1344,9 +1344,12 @@ double DDSketch::bin_value(int32_t index) const {
     return v;
 }
 
-void DDSketch::add(double value) {
+Status DDSketch::add(double value) {
     if (!std::isfinite(value)) {
-        return;
+        return Status::OK();
+    }
+    if (total_count() >= kMaxExactDoubleCount) {
+        return Status::InvalidArgument("ddsketch: total count exceeds 2^53");
     }
     _ensure_default_mapping();
     if (value >= _min_indexable_value) {
@@ -1356,11 +1359,25 @@ void DDSketch::add(double value) {
     } else {
         _zero_count += 1;
     }
+    return Status::OK();
 }
 
-void DDSketch::add_batch(const double* values, size_t count) {
+Status DDSketch::add_batch(const double* values, size_t count) {
     if (count == 0) {
-        return;
+        return Status::OK();
+    }
+    const uint64_t cur_total = total_count();
+    const uint64_t remaining = (cur_total >= kMaxExactDoubleCount) ? 0 : (kMaxExactDoubleCount - cur_total);
+    if (count > remaining) {
+        uint64_t finite_count = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (std::isfinite(values[i])) {
+                if (finite_count >= remaining) {
+                    return Status::InvalidArgument("ddsketch: total count exceeds 2^53");
+                }
+                ++finite_count;
+            }
+        }
     }
     for (size_t i = 0; i < count; ++i) {
         const double value = values[i];
@@ -1376,6 +1393,7 @@ void DDSketch::add_batch(const double* values, size_t count) {
             _zero_count += 1;
         }
     }
+    return Status::OK();
 }
 
 Status DDSketch::add_weighted(double value, int64_t weight) {
@@ -1401,25 +1419,6 @@ Status DDSketch::add_weighted(double value, int64_t weight) {
         _zero_count += uweight;
     }
     return Status::OK();
-}
-
-void DDSketch::add(double value, double weight) {
-    if (!std::isfinite(value) || !std::isfinite(weight) || weight <= 0.0 ||
-        weight > static_cast<double>(kMaxExactDoubleCount)) {
-        return;
-    }
-    const uint64_t uweight = static_cast<uint64_t>(weight);
-    if (uweight == 0 || total_count() > kMaxExactDoubleCount - uweight) {
-        return;
-    }
-    _ensure_default_mapping();
-    if (value >= _min_indexable_value) {
-        _positive_store.add(_key_positive(value), uweight);
-    } else if (value <= -_min_indexable_value) {
-        _negative_store.add(_key_positive(-value), uweight);
-    } else {
-        _zero_count += uweight;
-    }
 }
 
 Status DDSketch::merge(const DDSketch& other) {

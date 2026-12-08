@@ -205,7 +205,7 @@ TEST_F(DDSketchTest, TestOrderIndependenceAndDeterminism) {
 
     DDSketch reference_sketch(0.01);
     for (double v : dataset) {
-        reference_sketch.add(v);
+        ASSERT_TRUE(reference_sketch.add(v).ok());
     }
     const std::string reference_bytes = serialize_sketch(reference_sketch);
     ASSERT_FALSE(reference_bytes.empty());
@@ -221,7 +221,7 @@ TEST_F(DDSketchTest, TestOrderIndependenceAndDeterminism) {
         // 1. Sequential insertion in shuffled order
         DDSketch seq_sketch(0.01);
         for (double v : shuffled) {
-            seq_sketch.add(v);
+            ASSERT_TRUE(seq_sketch.add(v).ok());
         }
         EXPECT_EQ(reference_bytes, serialize_sketch(seq_sketch)) << "Sequential shuffle mismatch at trial " << trial;
 
@@ -233,7 +233,7 @@ TEST_F(DDSketchTest, TestOrderIndependenceAndDeterminism) {
             size_t chunk_len = std::min(chunk_dist(rng), shuffled.size() - idx);
             DDSketch leaf(0.01);
             for (size_t j = 0; j < chunk_len; ++j) {
-                leaf.add(shuffled[idx + j]);
+                ASSERT_TRUE(leaf.add(shuffled[idx + j]).ok());
             }
             leaves.push_back(std::move(leaf));
             idx += chunk_len;
@@ -277,18 +277,18 @@ TEST_F(DDSketchTest, TestNegativeZeroAndNonFiniteValues) {
     EXPECT_TRUE(std::isnan(sketch.avg()));
 
     // Non-finite values are ignored
-    sketch.add(std::numeric_limits<double>::quiet_NaN());
-    sketch.add(std::numeric_limits<double>::infinity());
-    sketch.add(-std::numeric_limits<double>::infinity());
+    ASSERT_TRUE(sketch.add(std::numeric_limits<double>::quiet_NaN()).ok());
+    ASSERT_TRUE(sketch.add(std::numeric_limits<double>::infinity()).ok());
+    ASSERT_TRUE(sketch.add(-std::numeric_limits<double>::infinity()).ok());
     EXPECT_TRUE(sketch.add_weighted(std::numeric_limits<double>::quiet_NaN(), 5).ok());
     EXPECT_TRUE(sketch.add_weighted(std::numeric_limits<double>::infinity(), 5).ok());
     EXPECT_TRUE(sketch.is_empty());
 
     // Negative zero and subnormals increment zero_count and return +0.0 (no negative signbit)
-    sketch.add(-0.0);
-    sketch.add(0.0);
-    sketch.add(std::numeric_limits<double>::denorm_min());
-    sketch.add(-std::numeric_limits<double>::denorm_min());
+    ASSERT_TRUE(sketch.add(-0.0).ok());
+    ASSERT_TRUE(sketch.add(0.0).ok());
+    ASSERT_TRUE(sketch.add(std::numeric_limits<double>::denorm_min()).ok());
+    ASSERT_TRUE(sketch.add(-std::numeric_limits<double>::denorm_min()).ok());
     EXPECT_EQ(4ULL, sketch.total_count());
 
     double q50 = sketch.quantile(0.5);
@@ -313,8 +313,8 @@ TEST_F(DDSketchTest, TestNegativeZeroAndNonFiniteValues) {
     EXPECT_NE(st_weight.message().find("ddsketch weight exceeds 2^53"), std::string::npos);
 
     // Extreme values near DBL_MAX are clamped to _max_safe_bin_index with finite bin_value
-    sketch.add(std::numeric_limits<double>::max());
-    sketch.add(-std::numeric_limits<double>::max());
+    ASSERT_TRUE(sketch.add(std::numeric_limits<double>::max()).ok());
+    ASSERT_TRUE(sketch.add(-std::numeric_limits<double>::max()).ok());
     EXPECT_EQ(6ULL, sketch.total_count());
     EXPECT_TRUE(std::isfinite(sketch.quantile(0.0)));
     EXPECT_TRUE(std::isfinite(sketch.quantile(1.0)));
@@ -345,7 +345,7 @@ TEST_F(DDSketchTest, TestProtobufWireCompatibility) {
     // 2. 0-byte Slice resets sketch to uninitialized empty state
     {
         DDSketch sketch(0.01);
-        sketch.add(42.0);
+        ASSERT_TRUE(sketch.add(42.0).ok());
         ASSERT_TRUE(sketch.deserialize(Slice()).ok());
         EXPECT_FALSE(sketch.is_mapping_initialized());
         EXPECT_TRUE(sketch.is_empty());
@@ -354,13 +354,13 @@ TEST_F(DDSketchTest, TestProtobufWireCompatibility) {
     // 3. Single-value sketch, positive + negative + zero counts, boundary quantiles 0.0 and 1.0
     {
         DDSketch sketch(0.01);
-        sketch.add(100.0);
+        ASSERT_TRUE(sketch.add(100.0).ok());
         EXPECT_NEAR(100.0, sketch.quantile(0.0), 100.0 * 0.01);
         EXPECT_NEAR(100.0, sketch.quantile(0.5), 100.0 * 0.01);
         EXPECT_NEAR(100.0, sketch.quantile(1.0), 100.0 * 0.01);
 
-        sketch.add(-50.0);
-        sketch.add(0.0);
+        ASSERT_TRUE(sketch.add(-50.0).ok());
+        ASSERT_TRUE(sketch.add(0.0).ok());
         std::string bytes = serialize_sketch(sketch);
 
         DDSketch restored;
@@ -425,7 +425,7 @@ TEST_F(DDSketchTest, TestMergeMappingCompatibility) {
     {
         DDSketch untouched;
         DDSketch init_002(0.02);
-        init_002.add(10.0);
+        ASSERT_TRUE(init_002.add(10.0).ok());
         ASSERT_TRUE(untouched.merge(init_002).ok());
         EXPECT_TRUE(untouched.is_mapping_initialized());
         EXPECT_NEAR(0.02, untouched.relative_accuracy(), 1e-12);
@@ -441,7 +441,7 @@ TEST_F(DDSketchTest, TestMergeMappingCompatibility) {
     {
         DDSketch empty_002(0.02);
         DDSketch non_empty_001(0.01);
-        non_empty_001.add(42.0);
+        ASSERT_TRUE(non_empty_001.add(42.0).ok());
 
         DDSketch target_a = empty_002;
         Status st_ab = target_a.merge(non_empty_001);
@@ -670,12 +670,12 @@ TEST_F(DDSketchTest, TestSparseModeAndOptimizations) {
         DDSketch sk_b(0.01);
         DDSketch sk_ref(0.01);
         for (double v : {-500.0, -10.0, 0.0, 0.5, 10.0, 250.0, 1000.0}) {
-            sk_a.add(v);
-            sk_ref.add(v);
+            ASSERT_TRUE(sk_a.add(v).ok());
+            ASSERT_TRUE(sk_ref.add(v).ok());
         }
         for (double v : {-200.0, -1.0, 0.0, 5.0, 50.0, 5000.0}) {
-            sk_b.add(v);
-            sk_ref.add(v);
+            ASSERT_TRUE(sk_b.add(v).ok());
+            ASSERT_TRUE(sk_ref.add(v).ok());
         }
 
         std::string wire_b = serialize_sketch(sk_b);
@@ -708,14 +708,14 @@ TEST_F(DDSketchTest, TestUnalignedBuffersAndTruncationFuzz) {
     // 1. Unaligned buffer encode/decode/merge_serialized across alignment offsets 0..15 with 0xFE guard canaries
     DDSketch sk_sparse(0.01);
     for (double v : {-1000.0, -5.0, 0.0, 0.01, 1.0, 50.0, 500.0, 25000.0}) {
-        sk_sparse.add(v);
+        ASSERT_TRUE(sk_sparse.add(v).ok());
     }
     DDSketch sk_dense(0.01);
     for (int i = 1; i <= 500; ++i) {
-        sk_dense.add(static_cast<double>(i) * 0.73);
-        sk_dense.add(-static_cast<double>(i) * 1.19);
+        ASSERT_TRUE(sk_dense.add(static_cast<double>(i) * 0.73).ok());
+        ASSERT_TRUE(sk_dense.add(-static_cast<double>(i) * 1.19).ok());
     }
-    sk_dense.add(0.0);
+    ASSERT_TRUE(sk_dense.add(0.0).ok());
 
     for (const DDSketch* sk : {&sk_sparse, &sk_dense}) {
         const size_t ser_size = static_cast<size_t>(sk->serialize_size());
@@ -764,7 +764,7 @@ TEST_F(DDSketchTest, TestUnalignedBuffersAndTruncationFuzz) {
             }
 
             DDSketch m(0.01);
-            m.add(1.0);
+            ASSERT_TRUE(m.add(1.0).ok());
             Status st_m = m.merge_serialized(s);
             if (prefix_len == 0 || prefix_len == ser_size) {
                 EXPECT_TRUE(st_m.ok());
@@ -793,7 +793,7 @@ TEST_F(DDSketchTest, TestUnalignedBuffersAndTruncationFuzz) {
             (void)d.sum();
         }
         DDSketch m(0.01);
-        m.add(10.0);
+        ASSERT_TRUE(m.add(10.0).ok());
         if (m.merge_serialized(fuzzed).ok()) {
             (void)m.quantile(0.5);
             (void)m.cdf(10.0);
@@ -976,13 +976,13 @@ TEST_F(DDSketchTest, TestOfficialDatadogJavaGoldenFixtures) {
     // 4. Verify native C++ accumulation produces identical quantile, sum, and avg to Java 0.8.3
     {
         DDSketch native_single(0.01);
-        native_single.add(100.0);
+        ASSERT_TRUE(native_single.add(100.0).ok());
         EXPECT_EQ(230, native_single.key(100.0));
         EXPECT_NEAR(100.49456770856492, native_single.quantile(0.5), 1e-12);
 
         DDSketch native_powers(0.01);
         for (double v : {0.005, 0.5, 1.0, 10.0, 100.0, 1000.0}) {
-            native_powers.add(v);
+            ASSERT_TRUE(native_powers.add(v).ok());
         }
         EXPECT_EQ(6ULL, native_powers.total_count());
         EXPECT_NEAR(1114.5138529928140, native_powers.sum(), 1e-9);
@@ -997,10 +997,10 @@ TEST_F(DDSketchTest, TestOfficialDatadogJavaGoldenFixtures) {
     {
         DDSketch native_001(0.001);
         for (int i = 0; i < 100; ++i) {
-            native_001.add(1.0);
+            ASSERT_TRUE(native_001.add(1.0).ok());
         }
         for (int i = 1; i <= 20; ++i) {
-            native_001.add(std::pow(1000.0, static_cast<double>(i) / 20.0));
+            ASSERT_TRUE(native_001.add(std::pow(1000.0, static_cast<double>(i) / 20.0)).ok());
         }
         EXPECT_EQ(120ULL, native_001.total_count());
         EXPECT_NEAR(3520.4500898422425, native_001.sum(), 1e-9);
@@ -1019,7 +1019,7 @@ TEST_F(DDSketchTest, TestOfficialDatadogJavaGoldenFixtures) {
         EXPECT_EQ(DDSketch::kInterpolationCubic, cubic_sk.interpolation());
 
         DDSketch log_sk(0.01);
-        log_sk.add(100.0);
+        ASSERT_TRUE(log_sk.add(100.0).ok());
         EXPECT_EQ(DDSketch::kInterpolationNone, log_sk.interpolation());
 
         EXPECT_TRUE(cubic_sk.merge(log_sk).is_invalid_argument());
@@ -1169,10 +1169,10 @@ TEST_F(DDSketchTest, TestOfficialDatadogGoGoldenFixtures) {
     {
         DDSketch collapsing_001(0.001);
         for (int i = 0; i < 100; ++i) {
-            collapsing_001.add(1.0);
+            ASSERT_TRUE(collapsing_001.add(1.0).ok());
         }
         for (int i = 1; i <= 20; ++i) {
-            collapsing_001.add(std::pow(1e20, static_cast<double>(i) / 20.0));
+            ASSERT_TRUE(collapsing_001.add(std::pow(1e20, static_cast<double>(i) / 20.0)).ok());
         }
         EXPECT_EQ(20480U, collapsing_001.max_bins());
         const std::string wire = serialize_sketch(collapsing_001);
@@ -1217,7 +1217,7 @@ TEST_F(DDSketchTest, TestCanonicalCapacityAndCollapsingPartitionInvariance) {
 
             DDSketch sk_reinit;
             sk_reinit.reinit(tc.alpha);
-            sk_reinit.add(10.0);
+            ASSERT_TRUE(sk_reinit.add(10.0).ok());
             EXPECT_EQ(tc.expected_max_bins, sk_reinit.max_bins());
 
             const std::string wire_none = serialize_sketch(sk_reinit);
@@ -1279,7 +1279,7 @@ TEST_F(DDSketchTest, TestCanonicalCapacityAndCollapsingPartitionInvariance) {
 
             DDSketch direct(tc.alpha);
             for (double v : values) {
-                direct.add(v);
+                ASSERT_TRUE(direct.add(v).ok());
             }
             const std::string direct_wire = serialize_sketch(direct);
             EXPECT_EQ(tc.expected_max_bins, direct.max_bins());
@@ -1302,7 +1302,7 @@ TEST_F(DDSketchTest, TestCanonicalCapacityAndCollapsingPartitionInvariance) {
                     const size_t end = (p + 1 == num_parts) ? values.size() : (p + 1) * part_size;
                     DDSketch part(tc.alpha);
                     for (size_t i = begin; i < end; ++i) {
-                        part.add(values[i]);
+                        ASSERT_TRUE(part.add(values[i]).ok());
                     }
                     ASSERT_TRUE(merged_obj.merge(part).ok());
                     const std::string part_wire = serialize_sketch(part);
@@ -1363,8 +1363,8 @@ TEST_F(DDSketchTest, TestCanonicalCapacityAndCollapsingPartitionInvariance) {
     // 4. Explicit custom max_bins (DDSketch(0.01, 512)) merged into uninitialized DDSketch() preserves max_bins() == 512.
     {
         DDSketch custom(0.01, 512);
-        custom.add(1.0);
-        custom.add(100.0);
+        ASSERT_TRUE(custom.add(1.0).ok());
+        ASSERT_TRUE(custom.add(100.0).ok());
         EXPECT_EQ(512U, custom.max_bins());
 
         DDSketch uninitialized;
@@ -1407,12 +1407,12 @@ TEST_F(DDSketchTest, TestDuplicateIndexMappingTighterMaxBinsCollapse) {
         EXPECT_DOUBLE_EQ(decoded.bin_value(5099), decoded.max_value());
 
         // Subsequent add() and merge() at an index below cur_min must safely collapse without overflow.
-        decoded.add(1.0);
+        ASSERT_TRUE(decoded.add(1.0).ok());
         EXPECT_EQ(5001ULL, decoded.total_count());
         EXPECT_DOUBLE_EQ(decoded.bin_value(3052), decoded.min_value());
 
         DDSketch small(0.01);
-        small.add(0.5);
+        ASSERT_TRUE(small.add(0.5).ok());
         ASSERT_TRUE(decoded.merge(small).ok());
         EXPECT_EQ(5002ULL, decoded.total_count());
         EXPECT_DOUBLE_EQ(decoded.bin_value(3052), decoded.min_value());
@@ -1433,12 +1433,12 @@ TEST_F(DDSketchTest, TestDuplicateIndexMappingTighterMaxBinsCollapse) {
         EXPECT_DOUBLE_EQ(-decoded.bin_value(5099), decoded.min_value());
         EXPECT_DOUBLE_EQ(-decoded.bin_value(3052), decoded.max_value());
 
-        decoded.add(-1.0);
+        ASSERT_TRUE(decoded.add(-1.0).ok());
         EXPECT_EQ(5001ULL, decoded.total_count());
         EXPECT_DOUBLE_EQ(-decoded.bin_value(3052), decoded.max_value());
 
         DDSketch small_neg(0.01);
-        small_neg.add(-0.5);
+        ASSERT_TRUE(small_neg.add(-0.5).ok());
         ASSERT_TRUE(decoded.merge(small_neg).ok());
         EXPECT_EQ(5002ULL, decoded.total_count());
         EXPECT_DOUBLE_EQ(-decoded.bin_value(3052), decoded.max_value());
@@ -1461,7 +1461,7 @@ TEST_F(DDSketchTest, TestDuplicateIndexMappingTighterMaxBinsCollapse) {
         EXPECT_DOUBLE_EQ(decoded.bin_value(3052), decoded.min_value());
         EXPECT_DOUBLE_EQ(decoded.bin_value(5099), decoded.max_value());
 
-        decoded.add(1.0);
+        ASSERT_TRUE(decoded.add(1.0).ok());
         EXPECT_EQ(31ULL, decoded.total_count());
         EXPECT_DOUBLE_EQ(decoded.bin_value(3052), decoded.min_value());
     }
@@ -1512,8 +1512,8 @@ TEST_F(DDSketchTest, TestExactNegativeIntegerFloorKey) {
     EXPECT_EQ(-3, sketch.key(0.24));
     EXPECT_EQ(-2, sketch.key(0.26));
 
-    sketch.add(0.5);
-    sketch.add(0.25);
+    ASSERT_TRUE(sketch.add(0.5).ok());
+    ASSERT_TRUE(sketch.add(0.25).ok());
     EXPECT_DOUBLE_EQ(sketch.bin_value(-2), sketch.quantile(0.0));
     EXPECT_DOUBLE_EQ(sketch.bin_value(-1), sketch.quantile(1.0));
     EXPECT_DOUBLE_EQ(0.5, sketch.cdf(sketch.bin_value(-2)));
@@ -1591,7 +1591,7 @@ TEST_F(DDSketchTest, TestSelfMergeSparseAndDense) {
     {
         DDSketch sketch(0.01);
         for (int i = 1; i <= 200; ++i) {
-            sketch.add(static_cast<double>(i));
+            ASSERT_TRUE(sketch.add(static_cast<double>(i)).ok());
         }
         const uint64_t before_total = sketch.total_count();
         const double before_p90 = sketch.quantile(0.9);
@@ -1606,6 +1606,76 @@ TEST_F(DDSketchTest, TestSelfMergeSparseAndDense) {
         Status st = huge.merge(huge);
         EXPECT_FALSE(st.ok());
         EXPECT_EQ(static_cast<uint64_t>(half_plus_one), huge.total_count());
+    }
+}
+
+TEST_F(DDSketchTest, TestUnweightedAddAndBatchCountLimit) {
+    // 1. Adding to same bin after reaching 2^53 fails with InvalidArgument and does not mutate count.
+    {
+        DDSketch sketch(0.01);
+        ASSERT_TRUE(sketch.add_weighted(1.0, static_cast<int64_t>(DDSketch::kMaxExactDoubleCount)).ok());
+        EXPECT_EQ(DDSketch::kMaxExactDoubleCount, sketch.total_count());
+
+        Status st = sketch.add(1.0);
+        EXPECT_TRUE(st.is_invalid_argument());
+        EXPECT_NE(st.message().find("ddsketch: total count exceeds 2^53"), std::string::npos);
+        EXPECT_EQ(DDSketch::kMaxExactDoubleCount, sketch.total_count());
+
+        // Non-finite values are still ignored cleanly at 2^53.
+        EXPECT_TRUE(sketch.add(std::numeric_limits<double>::quiet_NaN()).ok());
+        EXPECT_TRUE(sketch.add(std::numeric_limits<double>::infinity()).ok());
+        EXPECT_TRUE(sketch.add(-std::numeric_limits<double>::infinity()).ok());
+        EXPECT_EQ(DDSketch::kMaxExactDoubleCount, sketch.total_count());
+    }
+
+    // 2. Adding to a different positive/negative/zero bin after reaching 2^53 fails and keeps wire output valid.
+    {
+        DDSketch sketch(0.01);
+        ASSERT_TRUE(sketch.add_weighted(1.0, static_cast<int64_t>(DDSketch::kMaxExactDoubleCount)).ok());
+
+        EXPECT_TRUE(sketch.add(2.0).is_invalid_argument());
+        EXPECT_TRUE(sketch.add(-2.0).is_invalid_argument());
+        EXPECT_TRUE(sketch.add(0.0).is_invalid_argument());
+        EXPECT_EQ(DDSketch::kMaxExactDoubleCount, sketch.total_count());
+
+        std::string wire = serialize_sketch(sketch);
+        DDSketch decoded;
+        EXPECT_TRUE(decoded.deserialize(Slice(wire)).ok());
+        EXPECT_EQ(DDSketch::kMaxExactDoubleCount, decoded.total_count());
+    }
+
+    // 3. add_batch exceeding 2^53 fails atomically without mutating state or corrupting wire output.
+    {
+        DDSketch sketch(0.01);
+        ASSERT_TRUE(sketch.add_weighted(1.0, static_cast<int64_t>(DDSketch::kMaxExactDoubleCount - 1)).ok());
+
+        const double overflow_batch[3] = {1.0, 2.0, 3.0};
+        Status st = sketch.add_batch(overflow_batch, 3);
+        EXPECT_TRUE(st.is_invalid_argument());
+        EXPECT_NE(st.message().find("ddsketch: total count exceeds 2^53"), std::string::npos);
+        EXPECT_EQ(DDSketch::kMaxExactDoubleCount - 1, sketch.total_count());
+
+        std::string wire = serialize_sketch(sketch);
+        DDSketch decoded;
+        EXPECT_TRUE(decoded.deserialize(Slice(wire)).ok());
+        EXPECT_EQ(DDSketch::kMaxExactDoubleCount - 1, decoded.total_count());
+
+        // Batch containing non-finite entries plus 1 finite value fits exactly into remaining capacity = 1.
+        const double exact_batch[3] = {std::numeric_limits<double>::quiet_NaN(), 2.0,
+                                       std::numeric_limits<double>::infinity()};
+        EXPECT_TRUE(sketch.add_batch(exact_batch, 3).ok());
+        EXPECT_EQ(DDSketch::kMaxExactDoubleCount, sketch.total_count());
+
+        // Subsequent finite batch fails; non-finite-only batch still succeeds.
+        const double single[1] = {3.0};
+        EXPECT_TRUE(sketch.add_batch(single, 1).is_invalid_argument());
+        const double non_finite_only[2] = {std::numeric_limits<double>::quiet_NaN(),
+                                           -std::numeric_limits<double>::infinity()};
+        EXPECT_TRUE(sketch.add_batch(non_finite_only, 2).ok());
+        EXPECT_EQ(DDSketch::kMaxExactDoubleCount, sketch.total_count());
+
+        // Empty batch is always OK.
+        EXPECT_TRUE(sketch.add_batch(nullptr, 0).ok());
     }
 }
 
