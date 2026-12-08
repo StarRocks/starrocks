@@ -1494,4 +1494,119 @@ TEST_F(DDSketchTest, TestDuplicateIndexMappingTighterMaxBinsCollapse) {
     }
 }
 
+TEST_F(DDSketchTest, TestExactNegativeIntegerFloorKey) {
+    // relative_accuracy = 1/3 => gamma = (1 + 1/3) / (1 - 1/3) = 2.0
+    DDSketch sketch(1.0 / 3.0);
+    EXPECT_DOUBLE_EQ(2.0, sketch.gamma());
+
+    // Exact negative integer scaled values: log2(0.5) = -1.0, log2(0.25) = -2.0, log2(0.125) = -3.0
+    EXPECT_EQ(-1, sketch.key(0.5));
+    EXPECT_EQ(-2, sketch.key(0.25));
+    EXPECT_EQ(-3, sketch.key(0.125));
+    EXPECT_EQ(0, sketch.key(1.0));
+    EXPECT_EQ(1, sketch.key(2.0));
+
+    // Nearby non-integer scaled values still floor properly
+    EXPECT_EQ(-2, sketch.key(0.49));
+    EXPECT_EQ(-1, sketch.key(0.51));
+    EXPECT_EQ(-3, sketch.key(0.24));
+    EXPECT_EQ(-2, sketch.key(0.26));
+
+    sketch.add(0.5);
+    sketch.add(0.25);
+    EXPECT_DOUBLE_EQ(sketch.bin_value(-2), sketch.quantile(0.0));
+    EXPECT_DOUBLE_EQ(sketch.bin_value(-1), sketch.quantile(1.0));
+    EXPECT_DOUBLE_EQ(0.5, sketch.cdf(sketch.bin_value(-2)));
+    EXPECT_DOUBLE_EQ(1.0, sketch.cdf(sketch.bin_value(-1)));
+
+    // Exact negative integer scaled value produced via negative integer index_offset
+    std::string wire;
+    append_length_delimited(&wire, 1, make_index_mapping_msg(2.0, -5.0, DDSketch::kInterpolationNone));
+    DDSketch offset_sketch;
+    ASSERT_TRUE(offset_sketch.deserialize(Slice(wire)).ok());
+    EXPECT_EQ(-5, offset_sketch.key(1.0));
+    EXPECT_EQ(-6, offset_sketch.key(0.5));
+}
+
+TEST_F(DDSketchTest, TestSelfMergeSparseAndDense) {
+    // 1. Sparse CollapsingLowestDenseStore self-merge (up to kMaxSparseBins entries)
+    {
+        CollapsingLowestDenseStore store(2048);
+        for (int i = 0; i < static_cast<int>(CollapsingLowestDenseStore::kMaxSparseBins); ++i) {
+            store.add(i * 100, static_cast<uint64_t>(i + 1));
+        }
+        ASSERT_TRUE(store.is_sparse());
+        const uint64_t before_total = store.total_count();
+        const auto before_bins = store.sparse_bins();
+
+        store.merge(store);
+        EXPECT_TRUE(store.is_sparse());
+        EXPECT_EQ(before_total * 2, store.total_count());
+        ASSERT_EQ(before_bins.size(), store.sparse_bins().size());
+        for (size_t i = 0; i < before_bins.size(); ++i) {
+            EXPECT_EQ(before_bins[i].index, store.sparse_bins()[i].index);
+            EXPECT_EQ(before_bins[i].count * 2, store.sparse_bins()[i].count);
+        }
+    }
+
+    // 2. Dense CollapsingLowestDenseStore self-merge
+    {
+        CollapsingLowestDenseStore store(2048);
+        for (int i = 0; i < 100; ++i) {
+            store.add(10 + i, static_cast<uint64_t>(i + 1));
+        }
+        ASSERT_FALSE(store.is_sparse());
+        const uint64_t before_total = store.total_count();
+        const auto before_bins = store.bins();
+
+        store.merge(store);
+        EXPECT_FALSE(store.is_sparse());
+        EXPECT_EQ(before_total * 2, store.total_count());
+        ASSERT_EQ(before_bins.size(), store.bins().size());
+        for (size_t i = 0; i < before_bins.size(); ++i) {
+            EXPECT_EQ(before_bins[i] * 2, store.bins()[i]);
+        }
+    }
+
+    // 3. DDSketch self-merge in sparse mode (with positive, negative, and zero counts)
+    {
+        DDSketch sketch(0.01);
+        for (int i = 0; i < 12; ++i) {
+            const double v = std::pow(10.0, static_cast<double>(i));
+            ASSERT_TRUE(sketch.add_weighted(v, i + 1).ok());
+            ASSERT_TRUE(sketch.add_weighted(-v, i + 2).ok());
+        }
+        ASSERT_TRUE(sketch.add_weighted(0.0, 7).ok());
+        const uint64_t before_total = sketch.total_count();
+        const double before_p50 = sketch.quantile(0.5);
+        const double before_sum = sketch.sum();
+
+        ASSERT_TRUE(sketch.merge(sketch).ok());
+        EXPECT_EQ(before_total * 2, sketch.total_count());
+        EXPECT_DOUBLE_EQ(before_p50, sketch.quantile(0.5));
+        EXPECT_NEAR(before_sum * 2.0, sketch.sum(), std::abs(before_sum) * 1e-12 + 1e-9);
+    }
+
+    // 4. DDSketch self-merge in dense mode and overflow guard
+    {
+        DDSketch sketch(0.01);
+        for (int i = 1; i <= 200; ++i) {
+            sketch.add(static_cast<double>(i));
+        }
+        const uint64_t before_total = sketch.total_count();
+        const double before_p90 = sketch.quantile(0.9);
+        ASSERT_TRUE(sketch.merge(sketch).ok());
+        EXPECT_EQ(before_total * 2, sketch.total_count());
+        EXPECT_DOUBLE_EQ(before_p90, sketch.quantile(0.9));
+
+        // Self-merge overflow > 2^53 must fail cleanly without mutating state
+        DDSketch huge(0.01);
+        const int64_t half_plus_one = static_cast<int64_t>(DDSketch::kMaxExactDoubleCount / 2 + 1);
+        ASSERT_TRUE(huge.add_weighted(42.0, half_plus_one).ok());
+        Status st = huge.merge(huge);
+        EXPECT_FALSE(st.ok());
+        EXPECT_EQ(static_cast<uint64_t>(half_plus_one), huge.total_count());
+    }
+}
+
 } // namespace starrocks

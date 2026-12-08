@@ -1054,6 +1054,19 @@ void CollapsingLowestDenseStore::merge(const CollapsingLowestDenseStore& other) 
     if (other.is_empty()) {
         return;
     }
+    if (&other == this) {
+        if (is_sparse()) {
+            for (auto& entry : _sparse_bins) {
+                entry.count *= 2;
+            }
+        } else {
+            for (auto& c : _bins) {
+                c *= 2;
+            }
+        }
+        _total_count *= 2;
+        return;
+    }
     if (is_empty()) {
         if (other.is_sparse()) {
             const int64_t span = static_cast<int64_t>(other.max_index()) - static_cast<int64_t>(other.min_index()) + 1;
@@ -1304,7 +1317,7 @@ int32_t DDSketch::_key_positive(double abs_val) const {
         return _max_safe_bin_index;
     }
     const int32_t idx = static_cast<int32_t>(scaled);
-    const int32_t floored = (scaled >= 0.0) ? idx : (idx - 1);
+    const int32_t floored = (scaled >= 0.0 || scaled == static_cast<double>(idx)) ? idx : (idx - 1);
     if (floored < _min_safe_bin_index) {
         return _min_safe_bin_index;
     }
