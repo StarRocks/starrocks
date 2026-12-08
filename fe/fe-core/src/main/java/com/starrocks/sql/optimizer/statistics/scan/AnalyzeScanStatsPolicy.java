@@ -14,7 +14,6 @@
 
 package com.starrocks.sql.optimizer.statistics.scan;
 
-import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
 import com.starrocks.connector.statistics.StatisticsUtils;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
@@ -57,9 +56,9 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
                 decisions.add("single-table query: default statistics");
                 table = StatisticsUtils.buildDefaultStatistics(request.columns().keySet());
             } else {
-                Statistics metadata = ScanStatsPolicy.partitionMetadata(request, sources);
+                Statistics metadata = ScanStatsPolicy.fileMetadata(request, sources);
                 if (metadata != null) {
-                    decisions.add("row count from snapshot partition metadata");
+                    decisions.add("row count from the file-level metadata");
                 } else {
                     metadata = sources.connectorMetadata(request);
                 }
@@ -93,7 +92,6 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
                                                               List<String> decisions) {
         if (request.predicate() == null || statistics == null
                 || statistics.getStatsSource() != Statistics.StatsSource.ANALYZE
-                || Config.external_analyzed_partition_stats_max_partitions <= 0
                 || request.isIncrementalRead()) {
             return statistics;
         }

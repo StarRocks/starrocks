@@ -22,7 +22,6 @@ import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.PredicateSearchKey;
 import com.starrocks.connector.iceberg.TableTestBase;
 import com.starrocks.sql.analyzer.AnalyzeTestUtil;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -78,7 +77,7 @@ public class IcebergStatisticProviderTest extends TableTestBase {
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
                 .setTableVersionRange(version)
                 .build();
-        Statistics statistics = statisticProvider.getTableStatistics(icebergTable, colRefToColumnMetaMap, null, params);
+        Statistics statistics = fileLevelStatistics(statisticProvider, icebergTable, colRefToColumnMetaMap, params, null);
         Assertions.assertEquals(1.0, statistics.getOutputRowCount(), 0.001);
     }
 
@@ -120,8 +119,8 @@ public class IcebergStatisticProviderTest extends TableTestBase {
 
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder().
                 setTableVersionRange(TvrTableSnapshot.empty()).build();
-        Statistics statistics = statisticProvider.getTableStatistics(icebergTable, colRefToColumnMetaMap,
-                null, params);
+        Statistics statistics = fileLevelStatistics(statisticProvider, icebergTable, colRefToColumnMetaMap, params,
+                null);
         Assertions.assertEquals(1.0, statistics.getOutputRowCount(), 0.001);
     }
 
@@ -141,15 +140,12 @@ public class IcebergStatisticProviderTest extends TableTestBase {
         TvrVersionRange version = TvrTableSnapshot.of(Optional.of(mockedNativeTableB.currentSnapshot().snapshotId()));
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder().setTableVersionRange(version).build();
 
-        PredicateSearchKey key = PredicateSearchKey.of(icebergTable.getCatalogDBName(),
-                icebergTable.getCatalogTableName(), params);
-        statisticProvider.putIcebergFileStats(key, fileStats);
 
         Map<ColumnRefOperator, Column> colRefToColumnMetaMap = new HashMap<>();
         ColumnRefOperator k1Ref = new ColumnRefOperator(3, IntegerType.INT, "k1", true);
         colRefToColumnMetaMap.put(k1Ref, new Column("k1", IntegerType.INT));
 
-        Statistics statistics = statisticProvider.getTableStatistics(icebergTable, colRefToColumnMetaMap, null, params);
+        Statistics statistics = fileLevelStatistics(statisticProvider, icebergTable, colRefToColumnMetaMap, params, fileStats);
         ColumnStatistic k1Stat = statistics.getColumnStatistic(k1Ref);
 
         Assertions.assertTrue(k1Stat.getDistinctValuesCount() > 1.0,
@@ -172,15 +168,12 @@ public class IcebergStatisticProviderTest extends TableTestBase {
         TvrVersionRange version = TvrTableSnapshot.of(Optional.of(mockedNativeTableB.currentSnapshot().snapshotId()));
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder().setTableVersionRange(version).build();
 
-        PredicateSearchKey key = PredicateSearchKey.of(icebergTable.getCatalogDBName(),
-                icebergTable.getCatalogTableName(), params);
-        statisticProvider.putIcebergFileStats(key, fileStats);
 
         Map<ColumnRefOperator, Column> colRefToColumnMetaMap = new HashMap<>();
         ColumnRefOperator k1Ref = new ColumnRefOperator(3, IntegerType.INT, "k1", true);
         colRefToColumnMetaMap.put(k1Ref, new Column("k1", IntegerType.INT));
 
-        Statistics statistics = statisticProvider.getTableStatistics(icebergTable, colRefToColumnMetaMap, null, params);
+        Statistics statistics = fileLevelStatistics(statisticProvider, icebergTable, colRefToColumnMetaMap, params, fileStats);
         ColumnStatistic k1Stat = statistics.getColumnStatistic(k1Ref);
 
         Assertions.assertTrue(k1Stat.getDistinctValuesCount() <= 1.0,
@@ -209,15 +202,12 @@ public class IcebergStatisticProviderTest extends TableTestBase {
         TvrVersionRange version = TvrTableSnapshot.of(Optional.of(mockedNativeTableB.currentSnapshot().snapshotId()));
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder().setTableVersionRange(version).build();
 
-        PredicateSearchKey key = PredicateSearchKey.of(icebergTable.getCatalogDBName(),
-                icebergTable.getCatalogTableName(), params);
-        statisticProvider.putIcebergFileStats(key, fileStats);
 
         Map<ColumnRefOperator, Column> colRefToColumnMetaMap = new HashMap<>();
         ColumnRefOperator k1Ref = new ColumnRefOperator(3, IntegerType.INT, "k1", true);
         colRefToColumnMetaMap.put(k1Ref, new Column("k1", IntegerType.INT));
 
-        Statistics statistics = statisticProvider.getTableStatistics(icebergTable, colRefToColumnMetaMap, null, params);
+        Statistics statistics = fileLevelStatistics(statisticProvider, icebergTable, colRefToColumnMetaMap, params, fileStats);
         ColumnStatistic k1Stat = statistics.getColumnStatistic(k1Ref);
 
         // rangeNdv = min(10000, 100)=100; sizeNdv = min(10000, 10000000/4)=10000; result = min(100,10000) = 100
@@ -247,15 +237,12 @@ public class IcebergStatisticProviderTest extends TableTestBase {
         TvrVersionRange version = TvrTableSnapshot.of(Optional.of(mockedNativeTableB.currentSnapshot().snapshotId()));
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder().setTableVersionRange(version).build();
 
-        PredicateSearchKey key = PredicateSearchKey.of(icebergTable.getCatalogDBName(),
-                icebergTable.getCatalogTableName(), params);
-        statisticProvider.putIcebergFileStats(key, fileStats);
 
         Map<ColumnRefOperator, Column> colRefToColumnMetaMap = new HashMap<>();
         ColumnRefOperator k1Ref = new ColumnRefOperator(3, IntegerType.INT, "k1", true);
         colRefToColumnMetaMap.put(k1Ref, new Column("k1", IntegerType.INT));
 
-        Statistics statistics = statisticProvider.getTableStatistics(icebergTable, colRefToColumnMetaMap, null, params);
+        Statistics statistics = fileLevelStatistics(statisticProvider, icebergTable, colRefToColumnMetaMap, params, fileStats);
         ColumnStatistic k1Stat = statistics.getColumnStatistic(k1Ref);
 
         // sizeNdv = 2000/4 = 500 < rangeNdv=10000 → result = 500
@@ -327,9 +314,6 @@ public class IcebergStatisticProviderTest extends TableTestBase {
                 .setTableVersionRange(version)
                 .build();
 
-        PredicateSearchKey key = PredicateSearchKey.of(icebergTable.getCatalogDBName(),
-                icebergTable.getCatalogTableName(), params);
-        statisticProvider.putIcebergFileStats(key, fileStats);
 
         Map<ColumnRefOperator, Column> colRefToColumnMetaMap = new HashMap<>();
         ColumnRefOperator k1Ref = new ColumnRefOperator(3, IntegerType.INT, "k1", true);
@@ -337,7 +321,7 @@ public class IcebergStatisticProviderTest extends TableTestBase {
         colRefToColumnMetaMap.put(k1Ref, new Column("k1", IntegerType.INT));
         colRefToColumnMetaMap.put(k2Ref, new Column("k2", IntegerType.INT));
 
-        Statistics statistics = statisticProvider.getTableStatistics(icebergTable, colRefToColumnMetaMap, null, params);
+        Statistics statistics = fileLevelStatistics(statisticProvider, icebergTable, colRefToColumnMetaMap, params, fileStats);
 
         // k1 (fieldId=1): averageRowSize = max(50.0/2, 4) = 25.0
         ColumnStatistic k1Stat = statistics.getColumnStatistic(k1Ref);
@@ -388,15 +372,12 @@ public class IcebergStatisticProviderTest extends TableTestBase {
                 .setTableVersionRange(version)
                 .build();
 
-        PredicateSearchKey key = PredicateSearchKey.of(icebergTable.getCatalogDBName(),
-                icebergTable.getCatalogTableName(), params);
-        statisticProvider.putIcebergFileStats(key, fileStats);
 
         Map<ColumnRefOperator, Column> colRefToColumnMetaMap = new HashMap<>();
         ColumnRefOperator k1Ref = new ColumnRefOperator(3, IntegerType.INT, "k1", true);
         colRefToColumnMetaMap.put(k1Ref, new Column("k1", IntegerType.INT));
 
-        Statistics statistics = statisticProvider.getTableStatistics(icebergTable, colRefToColumnMetaMap, null, params);
+        Statistics statistics = fileLevelStatistics(statisticProvider, icebergTable, colRefToColumnMetaMap, params, fileStats);
 
         ColumnStatistic k1Stat = statistics.getColumnStatistic(k1Ref);
         Assertions.assertEquals(25.0, k1Stat.getAverageRowSize(), 0.001);
@@ -418,15 +399,12 @@ public class IcebergStatisticProviderTest extends TableTestBase {
                 .setTableVersionRange(version)
                 .build();
 
-        PredicateSearchKey key = PredicateSearchKey.of(icebergTable.getCatalogDBName(),
-                icebergTable.getCatalogTableName(), params);
-        statisticProvider.putIcebergFileStats(key, fileStats);
 
         Map<ColumnRefOperator, Column> colRefToColumnMetaMap = new HashMap<>();
         ColumnRefOperator k1Ref = new ColumnRefOperator(3, IntegerType.INT, "k1", true);
         colRefToColumnMetaMap.put(k1Ref, new Column("k1", IntegerType.INT));
 
-        Statistics statistics = statisticProvider.getTableStatistics(icebergTable, colRefToColumnMetaMap, null, params);
+        Statistics statistics = fileLevelStatistics(statisticProvider, icebergTable, colRefToColumnMetaMap, params, fileStats);
 
         // No columnSizes → fallback to type size (INT = 4 bytes)
         ColumnStatistic k1Stat = statistics.getColumnStatistic(k1Ref);
@@ -488,9 +466,6 @@ public class IcebergStatisticProviderTest extends TableTestBase {
                 .setTableVersionRange(version)
                 .build();
 
-        PredicateSearchKey key = PredicateSearchKey.of(icebergTable.getCatalogDBName(),
-                icebergTable.getCatalogTableName(), params);
-        statisticProvider.putIcebergFileStats(key, fileStats);
 
         Map<ColumnRefOperator, Column> colRefToColumnMetaMap = new HashMap<>();
         ColumnRefOperator k1Ref = new ColumnRefOperator(3, IntegerType.INT, "k1", true);
@@ -498,7 +473,7 @@ public class IcebergStatisticProviderTest extends TableTestBase {
         colRefToColumnMetaMap.put(k1Ref, new Column("k1", IntegerType.INT));
         colRefToColumnMetaMap.put(k2Ref, new Column("k2", IntegerType.INT));
 
-        Statistics statistics = statisticProvider.getTableStatistics(icebergTable, colRefToColumnMetaMap, null, params);
+        Statistics statistics = fileLevelStatistics(statisticProvider, icebergTable, colRefToColumnMetaMap, params, fileStats);
 
         ColumnStatistic k1Stat = statistics.getColumnStatistic(k1Ref);
         ColumnStatistic k2Stat = statistics.getColumnStatistic(k2Ref);
@@ -729,9 +704,6 @@ public class IcebergStatisticProviderTest extends TableTestBase {
                 .setTableVersionRange(version)
                 .build();
 
-        PredicateSearchKey key = PredicateSearchKey.of(icebergTable.getCatalogDBName(),
-                icebergTable.getCatalogTableName(), params);
-        statisticProvider.putIcebergFileStats(key, fileStats);
 
         Map<ColumnRefOperator, Column> colRefToColumnMetaMap = new HashMap<>();
         ColumnRefOperator k1Ref = new ColumnRefOperator(3, IntegerType.INT, "k1", true);
@@ -739,7 +711,7 @@ public class IcebergStatisticProviderTest extends TableTestBase {
         colRefToColumnMetaMap.put(k1Ref, new Column("k1", IntegerType.INT));
         colRefToColumnMetaMap.put(k2Ref, new Column("k2", IntegerType.INT));
 
-        Statistics statistics = statisticProvider.getTableStatistics(icebergTable, colRefToColumnMetaMap, null, params);
+        Statistics statistics = fileLevelStatistics(statisticProvider, icebergTable, colRefToColumnMetaMap, params, fileStats);
 
         // k1: columnSizes = 5000 + 7500 = 12500, recordCount = 500
         //     averageRowSize = max(12500/500, 4) = max(25.0, 4) = 25.0
@@ -764,14 +736,11 @@ public class IcebergStatisticProviderTest extends TableTestBase {
                 "table_name", "", Lists.newArrayList(), mockedNativeTableB, Maps.newHashMap());
         TvrVersionRange version = TvrTableSnapshot.of(Optional.of(mockedNativeTableB.currentSnapshot().snapshotId()));
         GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder().setTableVersionRange(version).build();
-        statisticProvider.putIcebergFileStats(
-                PredicateSearchKey.of(icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), params),
-                fileStats);
         Map<ColumnRefOperator, Column> colMap = new HashMap<>();
         // "k1" matches fieldId=1 in SCHEMA_B — getColFieldId resolves correctly
         ColumnRefOperator k1Ref = new ColumnRefOperator(3, k1StarRocksType, "k1", true);
         colMap.put(k1Ref, new Column("k1", k1StarRocksType));
-        return statisticProvider.getTableStatistics(icebergTable, colMap, null, params);
+        return fileLevelStatistics(statisticProvider, icebergTable, colMap, params, fileStats);
     }
 
     @Test
@@ -902,4 +871,17 @@ public class IcebergStatisticProviderTest extends TableTestBase {
         Assertions.assertEquals(100.0, k1Stat.getDistinctValuesCount(), 0.001);
     }
 
+
+    // The statistics of a scan whose files aggregate to `fileStats` (null: no file counted).
+    private static Statistics fileLevelStatistics(IcebergStatisticProvider provider, IcebergTable table,
+                                                  Map<ColumnRefOperator, Column> columns, GetRemoteFilesParams params,
+                                                  IcebergFileStats fileStats) {
+        TvrVersionRange version = params.getTableVersionRange();
+        boolean counted = fileStats != null && version.end().isPresent();
+        return Statistics.builder()
+                .setOutputRowCount(Math.max(counted ? fileStats.getLiveRecordCount() : 1, 1))
+                .addColumnStatistics(provider.buildFileLevelColumnStatistics(table, columns, null, version,
+                        counted ? fileStats : null))
+                .build();
+    }
 }
