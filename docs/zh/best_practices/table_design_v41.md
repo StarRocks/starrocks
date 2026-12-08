@@ -29,6 +29,10 @@ products: [oss, enterprise, cloud, anywhere]
 
 之所以会有这样的转变，是因为从 v4.1 开始，单个 Tablet 已经能够充分利用所在机器的资源并行执行。
 
+:::tip 已有表无需调整分桶数
+本节的建议主要用于新建表。升级到 v4.1 后，已有表即使按旧规则使用 1 GB 左右的分桶，也不必改成这里推荐的大小：1 GB 左右的分桶在 v4.1 上的表现不会比 v4.0 差，如果之前性能没有问题，可以继续使用。只有当 Tablet 数量过多导致性能问题时，例如查询、导入或 Compaction 的开销明显增大、延迟抖动，再考虑减少分桶数，方法参见下文[其他注意事项](#other-considerations)。
+:::
+
 ### 为什么 v4.0 要把 Tablet 控制在 1 GB 左右
 
 在 v4.0 中，单个 Tablet 的导入、Publish 和 Compaction 都只能单线程执行。Tablet 越大，这些任务耗时越长，数据摄入明显变慢。因此，以前的建议是把每个 Tablet 控制在 1 GB 左右，用更多的 Tablet 换取并行度。
@@ -48,7 +52,7 @@ Tablet 内部的并行只发生在 Tablet 所在的那台机器上，无法跨�
 1. **单个 Tablet 不宜过大**：建议不超过 100 GB，否则单台机器会成为瓶颈。
 2. **Tablet 个数要和节点个数匹配**：Tablet 太少，部分节点无事可做，集群算力用不满。
 
-另一方面，Tablet 过多也有代价：元数据增多，查询、导入和 Compaction 的额外开销变大，延迟也更容易抖动。所以 v4.1 起也不再建议沿用 1 GB 左右的分桶。
+另一方面，Tablet 过多也有代价：元数据增多，查询、导入和 Compaction 的额外开销变大，延迟也更容易抖动。所以 v4.1 起新建表时，也不再建议沿用 1 GB 左右的分桶。
 
 ![单个 Tablet 大小的推荐区间](../_assets/best_practices/table_design_v41/tablet_size_range.svg)
 
@@ -80,13 +84,13 @@ Tablet 内部的并行只发生在 Tablet 所在的那台机器上，无法跨�
 | 400 GB           | 16                  | 25 GB            | 16 |
 | 3 TB             | 16                  | 约 190 GB，过大  | 64（3 TB / 50 GB = 60，向上取整为 8 的倍数），每个 Tablet 约 47 GB |
 
-### 其他注意事项
+### 其他注意事项 {#other-considerations}
 
 - **分桶数针对的是单个分区**。分桶数是每个分区各自的 Tablet 数，而导入和查询往往只涉及少数分区（例如最新一天），所以上述规则要按单个分区来满足。同时，表的 Tablet 总数等于分区数乘以分桶数。如果分区数据量普遍很小，导致 Tablet 总数过多，可以考虑调大分区粒度，参见 [分区](./partitioning.md)。
 - **分桶键**：仍需选择基数高、分布均匀的列，避免数据倾斜，参见 [分桶](./bucketing.md)。
 - **建表时显式指定分桶数**：在 `DISTRIBUTED BY HASH(...) BUCKETS <num>` 中写明按上述方法算出的分桶数。
 - **定期检查**：通过 [SHOW PARTITIONS](../sql-reference/sql-statements/table_bucket_part_index/SHOW_PARTITIONS.md) 查看各分区的 `Buckets` 和 `DataSize`，估算单个 Tablet 的大小。
-- **扩容后调整**：如果集群扩容后分桶数已不足 CN 节点数，可以使用 [ALTER TABLE](../sql-reference/sql-statements/table_bucket_part_index/ALTER_TABLE.md) 修改整张表或指定分区的分桶数，例如：
+- **调整分桶数**：如果集群扩容后分桶数已不足 CN 节点数，或者已有表因 Tablet 过多出现性能问题，可以使用 [ALTER TABLE](../sql-reference/sql-statements/table_bucket_part_index/ALTER_TABLE.md) 修改整张表或指定分区的分桶数，例如：
 
   ```sql
   -- 修改指定分区的分桶数

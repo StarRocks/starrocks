@@ -29,6 +29,10 @@ This topic applies only to **shared-data clusters** of v4.1 and later. For share
 
 The change is possible because, from v4.1 onwards, a single tablet can make full use of the resources of the node it is on.
 
+:::tip Existing tables do not need new bucket counts
+The recommendations in this section are mainly for new tables. After you upgrade to v4.1, existing tables that use buckets of about 1 GB under the earlier rule do not need to be changed to the sizes recommended here. Buckets of about 1 GB perform no worse in v4.1 than in v4.0, so if performance has been fine, keep using them. Consider reducing the bucket count only when too many tablets cause performance problems, for example noticeably higher overhead for queries, loading, or compaction, or latency jitter. For how to change it, see [Other considerations](#other-considerations).
+:::
+
 ### Why v4.0 keeps tablets at about 1 GB
 
 In v4.0, loading, publish, and compaction of a single tablet each run in a single thread. The larger a tablet becomes, the longer these tasks take, and data ingestion slows down noticeably. That is why the earlier recommendation was to keep each tablet at about 1 GB and gain parallelism from a larger number of tablets.
@@ -48,7 +52,7 @@ The parallel work inside a tablet runs only on the node that hosts the tablet. I
 1. **A tablet should not be too large.** Keep each tablet at no more than 100 GB. Beyond that, the single node becomes the bottleneck.
 2. **The number of tablets should match the number of nodes.** With too few tablets, some nodes have nothing to do and the cluster's compute capacity is not fully used.
 
-On the other hand, too many tablets also come at a cost: more metadata, more overhead for queries, loading, and compaction, and more latency jitter. Therefore, from v4.1 onwards, 1 GB buckets are no longer recommended.
+On the other hand, too many tablets also come at a cost: more metadata, more overhead for queries, loading, and compaction, and more latency jitter. Therefore, from v4.1 onwards, buckets of about 1 GB are no longer recommended for new tables.
 
 ![Recommended range of tablet size](../_assets/best_practices/table_design_v41/tablet_size_range.svg)
 
@@ -80,13 +84,13 @@ The following examples assume a cluster with 8 CN nodes:
 | 400 GB                     | 16                       | 25 GB       | 16 |
 | 3 TB                       | 16                       | About 190 GB, too large | 64 (3 TB / 50 GB = 60, rounded up to a multiple of 8), about 47 GB per tablet |
 
-### Other considerations
+### Other considerations {#other-considerations}
 
 - **The bucket count applies to each partition.** The bucket count is the number of tablets in each partition, and loads and queries often touch only a few partitions (for example, the latest day), so apply the rules above to a single partition. Meanwhile, the total number of tablets of a table is the number of partitions multiplied by the bucket count. If most partitions hold little data and the total number of tablets grows too large, consider a coarser partition granularity. See [Partitioning](./partitioning.md).
 - **Bucketing key**: Still choose a column with high cardinality and even distribution to avoid data skew. See [Bucketing](./bucketing.md).
 - **Specify the bucket count explicitly**: Write the bucket count calculated above in `DISTRIBUTED BY HASH(...) BUCKETS <num>` when you create the table.
 - **Check regularly**: Use [SHOW PARTITIONS](../sql-reference/sql-statements/table_bucket_part_index/SHOW_PARTITIONS.md) to view `Buckets` and `DataSize` of each partition, and estimate the tablet size.
-- **Adjust after scale-out**: If the bucket count falls below the number of CN nodes after scale-out, use [ALTER TABLE](../sql-reference/sql-statements/table_bucket_part_index/ALTER_TABLE.md) to change the bucket count of the whole table or of specific partitions. For example:
+- **Adjust the bucket count**: If the bucket count falls below the number of CN nodes after scale-out, or an existing table has performance problems because of too many tablets, use [ALTER TABLE](../sql-reference/sql-statements/table_bucket_part_index/ALTER_TABLE.md) to change the bucket count of the whole table or of specific partitions. For example:
 
   ```sql
   -- Change the bucket count of specific partitions.
