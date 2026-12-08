@@ -100,7 +100,11 @@ public class CTASAnalyzer {
         if (createTableStmt.getColumnDefs().isEmpty()) {
             for (int i = 0; i < allFields.size(); i++) {
                 Field field = allFields.get(i);
-                Type type = AnalyzerUtils.transformTableColumnType(field.getType(),
+                Type fieldType = field.getType();
+                if (fieldType.isGeoType() || fieldType.hasNestedGeoType()) {
+                    throw new SemanticException("Unsupported data type: " + fieldType.toSql());
+                }
+                Type type = AnalyzerUtils.transformTableColumnType(fieldType,
                         createTableStmt.isOlapEngine(), /* preferStringForVarchar */ false);
                 // Leave inferred nullability implicit so CREATE TABLE can apply primary key constraints.
                 Boolean allowNull = field.isNullable() ? null : Boolean.FALSE;

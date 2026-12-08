@@ -1,0 +1,7 @@
+-- name: test_geo_type_syntax
+SELECT ST_AsText(CAST(ST_GeogFromText('POINT (1 2)') AS GEOGRAPHY));
+SELECT ST_AsText(CAST(ST_GeomFromText('POINT (1 2)', 'EPSG:03857') AS GEOMETRY('EPSG:03857')));
+function: assert_query_error_contains("SELECT ST_AsText(CAST(ST_GeomFromText('POINT (1 2)', 'EPSG:03857') AS GEOMETRY('EPSG:3857')))", "Invalid type cast from GEOMETRY('EPSG:03857') to GEOMETRY('EPSG:3857')")
+SELECT cardinality(ARRAY<GEOGRAPHY>[]), cardinality(ARRAY<GEOGRAPHY>[NULL]);
+SELECT cardinality(ARRAY<GEOMETRY('EPSG:03857')>[]), cardinality(ARRAY<GEOMETRY('EPSG:03857')>[NULL]);
+function: assert_query_error_contains("CREATE TABLE geo_type_ddl_${uuid0} (id INT, g GEOMETRY('EPSG:03857')) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')", "Unsupported data type: GEOMETRY('EPSG:03857')")
