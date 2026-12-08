@@ -1497,10 +1497,10 @@ TEST_F(BuiltinInvertedIndexTest, test_numeric_ne_and_not_in_seek_drop_null_rows)
     }
 }
 
-
 // Writes a builtin inverted index of |values| with the english parser and, if |gram_num| > 0, an ngram index.
-static void write_english_gin(MemoryFileSystem* fs, const std::string& file_name, const std::vector<std::string>& values,
-                              int32_t gram_num, TabletIndex* tablet_index, ColumnMetaPB* meta) {
+static void write_english_gin(MemoryFileSystem* fs, const std::string& file_name,
+                              const std::vector<std::string>& values, int32_t gram_num, TabletIndex* tablet_index,
+                              ColumnMetaPB* meta) {
     tablet_index->add_index_properties(INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_ENGLISH);
     if (gram_num > 0) {
         tablet_index->add_index_properties(INVERTED_INDEX_DICT_GRAM_NUM_KEY, std::to_string(gram_num));
