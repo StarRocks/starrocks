@@ -21,9 +21,11 @@ import com.starrocks.catalog.ColocateTableIndex.GroupId;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.LocalTablet.TabletHealthStatus;
+import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Replica;
+import com.starrocks.catalog.Tablet;
 import com.starrocks.clone.ColocateMatchResult.Status;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
@@ -49,6 +51,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -675,6 +678,148 @@ public class ColocateTableBalancerLockTest {
             clusterInfo.dropBackend(extraBe);
             colocateIndex.removeTable(t1.getId(), t1, false);
             colocateIndex.removeTable(t2.getId(), t2, false);
+        }
+    }
+
+    @Test
+    public void testAbortWhenTabletBecomesNullAfterBlockingAddYield() throws Exception {
+        starRocksAssert.withDatabase("db_tablet_null_yield").useDatabase("db_tablet_null_yield")
+                .withTable("CREATE TABLE db_tablet_null_yield.t_null_yield(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 2 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_null_yield');");
+
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        Database db = globalStateMgr.getLocalMetastore().getDb("db_tablet_null_yield");
+        OlapTable tbl = (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_null_yield");
+        ColocateTableIndex colocateIndex = globalStateMgr.getColocateTableIndex();
+        GroupId groupId = colocateIndex.getGroup(tbl.getId());
+
+        MaterializedIndex baseIndex = tbl.getPartitions().iterator().next()
+                .getDefaultPhysicalPartition().getLatestBaseIndex();
+        List<Long> tabletIds = baseIndex.getTabletIdsInOrder();
+        long secondTabletId = tabletIds.get(1);
+        Tablet secondTablet = baseIndex.getTablet(secondTabletId);
+        Map<Long, Tablet> idToTablets = Deencapsulation.getField(baseIndex, "idToTablets");
+
+        try {
+            // Make bucket 0 mismatched so it yields inside blockingAddTabletCtxToScheduler
+            colocateIndex.addBackendsPerBucketSeq(groupId,
+                    Lists.<List<Long>>newArrayList(Lists.newArrayList(99999999L), Lists.newArrayList(99999999L)));
+
+            new MockUp<LocalTablet>() {
+                @Mock
+                public boolean readyToBeRepaired(TabletHealthStatus status, TabletSchedCtx.Priority priority) {
+                    return true;
+                }
+            };
+
+            AtomicInteger blockingAddCalls = new AtomicInteger(0);
+            new MockUp<TabletScheduler>() {
+                @Mock
+                public Pair<Boolean, Long> blockingAddTabletCtxToScheduler(TabletSchedCtx ctx, boolean force,
+                                                                           YieldableLock heldLock)
+                        throws Exception {
+                    blockingAddCalls.incrementAndGet();
+                    heldLock.sleepUnlocked(1);
+                    // Simulate in-place mutation during yield so lookup of tablet 1 returns null
+                    idToTablets.remove(secondTabletId);
+                    return Pair.create(true, 10L);
+                }
+            };
+
+            ColocateMatchResult result = Deencapsulation.invoke(BALANCER, "doMatchOneGroup",
+                    groupId, false, globalStateMgr, colocateIndex, globalStateMgr.getTabletScheduler());
+            Assertions.assertEquals(1, blockingAddCalls.get());
+            Assertions.assertEquals(Status.UNKNOWN, result.status,
+                    "Null tablet lookup after lock yield must abort with UNKNOWN instead of silently skipping");
+        } finally {
+            idToTablets.put(secondTabletId, secondTablet);
+            colocateIndex.removeTable(tbl.getId(), tbl, false);
+        }
+    }
+
+    @Test
+    public void testAbortWhenTabletLookupReturnsNullInsteadOfStable() throws Exception {
+        starRocksAssert.withDatabase("db_tablet_null_stable").useDatabase("db_tablet_null_stable")
+                .withTable("CREATE TABLE db_tablet_null_stable.t_null_stable(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 2 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_null_stable');");
+
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        Database db = globalStateMgr.getLocalMetastore().getDb("db_tablet_null_stable");
+        OlapTable tbl = (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_null_stable");
+        ColocateTableIndex colocateIndex = globalStateMgr.getColocateTableIndex();
+        GroupId groupId = colocateIndex.getGroup(tbl.getId());
+
+        MaterializedIndex baseIndex = tbl.getPartitions().iterator().next()
+                .getDefaultPhysicalPartition().getLatestBaseIndex();
+        List<Long> tabletIds = baseIndex.getTabletIdsInOrder();
+        long secondTabletId = tabletIds.get(1);
+        Tablet secondTablet = baseIndex.getTablet(secondTabletId);
+        Map<Long, Tablet> idToTablets = Deencapsulation.getField(baseIndex, "idToTablets");
+
+        try {
+            idToTablets.remove(secondTabletId);
+            ColocateMatchResult result = Deencapsulation.invoke(BALANCER, "doMatchOneGroup",
+                    groupId, false, globalStateMgr, colocateIndex, globalStateMgr.getTabletScheduler());
+            Assertions.assertEquals(Status.UNKNOWN, result.status,
+                    "Null tablet lookup must abort with UNKNOWN instead of silently returning STABLE");
+        } finally {
+            idToTablets.put(secondTabletId, secondTablet);
+            colocateIndex.removeTable(tbl.getId(), tbl, false);
+        }
+    }
+
+    @Test
+    public void testAbortWhenBucketCountDivergesAfterBlockingAddYield() throws Exception {
+        starRocksAssert.withDatabase("db_bucket_diverge").useDatabase("db_bucket_diverge")
+                .withTable("CREATE TABLE db_bucket_diverge.t_diverge(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 2 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_diverge');");
+
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        Database db = globalStateMgr.getLocalMetastore().getDb("db_bucket_diverge");
+        OlapTable tbl = (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_diverge");
+        ColocateTableIndex colocateIndex = globalStateMgr.getColocateTableIndex();
+        GroupId groupId = colocateIndex.getGroup(tbl.getId());
+
+        MaterializedIndex baseIndex = tbl.getPartitions().iterator().next()
+                .getDefaultPhysicalPartition().getLatestBaseIndex();
+        List<Long> tabletIds = baseIndex.getTabletIdsInOrder();
+        long secondTabletId = tabletIds.get(1);
+
+        try {
+            colocateIndex.addBackendsPerBucketSeq(groupId,
+                    Lists.<List<Long>>newArrayList(Lists.newArrayList(99999999L), Lists.newArrayList(99999999L)));
+
+            new MockUp<LocalTablet>() {
+                @Mock
+                public boolean readyToBeRepaired(TabletHealthStatus status, TabletSchedCtx.Priority priority) {
+                    return true;
+                }
+            };
+
+            AtomicInteger blockingAddCalls = new AtomicInteger(0);
+            new MockUp<TabletScheduler>() {
+                @Mock
+                public Pair<Boolean, Long> blockingAddTabletCtxToScheduler(TabletSchedCtx ctx, boolean force,
+                                                                           YieldableLock heldLock)
+                        throws Exception {
+                    blockingAddCalls.incrementAndGet();
+                    heldLock.sleepUnlocked(1);
+                    // Shrink tablets in baseIndex during yield so index size diverges from backendBucketsSeq & snapshot
+                    baseIndex.removeTablet(secondTabletId);
+                    return Pair.create(true, 10L);
+                }
+            };
+
+            ColocateMatchResult result = Deencapsulation.invoke(BALANCER, "doMatchOneGroup",
+                    groupId, false, globalStateMgr, colocateIndex, globalStateMgr.getTabletScheduler());
+            Assertions.assertEquals(1, blockingAddCalls.get());
+            Assertions.assertEquals(Status.UNKNOWN, result.status,
+                    "Post-yield bucket-count divergence must abort with UNKNOWN");
+        } finally {
+            colocateIndex.removeTable(tbl.getId(), tbl, false);
         }
     }
 }
