@@ -57,12 +57,9 @@ public final class ColumnDict extends StatsVersion {
     };
 
     private final ImmutableMap<ByteBuffer, Integer> dict;
-<<<<<<< HEAD
     private final long contentIdentity;
-=======
     // Serialized dict bytes, precomputed so the cache weigher is O(1).
     private final int byteSize;
->>>>>>> 6eb3c77 ([Enhancement] Bound global dict cache by total bytes size, instead of number of elements. (#76070))
     // olap table use time info as version info.
     // table on lake use num as version, collectedVersion means historical version num,
     // while version means version in current period.
@@ -73,18 +70,15 @@ public final class ColumnDict extends StatsVersion {
         Preconditions.checkState(!dict.isEmpty() && dict.size() <= Config.low_cardinality_threshold + 1,
                 "dict size %s is illegal", dict.size());
         this.dict = dict;
-<<<<<<< HEAD
         this.contentIdentity = computeContentIdentity(dict);
-=======
         this.byteSize = computeByteSize(dict);
->>>>>>> 6eb3c77 ([Enhancement] Bound global dict cache by total bytes size, instead of number of elements. (#76070))
     }
 
     public ColumnDict(ImmutableMap<ByteBuffer, Integer> dict, long collectedVersion, long version) {
         super(collectedVersion, version);
         this.dict = dict;
-<<<<<<< HEAD
         this.contentIdentity = computeContentIdentity(dict);
+        this.byteSize = computeByteSize(dict);
     }
 
     private static long computeContentIdentity(ImmutableMap<ByteBuffer, Integer> dict) {
@@ -99,8 +93,6 @@ public final class ColumnDict extends StatsVersion {
 
     public long getContentIdentity() {
         return contentIdentity;
-=======
-        this.byteSize = computeByteSize(dict);
     }
 
     private static int computeByteSize(ImmutableMap<ByteBuffer, Integer> dict) {
@@ -109,7 +101,6 @@ public final class ColumnDict extends StatsVersion {
             size += buf.limit() - buf.position() + Integer.BYTES; // string bytes + offset id
         }
         return size;
->>>>>>> 6eb3c77 ([Enhancement] Bound global dict cache by total bytes size, instead of number of elements. (#76070))
     }
 
     public ImmutableMap<ByteBuffer, Integer> getDict() {

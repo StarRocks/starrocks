@@ -18,11 +18,8 @@ import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
-<<<<<<< HEAD
-import com.google.common.annotations.VisibleForTesting;
-=======
 import com.github.benmanes.caffeine.cache.Weigher;
->>>>>>> 6eb3c77 ([Enhancement] Bound global dict cache by total bytes size, instead of number of elements. (#76070))
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
