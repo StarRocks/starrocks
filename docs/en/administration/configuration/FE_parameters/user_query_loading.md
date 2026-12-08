@@ -665,6 +665,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The maximum number of child expressions allowed in an expression.
 - Introduced in: -
 
+### `external_scan_stats_max_delete_files`
+
+- Default: 100000
+- Type: Long
+- Unit: Count
+- Is mutable: Yes
+- Description: The maximum number of delete files (position deletes, equality deletes, or deletion vectors) a snapshot may list and still get file-level statistics through the automatic path described in `iceberg_column_statistics_auto_max_data_files`. File-level planning copies the delete files that match each planned data file, so its cost grows with the delete file count as well as with the data file count; a snapshot above this budget keeps the cheaper manifest-level row count estimate. The file-level path counts the data files' rows and does not subtract delete files, so the row count is an over-estimate (the safe direction for the optimizer). Equality deletes are also bounded conservatively by how many data files they can match, because one equality delete file applies to every data file in its partition; above that bound, or when a snapshot with delete files does not report its equality delete count, the manifest estimate is kept. `0` disables file-level statistics for snapshots that have delete files; a snapshot without delete files is not limited by this item. The item is named for external scans generally because another table format can apply the same budget.
+- Introduced in: -
+
 ### `external_scan_stats_policy`
 
 - Default: hybrid

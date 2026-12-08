@@ -963,7 +963,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Type: Long
 - Unit: Count
 - Is mutable: Yes
-- Description: An Iceberg table whose snapshot lists at most this many data files (the snapshot summary's `total-data-files`) and that has no ANALYZE statistics gets file-level statistics when it is queried: the real row count of the selected files and the column bounds, as if the session variable `enable_iceberg_column_statistics` were on. A larger table keeps the cheaper manifest-level row count estimate. Planning the file-level statistics takes about 12 microseconds per data file on the planning thread. `0` turns it off.
+- Description: An Iceberg table whose snapshot lists at most this many data files (the snapshot summary's `total-data-files`) and that has no ANALYZE statistics gets file-level statistics when it is queried: the real row count of the selected files and the column bounds, as if the session variable `enable_iceberg_column_statistics` were on. A larger table keeps the cheaper manifest-level row count estimate. Planning the file-level statistics takes about 12 microseconds per data file on the planning thread, and the snapshot may also contain delete files within `external_scan_stats_max_delete_files`; a snapshot above that delete budget keeps the manifest-level estimate. `0` turns it off.
 - Introduced in: -
 
 ### `iceberg_commit_queue_max_size`

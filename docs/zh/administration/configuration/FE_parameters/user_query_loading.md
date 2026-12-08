@@ -664,6 +664,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 表达式中允许的最大子表达式数量。
 - 引入版本: -
 
+### `external_scan_stats_max_delete_files`
+
+- 默认值: 100000
+- 类型: Long
+- 单位: 个
+- 是否可变: Yes
+- 描述: 一个 snapshot 最多可以包含多少个 delete 文件（position delete、equality delete 或 deletion vector），同时还允许通过 `iceberg_column_statistics_auto_max_data_files` 描述的自动路径使用文件级统计信息。文件级规划会为每个被规划的数据文件复制与其匹配的 delete 文件，因此开销同时随 delete 文件数增长；超过该上限的 snapshot 继续使用开销较小的 manifest 级行数估算。文件级路径统计的是数据文件的行数，不会扣除 delete 文件，因此行数是高估（对优化器来说是安全的方向）。equality delete 还会按其可能匹配的数据文件数做保守限制：一个 equality delete 文件会作用于其分区内的所有数据文件，超过该上限、或者 snapshot 有 delete 文件但没有报告 equality delete 计数时，继续使用 manifest 级估算。设置为 `0` 时，对包含 delete 文件的 snapshot 关闭文件级统计信息；不含 delete 文件的 snapshot 不受该配置项限制。该配置项以通用外表扫描命名，其它表格式也可以使用同一上限。
+- 引入版本: -
+
 ### `external_scan_stats_policy`
 
 - 默认值: hybrid

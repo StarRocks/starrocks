@@ -963,7 +963,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: 个
 - 是否可变: Yes
-- 描述: 如果 Iceberg 表的 snapshot 包含的数据文件数不超过该值（取 snapshot summary 的 `total-data-files`），并且这张表没有 ANALYZE 统计信息，则查询时会使用文件级统计信息：按选中文件得到真实行数以及列的上下界，效果等同于打开会话变量 `enable_iceberg_column_statistics`。更大的表仍使用开销较小的 manifest 级行数估算。文件级统计信息在规划线程上的开销约为每个数据文件 12 微秒。设置为 `0` 关闭。
+- 描述: 如果 Iceberg 表的 snapshot 包含的数据文件数不超过该值（取 snapshot summary 的 `total-data-files`），并且这张表没有 ANALYZE 统计信息，则查询时会使用文件级统计信息：按选中文件得到真实行数以及列的上下界，效果等同于打开会话变量 `enable_iceberg_column_statistics`。更大的表仍使用开销较小的 manifest 级行数估算。文件级统计信息在规划线程上的开销约为每个数据文件 12 微秒；snapshot 中的 delete 文件数不超过 `external_scan_stats_max_delete_files` 时同样可以使用文件级统计信息，超过该 delete 预算的 snapshot 继续使用 manifest 级估算。设置为 `0` 关闭。
 - 引入版本: -
 
 ### `iceberg_commit_queue_max_size`

@@ -3289,7 +3289,8 @@ public class IcebergMetadataTest extends TableTestBase {
                 TvrTableSnapshot.of(Optional.of(123456789L))));
         Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, TvrTableSnapshot.empty()));
 
-        // a snapshot with delete files is not bounded by its data file count (every task copies its delete files)
+        // a snapshot with delete files is planned at file level too, within a separate delete budget: every task
+        // copies its delete files, so file-level planning is not bounded by the data file count alone
         Schema v2Schema = new Schema(required(1, "k1", Types.IntegerType.get()));
         PartitionSpec v2Spec = PartitionSpec.unpartitioned();
         TestTables.TestTable v2Table = create(v2Schema, v2Spec, "tbSmallSnapshotDeletes", 2);
@@ -3298,13 +3299,91 @@ public class IcebergMetadataTest extends TableTestBase {
         IcebergTable v2IcebergTable = new IcebergTable(2, "srTableName", CATALOG_NAME, "resource_name", "db_name",
                 "table_name", "", Lists.newArrayList(), v2Table, Maps.newHashMap());
         Config.iceberg_column_statistics_auto_max_data_files = 10;
-        Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable,
-                TvrTableSnapshot.of(Optional.of(v2Table.currentSnapshot().snapshotId()))));
+        TvrVersionRange v2Current = TvrTableSnapshot.of(Optional.of(v2Table.currentSnapshot().snapshotId()));
+        Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable, v2Current));
         v2Table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(v2Spec).ofEqualityDeletes(1)
                 .withPath("/path/to/small-snapshot-eq.parquet").withFormat(FileFormat.PARQUET)
                 .withFileSizeInBytes(10).withRecordCount(1).build()).commit();
-        Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable,
-                TvrTableSnapshot.of(Optional.of(v2Table.currentSnapshot().snapshotId()))));
+        v2Current = TvrTableSnapshot.of(Optional.of(v2Table.currentSnapshot().snapshotId()));
+        long savedMaxDeleteFiles = Config.external_scan_stats_max_delete_files;
+        try {
+            Config.external_scan_stats_max_delete_files = 1;
+            Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable, v2Current));
+            Config.external_scan_stats_max_delete_files = 0;
+            Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable, v2Current));
+            Config.external_scan_stats_max_delete_files = -1;
+            Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable, v2Current));
+        } finally {
+            Config.external_scan_stats_max_delete_files = savedMaxDeleteFiles;
+        }
+    }
+
+    @Test
+    public void testEqualityDeleteMatchBudgetForFileLevelStats() {
+        Schema schema = new Schema(required(1, "k1", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        TestTables.TestTable table = create(schema, spec, "tbEqDeleteMatchBudget", 2);
+        org.apache.iceberg.AppendFiles append = table.newAppend();
+        for (int i = 0; i < 10; i++) {
+            append.appendFile(DataFiles.builder(spec).withPath("/path/to/eq-budget-data-" + i + ".parquet")
+                    .withFileSizeInBytes(10).withRecordCount(1).build());
+        }
+        append.commit();
+        IcebergTable icebergTable = new IcebergTable(3, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", Lists.newArrayList(), table, Maps.newHashMap());
+        long savedMaxDataFiles = Config.iceberg_column_statistics_auto_max_data_files;
+        long savedMaxDeleteFiles = Config.external_scan_stats_max_delete_files;
+        try {
+            Config.iceberg_column_statistics_auto_max_data_files = 10;
+            Config.external_scan_stats_max_delete_files = 10;
+            // An equality delete file applies to every data file, so the match count is the product of the two:
+            // 10 data files x 99,999 delete rows is one below the budget.
+            addEqualityDeleteFile(table, spec, "eq-budget-1", 99999);
+            Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, snapshotOf(table)));
+            // Exactly at the budget: the product is 1,000,000.
+            addEqualityDeleteFile(table, spec, "eq-budget-2", 1);
+            Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, snapshotOf(table)));
+            // 10 x 100,001 is above the budget: keep the manifest-level estimate.
+            addEqualityDeleteFile(table, spec, "eq-budget-3", 1);
+            Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, snapshotOf(table)));
+        } finally {
+            Config.iceberg_column_statistics_auto_max_data_files = savedMaxDataFiles;
+            Config.external_scan_stats_max_delete_files = savedMaxDeleteFiles;
+        }
+    }
+
+    private static void addEqualityDeleteFile(TestTables.TestTable table, PartitionSpec spec, String name, long rows) {
+        table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(spec).ofEqualityDeletes(1)
+                .withPath("/path/to/" + name + ".parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(10).withRecordCount(rows).build()).commit();
+    }
+
+    private static TvrVersionRange snapshotOf(TestTables.TestTable table) {
+        return TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId()));
+    }
+
+    @Test
+    public void testFileLevelStatsFailClosedWithoutEqualityDeleteCount() {
+        Snapshot snapshot = Mockito.mock(Snapshot.class);
+        Mockito.when(snapshot.summary()).thenReturn(Map.of(
+                "total-data-files", "10", "total-delete-files", "1"));
+        org.apache.iceberg.Table nativeTable = Mockito.mock(org.apache.iceberg.Table.class);
+        Mockito.when(nativeTable.snapshot(Mockito.anyLong())).thenReturn(snapshot);
+        IcebergTable icebergTable = new IcebergTable(4, "srTableName", CATALOG_NAME, "resource_name", "db_name",
+                "table_name", "", Lists.newArrayList(), nativeTable, Maps.newHashMap());
+        long savedMaxDataFiles = Config.iceberg_column_statistics_auto_max_data_files;
+        long savedMaxDeleteFiles = Config.external_scan_stats_max_delete_files;
+        try {
+            Config.iceberg_column_statistics_auto_max_data_files = 10;
+            Config.external_scan_stats_max_delete_files = 1;
+            // Delete files are listed but the equality delete count is not: the match count is unknown, so keep
+            // the manifest-level estimate.
+            Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable,
+                    TvrTableSnapshot.of(Optional.of(1L))));
+        } finally {
+            Config.iceberg_column_statistics_auto_max_data_files = savedMaxDataFiles;
+            Config.external_scan_stats_max_delete_files = savedMaxDeleteFiles;
+        }
     }
 
     @Test
