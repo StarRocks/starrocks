@@ -80,19 +80,23 @@ StatusOr<ChunkPtr> AggregateDistinctBlockingSinkOperator::pull_chunk(RuntimeStat
 
 Status AggregateDistinctBlockingSinkOperator::push_chunk(RuntimeState* state, const ChunkPtr& chunk) {
     DCHECK_LE(chunk->num_rows(), state->chunk_size());
+    // Without aggregate functions a key is final once it is in the hash set, so when the set (or, with a shared
+    // limit, all drivers together) holds as many keys as the LIMIT needs, no later input can change the result.
+    // A HAVING predicate (the aggregator's conjuncts) is only evaluated when the result is read, so the keys
+    // collected first may all be filtered out there: stopping after LIMIT keys is only right without one,
+    // as AggregateBlockingSinkOperator already checks
+    const bool limit_with_no_agg = _aggregator->limit() != -1 && _aggregator->conjunct_ctxs().empty();
+    auto reached_limit = [&]() {
+        return limit_with_no_agg && (_aggregator->hash_set_variant().size() >= _aggregator->limit() ||
+                                     (_aggregator->params()->enable_pipeline_share_limit &&
+                                      _shared_limit_countdown.load(std::memory_order_relaxed) <= 0));
+    };
     {
         SCOPED_TIMER(_aggregator->agg_compute_timer());
-        // A HAVING predicate (the aggregator's conjuncts) is only evaluated when the result is read, so the keys
-        // collected first may all be filtered out there: stopping after LIMIT keys is only right without one,
-        // as AggregateBlockingSinkOperator already checks
-        bool limit_with_no_agg = _aggregator->limit() != -1 && _aggregator->conjunct_ctxs().empty();
         auto size = _aggregator->hash_set_variant().size();
-        if (limit_with_no_agg) {
-            if (size >= _aggregator->limit() || (_aggregator->params()->enable_pipeline_share_limit &&
-                                                 _shared_limit_countdown.load(std::memory_order_relaxed) <= 0)) {
-                (void)set_finishing(state);
-                return Status::OK();
-            }
+        if (reached_limit()) {
+            (void)set_finishing(state);
+            return Status::OK();
         }
         RETURN_IF_ERROR(_aggregator->evaluate_groupby_exprs(chunk.get()));
         if (_output_new_keys) {
@@ -117,6 +121,11 @@ Status AggregateDistinctBlockingSinkOperator::push_chunk(RuntimeState* state, co
         _aggregator->update_num_input_rows(chunk->num_rows());
     }
 
+    // Finish as soon as this chunk fills the LIMIT, not when the next one arrives: the upstream exchange may send
+    // nothing more until every sender has read all of its input.
+    if (reached_limit()) {
+        return set_finishing(state);
+    }
     return Status::OK();
 }
 Status AggregateDistinctBlockingSinkOperator::reset_state(RuntimeState* state,
