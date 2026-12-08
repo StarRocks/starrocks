@@ -27,9 +27,9 @@ import com.starrocks.sql.analyzer.AstToSQLBuilder;
 import com.starrocks.sql.ast.AggregateType;
 import com.starrocks.sql.ast.ImportColumnDesc;
 import com.starrocks.sql.ast.expression.CastExpr;
+import com.starrocks.sql.ast.expression.DateLiteral;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.LargeInPredicate;
-import com.starrocks.sql.ast.expression.StringLiteral;
 import com.starrocks.sql.ast.expression.TypeDef;
 import com.starrocks.sql.common.MetaUtils;
 import com.starrocks.sql.common.TypeManager;
@@ -795,9 +795,10 @@ public class BrokerLoadColumnMappingTest {
 
     @Test
     public void whereWithADateOrBinaryLiteralIsDeclined() {
+        // A date literal keeps its DATE keyword, so it reads back as a date literal and not as a VARCHAR.
         String date = SamplingPredicateGate.toSql(parse("DATE '2026-01-01'"));
-        Assertions.assertEquals("'2026-01-01'", date);
-        Assertions.assertEquals(StringLiteral.class, parse(date).getClass());
+        Assertions.assertEquals("DATE '2026-01-01'", date);
+        Assertions.assertEquals(DateLiteral.class, parse(date).getClass());
         Assertions.assertEquals("'6161'", SamplingPredicateGate.toSql(parse("X'6161'")));
 
         assertWhereDeclined(resolve(defaultGroup("d >= DATE '2026-01-01'")));

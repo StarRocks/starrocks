@@ -3749,7 +3749,7 @@ public class Config extends ConfigBase {
      * analyzed partitions plans from the whole-table aggregate, as before. 0 turns the per-partition estimate off.
      */
     @ConfField(mutable = true)
-    public static long external_analyzed_partition_stats_max_partitions = 100000;
+    public static long external_analyzed_partition_stats_max_partitions = 200000;
 
     /**
      * How the statistics of an external table scan are chosen when the table also has ANALYZE statistics.

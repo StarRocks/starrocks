@@ -14,18 +14,30 @@
 
 package com.starrocks.connector.statistics;
 
+import com.starrocks.catalog.Table;
+import com.starrocks.common.Config;
+import com.starrocks.qe.ConnectContext;
+import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.statistic.ColumnStatsMeta;
 import com.starrocks.statistic.StatsConstants;
+import com.starrocks.thrift.TResultBatch;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
+import mockit.Mock;
+import mockit.MockUp;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class ConnectorPartitionSummaryTest {
@@ -64,5 +76,91 @@ public class ConnectorPartitionSummaryTest {
         assertTrue(Double.isNaN(ConnectorPartitionSummaryLoader.toDouble(IntegerType.BIGINT, "")));
         assertTrue(Double.isNaN(ConnectorPartitionSummaryLoader.toDouble(IntegerType.BIGINT, null)));
         assertTrue(Double.isNaN(ConnectorPartitionSummaryLoader.toDouble(IntegerType.BIGINT, "not a number")));
+    }
+
+    // Each column is loaded by its own bounded query: a column that fails to load, or has too many partitions,
+    // leaves the other columns' summaries in place.
+    @Test
+    public void testLoadIsPerColumn() {
+        List<String> queries = new ArrayList<>();
+        new MockUp<SimpleExecutor>() {
+            @Mock
+            public List<TResultBatch> executeDQL(String sql, ConnectContext context) {
+                queries.add(sql);
+                if (sql.contains("'bad'")) {
+                    throw new RuntimeException("query failed");
+                }
+                return List.of();
+            }
+        };
+        ConnectorPartitionSummary summary = new ConnectorPartitionSummary(new long[] {1}, new long[] {0},
+                new double[] {1}, new double[] {1}, new double[] {1}, null, null, 1);
+        new MockUp<ConnectorPartitionSummaryLoader>() {
+            @Mock
+            Map<String, ConnectorPartitionSummary> build(Table table, List<ConnectorPartitionSummaryLoader.Row> rows,
+                                                         long maxPartitions) {
+                String sql = queries.get(queries.size() - 1);
+                Map<String, ConnectorPartitionSummary> result = new HashMap<>();
+                if (sql.contains("'good'")) {
+                    result.put("good", summary);
+                }
+                return result;
+            }
+        };
+        long saved = Config.external_analyzed_partition_stats_max_partitions;
+        Config.external_analyzed_partition_stats_max_partitions = 7;
+        try {
+            Map<String, ConnectorPartitionSummary> result = ConnectorPartitionSummaryLoader.load(null,
+                    new Table(Table.TableType.ICEBERG), "uuid", List.of("bad", "good"));
+            assertEquals(Map.of("good", summary), result);
+            assertEquals(2, queries.size());
+            assertTrue(queries.get(1).endsWith("LIMIT 8"), queries.get(1));
+            assertNull(result.get("bad"));
+        } finally {
+            Config.external_analyzed_partition_stats_max_partitions = saved;
+        }
+    }
+
+    // The rows of one load stay within its budget: a column is read up to what is left of it, and a column cut
+    // short by the budget is built against that bound, so it is left out instead of summarized from part of its rows.
+    @Test
+    public void testLoadRowBudget() {
+        List<String> queries = new ArrayList<>();
+        new MockUp<SimpleExecutor>() {
+            @Mock
+            public List<TResultBatch> executeDQL(String sql, ConnectContext context) {
+                queries.add(sql);
+                List<java.nio.ByteBuffer> rows = new ArrayList<>();
+                for (int i = 0; i < 6; i++) {
+                    rows.add(java.nio.ByteBuffer.wrap(("{\"data\": [\"p" + i + "\", \"c\", 1, 0, 1, \"1\", \"1\"]}")
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                }
+                TResultBatch batch = new TResultBatch();
+                batch.setRows(rows);
+                return List.of(batch);
+            }
+        };
+        List<Long> limits = new ArrayList<>();
+        new MockUp<ConnectorPartitionSummaryLoader>() {
+            @Mock
+            Map<String, ConnectorPartitionSummary> build(Table table, List<ConnectorPartitionSummaryLoader.Row> rows,
+                                                         long maxPartitions) {
+                limits.add(maxPartitions);
+                return Map.of();
+            }
+        };
+        long saved = Config.external_analyzed_partition_stats_max_partitions;
+        Config.external_analyzed_partition_stats_max_partitions = 7;
+        try {
+            ConnectorPartitionSummaryLoader.load(null, new Table(Table.TableType.ICEBERG), "uuid",
+                    List.of("a", "b", "c"), 10);
+            // a reads up to 7 and gets 6 rows, b reads up to the 4 left, c is not read at all
+            assertEquals(2, queries.size());
+            assertTrue(queries.get(0).endsWith("LIMIT 8"), queries.get(0));
+            assertTrue(queries.get(1).endsWith("LIMIT 5"), queries.get(1));
+            assertEquals(List.of(7L, 4L), limits);
+        } finally {
+            Config.external_analyzed_partition_stats_max_partitions = saved;
+        }
     }
 }

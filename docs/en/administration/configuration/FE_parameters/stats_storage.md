@@ -165,7 +165,7 @@ This topic introduces the following types of FE configurations:
 
 ### `external_analyzed_partition_stats_max_partitions`
 
-- Default: 100000
+- Default: 200000
 - Type: Long
 - Is mutable: Yes
 - Description: The maximum number of partitions of an external table whose per-partition row counts and value ranges (collected by ANALYZE) the FE keeps next to the table's column statistics, in order to estimate the rows selected by a predicate on a partition column. It currently takes effect for Iceberg tables. A table with more analyzed partitions, or a column analyzed with SAMPLE, is planned from the whole-table statistics. Set to `0` to turn the per-partition estimate off.
