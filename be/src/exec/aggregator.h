@@ -709,12 +709,18 @@ public:
 
     std::atomic<int64_t>& get_shared_limit_countdown() { return _shared_limit_countdown; }
 
+    // The sinks that share _shared_limit_countdown. When one of them uses the countdown up, the others have to
+    // finish too, but a sink that gets no more input never runs push_chunk to notice, and with the event scheduler
+    // its driver sleeps until something notifies it. See AggregateDistinctBlockingSinkOperator.
+    pipeline::Observable& shared_limit_observable() { return _shared_limit_observable; }
+
 private:
     const TPlanNode& _tnode;
     AggregatorParamsPtr _aggregator_param;
     std::unordered_map<size_t, Ptr> _aggregators;
     AggrMode _aggr_mode = AggrMode::AM_DEFAULT;
     std::atomic<int64_t> _shared_limit_countdown;
+    pipeline::Observable _shared_limit_observable;
 };
 
 } // namespace starrocks

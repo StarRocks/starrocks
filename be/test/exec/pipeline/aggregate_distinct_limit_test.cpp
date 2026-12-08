@@ -54,7 +54,9 @@ protected:
     }
 
     // The plan node the FE sends for a DISTINCT on k (grouping by k, no aggregate functions) with the given LIMIT.
-    static TPlanNode distinct_node(int64_t limit) {
+    // share_limit is what enable_aggregation_pipeline_share_limit (on by default) sends: the sinks of one aggregation
+    // count their keys against one LIMIT.
+    static TPlanNode distinct_node(int64_t limit, bool share_limit) {
         TPlanNode tnode;
         tnode.__set_node_id(1);
         tnode.__set_node_type(TPlanNodeType::AGGREGATION_NODE);
@@ -72,6 +74,7 @@ protected:
         agg.__set_output_tuple_id(2);
         agg.__set_need_finalize(true);
         agg.__set_streaming_preaggregation_mode(TStreamingPreaggregationMode::AUTO);
+        agg.__set_enable_pipeline_share_limit(share_limit);
         tnode.__set_agg_node(agg);
         return tnode;
     }
@@ -87,18 +90,27 @@ protected:
         return chunk;
     }
 
+    // An AggregatorFactory keeps a reference to its plan node, so the node has to outlive it.
+    const TPlanNode& node(int64_t limit, bool share_limit = false) {
+        return *_pool.add(new TPlanNode(distinct_node(limit, share_limit)));
+    }
+
     OperatorPtr streaming_sink(int64_t limit) {
-        auto aggregators = std::make_shared<AggregatorFactory>(distinct_node(limit));
+        auto aggregators = std::make_shared<AggregatorFactory>(node(limit));
         _factories.emplace_back(std::make_shared<AggregateDistinctStreamingSinkOperatorFactory>(2, 1, aggregators));
         return prepared(_factories.back()->create(1, 0));
     }
 
-    OperatorPtr blocking_sink(int64_t limit) {
-        auto aggregators = std::make_shared<AggregatorFactory>(distinct_node(limit));
+    // The blocking-sink factory of one aggregation. Every sink it creates is one driver of that aggregation, and
+    // with share_limit they all count against one LIMIT.
+    OpFactoryPtr blocking_sink_factory(int64_t limit, bool share_limit) {
+        auto aggregators = std::make_shared<AggregatorFactory>(node(limit, share_limit));
         _factories.emplace_back(
                 std::make_shared<AggregateDistinctBlockingSinkOperatorFactory>(2, 1, aggregators, nullptr));
-        return prepared(_factories.back()->create(1, 0));
+        return _factories.back();
     }
+
+    OperatorPtr blocking_sink(int64_t limit) { return prepared(blocking_sink_factory(limit, false)->create(1, 0)); }
 
     OperatorPtr prepared(OperatorPtr op) {
         // The order a pipeline driver uses: operator-level prepare, then the per-driver local state.
@@ -172,6 +184,75 @@ TEST_F(AggregateDistinctLimitTest, WithoutLimitNoChunkFinishesTheSink) {
         }
         EXPECT_FALSE(sink->is_finished());
     }
+}
+
+// A one-phase DISTINCT ... LIMIT with several drivers. The input is hash-partitioned by key, so a key reaches one
+// driver only, and once that driver fills the LIMIT the others may get no input at all. A driver that looked at the
+// LIMIT only in push_chunk would then wait for the end of the input, which behind a selective filter is the whole
+// table: SELECT DISTINCT over generate_series(1, 10^10) WHERE g <= 4096 LIMIT 1 read all 10^10 rows in ~15 s. The
+// drivers share the LIMIT, so a driver must report finished as soon as the others have used it up, with or without
+// input of its own.
+TEST_F(AggregateDistinctLimitTest, BlockingSinksWithNoInputFinishOnceTheSharedLimitIsFilled) {
+    auto factory = blocking_sink_factory(/*limit=*/1, /*share_limit=*/true);
+    auto filler = prepared(factory->create(/*dop=*/2, /*driver_sequence=*/0));
+    auto idle = prepared(factory->create(/*dop=*/2, /*driver_sequence=*/1));
+    ASSERT_FALSE(idle->is_finished());
+
+    ASSERT_OK(filler->push_chunk(_state, chunk_of(42, 100)));
+
+    EXPECT_TRUE(filler->is_finished());
+    EXPECT_TRUE(idle->is_finished()) << "the shared LIMIT is filled; a driver with no input must not wait for more";
+    // The driver then finishes the sink as usual; it holds no keys, so its source has nothing to emit.
+    ASSERT_OK(idle->set_finishing(_state));
+    EXPECT_TRUE(idle->is_finished());
+    EXPECT_FALSE(idle->need_input());
+}
+
+// An operator that wraps the sink may finish it only from push_chunk or at the end of its input: the per-bucket
+// BucketProcessSinkOperator finishes it when it reports finished after a chunk. So until set_finishing the sink keeps
+// taking input even after the other drivers filled the shared LIMIT, and the next chunk finishes it without adding
+// keys. If it refused input, the wrapper would refuse it too and its driver would wait forever.
+TEST_F(AggregateDistinctLimitTest, BlockingSinkTakesTheNextChunkOnceTheSharedLimitIsFilled) {
+    auto factory = blocking_sink_factory(/*limit=*/1, /*share_limit=*/true);
+    auto filler = prepared(factory->create(2, 0));
+    auto late = prepared(factory->create(2, 1));
+
+    ASSERT_OK(filler->push_chunk(_state, chunk_of(42, 100)));
+    ASSERT_TRUE(late->is_finished());
+    EXPECT_TRUE(late->need_input()) << "a wrapper that waits for push_chunk to finish the sink must still push";
+
+    ASSERT_OK(late->push_chunk(_state, chunk_of(7, 100)));
+    EXPECT_TRUE(late->is_finished());
+    EXPECT_FALSE(late->need_input());
+    auto sink = std::static_pointer_cast<AggregateDistinctBlockingSinkOperator>(late);
+    EXPECT_EQ(size_t{0}, sink->aggregator()->hash_set_variant().size()) << "keys past the filled LIMIT are not kept";
+}
+
+// Below the shared LIMIT a driver with no input keeps waiting, and the key that fills it finishes every driver.
+TEST_F(AggregateDistinctLimitTest, IdleBlockingSinkWaitsUntilTheSharedLimitIsFilled) {
+    auto factory = blocking_sink_factory(/*limit=*/2, /*share_limit=*/true);
+    auto filler = prepared(factory->create(2, 0));
+    auto idle = prepared(factory->create(2, 1));
+
+    ASSERT_OK(filler->push_chunk(_state, chunk_of(7, 100)));
+    EXPECT_FALSE(idle->is_finished()) << "one key of a LIMIT of two";
+    EXPECT_TRUE(idle->need_input());
+
+    ASSERT_OK(filler->push_chunk(_state, chunk_of(8, 10)));
+    EXPECT_TRUE(idle->is_finished());
+}
+
+// Without the shared LIMIT each driver knows only its own keys, so a driver with no input cannot tell the LIMIT is
+// filled and waits for its input to end, as before.
+TEST_F(AggregateDistinctLimitTest, WithoutTheSharedLimitAnIdleBlockingSinkKeepsWaiting) {
+    auto factory = blocking_sink_factory(/*limit=*/1, /*share_limit=*/false);
+    auto filler = prepared(factory->create(2, 0));
+    auto idle = prepared(factory->create(2, 1));
+
+    ASSERT_OK(filler->push_chunk(_state, chunk_of(42, 100)));
+
+    EXPECT_TRUE(filler->is_finished());
+    EXPECT_FALSE(idle->is_finished());
 }
 
 } // namespace starrocks::pipeline
