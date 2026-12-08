@@ -53,6 +53,7 @@ import com.starrocks.sql.ast.AstVisitor;
 import com.starrocks.sql.ast.DictionaryGetExpr;
 import com.starrocks.sql.ast.FieldReference;
 import com.starrocks.sql.ast.LambdaFunctionExpr;
+import com.starrocks.sql.ast.MapExpr;
 import com.starrocks.sql.ast.QueryStatement;
 
 import java.util.List;
@@ -182,6 +183,11 @@ public class AggregationAnalyzer {
 
         @Override
         public Boolean visitArrayExpr(ArrayExpr node, Void context) {
+            return node.getChildren().stream().allMatch(this::visit);
+        }
+
+        @Override
+        public Boolean visitMapExpr(MapExpr node, Void context) {
             return node.getChildren().stream().allMatch(this::visit);
         }
 
