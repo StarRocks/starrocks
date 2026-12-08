@@ -20,8 +20,10 @@
 #include <string>
 #include <string_view>
 
-#if defined(__AVX2__) || defined(__SSE4_1__)
+#if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
 #elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__AARCH64EB__)
 #include <arm_neon.h>
 #endif
@@ -31,7 +33,7 @@ namespace starrocks {
 // Self-contained, precomputed 3-anchor SIMD multi-byte delimiter searcher for CSVReader.
 // Precomputes three anchor bytes (first, last, and a discriminating interior byte) once at
 // reader construction so repeated field/row delimiter lookups avoid glibc memmem()'s per-call
-// stack shift-table setup and run vectorized on x86_64 (AVX2 / SSE4.1) and ARM64 (NEON).
+// stack shift-table setup and run vectorized on x86_64 (AVX2 / SSE2) and ARM64 (NEON).
 //
 // Strict bounds guarantee: never reads past haystack + haystack_len (no page-safety
 // assumptions), so it is safe under ASAN/MSAN and across arbitrary buffer alignments.
@@ -141,7 +143,7 @@ public:
             }
             p += 16;
         }
-#elif defined(__SSE4_1__)
+#elif defined(__SSE2__)
         if (static_cast<size_t>(end - p) >= 16 + tail_span) {
             const __m128i v_first = _mm_set1_epi8(static_cast<char>(_first));
             const __m128i v_mid = _mm_set1_epi8(static_cast<char>(_mid));
