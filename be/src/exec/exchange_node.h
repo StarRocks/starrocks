@@ -88,6 +88,16 @@ public:
     // Set for the exchanges returned by exchanges_feeding_limit (see FragmentExecutor).
     void set_feeds_limit(bool feeds_limit) { _feeds_limit = feeds_limit; }
 
+    // Plan node id of the fragment's root node if it is a gather (UNPARTITIONED) exchange with a LIMIT of its own of
+    // at most `max_limit` rows, else -1. That exchange runs a single driver: its pipeline's drivers share the LIMIT,
+    // and a driver waiting for input is not woken when another driver uses the LIMIT up, so with several drivers the
+    // pipeline -- and the result or exchange sink after it -- cannot finish before every sender has finished, even
+    // once it has all the rows it needs. Only the fragment root qualifies, so no operator above it expects a DOP.
+    static TPlanNodeId single_driver_exchange(const std::vector<TPlanNode>& nodes, int64_t max_limit);
+
+    // Set for the exchange returned by single_driver_exchange (see FragmentExecutor).
+    void set_single_driver(bool single_driver) { _single_driver = single_driver; }
+
 protected:
     void debug_string(int indentation_level, std::stringstream* out) const override;
 
@@ -114,6 +124,7 @@ private:
     bool _is_merging;
     bool _is_parallel_merge;
     bool _feeds_limit = false;
+    bool _single_driver = false;
 
     // Sort expressions and parameters passed to the merging receiver..
     SortExecExprs _sort_exec_exprs;

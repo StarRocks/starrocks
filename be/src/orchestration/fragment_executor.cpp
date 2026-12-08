@@ -473,9 +473,14 @@ Status FragmentExecutor::_prepare_exec_plan(ExecEnv* exec_env, const UnifiedExec
                                              &_fragment_ctx->plan()));
     ExecNode* plan = _fragment_ctx->plan();
     if (config::enable_exchange_eager_delivery_under_limit) {
-        const auto exchange_ids = ExchangeNode::exchanges_feeding_limit(_fragment_ctx->tplan().nodes);
+        const auto& plan_nodes = _fragment_ctx->tplan().nodes;
+        const auto exchange_ids = ExchangeNode::exchanges_feeding_limit(plan_nodes);
         if (!exchange_ids.empty()) {
             mark_exchanges_feeding_limit(plan, exchange_ids);
+        }
+        if (plan->type() == TPlanNodeType::EXCHANGE_NODE &&
+            ExchangeNode::single_driver_exchange(plan_nodes, runtime_state->chunk_size()) == plan->id()) {
+            down_cast<ExchangeNode*>(plan)->set_single_driver(true);
         }
     }
     std::vector<TupleSlotMapping> empty_mappings;

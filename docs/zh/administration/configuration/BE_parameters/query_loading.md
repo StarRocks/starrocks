@@ -268,7 +268,7 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 类型：Boolean
 - 单位：-
 - 是否动态：是
-- 描述：LIMIT 下方的 Exchange 是否在数据到达后立即向上传递。取值为 `true` 时，如果上层的 LIMIT 可以直接使用某个 Exchange 的数据（中间只经过投影、UNION、全局字典解码、带有自身 LIMIT 且没有聚合函数和 HAVING 的聚合，或 Join 的 Probe 侧），该 Exchange 每收到一个 Chunk 就立即交给上层算子，而不再等待多个 Chunk 积攒后再输出。这样，带有较小 LIMIT 的查询（例如 `SELECT DISTINCT ... LIMIT 1`）在得到足够的行后即可返回，无需等待下方的扫描全部结束。设置为 `false` 可恢复之前的行为。该参数在 Fragment Prepare 时读取，修改后仅对之后开始的查询生效。
+- 描述：LIMIT 下方的 Exchange 是否在数据到达后立即向上传递。取值为 `true` 时，如果上层的 LIMIT 可以直接使用某个 Exchange 的数据（中间只经过投影、UNION、全局字典解码、带有自身 LIMIT 且没有聚合函数和 HAVING 的聚合，或 Join 的 Probe 侧），该 Exchange 每收到一个 Chunk 就立即交给上层算子，而不再等待多个 Chunk 积攒后再输出。同时，位于 Fragment 根节点、LIMIT 不超过一个 Chunk（`chunk_size`）的 Gather Exchange 只使用一个 Driver 执行。这样，带有较小 LIMIT 的查询（例如 `SELECT DISTINCT ... LIMIT 1`）在得到足够的行后即可返回，无需等待下方的扫描全部结束。设置为 `false` 可恢复之前的行为。该参数在 Fragment Prepare 时读取，修改后仅对之后开始的查询生效。
 - 引入版本：-
 
 ### enable_json_flat

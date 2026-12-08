@@ -35,7 +35,9 @@ CONF_mBool(enable_rpc_compress_overflow_skip, "true");
 CONF_mInt32(exchg_node_buffer_size_bytes, "10485760");
 
 // Exchanges whose rows a LIMIT above them can use at once (ExchangeNode::exchanges_feeding_limit) hand received
-// chunks to the consumer without batching. Read when a fragment is prepared; false restores batching for new queries.
+// chunks to the consumer without batching, and a gather exchange at a fragment's root with a LIMIT of at most one
+// chunk runs a single driver (ExchangeNode::single_driver_exchange). Read when a fragment is prepared; false restores
+// the previous behaviour for new queries.
 CONF_mBool(enable_exchange_eager_delivery_under_limit, "true");
 
 CONF_mInt32(profile_report_interval, "30");

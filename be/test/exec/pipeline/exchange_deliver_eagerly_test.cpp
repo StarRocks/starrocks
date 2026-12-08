@@ -58,6 +58,14 @@ TPlanNode agg_node(TPlanNodeId id, int64_t limit, bool with_agg_function) {
     return node;
 }
 
+TPlanNode gather_exchange(TPlanNodeId id, int64_t limit, TPartitionType::type type = TPartitionType::UNPARTITIONED) {
+    TPlanNode node = plan_node(id, TPlanNodeType::EXCHANGE_NODE, 0, limit);
+    TExchangeNode exchange;
+    exchange.__set_partition_type(type);
+    node.__set_exchange_node(exchange);
+    return node;
+}
+
 using Ids = std::unordered_set<TPlanNodeId>;
 
 } // namespace
@@ -129,6 +137,28 @@ TEST(ExchangeFeedsLimitTest, join_probe_side_only) {
     EXPECT_EQ(Ids({3}), ExchangeNode::exchanges_feeding_limit({plan_node(1, TPlanNodeType::HASH_JOIN_NODE, 2),
                                                                plan_node(2, TPlanNodeType::EXCHANGE_NODE, 0),
                                                                plan_node(3, TPlanNodeType::EXCHANGE_NODE, 0, 5)}));
+}
+
+// The root fragment of a DISTINCT ... LIMIT 1: a gather exchange with LIMIT 1 feeding the result sink. It runs one
+// driver; with several, the drivers that got no row would wait for every sender and keep the result sink open.
+TEST(ExchangeSingleDriverTest, root_gather_exchange_with_small_limit) {
+    EXPECT_EQ(5, ExchangeNode::single_driver_exchange({gather_exchange(5, 1)}, 4096));
+    EXPECT_EQ(5, ExchangeNode::single_driver_exchange({gather_exchange(5, 4096)}, 4096));
+}
+
+TEST(ExchangeSingleDriverTest, other_exchanges_keep_their_drivers) {
+    // No LIMIT, or more rows than one chunk.
+    EXPECT_EQ(-1, ExchangeNode::single_driver_exchange({gather_exchange(5, -1)}, 4096));
+    EXPECT_EQ(-1, ExchangeNode::single_driver_exchange({gather_exchange(5, 4097)}, 4096));
+    // A shuffle: senders route rows by the receiver's DOP, so it must not change.
+    EXPECT_EQ(-1,
+              ExchangeNode::single_driver_exchange({gather_exchange(5, 1, TPartitionType::HASH_PARTITIONED)}, 4096));
+    // Partition type unknown.
+    EXPECT_EQ(-1, ExchangeNode::single_driver_exchange({plan_node(5, TPlanNodeType::EXCHANGE_NODE, 0, 1)}, 4096));
+    // Not the fragment root: an operator above it may need the fragment's DOP.
+    EXPECT_EQ(-1, ExchangeNode::single_driver_exchange(
+                          {plan_node(1, TPlanNodeType::PROJECT_NODE, 1, 1), gather_exchange(5, 1)}, 4096));
+    EXPECT_EQ(-1, ExchangeNode::single_driver_exchange({}, 4096));
 }
 
 // The receiver batches: one chunk from one sender, with another sender still running, is not offered to the

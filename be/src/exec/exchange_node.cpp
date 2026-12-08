@@ -293,6 +293,21 @@ size_t collect_exchanges_feeding_limit(const std::vector<TPlanNode>& nodes, size
 
 } // namespace
 
+TPlanNodeId ExchangeNode::single_driver_exchange(const std::vector<TPlanNode>& nodes, int64_t max_limit) {
+    if (nodes.empty()) {
+        return -1;
+    }
+    const TPlanNode& root = nodes[0];
+    if (root.node_type != TPlanNodeType::EXCHANGE_NODE || root.limit < 0 || root.limit > max_limit) {
+        return -1;
+    }
+    if (!root.__isset.exchange_node || !root.exchange_node.__isset.partition_type ||
+        root.exchange_node.partition_type != TPartitionType::UNPARTITIONED) {
+        return -1;
+    }
+    return root.node_id;
+}
+
 std::unordered_set<TPlanNodeId> ExchangeNode::exchanges_feeding_limit(const std::vector<TPlanNode>& nodes) {
     std::unordered_set<TPlanNodeId> exchange_ids;
     collect_exchanges_feeding_limit(nodes, 0, false, &exchange_ids);
@@ -309,7 +324,8 @@ StatusOr<pipeline::OpFactories> ExchangeNode::decompose_to_pipeline(pipeline::Pi
         auto exchange_source_op = std::make_shared<ExchangeSourceOperatorFactory>(
                 context->next_operator_id(), id(), _texchange_node, _num_senders, _input_record_desc,
                 query_ctx->enable_pipeline_level_shuffle());
-        exchange_source_op->set_degree_of_parallelism(context->degree_of_parallelism());
+        // See single_driver_exchange: a gather exchange at the fragment root with a small LIMIT of its own.
+        exchange_source_op->set_degree_of_parallelism(_single_driver ? 1 : context->degree_of_parallelism());
         exchange_source_op->set_deliver_eagerly(_feeds_limit);
         operators.emplace_back(exchange_source_op);
 
