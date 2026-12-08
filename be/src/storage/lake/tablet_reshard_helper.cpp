@@ -22,11 +22,7 @@
 
 #include "base/uid_util.h"
 #include "common/logging.h"
-<<<<<<< HEAD
-=======
-#include "storage/lake/cdc_util.h"
 #include "storage/lake/filenames.h"
->>>>>>> 53c2f057f9e... [BugFix] Clean up vector indexes from dropped lake compactions (#72796)
 #include "storage/lake/tablet_manager.h"
 #include "storage/tablet_range.h"
 
