@@ -23,6 +23,7 @@ import com.starrocks.catalog.LocalTablet;
 import com.starrocks.catalog.LocalTablet.TabletHealthStatus;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
+import com.starrocks.catalog.Replica;
 import com.starrocks.clone.ColocateMatchResult.Status;
 import com.starrocks.common.Config;
 import com.starrocks.common.Pair;
@@ -36,6 +37,8 @@ import com.starrocks.leader.TabletCollector;
 import com.starrocks.load.routineload.RoutineLoadTaskScheduler;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.GlobalStateMgr;
+import com.starrocks.system.Backend;
+import com.starrocks.system.SystemInfoService;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Mock;
@@ -613,6 +616,65 @@ public class ColocateTableBalancerLockTest {
             table2Group.remove(nonOlapTable.getId());
             db.dropTable(nonOlapTable.getName());
             colocateIndex.removeTable(validTbl.getId(), validTbl, false);
+        }
+    }
+
+    @Test
+    public void testAbortGroupWhenBackendBucketsSeqChangesBetweenTables() throws Exception {
+        starRocksAssert.withDatabase("db_epoch_change").useDatabase("db_epoch_change")
+                .withTable("CREATE TABLE db_epoch_change.t1(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_epoch_change');")
+                .withTable("CREATE TABLE db_epoch_change.t2(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_epoch_change');");
+
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        Database db = globalStateMgr.getLocalMetastore().getDb("db_epoch_change");
+        OlapTable t1 = (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t1");
+        OlapTable t2 = (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t2");
+        ColocateTableIndex colocateIndex = globalStateMgr.getColocateTableIndex();
+        GroupId groupId = colocateIndex.getGroup(t1.getId());
+
+        List<Long> orderedTableIds = colocateIndex.getAllTableIds(groupId);
+        OlapTable secondTbl = orderedTableIds.get(1).equals(t1.getId()) ? t1 : t2;
+
+        SystemInfoService clusterInfo = globalStateMgr.getNodeMgr().getClusterInfo();
+        Backend extraBe = new Backend(99998L, "192.168.99.98", 9050);
+        extraBe.setAlive(true);
+        clusterInfo.addBackend(extraBe);
+
+        try {
+            long be2 = extraBe.getId();
+            LocalTablet secondTablet = (LocalTablet) secondTbl.getPartitions().iterator().next()
+                    .getDefaultPhysicalPartition().getLatestBaseIndex().getTablets().get(0);
+            Replica secondReplica = secondTablet.getAllReplicas().get(0);
+            Deencapsulation.setField(secondReplica, "backendId", be2);
+
+            colocateIndex.markGroupUnstable(groupId, false);
+
+            AtomicBoolean mutatedSeq = new AtomicBoolean(false);
+            new MockUp<YieldableLock>() {
+                @Mock
+                public void close(mockit.Invocation inv) {
+                    inv.proceed();
+                    if (mutatedSeq.compareAndSet(false, true)) {
+                        // Switch bucket sequence from S1 ([be1]) to S2 ([be2]) after first table is checked
+                        colocateIndex.addBackendsPerBucketSeq(groupId,
+                                Lists.<List<Long>>newArrayList(Lists.newArrayList(be2)));
+                    }
+                }
+            };
+
+            ColocateMatchResult result = Deencapsulation.invoke(BALANCER, "doMatchOneGroup",
+                    groupId, false, globalStateMgr, colocateIndex, globalStateMgr.getTabletScheduler());
+            Assertions.assertTrue(mutatedSeq.get(), "Bucket sequence must have been mutated between table locks");
+            Assertions.assertEquals(Status.UNKNOWN, result.status,
+                    "Mid-group backendBucketsSeq epoch change must abort with UNKNOWN instead of returning STABLE");
+        } finally {
+            clusterInfo.dropBackend(extraBe);
+            colocateIndex.removeTable(t1.getId(), t1, false);
+            colocateIndex.removeTable(t2.getId(), t2, false);
         }
     }
 }
