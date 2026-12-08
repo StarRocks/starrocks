@@ -182,6 +182,42 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 一列的统计信息被记录下来所需的最低覆盖率——即本次外部表统计收集请求的分区中，实际采集成功的比例下限。被中断的收集（部分查询被容忍跳过，或任务中途失败）仍会把已读取分区的行写入并记录请求了多少个分区，读路径据此正确放大。但覆盖率低到一定程度就不值得了：行数可以按采集到的分区外推，NDV 不能，而 NDV 恰恰是 join 基数估算最敏感的输入。一列只采到二十分之一的分区，就会给优化器一个偏低约 20 倍、却被当作事实的 NDV。低于该比例的列不写元数据，优化器退回 connector 自身的表元数据：行数准确、没有 NDV，用默认选择率总好过一个自信的错误值。该比例以本次收集"请求了多少分区"为分母，而不是整表分区数，因此采样不会仅仅因为是采样就被判为覆盖不足。取值 `0` 或更小表示采到多少就记多少。
 - 引入版本: v4.2.0
 
+### `connector_table_analyze_partitions_per_query`
+
+- 默认值: 16
+- 类型: Int
+- 单位: -
+- 是否可变: Yes
+- 描述: 一条外部表（Iceberg）统计信息收集查询最多收集的分区数。只要若干小分区在元数据中的行数、文件数和数据大小合计不超过扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`），就会在一条查询中按分区分组一起收集，从而减少分区多且小的表的收集查询数量。取值 `1` 表示每个分区一条查询。
+- 引入版本: -
+
+### `connector_table_analyze_collect_sql_shape`
+
+- 默认值: agg
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表统计信息收集查询的 SQL 形式。`agg` 在一次聚合中计算所有列的统计信息，再把结果转换为每列一行，BE CPU 开销更低；`cte` 扫描一次数据，在共享的扫描上为每列各执行一次聚合。有效值：`agg` 和 `cte`。
+- 引入版本: -
+
+### `connector_table_analyze_sample_enumeration_ratio`
+
+- 默认值: 100
+- 类型: Long
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表（Iceberg）统计信息扫描被扫描上限（`connector_table_analyze_scan_rows_cap`、`connector_table_analyze_scan_files_cap`、`connector_table_analyze_scan_bytes_cap`）截断时，最多列举的文件数，以 `connector_table_analyze_scan_files_cap` 的倍数表示。这类扫描按文件路径的哈希从范围内的全部文件中挑选要读的文件，因此需要列举所有文件。列举的文件数达到文件数上限的该倍数后，FE 停止列举，从已列举的文件中挑选，使文件数很多的表的 FE 规划开销保持有界。由于该上限随文件数上限变化，调整文件数上限不会改变已列举文件中被读取的比例。值为 `0` 或更小，或未设置文件数上限时，表示不限制。
+- 引入版本: -
+
+### `connector_table_analyze_sample_outlier_budget_ratio`
+
+- 默认值: 0.05
+- 类型: Double
+- 单位: -
+- 是否可变: Yes
+- 描述: 外部表 ANALYZE SAMPLE 为读取明显大于其他分区的分区而允许额外增加的读取量占采样读取量的比例。这些分区与包含分区列 NULL 值的分区单独作为一层。包含 NULL 值的分区总是会被读取，每个分区的读取量受单条查询扫描上限的约束，表的行数、NULL 数和 NDV 根据 Connector 元数据中的分区大小按层估计。取值 `0` 表示关闭分层采样。
+- 引入版本: -
+
 ### `connector_table_analyze_dropped_partition_stats_cleanup_interval_second`
 
 - 默认值: 3600
@@ -635,6 +671,24 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 单位: -
 - 是否可变: Yes
 - 描述: 表达式中允许的最大子表达式数量。
+- 引入版本: -
+
+### `external_scan_stats_max_delete_files`
+
+- 默认值: 100000
+- 类型: Long
+- 单位: 个
+- 是否可变: Yes
+- 描述: 一个 snapshot 最多可以包含多少个 delete 文件（position delete、equality delete 或 deletion vector），同时还允许通过 `iceberg_column_statistics_auto_max_data_files` 描述的自动路径使用文件级统计信息。文件级规划会为每个被规划的数据文件复制与其匹配的 delete 文件，因此开销同时随 delete 文件数增长；超过该上限的 snapshot 继续使用开销较小的 manifest 级行数估算。文件级路径统计的是数据文件的行数，不会扣除 delete 文件，因此行数是高估（对优化器来说是安全的方向）。equality delete 还会按其可能匹配的数据文件数做保守限制：一个 equality delete 文件会作用于其分区内的所有数据文件，超过该上限、或者 snapshot 有 delete 文件但没有报告 equality delete 计数时，继续使用 manifest 级估算。设置为 `0` 时，对包含 delete 文件的 snapshot 关闭文件级统计信息；不含 delete 文件的 snapshot 不受该配置项限制。该配置项以通用外表扫描命名，其它表格式也可以使用同一上限。
+- 引入版本: -
+
+### `external_scan_stats_policy`
+
+- 默认值: hybrid
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 对于已经收集（`ANALYZE`）统计信息的外表，优化器估算扫描统计信息所用的策略。取值：`hybrid` 的行数取自所读快照的文件级表格式元数据（目前为 Iceberg），列分布（NDV、NULL 比例、直方图）取自收集的统计信息；对其它表格式、元数据不是文件级、或者分区列上的谓词不能被分区裁剪完全吸收时，退回 `analyze`。`analyze` 使用收集的统计信息估算行数，分区列上的谓词用分区级统计信息估算。
 - 引入版本: -
 
 ### `histogram_batch_insert_buffer_size`
@@ -1556,6 +1610,15 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 是否可变: Yes
 - 描述: 内部系统表 `_statistics_.rejected_records` 保留的每日分区数。该值会被传递给 `TableKeeper`（下限为 1），并在每次 keeper 调度时被反写到目标表的 `partition_live_number` 属性。当需要将拒绝行历史保留更久（用于审计或更长时间窗口的回放）或存储预算紧张时，可调整此值。该值只影响新建的每日分区及 keeper 的 TTL 对齐，不会使已被清理的分区恢复。
 - 引入版本: v4.2.0
+
+### `routine_load_default_execution_mode`
+
+- 默认值: classic
+- 类型: String
+- 单位: -
+- 是否可变: Yes
+- 描述: 未设置作业属性 `execution_mode` 的新建 Kafka Routine Load 作业所用的执行方式。取值：`coordinated` 和 `classic`。`coordinated` 方式下，作业的每一轮在一个事务中导入有新数据的分区，由多个节点执行、FE 提交；`classic` 方式下，作业的每个任务在一个 BE 上导入部分分区。修改该参数不影响已有作业。该参数出现之前创建的作业按 `classic` 方式运行。
+- 引入版本: -
 
 ### `routine_load_max_backoff_interval_second`
 

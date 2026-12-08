@@ -63,7 +63,9 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -966,6 +968,39 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
 
     public List<Column> getPartitionColumns() {
         throw new NotImplementedException();
+    }
+
+    /**
+     * The columns the table is partitioned by, for estimating a scan from the per-partition ANALYZE rows (see
+     * {@link com.starrocks.connector.statistics.PartitionAnalyzedRows}); a table that does not return any is planned
+     * from the whole-table statistics as before.
+     *
+     * @return lower-cased column name to the width, in seconds, of the finest partition the column is split into
+     *         (3600 for an hourly partition, 86400 for a daily one), 0 when the partition holds one value (identity
+     *         partitions); empty when unknown or unsupported
+     */
+    public Map<String, Double> getPartitionColumnGranules() {
+        return Map.of();
+    }
+
+    /**
+     * The lower-cased source columns of every partitioning the table's data files may use (after partition evolution,
+     * older ones too): a predicate on one of them may prune partitions without the scan statistics accounting for
+     * it exactly.
+     */
+    public Set<String> getPartitionSourceColumnNames() {
+        Set<String> names = new HashSet<>();
+        getPartitionColumnNames().forEach(name -> names.add(name.toLowerCase(Locale.ROOT)));
+        return names;
+    }
+
+    /**
+     * The lower-cased partition columns that hold one value per partition in every partitioning the data files may
+     * use (identity partitions): pruning by a predicate on them keeps exactly the matching rows. A plain partition
+     * column is one; a transformed one (a day, a bucket) is not.
+     */
+    public Set<String> getIdentityPartitionColumnNames() {
+        return getPartitionSourceColumnNames();
     }
 
     public List<String> getPartitionColumnNames() {

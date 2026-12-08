@@ -390,6 +390,7 @@ SET(DW_TEST_FILES
     ./storage/rowset/binary_plain_page_test.cpp
     ./storage/rowset/binary_prefix_page_test.cpp
     ./storage/rowset/bitmap_index_test.cpp
+    ./storage/rowset/bitshuffle_block_decoder_test.cpp
     ./storage/rowset/bitshuffle_page_test.cpp
     ./storage/rowset/bloom_filter_index_reader_writer_test.cpp
     ./storage/rowset/cast_column_iterator_test.cpp
@@ -507,6 +508,7 @@ if ("${WITH_PAIMON_CPP}" STREQUAL "ON")
         connector/paimon/paimon_bucket_function_test.cpp
         connector/paimon/paimon_chunk_sink_test.cpp
         connector/paimon/paimon_file_system_write_test.cpp
+        connector/paimon/paimon_sdk_compat_test.cpp
         connector/paimon/paimon_write_column_converter_test.cpp
     )
     target_link_libraries(paimon_cpp_test paimon_cpp_test_support paimon)

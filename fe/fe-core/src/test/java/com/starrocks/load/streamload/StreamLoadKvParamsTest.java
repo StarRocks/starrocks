@@ -379,10 +379,11 @@ public class StreamLoadKvParamsTest extends StreamLoadParamsTestBase {
         assertNotEquals(params1, params3);
     }
 
-    // Merge commit and transaction stream load read these parameters and plan no flexible partial update, so
-    // partial_update_mode=flexible / flexible_row is refused, whatever the config, rather than ignored (planned
-    // as a plain partial update of the union of the columns, the load would overwrite the columns a row omits
-    // with NULL). The other tokens behave as before, and an unknown token is still ignored.
+    // Merge commit and the transaction stream loads the FE plans itself (with channels, or a table of a multi-table
+    // transaction) read these parameters and plan no flexible partial update, so partial_update_mode=flexible /
+    // flexible_row is refused, whatever the config, rather than ignored (planned as a plain partial update of the
+    // union of the columns, the load would overwrite the columns a row omits with NULL). The other tokens behave
+    // as before, and an unknown token is still ignored.
     @Test
     public void testFlexiblePartialUpdateModeRejected() {
         boolean saved = Config.enable_flexible_partial_update;
@@ -397,6 +398,7 @@ public class StreamLoadKvParamsTest extends StreamLoadParamsTestBase {
                     StreamLoadKvParams params = new StreamLoadKvParams(m);
                     RuntimeException e = assertThrows(RuntimeException.class, params::getPartialUpdateMode);
                     assertTrue(e.getMessage().contains("partial_update_mode=" + token), e.getMessage());
+                    assertTrue(e.getMessage().contains("transaction stream load with channels"), e.getMessage());
                     assertTrue(e.getMessage().contains("enable_flexible_partial_update"), e.getMessage());
                     assertFalse(params.isFlexiblePartialUpdate().isPresent());
                 }

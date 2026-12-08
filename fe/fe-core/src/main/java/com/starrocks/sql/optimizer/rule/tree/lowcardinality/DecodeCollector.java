@@ -183,6 +183,12 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
     private final UnionDictionaryManager unionDictionaryManager;
 
     private final Map<Integer, DecodeInfo> cteDecodeInfo = Maps.newHashMap();
+    // CTE consume's DecodeInfo, per CTE id
+    private final Map<Integer, List<DecodeInfo>> cteConsumeDecodeInfos = Maps.newHashMap();
+    // CTE consumer string column -> the producer column it reads
+    private final Map<Integer, Integer> cteConsumerToProducerColumns = Maps.newHashMap();
+    // CTE producer string columns decoded at the CTE produce, because a consumer column can't stay encoded
+    private final ColumnRefSet cteProduceDecodeColumns = new ColumnRefSet();
 
     // operators which are the children of Match operator
     private final ColumnRefSet matchChildren = new ColumnRefSet();
@@ -251,9 +257,19 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         // a = upper(b) b = upper(c)
         // a -> set(b, c)
 
+        // A producer column whose dictionary is merged into a UNION ALL dictionary can't be decoded at the CTE produce
+        // alone (the other UNION branches would stay encoded): keep its consumer -> producer edges in the closure.
+        Set<Integer> mergedUnionDictColumns = unionDictionaryManager.getMergedDictColumnIds();
+        cteConsumerToProducerColumns.values().removeIf(producer ->
+                mergedUnionDictColumns.contains(unionDictionaryManager.getSourceDictionaryColumnId(producer)));
+
         Map<Integer, Set<Integer>> dependencyStringIds = Maps.newHashMap();
         // build dependencies from project exprs
         this.stringRefToDefineExprMap.forEach((k, v) -> {
+            // CTE consumer -> producer edges are resolved by disableCTEConsumerColumns
+            if (cteConsumerToProducerColumns.containsKey(k)) {
+                return;
+            }
             for (ColumnRefOperator columnRef : v.getColumnRefs()) {
                 dependencyStringIds.computeIfAbsent(columnRef.getId(), x -> Sets.newHashSet());
                 final int cid = columnRef.getId();
@@ -307,6 +323,57 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         for (int columnId : disableRewriteStringColumns.getColumnIds()) {
             unionFind.getEquivGroup(columnId).forEach(disableRewriteStringColumns::union);
         }
+        disableCTEConsumerColumns(unionFind);
+    }
+
+    // A CTE consumer column only copies its producer column. If the producer column is disabled, the consumer
+    // column is disabled too. If only the consumer column is disabled (e.g. it is a shuffle join key), keep the
+    // producer column encoded inside the CTE and decode it at the CTE produce; then every consumer of that
+    // producer column reads strings.
+    private void disableCTEConsumerColumns(UnionFind<Integer> unionFind) {
+        boolean changed = true;
+        while (changed) {
+            changed = false;
+            for (Map.Entry<Integer, Integer> entry : cteConsumerToProducerColumns.entrySet()) {
+                int consumer = entry.getKey();
+                int producer = entry.getValue();
+                if (disableRewriteStringColumns.contains(producer) || cteProduceDecodeColumns.contains(producer)) {
+                    if (!disableRewriteStringColumns.contains(consumer)) {
+                        disableRewriteStringColumns.union(consumer);
+                        unionFind.getEquivGroup(consumer).forEach(disableRewriteStringColumns::union);
+                        changed = true;
+                    }
+                } else if (disableRewriteStringColumns.contains(consumer)) {
+                    cteProduceDecodeColumns.union(producer);
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    private void decodeAtCTEProduce() {
+        cteDecodeInfo.forEach((cteId, produceInfo) -> {
+            ColumnRefSet decodeColumns = produceInfo.outputStringColumns.clone();
+            decodeColumns.intersect(cteProduceDecodeColumns);
+            if (decodeColumns.isEmpty()) {
+                return;
+            }
+            produceInfo.decodeStringColumns.union(decodeColumns);
+            produceInfo.inputStringColumns.except(decodeColumns);
+            produceInfo.outputStringColumns.except(decodeColumns);
+            // the consumer columns of a decoded producer column read strings
+            ColumnRefSet decodedConsumerColumns = new ColumnRefSet();
+            cteConsumerToProducerColumns.forEach((consumer, producer) -> {
+                if (decodeColumns.contains(producer)) {
+                    decodedConsumerColumns.union(consumer);
+                }
+            });
+            for (DecodeInfo consumeInfo : cteConsumeDecodeInfos.getOrDefault(cteId, List.of())) {
+                consumeInfo.inputStringColumns.except(decodeColumns);
+                consumeInfo.usedStringColumns.except(decodeColumns);
+                consumeInfo.outputStringColumns.except(decodedConsumerColumns);
+            }
+        });
     }
 
     private void mergeJoinEqColumnDicts(Set<Integer> mergedUnionDictColumns) {
@@ -343,6 +410,7 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         Set<Integer> mergedUnionDictColumns = unionDictionaryManager.getMergedDictColumnIds();
         mergeJoinEqColumnDicts(mergedUnionDictColumns);
         fillDisableStringColumns();
+        decodeAtCTEProduce();
         unionDictionaryManager.finalizeColumnDictionaries(disableRewriteStringColumns);
         context.unionDictionaryManager = unionDictionaryManager;
 
@@ -600,10 +668,12 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
 
             if (info.inputStringColumns.contains(producerCol.getId())) {
                 setDefineExpr(consumerCol, producerCol, 1);
+                cteConsumerToProducerColumns.put(consumerCol.getId(), producerCol.getId());
                 info.outputStringColumns.union(consumerCol);
                 info.usedStringColumns.union(producerCol);
             }
         }
+        cteConsumeDecodeInfos.computeIfAbsent(consume.getCteId(), k -> Lists.newArrayList()).add(info);
         return info;
     }
 
@@ -1427,8 +1497,11 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                 }
 
                 // whole expression support dictionary, define new dict column
-                // only support varchar/array<varchar> column
-                if (exprs.contains(value) && supportLowCardinality(value.getType())) {
+                // only support varchar/array<varchar> column. The output column has to be one too: the JSON path
+                // rewrite assigns the VARCHAR sub-column to the CHAR output of CAST(j->'$.k' AS CHAR), and
+                // DecodeContext does not handle a CHAR dict column
+                if (exprs.contains(value) && supportLowCardinality(value.getType())
+                        && supportLowCardinality(key.getType())) {
                     setDefineExpr(key, value, 0);
                     info.outputStringColumns.union(key.getId());
                 }
@@ -1634,6 +1707,13 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                     if (!newChild.isConstant()) {
                         if (newChild.isColumnRef()) {
                             int idx = FunctionSet.NAMED_STRUCT.equals(call.getFnName()) ? i / 2 : i;
+                            // the field has to support low cardinality too, like a projection output: the JSON path
+                            // rewrite passes the VARCHAR sub-column to the CHAR field of
+                            // named_struct('k', CAST(j->'$.k' AS CHAR)), and a CHAR field cannot hold the codes.
+                            // Decode the arguments instead of encoding the struct
+                            if (!supportLowCardinality(structType.getField(idx).getType())) {
+                                return forbidden(newChildren, call);
+                            }
                             fieldMap.put(structType.getField(idx).getName(), (ColumnRefOperator) newChild);
                         }
                     }

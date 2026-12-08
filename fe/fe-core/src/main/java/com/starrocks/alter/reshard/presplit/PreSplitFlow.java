@@ -375,7 +375,6 @@ final class PreSplitFlow {
             samples = runDataTierSampler(table, prepared, loadKind);
         }
         if (samples == null) {
-            PreSplitProfile.recordOutcome("SKIPPED: SAMPLE_FAILED");
             return;
         }
         // The authoritative secondary index-id set the sampler projected. The grouper drops any
@@ -452,15 +451,23 @@ final class PreSplitFlow {
             SampleSet sampleSet = sampler.sample(request);
             PreSplitProfile.recordSample(sampleSet);
             return sampleSet;
+        } catch (PreSplitSourceUnsupportedException unsupported) {
+            LOG.info("Pre-split skipped for table {}: data-tier source unsupported — {}",
+                    table.getName(), unsupported.getMessage());
+            PreSplitMetrics.recordEligibilitySkip(unsupported.reason());
+            PreSplitProfile.recordOutcome("SKIPPED: " + unsupported.reason());
+            return null;
         } catch (StarRocksException sampleFailure) {
             LOG.info("Pre-split skipped for table {}: data-tier sampling failed — {}",
                     table.getName(), sampleFailure.getMessage());
             PreSplitMetrics.recordSamplerFailed(SkipReason.SAMPLE_FAILED);
+            PreSplitProfile.recordOutcome("SKIPPED: SAMPLE_FAILED");
             return null;
         } catch (RuntimeException sampleFailure) {
             LOG.warn("Pre-split skipped for table {}: data-tier sampling errored — {}",
                     table.getName(), sampleFailure.getMessage());
             PreSplitMetrics.recordSamplerFailed(SkipReason.SAMPLE_FAILED);
+            PreSplitProfile.recordOutcome("SKIPPED: SAMPLE_FAILED");
             return null;
         }
     }
@@ -482,8 +489,8 @@ final class PreSplitFlow {
      * <p>Serves both file-backed load kinds, so a Broker Load into a partitioned range-bucket table
      * plans its cuts from footers exactly as the equivalent {@code INSERT INTO ... SELECT FROM FILES()}
      * does. The per-kind provider ({@link DefaultPreSplitPipeline#rowGroupStatisticsProviderFor})
-     * applies its own source guards — Broker Load defers to the data tier for a broker-backed or
-     * non-identity file group — and raises {@link MetaTierUnavailableException}, which this method's
+     * applies its own source guards — Broker Load defers to the data tier for a broker-backed source,
+     * a mapped key column or a WHERE clause — and raises {@link MetaTierUnavailableException}, which this method's
      * catch turns into the same data-tier fallback.
      *
      * <p>Returns {@code null} — the caller then falls back to the exact data tier — for any shape

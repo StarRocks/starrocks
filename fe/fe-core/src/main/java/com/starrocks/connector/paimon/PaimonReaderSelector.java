@@ -43,7 +43,7 @@ import java.util.Set;
 import java.util.function.LongFunction;
 import java.util.function.Predicate;
 
-/** Reader selection with ordered compatibility checks for the packaged paimon-cpp 0.3.0 reader. */
+/** Reader selection with ordered compatibility checks for the packaged paimon-cpp 0.4.0 reader. */
 public final class PaimonReaderSelector {
     private static final Logger LOG = LogManager.getLogger(PaimonReaderSelector.class);
 

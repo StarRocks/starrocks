@@ -264,13 +264,16 @@ public class StreamLoadKvParams implements StreamLoadParams {
                 break;
             case "flexible":
             case "flexible_row":
-                // These parameters come from merge commit and transaction stream load, neither of which plans
-                // a flexible partial update. Refuse the value rather than ignore it: planned as a plain partial
-                // update of the union of the columns, the load would overwrite the columns a row omits with
-                // NULL.
+                // These parameters come from merge commit and from the transaction stream loads the FE plans
+                // itself (with channels, or a table of a multi-table transaction), none of which plans a
+                // flexible partial update: their scanners can run on several nodes under one txn_id. A
+                // transaction stream load without channels is planned from the thrift request instead. Refuse
+                // the value rather than ignore it: planned as a plain partial update of the union of the
+                // columns, the load would overwrite the columns a row omits with NULL.
                 throw new RuntimeException("partial_update_mode=" + partialUpdateMode
-                        + " is not supported by merge commit or transaction stream load; use stream load with "
-                        + "enable_flexible_partial_update enabled instead");
+                        + " is not supported by merge commit, transaction stream load with channels or multi-table "
+                        + "transaction; use stream load or transaction stream load without channels, with "
+                        + "enable_flexible_partial_update enabled, instead");
         }
         return Optional.ofNullable(mode);
     }

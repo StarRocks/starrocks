@@ -335,13 +335,28 @@ public class StatisticSQLBuilder {
         return Joiner.on(" UNION ALL ").join(querySQL);
     }
 
+    // Every (partition, column) row of the given columns, the newest per pair (see the dedup rationale of
+    // QUERY_EXTERNAL_FULL_STATISTIC_V2_TEMPLATE), ordered so that the rows of one column come in partition_name
+    // order. LIMIT bounds what a table with very many partitions sends to the FE.
+    public static String buildQueryExternalPartitionSummarySQL(String tableUUID, List<String> columnNames, long limit) {
+        return "SELECT partition_name, column_name, row_count, null_count, cast(hll_cardinality(ndv) as bigint), min, max"
+                + " FROM (SELECT *, row_number() over ("
+                + " partition by partition_name, column_name order by update_time desc) as rn"
+                + " FROM " + EXTERNAL_FULL_STATISTICS_TABLE_NAME
+                + " WHERE " + buildTableUUIDInPredicate(tableUUID)
+                + " and column_name in (" + quotedInList(columnNames) + ")) dedup_t"
+                + " WHERE rn = 1"
+                + " ORDER BY column_name, partition_name"
+                + " LIMIT " + limit;
+    }
+
     // external_column_statistics / external_histogram_statistics store table_uuid hashed
     // (StatisticUtils.hashTableUuidForPkStorage) to keep the PRIMARY KEY within BE's
     // primary_key_limit_size. Matching on both the hashed and the raw value keeps historical
     // rows (written before this hashing was introduced) visible until they naturally age out.
     // tableUUID is derived from catalog/db/table names (Table.getUUID()), so it must be escaped
     // like any other untrusted value before being embedded into a string literal.
-    private static String buildTableUUIDInPredicate(String tableUUID) {
+    static String buildTableUUIDInPredicate(String tableUUID) {
         String hash = escapeForDoubleQuotedSqlString(StatisticUtils.hashTableUuidForPkStorage(tableUUID));
         String raw = escapeForDoubleQuotedSqlString(tableUUID);
         return "table_uuid in (\"" + hash + "\", \"" + raw + "\")";

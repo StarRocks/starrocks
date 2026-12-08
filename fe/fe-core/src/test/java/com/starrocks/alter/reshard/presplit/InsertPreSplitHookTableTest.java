@@ -24,11 +24,14 @@ import com.starrocks.catalog.MaterializedView;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.PartitionInfo;
+import com.starrocks.catalog.PartitionType;
 import com.starrocks.catalog.PhysicalPartition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
+import com.starrocks.catalog.Tablet;
 import com.starrocks.common.Config;
 import com.starrocks.common.tvr.TvrTableSnapshot;
+import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.metric.MetricRepo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
@@ -41,6 +44,7 @@ import com.starrocks.sql.ast.CTERelation;
 import com.starrocks.sql.ast.DmlStmt;
 import com.starrocks.sql.ast.FileTableFunctionRelation;
 import com.starrocks.sql.ast.InsertStmt;
+import com.starrocks.sql.ast.JoinRelation;
 import com.starrocks.sql.ast.PartitionRef;
 import com.starrocks.sql.ast.QueryRelation;
 import com.starrocks.sql.ast.QueryStatement;
@@ -52,6 +56,8 @@ import com.starrocks.sql.ast.SetOperationRelation;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.StatementBase.ExplainLevel;
 import com.starrocks.sql.ast.TableRelation;
+import com.starrocks.sql.ast.UnionRelation;
+import com.starrocks.sql.ast.ValuesRelation;
 import com.starrocks.sql.ast.expression.Expr;
 import com.starrocks.sql.ast.expression.FunctionCallExpr;
 import com.starrocks.sql.ast.expression.InformationFunction;
@@ -66,15 +72,26 @@ import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
 import com.starrocks.warehouse.Warehouse;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Configurator;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
 
 import static com.starrocks.alter.reshard.presplit.PresplitTestSupport.assertHookDoesNotDelegate;
@@ -128,16 +145,19 @@ public class InsertPreSplitHookTableTest {
             SqlParser.parseSqlToExpr("v < CAST(concat('1', '.5') AS DECIMAL(10, 1))", SqlModeHelper.MODE_DEFAULT);
 
     private boolean savedConfigInsertFromTable;
+    private boolean savedConfigInsertFromFiles;
 
     @BeforeEach
     public void setUp() {
         savedConfigInsertFromTable = Config.enable_tablet_pre_split_for_insert_from_table;
+        savedConfigInsertFromFiles = Config.enable_tablet_pre_split_for_insert_from_files;
         Config.enable_tablet_pre_split_for_insert_from_table = true;
     }
 
     @AfterEach
     public void tearDown() {
         Config.enable_tablet_pre_split_for_insert_from_table = savedConfigInsertFromTable;
+        Config.enable_tablet_pre_split_for_insert_from_files = savedConfigInsertFromFiles;
     }
 
     // ---------- qualifyingInsertStmt pre-filters ----------
@@ -748,6 +768,697 @@ public class InsertPreSplitHookTableTest {
             Assertions.assertEquals(1L, skips,
                     "an incremental view the derived tier cannot key must record materialized_view_target");
         }
+    }
+
+    // ---------- unsupported source shape ----------
+
+    @Test
+    public void testUnionAllIntoRangeTableRecordsUnsupportedSourceShapeOnce() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testCteIntoRangeTableRecordsUnsupportedSourceShape() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            SelectRelation select = tableBranch();
+            when(select.getCteRelations()).thenReturn(List.of(mock(CTERelation.class)));
+            fixture.withQueryRelation(select);
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testJoinIntoRangeTableRecordsUnsupportedSourceShape() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(bareStarSelectRelationOver(mock(JoinRelation.class)));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testDebugLogNamesTheSourceShape() throws Exception {
+        SelectRelation withCte = tableBranch();
+        when(withCte.getCteRelations()).thenReturn(List.of(mock(CTERelation.class)));
+        String rejected = "SELECT DISTINCT a FROM x";
+        Map<String, QueryRelation> shapes = new LinkedHashMap<>();
+        shapes.put("UnionRelation", unionOf(tableBranch(), tableBranch()));
+        shapes.put("with CTE", withCte);
+        shapes.put("SelectRelation over JoinRelation", bareStarSelectRelationOver(mock(JoinRelation.class)));
+        shapes.put("SELECT over TableRelation with an unsupported projection or table modifier",
+                parsedQueryRelation("INSERT INTO t " + rejected));
+        shapes.put("query wrapped in parentheses",
+                parsedQueryRelation("INSERT INTO t (" + rejected + ")"));
+        shapes.put("query wrapped in parentheses (UnionRelation)",
+                parsedQueryRelation("INSERT INTO t (SELECT a FROM x UNION ALL SELECT a FROM y)"));
+
+        List<String> messages = new CopyOnWriteArrayList<>();
+        AbstractAppender appender = new AbstractAppender("pre-split-debug-capture", null, null, true,
+                Property.EMPTY_ARRAY) {
+            @Override
+            public void append(LogEvent event) {
+                messages.add(event.getMessage().getFormattedMessage());
+            }
+        };
+        org.apache.logging.log4j.core.Logger logger =
+                (org.apache.logging.log4j.core.Logger) LogManager.getLogger(InsertPreSplitHook.class);
+        Level original = logger.getLevel();
+        appender.start();
+        logger.addAppender(appender);
+        Configurator.setLevel(InsertPreSplitHook.class.getName(), Level.DEBUG);
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            for (Map.Entry<String, QueryRelation> shape : shapes.entrySet()) {
+                messages.clear();
+                fixture.withQueryRelation(shape.getValue());
+                InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context);
+                Assertions.assertEquals(1, messages.size(), shape.getKey());
+                Assertions.assertTrue(messages.get(0).contains("the sampler cannot read a ")
+                        && messages.get(0).contains(shape.getKey()), messages.get(0));
+            }
+        } finally {
+            Configurator.setLevel(InsertPreSplitHook.class.getName(), original);
+            logger.removeAppender(appender);
+            appender.stop();
+        }
+    }
+
+    @Test
+    public void testRowsWithoutSourceRecordNothing() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            ValuesRelation dual = mock(ValuesRelation.class);
+            when(dual.isDualRelation()).thenReturn(true);
+            Map<String, QueryRelation> cases = new LinkedHashMap<>();
+            cases.put("INSERT ... VALUES", mock(ValuesRelation.class));
+            cases.put("SELECT without FROM", bareStarSelectRelationOver(dual));
+            for (Map.Entry<String, QueryRelation> entry : cases.entrySet()) {
+                fixture.withQueryRelation(entry.getValue());
+                Assertions.assertEquals(0L, recordedSkipsOfAnyReason(
+                        () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context)),
+                        entry.getKey());
+            }
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testQueriesWritingAllRowsInlineRecordNothingThroughTheParser() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            PresplitTestSupport.HookInvocation hook =
+                    () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context);
+            for (String sql : List.of(
+                    "INSERT INTO t (SELECT 1)",
+                    "INSERT INTO t (SELECT 1 UNION ALL SELECT 2)",
+                    "INSERT INTO t SELECT 1,'a' UNION ALL SELECT 2,'b'",
+                    "INSERT INTO t SELECT * FROM (VALUES (1),(2)) v",
+                    "INSERT INTO t SELECT * FROM (SELECT 1) s")) {
+                fixture.withQueryRelation(parsedQueryRelation(sql));
+                assertSkips(hook, Map.of(), sql);
+            }
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionWithOneTableBranchStillRecordsUnsupportedSourceShape() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            ValuesRelation dual = mock(ValuesRelation.class);
+            when(dual.isDualRelation()).thenReturn(true);
+            fixture.withQueryRelation(unionOf(bareStarSelectRelationOver(dual), tableBranch()));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testParsedGroupByIntoRangeTableRecordsUnsupportedSourceShape() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(parsedQueryRelation("INSERT INTO t SELECT k, sum(v) FROM src GROUP BY k"));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testParsedCteRecordsUnsupportedSourceShapeEvenWhenItsRowsAreInline() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            PresplitTestSupport.HookInvocation hook =
+                    () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context);
+            for (String sql : List.of(
+                    "INSERT INTO t WITH c AS (SELECT 1 AS k) SELECT k FROM c",
+                    "INSERT INTO t WITH c AS (SELECT k FROM src) SELECT k FROM c")) {
+                fixture.withQueryRelation(parsedQueryRelation(sql));
+                assertSkips(hook, Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L), sql);
+            }
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testSelectFromInlineValuesRecordsNothing() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            ValuesRelation inline = mock(ValuesRelation.class);
+            when(inline.isDualRelation()).thenReturn(false);
+            fixture.withQueryRelation(bareStarSelectRelationOver(inline));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context), Map.of());
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllUnderReadOnlyExplainRecordsNothing() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            when(fixture.insertStmt.isExplain()).thenReturn(true);
+            when(fixture.insertStmt.getExplainLevel()).thenReturn(ExplainLevel.NORMAL);
+
+            Assertions.assertEquals(0L, recordedSkipsOfAnyReason(
+                    () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context)));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllInExplicitTransactionRecordsNothing() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            when(fixture.context.getTxnId()).thenReturn(42L);
+
+            Assertions.assertEquals(0L, recordedSkipsOfAnyReason(
+                    () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context)));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllWithOnlyOneInsertFlagOnRecordsShapeSkip() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            PresplitTestSupport.HookInvocation hook =
+                    () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context);
+
+            Config.enable_tablet_pre_split_for_insert_from_files = true;
+            Config.enable_tablet_pre_split_for_insert_from_table = false;
+            assertSkips(hook, Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L), "files-only");
+
+            Config.enable_tablet_pre_split_for_insert_from_files = false;
+            Config.enable_tablet_pre_split_for_insert_from_table = true;
+            assertSkips(hook, Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L), "table-only");
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testTargetLookupFailureDuringShapeCheckIsSwallowed() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            fixture.metaUtils.when(() -> MetaUtils.getSessionAwareTable(any(), any(), any()))
+                    .thenThrow(new RuntimeException("injected"));
+
+            Assertions.assertDoesNotThrow(() -> Assertions.assertEquals(0L, recordedSkipsOfAnyReason(
+                    () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context))));
+
+            fixture.metaUtils.verify(() -> MetaUtils.getSessionAwareTable(any(), any(), any()), times(1));
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllIntoHashTableRecordsNothing() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            when(fixture.target().isRangeDistribution()).thenReturn(false);
+
+            Assertions.assertEquals(0L, recordedSkipsOfAnyReason(
+                    () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context)));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllWithBothInsertFlagsOffRecordsNothing() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            Config.enable_tablet_pre_split_for_insert_from_files = false;
+            Config.enable_tablet_pre_split_for_insert_from_table = false;
+
+            Assertions.assertEquals(0L, recordedSkipsOfAnyReason(
+                    () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context)));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllWithSessionOptOutRecordsNothing() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            when(fixture.context.getSessionVariable().isEnableTabletPreSplit()).thenReturn(false);
+
+            Assertions.assertEquals(0L, recordedSkipsOfAnyReason(
+                    () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context)));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllIntoExternalCatalogRecordsNothingWithoutLookup() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            com.starrocks.sql.ast.TableRef externalRef = mock(com.starrocks.sql.ast.TableRef.class);
+            when(externalRef.getCatalogName()).thenReturn("iceberg_catalog");
+            when(externalRef.getDbName()).thenReturn("target_db");
+            fixture.analyzerUtils.when(() -> com.starrocks.sql.analyzer.AnalyzerUtils.normalizedTableRef(any(), any()))
+                    .thenReturn(externalRef);
+
+            Assertions.assertEquals(0L, recordedSkipsOfAnyReason(
+                    () -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context)));
+
+            fixture.metaUtils.verify(() -> MetaUtils.getSessionAwareTable(any(), any(), any()), never());
+            verify(fixture.metadataMgr, never()).getDb(any(), eq("iceberg_catalog"), any());
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testSupportedShapeWithItsFlagOffIsConfigSkipNotShapeSkip() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            Config.enable_tablet_pre_split_for_insert_from_table = false;
+            Config.enable_tablet_pre_split_for_insert_from_files = true;
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.DISABLED_BY_CONFIG, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testPctViewRefreshWithUnionRecordsUnsupportedSourceShape() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            MaterializedView view = fixture.withMaterializedViewTarget(null);
+            fixture.withPartitions(view, partition(100L, 1, false));
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+
+            assertSkips(() -> fixture.runStaticOverwrite(true), Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+            Assertions.assertEquals(0L, recordedSkipsOfAnyReason(() -> fixture.runStaticOverwrite(false)));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testStaticOverwriteWithUnionRecordsOnOverwritePassOnly() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            when(fixture.insertStmt.isOverwrite()).thenReturn(true);
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context), Map.of());
+            assertSkips(() -> fixture.runStaticOverwrite(false), Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testStaticOverwriteOfAFileListingRecordsUnsupportedSourceShapeWithOneTargetLookup() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            // Analysis turns FILES() with list_files_only into a ValuesRelation that carries its column types.
+            ValuesRelation listing = new ValuesRelation(List.of(), List.of("size"), List.of(IntegerType.BIGINT));
+            fixture.withQueryRelation(bareStarSelectRelationOver(listing));
+
+            assertSkips(() -> fixture.runStaticOverwrite(false), Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            // The record reuses the target the static overwrite route already resolved.
+            fixture.metaUtils.verify(() -> MetaUtils.getSessionAwareTable(any(), any(), any()), times(1));
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testStaticOverwriteWhoseTargetDoesNotResolveIsNotLookedUpAgain() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            fixture.metaUtils.when(() -> MetaUtils.getSessionAwareTable(any(), any(), any())).thenReturn(null);
+
+            assertSkips(() -> fixture.runStaticOverwrite(false), Map.of());
+
+            fixture.metaUtils.verify(() -> MetaUtils.getSessionAwareTable(any(), any(), any()), times(1));
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testParsedDistinctFileListingRecordsUnsupportedSourceShape() throws Exception {
+        // The overwrite pass sees the analyzed listing and is covered above. A plain SELECT * over a listing is
+        // still a FILES() source before analysis, so only a projection the sampler rejects is counted here.
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(parsedQueryRelation("INSERT INTO t SELECT DISTINCT size FROM FILES("
+                    + "\"path\" = \"s3://b/\", \"list_files_only\" = \"true\")"));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testDynamicOverwriteWithUnionRecordsOnce() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            when(fixture.insertStmt.isOverwrite()).thenReturn(true);
+            when(fixture.insertStmt.isDynamicOverwrite()).thenReturn(true);
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context), Map.of());
+            // The dynamic entry returns early without an overwrite job.
+            when(fixture.insertStmt.hasOverwriteJob()).thenReturn(true);
+            PresplitTestSupport.HookInvocation dynamicOverwrite = () -> InsertPreSplitHook
+                    .maybeRunDynamicOverwritePreSplit(fixture.insertStmt, fixture.context, 42L);
+            // The dynamic overwrite flow declines a target without automatic partitioning and records no reason.
+            assertSkips(dynamicOverwrite, Map.of(), "unpartitioned target");
+            // Its rows can land in partitions created at run time, so no existing partition is checked.
+            fixture.withPartitioning(true);
+            fixture.withPartitions(fixture.target(), partition(100L, 1, true));
+            assertSkips(dynamicOverwrite, Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L), "automatic partitioning");
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testDynamicOverwriteWithUnionIntoManualRangeTargetRecordsNothing() throws Exception {
+        // The dynamic overwrite flow needs automatic partitioning, not just partitions: an empty manual range target
+        // is declined without a reason.
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withPartitioning(false);
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            when(fixture.insertStmt.isOverwrite()).thenReturn(true);
+            when(fixture.insertStmt.isDynamicOverwrite()).thenReturn(true);
+            when(fixture.insertStmt.hasOverwriteJob()).thenReturn(true);
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunDynamicOverwritePreSplit(
+                    fixture.insertStmt, fixture.context, 42L), Map.of());
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllWithColumnListOmittingSortKeyRecordsNothing() throws Exception {
+        // The flow declines a target column list that leaves a sort key to its default before it looks at any
+        // partition, and records no reason, so the populated target must not be reported either.
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withPartitions(fixture.target(), partition(100L, 1, true));
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            when(fixture.target().getBaseSchema()).thenReturn(List.of(
+                    PresplitTestSupport.nullableBigintColumn("k"), PresplitTestSupport.nullableBigintColumn("v")));
+            when(fixture.insertStmt.getTargetColumnNames()).thenReturn(List.of("v"));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context), Map.of());
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllIntoManualRangeTargetWithAnEmptyPartitionRecordsUnsupportedSourceShape() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            fixture.withPartitioning(false);
+            fixture.withPartitions(fixture.target(), partition(100L, 1, true), partition(101L, 1, false));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testStaticOverwriteWithUnionIntoAutomaticPartitionTargetRecordsUnsupportedSourceShape()
+            throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            fixture.withPartitioning(true);
+
+            assertSkips(() -> fixture.runStaticOverwrite(false), Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testStaticOverwriteWithUnionIntoManualRangeTargetRecordsUnsupportedSourceShape() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            fixture.withPartitioning(false);
+
+            assertSkips(() -> fixture.runStaticOverwrite(false), Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllIntoUnpartitionedTargetHoldingRowsRecordsPartitionNotEmpty() throws Exception {
+        // A readable query into the same target would be skipped for this reason, so rewriting the query would not
+        // get a pre-split either.
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            fixture.withPartitions(fixture.target(), partition(100L, 1, true));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.PARTITION_NOT_EMPTY, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllIntoAlreadySplitUnpartitionedTargetRecordsMultipleBaseIndexTablets() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            fixture.withPartitions(fixture.target(), partition(100L, 2, false));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.MULTIPLE_BASE_INDEX_TABLETS, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllIntoManualRangeTargetWithoutEmptyPartitionRecordsPartitionNotEmpty() throws Exception {
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            fixture.withPartitioning(false);
+            fixture.withPartitions(fixture.target(), partition(100L, 1, true), partition(101L, 1, true));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.PARTITION_NOT_EMPTY, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllNamingAPartitionOfUnpartitionedTargetRecordsNothing() throws Exception {
+        // The flow declines a partition clause on an unpartitioned table without recording a reason: the statement may
+        // still fail analysis on a partition the table does not have.
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            when(fixture.insertStmt.isSpecifyPartitionNames()).thenReturn(true);
+            when(fixture.insertStmt.getTargetPartitionNames())
+                    .thenReturn(new PartitionRef(List.of("p1"), false, NodePosition.ZERO));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context), Map.of());
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testStaticOverwriteWithUnionIntoListPartitionedTargetRecordsNothing() throws Exception {
+        // The static overwrite flow skips a manually list-partitioned target without recording a reason.
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withEmptyTargetPartition();
+            fixture.withPartitioning(false);
+            when(fixture.target().getPartitionInfo().getType()).thenReturn(PartitionType.LIST);
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+
+            assertSkips(() -> fixture.runStaticOverwrite(false), Map.of());
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testStaticOverwriteWithUnionIntoTemporaryPartitionHoldingRowsRecordsPartitionNotEmpty()
+            throws Exception {
+        // The live partition is empty and the temporary one holds rows, so only a check of the partition the
+        // overwrite writes finds it not empty.
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withPartitions(fixture.target(), partition(100L, 1, false));
+            fixture.withTemporaryPartition(fixture.target(), "tmp_mv_target", partition(200L, 1, true));
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+
+            assertSkips(() -> fixture.runStaticOverwrite(false), Map.of(SkipReason.PARTITION_NOT_EMPTY, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testStaticOverwriteWithUnionIntoTwoTemporaryPartitionsOfUnpartitionedTargetRecordsNothing()
+            throws Exception {
+        // The flow carves one temporary partition of an unpartitioned table, and records nothing for any other count.
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            Partition second = partition(101L, 1, false);
+            fixture.withPartitions(fixture.target(), partition(100L, 1, false), second);
+            when(fixture.target().getPartition("tmp_mv_target_2", true)).thenReturn(second);
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+
+            assertSkips(() -> fixture.runStaticOverwrite(false, List.of("mv_target", "mv_target_2"),
+                    List.of("tmp_mv_target", "tmp_mv_target_2")), Map.of());
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    @Test
+    public void testUnionAllIntoAutomaticPartitionTargetHoldingRowsRecordsUnsupportedSourceShape() throws Exception {
+        // Rows can land in partitions created at run time, so existing partitions holding rows do not decide it.
+        try (SourceFixture fixture = sourceFixture();
+                MockedStatic<PreSplitFlow> flow = Mockito.mockStatic(PreSplitFlow.class)) {
+            fixture.withQueryRelation(unionOf(tableBranch(), tableBranch()));
+            fixture.withPartitioning(true);
+            fixture.withPartitions(fixture.target(), partition(100L, 1, true), partition(101L, 1, true));
+
+            assertSkips(() -> InsertPreSplitHook.maybeRunPreSplit(fixture.insertStmt, fixture.context),
+                    Map.of(SkipReason.UNSUPPORTED_SOURCE_SHAPE, 1L));
+
+            flow.verifyNoInteractions();
+        }
+    }
+
+    /**
+     * Runs {@code invocation} once with metrics enabled and asserts the per-reason skip deltas it
+     * produced are exactly {@code expected}.
+     */
+    private static void assertSkips(PresplitTestSupport.HookInvocation invocation, Map<SkipReason, Long> expected,
+                                    String... message) throws Exception {
+        boolean savedHasInit = MetricRepo.hasInit;
+        MetricRepo.hasInit = true;
+        try {
+            Map<SkipReason, Long> baseline = new EnumMap<>(SkipReason.class);
+            for (SkipReason reason : SkipReason.values()) {
+                baseline.put(reason, skipCount(reason));
+            }
+            invocation.run();
+            Map<SkipReason, Long> actual = new EnumMap<>(SkipReason.class);
+            for (SkipReason reason : SkipReason.values()) {
+                long delta = skipCount(reason) - baseline.get(reason);
+                if (delta != 0L) {
+                    actual.put(reason, delta);
+                }
+            }
+            Assertions.assertEquals(expected, actual, String.join(" ", message));
+        } finally {
+            MetricRepo.hasInit = savedHasInit;
+        }
+    }
+
+    private static long skipCount(SkipReason reason) {
+        return MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                .getMetric(reason.name().toLowerCase()).getValue();
     }
 
     /** Runs {@code invocation} with metrics enabled and returns how many times it recorded {@code reason}. */
@@ -1682,6 +2393,7 @@ public class InsertPreSplitHookTableTest {
         private final MockedStatic<com.starrocks.server.GlobalStateMgr> globalStateMgr;
         private final MockedStatic<com.starrocks.sql.analyzer.AnalyzerUtils> analyzerUtils;
         private final com.starrocks.server.MetadataMgr metadataMgr;
+        private MockedConstruction<Locker> lockers;
 
         OlapTable target() {
             return targetTable;
@@ -1822,13 +2534,64 @@ public class InsertPreSplitHookTableTest {
             return view;
         }
 
+        /**
+         * Gives {@code table} these partitions, the first also as the temporary partition {@link #runStaticOverwrite}
+         * writes, and lets the eligibility helpers take their table locks.
+         */
+        private void withPartitions(OlapTable table, Partition... partitions) {
+            List<PhysicalPartition> physicalPartitions = new ArrayList<>();
+            for (Partition partition : partitions) {
+                PhysicalPartition physicalPartition = partition.getDefaultPhysicalPartition();
+                long physicalPartitionId = physicalPartition.getId();
+                when(table.getPhysicalPartition(physicalPartitionId)).thenReturn(physicalPartition);
+                physicalPartitions.add(physicalPartition);
+            }
+            when(table.getPartitions()).thenReturn(List.of(partitions));
+            when(table.getPhysicalPartitions()).thenReturn(physicalPartitions);
+            when(table.getPartition("tmp_mv_target", true)).thenReturn(partitions[0]);
+            if (lockers == null) {
+                lockers = Mockito.mockConstruction(Locker.class);
+            }
+        }
+
+        /** Makes {@code partition} the temporary partition {@code name} of {@code table}, apart from its live ones. */
+        private void withTemporaryPartition(OlapTable table, String name, Partition partition) {
+            PhysicalPartition physicalPartition = partition.getDefaultPhysicalPartition();
+            long physicalPartitionId = physicalPartition.getId();
+            when(table.getPhysicalPartition(physicalPartitionId)).thenReturn(physicalPartition);
+            when(table.getPartition(name, true)).thenReturn(partition);
+        }
+
+        /** Gives the target one empty single-tablet partition, the only partition shape it could be pre-split in. */
+        private void withEmptyTargetPartition() {
+            withPartitions(targetTable, partition(100L, 1, false));
+        }
+
+        /** Partitions the target automatically, or by manually declared ranges. */
+        private void withPartitioning(boolean automatic) {
+            PartitionInfo partitionInfo = targetTable.getPartitionInfo();
+            when(partitionInfo.isPartitioned()).thenReturn(true);
+            when(partitionInfo.getType()).thenReturn(automatic ? PartitionType.EXPR_RANGE : PartitionType.RANGE);
+            when(targetTable.supportedAutomaticPartition()).thenReturn(automatic);
+        }
+
+        /** Re-points the statement's query at {@code queryRelation}. */
+        private void withQueryRelation(QueryRelation queryRelation) {
+            when(insertStmt.getQueryStatement().getQueryRelation()).thenReturn(queryRelation);
+        }
+
         /** Drives the static-overwrite entry point the way InsertOverwriteJobRunner does for this statement. */
         private void runStaticOverwrite(boolean system) {
+            runStaticOverwrite(system, List.of("mv_target"), List.of("tmp_mv_target"));
+        }
+
+        private void runStaticOverwrite(boolean system, List<String> sourcePartitionNames,
+                                        List<String> temporaryPartitionNames) {
             when(insertStmt.isOverwrite()).thenReturn(true);
             when(insertStmt.hasOverwriteJob()).thenReturn(true);
             when(insertStmt.isSystem()).thenReturn(system);
             InsertPreSplitHook.maybeRunStaticOverwritePreSplit(insertStmt, context,
-                    List.of("mv_target"), List.of("tmp_mv_target"), Estimates.ZERO);
+                    sourcePartitionNames, temporaryPartitionNames, Estimates.ZERO);
         }
 
         /**
@@ -1936,6 +2699,9 @@ public class InsertPreSplitHookTableTest {
 
         @Override
         public void close() {
+            if (lockers != null) {
+                lockers.close();
+            }
             coordinator.close();
             authorizer.close();
             analyzerUtils.close();
@@ -1952,6 +2718,31 @@ public class InsertPreSplitHookTableTest {
         }
     }
 
+    /**
+     * A partition whose one physical partition has {@code baseTablets} base-index tablets. One that {@code holdsRows}
+     * has had a load published, which advanced its visible version past the initial one.
+     */
+    private static Partition partition(long physicalPartitionId, int baseTablets, boolean holdsRows) {
+        MaterializedIndex baseIndex = mock(MaterializedIndex.class);
+        when(baseIndex.getMetaId()).thenReturn(BASE_INDEX_META_ID);
+        List<Tablet> tablets = new ArrayList<>();
+        for (int i = 0; i < baseTablets; i++) {
+            tablets.add(mock(Tablet.class));
+        }
+        when(baseIndex.getTablets()).thenReturn(tablets);
+        PhysicalPartition physicalPartition = mock(PhysicalPartition.class);
+        when(physicalPartition.getId()).thenReturn(physicalPartitionId);
+        when(physicalPartition.getVisibleVersion()).thenReturn(
+                holdsRows ? PhysicalPartition.PARTITION_INIT_VERSION + 1 : PhysicalPartition.PARTITION_INIT_VERSION);
+        when(physicalPartition.getIndex(BASE_INDEX_META_ID)).thenReturn(baseIndex);
+        when(physicalPartition.getLatestMaterializedIndices(MaterializedIndex.IndexExtState.VISIBLE))
+                .thenReturn(List.of(baseIndex));
+        Partition partition = mock(Partition.class);
+        when(partition.getSubPartitions()).thenReturn(List.of(physicalPartition));
+        when(partition.getDefaultPhysicalPartition()).thenReturn(physicalPartition);
+        return partition;
+    }
+
     private static List<Column> columnsOf(List<String> names) {
         return names.stream().map(PresplitTestSupport::bigintColumn).collect(java.util.stream.Collectors.toList());
     }
@@ -1960,6 +2751,22 @@ public class InsertPreSplitHookTableTest {
 
     private static InsertStmt simpleTableInsertStmt() {
         return insertStmtWithQueryRelation(bareStarSelectRelationOver(plainTableRelation()));
+    }
+
+    private static UnionRelation unionOf(QueryRelation... branches) {
+        UnionRelation union = mock(UnionRelation.class);
+        when(union.getRelations()).thenReturn(List.of(branches));
+        return union;
+    }
+
+    private static SelectRelation tableBranch() {
+        return bareStarSelectRelationOver(plainTableRelation());
+    }
+
+    /** Parses (without analysis) an INSERT ... query and returns its query relation. */
+    private static QueryRelation parsedQueryRelation(String insertSql) {
+        return ((InsertStmt) SqlParser.parse(insertSql, new SessionVariable()).get(0))
+                .getQueryStatement().getQueryRelation();
     }
 
     private static TableRelation plainTableRelation() {

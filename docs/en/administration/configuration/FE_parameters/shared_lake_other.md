@@ -957,6 +957,15 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Description: How many more times the commit of an Iceberg `rewrite_data_files` is retried on a freshly loaded table after Iceberg's own commit retries (table property `commit.retry.num-retries`) all lose to concurrent commits from other writers, for example a streaming job that keeps appending to the table. The retries back off exponentially from 1 second up to 30 seconds. Conflicting changes, such as a concurrent delete on a file being rewritten, are never retried. `0` disables these retries. The whole commit must still finish within `iceberg_commit_queue_timeout_seconds`.
 - Introduced in: v4.2.1
 
+### `iceberg_column_statistics_auto_max_data_files`
+
+- Default: 50000
+- Type: Long
+- Unit: Count
+- Is mutable: Yes
+- Description: An Iceberg table whose snapshot lists at most this many data files (the snapshot summary's `total-data-files`) and that has no ANALYZE statistics gets file-level statistics when it is queried: the real row count of the selected files and the column bounds, as if the session variable `enable_iceberg_column_statistics` were on. A larger table keeps the cheaper manifest-level row count estimate. Planning the file-level statistics takes about 12 microseconds per data file on the planning thread, and the snapshot may also contain delete files within `external_scan_stats_max_delete_files`; a snapshot above that delete budget keeps the manifest-level estimate. `0` turns it off.
+- Introduced in: -
+
 ### `iceberg_commit_queue_max_size`
 
 - Default: 1000
@@ -1405,7 +1414,7 @@ Use `ADMIN SET FRONTEND CONFIG` for dynamic changes; you do not need to edit eac
 - Type: Int
 - Unit: -
 - Is mutable: Yes
-- Description: The number of times a batch of the partition column statistics request is split in half and retried after it fails with a transport error, such as a read timeout. Only the failed batch is retried. If the batch still fails, StarRocks stops fetching the remaining batches of the request, and the partitions that were not fetched have no column statistics; a background refresh keeps their cached column statistics. `0` disables the retry.
+- Description: The number of times a batch of the partition column statistics request is split in half and retried after it fails with a transport error, such as a read timeout. Only the failed batch is retried. If the batch still fails, StarRocks stops fetching the remaining batches of the request, and the partitions that were not fetched have no column statistics; a background refresh keeps their cached column statistics. A request that fetches partitions by names (partition metadata) is split and retried the same way, but always at least down to single partitions, because it must return every partition. `0` disables the retry for both requests.
 - Introduced in: v4.2.1
 
 ### `jdbc_connection_idle_timeout_ms`

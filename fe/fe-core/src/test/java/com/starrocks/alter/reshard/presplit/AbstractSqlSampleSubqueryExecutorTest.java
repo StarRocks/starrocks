@@ -43,6 +43,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -201,6 +202,45 @@ class AbstractSqlSampleSubqueryExecutorTest {
                 List.of("k"), List.of(), List.of(), 0L, List.of(bigintColumn("k")), List.of()));
 
         Assertions.assertEquals(List.of(SampleSessionSemantics.NONE), runner.received);
+    }
+
+    /**
+     * The large-IN threshold is the one of the session the sub-query is parsed in: a statistics context switched to
+     * the load's warehouse, whose later setup by {@code configureSampleContext} leaves it alone, even when the load's
+     * own session sets another. Reading it leaves the caller's thread-local context in place.
+     */
+    @Test
+    void sampleLargeInPredicateThresholdIsTheSampleSessionsAfterTheWarehouseSwitch() throws Exception {
+        ComputeResource resource = mock(ComputeResource.class);
+        when(resource.getWarehouseId()).thenReturn(4242L);
+        SessionVariable warehouseDefaults = new SessionVariable();
+        warehouseDefaults.setLargeInPredicateThreshold(7);
+        SessionVariable loadSession = new SessionVariable();
+        loadSession.setEnableLargeInPredicate(false);
+        loadSession.setLargeInPredicateThreshold(3);
+        ConnectContext caller = mock(ConnectContext.class);
+        doCallRealMethod().when(caller).setThreadLocalInfo();
+        caller.setThreadLocalInfo();
+
+        try (MockedStatic<StatisticUtils> statistics = mockStatic(StatisticUtils.class)) {
+            statistics.when(StatisticUtils::buildConnectContext)
+                    .thenAnswer(ignored -> contextSwitchingTo(4242L, warehouseDefaults));
+
+            Assertions.assertEquals(7, AbstractSqlSampleSubqueryExecutor.sampleLargeInPredicateThreshold(resource));
+            Assertions.assertSame(caller, ConnectContext.get());
+            SessionVariable sample = AbstractSqlSampleSubqueryExecutor.configureSampleContext(
+                    StatisticUtils.buildConnectContext(), resource, /*queryTimeoutSeconds=*/ 137,
+                    /*loadTimeZone=*/ null, SampleSessionSemantics.capture(loadSession)).getSessionVariable();
+            Assertions.assertTrue(sample.enableLargeInPredicate());
+            Assertions.assertEquals(7, sample.getLargeInPredicateThreshold());
+
+            warehouseDefaults.setEnableLargeInPredicate(false);
+            Assertions.assertEquals(Integer.MAX_VALUE,
+                    AbstractSqlSampleSubqueryExecutor.sampleLargeInPredicateThreshold(resource));
+            Assertions.assertSame(caller, ConnectContext.get());
+        } finally {
+            ConnectContext.remove();
+        }
     }
 
     // ---------------------------------------------------------------------------
@@ -367,6 +407,22 @@ class AbstractSqlSampleSubqueryExecutorTest {
         Assertions.assertThrows(IllegalArgumentException.class, () -> new AbstractSqlSampleSubqueryExecutor.SampleSpec(
                 "t", "k > 1", 100L, mock(ComputeResource.class), List.of("`k`"), List.of(),
                 List.of(bigintColumn("k")), List.of(), 10L, true, 50L, List.of(), SampleSessionSemantics.NONE));
+    }
+
+    /**
+     * A built context whose warehouse switch replaces its session variable with a copy of {@code warehouseDefaults},
+     * as {@code ConnectContext.setCurrentWarehouse} does; it sets the thread-local context only if asked to.
+     */
+    private static ConnectContext contextSwitchingTo(long warehouseId, SessionVariable warehouseDefaults) {
+        AtomicReference<SessionVariable> current = new AtomicReference<>(new SessionVariable());
+        ConnectContext context = mock(ConnectContext.class);
+        when(context.getSessionVariable()).thenAnswer(ignored -> current.get());
+        doAnswer(ignored -> {
+            current.set((SessionVariable) warehouseDefaults.clone());
+            return null;
+        }).when(context).setCurrentWarehouseId(warehouseId);
+        doCallRealMethod().when(context).setThreadLocalInfo();
+        return context;
     }
 
     private static AbstractSqlSampleSubqueryExecutor fixedSpecExecutor(

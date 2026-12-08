@@ -274,6 +274,28 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: BRPC stub キャッシュの有効期限。デフォルトは60分です。
 - 導入バージョン: -
 
+### brpc_stub_selection_policy
+
+- デフォルト: round_robin
+- タイプ: String
+- 単位: -
+- 変更可能: はい
+- 説明: リモート BE への bRPC 接続が複数ある場合（`brpc_max_connections_per_server` を参照）、Exchange が各 RPC を送信する接続の選び方。有効な値:
+  - `round_robin`: Exchange チャネルのすべての RPC を、そのチャネルの作成時に割り当てられた接続で送信します。各チャネルにはラウンドロビン方式で接続が割り当てられます。
+  - `least_loaded`: 各 RPC を、リモート BE への接続のうち処理中の RPC 数とバイト数が最も少ない接続で送信し、すべての接続がビジー状態の場合は `brpc_max_connections_per_server` に達するまで新しい接続を作成します。`brpc_connection_type` が `single` で、かつ `brpc_max_connections_per_server` が 1 より大きい場合にのみ有効です。それ以外の場合は `round_robin` として動作します。なお、`least_loaded` では Exchange チャネルは特定の接続に固定されず、1 つのチャネルが使用する接続数は `brpc_max_stubs_per_exchange_channel` で制限されます。同時に実行される大規模なクエリの数とこの上限の積が `brpc_max_connections_per_server` に達すると、それらのクエリがすべての接続を占有し、小規模なクエリは負荷の低い接続を見つけられず、`round_robin` の場合より遅くなることがあります。
+
+  変更は、その後に開始するクエリに適用されます。
+- 導入バージョン: -
+
+### brpc_max_stubs_per_exchange_channel
+
+- デフォルト: 2
+- タイプ: Int
+- 単位: -
+- 変更可能: はい
+- 説明: `brpc_stub_selection_policy` が `least_loaded` で有効な場合に、1 つの Exchange チャネルが RPC の送信に使用するリモート BE への bRPC 接続の最大数。チャネルはまず自身が使用している接続のうちアイドル状態のものを使用し、自身の接続がすべてビジー状態の場合にのみリモート BE への接続を追加で取得します。この数に達した後は、自身の接続のうち最も負荷の低いものを使用します。これにより、大規模なクエリの Exchange は少数の接続のみを使用し、残りの接続は小規模なクエリのために空けておかれます。`0` は制限なしを意味します。この場合、各 RPC はリモート BE への接続のうち最も負荷の低いものに送信され、大規模なクエリの Exchange はすべての接続に分散されます。変更は、その後に開始するクエリに適用されます。
+- 導入バージョン: -
+
 ### compress_rowbatches
 
 - デフォルト: true

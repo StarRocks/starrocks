@@ -48,12 +48,14 @@ import com.starrocks.sql.ast.expression.IsNullPredicate;
 import com.starrocks.sql.ast.expression.LambdaFunctionExpr;
 import com.starrocks.sql.ast.expression.LikePredicate;
 import com.starrocks.sql.ast.expression.LiteralExpr;
+import com.starrocks.sql.ast.expression.MapExpr;
 import com.starrocks.sql.ast.expression.MatchExpr;
 import com.starrocks.sql.ast.expression.Parameter;
 import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.SubfieldExpr;
 import com.starrocks.sql.ast.expression.Subquery;
 import com.starrocks.sql.ast.expression.TimestampArithmeticExpr;
+import com.starrocks.sql.ast.expression.UserVariableExpr;
 import com.starrocks.sql.ast.expression.VariableExpr;
 
 import java.util.List;
@@ -184,6 +186,11 @@ public class AggregationAnalyzer {
 
         @Override
         public Boolean visitArrayExpr(ArrayExpr node, Void context) {
+            return node.getChildren().stream().allMatch(this::visit);
+        }
+
+        @Override
+        public Boolean visitMapExpr(MapExpr node, Void context) {
             return node.getChildren().stream().allMatch(this::visit);
         }
 
@@ -363,6 +370,12 @@ public class AggregationAnalyzer {
 
         @Override
         public Boolean visitVariableExpr(VariableExpr node, Void context) {
+            return true;
+        }
+
+        // A user variable is evaluated once per statement during analysis, so it is a constant for every group.
+        @Override
+        public Boolean visitUserVariableExpr(UserVariableExpr node, Void context) {
             return true;
         }
 

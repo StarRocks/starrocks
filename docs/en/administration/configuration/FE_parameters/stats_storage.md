@@ -163,6 +163,14 @@ This topic introduces the following types of FE configurations:
 - Description: The TTL of the in-memory cache that serves external table predicate column queries (for example, during automatic ANALYZE column selection). A shorter value makes newly recorded usage visible sooner but increases the query load on the underlying storage table; a longer value reduces that load at the cost of staleness.
 - Introduced in: v4.1.4
 
+### `external_analyzed_partition_stats_max_partitions`
+
+- Default: 100000
+- Type: Long
+- Is mutable: Yes
+- Description: The maximum number of partitions of an external table whose per-partition row counts and value ranges (collected by ANALYZE) the FE keeps next to the table's column statistics, in order to estimate the rows selected by a predicate on a partition column. It currently takes effect for Iceberg tables. A table with more analyzed partitions, or a column analyzed with SAMPLE, is planned from the whole-table statistics. Set to `0` to turn the per-partition estimate off.
+- Introduced in: -
+
 ### `enable_temporary_table_statistic_collect`
 
 - Default: true
