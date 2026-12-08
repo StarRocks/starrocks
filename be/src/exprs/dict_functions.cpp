@@ -12,17 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "exprs_ext/dict/dict_functions.h"
+#include "exprs/dict_functions.h"
 
 #include <cstdint>
 #include <string>
 
 #include "column/column_helper.h"
-#include "column/global_dict/config.h"
 #include "common/status.h"
 #include "common/statusor.h"
-#include "compute_env/global_dict/fragment_dict_state.h"
-#include "compute_env/global_dict/parser.h"
+#include "runtime/global_dict/config.h"
+#include "runtime/global_dict/parser.h"
 #include "runtime/runtime_state.h"
 #include "types/logical_type.h"
 
@@ -59,14 +58,10 @@ Status DictFunctions::dict_encode_prepare(FunctionContext* context, FunctionCont
     if (runtime_state == nullptr) {
         return Status::InternalError("dict_encode: null runtime state for slot " + std::to_string(slot_id));
     }
-    FragmentDictState* dict_state = runtime_state->fragment_dict_state();
-    if (dict_state == nullptr) {
-        return Status::InternalError("dict_encode: missing dict state for slot " + std::to_string(slot_id));
-    }
 
     const Slice value = ColumnHelper::get_const_value<TYPE_VARCHAR>(context->get_constant_column(0));
     ASSIGN_OR_RETURN(state->code,
-                     dict_state->mutable_dict_optimize_parser()->lookup_dict_code(runtime_state, slot_id, value));
+                     runtime_state->mutable_dict_optimize_parser()->lookup_dict_code(runtime_state, slot_id, value));
     return Status::OK();
 }
 

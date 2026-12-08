@@ -25,11 +25,8 @@
 #include "common/global_types.h"
 #include "common/object_pool.h"
 #include "common/status.h"
-<<<<<<< HEAD:be/src/runtime/global_dict/parser.h
-#include "runtime/global_dict/types.h"
-=======
 #include "common/statusor.h"
->>>>>>> 8cdbdd1 ([Enhancement] Implementing dictification for array functions with additional constant arguments (backend changes) (#74705)):be/src/compute_env/global_dict/parser.h
+#include "runtime/global_dict/types.h"
 
 namespace starrocks {
 

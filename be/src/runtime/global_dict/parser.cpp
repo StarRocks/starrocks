@@ -14,12 +14,8 @@
 
 #include "runtime/global_dict/parser.h"
 
-<<<<<<< HEAD:be/src/runtime/global_dict/parser.cpp
-=======
 #include <limits>
 
-#include "base/simd/gather.h"
->>>>>>> 8cdbdd1 ([Enhancement] Implementing dictification for array functions with additional constant arguments (backend changes) (#74705)):be/src/compute_env/global_dict/parser.cpp
 #include "column/array_column.h"
 #include "column/chunk.h"
 #include "column/column_builder.h"
@@ -523,18 +519,8 @@ void DictOptimizeParser::rewrite_descriptor(RuntimeState* runtime_state, const s
     }
 }
 
-<<<<<<< HEAD:be/src/runtime/global_dict/parser.cpp
-=======
-Status rewrite_global_dict_mapping_expr(RuntimeState* state, ExprContext* context, Expr* expr, SlotId output_id) {
-    auto* fragment_dict_state = state->fragment_dict_state();
-    DCHECK(fragment_dict_state != nullptr);
-    if (fragment_dict_state == nullptr) {
-        return Status::InternalError("fragment dict state is not set");
-    }
-    return fragment_dict_state->mutable_dict_optimize_parser()->rewrite_expr(state, context, expr, output_id);
-}
-
-StatusOr<DictId> DictOptimizeParser::lookup_dict_code(RuntimeState* runtime_state, SlotId slot_id, const Slice& value) {
+StatusOr<DictId> DictOptimizeParser::lookup_dict_code([[maybe_unused]] RuntimeState* runtime_state, SlotId slot_id,
+                                                      const Slice& value) {
     std::lock_guard<std::recursive_mutex> guard(_dict_maps_mutex);
 
     if (_mutable_dict_maps == nullptr) {
@@ -542,7 +528,7 @@ StatusOr<DictId> DictOptimizeParser::lookup_dict_code(RuntimeState* runtime_stat
     }
     auto it = _mutable_dict_maps->find(static_cast<uint32_t>(slot_id));
     if (it == _mutable_dict_maps->end()) {
-        RETURN_IF_ERROR(eval_dict_expr(runtime_state, slot_id));
+        RETURN_IF_ERROR(eval_dict_expr(slot_id));
         it = _mutable_dict_maps->find(static_cast<uint32_t>(slot_id));
     }
     if (it == _mutable_dict_maps->end()) {
@@ -556,5 +542,4 @@ StatusOr<DictId> DictOptimizeParser::lookup_dict_code(RuntimeState* runtime_stat
     return std::numeric_limits<DictId>::max();
 }
 
->>>>>>> 8cdbdd1 ([Enhancement] Implementing dictification for array functions with additional constant arguments (backend changes) (#74705)):be/src/compute_env/global_dict/parser.cpp
 } // namespace starrocks

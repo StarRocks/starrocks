@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "exprs_ext/dict/dict_functions.h"
+#include "exprs/dict_functions.h"
 
 #include <gtest/gtest.h>
 
@@ -21,15 +21,14 @@
 #include <string>
 #include <vector>
 
-#include "base/string/slice.h"
 #include "column/column_helper.h"
-#include "column/global_dict/types.h"
 #include "column/vectorized_fwd.h"
-#include "compute_env/global_dict/fragment_dict_state.h"
-#include "compute_env/global_dict/parser.h"
+#include "runtime/global_dict/parser.h"
+#include "runtime/global_dict/types.h"
 #include "runtime/runtime_state.h"
+#include "runtime/types.h"
 #include "types/logical_type.h"
-#include "types/type_descriptor.h"
+#include "util/slice.h"
 
 namespace starrocks {
 
@@ -44,11 +43,9 @@ public:
             forward.emplace(Slice(_dict_strings[i]), code);
             reverse.emplace(code, Slice(_dict_strings[i]));
         }
-        _dict_state = std::make_unique<FragmentDictState>();
-        _dict_state->mutable_query_global_dicts()->emplace(kSlotId,
-                                                           std::make_pair(std::move(forward), std::move(reverse)));
-        _dict_state->mutable_dict_optimize_parser()->set_mutable_dict_maps(_dict_state->mutable_query_global_dicts());
-        _state.set_fragment_dict_state(_dict_state.get());
+        _state.mutable_query_global_dict_map()->emplace(kSlotId,
+                                                        std::make_pair(std::move(forward), std::move(reverse)));
+        _state.mutable_dict_optimize_parser()->set_mutable_dict_maps(&_state, _state.mutable_query_global_dict_map());
     }
 
 protected:
@@ -66,7 +63,6 @@ protected:
     }
 
     std::vector<std::string> _dict_strings;
-    std::unique_ptr<FragmentDictState> _dict_state;
     RuntimeState _state;
 };
 

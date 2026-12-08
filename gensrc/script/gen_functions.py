@@ -257,11 +257,7 @@ def generate_cpp(path):
         "MapFunctions",
         "GinFunctions",
         "AiFunctions",
-<<<<<<< HEAD
-=======
-        "HttpRequestFunctions",
         "DictFunctions",
->>>>>>> 8cdbdd1 ([Enhancement] Implementing dictification for array functions with additional constant arguments (backend changes) (#74705))
     ]
 
     modules_contents = dict()

@@ -255,7 +255,6 @@ set(EXEC_FILES
         ./exprs/expr_test.cpp
         ./exprs/table_function/test_list_rowsets.cpp
         ./exprs/dict_expr_test.cpp
-<<<<<<< HEAD
         ./formats/csv/array_converter_test.cpp
         ./formats/csv/boolean_converter_test.cpp
         ./formats/csv/csv_file_writer_test.cpp
@@ -271,9 +270,7 @@ set(EXEC_FILES
         ./formats/csv/string_converter_test.cpp
         ./formats/csv/varbinary_converter_test.cpp
         ./formats/csv/csv_reader_test.cpp
-=======
         ./exprs/dict_functions_test.cpp
->>>>>>> 8cdbdd1 ([Enhancement] Implementing dictification for array functions with additional constant arguments (backend changes) (#74705))
         ./formats/json/binary_column_test.cpp
         ./formats/json/numeric_column_test.cpp
         ./formats/json/nullable_column_test.cpp
