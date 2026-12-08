@@ -34,7 +34,9 @@ import com.starrocks.metric.IMaterializedViewMetricsEntity;
 import com.starrocks.metric.MaterializedViewMetricsRegistry;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
+import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.TableRelation;
 import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
 import com.starrocks.sql.optimizer.MaterializationContext;
 import com.starrocks.sql.optimizer.MvRewritePreprocessor;
@@ -133,6 +135,12 @@ public class TextMatchBasedRewriteRule extends Rule {
         }
         QueryMaterializationContext queryMaterializationContext = context.getQueryMaterializationContext();
         if (CollectionUtils.isEmpty(queryMaterializationContext.getRelatedMVs())) {
+            return null;
+        }
+        // The text of the query does not carry TABLET (...) / REPLICA (...) hints, so a hinted query would match an MV
+        // defined on the whole table and lose its hint (RB-1181). The other MV rewrite rules skip hinted scans too.
+        if (AnalyzerUtils.collectTableRelations(stmt).stream().anyMatch(TableRelation::hasTableHints)) {
+            logMVRewrite(context, this, "Materialized view text based rewrite is disabled: the query has table hints");
             return null;
         }
 
