@@ -92,13 +92,18 @@ public class LowCardinalityStructTest extends PlanTestBase {
         connectContext.getSessionVariable().setEnableStructLowCardinalityOptimize(false);
     }
 
+    // branch-4.1 prints struct field names quoted with backticks; main does not.
+    private static String stripBackticks(String plan) {
+        return plan.replace("`", "");
+    }
+
     @Test
     public void testExpressionDictField() throws Exception {
         String sql = """
                 SELECT UPPER(STRUCT(VARCHAR_COL, ARRAY_VARCHAR_COL, INTEGER_COL).col1)
                 FROM T
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "5 <-> DictDecode([6: VARCHAR_COL, INT, true], [upper[(<place-holder>); args: VARCHAR; " +
                 "result: VARCHAR; args nullable: true; result nullable: true]], row[([6: VARCHAR_COL, INT, true], " +
                 "[3: ARRAY_VARCHAR_COL, ARRAY<VARCHAR(40)>, true], [4: INTEGER_COL, INT, true]);";
@@ -111,7 +116,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 SELECT STRUCT(VARCHAR_COL, INTEGER_COL).col2
                 FROM T
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "5 <-> row[([2: VARCHAR_COL, VARCHAR, true], [4: INTEGER_COL, INT, true]); " +
                 "args: VARCHAR,INT; result: struct<col1 varchar(25), col2 int(11)>; args nullable: true; " +
                 "result nullable: true].col2[true";
@@ -127,7 +132,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 )
                 SELECT S.col1, S.col2, S.col3 FROM T
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "  1:Project\n" +
                 "  |  output columns:\n" +
                 "  |  6 <-> DictDecode([9: VARCHAR_COL, INT, true], [<place-holder>], row[([9: VARCHAR_COL, INT, " +
@@ -151,7 +156,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 SELECT TO_JSON(STRUCT(VARCHAR_COL, INTEGER_COL, ARRAY_VARCHAR_COL))
                 FROM T
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "5 <-> to_json[(row[([2: VARCHAR_COL, VARCHAR, true], [4: INTEGER_COL, INT, true], " +
                 "[3: ARRAY_VARCHAR_COL, ARRAY<VARCHAR(40)>, true]); args: VARCHAR,INT,INVALID_TYPE; result: " +
                 "struct<col1 varchar(25), col2 int(11), col3 array<varchar(40)>>; args nullable: true; result " +
@@ -162,7 +167,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
     @Test
     public void testTopLevelStructNonProfitable() throws Exception {
         String sql = "SELECT STRUCT(VARCHAR_COL, ARRAY_VARCHAR_COL, INTEGER_COL) FROM T";
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "5 <-> row[([2: VARCHAR_COL, VARCHAR, true], [3: ARRAY_VARCHAR_COL, " +
                 "ARRAY<VARCHAR(40)>, true], [4: INTEGER_COL, INT, true])";
         Assertions.assertTrue(plan.contains(expected), plan);
@@ -175,7 +180,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 FROM T
                 ORDER BY VARCHAR_COL
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "5 <-> named_struct[('c1', DictDecode([6: VARCHAR_COL, INT, true], [<place-holder>], " +
                 "[8: named_struct, struct<c1 int(11), c2 array<int(11)>, c3 int(11)>, true].c1[true]), 'c2', " +
                 "DictDecode([7: ARRAY_VARCHAR_COL, ARRAY<INT>, true], [<place-holder>], [8: named_struct, " +
@@ -195,7 +200,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 )
                 SELECT S.c1, S.c2, S.c3 FROM TB2
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "  1:Project\n" +
                 "  |  output columns:\n" +
                 "  |  6 <-> DictDecode([9: VARCHAR_COL, INT, true], [<place-holder>], named_struct[('c1', [9: " +
@@ -220,7 +225,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 FROM T
                 ORDER BY UPPER(STRUCT(VARCHAR_COL, INTEGER_COL).col1)
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         Assertions.assertTrue(plan.contains("  Global Dict Exprs:\n" +
                 "    7: DictDefine(6: VARCHAR_COL, [upper(<place-holder>)])\n" +
                 "\n" +
@@ -231,7 +236,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
     @Test
     public void testArrayDictField() throws Exception {
         String sql = "SELECT STRUCT(ARRAY_VARCHAR_COL, VARCHAR_COL).col1 FROM T";
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "5 <-> DictDecode([6: ARRAY_VARCHAR_COL, ARRAY<INT>, true], [<place-holder>], " +
                 "row[([6: ARRAY_VARCHAR_COL, ARRAY<INT>, true], [2: VARCHAR_COL, VARCHAR, true]);";
         Assertions.assertTrue(plan.contains(expected), plan);
@@ -240,7 +245,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
     @Test
     public void testArrayElementDictField() throws Exception {
         String sql = "SELECT STRUCT(ARRAY_VARCHAR_COL, VARCHAR_COL).col1[1] FROM T";
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "5 <-> DictDecode([6: ARRAY_VARCHAR_COL, ARRAY<INT>, true], [<place-holder>], " +
                 "row[([6: ARRAY_VARCHAR_COL, ARRAY<INT>, true], [2: VARCHAR_COL, VARCHAR, true]); args: " +
                 "INVALID_TYPE,VARCHAR; result: struct<col1 array<int(11)>, col2 varchar(25)>; args nullable: true; " +
@@ -255,7 +260,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 FROM T
                 ORDER BY INTEGER_COL
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "  1:Project\n" +
                 "  |  output columns:\n" +
                 "  |  4 <-> [4: INTEGER_COL, INT, true]\n" +
@@ -287,7 +292,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 SELECT S1, S2
                 FROM TB1 CROSS JOIN TB2;
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "  10:Project\n" +
                 "  |  output columns:\n" +
                 "  |  5 <-> named_struct[('col1', DictDecode([11: VARCHAR_COL, INT, true], [<place-holder>], [13: " +
@@ -306,7 +311,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 FROM T
                 ORDER BY KEY_COL
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "  6:Decode\n" +
                 "  |  <dict id 7> : <string id 3>\n" +
                 "  |  cardinality: 1\n" +
@@ -337,7 +342,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 """;
         ExecPlan plan2 = getExecPlan(sql);
         Assertions.assertNotNull(plan2);
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "  3:Project\n" +
                 "  |  output columns:\n" +
                 "  |  6 <-> named_struct[('col1', DictDecode([7: VARCHAR_COL, INT, true], [<place-holder>], [9: " +
@@ -363,7 +368,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 """;
         ExecPlan plan2 = getExecPlan(sql);
         Assertions.assertNotNull(plan2);
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "  3:Project\n" +
                 "  |  output columns:\n" +
                 "  |  7 <-> DictDecode([13: VARCHAR_COL, INT, true], [<place-holder>], [16: any_value, struct<col1 " +
@@ -397,7 +402,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 SELECT TB2.A c1, TB4.A c2
                 FROM TB2 CROSS JOIN TB4
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "  8:Project\n" +
                 "  |  output columns:\n" +
                 "  |  6 <-> named_struct[('col1', DictDecode([13: VARCHAR_COL, INT, true], [<place-holder>], [16: " +
@@ -417,14 +422,13 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 SELECT STRUCT(INTEGER_COL), UPPER(VARCHAR_COL), STRUCT(INTEGER_COL).col1, STRUCT(1).col1
                 FROM T;
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         Assertions.assertTrue(plan.contains("  1:Project\n" +
                 "  |  output columns:\n" +
                 "  |  5 <-> [10: row, struct<col1 int(11)>, true]\n" +
                 "  |  6 <-> DictDecode([9: VARCHAR_COL, INT, true], [upper[(<place-holder>); args: VARCHAR; result: " +
                 "VARCHAR; args nullable: true; result nullable: true]])\n" +
-                "  |  7 <-> row[([4: INTEGER_COL, INT, true]); args: INT; result: struct<col1 int(11)>; args " +
-                "nullable: true; result nullable: true].col1[true]\n" +
+                "  |  7 <-> [10: row, struct<col1 int(11)>, true].col1[true]\n" +
                 "  |  8 <-> row[(1); args: TINYINT; result: struct<col1 tinyint(4)>; args nullable: false; " +
                 "result nullable: true].col1[true]"), plan);
     }
@@ -443,7 +447,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 SELECT TO_JSON(A)
                 FROM TB2
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         Assertions.assertTrue(plan.contains("  3:Project\n" +
                 "  |  output columns:\n" +
                 "  |  7 <-> to_json[(named_struct[('col1', DictDecode([8: VARCHAR_COL, INT, true], [<place-holder>], " +
@@ -459,7 +463,7 @@ public class LowCardinalityStructTest extends PlanTestBase {
                 SELECT STRUCT_COL, UPPER(STRUCT_COL.VARCHAR_FIELD), UPPER(VARCHAR_COL)
                 FROM T_WITH_STRUCT
                 """;
-        String plan = getVerboseExplain(sql);
+        String plan = stripBackticks(getVerboseExplain(sql));
         String expected = "  1:Project\n" +
                 "  |  output columns:\n" +
                 "  |  5 <-> [5: STRUCT_COL, struct<VARCHAR_FIELD varchar(50), INTEGER_FIELD int(11)>, true]\n" +
