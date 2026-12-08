@@ -65,18 +65,10 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
-<<<<<<< HEAD
  * File-level statistics of an Iceberg scan read from the manifest entries of its snapshot: the exact live row count of
  * the data files the partition predicate keeps, after their deletion vectors, and with
- * {@code enable_iceberg_column_statistics} the column bounds aggregated over those files.
-=======
- * File-level statistics of an Iceberg scan read from the manifest entries of its snapshot: the live row count of the
- * data files the partition predicate keeps, after the deletion vectors of those files, and with
  * {@code enable_iceberg_column_statistics} the column bounds aggregated over those files (without it, those of the
- * columns of the conjuncts the count does not apply, when the request asks for them). The count is exact for the
- * partitions the predicate keeps whole; a partition it keeps only in part (a few hours of a day partition) counts by
- * the share of its range the predicate covers.
->>>>>>> 3d5efc8476d... [BugFix][RB-1306] Narrow non-partition predicate columns to the counted Iceberg files under ANALYZE (#72972)
+ * columns of the conjuncts the count does not apply, when the request asks for them).
  * <p>
  * Only the entries the scan planner keeps in memory are read: a manifest not kept declines the source before anything
  * is read, so planning never waits on remote storage here (except with a budget without a limit, for tests). Only
@@ -409,13 +401,8 @@ final class IcebergFileStatsSource {
         boolean partitionNdv = request.session() != null
                 && request.session().getSessionVariable().enableReadIcebergPuffinNdv();
         BoundsAccumulator accumulator = boundsFieldIds == null ? null
-<<<<<<< HEAD
-                : new BoundsAccumulator(nativeTable, provider, deletedRows, partitionNdv);
+                : new BoundsAccumulator(nativeTable, provider, deletedRows, partitionNdv, boundsFieldIds);
         long rows = 0;
-=======
-                : new BoundsAccumulator(nativeTable, provider, partitionNdv, boundsFieldIds);
-        RowCount count = new RowCount(deletionVectors, interpolate);
->>>>>>> 3d5efc8476d... [BugFix][RB-1306] Narrow non-partition predicate columns to the counted Iceberg files under ANALYZE (#72972)
         for (ManifestFile manifest : dataManifests) {
             Set<DataFile> files = cached.dataFiles(manifest);
             if (files == null) {
@@ -582,12 +569,12 @@ final class IcebergFileStatsSource {
 
         BoundsAccumulator(org.apache.iceberg.Table nativeTable, IcebergStatisticProvider provider, long deletedRows,
                           boolean partitionNdv) {
-            this(nativeTable, provider, partitionNdv, null);
+            this(nativeTable, provider, deletedRows, partitionNdv, null);
         }
 
         // `fieldIds`: the columns whose bounds are aggregated, null for all. The bounds of the other columns an entry
         // keeps are not decoded: those columns are reported unknown.
-        BoundsAccumulator(org.apache.iceberg.Table nativeTable, IcebergStatisticProvider provider,
+        BoundsAccumulator(org.apache.iceberg.Table nativeTable, IcebergStatisticProvider provider, long deletedRows,
                           boolean partitionNdv, Set<Integer> fieldIds) {
             this.provider = provider;
             this.specs = nativeTable.specs();
@@ -621,6 +608,11 @@ final class IcebergFileStatsSource {
                 specIds.add(file.specId());
                 addIdentityValues(file);
             }
+        }
+
+        // The aggregate of the counted files so far; null before the first one.
+        IcebergFileStats stats() {
+            return stats;
         }
 
         // Only an identity partition value is a value of its source column (bucket(16, id) has 16 values for a column

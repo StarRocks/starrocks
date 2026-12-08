@@ -67,20 +67,10 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
         if (analyzed == null || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
             return fallback.estimate(request, sources);
         }
-<<<<<<< HEAD
-        // A partition count the check below would reject is not worth reading the manifests for.
-        Statistics metadata = ScanStatsPolicy.fileMetadata(request, sources,
-                applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true));
-=======
-        PartitionRanges ranges = new PartitionRanges(request, sources);
-        PartitionRows partitionRows = new PartitionRows(request, sources, analyzed, ranges);
-        // A partition count the check below would reject is not worth reading the manifests for. An estimate for a
-        // partly kept partition is only wanted when the per-partition ANALYZE rows cannot estimate it. The bounds of the
+        // A partition count the check below would reject is not worth reading the manifests for. The bounds of the
         // other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
         Statistics metadata = ScanStatsPolicy.fileMetadata(request.withPredicateColumnBounds(), sources,
-                applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true),
-                partitionRows::cannotAnswer);
->>>>>>> 3d5efc8476d... [BugFix][RB-1306] Narrow non-partition predicate columns to the counted Iceberg files under ANALYZE (#72972)
+                applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true));
         if (metadata == null) {
             metadata = sources.connectorMetadata(request);
         }
