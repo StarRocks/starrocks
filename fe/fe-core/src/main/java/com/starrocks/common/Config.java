@@ -3753,35 +3753,7 @@ public class Config extends ConfigBase {
      * manifests not in memory too (for tests that want stable file-level statistics).
      */
     @ConfField(mutable = true)
-<<<<<<< HEAD
-    public static long external_analyzed_partition_stats_max_partitions = 200000;
-
-    /**
-     * How the statistics of an external table scan are chosen when the table also has ANALYZE statistics.
-     * "analyze": the ANALYZE statistics, refined with the per-partition ANALYZE rows. "hybrid": the row count and
-     * bounds from the table version's file-level metadata, with the value distribution (NDV, histogram) from ANALYZE;
-     * falls back to "analyze" wherever that merge does not apply.
-     */
-    @ConfField(mutable = true, comment = "hybrid | analyze")
-    public static String external_scan_stats_policy = "hybrid";
-
-    /**
-     * The most delete files (position, equality or deletion vector) a snapshot may list and still get file-level
-     * statistics through the auto path bounded by iceberg_column_statistics_auto_max_data_files. Every planned task
-     * copies the delete files that match its data file, so a table with many delete files is expensive to plan at
-     * file level: above this budget the cheaper manifest-level row count is kept. Delete files are not subtracted
-     * from the file-level row count, so it is an over-estimate (the safe direction for the optimizer). Equality
-     * deletes are additionally bounded by a conservative match count, since one can apply to every data file in
-     * its partition; a snapshot with delete files but no equality delete count also keeps the manifest estimate.
-     * 0 disables file-level statistics for
-     * snapshots with delete files, and a snapshot without delete files is not limited by this item.
-     * The item is named for external scans generally so another table format can apply the same budget.
-     */
-    @ConfField(mutable = true)
-    public static long external_scan_stats_max_delete_files = 100000L;
-=======
     public static long external_scan_stats_planning_budget_ms = 500L;
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
 
     /**
      * iceberg metadata cache dir

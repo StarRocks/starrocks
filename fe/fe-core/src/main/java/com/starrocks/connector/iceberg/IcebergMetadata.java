@@ -287,14 +287,9 @@ public class IcebergMetadata implements ConnectorMetadata {
     // Owned by MetadataMgr's per-query ConnectorMetadata; removeQueryMetadata invokes clear at planning/execution end.
     private final Map<TableIdentifier, View> views = new ConcurrentHashMap<>();
     private final Map<String, Database> databases = new ConcurrentHashMap<>();
-<<<<<<< HEAD
-    private final Map<PredicateSearchKey, List<FileScanTask>> splitTasks = new ConcurrentHashMap<>();
-    private final Set<PredicateSearchKey> scannedTables = new HashSet<>();
-    private final Set<PredicateSearchKey> preparedTables = ConcurrentHashMap.newKeySet();
-=======
     // Per query: the statistics of one scan are derived several times while planning, and each would
     // otherwise re-read the same snapshot's delete manifests. Key: "<table uuid>@<snapshot id>".
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
+
 
     private final Map<IcebergRemoteFileInfoSourceKey, RemoteFileInfoSource> remoteFileInfoSources = new ConcurrentHashMap<>();
 
@@ -1622,29 +1617,6 @@ public class IcebergMetadata implements ConnectorMetadata {
                     try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.buildSplitScanTask")) {
                         icebergSplitScanTask = buildIcebergSplitScanTask(scanTask, icebergPredicate, key);
                     }
-
-<<<<<<< HEAD
-                    List<Types.NestedField> fullColumns = nativeTbl.schema().columns();
-                    Map<Integer, Type.PrimitiveType> idToTypeMapping = fullColumns.stream()
-                            .filter(column -> column.type().isPrimitiveType())
-                            .collect(Collectors.toMap(Types.NestedField::fieldId, column -> column.type().asPrimitiveType()));
-
-                    Set<Integer> identityPartitionIds = nativeTbl.spec().fields().stream()
-                            .filter(x -> x.transform().isIdentity())
-                            .map(PartitionField::sourceId)
-                            .collect(Collectors.toSet());
-
-                    List<Types.NestedField> nonPartitionPrimitiveColumns = fullColumns.stream()
-                            .filter(column -> !identityPartitionIds.contains(column.fieldId()) &&
-                                    column.type().isPrimitiveType())
-                            .collect(toImmutableList());
-
-                    try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.updateIcebergFileStats")) {
-                        statisticProvider.updateIcebergFileStats(
-                                icebergTable, scanTask, idToTypeMapping, nonPartitionPrimitiveColumns, key);
-                    }
-=======
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
                 }
                 icebergScanTasks.add(icebergSplitScanTask);
             }
@@ -2868,38 +2840,9 @@ public class IcebergMetadata implements ConnectorMetadata {
                 version.start() != null && version.start().isPresent();
 
         // -------- path selection --------
-<<<<<<< HEAD
-        // Three paths with different accuracy/cost trade-offs:
-        //
-        // A. Column-statistics enabled (opt-in, default OFF):
-        //    Must scan files for per-column bounds and Puffin NDV. buildFileScanTaskIterator
-        //    handles both full-table and delta internally.  Cost: O(files) planFiles + per-column
-        //    metadata collection.  Accuracy: best (NDV + min/max).
-        if (enableColumnStats) {
-            return fileGranular(
-                    getFullTableStatisticsFromPlanFiles(icebergTable, columns, session, predicate, limit, version));
-        }
-        //
-        // A'. A small whole-table snapshot is planned like A even when the switch is off: the file-level
-        //    estimate costs about 12 us per data file on the planning thread, so it is only taken up to
-        //    Config.iceberg_column_statistics_auto_max_data_files files (read from the snapshot summary, no I/O).
-        //    Without ANALYZE statistics it gives the scan its real row count and column bounds, where the
-        //    manifest-level estimate below is only as fine as one manifest's partition range.
-        //    A snapshot with delete files is planned here too while they fit
-        //    Config.external_scan_stats_max_delete_files: the file-level path counts the data files' rows and
-        //    does not subtract delete files, so the row count is an over-estimate (the safe direction).
-        // plan_mode=distributed collects metadata remotely with the session switch, which is off here, so it would
-        // return no column metrics: keep that mode on the manifest-level estimate.
-        if (!isIncrementalDelta && planMode(ConnectContext.get()) != PlanMode.DISTRIBUTED
-                && isSmallSnapshotForFileLevelStats(icebergTable, version)) {
-            return fileGranular(
-                    getFullTableStatisticsFromPlanFiles(icebergTable, columns, session, predicate, limit, version));
-        }
-=======
         // The file-level statistics of a whole-table snapshot (manifest entries, within the planning budget, with
         // column bounds under enable_iceberg_column_statistics) are a separate source the scan statistics policy tries
         // first (planFileStatistics). This connector-level estimate is what remains when that source cannot answer:
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
         //
         // B. Incremental delta: the delta's own rows need its data files (a merged or compacted manifest mixes old and
         //    new entries), and planning them is not bounded nor kept out of memory. Leave it to ANALYZE or the
@@ -2914,16 +2857,9 @@ public class IcebergMetadata implements ConnectorMetadata {
         //    write style.  In the vast majority of cases (all modern Iceberg writers: StarRocks,
         //    Spark, Trino, Flink) manifests carry the row-count fields needed; partition-aware
         //    pruning via filterManifests at manifest-granularity yields a safe over-estimate.
-<<<<<<< HEAD
-        //    Cost: O(manifests), ZERO manifest-file opens, ZERO DataFile enumeration — splitTasks
-        //    never populated, incremental scan range delivery stays unlocked.
-        //    Rare fallback: if a matching manifest is missing row-count metadata (v1 manifest list
-        //    or pre-0.10 Iceberg), we fall through to Path B for exact cardinality via planFiles.
-=======
         //    Cost: O(manifests), ZERO data or delete manifest opens, ZERO DataFile enumeration.
         //    A matching manifest missing row-count metadata (v1 manifest list or pre-0.10 Iceberg) gives
         //    the default statistics: counting its files would plan them without a bound.
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
         return getStatisticsFromManifest(icebergTable, columns, predicate, limit, version);
     }
 
@@ -2933,12 +2869,7 @@ public class IcebergMetadata implements ConnectorMetadata {
     // Trade-off: manifest-level partition pruning (filterManifests) is coarser than file-level
     // — a matching manifest contributes its FULL row count even if the predicate doesn't match
     // every file within it. Typical over-estimate: <5x (safe direction for CBO).  Cost is
-<<<<<<< HEAD
-    // O(manifests) with ZERO manifest-file opens and ZERO DataFile enumeration, so splitTasks is
-    // never populated and incremental scan range delivery stays lazy/streaming.
-=======
     // O(manifests) with ZERO data or delete manifest opens and ZERO DataFile enumeration.
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     //
     // If any matching manifest has files but is missing both addedRowsCount and existingRowsCount
     // (e.g. older or upgraded Iceberg metadata with v1 manifest list), the manifest-pruned count
@@ -2961,123 +2892,6 @@ public class IcebergMetadata implements ConnectorMetadata {
         }
     }
 
-<<<<<<< HEAD
-    // An equality delete file applies to every data file in its partition, so file-level planning copies it once
-    // per data file; the data and delete file budgets do not bound that product. Equality deletes are rare, so stay
-    // conservative (about 200 MB of copied delete metadata) and keep the manifest-level estimate above it.
-    private static final long MAX_EQUALITY_DELETE_MATCHES = 1_000_000L;
-
-    // True when the snapshot of the version lists at most Config.iceberg_column_statistics_auto_max_data_files data
-    // files, at most Config.external_scan_stats_max_delete_files delete files, and its equality deletes match at most
-    // MAX_EQUALITY_DELETE_MATCHES data files. A snapshot without a total-data-files summary, or with delete files but
-    // no total-equality-deletes summary, counts as large, so it keeps the manifest-level estimate.
-    @VisibleForTesting
-    static boolean isSmallSnapshotForFileLevelStats(IcebergTable icebergTable, TvrVersionRange version) {
-        long maxDataFiles = Config.iceberg_column_statistics_auto_max_data_files;
-        if (maxDataFiles <= 0 || version == null || !version.end().isPresent()) {
-            return false;
-        }
-        Snapshot snapshot = icebergTable.getNativeTable().snapshot(version.end().get());
-        if (snapshot == null || snapshot.summary() == null) {
-            return false;
-        }
-        String totalFiles = snapshot.summary().get(SnapshotSummary.TOTAL_DATA_FILES_PROP);
-        if (totalFiles == null) {
-            return false;
-        }
-        try {
-            long dataFiles = Long.parseLong(totalFiles);
-            if (dataFiles > maxDataFiles) {
-                return false;
-            }
-            // Every planned task copies the delete files that match its data file, so delete files have their own
-            // budget: file-level planning pays per delete file too, not only per data file. Delete files are not
-            // subtracted from the file-level row count, so it is an over-estimate (the safe direction).
-            String deleteFiles = snapshot.summary().get(SnapshotSummary.TOTAL_DELETE_FILES_PROP);
-            long deletes = deleteFiles == null ? 0 : Long.parseLong(deleteFiles);
-            long maxDeleteFiles = Config.external_scan_stats_max_delete_files;
-            if (deletes > 0 && (maxDeleteFiles <= 0 || deletes > maxDeleteFiles)) {
-                return false;
-            }
-            // Each equality delete row is copied once per data file it can match. Bound the product from the
-            // snapshot summary (the row count is an upper bound on the file count) before planning anything.
-            String equalityDeleteRows = snapshot.summary().get(SnapshotSummary.TOTAL_EQ_DELETES_PROP);
-            if (deletes > 0 && equalityDeleteRows == null) {
-                // Delete files are listed but the equality delete count is not: treat the match count as unknown
-                // and keep the manifest-level estimate instead of assuming there are no equality deletes.
-                return false;
-            }
-            long equalityDeletes = equalityDeleteRows == null ? 0 : Long.parseLong(equalityDeleteRows);
-            return equalityDeletes == 0 || dataFiles <= MAX_EQUALITY_DELETE_MATCHES / equalityDeletes;
-        } catch (NumberFormatException e) {
-            return false;
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Path B: incremental delta (append-only) and fallback — column-stats off.
-    //
-    // Used for two cases:
-    //   1. Incremental delta: requires datafile-level precision (added_snapshot_id on each DataFile)
-    //      because MergeAppend/compaction merges old + new records into the same manifest, making
-    //      manifest-level addedRows/existingRows unreliable for snapshot ranges. Delta files are
-    //      few, so O(files) is acceptable; accuracy is required.
-    //   2. Fallback from manifest-pruned: when a matching manifest has live files but is missing
-    //      addedRowsCount / existingRowsCount (e.g. v1 manifest list or pre-0.10 Iceberg metadata),
-    //      the manifest-pruned count would be incomplete. planFiles gets exact cardinality every
-    //      time because DataFile.recordCount() is a required field.
-    private Statistics getCardinalityFromPlanFiles(IcebergTable icebergTable,
-                                                               Map<ColumnRefOperator, Column> columns,
-                                                               ScalarOperator predicate, long limit,
-                                                               TvrVersionRange version) {
-        GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
-                .setPredicate(predicate)
-                .setLimit(limit)
-                .setTableVersionRange(version)
-                .setEnableColumnStats(false)
-                .build();
-        PredicateSearchKey key = PredicateSearchKey.of(
-                icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), params);
-        triggerIcebergPlanFilesIfNeeded(key, icebergTable);
-        // buildFileScanTaskIterator detects TvrTableDelta internally → IncrementalAppendScan.
-        List<FileScanTask> icebergScanTasks = splitTasks.get(key);
-        if (icebergScanTasks == null) {
-            throw new StarRocksConnectorException("Missing iceberg split task for table:[{}.{}]. predicate:[{}]",
-                    icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), predicate);
-        }
-        try (Timer ignored = Tracers.watchScope(EXTERNAL, "ICEBERG.calculateCardinality" + key)) {
-            return statisticProvider.getCardinalityStats(columns, icebergScanTasks);
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Path C: column-statistics enabled (opt-in, default OFF).
-    //
-    // Trade-off: full file enumeration to collect per-column lowerBounds / upperBounds /
-    // nullCounts / columnSizes and (when available) Puffin NDV.  Highest front-end cost
-    // (O(files) planFiles + per-column metadata) but richest statistics (NDV + min/max).
-    // buildFileScanTaskIterator handles both full-table and delta internally.
-    private Statistics getFullTableStatisticsFromPlanFiles(IcebergTable icebergTable,
-                                                            Map<ColumnRefOperator, Column> columns,
-                                                            OptimizerContext session,
-                                                            ScalarOperator predicate, long limit,
-                                                            TvrVersionRange version) {
-        GetRemoteFilesParams params = GetRemoteFilesParams.newBuilder()
-                .setPredicate(predicate)
-                .setLimit(limit)
-                .setTableVersionRange(version)
-                .setEnableColumnStats(true)
-                .setStatsColumnNames(statsColumnNamesServedFromCache(
-                        icebergTable, columns.values(), predicate, version, ConnectContext.get()))
-                .build();
-        PredicateSearchKey key = PredicateSearchKey.of(
-                icebergTable.getCatalogDBName(), icebergTable.getCatalogTableName(), params);
-        triggerIcebergPlanFilesIfNeeded(key, icebergTable);
-        return statisticProvider.getTableStatistics(icebergTable, columns, session, params);
-    }
-
-=======
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     // -------------------------------------------------------------------------
     // Whole-table row count from manifest metadata with partition-aware manifest pruning.
     // O(manifests), ZERO manifest-file opens, ZERO DataFile enumeration.
@@ -3085,13 +2899,8 @@ public class IcebergMetadata implements ConnectorMetadata {
     // Accuracy: for a whole-table snapshot, the sum of (addedRowsCount + existingRowsCount)
     // across all matching data manifests is EXACTLY the total live file row count — regardless
     // of write style (fastAppend / MergeAppend / compaction / MOR). The manifest list is a
-<<<<<<< HEAD
-    // complete, consistent catalogue of all live data files at that snapshot. Delete files are
-    // ignored (over-count not undercount; consistent with getCardinalityStats).
-=======
     // complete, consistent catalogue of all live data files at that snapshot. Delete files are not
     // read, so their rows stay counted (over-count, not undercount).
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     //
     // Partition pruning: filterManifests uses ManifestEvaluator against inline manifest partition
     // summaries (from the manifest LIST; no manifest-file open). A matching manifest contributes
@@ -3218,10 +3027,7 @@ public class IcebergMetadata implements ConnectorMetadata {
             }
             rowCount += manifestRows;
         }
-<<<<<<< HEAD
-=======
         // Delete files are not read here (only the manifest list is): the count is an upper bound of the live rows.
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
         return Math.max(rowCount, 1);
     }
 
@@ -4411,10 +4217,6 @@ public class IcebergMetadata implements ConnectorMetadata {
     @Override
     public void clear() {
         views.clear();
-<<<<<<< HEAD
-        splitTasks.clear();
-=======
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
         databases.clear();
         tables.clear();
     }

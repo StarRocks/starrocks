@@ -26,11 +26,6 @@ import com.starrocks.sql.optimizer.statistics.Statistics;
 import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataOperations;
-<<<<<<< HEAD
-import org.apache.iceberg.FileScanTask;
-import org.apache.iceberg.PartitionData;
-=======
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
@@ -67,36 +62,6 @@ public class IcebergStatisticProvider {
     public IcebergStatisticProvider() {
     }
 
-<<<<<<< HEAD
-    @VisibleForTesting
-    void putIcebergFileStats(PredicateSearchKey key, IcebergFileStats fileStats) {
-        icebergFileStatistics.put(key, fileStats);
-    }
-
-    public Statistics getCardinalityStats(
-            Map<ColumnRefOperator, Column> colRefToColumnMetaMap, List<FileScanTask> fileScanTasks) {
-        Statistics.Builder statisticsBuilder = Statistics.builder();
-        long cardinality = 0;
-        Set<String> currentFiles = new HashSet<>();
-        for (FileScanTask scanTask : fileScanTasks) {
-            DataFile dataFile = scanTask.file();
-            String filePath = dataFile.path().toString();
-            if (currentFiles.contains(filePath)) {
-                continue;
-            }
-
-            currentFiles.add(filePath);
-            cardinality += dataFile.recordCount();
-        }
-
-        statisticsBuilder.setOutputRowCount(cardinality);
-        statisticsBuilder.addColumnStatistics(buildUnknownColumnStatistics(colRefToColumnMetaMap.keySet()));
-        statisticsBuilder.setStatsSource(Statistics.StatsSource.TABLE_METADATA);
-        return statisticsBuilder.build();
-    }
-
-=======
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     // Build row-count-only statistics from a pre-computed cardinality (e.g. manifest-pruned row count),
     // without enumerating DataFiles. Column statistics are left UNKNOWN here; NDV estimation is handled
     // separately by the column-statistics path.
@@ -138,53 +103,8 @@ public class IcebergStatisticProvider {
             Set<Integer> primitiveColumnsFieldIds = readSchema.columns().stream()
                     .filter(column -> column.type().isPrimitiveType())
                     .map(Types.NestedField::fieldId).collect(Collectors.toSet());
-<<<<<<< HEAD
-            Map<Integer, Long> colIdToNdvs = new HashMap<>();
-            // A Puffin NDV describes a whole snapshot, not the rows an incremental delta added.
-            boolean isIncrementalDelta = version instanceof TvrTableDelta && version.start() != null &&
-                    version.start().isPresent();
-            if (session != null && session.getSessionVariable().enableReadIcebergPuffinNdv()) {
-                if (!isIncrementalDelta) {
-                    colIdToNdvs = readFreshNumDistinctValues(nativeTable, primitiveColumnsFieldIds, version);
-                }
-                // the partition values come from the scanned files, so they describe a delta too
-                if (uuidToPartitionFieldIdToValues.containsKey(uuid) && !uuidToPartitionFieldIdToValues.get(uuid).isEmpty()) {
-                    HashMultimap<Integer, Object> partitionFieldIdToValue = uuidToPartitionFieldIdToValues.get(uuid);
-                    Map<Integer, Long> partitionSourceIdToNdv = new HashMap<>();
-                    for (PartitionField partitionField : nativeTable.spec().fields()) {
-                        int sourceId = partitionField.sourceId();
-                        int fieldId = partitionField.fieldId();
-                        // only an identity partition value is a value of the source column; bucket(16, id) has 16
-                        // values for a column of any number of distinct values
-                        if (partitionField.transform().isIdentity() && partitionFieldIdToValue.containsKey(fieldId)) {
-                            partitionSourceIdToNdv.put(sourceId, (long) partitionFieldIdToValue.get(fieldId).size());
-                        }
-                    }
-                    colIdToNdvs.putAll(partitionSourceIdToNdv);
-                }
-            }
-
-            PredicateSearchKey key = PredicateSearchKey.of(icebergTable.getCatalogDBName(),
-                    icebergTable.getCatalogTableName(), params);
-            IcebergFileStats icebergFileStats;
-            if (!icebergFileStatistics.containsKey(key)) {
-                icebergFileStats = new IcebergFileStats(1);
-            } else {
-                icebergFileStats = icebergFileStatistics.get(key);
-            }
-
-            statisticsBuilder.setOutputRowCount(icebergFileStats.getRecordCount());
-            statisticsBuilder.addColumnStatistics(buildColumnStatistics(
-                    readSchema, colRefToColumnMetaMap, icebergFileStats, colIdToNdvs));
-            statisticsBuilder.setStatsSource(Statistics.StatsSource.TABLE_METADATA);
-        } else {
-            // empty table
-            statisticsBuilder.setOutputRowCount(1);
-            statisticsBuilder.addColumnStatistics(buildUnknownColumnStatistics(colRefToColumnMetaMap.keySet()));
-=======
             colIdToNdvs = readFreshNumDistinctValues(icebergTable.getNativeTable(), primitiveColumnsFieldIds, version);
             colIdToNdvs.putAll(identityPartitionNdv);
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
         }
         return buildColumnStatistics(readSchema, colRefToColumnMetaMap, icebergFileStats, colIdToNdvs);
     }
@@ -226,11 +146,8 @@ public class IcebergStatisticProvider {
             stats.updateNullCount(dataFile.nullValueCounts());
             updateColumnSizes(stats, dataFile.columnSizes(), dataFile.recordCount());
         }
-<<<<<<< HEAD
-=======
         stats.incrementDeletionVectorRowCount(deletedRows);
         return stats;
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     }
 
     private Map<ColumnRefOperator, ColumnStatistic> buildColumnStatistics(

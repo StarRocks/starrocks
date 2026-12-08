@@ -3418,8 +3418,6 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertEquals(1.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2019, 1, 1)), 0.001);
     }
 
-<<<<<<< HEAD
-=======
     // Two data files (k2=2020-06-14: 10 rows, k2=2020-06-15: 6 rows) committed separately, so each partition
     // has its own data manifest, then the given delete files.
     private TestTables.TestTable tableWithDeletes(String name, int formatVersion, DeleteFile... deletes) {
@@ -3577,7 +3575,6 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertTrue(statistics.getColumnStatistic(k2).isUnknown());
     }
 
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     private static GenericBlobMetadata thetaBlob(long sourceSnapshotId, int fieldId, String ndv) {
         return new GenericBlobMetadata(StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1, sourceSnapshotId, 1,
                 List.of(fieldId), Map.of("ndv", ndv));
@@ -3711,8 +3708,6 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     @Test
-<<<<<<< HEAD
-=======
     public void testColumnStatisticsNdvCappedAtLiveRowCount() throws Exception {
         IcebergMetadata metadata = newStatsMetadata();
         // 16 raw rows, 9 deleted by the DV: 7 live.
@@ -3730,7 +3725,6 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     @Test
->>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     public void testGetTableStatisticsManifestPrunedKeepsIncrementalDelivery() throws Exception {
         IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
         IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
