@@ -822,4 +822,148 @@ public class ColocateTableBalancerLockTest {
             colocateIndex.removeTable(tbl.getId(), tbl, false);
         }
     }
+
+    @Test
+    public void testConcurrentAddTableToGroupDuringMatchPreventsPrematureMarkGroupStable() throws Exception {
+        starRocksAssert.withDatabase("db_concurrent_join").useDatabase("db_concurrent_join")
+                .withTable("CREATE TABLE db_concurrent_join.t_existing(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_concurrent_join');")
+                .withTable("CREATE TABLE db_concurrent_join.t_incoming(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1');");
+
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        Database db = globalStateMgr.getLocalMetastore().getDb("db_concurrent_join");
+        OlapTable existingTbl =
+                (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_existing");
+        OlapTable incomingTbl =
+                (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_incoming");
+        ColocateTableIndex colocateIndex = globalStateMgr.getColocateTableIndex();
+        GroupId groupId = colocateIndex.getGroup(existingTbl.getId());
+
+        SystemInfoService clusterInfo = globalStateMgr.getNodeMgr().getClusterInfo();
+        Backend extraBe = new Backend(99997L, "192.168.99.97", 9050);
+        extraBe.setAlive(true);
+        clusterInfo.addBackend(extraBe);
+
+        try {
+            // Place incomingTbl's replica on extraBe so it is unaligned with grp_concurrent_join's bucket sequence.
+            LocalTablet incomingTablet = (LocalTablet) incomingTbl.getPartitions().iterator().next()
+                    .getDefaultPhysicalPartition().getLatestBaseIndex().getTablets().get(0);
+            Replica incomingReplica = incomingTablet.getAllReplicas().get(0);
+            Deencapsulation.setField(incomingReplica, "backendId", extraBe.getId());
+
+            // Restrict matchGroups() to our target group.
+            new MockUp<ColocateTableIndex>() {
+                @Mock
+                public Set<GroupId> getAllGroupIds() {
+                    java.util.LinkedHashSet<GroupId> ordered = new java.util.LinkedHashSet<>();
+                    ordered.add(groupId);
+                    return ordered;
+                }
+            };
+
+            // Simulate ALTER TABLE t_incoming SET ('colocate_with' = 'grp_concurrent_join') completing
+            // after tableIds was snapshotted while the non-urgent pass is checking t_existing.
+            // Like applyModifyTableColocate(), this leaves backendsPerBucketSeq unchanged and marks unstable.
+            AtomicBoolean joinedDuringScan = new AtomicBoolean(false);
+            new MockUp<TabletChecker>() {
+                @Mock
+                public TabletHealthStatus getColocateTabletHealthStatus(mockit.Invocation inv,
+                                                                        LocalTablet localTablet,
+                                                                        long visibleVersion,
+                                                                        int replicationNum,
+                                                                        Set<Long> backendsSet) {
+                    if (joinedDuringScan.compareAndSet(false, true)) {
+                        try {
+                            colocateIndex.changeGroup(
+                                    db.getId(), incomingTbl, null, "grp_concurrent_join", null, false);
+                            colocateIndex.markGroupUnstable(groupId, false);
+                            incomingTbl.setColocateGroup("grp_concurrent_join");
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                    return inv.proceed(localTablet, visibleVersion, replicationNum, backendsSet);
+                }
+            };
+
+            Deencapsulation.invoke(BALANCER, "matchGroups");
+
+            Assertions.assertTrue(joinedDuringScan.get(),
+                    "Incoming table must have joined the group during non-urgent scan");
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(groupId),
+                    "Group must stay UNSTABLE when a new unaligned table joins after tableIds snapshot");
+        } finally {
+            clusterInfo.dropBackend(extraBe);
+            colocateIndex.removeTable(incomingTbl.getId(), incomingTbl, false);
+            colocateIndex.removeTable(existingTbl.getId(), existingTbl, false);
+        }
+    }
+
+    @Test
+    public void testConcurrentAddTableAfterUnlockPreventsMarkGroupStableOnAlreadyUnstableGroup() throws Exception {
+        starRocksAssert.withDatabase("db_post_unlock_join").useDatabase("db_post_unlock_join")
+                .withTable("CREATE TABLE db_post_unlock_join.t_existing(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_post_unlock_join');")
+                .withTable("CREATE TABLE db_post_unlock_join.t_incoming(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1');");
+
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        Database db = globalStateMgr.getLocalMetastore().getDb("db_post_unlock_join");
+        OlapTable existingTbl =
+                (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_existing");
+        OlapTable incomingTbl =
+                (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_incoming");
+        ColocateTableIndex colocateIndex = globalStateMgr.getColocateTableIndex();
+        GroupId groupId = colocateIndex.getGroup(existingTbl.getId());
+
+        try {
+            // Start with group already unstable (e.g. from a prior rebalance or alter).
+            colocateIndex.markGroupUnstable(groupId, false);
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(groupId));
+
+            new MockUp<ColocateTableIndex>() {
+                @Mock
+                public Set<GroupId> getAllGroupIds() {
+                    java.util.LinkedHashSet<GroupId> ordered = new java.util.LinkedHashSet<>();
+                    ordered.add(groupId);
+                    return ordered;
+                }
+            };
+
+            // Add incomingTbl right after t_existing's YieldableLock closes, right before
+            // doMatchOneGroup returns / matchGroups attempts markGroupStableIfUnchanged.
+            AtomicBoolean joinedAfterUnlock = new AtomicBoolean(false);
+            new MockUp<YieldableLock>() {
+                @Mock
+                public void close(mockit.Invocation inv) {
+                    inv.proceed();
+                    if (joinedAfterUnlock.compareAndSet(false, true)) {
+                        try {
+                            colocateIndex.changeGroup(
+                                    db.getId(), incomingTbl, null, "grp_post_unlock_join", null, false);
+                            colocateIndex.markGroupUnstable(groupId, false);
+                            incomingTbl.setColocateGroup("grp_post_unlock_join");
+                        } catch (Exception e) {
+                            throw new RuntimeException(e);
+                        }
+                    }
+                }
+            };
+
+            Deencapsulation.invoke(BALANCER, "matchGroups");
+
+            Assertions.assertTrue(joinedAfterUnlock.get(),
+                    "Incoming table must have joined right after YieldableLock.close()");
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(groupId),
+                    "Already-unstable group must stay UNSTABLE when table joins right before markGroupStable");
+        } finally {
+            colocateIndex.removeTable(incomingTbl.getId(), incomingTbl, false);
+            colocateIndex.removeTable(existingTbl.getId(), existingTbl, false);
+        }
+    }
 }

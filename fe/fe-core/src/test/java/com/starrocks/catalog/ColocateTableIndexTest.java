@@ -1242,4 +1242,78 @@ public class ColocateTableIndexTest {
             colocateIndex.removeTable(t1.getId(), t1, false);
         }
     }
+
+    @Test
+    public void testGroupStateEpochAndMarkGroupStableIfUnchanged() throws Exception {
+        ConnectContext connectContext = UtFrameUtils.createDefaultCtx();
+        CreateDbStmt createDbStmt = (CreateDbStmt) UtFrameUtils.parseStmtWithNewParser(
+                "create database db_group_epoch;", connectContext);
+        GlobalStateMgr.getCurrentState().getLocalMetastore().createDb(createDbStmt.getFullDbName());
+        Database db = GlobalStateMgr.getCurrentState().getLocalMetastore().getDb("db_group_epoch");
+
+        String sql1 = "CREATE TABLE db_group_epoch.t1 (k1 int, v1 int) DUPLICATE KEY(k1)\n" +
+                "DISTRIBUTED BY HASH(k1) BUCKETS 2\n" +
+                "PROPERTIES(\"colocate_with\"=\"grp_epoch\", \"replication_num\" = \"1\");";
+        String sql2 = "CREATE TABLE db_group_epoch.t2 (k1 int, v1 int) DUPLICATE KEY(k1)\n" +
+                "DISTRIBUTED BY HASH(k1) BUCKETS 2\n" +
+                "PROPERTIES(\"replication_num\" = \"1\");";
+        StarRocksAssert.utCreateTableWithRetry(
+                (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(sql1, connectContext));
+        StarRocksAssert.utCreateTableWithRetry(
+                (CreateTableStmt) UtFrameUtils.parseStmtWithNewParser(sql2, connectContext));
+
+        OlapTable t1 = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "t1");
+        OlapTable t2 = (OlapTable) GlobalStateMgr.getCurrentState().getLocalMetastore()
+                .getTable(db.getFullName(), "t2");
+        ColocateTableIndex colocateIndex = GlobalStateMgr.getCurrentState().getColocateTableIndex();
+        ColocateTableIndex.GroupId groupId = colocateIndex.getGroup(t1.getId());
+
+        try {
+            long initialEpoch = colocateIndex.getGroupStateEpoch(groupId);
+            Assertions.assertTrue(initialEpoch > 0L);
+
+            // Marking unstable bumps epoch even if called repeatedly on an already-unstable group.
+            colocateIndex.markGroupUnstable(groupId, false);
+            long unstableEpoch1 = colocateIndex.getGroupStateEpoch(groupId);
+            Assertions.assertTrue(unstableEpoch1 > initialEpoch);
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(groupId));
+
+            colocateIndex.markGroupUnstable(groupId, false);
+            long unstableEpoch2 = colocateIndex.getGroupStateEpoch(groupId);
+            Assertions.assertTrue(unstableEpoch2 > unstableEpoch1);
+
+            // Stale epoch must NOT clear the unstable flag.
+            Assertions.assertFalse(colocateIndex.markGroupStableIfUnchanged(groupId, unstableEpoch1, false));
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(groupId));
+
+            // Adding a table bumps epoch; previous epoch is rejected.
+            colocateIndex.changeGroup(db.getId(), t2, null, "grp_epoch", null, false);
+            long afterAddEpoch = colocateIndex.getGroupStateEpoch(groupId);
+            Assertions.assertTrue(afterAddEpoch > unstableEpoch2);
+            Assertions.assertFalse(colocateIndex.markGroupStableIfUnchanged(groupId, unstableEpoch2, false));
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(groupId));
+
+            // Updating bucket sequence bumps epoch; previous epoch is rejected.
+            List<List<Long>> existingSeq = colocateIndex.getBackendsPerBucketSeq(groupId);
+            colocateIndex.addBackendsPerBucketSeq(groupId, existingSeq);
+            long afterSeqEpoch = colocateIndex.getGroupStateEpoch(groupId);
+            Assertions.assertTrue(afterSeqEpoch > afterAddEpoch);
+            Assertions.assertFalse(colocateIndex.markGroupStableIfUnchanged(groupId, afterAddEpoch, false));
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(groupId));
+
+            // Matching current epoch atomically marks group stable.
+            Assertions.assertTrue(colocateIndex.markGroupStableIfUnchanged(groupId, afterSeqEpoch, false));
+            Assertions.assertFalse(colocateIndex.isGroupUnstable(groupId));
+
+            // Removing all tables cleans up group epoch entry.
+            colocateIndex.removeTable(t1.getId(), t1, false);
+            colocateIndex.removeTable(t2.getId(), t2, false);
+            Assertions.assertEquals(0L, colocateIndex.getGroupStateEpoch(groupId));
+            Assertions.assertFalse(colocateIndex.markGroupStableIfUnchanged(groupId, 0L, false));
+        } finally {
+            colocateIndex.removeTable(t1.getId(), t1, false);
+            colocateIndex.removeTable(t2.getId(), t2, false);
+        }
+    }
 }
