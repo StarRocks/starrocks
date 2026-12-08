@@ -297,6 +297,144 @@ PARALLEL_TEST(RleSimdTest, simd_minmax_uint32) {
     }
 }
 
+PARALLEL_TEST(RleSimdTest, simd_minmax_short_counts_and_aliasing_tail) {
+    // Exercise every short count 1..15 plus vector+tail counts, including cases where
+    // out_min or out_max aliases data[0] or the final tail element data[n - 1].
+    const std::vector<int32_t> counts = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 33};
+    for (int32_t n : counts) {
+        std::vector<int32_t> base_i32(n);
+        std::vector<uint32_t> base_u32(n);
+        for (int32_t i = 0; i < n; ++i) {
+            base_i32[i] = (i % 2 == 0) ? (100 - i * 7) : (-50 + i * 11);
+            base_u32[i] = (i % 2 == 0) ? (0x80000000u + static_cast<uint32_t>(i) * 13u)
+                                       : (1000u - static_cast<uint32_t>(i) * 17u);
+        }
+        const int32_t exp_i32_min = *std::min_element(base_i32.begin(), base_i32.end());
+        const int32_t exp_i32_max = *std::max_element(base_i32.begin(), base_i32.end());
+        const uint32_t exp_u32_min = *std::min_element(base_u32.begin(), base_u32.end());
+        const uint32_t exp_u32_max = *std::max_element(base_u32.begin(), base_u32.end());
+
+        auto check_i32_fn = [&](const char* label, void (*fn)(const int32_t*, int32_t, int32_t&, int32_t&)) {
+            // Non-aliasing
+            {
+                int32_t mn = 0, mx = 0;
+                fn(base_i32.data(), n, mn, mx);
+                ASSERT_EQ(mn, exp_i32_min) << label << " n=" << n;
+                ASSERT_EQ(mx, exp_i32_max) << label << " n=" << n;
+            }
+            // out_min aliases &data[0]
+            {
+                std::vector<int32_t> buf = base_i32;
+                int32_t mx = 0;
+                fn(buf.data(), n, buf[0], mx);
+                ASSERT_EQ(buf[0], exp_i32_min) << label << " alias min=&data[0] n=" << n;
+                ASSERT_EQ(mx, exp_i32_max) << label << " alias min=&data[0] n=" << n;
+            }
+            // out_max aliases &data[0]
+            {
+                std::vector<int32_t> buf = base_i32;
+                int32_t mn = 0;
+                fn(buf.data(), n, mn, buf[0]);
+                ASSERT_EQ(mn, exp_i32_min) << label << " alias max=&data[0] n=" << n;
+                ASSERT_EQ(buf[0], exp_i32_max) << label << " alias max=&data[0] n=" << n;
+            }
+            // out_min aliases &data[n - 1] (tail element)
+            {
+                std::vector<int32_t> buf = base_i32;
+                int32_t mx = 0;
+                fn(buf.data(), n, buf[n - 1], mx);
+                ASSERT_EQ(buf[n - 1], exp_i32_min) << label << " alias min=&data[n-1] n=" << n;
+                ASSERT_EQ(mx, exp_i32_max) << label << " alias min=&data[n-1] n=" << n;
+            }
+            // out_max aliases &data[n - 1] (tail element)
+            {
+                std::vector<int32_t> buf = base_i32;
+                int32_t mn = 0;
+                fn(buf.data(), n, mn, buf[n - 1]);
+                ASSERT_EQ(mn, exp_i32_min) << label << " alias max=&data[n-1] n=" << n;
+                ASSERT_EQ(buf[n - 1], exp_i32_max) << label << " alias max=&data[n-1] n=" << n;
+            }
+        };
+
+        auto check_u32_fn = [&](const char* label, void (*fn)(const uint32_t*, int32_t, uint32_t&, uint32_t&)) {
+            // Non-aliasing
+            {
+                uint32_t mn = 0, mx = 0;
+                fn(base_u32.data(), n, mn, mx);
+                ASSERT_EQ(mn, exp_u32_min) << label << " n=" << n;
+                ASSERT_EQ(mx, exp_u32_max) << label << " n=" << n;
+            }
+            // out_min aliases &data[0]
+            {
+                std::vector<uint32_t> buf = base_u32;
+                uint32_t mx = 0;
+                fn(buf.data(), n, buf[0], mx);
+                ASSERT_EQ(buf[0], exp_u32_min) << label << " alias min=&data[0] n=" << n;
+                ASSERT_EQ(mx, exp_u32_max) << label << " alias min=&data[0] n=" << n;
+            }
+            // out_max aliases &data[0]
+            {
+                std::vector<uint32_t> buf = base_u32;
+                uint32_t mn = 0;
+                fn(buf.data(), n, mn, buf[0]);
+                ASSERT_EQ(mn, exp_u32_min) << label << " alias max=&data[0] n=" << n;
+                ASSERT_EQ(buf[0], exp_u32_max) << label << " alias max=&data[0] n=" << n;
+            }
+            // out_min aliases &data[n - 1] (tail element)
+            {
+                std::vector<uint32_t> buf = base_u32;
+                uint32_t mx = 0;
+                fn(buf.data(), n, buf[n - 1], mx);
+                ASSERT_EQ(buf[n - 1], exp_u32_min) << label << " alias min=&data[n-1] n=" << n;
+                ASSERT_EQ(mx, exp_u32_max) << label << " alias min=&data[n-1] n=" << n;
+            }
+            // out_max aliases &data[n - 1] (tail element)
+            {
+                std::vector<uint32_t> buf = base_u32;
+                uint32_t mn = 0;
+                fn(buf.data(), n, mn, buf[n - 1]);
+                ASSERT_EQ(mn, exp_u32_min) << label << " alias max=&data[n-1] n=" << n;
+                ASSERT_EQ(buf[n - 1], exp_u32_max) << label << " alias max=&data[n-1] n=" << n;
+            }
+        };
+
+        check_i32_fn("int32_dispatch", &simd_minmax_int32);
+        check_i32_fn("int32_default", &simd_minmax_int32_default);
+        check_u32_fn("uint32_dispatch", &simd_minmax_uint32);
+        check_u32_fn("uint32_default", &simd_minmax_uint32_default);
+#if defined(__x86_64__)
+        if (__builtin_cpu_supports("avx2")) {
+            check_i32_fn("int32_avx2", &simd_minmax_int32_avx2);
+            check_u32_fn("uint32_avx2", &simd_minmax_uint32_avx2);
+        }
+#if !defined(ADDRESS_SANITIZER)
+        if (__builtin_cpu_supports("avx512f")) {
+            check_i32_fn("int32_avx512", &simd_minmax_int32_avx512);
+            check_u32_fn("uint32_avx512", &simd_minmax_uint32_avx512);
+        }
+#endif
+#endif
+
+        // Short counts 1..15 for widening dispatchers too.
+        std::vector<int8_t> src8(n);
+        std::vector<int16_t> src16(n);
+        for (int32_t i = 0; i < n; ++i) {
+            src8[i] = static_cast<int8_t>(-100 + i * 7);
+            src16[i] = static_cast<int16_t>(-10000 + i * 777);
+        }
+        std::vector<int32_t> dst8(static_cast<size_t>(n) + 1, 0x55555555);
+        std::vector<int32_t> dst16(static_cast<size_t>(n) + 1, 0x55555555);
+        simd_widen_int8_to_int32(dst8.data(), src8.data(), n);
+        simd_widen_int16_to_int32(dst16.data(), src16.data(), n);
+        for (int32_t i = 0; i < n; ++i) {
+            ASSERT_EQ(dst8[i], static_cast<int32_t>(src8[i])) << "widen8 n=" << n << " i=" << i;
+            ASSERT_EQ(dst16[i], static_cast<int32_t>(src16[i])) << "widen16 n=" << n << " i=" << i;
+        }
+        ASSERT_EQ(dst8.back(), 0x55555555) << "widen8 sentinel n=" << n;
+        ASSERT_EQ(dst16.back(), 0x55555555) << "widen16 sentinel n=" << n;
+    }
+}
+
 PARALLEL_TEST(RleSimdTest, simd_minmax_template_type_safety) {
     // float with negative and positive values must not be reinterpreted as signed int32_t.
     for (int32_t n : kRleTestSizes) {

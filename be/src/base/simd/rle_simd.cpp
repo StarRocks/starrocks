@@ -33,13 +33,19 @@ namespace starrocks {
 
 namespace {
 inline bool cpu_supports_fast_avx512() {
-    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
-           __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vbmi2");
+    static const bool supported = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
+                                  __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vbmi2");
+    return supported;
+}
+
+inline bool cpu_supports_avx2() {
+    static const bool supported = __builtin_cpu_supports("avx2");
+    return supported;
 }
 } // namespace
 
 // ============================================================================
-// SIMD min/max for int32 dictionary bounds check
+// SIMD min/max for int32/uint32 dictionary bounds check
 // ============================================================================
 
 RLE_SIMD_TARGET_AVX2 void simd_minmax_int32_avx2(const int32_t* __restrict data, int32_t count, int32_t& out_min,
@@ -54,26 +60,30 @@ RLE_SIMD_TARGET_AVX2 void simd_minmax_int32_avx2(const int32_t* __restrict data,
     __m256i v_max = _mm256_set1_epi32(std::numeric_limits<int32_t>::min());
 
     int32_t i = 0;
-    for (; i + 8 <= count; i += 8) {
-        __m256i v_data = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
-        v_min = _mm256_min_epi32(v_min, v_data);
-        v_max = _mm256_max_epi32(v_max, v_data);
+    if (count >= 8) {
+        for (; i <= count - 8; i += 8) {
+            __m256i v_data = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+            v_min = _mm256_min_epi32(v_min, v_data);
+            v_max = _mm256_max_epi32(v_max, v_data);
+        }
     }
 
     __m128i min128 = _mm_min_epi32(_mm256_castsi256_si128(v_min), _mm256_extracti128_si256(v_min, 1));
     min128 = _mm_min_epi32(min128, _mm_shuffle_epi32(min128, _MM_SHUFFLE(1, 0, 3, 2)));
     min128 = _mm_min_epi32(min128, _mm_shuffle_epi32(min128, _MM_SHUFFLE(2, 3, 0, 1)));
-    out_min = _mm_cvtsi128_si32(min128);
+    int32_t local_min = _mm_cvtsi128_si32(min128);
 
     __m128i max128 = _mm_max_epi32(_mm256_castsi256_si128(v_max), _mm256_extracti128_si256(v_max, 1));
     max128 = _mm_max_epi32(max128, _mm_shuffle_epi32(max128, _MM_SHUFFLE(1, 0, 3, 2)));
     max128 = _mm_max_epi32(max128, _mm_shuffle_epi32(max128, _MM_SHUFFLE(2, 3, 0, 1)));
-    out_max = _mm_cvtsi128_si32(max128);
+    int32_t local_max = _mm_cvtsi128_si32(max128);
 
     for (; i < count; ++i) {
-        out_min = std::min(out_min, data[i]);
-        out_max = std::max(out_max, data[i]);
+        local_min = std::min(local_min, data[i]);
+        local_max = std::max(local_max, data[i]);
     }
+    out_min = local_min;
+    out_max = local_max;
 }
 
 RLE_SIMD_TARGET_AVX512F void simd_minmax_int32_avx512(const int32_t* __restrict data, int32_t count, int32_t& out_min,
@@ -88,17 +98,21 @@ RLE_SIMD_TARGET_AVX512F void simd_minmax_int32_avx512(const int32_t* __restrict 
     __m512i v_max = _mm512_set1_epi32(std::numeric_limits<int32_t>::min());
 
     int32_t i = 0;
-    for (; i + 16 <= count; i += 16) {
-        __m512i v_data = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(data + i));
-        v_min = _mm512_min_epi32(v_min, v_data);
-        v_max = _mm512_max_epi32(v_max, v_data);
+    if (count >= 16) {
+        for (; i <= count - 16; i += 16) {
+            __m512i v_data = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(data + i));
+            v_min = _mm512_min_epi32(v_min, v_data);
+            v_max = _mm512_max_epi32(v_max, v_data);
+        }
     }
-    out_min = _mm512_reduce_min_epi32(v_min);
-    out_max = _mm512_reduce_max_epi32(v_max);
+    int32_t local_min = _mm512_reduce_min_epi32(v_min);
+    int32_t local_max = _mm512_reduce_max_epi32(v_max);
     for (; i < count; ++i) {
-        out_min = std::min(out_min, data[i]);
-        out_max = std::max(out_max, data[i]);
+        local_min = std::min(local_min, data[i]);
+        local_max = std::max(local_max, data[i]);
     }
+    out_min = local_min;
+    out_max = local_max;
 }
 
 RLE_SIMD_TARGET_AVX2 void simd_minmax_uint32_avx2(const uint32_t* __restrict data, int32_t count, uint32_t& out_min,
@@ -113,26 +127,30 @@ RLE_SIMD_TARGET_AVX2 void simd_minmax_uint32_avx2(const uint32_t* __restrict dat
     __m256i v_max = _mm256_set1_epi32(static_cast<int32_t>(std::numeric_limits<uint32_t>::min()));
 
     int32_t i = 0;
-    for (; i + 8 <= count; i += 8) {
-        __m256i v_data = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
-        v_min = _mm256_min_epu32(v_min, v_data);
-        v_max = _mm256_max_epu32(v_max, v_data);
+    if (count >= 8) {
+        for (; i <= count - 8; i += 8) {
+            __m256i v_data = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+            v_min = _mm256_min_epu32(v_min, v_data);
+            v_max = _mm256_max_epu32(v_max, v_data);
+        }
     }
 
     __m128i min128 = _mm_min_epu32(_mm256_castsi256_si128(v_min), _mm256_extracti128_si256(v_min, 1));
     min128 = _mm_min_epu32(min128, _mm_shuffle_epi32(min128, _MM_SHUFFLE(1, 0, 3, 2)));
     min128 = _mm_min_epu32(min128, _mm_shuffle_epi32(min128, _MM_SHUFFLE(2, 3, 0, 1)));
-    out_min = static_cast<uint32_t>(_mm_cvtsi128_si32(min128));
+    uint32_t local_min = static_cast<uint32_t>(_mm_cvtsi128_si32(min128));
 
     __m128i max128 = _mm_max_epu32(_mm256_castsi256_si128(v_max), _mm256_extracti128_si256(v_max, 1));
     max128 = _mm_max_epu32(max128, _mm_shuffle_epi32(max128, _MM_SHUFFLE(1, 0, 3, 2)));
     max128 = _mm_max_epu32(max128, _mm_shuffle_epi32(max128, _MM_SHUFFLE(2, 3, 0, 1)));
-    out_max = static_cast<uint32_t>(_mm_cvtsi128_si32(max128));
+    uint32_t local_max = static_cast<uint32_t>(_mm_cvtsi128_si32(max128));
 
     for (; i < count; ++i) {
-        out_min = std::min(out_min, data[i]);
-        out_max = std::max(out_max, data[i]);
+        local_min = std::min(local_min, data[i]);
+        local_max = std::max(local_max, data[i]);
     }
+    out_min = local_min;
+    out_max = local_max;
 }
 
 RLE_SIMD_TARGET_AVX512F void simd_minmax_uint32_avx512(const uint32_t* __restrict data, int32_t count,
@@ -147,29 +165,33 @@ RLE_SIMD_TARGET_AVX512F void simd_minmax_uint32_avx512(const uint32_t* __restric
     __m512i v_max = _mm512_set1_epi32(static_cast<int32_t>(std::numeric_limits<uint32_t>::min()));
 
     int32_t i = 0;
-    for (; i + 16 <= count; i += 16) {
-        __m512i v_data = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(data + i));
-        v_min = _mm512_min_epu32(v_min, v_data);
-        v_max = _mm512_max_epu32(v_max, v_data);
+    if (count >= 16) {
+        for (; i <= count - 16; i += 16) {
+            __m512i v_data = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(data + i));
+            v_min = _mm512_min_epu32(v_min, v_data);
+            v_max = _mm512_max_epu32(v_max, v_data);
+        }
     }
-    out_min = _mm512_reduce_min_epu32(v_min);
-    out_max = _mm512_reduce_max_epu32(v_max);
+    uint32_t local_min = _mm512_reduce_min_epu32(v_min);
+    uint32_t local_max = _mm512_reduce_max_epu32(v_max);
     for (; i < count; ++i) {
-        out_min = std::min(out_min, data[i]);
-        out_max = std::max(out_max, data[i]);
+        local_min = std::min(local_min, data[i]);
+        local_max = std::max(local_max, data[i]);
     }
+    out_min = local_min;
+    out_max = local_max;
 }
 #endif // defined(__x86_64__)
 
 void simd_minmax_int32(const int32_t* __restrict data, int32_t count, int32_t& out_min, int32_t& out_max) {
 #if defined(__x86_64__)
 #if !defined(ADDRESS_SANITIZER)
-    if (cpu_supports_fast_avx512()) {
+    if (count >= 16 && cpu_supports_fast_avx512()) {
         simd_minmax_int32_avx512(data, count, out_min, out_max);
         return;
     }
 #endif // !defined(ADDRESS_SANITIZER)
-    if (__builtin_cpu_supports("avx2")) {
+    if (count >= 8 && cpu_supports_avx2()) {
         simd_minmax_int32_avx2(data, count, out_min, out_max);
         return;
     }
@@ -180,12 +202,12 @@ void simd_minmax_int32(const int32_t* __restrict data, int32_t count, int32_t& o
 void simd_minmax_uint32(const uint32_t* __restrict data, int32_t count, uint32_t& out_min, uint32_t& out_max) {
 #if defined(__x86_64__)
 #if !defined(ADDRESS_SANITIZER)
-    if (cpu_supports_fast_avx512()) {
+    if (count >= 16 && cpu_supports_fast_avx512()) {
         simd_minmax_uint32_avx512(data, count, out_min, out_max);
         return;
     }
 #endif // !defined(ADDRESS_SANITIZER)
-    if (__builtin_cpu_supports("avx2")) {
+    if (count >= 8 && cpu_supports_avx2()) {
         simd_minmax_uint32_avx2(data, count, out_min, out_max);
         return;
     }
@@ -201,10 +223,12 @@ void simd_minmax_uint32(const uint32_t* __restrict data, int32_t count, uint32_t
 RLE_SIMD_TARGET_AVX2 static void simd_dict_gather_int32_avx2(int32_t* __restrict dest, const int32_t* __restrict dict,
                                                              const uint32_t* __restrict indices, int32_t count) {
     int32_t i = 0;
-    for (; i + 8 <= count; i += 8) {
-        __m256i v_indices = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(indices + i));
-        __m256i v_gathered = _mm256_i32gather_epi32(dict, v_indices, sizeof(int32_t));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dest + i), v_gathered);
+    if (count >= 8) {
+        for (; i <= count - 8; i += 8) {
+            __m256i v_indices = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(indices + i));
+            __m256i v_gathered = _mm256_i32gather_epi32(dict, v_indices, sizeof(int32_t));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dest + i), v_gathered);
+        }
     }
     for (; i < count; ++i) dest[i] = dict[indices[i]];
 }
@@ -213,7 +237,7 @@ RLE_SIMD_TARGET_AVX2 static void simd_dict_gather_int32_avx2(int32_t* __restrict
 void simd_dict_gather_int32(int32_t* __restrict dest, const int32_t* __restrict dict,
                             const uint32_t* __restrict indices, int32_t count) {
 #if defined(__x86_64__)
-    if (__builtin_cpu_supports("avx2")) {
+    if (count >= 8 && cpu_supports_avx2()) {
         simd_dict_gather_int32_avx2(dest, dict, indices, count);
         return;
     }
@@ -226,11 +250,13 @@ RLE_SIMD_TARGET_AVX2 static void simd_dict_gather_int64_avx2(int64_t* __restrict
                                                              const uint32_t* __restrict indices, int32_t count) {
     int32_t i = 0;
     // AVX2 i64 gather takes 4x32-bit indices in xmm.
-    for (; i + 4 <= count; i += 4) {
-        __m128i v_indices = _mm_loadu_si128(reinterpret_cast<const __m128i*>(indices + i));
-        __m256i v_gathered =
-                _mm256_i32gather_epi64(reinterpret_cast<const long long*>(dict), v_indices, sizeof(int64_t));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dest + i), v_gathered);
+    if (count >= 4) {
+        for (; i <= count - 4; i += 4) {
+            __m128i v_indices = _mm_loadu_si128(reinterpret_cast<const __m128i*>(indices + i));
+            __m256i v_gathered =
+                    _mm256_i32gather_epi64(reinterpret_cast<const long long*>(dict), v_indices, sizeof(int64_t));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dest + i), v_gathered);
+        }
     }
     for (; i < count; ++i) dest[i] = dict[indices[i]];
 }
@@ -239,7 +265,7 @@ RLE_SIMD_TARGET_AVX2 static void simd_dict_gather_int64_avx2(int64_t* __restrict
 void simd_dict_gather_int64(int64_t* __restrict dest, const int64_t* __restrict dict,
                             const uint32_t* __restrict indices, int32_t count) {
 #if defined(__x86_64__)
-    if (__builtin_cpu_supports("avx2")) {
+    if (count >= 4 && cpu_supports_avx2()) {
         simd_dict_gather_int64_avx2(dest, dict, indices, count);
         return;
     }
@@ -253,10 +279,12 @@ void simd_dict_gather_int64(int64_t* __restrict dest, const int64_t* __restrict 
 RLE_SIMD_TARGET_AVX2 static void simd_dict_gather_float_avx2(float* __restrict dest, const float* __restrict dict,
                                                              const uint32_t* __restrict indices, int32_t count) {
     int32_t i = 0;
-    for (; i + 8 <= count; i += 8) {
-        __m256i v_indices = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(indices + i));
-        __m256 v_gathered = _mm256_i32gather_ps(dict, v_indices, sizeof(float));
-        _mm256_storeu_ps(dest + i, v_gathered);
+    if (count >= 8) {
+        for (; i <= count - 8; i += 8) {
+            __m256i v_indices = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(indices + i));
+            __m256 v_gathered = _mm256_i32gather_ps(dict, v_indices, sizeof(float));
+            _mm256_storeu_ps(dest + i, v_gathered);
+        }
     }
     for (; i < count; ++i) dest[i] = dict[indices[i]];
 }
@@ -264,10 +292,12 @@ RLE_SIMD_TARGET_AVX2 static void simd_dict_gather_float_avx2(float* __restrict d
 RLE_SIMD_TARGET_AVX2 static void simd_dict_gather_double_avx2(double* __restrict dest, const double* __restrict dict,
                                                               const uint32_t* __restrict indices, int32_t count) {
     int32_t i = 0;
-    for (; i + 4 <= count; i += 4) {
-        __m128i v_indices = _mm_loadu_si128(reinterpret_cast<const __m128i*>(indices + i));
-        __m256d v_gathered = _mm256_i32gather_pd(dict, v_indices, sizeof(double));
-        _mm256_storeu_pd(dest + i, v_gathered);
+    if (count >= 4) {
+        for (; i <= count - 4; i += 4) {
+            __m128i v_indices = _mm_loadu_si128(reinterpret_cast<const __m128i*>(indices + i));
+            __m256d v_gathered = _mm256_i32gather_pd(dict, v_indices, sizeof(double));
+            _mm256_storeu_pd(dest + i, v_gathered);
+        }
     }
     for (; i < count; ++i) dest[i] = dict[indices[i]];
 }
@@ -276,7 +306,7 @@ RLE_SIMD_TARGET_AVX2 static void simd_dict_gather_double_avx2(double* __restrict
 void simd_dict_gather_float(float* __restrict dest, const float* __restrict dict, const uint32_t* __restrict indices,
                             int32_t count) {
 #if defined(__x86_64__)
-    if (__builtin_cpu_supports("avx2")) {
+    if (count >= 8 && cpu_supports_avx2()) {
         simd_dict_gather_float_avx2(dest, dict, indices, count);
         return;
     }
@@ -287,7 +317,7 @@ void simd_dict_gather_float(float* __restrict dest, const float* __restrict dict
 void simd_dict_gather_double(double* __restrict dest, const double* __restrict dict, const uint32_t* __restrict indices,
                              int32_t count) {
 #if defined(__x86_64__)
-    if (__builtin_cpu_supports("avx2")) {
+    if (count >= 4 && cpu_supports_avx2()) {
         simd_dict_gather_double_avx2(dest, dict, indices, count);
         return;
     }
@@ -303,10 +333,12 @@ void simd_dict_gather_double(double* __restrict dest, const double* __restrict d
 RLE_SIMD_TARGET_AVX512F void simd_widen_int8_to_int32_avx512(int32_t* __restrict dest, const int8_t* __restrict src,
                                                              int32_t count) {
     int32_t i = 0;
-    for (; i + 16 <= count; i += 16) {
-        __m128i v_src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-        __m512i v_dst = _mm512_cvtepi8_epi32(v_src);
-        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dest + i), v_dst);
+    if (count >= 16) {
+        for (; i <= count - 16; i += 16) {
+            __m128i v_src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+            __m512i v_dst = _mm512_cvtepi8_epi32(v_src);
+            _mm512_storeu_si512(reinterpret_cast<__m512i*>(dest + i), v_dst);
+        }
     }
     for (; i < count; ++i) dest[i] = static_cast<int32_t>(src[i]);
 }
@@ -314,10 +346,12 @@ RLE_SIMD_TARGET_AVX512F void simd_widen_int8_to_int32_avx512(int32_t* __restrict
 RLE_SIMD_TARGET_AVX2 void simd_widen_int8_to_int32_avx2(int32_t* __restrict dest, const int8_t* __restrict src,
                                                         int32_t count) {
     int32_t i = 0;
-    for (; i + 8 <= count; i += 8) {
-        __m128i v_src = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
-        __m256i v_dst = _mm256_cvtepi8_epi32(v_src);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dest + i), v_dst);
+    if (count >= 8) {
+        for (; i <= count - 8; i += 8) {
+            __m128i v_src = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+            __m256i v_dst = _mm256_cvtepi8_epi32(v_src);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dest + i), v_dst);
+        }
     }
     for (; i < count; ++i) dest[i] = static_cast<int32_t>(src[i]);
 }
@@ -326,12 +360,12 @@ RLE_SIMD_TARGET_AVX2 void simd_widen_int8_to_int32_avx2(int32_t* __restrict dest
 void simd_widen_int8_to_int32(int32_t* __restrict dest, const int8_t* __restrict src, int32_t count) {
 #if defined(__x86_64__)
 #if !defined(ADDRESS_SANITIZER)
-    if (cpu_supports_fast_avx512()) {
+    if (count >= 16 && cpu_supports_fast_avx512()) {
         simd_widen_int8_to_int32_avx512(dest, src, count);
         return;
     }
 #endif // !defined(ADDRESS_SANITIZER)
-    if (__builtin_cpu_supports("avx2")) {
+    if (count >= 8 && cpu_supports_avx2()) {
         simd_widen_int8_to_int32_avx2(dest, src, count);
         return;
     }
@@ -343,10 +377,12 @@ void simd_widen_int8_to_int32(int32_t* __restrict dest, const int8_t* __restrict
 RLE_SIMD_TARGET_AVX512F void simd_widen_int16_to_int32_avx512(int32_t* __restrict dest, const int16_t* __restrict src,
                                                               int32_t count) {
     int32_t i = 0;
-    for (; i + 16 <= count; i += 16) {
-        __m256i v_src = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
-        __m512i v_dst = _mm512_cvtepi16_epi32(v_src);
-        _mm512_storeu_si512(reinterpret_cast<__m512i*>(dest + i), v_dst);
+    if (count >= 16) {
+        for (; i <= count - 16; i += 16) {
+            __m256i v_src = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+            __m512i v_dst = _mm512_cvtepi16_epi32(v_src);
+            _mm512_storeu_si512(reinterpret_cast<__m512i*>(dest + i), v_dst);
+        }
     }
     for (; i < count; ++i) dest[i] = static_cast<int32_t>(src[i]);
 }
@@ -354,10 +390,12 @@ RLE_SIMD_TARGET_AVX512F void simd_widen_int16_to_int32_avx512(int32_t* __restric
 RLE_SIMD_TARGET_AVX2 void simd_widen_int16_to_int32_avx2(int32_t* __restrict dest, const int16_t* __restrict src,
                                                          int32_t count) {
     int32_t i = 0;
-    for (; i + 8 <= count; i += 8) {
-        __m128i v_src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
-        __m256i v_dst = _mm256_cvtepi16_epi32(v_src);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dest + i), v_dst);
+    if (count >= 8) {
+        for (; i <= count - 8; i += 8) {
+            __m128i v_src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+            __m256i v_dst = _mm256_cvtepi16_epi32(v_src);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dest + i), v_dst);
+        }
     }
     for (; i < count; ++i) dest[i] = static_cast<int32_t>(src[i]);
 }
@@ -369,12 +407,12 @@ RLE_SIMD_TARGET_AVX2 void simd_widen_int16_to_int32_avx2(int32_t* __restrict des
 void simd_widen_int16_to_int32(int32_t* __restrict dest, const int16_t* __restrict src, int32_t count) {
 #if defined(__x86_64__)
 #if !defined(ADDRESS_SANITIZER)
-    if (cpu_supports_fast_avx512()) {
+    if (count >= 16 && cpu_supports_fast_avx512()) {
         simd_widen_int16_to_int32_avx512(dest, src, count);
         return;
     }
 #endif // !defined(ADDRESS_SANITIZER)
-    if (__builtin_cpu_supports("avx2")) {
+    if (count >= 8 && cpu_supports_avx2()) {
         simd_widen_int16_to_int32_avx2(dest, src, count);
         return;
     }
