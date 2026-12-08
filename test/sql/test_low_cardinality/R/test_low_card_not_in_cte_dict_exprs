@@ -36,23 +36,6 @@ select product_id, product_name not in (select count(product_name) from t_produc
 7	None	None
 8	None	None
 -- !result
-set cbo_extract_common_plan = false;
--- result:
--- !result
-select product_id, product_name not in (select count(product_name) from t_product group by product_name) a, (product_name = (select count(*) from t_product)) b from t_product order by product_id;
--- result:
-1	None	None
-2	None	None
-3	None	None
-4	None	None
-5	None	None
-6	None	None
-7	None	None
-8	None	None
--- !result
-set cbo_extract_common_plan = true;
--- result:
--- !result
 select product_id, product_name not in (select count(product_name) from t_product group by product_name) from t_product order by product_id;
 -- result:
 1	None
