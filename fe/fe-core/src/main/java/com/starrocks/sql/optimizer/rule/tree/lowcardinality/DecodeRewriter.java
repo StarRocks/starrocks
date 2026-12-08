@@ -703,7 +703,6 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
         return rewriteOptExpression(optExpression, builder.build(), info.outputStringColumns);
     }
 
-<<<<<<< HEAD
     // Recursively collect a dict expr and every intermediate dict expr it references.
     private void collectDictExprChain(int dictId, Map<Integer, ScalarOperator> out) {
         if (out.containsKey(dictId)) {
@@ -736,7 +735,8 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
                 collectBaseDictChain(context.stringRefToDictRefMap.get(ref).getId(), dictMap, visited);
             }
         }
-=======
+    }
+
     @Override
     public OptExpression visitPhysicalCTEConsume(OptExpression optExpression, ColumnRefSet fragmentUseDictExprs) {
         PhysicalCTEConsumeOperator consume = optExpression.getOp().cast();
@@ -755,7 +755,6 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
                 computeDictExpr(fragmentUseDictExprs)
         );
         return rewriteOptExpression(optExpression, newOp, info.outputStringColumns);
->>>>>>> 71e9b33 ([Enhancement] Implemneting suport for dictification for CTEConsume and CTEProduce operators (#71169))
     }
 
     @NotNull
