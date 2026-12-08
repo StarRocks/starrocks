@@ -1047,7 +1047,7 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                     "  |----28:EXCHANGE\n" +
                     "  |    \n" +
                     "  18:Project\n" +
-                    "  |  <slot 621> : 621: mock_189\n" +
+                    "  |  <slot 622> : 622: mock_189\n" +
                     "  |  \n" +
                     "  17:HASH JOIN\n" +
                     "  |  join op: INNER JOIN (PARTITIONED)\n" +
@@ -1067,10 +1067,10 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
                     "    UNPARTITIONED\n" +
                     "\n" +
                     "  27:Project\n" +
-                    "  |  <slot 603> : array_contains(DictDecode(625: array_agg, [<place-holder>]), 'asdfasdfasdf')\n" +
+                    "  |  <slot 603> : array_contains(DictDecode(626: array_agg, [<place-holder>]), 'asdfasdfasdf')\n" +
                     "  |  \n" +
                     "  26:AGGREGATE (merge finalize)\n" +
-                    "  |  output: array_agg(625: array_agg)\n" +
+                    "  |  output: array_agg(626: array_agg)\n" +
                     "  |  group by: \n" +
                     "  |  \n" +
                     "  25:EXCHANGE"), replayPair.second);
