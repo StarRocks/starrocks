@@ -41,4 +41,39 @@ public class PivotTest extends PlanTestBase {
         Assertions.assertEquals(1, plan.split("TABLE: t0", -1).length - 1, plan);
         assertContains(plan, "output: sum(");
     }
+
+    @Test
+    public void testPivotGroupsByVisibleColumnsOnly() throws Exception {
+        // RB-1425: the implicit grouping columns of PIVOT included the hidden columns of the table: the virtual
+        // _row_id_ & co. put every row into its own group, and the columns of a synchronous MV are not in the base
+        // index the scan reads ("invalid field name: mv_sum_v").
+        starRocksAssert.withTable("CREATE TABLE pivot_sync_mv (k int, g varchar(10), c varchar(10), v int) " +
+                "DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 3 PROPERTIES ('replication_num' = '1')");
+        try {
+            starRocksAssert.withMaterializedView(
+                    "create materialized view pivot_sync_mv_sum as select g, sum(v) from pivot_sync_mv group by g");
+            String plan = getFragmentPlan("select * from pivot_sync_mv pivot (sum(v) for c in ('a', 'b'))");
+            assertContains(plan, "group by: 1: k, 2: g\n");
+            assertNotContains(plan, "mv_sum");
+        } finally {
+            starRocksAssert.dropTable("pivot_sync_mv");
+        }
+    }
+
+    @Test
+    public void testPivotSkipsGeneratedPartitionColumn() throws Exception {
+        // RB-1425: an expression partition adds a hidden __generated_partition_column_*, which SELECT * leaves out.
+        // Grouping by it split the rows of different months although dt is the FOR column.
+        starRocksAssert.withTable("CREATE TABLE pivot_expr_part (k int, dt date, c varchar(10), v int) " +
+                "DUPLICATE KEY(k) PARTITION BY (k, date_trunc('month', dt)) DISTRIBUTED BY HASH(k) BUCKETS 3 " +
+                "PROPERTIES ('replication_num' = '1')");
+        try {
+            String plan = getFragmentPlan("select * from pivot_expr_part pivot (sum(v) for dt in " +
+                    "('2024-01-05', '2024-02-07'))");
+            assertContains(plan, "group by: 1: k, 3: c\n");
+            assertNotContains(plan, "__generated_partition_column");
+        } finally {
+            starRocksAssert.dropTable("pivot_expr_part");
+        }
+    }
 }
