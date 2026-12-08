@@ -651,6 +651,50 @@ PARALLEL_TEST(ExpandTest, BranchlessFastPaths) {
     test_branchless_fast_paths<Byte16>();
 }
 
+template <class SimdType>
+void test_sparse_tail_patterns() {
+    // Exercise sparse-tail blocks where fewer than W (4/8/16) valid elements remain
+    // across many all-null and partially-valid SIMD blocks, with strict-bounds src.
+    for (size_t count : {size_t(16), size_t(31), size_t(64), size_t(131), size_t(256)}) {
+        for (size_t num_valid : {size_t(1), size_t(2), size_t(3), size_t(5), size_t(7), size_t(9)}) {
+            if (num_valid > count) {
+                continue;
+            }
+            // Spread valid elements across widely separated blocks including start, middle, and tail.
+            std::vector<uint8_t> nulls(count, 1);
+            size_t step = std::max<size_t>(1, count / num_valid);
+            size_t placed = 0;
+            for (size_t pos = 0; pos < count && placed < num_valid; pos += step) {
+                nulls[pos] = 0;
+                ++placed;
+            }
+            verify_expand_load_pattern<SimdType>(nulls);
+
+            // Also test leading full valid blocks followed by a sparse tail with < W valid elements.
+            if (count >= 64) {
+                std::vector<uint8_t> nulls_tail(count, 1);
+                for (size_t i = 0; i < 16; ++i) {
+                    nulls_tail[i] = 0;
+                }
+                for (size_t k = 0; k < std::min<size_t>(num_valid, 3); ++k) {
+                    size_t pos = 32 + k * 25;
+                    if (pos < count) {
+                        nulls_tail[pos] = 0;
+                    }
+                }
+                verify_expand_load_pattern<SimdType>(nulls_tail);
+            }
+        }
+    }
+}
+
+PARALLEL_TEST(ExpandTest, SparseTailPatterns) {
+    test_sparse_tail_patterns<int8_t>();
+    test_sparse_tail_patterns<int16_t>();
+    test_sparse_tail_patterns<int32_t>();
+    test_sparse_tail_patterns<int64_t>();
+}
+
 #if GTEST_HAS_DEATH_TEST && !defined(NDEBUG)
 template <class SimdType>
 void expect_simd_total_valid_precondition_death() {

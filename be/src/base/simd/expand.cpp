@@ -153,28 +153,7 @@ constexpr auto make_neon_expand_permute_lut32() {
 alignas(16) constexpr std::array<std::array<uint8_t, 16>, 16> kNeonExpandPermuteLUT32 =
         make_neon_expand_permute_lut32();
 
-constexpr auto make_neon_expand_permute_lut64() {
-    std::array<std::array<uint8_t, 16>, 4> table{};
-    for (uint32_t mask = 0; mask < 4; ++mask) {
-        uint8_t src_idx = 0;
-        for (uint32_t dst_idx = 0; dst_idx < 2; ++dst_idx) {
-            uint8_t base = 0;
-            if (mask & (1u << dst_idx)) {
-                base = static_cast<uint8_t>(src_idx * 8);
-                ++src_idx;
-            }
-            for (uint8_t b = 0; b < 8; ++b) {
-                table[mask][dst_idx * 8 + b] = static_cast<uint8_t>(base + b);
-            }
-        }
-    }
-    return table;
-}
-
-alignas(16) constexpr std::array<std::array<uint8_t, 16>, 4> kNeonExpandPermuteLUT64 = make_neon_expand_permute_lut64();
-
 inline constexpr std::array<uint8_t, 16> kNeonCountLUT32 = {0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4};
-inline constexpr std::array<uint8_t, 4> kNeonCountLUT64 = {0, 1, 1, 2};
 inline constexpr uint64_t kNeonAllValidNibbles = 0xffff'ffff'ffff'ffffull;
 
 // Extract 4-bit mask for sub-group k in {0..3} (4 lanes of 4B each) from 64-bit nibble_mask.
@@ -293,9 +272,9 @@ MFV_AVX2(void expand_load_selection_i32(int32_t* dst_data, const int32_t* src_da
     size_t i = 0;
     const __m128i zero16 = _mm_setzero_si128();
     // Process 8 elements per iteration using AVX2 permute + LUT.
-    // Only enter SIMD path while we have >= 8 valid elements remaining so the
-    // wide load never reads past the source buffer.
-    for (; i + 8 <= count && cnt + 8 <= total_valid; i += 8) {
+    // Keep scanning in SIMD while any valid elements remain so all-null blocks
+    // are skipped even in sparse tails; guard the wide load by cnt + 8 <= total_valid.
+    for (; i + 8 <= count && cnt < total_valid; i += 8) {
         __m128i null_vec = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(&nulls[i]));
         __m128i cmp = _mm_cmpeq_epi8(null_vec, zero16);
         uint32_t mask8 = static_cast<uint32_t>(_mm_movemask_epi8(cmp)) & 0xFFu;
@@ -308,13 +287,18 @@ MFV_AVX2(void expand_load_selection_i32(int32_t* dst_data, const int32_t* src_da
             cnt += 8;
             continue;
         }
-
-        __m256i src_vec = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_data + cnt));
-        __m256i perm = _mm256_load_si256(reinterpret_cast<const __m256i*>(kExpandPermuteLUT[mask8].data()));
-        __m256i dst_vec = _mm256_permutevar8x32_epi32(src_vec, perm);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_data + i), dst_vec);
-
-        cnt += kExpandCountLUT[mask8];
+        if (cnt + 8 <= total_valid) {
+            __m256i src_vec = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_data + cnt));
+            __m256i perm = _mm256_load_si256(reinterpret_cast<const __m256i*>(kExpandPermuteLUT[mask8].data()));
+            __m256i dst_vec = _mm256_permutevar8x32_epi32(src_vec, perm);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_data + i), dst_vec);
+            cnt += kExpandCountLUT[mask8];
+        } else {
+            for (size_t j = 0; j < 8 && cnt < total_valid; ++j) {
+                dst_data[i + j] = starrocks::unaligned_load<int32_t>(src_data + cnt);
+                cnt += (mask8 >> j) & 1u;
+            }
+        }
     }
     // Scalar tail
     for (; i < count && cnt < total_valid; ++i) {
@@ -353,9 +337,9 @@ MFV_AVX2(void expand_load_selection_i64(int64_t* dst_data, const int64_t* src_da
     size_t cnt = 0;
     size_t i = 0;
     const __m128i zero16 = _mm_setzero_si128();
-    // Process 4 x int64 (256 bits) per iteration with the same safe-load guard
-    // as the 32-bit path.
-    for (; i + 4 <= count && cnt + 4 <= total_valid; i += 4) {
+    // Process 4 x int64 (256 bits) per iteration, skipping all-null blocks even
+    // when fewer than 4 valid elements remain and guarding the wide load.
+    for (; i + 4 <= count && cnt < total_valid; i += 4) {
         // Bit-cast 4 null bytes into an int via memcpy to avoid a strict-aliasing
         // violation from reinterpret_cast<const uint32_t*>(uint8_t*).
         uint32_t nulls_packed;
@@ -372,13 +356,18 @@ MFV_AVX2(void expand_load_selection_i64(int64_t* dst_data, const int64_t* src_da
             cnt += 4;
             continue;
         }
-
-        __m256i src_vec = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_data + cnt));
-        __m256i perm = _mm256_load_si256(reinterpret_cast<const __m256i*>(kPerm64LUT[mask4].data()));
-        __m256i dst_vec = _mm256_permutevar8x32_epi32(src_vec, perm);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_data + i), dst_vec);
-
-        cnt += kExpandCountLUT64[mask4];
+        if (cnt + 4 <= total_valid) {
+            __m256i src_vec = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_data + cnt));
+            __m256i perm = _mm256_load_si256(reinterpret_cast<const __m256i*>(kPerm64LUT[mask4].data()));
+            __m256i dst_vec = _mm256_permutevar8x32_epi32(src_vec, perm);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_data + i), dst_vec);
+            cnt += kExpandCountLUT64[mask4];
+        } else {
+            for (size_t j = 0; j < 4 && cnt < total_valid; ++j) {
+                dst_data[i + j] = starrocks::unaligned_load<int64_t>(src_data + cnt);
+                cnt += (mask4 >> j) & 1u;
+            }
+        }
     }
     for (; i < count && cnt < total_valid; ++i) {
         dst_data[i] = starrocks::unaligned_load<int64_t>(src_data + cnt);
@@ -644,17 +633,10 @@ void expand_load_simd(int64_t* dst_data, const int64_t* src_data, const uint8_t*
             if (mask2 == 0x3u) {
                 std::memcpy(dst_data + sub_i, src_data + cnt, 2 * sizeof(int64_t));
                 cnt += 2;
-            } else if (cnt + 2 <= total_valid) {
-                uint8x16_t src_bytes = vld1q_u8(reinterpret_cast<const uint8_t*>(src_data + cnt));
-                uint8x16_t idx = vld1q_u8(kNeonExpandPermuteLUT64[mask2].data());
-                uint8x16_t dst_bytes = vqtbl1q_u8(src_bytes, idx);
-                vst1q_u8(reinterpret_cast<uint8_t*>(dst_data + sub_i), dst_bytes);
-                cnt += kNeonCountLUT64[mask2];
             } else {
-                for (size_t j = 0; j < 2 && cnt < total_valid; ++j) {
-                    dst_data[sub_i + j] = starrocks::unaligned_load<int64_t>(src_data + cnt);
-                    cnt += (mask2 >> j) & 1u;
-                }
+                // mask2 is guaranteed to be 1 (lane 0 valid) or 2 (lane 1 valid).
+                dst_data[sub_i + (mask2 >> 1)] = starrocks::unaligned_load<int64_t>(src_data + cnt);
+                ++cnt;
             }
         }
     }
