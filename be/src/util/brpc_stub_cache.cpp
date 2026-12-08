@@ -31,7 +31,6 @@ inline int64_t absolute_deadline_us(int64_t ttl_seconds) {
     return butil::gettimeofday_us() + ttl_seconds * 1000 * 1000;
 }
 
-
 // brpc_failed_channel_reset_interval_s is mutable, and a value <= 0 disables the reset. While it's disabled,
 // FailedChannelResetTask still wakes up at this interval, only to read the config, so that setting it back to a
 // positive value takes effect without restarting the BE.
