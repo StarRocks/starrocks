@@ -31,14 +31,71 @@ inline int64_t absolute_deadline_us(int64_t ttl_seconds) {
     return butil::gettimeofday_us() + ttl_seconds * 1000 * 1000;
 }
 
-<<<<<<< HEAD:be/src/util/brpc_stub_cache.cpp
-=======
+
 // brpc_failed_channel_reset_interval_s is mutable, and a value <= 0 disables the reset. While it's disabled,
 // FailedChannelResetTask still wakes up at this interval, only to read the config, so that setting it back to a
 // positive value takes effect without restarting the BE.
 constexpr int64_t kDisabledChannelResetPollIntervalS = 10;
->>>>>>> 1d374a8 ([Enhancement] Reset failed bRPC channels proactively (#79529)):be/src/common/brpc/brpc_stub_cache.cpp
 } // namespace
+
+// Periodically resets the channels of the cache's stubs whose connection has failed. Like
+// EndpointCleanupTask, it runs on the guarded PipelineTimerTask path: Run() reschedules by replacing the
+// cache's owning reference to this task, which is safe only because doRun() holds shared_from_this().
+template <typename CacheT>
+class FailedChannelResetTask : public pipeline::PipelineTimerTask {
+public:
+    static void start(CacheT* cache) {
+        std::lock_guard<SpinLock> l(cache->_lock);
+        if (cache->_pipeline_timer != nullptr && cache->_channel_reset_task == nullptr) {
+            schedule_locked(cache);
+        }
+    }
+
+    static void stop(CacheT* cache) {
+        std::shared_ptr<FailedChannelResetTask<CacheT>> task;
+        pipeline::PipelineTimer* timer = nullptr;
+        {
+            std::lock_guard<SpinLock> l(cache->_lock);
+            task = std::move(cache->_channel_reset_task);
+            timer = cache->_pipeline_timer;
+        }
+        if (task != nullptr && timer != nullptr) {
+            // Waits for a running Run() to finish, so the cache can be destroyed afterwards.
+            task->unschedule_and_wait(timer);
+        }
+    }
+
+    explicit FailedChannelResetTask(CacheT* cache) : _cache(cache) {}
+
+    void Run() override {
+        if (config::brpc_failed_channel_reset_interval_s > 0) {
+            _cache->reset_failed_channels();
+        }
+        std::lock_guard<SpinLock> l(_cache->_lock);
+        if (_cache->_stopping || _cache->_channel_reset_task.get() != this) {
+            return;
+        }
+        schedule_locked(_cache);
+    }
+
+private:
+    static void schedule_locked(CacheT* cache) {
+        const int64_t interval_s = config::brpc_failed_channel_reset_interval_s;
+        auto task = std::make_shared<FailedChannelResetTask<CacheT>>(cache);
+        timespec tm = butil::seconds_from_now(interval_s > 0 ? interval_s : kDisabledChannelResetPollIntervalS);
+        auto status = cache->_pipeline_timer->schedule(task.get(), tm);
+        if (!status.ok()) {
+            LOG(WARNING) << "Failed to schedule brpc failed channel reset task, failed brpc channels won't be reset "
+                            "until BE restarts: "
+                         << status;
+            cache->_channel_reset_task.reset();
+            return;
+        }
+        cache->_channel_reset_task = std::move(task);
+    }
+
+    CacheT* _cache;
+};
 
 template <typename CacheT, typename ExtractFn>
 void wait_clean_tasks_terminate(CacheT* cache, ExtractFn extract) {
@@ -67,113 +124,17 @@ void wait_clean_tasks_terminate(CacheT* cache, ExtractFn extract) {
     }
 }
 
-<<<<<<< HEAD:be/src/util/brpc_stub_cache.cpp
 BrpcStubCache::BrpcStubCache(ExecEnv* exec_env) : _pipeline_timer(exec_env->pipeline_timer()) {
     _stub_map.init(239);
     REGISTER_GAUGE_STARROCKS_METRIC(brpc_endpoint_stub_count, [this]() {
         std::lock_guard<SpinLock> l(_lock);
         return _stub_map.size();
     });
-}
-
-BrpcStubCache::~BrpcStubCache() {
-=======
-template <typename CacheT>
-void reset_state_for_rebind(CacheT* cache, BthreadTimer* timer) {
-    DCHECK(timer != nullptr);
-    std::lock_guard<SpinLock> l(cache->_lock);
-    DCHECK(cache->_stub_map.empty() || cache->_timer == timer);
-    cache->_stopping = false;
-    cache->_timer = timer;
-}
-
-template <typename CacheT>
-class FailedChannelResetTask : public BthreadTimerTask {
-public:
-    static void start(CacheT* cache) {
-        std::lock_guard<SpinLock> l(cache->_lock);
-        if (cache->_timer != nullptr && cache->_channel_reset_task == nullptr) {
-            schedule_locked(cache);
-        }
-    }
-
-    static void stop(CacheT* cache) {
-        std::shared_ptr<FailedChannelResetTask<CacheT>> task;
-        BthreadTimer* timer = nullptr;
-        {
-            std::lock_guard<SpinLock> l(cache->_lock);
-            task = std::move(cache->_channel_reset_task);
-            timer = cache->_timer;
-        }
-        if (task != nullptr && timer != nullptr) {
-            task->unschedule_and_join(timer);
-        }
-    }
-
-    explicit FailedChannelResetTask(CacheT* cache) : _cache(cache) {}
-
-    void Run() override {
-        if (config::brpc_failed_channel_reset_interval_s > 0) {
-            _cache->reset_failed_channels();
-        }
-        std::lock_guard<SpinLock> l(_cache->_lock);
-        if (_cache->_stopping || _cache->_channel_reset_task.get() != this) {
-            return;
-        }
-        schedule_locked(_cache);
-    }
-
-private:
-    static void schedule_locked(CacheT* cache) {
-        const int64_t interval_s = config::brpc_failed_channel_reset_interval_s;
-        auto task = std::make_shared<FailedChannelResetTask<CacheT>>(cache);
-        timespec tm = butil::seconds_from_now(interval_s > 0 ? interval_s : kDisabledChannelResetPollIntervalS);
-        auto status = cache->_timer->schedule(task.get(), tm);
-        if (!status.ok()) {
-            LOG(WARNING) << "Failed to schedule brpc failed channel reset task, failed brpc channels won't be reset "
-                            "until BE restarts: "
-                         << status;
-            cache->_channel_reset_task.reset();
-            return;
-        }
-        cache->_channel_reset_task = std::move(task);
-    }
-
-    CacheT* _cache;
-};
-
-struct BrpcStubCache::Metrics {
-    Metrics(MetricRegistry* metric_registry, BrpcStubCache* cache) : registry(metric_registry), cache(cache) {
-        DCHECK(registry != nullptr);
-        registry->register_metric(kBrpcEndpointStubCountMetric, &brpc_endpoint_stub_count);
-        registry->register_hook(kBrpcEndpointStubCountMetric, [this] {
-            std::lock_guard<SpinLock> l(this->cache->_lock);
-            brpc_endpoint_stub_count.set_value(this->cache->_stub_map.size());
-        });
-    }
-
-    ~Metrics() {
-        registry->deregister_hook(kBrpcEndpointStubCountMetric);
-        brpc_endpoint_stub_count.hide();
-    }
-
-    MetricRegistry* registry;
-    BrpcStubCache* cache;
-    UIntGauge brpc_endpoint_stub_count{MetricUnit::NOUNIT};
-};
-
-BrpcStubCache::BrpcStubCache(BthreadTimer* timer, MetricRegistry* metric_registry) : _timer(timer) {
-    _stub_map.init(239);
-    if (metric_registry != nullptr) {
-        _metrics = std::make_unique<Metrics>(metric_registry, this);
-    }
     FailedChannelResetTask<BrpcStubCache>::start(this);
 }
 
 BrpcStubCache::~BrpcStubCache() {
-    _metrics.reset();
     FailedChannelResetTask<BrpcStubCache>::stop(this);
->>>>>>> 1d374a8 ([Enhancement] Reset failed bRPC channels proactively (#79529)):be/src/common/brpc/brpc_stub_cache.cpp
     wait_clean_tasks_terminate(this, [](const std::shared_ptr<StubPool>& pool) { return pool->_cleanup_task; });
 }
 
@@ -372,25 +333,14 @@ LakeServiceBrpcStubCache* LakeServiceBrpcStubCache::getInstance() {
 
 LakeServiceBrpcStubCache::LakeServiceBrpcStubCache() {
     _stub_map.init(500);
-<<<<<<< HEAD:be/src/util/brpc_stub_cache.cpp
     _pipeline_timer = ExecEnv::GetInstance()->pipeline_timer();
-=======
     FailedChannelResetTask<LakeServiceBrpcStubCache>::start(this);
->>>>>>> 1d374a8 ([Enhancement] Reset failed bRPC channels proactively (#79529)):be/src/common/brpc/brpc_stub_cache.cpp
 }
 
 LakeServiceBrpcStubCache::~LakeServiceBrpcStubCache() {
     shutdown();
 }
 
-<<<<<<< HEAD:be/src/util/brpc_stub_cache.cpp
-=======
-void LakeServiceBrpcStubCache::bind_timer(BthreadTimer* timer) {
-    reset_state_for_rebind(this, timer);
-    FailedChannelResetTask<LakeServiceBrpcStubCache>::start(this);
-}
-
->>>>>>> 1d374a8 ([Enhancement] Reset failed bRPC channels proactively (#79529)):be/src/common/brpc/brpc_stub_cache.cpp
 void LakeServiceBrpcStubCache::shutdown() {
     FailedChannelResetTask<LakeServiceBrpcStubCache>::stop(this);
     wait_clean_tasks_terminate(this, [](const StubEntry& entry) { return entry.cleanup_task; });

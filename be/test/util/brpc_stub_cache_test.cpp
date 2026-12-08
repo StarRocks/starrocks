@@ -17,17 +17,12 @@
 
 #include "util/brpc_stub_cache.h"
 
-<<<<<<< HEAD:be/test/util/brpc_stub_cache_test.cpp
-#include <gtest/gtest.h>
-#include <testutil/assert.h>
-=======
 #include <arpa/inet.h>
-#include <base/testutil/assert.h>
 #include <gtest/gtest.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <testutil/assert.h>
 #include <unistd.h>
->>>>>>> 1d374a8 ([Enhancement] Reset failed bRPC channels proactively (#79529)):be/test/common/brpc/brpc_stub_cache_test.cpp
 
 #include "runtime/exec_env.h"
 #include "util/failpoint/fail_point.h"
@@ -87,7 +82,10 @@ public:
     BrpcStubCacheTest() = default;
     ~BrpcStubCacheTest() override = default;
     void SetUp() override {
-<<<<<<< HEAD:be/test/util/brpc_stub_cache_test.cpp
+        _saved_brpc_max_connections_per_server = config::brpc_max_connections_per_server;
+        _saved_brpc_failed_channel_reset_interval_s = config::brpc_failed_channel_reset_interval_s;
+        // Tests that need the periodic reset enable it, so that it doesn't race with the other tests.
+        config::brpc_failed_channel_reset_interval_s = 0;
         _env._pipeline_timer = new pipeline::PipelineTimer();
         ASSERT_OK(_env._pipeline_timer->start());
     }
@@ -95,34 +93,14 @@ public:
         delete _env._pipeline_timer;
         _env._pipeline_timer = nullptr;
         config::brpc_stub_expire_s = 3600;
-    }
-
-private:
-    ExecEnv _env;
-=======
-        _saved_brpc_max_connections_per_server = config::brpc_max_connections_per_server;
-        _saved_brpc_stub_expire_s = config::brpc_stub_expire_s;
-        _saved_brpc_failed_channel_reset_interval_s = config::brpc_failed_channel_reset_interval_s;
-        config::brpc_max_connections_per_server = 1;
-        config::brpc_stub_expire_s = 3600;
-        // Tests that need the periodic reset enable it, so that it doesn't race with the other tests.
-        config::brpc_failed_channel_reset_interval_s = 0;
-        _timer = std::make_unique<BthreadTimer>();
-        ASSERT_OK(_timer->start());
-    }
-    void TearDown() override {
-        _timer.reset();
         config::brpc_max_connections_per_server = _saved_brpc_max_connections_per_server;
-        config::brpc_stub_expire_s = _saved_brpc_stub_expire_s;
         config::brpc_failed_channel_reset_interval_s = _saved_brpc_failed_channel_reset_interval_s;
     }
 
 private:
-    std::unique_ptr<BthreadTimer> _timer;
+    ExecEnv _env;
     int32_t _saved_brpc_max_connections_per_server = 0;
-    int32_t _saved_brpc_stub_expire_s = 0;
     int32_t _saved_brpc_failed_channel_reset_interval_s = 0;
->>>>>>> 1d374a8 ([Enhancement] Reset failed bRPC channels proactively (#79529)):be/test/common/brpc/brpc_stub_cache_test.cpp
 };
 
 TEST_F(BrpcStubCacheTest, normal) {
@@ -275,50 +253,11 @@ TEST_F(BrpcStubCacheTest, test_active_access_keeps_stub_alive_across_expire_wind
     }
 }
 
-<<<<<<< HEAD:be/test/util/brpc_stub_cache_test.cpp
-=======
-TEST_F(BrpcStubCacheTest, test_http_active_access_keeps_stub_alive_across_expire_window) {
-    config::brpc_stub_expire_s = 2;
-    HttpBrpcStubCache cache(_timer.get());
-    TNetworkAddress address;
-    address.hostname = "127.0.0.1";
-    address.port = 123;
-    auto stub1 = cache.get_http_stub(address);
-    ASSERT_NE(nullptr, *stub1);
-
-    for (int i = 0; i < 3; ++i) {
-        sleep(1);
-        auto stub = cache.get_http_stub(address);
-        ASSERT_NE(nullptr, *stub);
-        ASSERT_EQ(*stub1, *stub) << "http stub must not be evicted while being accessed";
-    }
-}
-
-#ifndef __APPLE__
-TEST_F(BrpcStubCacheTest, test_lake_active_access_keeps_stub_alive_across_expire_window) {
-    config::brpc_stub_expire_s = 2;
-    LakeServiceBrpcStubCache cache(_timer.get());
-    std::string hostname = "127.0.0.1";
-    int32_t port = 123;
-    auto stub1 = cache.get_stub(hostname, port);
-    ASSERT_TRUE(stub1.ok());
-    ASSERT_NE(nullptr, *stub1);
-
-    for (int i = 0; i < 3; ++i) {
-        sleep(1);
-        auto stub = cache.get_stub(hostname, port);
-        ASSERT_TRUE(stub.ok());
-        ASSERT_NE(nullptr, *stub);
-        ASSERT_EQ(*stub1, *stub) << "lake stub must not be evicted while being accessed";
-    }
-}
-#endif
-
 TEST_F(BrpcStubCacheTest, test_reset_failed_channels) {
     config::brpc_max_connections_per_server = 2;
     RefusingPort port;
     ASSERT_GT(port.port(), 0);
-    BrpcStubCache cache(_timer.get());
+    BrpcStubCache cache(&_env);
     auto failed_stub = cache.get_stub("127.0.0.1", port.port());
     auto idle_stub = cache.get_stub("127.0.0.1", port.port());
     ASSERT_NE(nullptr, failed_stub);
@@ -349,7 +288,7 @@ TEST_F(BrpcStubCacheTest, test_failed_channel_reset_task) {
     config::brpc_failed_channel_reset_interval_s = 1;
     RefusingPort port;
     ASSERT_GT(port.port(), 0);
-    auto cache = std::make_unique<BrpcStubCache>(_timer.get());
+    auto cache = std::make_unique<BrpcStubCache>(&_env);
     ASSERT_NE(nullptr, cache->_channel_reset_task);
     auto stub = cache->get_stub("127.0.0.1", port.port());
     ASSERT_NE(nullptr, stub);
@@ -370,7 +309,7 @@ TEST_F(BrpcStubCacheTest, test_failed_channel_reset_task) {
 TEST_F(BrpcStubCacheTest, test_lake_reset_failed_channels) {
     RefusingPort port;
     ASSERT_GT(port.port(), 0);
-    LakeServiceBrpcStubCache cache(_timer.get());
+    LakeServiceBrpcStubCache cache;
     auto failed_stub = cache.get_stub("127.0.0.1", port.port());
     ASSERT_TRUE(failed_stub.ok());
     RefusingPort idle_port;
@@ -390,62 +329,4 @@ TEST_F(BrpcStubCacheTest, test_lake_reset_failed_channels) {
 }
 #endif
 
-TEST_F(BrpcStubCacheTest, http_singleton_reinitialize_rebinds_pipeline_timer) {
-    auto timer2 = std::make_unique<BthreadTimer>();
-    ASSERT_OK(timer2->start());
-
-    HttpBrpcStubCache::initialize(_timer.get());
-    auto* cache = HttpBrpcStubCache::getInstance();
-    ASSERT_NE(nullptr, cache);
-
-    TNetworkAddress address;
-    address.hostname = "127.0.0.1";
-    address.port = 123;
-    auto stub = cache->get_http_stub(address);
-    ASSERT_TRUE(stub.ok());
-    ASSERT_NE(nullptr, *stub);
-
-    cache->shutdown();
-    ASSERT_FALSE(cache->get_http_stub(address).ok());
-
-    HttpBrpcStubCache::initialize(timer2.get());
-
-    auto rebound_stub = cache->get_http_stub(address);
-    ASSERT_TRUE(rebound_stub.ok());
-    ASSERT_NE(nullptr, *rebound_stub);
-
-    cache->shutdown();
-}
-
-#ifndef __APPLE__
-TEST_F(BrpcStubCacheTest, lake_singleton_reinitialize_rebinds_pipeline_timer) {
-    auto timer2 = std::make_unique<BthreadTimer>();
-    ASSERT_OK(timer2->start());
-
-    LakeServiceBrpcStubCache::initialize(_timer.get());
-    auto* cache = LakeServiceBrpcStubCache::getInstance();
-    ASSERT_NE(nullptr, cache);
-
-    auto stub = cache->get_stub("127.0.0.1", 123);
-    ASSERT_TRUE(stub.ok());
-    ASSERT_NE(nullptr, *stub);
-    ASSERT_NE(nullptr, cache->_channel_reset_task);
-
-    cache->shutdown();
-    ASSERT_FALSE(cache->get_stub("127.0.0.1", 123).ok());
-    ASSERT_EQ(nullptr, cache->_channel_reset_task);
-
-    LakeServiceBrpcStubCache::initialize(timer2.get());
-    ASSERT_NE(nullptr, cache->_channel_reset_task);
-
-    auto rebound_stub = cache->get_stub("127.0.0.1", 123);
-    ASSERT_TRUE(rebound_stub.ok());
-    ASSERT_NE(nullptr, *rebound_stub);
-
-    cache->shutdown();
-    ASSERT_EQ(nullptr, cache->_channel_reset_task);
-}
-#endif
-
->>>>>>> 1d374a8 ([Enhancement] Reset failed bRPC channels proactively (#79529)):be/test/common/brpc/brpc_stub_cache_test.cpp
 } // namespace starrocks

@@ -56,6 +56,9 @@ constexpr int TIMER_TASK_RUNNING = 1;
 
 class ExecEnv;
 
+template <typename StubCacheT>
+class FailedChannelResetTask;
+
 // Runs on the guarded timer path: PipelineTimerTask::doRun() holds `auto self = shared_from_this()`
 // across Run(), which is required here because Run() reschedules by replacing the stub cache pool's
 // sole owning reference to this task (dropping ours) and then keeps touching its own members. On the
@@ -63,14 +66,7 @@ class ExecEnv;
 // self-replacement frees `this` mid-Run() -> heap-use-after-free. (main fires this task through the
 // equivalent guarded BthreadTimerTask::doRun.)
 template <typename StubCacheT>
-<<<<<<< HEAD:be/src/util/brpc_stub_cache.h
 class EndpointCleanupTask : public starrocks::pipeline::PipelineTimerTask {
-=======
-class FailedChannelResetTask;
-
-template <typename StubCacheT>
-class EndpointCleanupTask : public BthreadTimerTask {
->>>>>>> 1d374a8 ([Enhancement] Reset failed bRPC channels proactively (#79529)):be/src/common/brpc/brpc_stub_cache.h
 public:
     // ttl_seconds is the cache-wide expire window (config::brpc_stub_expire_s).
     EndpointCleanupTask(StubCacheT* cache, const butil::EndPoint& endpoint, int64_t ttl_seconds)
@@ -151,12 +147,8 @@ private:
     bool replace_cleanup_task_locked(const butil::EndPoint& endpoint,
                                      std::shared_ptr<EndpointCleanupTask<BrpcStubCache>> task);
 
-<<<<<<< HEAD:be/src/util/brpc_stub_cache.h
-=======
     void reset_failed_channels();
 
-    struct Metrics;
->>>>>>> 1d374a8 ([Enhancement] Reset failed bRPC channels proactively (#79529)):be/src/common/brpc/brpc_stub_cache.h
     struct StubPool {
         StubPool();
         ~StubPool();
