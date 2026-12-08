@@ -84,6 +84,31 @@ public class AnalyzeAggregateTest {
     }
 
     @Test
+<<<<<<< HEAD
+=======
+    public void testUserVariableInAggregateQuery() {
+        // A user variable is a constant, like a system variable, so a grouped query may use it anywhere.
+        analyzeSuccess("select count(*), @v from t0");
+        analyzeSuccess("select v1, @v from t0 group by v1");
+        analyzeSuccess("select v1 from t0 group by v1 having v1 > @v");
+        analyzeSuccess("select v1 from t0 group by v1 order by v1 + @v");
+        analyzeSuccess("select count(*), @@sql_mode, @v from t0");
+        analyzeFail("select count(*), v2 + @v from t0", "GROUP BY clause");
+    }
+
+    @Test
+    public void testMultiColumnInSubqueryInAggregateQuery() {
+        // (a, b) IN (subquery) follows the same grouping rules as a single-column IN.
+        analyzeSuccess("select v1 from t0 group by v1 having (v1, v1) in (select v4, v5 from t1)");
+        analyzeSuccess("select v1 from t0 group by v1 having (v1, sum(v2)) in (select v4, v5 from t1)");
+        analyzeSuccess("select v1 from t0 group by v1 having (v1, v1) not in (select v4, v5 from t1)");
+        analyzeSuccess("select v1, v2 from t0 group by v1, v2 having (v1, v2) in (select v4, v5 from t1)");
+        analyzeFail("select v1 from t0 group by v1 having (v1, v2) in (select v4, v5 from t1)",
+                "GROUP BY clause");
+    }
+
+    @Test
+>>>>>>> bdccbca ([BugFix] Allow multi-column IN subqueries in HAVING of aggregate queries (#86127))
     public void testStructFieldIsSubjectToGroupBy() {
         // A field of a struct-valued expression is constant within a group exactly when the struct is. The check
         // used to reject every such field access, even when the struct was built from aggregates.
