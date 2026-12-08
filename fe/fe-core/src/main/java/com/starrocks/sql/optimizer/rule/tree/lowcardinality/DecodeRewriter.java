@@ -127,7 +127,7 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
     private OptExpression rewriteImpl(OptExpression optExpression, ColumnRefSet fragmentUsedDictExprs) {
         if (optExpression.getOp() instanceof PhysicalCTEProduceOperator) {
             // A CTE producer is the root of its own fragment, like the child of an exchange: it must not inherit the
-            // dict columns of the fragment that holds the CTE anchor, whose dicts it does not carry (RB-1203).
+            // dict columns of the fragment that holds the CTE anchor, whose dicts it does not carry.
             fragmentUsedDictExprs = new ColumnRefSet();
         }
         // should get DecodeInfo before rewrite operator

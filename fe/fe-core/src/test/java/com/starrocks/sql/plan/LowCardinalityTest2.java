@@ -3645,7 +3645,7 @@ public class LowCardinalityTest2 extends PlanTestBase {
 
     @Test
     public void testCteProducerCarriesOnlyItsOwnDictExprs() throws Exception {
-        // RB-1203: both branches compare with the same scalar subquery, so it becomes a CTE producer. The producer
+        // Both branches compare with the same scalar subquery, so it becomes a CTE producer. The producer
         // only reads S_COMMENT, but it inherited the dict column S_ADDRESS of the fragment holding the CTE anchor:
         // its fragment carried DictDefine(S_ADDRESS) without that dict, which fails as "Global dict expression
         // error!" once the fragment has no dict of its own.
@@ -3679,7 +3679,7 @@ public class LowCardinalityTest2 extends PlanTestBase {
     }
 
     // Every column a dict expression of a CTE producer's fragment refers to must be read or computed in that fragment;
-    // otherwise it was inherited from the fragment holding the CTE anchor (RB-1203). The FE check in
+    // otherwise it was inherited from the fragment holding the CTE anchor. The FE check in
     // PlanFragment.toThrift only rejects dict expressions in a fragment without any dict, so a producer with dicts of
     // its own hides such a leak; check the plan text instead. Returns the number of CTE producers.
     private static int assertCteProducersOnlyCarryTheirOwnDictExprs(String plan) {
@@ -3718,7 +3718,7 @@ public class LowCardinalityTest2 extends PlanTestBase {
 
     @Test
     public void testCteProducersOnlyCarryTheirOwnDictExprs() throws Exception {
-        // RB-1203 / RB-1286: the shapes that make a CTE producer, with and without a dict of the producer's own (which
+        // The shapes that make a CTE producer, with and without a dict of the producer's own (which
         // hides a leaked dict expression from the FE check), in one- and two-phase aggregation.
         String scalarUnion = scalarSubqueryUnion("(select max(S_COMMENT) from supplier t2)");
         List<String> sqls = List.of(
