@@ -561,6 +561,35 @@ public class CachingIcebergCatalogTest {
     }
 
     @Test
+    public void testCachedPartitionStatsFilesNeedCompleteEntryOfOneSpec(@Mocked IcebergCatalog icebergCatalog) {
+        CachingIcebergCatalog cachingIcebergCatalog = new CachingIcebergCatalog(CATALOG_NAME, icebergCatalog,
+                DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
+        Cache<String, Set<DataFile>> dataFileCache = Deencapsulation.getField(cachingIcebergCatalog, "dataFileCache");
+        DataFile fileA = DataFiles.builder(PartitionSpec.unpartitioned())
+                .withPath("/data/a.parquet").withFileSizeInBytes(10).withRecordCount(1).build();
+        DataFile fileB = DataFiles.builder(PartitionSpec.unpartitioned())
+                .withPath("/data/b.parquet").withFileSizeInBytes(10).withRecordCount(1).build();
+        ManifestFile manifest = Mockito.mock(ManifestFile.class);
+        Mockito.when(manifest.path()).thenReturn("/metadata/m2.avro");
+        Mockito.when(manifest.firstRowId()).thenReturn(null);
+        Mockito.when(manifest.partitionSpecId()).thenReturn(0);
+        Mockito.when(manifest.addedFilesCount()).thenReturn(1);
+        Mockito.when(manifest.existingFilesCount()).thenReturn(1);
+        // Not cached, then only part of the live entries cached: the caller has to read the manifest.
+        Assertions.assertNull(cachingIcebergCatalog.cachedPartitionStatsFiles(manifest));
+        dataFileCache.put("/metadata/m2.avro", Sets.newHashSet(fileA));
+        Assertions.assertNull(cachingIcebergCatalog.cachedPartitionStatsFiles(manifest));
+        dataFileCache.put("/metadata/m2.avro", Sets.newHashSet(fileA, fileB));
+        Assertions.assertEquals(Set.of(fileA, fileB), cachingIcebergCatalog.cachedPartitionStatsFiles(manifest));
+        // Files cached under another spec cannot be evaluated with this manifest's spec.
+        Mockito.when(manifest.partitionSpecId()).thenReturn(1);
+        Assertions.assertNull(cachingIcebergCatalog.cachedPartitionStatsFiles(manifest));
+        Mockito.when(manifest.partitionSpecId()).thenReturn(0);
+        Mockito.when(manifest.addedFilesCount()).thenReturn(null);
+        Assertions.assertNull(cachingIcebergCatalog.cachedPartitionStatsFiles(manifest));
+    }
+
+    @Test
     public void testInvalidateCache(@Mocked IcebergCatalog icebergCatalog) {
         Table nativeTable = createBaseTableWithManifests(1, 1);
         new Expectations() {

@@ -54,9 +54,11 @@ public class Statistics {
     // The conjuncts of the scan predicate the row count already includes, as reported by the source that computed
     // the statistics; null when the source does not report them (see ScanAppliedConjuncts).
     private final List<ScalarOperator> appliedConjuncts;
-    // True when the source counted the rows of the individual files the scan reads (rather than of coarser units such
-    // as whole manifests), so its row count resolves the partitions inside one manifest.
-    private final boolean fileGranularRowCount;
+    public enum RowCountGranularity {
+        TABLE, MANIFEST, PARTITION, FILE
+    }
+
+    private final RowCountGranularity rowCountGranularity;
 
     private final Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats;
 
@@ -78,7 +80,7 @@ public class Statistics {
         this.shadowColumns = Collections.unmodifiableCollection(builder.shadowColumns);
         this.statsSource = builder.statsSource;
         this.appliedConjuncts = builder.appliedConjuncts;
-        this.fileGranularRowCount = builder.fileGranularRowCount;
+        this.rowCountGranularity = builder.rowCountGranularity;
         this.multiColumnCombinedStats = Collections.unmodifiableMap(builder.multiColumnCombinedStats);
     }
 
@@ -88,7 +90,7 @@ public class Statistics {
                        Collection<ColumnRefOperator> shadowColumns,
                        StatsSource statsSource,
                        List<ScalarOperator> appliedConjuncts,
-                       boolean fileGranularRowCount,
+                       RowCountGranularity rowCountGranularity,
                        Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats) {
         this.outputRowCount = outputRowCount;
         this.columnStatistics = Collections.unmodifiableMap(columnStatistics);
@@ -96,7 +98,7 @@ public class Statistics {
         this.shadowColumns = Collections.unmodifiableCollection(shadowColumns);
         this.statsSource = statsSource;
         this.appliedConjuncts = appliedConjuncts;
-        this.fileGranularRowCount = fileGranularRowCount;
+        this.rowCountGranularity = rowCountGranularity;
         this.multiColumnCombinedStats = Collections.unmodifiableMap(multiColumnCombinedStats);
     }
 
@@ -110,7 +112,7 @@ public class Statistics {
             return this;
         }
         return new Statistics(clamped, columnStatistics, tableRowCountMayInaccurate, shadowColumns, statsSource,
-                appliedConjuncts, fileGranularRowCount, multiColumnCombinedStats);
+                appliedConjuncts, rowCountGranularity, multiColumnCombinedStats);
     }
 
     public double getOutputSize(ColumnRefSet outputColumns) {
@@ -197,7 +199,15 @@ public class Statistics {
      * Whether the row count was counted from the individual files the scan reads.
      */
     public boolean isFileGranularRowCount() {
-        return fileGranularRowCount;
+        return rowCountGranularity == RowCountGranularity.FILE;
+    }
+
+    public RowCountGranularity getRowCountGranularity() {
+        return rowCountGranularity;
+    }
+
+    public boolean isPartitionGranularRowCount() {
+        return rowCountGranularity == RowCountGranularity.PARTITION || isFileGranularRowCount();
     }
 
     public ColumnRefSet getUsedColumns() {
@@ -275,7 +285,7 @@ public class Statistics {
                 other.shadowColumns,
                 other.statsSource,
                 other.appliedConjuncts,
-                other.fileGranularRowCount,
+                other.rowCountGranularity,
                 other.multiColumnCombinedStats);
     }
 
@@ -292,7 +302,7 @@ public class Statistics {
         private Collection<ColumnRefOperator> shadowColumns;
         private StatsSource statsSource = StatsSource.NONE;
         private List<ScalarOperator> appliedConjuncts;
-        private boolean fileGranularRowCount;
+        private RowCountGranularity rowCountGranularity;
         private final Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats;
 
 
@@ -303,7 +313,7 @@ public class Statistics {
         private Builder(double outputRowCount, Map<ColumnRefOperator, ColumnStatistic> columnStatistics,
                         boolean tableRowCountMayInaccurate, Collection<ColumnRefOperator> shadowColumns,
                         StatsSource statsSource, List<ScalarOperator> appliedConjuncts,
-                        boolean fileGranularRowCount,
+                        RowCountGranularity rowCountGranularity,
                         Map<Set<ColumnRefOperator>, MultiColumnCombinedStats> multiColumnCombinedStats) {
             this.outputRowCount = outputRowCount;
             this.columnStatistics = new HashMap<>(columnStatistics);
@@ -311,7 +321,7 @@ public class Statistics {
             this.shadowColumns = shadowColumns;
             this.statsSource = statsSource;
             this.appliedConjuncts = appliedConjuncts;
-            this.fileGranularRowCount = fileGranularRowCount;
+            this.rowCountGranularity = rowCountGranularity;
             this.multiColumnCombinedStats = (multiColumnCombinedStats == null || multiColumnCombinedStats.isEmpty()) ?
                     new HashMap<>() : new HashMap<>(multiColumnCombinedStats);
         }
@@ -319,7 +329,7 @@ public class Statistics {
         private Builder(double outputRowCount, Map<ColumnRefOperator, ColumnStatistic> columnStatistics,
                         boolean tableRowCountMayInaccurate) {
             this(outputRowCount, columnStatistics, tableRowCountMayInaccurate, Lists.newArrayList(),
-                    StatsSource.NONE, null, false, new HashMap<>());
+                    StatsSource.NONE, null, RowCountGranularity.TABLE, new HashMap<>());
         }
 
         public Builder setOutputRowCount(double outputRowCount) {
@@ -390,7 +400,12 @@ public class Statistics {
         }
 
         public Builder setFileGranularRowCount(boolean fileGranularRowCount) {
-            this.fileGranularRowCount = fileGranularRowCount;
+            this.rowCountGranularity = fileGranularRowCount ? RowCountGranularity.FILE : RowCountGranularity.TABLE;
+            return this;
+        }
+
+        public Builder setRowCountGranularity(RowCountGranularity granularity) {
+            this.rowCountGranularity = granularity;
             return this;
         }
 

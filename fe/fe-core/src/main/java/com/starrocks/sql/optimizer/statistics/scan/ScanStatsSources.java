@@ -38,6 +38,12 @@ public interface ScanStatsSources {
      */
     Statistics connectorMetadata(ScanStatsRequest request);
 
+    /** A cheap, snapshot-bound cost estimate; null when partition statistics are not supported for this scan. */
+    default PartitionStatsPlan partitionMetadata(ScanStatsRequest request) {
+        return null;
+    }
+
+
     /**
      * The value range each partition source column covers in the queried table version, by lower-case column name,
      * read from table metadata. Empty when the format does not report it.

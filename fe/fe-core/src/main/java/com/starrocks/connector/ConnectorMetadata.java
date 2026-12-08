@@ -60,6 +60,8 @@ import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.PartitionStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.thrift.TSinkCommitInfo;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -255,6 +257,11 @@ public interface ConnectorMetadata {
     default List<PartitionInfo> getPartitions(Table table, List<String> partitionNames,
                                               ConnectorMetadataRequestContext requestContext) {
         return getPartitions(table, partitionNames);
+    }
+
+    /** Prepare an optional snapshot partition source without opening data manifests; the policy checks its cost. */
+    default PartitionStatsPlan planPartitionStatistics(ScanStatsRequest request) {
+        return null;
     }
 
     /**

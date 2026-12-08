@@ -799,13 +799,29 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         return newCacheBuilder(expiresAfterWriteSec, refreshInterval).maximumSize(maximumSize);
     }
 
-    // Returns the cached data files of this manifest whose locations are in `locations`, or null unless the
-    // manifest is cached completely (its live file count is known and matches the cached entry).
-    public Map<String, DataFile> findCachedDataFiles(ManifestFile manifest, Set<String> locations) {
+    // Read-only view; null unless all live entries are cached under the scan planner's manifest key.
+    Set<DataFile> cachedPartitionStatsFiles(ManifestFile manifest) {
+        Set<DataFile> files = completeCachedDataFiles(manifest);
+        return files != null && files.stream().allMatch(file -> file.specId() == manifest.partitionSpecId())
+                ? files : null;
+    }
+
+    // The cached data files of this manifest, or null unless its live file count is known and matches the entry.
+    private Set<DataFile> completeCachedDataFiles(ManifestFile manifest) {
         Set<DataFile> files = dataFileCache.getIfPresent(StarRocksIcebergTableScan.manifestEntriesCacheKey(manifest));
         Integer added = manifest.addedFilesCount();
         Integer existing = manifest.existingFilesCount();
-        if (files == null || added == null || existing == null || files.size() != added + existing) {
+        if (files == null || added == null || existing == null || files.size() != (long) added + existing) {
+            return null;
+        }
+        return files;
+    }
+
+    // Returns the cached data files of this manifest whose locations are in `locations`, or null unless the
+    // manifest is cached completely (its live file count is known and matches the cached entry).
+    public Map<String, DataFile> findCachedDataFiles(ManifestFile manifest, Set<String> locations) {
+        Set<DataFile> files = completeCachedDataFiles(manifest);
+        if (files == null) {
             return null;
         }
         Map<String, DataFile> found = new HashMap<>();

@@ -57,6 +57,8 @@ import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.TruncateTableStmt;
+import com.starrocks.sql.optimizer.statistics.scan.PartitionStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
@@ -737,6 +739,20 @@ public class UnifiedMetadataTest {
 
         TvrTableSnapshot actual = unifiedMetadata.acquireTvrSnapshot("test_db", icebergTable, mvId);
         assertEquals(expected, actual);
+    }
+
+    @Test
+    public void testPlanPartitionStatisticsRoutesByTableType() {
+        // Mockito, not JMockit: the request and plan are records, which JMockit cannot redefine.
+        IcebergMetadata iceberg = Mockito.mock(IcebergMetadata.class);
+        IcebergTable table = Mockito.mock(IcebergTable.class);
+        Mockito.when(table.getType()).thenReturn(ICEBERG);
+        ScanStatsRequest request = new ScanStatsRequest(null, "unified", table, Map.of(), List.of(), null,
+                -1, TvrTableSnapshot.empty());
+        PartitionStatsPlan expected = new PartitionStatsPlan(3, () -> null);
+        Mockito.when(iceberg.planPartitionStatistics(request)).thenReturn(expected);
+        UnifiedMetadata unified = new UnifiedMetadata(ImmutableMap.of(HIVE, hiveMetadata, ICEBERG, iceberg));
+        assertEquals(expected, unified.planPartitionStatistics(request));
     }
 
     @Test

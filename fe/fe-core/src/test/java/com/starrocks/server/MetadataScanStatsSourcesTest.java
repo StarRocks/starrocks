@@ -13,12 +13,21 @@
 // limitations under the License.
 package com.starrocks.server;
 
+import com.starrocks.connector.CatalogConnectorMetadata;
+import com.starrocks.connector.ConnectorMetadata;
+import com.starrocks.connector.informationschema.InformationSchemaMetadata;
+import com.starrocks.sql.optimizer.statistics.scan.PartitionStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 public class MetadataScanStatsSourcesTest {
     @Test
@@ -32,4 +41,17 @@ public class MetadataScanStatsSourcesTest {
         assertNull(MetadataScanStatsSources.parseUpdateTime(""));
         assertNull(MetadataScanStatsSources.parseUpdateTime("not a time"));
     }
+    @Test
+    public void testPartitionSourceThroughCatalogMetadata() {
+        ConnectorMetadata connector = mock(ConnectorMetadata.class);
+        MetadataMgr manager = mock(MetadataMgr.class);
+        ScanStatsRequest request = mock(ScanStatsRequest.class);
+        PartitionStatsPlan plan = new PartitionStatsPlan(10, () -> null);
+        when(request.catalogName()).thenReturn("catalog");
+        when(connector.planPartitionStatistics(request)).thenReturn(plan);
+        when(manager.getOptionalMetadata("catalog")).thenReturn(Optional.of(new CatalogConnectorMetadata(
+                connector, new InformationSchemaMetadata("catalog"), null)));
+        assertSame(plan, new MetadataScanStatsSources(manager).partitionMetadata(request));
+    }
+
 }

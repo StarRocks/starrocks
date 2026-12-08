@@ -57,7 +57,12 @@ public class AnalyzeScanStatsPolicy implements ScanStatsPolicy {
                 decisions.add("single-table query: default statistics");
                 table = StatisticsUtils.buildDefaultStatistics(request.columns().keySet());
             } else {
-                Statistics metadata = sources.connectorMetadata(request);
+                Statistics metadata = ScanStatsPolicy.partitionMetadata(request, sources);
+                if (metadata != null) {
+                    decisions.add("row count from snapshot partition metadata");
+                } else {
+                    metadata = sources.connectorMetadata(request);
+                }
                 if (metadata != null && analyzed != null && analyzed.getColumnStatistics().values().stream()
                         .anyMatch(statistic -> statistic.getHistogram() != null)) {
                     decisions.add("table metadata with ANALYZE histograms");

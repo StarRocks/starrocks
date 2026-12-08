@@ -41,8 +41,8 @@ import java.util.Set;
  * Everything else follows {@link AnalyzeScanStatsPolicy}: tables other than Iceberg, incremental reads, the
  * statistics blacklist, single-table queries with {@code disable_table_stats_from_metadata_for_single_table}, tables
  * without ANALYZE statistics, a connector that returns no metadata statistics (for example with
- * {@code enable_get_stats_from_external_metadata} off), and metadata whose row count was not counted per file
- * ({@link Statistics#isFileGranularRowCount()}), and a scan whose predicate has a conjunct on a partition source column
+ * {@code enable_get_stats_from_external_metadata} off), metadata coarser than partitions
+ * ({@link Statistics#isPartitionGranularRowCount()}), and a scan whose predicate has a conjunct on a partition source column
  * that the metadata row count does not include exactly.
  * <p>
  * A partition column predicate is either absorbed exactly by the metadata (an identity partition equality over the
@@ -67,9 +67,14 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
         if (analyzed == null || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
             return fallback.estimate(request, sources);
         }
-        Statistics metadata = sources.connectorMetadata(request);
+        // A partition count the check below would reject is not worth reading the manifests for.
+        Statistics metadata = ScanStatsPolicy.partitionMetadata(request, sources,
+                applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true));
+        if (metadata == null) {
+            metadata = sources.connectorMetadata(request);
+        }
         if (metadata == null || metadata.getStatsSource() != Statistics.StatsSource.TABLE_METADATA
-                || Double.isNaN(metadata.getOutputRowCount()) || !metadata.isFileGranularRowCount()) {
+                || Double.isNaN(metadata.getOutputRowCount()) || !metadata.isPartitionGranularRowCount()) {
             // A row count of coarser units (whole manifests) cannot tell the partitions inside one unit apart, where
             // the per-partition ANALYZE rows can.
             return fallback.estimate(request, sources);
@@ -97,11 +102,19 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
         return new ScanStatsResult(merged, merged, false, decisions);
     }
 
-    // Whether a conjunct on a partition source column is not absorbed exactly by the metadata row count. Exactly means
-    // reported as applied and on identity partition columns only: an applied range on a transformed column (a day) is
-    // an interpolation over whole partitions, not the rows that match. A conjunct derived only to help pruning is never
-    // estimated, so it does not count.
+    // A partition source reports only conditions fully resolved by partition values, including aligned transforms.
+    // Legacy file statistics also report interpolated transform ranges as applied: accept only identity conditions
+    // from that path. A conjunct derived only to help pruning is never estimated, so it does not count.
     static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, Statistics metadata) {
+        return hasPartitionConjunctNotAbsorbed(request,
+                metadata.getAppliedConjuncts() == null ? List.of() : metadata.getAppliedConjuncts(),
+                metadata.getRowCountGranularity() == Statistics.RowCountGranularity.PARTITION);
+    }
+
+    // A partition-granular count applies a transform conjunct exactly (it declines partial matches), so an applied
+    // conjunct on a transformed column counts as absorbed there too.
+    static boolean hasPartitionConjunctNotAbsorbed(ScanStatsRequest request, List<ScalarOperator> applied,
+                                                   boolean partitionGranular) {
         if (request.predicate() == null) {
             return false;
         }
@@ -110,8 +123,6 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
             return false;
         }
         Set<String> identityColumns = request.table().getIdentityPartitionColumnNames();
-        List<ScalarOperator> applied = metadata.getAppliedConjuncts() == null ? List.of()
-                : metadata.getAppliedConjuncts();
         for (ScalarOperator conjunct : Utils.extractConjuncts(request.predicate())) {
             if (conjunct.isNotEvalEstimate()) {
                 continue;
@@ -120,7 +131,8 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
             for (ColumnRefOperator ref : Utils.extractColumnRef(conjunct)) {
                 Column column = request.columns().get(ref);
                 String name = (column != null ? column.getName() : ref.getName()).toLowerCase(Locale.ROOT);
-                if (partitionColumns.contains(name) && !(absorbed && identityColumns.contains(name))) {
+                if (partitionColumns.contains(name)
+                        && !(absorbed && (identityColumns.contains(name) || partitionGranular))) {
                     return true;
                 }
             }
