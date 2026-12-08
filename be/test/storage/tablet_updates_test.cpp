@@ -5181,7 +5181,7 @@ int64_t calc_reference_compaction_score(TabletUpdates* updates) {
         return -1;
     }
     if (updates->_last_compaction_time_ms.load(std::memory_order_relaxed) +
-                config::update_compaction_per_tablet_min_interval_seconds * 1000 >
+                config::update_compaction_per_tablet_min_interval_seconds * 1000LL >
         UnixMillis()) {
         return -1;
     }
@@ -5601,13 +5601,13 @@ TEST_F(TabletUpdatesTest, test_find_best_tablet_two_phase_scan_and_dirty_fallbac
         TColumn k1;
         k1.column_name = "k1";
         k1.__set_is_key(true);
-        k1.column_type.type = TPrimitiveType::BIGINT;
+        k1.__set_type_desc(ExprsTestHelper::BigIntTTypeDesc);
         request.tablet_schema.columns.emplace_back(k1);
 
         TColumn v1;
         v1.column_name = "v1";
         v1.__set_is_key(false);
-        v1.column_type.type = TPrimitiveType::INT;
+        v1.__set_type_desc(ExprsTestHelper::IntTTypeDesc);
         request.tablet_schema.columns.emplace_back(v1);
 
         auto st = StorageEngine::instance()->create_tablet(request);
@@ -5619,25 +5619,7 @@ TEST_F(TabletUpdatesTest, test_find_best_tablet_two_phase_scan_and_dirty_fallbac
     // (using shard_stride = tablet_mgr->_tablets_shards.size()) so Phase 2 receives candidates.size() >= 2 and
     // exercises both std::sort (dirty first, then descending peeked_score) and the early break.
     const int64_t shard_stride = static_cast<int64_t>(tablet_mgr->_tablets_shards.size());
-    auto dup_tablet = create_dup_tablet(100301, 100301);
-    auto idle_tablet = create_tablet(100302, 100302);
-    auto med_tablet = create_tablet(100303, 100303);
-    auto clean_high_tablet = create_tablet(100303 + shard_stride, 100304);
-    auto dirty_high_tablet = create_tablet(100303 + 2 * shard_stride, 100305);
-    ASSERT_NE(nullptr, dup_tablet);
-    ASSERT_EQ(nullptr, dup_tablet->updates());
-    ASSERT_NE(nullptr, idle_tablet);
-    ASSERT_NE(nullptr, med_tablet);
-    ASSERT_NE(nullptr, clean_high_tablet);
-    ASSERT_NE(nullptr, dirty_high_tablet);
-
-    idle_tablet->set_enable_persistent_index(false);
-    med_tablet->set_enable_persistent_index(false);
-    clean_high_tablet->set_enable_persistent_index(false);
-    dirty_high_tablet->set_enable_persistent_index(false);
-
-    std::vector<TabletSharedPtr> created_tablets = {dup_tablet, idle_tablet, med_tablet, clean_high_tablet,
-                                                    dirty_high_tablet};
+    std::vector<TabletSharedPtr> created_tablets;
     DeferOp cleanup([&] {
         for (const auto& t : created_tablets) {
             if (t != nullptr) {
@@ -5651,33 +5633,68 @@ TEST_F(TabletUpdatesTest, test_find_best_tablet_two_phase_scan_and_dirty_fallbac
         }
     });
 
-    auto commit_rowsets = [&](const TabletSharedPtr& tablet, int num_rowsets, int keys_per_rowset) {
+    auto dup_tablet = create_dup_tablet(100301, 100301);
+    created_tablets.push_back(dup_tablet);
+    auto idle_tablet = create_tablet(100302, 100302);
+    created_tablets.push_back(idle_tablet);
+    auto med_tablet = create_tablet(100303, 100303);
+    created_tablets.push_back(med_tablet);
+    auto clean_high_tablet = create_tablet(100303 + shard_stride, 100304);
+    created_tablets.push_back(clean_high_tablet);
+    auto dirty_high_tablet = create_tablet(100303 + 2 * shard_stride, 100305);
+    created_tablets.push_back(dirty_high_tablet);
+    ASSERT_NE(nullptr, dup_tablet);
+    ASSERT_EQ(nullptr, dup_tablet->updates());
+    ASSERT_NE(nullptr, idle_tablet);
+    ASSERT_NE(nullptr, med_tablet);
+    ASSERT_NE(nullptr, clean_high_tablet);
+    ASSERT_NE(nullptr, dirty_high_tablet);
+
+    idle_tablet->set_enable_persistent_index(false);
+    med_tablet->set_enable_persistent_index(false);
+    clean_high_tablet->set_enable_persistent_index(false);
+    dirty_high_tablet->set_enable_persistent_index(false);
+
+    // Account for any tablets left in TabletManager by earlier tests in the same process.
+    DataDir* data_dir = dirty_high_tablet->data_dir();
+    int64_t baseline_score = 0;
+    if (auto existing = tablet_mgr->find_best_tablet_to_do_update_compaction(data_dir);
+        existing != nullptr && existing->updates() != nullptr) {
+        baseline_score = std::max<int64_t>(0, existing->updates()->get_compaction_score());
+    }
+
+    auto commit_rowsets = [&](const TabletSharedPtr& tablet, int start_ver, int num_rowsets, int keys_per_rowset) {
         for (int i = 0; i < num_rowsets; ++i) {
             std::vector<int64_t> keys;
             keys.reserve(keys_per_rowset);
             for (int k = 0; k < keys_per_rowset; ++k) {
-                keys.push_back(static_cast<int64_t>(i) * keys_per_rowset + k);
+                keys.push_back(static_cast<int64_t>(start_ver + i) * keys_per_rowset + k);
             }
-            ASSERT_OK(tablet->rowset_commit(i + 2, create_rowset(tablet, keys)));
+            ASSERT_OK(tablet->rowset_commit(start_ver + i, create_rowset(tablet, keys)));
         }
         tablet->updates()->wait_apply_done();
     };
 
     // Idle: 1 rowset, 0 deletes -> score < 0.
-    commit_rowsets(idle_tablet, 1, 10);
-    // Medium: 2 rowsets.
-    commit_rowsets(med_tablet, 2, 10);
-    // Clean high: 4 rowsets.
-    commit_rowsets(clean_high_tablet, 4, 20);
-    // Dirty highest: 6 rowsets.
-    commit_rowsets(dirty_high_tablet, 6, 30);
+    commit_rowsets(idle_tablet, 2, 1, 10);
+    // Medium: at least 2 rowsets, and strictly higher than any pre-existing tablet score.
+    int med_rowsets = 2;
+    commit_rowsets(med_tablet, 2, med_rowsets, 10);
+    while (med_tablet->updates()->get_compaction_score() <= baseline_score && med_rowsets < 30) {
+        commit_rowsets(med_tablet, 2 + med_rowsets, 1, 10);
+        ++med_rowsets;
+    }
+    // Clean high: med_rowsets + 2 rowsets.
+    commit_rowsets(clean_high_tablet, 2, med_rowsets + 2, 20);
+    // Dirty highest: med_rowsets + 4 rowsets.
+    commit_rowsets(dirty_high_tablet, 2, med_rowsets + 4, 30);
 
     const int64_t idle_score = idle_tablet->updates()->get_compaction_score();
     const int64_t med_score = med_tablet->updates()->get_compaction_score();
     const int64_t clean_high_score = clean_high_tablet->updates()->get_compaction_score();
     const int64_t dirty_high_score = dirty_high_tablet->updates()->get_compaction_score();
     ASSERT_LT(idle_score, 0);
-    ASSERT_GT(med_score, 0);
+    ASSERT_GT(med_score, baseline_score);
     ASSERT_GT(clean_high_score, med_score);
     ASSERT_GT(dirty_high_score, clean_high_score);
 
@@ -5689,7 +5706,6 @@ TEST_F(TabletUpdatesTest, test_find_best_tablet_two_phase_scan_and_dirty_fallbac
     int64_t peeked_score = 0;
     ASSERT_FALSE(dirty_high_tablet->updates()->peek_compaction_score(UnixMillis(), &peeked_score));
 
-    DataDir* data_dir = dirty_high_tablet->data_dir();
     auto best = tablet_mgr->find_best_tablet_to_do_update_compaction(data_dir);
     ASSERT_NE(nullptr, best);
     EXPECT_EQ(dirty_high_tablet->tablet_id(), best->tablet_id());
@@ -6124,6 +6140,413 @@ TEST_F(TabletUpdatesTest, test_compaction_level_zero_config_sentinel_collision) 
             EXPECT_EQ(0, stat->compaction_level) << "rowset=" << rsid;
         }
     }
+}
+
+TEST_F(TabletUpdatesTest, test_compaction_score_cache_invalidation_on_load_snapshot) {
+    const int64_t old_min_interval = config::update_compaction_per_tablet_min_interval_seconds;
+    const bool old_size_tiered = config::enable_pk_size_tiered_compaction_strategy;
+    DeferOp restore([&] {
+        config::update_compaction_per_tablet_min_interval_seconds = old_min_interval;
+        config::enable_pk_size_tiered_compaction_strategy = old_size_tiered;
+    });
+    config::update_compaction_per_tablet_min_interval_seconds = 0;
+    config::enable_pk_size_tiered_compaction_strategy = true;
+
+    auto* tablet_mgr = StorageEngine::instance()->tablet_manager();
+    auto tablet0 = create_tablet(100370, 100370);
+    auto tablet1 = create_tablet(100371, 100371);
+    ASSERT_NE(nullptr, tablet0);
+    ASSERT_NE(nullptr, tablet1);
+    tablet0->set_enable_persistent_index(false);
+    tablet1->set_enable_persistent_index(false);
+    DeferOp cleanup([&] {
+        for (const auto& t : {tablet0, tablet1}) {
+            if (t != nullptr) {
+                t->updates()->wait_apply_done();
+                (void)tablet_mgr->drop_tablet(t->tablet_id(), kKeepMetaAndFiles);
+                (void)TabletMetaManager::remove(t->data_dir(), t->tablet_id());
+                (void)fs::remove_all(t->schema_hash_path());
+            }
+        }
+    });
+
+    auto make_keys = [](int64_t start, int count) {
+        std::vector<int64_t> keys;
+        keys.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            keys.push_back(start + i);
+        }
+        return keys;
+    };
+
+    // Source tablet0 has 5 disjoint rowsets (versions 2..6) -> positive compaction score.
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_OK(tablet0->rowset_commit(i + 2, create_rowset(tablet0, make_keys(i * 100, 50))));
+    }
+    tablet0->updates()->wait_apply_done();
+
+    // Target tablet1 has 1 rowset (version 2) -> cached score == -1.
+    ASSERT_OK(tablet1->rowset_commit(2, create_rowset(tablet1, make_keys(0, 50))));
+    tablet1->updates()->wait_apply_done();
+    int64_t peeked = 0;
+    ASSERT_TRUE(tablet1->updates()->peek_compaction_score(UnixMillis(), &peeked));
+    EXPECT_EQ(-1, peeked);
+
+    // Full snapshot clone replaces tablet1's rowsets and must invalidate/repopulate score cache & level cfg.
+    ASSERT_OK(full_clone(tablet0, 6, tablet1));
+    auto* u1 = tablet1->updates();
+    const int64_t ref_score = calc_reference_compaction_score(u1);
+    ASSERT_GT(ref_score, 0);
+    EXPECT_EQ(ref_score, u1->get_compaction_score());
+    ASSERT_TRUE(u1->peek_compaction_score(UnixMillis(), &peeked));
+    EXPECT_EQ(ref_score, peeked);
+    {
+        std::lock_guard lg(u1->_rowset_stats_lock);
+        EXPECT_TRUE(u1->_has_rowset_stats_level_cfg);
+        for (const auto& [rsid, stat] : u1->_rowset_stats) {
+            EXPECT_EQ(u1->_calc_compaction_level(stat.get()), stat->compaction_level) << "rowset=" << rsid;
+        }
+    }
+}
+
+TEST_F(TabletUpdatesTest, test_compaction_score_cache_invalidation_on_clear_meta) {
+    const int64_t old_min_interval = config::update_compaction_per_tablet_min_interval_seconds;
+    DeferOp restore([&] { config::update_compaction_per_tablet_min_interval_seconds = old_min_interval; });
+    config::update_compaction_per_tablet_min_interval_seconds = 0;
+
+    auto* tablet_mgr = StorageEngine::instance()->tablet_manager();
+    const int64_t tid = 100372;
+    auto tablet = create_tablet(tid, static_cast<int32_t>(tid));
+    ASSERT_NE(nullptr, tablet);
+    tablet->set_enable_persistent_index(false);
+    DeferOp cleanup([&] {
+        (void)tablet_mgr->drop_tablet(tid, kKeepMetaAndFiles);
+        (void)TabletMetaManager::remove(tablet->data_dir(), tid);
+        (void)fs::remove_all(tablet->schema_hash_path());
+    });
+
+    auto* u = tablet->updates();
+    ASSERT_OK(tablet->rowset_commit(2, create_rowset(tablet, {1, 2, 3, 4, 5})));
+    ASSERT_OK(tablet->rowset_commit(3, create_rowset(tablet, {6, 7, 8, 9, 10})));
+    u->wait_apply_done();
+
+    int64_t peeked = -1;
+    ASSERT_TRUE(u->peek_compaction_score(UnixMillis(), &peeked));
+    ASSERT_GT(peeked, 0);
+
+    ASSERT_OK(u->clear_meta());
+    {
+        std::lock_guard lg(u->_rowset_stats_lock);
+        EXPECT_TRUE(u->_rowset_stats.empty());
+        EXPECT_FALSE(u->_has_rowset_stats_level_cfg);
+        EXPECT_FALSE(u->_cached_score_valid.load(std::memory_order_acquire));
+    }
+    EXPECT_EQ(-1, u->get_compaction_score());
+
+    // Even independent of _error set by _mark_unusable(), the seqlock cache is invalidated
+    // and get_compaction_score() returns -1 because _edit_version_infos is empty.
+    u->_error.store(false, std::memory_order_release);
+    EXPECT_FALSE(u->peek_compaction_score(UnixMillis(), &peeked));
+    EXPECT_EQ(-1, u->get_compaction_score());
+    u->_error.store(true, std::memory_order_release);
+}
+
+TEST_F(TabletUpdatesTest, test_compaction_score_cache_invalidation_on_load_from_pb) {
+    const int64_t old_min_interval = config::update_compaction_per_tablet_min_interval_seconds;
+    const int64_t old_min_level_size = config::size_tiered_min_level_size;
+    const bool old_size_tiered = config::enable_pk_size_tiered_compaction_strategy;
+    DeferOp restore([&] {
+        config::update_compaction_per_tablet_min_interval_seconds = old_min_interval;
+        config::size_tiered_min_level_size = old_min_level_size;
+        config::enable_pk_size_tiered_compaction_strategy = old_size_tiered;
+    });
+    config::update_compaction_per_tablet_min_interval_seconds = 0;
+    config::enable_pk_size_tiered_compaction_strategy = true;
+    config::size_tiered_min_level_size = 131072;
+
+    auto* tablet_mgr = StorageEngine::instance()->tablet_manager();
+    const int64_t tid = 100373;
+    auto tablet = create_tablet(tid, static_cast<int32_t>(tid));
+    ASSERT_NE(nullptr, tablet);
+    tablet->set_enable_persistent_index(false);
+    DeferOp cleanup([&] {
+        tablet->updates()->wait_apply_done();
+        (void)tablet_mgr->drop_tablet(tid, kKeepMetaAndFiles);
+        (void)TabletMetaManager::remove(tablet->data_dir(), tid);
+        (void)fs::remove_all(tablet->schema_hash_path());
+    });
+
+    auto* u = tablet->updates();
+    std::vector<int64_t> keys1;
+    std::vector<int64_t> keys2;
+    for (int i = 0; i < 500; ++i) {
+        keys1.push_back(i);
+        keys2.push_back(1000 + i);
+    }
+    ASSERT_OK(tablet->rowset_commit(2, create_rowset(tablet, keys1)));
+    ASSERT_OK(tablet->rowset_commit(3, create_rowset(tablet, keys2)));
+    u->wait_apply_done();
+    tablet->save_meta();
+
+    const int64_t score_before = u->get_compaction_score();
+    ASSERT_GT(score_before, 0);
+
+    // Reloading a fresh Tablet instance from store populates cache accurately via _load_from_pb().
+    auto reloaded = load_same_tablet_from_store(tablet);
+    ASSERT_NE(nullptr, reloaded);
+    int64_t peeked = -1;
+    ASSERT_TRUE(reloaded->updates()->peek_compaction_score(UnixMillis(), &peeked));
+    EXPECT_EQ(score_before, peeked);
+    EXPECT_EQ(calc_reference_compaction_score(reloaded->updates()), reloaded->updates()->get_compaction_score());
+
+    // Direct _load_from_pb() on an existing TabletUpdates with planted stale level and modified config
+    // must clear/invalidate previous stats, level cfg, and cache, then rebuild accurately.
+    TabletMetaPB meta_pb;
+    tablet->tablet_meta()->to_meta_pb(&meta_pb);
+    constexpr int32_t kSentinelLevel = 999;
+    {
+        std::lock_guard lg(u->_rowset_stats_lock);
+        for (auto& [rsid, stat] : u->_rowset_stats) {
+            stat->compaction_level = kSentinelLevel;
+        }
+    }
+    config::size_tiered_min_level_size = 64;
+    ASSERT_OK(u->_load_from_pb(meta_pb.updates()));
+    u->wait_apply_done();
+
+    const int64_t ref_after = calc_reference_compaction_score(u);
+    EXPECT_EQ(ref_after, u->get_compaction_score());
+    ASSERT_TRUE(u->peek_compaction_score(UnixMillis(), &peeked));
+    EXPECT_EQ(ref_after, peeked);
+    {
+        std::lock_guard lg(u->_rowset_stats_lock);
+        EXPECT_TRUE(u->_has_rowset_stats_level_cfg);
+        EXPECT_EQ(TabletUpdates::_current_level_config(), u->_rowset_stats_level_cfg);
+        for (const auto& [rsid, stat] : u->_rowset_stats) {
+            EXPECT_NE(kSentinelLevel, stat->compaction_level);
+            EXPECT_EQ(u->_calc_compaction_level(stat.get()), stat->compaction_level) << "rowset=" << rsid;
+        }
+    }
+}
+
+TEST_F(TabletUpdatesTest, test_compaction_score_cache_invalidation_on_column_partial_update) {
+    const int64_t old_min_interval = config::update_compaction_per_tablet_min_interval_seconds;
+    const bool old_size_tiered = config::enable_pk_size_tiered_compaction_strategy;
+    const int64_t old_min_level_size = config::size_tiered_min_level_size;
+    DeferOp restore([&] {
+        config::update_compaction_per_tablet_min_interval_seconds = old_min_interval;
+        config::enable_pk_size_tiered_compaction_strategy = old_size_tiered;
+        config::size_tiered_min_level_size = old_min_level_size;
+    });
+    config::update_compaction_per_tablet_min_interval_seconds = 0;
+    config::enable_pk_size_tiered_compaction_strategy = true;
+    config::size_tiered_min_level_size = 131072;
+
+    auto* tablet_mgr = StorageEngine::instance()->tablet_manager();
+    const int64_t tid = 100374;
+    auto tablet = create_tablet(tid, static_cast<int32_t>(tid));
+    ASSERT_NE(nullptr, tablet);
+    tablet->set_enable_persistent_index(false);
+    DeferOp cleanup([&] {
+        tablet->updates()->wait_apply_done();
+        (void)tablet_mgr->drop_tablet(tid, kKeepMetaAndFiles);
+        (void)TabletMetaManager::remove(tablet->data_dir(), tid);
+        (void)fs::remove_all(tablet->schema_hash_path());
+    });
+
+    auto create_column_partial_rowset = [&](const std::vector<int64_t>& keys, PartialUpdateMode mode) {
+        std::vector<int32_t> column_indexes = {0, 1};
+        std::shared_ptr<TabletSchema> partial_schema = TabletSchema::create(tablet->tablet_schema(), column_indexes);
+        RowsetWriterContext writer_context;
+        writer_context.rowset_id = StorageEngine::instance()->next_rowset_id();
+        writer_context.tablet_id = tablet->tablet_id();
+        writer_context.tablet_schema_hash = tablet->schema_hash();
+        writer_context.partition_id = 0;
+        writer_context.rowset_path_prefix = tablet->schema_hash_path();
+        writer_context.rowset_state = COMMITTED;
+        writer_context.tablet_schema = partial_schema;
+        writer_context.referenced_column_ids = column_indexes;
+        writer_context.full_tablet_schema = tablet->tablet_schema();
+        writer_context.is_partial_update = true;
+        writer_context.partial_update_mode = mode;
+        writer_context.version.first = 0;
+        writer_context.version.second = 0;
+        writer_context.segments_overlap = NONOVERLAPPING;
+        std::unique_ptr<RowsetWriter> writer;
+        EXPECT_OK(RowsetFactory::create_rowset_writer(writer_context, &writer));
+        auto schema = ChunkHelper::convert_schema(partial_schema);
+        auto chunk = ChunkFactory::new_chunk(schema, keys.size());
+        auto cols = chunk->columns();
+        for (int64_t key : keys) {
+            cols[0]->as_mutable_ptr()->append_datum(Datum(key));
+            cols[1]->as_mutable_ptr()->append_datum(Datum(static_cast<int16_t>(key % 100 + 7)));
+        }
+        CHECK_OK(writer->flush_chunk(*chunk));
+        RowsetSharedPtr rs = *writer->build();
+        rs->set_schema(tablet->tablet_schema());
+        return rs;
+    };
+
+    auto* u = tablet->updates();
+    std::vector<int64_t> base_keys;
+    for (int i = 0; i < 100; ++i) {
+        base_keys.push_back(i);
+    }
+    ASSERT_OK(tablet->rowset_commit(2, create_rowset(tablet, base_keys)));
+    u->wait_apply_done();
+    int64_t peeked = 0;
+    ASSERT_TRUE(u->peek_compaction_score(UnixMillis(), &peeked));
+    EXPECT_EQ(-1, peeked);
+
+    // 1) COLUMN_UPDATE_MODE updating existing rows (produces DCG, empty rowset with partial_update_by_column=true).
+    std::vector<int64_t> update_keys;
+    for (int i = 0; i < 50; ++i) {
+        update_keys.push_back(i);
+    }
+    auto col_update_rs = create_column_partial_rowset(update_keys, PartialUpdateMode::COLUMN_UPDATE_MODE);
+    ASSERT_OK(tablet->rowset_commit(3, col_update_rs));
+    u->wait_apply_done();
+
+    int64_t ref_after_update = calc_reference_compaction_score(u);
+    EXPECT_EQ(ref_after_update, u->get_compaction_score());
+    ASSERT_TRUE(u->peek_compaction_score(UnixMillis(), &peeked));
+    EXPECT_EQ(ref_after_update, peeked);
+
+    // 2) COLUMN_UPSERT_MODE inserting missing rows (rowset->num_segments() > 0 path in
+    // _apply_column_partial_update_commit).
+    std::vector<int64_t> upsert_keys;
+    for (int i = 100; i < 200; ++i) {
+        upsert_keys.push_back(i);
+    }
+    auto col_upsert_rs = create_column_partial_rowset(upsert_keys, PartialUpdateMode::COLUMN_UPSERT_MODE);
+    ASSERT_OK(tablet->rowset_commit(4, col_upsert_rs));
+    u->wait_apply_done();
+
+    int64_t ref_after_upsert = calc_reference_compaction_score(u);
+    ASSERT_GT(ref_after_upsert, 0);
+    EXPECT_EQ(ref_after_upsert, u->get_compaction_score());
+    ASSERT_TRUE(u->peek_compaction_score(UnixMillis(), &peeked));
+    EXPECT_EQ(ref_after_upsert, peeked);
+    {
+        std::lock_guard lg(u->_rowset_stats_lock);
+        for (const auto& [rsid, stat] : u->_rowset_stats) {
+            EXPECT_EQ(u->_calc_compaction_level(stat.get()), stat->compaction_level) << "rowset=" << rsid;
+        }
+    }
+}
+
+TEST_F(TabletUpdatesTest, test_find_best_tablet_phase2_veto_fallback) {
+    const int64_t old_min_interval = config::update_compaction_per_tablet_min_interval_seconds;
+    DeferOp restore([&] { config::update_compaction_per_tablet_min_interval_seconds = old_min_interval; });
+    config::update_compaction_per_tablet_min_interval_seconds = 0;
+
+    auto* tablet_mgr = StorageEngine::instance()->tablet_manager();
+    const int64_t shard_stride = static_cast<int64_t>(tablet_mgr->_tablets_shards.size());
+    const int64_t high_tid = 100375;
+    const int64_t low_tid = 100375 + shard_stride; // Same shard as high_tid.
+
+    std::vector<TabletSharedPtr> created_tablets;
+    DeferOp cleanup([&] {
+        for (const auto& t : created_tablets) {
+            if (t != nullptr) {
+                if (t->updates() != nullptr) {
+                    {
+                        std::lock_guard rl(t->updates()->_lock);
+                        t->updates()->_pending_commits.clear();
+                        t->updates()->_apply_stopped.store(false);
+                        t->updates()->_check_for_apply();
+                    }
+                    t->updates()->wait_apply_done();
+                }
+                (void)tablet_mgr->drop_tablet(t->tablet_id(), kKeepMetaAndFiles);
+                (void)TabletMetaManager::remove(t->data_dir(), t->tablet_id());
+                (void)fs::remove_all(t->schema_hash_path());
+            }
+        }
+    });
+
+    auto high_tablet = create_tablet(high_tid, static_cast<int32_t>(high_tid));
+    created_tablets.push_back(high_tablet);
+    auto low_tablet = create_tablet(low_tid, static_cast<int32_t>(low_tid));
+    created_tablets.push_back(low_tablet);
+    ASSERT_NE(nullptr, high_tablet);
+    ASSERT_NE(nullptr, low_tablet);
+    high_tablet->set_enable_persistent_index(false);
+    low_tablet->set_enable_persistent_index(false);
+
+    // Account for any tablets left in TabletManager by earlier tests in the same process.
+    DataDir* data_dir = high_tablet->data_dir();
+    int64_t baseline_score = 0;
+    if (auto existing = tablet_mgr->find_best_tablet_to_do_update_compaction(data_dir);
+        existing != nullptr && existing->updates() != nullptr) {
+        baseline_score = std::max<int64_t>(0, existing->updates()->get_compaction_score());
+    }
+
+    auto commit_rowsets = [&](const TabletSharedPtr& tablet, int start_ver, int num_rowsets, int key_base) {
+        for (int i = 0; i < num_rowsets; ++i) {
+            std::vector<int64_t> keys;
+            for (int k = 0; k < 20; ++k) {
+                keys.push_back(static_cast<int64_t>(key_base + (start_ver + i) * 100 + k));
+            }
+            ASSERT_OK(tablet->rowset_commit(start_ver + i, create_rowset(tablet, keys)));
+        }
+    };
+
+    int low_rowsets = 2;
+    commit_rowsets(low_tablet, 2, low_rowsets, 0);
+    low_tablet->updates()->wait_apply_done();
+    while (low_tablet->updates()->get_compaction_score() <= baseline_score && low_rowsets < 30) {
+        commit_rowsets(low_tablet, 2 + low_rowsets, 1, 0);
+        low_tablet->updates()->wait_apply_done();
+        ++low_rowsets;
+    }
+
+    const int high_rowsets = low_rowsets + 2;
+    commit_rowsets(high_tablet, 2, high_rowsets, 0);
+    high_tablet->updates()->wait_apply_done();
+
+    const int64_t high_score = high_tablet->updates()->get_compaction_score();
+    const int64_t low_score = low_tablet->updates()->get_compaction_score();
+    ASSERT_GT(low_score, baseline_score);
+    ASSERT_GT(high_score, low_score);
+
+    auto best = tablet_mgr->find_best_tablet_to_do_update_compaction(data_dir);
+    ASSERT_NE(nullptr, best);
+    EXPECT_EQ(high_tid, best->tablet_id());
+
+    // Veto 1: _pending_commits.size() >= 2 on high_tablet.
+    // peek_compaction_score() still reports the positive upper bound, while get_compaction_score() returns -1.
+    // Phase 2 must NOT prematurely break and must fall through to low_tablet in the same shard.
+    ASSERT_OK(high_tablet->rowset_commit(100, create_rowset(high_tablet, {50001, 50002})));
+    ASSERT_OK(high_tablet->rowset_commit(101, create_rowset(high_tablet, {50003, 50004})));
+    int64_t peeked = -1;
+    ASSERT_TRUE(high_tablet->updates()->peek_compaction_score(UnixMillis(), &peeked));
+    EXPECT_EQ(high_score, peeked);
+    EXPECT_EQ(-1, high_tablet->updates()->get_compaction_score());
+
+    best = tablet_mgr->find_best_tablet_to_do_update_compaction(data_dir);
+    ASSERT_NE(nullptr, best);
+    EXPECT_EQ(low_tid, best->tablet_id());
+
+    // Clear pending commits -> high_tablet is selectable again.
+    {
+        std::lock_guard rl(high_tablet->updates()->_lock);
+        high_tablet->updates()->_pending_commits.clear();
+    }
+    best = tablet_mgr->find_best_tablet_to_do_update_compaction(data_dir);
+    ASSERT_NE(nullptr, best);
+    EXPECT_EQ(high_tid, best->tablet_id());
+
+    // Veto 2: >= 2 unapplied committed versions (_apply_version_idx + 2 < _edit_version_infos.size()).
+    high_tablet->updates()->stop_and_wait_apply_done();
+    commit_rowsets(high_tablet, 2 + high_rowsets, 2, 10000);
+    ASSERT_TRUE(high_tablet->updates()->peek_compaction_score(UnixMillis(), &peeked));
+    EXPECT_EQ(high_score, peeked);
+    EXPECT_EQ(-1, high_tablet->updates()->get_compaction_score());
+
+    best = tablet_mgr->find_best_tablet_to_do_update_compaction(data_dir);
+    ASSERT_NE(nullptr, best);
+    EXPECT_EQ(low_tid, best->tablet_id());
 }
 
 // Full/non-full input selection, light publish and index rebuild are independent

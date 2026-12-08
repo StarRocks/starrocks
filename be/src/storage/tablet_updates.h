@@ -190,8 +190,15 @@ public:
 
     // Lock-free cache peek for compaction score. Returns true and sets |*score| when the
     // cached score is valid for the current applied version and live strategy/level configs
-    // (or when fast-path veto states such as compaction running / error / cooldown apply).
+    // (or when lock-free fast-path veto states such as compaction running / error / cooldown apply).
     // Returns false on cache miss, concurrent seqlock write, or strategy/level config change.
+    //
+    // Upper-bound contract: When this returns true with |*score >= 0|, |*score| is only an
+    // upper bound on get_compaction_score() because it intentionally skips |_lock|-guarded
+    // veto checks (empty _edit_version_infos, pending-apply/pending-commit backlog when
+    // version_count <= config::tablet_max_versions, and pending unapplied compactions).
+    // Callers using a positive peeked score to select a compaction candidate MUST confirm
+    // the authoritative score via get_compaction_score().
     bool peek_compaction_score(int64_t now_ms, int64_t* score) const;
 
     // perform compaction, should only be called by compaction thread
@@ -625,7 +632,6 @@ private:
         int64_t level_multiple = 0;
         int64_t level_num = 0;
         bool operator==(const LevelConfig&) const = default;
-        bool operator!=(const LevelConfig&) const = default;
     };
     static int32_t _calc_compaction_level(const RowsetStats* stats, const LevelConfig& level_cfg);
     static LevelConfig _current_level_config();
