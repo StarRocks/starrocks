@@ -733,6 +733,63 @@ TEST(CSVDelimiterSearcherTest, SharedPrefixAndDecoys) {
     }
 }
 
+TEST(CSVDelimiterSearcherTest, InteriorByteMismatchAllTiers) {
+    // Exhaustively test every interior byte position across all _verify_candidate() tiers:
+    //   n = len - 2 < 4  (_load_u16):        len in {4, 5}
+    //   n = len - 2 < 8  (_load_u32):        len in {6, 7, 8, 9}
+    //   n = len - 2 >= 8 (_load_u64 + tail): len in {10, 11, 16, 17, 18, 33, 64}
+    const std::vector<size_t> lengths = {4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 33, 64};
+    // Cover scalar-only exact buffer, scalar-with-offset, 16B SIMD, 32B SIMD (lane 0 and non-zero lane),
+    // and SIMD-followed-by-scalar-tail positions.
+    const std::vector<std::pair<size_t, size_t>> layouts = {
+            {0u, 0u}, {5u, 0u}, {0u, 16u}, {0u, 40u}, {17u, 40u}, {33u, 0u},
+    };
+
+    for (size_t len : lengths) {
+        std::string needle(len, 'a');
+        needle[0] = '|';
+        needle[len - 1] = '|';
+        for (size_t k = 1; k + 1 < len; ++k) {
+            needle[k] = static_cast<char>('a' + (k % 26));
+        }
+
+        // Because every interior byte differs from '|', reset() selects _mid_pos == len / 2.
+        const size_t mid_pos = len / 2;
+        starrocks::CSVDelimiterSearcher searcher(needle);
+
+        for (size_t i = 1; i + 1 < len; ++i) {
+            if (i == mid_pos) {
+                continue;
+            }
+            std::string decoy = needle;
+            decoy[i] = '~';
+
+            for (const auto& [pad, suffix] : layouts) {
+                const size_t total = pad + len + suffix;
+                auto buf = std::make_unique<char[]>(total);
+                std::memset(buf.get(), '_', total);
+                std::memcpy(buf.get() + pad, decoy.data(), len);
+                EXPECT_EQ(nullptr, searcher.find(buf.get(), total))
+                        << "len=" << len << " flip_pos=" << i << " pad=" << pad << " suffix=" << suffix;
+            }
+
+            // Also verify that after rejecting the 3-anchor decoy, find() locates a trailing true match.
+            for (size_t pad : {0u, 17u}) {
+                std::string hay(pad, '_');
+                hay.append(decoy);
+                hay.push_back('_');
+                const size_t expected = hay.size();
+                hay.append(needle);
+                hay.append(40, '_');
+                const char* found = searcher.find(hay.data(), hay.size());
+                ASSERT_NE(nullptr, found) << "len=" << len << " flip_pos=" << i << " pad=" << pad;
+                EXPECT_EQ(expected, static_cast<size_t>(found - hay.data()))
+                        << "len=" << len << " flip_pos=" << i << " pad=" << pad;
+            }
+        }
+    }
+}
+
 TEST(CSVDelimiterSearcherTest, RepeatedAndOverlappingNeedles) {
     const std::vector<std::pair<std::string, std::string>> cases = {
             {"$$$", "a$b$$c$$$$d"},
