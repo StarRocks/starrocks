@@ -653,9 +653,8 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public static final String CBO_USE_DB_LOCK = "cbo_use_lock_db";
     public static final String CBO_PREDICATE_SUBFIELD_PATH = "cbo_enable_predicate_subfield_path";
-    public static final String CBO_REWRITE_MONOTONIC_MINMAX = "cbo_rewrite_monotonic_minmax_aggregation";
-
     public static final String CBO_PREPARE_METADATA_THREAD_POOL_SIZE = "cbo_prepare_metadata_thread_pool_size";
+    public static final String CBO_REWRITE_MONOTONIC_MINMAX = "cbo_rewrite_monotonic_minmax_aggregation";
 
     public static final String CBO_ENABLE_PARALLEL_PREPARE_METADATA = "enable_parallel_prepare_metadata";
 
@@ -3577,39 +3576,6 @@ public class SessionVariable implements Serializable, Writable, Cloneable {
 
     public void setEnableVectorIndexRefine(boolean enableVectorIndexRefine) {
         this.enableVectorIndexRefine = enableVectorIndexRefine;
-    }
-
-<<<<<<< HEAD
-    public int getPrepareMetadataPoolSize() {
-        return prepareMetadataPoolSize;
-    }
-
-    public void setPrepareMetadataPoolSize(int prepareMetadataPoolSize) {
-        this.prepareMetadataPoolSize = prepareMetadataPoolSize;
-    }
-
-    public boolean enableParallelPrepareMetadata() {
-        return enableParallelPrepareMetadata;
-    }
-
-    public void setEnableParallelPrepareMetadata(boolean enableParallelPrepareMetadata) {
-        this.enableParallelPrepareMetadata = enableParallelPrepareMetadata;
-=======
-    public double getBm25K1() {
-        return bm25K1;
-    }
-
-    public void setBm25K1(double bm25K1) {
-        this.bm25K1 = bm25K1;
-    }
-
-    public double getBm25B() {
-        return bm25B;
-    }
-
-    public void setBm25B(double bm25B) {
-        this.bm25B = bm25B;
->>>>>>> 0ce96f905fc... [Refactor][RB-1306] Remove the parallel prepare metadata path (#72824)
     }
 
     public void setAnnParams(String annParams) {

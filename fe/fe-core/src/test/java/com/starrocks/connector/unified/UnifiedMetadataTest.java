@@ -56,8 +56,9 @@ import com.starrocks.sql.ast.CreateTableStmt;
 import com.starrocks.sql.ast.QualifiedName;
 import com.starrocks.sql.ast.TableRef;
 import com.starrocks.sql.ast.TruncateTableStmt;
-import com.starrocks.sql.optimizer.statistics.scan.PartitionStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.utframe.UtFrameUtils;
 import mockit.Expectations;
@@ -485,13 +486,7 @@ public class UnifiedMetadataTest {
         unifiedMetadata.finishSink("test_db", "test_tbl", ImmutableList.of(), null);
         createTableStmt.setEngineName("iceberg");
         assertTrue(unifiedMetadata.createTable(connectContext, createTableStmt));
-<<<<<<< HEAD
-        Assert.assertTrue(unifiedMetadata.prepareMetadata(new MetaPreparationItem(icebergTable, null,
-                -1, TvrTableSnapshot.empty()), null, null));
         Assert.assertNotNull(unifiedMetadata.getSerializedMetaSpec("test_db", "test_tbl", -1, null, null));
-=======
-        Assertions.assertNotNull(unifiedMetadata.getSerializedMetaSpec("test_db", "test_tbl", -1, null, null));
->>>>>>> 0ce96f905fc... [Refactor][RB-1306] Remove the parallel prepare metadata path (#72824)
     }
 
     @Test
@@ -747,10 +742,10 @@ public class UnifiedMetadataTest {
         Mockito.when(table.getType()).thenReturn(ICEBERG);
         ScanStatsRequest request = new ScanStatsRequest(null, "unified", table, Map.of(), List.of(), null,
                 -1, TvrTableSnapshot.empty());
-        PartitionStatsPlan expected = new PartitionStatsPlan(3, () -> null);
-        Mockito.when(iceberg.planPartitionStatistics(request)).thenReturn(expected);
+        ScanStatsPlan expected = new ScanStatsPlan(null, new ScanStatsWork(0, 3, false), null, deadline -> null);
+        Mockito.when(iceberg.planFileStatistics(request)).thenReturn(expected);
         UnifiedMetadata unified = new UnifiedMetadata(ImmutableMap.of(HIVE, hiveMetadata, ICEBERG, iceberg));
-        assertEquals(expected, unified.planPartitionStatistics(request));
+        assertEquals(expected, unified.planFileStatistics(request));
     }
 
     @Test
