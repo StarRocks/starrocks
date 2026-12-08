@@ -83,6 +83,15 @@ public:
     // If the count is already zero, this has no effect.
     void count_down() { count_down(1); }
 
+    // REQUIRES: amount >= 0.
+    // Increment the count of this latch by 'amount', for a caller that does not know the number of events up front,
+    // e.g. one more per task it submits. Call it before the matching count_down() can happen.
+    void add_count(int amount = 1) {
+        DCHECK_GE(amount, 0);
+        std::lock_guard lock(lock_);
+        count_ += amount;
+    }
+
     // Wait until the count on the latch reaches zero.
     // If the count is already zero, this returns immediately.
     void wait() const {

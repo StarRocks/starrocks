@@ -55,6 +55,19 @@ TEST(TestCountDownLatch, TestLatch) {
     ASSERT_EQ(0, latch.count());
 }
 
+// add_count() grows the count of a latch that started at zero, and wait() returns only once every added
+// event has been counted down.
+TEST(TestCountDownLatch, TestAddCount) {
+    CountDownLatch latch(0);
+    latch.add_count(2);
+    latch.add_count();
+    ASSERT_EQ(3, latch.count());
+    std::thread decrement_all([&] { decrement_latch(&latch, 3); });
+    latch.wait();
+    decrement_all.join();
+    ASSERT_EQ(0, latch.count());
+}
+
 // Test that resetting to zero while there are waiters lets the waiters
 // continue.
 TEST(TestCountDownLatch, TestResetToZero) {
