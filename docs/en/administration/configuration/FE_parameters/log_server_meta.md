@@ -1716,6 +1716,15 @@ This topic introduces the following types of FE configurations:
 - Description: When this item is set to `false` (default), StarRocks enforces that batch-created range partitions align to the standard time unit boundaries. It will reject non‑aligned ranges to avoid creating holes. Setting this item to `true` disables that alignment check and allows creating partial (non‑standard) partitions in batch, which can produce gaps or misaligned partition ranges. You should only set it to `true` when you intentionally need partial batch partitions and accept the associated risks.
 - Introduced in: v3.2.0
 
+### `enable_graceful_leader_transfer`
+
+- Default: true
+- Type: Boolean
+- Unit: -
+- Is mutable: Yes
+- Description: Allows a Leader FE in a shared-nothing cluster to step down in place. When set to `false`, the FE rejects `ALTER SYSTEM TRANSFER LEADER`, including `FORCE`. If the Leader FE subsequently loses leadership, its process exits. Changes take effect without an FE restart.
+- Introduced in: -
+
 ### `enable_internal_sql`
 
 - Default: true
