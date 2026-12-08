@@ -17,8 +17,10 @@
 #include <bthread/bthread.h>
 #include <fmt/std.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <limits>
 #include <mutex>
 #include <string_view>
 
@@ -57,6 +59,7 @@ SinkBuffer::SinkBuffer(FragmentContext* fragment_ctx, const std::vector<TPlanFra
           _buffered_mem_usage(std::make_unique<MemTracker>()),
           _rpc_http_min_size(fragment_ctx->runtime_state()->get_rpc_http_min_size()),
           _stub_selection_policy(_stub_selection_policy_from_config()),
+          _max_stubs_per_channel(config::brpc_max_stubs_per_exchange_channel),
           _sent_audit_stats_frequency_upper_limit(
                   std::max((int64_t)64, BitUtil::RoundUpToPowerOfTwo(fragment_ctx->total_dop() * 4))) {
     for (const auto& dest : destinations) {
@@ -651,6 +654,14 @@ std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_least
         LOG(WARNING) << "no bRPC stub cache to select a stub for " << endpoint << ", use the channel's stub";
         return _select_stub_round_robin(request);
     }
+    if (_max_stubs_per_channel > 0) {
+        auto stub = _select_stub_within_channel_limit(context, endpoint);
+        if (stub == nullptr) {
+            LOG(WARNING) << "failed to select a bRPC stub for " << endpoint << ", use the channel's stub";
+            return _select_stub_round_robin(request);
+        }
+        return stub;
+    }
     auto selected = context.stub_pool->acquire_least_loaded(endpoint);
     if (!selected.ok()) {
         LOG(WARNING) << "failed to select a bRPC stub for " << endpoint << ": " << selected.status()
@@ -658,6 +669,45 @@ std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_least
         return _select_stub_round_robin(request);
     }
     return std::move(selected).value();
+}
+
+std::shared_ptr<PInternalService_RecoverableStub> SinkBuffer::_select_stub_within_channel_limit(
+        SinkContext& context, const butil::EndPoint& endpoint) {
+    auto& own = context.stubs;
+    const int64_t batch_bytes = std::max<int64_t>(config::max_transmit_batched_bytes, 1);
+    // An idle stub of our own first, then remember the least-loaded busy one, with the same load as
+    // BrpcStubCache::StubPool::acquire_least_loaded.
+    std::shared_ptr<PInternalService_RecoverableStub> least_loaded;
+    int64_t minimum = std::numeric_limits<int64_t>::max();
+    for (size_t offset = 0; offset < own.size(); ++offset) {
+        const size_t index = (context.next_stub + offset) % own.size();
+        const auto& stub = own[index];
+        const int64_t in_flight = stub->num_in_flight_rpcs();
+        if (in_flight == 0) {
+            context.next_stub = index + 1;
+            return stub;
+        }
+        const int64_t load = in_flight + stub->num_in_flight_payload_bytes() / batch_bytes;
+        if (load < minimum) {
+            minimum = load;
+            least_loaded = stub;
+        }
+    }
+    if (own.size() >= static_cast<size_t>(_max_stubs_per_channel)) {
+        return least_loaded;
+    }
+    // All of our own stubs are busy and we may take one more: the least-loaded stub of the whole pool, which is an
+    // idle or a new one unless every stub of the pool is busy and the pool cannot grow.
+    auto selected = context.stub_pool->acquire_least_loaded(endpoint);
+    if (!selected.ok()) {
+        LOG(WARNING) << "failed to take another bRPC stub for " << endpoint << ": " << selected.status();
+        return least_loaded;
+    }
+    auto stub = std::move(selected).value();
+    if (std::find(own.begin(), own.end(), stub) == own.end()) {
+        own.push_back(stub);
+    }
+    return stub;
 }
 
 } // namespace starrocks::pipeline

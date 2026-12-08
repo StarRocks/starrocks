@@ -22,6 +22,7 @@
 #include <brpc/server.h>
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <tuple>
@@ -636,12 +637,14 @@ protected:
         _saved_connection_type = config::brpc_connection_type;
         _saved_max_connections = config::brpc_max_connections_per_server;
         _saved_selection_policy = config::brpc_stub_selection_policy.value();
+        _saved_max_stubs_per_channel = config::brpc_max_stubs_per_exchange_channel;
     }
 
     void TearDown() override {
         config::brpc_connection_type = _saved_connection_type;
         config::brpc_max_connections_per_server = _saved_max_connections;
         config::brpc_stub_selection_policy = _saved_selection_policy;
+        config::brpc_max_stubs_per_exchange_channel = _saved_max_stubs_per_channel;
         SinkBufferCancelTest::TearDown();
     }
 
@@ -661,6 +664,7 @@ protected:
     std::string _saved_connection_type;
     std::string _saved_selection_policy;
     int32_t _saved_max_connections = 0;
+    int32_t _saved_max_stubs_per_channel = 0;
 };
 
 class SinkBufferStubLoadTest : public SinkBufferConnectionLoadTest,
@@ -917,6 +921,115 @@ TEST_F(SinkBufferConnectionLoadTest, least_loaded_falls_back_to_request_stub_wit
     EXPECT_EQ(0, stub->num_in_flight_rpcs());
     EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
 }
+
+// Replies to the first transmit_chunk at once and holds every later one until the test releases it. A sink buffer only
+// sends more than one RPC to a destination after the first one has finished, and then sends each request as it is
+// added; the success callback of a finished RPC sends at most one queued request.
+class FirstRepliesInternalService : public starrocks::PInternalService {
+public:
+    explicit FirstRepliesInternalService(int expected_held_requests) : held(expected_held_requests) {}
+
+    void transmit_chunk(google::protobuf::RpcController* /*controller*/,
+                        const starrocks::PTransmitChunkParams* /*request*/, starrocks::PTransmitChunkResult* response,
+                        google::protobuf::Closure* done) override {
+        if (num_requests.fetch_add(1) > 0) {
+            held.count_down();
+            release.wait();
+        }
+        if (response != nullptr) {
+            response->mutable_status()->set_status_code(0);
+        }
+        done->Run();
+    }
+
+    std::atomic<int> num_requests{0};
+    CountDownLatch held;
+    CountDownLatch release{1};
+};
+
+class SinkBufferStubLimitTest : public SinkBufferConnectionLoadTest,
+                                public testing::WithParamInterface<std::tuple<int32_t, size_t, size_t>> {};
+
+// One destination keeps several RPCs in flight. With a limit on the stubs per channel, it takes another stub from the
+// pool only up to the limit and then shares its own; without one, every RPC that finds all stubs busy takes another.
+TEST_P(SinkBufferStubLimitTest, least_loaded_limits_stubs_per_channel) {
+    const auto [max_stubs_per_channel, min_expected_stubs, max_expected_stubs] = GetParam();
+    config::brpc_connection_type = "single";
+    config::brpc_max_connections_per_server = 8;
+    config::brpc_stub_selection_policy = "least_loaded";
+    config::brpc_max_stubs_per_exchange_channel = max_stubs_per_channel;
+
+    constexpr int kHeldRequests = 4;
+    brpc::Server server;
+    FirstRepliesInternalService service(kHeldRequests);
+    brpc::ServerOptions options;
+    options.num_threads = kHeldRequests + 2;
+    ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
+    ASSERT_EQ(server.Start(0, &options), 0);
+    const int port = server.listen_address().port;
+    DeferOp stop_server([&] {
+        service.release.count_down();
+        server.Stop(0);
+        server.Join();
+    });
+
+    BthreadTimer timer;
+    ASSERT_OK(timer.start());
+    BrpcStubCache cache(&timer);
+    RpcServices rpc_services;
+    rpc_services.brpc_stub_cache = &cache;
+    QueryExecutionServices query_execution_services = _exec_env->query_execution_services();
+    query_execution_services.rpc = &rpc_services;
+    _runtime_state->set_query_execution_services(&query_execution_services);
+    DeferOp restore_services(
+            [&] { _runtime_state->set_query_execution_services(&_exec_env->query_execution_services()); });
+
+    // The request's stub is not in the cache, so every stub of the pool was selected by the sink buffer.
+    auto request_stub = std::make_shared<PInternalService_RecoverableStub>(server.listen_address());
+    ASSERT_OK(request_stub->reset_channel());
+
+    auto dest_id = make_dest_id(/*lo*/ 4000);
+    auto buffer = make_remote_sink_buffer(port, dest_id);
+    buffer->incr_sinker(_runtime_state.get());
+    auto first = make_request(dest_id, port, request_stub);
+    ASSERT_OK(buffer->add_request(first));
+    // The first RPC is replied at once. Wait until its success callback has finished, so that the sink buffer sends
+    // each later request as it is added instead of queuing it behind the first one.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (buffer->_total_in_flight_rpc.load() > 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(0, buffer->_total_in_flight_rpc.load());
+    ASSERT_EQ(1, service.num_requests.load());
+
+    for (int i = 0; i < kHeldRequests; ++i) {
+        auto request = make_request(dest_id, port, request_stub);
+        ASSERT_OK(buffer->add_request(request));
+    }
+    ASSERT_TRUE(service.held.wait_for(std::chrono::seconds(10)));
+    EXPECT_EQ(0, request_stub->num_in_flight_rpcs());
+
+    auto stubs = cache.get_or_create_pool(server.listen_address())->snapshot_stubs();
+    EXPECT_GE(stubs.size(), min_expected_stubs);
+    EXPECT_LE(stubs.size(), max_expected_stubs);
+    int64_t in_flight = 0;
+    for (const auto& stub : stubs) {
+        in_flight += stub->num_in_flight_rpcs();
+    }
+    EXPECT_EQ(kHeldRequests, in_flight);
+
+    cancel_and_wait({buffer});
+    for (const auto& stub : stubs) {
+        EXPECT_EQ(0, stub->num_in_flight_rpcs());
+        EXPECT_EQ(0, stub->num_in_flight_payload_bytes());
+    }
+}
+
+// A limit of 2 keeps the destination on 2 stubs. Without a limit, each of the 4 held RPCs finds every stub it could
+// share busy and goes to a stub of its own: the first, replied RPC's stub if it is idle again, or a new one.
+INSTANTIATE_TEST_SUITE_P(StubLimits, SinkBufferStubLimitTest,
+                         testing::Values(std::make_tuple(2, size_t{2}, size_t{2}),
+                                         std::make_tuple(0, size_t{4}, size_t{5})));
 
 // cancel_one_sinker() must be safe when there are no in-flight RPCs registered (the swap-and-reset
 // runs against a freshly initialized, empty bthread_id_list).
