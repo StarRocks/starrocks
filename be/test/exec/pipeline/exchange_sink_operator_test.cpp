@@ -923,7 +923,8 @@ TEST_F(SinkBufferConnectionLoadTest, least_loaded_falls_back_to_request_stub_wit
 }
 
 // Replies to the first transmit_chunk at once and holds every later one until the test releases it. A sink buffer only
-// sends more than one RPC to a destination after the first one has finished.
+// sends more than one RPC to a destination after the first one has finished, and then sends each request as it is
+// added; the success callback of a finished RPC sends at most one queued request.
 class FirstRepliesInternalService : public starrocks::PInternalService {
 public:
     explicit FirstRepliesInternalService(int expected_held_requests) : held(expected_held_requests) {}
@@ -990,7 +991,18 @@ TEST_P(SinkBufferStubLimitTest, least_loaded_limits_stubs_per_channel) {
     auto dest_id = make_dest_id(/*lo*/ 4000);
     auto buffer = make_remote_sink_buffer(port, dest_id);
     buffer->incr_sinker(_runtime_state.get());
-    for (int i = 0; i < kHeldRequests + 1; ++i) {
+    auto first = make_request(dest_id, port, request_stub);
+    ASSERT_OK(buffer->add_request(first));
+    // The first RPC is replied at once. Wait until its success callback has finished, so that the sink buffer sends
+    // each later request as it is added instead of queuing it behind the first one.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (buffer->_total_in_flight_rpc.load() > 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_EQ(0, buffer->_total_in_flight_rpc.load());
+    ASSERT_EQ(1, service.num_requests.load());
+
+    for (int i = 0; i < kHeldRequests; ++i) {
         auto request = make_request(dest_id, port, request_stub);
         ASSERT_OK(buffer->add_request(request));
     }
