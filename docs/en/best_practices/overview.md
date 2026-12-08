@@ -17,7 +17,7 @@ Four guides covering:
 - [Partitioning](./partitioning.md)
 - [Clustering](./table_clustering.md)
 - [Bucketing](./bucketing.md)
-- [Table design best practices for v4.1 and later](./table_design_v41.md)
+- [Shared-data table design best practices for v4.1 and later](./table_design_v41.md)
 
 Learn about:
 

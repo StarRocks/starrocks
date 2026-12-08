@@ -17,7 +17,7 @@ products: [oss, enterprise, cloud, anywhere]
 - [分区](./partitioning.md)
 - [聚簇](./table_clustering.md)
 - [分桶](./bucketing.md)
-- [v4.1 建表最佳实践](./table_design_v41.md)
+- [v4.1 存算分离建表最佳实践](./table_design_v41.md)
 
 了解以下内容：
 

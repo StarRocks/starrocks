@@ -6,7 +6,7 @@ keywords: ['分桶', '分桶数', 'Tablet 大小', 'Range 分桶', '主键表', 
 products: [oss, enterprise, cloud, anywhere]
 ---
 
-# v4.1 建表最佳实践
+# v4.1 存算分离建表最佳实践
 
 本文介绍 v4.1 及以后版本存算分离集群的建表建议，包括三部分：
 

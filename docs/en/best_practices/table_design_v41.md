@@ -6,7 +6,7 @@ keywords: ['bucketing', 'bucket count', 'tablet size', 'range bucketing', 'Prima
 products: [oss, enterprise, cloud, anywhere]
 ---
 
-# Table design best practices for v4.1 and later
+# Shared-data table design best practices for v4.1 and later
 
 This topic describes how to design tables in shared-data clusters of v4.1 and later. It covers three areas:
 
