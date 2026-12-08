@@ -1,0 +1,15 @@
+-- name: test_mv_text_match_keeps_tablet_hint
+-- A query with a TABLET (...) hint must not be answered from an MV by text-match rewrite: the text compared with the
+-- MV's defining query does not carry the hint, and the query read the whole MV instead of the one tablet (RB-1181).
+create table t1 (id int, name varchar(20)) duplicate key(id) distributed by hash(id) buckets 3 properties ("replication_num" = "1");
+insert into t1 values (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e'), (6, 'f');
+create materialized view mv1 distributed by hash(id) buckets 3 refresh deferred manual properties ("replication_num" = "1") as select id, name from t1;
+refresh materialized view mv1 with sync mode;
+function: set_first_tablet_id("t1")
+select id, name from t1;
+-- only the rows of that tablet, with text-match rewrite on and off
+select id, name from t1 tablet (${tablet_id});
+set enable_materialized_view_text_match_rewrite = false;
+select id, name from t1 tablet (${tablet_id});
+set enable_materialized_view_text_match_rewrite = true;
+drop materialized view mv1;
