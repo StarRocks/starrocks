@@ -59,7 +59,6 @@ import java.util.function.Supplier;
 public class ExprToThriftTest {
 
     @Test
-<<<<<<< HEAD
     public void testOnlyExplicitBoundedCharCastRequestsTruncation() {
         SlotRef source = new SlotRef(new SlotDescriptor(new SlotId(0), "n", IntegerType.BIGINT, true));
         CastExpr assignment = new CastExpr(new CharType(10), source);
@@ -74,7 +73,10 @@ public class ExprToThriftTest {
             CastExpr cast = new CastExpr(target, source);
             cast.setImplicit(false);
             Assertions.assertFalse(convert(cast).isSetCast_char_truncate());
-=======
+        }
+    }
+
+    @Test
     public void testDateTruncMonotonicity() {
         for (Type type : List.of(DateType.DATE, DateType.DATETIME)) {
             List<String> units = type.isDate()
@@ -116,12 +118,10 @@ public class ExprToThriftTest {
                     Assertions.assertFalse(convert(trunc).isIs_monotonic());
                 }
             }
->>>>>>> 5e5089b ([Enhancement] Enable zone-map pruning for date_trunc predicates (#79021))
         }
     }
 
     @Test
-<<<<<<< HEAD
     public void testLoadSlotConversionPreservesAssignmentSemantics() throws Exception {
         SlotRef source = new SlotRef(new SlotDescriptor(new SlotId(0), "n", IntegerType.BIGINT, true));
         // ScanNode.castToSlot uses the same helper for file and stream load destination columns.
@@ -131,8 +131,6 @@ public class ExprToThriftTest {
     }
 
     @Test
-=======
->>>>>>> 5e5089b ([Enhancement] Enable zone-map pruning for date_trunc predicates (#79021))
     public void testExprToThriftCoverage() {
         for (ExprCase exprCase : ExprCaseFactory.ALL_CASES) {
             if (exprCase.expectedException != null) {
