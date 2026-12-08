@@ -28,12 +28,8 @@ import com.starrocks.common.StarRocksException;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.ConnectorMetadataRequestContext;
 import com.starrocks.connector.ConnectorPartitionTraits;
-<<<<<<< HEAD
 import com.starrocks.connector.PartitionUtil;
-=======
-import com.starrocks.connector.MVPartitionCellBuilder;
 import com.starrocks.connector.partitiontraits.DeltaLakePartitionTraits;
->>>>>>> c6cdf5b ([Enhancement] Record delta version for MVs (backport #82533) (#84606))
 import com.starrocks.scheduler.mv.BaseTableSnapshotInfo;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.ast.expression.Expr;
