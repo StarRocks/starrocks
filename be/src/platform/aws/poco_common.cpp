@@ -15,6 +15,7 @@
 #include "platform/aws/poco_common.h"
 
 #include <Poco/Exception.h>
+#include <Poco/Net/Socket.h>
 #include <fmt/format.h>
 
 #include <cstdint>
@@ -22,6 +23,8 @@
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
+
+#include "common/logging.h"
 
 namespace starrocks::poco {
 
@@ -69,6 +72,18 @@ void apply_request_timeouts(Poco::Net::HTTPClientSession& session, const Connect
     // Keep-alive is deliberately not touched: ConnectionTimeouts default-initializes
     // http_keep_alive_timeout to zero and PocoHttpClient never sets it, so writing it through
     // would work against the pool, which exists to reuse connections.
+}
+
+bool is_peer_closed_while_idle(Poco::Net::HTTPClientSession& session) {
+    if (!session.connected()) {
+        return false;
+    }
+    try {
+        return session.socket().poll(Poco::Timespan(0),
+                                     Poco::Net::Socket::SELECT_READ | Poco::Net::Socket::SELECT_ERROR);
+    } catch (...) {
+        return true;
+    }
 }
 
 std::string getCurrentExceptionMessage() {
@@ -156,6 +171,14 @@ PooledHTTPSessionPtr HTTPSessionPools::getSession(const Poco::URI& uri, const Co
     // receive timeouts computed from ClientConfiguration were dropped here, and a read that
     // stopped receiving waited out Poco's built-in default instead of the configured value.
     apply_request_timeouts(*session, timeouts);
+    // S3 closes idle keep-alive connections (TLS close_notify + FIN) while they sit in the pool, leaving
+    // the pooled socket in CLOSE_WAIT until it is reused. Writing the next request into one of those wastes an
+    // attempt (and, if the server never answers, a receive timeout) before the SDK retries. Reset it so
+    // sendRequest() opens a fresh connection instead.
+    if (is_peer_closed_while_idle(*session)) {
+        VLOG(2) << "Reconnecting pooled HTTP session to " << host << ":" << port << ", closed by the server while idle";
+        session->reset();
+    }
     session->attachSessionData({});
 
     return session;

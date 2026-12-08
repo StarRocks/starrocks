@@ -32,6 +32,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -375,6 +376,101 @@ TEST(PocoSessionTimeoutTest, StalledPeerCostsOneTimeoutNotThree) {
             << "one stalled connection took " << elapsed_us / 1000000.0 << " s";
 
     Poco::Net::uninitializeSSL();
+}
+
+// ---- Pooled sessions the server closed while idle (hermetic, local socket server) ----
+
+namespace {
+
+// A one-connection HTTP server on 127.0.0.1: answers one request with an empty keep-alive 200, then either closes
+// the connection right away (what S3 does to an idle keep-alive connection) or keeps it open until destroyed.
+class OneShotHttpServer {
+public:
+    explicit OneShotHttpServer(bool close_after_response)
+            : _server(Poco::Net::SocketAddress("127.0.0.1", 0)), _close(close_after_response) {
+        _thread = std::thread([this]() { _serve(); });
+    }
+    ~OneShotHttpServer() {
+        _stop.set_value();
+        _thread.join();
+    }
+    Poco::URI uri() const { return Poco::URI("http://127.0.0.1:" + std::to_string(_server.address().port()) + "/"); }
+    // Returns once the server has written the response (and closed, when close_after_response).
+    void wait_responded() { _responded.get_future().wait(); }
+
+private:
+    void _serve() {
+        // Wait for a client without blocking forever, so a failed test cannot hang the destructor.
+        while (!_server.poll(Poco::Timespan(0, 100 * 1000), Poco::Net::Socket::SELECT_READ)) {
+            if (_stop_future.wait_for(std::chrono::seconds(0)) == std::future_status::ready) return;
+        }
+        Poco::Net::StreamSocket conn = _server.acceptConnection();
+        std::string request;
+        char buf[4096];
+        while (request.find("\r\n\r\n") == std::string::npos) {
+            int n = conn.receiveBytes(buf, sizeof(buf));
+            if (n <= 0) break;
+            request.append(buf, n);
+        }
+        const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+        conn.sendBytes(response.data(), static_cast<int>(response.size()));
+        if (_close) conn.close();
+        _responded.set_value();
+        _stop_future.wait();
+    }
+
+    Poco::Net::ServerSocket _server;
+    const bool _close;
+    std::promise<void> _responded;
+    std::promise<void> _stop;
+    std::shared_future<void> _stop_future{_stop.get_future().share()};
+    std::thread _thread;
+};
+
+// Sends one GET on a pooled session and returns it to the pool still connected.
+void do_one_request(const Poco::URI& uri, const ConnectionTimeouts& timeouts) {
+    auto session = makeHTTPSession(uri, timeouts, false);
+    Poco::Net::HTTPRequest request(Poco::Net::HTTPRequest::HTTP_GET, "/", Poco::Net::HTTPMessage::HTTP_1_1);
+    session->sendRequest(request);
+    Poco::Net::HTTPResponse response;
+    session->receiveResponse(response);
+    ASSERT_EQ(Poco::Net::HTTPResponse::HTTP_OK, response.getStatus());
+    ASSERT_TRUE(session->connected());
+}
+
+const ConnectionTimeouts kTimeouts(Poco::Timespan(1, 0), Poco::Timespan(3, 0), Poco::Timespan(3, 0));
+
+} // namespace
+
+// An unconnected session has nothing to check.
+TEST(PocoSessionPoolTest, UnconnectedSessionIsNotPeerClosed) {
+    Poco::Net::HTTPClientSession session("127.0.0.1", 1);
+    EXPECT_FALSE(is_peer_closed_while_idle(session));
+}
+
+// S3 closes idle keep-alive connections while they sit in the pool. Checking such a session out must reset it, so
+// the next sendRequest() reconnects instead of writing into a dead connection.
+TEST(PocoSessionPoolTest, ResetsASessionTheServerClosedWhileIdle) {
+    OneShotHttpServer server(/*close_after_response=*/true);
+    do_one_request(server.uri(), kTimeouts);
+    server.wait_responded();
+    // Give the server's FIN time to reach the client socket (loopback: well under this).
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    auto session = makeHTTPSession(server.uri(), kTimeouts, false);
+    EXPECT_FALSE(session->connected());
+}
+
+// A connection the server still holds open must be reused, not reset.
+TEST(PocoSessionPoolTest, KeepsALiveIdleSession) {
+    OneShotHttpServer server(/*close_after_response=*/false);
+    do_one_request(server.uri(), kTimeouts);
+    server.wait_responded();
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+    auto session = makeHTTPSession(server.uri(), kTimeouts, false);
+    EXPECT_TRUE(session->connected());
+    EXPECT_FALSE(is_peer_closed_while_idle(*session));
 }
 
 } // namespace starrocks::poco
