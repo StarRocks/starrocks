@@ -3743,6 +3743,15 @@ public class Config extends ConfigBase {
     public static long external_analyzed_partition_stats_max_partitions = 100000;
 
     /**
+     * How the statistics of an external table scan are chosen when the table also has ANALYZE statistics.
+     * "analyze": the ANALYZE statistics, refined with the per-partition ANALYZE rows. "hybrid": the row count and
+     * bounds from the table version's file-level metadata, with the value distribution (NDV, histogram) from ANALYZE;
+     * falls back to "analyze" wherever that merge does not apply.
+     */
+    @ConfField(mutable = true, comment = "hybrid | analyze")
+    public static String external_scan_stats_policy = "hybrid";
+
+    /**
      * iceberg metadata cache dir
      */
     @ConfField
