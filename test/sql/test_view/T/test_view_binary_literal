@@ -1,0 +1,18 @@
+-- name: test_view_binary_literal
+create database db_${uuid0};
+use db_${uuid0};
+create table tb (k int, b varbinary(16)) duplicate key(k) distributed by hash(k) buckets 1 properties ("replication_num" = "1");
+-- row 2 holds the bytes of the string '6161'
+insert into tb values (1, X'6161'), (2, X'36313631');
+-- a binary literal keeps its bytes once the view definition is parsed again
+create view v_lit as select X'6161' as b, X'' as e;
+select hex(b), length(b), length(e) from v_lit;
+create view v_where as select k from tb where b = X'6161';
+select * from v_where;
+create view v_in as select k from tb where b in (X'6161', X'00ff');
+select * from v_in;
+create view v_array as select [X'6161', X'00ff'] as a;
+select hex(a[1]), hex(a[2]) from v_array;
+-- a string of hex digits stays a string literal
+create view v_str as select '6161' as s;
+select typeof(s), s from v_str;
