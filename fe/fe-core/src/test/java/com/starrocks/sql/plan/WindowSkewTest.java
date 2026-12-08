@@ -28,6 +28,8 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
 class WindowSkewTest extends PlanTestBase {
 
     @BeforeAll
@@ -326,5 +328,38 @@ class WindowSkewTest extends PlanTestBase {
         assertContains(plan, "IS NOT NULL");
         // Verify ANALYTIC window function is present
         assertContains(plan, "ANALYTIC");
+    }
+
+    @Test
+    void testWindowSkewStatisticsBasedWithCTEAndMultiDistinct() throws Exception {
+        OlapTable table = getOlapTable("window_skew_table");
+        final var statisticStorage = connectContext.getGlobalStateMgr().getStatisticStorage();
+
+        Histogram histogram = new Histogram(List.of(), Map.of("1", 300L));
+        final var skewedMCV = ColumnStatistic.builder().setNullsFraction(0.0).setHistogram(histogram).build();
+
+        setTableStatistics(table, 1000);
+        statisticStorage.refreshColumnStatistics(table, List.of("p", "s", "x"), true);
+        statisticStorage.addColumnStatistic(table, "p", skewedMCV);
+        statisticStorage.getColumnStatistics(table, List.of("p", "s", "x"));
+
+        String sql = "with cte_0 as (\n" +
+                "    select p, s, x from window_skew_table\n" +
+                "),\n" +
+                "cte_1 as (\n" +
+                "    select p, s, sum(x) over (partition by p order by s) as wx from cte_0\n" +
+                "),\n" +
+                "cte_2 as (\n" +
+                "    select p, s, wx from cte_1\n" +
+                "    union all\n" +
+                "    select p, s, x from cte_0\n" +
+                ")\n" +
+                "select count(distinct wx), count(distinct s) from cte_2;";
+
+        String plan = getFragmentPlan(sql, TExplainLevel.COSTS, "");
+        assertContains(plan, "UNION");
+        long analyticCount = plan.lines().filter(l -> l.contains("ANALYTIC")).count();
+        assertEquals(2, analyticCount,
+                "Expected exactly 2 ANALYTIC operators after UNION split, but found " + analyticCount);
     }
 }
