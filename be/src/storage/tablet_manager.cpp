@@ -370,16 +370,21 @@ StatusOr<TabletSharedPtr> TabletManager::_create_tablet_meta_and_dir_unlocked(co
                                                                               bool is_schema_change,
                                                                               const Tablet* base_tablet,
                                                                               const std::vector<DataDir*>& data_dirs) {
-    // Returned when every data dir fails: the error of the last attempt.
+    // Only the steps that touch a data dir are retried on the next one, so that a single bad disk
+    // does not fail the creation. The last disk error is returned if every data dir fails.
     Status last_status = Status::InternalError("no data dir available to create tablet");
     for (const auto& data_dir : data_dirs) {
-        TabletMetaSharedPtr tablet_meta;
-        Status st = _create_tablet_meta_unlocked(request, data_dir, is_schema_change, base_tablet, &tablet_meta);
+        uint64_t shard_id = 0;
+        Status st = data_dir->get_shard(&shard_id);
         if (!st.ok()) {
-            LOG(WARNING) << "Fail to create tablet meta. root=" << data_dir->path() << " status=" << st.to_string();
-            last_status = st;
+            LOG(WARNING) << "Fail to get root path shard. root=" << data_dir->path() << " status=" << st;
+            last_status = st.clone_and_prepend("fail to get root path shard");
             continue;
         }
+
+        // The tablet meta does not depend on the data dir, so a failure here is not retried on other data dirs.
+        TabletMetaSharedPtr tablet_meta;
+        RETURN_IF_ERROR(_create_tablet_meta_unlocked(request, shard_id, is_schema_change, base_tablet, &tablet_meta));
 
         TabletSharedPtr new_tablet = Tablet::create_tablet_from_meta(tablet_meta, data_dir, _table_metrics_mgr);
         st = fs::create_directories(new_tablet->schema_hash_path());
@@ -1506,7 +1511,7 @@ Status TabletManager::_create_inital_rowset_unlocked(const TCreateTabletReq& req
     return st;
 }
 
-Status TabletManager::_create_tablet_meta_unlocked(const TCreateTabletReq& request, DataDir* store,
+Status TabletManager::_create_tablet_meta_unlocked(const TCreateTabletReq& request, uint64_t shard_id,
                                                    bool is_schema_change, const Tablet* base_tablet,
                                                    TabletMetaSharedPtr* tablet_meta) {
     uint32_t next_unique_id = 0;
@@ -1588,11 +1593,6 @@ Status TabletManager::_create_tablet_meta_unlocked(const TCreateTabletReq& reque
                   << base_tablet_schema->next_column_unique_id() << " to:" << next_unique_id;
     }
 
-    uint64_t shard_id = 0;
-    if (Status st = store->get_shard(&shard_id); !st.ok()) {
-        LOG(WARNING) << "Fail to get root path shard: " << st;
-        return st.clone_and_prepend("fail to get root path shard");
-    }
     // We generate a new tablet_uid for this new tablet.
     return TabletMeta::create(normal_request, TabletUid::gen_uid(), shard_id, next_unique_id, col_idx_to_unique_id,
                               tablet_meta);
