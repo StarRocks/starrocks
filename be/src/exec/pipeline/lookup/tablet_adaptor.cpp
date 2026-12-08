@@ -379,7 +379,7 @@ auto LakeScanTabletAdaptor::get_iterator(int64_t rssid, SparseRange<rowid_t> row
     // The rows are in one segment. When the rowset's segments are exactly its segment metas, open just that one:
     // opening the whole rowset reads the footer of every segment of it, one after another, and reading it opens
     // them again. Otherwise keep opening the rowset.
-    std::vector<SegmentPtr> segments;
+    std::vector<lake::SegmentPtr> segments;
     const bool open_target_only = target->can_hold_segments();
     if (open_target_only) {
         if (target_segment_idx < 0 || target_segment_idx >= target->num_segments()) {
