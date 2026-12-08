@@ -554,17 +554,10 @@ private:
     // Number of worker threads currently executing tasks belonging to this
     // token.
     int _active_threads{0};
-<<<<<<< HEAD
-=======
 
     // Number of queued tasks that a shutdown of the pool or of this token discarded without running them.
     // Updated in the same critical section that quiesces the token, so it is final when wait() returns.
     int64_t _num_dropped_tasks{0};
-
-    // Whether ThreadPool::new_token() added this token to its pool's set. Set under the pool lock before the token is
-    // handed out; a token that failed to register is destroyed without being removed from the set.
-    bool _registered{false};
->>>>>>> d1dac8f ([BugFix] Fail ParallelTaskRunner::join() when a pool shutdown drops queued tasks (#86034))
 };
 // A class use to limit the number of tasks submitted to the thread pool.
 class ConcurrencyLimitedThreadPoolToken {
