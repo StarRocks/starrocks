@@ -248,6 +248,9 @@ class PaimonReaderSelectorTest {
                     split("orc", false, 1, false), NATIVE, NATIVE_SUPPORTED);
             assertAuto(selector(schema(1, type, false, Map.of("file.format", "avro")), "id"),
                     split("avro", true, 1, false), JNI, TABLE_SCHEMA);
+            assertAuto(selector(schema(1, type, false,
+                            Map.of("file.format", "parquet", "file.format.per.level", "0:avro,1:parquet")), "id"),
+                    split("parquet", false, 1, false), JNI, TABLE_SCHEMA);
             assertAuto(selector(schema(1, type, false, Map.of()), "v"),
                     split("parquet", false, 1, false), JNI, TABLE_SCHEMA);
         }
@@ -427,9 +430,16 @@ class PaimonReaderSelectorTest {
         for (int precision : List.of(0, 3, 6)) {
             var ts = selector(schema(1, DataTypes.TIMESTAMP(precision), false, Map.of()), "v");
             assertAuto(ts, split("parquet", true, 1, false), STARROCKS, RAW_FILES);
+            assertAuto(ts, split("parquet", false, 1, false), JNI, TIMESTAMP);
+            assertThrows(StarRocksConnectorException.class,
+                    () -> ts.select(split("parquet", false, 1, false), PaimonReaderMode.NATIVE));
+            assertAuto(selector(schema(1, DataTypes.TIMESTAMP(precision), false, Map.of()), "id"),
+                    split("parquet", false, 1, false), NATIVE, NATIVE_SUPPORTED);
             assertAuto(ts, split("avro", true, 1, false), NATIVE, NATIVE_SUPPORTED);
             var ltz = selector(schema(1, DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(precision), false,
                     Map.of("orc.timestamp-ltz.legacy.type", "false")), "v");
+            assertAuto(ltz, split("parquet", true, 1, false), STARROCKS, RAW_FILES);
+            assertAuto(ltz, split("parquet", false, 1, false), JNI, TIMESTAMP);
             assertAuto(ltz, split("orc", false, 1, false), NATIVE, NATIVE_SUPPORTED);
             assertAuto(ltz, split("avro", true, 1, false), NATIVE, NATIVE_SUPPORTED);
         }

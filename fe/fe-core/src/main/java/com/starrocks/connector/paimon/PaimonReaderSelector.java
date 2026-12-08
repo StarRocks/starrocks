@@ -185,7 +185,7 @@ public final class PaimonReaderSelector {
         if (!selector.supportsSchemaEvolution(data, required)) {
             return new Decision(Reader.JNI, Reason.SCHEMA_EVOLUTION);
         }
-        if (!selector.supportsTimestampConversion(required)) {
+        if (!selector.supportsTimestampConversion(data, required)) {
             return new Decision(Reader.JNI, Reason.TIMESTAMP);
         }
         if (!selector.supportsNullableMapKeys(data, required)) {
@@ -403,13 +403,17 @@ public final class PaimonReaderSelector {
         return true;
     }
 
-    private boolean supportsTimestampConversion(Set<String> required) {
-        // paimon-cpp maps precision 9 to Arrow int64 nanoseconds, which overflows outside 1677-2262,
-        // and rejects precisions outside {0, 3, 6, 9}. Precision 0/3/6 match Java semantics cleanly.
+    private boolean supportsTimestampConversion(DataSplit split, Set<String> required) {
+        // paimon-cpp 0.4.0 ParquetReadTypeAdapter only rescales MILLI -> SECOND and treats INT96
+        // timestamps as View-cast nanoseconds without scaling, corrupting TIMESTAMP_LTZ(0/3/6)
+        // or failing TIMESTAMP(0/3/6) at runtime. Reject selected Parquet timestamps in SDK mode
+        // while keeping precision 0/3/6 enabled on ORC (non-legacy) and Avro. Precision 9 overflows
+        // Arrow int64 nanoseconds outside 1677-2262 across all formats.
+        boolean hasParquetFile = split.dataFiles().stream().anyMatch(file -> file.fileFormat().equals("parquet"));
         for (String name : required) {
             DataField field = fieldMaps(schema).names().get(name);
             if (field != null && contains(field.type(),
-                    type -> isTimestamp(type) && !isSupportedNativeTimestampValuePrecision(type))) {
+                    type -> hasUnsupportedNativeTimestampValuePrecision(type, hasParquetFile))) {
                 return false;
             }
         }
@@ -472,7 +476,7 @@ public final class PaimonReaderSelector {
                     DataTypeRoot.CHAR, DataTypeRoot.VARCHAR, DataTypeRoot.BINARY, DataTypeRoot.VARBINARY, DataTypeRoot.DATE);
             case "collect" -> type.is(DataTypeRoot.ARRAY);
             case "merge_map" -> type.is(DataTypeRoot.MAP);
-            case "nested_update" -> type instanceof ArrayType && ((ArrayType) type).getElementType() instanceof RowType;
+            case "nested_update" -> type instanceof ArrayType arrayType && arrayType.getElementType() instanceof RowType;
             case "hll_sketch", "theta_sketch" -> type.isAnyOf(DataTypeRoot.BINARY, DataTypeRoot.VARBINARY);
             default -> false;
         };
@@ -491,7 +495,7 @@ public final class PaimonReaderSelector {
         boolean rejectAvroTypes = schemaUsesAvro(schema);
         return schema.fields().stream().noneMatch(field -> contains(field.type(),
                 t -> t.is(DataTypeRoot.MULTISET) ||
-                        (isTimestamp(t) && !isSupportedNativeTimestampParsePrecision(t)) ||
+                        hasUnsupportedNativeTimestampParsePrecision(t) ||
                         (rejectAvroTypes && isDeferredUnsupportedType(t))));
     }
 
@@ -511,23 +515,26 @@ public final class PaimonReaderSelector {
     }
 
     private static int timestampPrecision(DataType type) {
-        if (type instanceof TimestampType) {
-            return ((TimestampType) type).getPrecision();
+        if (type instanceof TimestampType ts) {
+            return ts.getPrecision();
         }
-        if (type instanceof LocalZonedTimestampType) {
-            return ((LocalZonedTimestampType) type).getPrecision();
+        if (type instanceof LocalZonedTimestampType ltz) {
+            return ltz.getPrecision();
         }
         return -1;
     }
 
-    private static boolean isSupportedNativeTimestampParsePrecision(DataType type) {
+    private static boolean hasUnsupportedNativeTimestampParsePrecision(DataType type) {
         int precision = timestampPrecision(type);
-        return precision == 0 || precision == 3 || precision == 6 || precision == 9;
+        return precision != -1 && precision != 0 && precision != 3 && precision != 6 && precision != 9;
     }
 
-    private static boolean isSupportedNativeTimestampValuePrecision(DataType type) {
+    private static boolean hasUnsupportedNativeTimestampValuePrecision(DataType type, boolean hasParquetFile) {
         int precision = timestampPrecision(type);
-        return precision == 0 || precision == 3 || precision == 6;
+        if (precision == -1) {
+            return false;
+        }
+        return hasParquetFile || (precision != 0 && precision != 3 && precision != 6);
     }
 
     private static int integralRank(DataTypeRoot type) {

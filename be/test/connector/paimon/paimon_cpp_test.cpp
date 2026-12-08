@@ -160,11 +160,20 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> scan_and_read(
         scan_ctx_builder.SetPredicate(predicate);
     }
     auto scan_ctx_res = scan_ctx_builder.Finish();
-    EXPECT_TRUE(scan_ctx_res.ok()) << scan_ctx_res.status().ToString();
+    if (!scan_ctx_res.ok()) {
+        ADD_FAILURE() << scan_ctx_res.status().ToString();
+        return {};
+    }
     auto scan_res = paimon::TableScan::Create(std::move(scan_ctx_res).value());
-    EXPECT_TRUE(scan_res.ok()) << scan_res.status().ToString();
+    if (!scan_res.ok()) {
+        ADD_FAILURE() << scan_res.status().ToString();
+        return {};
+    }
     auto plan_res = scan_res.value()->CreatePlan();
-    EXPECT_TRUE(plan_res.ok()) << plan_res.status().ToString();
+    if (!plan_res.ok()) {
+        ADD_FAILURE() << plan_res.status().ToString();
+        return {};
+    }
 
     auto read_ctx_builder = paimon::ReadContextBuilder(table_path);
     read_ctx_builder.SetOptions(options).SetReadFieldNames(read_fields);
@@ -172,24 +181,41 @@ std::vector<std::shared_ptr<arrow::RecordBatch>> scan_and_read(
         read_ctx_builder.SetPredicate(predicate);
     }
     auto read_ctx_res = read_ctx_builder.Finish();
-    EXPECT_TRUE(read_ctx_res.ok()) << read_ctx_res.status().ToString();
+    if (!read_ctx_res.ok()) {
+        ADD_FAILURE() << read_ctx_res.status().ToString();
+        return {};
+    }
     auto table_read_res = paimon::TableRead::Create(std::move(read_ctx_res).value());
-    EXPECT_TRUE(table_read_res.ok()) << table_read_res.status().ToString();
+    if (!table_read_res.ok()) {
+        ADD_FAILURE() << table_read_res.status().ToString();
+        return {};
+    }
 
     std::vector<std::shared_ptr<arrow::RecordBatch>> batches;
     for (const auto& split : plan_res.value()->Splits()) {
         auto reader_res = table_read_res.value()->CreateReader(split);
-        EXPECT_TRUE(reader_res.ok()) << reader_res.status().ToString();
+        if (!reader_res.ok()) {
+            ADD_FAILURE() << reader_res.status().ToString();
+            return {};
+        }
         auto& reader = reader_res.value();
         while (true) {
             auto batch_res = reader->NextBatch();
-            EXPECT_TRUE(batch_res.ok()) << batch_res.status().ToString();
+            if (!batch_res.ok()) {
+                ADD_FAILURE() << batch_res.status().ToString();
+                reader->Close();
+                return {};
+            }
             auto& batch = batch_res.value();
             if (paimon::BatchReader::IsEofBatch(batch)) {
                 break;
             }
             auto imported = arrow::ImportRecordBatch(batch.first.get(), batch.second.get());
-            EXPECT_TRUE(imported.ok()) << imported.status().ToString();
+            if (!imported.ok()) {
+                ADD_FAILURE() << imported.status().ToString();
+                reader->Close();
+                return {};
+            }
             batches.emplace_back(std::move(imported).ValueOrDie());
         }
         reader->Close();
@@ -490,24 +516,50 @@ TEST(PaimonCppTest, ProjectsAwayTimeAndVectorColumnsInParquetAndOrc) {
     ASSERT_NO_FATAL_FAILURE(ensure_paimon_plugins());
     ScopedWarehouseDir dir("paimon_cpp_time_vector");
 
-    // paimon-cpp's writer stats extractor does not support time32[ms] yet; model Java-written tables by writing
-    // schema-0 data (id INT) and adding TIME(3) + VECTOR(3, FLOAT) in schema-1, then reading only {"id"}.
-    auto schema0 = arrow::schema({arrow::field("id", arrow::int32(), /*nullable=*/false)});
-    for (const char* format_cstr : {"parquet", "orc"}) {
-        std::string format(format_cstr);
-        SCOPED_TRACE(format);
-        std::map<std::string, std::string> opts = {{"bucket", "-1"}, {"file.format", format}, {"file.system", "local"}};
-        const std::string tbl = format + "_tv";
-        ASSERT_NO_FATAL_FAILURE(create_table(dir.warehouse(), "test_db", tbl, schema0, {}, opts));
-        const std::string table_path = dir.table_path("test_db", tbl);
+    auto id_arr = arrow::ArrayFromJSON(arrow::int32(), "[10, 20]");
 
-        auto id_arr = arrow::ArrayFromJSON(arrow::int32(), "[10, 20]");
-        auto batch_arr = arrow::StructArray::Make({id_arr}, schema0->fields()).ValueOrDie();
+    // paimon-cpp 0.4.0 supports writing VECTOR (Arrow FixedSizeList) physically in Parquet,
+    // while ParquetStatsExtractor rejects time32[ms] ("invalid type time32[ms]"); write
+    // physical VECTOR in Parquet schema-0 and evolve TIME(3) in schema-1.
+    {
+        auto vec_type = arrow::fixed_size_list(arrow::field("item", arrow::float32(), /*nullable=*/false), 3);
+        auto parquet_schema0 = arrow::schema({
+                arrow::field("id", arrow::int32(), /*nullable=*/false),
+                arrow::field("vec", vec_type),
+        });
+        std::map<std::string, std::string> opts = {
+                {"bucket", "-1"}, {"file.format", "parquet"}, {"file.system", "local"}};
+        ASSERT_NO_FATAL_FAILURE(create_table(dir.warehouse(), "test_db", "parquet_tv", parquet_schema0, {}, opts));
+        const std::string table_path = dir.table_path("test_db", "parquet_tv");
+        auto vec_arr = arrow::ArrayFromJSON(vec_type, "[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]");
+        auto batch_arr = arrow::StructArray::Make({id_arr, vec_arr}, parquet_schema0->fields()).ValueOrDie();
         ASSERT_NO_FATAL_FAILURE(write_and_commit_batch(table_path, batch_arr, opts, 0));
 
         std::ofstream schema1(table_path + "/schema/schema-1");
-        schema1 << R"json({"version":3,"id":1,"fields":[{"id":0,"name":"id","type":"INT NOT NULL"},{"id":1,"name":"t","type":"TIME(3)"},{"id":2,"name":"vec","type":{"type":"VECTOR","element":"FLOAT NOT NULL","length":3}}],"highestFieldId":2,"partitionKeys":[],"primaryKeys":[],"options":{"bucket":"-1","file.format":")json"
-                << format << R"json(","file.system":"local"},"timeMillis":1})json";
+        schema1 << R"json({"version":3,"id":1,"fields":[{"id":0,"name":"id","type":"INT NOT NULL"},{"id":1,"name":"vec","type":{"type":"VECTOR","element":"FLOAT NOT NULL","length":3}},{"id":2,"name":"t","type":"TIME(3)"}],"highestFieldId":2,"partitionKeys":[],"primaryKeys":[],"options":{"bucket":"-1","file.format":"parquet","file.system":"local"},"timeMillis":1})json";
+        schema1.close();
+        ASSERT_TRUE(schema1.good());
+
+        auto batches = scan_and_read(table_path, {"id"}, opts);
+        ASSERT_EQ(1, batches.size());
+        auto ids = std::static_pointer_cast<arrow::Int32Array>(batches[0]->GetColumnByName("id"));
+        ASSERT_EQ(2, ids->length());
+        EXPECT_EQ(10, ids->Value(0));
+        EXPECT_EQ(20, ids->Value(1));
+    }
+
+    // paimon-cpp 0.4.0 ORC writer does not support time32[ms] or FIXED_SIZE_LIST; write
+    // schema-0 (id INT) and evolve TIME(3) + VECTOR(3, FLOAT) in schema-1.
+    {
+        auto orc_schema0 = arrow::schema({arrow::field("id", arrow::int32(), /*nullable=*/false)});
+        std::map<std::string, std::string> opts = {{"bucket", "-1"}, {"file.format", "orc"}, {"file.system", "local"}};
+        ASSERT_NO_FATAL_FAILURE(create_table(dir.warehouse(), "test_db", "orc_tv", orc_schema0, {}, opts));
+        const std::string table_path = dir.table_path("test_db", "orc_tv");
+        auto batch_arr = arrow::StructArray::Make({id_arr}, orc_schema0->fields()).ValueOrDie();
+        ASSERT_NO_FATAL_FAILURE(write_and_commit_batch(table_path, batch_arr, opts, 0));
+
+        std::ofstream schema1(table_path + "/schema/schema-1");
+        schema1 << R"json({"version":3,"id":1,"fields":[{"id":0,"name":"id","type":"INT NOT NULL"},{"id":1,"name":"t","type":"TIME(3)"},{"id":2,"name":"vec","type":{"type":"VECTOR","element":"FLOAT NOT NULL","length":3}}],"highestFieldId":2,"partitionKeys":[],"primaryKeys":[],"options":{"bucket":"-1","file.format":"orc","file.system":"local"},"timeMillis":1})json";
         schema1.close();
         ASSERT_TRUE(schema1.good());
 

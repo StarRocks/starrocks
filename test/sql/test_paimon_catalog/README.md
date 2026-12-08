@@ -34,13 +34,13 @@ The reader-boundary cases additionally use these fixed tables:
 | Table | Boundary |
 | --- | --- |
 | `reader_json_v1`, `reader_per_level_v1` | JSON data files and an unsupported per-level format configuration |
-| `reader_aggregate_product_v1` | Unsupported native `product` aggregation uses JNI |
+| `reader_aggregate_v1` / `reader_aggregate_product_v1` | Aggregate merge engines (`sum`, `max`, `product`, etc.) supported natively in `paimon-cpp` 0.4.0 |
 | `reader_timestamp9_v1`, `reader_orc_legacy_v1` | Nanosecond timestamps and legacy ORC timestamp encoding |
 | `reader_struct_parent_null_v1` | 8,192 rows with NULL ancestor ROWs, SQL NULL and VARIANT null; two overlapping primary-key files require SDK reads |
 | `reader_int96_signed_nanos_v1` | TIMESTAMP(6) columns backed by legacy Parquet INT96 with signed negative nanoseconds, positive timestamps and NULLs |
 | `reader_pk_nullable_map_orc_v1`, `reader_nullable_map_avro_v1` | Nullable MAP keys on SDK reads; the ORC table retains unmerged primary-key files |
 | `reader_schema_cast_v1` | INT-to-STRING evolution outside native compatibility rules |
-| `reader_bitmap64_dv_v1` | Real bitmap64 DV files plus INT-to-STRING evolution, preventing raw-file bypass of the SDK check |
+| `reader_bitmap64_dv_v1` | Real `bitmap64` DV files with INT-to-STRING evolution (bypassing raw-file fast path to exercise native SDK DV + schema evolution) |
 | `reader_fallback_same_v1`, `reader_fallback_json_v1`, `reader_fallback_schema_v1` | Matching schemas, incompatible fallback format, and schema mismatch rejection |
 | `reader_mixed_partitions_v1` | One scan reads a Parquet partition with raw files and an Avro partition with native |
 | `reader_partial_groups_v1`, `reader_partial_retract_v1` | Independent sequence groups, composite ordering, late older updates, and field-level retraction |
@@ -299,9 +299,9 @@ See the [reader routing README](../../../fe/fe-core/src/main/java/com/starrocks/
 for the verified versions, compatibility boundaries and fallback reasons.
 
 The merge fixtures distinguish full-row replacement from partial updates using
-NULL inputs. Aggregation covers `sum` and `max`; first-row covers the compacted
-result. The boundary cases extend this with `product` fallback, independent/composite
-sequence groups, and representative delete policies; they do not cover every option combination. The global-index fixture checks FULL mode includes rows
+NULL inputs. Aggregation covers `sum`, `max`, and `product` (all supported natively in `paimon-cpp` 0.4.0); first-row covers the compacted
+result. The boundary cases extend this with independent/composite
+sequence groups and representative delete policies; they do not cover every option combination. The global-index fixture checks FULL mode includes rows
 written after index creation; these cases do not build or refresh indexes at runtime.
 
 Run the reader assertion helper tests from `test/` with
