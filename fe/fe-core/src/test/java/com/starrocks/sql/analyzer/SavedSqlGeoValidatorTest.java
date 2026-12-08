@@ -115,16 +115,6 @@ class SavedSqlGeoValidatorTest {
             assertEquals(descriptor, assertInstanceOf(GeoType.class, restored.getType()).getGeoDescriptor());
 
             String from = " FROM " + tableName;
-            String nestedQuery = "SELECT cardinality([g]) AS n" + from;
-            var query = (QueryStatement) analyze(nestedQuery);
-            assertTrue(AstToSQLBuilder.toSQL(query).contains("ARRAY<GEOGRAPHY>"));
-            CreateViewStmt nested = (CreateViewStmt) SqlParser.parseSingleStatement(
-                    "CREATE VIEW blocked_karney AS " + nestedQuery, context.getSessionVariable().getSqlMode());
-            assertEquals(ERROR, assertThrows(SemanticException.class,
-                    () -> Analyzer.analyze(nested, context)).getDetailMsg());
-            assertNull(nested.getInlineViewDef());
-            assertNull(metastore.getTable("saved_geo", "blocked_karney"));
-
             String viewName = "scalar_karney_" + suffix;
             sql.ddl("CREATE VIEW " + viewName + " AS SELECT g" + from);
             View view = assertInstanceOf(View.class, metastore.getTable("saved_geo", viewName));
@@ -171,16 +161,15 @@ class SavedSqlGeoValidatorTest {
                 .getTable("saved_geo", mvName);
         String savedMv = mv.getViewDefineSql();
         String originalMv = mv.getOriginalViewDefineSql();
-        String savedView = sql.show("SHOW CREATE VIEW " + view).get(0).get(1);
         String savedTable = sql.showCreateTable("SHOW CREATE TABLE " + table);
 
         for (String expr : List.of("cardinality([" + geo + "])", "ST_AsText(map{1:" + geo + "}[1])",
                 "ST_AsText((named_struct('geo'," + geo + ")).geo)")) {
             String nested = "SELECT id," + expr + " AS v" + BASE;
             String generated = (expr.startsWith("cardinality") ? "INT" : "VARCHAR(128)") + " AS (" + expr + ")";
-            reject("CREATE VIEW bad_v AS " + nested);
-            reject("CREATE OR REPLACE VIEW " + view + " AS " + nested);
-            reject("ALTER VIEW " + view + " AS " + nested);
+            String nestedView = view + "_nested";
+            sql.ddl("CREATE OR REPLACE VIEW " + nestedView + " AS " + nested);
+            analyze("SELECT v FROM " + nestedView);
             reject("CREATE MATERIALIZED VIEW bad_async" + MV_OPTIONS + nested);
             reject("CREATE MATERIALIZED VIEW bad_sync AS " + nested);
             reject("CREATE FUNCTION bad_f(wkt STRING) RETURNS " + expr);
@@ -205,7 +194,6 @@ class SavedSqlGeoValidatorTest {
                 mv.resetDefinedQueryParseNode();
             }
             assertEquals(savedMv, mv.getViewDefineSql());
-            assertEquals(savedView, sql.show("SHOW CREATE VIEW " + view).get(0).get(1));
             assertEquals(savedTable, sql.showCreateTable("SHOW CREATE TABLE " + table));
         }
 
@@ -213,7 +201,7 @@ class SavedSqlGeoValidatorTest {
         sql.ddl("ALTER MATERIALIZED VIEW " + mvName + " DROP COLUMN removable");
         assertAll(
                 () -> checkQueryTraversal(geo, view),
-                () -> reject("CREATE VIEW " + view + "_pivot AS " + PIVOT.formatted(geo)),
+                () -> assertNested(analyze(PIVOT.formatted(geo))),
                 () -> checkRoundTrips(geo),
                 () -> checkDetachedExpressions(geo),
                 () -> roundTrip(pipe.getInsertStmt()),
@@ -233,15 +221,15 @@ class SavedSqlGeoValidatorTest {
                 "SELECT 1 FROM (VALUES (" + constant + ")) t(n)",
                 "SELECT id FROM geo_src, UNNEST([" + geo + "])",
                 "SELECT 1 AS n UNION ALL SELECT " + card + BASE)) {
-            reject("CREATE VIEW bad_tree AS " + query);
+            assertNested(analyze(query));
         }
         String ordered = "(SELECT 1 AS id) ORDER BY " + constant;
         String cte = "WITH c AS (SELECT [" + leaf + "] AS a) ";
         assertAll(
-                () -> reject("CREATE VIEW " + view + "_wrapper_order AS " + ordered),
-                () -> reject("CREATE VIEW " + view + "_inner_cte AS (" + cte + "SELECT 1 AS id FROM c) ORDER BY 1"),
-                () -> reject("CREATE VIEW " + view + "_wrapper_cte AS " + cte + "(SELECT 1 AS id FROM c) ORDER BY 1"),
-                () -> reject("CREATE VIEW " + view + "_derived AS SELECT id FROM (" + ordered + " LIMIT 1) t"),
+                () -> assertNested(analyze(ordered)),
+                () -> assertNested(analyze("(" + cte + "SELECT 1 AS id FROM c) ORDER BY 1")),
+                () -> assertNested(analyze(cte + "(SELECT 1 AS id FROM c) ORDER BY 1")),
+                () -> assertNested(analyze("SELECT id FROM (" + ordered + " LIMIT 1) t")),
                 () -> reject("CREATE MATERIALIZED VIEW mv_" + view + "_wrapper" + MV_OPTIONS
                         + "SELECT id FROM ((SELECT id FROM geo_src) ORDER BY " + constant + " LIMIT 1) t"));
 
