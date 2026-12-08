@@ -3952,7 +3952,8 @@ TEST_P(PersistentIndexTest, test_immutable_shard_fixlen_and_varlen_roundtrip) {
 
 TEST_P(PersistentIndexTest, test_immutable_shard_skewed_moves_and_retries) {
     ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
-    const std::string base_dir = "./test_immutable_shard_skewed";
+    const std::string base_dir =
+            "./test_immutable_shard_skewed_" + std::to_string(GetParam().enable_pindex_compression);
     (void)fs::remove_all(base_dir);
     ASSERT_OK(fs::create_directories(base_dir));
     DeferOp cleanup([&]() { (void)fs::remove_all(base_dir); });
@@ -3960,7 +3961,8 @@ TEST_P(PersistentIndexTest, test_immutable_shard_skewed_moves_and_retries) {
     // Generate keys where a large fraction hash to page 0 (for npage = 16) while others spread out,
     // exercising both move_buckets (over-limit pages moving buckets to under-limit pages) and npage retries
     // when starting from npage_hint = 1.
-    auto run_skewed_case = [&](const std::string& tag, size_t key_size, size_t n_keys, size_t npage_hint) {
+    auto run_skewed_case = [&](const std::string& tag, size_t key_size, size_t n_keys, size_t npage_hint,
+                               bool expect_moves) {
         const std::string path = base_dir + "/idx_" + tag;
         std::vector<std::string> keys;
         std::vector<std::string> kv_bufs;
@@ -4010,6 +4012,9 @@ TEST_P(PersistentIndexTest, test_immutable_shard_skewed_moves_and_retries) {
         auto writer = std::make_unique<ImmutableIndexWriter>();
         ASSERT_OK(writer->init(path, EditVersion(1, 0), false));
         ASSERT_OK(writer->write_shard(key_size, npage_hint, 4096, 16, kv_refs));
+        if (expect_moves) {
+            ASSERT_GT(writer->_total_moved, 0) << "expected move_buckets to relocate buckets for tag=" << tag;
+        }
         ASSERT_OK(writer->finish());
 
         ASSIGN_OR_ABORT(auto rf, fs->new_random_access_file(path));
@@ -4025,78 +4030,143 @@ TEST_P(PersistentIndexTest, test_immutable_shard_skewed_moves_and_retries) {
     };
 
     // Start from npage_hint = 1 to force multiple npage retries + bucket movements on both fixlen and varlen.
-    run_skewed_case("fix8_retry", 8, 3000, 1);
-    run_skewed_case("fix16_retry", 16, 2500, 1);
-    run_skewed_case("varlen_retry", 0, 2000, 1);
-    // Start near tight npage_hint to heavily trigger move_buckets without needing huge retry jump.
-    run_skewed_case("fix8_moves", 8, 2500, 16);
+    run_skewed_case("fix8_retry", 8, 3000, 1, /*expect_moves=*/false);
+    run_skewed_case("fix16_retry", 16, 2500, 1, /*expect_moves=*/false);
+    run_skewed_case("varlen_retry", 0, 2000, 1, /*expect_moves=*/false);
+    // Start near tight npage_hint to heavily trigger move_buckets and explicitly verify shard->num_entry_moved > 0.
+    run_skewed_case("fix8_moves", 8, 2500, 16, /*expect_moves=*/true);
+    run_skewed_case("varlen_moves", 0, 1400, 16, /*expect_moves=*/true);
 }
 
 TEST_P(PersistentIndexTest, test_immutable_shard_bucket_uint8_overflow) {
     ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
-    const std::string base_dir = "./test_immutable_shard_uint8_overflow";
+    const std::string base_dir =
+            "./test_immutable_shard_uint8_overflow_" + std::to_string(GetParam().enable_pindex_compression);
     (void)fs::remove_all(base_dir);
     ASSERT_OK(fs::create_directories(base_dir));
     DeferOp cleanup([&]() { (void)fs::remove_all(base_dir); });
 
     // Regression test for uint8_t bucket_sizes wraparound when page_size > 4096:
-    // Select 260 distinct 4-byte keys whose real XXH3 hashes all have bucket == 0.
-    // On npage = 1 with page_size = 8192, all 260 keys (12 bytes each = 3120B + 256B tags <= 8192B)
-    // collide into bucket 0. Without a uint8_t overflow check before incrementing bucket_sizes[bid],
-    // bucket_sizes[0] wraps 255 -> 0 -> 4 and silently loses 256 entries.
-    const size_t kTargetKeys = 260;
-    const size_t kKeySize = 4;
-    const size_t kPageSize = 8192;
+    // Select 260 distinct keys whose real XXH3 hashes all have bucket == 0.
+    // On npage = 1 with page_size = 8192, all 260 small keys fit well under 8192 bytes in a single bucket.
+    // Without a uint8_t overflow check before incrementing bucket_sizes[bid], bucket_sizes[0] wraps
+    // 255 -> 0 -> 4 and silently loses 256 entries. Exercise both fixed-length and variable-length paths.
+    constexpr size_t kTargetKeys = 260;
+    constexpr size_t kPageSize = 8192;
 
-    std::vector<uint32_t> raw_keys;
-    std::vector<std::string> kv_bufs;
-    std::vector<IndexValue> values;
-    std::vector<KVRef> kv_refs;
-    std::vector<Slice> key_slices;
-    KeysInfo keys_info;
+    // 1. Fixed-length (key_size = 4) uint8_t bucket overflow
+    {
+        constexpr size_t kKeySize = 4;
+        std::vector<uint32_t> raw_keys;
+        std::vector<std::string> kv_bufs;
+        std::vector<IndexValue> values;
+        std::vector<KVRef> kv_refs;
+        std::vector<Slice> key_slices;
+        KeysInfo keys_info;
 
-    raw_keys.reserve(kTargetKeys);
-    kv_bufs.reserve(kTargetKeys);
-    values.reserve(kTargetKeys);
-    kv_refs.reserve(kTargetKeys);
-    key_slices.reserve(kTargetKeys);
-    keys_info.key_infos.reserve(kTargetKeys);
+        raw_keys.reserve(kTargetKeys);
+        kv_bufs.reserve(kTargetKeys);
+        values.reserve(kTargetKeys);
+        kv_refs.reserve(kTargetKeys);
+        key_slices.reserve(kTargetKeys);
+        keys_info.key_infos.reserve(kTargetKeys);
 
-    for (uint32_t k = 0; raw_keys.size() < kTargetKeys; k++) {
-        uint64_t h = key_index_hash(&k, kKeySize);
-        uint64_t bucket = (h >> 8) & 15ULL;
-        if (bucket != 0) {
-            continue;
+        for (uint32_t k = 0; raw_keys.size() < kTargetKeys; k++) {
+            uint64_t h = key_index_hash(&k, kKeySize);
+            uint64_t bucket = (h >> 8) & 15ULL;
+            if (bucket != 0) {
+                continue;
+            }
+            size_t idx = raw_keys.size();
+            raw_keys.push_back(k);
+            IndexValue val(static_cast<uint64_t>(k) * 7 + 3);
+            values.push_back(val);
+            std::string buf(kKeySize + kIndexValueSize, '\0');
+            memcpy(buf.data(), &k, kKeySize);
+            UNALIGNED_STORE64(buf.data() + kKeySize, val.get_value());
+            kv_bufs.push_back(std::move(buf));
+            kv_refs.emplace_back(reinterpret_cast<const uint8_t*>(kv_bufs.back().data()), h,
+                                 static_cast<uint16_t>(kv_bufs.back().size()));
+            key_slices.emplace_back(reinterpret_cast<const uint8_t*>(&raw_keys.back()), kKeySize);
+            keys_info.key_infos.emplace_back(static_cast<uint32_t>(idx), h);
         }
-        size_t idx = raw_keys.size();
-        raw_keys.push_back(k);
-        IndexValue val(static_cast<uint64_t>(k) * 7 + 3);
-        values.push_back(val);
-        std::string buf(kKeySize + kIndexValueSize, '\0');
-        memcpy(buf.data(), &k, kKeySize);
-        UNALIGNED_STORE64(buf.data() + kKeySize, val.get_value());
-        kv_bufs.push_back(std::move(buf));
-        kv_refs.emplace_back(reinterpret_cast<const uint8_t*>(kv_bufs.back().data()), h,
-                             static_cast<uint16_t>(kv_bufs.back().size()));
-        key_slices.emplace_back(reinterpret_cast<const uint8_t*>(&raw_keys.back()), kKeySize);
-        keys_info.key_infos.emplace_back(static_cast<uint32_t>(idx), h);
+
+        const std::string path = base_dir + "/idx_uint8_overflow_fixlen";
+        auto writer = std::make_unique<ImmutableIndexWriter>();
+        ASSERT_OK(writer->init(path, EditVersion(1, 0), false));
+        ASSERT_OK(writer->write_shard(kKeySize, /*npage_hint=*/1, kPageSize, /*nbucket=*/16, kv_refs));
+        ASSERT_GT(writer->_meta.shards(0).npage(), 1) << "fixlen uint8 overflow must force npage retry";
+        ASSERT_OK(writer->finish());
+
+        ASSIGN_OR_ABORT(auto rf, fs->new_random_access_file(path));
+        ASSIGN_OR_ABORT(auto idx, ImmutableIndex::load(std::move(rf), true));
+
+        std::vector<IndexValue> got(kTargetKeys);
+        KeysInfo found;
+        ASSERT_OK(idx->get(kTargetKeys, key_slices.data(), keys_info, got.data(), &found, kKeySize));
+        ASSERT_EQ(kTargetKeys, found.size());
+        for (size_t i = 0; i < kTargetKeys; i++) {
+            ASSERT_EQ(values[i], got[i]) << "fixlen i=" << i;
+        }
     }
 
-    const std::string path = base_dir + "/idx_uint8_overflow";
-    auto writer = std::make_unique<ImmutableIndexWriter>();
-    ASSERT_OK(writer->init(path, EditVersion(1, 0), false));
-    ASSERT_OK(writer->write_shard(kKeySize, /*npage_hint=*/1, kPageSize, /*nbucket=*/16, kv_refs));
-    ASSERT_OK(writer->finish());
+    // 2. Variable-length (key_size = 0) uint8_t bucket overflow on page_size = 8192
+    {
+        std::vector<std::string> keys;
+        std::vector<std::string> kv_bufs;
+        std::vector<IndexValue> values;
+        std::vector<KVRef> kv_refs;
+        std::vector<Slice> key_slices;
+        KeysInfo keys_info;
 
-    ASSIGN_OR_ABORT(auto rf, fs->new_random_access_file(path));
-    ASSIGN_OR_ABORT(auto idx, ImmutableIndex::load(std::move(rf), true));
+        keys.reserve(kTargetKeys);
+        kv_bufs.reserve(kTargetKeys);
+        values.reserve(kTargetKeys);
+        kv_refs.reserve(kTargetKeys);
+        key_slices.reserve(kTargetKeys);
+        keys_info.key_infos.reserve(kTargetKeys);
 
-    std::vector<IndexValue> got(kTargetKeys);
-    KeysInfo found;
-    ASSERT_OK(idx->get(kTargetKeys, key_slices.data(), keys_info, got.data(), &found, kKeySize));
-    ASSERT_EQ(kTargetKeys, found.size());
-    for (size_t i = 0; i < kTargetKeys; i++) {
-        ASSERT_EQ(values[i], got[i]) << "i=" << i;
+        for (uint32_t k = 0; keys.size() < kTargetKeys; k++) {
+            // Mix 4-byte and 5-byte varlen keys so total size of 260 entries (~3.5KB) stays well below 8192B.
+            size_t len = (k % 2 == 0) ? 4 : 5;
+            std::string key(len, 'v');
+            memcpy(key.data(), &k, sizeof(k));
+            uint64_t h = key_index_hash(key.data(), key.size());
+            uint64_t bucket = (h >> 8) & 15ULL;
+            if (bucket != 0) {
+                continue;
+            }
+            size_t idx = keys.size();
+            keys.push_back(std::move(key));
+            IndexValue val(static_cast<uint64_t>(k) * 13 + 9);
+            values.push_back(val);
+            std::string buf(keys.back().size() + kIndexValueSize, '\0');
+            memcpy(buf.data(), keys.back().data(), keys.back().size());
+            UNALIGNED_STORE64(buf.data() + keys.back().size(), val.get_value());
+            kv_bufs.push_back(std::move(buf));
+            kv_refs.emplace_back(reinterpret_cast<const uint8_t*>(kv_bufs.back().data()), h,
+                                 static_cast<uint16_t>(kv_bufs.back().size()));
+            key_slices.emplace_back(keys.back().data(), keys.back().size());
+            keys_info.key_infos.emplace_back(static_cast<uint32_t>(idx), h);
+        }
+
+        const std::string path = base_dir + "/idx_uint8_overflow_varlen";
+        auto writer = std::make_unique<ImmutableIndexWriter>();
+        ASSERT_OK(writer->init(path, EditVersion(1, 0), false));
+        ASSERT_OK(writer->write_shard(/*key_size=*/0, /*npage_hint=*/1, kPageSize, /*nbucket=*/16, kv_refs));
+        ASSERT_GT(writer->_meta.shards(0).npage(), 1) << "varlen uint8 overflow must force npage retry";
+        ASSERT_OK(writer->finish());
+
+        ASSIGN_OR_ABORT(auto rf, fs->new_random_access_file(path));
+        ASSIGN_OR_ABORT(auto idx, ImmutableIndex::load(std::move(rf), true));
+
+        std::vector<IndexValue> got(kTargetKeys);
+        KeysInfo found;
+        ASSERT_OK(idx->get(kTargetKeys, key_slices.data(), keys_info, got.data(), &found, /*key_size=*/0));
+        ASSERT_EQ(kTargetKeys, found.size());
+        for (size_t i = 0; i < kTargetKeys; i++) {
+            ASSERT_EQ(values[i], got[i]) << "varlen i=" << i;
+        }
     }
 }
 
@@ -4194,6 +4264,158 @@ TEST_P(PersistentIndexTest, test_immutable_shard_full_last_page_trailing_empty_b
     KeysInfo missing_found;
     ASSERT_OK(idx->get(1, &missing_slice, missing_info, &missing_got, &missing_found, kKeySize));
     ASSERT_EQ(0, missing_found.size());
+}
+
+TEST_P(PersistentIndexTest, test_immutable_shard_small_nbucket) {
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
+    const std::string base_dir =
+            "./test_immutable_shard_small_nbucket_" + std::to_string(GetParam().enable_pindex_compression);
+    (void)fs::remove_all(base_dir);
+    ASSERT_OK(fs::create_directories(base_dir));
+    DeferOp cleanup([&]() { (void)fs::remove_all(base_dir); });
+
+    // Exercise the `!full_buckets` (nbucket < kBucketPerPage == 16) modulo path for both
+    // fixed-length and variable-length shards across nbucket = 1, 4, and 7.
+    auto run_small_nbucket = [&](const std::string& tag, size_t key_size, size_t nbucket, size_t n_keys) {
+        const std::string path = base_dir + "/idx_" + tag;
+        std::vector<std::string> keys(n_keys);
+        std::vector<std::string> kv_bufs(n_keys);
+        std::vector<IndexValue> values(n_keys);
+        std::vector<KVRef> kv_refs;
+        std::vector<Slice> key_slices;
+        KeysInfo keys_info;
+
+        kv_refs.reserve(n_keys);
+        key_slices.reserve(n_keys);
+        keys_info.key_infos.reserve(n_keys);
+
+        for (size_t i = 0; i < n_keys; i++) {
+            if (key_size != 0) {
+                keys[i].assign(key_size, '\0');
+                uint64_t v = static_cast<uint64_t>(i) + 1000;
+                memcpy(keys[i].data(), &v, std::min(key_size, sizeof(v)));
+            } else {
+                keys[i] = "small_nb_" + std::to_string(i) + "_" + std::string(i % 19, 'a');
+            }
+            values[i] = IndexValue(i * 17 + 11);
+            kv_bufs[i].resize(keys[i].size() + kIndexValueSize);
+            memcpy(kv_bufs[i].data(), keys[i].data(), keys[i].size());
+            UNALIGNED_STORE64(kv_bufs[i].data() + keys[i].size(), values[i].get_value());
+            uint64_t h = key_index_hash(keys[i].data(), keys[i].size());
+            kv_refs.emplace_back(reinterpret_cast<const uint8_t*>(kv_bufs[i].data()), h,
+                                 static_cast<uint16_t>(kv_bufs[i].size()));
+            key_slices.emplace_back(keys[i].data(), keys[i].size());
+            keys_info.key_infos.emplace_back(static_cast<uint32_t>(i), h);
+        }
+
+        auto writer = std::make_unique<ImmutableIndexWriter>();
+        ASSERT_OK(writer->init(path, EditVersion(1, 0), false));
+        ASSERT_OK(writer->write_shard(key_size, /*npage_hint=*/2, /*page_size=*/4096, nbucket, kv_refs));
+        ASSERT_OK(writer->finish());
+
+        ASSIGN_OR_ABORT(auto rf, fs->new_random_access_file(path));
+        ASSIGN_OR_ABORT(auto idx, ImmutableIndex::load(std::move(rf), true));
+
+        std::vector<IndexValue> got(n_keys);
+        KeysInfo found;
+        ASSERT_OK(idx->get(n_keys, key_slices.data(), keys_info, got.data(), &found, key_size));
+        ASSERT_EQ(n_keys, found.size()) << "tag=" << tag;
+        for (size_t i = 0; i < n_keys; i++) {
+            ASSERT_EQ(values[i], got[i]) << "tag=" << tag << " i=" << i;
+        }
+
+        // Also verify absent-key lookups do not false-hit.
+        std::string absent_key = (key_size != 0) ? std::string(key_size, '\xff') : std::string("absent_small_nb_key");
+        Slice absent_slice(absent_key.data(), absent_key.size());
+        KeysInfo absent_info;
+        absent_info.key_infos.emplace_back(0, key_index_hash(absent_key.data(), absent_key.size()));
+        IndexValue absent_got = IndexValue(0);
+        KeysInfo absent_found;
+        ASSERT_OK(idx->get(1, &absent_slice, absent_info, &absent_got, &absent_found, key_size));
+        ASSERT_EQ(0, absent_found.size()) << "tag=" << tag;
+    };
+
+    for (size_t nb : {size_t(1), size_t(4), size_t(7)}) {
+        run_small_nbucket("fix8_nb" + std::to_string(nb), 8, nb, 200);
+        run_small_nbucket("varlen_nb" + std::to_string(nb), 0, nb, 150);
+    }
+}
+
+TEST_P(PersistentIndexTest, test_immutable_shard_large_page_size_max_npack) {
+    ASSIGN_OR_ABORT(auto fs, FileSystemFactory::CreateSharedFromString("posix://"));
+    const std::string base_dir =
+            "./test_immutable_shard_large_page_" + std::to_string(GetParam().enable_pindex_compression);
+    (void)fs::remove_all(base_dir);
+    ASSERT_OK(fs::create_directories(base_dir));
+    DeferOp cleanup([&]() { (void)fs::remove_all(base_dir); });
+
+    // Exercise page_size >= 16384 where page_pack_size_limit == (page_size - 64) / (page_size / 256) == 255.
+    // On npage = 2 with all fixed-length keys hashing to page 0 (page_hash % 2 == 0):
+    // - page 0 overflows 255 packs and triggers find_buckets_to_move + move_buckets,
+    // - page 1 starts completely empty (0 packs used -> 255 free packs), pushing MoveDest(255, 1)
+    //   which exercises dest_head[255] and the highest bit (bit 63 of occupied[3]) in move_buckets.
+    auto run_large_page_case = [&](const std::string& tag, size_t key_size, size_t page_size, size_t n_keys) {
+        const std::string path = base_dir + "/idx_" + tag;
+        std::vector<std::string> keys;
+        std::vector<std::string> kv_bufs;
+        std::vector<IndexValue> values;
+        std::vector<KVRef> kv_refs;
+        std::vector<Slice> key_slices;
+        KeysInfo keys_info;
+
+        keys.reserve(n_keys);
+        kv_bufs.reserve(n_keys);
+        values.reserve(n_keys);
+        kv_refs.reserve(n_keys);
+        key_slices.reserve(n_keys);
+        keys_info.key_infos.reserve(n_keys);
+
+        for (uint64_t candidate = 0; keys.size() < n_keys; candidate++) {
+            std::string k(key_size, '\0');
+            memcpy(k.data(), &candidate, std::min(key_size, sizeof(candidate)));
+            uint64_t h = key_index_hash(k.data(), k.size());
+            uint64_t page_hash = (h >> 16) & 0xffffffffULL;
+            if (page_hash % 2 != 0) {
+                continue;
+            }
+            size_t idx = keys.size();
+            keys.push_back(std::move(k));
+            IndexValue val(candidate * 19 + 2);
+            values.push_back(val);
+            std::string buf(key_size + kIndexValueSize, '\0');
+            memcpy(buf.data(), keys.back().data(), key_size);
+            UNALIGNED_STORE64(buf.data() + key_size, val.get_value());
+            kv_bufs.push_back(std::move(buf));
+            kv_refs.emplace_back(reinterpret_cast<const uint8_t*>(kv_bufs.back().data()), h,
+                                 static_cast<uint16_t>(kv_bufs.back().size()));
+            key_slices.emplace_back(keys.back().data(), key_size);
+            keys_info.key_infos.emplace_back(static_cast<uint32_t>(idx), h);
+        }
+
+        auto writer = std::make_unique<ImmutableIndexWriter>();
+        ASSERT_OK(writer->init(path, EditVersion(1, 0), false));
+        ASSERT_OK(writer->write_shard(key_size, /*npage_hint=*/2, page_size, /*nbucket=*/16, kv_refs));
+        ASSERT_EQ(2, writer->_meta.shards(0).npage())
+                << "expected npage == 2 without retry so empty page 1 exercises npack == 255 for tag=" << tag;
+        ASSERT_GT(writer->_total_moved, 0) << "expected bucket moves onto empty npack==255 page for tag=" << tag;
+        ASSERT_OK(writer->finish());
+
+        ASSIGN_OR_ABORT(auto rf, fs->new_random_access_file(path));
+        ASSIGN_OR_ABORT(auto idx, ImmutableIndex::load(std::move(rf), true));
+
+        std::vector<IndexValue> got(n_keys);
+        KeysInfo found;
+        ASSERT_OK(idx->get(n_keys, key_slices.data(), keys_info, got.data(), &found, key_size));
+        ASSERT_EQ(n_keys, found.size()) << "tag=" << tag;
+        for (size_t i = 0; i < n_keys; i++) {
+            ASSERT_EQ(values[i], got[i]) << "tag=" << tag << " i=" << i;
+        }
+    };
+
+    // page_size = 16384 (pack_size = 64, limit = 255): 1300 fix8 keys (~22KB) overflow page 0 onto empty page 1.
+    run_large_page_case("ps16k_fix8", 8, 16384, 1300);
+    // page_size = 65536 (pack_size = 256, limit = 255): 1200 fix64 keys (~88KB) overflow page 0 onto empty page 1.
+    run_large_page_case("ps64k_fix64", 64, 65536, 1200);
 }
 
 INSTANTIATE_TEST_SUITE_P(PersistentIndexTest, PersistentIndexTest,
