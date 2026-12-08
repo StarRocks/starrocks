@@ -349,6 +349,46 @@ public class JsonPathRewriteTest extends PlanTestBase {
     }
 
     /*
+     * CAST(c2->'$.k' AS CHAR) is normalized to a CHAR get_json_string, and the v2 rewrite replaces that by the
+     * VARCHAR extended column, so a CHAR output column is assigned a VARCHAR column that has a global dict. The CHAR
+     * output became a dict column, which DecodeContext does not handle: one that decodes VARCHAR dict columns only
+     * failed the plan, and one that decodes any column ref rewrote an expression over the column onto its codes,
+     * so upper() and concat() crashed the CN, a LIKE above a TopN dropped rows and max(upper()) failed the plan.
+     * The CHAR output is decoded in the projection now, and the sub-column still reads through its dict.
+     */
+    @ParameterizedTest
+    @MethodSource("charCastOfJsonPathCases")
+    public void testCharCastOfJsonPathWithGlobalDict(String sql) throws Exception {
+        connectContext.getSessionVariable().setEnableJSONV2Rewrite(true);
+        connectContext.getSessionVariable().setEnableJSONV2DictOpt(true);
+        connectContext.getSessionVariable().setUseLowCardinalityOptimizeV2(true);
+        connectContext.getSessionVariable().setEnableLowCardinalityOptimize(true);
+        String plan = getFragmentPlan(sql);
+        assertContains(plan, "c2.f30", "DictDecode(");
+        assertNotContains(plan, "DictDefine(");
+    }
+
+    private static Stream<Arguments> charCastOfJsonPathCases() {
+        return of(
+                Arguments.of("select cast(c2->'$.f30' as char) s from extend_predicate2 order by s"),
+                Arguments.of("select cast(c2->'$.f30' as char) s, count(*) from extend_predicate2 group by s"),
+                Arguments.of("select min(cast(c2->'$.f30' as char)), max(cast(c2->'$.f30' as char)) " +
+                        "from extend_predicate2"),
+                Arguments.of("select c1, cast(c2->'$.f30' as char) s from extend_predicate2 order by c1"),
+                Arguments.of("select upper(s) from (select cast(c2->'$.f30' as char) s from extend_predicate2 " +
+                        "group by s) x"),
+                Arguments.of("select concat(s, '_x'), length(s) from (select cast(c2->'$.f30' as char) s " +
+                        "from extend_predicate2 group by s) x"),
+                Arguments.of("select s from (select cast(c2->'$.f30' as char) s from extend_predicate2 order by s " +
+                        "limit 5) x where s like 'a%'"),
+                Arguments.of("select s, case when s = 'x' then 1 else 0 end from (select cast(c2->'$.f30' as char) s " +
+                        "from extend_predicate2 group by s) x"),
+                Arguments.of("select max(upper(s)) from (select cast(c2->'$.f30' as char) s from extend_predicate2 " +
+                        "group by s) x")
+        );
+    }
+
+    /*
      * @see https://github.com/StarRocks/starrocks/issues/64124
      * Test case for issue: transparent_mv_rewrite_mode conflicts with cbo_json_v2_rewrite
      * This reproduces the bug where JsonPathRewriteRule creates extended columns based on
