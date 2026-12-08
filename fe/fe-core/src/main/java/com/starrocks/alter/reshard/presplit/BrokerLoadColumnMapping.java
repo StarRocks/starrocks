@@ -86,8 +86,9 @@ final class BrokerLoadColumnMapping {
     private static final Logger LOG = LogManager.getLogger(BrokerLoadColumnMapping.class);
 
     /**
-     * The literals the sampler parses back from their rendered SQL as themselves, matched by exact class. A DATE,
-     * DATETIME or binary literal renders as a plain string, which the sampler reads back as a string.
+     * The literals the sampler parses back from their rendered SQL as themselves, matched by exact class. A binary
+     * literal renders as a plain string, which the sampler reads back as a string. A DATE or DATETIME literal renders
+     * with its keyword and reads back as itself, but is not admitted yet.
      */
     private static final Set<Class<?>> LITERALS_READ_BACK_AS_THEMSELVES = Set.of(IntLiteral.class,
             LargeIntLiteral.class, StringLiteral.class, BoolLiteral.class, NullLiteral.class, DecimalLiteral.class,

@@ -82,7 +82,8 @@ public enum SkipReason {
     /**
      * A Broker Load WHERE clause the sampler cannot evaluate the way the load does: it reads a column
      * the load computes, fills with its default or negates, or a column a SET expression also reads; it
-     * holds a DATE, DATETIME or binary literal, which the sample would read back as a string, or a CAST
+     * holds a binary literal, which the sample would read back as a string, or a DATE or DATETIME literal,
+     * which the sampler does not admit yet, or a CAST
      * to a type whose SQL spelling reads back as another type (DECIMALV2); it holds an IN list the load
      * parsed as a large IN predicate, or one long enough for the sample's own session to parse as one; a
      * data description's WHERE is not BOOLEAN on its own; it reads a value that depends on the clock or
