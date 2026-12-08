@@ -3310,13 +3310,18 @@ public class IcebergMetadataTest extends TableTestBase {
 
     private double manifestPrunedRowCount(IcebergMetadata metadata, IcebergTable icebergTable,
                                           TestTables.TestTable table, ScalarOperator predicate) {
+        return manifestPrunedRowCount(metadata, icebergTable, table.currentSnapshot().snapshotId(), predicate);
+    }
+
+    private double manifestPrunedRowCount(IcebergMetadata metadata, IcebergTable icebergTable,
+                                          long snapshotId, ScalarOperator predicate) {
         Map<ColumnRefOperator, Column> colMap = new HashMap<>();
         colMap.put(new ColumnRefOperator(3, VARCHAR, "k2", true), new Column("k2", VARCHAR));
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
         // Force the manifest-statistics path (Path C) explicitly, so the test does not depend on the
         // default of enableIcebergColumnStatistics staying false.
         context.getSessionVariable().setEnableIcebergColumnStatistics(false);
-        TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId()));
+        TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(snapshotId));
         return metadata.getTableStatistics(context, icebergTable, colMap, null, predicate, -1, versionRange)
                 .getOutputRowCount();
     }

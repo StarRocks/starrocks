@@ -232,7 +232,7 @@ public class IcebergStatisticProvider {
 
         Long ndv = colIdToNdv.get(fieldId);
         if (ndv != null) {
-            builder.setDistinctValuesCount(Math.max(Math.min(ndv, icebergStats.getRecordCount()), 1));
+            builder.setDistinctValuesCount(Math.max(Math.min(ndv, icebergStats.getLiveRecordCount()), 1));
             builder.setType(ColumnStatistic.StatisticType.ESTIMATE);
         } else {
             double estimatedNdv = estimateNdvFallback(fieldId, icebergStats);
@@ -261,7 +261,7 @@ public class IcebergStatisticProvider {
         int typeWidthHint = icebergTypeWidthBytes(fieldId, icebergStats);
         return ConnectorNdvEstimator.estimate(
                 category, minDouble, maxDouble, colSizeBytes, colSizeRcnt,
-                icebergStats.getRecordCount(), typeWidthHint);
+                icebergStats.getLiveRecordCount(), typeWidthHint);
     }
 
     /**
