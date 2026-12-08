@@ -98,22 +98,9 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
 
     @Test
     public void testSSB10() throws Exception {
-<<<<<<< HEAD
-        Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(getDumpInfoFromFile("query_dump/ssb10"));
-        Assertions.assertTrue(replayPair.second.contains("  14:Project\n" +
-                "  |  output columns:\n" +
-                "  |  13 <-> [13: lo_revenue, INT, false]\n" +
-                "  |  22 <-> [22: d_year, INT, false]\n" +
-                "  |  38 <-> [38: c_city, VARCHAR, false]\n" +
-                "  |  46 <-> [46: s_city, VARCHAR, false]\n" +
-                "  |  cardinality: 28532"), replayPair.second);
-        Assertions.assertTrue(replayPair.second.contains("  |----7:EXCHANGE\n" +
-                "  |       distribution type: BROADCAST\n" +
-                "  |       cardinality: 30"), replayPair.second);
-=======
         try {
             FeConstants.USE_MOCK_DICT_MANAGER = true;
-            Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(getDumpInfoFromFile("query_dump/ssb10"), SV);
+            Pair<QueryDumpInfo, String> replayPair = getCostPlanFragment(getDumpInfoFromFile("query_dump/ssb10"));
             Assertions.assertTrue(replayPair.second.contains("  14:Project\n" +
                     "  |  output columns:\n" +
                     "  |  13 <-> [13: lo_revenue, INT, false]\n" +
@@ -127,7 +114,6 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
         } finally {
             FeConstants.USE_MOCK_DICT_MANAGER = false;
         }
->>>>>>> 4eaea65 ([Enhancement] Enabling dictification for physical filter (#71093))
     }
 
     // Low-cardinality global dictionary replay: the dump carries the real global dict (captured via the new
@@ -358,21 +344,10 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
 
     @Test
     public void testMultiCountDistinct() throws Exception {
-<<<<<<< HEAD
-        Pair<QueryDumpInfo, String> replayPair =
-                getPlanFragment(getDumpInfoFromFile("query_dump/multi_count_distinct"), null, TExplainLevel.NORMAL);
-        String plan = replayPair.second;
-        Assertions.assertTrue(plan.contains("AGGREGATE (update serialize)\n" +
-                "  |  STREAMING\n" +
-                "  |  output: multi_distinct_count(6: order_id), multi_distinct_count(11: delivery_phone)," +
-                " multi_distinct_count(128: case), max(103: count)\n" +
-                "  |  group by: 40: city, 116: division_en, 104: department, 106: category, 126: concat, " +
-                "127: concat, 9: upc, 108: upc_desc"), plan);
-=======
         try {
             FeConstants.USE_MOCK_DICT_MANAGER = true;
             Pair<QueryDumpInfo, String> replayPair =
-                    getPlanFragment(getDumpInfoFromFile("query_dump/multi_count_distinct"), SV, TExplainLevel.NORMAL);
+                    getPlanFragment(getDumpInfoFromFile("query_dump/multi_count_distinct"), null, TExplainLevel.NORMAL);
             String plan = replayPair.second;
             Assertions.assertTrue(plan.contains("AGGREGATE (update serialize)\n" +
                     "  |  STREAMING\n" +
@@ -383,7 +358,6 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
         } finally {
             FeConstants.USE_MOCK_DICT_MANAGER = false;
         }
->>>>>>> 4eaea65 ([Enhancement] Enabling dictification for physical filter (#71093))
     }
 
     @Test
@@ -433,24 +407,16 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
 
     @Test
     public void testLogicalAggWithOneTablet() throws Exception {
-<<<<<<< HEAD
-        Pair<QueryDumpInfo, String> replayPair =
-                getPlanFragment(getDumpInfoFromFile("query_dump/local_agg_with_one_tablet"), null,
-                        TExplainLevel.NORMAL);
-        Assertions.assertTrue(replayPair.second.contains("1:AGGREGATE (update finalize)\n" +
-                "  |  output: multi_distinct_count(4: t0d)"), replayPair.second);
-=======
         try {
             FeConstants.USE_MOCK_DICT_MANAGER = true;
             Pair<QueryDumpInfo, String> replayPair =
-                    getPlanFragment(getDumpInfoFromFile("query_dump/local_agg_with_one_tablet"), SV,
+                    getPlanFragment(getDumpInfoFromFile("query_dump/local_agg_with_one_tablet"), null,
                             TExplainLevel.NORMAL);
             Assertions.assertTrue(replayPair.second.contains("1:AGGREGATE (update finalize)\n" +
                     "  |  output: multi_distinct_count(9: t0d)"), replayPair.second);
         } finally {
             FeConstants.USE_MOCK_DICT_MANAGER = false;
         }
->>>>>>> 4eaea65 ([Enhancement] Enabling dictification for physical filter (#71093))
     }
 
     @Test
@@ -896,21 +862,10 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
 
     @Test
     public void testListPartitionPrunerWithNEExpr() throws Exception {
-<<<<<<< HEAD
-        Pair<QueryDumpInfo, String> replayPair =
-                getCostPlanFragment(getDumpInfoFromFile("query_dump/list_partition_prune_dump"));
-        // partitions should not be pruned
-        Assertions.assertTrue(!replayPair.second.contains("partitionsRatio=2/3, tabletsRatio=20/20"), replayPair.second);
-        Assertions.assertTrue(replayPair.second.contains("0:OlapScanNode\n" +
-                "     table: partitions2_keys311, rollup: partitions2_keys311\n" +
-                "     preAggregation: on\n" +
-                "     Predicates: [7: undef_signed_not_null, VARCHAR, false] != 'j'\n" +
-                "     partitionsRatio=3/3, tabletsRatio=30/30"), replayPair.second);
-=======
         try {
             FeConstants.USE_MOCK_DICT_MANAGER = true;
             Pair<QueryDumpInfo, String> replayPair =
-                    getCostPlanFragment(getDumpInfoFromFile("query_dump/list_partition_prune_dump"), SV);
+                    getCostPlanFragment(getDumpInfoFromFile("query_dump/list_partition_prune_dump"));
             // partitions should not be pruned
             Assertions.assertTrue(!replayPair.second.contains("partitionsRatio=2/3, tabletsRatio=20/20"),
                     replayPair.second);
@@ -923,7 +878,6 @@ public class ReplayFromDumpTest extends ReplayFromDumpTestBase {
         } finally {
             FeConstants.USE_MOCK_DICT_MANAGER = false;
         }
->>>>>>> 4eaea65 ([Enhancement] Enabling dictification for physical filter (#71093))
     }
 
     @Test
