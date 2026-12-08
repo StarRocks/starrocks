@@ -33,10 +33,8 @@ import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergCatalog;
 import com.starrocks.connector.iceberg.IcebergCatalogProperties;
 import com.starrocks.connector.iceberg.IcebergConnectorScanRangeSource;
-import com.starrocks.connector.iceberg.IcebergGetRemoteFilesParams;
 import com.starrocks.connector.iceberg.IcebergMORParams;
 import com.starrocks.connector.iceberg.IcebergMetadata;
-import com.starrocks.connector.iceberg.IcebergRemoteFileInfo;
 import com.starrocks.connector.iceberg.IcebergTableMORParams;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.connector.metastore.MetastoreTable;
@@ -73,7 +71,6 @@ import org.apache.iceberg.IncrementalAppendScan;
 import org.apache.iceberg.StarRocksIcebergTableScan;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.util.TableScanUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -476,41 +473,6 @@ public class ExternalResourceCleanupTest {
     }
 
     @Test
-    public void testIcebergMetadataUsesCachedSplitTasks() throws Exception {
-        ExecutorService exec = Executors.newSingleThreadExecutor();
-        IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
-        IcebergCatalogProperties catalogProps = new IcebergCatalogProperties(
-                java.util.Map.of(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, "hive"));
-        IcebergMetadata metadata = new IcebergMetadata("ice", new HdfsEnvironment(new java.util.HashMap<>()),
-                icebergCatalog, exec, catalogProps);
-
-        IcebergTable table = Mockito.mock(IcebergTable.class);
-        Mockito.when(table.getCatalogDBName()).thenReturn("db");
-        Mockito.when(table.getCatalogTableName()).thenReturn("tbl");
-
-        IcebergGetRemoteFilesParams.Builder builder = IcebergGetRemoteFilesParams.newBuilder();
-        builder.setTableVersionRange(TvrTableSnapshot.of(Optional.of(1L)));
-        builder.setPredicate(ConstantOperator.TRUE);
-        builder.setAllParams(IcebergTableMORParams.EMPTY);
-        builder.setParams(IcebergMORParams.EMPTY);
-        IcebergGetRemoteFilesParams params = (IcebergGetRemoteFilesParams) builder.build();
-        PredicateSearchKey key = PredicateSearchKey.of("db", "tbl", params);
-
-        FileScanTask task = Mockito.mock(FileScanTask.class);
-        Field splitField = IcebergMetadata.class.getDeclaredField("splitTasks");
-        splitField.setAccessible(true);
-        @SuppressWarnings("unchecked")
-        Map<PredicateSearchKey, List<FileScanTask>> splitTasks =
-                (Map<PredicateSearchKey, List<FileScanTask>>) splitField.get(metadata);
-        splitTasks.put(key, List.of(task));
-
-        com.starrocks.connector.RemoteFileInfoSource source = metadata.getRemoteFilesAsync(table, params);
-        Assertions.assertTrue(source.hasMoreOutput());
-        IcebergRemoteFileInfo info = (IcebergRemoteFileInfo) source.getOutput();
-        Assertions.assertEquals(task, info.getFileScanTask());
-    }
-
-    @Test
     public void testIcebergMetadataEmptyVersionIterator() throws Exception {
         IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
         IcebergCatalogProperties catalogProps = new IcebergCatalogProperties(
@@ -767,6 +729,7 @@ public class ExternalResourceCleanupTest {
     }
 
     @Test
+<<<<<<< HEAD
     public void testIcebergMetadataIteratorThrowsIOException() throws Exception {
         ExecutorService exec = Executors.newSingleThreadExecutor();
         IcebergCatalog icebergCatalog = Mockito.mock(IcebergCatalog.class);
@@ -847,6 +810,8 @@ public class ExternalResourceCleanupTest {
     }
 
     @Test
+=======
+>>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     public void testDeltaLakeMetadataIteratorThrowsIOException() throws Exception {
         DeltaMetastoreOperations deltaOps = Mockito.mock(DeltaMetastoreOperations.class);
         DeltaLakeMetadata metadata = new DeltaLakeMetadata(

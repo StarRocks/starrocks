@@ -673,10 +673,11 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 表达式中允许的最大子表达式数量。
 - 引入版本: -
 
-### `external_scan_stats_max_delete_files`
+### `external_scan_stats_planning_budget_ms`
 
-- 默认值: 100000
+- 默认值: 500
 - 类型: Long
+<<<<<<< StarRocks
 - 单位: 个
 - 是否可变: Yes
 - 描述: 一个 snapshot 最多可以包含多少个 delete 文件（position delete、equality delete 或 deletion vector），同时还允许通过 `iceberg_column_statistics_auto_max_data_files` 描述的自动路径使用文件级统计信息。文件级规划会为每个被规划的数据文件复制与其匹配的 delete 文件，因此开销同时随 delete 文件数增长；超过该上限的 snapshot 继续使用开销较小的 manifest 级行数估算。文件级路径统计的是数据文件的行数，不会扣除 delete 文件，因此行数是高估（对优化器来说是安全的方向）。equality delete 还会按其可能匹配的数据文件数做保守限制：一个 equality delete 文件会作用于其分区内的所有数据文件，超过该上限、或者 snapshot 有 delete 文件但没有报告 equality delete 计数时，继续使用 manifest 级估算。设置为 `0` 时，对包含 delete 文件的 snapshot 关闭文件级统计信息；不含 delete 文件的 snapshot 不受该配置项限制。该配置项以通用外表扫描命名，其它表格式也可以使用同一上限。
@@ -687,8 +688,11 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 默认值: hybrid
 - 类型: String
 - 单位: -
+=======
+- 单位: 毫秒
+>>>>>>> celerdata-enterprise
 - 是否可变: Yes
-- 描述: 对于已经收集（`ANALYZE`）统计信息的外表，优化器估算扫描统计信息所用的策略。取值：`hybrid` 的行数取自所读快照的文件级表格式元数据（目前为 Iceberg），列分布（NDV、NULL 比例、直方图）取自收集的统计信息；对其它表格式、元数据不是文件级、或者分区列上的谓词不能被分区裁剪完全吸收时，退回 `analyze`。`analyze` 使用收集的统计信息估算行数，分区列上的谓词用分区级统计信息估算。
+- 描述: 一个外表扫描为获取文件级统计信息读取表元数据可花费的规划时间（目前是 Iceberg snapshot 的 manifest entry：选中分区的行数并扣除 deletion vector；打开会话变量 `enable_iceberg_column_statistics` 时还包括聚合后的列上下界）。只读取扫描在内存中缓存的 manifest entry：manifest 不在内存中的扫描使用开销更小的估算，因此一张表的第一次查询可能要等查询把其 manifest 缓存后才会用上文件级统计信息。读取前根据要打开的 manifest 数和要解码的 entry 数预估耗时；预估超过预算的扫描使用开销更小的估算（manifest list、ANALYZE 统计信息或默认值），实际收集超过预算的 1.5 倍时放弃。entry 以流式读取，不保留文件列表，不影响扫描的增量 scan range 下发。增量读和带 LIMIT 的扫描不使用。设置为 `0` 关闭文件级统计信息；设置为负值（如 `-1`）表示不限时，并且也会读取不在内存中的 manifest（用于需要稳定文件级统计信息的测试）。
 - 引入版本: -
 
 ### `histogram_batch_insert_buffer_size`

@@ -38,8 +38,11 @@ public interface ScanStatsSources {
      */
     Statistics connectorMetadata(ScanStatsRequest request);
 
-    /** A cheap, snapshot-bound cost estimate; null when partition statistics are not supported for this scan. */
-    default PartitionStatsPlan partitionMetadata(ScanStatsRequest request) {
+    /**
+     * The file-level metadata statistics source of the scan, prepared but not read; null when the format has none or
+     * it cannot answer this scan.
+     */
+    default ScanStatsPlan fileMetadata(ScanStatsRequest request) {
         return null;
     }
 

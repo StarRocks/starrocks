@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -51,17 +52,28 @@ public class HybridScanStatsPolicyTest {
     // the partition source column: the table is partitioned by day(ts) or identity(ts)
     private static final ColumnRefOperator TS = new ColumnRefOperator(2, IntegerType.INT, "ts", true);
 
-    private long previousPartitionBudget;
+    private long previousBudget;
 
+    // 1 s for one scan
     @BeforeEach
-    public void enablePartitionSource() {
-        previousPartitionBudget = Config.iceberg_partition_stats_max_manifest_entries;
-        Config.iceberg_partition_stats_max_manifest_entries = 5_000_000;
+    public void setBudget() {
+        previousBudget = Config.external_scan_stats_planning_budget_ms;
+        Config.external_scan_stats_planning_budget_ms = 1000;
     }
 
     @AfterEach
-    public void restorePartitionBudget() {
-        Config.iceberg_partition_stats_max_manifest_entries = previousPartitionBudget;
+    public void restoreBudget() {
+        Config.external_scan_stats_planning_budget_ms = previousBudget;
+    }
+
+    // A file-level plan reading `coldManifests` manifests and `entries` entries, not shared with other scans.
+    private static ScanStatsPlan plan(long coldManifests, long entries, List<ScalarOperator> applied,
+                                      Function<ScanStatsDeadline, Statistics> collect) {
+        return new ScanStatsPlan(null, new ScanStatsWork(coldManifests, entries, false), applied, collect);
+    }
+
+    private static ScanStatsPlan plan(long entries, Supplier<Statistics> collect) {
+        return plan(0, entries, null, deadline -> collect.get());
     }
 
     private static final class FakeSources implements ScanStatsSources {
@@ -69,11 +81,20 @@ public class HybridScanStatsPolicyTest {
         int metadataCalls;
         boolean blocked;
         boolean hasAnalyze = true;
-        PartitionStatsPlan partitionPlan;
+        ScanStatsPlan partitionPlan;
         int partitionCollectCalls;
+        // how long planning the file-level source takes
+        long planningMillis;
 
         @Override
-        public PartitionStatsPlan partitionMetadata(ScanStatsRequest request) {
+        public ScanStatsPlan fileMetadata(ScanStatsRequest request) {
+            if (planningMillis > 0) {
+                try {
+                    Thread.sleep(planningMillis);
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            }
             return partitionPlan;
         }
 
@@ -189,7 +210,7 @@ public class HybridScanStatsPolicyTest {
                 return false;
             }
         };
-        assertEquals(null, plain.partitionMetadata(request(true)));
+        assertEquals(null, plain.fileMetadata(request(true)));
     }
 
     @Test
@@ -246,10 +267,16 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
-    public void testManifestLevelMetadataKeepsTheDefault() {
+    public void testManifestLevelMetadataCountsTheWholeSnapshot() {
+        // without a predicate the manifest list counts the current snapshot, which the ANALYZE row count may predate
         FakeSources sources = new FakeSources(metadata(false));
         ScanStatsResult result = new HybridScanStatsPolicy().estimate(request(true), sources);
-        assertEquals(100, result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(5000, result.scanStatistics().getOutputRowCount(), 0.001);
+        assertEquals(Statistics.StatsSource.TABLE_METADATA, result.scanStatistics().getStatsSource());
+        assertEquals(10, result.scanStatistics().getColumnStatistic(C1).getDistinctValuesCount(), 0.001);
+        // with one, whole manifests cannot tell the partitions apart: the ANALYZE rows estimate it
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
+        result = new HybridScanStatsPolicy().estimate(request(true, eq), sources);
         assertEquals(Statistics.StatsSource.ANALYZE, result.scanStatistics().getStatsSource());
     }
 
@@ -261,10 +288,10 @@ public class HybridScanStatsPolicyTest {
         assertEquals(100, result.scanStatistics().getOutputRowCount(), 0.001);
     }
     @Test
-    public void testPartitionSourceBudgetAndAnalyzedDistribution() {
+    public void testFileSourceBudgetAndAnalyzedDistribution() {
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
         FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionPlan = new PartitionStatsPlan(1, () -> {
+        sources.partitionPlan = plan(1, () -> {
             sources.partitionCollectCalls++;
             return Statistics.buildFrom(metadata(false, List.of(eq)))
                     .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build();
@@ -276,7 +303,8 @@ public class HybridScanStatsPolicyTest {
         assertEquals(0, sources.metadataCalls);
         assertEquals(1, sources.partitionCollectCalls);
 
-        sources.partitionPlan = new PartitionStatsPlan(Long.MAX_VALUE, () -> {
+        // 1,000,000 entries at 20 us are 20 s: over the 1 s scan budget
+        sources.partitionPlan = plan(1_000_000, () -> {
             throw new AssertionError("An over-budget source must not be collected");
         });
         result = new HybridScanStatsPolicy().estimate(request(true, eq), sources);
@@ -284,33 +312,36 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
-    public void testZeroBudgetDoesNotPreparePartitionSource() {
-        Config.iceberg_partition_stats_max_manifest_entries = 0;
+    public void testZeroBudgetDoesNotPrepareFileSource() {
+        Config.external_scan_stats_planning_budget_ms = 0;
         ScanStatsSources sources = Mockito.mock(ScanStatsSources.class);
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
-        assertEquals(null, ScanStatsPolicy.partitionMetadata(request(true, eq), sources));
+        assertEquals(null, ScanStatsPolicy.fileMetadata(request(true, eq), sources));
         Mockito.verifyNoInteractions(sources);
     }
 
     @Test
-    public void testPartitionSourceNotCollectedForLimitOrWithoutPredicate() {
+    public void testFileSourceNotCollectedForLimit() {
         FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionPlan = new PartitionStatsPlan(1, () -> {
+        sources.partitionPlan = plan(1, () -> {
             throw new AssertionError("Must retain lazy LIMIT planning");
         });
         ScanStatsRequest original = request(true,
                 new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1)));
         ScanStatsRequest limited = new ScanStatsRequest(original.session(), original.catalogName(), original.table(),
                 original.columns(), original.partitionKeys(), original.predicate(), 10, original.versionRange());
-        assertEquals(null, ScanStatsPolicy.partitionMetadata(limited, sources));
-        assertEquals(null, ScanStatsPolicy.partitionMetadata(request(true), sources));
+        assertEquals(null, ScanStatsPolicy.fileMetadata(limited, sources));
+        // a scan without a predicate is counted as a whole
+        Statistics whole = metadata(false);
+        sources.partitionPlan = plan(1, () -> whole);
+        assertEquals(whole, ScanStatsPolicy.fileMetadata(request(true), sources));
     }
 
     @Test
-    public void testPartitionSourceRespectsBlacklistAndSingleTableSwitch() {
+    public void testFileSourceRespectsBlacklistAndSingleTableSwitch() {
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
         FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionPlan = new PartitionStatsPlan(1, () -> {
+        sources.partitionPlan = plan(1, () -> {
             throw new AssertionError("Metadata statistics are disabled");
         });
         sources.blocked = true;
@@ -326,11 +357,11 @@ public class HybridScanStatsPolicyTest {
     }
 
     @Test
-    public void testPartitionSourceWorksWithoutAnalyze() {
+    public void testFileSourceWorksWithoutAnalyze() {
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
         FakeSources sources = new FakeSources(metadata(false));
         sources.hasAnalyze = false;
-        sources.partitionPlan = new PartitionStatsPlan(1, () -> Statistics.buildFrom(metadata(false, List.of(eq)))
+        sources.partitionPlan = plan(1, () -> Statistics.buildFrom(metadata(false, List.of(eq)))
                 .setRowCountGranularity(Statistics.RowCountGranularity.PARTITION).build());
         ScanStatsResult result = new HybridScanStatsPolicy().estimate(request(true, eq), sources);
         assertEquals(5000, result.scanStatistics().getOutputRowCount());
@@ -347,27 +378,99 @@ public class HybridScanStatsPolicyTest {
                 new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(2)),
                 new BinaryPredicateOperator(BinaryType.EQ, C1, ConstantOperator.createInt(3)));
         FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionPlan = new PartitionStatsPlan(1, 1, List.of(eq), () -> {
+        sources.partitionPlan = plan(1, 1, List.of(eq), deadline -> {
             throw new AssertionError("A count the policy would reject must not be collected");
         });
         ScanStatsRequest request = request(true, com.starrocks.sql.optimizer.Utils.compoundAnd(eq, mixed));
         assertEquals(Statistics.StatsSource.ANALYZE,
                 new HybridScanStatsPolicy().estimate(request, sources).scanStatistics().getStatsSource());
         // The analyze policy uses any count the source can give, so it still collects.
-        sources.partitionPlan = new PartitionStatsPlan(1, 1, List.of(eq), () -> null);
-        assertEquals(null, ScanStatsPolicy.partitionMetadata(request, sources));
+        sources.partitionPlan = plan(1, 1, List.of(eq), deadline -> null);
+        assertEquals(null, ScanStatsPolicy.fileMetadata(request, sources));
     }
 
     @Test
-    public void testManyManifestsDeclineBeforeCollection() {
-        // At the test budget of 5,000,000 entries the source may open 10,000 manifests.
+    public void testManifestOpensCountAgainstTheScanBudget() {
+        // 50 cold manifests at 20 ms are the whole 1 s budget; one more is over it
         ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
         FakeSources sources = new FakeSources(metadata(false));
-        sources.partitionPlan = new PartitionStatsPlan(10_001, 10_001, List.of(eq), () -> {
+        sources.partitionPlan = plan(51, 51, List.of(eq), deadline -> {
             throw new AssertionError("Too many manifest opens must not be collected");
         });
-        assertEquals(null, ScanStatsPolicy.partitionMetadata(request(true, eq), sources));
-        sources.partitionPlan = new PartitionStatsPlan(10_000, 10_000, List.of(eq), () -> null);
-        assertEquals(null, ScanStatsPolicy.partitionMetadata(request(true, eq), sources));
+        assertEquals(null, ScanStatsPolicy.fileMetadata(request(true, eq), sources));
+        sources.partitionPlan = plan(50, 0, List.of(eq), deadline -> null);
+        assertEquals(null, ScanStatsPolicy.fileMetadata(request(true, eq), sources));
+    }
+
+    @Test
+    public void testCollectedStatisticsAreReusedWithinTheQuery() {
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
+        ScanStatsRequest request = request(true, eq);
+        Statistics collected = metadata(false);
+        FakeSources sources = new FakeSources(collected);
+        int[] calls = new int[1];
+        sources.partitionPlan = new ScanStatsPlan("t1@1|ts=1", new ScanStatsWork(1, 10, false), null,
+                deadline -> {
+                    calls[0]++;
+                    return collected;
+                });
+        assertEquals(collected, ScanStatsPolicy.fileMetadata(request, sources));
+        assertEquals(collected, ScanStatsPolicy.fileMetadata(request, sources));
+        assertEquals(1, calls[0]);
+    }
+
+    @Test
+    public void testPlanningCountsAgainstTheDeadline() {
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
+        Config.external_scan_stats_planning_budget_ms = 10;
+        FakeSources sources = new FakeSources(metadata(false));
+        // planning the source alone runs past the deadline (1.5 x 10 ms): nothing is collected
+        sources.planningMillis = 50;
+        sources.partitionPlan = plan(0, 1, null, deadline -> {
+            throw new AssertionError("A scan past its deadline must not be collected");
+        });
+        assertEquals(null, ScanStatsPolicy.fileMetadata(request(true, eq), sources));
+    }
+
+    @Test
+    public void testTimedOutCollectionIsNotRetriedWithinTheQuery() {
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
+        ScanStatsRequest request = request(true, eq);
+        Statistics collected = metadata(false);
+        FakeSources sources = new FakeSources(collected);
+        Config.external_scan_stats_planning_budget_ms = 10;
+        int[] calls = new int[1];
+        // the collection finishes, but past its deadline: its result is dropped
+        sources.partitionPlan = new ScanStatsPlan("t1@1|ts=1", new ScanStatsWork(0, 1, false), null,
+                deadline -> {
+                    calls[0]++;
+                    while (!deadline.passed()) {
+                        Thread.onSpinWait();
+                    }
+                    return collected;
+                });
+        assertEquals(null, ScanStatsPolicy.fileMetadata(request, sources));
+        // the same scan derived again in the query does not spend its budget again
+        assertEquals(null, ScanStatsPolicy.fileMetadata(request, sources));
+        assertEquals(1, calls[0]);
+        // under another budget it is tried again
+        Config.external_scan_stats_planning_budget_ms = 20;
+        assertEquals(null, ScanStatsPolicy.fileMetadata(request, sources));
+        assertEquals(2, calls[0]);
+    }
+
+    @Test
+    public void testCollectionGetsTheDeadline() {
+        ScalarOperator eq = new BinaryPredicateOperator(BinaryType.EQ, TS, ConstantOperator.createInt(1));
+        FakeSources sources = new FakeSources(metadata(false));
+        ScanStatsDeadline[] seen = new ScanStatsDeadline[1];
+        sources.partitionPlan = plan(0, 10, null, deadline -> {
+            seen[0] = deadline;
+            return null;
+        });
+        assertEquals(null, ScanStatsPolicy.fileMetadata(request(true, eq), sources));
+        assertEquals(false, seen[0].passed());
+        assertEquals(true, ScanStatsDeadline.afterMillis(-1).passed());
+        assertEquals(false, ScanStatsDeadline.NONE.passed());
     }
 }

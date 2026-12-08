@@ -142,6 +142,9 @@ import com.starrocks.sql.optimizer.operator.scalar.IsNullPredicateOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsDeadline;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.parser.NodePosition;
 import com.starrocks.statistic.AnalyzeJob;
 import com.starrocks.statistic.AnalyzeMgr;
@@ -280,6 +283,20 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class IcebergMetadataTest extends TableTestBase {
+    private long previousStatsBudget;
+
+    // No limit: the manifests these tests write are in no cache, so the file-level statistics read them.
+    @BeforeEach
+    public void readManifestsFromStorage() {
+        previousStatsBudget = Config.external_scan_stats_planning_budget_ms;
+        Config.external_scan_stats_planning_budget_ms = -1;
+    }
+
+    @AfterEach
+    public void restoreStatsBudget() {
+        Config.external_scan_stats_planning_budget_ms = previousStatsBudget;
+    }
+
     private static final String CATALOG_NAME = "iceberg_catalog";
     public static final HdfsEnvironment HDFS_ENVIRONMENT = new HdfsEnvironment();
 
@@ -298,18 +315,16 @@ public class IcebergMetadataTest extends TableTestBase {
         DEFAULT_CATALOG_PROPERTIES = new IcebergCatalogProperties(DEFAULT_CONFIG);
     }
 
-    // The stats tests below pin the manifest-level path of a small table; the file-level auto path has its own tests.
-    private long savedAutoMaxDataFiles;
-
-    @BeforeEach
-    public void disableAutoFileLevelStats() {
-        savedAutoMaxDataFiles = Config.iceberg_column_statistics_auto_max_data_files;
-        Config.iceberg_column_statistics_auto_max_data_files = 0;
-    }
-
-    @AfterEach
-    public void restoreAutoFileLevelStats() {
-        Config.iceberg_column_statistics_auto_max_data_files = savedAutoMaxDataFiles;
+    // The statistics of a scan as the optimizer gets them: the file-level source (within no deadline), else the
+    // connector's estimate.
+    private static Statistics scanStatistics(IcebergMetadata metadata, OptimizerContext context, IcebergTable table,
+                                             Map<ColumnRefOperator, Column> columns, ScalarOperator predicate,
+                                             TvrVersionRange version) {
+        ScanStatsPlan plan = metadata.planFileStatistics(new ScanStatsRequest(context, CATALOG_NAME, table, columns,
+                List.of(), predicate, -1, version));
+        Statistics statistics = plan == null ? null : plan.collect().apply(ScanStatsDeadline.NONE);
+        return statistics != null ? statistics
+                : metadata.getTableStatistics(context, table, columns, null, predicate, -1, version);
     }
 
     @BeforeAll
@@ -3403,6 +3418,166 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertEquals(1.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2019, 1, 1)), 0.001);
     }
 
+<<<<<<< HEAD
+=======
+    // Two data files (k2=2020-06-14: 10 rows, k2=2020-06-15: 6 rows) committed separately, so each partition
+    // has its own data manifest, then the given delete files.
+    private TestTables.TestTable tableWithDeletes(String name, int formatVersion, DeleteFile... deletes) {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA_J).identity("k2").build();
+        TestTables.TestTable table = create(SCHEMA_J, spec, name, formatVersion);
+        table.newFastAppend().appendFile(DataFiles.builder(spec)
+                .withPath("/path/to/" + name + "-0614.parquet").withFileSizeInBytes(20)
+                .withPartitionPath("k2=2020-06-14").withRecordCount(10).build()).commit();
+        table.newFastAppend().appendFile(DataFiles.builder(spec)
+                .withPath("/path/to/" + name + "-0615.parquet").withFileSizeInBytes(20)
+                .withPartitionPath("k2=2020-06-15").withRecordCount(6).build()).commit();
+        if (deletes.length > 0) {
+            org.apache.iceberg.RowDelta rowDelta = table.newRowDelta();
+            for (DeleteFile delete : deletes) {
+                rowDelta.addDeletes(delete);
+            }
+            rowDelta.commit();
+        }
+        table.refresh();
+        return table;
+    }
+
+    private DeleteFile dvOn0614(String name, long deletedRows) {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA_J).identity("k2").build();
+        return FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                .withPath("/path/to/" + name + "-dv.puffin").withFormat(FileFormat.PUFFIN)
+                .withFileSizeInBytes(100).withRecordCount(deletedRows)
+                .withReferencedDataFile("/path/to/" + name + "-0614.parquet")
+                .withContentOffset(4).withContentSizeInBytes(40)
+                .withPartitionPath("k2=2020-06-14").build();
+    }
+
+    private IcebergTable icebergTableJ(TestTables.TestTable table) {
+        List<Column> columns = Lists.newArrayList(
+                new Column("id", INT), new Column("k1", INT), new Column("k2", VARCHAR));
+        return new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "iceberg_db",
+                "iceberg_table", "", columns, table, Maps.newHashMap());
+    }
+
+    @Test
+    public void testGetManifestPrunedRowCountKeepsDeletionVectorRows() throws Exception {
+        IcebergMetadata metadata = newStatsMetadata();
+        TestTables.TestTable table = tableWithDeletes("tbDvRowCount", 3, dvOn0614("tbDvRowCount", 4));
+        IcebergTable icebergTable = icebergTableJ(table);
+
+        // Whole snapshot: 10 + 6, the DV's 4 rows not subtracted: the manifest list count opens no delete
+        // manifest, so it is an upper bound (the file-level source subtracts them).
+        Assertions.assertEquals(16.0, manifestPrunedRowCount(metadata, icebergTable, table, null), 0.001);
+        // A pruned manifest: the 2020-06-15 manifest alone, 6 rows, and the 2020-06-14 one, 10 rows.
+        Assertions.assertEquals(6.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2020, 6, 15)), 0.001);
+        Assertions.assertEquals(10.0, manifestPrunedRowCount(metadata, icebergTable, table, k2EqDate(2020, 6, 14)), 0.001);
+    }
+
+    @Test
+    public void testGetManifestPrunedRowCountIgnoresManifestWithOnlyDeletedFiles() throws Exception {
+        IcebergMetadata metadata = newStatsMetadata();
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA_J).identity("k2").build();
+        TestTables.TestTable table = tableWithDeletes("tbDvDeletedManifest", 3, dvOn0614("tbDvDeletedManifest", 4));
+        // A third file in its own manifest, then removed: that manifest keeps only a DELETED entry.
+        DataFile removed = DataFiles.builder(spec).withPath("/path/to/tbDvDeletedManifest-0616.parquet")
+                .withFileSizeInBytes(20).withPartitionPath("k2=2020-06-16").withRecordCount(5).build();
+        table.newFastAppend().appendFile(removed).commit();
+        table.newDelete().deleteFile(removed).commit();
+        table.refresh();
+        Assertions.assertTrue(table.currentSnapshot().dataManifests(table.io()).stream()
+                .anyMatch(m -> !m.hasAddedFiles() && !m.hasExistingFiles() && m.hasDeletedFiles()));
+
+        // Still a whole-snapshot count: 10 + 6, the manifest of only deleted entries adding nothing.
+        Assertions.assertEquals(16.0, manifestPrunedRowCount(metadata, icebergTableJ(table), table, null), 0.001);
+    }
+
+    @Test
+    public void testGetManifestPrunedRowCountKeepsOtherDeletes() throws Exception {
+        IcebergMetadata metadata = newStatsMetadata();
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA_J).identity("k2").build();
+
+        // v2 position-delete file: its record count is only an upper bound, nothing is subtracted.
+        DeleteFile posDelete = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                .withPath("/path/to/tbPosRowCount-pos.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(10).withRecordCount(4).withPartitionPath("k2=2020-06-14").build();
+        TestTables.TestTable v2Table = tableWithDeletes("tbPosRowCount", 2, posDelete);
+        Assertions.assertEquals(16.0, manifestPrunedRowCount(metadata, icebergTableJ(v2Table), v2Table, null), 0.001);
+
+        // v3 equality delete next to a DV: neither is subtracted.
+        DeleteFile eqDelete = FileMetadata.deleteFileBuilder(spec).ofEqualityDeletes(1)
+                .withPath("/path/to/tbEqDvRowCount-eq.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(10).withRecordCount(3).withPartitionPath("k2=2020-06-15").build();
+        TestTables.TestTable v3Table = tableWithDeletes("tbEqDvRowCount", 3,
+                dvOn0614("tbEqDvRowCount", 4), eqDelete);
+        Assertions.assertEquals(16.0, manifestPrunedRowCount(metadata, icebergTableJ(v3Table), v3Table, null), 0.001);
+    }
+
+    @Test
+    public void testGetManifestPrunedRowCountUpgradedTableKeepsDeleteRows() throws Exception {
+        IcebergMetadata metadata = newStatsMetadata();
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA_J).identity("k2").build();
+        // Two v2 position-delete files on the same 4 positions of the 2020-06-14 file: 8 recorded, 4 deleted.
+        DeleteFile pos1 = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                .withPath("/path/to/tbUpgraded-pos1.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(10).withRecordCount(4).withPartitionPath("k2=2020-06-14").build();
+        DeleteFile pos2 = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                .withPath("/path/to/tbUpgraded-pos2.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(10).withRecordCount(4).withPartitionPath("k2=2020-06-14").build();
+        TestTables.TestTable table = tableWithDeletes("tbUpgraded", 2, pos1, pos2);
+        long v2SnapshotId = table.currentSnapshot().snapshotId();
+        table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
+        table.refresh();
+        IcebergTable icebergTable = icebergTableJ(table);
+
+        // Upgraded, no DV yet: the legacy position deletes are not subtracted, at either snapshot.
+        Assertions.assertEquals(16.0, manifestPrunedRowCount(metadata, icebergTable, table, null), 0.001);
+
+        // A DV on the 2020-06-15 file: its 2 rows are not subtracted either.
+        DeleteFile dv = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                .withPath("/path/to/tbUpgraded-dv.puffin").withFormat(FileFormat.PUFFIN)
+                .withFileSizeInBytes(100).withRecordCount(2)
+                .withReferencedDataFile("/path/to/tbUpgraded-0615.parquet")
+                .withContentOffset(4).withContentSizeInBytes(40)
+                .withPartitionPath("k2=2020-06-15").build();
+        table.newRowDelta().addDeletes(dv).commit();
+        table.refresh();
+        Assertions.assertEquals(16.0, manifestPrunedRowCount(metadata, icebergTable, table, null), 0.001);
+        // The pre-upgrade snapshot of the now-v3 table holds only position-delete files.
+        Assertions.assertEquals(16.0, manifestPrunedRowCount(metadata, icebergTable, v2SnapshotId, null), 0.001);
+    }
+
+    @Test
+    public void testColumnStatisticsRowCountSubtractsDeletionVectors() throws Exception {
+        IcebergMetadata metadata = newStatsMetadata();
+        TestTables.TestTable table = tableWithDeletes("tbDvColumnStats", 3, dvOn0614("tbDvColumnStats", 4));
+        Map<ColumnRefOperator, Column> colMap = new HashMap<>();
+        colMap.put(new ColumnRefOperator(3, VARCHAR, "k2", true), new Column("k2", VARCHAR));
+        OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
+        context.getSessionVariable().setEnableIcebergColumnStatistics(true);
+        TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId()));
+        Statistics statistics = scanStatistics(metadata, context, icebergTableJ(table), colMap, null, versionRange);
+        // 10 + 6 rows, 4 of them deleted by the DV.
+        Assertions.assertEquals(12.0, statistics.getOutputRowCount(), 0.001);
+    }
+
+    @Test
+    public void testFileLevelStatisticsSubtractDeletionVectorsWithSwitchOff() throws Exception {
+        IcebergMetadata metadata = newStatsMetadata();
+        TestTables.TestTable table = tableWithDeletes("tbDvSwitchOff", 3, dvOn0614("tbDvSwitchOff", 4));
+        ColumnRefOperator k2 = new ColumnRefOperator(3, VARCHAR, "k2", true);
+        Map<ColumnRefOperator, Column> colMap = new HashMap<>();
+        colMap.put(k2, new Column("k2", VARCHAR));
+        new ConnectContext().setThreadLocalInfo();
+        OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
+        Assertions.assertFalse(context.getSessionVariable().enableIcebergColumnStatistics());
+        TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId()));
+        // the row count of the manifest entries without the column statistics: 10 + 6 - 4
+        Statistics statistics = scanStatistics(metadata, context, icebergTableJ(table), colMap, null, versionRange);
+        Assertions.assertEquals(12.0, statistics.getOutputRowCount(), 0.001);
+        Assertions.assertTrue(statistics.getColumnStatistic(k2).isUnknown());
+    }
+
+>>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     private static GenericBlobMetadata thetaBlob(long sourceSnapshotId, int fieldId, String ndv) {
         return new GenericBlobMetadata(StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1, sourceSnapshotId, 1,
                 List.of(fieldId), Map.of("ndv", ndv));
@@ -3422,8 +3597,8 @@ public class IcebergMetadataTest extends TableTestBase {
                                               ColumnRefOperator column, TvrVersionRange version) {
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
         context.getSessionVariable().setEnableIcebergColumnStatistics(true);
-        Statistics statistics = metadata.getTableStatistics(context, icebergTable,
-                Map.of(column, new Column(column.getName(), column.getType())), null, null, -1, version);
+        Statistics statistics = scanStatistics(metadata, context, icebergTable,
+                Map.of(column, new Column(column.getName(), column.getType())), null, version);
         return statistics.getColumnStatistic(column).getDistinctValuesCount();
     }
 
@@ -3488,10 +3663,10 @@ public class IcebergMetadataTest extends TableTestBase {
         Assertions.assertEquals(0.3 * 104, columnStatisticsNdv(metadata, icebergTable, id, deleted), 0.001);
     }
 
-    // An incremental delta takes no Puffin NDV, but keeps the partition-derived NDV of the files it scanned, for an
-    // identity partition column (k2); a bucket(16, data) partition says nothing about the NDV of `data`.
+    // An incremental delta is not estimated from metadata, even with column statistics on: the Puffin NDV of the end
+    // snapshot describes the whole table, not the delta.
     @Test
-    public void testColumnStatisticsDeltaKeepsPartitionNdv() {
+    public void testIncrementalDeltaHasNoColumnStatistics() {
         mockedNativeTableB.newFastAppend().appendFile(FILE_B_3).commit();
         long start = mockedNativeTableB.currentSnapshot().snapshotId();
         mockedNativeTableB.newFastAppend()
@@ -3506,9 +3681,12 @@ public class IcebergMetadataTest extends TableTestBase {
                 "table_name", "", Lists.newArrayList(new Column("k1", INT), new Column("k2", INT)),
                 mockedNativeTableB, Maps.newHashMap());
         ColumnRefOperator k2 = new ColumnRefOperator(4, INT, "k2", true);
-        // the two partitions of the 200 appended rows, not the Puffin NDV nor the 0.5 x rows estimate
-        Assertions.assertEquals(2.0, columnStatisticsNdv(newStatsMetadata(), icebergTable, k2,
-                TvrTableDelta.of(TvrVersion.of(start), TvrVersion.of(end))), 0.001);
+        OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
+        context.getSessionVariable().setEnableIcebergColumnStatistics(true);
+        Statistics statistics = scanStatistics(newStatsMetadata(), context, icebergTable,
+                Map.of(k2, new Column("k2", INT)), null, TvrTableDelta.of(TvrVersion.of(start), TvrVersion.of(end)));
+        Assertions.assertEquals(Statistics.StatsSource.NONE, statistics.getStatsSource());
+        Assertions.assertTrue(statistics.getColumnStatistic(k2).isUnknown());
     }
 
     // A time-travel read resolves columns against the snapshot's schema: after a rename, `id` of the old snapshot is
@@ -3533,6 +3711,26 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     @Test
+<<<<<<< HEAD
+=======
+    public void testColumnStatisticsNdvCappedAtLiveRowCount() throws Exception {
+        IcebergMetadata metadata = newStatsMetadata();
+        // 16 raw rows, 9 deleted by the DV: 7 live.
+        TestTables.TestTable table = tableWithDeletes("tbDvNdvCap", 3, dvOn0614("tbDvNdvCap", 9));
+        ColumnRefOperator id = new ColumnRefOperator(1, INT, "id", true);
+        Map<ColumnRefOperator, Column> colMap = new HashMap<>();
+        colMap.put(id, new Column("id", INT));
+        OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
+        context.getSessionVariable().setEnableIcebergColumnStatistics(true);
+        TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId()));
+        Statistics statistics = scanStatistics(metadata, context, icebergTableJ(table), colMap, null, versionRange);
+        Assertions.assertEquals(7.0, statistics.getOutputRowCount(), 0.001);
+        // With no bounds, the fallback NDV is 0.3 of the rows for an integer: of the 7 live rows, not the 16 raw.
+        Assertions.assertEquals(2.1, statistics.getColumnStatistic(id).getDistinctValuesCount(), 0.001);
+    }
+
+    @Test
+>>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     public void testGetTableStatisticsManifestPrunedKeepsIncrementalDelivery() throws Exception {
         IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
         IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
@@ -3556,18 +3754,10 @@ public class IcebergMetadataTest extends TableTestBase {
         Statistics statistics = metadata.getTableStatistics(
                 context, icebergTable, colRefToColumnMetaMap, null, null, -1, versionRange);
         Assertions.assertEquals(4.0, statistics.getOutputRowCount(), 0.001);
-
-        // The default (manifest-pruned) path must NOT enumerate DataFiles, i.e. it must not pre-populate
-        // splitTasks. Otherwise getRemoteFilesAsync would replay an eager full list and incremental scan
-        // range delivery would be defeated.
-        java.lang.reflect.Field splitTasksField = IcebergMetadata.class.getDeclaredField("splitTasks");
-        splitTasksField.setAccessible(true);
-        Map<?, ?> splitTasks = (Map<?, ?>) splitTasksField.get(metadata);
-        Assertions.assertTrue(splitTasks.isEmpty());
     }
 
     @Test
-    public void testGetTableStatisticsIncrementalDeltaCostsDeltaOnly() {
+    public void testGetTableStatisticsIncrementalDeltaLeftToAnalyze() {
         IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
         IcebergMetadata metadata = new IcebergMetadata(CATALOG_NAME, HDFS_ENVIRONMENT, icebergHiveCatalog,
                 Executors.newSingleThreadExecutor(), DEFAULT_CATALOG_PROPERTIES,
@@ -3588,16 +3778,18 @@ public class IcebergMetadataTest extends TableTestBase {
         OptimizerContext context = OptimizerFactory.mockContext(new ColumnRefFactory());
         Assertions.assertFalse(context.getSessionVariable().enableIcebergColumnStatistics());
 
-        // Append-only delta snap1(exclusive) -> snap2(inclusive) must be costed on the delta only
-        // (FILE_A_1 = 2 rows), NOT the full-table manifest-pruned count (4 rows).
+        // An append-only delta snap1(exclusive) -> snap2(inclusive) is not estimated from metadata: its own rows need
+        // its data files planned. It gets the defaults (left to ANALYZE), never the full-table count (4 rows), and
+        // plans no files.
         TvrTableDelta delta = TvrTableDelta.of(TvrVersion.of(snap1.snapshotId()), TvrVersion.of(snap2.snapshotId()));
         Statistics statistics = metadata.getTableStatistics(
                 context, icebergTable, colRefToColumnMetaMap, null, null, -1, delta);
-        Assertions.assertEquals(2.0, statistics.getOutputRowCount(), 0.001);
+        Assertions.assertEquals(Statistics.StatsSource.NONE, statistics.getStatsSource());
+        Assertions.assertEquals(Config.default_statistics_output_row_count, statistics.getOutputRowCount(), 0.001);
     }
 
     @Test
-    public void testGetTableStatisticsFileLevelForSmallSnapshotWithSwitchOff() {
+    public void testFileLevelStatisticsBoundsFollowTheSwitch() {
         IcebergMetadata metadata = newStatsMetadata();
         mockedNativeTableB.newFastAppend().appendFile(FILE_B_3).commit();
         mockedNativeTableB.newFastAppend().appendFile(FILE_B_4).commit();
@@ -3610,39 +3802,20 @@ public class IcebergMetadataTest extends TableTestBase {
         colMap.put(k1, new Column("k1", IntegerType.INT));
         TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(
                 mockedNativeTableB.currentSnapshot().snapshotId()));
-        long files = Long.parseLong(mockedNativeTableB.currentSnapshot().summary().get("total-data-files"));
-
         new ConnectContext().setThreadLocalInfo();
-        Assertions.assertFalse(ConnectContext.get().getSessionVariable().enableIcebergColumnStatistics());
+        OptimizerContext context = OptimizerFactory.mockContext(ConnectContext.get(), null);
 
-        // the snapshot is within the limit: column bounds come from the data files although the switch is off
-        Config.iceberg_column_statistics_auto_max_data_files = files;
-        Statistics small = metadata.getTableStatistics(OptimizerFactory.mockContext(ConnectContext.get(), null),
-                icebergTable, colMap, null, null, -1, versionRange);
-        Assertions.assertFalse(small.getColumnStatistic(k1).isUnknown());
-        Assertions.assertEquals(1.0, small.getColumnStatistic(k1).getMinValue(), 0.001);
-        Assertions.assertEquals(2.0, small.getColumnStatistic(k1).getMaxValue(), 0.001);
+        // the switch off: the row count of the manifest entries, no column bounds
+        Assertions.assertFalse(context.getSessionVariable().enableIcebergColumnStatistics());
+        Statistics off = scanStatistics(metadata, context, icebergTable, colMap, null, versionRange);
+        Assertions.assertEquals(4.0, off.getOutputRowCount(), 0.001);
+        Assertions.assertTrue(off.getColumnStatistic(k1).isUnknown());
 
-        // plan_mode=distributed collects metadata with the (off) session switch: stay on the manifest-level estimate
-        Config.iceberg_column_statistics_auto_max_data_files = files;
-        String planMode = ConnectContext.get().getSessionVariable().getPlanMode();
-        try {
-            ConnectContext.get().getSessionVariable().setPlanMode("distributed");
-            Statistics distributed = metadata.getTableStatistics(
-                    OptimizerFactory.mockContext(ConnectContext.get(), null),
-                    icebergTable, colMap, null, null, -1, versionRange);
-            Assertions.assertTrue(distributed.getColumnStatistic(k1).isUnknown());
-        } finally {
-            ConnectContext.get().getSessionVariable().setPlanMode(planMode);
-        }
-
-        // one file over the limit, or the limit off: the manifest-level estimate, no column bounds
-        for (long limit : new long[] {files - 1, 0, -1}) {
-            Config.iceberg_column_statistics_auto_max_data_files = limit;
-            Statistics large = metadata.getTableStatistics(OptimizerFactory.mockContext(ConnectContext.get(), null),
-                    icebergTable, colMap, null, null, -1, versionRange);
-            Assertions.assertTrue(large.getColumnStatistic(k1).isUnknown(), "limit " + limit);
-        }
+        // the switch on: the bounds of the entries, aggregated
+        context.getSessionVariable().setEnableIcebergColumnStatistics(true);
+        Statistics on = scanStatistics(metadata, context, icebergTable, colMap, null, versionRange);
+        Assertions.assertEquals(1.0, on.getColumnStatistic(k1).getMinValue(), 0.001);
+        Assertions.assertEquals(2.0, on.getColumnStatistic(k1).getMaxValue(), 0.001);
     }
 
     @Test
@@ -3668,8 +3841,8 @@ public class IcebergMetadataTest extends TableTestBase {
         ConnectContext.get().getSessionVariable().setEnableIcebergColumnStatistics(true);
         Assertions.assertTrue(ConnectContext.get().getSessionVariable().enableReadIcebergPuffinNdv());
 
-        Statistics statistics = metadata.getTableStatistics(OptimizerFactory.mockContext(ConnectContext.get(), null),
-                icebergTable, colMap, null, null, -1, versionRange);
+        Statistics statistics = scanStatistics(metadata, OptimizerFactory.mockContext(ConnectContext.get(), null),
+                icebergTable, colMap, null, versionRange);
         // the 0.5 x rows estimate of the 200 rows, not the 2 buckets
         Assertions.assertEquals(100.0, statistics.getColumnStatistic(data).getDistinctValuesCount(), 0.001);
     }
@@ -3815,125 +3988,6 @@ public class IcebergMetadataTest extends TableTestBase {
     }
 
     @Test
-    public void testIsSmallSnapshotForFileLevelStats() {
-        mockedNativeTableB.newFastAppend().appendFile(FILE_B_3).commit();
-        mockedNativeTableB.refresh();
-        IcebergTable icebergTable = new IcebergTable(1, "srTableName", CATALOG_NAME, "resource_name", "db_name",
-                "table_name", "", Lists.newArrayList(), mockedNativeTableB, Maps.newHashMap());
-        long files = Long.parseLong(mockedNativeTableB.currentSnapshot().summary().get("total-data-files"));
-        TvrVersionRange current = TvrTableSnapshot.of(Optional.of(mockedNativeTableB.currentSnapshot().snapshotId()));
-
-        Config.iceberg_column_statistics_auto_max_data_files = files;
-        Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, current));
-        Config.iceberg_column_statistics_auto_max_data_files = files - 1;
-        Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, current));
-        Config.iceberg_column_statistics_auto_max_data_files = 0;
-        Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, current));
-
-        // no snapshot to read the size from keeps the manifest-level estimate
-        Config.iceberg_column_statistics_auto_max_data_files = Long.MAX_VALUE;
-        Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable,
-                TvrTableSnapshot.of(Optional.of(123456789L))));
-        Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, TvrTableSnapshot.empty()));
-
-        // a snapshot with delete files is planned at file level too, within a separate delete budget: every task
-        // copies its delete files, so file-level planning is not bounded by the data file count alone
-        Schema v2Schema = new Schema(required(1, "k1", Types.IntegerType.get()));
-        PartitionSpec v2Spec = PartitionSpec.unpartitioned();
-        TestTables.TestTable v2Table = create(v2Schema, v2Spec, "tbSmallSnapshotDeletes", 2);
-        v2Table.newAppend().appendFile(DataFiles.builder(v2Spec).withPath("/path/to/small-snapshot-data.parquet")
-                .withFileSizeInBytes(20).withRecordCount(3).build()).commit();
-        IcebergTable v2IcebergTable = new IcebergTable(2, "srTableName", CATALOG_NAME, "resource_name", "db_name",
-                "table_name", "", Lists.newArrayList(), v2Table, Maps.newHashMap());
-        Config.iceberg_column_statistics_auto_max_data_files = 10;
-        TvrVersionRange v2Current = TvrTableSnapshot.of(Optional.of(v2Table.currentSnapshot().snapshotId()));
-        Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable, v2Current));
-        v2Table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(v2Spec).ofEqualityDeletes(1)
-                .withPath("/path/to/small-snapshot-eq.parquet").withFormat(FileFormat.PARQUET)
-                .withFileSizeInBytes(10).withRecordCount(1).build()).commit();
-        v2Current = TvrTableSnapshot.of(Optional.of(v2Table.currentSnapshot().snapshotId()));
-        long savedMaxDeleteFiles = Config.external_scan_stats_max_delete_files;
-        try {
-            Config.external_scan_stats_max_delete_files = 1;
-            Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable, v2Current));
-            Config.external_scan_stats_max_delete_files = 0;
-            Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable, v2Current));
-            Config.external_scan_stats_max_delete_files = -1;
-            Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(v2IcebergTable, v2Current));
-        } finally {
-            Config.external_scan_stats_max_delete_files = savedMaxDeleteFiles;
-        }
-    }
-
-    @Test
-    public void testEqualityDeleteMatchBudgetForFileLevelStats() {
-        Schema schema = new Schema(required(1, "k1", Types.IntegerType.get()));
-        PartitionSpec spec = PartitionSpec.unpartitioned();
-        TestTables.TestTable table = create(schema, spec, "tbEqDeleteMatchBudget", 2);
-        org.apache.iceberg.AppendFiles append = table.newAppend();
-        for (int i = 0; i < 10; i++) {
-            append.appendFile(DataFiles.builder(spec).withPath("/path/to/eq-budget-data-" + i + ".parquet")
-                    .withFileSizeInBytes(10).withRecordCount(1).build());
-        }
-        append.commit();
-        IcebergTable icebergTable = new IcebergTable(3, "srTableName", CATALOG_NAME, "resource_name", "db_name",
-                "table_name", "", Lists.newArrayList(), table, Maps.newHashMap());
-        long savedMaxDataFiles = Config.iceberg_column_statistics_auto_max_data_files;
-        long savedMaxDeleteFiles = Config.external_scan_stats_max_delete_files;
-        try {
-            Config.iceberg_column_statistics_auto_max_data_files = 10;
-            Config.external_scan_stats_max_delete_files = 10;
-            // An equality delete file applies to every data file, so the match count is the product of the two:
-            // 10 data files x 99,999 delete rows is one below the budget.
-            addEqualityDeleteFile(table, spec, "eq-budget-1", 99999);
-            Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, snapshotOf(table)));
-            // Exactly at the budget: the product is 1,000,000.
-            addEqualityDeleteFile(table, spec, "eq-budget-2", 1);
-            Assertions.assertTrue(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, snapshotOf(table)));
-            // 10 x 100,001 is above the budget: keep the manifest-level estimate.
-            addEqualityDeleteFile(table, spec, "eq-budget-3", 1);
-            Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable, snapshotOf(table)));
-        } finally {
-            Config.iceberg_column_statistics_auto_max_data_files = savedMaxDataFiles;
-            Config.external_scan_stats_max_delete_files = savedMaxDeleteFiles;
-        }
-    }
-
-    private static void addEqualityDeleteFile(TestTables.TestTable table, PartitionSpec spec, String name, long rows) {
-        table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(spec).ofEqualityDeletes(1)
-                .withPath("/path/to/" + name + ".parquet").withFormat(FileFormat.PARQUET)
-                .withFileSizeInBytes(10).withRecordCount(rows).build()).commit();
-    }
-
-    private static TvrVersionRange snapshotOf(TestTables.TestTable table) {
-        return TvrTableSnapshot.of(Optional.of(table.currentSnapshot().snapshotId()));
-    }
-
-    @Test
-    public void testFileLevelStatsFailClosedWithoutEqualityDeleteCount() {
-        Snapshot snapshot = Mockito.mock(Snapshot.class);
-        Mockito.when(snapshot.summary()).thenReturn(Map.of(
-                "total-data-files", "10", "total-delete-files", "1"));
-        org.apache.iceberg.Table nativeTable = Mockito.mock(org.apache.iceberg.Table.class);
-        Mockito.when(nativeTable.snapshot(Mockito.anyLong())).thenReturn(snapshot);
-        IcebergTable icebergTable = new IcebergTable(4, "srTableName", CATALOG_NAME, "resource_name", "db_name",
-                "table_name", "", Lists.newArrayList(), nativeTable, Maps.newHashMap());
-        long savedMaxDataFiles = Config.iceberg_column_statistics_auto_max_data_files;
-        long savedMaxDeleteFiles = Config.external_scan_stats_max_delete_files;
-        try {
-            Config.iceberg_column_statistics_auto_max_data_files = 10;
-            Config.external_scan_stats_max_delete_files = 1;
-            // Delete files are listed but the equality delete count is not: the match count is unknown, so keep
-            // the manifest-level estimate.
-            Assertions.assertFalse(IcebergMetadata.isSmallSnapshotForFileLevelStats(icebergTable,
-                    TvrTableSnapshot.of(Optional.of(1L))));
-        } finally {
-            Config.iceberg_column_statistics_auto_max_data_files = savedMaxDataFiles;
-            Config.external_scan_stats_max_delete_files = savedMaxDeleteFiles;
-        }
-    }
-
-    @Test
     public void testGetTableStatisticsWithColumnStats() {
         IcebergHiveCatalog icebergHiveCatalog = new IcebergHiveCatalog(CATALOG_NAME, new Configuration(), DEFAULT_CONFIG);
         List<Column> columns = Lists.newArrayList(new Column("k1", INT), new Column("k2", INT));
@@ -3955,9 +4009,8 @@ public class IcebergMetadataTest extends TableTestBase {
         ConnectContext.get().getSessionVariable().setEnableIcebergColumnStatistics(true);
         TvrVersionRange versionRange = TvrTableSnapshot.of(Optional.of(
                 mockedNativeTableB.currentSnapshot().snapshotId()));
-        Statistics statistics = metadata.getTableStatistics(
-                OptimizerFactory.mockContext(ConnectContext.get(), null),
-                icebergTable, colRefToColumnMetaMap, null, null, -1, versionRange);
+        Statistics statistics = scanStatistics(metadata, OptimizerFactory.mockContext(ConnectContext.get(), null),
+                icebergTable, colRefToColumnMetaMap, null, versionRange);
         Assertions.assertEquals(4.0, statistics.getOutputRowCount(), 0.001);
         Assertions.assertEquals(2, statistics.getColumnStatistics().size());
         Assertions.assertFalse(statistics.getColumnStatistic(columnRefOperator1).isUnknown());
@@ -4071,9 +4124,9 @@ public class IcebergMetadataTest extends TableTestBase {
 
         TvrVersionRange version = TvrTableSnapshot.of(Optional.of(
                 mockedNativeTableA.currentSnapshot().snapshotId()));
-        Statistics statistics = metadata.getTableStatistics(context, icebergTable,
-                colRefToColumnMetaMap, null, null, -1, version);
-        Assertions.assertEquals(2.0, statistics.getOutputRowCount(), 0.001);
+        // the same data file committed twice is counted twice, as the table metadata does
+        Statistics statistics = scanStatistics(metadata, context, icebergTable, colRefToColumnMetaMap, null, version);
+        Assertions.assertEquals(4.0, statistics.getOutputRowCount(), 0.001);
     }
 
     @Test

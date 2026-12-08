@@ -15,13 +15,9 @@
 package com.starrocks.connector.iceberg.cost;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.collect.HashMultimap;
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
-import com.starrocks.common.tvr.TvrTableDelta;
 import com.starrocks.common.tvr.TvrVersionRange;
-import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.PredicateSearchKey;
 import com.starrocks.connector.statistics.ConnectorNdvEstimator;
 import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
@@ -30,8 +26,11 @@ import com.starrocks.sql.optimizer.statistics.Statistics;
 import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataOperations;
+<<<<<<< HEAD
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionData;
+=======
+>>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
@@ -65,14 +64,10 @@ public class IcebergStatisticProvider {
     // How far the row count may move from the analyzed snapshot before its Puffin NDV is too stale to use.
     static final double PUFFIN_NDV_MAX_ROW_DRIFT = 0.1;
 
-    // table uuid -> <partition column id -> partition column values>
-    private final Map<String, HashMultimap<Integer, Object>> uuidToPartitionFieldIdToValues = new HashMap<>();
-    private final Map<PredicateSearchKey, IcebergFileStats> icebergFileStatistics = new HashMap<>();
-    private final Map<PredicateSearchKey, Set<String>> scannedFiles = new HashMap<>();
-
     public IcebergStatisticProvider() {
     }
 
+<<<<<<< HEAD
     @VisibleForTesting
     void putIcebergFileStats(PredicateSearchKey key, IcebergFileStats fileStats) {
         icebergFileStatistics.put(key, fileStats);
@@ -100,6 +95,8 @@ public class IcebergStatisticProvider {
         return statisticsBuilder.build();
     }
 
+=======
+>>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     // Build row-count-only statistics from a pre-computed cardinality (e.g. manifest-pruned row count),
     // without enumerating DataFiles. Column statistics are left UNKNOWN here; NDV estimation is handled
     // separately by the column-statistics path.
@@ -112,20 +109,36 @@ public class IcebergStatisticProvider {
         return statisticsBuilder.build();
     }
 
-    public Statistics getTableStatistics(IcebergTable icebergTable,
-                                         Map<ColumnRefOperator, Column> colRefToColumnMetaMap,
-                                         OptimizerContext session,
-                                         GetRemoteFilesParams params) {
-        Table nativeTable = icebergTable.getNativeTable();
-        Statistics.Builder statisticsBuilder = Statistics.builder();
-        String uuid = icebergTable.getUUID();
-        TvrVersionRange version = params.getTableVersionRange();
-        if (version.end().isPresent()) {
-            // The read schema of the queried snapshot: a renamed column must not pick up another column's statistics.
-            Schema readSchema = icebergTable.getReadSchema();
+    /**
+     * Column statistics of a scan from the aggregate of its data files' metrics (see {@link #accumulate}), with the
+     * Puffin NDVs that still describe the queried snapshot when the session reads them. The aggregate is built by the
+     * caller for one scan and dropped with it: nothing here keeps files or statistics across scans.
+     */
+    public Map<ColumnRefOperator, ColumnStatistic> buildFileLevelColumnStatistics(
+            IcebergTable icebergTable, Map<ColumnRefOperator, Column> colRefToColumnMetaMap, OptimizerContext session,
+            TvrVersionRange version, IcebergFileStats icebergFileStats) {
+        return buildFileLevelColumnStatistics(icebergTable, colRefToColumnMetaMap, session, version, icebergFileStats,
+                Map.of());
+    }
+
+    /**
+     * @param identityPartitionNdv the distinct identity partition values of the counted files, by source column id:
+     *                             the NDV of that column when Puffin NDVs are read
+     */
+    public Map<ColumnRefOperator, ColumnStatistic> buildFileLevelColumnStatistics(
+            IcebergTable icebergTable, Map<ColumnRefOperator, Column> colRefToColumnMetaMap, OptimizerContext session,
+            TvrVersionRange version, IcebergFileStats icebergFileStats, Map<Integer, Long> identityPartitionNdv) {
+        if (icebergFileStats == null) {
+            return buildUnknownColumnStatistics(colRefToColumnMetaMap.keySet());
+        }
+        // The read schema of the queried snapshot: a renamed column must not pick up another column's statistics.
+        Schema readSchema = icebergTable.getReadSchema();
+        Map<Integer, Long> colIdToNdvs = new HashMap<>();
+        if (session != null && session.getSessionVariable().enableReadIcebergPuffinNdv()) {
             Set<Integer> primitiveColumnsFieldIds = readSchema.columns().stream()
                     .filter(column -> column.type().isPrimitiveType())
                     .map(Types.NestedField::fieldId).collect(Collectors.toSet());
+<<<<<<< HEAD
             Map<Integer, Long> colIdToNdvs = new HashMap<>();
             // A Puffin NDV describes a whole snapshot, not the rows an incremental delta added.
             boolean isIncrementalDelta = version instanceof TvrTableDelta && version.start() != null &&
@@ -168,66 +181,33 @@ public class IcebergStatisticProvider {
             // empty table
             statisticsBuilder.setOutputRowCount(1);
             statisticsBuilder.addColumnStatistics(buildUnknownColumnStatistics(colRefToColumnMetaMap.keySet()));
+=======
+            colIdToNdvs = readFreshNumDistinctValues(icebergTable.getNativeTable(), primitiveColumnsFieldIds, version);
+            colIdToNdvs.putAll(identityPartitionNdv);
+>>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
         }
-        return statisticsBuilder.build();
+        return buildColumnStatistics(readSchema, colRefToColumnMetaMap, icebergFileStats, colIdToNdvs);
     }
 
     public Map<ColumnRefOperator, ColumnStatistic> buildUnknownColumnStatistics(Set<ColumnRefOperator> columns) {
         return columns.stream().collect(Collectors.toMap(column -> column, column -> ColumnStatistic.unknown()));
     }
 
-    public void updateIcebergFileStats(IcebergTable icebergTable, FileScanTask fileScanTask,
+    /**
+     * Adds one live data file to the aggregated statistics of a scan, starting them when {@code stats} is null, and
+     * returns them. Only the aggregate is kept, never the file: the caller streams the files of the scan through it.
+     *
+     * @param deletedRows rows of the file its deletion vector deletes, 0 when there is none
+     */
+    public IcebergFileStats accumulate(IcebergFileStats stats, DataFile dataFile, List<PartitionField> partitionFields,
                                        Map<Integer, Type.PrimitiveType> idToTypeMapping,
-                                       List<Types.NestedField> nonPartitionPrimitiveColumns,
-                                       PredicateSearchKey key) {
-        String uuid = icebergTable.getUUID();
-
-        Table nativeTable = icebergTable.getNativeTable();
-        List<PartitionField> partitionFields = nativeTable.spec().fields();
-
-        DataFile dataFile = fileScanTask.file();
-
-        // ignore this data file.
+                                       List<Types.NestedField> nonPartitionPrimitiveColumns, long deletedRows) {
+        // an empty data file says nothing about the values
         if (dataFile.recordCount() == 0) {
-            return;
+            return stats;
         }
-
-        Set<String> files = scannedFiles.computeIfAbsent(key, ignored -> new HashSet<>());
-        if (files.contains(dataFile.path().toString())) {
-            return;
-        }
-
-        files.add(dataFile.path().toString());
-
-        PartitionData partitionData = (PartitionData) fileScanTask.file().partition();
-        for (int i = 0; i < partitionData.size(); i++) {
-            Types.NestedField nestedField;
-            try {
-                nestedField = partitionData.getPartitionType().fields().get(i);
-            } catch (Exception e) {
-                LOG.error("Can not find partition field");
-                continue;
-            }
-            if (nestedField == null) {
-                LOG.error("Can not find partition field");
-                continue;
-            }
-
-            int fieldId = nestedField.fieldId();
-            Object partitionValue = partitionData.get(i);
-            if (partitionValue == null) {
-                LOG.error("Can not find partition value");
-                continue;
-            }
-
-            HashMultimap<Integer, Object> idToValues = uuidToPartitionFieldIdToValues.computeIfAbsent(
-                    uuid, (ignored) -> HashMultimap.create());
-            idToValues.put(fieldId, partitionValue);
-        }
-
-        IcebergFileStats icebergFileStats;
-        if (!icebergFileStatistics.containsKey(key)) {
-            icebergFileStats = new IcebergFileStats(idToTypeMapping,
+        if (stats == null) {
+            stats = new IcebergFileStats(idToTypeMapping,
                     nonPartitionPrimitiveColumns,
                     dataFile.recordCount(),
                     dataFile.fileSizeInBytes(),
@@ -235,19 +215,22 @@ public class IcebergStatisticProvider {
                     IcebergFileStats.toMap(idToTypeMapping, dataFile.upperBounds()),
                     dataFile.nullValueCounts(),
                     dataFile.columnSizes());
-            icebergFileStatistics.put(key, icebergFileStats);
         } else {
-            icebergFileStats = icebergFileStatistics.get(key);
-            icebergFileStats.incrementFileCount();
-            icebergFileStats.incrementRecordCount(dataFile.recordCount());
-            icebergFileStats.incrementSize(dataFile.fileSizeInBytes());
-            updateSummaryMin(icebergFileStats, partitionFields, IcebergFileStats.toMap(idToTypeMapping,
+            stats.incrementFileCount();
+            stats.incrementRecordCount(dataFile.recordCount());
+            stats.incrementSize(dataFile.fileSizeInBytes());
+            updateSummaryMin(stats, partitionFields, IcebergFileStats.toMap(idToTypeMapping,
                     dataFile.lowerBounds()), dataFile.nullValueCounts(), dataFile.recordCount());
-            updateSummaryMax(icebergFileStats, partitionFields, IcebergFileStats.toMap(idToTypeMapping,
+            updateSummaryMax(stats, partitionFields, IcebergFileStats.toMap(idToTypeMapping,
                     dataFile.upperBounds()), dataFile.nullValueCounts(), dataFile.recordCount());
-            icebergFileStats.updateNullCount(dataFile.nullValueCounts());
-            updateColumnSizes(icebergFileStats, dataFile.columnSizes(), dataFile.recordCount());
+            stats.updateNullCount(dataFile.nullValueCounts());
+            updateColumnSizes(stats, dataFile.columnSizes(), dataFile.recordCount());
         }
+<<<<<<< HEAD
+=======
+        stats.incrementDeletionVectorRowCount(deletedRows);
+        return stats;
+>>>>>>> 2c7aa54b5d5... [Enhancement][RB-1306] Bound Iceberg file-level scan statistics by a planning time budget (#72748)
     }
 
     private Map<ColumnRefOperator, ColumnStatistic> buildColumnStatistics(

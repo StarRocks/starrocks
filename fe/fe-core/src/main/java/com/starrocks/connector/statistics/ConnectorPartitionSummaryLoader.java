@@ -21,7 +21,6 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.common.util.DateUtils;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SimpleExecutor;
@@ -60,13 +59,18 @@ public final class ConnectorPartitionSummaryLoader {
                String min, String max) {
     }
 
+    // The most analyzed partitions of a column whose rows and value ranges are kept; a column with more plans from the
+    // whole-table aggregate.
+    @VisibleForTesting
+    static long maxPartitions = 200_000L;
+
     // Rows one load reads at most, over all its columns (a row per partition and column): room for two columns at
     // the default partition limit.
     static final long MAX_ROWS_PER_LOAD = 400_000L;
 
     /**
      * The summary of each of {@code columns} that has statistics rows; a column with more partitions than
-     * {@link Config#external_analyzed_partition_stats_max_partitions} or whose rows cannot be read is left out: the
+     * {@link #maxPartitions} or whose rows cannot be read is left out: the
      * aggregate alone still plans the table.
      *
      * <p>Each column is read by its own query, so one column with too many partitions costs only its own summary
@@ -81,8 +85,7 @@ public final class ConnectorPartitionSummaryLoader {
     @VisibleForTesting
     static Map<String, ConnectorPartitionSummary> load(ConnectContext context, Table table, String tableUUID,
                                                        List<String> columns, long maxRowsPerLoad) {
-        long maxPartitions = Config.external_analyzed_partition_stats_max_partitions;
-        if (maxPartitions <= 0 || columns.isEmpty()) {
+        if (columns.isEmpty()) {
             return Map.of();
         }
         Map<String, ConnectorPartitionSummary> result = new HashMap<>();
