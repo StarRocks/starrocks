@@ -55,11 +55,8 @@ import com.starrocks.sql.optimizer.operator.physical.PhysicalUnionOperator;
 import com.starrocks.sql.optimizer.operator.physical.PhysicalWindowOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CallOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
-<<<<<<< HEAD
-import com.starrocks.sql.optimizer.operator.scalar.DictMappingOperator;
-=======
 import com.starrocks.sql.optimizer.operator.scalar.ConstantOperator;
->>>>>>> 30af15c ([Enhancement] supporting dictification of union all with constants (#68302))
+import com.starrocks.sql.optimizer.operator.scalar.DictMappingOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.BaseScalarOperatorShuttle;
 import com.starrocks.sql.optimizer.statistics.ColumnDict;
@@ -67,11 +64,8 @@ import com.starrocks.type.Type;
 import org.apache.commons.collections4.CollectionUtils;
 import org.jetbrains.annotations.NotNull;
 
-<<<<<<< HEAD
-import java.util.HashSet;
-=======
 import java.util.HashMap;
->>>>>>> 30af15c ([Enhancement] supporting dictification of union all with constants (#68302))
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -230,10 +224,7 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
     @Override
     public OptExpression visitPhysicalUnion(OptExpression optExpression, ColumnRefSet fragmentUseDictExprs) {
         PhysicalUnionOperator unionOp = optExpression.getOp().cast();
-<<<<<<< HEAD
         DecodeInfo info = context.operatorDecodeInfo.getOrDefault(unionOp, DecodeInfo.empty());
-=======
-        DecodeInfo info = context.operatorDecodeInfo.getOrDefault(unionOp, DecodeInfo.EMPTY);
         List<Map<ColumnRefOperator, ConstantOperator>> constantMappings =
                 context.unionDictionaryManager.generateConstantEncodingMap(
                         unionOp.getOutputColumnRefOp(), unionOp.getChildOutputColumns(), context.allStringColumns);
@@ -266,7 +257,6 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
                 c -> context.allStringColumns.contains(c.getId())
                         ? context.stringRefToDictRefMap.get(c) : c).toList();
 
->>>>>>> 30af15c ([Enhancement] supporting dictification of union all with constants (#68302))
         ColumnRefSet inputColumns = new ColumnRefSet();
         inputColumns.union(info.inputStringColumns);
         unionOp.getOutputColumnRefOp().stream().map(ColumnRefOperator::getId).filter(context.allStringColumns::contains)
