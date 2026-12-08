@@ -320,8 +320,9 @@ public class RoutineLoadPropertyNamesTest {
         return Maps.newHashMap(stmt.getAnalyzedJobProperties());
     }
 
+    // the bounds of the classic execution mode, the mode of every job created before execution modes existed
     private static Map<String, String> resolve(Map<String, String> properties) throws AnalysisException {
-        return RoutineLoadPropertyNames.resolve(properties);
+        return RoutineLoadPropertyNames.resolve(properties, RoutineLoadExecutionMode.CLASSIC);
     }
 
     private static void assertRejected(String name, String value, String expectedMessage) {
