@@ -153,11 +153,486 @@ inline decltype(auto) dispatch_pattern_comparator(const char* pat_data, size_t p
     }
 }
 
-template <OffsetStringMatchMode Mode, typename OffsetT, typename ResultT, typename MatchFn>
-inline void eval_with_comparator(const OffsetT* __restrict offset_data, const char* __restrict base_ptr, size_t pat_len,
-                                 size_t num_rows, ResultT* __restrict dst, MatchFn&& match_fn) {
-    static_assert(sizeof(ResultT) == 1);
+template <OffsetStringMatchMode Mode>
+inline uint32_t compute_len_mask(const uint32_t* offsets32, size_t base, uint32_t pat_len32) {
+    if constexpr (Mode == OffsetStringMatchMode::EQUALS || Mode == OffsetStringMatchMode::NOT_EQUALS) {
+        return SIMD::length_eq_mask(offsets32, base, pat_len32);
+    } else {
+        return SIMD::length_in_range_mask(offsets32, base, pat_len32, std::numeric_limits<uint32_t>::max());
+    }
+}
+
+template <OffsetStringMatchMode Mode>
+inline bool row_len_matches(size_t row_len, size_t pat_len) {
+    if constexpr (Mode == OffsetStringMatchMode::EQUALS || Mode == OffsetStringMatchMode::NOT_EQUALS) {
+        return row_len == pat_len;
+    } else {
+        return row_len >= pat_len;
+    }
+}
+
+template <OffsetStringMatchMode Mode, typename OffsetT>
+inline const char* make_cand(const char* base_ptr, OffsetT off0, OffsetT off1, size_t pat_len) {
+    if constexpr (Mode == OffsetStringMatchMode::ENDS_WITH) {
+        return base_ptr + (off1 - pat_len);
+    } else {
+        return base_ptr + off0;
+    }
+}
+
+template <OffsetStringMatchMode Mode, typename OffsetT>
+inline const char* make_cand(const char* base_ptr, const OffsetT* offset_data, size_t row, size_t pat_len) {
+    if constexpr (Mode == OffsetStringMatchMode::ENDS_WITH) {
+        return base_ptr + (offset_data[row + 1] - pat_len);
+    } else {
+        return base_ptr + offset_data[row];
+    }
+}
+
+template <typename ResultT>
+inline void write_mask_bytes(ResultT* __restrict dst, uint32_t mask, size_t width) {
+    for (size_t k = 0; k < width; ++k) {
+        dst[k] = static_cast<ResultT>((mask >> k) & 1u);
+    }
+}
+
+template <typename ResultT>
+inline void clear_mask_bits(ResultT* __restrict dst, uint32_t mask) {
+    while (mask != 0) {
+        dst[__builtin_ctz(mask)] = 0;
+        mask &= (mask - 1);
+    }
+}
+
+template <typename ResultT>
+inline void set_mask_bits(ResultT* __restrict dst, uint32_t mask) {
+    while (mask != 0) {
+        dst[__builtin_ctz(mask)] = 1;
+        mask &= (mask - 1);
+    }
+}
+
+// Clears active lanes where `is_null` is non-zero and returns the surviving active mask.
+// When all active lanes are null, clears the block with memset (inactive lanes are already 0) and returns 0.
+template <typename ResultT>
+inline uint32_t clear_active_nulls(ResultT* __restrict dst, const uint8_t* __restrict is_null, size_t width,
+                                   uint32_t active) {
+    const uint32_t null_mask = SIMD::nonzero_byte_mask_len_width(is_null);
+    const uint32_t active_null = active & null_mask;
+    if (active_null != 0) {
+        if (active_null == active) {
+            std::memset(dst, 0, width);
+            return 0;
+        }
+        clear_mask_bits(dst, active_null);
+        active &= ~null_mask;
+    }
+    return active;
+}
+
+template <bool ConstantPred, OffsetStringWriteOp WriteOp, bool HasNulls, typename ResultT>
+inline void apply_constant_bool_pred(size_t num_rows, ResultT* __restrict dst, const uint8_t* __restrict is_null) {
+    if constexpr (!ConstantPred) {
+        if constexpr (WriteOp != OffsetStringWriteOp::OR) {
+            std::memset(dst, 0, num_rows);
+        }
+        return;
+    } else if constexpr (!HasNulls) {
+        if constexpr (WriteOp != OffsetStringWriteOp::AND) {
+            std::memset(dst, 1, num_rows);
+        }
+        return;
+    } else {
+        // ConstantPred == true && HasNulls == true: predicate evaluates to (is_null[i] == 0).
+        size_t i = 0;
+        if constexpr (SIMD::kStringLenSimdWidth > 1) {
+            constexpr size_t kSimdWidth = SIMD::kStringLenSimdWidth;
+            for (; i + kSimdWidth <= num_rows; i += kSimdWidth) {
+                if constexpr (WriteOp == OffsetStringWriteOp::ASSIGN) {
+                    const uint32_t null_mask = SIMD::nonzero_byte_mask_len_width(is_null + i);
+                    if (null_mask == 0) {
+                        std::memset(dst + i, 1, kSimdWidth);
+                    } else if (null_mask == SIMD::kStringLenSimdMask) {
+                        std::memset(dst + i, 0, kSimdWidth);
+                    } else {
+                        write_mask_bytes(dst + i, SIMD::kStringLenSimdMask & ~null_mask, kSimdWidth);
+                    }
+                } else if constexpr (WriteOp == OffsetStringWriteOp::AND) {
+                    const uint32_t active =
+                            SIMD::nonzero_byte_mask_len_width(reinterpret_cast<const uint8_t*>(dst + i));
+                    if (active != 0) {
+                        (void)clear_active_nulls(dst + i, is_null + i, kSimdWidth, active);
+                    }
+                } else {
+                    const uint32_t active =
+                            SIMD::kStringLenSimdMask &
+                            ~SIMD::nonzero_byte_mask_len_width(reinterpret_cast<const uint8_t*>(dst + i));
+                    if (active == 0) {
+                        continue;
+                    }
+                    const uint32_t null_mask = SIMD::nonzero_byte_mask_len_width(is_null + i);
+                    const uint32_t pass = active & ~null_mask;
+                    if (pass == SIMD::kStringLenSimdMask) {
+                        std::memset(dst + i, 1, kSimdWidth);
+                    } else if (pass != 0) {
+                        set_mask_bits(dst + i, pass);
+                    }
+                }
+            }
+        }
+        for (; i < num_rows; ++i) {
+            if constexpr (WriteOp == OffsetStringWriteOp::ASSIGN) {
+                dst[i] = static_cast<ResultT>(is_null[i] == 0);
+            } else if constexpr (WriteOp == OffsetStringWriteOp::AND) {
+                if (dst[i] != 0 && is_null[i] != 0) {
+                    dst[i] = 0;
+                }
+            } else {
+                if (dst[i] == 0 && is_null[i] == 0) {
+                    dst[i] = 1;
+                }
+            }
+        }
+    }
+}
+
+template <OffsetStringMatchMode Mode, OffsetStringWriteOp WriteOp, bool HasNulls, typename OffsetT, typename ResultT>
+inline void eval_empty_eq_ne_block(const uint32_t* __restrict offsets32, size_t i, ResultT* __restrict dst,
+                                   const uint8_t* __restrict is_null) {
     constexpr bool kIsNe = (Mode == OffsetStringMatchMode::NOT_EQUALS);
+    constexpr size_t kSimdWidth = SIMD::kStringLenSimdWidth;
+
+    if constexpr (WriteOp == OffsetStringWriteOp::ASSIGN) {
+        uint32_t non_null = SIMD::kStringLenSimdMask;
+        if constexpr (HasNulls) {
+            const uint32_t null_mask = SIMD::nonzero_byte_mask_len_width(is_null + i);
+            non_null = SIMD::kStringLenSimdMask & ~null_mask;
+            if (non_null == 0) {
+                std::memset(dst + i, 0, kSimdWidth);
+                return;
+            }
+        }
+        const uint32_t len_mask = SIMD::length_eq_mask(offsets32, i, 0);
+        const uint32_t res_mask = (kIsNe ? (SIMD::kStringLenSimdMask & ~len_mask) : len_mask) & non_null;
+        if (res_mask == 0) {
+            std::memset(dst + i, 0, kSimdWidth);
+        } else if (res_mask == SIMD::kStringLenSimdMask) {
+            std::memset(dst + i, 1, kSimdWidth);
+        } else {
+            write_mask_bytes(dst + i, res_mask, kSimdWidth);
+        }
+        return;
+    }
+
+    if constexpr (WriteOp == OffsetStringWriteOp::AND) {
+        uint32_t active = SIMD::nonzero_byte_mask_len_width(reinterpret_cast<const uint8_t*>(dst + i));
+        if (active == 0) {
+            return;
+        }
+        if constexpr (HasNulls) {
+            active = clear_active_nulls(dst + i, is_null + i, kSimdWidth, active);
+            if (active == 0) {
+                return;
+            }
+        }
+        const uint32_t len_mask = SIMD::length_eq_mask(offsets32, i, 0);
+        const uint32_t fail = kIsNe ? (active & len_mask) : (active & ~len_mask);
+        if (fail == active) {
+            std::memset(dst + i, 0, kSimdWidth);
+        } else if (fail != 0) {
+            clear_mask_bits(dst + i, fail);
+        }
+        return;
+    }
+
+    uint32_t active =
+            SIMD::kStringLenSimdMask & ~SIMD::nonzero_byte_mask_len_width(reinterpret_cast<const uint8_t*>(dst + i));
+    if (active == 0) {
+        return;
+    }
+    if constexpr (HasNulls) {
+        active &= ~SIMD::nonzero_byte_mask_len_width(is_null + i);
+        if (active == 0) {
+            return;
+        }
+    }
+    const uint32_t len_mask = SIMD::length_eq_mask(offsets32, i, 0);
+    const uint32_t pass = kIsNe ? (active & ~len_mask) : (active & len_mask);
+    if (pass == SIMD::kStringLenSimdMask) {
+        std::memset(dst + i, 1, kSimdWidth);
+    } else if (pass != 0) {
+        set_mask_bits(dst + i, pass);
+    }
+}
+
+template <OffsetStringMatchMode Mode, OffsetStringWriteOp WriteOp, bool HasNulls, typename OffsetT, typename ResultT>
+inline void eval_empty_eq_ne_row(const OffsetT* __restrict offset_data, size_t i, ResultT* __restrict dst,
+                                 const uint8_t* __restrict is_null) {
+    constexpr bool kIsNe = (Mode == OffsetStringMatchMode::NOT_EQUALS);
+
+    if constexpr (WriteOp == OffsetStringWriteOp::ASSIGN) {
+        if constexpr (HasNulls) {
+            if (is_null[i] != 0) {
+                dst[i] = 0;
+                return;
+            }
+        }
+        dst[i] = static_cast<ResultT>((offset_data[i + 1] == offset_data[i]) ^ kIsNe);
+        return;
+    }
+
+    if constexpr (WriteOp == OffsetStringWriteOp::AND) {
+        if (dst[i] == 0) {
+            return;
+        }
+        if constexpr (HasNulls) {
+            if (is_null[i] != 0) {
+                dst[i] = 0;
+                return;
+            }
+        }
+        if (!((offset_data[i + 1] == offset_data[i]) ^ kIsNe)) {
+            dst[i] = 0;
+        }
+        return;
+    }
+
+    if (dst[i] != 0) {
+        return;
+    }
+    if constexpr (HasNulls) {
+        if (is_null[i] != 0) {
+            return;
+        }
+    }
+    if ((offset_data[i + 1] == offset_data[i]) ^ kIsNe) {
+        dst[i] = 1;
+    }
+}
+
+template <OffsetStringMatchMode Mode, OffsetStringWriteOp WriteOp, bool HasNulls, typename OffsetT, typename ResultT>
+inline void eval_empty_pattern_eq_ne(const OffsetT* __restrict offset_data, size_t num_rows, ResultT* __restrict dst,
+                                     const uint8_t* __restrict is_null) {
+    size_t i = 0;
+    if constexpr (sizeof(OffsetT) == sizeof(uint32_t) && SIMD::kStringLenSimdWidth > 1) {
+        constexpr size_t kSimdWidth = SIMD::kStringLenSimdWidth;
+        const auto* offsets32 = reinterpret_cast<const uint32_t*>(offset_data);
+        for (; i + kSimdWidth <= num_rows; i += kSimdWidth) {
+            eval_empty_eq_ne_block<Mode, WriteOp, HasNulls, OffsetT>(offsets32, i, dst, is_null);
+        }
+    }
+    for (; i < num_rows; ++i) {
+        eval_empty_eq_ne_row<Mode, WriteOp, HasNulls>(offset_data, i, dst, is_null);
+    }
+}
+
+template <OffsetStringMatchMode Mode, OffsetStringWriteOp WriteOp, bool HasNulls, typename OffsetT, typename ResultT,
+          typename MatchFn>
+inline void eval_comparator_block(const uint32_t* __restrict offsets32, const OffsetT* __restrict offset_data,
+                                  const char* __restrict base_ptr, size_t pat_len, uint32_t pat_len32, size_t i,
+                                  ResultT* __restrict dst, const uint8_t* __restrict is_null, MatchFn&& match_fn) {
+    constexpr bool kIsNe = (Mode == OffsetStringMatchMode::NOT_EQUALS);
+    constexpr size_t kSimdWidth = SIMD::kStringLenSimdWidth;
+
+    if constexpr (WriteOp == OffsetStringWriteOp::ASSIGN) {
+        uint32_t non_null = SIMD::kStringLenSimdMask;
+        if constexpr (HasNulls) {
+            const uint32_t null_mask = SIMD::nonzero_byte_mask_len_width(is_null + i);
+            non_null = SIMD::kStringLenSimdMask & ~null_mask;
+            if (non_null == 0) {
+                std::memset(dst + i, 0, kSimdWidth);
+                return;
+            }
+        }
+
+        const uint32_t len_mask = compute_len_mask<Mode>(offsets32, i, pat_len32);
+        if (!HasNulls || non_null == SIMD::kStringLenSimdMask) {
+            if (len_mask == 0) {
+                std::memset(dst + i, kIsNe ? 1 : 0, kSimdWidth);
+                return;
+            }
+            if (len_mask == SIMD::kStringLenSimdMask) {
+                for (size_t k = 0; k < kSimdWidth; ++k) {
+                    const size_t row = i + k;
+                    const char* cand = make_cand<Mode>(base_ptr, offset_data, row, pat_len);
+                    dst[row] = static_cast<ResultT>(match_fn(cand) ^ kIsNe);
+                }
+                return;
+            }
+            std::memset(dst + i, kIsNe ? 1 : 0, kSimdWidth);
+            uint32_t hit = len_mask;
+            do {
+                const auto bit = static_cast<uint32_t>(__builtin_ctz(hit));
+                const size_t row = i + bit;
+                const char* cand = make_cand<Mode>(base_ptr, offset_data, row, pat_len);
+                dst[row] = static_cast<ResultT>(match_fn(cand) ^ kIsNe);
+                hit &= (hit - 1);
+            } while (hit != 0);
+            return;
+        }
+
+        if constexpr (kIsNe) {
+            write_mask_bytes(dst + i, non_null, kSimdWidth);
+        } else {
+            std::memset(dst + i, 0, kSimdWidth);
+        }
+        uint32_t hit = non_null & len_mask;
+        while (hit != 0) {
+            const auto bit = static_cast<uint32_t>(__builtin_ctz(hit));
+            const size_t row = i + bit;
+            const char* cand = make_cand<Mode>(base_ptr, offset_data, row, pat_len);
+            dst[row] = static_cast<ResultT>(match_fn(cand) ^ kIsNe);
+            hit &= (hit - 1);
+        }
+        return;
+    }
+
+    if constexpr (WriteOp == OffsetStringWriteOp::AND) {
+        uint32_t active = SIMD::nonzero_byte_mask_len_width(reinterpret_cast<const uint8_t*>(dst + i));
+        if (active == 0) {
+            return;
+        }
+        if constexpr (HasNulls) {
+            active = clear_active_nulls(dst + i, is_null + i, kSimdWidth, active);
+            if (active == 0) {
+                return;
+            }
+        }
+        const uint32_t len_mask = compute_len_mask<Mode>(offsets32, i, pat_len32);
+        if constexpr (!kIsNe) {
+            const uint32_t miss = active & ~len_mask;
+            if (miss != 0) {
+                if (miss == active) {
+                    std::memset(dst + i, 0, kSimdWidth);
+                    return;
+                }
+                clear_mask_bits(dst + i, miss);
+            }
+        }
+        uint32_t hit = active & len_mask;
+        while (hit != 0) {
+            const auto bit = static_cast<uint32_t>(__builtin_ctz(hit));
+            const size_t row = i + bit;
+            const char* cand = make_cand<Mode>(base_ptr, offset_data, row, pat_len);
+            if (!(match_fn(cand) ^ kIsNe)) {
+                dst[row] = 0;
+            }
+            hit &= (hit - 1);
+        }
+        return;
+    }
+
+    uint32_t active =
+            SIMD::kStringLenSimdMask & ~SIMD::nonzero_byte_mask_len_width(reinterpret_cast<const uint8_t*>(dst + i));
+    if (active == 0) {
+        return;
+    }
+    if constexpr (HasNulls) {
+        active &= ~SIMD::nonzero_byte_mask_len_width(is_null + i);
+        if (active == 0) {
+            return;
+        }
+    }
+    const uint32_t len_mask = compute_len_mask<Mode>(offsets32, i, pat_len32);
+    if constexpr (kIsNe) {
+        const uint32_t miss = active & ~len_mask;
+        if (miss == SIMD::kStringLenSimdMask) {
+            std::memset(dst + i, 1, kSimdWidth);
+            return;
+        }
+        if (miss != 0) {
+            set_mask_bits(dst + i, miss);
+        }
+    }
+    uint32_t hit = active & len_mask;
+    while (hit != 0) {
+        const auto bit = static_cast<uint32_t>(__builtin_ctz(hit));
+        const size_t row = i + bit;
+        const char* cand = make_cand<Mode>(base_ptr, offset_data, row, pat_len);
+        if (match_fn(cand) ^ kIsNe) {
+            dst[row] = 1;
+        }
+        hit &= (hit - 1);
+    }
+}
+
+template <OffsetStringMatchMode Mode, OffsetStringWriteOp WriteOp, bool HasNulls, typename OffsetT, typename ResultT,
+          typename MatchFn>
+inline void eval_comparator_row(const OffsetT* __restrict offset_data, const char* __restrict base_ptr, size_t pat_len,
+                                size_t i, ResultT* __restrict dst, const uint8_t* __restrict is_null,
+                                MatchFn&& match_fn) {
+    constexpr bool kIsNe = (Mode == OffsetStringMatchMode::NOT_EQUALS);
+
+    if constexpr (WriteOp == OffsetStringWriteOp::ASSIGN) {
+        if constexpr (HasNulls) {
+            if (is_null[i] != 0) {
+                dst[i] = 0;
+                return;
+            }
+        }
+        const OffsetT off0 = offset_data[i];
+        const OffsetT off1 = offset_data[i + 1];
+        const auto row_len = static_cast<size_t>(off1 - off0);
+        if (row_len_matches<Mode>(row_len, pat_len)) {
+            const char* cand = make_cand<Mode>(base_ptr, off0, off1, pat_len);
+            dst[i] = static_cast<ResultT>(match_fn(cand) ^ kIsNe);
+        } else {
+            dst[i] = static_cast<ResultT>(kIsNe);
+        }
+        return;
+    }
+
+    if constexpr (WriteOp == OffsetStringWriteOp::AND) {
+        if (dst[i] == 0) {
+            return;
+        }
+        if constexpr (HasNulls) {
+            if (is_null[i] != 0) {
+                dst[i] = 0;
+                return;
+            }
+        }
+        const OffsetT off0 = offset_data[i];
+        const OffsetT off1 = offset_data[i + 1];
+        const auto row_len = static_cast<size_t>(off1 - off0);
+        if (row_len_matches<Mode>(row_len, pat_len)) {
+            const char* cand = make_cand<Mode>(base_ptr, off0, off1, pat_len);
+            if (!(match_fn(cand) ^ kIsNe)) {
+                dst[i] = 0;
+            }
+        } else if constexpr (!kIsNe) {
+            dst[i] = 0;
+        }
+        return;
+    }
+
+    if (dst[i] != 0) {
+        return;
+    }
+    if constexpr (HasNulls) {
+        if (is_null[i] != 0) {
+            return;
+        }
+    }
+    const OffsetT off0 = offset_data[i];
+    const OffsetT off1 = offset_data[i + 1];
+    const auto row_len = static_cast<size_t>(off1 - off0);
+    if (row_len_matches<Mode>(row_len, pat_len)) {
+        const char* cand = make_cand<Mode>(base_ptr, off0, off1, pat_len);
+        if (match_fn(cand) ^ kIsNe) {
+            dst[i] = 1;
+        }
+    } else if constexpr (kIsNe) {
+        dst[i] = 1;
+    }
+}
+
+template <OffsetStringMatchMode Mode, OffsetStringWriteOp WriteOp, bool HasNulls, typename OffsetT, typename ResultT,
+          typename MatchFn>
+inline void eval_with_comparator(const OffsetT* __restrict offset_data, const char* __restrict base_ptr, size_t pat_len,
+                                 size_t num_rows, ResultT* __restrict dst, const uint8_t* __restrict is_null,
+                                 MatchFn&& match_fn) {
+    static_assert(sizeof(ResultT) == 1);
 
     size_t i = 0;
     if constexpr (sizeof(OffsetT) == sizeof(uint32_t) && SIMD::kStringLenSimdWidth > 1) {
@@ -165,68 +640,19 @@ inline void eval_with_comparator(const OffsetT* __restrict offset_data, const ch
         const auto* offsets32 = reinterpret_cast<const uint32_t*>(offset_data);
         const auto pat_len32 = static_cast<uint32_t>(pat_len);
         for (; i + kSimdWidth <= num_rows; i += kSimdWidth) {
-            uint32_t mask = 0;
-            if constexpr (Mode == OffsetStringMatchMode::EQUALS || Mode == OffsetStringMatchMode::NOT_EQUALS) {
-                mask = SIMD::length_eq_mask(offsets32, i, pat_len32);
-            } else {
-                mask = SIMD::length_in_range_mask(offsets32, i, pat_len32, std::numeric_limits<uint32_t>::max());
-            }
-
-            if (mask == 0) {
-                std::memset(dst + i, kIsNe ? 1 : 0, kSimdWidth);
-                continue;
-            }
-
-            if (mask == SIMD::kStringLenSimdMask) {
-                for (size_t k = 0; k < kSimdWidth; ++k) {
-                    const size_t row = i + k;
-                    const char* cand = (Mode == OffsetStringMatchMode::ENDS_WITH)
-                                               ? (base_ptr + offset_data[row + 1] - pat_len)
-                                               : (base_ptr + offset_data[row]);
-                    dst[row] = static_cast<ResultT>(match_fn(cand) ^ kIsNe);
-                }
-                continue;
-            }
-
-            std::memset(dst + i, kIsNe ? 1 : 0, kSimdWidth);
-            do {
-                const auto bit = static_cast<uint32_t>(__builtin_ctz(mask));
-                const size_t row = i + bit;
-                const char* cand = (Mode == OffsetStringMatchMode::ENDS_WITH)
-                                           ? (base_ptr + offset_data[row + 1] - pat_len)
-                                           : (base_ptr + offset_data[row]);
-                dst[row] = static_cast<ResultT>(match_fn(cand) ^ kIsNe);
-                mask &= (mask - 1);
-            } while (mask != 0);
+            eval_comparator_block<Mode, WriteOp, HasNulls>(offsets32, offset_data, base_ptr, pat_len, pat_len32, i, dst,
+                                                           is_null, match_fn);
         }
     }
-
     for (; i < num_rows; ++i) {
-        const OffsetT off0 = offset_data[i];
-        const OffsetT off1 = offset_data[i + 1];
-        const auto row_len = static_cast<size_t>(off1 - off0);
-        bool len_ok = false;
-        if constexpr (Mode == OffsetStringMatchMode::EQUALS || Mode == OffsetStringMatchMode::NOT_EQUALS) {
-            len_ok = (row_len == pat_len);
-        } else {
-            len_ok = (row_len >= pat_len);
-        }
-        if (len_ok) {
-            const char* cand =
-                    (Mode == OffsetStringMatchMode::ENDS_WITH) ? (base_ptr + off1 - pat_len) : (base_ptr + off0);
-            dst[i] = static_cast<ResultT>(match_fn(cand) ^ kIsNe);
-        } else {
-            dst[i] = static_cast<ResultT>(kIsNe);
-        }
+        eval_comparator_row<Mode, WriteOp, HasNulls>(offset_data, base_ptr, pat_len, i, dst, is_null, match_fn);
     }
 }
 
-} // namespace detail
-
-template <OffsetStringMatchMode Mode, typename OffsetT, typename ResultT>
-inline void eval_offset_string_const(const OffsetT* __restrict offsets, const uint8_t* __restrict base_ptr,
-                                     size_t total_bytes, const Slice& pattern, size_t num_rows,
-                                     ResultT* __restrict dst) {
+template <OffsetStringMatchMode Mode, OffsetStringWriteOp WriteOp, bool HasNulls, typename OffsetT, typename ResultT>
+inline void eval_offset_string_const_impl(const OffsetT* __restrict offsets, const uint8_t* __restrict base_ptr,
+                                          size_t total_bytes, const Slice& pattern, size_t num_rows,
+                                          ResultT* __restrict dst, const uint8_t* __restrict is_null) {
     static_assert(sizeof(ResultT) == 1);
     constexpr bool kIsNe = (Mode == OffsetStringMatchMode::NOT_EQUALS);
 
@@ -237,28 +663,49 @@ inline void eval_offset_string_const(const OffsetT* __restrict offsets, const ui
     const size_t pat_size = pattern.size;
     if (pat_size == 0) {
         if constexpr (Mode == OffsetStringMatchMode::STARTS_WITH || Mode == OffsetStringMatchMode::ENDS_WITH) {
-            std::memset(dst, 1, num_rows);
+            apply_constant_bool_pred<true, WriteOp, HasNulls>(num_rows, dst, is_null);
         } else {
-            for (size_t i = 0; i < num_rows; ++i) {
-                dst[i] = static_cast<ResultT>((offsets[i + 1] == offsets[i]) ^ kIsNe);
-            }
+            eval_empty_pattern_eq_ne<Mode, WriteOp, HasNulls>(offsets, num_rows, dst, is_null);
         }
         return;
     }
 
     if (total_bytes < pat_size ||
         (sizeof(OffsetT) == sizeof(uint32_t) && pat_size > static_cast<size_t>(std::numeric_limits<uint32_t>::max()))) {
-        std::memset(dst, kIsNe ? 1 : 0, num_rows);
+        apply_constant_bool_pred<kIsNe, WriteOp, HasNulls>(num_rows, dst, is_null);
         return;
     }
 
     const char* const pat_data = pattern.data;
     const char* const base_char = reinterpret_cast<const char*>(base_ptr);
-    detail::dispatch_pattern_comparator(pat_data, pat_size,
-                                        [offsets, base_char, pat_size, num_rows, dst](auto&& match_fn) {
-                                            detail::eval_with_comparator<Mode, OffsetT, ResultT>(
-                                                    offsets, base_char, pat_size, num_rows, dst, match_fn);
-                                        });
+    dispatch_pattern_comparator(pat_data, pat_size,
+                                [offsets, base_char, pat_size, num_rows, dst, is_null](auto&& match_fn) {
+                                    eval_with_comparator<Mode, WriteOp, HasNulls, OffsetT, ResultT>(
+                                            offsets, base_char, pat_size, num_rows, dst, is_null, match_fn);
+                                });
+}
+
+} // namespace detail
+
+template <OffsetStringMatchMode Mode, OffsetStringWriteOp WriteOp, typename OffsetT, typename ResultT>
+inline void eval_offset_string_const_op(const OffsetT* __restrict offsets, const uint8_t* __restrict base_ptr,
+                                        size_t total_bytes, const Slice& pattern, size_t num_rows,
+                                        ResultT* __restrict dst, const uint8_t* __restrict is_null = nullptr) {
+    if (is_null != nullptr) {
+        detail::eval_offset_string_const_impl<Mode, WriteOp, true>(offsets, base_ptr, total_bytes, pattern, num_rows,
+                                                                   dst, is_null);
+    } else {
+        detail::eval_offset_string_const_impl<Mode, WriteOp, false>(offsets, base_ptr, total_bytes, pattern, num_rows,
+                                                                    dst, nullptr);
+    }
+}
+
+template <OffsetStringMatchMode Mode, typename OffsetT, typename ResultT>
+inline void eval_offset_string_const(const OffsetT* __restrict offsets, const uint8_t* __restrict base_ptr,
+                                     size_t total_bytes, const Slice& pattern, size_t num_rows,
+                                     ResultT* __restrict dst) {
+    eval_offset_string_const_op<Mode, OffsetStringWriteOp::ASSIGN>(offsets, base_ptr, total_bytes, pattern, num_rows,
+                                                                   dst, nullptr);
 }
 
 template <bool IsNe, typename OffsetT1, typename OffsetT2, typename ResultT>
