@@ -54,6 +54,7 @@ import com.starrocks.sql.ast.expression.SlotRef;
 import com.starrocks.sql.ast.expression.SubfieldExpr;
 import com.starrocks.sql.ast.expression.Subquery;
 import com.starrocks.sql.ast.expression.TimestampArithmeticExpr;
+import com.starrocks.sql.ast.expression.UserVariableExpr;
 import com.starrocks.sql.ast.expression.VariableExpr;
 
 import java.util.List;
@@ -360,6 +361,12 @@ public class AggregationAnalyzer {
 
         @Override
         public Boolean visitVariableExpr(VariableExpr node, Void context) {
+            return true;
+        }
+
+        // A user variable is evaluated once per statement during analysis, so it is a constant for every group.
+        @Override
+        public Boolean visitUserVariableExpr(UserVariableExpr node, Void context) {
             return true;
         }
 
