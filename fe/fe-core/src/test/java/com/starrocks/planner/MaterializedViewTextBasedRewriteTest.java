@@ -16,6 +16,7 @@ package com.starrocks.planner;
 
 import com.starrocks.analysis.ParseNode;
 import com.starrocks.catalog.MaterializedView;
+import com.starrocks.catalog.OlapTable;
 import com.starrocks.common.jmockit.Deencapsulation;
 import com.starrocks.server.GlobalStateMgr;
 import com.starrocks.sql.common.QueryDebugOptions;
@@ -51,6 +52,19 @@ public class MaterializedViewTextBasedRewriteTest extends MaterializedViewTestBa
                 " tag_id int" +
                 ")  partition by range (time) (partition p1 values less than MAXVALUE) " +
                 "   distributed by hash(time)");
+    }
+
+    @Test
+    public void testTextMatchRewriteKeepsTabletAndReplicaHints() {
+        // RB-1181: the query text compared with the MV's defining query does not carry TABLET (...) / REPLICA (...)
+        // hints, so a hinted query was answered from an MV on the whole table and read every tablet.
+        String mv = "select user_id, time, user_name, tag_id from user_tags";
+        testRewriteOK(mv, mv);
+        OlapTable table = (OlapTable) getTable(MATERIALIZED_DB_NAME, "user_tags");
+        long tabletId = table.getAllPhysicalPartitions().iterator().next().getLatestBaseIndex().getTablets().get(0).getId();
+        testRewriteFail(mv, "select user_id, time, user_name, tag_id from user_tags TABLET (" + tabletId + ")")
+                .contains("tabletRatio=1/");
+        testRewriteFail(mv, "select user_id, time, user_name, tag_id from user_tags TABLET (" + tabletId + ") t");
     }
 
     @Test
