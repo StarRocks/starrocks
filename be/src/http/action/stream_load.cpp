@@ -134,16 +134,6 @@ static bool is_format_support_streaming(TFileFormatType::type format) {
 static Status stream_load_put_internal(const TStreamLoadPutRequest& request, int32_t rpc_timeout_ms,
                                        TStreamLoadPutResult* result);
 
-// Whether FE planned the load as a flexible partial update, which it marks on the table sink.
-static bool planned_as_flexible_partial_update(const TExecPlanFragmentParams& params) {
-    if (!params.__isset.fragment || !params.fragment.__isset.output_sink) {
-        return false;
-    }
-    const auto& sink = params.fragment.output_sink;
-    return sink.__isset.olap_table_sink && sink.olap_table_sink.__isset.flexible_partial_update &&
-           sink.olap_table_sink.flexible_partial_update;
-}
-
 StreamLoadAction::StreamLoadAction(ExecEnv* exec_env, orchestration::StreamLoadOrchestrator* stream_load_orchestrator,
                                    StreamLoadExecutor* stream_load_executor, ConcurrentLimiter* limiter,
                                    BatchWriteMgr* batch_write_mgr)
@@ -713,15 +703,7 @@ Status StreamLoadAction::_process_put(HttpRequest* http_req, StreamLoadContext* 
         LOG(WARNING) << "plan streaming load failed. errmsg=" << plan_status.message() << ctx->brief();
         return plan_status;
     }
-    // An FE that does not know about flexible partial update ignores the flexible bit and plans a plain partial
-    // update of the union of the columns, which would overwrite the columns a row omits with NULL. A flexible
-    // plan always marks its table sink, so refuse to run one that does not.
-    if (request.__isset.flexible_partial_update && request.flexible_partial_update &&
-        !planned_as_flexible_partial_update(ctx->put_result.params)) {
-        return Status::NotSupported(
-                "the FE did not plan this load as a flexible partial update; set enable_flexible_partial_update to "
-                "true only after every FE supports it");
-    }
+    RETURN_IF_ERROR(check_planned_as_flexible_partial_update(request, ctx->put_result.params));
     VLOG(3) << "params is " << thrift_plan_debug_string(ctx->put_result.params);
     // if we not use streaming, we must download total content before we begin
     // to process this load
