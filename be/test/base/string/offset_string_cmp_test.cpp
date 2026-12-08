@@ -870,4 +870,252 @@ TEST(OffsetStringCmpTest, ActiveLaneShortCircuitSkipsDeadLanes) {
     }
 }
 
+namespace {
+
+template <OffsetStringMatchMode Mode, typename OffsetT>
+void verify_selected_case(const std::vector<std::string>& rows, const OffsetT* offsets, const uint8_t* base_ptr,
+                          size_t total_bytes, const Slice& pat_slice, const std::string& pat_str,
+                          const std::vector<uint16_t>& init_sel, const uint8_t* is_null, const std::string& ctx) {
+    std::vector<uint16_t> sel = init_sel;
+    const auto sel_size = static_cast<uint16_t>(sel.size());
+    const uint16_t new_size = eval_offset_string_const_selected<Mode, OffsetT>(
+            offsets, base_ptr, total_bytes, pat_slice, sel.data(), sel_size, is_null);
+
+    std::vector<uint16_t> expected;
+    expected.reserve(init_sel.size());
+    for (uint16_t idx : init_sel) {
+        const uint8_t null_b = (is_null != nullptr) ? is_null[idx] : 0;
+        if (oracle_pred<Mode>(rows[idx], pat_str, null_b) != 0) {
+            expected.push_back(idx);
+        }
+    }
+
+    ASSERT_EQ(expected.size(), new_size) << ctx;
+    for (size_t i = 0; i < new_size; ++i) {
+        ASSERT_EQ(expected[i], sel[i]) << ctx << " pos=" << i;
+    }
+}
+
+template <typename OffsetT>
+void run_selected_matrix_for_offset(OffsetT base_offset) {
+    const std::vector<size_t> pat_lengths = {0, 1, 2, 3, 4, 5, 8, 12, 16, 17, 24, 32, 33, 36, 48, 64, 128};
+    constexpr size_t kNumRows = 65;
+    const uint8_t nz_vals[] = {0x01, 0x02, 0x80, 0xFF};
+
+    std::vector<uint8_t> null_sparse(kNumRows, 0);
+    std::vector<uint8_t> null_all(kNumRows, 0);
+    for (size_t r = 0; r < kNumRows; ++r) {
+        const uint8_t nz = nz_vals[r % 4];
+        if (r % 7 == 2) {
+            null_sparse[r] = nz;
+        }
+        null_all[r] = nz;
+    }
+    struct NullCase {
+        const char* name;
+        const uint8_t* ptr;
+    };
+    const NullCase null_cases[] = {
+            {"non_null", nullptr},
+            {"sparse_nulls", null_sparse.data()},
+            {"all_nulls", null_all.data()},
+    };
+
+    std::vector<uint16_t> sel_empty;
+    std::vector<uint16_t> sel_dense(kNumRows);
+    std::vector<uint16_t> sel_strided;
+    std::vector<uint16_t> sel_reverse;
+    std::vector<uint16_t> sel_duplicates;
+    for (size_t r = 0; r < kNumRows; ++r) {
+        sel_dense[r] = static_cast<uint16_t>(r);
+        if (r % 3 == 1) {
+            sel_strided.push_back(static_cast<uint16_t>(r));
+        }
+        sel_reverse.push_back(static_cast<uint16_t>(kNumRows - 1 - r));
+    }
+    for (size_t r = 0; r < kNumRows; r += 4) {
+        sel_duplicates.push_back(static_cast<uint16_t>(r));
+        sel_duplicates.push_back(static_cast<uint16_t>(r));
+        if (r + 1 < kNumRows) {
+            sel_duplicates.push_back(static_cast<uint16_t>(kNumRows - 1 - r));
+        }
+    }
+
+    struct SelCase {
+        const char* name;
+        const std::vector<uint16_t>* sel;
+    };
+    const SelCase sel_cases[] = {
+            {"empty", &sel_empty},     {"dense", &sel_dense},           {"strided", &sel_strided},
+            {"reverse", &sel_reverse}, {"duplicates", &sel_duplicates},
+    };
+
+    for (size_t pat_len : pat_lengths) {
+        std::string pat_str(pat_len, '\0');
+        for (size_t i = 0; i < pat_len; ++i) {
+            pat_str[i] = (i == 2 && pat_len >= 4) ? '\0' : static_cast<char>('a' + (i % 23));
+        }
+        const Slice pat_slice(pat_str);
+        const std::vector<std::string> rows = build_matrix_rows(pat_str, kNumRows);
+
+        std::vector<OffsetT> offsets;
+        std::vector<uint8_t> bytes;
+        build_offset_buffer(rows, base_offset, &offsets, &bytes);
+        const size_t payload_bytes = bytes.size() - static_cast<size_t>(base_offset);
+
+        for (const auto& nc : null_cases) {
+            for (const auto& sc : sel_cases) {
+                const std::string ctx = "off=" + std::to_string(sizeof(OffsetT)) +
+                                        " pat_len=" + std::to_string(pat_len) + " null=" + nc.name + " sel=" + sc.name;
+                verify_selected_case<OffsetStringMatchMode::EQUALS, OffsetT>(rows, offsets.data(), bytes.data(),
+                                                                             payload_bytes, pat_slice, pat_str, *sc.sel,
+                                                                             nc.ptr, ctx + " EQ");
+                verify_selected_case<OffsetStringMatchMode::NOT_EQUALS, OffsetT>(rows, offsets.data(), bytes.data(),
+                                                                                 payload_bytes, pat_slice, pat_str,
+                                                                                 *sc.sel, nc.ptr, ctx + " NE");
+                verify_selected_case<OffsetStringMatchMode::STARTS_WITH, OffsetT>(rows, offsets.data(), bytes.data(),
+                                                                                  payload_bytes, pat_slice, pat_str,
+                                                                                  *sc.sel, nc.ptr, ctx + " SW");
+                verify_selected_case<OffsetStringMatchMode::ENDS_WITH, OffsetT>(rows, offsets.data(), bytes.data(),
+                                                                                payload_bytes, pat_slice, pat_str,
+                                                                                *sc.sel, nc.ptr, ctx + " EW");
+            }
+        }
+    }
+}
+
+} // namespace
+
+TEST(OffsetStringCmpTest, SelectedIndexMatrix) {
+    run_selected_matrix_for_offset<uint32_t>(5);
+    run_selected_matrix_for_offset<uint64_t>(9);
+}
+
+TEST(OffsetStringCmpTest, SelectedIndexEarlyOuts) {
+    constexpr size_t kNumRows = 19;
+    const std::vector<uint32_t> empty_off32(kNumRows + 1, 0);
+    const std::vector<uint64_t> empty_off64(kNumRows + 1, 0);
+    const std::vector<std::string> empty_rows(kNumRows, "");
+
+    std::vector<uint8_t> sparse_nulls(kNumRows, 0);
+    for (size_t i = 0; i < kNumRows; ++i) {
+        if (i % 3 == 1) {
+            sparse_nulls[i] = static_cast<uint8_t>((i % 2 == 0) ? 0x01 : 0x80);
+        }
+    }
+    const std::vector<uint8_t> all_nulls(kNumRows, 0xFF);
+    const std::vector<uint16_t> init_sel = {18, 0, 1, 4, 4, 7, 10, 13, 16, 2, 5};
+    std::vector<uint16_t> expected_non_null;
+    for (uint16_t idx : init_sel) {
+        if (sparse_nulls[idx] == 0) {
+            expected_non_null.push_back(idx);
+        }
+    }
+
+    const std::string empty_pat_str("");
+    const Slice empty_pat(empty_pat_str);
+    const std::string pat12_str("0123456789ab");
+    const Slice pat12(pat12_str);
+
+    // 1. sel_size == 0 never touches offsets, base_ptr, sel, or is_null.
+    EXPECT_EQ(0u, (eval_offset_string_const_selected<OffsetStringMatchMode::EQUALS, uint32_t>(
+                          nullptr, nullptr, 0, pat12, nullptr, 0, nullptr)));
+    EXPECT_EQ(0u, (eval_offset_string_const_selected<OffsetStringMatchMode::NOT_EQUALS, uint64_t>(
+                          nullptr, nullptr, 0, empty_pat, nullptr, 0, sparse_nulls.data())));
+
+    // 2. total_bytes == 0, base_ptr == nullptr with pat_size == 12 (total_bytes < pat_size):
+    //    - EQUALS returns 0 (non-null and nullable)
+    //    - NOT_EQUALS non-null returns sel_size with sel unchanged
+    //    - NOT_EQUALS nullable compacts out null rows
+    {
+        auto check_pat12 = [&](const auto* offsets) {
+            using OffsetT = std::decay_t<decltype(*offsets)>;
+
+            std::vector<uint16_t> sel = init_sel;
+            EXPECT_EQ(0u, (eval_offset_string_const_selected<OffsetStringMatchMode::EQUALS, OffsetT>(
+                                  offsets, nullptr, 0, pat12, sel.data(), static_cast<uint16_t>(sel.size()), nullptr)));
+
+            sel = init_sel;
+            EXPECT_EQ(0u, (eval_offset_string_const_selected<OffsetStringMatchMode::EQUALS, OffsetT>(
+                                  offsets, nullptr, 0, pat12, sel.data(), static_cast<uint16_t>(sel.size()),
+                                  sparse_nulls.data())));
+
+            sel = init_sel;
+            const uint16_t ne_nonnull_sz =
+                    eval_offset_string_const_selected<OffsetStringMatchMode::NOT_EQUALS, OffsetT>(
+                            offsets, nullptr, 0, pat12, sel.data(), static_cast<uint16_t>(sel.size()), nullptr);
+            EXPECT_EQ(init_sel.size(), ne_nonnull_sz);
+            EXPECT_EQ(init_sel, sel);
+
+            sel = init_sel;
+            const uint16_t ne_sparse_sz = eval_offset_string_const_selected<OffsetStringMatchMode::NOT_EQUALS, OffsetT>(
+                    offsets, nullptr, 0, pat12, sel.data(), static_cast<uint16_t>(sel.size()), sparse_nulls.data());
+            ASSERT_EQ(expected_non_null.size(), ne_sparse_sz);
+            EXPECT_EQ(expected_non_null, (std::vector<uint16_t>(sel.begin(), sel.begin() + ne_sparse_sz)));
+
+            sel = init_sel;
+            EXPECT_EQ(0u, (eval_offset_string_const_selected<OffsetStringMatchMode::NOT_EQUALS, OffsetT>(
+                                  offsets, nullptr, 0, pat12, sel.data(), static_cast<uint16_t>(sel.size()),
+                                  all_nulls.data())));
+        };
+        check_pat12(empty_off32.data());
+        check_pat12(empty_off64.data());
+    }
+
+    // 3. total_bytes == 0, base_ptr == nullptr with pat_size == 0 (offset-diff only, never touches base_ptr).
+    {
+        const std::array<const uint8_t*, 3> null_ptrs = {nullptr, sparse_nulls.data(), all_nulls.data()};
+        for (const uint8_t* null_ptr : null_ptrs) {
+            verify_selected_case<OffsetStringMatchMode::EQUALS, uint32_t>(empty_rows, empty_off32.data(), nullptr, 0,
+                                                                          empty_pat, empty_pat_str, init_sel, null_ptr,
+                                                                          "early_pat0_off32_eq");
+            verify_selected_case<OffsetStringMatchMode::NOT_EQUALS, uint32_t>(empty_rows, empty_off32.data(), nullptr,
+                                                                              0, empty_pat, empty_pat_str, init_sel,
+                                                                              null_ptr, "early_pat0_off32_ne");
+            verify_selected_case<OffsetStringMatchMode::STARTS_WITH, uint32_t>(empty_rows, empty_off32.data(), nullptr,
+                                                                               0, empty_pat, empty_pat_str, init_sel,
+                                                                               null_ptr, "early_pat0_off32_sw");
+            verify_selected_case<OffsetStringMatchMode::ENDS_WITH, uint32_t>(empty_rows, empty_off32.data(), nullptr, 0,
+                                                                             empty_pat, empty_pat_str, init_sel,
+                                                                             null_ptr, "early_pat0_off32_ew");
+
+            verify_selected_case<OffsetStringMatchMode::EQUALS, uint64_t>(empty_rows, empty_off64.data(), nullptr, 0,
+                                                                          empty_pat, empty_pat_str, init_sel, null_ptr,
+                                                                          "early_pat0_off64_eq");
+            verify_selected_case<OffsetStringMatchMode::NOT_EQUALS, uint64_t>(empty_rows, empty_off64.data(), nullptr,
+                                                                              0, empty_pat, empty_pat_str, init_sel,
+                                                                              null_ptr, "early_pat0_off64_ne");
+            verify_selected_case<OffsetStringMatchMode::STARTS_WITH, uint64_t>(empty_rows, empty_off64.data(), nullptr,
+                                                                               0, empty_pat, empty_pat_str, init_sel,
+                                                                               null_ptr, "early_pat0_off64_sw");
+            verify_selected_case<OffsetStringMatchMode::ENDS_WITH, uint64_t>(empty_rows, empty_off64.data(), nullptr, 0,
+                                                                             empty_pat, empty_pat_str, init_sel,
+                                                                             null_ptr, "early_pat0_off64_ew");
+        }
+    }
+
+    // 4. Non-empty offsets with pat_size == 0 (mix of empty and non-empty rows) never dereferences base_ptr.
+    {
+        const std::vector<std::string> mixed_rows = {"", "a", "", "bc", "", "def"};
+        std::vector<uint32_t> mixed_off32;
+        std::vector<uint8_t> mixed_bytes;
+        build_offset_buffer<uint32_t>(mixed_rows, 0, &mixed_off32, &mixed_bytes);
+        const std::vector<uint16_t> mixed_sel = {5, 4, 3, 2, 1, 0, 4};
+        const std::vector<uint8_t> mixed_nulls = {0, 1, 0, 0, 1, 0};
+
+        verify_selected_case<OffsetStringMatchMode::EQUALS, uint32_t>(mixed_rows, mixed_off32.data(), nullptr, 0,
+                                                                      empty_pat, empty_pat_str, mixed_sel, nullptr,
+                                                                      "mixed_pat0_eq_nonnull");
+        verify_selected_case<OffsetStringMatchMode::EQUALS, uint32_t>(mixed_rows, mixed_off32.data(), nullptr, 0,
+                                                                      empty_pat, empty_pat_str, mixed_sel,
+                                                                      mixed_nulls.data(), "mixed_pat0_eq_null");
+        verify_selected_case<OffsetStringMatchMode::NOT_EQUALS, uint32_t>(mixed_rows, mixed_off32.data(), nullptr, 0,
+                                                                          empty_pat, empty_pat_str, mixed_sel, nullptr,
+                                                                          "mixed_pat0_ne_nonnull");
+        verify_selected_case<OffsetStringMatchMode::NOT_EQUALS, uint32_t>(mixed_rows, mixed_off32.data(), nullptr, 0,
+                                                                          empty_pat, empty_pat_str, mixed_sel,
+                                                                          mixed_nulls.data(), "mixed_pat0_ne_null");
+    }
+}
+
 } // namespace starrocks

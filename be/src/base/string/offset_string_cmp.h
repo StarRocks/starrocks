@@ -685,6 +685,98 @@ inline void eval_offset_string_const_impl(const OffsetT* __restrict offsets, con
                                 });
 }
 
+template <bool ConstantPred, bool HasNulls>
+inline uint16_t apply_constant_bool_selected(uint16_t* __restrict sel, uint16_t sel_size,
+                                             const uint8_t* __restrict is_null) {
+    if constexpr (!ConstantPred) {
+        return 0;
+    } else if constexpr (!HasNulls) {
+        return sel_size;
+    } else {
+        uint16_t new_size = 0;
+        for (uint16_t i = 0; i < sel_size; ++i) {
+            const uint16_t idx = sel[i];
+            const auto res = static_cast<uint16_t>(is_null[idx] == 0);
+            sel[new_size] = idx;
+            new_size += res;
+        }
+        return new_size;
+    }
+}
+
+template <OffsetStringMatchMode Mode, bool HasNulls, typename OffsetT>
+inline uint16_t eval_empty_pattern_eq_ne_selected(const OffsetT* __restrict offset_data, uint16_t* __restrict sel,
+                                                  uint16_t sel_size, const uint8_t* __restrict is_null) {
+    constexpr bool kIsNe = (Mode == OffsetStringMatchMode::NOT_EQUALS);
+    uint16_t new_size = 0;
+    for (uint16_t i = 0; i < sel_size; ++i) {
+        const uint16_t idx = sel[i];
+        bool res = false;
+        if (!HasNulls || is_null[idx] == 0) {
+            res = (offset_data[idx + 1] == offset_data[idx]) ^ kIsNe;
+        }
+        sel[new_size] = idx;
+        new_size += static_cast<uint16_t>(res);
+    }
+    return new_size;
+}
+
+template <OffsetStringMatchMode Mode, bool HasNulls, typename OffsetT, typename MatchFn>
+inline uint16_t eval_selected_with_comparator(const OffsetT* __restrict offset_data, const char* __restrict base_ptr,
+                                              size_t pat_len, uint16_t* __restrict sel, uint16_t sel_size,
+                                              const uint8_t* __restrict is_null, MatchFn&& match_fn) {
+    constexpr bool kIsNe = (Mode == OffsetStringMatchMode::NOT_EQUALS);
+    uint16_t new_size = 0;
+    for (uint16_t i = 0; i < sel_size; ++i) {
+        const uint16_t idx = sel[i];
+        bool res = false;
+        if (!HasNulls || is_null[idx] == 0) {
+            const OffsetT off0 = offset_data[idx];
+            const OffsetT off1 = offset_data[idx + 1];
+            const auto row_len = static_cast<size_t>(off1 - off0);
+            if (row_len_matches<Mode>(row_len, pat_len)) {
+                const char* cand = make_cand<Mode>(base_ptr, off0, off1, pat_len);
+                res = match_fn(cand) ^ kIsNe;
+            } else {
+                res = kIsNe;
+            }
+        }
+        sel[new_size] = idx;
+        new_size += static_cast<uint16_t>(res);
+    }
+    return new_size;
+}
+
+template <OffsetStringMatchMode Mode, bool HasNulls, typename OffsetT>
+inline uint16_t eval_offset_string_const_selected_impl(const OffsetT* __restrict offsets,
+                                                       const uint8_t* __restrict base_ptr, size_t total_bytes,
+                                                       const Slice& pattern, uint16_t* __restrict sel,
+                                                       uint16_t sel_size, const uint8_t* __restrict is_null) {
+    constexpr bool kIsNe = (Mode == OffsetStringMatchMode::NOT_EQUALS);
+
+    const size_t pat_size = pattern.size;
+    if (pat_size == 0) {
+        if constexpr (Mode == OffsetStringMatchMode::STARTS_WITH || Mode == OffsetStringMatchMode::ENDS_WITH) {
+            return apply_constant_bool_selected<true, HasNulls>(sel, sel_size, is_null);
+        } else {
+            return eval_empty_pattern_eq_ne_selected<Mode, HasNulls>(offsets, sel, sel_size, is_null);
+        }
+    }
+
+    if (total_bytes < pat_size ||
+        (sizeof(OffsetT) == sizeof(uint32_t) && pat_size > static_cast<size_t>(std::numeric_limits<uint32_t>::max()))) {
+        return apply_constant_bool_selected<kIsNe, HasNulls>(sel, sel_size, is_null);
+    }
+
+    const char* const pat_data = pattern.data;
+    const char* const base_char = reinterpret_cast<const char*>(base_ptr);
+    return dispatch_pattern_comparator(pat_data, pat_size,
+                                       [offsets, base_char, pat_size, sel, sel_size, is_null](auto&& match_fn) {
+                                           return eval_selected_with_comparator<Mode, HasNulls, OffsetT>(
+                                                   offsets, base_char, pat_size, sel, sel_size, is_null, match_fn);
+                                       });
+}
+
 } // namespace detail
 
 template <OffsetStringMatchMode Mode, OffsetStringWriteOp WriteOp, typename OffsetT, typename ResultT>
@@ -706,6 +798,21 @@ inline void eval_offset_string_const(const OffsetT* __restrict offsets, const ui
                                      ResultT* __restrict dst) {
     eval_offset_string_const_op<Mode, OffsetStringWriteOp::ASSIGN>(offsets, base_ptr, total_bytes, pattern, num_rows,
                                                                    dst, nullptr);
+}
+
+template <OffsetStringMatchMode Mode, typename OffsetT>
+inline uint16_t eval_offset_string_const_selected(const OffsetT* __restrict offsets, const uint8_t* __restrict base_ptr,
+                                                  size_t total_bytes, const Slice& pattern, uint16_t* __restrict sel,
+                                                  uint16_t sel_size, const uint8_t* __restrict is_null = nullptr) {
+    if (sel_size == 0) {
+        return 0;
+    }
+    if (is_null != nullptr) {
+        return detail::eval_offset_string_const_selected_impl<Mode, true>(offsets, base_ptr, total_bytes, pattern, sel,
+                                                                          sel_size, is_null);
+    }
+    return detail::eval_offset_string_const_selected_impl<Mode, false>(offsets, base_ptr, total_bytes, pattern, sel,
+                                                                       sel_size, nullptr);
 }
 
 template <bool IsNe, typename OffsetT1, typename OffsetT2, typename ResultT>
