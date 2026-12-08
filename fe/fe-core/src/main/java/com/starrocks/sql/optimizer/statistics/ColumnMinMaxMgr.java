@@ -114,7 +114,12 @@ public class ColumnMinMaxMgr implements IMinMaxStatsMgr, MemoryTrackable {
 
     @Override
     public Optional<ColumnMinMax> getStats(ColumnIdentifier identifier, StatsVersion version) {
-<<<<<<< HEAD
+        if (!REPLAY_MINMAX.isEmpty()) {
+            ColumnMinMax replay = REPLAY_MINMAX.get(identifier);
+            if (replay != null) {
+                return Optional.of(replay);
+            }
+        }
         // Peek without triggering a load, so re-collection is gated by the throttle below. A stale entry
         // (data version moved past it) is dropped and never served -- serving it would fold min()/max()
         // to a value that no longer exists -- so throttling only ever costs the optimization (the caller
@@ -127,16 +132,6 @@ public class ColumnMinMaxMgr implements IMinMaxStatsMgr, MemoryTrackable {
             needCollect = false;
         } else {
             needCollect = false;
-=======
-        if (!REPLAY_MINMAX.isEmpty()) {
-            ColumnMinMax replay = REPLAY_MINMAX.get(identifier);
-            if (replay != null) {
-                return Optional.of(replay);
-            }
-        }
-        CompletableFuture<Optional<CacheValue>> future = cache.get(identifier);
-        if (future.isDone()) {
->>>>>>> 6ad64ce ([Enhancement] Capture and replay column min/max stats in query dump (#77002))
             try {
                 Optional<CacheValue> cacheValue = future.get();
                 if (cacheValue == null) {
@@ -169,7 +164,6 @@ public class ColumnMinMaxMgr implements IMinMaxStatsMgr, MemoryTrackable {
         return Optional.empty();
     }
 
-<<<<<<< HEAD
     // The number of tablets the [_META_] scan of genMinMaxSql reads: the latest base index of every
     // physical partition (see MetaScanNode#computeRangeLocations). Walks all partitions, so only call it when
     // a collection is about to run.
@@ -203,16 +197,12 @@ public class ColumnMinMaxMgr implements IMinMaxStatsMgr, MemoryTrackable {
     // it lets them observe the result of the load getStats() started.
     @VisibleForTesting
     Optional<ColumnMinMax> getStatsSync(ColumnIdentifier identifier, StatsVersion version) {
-=======
-    @Override
-    public Optional<ColumnMinMax> getStatsSync(ColumnIdentifier identifier, StatsVersion version) {
         if (!REPLAY_MINMAX.isEmpty()) {
             ColumnMinMax replay = REPLAY_MINMAX.get(identifier);
             if (replay != null) {
                 return Optional.of(replay);
             }
         }
->>>>>>> 6ad64ce ([Enhancement] Capture and replay column min/max stats in query dump (#77002))
         try {
             CompletableFuture<Optional<CacheValue>> future = cache.get(identifier);
             Optional<CacheValue> cacheValue = future.get();
