@@ -949,6 +949,31 @@ public class InsertSelectSourceColumnsTest {
     }
 
     @Test
+    public void filesStarByPositionDeclinesASourceNameWithABacktick() {
+        // The file holds both "ab" and "a`b". The sampler's SQL cannot spell the second: the parser drops the
+        // backtick, so a projection of it would read "ab" -- the other column.
+        List<Column> targetCols = Arrays.asList(col("k"), col("v"), col("g"));
+        List<Column> sampled = Arrays.asList(col("k"), col("g"));
+
+        InsertSelectSourceColumns.Resolved resolved = InsertSelectSourceColumns.resolveUngated(
+                insertStmt(false), starRelation(), olapTable(targetCols, targetCols, false),
+                new InsertSelectSourceColumns.ResolutionContext(
+                        filesTable(col("k"), col("ab"), col("a`b")), SRC_NAME, null,
+                        InsertSelectSourceColumns.SchemaPairing.PER_COLUMN, /*computedProjectionContext*/ null));
+
+        Assertions.assertEquals(Map.of("k", "k", "v", "ab"), resolved.targetToSource());
+        Assertions.assertEquals(Set.of("g"), resolved.unsupportedProjectionTargets());
+        InsertSelectSourceColumns.Unsampleable unsampleable = InsertSelectSourceColumns.firstUnsampleable(
+                sampled, resolved, InsertSelectSourceColumns.InputReading.AS_SELECTED);
+        Assertions.assertNotNull(unsampleable);
+        Assertions.assertEquals(SkipReason.UNSUPPORTED_SAMPLED_PROJECTION, unsampleable.reason());
+        Assertions.assertEquals("g", unsampleable.column().getName());
+        Assertions.assertNull(InsertSelectSourceColumns.projections(
+                sampled, resolved.targetToSource(), resolved.targetToConstantSql(),
+                resolved.targetToExpressionSql()));
+    }
+
+    @Test
     public void filesStarByPositionStillRequiresEqualArity() {
         // A file wider than the target makes the by-position pairing of the tail ambiguous
         // (the load trims), so the whole projection is declined rather than half-mapped.

@@ -16,9 +16,12 @@ package com.starrocks.alter.reshard.presplit;
 
 import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
+import com.starrocks.catalog.ListPartitionInfo;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.common.Config;
+import com.starrocks.common.util.concurrent.lock.LockType;
+import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.load.BrokerFileGroup;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.sql.ast.BrokerDesc;
@@ -115,7 +118,7 @@ public final class BrokerLoadPreSplitHook {
             List<BrokerFileGroup> fileGroups, List<List<TBrokerFileStatus>> fileStatuses,
             ComputeResource computeResource, BooleanSupplier shouldAbort) {
         maybeRunPreSplit(context, database, targetTable, brokerDesc, fileGroups, fileStatuses,
-                computeResource, shouldAbort, null, null);
+                computeResource, shouldAbort, null, null, false, false);
     }
 
     /**
@@ -126,15 +129,21 @@ public final class BrokerLoadPreSplitHook {
      *                               session, so reading it here would let a {@code SET} issued while
      *                               the job sat pending re-decide a load already accepted — and after
      *                               a failover the recreated context carries only the default.
+     * @param partialUpdate          whether the load is a partial update, which keeps each row's stored
+     *                               value of a column it does not load.
+     * @param overlappingWriteScopes whether one data description of the load writes the whole table while
+     *                               another names some of its partitions. The two inputs would be sampled
+     *                               apart for the same partitions, so the hook skips the table.
      */
     public static void maybeRunPreSplit(
             ConnectContext context, Database database, OlapTable targetTable, BrokerDesc brokerDesc,
             List<BrokerFileGroup> fileGroups, List<List<TBrokerFileStatus>> fileStatuses,
             ComputeResource computeResource, BooleanSupplier shouldAbort, PreSplitProfile profile,
-            Boolean sessionPreSplitEnabled) {
+            Boolean sessionPreSplitEnabled, boolean partialUpdate, boolean overlappingWriteScopes) {
         try {
             tryRunPreSplit(context, database, targetTable, brokerDesc, fileGroups, fileStatuses,
-                    computeResource, shouldAbort, profile, sessionPreSplitEnabled);
+                    computeResource, shouldAbort, profile, sessionPreSplitEnabled, partialUpdate,
+                    overlappingWriteScopes);
         } catch (Throwable unexpected) {
             PreSplitProfile.recordOutcome(profile, "FAILED_FALLBACK");
             LOG.warn("Sample-Based Tablet Pre-Split hook failed for Broker Load; proceeding without pre-split",
@@ -146,7 +155,7 @@ public final class BrokerLoadPreSplitHook {
             ConnectContext context, Database database, OlapTable targetTable, BrokerDesc brokerDesc,
             List<BrokerFileGroup> fileGroups, List<List<TBrokerFileStatus>> fileStatuses,
             ComputeResource computeResource, BooleanSupplier shouldAbort, PreSplitProfile profile,
-            Boolean sessionPreSplitEnabled) {
+            Boolean sessionPreSplitEnabled, boolean partialUpdate, boolean overlappingWriteScopes) {
         Objects.requireNonNull(context, "context");
         if (!Config.enable_tablet_pre_split_for_broker_load) {
             // Record here: the coordinator's checkConfigAndSession is never
@@ -186,6 +195,12 @@ public final class BrokerLoadPreSplitHook {
                 PreSplitProfile.recordOutcome("SKIPPED: " + tableLevelSkip);
                 return;
             }
+            if (overlappingWriteScopes) {
+                new BrokerLoadColumnMapping.Declined(SkipReason.UNSUPPORTED_LOAD_SOURCE, null,
+                        "has one data description that loads the whole table and another that names some of its "
+                                + "partitions").record(targetTable.getName());
+                return;
+            }
             List<Column> sortKeyColumns = MetaUtils.getRangeDistributionColumns(targetTable);
             List<Column> partitionColumns =
                     targetTable.getPartitionInfo().getPartitionColumns(targetTable.getIdToColumn());
@@ -197,6 +212,22 @@ public final class BrokerLoadPreSplitHook {
             if (generated == null) {
                 return;
             }
+            // Captured once, before the mapping checks the WHERE's literals in the sample's sql_mode, and carried
+            // to the sample: outside an FE failover this context holds the submitter's own live session, the one
+            // LoadPlanner reads as well, so a SET while the hook runs must not reach the check or the sample alone.
+            SampleSessionSemantics sessionSemantics = SampleSessionSemantics.capture(context.getSessionVariable());
+            List<Column> generatedColumnInputs = generatedColumnInputs(targetTable, sampledColumns);
+            BrokerLoadColumnMapping.Result mappingResult = BrokerLoadColumnMapping.resolve(fileGroups, fileStatuses,
+                    targetTable.getBaseSchema(), sortKeyColumns, secondaryIndexSpecs, partitionColumns,
+                    generatedColumnInputs, () -> readsOfGeneratedColumns(database, targetTable),
+                    () -> everyPartitionListsOneValue(database, targetTable),
+                    partialUpdate, context, sessionSemantics.sqlMode() & ~SampleSessionSemantics.ERROR_RAISING_SQL_MODES,
+                    () -> AbstractSqlSampleSubqueryExecutor.sampleLargeInPredicateThreshold(computeResource));
+            if (mappingResult instanceof BrokerLoadColumnMapping.Declined declined) {
+                declined.record(targetTable.getName());
+                return;
+            }
+            BrokerLoadColumnMapping.Resolved mapping = (BrokerLoadColumnMapping.Resolved) mappingResult;
             PreSplitPartitionScope partitionScope = partitionScopeOf(targetTable, fileGroups);
             if (partitionScope == null) {
                 LOG.info("Sample-Based Tablet Pre-Split: Broker Load into table {} names partitions that no single "
@@ -205,19 +236,23 @@ public final class BrokerLoadPreSplitHook {
                 PreSplitProfile.recordOutcome("SKIPPED: UNSUPPORTED_PARTITION_SCOPE");
                 return;
             }
+            // The mapping skips generated columns, so its keys and the generated ones are disjoint.
+            Map<String, String> targetToConstantSql = new HashMap<>(generated.targetToConstantSql());
+            targetToConstantSql.putAll(mapping.targetToConstantSql());
+            Map<String, String> targetToExpressionSql = new HashMap<>(generated.targetToExpressionSql());
+            targetToExpressionSql.putAll(mapping.targetToExpressionSql());
             // The load session timezone. This same context feeds JobSpec.fromBrokerLoadJobSpec ->
             // loadPlanner.getContext() for the BE query globals, so it matches the offset the BE applies to
             // a UTC-adjusted / TIMESTAMP_INSTANT value. A non-fixed zone -> the readers defer to data tier.
+            // A data-tier-only decline is carried, not recorded: the meta tier may still serve the load.
             BrokerLoadScanContext scanContext = new BrokerLoadScanContext(
                     brokerDesc, fileGroups, fileStatuses, computeResource, context.getSessionVariable().getTimeZone(),
                     // Copied, not aliased: this is the positional field layout a CSV file group with no
                     // COLUMNS list inherits, and it must not shift under a later alter.
                     List.copyOf(targetTable.getBaseSchema()),
-                    generated.targetToConstantSql(), generated.targetToExpressionSql(),
-                    generatedColumnInputs(targetTable, sampledColumns),
-                    // Copied by value now: outside an FE failover this context holds the submitter's own live
-                    // session, the one LoadPlanner reads as well.
-                    SampleSessionSemantics.capture(context.getSessionVariable()));
+                    targetToConstantSql, targetToExpressionSql, generatedColumnInputs, sessionSemantics,
+                    mapping.wherePredicateSqlOrNull(), mapping.whereInputColumns(), mapping.pathKeyColumns(),
+                    mapping.dataTierDeclineOrNull(), mapping.sampledColumnsNotReadFromFiles());
             PreSplitFlow.Prepared prepared = new PreSplitFlow.Prepared(
                     scanContext,
                     sortKeyColumns,
@@ -334,6 +369,44 @@ public final class BrokerLoadPreSplitHook {
         }
         return temporary.size() == 1
                 ? PreSplitPartitionScope.explicit(partitionNames, temporary.iterator().next()) : null;
+    }
+
+    /**
+     * Whether {@code table} is LIST partitioned and every partition lists a single value, so that each partition
+     * column holds one value across a partition's rows. A partition listing several values, such as
+     * {@code VALUES IN ('NY', 'NJ')}, does not qualify: a subset of the files can miss one of them. Partitions that
+     * automatic partitioning creates list one value each.
+     */
+    private static boolean everyPartitionListsOneValue(Database database, OlapTable table) {
+        if (!(table.getPartitionInfo() instanceof ListPartitionInfo list)) {
+            return false;
+        }
+        // Partitions come and go while the load runs, so read their values under the table lock.
+        Locker locker = new Locker();
+        locker.lockTableWithIntensiveDbLock(database.getId(), table.getId(), LockType.READ);
+        try {
+            return list.getIdToValues().values().stream().allMatch(values -> values.size() <= 1)
+                    && list.getIdToMultiValues().values().stream().allMatch(values -> values.size() <= 1);
+        } finally {
+            locker.unLockTableWithIntensiveDbLock(database.getId(), table.getId(), LockType.READ);
+        }
+    }
+
+    /**
+     * The columns some generated column of {@code table} reads. Resolving a generated definition rewrites the column
+     * names stored in it, so they are read under the table lock, which a column rename excludes.
+     */
+    private static Set<String> readsOfGeneratedColumns(Database database, OlapTable table) {
+        if (table.getBaseSchema().stream().noneMatch(Column::isGeneratedColumn)) {
+            return Set.of();
+        }
+        Locker locker = new Locker();
+        locker.lockTableWithIntensiveDbLock(database.getId(), table.getId(), LockType.READ);
+        try {
+            return BrokerLoadColumnMapping.readsOfGeneratedColumns(table.getBaseSchema(), table.getIdToColumn());
+        } finally {
+            locker.unLockTableWithIntensiveDbLock(database.getId(), table.getId(), LockType.READ);
+        }
     }
 
     /** The target columns the sampled generated columns read, which a CSV sample declares in its schema. */
