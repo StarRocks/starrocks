@@ -1469,9 +1469,19 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                 }
 
                 // whole expression support dictionary, define new dict column
+<<<<<<< HEAD
                 // only support varchar/array<varchar> column
                 if (exprs.contains(value) && supportLowCardinality(value.getType())) {
                     setDefineExpr(key, value, 0);
+=======
+                // only support varchar/array<varchar> column. The output column has to be one too: the JSON path
+                // rewrite assigns the VARCHAR sub-column to the CHAR output of CAST(j->'$.k' AS CHAR), and
+                // DecodeContext does not handle a CHAR dict column
+                if (exprs.contains(value) && supportLowCardinality(value.getType())
+                        && supportLowCardinality(key.getType())) {
+                    stringRefToDefineExprMap.put(key.getId(), value);
+                    expressionStringRefCounter.putIfAbsent(key.getId(), 0);
+>>>>>>> 8746157 ([BugFix] Keep the CHAR output of a JSON path cast out of the low-cardinality dict columns (backport #86093) (#86096))
                     info.outputStringColumns.union(key.getId());
                 }
                 info.usedStringColumns.union(c);

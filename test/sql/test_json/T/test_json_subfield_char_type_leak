@@ -88,11 +88,28 @@ select distinct typeof(cast(j->'$.s' as char)) from agg_${uuid0};
 select distinct typeof(cast(j->'$.s' as char(3))) from agg_${uuid0};
 select distinct typeof(cast(j->'$.s' as varchar)) from agg_${uuid0};
 
+-- The queries below have to run with the sub-column's global dict, which is collected asynchronously.
+function: wait_global_dict_ready("get_json_string(j, '$.s')", 'agg_${uuid0}')
+
 -- Ordering by the subfield exercises the sub-column read on its own, without a cast wrapper in the
 -- way: the value type is now VARCHAR, so the reader is used directly instead of through a cast
 -- iterator, and the order must be the storage order.
 [ORDER]select cast(j->'$.s' as char) as s from agg_${uuid0} order by s;
 select min(cast(j->'$.s' as char)), max(cast(j->'$.s' as char)) from agg_${uuid0};
+
+-- An expression over the CHAR cast above the operator that keeps it encoded. The CHAR output of the cast
+-- must not become a low-cardinality dict column, which the decoding does not handle: the plan failed, or
+-- upper() and concat() ran on its codes and crashed the CN and the LIKE above the TopN dropped rows.
+[ORDER]select upper(s) from (select cast(j->'$.s' as char) as s from agg_${uuid0} group by s) x order by 1;
+[ORDER]select concat(s, '_x'), length(s) from (select cast(j->'$.s' as char) as s from agg_${uuid0} group by s) x order by 1;
+[ORDER]select s from (select cast(j->'$.s' as char) as s from agg_${uuid0} order by s limit 5) x where s like 'a%' order by s;
+[ORDER]select s, case when s = 'hello' then 1 else 0 end from (select cast(j->'$.s' as char) as s from agg_${uuid0} group by s) x order by s;
+select max(upper(s)) from (select cast(j->'$.s' as char) as s from agg_${uuid0} group by s) x;
+
+-- The CHAR cast as a struct field: the struct must not be encoded with that field, or the codes go into
+-- the CHAR field when the struct is built and the CN aborts.
+[ORDER]select id, named_struct('k', cast(j->'$.s' as char)) from agg_${uuid0} order by id;
+[ORDER]select id, row(cast(j->'$.s' as char), id) from agg_${uuid0} order by id;
 
 drop table agg_${uuid0};
 drop table uniq_${uuid0};
