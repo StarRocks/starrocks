@@ -118,7 +118,6 @@ char* CSVReader::escapeDataPtr() {
 }
 
 Status CSVReader::buffInit() {
-    _invalidate_special_window();
 #ifndef CSVBENCHMARK
     _buff.compact();
     if (_buff.free_space() > 0) {
@@ -235,9 +234,11 @@ size_t CSVReader::_plain_run_length_slow(bool in_enclose) {
 // read more data. Otherwise the plain bytes that _plain_run_length() vouches for are skipped:
 // each of them would take the "ordinary byte" branch of the ORDINARY case, which does nothing
 // but step over it. The macro leaves the switch with `break`: use it only directly in a case of
-// the switch in more_rows(), never inside a loop there.
+// the switch in _more_rows(), never inside a loop there. `if constexpr`, here and at the other
+// SIMD skips, keeps all of it out of the copy without SIMD: a plain `if` on a constant is removed
+// too, but only after it has changed how the compiler lays out the rest of the function.
 #define AFTER_ORDINARY_BYTE()                                                                  \
-    if (LIKELY(simd_csv)) {                                                                    \
+    if constexpr (kSimd) {                                                                     \
         if (_buff.available() >= 1) {                                                          \
             const char next = *(_buff.position());                                             \
             if (_row_delimiter_length == 1 && next == _parse_options.row_delimiter[0]) {       \
@@ -262,6 +263,12 @@ Status CSVReader::_more_rows() {
     }
     _read_timeout = Status::OK();
     Status status = Status::OK();
+    // The buffer is compacted next, which moves the bytes the window describes. Not done inside
+    // buffInit(): the larger buffInit() is no longer inlined here, and that changes the code of
+    // the copy without SIMD too.
+    if constexpr (kSimd) {
+        _invalidate_special_window();
+    }
     status = buffInit();
     if (!status.ok()) {
         return status;
@@ -287,7 +294,6 @@ Status CSVReader::_more_rows() {
     // form a "\r\n" sequence. The length accounting in NEWROW must debit
     // one additional byte when this is set. See issue #51725.
     bool enclose_trailing_cr_consumed = false;
-    constexpr bool simd_csv = kSimd;
     _columns.clear();
     while (true) {
         // At the end of a row, or the end of a column, no new data is read.
@@ -339,7 +345,7 @@ Status CSVReader::_more_rows() {
                 is_enclose_column = true;
                 // The ENCLOSE case steps over every byte that is neither the enclose nor the
                 // escape character and does nothing else with it.
-                if (LIKELY(simd_csv)) {
+                if constexpr (kSimd) {
                     _buff.skip(_plain_run_length(true));
                 }
                 break;
@@ -352,8 +358,10 @@ Status CSVReader::_more_rows() {
             // preState is never ENCLOSE here with trim_space on (the ORDINARY case resets it
             // when an enclosed column ends), so the condition only keeps this shortcut from
             // depending on that.
-            if (!(UNLIKELY(_parse_options.trim_space) && preState == ENCLOSE)) {
-                AFTER_ORDINARY_BYTE()
+            if constexpr (kSimd) {
+                if (!(UNLIKELY(_parse_options.trim_space) && preState == ENCLOSE)) {
+                    AFTER_ORDINARY_BYTE()
+                }
             }
             break;
 
@@ -413,7 +421,7 @@ Status CSVReader::_more_rows() {
             _buff.skip(1);
             // Every following byte that is neither the enclose nor the escape character would
             // take this same branch: skip those that _plain_run_length() vouches for.
-            if (LIKELY(simd_csv)) {
+            if constexpr (kSimd) {
                 _buff.skip(_plain_run_length(true));
             }
             break;
@@ -628,8 +636,8 @@ Status CSVReader::_more_rows() {
 Status CSVReader::more_rows() {
     // The state machine is compiled twice. The loop that takes one byte at a time is sensitive to
     // the code around it: with the SIMD paths compiled into the same function it ran several
-    // percent slower even when they were switched off. The copy without them is the loop as it is
-    // without the SIMD paths.
+    // percent slower even when they were switched off. The copy without them compiles to the same
+    // instructions as the loop did before the SIMD paths existed.
     return _simd_csv_enabled ? _more_rows<true>() : _more_rows<false>();
 }
 

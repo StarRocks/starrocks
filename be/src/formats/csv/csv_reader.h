@@ -305,7 +305,7 @@ private:
     // Used by more_rows() only. Positions of the bytes that may trigger a state transition within
     // _buff[_special_win_begin, _special_win_end), one bit per byte; begin == end means no window.
     // The masks are valid only while those bytes stay where they are and the parse options do not
-    // change. more_rows() drops the window on entry (buffInit), where it compacts the buffer, and
+    // change. more_rows() drops the window on entry, before buffInit() compacts the buffer, and
     // again on every refill (readMore). Code that runs between two more_rows() calls may move the
     // bytes or the read position (next_record(Record*), a subclass resetting the buffer) without
     // dropping the window: the drop on entry is what makes that safe, so it must stay.
