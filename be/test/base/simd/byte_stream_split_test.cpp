@@ -16,6 +16,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+
 namespace starrocks {
 
 TEST(ByteStreamSplitTest, ByteStreamSplitFLBA) {
@@ -109,6 +111,12 @@ void VerifyByteStreamSplitAgainstScalar(int64_t num_values) {
         ByteStreamSplitUtil::ByteStreamSplitDecodeSimd128<kWidth>(expected_encoded.data(), kWidth, num_values,
                                                                   num_values, simd128_decoded.data());
         ASSERT_EQ(simd128_decoded, raw_data) << "Simd128 Decode mismatch for width=" << kWidth << " N=" << num_values;
+
+        std::fill(simd128_decoded.begin(), simd128_decoded.end(), 0x66);
+        ByteStreamSplitUtil::ByteStreamSplitDecodeSimd128<kWidth>(strided_encoded.data(), kWidth, num_values,
+                                                                  padded_stride, simd128_decoded.data());
+        ASSERT_EQ(simd128_decoded, raw_data)
+                << "Simd128 Strided Decode mismatch for width=" << kWidth << " N=" << num_values;
     }
 #endif
 
@@ -123,6 +131,66 @@ void VerifyByteStreamSplitAgainstScalar(int64_t num_values) {
         ByteStreamSplitUtil::ByteStreamSplitDecodeAvx2<kWidth>(expected_encoded.data(), kWidth, num_values, num_values,
                                                                avx2_decoded.data());
         ASSERT_EQ(avx2_decoded, raw_data) << "Avx2 Decode mismatch for width=" << kWidth << " N=" << num_values;
+
+        std::fill(avx2_decoded.begin(), avx2_decoded.end(), 0x77);
+        ByteStreamSplitUtil::ByteStreamSplitDecodeAvx2<kWidth>(strided_encoded.data(), kWidth, num_values,
+                                                               padded_stride, avx2_decoded.data());
+        ASSERT_EQ(avx2_decoded, raw_data) << "Avx2 Strided Decode mismatch for width=" << kWidth << " N=" << num_values;
+    }
+#endif
+
+    // Verify unaligned input/output pointers (data() + 1) with leading/trailing sentinel bytes
+    constexpr uint8_t kSentinel = 0xEE;
+    std::vector<uint8_t> unaligned_raw(total_bytes + 2, kSentinel);
+    if (total_bytes > 0) {
+        std::memcpy(unaligned_raw.data() + 1, raw_data.data(), total_bytes);
+    }
+    auto check_unaligned_pair = [&](auto encode_fn, auto decode_fn, const char* label) {
+        std::vector<uint8_t> enc_buf(total_bytes + 2, kSentinel);
+        encode_fn(unaligned_raw.data() + 1, enc_buf.data() + 1);
+        ASSERT_EQ(enc_buf.front(), kSentinel) << label << " encode clobbered leading sentinel";
+        ASSERT_EQ(enc_buf.back(), kSentinel) << label << " encode clobbered trailing sentinel";
+        ASSERT_TRUE(std::equal(expected_encoded.begin(), expected_encoded.end(), enc_buf.begin() + 1))
+                << label << " unaligned encode mismatch for width=" << kWidth << " N=" << num_values;
+
+        std::vector<uint8_t> dec_buf(total_bytes + 2, kSentinel);
+        decode_fn(enc_buf.data() + 1, dec_buf.data() + 1);
+        ASSERT_EQ(dec_buf.front(), kSentinel) << label << " decode clobbered leading sentinel";
+        ASSERT_EQ(dec_buf.back(), kSentinel) << label << " decode clobbered trailing sentinel";
+        ASSERT_TRUE(std::equal(raw_data.begin(), raw_data.end(), dec_buf.begin() + 1))
+                << label << " unaligned decode mismatch for width=" << kWidth << " N=" << num_values;
+    };
+
+    check_unaligned_pair([&](const uint8_t* in,
+                             uint8_t* out) { ByteStreamSplitUtil::ByteStreamSplitEncode(in, kWidth, num_values, out); },
+                         [&](const uint8_t* in, uint8_t* out) {
+                             ByteStreamSplitUtil::ByteStreamSplitDecode(in, kWidth, num_values, num_values, out);
+                         },
+                         "Dispatch");
+
+#if defined(__ARM_NEON) || defined(__SSE4_2__)
+    if constexpr (kWidth == 2 || kWidth == 4 || kWidth == 8) {
+        check_unaligned_pair(
+                [&](const uint8_t* in, uint8_t* out) {
+                    ByteStreamSplitUtil::ByteStreamSplitEncodeSimd128<kWidth>(in, kWidth, num_values, out);
+                },
+                [&](const uint8_t* in, uint8_t* out) {
+                    ByteStreamSplitUtil::ByteStreamSplitDecodeSimd128<kWidth>(in, kWidth, num_values, num_values, out);
+                },
+                "Simd128");
+    }
+#endif
+
+#if defined(__AVX2__)
+    if constexpr (kWidth == 2 || kWidth == 4 || kWidth == 8) {
+        check_unaligned_pair(
+                [&](const uint8_t* in, uint8_t* out) {
+                    ByteStreamSplitUtil::ByteStreamSplitEncodeAvx2<kWidth>(in, kWidth, num_values, out);
+                },
+                [&](const uint8_t* in, uint8_t* out) {
+                    ByteStreamSplitUtil::ByteStreamSplitDecodeAvx2<kWidth>(in, kWidth, num_values, num_values, out);
+                },
+                "Avx2");
     }
 #endif
 }

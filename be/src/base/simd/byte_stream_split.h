@@ -397,17 +397,17 @@ void ByteStreamSplitEncodeAvx2(const uint8_t* raw_values, int width, const int64
                                uint8_t* output_buffer_raw) {
     assert(width == kNumStreams);
     static_assert(kNumStreams == 2 || kNumStreams == 4 || kNumStreams == 8, "Invalid number of streams.");
-    constexpr int kBlockSize = sizeof(__m256i) * kNumStreams;
+    constexpr int64_t kSimdBytes = sizeof(__m256i);
+    constexpr int64_t kBlockSize = kSimdBytes * kNumStreams;
 
     const int64_t size = num_values * kNumStreams;
     if (size < kBlockSize) // Back to SSE for small size
         return ByteStreamSplitEncodeSimd128<kNumStreams>(raw_values, width, num_values, output_buffer_raw);
     const int64_t num_blocks = size / kBlockSize;
-    const __m256i* raw_values_simd = reinterpret_cast<const __m256i*>(raw_values);
-    __m256i* output_buffer_streams[kNumStreams];
+    uint8_t* output_buffer_streams[kNumStreams];
 
     for (int i = 0; i < kNumStreams; ++i) {
-        output_buffer_streams[i] = reinterpret_cast<__m256i*>(&output_buffer_raw[num_values * i]);
+        output_buffer_streams[i] = &output_buffer_raw[num_values * i];
     }
 
     // First handle suffix.
@@ -427,16 +427,19 @@ void ByteStreamSplitEncodeAvx2(const uint8_t* raw_values, int width, const int64
         const __m256i kShuffleMask = _mm256_set_epi8(15, 13, 11, 9, 7, 5, 3, 1, 14, 12, 10, 8, 6, 4, 2, 0, 15, 13, 11,
                                                      9, 7, 5, 3, 1, 14, 12, 10, 8, 6, 4, 2, 0);
         for (int64_t block_index = 0; block_index < num_blocks; ++block_index) {
-            __m256i v0 = _mm256_loadu_si256(&raw_values_simd[block_index * 2]);
-            __m256i v1 = _mm256_loadu_si256(&raw_values_simd[block_index * 2 + 1]);
+            const uint8_t* src = raw_values + block_index * kBlockSize;
+            __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+            __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + kSimdBytes));
             __m256i s0 = _mm256_shuffle_epi8(v0, kShuffleMask);
             __m256i s1 = _mm256_shuffle_epi8(v1, kShuffleMask);
             __m256i p0 = _mm256_permute4x64_epi64(s0, 0b11011000);
             __m256i p1 = _mm256_permute4x64_epi64(s1, 0b11011000);
             __m256i final0 = _mm256_permute2x128_si256(p0, p1, 0b00100000);
             __m256i final1 = _mm256_permute2x128_si256(p0, p1, 0b00110001);
-            _mm256_storeu_si256(&output_buffer_streams[0][block_index], final0);
-            _mm256_storeu_si256(&output_buffer_streams[1][block_index], final1);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(output_buffer_streams[0] + block_index * kSimdBytes),
+                                final0);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(output_buffer_streams[1] + block_index * kSimdBytes),
+                                final1);
         }
     } else if constexpr (kNumStreams == 4) {
         // Path for float.
@@ -450,8 +453,9 @@ void ByteStreamSplitEncodeAvx2(const uint8_t* raw_values, int width, const int64
         __m256i final_result[kNumStreams];
 
         for (int64_t block_index = 0; block_index < num_blocks; ++block_index) {
+            const uint8_t* src = raw_values + block_index * kBlockSize;
             for (int i = 0; i < kNumStreams; ++i) {
-                stage[0][i] = _mm256_loadu_si256(&raw_values_simd[block_index * kNumStreams + i]);
+                stage[0][i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * kSimdBytes));
             }
 
             for (int stage_lvl = 0; stage_lvl < kNumUnpack; ++stage_lvl) {
@@ -473,7 +477,8 @@ void ByteStreamSplitEncodeAvx2(const uint8_t* raw_values, int width, const int64
             final_result[3] = _mm256_permute2x128_si256(permute[1], permute[3], 0b00110001);
 
             for (int i = 0; i < kNumStreams; ++i) {
-                _mm256_storeu_si256(&output_buffer_streams[i][block_index], final_result[i]);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(output_buffer_streams[i] + block_index * kSimdBytes),
+                                    final_result[i]);
             }
         }
     } else {
@@ -488,9 +493,10 @@ void ByteStreamSplitEncodeAvx2(const uint8_t* raw_values, int width, const int64
         __m256i final_result[8];
 
         for (int64_t block_index = 0; block_index < num_blocks; ++block_index) {
+            const uint8_t* src = raw_values + block_index * kBlockSize;
             __m256i loaded[8];
             for (int i = 0; i < 8; ++i) {
-                loaded[i] = _mm256_loadu_si256(&raw_values_simd[block_index * 8 + i]);
+                loaded[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * kSimdBytes));
             }
             for (int i = 0; i < 4; ++i) {
                 stage[0][i * 2] = _mm256_permute2x128_si256(loaded[i], loaded[i + 4], 0b00100000);
@@ -513,7 +519,8 @@ void ByteStreamSplitEncodeAvx2(const uint8_t* raw_values, int width, const int64
                 final_result[i * 2 + 1] = _mm256_unpackhi_epi32(tmp[i], tmp[i + 4]);
             }
             for (int i = 0; i < 8; ++i) {
-                _mm256_storeu_si256(&output_buffer_streams[i][block_index], final_result[i]);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(output_buffer_streams[i] + block_index * kSimdBytes),
+                                    final_result[i]);
             }
         }
     }
