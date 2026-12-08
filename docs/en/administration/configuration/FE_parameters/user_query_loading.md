@@ -1576,6 +1576,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: Number of daily partitions to keep in the internal `_statistics_.rejected_records` system table. The value is passed to `TableKeeper` (clamped to a minimum of 1) and reconciled into the target table's `partition_live_number` property on every keeper tick. Adjust this value when you need rejected row history beyond the default week (for audit or longer replay windows) or when storage budgets are tight. The value only affects new daily partitions and the keeper's TTL reconciliation; it does not retroactively restore already-dropped partitions.
 - Introduced in: v4.2.0
 
+### `routine_load_default_execution_mode`
+
+- Default: classic
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: The execution mode of a new Kafka Routine Load job that does not set the job property `execution_mode`. Valid values: `coordinated` and `classic`. In `coordinated` mode, each round of the job loads the partitions with new data in one transaction, executed on several nodes and committed by the FE. In `classic` mode, each task of the job loads some of the partitions on one BE. Changing this value does not affect existing jobs. Jobs created before this parameter existed run in `classic` mode.
+- Introduced in: -
+
 ### `routine_load_max_backoff_interval_second`
 
 - Default: 60
