@@ -15,7 +15,6 @@
 #include "storage/lake/rowset.h"
 
 #include <algorithm>
-#include <future>
 #include <unordered_set>
 
 #include "column/datum_convert.h"
@@ -44,7 +43,6 @@
 #include "storage/union_iterator.h"
 #include "testutil/sync_point.h"
 #include "types/logical_type.h"
-#include "util/defer_op.h"
 #include "util/phmap/phmap.h"
 #include "util/trace.h"
 
@@ -92,7 +90,6 @@ Rowset::Rowset(TabletManager* tablet_mgr, int64_t tablet_id, const RowsetMetadat
           _metadata(metadata),
           _index(index),
           _tablet_schema(std::move(tablet_schema)),
-          _parallel_load(config::enable_load_segment_parallel),
           _compaction_segment_limit(0) {}
 
 Rowset::Rowset(TabletManager* tablet_mgr, TabletMetadataPtr tablet_metadata, int rowset_index,
@@ -103,16 +100,13 @@ Rowset::Rowset(TabletManager* tablet_mgr, TabletMetadataPtr tablet_metadata, int
           _index(rowset_index),
           _tablet_schema(std::move(tablet_schema)),
           _tablet_metadata(std::move(tablet_metadata)),
-          _parallel_load(config::enable_load_segment_parallel),
           _compaction_segment_limit(0) {
     if (_tablet_schema == nullptr) {
         _tablet_schema =
                 GlobalTabletSchemaMap::Instance()->emplace(rowset_schema_pb(*_tablet_metadata, rowset_index)).first;
     }
 
-    // if segments are loaded in parallel, can not perform partial compaction, since
-    // loaded segments might not be in the same sequence than that in rowset metadata
-    if (is_overlapped() && compaction_segment_limit > 0 && !_parallel_load) {
+    if (is_overlapped() && compaction_segment_limit > 0) {
         // check if ouput schema has `struct` column, if is, do not perform partial compaction
         bool skip_limit = false;
         for (const auto& column : _tablet_schema->columns()) {
@@ -135,7 +129,6 @@ Rowset::Rowset(TabletManager* tablet_mgr, TabletMetadataPtr tablet_metadata, int
           _metadata(&tablet_metadata->rowsets(rowset_index)),
           _index(rowset_index),
           _tablet_metadata(std::move(tablet_metadata)),
-          _parallel_load(false), // Disable parallel load to ensure segment order
           _compaction_segment_limit(0),
           _segment_range_start(segment_start),
           _segment_range_end(segment_end) {
@@ -689,44 +682,10 @@ Status Rowset::load_segments(std::vector<LoadedSegment>* segments, SegmentReadOp
         seg_end = _segment_range_end;
     }
 
-    // When parallel loading is enabled, we need to preserve the index mapping between
-    // segments vector and metadata. We use a vector of (index, future) pairs to track
-    // which index each loaded segment should be placed at.
-    struct SegmentLoadFuture {
-        int target_idx; // destination slot in the output `segments` vector (only the use_index_mapping path)
-        uint32_t segment_id;
-        int32_t segment_meta_pos; // position in _metadata->segment_metas(); stored into LoadedSegment
-        std::future<std::pair<StatusOr<SegmentPtr>, std::string>> future;
-    };
-    std::vector<SegmentLoadFuture> segment_futures;
-    // The parallel tasks capture |this| pointer. Must wait for all tasks
-    // to complete before returning, to prevent use-after-free if the
-    // Rowset is destroyed while tasks are still running.
-    DeferOp wait_futures([&segment_futures]() {
-        for (auto& f : segment_futures) {
-            if (f.future.valid()) {
-                f.future.wait();
-            }
-        }
-    });
-
-    // Pre-allocate segments vector to maintain correct index mapping.
-    // This is necessary because when parallel loading is enabled with skip_segment_idxs,
-    // we need to ensure segments[i] corresponds to metadata segment i.
-    bool use_index_mapping = _parallel_load && skip_segment_idxs != nullptr && !skip_segment_idxs->empty();
-    int base_idx = segments->size();
-    if (use_index_mapping) {
-        segments->resize(base_idx + metadata().segment_metas_size());
-    }
-
-    auto check_status_at_index = [&](StatusOr<SegmentPtr>& segment_or, const std::string& seg_name, int seg_id,
-                                     int target_idx, int32_t meta_pos) -> Status {
+    auto check_status = [&](StatusOr<SegmentPtr>& segment_or, const std::string& seg_name, int seg_id,
+                            int32_t meta_pos) -> Status {
         if (segment_or.ok()) {
-            if (use_index_mapping) {
-                (*segments)[target_idx] = LoadedSegment{std::move(segment_or.value()), meta_pos};
-            } else {
-                segments->emplace_back(LoadedSegment{std::move(segment_or.value()), meta_pos});
-            }
+            segments->emplace_back(LoadedSegment{std::move(segment_or.value()), meta_pos});
         } else if (segment_or.status().is_not_found() && ignore_lost_segment) {
             LOG(WARNING) << "Ignored lost segment " << seg_name;
         } else {
@@ -748,15 +707,11 @@ Status Rowset::load_segments(std::vector<LoadedSegment>* segments, SegmentReadOp
         }
         const auto& segment_meta = metadata().segment_metas(index);
         const auto& seg_name = segment_meta.filename();
-        int current_idx = base_idx + seg_idx;
         uint32_t segment_id = get_segment_idx(metadata(), index);
 
         // Skip segments that are filtered by metadata filter
         if (skip_segment_idxs != nullptr && skip_segment_idxs->count(seg_idx) > 0) {
-            if (!use_index_mapping) {
-                segments->emplace_back(LoadedSegment{nullptr, index});
-            }
-            // When use_index_mapping is true, the slot is already default (nullptr) from resize
+            segments->emplace_back(LoadedSegment{nullptr, index});
             seg_idx++;
             continue;
         }
@@ -780,66 +735,17 @@ Status Rowset::load_segments(std::vector<LoadedSegment>* segments, SegmentReadOp
             segment_info.encryption_meta = segment_meta.encryption_meta();
         }
 
-        if (_parallel_load) {
-            int captured_idx = current_idx;
-            // The flag outlives the task: |wait_futures| keeps this call, and so its caller, from
-            // returning before every submitted task has finished.
-            const std::atomic<bool>* cancel_flag = seg_options.is_cancelled;
-            auto task = std::make_shared<std::packaged_task<std::pair<StatusOr<SegmentPtr>, std::string>()>>([=]() {
-                // A task still queued when the query is cancelled must not start its IO.
-                if (cancel_requested(cancel_flag)) {
-                    return std::make_pair(StatusOr<SegmentPtr>(Status::Cancelled("cancelled while loading segments")),
-                                          seg_name);
-                }
-#ifdef BE_TEST
-                Status injected_st;
-                TEST_SYNC_POINT_CALLBACK("Rowset::load_segments::parallel_load", &injected_st);
-                if (!injected_st.ok()) {
-                    return std::make_pair(StatusOr<SegmentPtr>(injected_st), seg_name);
-                }
-#endif
-                auto result = _tablet_mgr->load_segment(segment_info, segment_id, lake_io_opts,
-                                                        lake_io_opts.fill_metadata_cache, _tablet_schema);
-                return std::make_pair(std::move(result), seg_name);
-            });
-
-            auto packaged_func = [task]() { (*task)(); };
-            if (auto st = ExecEnv::GetInstance()->load_segment_thread_pool()->submit_func(std::move(packaged_func));
-                !st.ok()) {
-                // try load segment serially
-                LOG(WARNING) << "sumbit_func failed: " << st.code_as_string()
-                             << ", try to load segment serially, seg_id: " << segment_id;
-                auto segment_or = _tablet_mgr->load_segment(segment_info, segment_id, &footer_size_hint, lake_io_opts,
-                                                            lake_io_opts.fill_metadata_cache, _tablet_schema);
-                if (auto status = check_status_at_index(segment_or, seg_name, segment_id, captured_idx, index);
-                    !status.ok()) {
-                    return status;
-                }
-            } else {
-                segment_futures.push_back({captured_idx, segment_id, index, task->get_future()});
-            }
-            seg_idx++;
-        } else {
-            auto segment_or = _tablet_mgr->load_segment(segment_info, segment_id, &footer_size_hint, lake_io_opts,
-                                                        lake_io_opts.fill_metadata_cache, _tablet_schema);
-            if (auto status = check_status_at_index(segment_or, seg_name, segment_id, current_idx, index);
-                !status.ok()) {
-                return status;
-            }
-            TEST_SYNC_POINT_CALLBACK("Rowset::load_segments::serial_loaded", &index);
-            seg_idx++;
-        }
-    }
-
-    for (auto& f : segment_futures) {
-        auto result_pair = f.future.get();
-        auto segment_or = result_pair.first;
-        // In segment range mode, target_idx - base_idx gives the actual segment ID
-        if (auto status = check_status_at_index(segment_or, result_pair.second, f.segment_id, f.target_idx,
-                                                f.segment_meta_pos);
-            !status.ok()) {
+        Status injected_st;
+        TEST_SYNC_POINT_CALLBACK("Rowset::load_segments::load_segment", &injected_st);
+        auto segment_or = injected_st.ok()
+                                  ? _tablet_mgr->load_segment(segment_info, segment_id, &footer_size_hint, lake_io_opts,
+                                                              lake_io_opts.fill_metadata_cache, _tablet_schema)
+                                  : StatusOr<SegmentPtr>(injected_st);
+        if (auto status = check_status(segment_or, seg_name, segment_id, index); !status.ok()) {
             return status;
         }
+        TEST_SYNC_POINT_CALLBACK("Rowset::load_segments::serial_loaded", &index);
+        seg_idx++;
     }
 
     // if this is for partial compaction, erase segments that are alreagy compacted and segments

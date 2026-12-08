@@ -14,14 +14,12 @@
 
 #include "storage/lake/tablet_reader.h"
 
-#include <future>
 #include <unordered_set>
 #include <utility>
 
 #include "column/datum_convert.h"
 #include "common/status.h"
 #include "gutil/stl_util.h"
-#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "storage/aggregate_iterator.h"
 #include "storage/chunk_helper.h"
@@ -42,8 +40,6 @@
 #include "storage/tablet_schema_map.h"
 #include "storage/types.h"
 #include "storage/union_iterator.h"
-#include "testutil/sync_point.h"
-#include "util/defer_op.h"
 #include "util/json_flattener.h"
 #include "util/starrocks_metrics.h"
 
@@ -462,60 +458,20 @@ Status TabletReader::get_segment_iterators(const TabletReaderParams& params, std
 
     SCOPED_RAW_TIMER(&_stats.create_segment_iter_ns);
 
-    std::vector<std::future<StatusOr<std::vector<ChunkIteratorPtr>>>> futures;
-    // The parallel tasks capture local variables and |this| by reference.
-    // Must wait for all tasks to complete before returning, otherwise
-    // dangling references to |rs_opts| and |this| cause use-after-free.
-    DeferOp wait_futures([&futures]() {
-        for (auto& future : futures) {
-            if (future.valid()) {
-                future.wait();
-            }
-        }
-    });
+    // The rowsets are read one at a time, in order. Callers index the iterators by position: vertical compaction
+    // replays the sources recorded in the key column group pass against the iterators of every later pass, and the
+    // key models that merge take the iterator order as merge precedence. Reading the rowsets on a thread pool made
+    // that order depend on which submissions the pool refused, see
+    // https://github.com/StarRocks/starrocks/issues/85561.
     for (auto& rowset : _rowsets) {
-        // Stop opening, and submitting, the remaining rowsets. Rowset::read() checks again per segment.
+        // Stop opening the remaining rowsets. Rowset::read() checks again per segment.
         RETURN_IF_ERROR(check_cancelled(params, _tablet_metadata->id()));
         if (params.rowid_range_option != nullptr && !params.rowid_range_option->contains_rowset(rowset.get())) {
             continue;
         }
         _stats.rowsets_read_count++;
-
-        if (config::enable_load_segment_parallel) {
-            auto task = std::make_shared<std::packaged_task<StatusOr<std::vector<ChunkIteratorPtr>>()>>([&, rowset]() {
-#ifdef BE_TEST
-                Status injected_st;
-                TEST_SYNC_POINT_CALLBACK("TabletReader::get_segment_iterators::parallel_read", &injected_st);
-                if (!injected_st.ok()) {
-                    return StatusOr<std::vector<ChunkIteratorPtr>>(injected_st);
-                }
-#endif
-                return enhance_error_prompt(rowset->read(schema(), rs_opts));
-            });
-
-            auto packaged_func = [task]() { (*task)(); };
-            if (auto st = ExecEnv::GetInstance()->load_rowset_thread_pool()->submit_func(std::move(packaged_func));
-                !st.ok()) {
-                // try load rowset serially if sumbit_func failed
-                LOG(WARNING) << "sumbit_func failed: " << st.code_as_string()
-                             << ", try to load rowset serially, rowset_id: " << rowset->id();
-                ASSIGN_OR_RETURN(auto seg_iters, enhance_error_prompt(rowset->read(schema(), rs_opts)));
-                iters->insert(iters->end(), seg_iters.begin(), seg_iters.end());
-            } else {
-                futures.push_back(task->get_future());
-            }
-        } else {
-            ASSIGN_OR_RETURN(auto seg_iters, enhance_error_prompt(rowset->read(schema(), rs_opts)));
-            iters->insert(iters->end(), seg_iters.begin(), seg_iters.end());
-        }
-    }
-
-    for (auto& future : futures) {
-        auto seg_iters_or = future.get();
-        if (!seg_iters_or.ok()) {
-            return seg_iters_or.status();
-        }
-        iters->insert(iters->end(), seg_iters_or.value().begin(), seg_iters_or.value().end());
+        ASSIGN_OR_RETURN(auto seg_iters, enhance_error_prompt(rowset->read(schema(), rs_opts)));
+        iters->insert(iters->end(), seg_iters.begin(), seg_iters.end());
     }
     return Status::OK();
 }
