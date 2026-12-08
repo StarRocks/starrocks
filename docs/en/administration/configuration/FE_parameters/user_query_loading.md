@@ -674,6 +674,15 @@ Starting from version 3.3.0, the system defaults to refreshing one partition at 
 - Description: The maximum number of child expressions allowed in an expression.
 - Introduced in: -
 
+### `external_scan_stats_policy`
+
+- Default: hybrid
+- Type: String
+- Unit: -
+- Is mutable: Yes
+- Description: The policy the optimizer uses to estimate scan statistics of external tables that have collected (`ANALYZE`) statistics. Valid values: `hybrid` takes the row count from file-level table-format metadata of the snapshot being read (currently Iceberg) and the column distributions (NDV, null fraction, histogram) from collected statistics; it falls back to `analyze` for other table formats, when metadata is not file-level, or when a predicate on a partition column is not fully absorbed by partition pruning. `analyze` estimates row counts from collected statistics, using per-partition statistics for predicates on partition columns.
+- Introduced in: -
+
 ### `histogram_batch_insert_buffer_size`
 
 - Default: 20971520
