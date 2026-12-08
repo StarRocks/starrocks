@@ -101,12 +101,7 @@ public class StatisticsCalcUtils {
             }
             builder.addColumnStatistic(requiredColumnRefs.get(i), columnStatistic);
             if (optimizerContext != null && optimizerContext.getDumpInfo() != null) {
-<<<<<<< HEAD
                 // Dump the histogram-merged statistic so it can be replayed. See QueryDumpSerializer.
-=======
-                // Dump the histogram-merged statistic (not the base columnStatisticList entry), so the
-                // histogram is captured in the query dump and can be replayed. See QueryDumpSerializer.
->>>>>>> 06650c9 ([Enhancement] Round-trip column histograms through query dump (#76432))
                 optimizerContext.getDumpInfo()
                         .addTableStatistics(table, requiredColumnRefs.get(i).getName(), columnStatistic);
             }
