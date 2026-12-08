@@ -1107,6 +1107,58 @@ TEST_F(VectorizedBinaryPredicateStringTest, nullSafeEqOneRowConstLhsWithMultiRow
     }
 }
 
+TEST_F(VectorizedBinaryPredicateStringTest, allEmptyBinaryColumnNullRawBytes) {
+    // All-empty BinaryColumns have raw_bytes() == nullptr; neither EQ/NE/EQ_FOR_NULL nor const-const
+    // evaluation may pass nullptr to memcmp.
+    auto empty1 = BinaryColumn::create();
+    auto empty2 = BinaryColumn::create();
+    const size_t n = 16;
+    for (size_t i = 0; i < n; ++i) {
+        empty1->append("");
+        empty2->append("");
+    }
+    ASSERT_EQ(nullptr, empty1->raw_bytes());
+    ASSERT_EQ(nullptr, empty2->raw_bytes());
+
+    auto eval_pred = [&](TExprOpcode::type op, const ColumnPtr& lhs, const ColumnPtr& rhs) -> ColumnPtr {
+        TExprNode node = expr_node;
+        node.opcode = op;
+        std::unique_ptr<Expr> expr(VectorizedBinaryPredicateFactory::from_thrift(node));
+        MockExpr e_lhs(node, lhs);
+        MockExpr e_rhs(node, rhs);
+        expr->add_child(&e_lhs);
+        expr->add_child(&e_rhs);
+        return expr->evaluate(nullptr, nullptr);
+    };
+
+    ColumnPtr const_empty = ColumnHelper::create_const_column<TYPE_VARCHAR>("", n);
+    ColumnPtr const_nonempty = ColumnHelper::create_const_column<TYPE_VARCHAR>("x", n);
+
+    for (auto op : {TExprOpcode::EQ, TExprOpcode::NE, TExprOpcode::EQ_FOR_NULL}) {
+        const uint8_t exp_same = (op == TExprOpcode::NE) ? 0 : 1;
+        const uint8_t exp_diff = (op == TExprOpcode::NE) ? 1 : 0;
+
+        auto res_vv = eval_pred(op, empty1, empty2);
+        auto res_vc = eval_pred(op, empty1, const_empty);
+        auto res_cv = eval_pred(op, const_empty, empty1);
+        auto res_vx = eval_pred(op, empty1, const_nonempty);
+        auto res_cc = eval_pred(op, const_empty, const_empty);
+
+        const auto* d_vv = ColumnHelper::cast_to_raw<TYPE_BOOLEAN>(res_vv)->immutable_data().data();
+        const auto* d_vc = ColumnHelper::cast_to_raw<TYPE_BOOLEAN>(res_vc)->immutable_data().data();
+        const auto* d_cv = ColumnHelper::cast_to_raw<TYPE_BOOLEAN>(res_cv)->immutable_data().data();
+        const auto* d_vx = ColumnHelper::cast_to_raw<TYPE_BOOLEAN>(res_vx)->immutable_data().data();
+        for (size_t i = 0; i < n; ++i) {
+            EXPECT_EQ(exp_same, d_vv[i]) << "vv op=" << op << " row=" << i;
+            EXPECT_EQ(exp_same, d_vc[i]) << "vc op=" << op << " row=" << i;
+            EXPECT_EQ(exp_same, d_cv[i]) << "cv op=" << op << " row=" << i;
+            EXPECT_EQ(exp_diff, d_vx[i]) << "vx op=" << op << " row=" << i;
+        }
+        ASSERT_TRUE(res_cc->is_constant());
+        EXPECT_EQ(exp_same != 0, ColumnHelper::get_const_value<TYPE_BOOLEAN>(res_cc));
+    }
+}
+
 class VectorizedBinaryPredicateArrayTest : public ::testing::Test {
 public:
     void SetUp() override {

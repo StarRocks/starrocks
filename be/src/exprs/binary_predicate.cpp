@@ -103,15 +103,22 @@ template <typename CMP>
 struct BinaryPredFunc {
     template <typename LType, typename RType, typename ResultType>
     static inline ResultType apply(const LType& l, const RType& r) {
-        return CMP()(l, r);
+        if constexpr (std::is_same_v<CMP, std::equal_to<Slice>>) {
+            return static_cast<ResultType>((l.size == r.size) && (l.size == 0 || l == r));
+        } else if constexpr (std::is_same_v<CMP, std::not_equal_to<Slice>>) {
+            return static_cast<ResultType>((l.size != r.size) || (l.size != 0 && l != r));
+        } else {
+            return CMP()(l, r);
+        }
     }
 
     template <typename ResultType, typename OffsetT>
     static void eval_binary_vector_const(
             const OffsetT* __restrict offsets, const uint8_t* __restrict lhs_base, size_t lhs_total_bytes,
             const Slice& rhs, int size,
-            ResultType* __restrict dst) requires(std::is_same_v<CMP, std::equal_to<Slice>> ||
-                                                 std::is_same_v<CMP, std::not_equal_to<Slice>>) {
+            ResultType* __restrict dst) requires(sizeof(ResultType) == 1 &&
+                                                 (std::is_same_v<CMP, std::equal_to<Slice>> ||
+                                                  std::is_same_v<CMP, std::not_equal_to<Slice>>)) {
         BinaryStringEqNeKernel<std::is_same_v<CMP, std::not_equal_to<Slice>>>::template eval_binary_vector_const<
                 ResultType, OffsetT>(offsets, lhs_base, lhs_total_bytes, rhs, size, dst);
     }
@@ -120,8 +127,9 @@ struct BinaryPredFunc {
     static void eval_binary_const_vector(
             const Slice& lhs, const OffsetT* __restrict offsets, const uint8_t* __restrict rhs_base,
             size_t rhs_total_bytes, int size,
-            ResultType* __restrict dst) requires(std::is_same_v<CMP, std::equal_to<Slice>> ||
-                                                 std::is_same_v<CMP, std::not_equal_to<Slice>>) {
+            ResultType* __restrict dst) requires(sizeof(ResultType) == 1 &&
+                                                 (std::is_same_v<CMP, std::equal_to<Slice>> ||
+                                                  std::is_same_v<CMP, std::not_equal_to<Slice>>)) {
         BinaryStringEqNeKernel<std::is_same_v<CMP, std::not_equal_to<Slice>>>::template eval_binary_const_vector<
                 ResultType, OffsetT>(lhs, offsets, rhs_base, rhs_total_bytes, size, dst);
     }
@@ -130,8 +138,9 @@ struct BinaryPredFunc {
     static void eval_binary_vector_vector(
             const OffsetT1* __restrict off1, const uint8_t* __restrict base1, const OffsetT2* __restrict off2,
             const uint8_t* __restrict base2, int size,
-            ResultType* __restrict dst) requires(std::is_same_v<CMP, std::equal_to<Slice>> ||
-                                                 std::is_same_v<CMP, std::not_equal_to<Slice>>) {
+            ResultType* __restrict dst) requires(sizeof(ResultType) == 1 &&
+                                                 (std::is_same_v<CMP, std::equal_to<Slice>> ||
+                                                  std::is_same_v<CMP, std::not_equal_to<Slice>>)) {
         BinaryStringEqNeKernel<std::is_same_v<CMP, std::not_equal_to<Slice>>>::template eval_binary_vector_vector<
                 ResultType, OffsetT1, OffsetT2>(off1, base1, off2, base2, size, dst);
     }

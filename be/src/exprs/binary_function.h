@@ -34,17 +34,19 @@ template <bool IsNe>
 struct BinaryStringEqNeKernel {
     template <typename LType, typename RType, typename ResultType>
     static inline ResultType apply(const LType& l, const RType& r) {
-        if constexpr (IsNe) {
-            return static_cast<ResultType>(l != r);
+        bool eq = false;
+        if constexpr (std::is_same_v<LType, Slice> && std::is_same_v<RType, Slice>) {
+            eq = (l.size == r.size) && (l.size == 0 || l == r);
         } else {
-            return static_cast<ResultType>(l == r);
+            eq = (l == r);
         }
+        return static_cast<ResultType>(eq ^ IsNe);
     }
 
     template <typename ResultType, typename OffsetT>
     static void eval_binary_vector_const(const OffsetT* __restrict offsets, const uint8_t* __restrict lhs_base,
                                          size_t lhs_total_bytes, const Slice& rhs, int size,
-                                         ResultType* __restrict dst) {
+                                         ResultType* __restrict dst) requires(sizeof(ResultType) == 1) {
         constexpr auto kMode = IsNe ? OffsetStringMatchMode::NOT_EQUALS : OffsetStringMatchMode::EQUALS;
         eval_offset_string_const<kMode, OffsetT, ResultType>(offsets, lhs_base, lhs_total_bytes, rhs,
                                                              static_cast<size_t>(size), dst);
@@ -53,14 +55,14 @@ struct BinaryStringEqNeKernel {
     template <typename ResultType, typename OffsetT>
     static void eval_binary_const_vector(const Slice& lhs, const OffsetT* __restrict offsets,
                                          const uint8_t* __restrict rhs_base, size_t rhs_total_bytes, int size,
-                                         ResultType* __restrict dst) {
+                                         ResultType* __restrict dst) requires(sizeof(ResultType) == 1) {
         eval_binary_vector_const<ResultType, OffsetT>(offsets, rhs_base, rhs_total_bytes, lhs, size, dst);
     }
 
     template <typename ResultType, typename OffsetT1, typename OffsetT2>
     static void eval_binary_vector_vector(const OffsetT1* __restrict off1, const uint8_t* __restrict base1,
                                           const OffsetT2* __restrict off2, const uint8_t* __restrict base2, int size,
-                                          ResultType* __restrict dst) {
+                                          ResultType* __restrict dst) requires(sizeof(ResultType) == 1) {
         eval_offset_string_vec<IsNe, OffsetT1, OffsetT2, ResultType>(off1, base1, off2, base2,
                                                                      static_cast<size_t>(size), dst);
     }

@@ -1381,4 +1381,137 @@ TEST_F(LikeTest, matchConstantColumnWrappersAndEmptyLikePatterns) {
         ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
     }
 }
+
+TEST_F(LikeTest, percentWildcardEscapeAndEmptyRegexpPatterns) {
+    // 1. LIKE '%%' and LIKE '%%%' use the all-% shortcut without compiling regex/hyperscan.
+    {
+        auto str = BinaryColumn::create();
+        str->append("");
+        str->append("a");
+        str->append("abc");
+        str->append("%");
+
+        for (const std::string& pat_str : {"%%", "%%%"}) {
+            auto context = FunctionContext::create_test_context();
+            std::unique_ptr<FunctionContext> ctx(context);
+            auto pat = ColumnHelper::create_const_column<TYPE_VARCHAR>(pat_str, 4);
+            Columns cols = {str, pat};
+            context->set_constant_columns(cols);
+            ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+            EXPECT_FALSE(has_compiled_regex_or_hs(context)) << pat_str;
+            auto res = LikePredicate::like(context, cols).value();
+            auto v = ColumnHelper::cast_to<TYPE_BOOLEAN>(res)->immutable_data();
+            for (size_t i = 0; i < 4; ++i) {
+                EXPECT_EQ(1, v[i]) << pat_str << " row=" << i;
+            }
+            ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+        }
+    }
+
+    // 2. LIKE '\%' (escaped percent) must NOT trigger the all-% shortcut; matches only literal "%".
+    {
+        auto context = FunctionContext::create_test_context();
+        std::unique_ptr<FunctionContext> ctx(context);
+        auto str = BinaryColumn::create();
+        str->append("%");
+        str->append("");
+        str->append("a");
+        str->append("%%");
+        str->append("\\%");
+
+        auto pat = ColumnHelper::create_const_column<TYPE_VARCHAR>("\\%", 5);
+        Columns cols = {str, pat};
+        context->set_constant_columns(cols);
+        ASSERT_TRUE(LikePredicate::like_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+        EXPECT_FALSE(has_compiled_regex_or_hs(context));
+        auto res = LikePredicate::like(context, cols).value();
+        auto v = ColumnHelper::cast_to<TYPE_BOOLEAN>(res)->immutable_data();
+        EXPECT_EQ(1, v[0]); // "%"
+        EXPECT_EQ(0, v[1]); // ""
+        EXPECT_EQ(0, v[2]); // "a"
+        EXPECT_EQ(0, v[3]); // "%%"
+        EXPECT_EQ(0, v[4]); // "\%"
+        ASSERT_TRUE(LikePredicate::like_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+    }
+
+    // 3. Empty-pattern REGEXP cases: '', '^$', '^.*', '.*$'.
+    {
+        auto str = BinaryColumn::create();
+        str->append("");
+        str->append("a");
+        str->append("abc");
+
+        struct RegexpCase {
+            std::string pattern;
+            std::array<uint8_t, 3> expected;
+        };
+        const std::vector<RegexpCase> cases = {
+                {"", {1, 1, 1}},
+                {"^$", {1, 0, 0}},
+                {"^.*", {1, 1, 1}},
+                {".*$", {1, 1, 1}},
+        };
+
+        for (const auto& tc : cases) {
+            auto context = FunctionContext::create_test_context();
+            std::unique_ptr<FunctionContext> ctx(context);
+            auto pat = ColumnHelper::create_const_column<TYPE_VARCHAR>(tc.pattern, 3);
+            Columns cols = {str, pat};
+            context->set_constant_columns(cols);
+            ASSERT_TRUE(
+                    LikePredicate::regex_prepare(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+            auto res = LikePredicate::regex(context, cols).value();
+            auto v = ColumnHelper::cast_to<TYPE_BOOLEAN>(res)->immutable_data();
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_EQ(tc.expected[i], v[i]) << "REGEXP '" << tc.pattern << "' row=" << i;
+            }
+            ASSERT_TRUE(LikePredicate::regex_close(context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
+        }
+    }
+
+    // 4. All-empty BinaryColumn (raw_bytes() == nullptr) and empty ConstColumn under LIKE/REGEXP/starts_with/ends_with.
+    {
+        auto empty_col = BinaryColumn::create();
+        for (int i = 0; i < 8; ++i) {
+            empty_col->append("");
+        }
+        ASSERT_EQ(nullptr, empty_col->raw_bytes());
+
+        auto res_eq_empty = LikePredicate::match_constant_equals(empty_col, Slice("")).value();
+        auto res_sw_empty = LikePredicate::match_constant_starts_with(empty_col, Slice("")).value();
+        auto res_ew_empty = LikePredicate::match_constant_ends_with(empty_col, Slice("")).value();
+        auto res_sw_abc = LikePredicate::match_constant_starts_with(empty_col, Slice("abc")).value();
+        for (size_t i = 0; i < 8; ++i) {
+            EXPECT_EQ(1, ColumnHelper::cast_to<TYPE_BOOLEAN>(res_eq_empty)->immutable_data()[i]);
+            EXPECT_EQ(1, ColumnHelper::cast_to<TYPE_BOOLEAN>(res_sw_empty)->immutable_data()[i]);
+            EXPECT_EQ(1, ColumnHelper::cast_to<TYPE_BOOLEAN>(res_ew_empty)->immutable_data()[i]);
+            EXPECT_EQ(0, ColumnHelper::cast_to<TYPE_BOOLEAN>(res_sw_abc)->immutable_data()[i]);
+        }
+
+        // ConstColumn("") with empty pattern (exercises is_constant empty-Slice path without memcmp(nullptr, ..., 0))
+        auto const_empty = ColumnHelper::create_const_column<TYPE_VARCHAR>("", 4);
+        auto c_eq = LikePredicate::match_constant_equals(const_empty, Slice("")).value();
+        auto c_sw = LikePredicate::match_constant_starts_with(const_empty, Slice("")).value();
+        auto c_ew = LikePredicate::match_constant_ends_with(const_empty, Slice("")).value();
+        EXPECT_TRUE(ColumnHelper::get_const_value<TYPE_BOOLEAN>(c_eq));
+        EXPECT_TRUE(ColumnHelper::get_const_value<TYPE_BOOLEAN>(c_sw));
+        EXPECT_TRUE(ColumnHelper::get_const_value<TYPE_BOOLEAN>(c_ew));
+
+        // Non-constant StringFunctions::starts_with / ends_with on two all-empty BinaryColumns
+        auto empty_col2 = BinaryColumn::create();
+        for (int i = 0; i < 8; ++i) {
+            empty_col2->append("");
+        }
+        ASSERT_EQ(nullptr, empty_col2->raw_bytes());
+        auto context = FunctionContext::create_test_context();
+        std::unique_ptr<FunctionContext> ctx(context);
+        Columns cols = {empty_col, empty_col2};
+        auto sf_sw = StringFunctions::starts_with(context, cols).value();
+        auto sf_ew = StringFunctions::ends_with(context, cols).value();
+        for (size_t i = 0; i < 8; ++i) {
+            EXPECT_EQ(1, ColumnHelper::cast_to<TYPE_BOOLEAN>(sf_sw)->immutable_data()[i]);
+            EXPECT_EQ(1, ColumnHelper::cast_to<TYPE_BOOLEAN>(sf_ew)->immutable_data()[i]);
+        }
+    }
+}
 } // namespace starrocks

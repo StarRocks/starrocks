@@ -310,11 +310,11 @@ static StatusOr<ColumnPtr> evaluate_constant_pattern(const ColumnPtr& value_col,
         Slice haystack = ColumnHelper::get_const_value<TYPE_VARCHAR>(value_col);
         bool matched = false;
         if constexpr (Mode == OffsetStringMatchMode::STARTS_WITH) {
-            matched = haystack.starts_with(pattern);
+            matched = pattern.empty() || haystack.starts_with(pattern);
         } else if constexpr (Mode == OffsetStringMatchMode::ENDS_WITH) {
-            matched = haystack.ends_with(pattern);
+            matched = pattern.empty() || haystack.ends_with(pattern);
         } else {
-            matched = (haystack == pattern);
+            matched = (haystack.size == pattern.size) && (pattern.empty() || haystack == pattern);
         }
         auto res = RunTimeColumnType<TYPE_BOOLEAN>::create();
         res->append(matched);

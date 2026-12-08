@@ -1118,4 +1118,120 @@ TEST(OffsetStringCmpTest, SelectedIndexEarlyOuts) {
     }
 }
 
+TEST(OffsetStringCmpTest, ExhaustiveSingleByteFlipEveryPosition) {
+    // Exhaustively flip every single byte index pos in [0, pat_len) across all pattern length tiers
+    // (1..34, 40, 48, 49, 64), verifying overlapping word loads (mid_head64/mid_tail64) and >32B SIMD
+    // interior body + tail overlap catch any single-byte mismatch at every position.
+    std::vector<size_t> pat_lengths;
+    for (size_t len = 1; len <= 34; ++len) {
+        pat_lengths.push_back(len);
+    }
+    for (size_t len : {40, 48, 49, 64}) {
+        pat_lengths.push_back(len);
+    }
+
+    auto verify_for_offset_type = [&](auto tag) {
+        using OffsetT = decltype(tag);
+        const OffsetT base_offset = static_cast<OffsetT>(5);
+
+        for (size_t pat_len : pat_lengths) {
+            std::string pat_str(pat_len, '\0');
+            for (size_t i = 0; i < pat_len; ++i) {
+                pat_str[i] = (i == 2 && pat_len >= 4) ? '\0' : static_cast<char>('a' + (i % 23));
+            }
+            const Slice pat_slice(pat_str);
+
+            // Exact-length rows: row 0 matches; row pos + 1 flips byte pos.
+            std::vector<std::string> exact_rows;
+            exact_rows.reserve(pat_len + 1);
+            exact_rows.push_back(pat_str);
+            for (size_t pos = 0; pos < pat_len; ++pos) {
+                std::string mutated = pat_str;
+                mutated[pos] ^= 0x01;
+                exact_rows.push_back(std::move(mutated));
+            }
+
+            // Prefix rows (trailing suffix) and suffix rows (leading prefix) with single-byte flips.
+            std::vector<std::string> prefix_rows;
+            std::vector<std::string> suffix_rows;
+            prefix_rows.reserve(pat_len + 1);
+            suffix_rows.reserve(pat_len + 1);
+            prefix_rows.push_back(pat_str + "_tail");
+            suffix_rows.push_back(std::string("head_") + pat_str);
+            for (size_t pos = 0; pos < pat_len; ++pos) {
+                std::string mutated = pat_str;
+                mutated[pos] ^= 0x01;
+                prefix_rows.push_back(mutated + "_tail");
+                suffix_rows.push_back(std::string("head_") + mutated);
+            }
+
+            const size_t n = pat_len + 1;
+
+            // Test EQUALS, NOT_EQUALS, STARTS_WITH, ENDS_WITH on exact-length rows.
+            {
+                std::vector<OffsetT> offsets;
+                std::vector<uint8_t> bytes;
+                build_offset_buffer<OffsetT>(exact_rows, base_offset, &offsets, &bytes);
+                const size_t payload_bytes = bytes.size() - static_cast<size_t>(base_offset);
+
+                std::vector<uint8_t> dst_eq(n, 0xAA);
+                std::vector<uint8_t> dst_ne(n, 0xAA);
+                std::vector<uint8_t> dst_sw(n, 0xAA);
+                std::vector<uint8_t> dst_ew(n, 0xAA);
+
+                eval_offset_string_const<OffsetStringMatchMode::EQUALS>(offsets.data(), bytes.data(), payload_bytes,
+                                                                        pat_slice, n, dst_eq.data());
+                eval_offset_string_const<OffsetStringMatchMode::NOT_EQUALS>(offsets.data(), bytes.data(), payload_bytes,
+                                                                            pat_slice, n, dst_ne.data());
+                eval_offset_string_const<OffsetStringMatchMode::STARTS_WITH>(
+                        offsets.data(), bytes.data(), payload_bytes, pat_slice, n, dst_sw.data());
+                eval_offset_string_const<OffsetStringMatchMode::ENDS_WITH>(offsets.data(), bytes.data(), payload_bytes,
+                                                                           pat_slice, n, dst_ew.data());
+
+                for (size_t r = 0; r < n; ++r) {
+                    const uint8_t exp_match = (r == 0) ? 1 : 0;
+                    ASSERT_EQ(exp_match, dst_eq[r]) << "EQ pat_len=" << pat_len << " row=" << r;
+                    ASSERT_EQ(static_cast<uint8_t>(exp_match ^ 1), dst_ne[r])
+                            << "NE pat_len=" << pat_len << " row=" << r;
+                    ASSERT_EQ(exp_match, dst_sw[r]) << "SW-exact pat_len=" << pat_len << " row=" << r;
+                    ASSERT_EQ(exp_match, dst_ew[r]) << "EW-exact pat_len=" << pat_len << " row=" << r;
+                }
+            }
+
+            // Test STARTS_WITH on longer prefix rows.
+            {
+                std::vector<OffsetT> offsets;
+                std::vector<uint8_t> bytes;
+                build_offset_buffer<OffsetT>(prefix_rows, base_offset, &offsets, &bytes);
+                const size_t payload_bytes = bytes.size() - static_cast<size_t>(base_offset);
+                std::vector<uint8_t> dst_sw(n, 0xAA);
+
+                eval_offset_string_const<OffsetStringMatchMode::STARTS_WITH>(
+                        offsets.data(), bytes.data(), payload_bytes, pat_slice, n, dst_sw.data());
+                for (size_t r = 0; r < n; ++r) {
+                    ASSERT_EQ((r == 0) ? 1 : 0, dst_sw[r]) << "SW-longer pat_len=" << pat_len << " row=" << r;
+                }
+            }
+
+            // Test ENDS_WITH on longer suffix rows.
+            {
+                std::vector<OffsetT> offsets;
+                std::vector<uint8_t> bytes;
+                build_offset_buffer<OffsetT>(suffix_rows, base_offset, &offsets, &bytes);
+                const size_t payload_bytes = bytes.size() - static_cast<size_t>(base_offset);
+                std::vector<uint8_t> dst_ew(n, 0xAA);
+
+                eval_offset_string_const<OffsetStringMatchMode::ENDS_WITH>(offsets.data(), bytes.data(), payload_bytes,
+                                                                           pat_slice, n, dst_ew.data());
+                for (size_t r = 0; r < n; ++r) {
+                    ASSERT_EQ((r == 0) ? 1 : 0, dst_ew[r]) << "EW-longer pat_len=" << pat_len << " row=" << r;
+                }
+            }
+        }
+    };
+
+    verify_for_offset_type(uint32_t{0});
+    verify_for_offset_type(uint64_t{0});
+}
+
 } // namespace starrocks

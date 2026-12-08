@@ -794,7 +794,7 @@ StatusOr<ColumnPtr> StringFunctions::right(FunctionContext* context, const Colum
 
 // starts_with
 DEFINE_BINARY_FUNCTION_WITH_IMPL(starts_withImpl, str, prefix) {
-    return str.starts_with(prefix);
+    return prefix.empty() || str.starts_with(prefix);
 }
 
 StatusOr<ColumnPtr> StringFunctions::starts_with(FunctionContext* context, const Columns& columns) {
@@ -811,7 +811,7 @@ StatusOr<ColumnPtr> StringFunctions::starts_with(FunctionContext* context, const
 
 // ends_with
 DEFINE_BINARY_FUNCTION_WITH_IMPL(ends_withImpl, str, suffix) {
-    return str.ends_with(suffix);
+    return suffix.empty() || str.ends_with(suffix);
 }
 
 StatusOr<ColumnPtr> StringFunctions::ends_with(FunctionContext* context, const Columns& columns) {
