@@ -24,6 +24,7 @@
 #include "exec/aggregator.h"
 #include "exec/pipeline/aggregate/aggregate_distinct_blocking_sink_operator.h"
 #include "exec/pipeline/aggregate/aggregate_distinct_streaming_sink_operator.h"
+#include "exec/pipeline/bucket_process_operator.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
@@ -226,6 +227,28 @@ TEST_F(AggregateDistinctLimitTest, BlockingSinkTakesTheNextChunkOnceTheSharedLim
     EXPECT_FALSE(late->need_input());
     auto sink = std::static_pointer_cast<AggregateDistinctBlockingSinkOperator>(late);
     EXPECT_EQ(size_t{0}, sink->aggregator()->hash_set_variant().size()) << "keys past the filled LIMIT are not kept";
+}
+
+// The same through the wrapper a per-bucket plan uses. BucketProcessSinkOperator passes the sink's need_input() on
+// and finishes only from push_chunk (once the sink reports finished), at the end of its input, or when its source is
+// set finished. After another driver fills the shared LIMIT, the wrapper must therefore still ask for input: if it
+// refused, the driver would stop pulling from the scan below and wait for an end of input that never comes.
+TEST_F(AggregateDistinctLimitTest, BucketProcessSinkTakesTheNextChunkOnceTheSharedLimitIsFilled) {
+    auto sinks = blocking_sink_factory(/*limit=*/1, /*share_limit=*/true);
+    auto contexts = std::make_shared<BucketProcessContextFactory>();
+    _factories.emplace_back(std::make_shared<BucketProcessSinkOperatorFactory>(3, 1, contexts, sinks));
+    auto& per_bucket = _factories.back();
+    auto filler = prepared(per_bucket->create(/*dop=*/2, /*driver_sequence=*/0));
+    auto late = prepared(per_bucket->create(2, 1));
+
+    ASSERT_OK(filler->push_chunk(_state, chunk_of(42, 100)));
+    EXPECT_TRUE(filler->is_finished());
+
+    ASSERT_FALSE(late->is_finished()) << "the wrapper has not seen the filled LIMIT yet";
+    ASSERT_TRUE(late->need_input()) << "a wrapper that refuses input here waits forever";
+    ASSERT_OK(late->push_chunk(_state, chunk_of(7, 100)));
+    EXPECT_TRUE(late->is_finished());
+    EXPECT_FALSE(late->need_input());
 }
 
 // Below the shared LIMIT a driver with no input keeps waiting, and the key that fills it finishes every driver.
