@@ -505,10 +505,14 @@ private:
     Status _init_inverted_index_iterators();
 
     Status _apply_inverted_index();
-    // Wrap MATCH predicates living inside OR subtrees of the predicate tree
-    // with `InvertedIndexFallbackPredicate`, so OR evaluation can fall back to
-    // a per-row bitmap lookup using the rowid captured during scan.
-    Status _wrap_or_match_predicates_for_fallback();
+    // Answer the OR subtrees of the predicate tree with the inverted index. Each
+    // MATCH inside an OR subtree is wrapped with `InvertedIndexFallbackPredicate`,
+    // which carries its row bitmap. A subtree whose leaves are all such MATCHes is
+    // resolved by combining the bitmaps: `row_bitmap` is narrowed to its rows and
+    // the subtree is dropped. A subtree mixing in other predicates narrows
+    // `row_bitmap` where it can and stays in the tree; its MATCH leaves then look
+    // up their bitmaps per row through the rowid captured during scan.
+    Status _apply_inverted_index_to_or_predicates(roaring::Roaring* row_bitmap);
 
     Status _read(Chunk* chunk, vector<rowid_t>* rowid, size_t n, bool predicate_col_late_materialize_read);
 
@@ -5151,21 +5155,45 @@ Status SegmentIterator::_init_inverted_index_iterators() {
     return Status::OK();
 }
 
-Status SegmentIterator::_wrap_or_match_predicates_for_fallback() {
-    // Only OR subtrees need the per-row fallback. Immediate AND-children of the
-    // root keep the normal inverted-index filtering path.
+Status SegmentIterator::_apply_inverted_index_to_or_predicates(roaring::Roaring* row_bitmap) {
+    // Immediate AND-children of the root keep the normal inverted-index filtering path.
     if (!_opts.pred_tree.has_or_predicate()) {
         return Status::OK();
     }
 
-    OrMatchFallbackVisitor visitor{_inverted_index_ctx->inverted_index_iterators, _obj_pool,
-                                   &_inverted_index_ctx->rowid_buffer, &_inverted_index_ctx->has_fallback_predicates,
-                                   num_rows()};
+    const auto& iterators = _inverted_index_ctx->inverted_index_iterators;
+    std::unordered_set<ColumnId> erased_col_ids;
     auto root = _opts.pred_tree.release_root();
-    for (auto& or_child : root.compound_children()) {
-        RETURN_IF_ERROR(or_child.visit(visitor));
+    auto& or_children = root.compound_children();
+    for (auto it = or_children.begin(); it != or_children.end();) {
+        // Load the bitmap of every MATCH in this OR subtree from the inverted index.
+        bool child_has_fallback = false;
+        OrMatchFallbackVisitor visitor{iterators, _obj_pool, &_inverted_index_ctx->rowid_buffer, &child_has_fallback,
+                                       num_rows()};
+        RETURN_IF_ERROR(it->visit(visitor));
+
+        // Combine the bitmaps: union for OR, intersection for AND.
+        auto result = it->visit(OrMatchIndexEvaluator{});
+        if (result.rows.has_value()) {
+            *row_bitmap &= *result.rows;
+        }
+        if (result.exact) {
+            // The index answered the whole subtree; no row needs to evaluate it again.
+            it->visit(PredicateColumnIdCollector{&erased_col_ids});
+            it = or_children.erase(it);
+            continue;
+        }
+        // Some leaf needs the column data: evaluate the subtree per row, the MATCH leaves
+        // reading their pre-loaded bitmaps.
+        _inverted_index_ctx->has_fallback_predicates |= child_has_fallback;
+        ++it;
     }
     _opts.pred_tree = PredicateTree::create(std::move(root));
+    for (ColumnId cid : erased_col_ids) {
+        if (!remaining_predicates_require_column(_opts.pred_tree, cid)) {
+            _inverted_index_ctx->prune_cols_candidate_by_inverted_index.insert(cid);
+        }
+    }
     return Status::OK();
 }
 
@@ -5179,10 +5207,9 @@ Status SegmentIterator::_apply_inverted_index() {
     }
     SCOPED_RAW_TIMER(&_opts.stats->gin_index_filter_ns);
 
-    RETURN_IF_ERROR(_wrap_or_match_predicates_for_fallback());
-
     roaring::Roaring row_bitmap = range2roaring(_scan_range);
     size_t input_rows = row_bitmap.cardinality();
+    RETURN_IF_ERROR(_apply_inverted_index_to_or_predicates(&row_bitmap));
     std::unordered_set<const ColumnPredicate*> erased_preds;
     std::unordered_set<ColumnId> erased_pred_col_ids;
 
