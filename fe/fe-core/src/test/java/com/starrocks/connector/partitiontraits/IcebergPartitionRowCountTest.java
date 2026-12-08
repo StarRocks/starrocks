@@ -110,4 +110,16 @@ public class IcebergPartitionRowCountTest {
         Mockito.when(snapshot.summary()).thenReturn(summary);
         return snapshot;
     }
+
+    @Test
+    public void testExactRowCount() {
+        Assertions.assertEquals(1000, IcebergPartitionTraits.exactRowCount(1000, 0, 0));
+        // any delete, or a delete count that is unknown, makes record_count only a bound
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(1000, 1, 0));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(1000, 0, 1));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(1000, -1, 0));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(1000, 0, -1));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(0, 0, 0));
+        Assertions.assertEquals(-1, IcebergPartitionTraits.exactRowCount(-1, 0, 0));
+    }
 }
