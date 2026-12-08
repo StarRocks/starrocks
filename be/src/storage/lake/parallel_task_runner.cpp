@@ -14,13 +14,10 @@
 
 #include "storage/lake/parallel_task_runner.h"
 
-#include <fmt/format.h>
-
 #include <memory>
 #include <utility>
 
 #include "base/debug/trace.h"
-#include "base/utility/defer_op.h"
 #include "common/thread/threadpool.h"
 
 namespace starrocks::lake {
@@ -45,37 +42,13 @@ void ParallelTaskRunner::run(std::function<Status()> task) {
     // Held by shared_ptr rather than moved into the lambda so the submit-failure path below can still
     // call it.
     auto shared = std::make_shared<std::function<Status()>>(std::move(task));
-    // Counted before the submit, so a worker that finishes the task first cannot count the latch down
-    // before it was counted up.
-    _pending.add_count();
-    // Undone unless the token accepts the task: when it refuses it (the inline path below), and when
-    // submit() throws, e.g. std::bad_alloc, before queueing it. Otherwise a caller that catches the
-    // exception and keeps using the runner would get a join() that reports a task as dropped.
-    bool accepted = false;
-    DeferOp undo_pending([&] {
-        if (!accepted) {
-            _pending.count_down();
-        }
+    auto st = _token->submit_func([this, shared]() {
+        // Pool workers do not inherit the caller's thread-local trace, so re-adopt it or every
+        // TRACE_COUNTER_* inside the task is silently dropped.
+        ADOPT_TRACE(_trace);
+        ScopedRemoteReadContext remote_read_scope(_remote_read);
+        record((*shared)());
     });
-    auto runnable = std::make_shared<CancellableRunnable>(
-            [this, shared]() {
-                bool completed = false;
-                // Last, after the trace and read-context scopes below have closed: once the task is marked
-                // done, join() may return and the runner may be destroyed.
-                DeferOp done([&] { task_done(completed); });
-                {
-                    // Pool workers do not inherit the caller's thread-local trace, so re-adopt it or every
-                    // TRACE_COUNTER_* inside the task is silently dropped.
-                    ADOPT_TRACE(_trace);
-                    ScopedRemoteReadContext remote_read_scope(_remote_read);
-                    record((*shared)());
-                }
-                completed = true;
-            },
-            // Called instead of the above when a shutdown of the pool or the token drops the queued task.
-            [this]() { task_done(false); });
-    auto st = _token->submit(std::move(runnable));
-    accepted = st.ok();
     if (!st.ok()) {
         // A token only refuses while it is shutting down, and the work still has to happen, so run it
         // here. Safe for the same reason the task was safe on a worker: it shares nothing with the
@@ -85,39 +58,25 @@ void ParallelTaskRunner::run(std::function<Status()> task) {
 }
 
 void ParallelTaskRunner::wait() {
-    if (_token == nullptr) {
-        return;
+    if (_token != nullptr) {
+        // Cheap on an already-idle token, so no need to track whether we have waited before; that also
+        // keeps a runner reusable across two phases sharing one token.
+        _token->wait();
     }
-    // Still waits on the token first: it returns once the token's running tasks are done, and it keeps
-    // the check that the caller is not a worker of the same pool, which would deadlock a shutdown below.
-    _token->wait();
-    // The token also goes idle when a shutdown drops its queued tasks, and ThreadPool::shutdown() cancels
-    // them only afterwards, once its workers have exited. Wait for those cancellations too, so join()
-    // sees them and no cancel() writes into a destroyed runner.
-    _pending.wait();
 }
 
 Status ParallelTaskRunner::join() {
-    wait();
-    std::lock_guard<std::mutex> l(_mutex);
-    if (_not_completed > 0) {
-        // Returning OK would hand the caller results that were never computed: a null sstable that
-        // LakePersistentIndex::init dereferences, or a PK index rebuilt without the rows of the cancelled
+    Status dropped;
+    if (_token != nullptr) {
+        // A plain wait() also returns once a shutdown has dropped queued tasks without running them.
+        // Returning OK then would hand the caller results that were never computed: a null sstable that
+        // LakePersistentIndex::init dereferences, or a PK index rebuilt without the rows of the dropped
         // segment scans, which then lets a publish commit duplicate keys.
-        _status.update(Status::Aborted(fmt::format(
-                "{} parallel tasks were cancelled by a thread pool shutdown or did not complete", _not_completed)));
+        dropped = _token->wait_and_check_dropped();
     }
+    std::lock_guard<std::mutex> l(_mutex);
+    _status.update(dropped);
     return _status;
-}
-
-void ParallelTaskRunner::task_done(bool completed) {
-    if (!completed) {
-        std::lock_guard<std::mutex> l(_mutex);
-        ++_not_completed;
-    }
-    // Last: the latch notifies under its own lock, so wait() can return, and the runner be destroyed,
-    // only after this has released it.
-    _pending.count_down();
 }
 
 void ParallelTaskRunner::record(const Status& st) {

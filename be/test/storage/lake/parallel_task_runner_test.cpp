@@ -281,17 +281,17 @@ TEST(ParallelTaskRunnerTest, join_fails_when_pool_shutdown_drops_queued_tasks) {
     runner.wait();
     auto st = runner.join();
     ASSERT_TRUE(st.is_aborted()) << st;
-    ASSERT_NE(std::string::npos, st.to_string().find("4 parallel tasks were cancelled")) << st;
+    ASSERT_NE(std::string::npos, st.to_string().find("4 queued tasks were dropped")) << st;
     ASSERT_EQ(1, ran.load());
     // Still failing on a second join.
     ASSERT_TRUE(runner.join().is_aborted());
 }
 
-// The race that rules out waiting on the token alone: ThreadPool::shutdown() quiesces a token whose tasks
-// are only queued at once, waking its waiters, but cancels those tasks only after the pool's workers --
-// here busy with another token's task -- have exited. join() must wait for the cancellations rather than
-// return OK in between.
-TEST(ParallelTaskRunnerTest, join_waits_for_cancellations_that_follow_the_token_going_idle) {
+// ThreadPool::shutdown() quiesces a token whose tasks are only queued at once, waking its waiters, and
+// cancels those tasks only after the pool's workers -- here busy with another token's task -- have exited.
+// The token counts the dropped tasks when it quiesces, so join() fails right away instead of reporting OK
+// before the cancellations arrive.
+TEST(ParallelTaskRunnerTest, join_fails_before_the_shutdown_cancels_the_dropped_tasks) {
     auto pool = make_pool(1);
     auto busy_token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
     auto token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
@@ -321,22 +321,14 @@ TEST(ParallelTaskRunnerTest, join_waits_for_cancellations_that_follow_the_token_
     while (pool->is_pool_status_ok()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    // The token is quiesced now, but its tasks are cancelled only after the busy worker exits.
-    std::atomic<bool> joined{false};
-    Status st;
-    std::thread join_thread([&]() {
-        st = runner.join();
-        joined = true;
-    });
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    // EXPECT, not ASSERT: the threads below still have to be joined.
-    EXPECT_FALSE(joined.load());
+    // The token is quiesced now, while the shutdown still waits for the busy worker and has not cancelled
+    // anything yet.
+    auto st = runner.join();
     release_worker = true;
     shutdown_thread.join();
-    join_thread.join();
 
     ASSERT_TRUE(st.is_aborted()) << st;
-    ASSERT_NE(std::string::npos, st.to_string().find("3 parallel tasks were cancelled")) << st;
+    ASSERT_NE(std::string::npos, st.to_string().find("3 queued tasks were dropped")) << st;
     ASSERT_EQ(0, ran.load());
 }
 
@@ -359,9 +351,9 @@ TEST(ParallelTaskRunnerTest, task_refused_after_pool_shutdown_runs_inline) {
 }
 
 // submit_func() can throw before the token accepts the task, e.g. std::bad_alloc. That task was never
-// queued, so it must not stay counted as pending: a caller that catches the exception and keeps using
-// the runner would otherwise get a join() that reports a dropped task after everything it ran finished.
-TEST(ParallelTaskRunnerTest, submit_exception_leaves_no_pending_task) {
+// queued and must not count as dropped: a caller that catches the exception and keeps using the runner
+// gets a join() that reports only what it ran.
+TEST(ParallelTaskRunnerTest, submit_exception_leaves_runner_usable) {
     auto pool = make_pool(1);
     auto token = pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
     std::atomic<int> ran{0};
