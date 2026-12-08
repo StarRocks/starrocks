@@ -22,13 +22,8 @@ import com.google.common.collect.Maps;
 import com.starrocks.analysis.AnalyticWindow;
 import com.starrocks.analysis.JoinOperator;
 import com.starrocks.catalog.FunctionSet;
-<<<<<<< HEAD
-=======
-import com.starrocks.sql.ast.JoinOperator;
-import com.starrocks.sql.ast.expression.AnalyticWindow;
 import com.starrocks.sql.common.ErrorType;
 import com.starrocks.sql.common.StarRocksPlannerException;
->>>>>>> ad6e7e3 ([BugFix] Reject a multi-argument DISTINCT aggregation that the distinct-over-window rewrite cannot handle (#86113))
 import com.starrocks.sql.optimizer.OptExpression;
 import com.starrocks.sql.optimizer.OptExpressionVisitor;
 import com.starrocks.sql.optimizer.OptimizerContext;
