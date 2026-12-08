@@ -2054,6 +2054,68 @@ static StatusOr<int64_t> count_rows_with_str_eq(const TabletSharedPtr& tablet, i
     return rows;
 }
 
+// Counts the rows `v2 == value` with the GIN index answering the predicate and v2 left out of the output, as for a
+// count(*): v2 is pruned after the index filter if |prune| is set. Returns the rows and the bytes the scan read.
+static StatusOr<std::pair<int64_t, int64_t>> count_rows_with_pruned_str_eq(const TabletSharedPtr& tablet,
+                                                                           int64_t version, ColumnId cid,
+                                                                           const std::string& value, bool prune) {
+    Schema schema = ChunkHelper::convert_schema(tablet->tablet_schema());
+    TabletReader reader(tablet, Version(0, version), schema);
+    RETURN_IF_ERROR(reader.prepare());
+    TabletReaderParams params;
+    params.enable_gin_filter = true;
+    params.prune_column_after_index_filter = prune;
+    params.use_page_cache = false;
+    const std::unordered_set<uint32_t> unused{cid};
+    params.unused_output_column_ids = &unused;
+    std::unique_ptr<ColumnPredicate> pred(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), cid, Slice(value)));
+    PredicateAndNode and_node;
+    and_node.add_child(PredicateColumnNode(pred.get()));
+    params.pred_tree = PredicateTree::create(std::move(and_node));
+    RETURN_IF_ERROR(reader.open(params));
+    auto chunk = ChunkFactory::new_chunk(reader.output_schema(), 4096);
+    int64_t rows = 0;
+    while (true) {
+        chunk->reset();
+        auto st = reader.get_next(chunk.get());
+        if (st.is_end_of_file()) {
+            break;
+        }
+        RETURN_IF_ERROR(st);
+        rows += chunk->num_rows();
+    }
+    const int64_t bytes = reader.stats().compressed_bytes_read;
+    reader.close();
+    return std::make_pair(rows, bytes);
+}
+
+// A column the inverted index answered and the scan does not output is pruned: none of its pages is read, neither by
+// the reads of the matched rows nor by the seeks to them.
+TEST_P(RowsetColumnPartialUpdateTest, gin_pruned_column_is_not_read) {
+    const int N = 100000;
+    auto tablet = create_tablet_with_gin_index(rand(), rand());
+    std::vector<int64_t> keys(N);
+    for (int i = 0; i < N; i++) {
+        keys[i] = i;
+    }
+    // One row in 1000 matches, and the rows between two matches fill more than a page of v2: each match is a row
+    // range of its own, on a page of its own.
+    const std::string filler(200, 'x');
+    std::vector<RowsetSharedPtr> rowsets;
+    rowsets.emplace_back(create_str_rowset(
+            tablet, keys, [&](int64_t k) { return k % 1000 == 0 ? std::string("hit") : filler + std::to_string(k); }));
+    int64_t version = 1;
+    commit_rowsets(tablet, rowsets, version);
+
+    ASSIGN_OR_ABORT(auto pruned, count_rows_with_pruned_str_eq(tablet, version, 2, "hit", true));
+    ASSIGN_OR_ABORT(auto read, count_rows_with_pruned_str_eq(tablet, version, 2, "hit", false));
+    EXPECT_EQ(N / 1000, pruned.first);
+    EXPECT_EQ(N / 1000, read.first);
+    // Reading v2 for the matched rows reads a page of it per match.
+    const int64_t v2_page_bytes = read.second - pruned.second;
+    EXPECT_GT(v2_page_bytes, (N / 1000) * 1024) << "pruned " << pruned.second << " read " << read.second;
+}
+
 TEST_P(RowsetColumnPartialUpdateTest, partial_update_with_gin_index_check) {
     // Column-mode partial update rewrites a column into a DCG (.cols) file while the base
     // segment's inverted index still reflects pre-update values. The reader must serve the

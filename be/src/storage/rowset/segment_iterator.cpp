@@ -753,8 +753,13 @@ Status SegmentIterator::ScanContext::read_columns(Chunk* chunk, const SparseRang
 }
 
 Status SegmentIterator::ScanContext::NormalScanStrategy::seek_columns(ordinal_t pos) {
-    for (auto* iter : _ctx->_column_iterators) {
-        RETURN_IF_ERROR(iter->seek_to_ordinal(pos));
+    for (size_t i = 0; i < _ctx->_column_iterators.size(); i++) {
+        // read_columns() does not read a pruned column, and a seek would read the page at |pos|: for a count over the
+        // rows an inverted index matched, that is a page of the indexed column per row range.
+        if (_ctx->_prune_column_after_index_filter && _ctx->_prune_cols.count(_ctx->_read_schema.field(i)->id())) {
+            continue;
+        }
+        RETURN_IF_ERROR(_ctx->_column_iterators[i]->seek_to_ordinal(pos));
     }
     return Status::OK();
 }
@@ -807,8 +812,14 @@ Status SegmentIterator::ScanContext::NormalScanStrategy::read_columns(Chunk* chu
 }
 
 Status SegmentIterator::ScanContext::PredicateLateMaterializationScanStrategy::seek_columns(ordinal_t pos) {
-    for (auto* iter : _ctx->_column_iterators_for_predicate_late_materialize) {
-        RETURN_IF_ERROR(iter->seek_to_ordinal(pos));
+    const auto& iterators = _ctx->_column_iterators_for_predicate_late_materialize;
+    for (size_t i = 0; i < iterators.size(); i++) {
+        // As NormalScanStrategy::seek_columns(): a pruned column is not read.
+        if (_ctx->_prune_column_after_index_filter &&
+            _ctx->_prune_cols.count(_ctx->_column_id_for_predicate_late_materialize[i])) {
+            continue;
+        }
+        RETURN_IF_ERROR(iterators[i]->seek_to_ordinal(pos));
     }
     return Status::OK();
 }
@@ -4032,9 +4043,7 @@ Status SegmentIterator::_switch_context(ScanContext* to) {
     const bool rebuild_prefetch_window = _context != nullptr && _prefetch_window != nullptr;
     if (_context != nullptr) {
         const ordinal_t ordinal = _cur_rowid;
-        for (ColumnIterator* iter : to->_column_iterators) {
-            RETURN_IF_ERROR(iter->seek_to_ordinal(ordinal));
-        }
+        RETURN_IF_ERROR(to->seek_columns(ordinal, false));
         _context->close();
     }
 
