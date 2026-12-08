@@ -2084,7 +2084,8 @@ static StatusOr<std::pair<int64_t, int64_t>> count_rows_with_pruned_str_eq(const
         RETURN_IF_ERROR(st);
         rows += chunk->num_rows();
     }
-    const int64_t bytes = reader.stats().compressed_bytes_read;
+    // Every page read counts here; compressed_bytes_read is not kept for local files.
+    const int64_t bytes = reader.stats().uncompressed_bytes_read;
     reader.close();
     return std::make_pair(rows, bytes);
 }
