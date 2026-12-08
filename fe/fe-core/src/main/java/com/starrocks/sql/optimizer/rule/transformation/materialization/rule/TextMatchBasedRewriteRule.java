@@ -34,16 +34,9 @@ import com.starrocks.metric.IMaterializedViewMetricsEntity;
 import com.starrocks.metric.MaterializedViewMetricsRegistry;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SessionVariable;
-<<<<<<< HEAD
-import com.starrocks.sql.ast.StatementBase;
-=======
 import com.starrocks.sql.analyzer.AnalyzerUtils;
-import com.starrocks.sql.ast.ParseNode;
 import com.starrocks.sql.ast.StatementBase;
 import com.starrocks.sql.ast.TableRelation;
-import com.starrocks.sql.common.PCellSortedSet;
-import com.starrocks.sql.common.PCellUtils;
->>>>>>> 855cd68 ([BugFix] Skip text-match MV rewrite for queries with table hints (#86030))
 import com.starrocks.sql.optimizer.CachingMvPlanContextBuilder;
 import com.starrocks.sql.optimizer.MaterializationContext;
 import com.starrocks.sql.optimizer.MvRewritePreprocessor;

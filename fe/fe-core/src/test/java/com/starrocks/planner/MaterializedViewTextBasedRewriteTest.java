@@ -61,7 +61,7 @@ public class MaterializedViewTextBasedRewriteTest extends MaterializedViewTestBa
         String mv = "select user_id, time, user_name, tag_id from user_tags";
         testRewriteOK(mv, mv);
         OlapTable table = (OlapTable) getTable(MATERIALIZED_DB_NAME, "user_tags");
-        long tabletId = table.getAllPhysicalPartitions().iterator().next().getLatestBaseIndex().getTablets().get(0).getId();
+        long tabletId = table.getAllPhysicalPartitions().iterator().next().getBaseIndex().getTablets().get(0).getId();
         testRewriteFail(mv, "select user_id, time, user_name, tag_id from user_tags TABLET (" + tabletId + ")")
                 .contains("tabletRatio=1/");
         testRewriteFail(mv, "select user_id, time, user_name, tag_id from user_tags TABLET (" + tabletId + ") t");
