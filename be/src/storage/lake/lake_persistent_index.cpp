@@ -99,7 +99,8 @@ StatusOr<std::vector<PersistentIndexSstableUniquePtr>> LakePersistentIndex::_ope
         }
     }
     if (token) {
-        token->wait();
+        // A task dropped by a pool shutdown would leave its sstable null for init() to dereference.
+        RETURN_IF_ERROR(token->wait_and_check_dropped());
     }
 
     RETURN_IF_ERROR(shared_status);
@@ -514,7 +515,7 @@ Status LakePersistentIndex::parallel_reverse_lookup(size_t n, const Slice* keys,
             run(i);
         }
     }
-    token->wait();
+    RETURN_IF_ERROR(token->wait_and_check_dropped());
     return status;
 }
 
@@ -1342,7 +1343,7 @@ Status LakePersistentIndex::load_dels(const RowsetPtr& rowset, const Schema& pke
             run_one(del_idx);
         }
     }
-    token->wait();
+    RETURN_IF_ERROR(token->wait_and_check_dropped());
     RETURN_IF_ERROR(shared_status);
 
     // Phase 2 (sequential): order-dependent memtable erases.
@@ -1838,7 +1839,8 @@ Status LakePersistentIndex::load_from_lake_tablet(TabletManager* tablet_mgr, con
                 scan_one_rebuild_unit(unit, ctx, buffer_emit);
             }
         }
-        token->wait();
+        // A dropped scan would rebuild the index without that segment's rows.
+        RETURN_IF_ERROR(token->wait_and_check_dropped());
         // Propagate the first scan error before mutating the shared index.
         RETURN_IF_ERROR(scan_status);
         // Fold the per-segment IO stats back into the aggregate for tracing.
