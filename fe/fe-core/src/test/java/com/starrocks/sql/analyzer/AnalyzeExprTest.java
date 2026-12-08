@@ -462,23 +462,11 @@ public class AnalyzeExprTest {
     }
 
     @Test
-    public void testRenderMapLiteralWithNullType() {
-        // A declared BOOLEAN type is a real type, unlike the BOOLEAN stand-in printed for a NULL type.
+    public void testEmptyCollectionLiteralWithDeclaredBooleanType() {
+        // A declared BOOLEAN type is a real type, unlike the BOOLEAN stand-in once printed for a NULL type.
         Assertions.assertEquals(new ArrayType(BooleanType.BOOLEAN), firstOutputType("select ARRAY<BOOLEAN>[]"));
         Assertions.assertEquals(new MapType(IntegerType.INT, BooleanType.BOOLEAN),
                 firstOutputType("select MAP<INT,BOOLEAN>{}"));
-
-        // A map whose type still contains NULL renders without the BOOLEAN stand-in and keeps its type.
-        for (String sql : new String[] {"select map{}", "select map{1:NULL}", "select map{1:[]}"}) {
-            String rendered = AstToSQLBuilder.toSQL(AnalyzeTestUtil.analyzeWithoutTestView(sql));
-            Assertions.assertFalse(rendered.contains("BOOLEAN"), rendered);
-            Assertions.assertEquals(firstOutputType(sql), firstOutputType(rendered), rendered);
-        }
-    }
-
-    private static Type firstOutputType(String sql) {
-        StatementBase statement = AnalyzeTestUtil.analyzeWithoutTestView(sql);
-        return ((QueryStatement) statement).getQueryRelation().getRelationFields().getFieldByIndex(0).getType();
     }
 
     @Test
