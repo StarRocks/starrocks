@@ -592,9 +592,12 @@ public:
                                           const uint64_t rg_num_rows) const override;
 
 private:
+    // `for_bloom_filter`: the caller is the bloom filter pass, which cannot use the range that a DECIMAL predicate of
+    // another scale is restated as.
     bool _prepare_delegate_predicates(const std::vector<const ColumnPredicate*>& predicates, ObjectPool* pool,
                                       uint64_t rg_num_rows, const ColumnReader** leaf_reader,
-                                      std::vector<const ColumnPredicate*>* rewritten_predicates) const;
+                                      std::vector<const ColumnPredicate*>* rewritten_predicates,
+                                      bool for_bloom_filter = false) const;
 
     VariantColumnReader* _source;
     VariantPath _leaf_path;

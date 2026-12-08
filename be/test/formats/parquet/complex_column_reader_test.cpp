@@ -634,8 +634,9 @@ static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_variant_reader_with
         tparquet::ColumnChunk chunk;
         chunk.__set_file_path("col" + std::to_string(i));
         chunk.file_offset = 0;
-        chunk.meta_data.__set_type((i == 3) ? tparquet::Type::INT64
-                                            : (i == 6 || i == 8) ? tparquet::Type::INT32 : tparquet::Type::BYTE_ARRAY);
+        chunk.meta_data.__set_type((i == 3)             ? tparquet::Type::INT64
+                                   : (i == 6 || i == 8) ? tparquet::Type::INT32
+                                                        : tparquet::Type::BYTE_ARRAY);
         chunk.meta_data.data_page_offset = i * 10;
         chunk.meta_data.total_compressed_size = 1;
         if (i == 0 && metadata_null_count.has_value()) {
@@ -1356,9 +1357,9 @@ TEST(VariantZoneMapTest, ZoneMapReaderRestatesDecimalPredicatesOnTheDecimalLeaf)
         return Datum(unscaled);
     };
     auto virtual_type_of = [](const Case& c) {
-        const LogicalType type = c.virtual_precision <= 9
-                                         ? TYPE_DECIMAL32
-                                         : c.virtual_precision <= 18 ? TYPE_DECIMAL64 : TYPE_DECIMAL128;
+        const LogicalType type = c.virtual_precision <= 9    ? TYPE_DECIMAL32
+                                 : c.virtual_precision <= 18 ? TYPE_DECIMAL64
+                                                             : TYPE_DECIMAL128;
         return TypeDescriptor::create_decimalv3_type(type, c.virtual_precision, c.virtual_scale);
     };
 
@@ -1442,6 +1443,64 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsRuntimeBitsetPredicateOverDecimalLeaf
     };
     EXPECT_TRUE(skips(/*index_only_bitset=*/false));
     EXPECT_FALSE(skips(/*index_only_bitset=*/true));
+}
+
+// The Parquet bloom filter cannot use the range that a DECIMAL predicate of another scale is restated as, so the bloom
+// filter pass does not rewrite it (no walk over the constants of an IN list, no allocation) unless the batch holds an
+// IS [NOT] NULL, which is kept. <> and NOT IN are not restated at all: their always-true bound would only make the page
+// index check every page.
+TEST(VariantZoneMapTest, ZoneMapReaderDoesNotRestateDecimalForBloomFilterNorNotEqual) {
+    auto file_meta = make_minimal_file_meta();
+    ASSERT_NE(file_meta, nullptr);
+    tparquet::RowGroup rg;
+    ColumnReaderOptions opts;
+    opts.file_meta_data = file_meta.get();
+    ParquetField root_field;
+    // the leaf DECIMAL(9, 2) has statistics 20.00 .. 24.00; the virtual column is DECIMAL(9, 4)
+    ASSIGN_OR_ABORT(auto reader, make_shredded_decimal_variant_reader(rg, opts, root_field, 9, 2, 2000, 2400));
+    auto* vr = down_cast<VariantColumnReader*>(reader.get());
+    const auto virtual_type = TypeDescriptor::create_decimalv3_type(TYPE_DECIMAL32, 9, 4);
+    VariantVirtualZoneMapReader zm_reader(vr, *VariantPathParser::parse_shredded_path(std::string_view("age")),
+                                          virtual_type);
+
+    ObjectPool pool;
+    TypeInfoPtr ti = get_type_info(virtual_type);
+    const ColumnPredicate* in_pred = pool.add(
+            new_column_in_predicate_from_datum(ti, 0, {Datum(static_cast<int32_t>(210000)), Datum(int32_t(220000))}));
+    const ColumnPredicate* not_null = pool.add(new_column_null_predicate(ti, 0, false));
+    const ColumnPredicate* ne_pred = pool.add(new_column_ne_predicate_from_datum(ti, 0, Datum(int32_t(210000))));
+    const ColumnPredicate* not_in_pred =
+            pool.add(new_column_not_in_predicate_from_datum(ti, 0, {Datum(int32_t(210000)), Datum(int32_t(220000))}));
+
+    const auto prepare = [&](const std::vector<const ColumnPredicate*>& predicates, bool for_bloom_filter,
+                             size_t* rewritten_count) {
+        const ColumnReader* leaf = nullptr;
+        std::vector<const ColumnPredicate*> rewritten;
+        const bool ok =
+                zm_reader._prepare_delegate_predicates(predicates, &pool, 5, &leaf, &rewritten, for_bloom_filter);
+        *rewritten_count = rewritten.size();
+        return ok;
+    };
+    size_t rewritten = 0;
+    // the row group and page passes restate the IN list
+    EXPECT_TRUE(prepare({in_pred}, /*for_bloom_filter=*/false, &rewritten));
+    EXPECT_EQ(1, rewritten);
+    // the bloom filter pass does not, unless there is an IS NOT NULL in the batch
+    EXPECT_FALSE(prepare({in_pred}, /*for_bloom_filter=*/true, &rewritten));
+    EXPECT_EQ(0, rewritten);
+    EXPECT_TRUE(prepare({in_pred, not_null}, /*for_bloom_filter=*/true, &rewritten));
+    EXPECT_EQ(2, rewritten);
+    // <> and NOT IN keep the conservative behavior of reading the row group, in every pass
+    for (bool for_bloom_filter : {false, true}) {
+        EXPECT_FALSE(prepare({ne_pred}, for_bloom_filter, &rewritten));
+        EXPECT_FALSE(prepare({not_in_pred}, for_bloom_filter, &rewritten));
+    }
+    // the row group statistics still skip: no value of the leaf is 150.0000
+    auto result = zm_reader.row_group_zone_map_filter(
+            {pool.add(new_column_in_predicate_from_datum(ti, 0, {Datum(int32_t(1500000))}))}, CompoundNodeType::AND, 0,
+            5);
+    ASSERT_OK(result);
+    EXPECT_TRUE(result.value());
 }
 
 TEST(VariantZoneMapTest, ZoneMapReaderSkipsPushdownWhenPredicateRewriteFails) {

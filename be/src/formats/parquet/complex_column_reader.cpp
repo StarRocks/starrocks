@@ -368,8 +368,12 @@ Status rewrite_decimal_over_decimal_predicates(const std::vector<const ColumnPre
         const LogicalType operand_type = predicate->type_info()->type();
         LeafBounds bounds;
         switch (kind) {
-        case PredicateType::kEQ:
         case PredicateType::kNE:
+        case PredicateType::kNotInList:
+            // They would be restated as a bound that accepts every page, which only makes the page index read and check
+            // every page for nothing: read the row group as before.
+            return Status::NotSupported("<> and NOT IN are not restated on the decimal leaf");
+        case PredicateType::kEQ:
         case PredicateType::kLT:
         case PredicateType::kLE:
         case PredicateType::kGT:
@@ -404,9 +408,6 @@ Status rewrite_decimal_over_decimal_predicates(const std::vector<const ColumnPre
             }
             break;
         }
-        case PredicateType::kNotInList:
-            bounds.always = true;
-            break;
         case PredicateType::kIsNull:
         case PredicateType::kNotNull: {
             if (kind == PredicateType::kIsNull && cast_can_overflow) {
@@ -4011,7 +4012,8 @@ bool VariantColumnReader::fallback_values_all_null_in_row_group_for_path(const V
 
 bool VariantVirtualZoneMapReader::_prepare_delegate_predicates(
         const std::vector<const ColumnPredicate*>& predicates, ObjectPool* pool, const uint64_t rg_num_rows,
-        const ColumnReader** leaf_reader, std::vector<const ColumnPredicate*>* rewritten_predicates) const {
+        const ColumnReader** leaf_reader, std::vector<const ColumnPredicate*>* rewritten_predicates,
+        bool for_bloom_filter) const {
     DCHECK(pool != nullptr);
     DCHECK(leaf_reader != nullptr);
     DCHECK(rewritten_predicates != nullptr);
@@ -4049,6 +4051,19 @@ bool VariantVirtualZoneMapReader::_prepare_delegate_predicates(
     if (!_source->fallback_values_all_null_in_row_group_for_path(_leaf_path, rg_num_rows)) {
         VLOG_FILE << "skip variant virtual typed_value pushdown for path=" << _leaf_path.to_shredded_path().value_or("")
                   << " because fallback value column may contain non-null rows in this row group";
+        return false;
+    }
+
+    // A DECIMAL predicate of another scale is restated as a range, which the Parquet bloom filter cannot use; only an
+    // IS [NOT] NULL is kept for the batch, as the caller's AND / OR and its overflow handling expect. Skip the rewrite,
+    // which walks the constants of an IN list and allocates the predicates, when there is none.
+    if (for_bloom_filter && decimal_over_decimal &&
+        std::none_of(predicates.begin(), predicates.end(), [](const ColumnPredicate* predicate) {
+            return predicate != nullptr &&
+                   (predicate->type() == PredicateType::kIsNull || predicate->type() == PredicateType::kNotNull);
+        })) {
+        VLOG_FILE << "skip the bloom filter of the variant virtual path=" << _leaf_path.to_shredded_path().value_or("")
+                  << ": a decimal predicate of another scale is restated as a range";
         return false;
     }
 
@@ -4100,7 +4115,8 @@ StatusOr<bool> VariantVirtualZoneMapReader::row_group_bloom_filter(
     ObjectPool pool;
     const ColumnReader* leaf = nullptr;
     std::vector<const ColumnPredicate*> rewritten_predicates;
-    if (!_prepare_delegate_predicates(predicates, &pool, rg_num_rows, &leaf, &rewritten_predicates)) {
+    if (!_prepare_delegate_predicates(predicates, &pool, rg_num_rows, &leaf, &rewritten_predicates,
+                                      /*for_bloom_filter=*/true)) {
         return false;
     }
     return leaf->row_group_bloom_filter(rewritten_predicates, pred_relation, rg_first_row, rg_num_rows);
