@@ -187,7 +187,13 @@ let
     nativeBuildInputs = [ pkgs.cmake ];
 
     postPatch = ''
+      # v3.2.1 unconditionally includes cmake/CPM.cmake (which downloads CPM from GitHub)
+      # even when STREAMVBYTE_ENABLE_TESTS=OFF; truncate it for offline sandbox builds.
       : > cmake/CPM.cmake
+      # Upstream CMakeLists.txt forces C99, which disables C11 <stdatomic.h> in
+      # streamvbyte_detect_supported_architectures() and causes a data race on x86_64.
+      substituteInPlace CMakeLists.txt \
+        --replace-fail 'set(CMAKE_C_STANDARD 99)' 'set(CMAKE_C_STANDARD 11)'
     '';
 
     cmakeFlags = [
