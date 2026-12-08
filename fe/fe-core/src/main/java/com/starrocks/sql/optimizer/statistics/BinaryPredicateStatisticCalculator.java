@@ -31,11 +31,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-<<<<<<< HEAD
-import javax.annotation.Nonnull;
-=======
 import java.util.stream.Collectors;
->>>>>>> a8187c0 ([BugFix] Store a placeholder histogram bucket for string columns so getTotalRows() stays accurate (#76670))
+import javax.annotation.Nonnull;
 
 import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.NaN;
@@ -515,20 +512,13 @@ public class BinaryPredicateStatisticCalculator {
             return List.of();
         }
 
-<<<<<<< HEAD
-        List<Bucket> leftBuckets = leftHistogram.getBuckets();
-        List<Bucket> rightBuckets = rightHistogram.getBuckets();
-        if (leftBuckets.isEmpty() || rightBuckets.isEmpty()) {
-            return List.of();
-=======
         // Intersecting two such placeholders bucket degenerate zero-count bucket that collapses the estimate to ~1/(L*R),
         // so drop them here. If either side is left without a usable bucket, decline and let the caller fall back
         // to MCV/NDV-based estimation.
         List<Bucket> leftBuckets = withFiniteBounds(leftHistogram.getBuckets());
         List<Bucket> rightBuckets = withFiniteBounds(rightHistogram.getBuckets());
         if (leftBuckets.isEmpty() || rightBuckets.isEmpty()) {
-            return null;
->>>>>>> a8187c0 ([BugFix] Store a placeholder histogram bucket for string columns so getTotalRows() stays accurate (#76670))
+            return List.of();
         }
 
         // Assume the distinct values are uniformly distributed.
