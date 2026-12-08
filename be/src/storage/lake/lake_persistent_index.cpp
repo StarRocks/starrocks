@@ -2224,12 +2224,13 @@ Status LakePersistentIndex::parallel_upsert(ThreadPoolToken* token, uint32_t rss
     // avoid.
     std::vector<std::unique_ptr<ParallelPublishSlot>> slots;
 
-    // Every exit from this function has to join first. The deferred lookups hold pointers into
-    // `slots` and `context`, and those are destroyed BEFORE `runner` on scope exit -- reverse
-    // declaration order -- so the runner destructor's own join would come too late. `context` needs
+    // Every exit from this function has to wait for the tasks first. The deferred lookups hold pointers
+    // into `slots` and `context`, and those are destroyed BEFORE `runner` on scope exit -- reverse
+    // declaration order -- so the runner destructor's own wait would come too late. `context` needs
     // `runner` to exist before it, so the cycle is broken here instead: declared last, this runs
-    // first. Covers the RETURN_IF_ERROR paths inside the loop below.
-    DeferOp join_before_unwind([&] { (void)runner.join(); });
+    // first. Covers the RETURN_IF_ERROR paths inside the loop below. wait(), not join(): this may run
+    // while unwinding, where building join()'s status could throw.
+    DeferOp wait_before_unwind([&] { runner.wait(); });
 
     // Each chunk's absolute physical rowid is current.physical_rowid_offset + i_in_chunk (see
     // SegmentPKChunkRef).

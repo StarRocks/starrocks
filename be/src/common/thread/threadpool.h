@@ -467,7 +467,14 @@ public:
     void shutdown();
 
     // Waits until all the tasks submitted via this token are completed.
+    //
+    // Also returns once the pool or this token is shut down, and a shutdown discards the queued tasks without
+    // running them. A caller that uses the results of its tasks should call wait_and_check_dropped() instead.
     void wait();
+
+    // Like wait(), but returns Aborted if a shutdown of the pool or of this token discarded any task queued
+    // on this token without running it.
+    Status wait_and_check_dropped();
 
     // Waits for all submissions using this token are complete, or until 'delta'
     // time elapses.
@@ -547,6 +554,10 @@ private:
     // Number of worker threads currently executing tasks belonging to this
     // token.
     int _active_threads{0};
+
+    // Number of queued tasks that a shutdown of the pool or of this token discarded without running them.
+    // Updated in the same critical section that quiesces the token, so it is final when wait() returns.
+    int64_t _num_dropped_tasks{0};
 };
 // A class use to limit the number of tasks submitted to the thread pool.
 class ConcurrencyLimitedThreadPoolToken {
