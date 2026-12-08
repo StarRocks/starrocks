@@ -31,6 +31,7 @@
 #include <charconv>
 #include <future>
 #include <ostream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -247,6 +248,10 @@ FileStatistics ParquetFileWriter::_statistics(const ::parquet::FileMetaData* met
     std::map<int32_t, std::string> upper_bounds;
     bool has_null_count = false;
     bool has_min_max = false;
+    // Merging skips what a row group lacks (e.g. a min/max parquet dropped for being too long), so the merged value
+    // would not cover that row group. Such columns report no bounds or null count.
+    std::set<int32_t> incomplete_bounds;
+    std::set<int32_t> incomplete_null_counts;
 
     // traverse stat of column chunk in each row group
     for (int col_idx = 0; col_idx < meta_data->num_columns(); col_idx++) {
@@ -258,23 +263,32 @@ FileStatistics ParquetFileWriter::_statistics(const ::parquet::FileMetaData* met
 
             if (column_chunk_meta->is_stats_set()) {
                 auto column_stat = column_chunk_meta->statistics();
+                if (!column_stat->HasMinMax() && column_stat->num_values() > 0) {
+                    incomplete_bounds.insert(field_id);
+                }
+                if (!column_stat->HasNullCount()) {
+                    incomplete_null_counts.insert(field_id);
+                }
                 if (!column_stats.count(field_id)) {
                     column_stats[field_id] = column_stat;
                 } else {
                     merge_stats(column_stats[field_id], column_stat);
                 }
+            } else {
+                incomplete_bounds.insert(field_id);
+                incomplete_null_counts.insert(field_id);
             }
         }
     }
 
     for (auto& [field_id, column_stat] : column_stats) {
         value_counts[field_id] = column_stat->num_values();
-        if (column_stat->HasNullCount()) {
+        if (column_stat->HasNullCount() && !incomplete_null_counts.count(field_id)) {
             has_null_count = true;
             null_value_counts[field_id] = column_stat->null_count();
             value_counts[field_id] += column_stat->null_count();
         }
-        if (column_stat->HasMinMax()) {
+        if (column_stat->HasMinMax() && !incomplete_bounds.count(field_id)) {
             has_min_max = true;
             lower_bounds[field_id] = column_stat->EncodeMin();
             upper_bounds[field_id] = column_stat->EncodeMax();
