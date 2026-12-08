@@ -3820,6 +3820,13 @@ public class Config extends ConfigBase {
     public static long iceberg_column_statistics_auto_max_data_files = 50000L;
 
     /**
+     * Maximum physical manifest entries enumerated for partition row counts; 0 disables this source. The source also
+     * opens at most one data manifest per 500 budgeted entries.
+     */
+    @ConfField(mutable = true)
+    public static long iceberg_partition_stats_max_manifest_entries = 50_000L;
+
+    /**
      * Whether to enable commit queue for Iceberg tables to avoid concurrent commit conflicts.
      * <p>
      * Iceberg uses optimistic concurrency control (OCC) for metadata commits. When multiple threads
