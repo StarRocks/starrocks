@@ -59,7 +59,7 @@ import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.scan.PartitionStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.thrift.TSinkCommitInfo;
 import org.apache.iceberg.DeleteFile;
@@ -258,8 +258,12 @@ public interface ConnectorMetadata {
         return getPartitions(table, partitionNames);
     }
 
-    /** Prepare an optional snapshot partition source without opening data manifests; the policy checks its cost. */
-    default PartitionStatsPlan planPartitionStatistics(ScanStatsRequest request) {
+    /**
+     * Prepare the file-level metadata statistics of a scan (manifest entries read as a stream, no file list kept)
+     * without reading them yet; the policy compares the predicted work with the planning budget. Null when the
+     * format has no such source or it cannot answer this scan.
+     */
+    default ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
         return null;
     }
 

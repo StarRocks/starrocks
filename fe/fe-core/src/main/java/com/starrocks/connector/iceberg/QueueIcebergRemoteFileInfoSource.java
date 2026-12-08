@@ -48,4 +48,10 @@ public class QueueIcebergRemoteFileInfoSource implements RemoteFileInfoSource {
 
         return false;
     }
+
+    // The trigger is shared by the queues of all MOR params of a scan: closing any of them closes the file source.
+    @Override
+    public void close() throws Exception {
+        sourceTrigger.close();
+    }
 }

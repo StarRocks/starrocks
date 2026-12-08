@@ -3744,36 +3744,16 @@ public class Config extends ConfigBase {
     public static int iceberg_metadata_table_payload_mode = 1;
 
     /**
-     * The most partitions of an external table whose ANALYZE per-partition row counts and value ranges the FE keeps
-     * next to the table's column statistics, to estimate the rows a partition predicate selects. A table with more
-     * analyzed partitions plans from the whole-table aggregate, as before. 0 turns the per-partition estimate off.
+     * The planning time, in milliseconds, one external table scan may spend reading table metadata for its file-level
+     * statistics (the manifest entries of an Iceberg snapshot). The time is predicted before anything is read, from
+     * the manifests to open and the entries to decode: a scan predicted above it keeps the cheaper estimates (manifest
+     * list, ANALYZE, defaults), and a collection running past it by half again gives up. Only the manifest entries the
+     * scan planner keeps in memory are read, so a scan whose manifests are not in memory keeps the cheaper estimates
+     * until a query has cached them. 0 turns file-level statistics off; a negative value sets no limit and reads the
+     * manifests not in memory too (for tests that want stable file-level statistics).
      */
     @ConfField(mutable = true)
-    public static long external_analyzed_partition_stats_max_partitions = 200000;
-
-    /**
-     * How the statistics of an external table scan are chosen when the table also has ANALYZE statistics.
-     * "analyze": the ANALYZE statistics, refined with the per-partition ANALYZE rows. "hybrid": the row count and
-     * bounds from the table version's file-level metadata, with the value distribution (NDV, histogram) from ANALYZE;
-     * falls back to "analyze" wherever that merge does not apply.
-     */
-    @ConfField(mutable = true, comment = "hybrid | analyze")
-    public static String external_scan_stats_policy = "hybrid";
-
-    /**
-     * The most delete files (position, equality or deletion vector) a snapshot may list and still get file-level
-     * statistics through the auto path bounded by iceberg_column_statistics_auto_max_data_files. Every planned task
-     * copies the delete files that match its data file, so a table with many delete files is expensive to plan at
-     * file level: above this budget the cheaper manifest-level row count is kept. Delete files are not subtracted
-     * from the file-level row count, so it is an over-estimate (the safe direction for the optimizer). Equality
-     * deletes are additionally bounded by a conservative match count, since one can apply to every data file in
-     * its partition; a snapshot with delete files but no equality delete count also keeps the manifest estimate.
-     * 0 disables file-level statistics for
-     * snapshots with delete files, and a snapshot without delete files is not limited by this item.
-     * The item is named for external scans generally so another table format can apply the same budget.
-     */
-    @ConfField(mutable = true)
-    public static long external_scan_stats_max_delete_files = 100000L;
+    public static long external_scan_stats_planning_budget_ms = 500L;
 
     /**
      * iceberg metadata cache dir
@@ -3816,22 +3796,6 @@ public class Config extends ConfigBase {
      */
     @ConfField
     public static long iceberg_metadata_cache_max_entry_size = 0L;
-
-    /**
-     * An Iceberg table whose snapshot lists at most this many data files gets file-level statistics (real row
-     * count and column bounds from the data files) when it has no ANALYZE statistics, even with the session
-     * variable enable_iceberg_column_statistics off. Planning them costs about 12 microseconds per data file on
-     * the planning thread. 0 turns it off.
-     */
-    @ConfField(mutable = true)
-    public static long iceberg_column_statistics_auto_max_data_files = 50000L;
-
-    /**
-     * Maximum physical manifest entries enumerated for partition row counts; 0 disables this source. The source also
-     * opens at most one data manifest per 500 budgeted entries.
-     */
-    @ConfField(mutable = true)
-    public static long iceberg_partition_stats_max_manifest_entries = 50_000L;
 
     /**
      * Share of the FE heap for one cache of the data files of cached Iceberg manifests, shared by all Iceberg

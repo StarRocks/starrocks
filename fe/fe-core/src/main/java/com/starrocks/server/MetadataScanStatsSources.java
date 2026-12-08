@@ -25,7 +25,7 @@ import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.sql.optimizer.Utils;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.scan.PartitionStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsSources;
 import com.starrocks.statistic.StatisticUtils;
@@ -73,9 +73,9 @@ class MetadataScanStatsSources implements ScanStatsSources {
     }
 
     @Override
-    public PartitionStatsPlan partitionMetadata(ScanStatsRequest request) {
+    public ScanStatsPlan fileMetadata(ScanStatsRequest request) {
         return metadataMgr.getOptionalMetadata(request.catalogName())
-                .map(metadata -> metadata.planPartitionStatistics(request)).orElse(null);
+                .map(metadata -> metadata.planFileStatistics(request)).orElse(null);
     }
 
     @Override

@@ -87,7 +87,6 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
 import com.starrocks.sql.optimizer.statistics.Histogram;
 import com.starrocks.sql.optimizer.statistics.Statistics;
-import com.starrocks.sql.optimizer.statistics.scan.AnalyzeScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.HybridScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPolicy;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
@@ -139,9 +138,8 @@ public class MetadataMgr {
 
     private final LocalMetastore localMetastore;
     private final TemporaryTableMgr temporaryTableMgr;
-    // where the statistics of an external table scan come from (see ScanStatsPolicy), by Config.external_scan_stats_policy
-    private final ScanStatsPolicy analyzeScanStatsPolicy = new AnalyzeScanStatsPolicy();
-    private final ScanStatsPolicy hybridScanStatsPolicy = new HybridScanStatsPolicy();
+    // where the statistics of an external table scan come from (see ScanStatsPolicy)
+    private final ScanStatsPolicy scanStatsPolicy = new HybridScanStatsPolicy();
     private final ConnectorMgr connectorMgr;
     private final ConnectorTblMetaInfoMgr connectorTblMetaInfoMgr;
 
@@ -794,9 +792,7 @@ public class MetadataMgr {
                                          TvrVersionRange versionRange) {
         ScanStatsRequest request = new ScanStatsRequest(session, catalogName, table, columns, partitionKeys,
                 predicate, limit, versionRange);
-        ScanStatsPolicy policy = "analyze".equalsIgnoreCase(Config.external_scan_stats_policy)
-                ? analyzeScanStatsPolicy : hybridScanStatsPolicy;
-        ScanStatsResult result = policy.estimate(request, new MetadataScanStatsSources(this));
+        ScanStatsResult result = scanStatsPolicy.estimate(request, new MetadataScanStatsSources(this));
         if (LOG.isDebugEnabled()) {
             LOG.debug("statistics of {}.{}: {}", catalogName, table.getName(), result.decisions());
         }

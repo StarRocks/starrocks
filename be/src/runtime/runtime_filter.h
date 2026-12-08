@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include <cmath>
+#include <limits>
 #include <mutex>
 #include <numeric>
 #include <sstream>
@@ -650,6 +652,13 @@ public:
         auto* p = pool->add(new MinMaxRuntimeFilter());
         p->_init_full_range();
 
+        if constexpr (std::is_floating_point_v<CppType>) {
+            if (std::isnan(val)) {
+                p->_always_true = true;
+                return p;
+            }
+        }
+
         if constexpr (IsSlice<CppType>) {
             if constexpr (is_min) {
                 p->_slice_min = val.to_string();
@@ -696,8 +705,11 @@ public:
         MinMaxLock lk(_slice_mutex);
         if constexpr (IsSlice<CppType>) {
             return _min == Slice::min_value() && _max == Slice::max_value();
-        } else if constexpr (std::is_integral_v<CppType> || std::is_floating_point_v<CppType>) {
+        } else if constexpr (std::is_integral_v<CppType>) {
             return _min == std::numeric_limits<CppType>::lowest() && _max == std::numeric_limits<CppType>::max();
+        } else if constexpr (std::is_floating_point_v<CppType>) {
+            return _min == -std::numeric_limits<CppType>::infinity() &&
+                   _max == std::numeric_limits<CppType>::infinity();
         } else if constexpr (IsDate<CppType>) {
             return _min == DateValue::MIN_DATE_VALUE && _max == DateValue::MAX_DATE_VALUE;
         } else if constexpr (IsTimestamp<CppType>) {
@@ -712,8 +724,15 @@ public:
     }
 
     void insert(const CppType& value) {
-        _min = std::min(value, _min);
-        _max = std::max(value, _max);
+        if constexpr (std::is_floating_point_v<CppType>) {
+            // Bound first: std::min/max return the first argument when a comparison with NaN is false, so NaN is
+            // skipped rather than poisoning the bounds.
+            _min = std::min(_min, value);
+            _max = std::max(_max, value);
+        } else {
+            _min = std::min(value, _min);
+            _max = std::max(value, _max);
+        }
     }
 
     void insert_null() { _has_null = true; }
@@ -899,13 +918,17 @@ public:
             evaluate_min_max(data, selection, from, to);
         }
     }
-#define RF_EVAL_MINMAX(LEFT_OP, RIGHT_OP)                                       \
-    for (size_t i = 0; i < size; i++) {                                         \
-        if constexpr (std::is_arithmetic_v<CppType>) {                          \
-            selection[i] = ((data[i] LEFT_OP _min) & (data[i] RIGHT_OP _max));  \
-        } else {                                                                \
-            selection[i] = ((data[i] LEFT_OP _min) && (data[i] RIGHT_OP _max)); \
-        }                                                                       \
+    // A NaN probe row always passes: NaN is never a bound, but a multi-column join compares serialized keys and
+    // matches NaN to NaN, and sorting ranks NaN as 0.
+#define RF_EVAL_MINMAX(LEFT_OP, RIGHT_OP)                                                             \
+    for (size_t i = 0; i < size; i++) {                                                               \
+        if constexpr (std::is_floating_point_v<CppType>) {                                            \
+            selection[i] = ((data[i] LEFT_OP _min) & (data[i] RIGHT_OP _max)) | (data[i] != data[i]); \
+        } else if constexpr (std::is_arithmetic_v<CppType>) {                                         \
+            selection[i] = ((data[i] LEFT_OP _min) & (data[i] RIGHT_OP _max));                        \
+        } else {                                                                                      \
+            selection[i] = ((data[i] LEFT_OP _min) && (data[i] RIGHT_OP _max));                       \
+        }                                                                                             \
     }
     void evaluate_min_max(const ContainerType& values, uint8_t* selection, size_t size) const {
         DCHECK(_has_min_max);
@@ -937,6 +960,9 @@ public:
         if constexpr (!IsSlice<CppType>) {
             bool left = _left_close_interval ? value >= _min : value > _min;
             bool right = _right_close_interval ? value <= _max : value < _max;
+            if constexpr (std::is_floating_point_v<CppType>) {
+                return (left && right) || std::isnan(value);
+            }
             return left && right;
         }
         return true;
@@ -1079,6 +1105,13 @@ public:
             dst += sizeof(_min);
             memcpy(&_max, dst, sizeof(_max));
             dst += sizeof(_max);
+            if constexpr (std::is_floating_point_v<CppType>) {
+                // A peer that let NaN into its bounds lost the build keys before it, so they bound nothing.
+                if (std::isnan(_min) || std::isnan(_max)) {
+                    _min = -std::numeric_limits<CppType>::infinity();
+                    _max = std::numeric_limits<CppType>::infinity();
+                }
+            }
         } else {
             _min.data = nullptr;
             _max.data = nullptr;
@@ -1191,8 +1224,8 @@ private:
             _max = std::numeric_limits<CppType>::max();
             _min = std::numeric_limits<CppType>::lowest();
         } else if constexpr (std::is_floating_point_v<CppType>) {
-            _max = std::numeric_limits<CppType>::max();
-            _min = std::numeric_limits<CppType>::lowest();
+            _max = std::numeric_limits<CppType>::infinity();
+            _min = -std::numeric_limits<CppType>::infinity();
         } else if constexpr (IsDate<CppType>) {
             _max = DateValue::MAX_DATE_VALUE;
             _min = DateValue::MIN_DATE_VALUE;

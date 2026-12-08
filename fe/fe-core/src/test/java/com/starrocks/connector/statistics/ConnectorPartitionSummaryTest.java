@@ -15,7 +15,6 @@
 package com.starrocks.connector.statistics;
 
 import com.starrocks.catalog.Table;
-import com.starrocks.common.Config;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SimpleExecutor;
 import com.starrocks.sql.optimizer.Utils;
@@ -107,8 +106,8 @@ public class ConnectorPartitionSummaryTest {
                 return result;
             }
         };
-        long saved = Config.external_analyzed_partition_stats_max_partitions;
-        Config.external_analyzed_partition_stats_max_partitions = 7;
+        long saved = ConnectorPartitionSummaryLoader.maxPartitions;
+        ConnectorPartitionSummaryLoader.maxPartitions = 7;
         try {
             Map<String, ConnectorPartitionSummary> result = ConnectorPartitionSummaryLoader.load(null,
                     new Table(Table.TableType.ICEBERG), "uuid", List.of("bad", "good"));
@@ -117,7 +116,7 @@ public class ConnectorPartitionSummaryTest {
             assertTrue(queries.get(1).endsWith("LIMIT 8"), queries.get(1));
             assertNull(result.get("bad"));
         } finally {
-            Config.external_analyzed_partition_stats_max_partitions = saved;
+            ConnectorPartitionSummaryLoader.maxPartitions = saved;
         }
     }
 
@@ -149,8 +148,8 @@ public class ConnectorPartitionSummaryTest {
                 return Map.of();
             }
         };
-        long saved = Config.external_analyzed_partition_stats_max_partitions;
-        Config.external_analyzed_partition_stats_max_partitions = 7;
+        long saved = ConnectorPartitionSummaryLoader.maxPartitions;
+        ConnectorPartitionSummaryLoader.maxPartitions = 7;
         try {
             ConnectorPartitionSummaryLoader.load(null, new Table(Table.TableType.ICEBERG), "uuid",
                     List.of("a", "b", "c"), 10);
@@ -160,7 +159,7 @@ public class ConnectorPartitionSummaryTest {
             assertTrue(queries.get(1).endsWith("LIMIT 5"), queries.get(1));
             assertEquals(List.of(7L, 4L), limits);
         } finally {
-            Config.external_analyzed_partition_stats_max_partitions = saved;
+            ConnectorPartitionSummaryLoader.maxPartitions = saved;
         }
     }
 }
