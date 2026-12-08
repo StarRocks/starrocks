@@ -180,7 +180,7 @@ public class ConnectorColumnStatsCacheLoader implements
         if (partitionColumns.isEmpty()) {
             return;
         }
-        long maxPartitions = Config.external_analyzed_partition_stats_max_partitions;
+        long maxPartitions = ConnectorPartitionSummaryLoader.maxPartitions;
         ExternalBasicStatsMeta basicStatsMeta = null;
         boolean basicStatsMetaResolved = false;
         List<String> columns = new ArrayList<>();

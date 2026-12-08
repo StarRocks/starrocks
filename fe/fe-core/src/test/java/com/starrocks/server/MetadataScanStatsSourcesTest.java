@@ -16,8 +16,9 @@ package com.starrocks.server;
 import com.starrocks.connector.CatalogConnectorMetadata;
 import com.starrocks.connector.ConnectorMetadata;
 import com.starrocks.connector.informationschema.InformationSchemaMetadata;
-import com.starrocks.sql.optimizer.statistics.scan.PartitionStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
 import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsWork;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
@@ -46,12 +47,12 @@ public class MetadataScanStatsSourcesTest {
         ConnectorMetadata connector = mock(ConnectorMetadata.class);
         MetadataMgr manager = mock(MetadataMgr.class);
         ScanStatsRequest request = mock(ScanStatsRequest.class);
-        PartitionStatsPlan plan = new PartitionStatsPlan(10, () -> null);
+        ScanStatsPlan plan = new ScanStatsPlan(null, new ScanStatsWork(0, 10, false), null, deadline -> null);
         when(request.catalogName()).thenReturn("catalog");
-        when(connector.planPartitionStatistics(request)).thenReturn(plan);
+        when(connector.planFileStatistics(request)).thenReturn(plan);
         when(manager.getOptionalMetadata("catalog")).thenReturn(Optional.of(new CatalogConnectorMetadata(
                 connector, new InformationSchemaMetadata("catalog"), null)));
-        assertSame(plan, new MetadataScanStatsSources(manager).partitionMetadata(request));
+        assertSame(plan, new MetadataScanStatsSources(manager).fileMetadata(request));
     }
 
 }

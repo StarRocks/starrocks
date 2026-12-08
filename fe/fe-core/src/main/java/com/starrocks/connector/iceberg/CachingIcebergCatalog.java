@@ -763,16 +763,30 @@ public class CachingIcebergCatalog implements IcebergCatalog {
         return newCacheBuilder(expiresAfterWriteSec, refreshInterval).maximumSize(maximumSize);
     }
 
-    // Read-only view; null unless all live entries are cached under the scan planner's manifest key.
+    // Read-only view; null unless all live entries are cached under the scan planner's manifest key. In constant
+    // time: the caller checks each file's spec while it counts them, within its deadline.
     Set<DataFile> cachedPartitionStatsFiles(ManifestFile manifest) {
-        Set<DataFile> files = completeCachedDataFiles(manifest);
-        return files != null && files.stream().allMatch(file -> file.specId() == manifest.partitionSpecId())
-                ? files : null;
+        return completeCachedDataFiles(manifest);
+    }
+
+    // Whether all live entries of the data manifest are cached, in constant time.
+    boolean holdsCachedDataFiles(ManifestFile manifest) {
+        return completeCachedDataFiles(manifest) != null;
+    }
+
+    // Read-only view of a delete manifest's cached files; null unless all its live entries are cached.
+    Set<DeleteFile> cachedDeleteFiles(ManifestFile manifest) {
+        return completeCachedFiles(deleteFileCache, manifest);
     }
 
     // The cached data files of this manifest, or null unless its live file count is known and matches the entry.
     private Set<DataFile> completeCachedDataFiles(ManifestFile manifest) {
-        Set<DataFile> files = dataFileCache.getIfPresent(StarRocksIcebergTableScan.manifestEntriesCacheKey(manifest));
+        return completeCachedFiles(dataFileCache, manifest);
+    }
+
+    private static <F> Set<F> completeCachedFiles(com.github.benmanes.caffeine.cache.Cache<String, Set<F>> cache,
+                                                  ManifestFile manifest) {
+        Set<F> files = cache.getIfPresent(StarRocksIcebergTableScan.manifestEntriesCacheKey(manifest));
         Integer added = manifest.addedFilesCount();
         Integer existing = manifest.existingFilesCount();
         if (files == null || added == null || existing == null || files.size() != (long) added + existing) {

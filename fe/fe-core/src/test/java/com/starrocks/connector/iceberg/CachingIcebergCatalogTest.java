@@ -561,7 +561,7 @@ public class CachingIcebergCatalogTest {
     }
 
     @Test
-    public void testCachedPartitionStatsFilesNeedCompleteEntryOfOneSpec(@Mocked IcebergCatalog icebergCatalog) {
+    public void testCachedPartitionStatsFilesNeedCompleteEntry(@Mocked IcebergCatalog icebergCatalog) {
         CachingIcebergCatalog cachingIcebergCatalog = new CachingIcebergCatalog(CATALOG_NAME, icebergCatalog,
                 DEFAULT_CATALOG_PROPERTIES, Executors.newSingleThreadExecutor());
         Cache<String, Set<DataFile>> dataFileCache = Deencapsulation.getField(cachingIcebergCatalog, "dataFileCache");
@@ -581,9 +581,9 @@ public class CachingIcebergCatalogTest {
         Assertions.assertNull(cachingIcebergCatalog.cachedPartitionStatsFiles(manifest));
         dataFileCache.put("/metadata/m2.avro", Sets.newHashSet(fileA, fileB));
         Assertions.assertEquals(Set.of(fileA, fileB), cachingIcebergCatalog.cachedPartitionStatsFiles(manifest));
-        // Files cached under another spec cannot be evaluated with this manifest's spec.
+        // In constant time: files cached under another spec are left to the caller, which counts them.
         Mockito.when(manifest.partitionSpecId()).thenReturn(1);
-        Assertions.assertNull(cachingIcebergCatalog.cachedPartitionStatsFiles(manifest));
+        Assertions.assertEquals(Set.of(fileA, fileB), cachingIcebergCatalog.cachedPartitionStatsFiles(manifest));
         Mockito.when(manifest.partitionSpecId()).thenReturn(0);
         Mockito.when(manifest.addedFilesCount()).thenReturn(null);
         Assertions.assertNull(cachingIcebergCatalog.cachedPartitionStatsFiles(manifest));
