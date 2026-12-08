@@ -18,6 +18,7 @@
 #include <CLucene/analysis/LanguageBasedAnalyzer.h>
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <boost/locale/encoding_errors.hpp>
 #include <boost/locale/encoding_utf.hpp>
 #include <memory>
@@ -128,20 +129,28 @@ StatusOr<std::optional<rowid_t>> BuiltinInvertedIndexIterator::_seek_term(const 
 }
 
 void BuiltinInvertedIndexIterator::_prefetch_bitmaps(const Buffer<rowid_t>& ordinals) {
-    if (ordinals.size() <= 1) {
+    if (ordinals.size() <= 1 || !_bitmap_itr->prefetch_enabled()) {
         // A single bitmap is read right away: there is nothing to overlap its read with.
         return;
     }
-    // Runs of consecutive ordinals, such as those of a prefix, make one range each.
+    // The ordinals of the terms of a MATCH come in query order. SparseRange::add() is linear only in ascending order.
+    std::vector<rowid_t> sorted(ordinals.begin(), ordinals.end());
+    if (!std::is_sorted(sorted.begin(), sorted.end())) {
+        std::sort(sorted.begin(), sorted.end());
+    }
+    // Runs of consecutive ordinals, such as those of a prefix, make one range each; a repeated term adds nothing.
     SparseRange<> ranges;
-    rowid_t begin = ordinals[0];
+    rowid_t begin = sorted[0];
     rowid_t end = begin + 1;
-    for (size_t i = 1; i < ordinals.size(); i++) {
-        if (ordinals[i] == end) {
+    for (size_t i = 1; i < sorted.size(); i++) {
+        if (sorted[i] < end) {
+            continue;
+        }
+        if (sorted[i] == end) {
             end++;
         } else {
             ranges.add(Range<>(begin, end));
-            begin = ordinals[i];
+            begin = sorted[i];
             end = begin + 1;
         }
     }
@@ -153,7 +162,7 @@ Status BuiltinInvertedIndexIterator::_term_query(const std::vector<std::string>&
                                                  roaring::Roaring* bitmap) {
     // The dictionary pages of all the terms, then the bitmap pages of all the terms found, are asked for at once (if
     // the iterator prefetches at all), so that a cold lookup waits for two rounds of reads, not two per term.
-    if (terms.size() > 1) {
+    if (terms.size() > 1 && _bitmap_itr->prefetch_enabled()) {
         for (const auto& term : terms) {
             Slice s(term);
             _bitmap_itr->prefetch_dictionary_page(&s);

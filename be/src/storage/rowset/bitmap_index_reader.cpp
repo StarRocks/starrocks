@@ -121,29 +121,29 @@ Status BitmapIndexReader::load_ngram(const IndexReadOptions& opts) {
     if (_ngram_dict_meta == nullptr) {
         return Status::OK();
     }
-    return success_once(
-                   _ngram_load_once,
-                   [&]() -> Status {
-                       auto dict_reader = std::make_unique<IndexedColumnReader>(*_ngram_dict_meta);
-                       auto bitmap_reader = std::make_unique<IndexedColumnReader>(*_ngram_bitmap_meta);
-                       RETURN_IF_ERROR(dict_reader->load(opts));
-                       RETURN_IF_ERROR(bitmap_reader->load(opts));
-                       _ngram_dict_column_reader = std::move(dict_reader);
-                       _ngram_bitmap_column_reader = std::move(bitmap_reader);
-                       // mem_usage() counts the readers once this returns. Whoever releases mem_usage() on destruction has
-                       // consumed it after load(): this reader for the bitmap index tracker, or BuiltinInvertedReader, its
-                       // only user that keeps the tracking, for the builtin inverted index tracker.
-                       const size_t bytes =
-                               _ngram_dict_column_reader->mem_usage() + _ngram_bitmap_column_reader->mem_usage();
-                       if (_owned_mem_tracker) {
-                           MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->bitmap_index_mem_tracker(), bytes);
-                       } else {
-                           MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker(),
-                                                    bytes);
-                       }
-                       return Status::OK();
-                   })
-            .status();
+    return success_once(_ngram_load_once, [&]() { return _do_load_ngram(opts); }).status();
+}
+
+Status BitmapIndexReader::_do_load_ngram(const IndexReadOptions& opts) {
+    auto dict_reader = std::make_unique<IndexedColumnReader>(*_ngram_dict_meta);
+    auto bitmap_reader = std::make_unique<IndexedColumnReader>(*_ngram_bitmap_meta);
+    RETURN_IF_ERROR(dict_reader->load(opts));
+    RETURN_IF_ERROR(bitmap_reader->load(opts));
+    _ngram_dict_column_reader = std::move(dict_reader);
+    _ngram_bitmap_column_reader = std::move(bitmap_reader);
+    // mem_usage() counts the readers once load_ngram() returns. Whoever releases mem_usage() on destruction has
+    // consumed it after load(): this reader for the bitmap index tracker, or BuiltinInvertedReader, its only user
+    // that keeps the tracking, for the builtin inverted index tracker.
+    const size_t bytes = _ngram_dict_column_reader->mem_usage() + _ngram_bitmap_column_reader->mem_usage();
+    if (_owned_mem_tracker) {
+        MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->bitmap_index_mem_tracker(), bytes);
+    } else {
+        MEM_TRACKER_SAFE_CONSUME(RuntimeEnv::GetInstance()->builtin_inverted_index_mem_tracker(), bytes);
+    }
+    if (_on_ngram_load) {
+        _on_ngram_load(bytes);
+    }
+    return Status::OK();
 }
 
 Status BitmapIndexReader::new_iterator(const IndexReadOptions& opts, BitmapIndexIterator** iterator) {

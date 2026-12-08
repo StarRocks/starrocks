@@ -1542,6 +1542,10 @@ TEST_F(BuiltinInvertedIndexTest, ngram_index_is_loaded_by_the_first_wildcard_que
         const BitmapIndexReader* bitmap_index = builtin_reader->_bitmap_index.get();
         EXPECT_FALSE(bitmap_index->ngram_loaded());
         EXPECT_GT(bitmap_index->ngram_bitmap_nums(), 0);
+        // The owner of the reader (ColumnReader) is told what the ngram index adds to its memory.
+        size_t reported_bytes = 0;
+        builtin_reader->set_ngram_load_callback([&](size_t bytes) { reported_bytes += bytes; });
+        const size_t usage_before_ngram = builtin_reader->mem_usage();
         if (tracker != nullptr) {
             EXPECT_EQ(tracker->consumption() - baseline, static_cast<int64_t>(builtin_reader->mem_usage()));
         }
@@ -1574,6 +1578,8 @@ TEST_F(BuiltinInvertedIndexTest, ngram_index_is_loaded_by_the_first_wildcard_que
             EXPECT_EQ(roaring::Roaring::bitmapOf(2, 0, 2), bitmap);
         }
         EXPECT_TRUE(bitmap_index->ngram_loaded());
+        EXPECT_GT(reported_bytes, 0);
+        EXPECT_EQ(usage_before_ngram + reported_bytes, builtin_reader->mem_usage());
         if (tracker != nullptr) {
             EXPECT_EQ(tracker->consumption() - baseline, static_cast<int64_t>(builtin_reader->mem_usage()));
         }

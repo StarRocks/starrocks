@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <roaring/roaring.hh>
 #include <unordered_set>
@@ -96,6 +97,10 @@ public:
 
     bool ngram_loaded() const { return invoked(_ngram_load_once); }
 
+    // Called with the bytes load_ngram() adds to mem_usage(), so that the owner of the reader can count them as well.
+    // Set before any lookup.
+    void set_ngram_load_callback(std::function<void(size_t)> callback) { _on_ngram_load = std::move(callback); }
+
     const TypeInfoPtr& type_info() { return _typeinfo; }
 
     bool loaded() const { return invoked(_load_once); }
@@ -129,6 +134,7 @@ private:
     void _reset();
 
     Status _do_load(const IndexReadOptions& opts, const BitmapIndexPB& meta);
+    Status _do_load_ngram(const IndexReadOptions& opts);
 
     int32_t _gram_num;
 
@@ -143,6 +149,7 @@ private:
     std::unique_ptr<IndexedColumnMetaPB> _ngram_dict_meta;
     std::unique_ptr<IndexedColumnMetaPB> _ngram_bitmap_meta;
     int64_t _ngram_bitmap_nums = 0;
+    std::function<void(size_t)> _on_ngram_load;
     bool _has_null = false;
     // if _owned_mem_tracker == false, means there is a parent class holding BitmapIndexReader and
     // the memory usage of BitmapIndexReader is tracked by the parent class.
@@ -239,6 +246,9 @@ public:
     // Fetches the pages through |file|, which must be the file the iterator reads, ahead of the reads. A page the memory
     // page cache holds is not fetched when |use_page_cache| is set, since the read takes it from there. Not set by
     // default: the iterator then prefetches nothing.
+    // Whether prefetch_dictionary_page() and prefetch_bitmap_pages() may ask for anything.
+    bool prefetch_enabled() const { return _prefetch_file != nullptr && !_prefetch_disabled; }
+
     void enable_prefetch(io::SeekableInputStream* file, bool use_page_cache, OlapReaderStatistics* stats) {
         _prefetch_file = file;
         _prefetch_use_page_cache = use_page_cache;

@@ -967,6 +967,9 @@ Status ColumnReader::_load_inverted_index(const std::shared_ptr<TabletIndex>& in
                                                     meta_bytes);
                            _builtin_inverted_index_meta.reset();
                            _update_mem_usage_after_load(meta_bytes, builtin_inverted_index->mem_usage());
+                           // The ngram index is loaded later, by the first wildcard query.
+                           builtin_inverted_index->set_ngram_load_callback(
+                                   [this](size_t bytes) { _update_mem_usage_after_load(0, bytes); });
                        }
                        return Status::OK();
                    })

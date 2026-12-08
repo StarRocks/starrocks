@@ -16,6 +16,7 @@
 
 #include <CLucene.h>
 
+#include <functional>
 #include <utility>
 
 #include "storage/index/inverted/inverted_reader.h"
@@ -65,6 +66,11 @@ public:
     }
 
     InvertedIndexReaderType get_inverted_index_reader_type() override { return InvertedIndexReaderType::TEXT; }
+
+    // See BitmapIndexReader::set_ngram_load_callback(). REQUIRES: the index has been loaded.
+    void set_ngram_load_callback(std::function<void(size_t)> callback) {
+        _bitmap_index->set_ngram_load_callback(std::move(callback));
+    }
 
 private:
     int32_t _gram_num;
