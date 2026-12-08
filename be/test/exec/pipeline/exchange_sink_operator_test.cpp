@@ -991,7 +991,8 @@ TEST_P(SinkBufferStubLimitTest, least_loaded_limits_stubs_per_channel) {
     auto buffer = make_remote_sink_buffer(port, dest_id);
     buffer->incr_sinker(_runtime_state.get());
     for (int i = 0; i < kHeldRequests + 1; ++i) {
-        ASSERT_OK(buffer->add_request(make_request(dest_id, port, request_stub)));
+        auto request = make_request(dest_id, port, request_stub);
+        ASSERT_OK(buffer->add_request(request));
     }
     ASSERT_TRUE(service.held.wait_for(std::chrono::seconds(10)));
     EXPECT_EQ(0, request_stub->num_in_flight_rpcs());
