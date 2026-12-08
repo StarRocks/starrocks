@@ -2421,6 +2421,28 @@ public class AnalyzerUtils {
         return Arrays.stream(types).map(type -> replaceNullType2Boolean(type)).toArray(Type[]::new);
     }
 
+    /**
+     * Returns true if the type is NULL or contains NULL inside an ARRAY/MAP/STRUCT. Such a type was inferred
+     * from the context rather than declared, and NULL has no SQL spelling.
+     */
+    public static boolean containsNullType(Type type) {
+        if (type.isNull()) {
+            return true;
+        } else if (type.isArrayType()) {
+            return containsNullType(((ArrayType) type).getItemType());
+        } else if (type.isMapType()) {
+            MapType mapType = (MapType) type;
+            return containsNullType(mapType.getKeyType()) || containsNullType(mapType.getValueType());
+        } else if (type.isStructType()) {
+            for (StructField field : ((StructType) type).getFields()) {
+                if (containsNullType(field.getType())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static Type replaceNullType2Boolean(Type type) {
         if (type.isNull()) {
             return BooleanType.BOOLEAN;
