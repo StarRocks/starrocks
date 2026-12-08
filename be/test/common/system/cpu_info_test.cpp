@@ -115,11 +115,10 @@ TEST(X86CpuInfoConstants, BitmaskValues) {
     EXPECT_EQ((1LL << 11) - (1LL << 1), all_x86);
 }
 
-TEST_F(CpuInfoTest, X86FastAvx512Gating) {
+TEST_F(CpuInfoTest, X86Avx512Vbmi2Parsing) {
     int64_t* hw_flags = CpuInfo::TEST_mutable_hardware_flags();
 
     // Skylake-SP / Cascade Lake / Cooper Lake have AVX512F/BW/VL/DQ/CD but lack AVX512VBMI2.
-    // These CPUs suffer severe 512-bit frequency downclocking and must NOT pass the fast AVX-512 gate.
     const std::string skylake_sp_flags =
             "fpu sse4_1 sse4_2 popcnt avx avx2 avx512f avx512dq avx512cd avx512bw avx512vl";
     *hw_flags = CpuInfo::TEST_parse_flags(skylake_sp_flags, CpuInfo::TEST_flag_mappings());
@@ -128,26 +127,29 @@ TEST_F(CpuInfoTest, X86FastAvx512Gating) {
     EXPECT_TRUE(CpuInfo::is_supported(CpuInfo::AVX512BW));
     EXPECT_TRUE(CpuInfo::is_supported(CpuInfo::AVX512VL));
     EXPECT_FALSE(CpuInfo::is_supported(CpuInfo::AVX512VBMI2));
-    EXPECT_FALSE(CpuInfo::is_fast_avx512_supported());
 
     // Intel Ice Lake+ and AMD Zen 4+ expose avx512vbmi2 (or avx512_vbmi2 in Linux /proc/cpuinfo).
     const std::string icelake_flags =
             "fpu sse4_1 sse4_2 popcnt avx avx2 avx512f avx512dq avx512cd avx512bw avx512vl avx512vbmi2";
     *hw_flags = CpuInfo::TEST_parse_flags(icelake_flags, CpuInfo::TEST_flag_mappings());
     EXPECT_TRUE(CpuInfo::is_supported(CpuInfo::AVX512VBMI2));
-    EXPECT_TRUE(CpuInfo::is_fast_avx512_supported());
 
     const std::string zen4_procfs_flags =
             "fpu sse4_1 sse4_2 popcnt avx avx2 avx512f avx512dq avx512cd avx512bw avx512vl avx512_vbmi2";
     *hw_flags = CpuInfo::TEST_parse_flags(zen4_procfs_flags, CpuInfo::TEST_flag_mappings());
     EXPECT_TRUE(CpuInfo::is_supported(CpuInfo::AVX512VBMI2));
-    EXPECT_TRUE(CpuInfo::is_fast_avx512_supported());
 
-    // Missing any required sub-extension (e.g. AVX512BW or AVX512VL) must reject fast AVX-512.
-    *hw_flags = CpuInfo::AVX512F | CpuInfo::AVX512VL | CpuInfo::AVX512VBMI2;
-    EXPECT_FALSE(CpuInfo::is_fast_avx512_supported());
-    *hw_flags = CpuInfo::AVX512F | CpuInfo::AVX512BW | CpuInfo::AVX512VBMI2;
-    EXPECT_FALSE(CpuInfo::is_fast_avx512_supported());
+    // Verify the table-driven mapping itself carries the Linux /proc/cpuinfo alias.
+    bool found_vbmi2_alias = false;
+    for (const auto& mapping : CpuInfo::TEST_flag_mappings()) {
+        if (mapping.flag == CpuInfo::AVX512VBMI2) {
+            EXPECT_EQ("avx512vbmi2", mapping.name);
+            EXPECT_EQ("avx512_vbmi2", mapping.alias);
+            found_vbmi2_alias = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_vbmi2_alias);
 }
 #endif
 
@@ -395,6 +397,23 @@ TEST(CpuInfoParsingAlgorithm, CompoundTokensDoNotMatchSubstrings) {
 TEST(CpuInfoParsingAlgorithm, UnknownTokensAreIgnored) {
     int64_t flags = CpuInfo::TEST_parse_flags("alpha unknown_token gamma", test_vocabulary());
     EXPECT_EQ((1LL << 0) | (1LL << 4), flags);
+}
+
+TEST(CpuInfoParsingAlgorithm, MatchesTableDrivenAlias) {
+    const std::vector<CpuInfo::FlagMapping> mappings = {
+            {"alpha", 1LL << 0},
+            {"delta", 1LL << 5, "delta_alt"},
+    };
+    EXPECT_EQ(1LL << 5, CpuInfo::TEST_parse_flags("delta", mappings));
+    EXPECT_EQ(1LL << 5, CpuInfo::TEST_parse_flags("delta_alt", mappings));
+    EXPECT_EQ((1LL << 0) | (1LL << 5), CpuInfo::TEST_parse_flags("alpha delta_alt", mappings));
+    EXPECT_EQ(0, CpuInfo::TEST_parse_flags("delta_alt2", mappings));
+    // Verify arch-independent parser has no hardcoded x86 alias when absent from the table.
+    const std::vector<CpuInfo::FlagMapping> no_alias_mappings = {
+            {"avx512vbmi2", 1LL << 10},
+    };
+    EXPECT_EQ(1LL << 10, CpuInfo::TEST_parse_flags("avx512vbmi2", no_alias_mappings));
+    EXPECT_EQ(0, CpuInfo::TEST_parse_flags("avx512_vbmi2", no_alias_mappings));
 }
 
 TEST(CpuInfoParsingAlgorithm, HeterogeneousCoreIntersection) {

@@ -79,20 +79,6 @@ public:
         return (hardware_flags_ & flag) != 0;
     }
 
-    /// Returns whether the CPU supports non-downclocking AVX-512 (Intel Ice Lake+ and
-    /// AMD Zen 4+). Older Intel server generations (Skylake-X, Skylake-SP, Cascade Lake,
-    /// Cooper Lake) support AVX512F/BW/VL but lack AVX512VBMI2 and suffer severe frequency
-    /// throttling on 512-bit ZMM instructions.
-    inline static bool is_fast_avx512_supported() {
-        DCHECK(initialized_);
-#if defined(__x86_64__) || defined(__i386__)
-        constexpr int64_t kFastAvx512Mask = AVX512F | AVX512BW | AVX512VL | AVX512VBMI2;
-        return (hardware_flags_ & kFastAvx512Mask) == kFastAvx512Mask;
-#else
-        return false;
-#endif
-    }
-
     /// Returns the number of cpu cycles per millisecond
     static int64_t cycles_per_ms() {
         DCHECK(initialized_);
@@ -154,6 +140,7 @@ public:
     struct FlagMapping {
         std::string_view name;
         int64_t flag;
+        std::string_view alias = {};
     };
 
     // For TEST only

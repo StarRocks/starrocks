@@ -17,12 +17,14 @@
 namespace starrocks {
 
 const std::vector<CpuInfo::FlagMapping>& CpuInfo::_flag_mappings() {
+    // Linux /proc/cpuinfo spells X86_FEATURE_AVX512_VBMI2 as "avx512_vbmi2", whereas
+    // GCC/Clang target attributes and __builtin_cpu_supports spell it "avx512vbmi2".
     static const std::vector<FlagMapping> mappings = {
             {"ssse3", CpuInfo::SSSE3},       {"sse4_1", CpuInfo::SSE4_1},
             {"sse4_2", CpuInfo::SSE4_2},     {"popcnt", CpuInfo::POPCNT},
             {"avx", CpuInfo::AVX},           {"avx2", CpuInfo::AVX2},
             {"avx512f", CpuInfo::AVX512F},   {"avx512bw", CpuInfo::AVX512BW},
-            {"avx512vl", CpuInfo::AVX512VL}, {"avx512vbmi2", CpuInfo::AVX512VBMI2},
+            {"avx512vl", CpuInfo::AVX512VL}, {"avx512vbmi2", CpuInfo::AVX512VBMI2, "avx512_vbmi2"},
     };
     return mappings;
 }
