@@ -22,6 +22,7 @@
 
 #include "base/uid_util.h"
 #include "common/logging.h"
+#include "storage/lake/filenames.h"
 #include "storage/lake/tablet_manager.h"
 #include "storage/tablet_range.h"
 
@@ -583,6 +584,13 @@ void append_non_reused_output_sstables(const OpCompactionLike& op, int64_t table
 void append_compaction_output_files(const TxnLogPB_OpCompaction& op_compaction, int64_t tablet_id,
                                     TabletManager* tablet_manager, std::vector<std::string>* output_paths) {
     if (op_compaction.has_output_rowset()) {
+        auto append_segment_files = [&](const SegmentMetadataPB& segment) {
+            output_paths->emplace_back(tablet_manager->segment_location(tablet_id, segment.filename()));
+            for (int64_t index_id : segment.vector_index_ids()) {
+                output_paths->emplace_back(tablet_manager->segment_location(
+                        tablet_id, gen_vector_index_filename_for_segment(segment, index_id)));
+            }
+        };
         const auto& segments = op_compaction.output_rowset().segment_metas();
         if (op_compaction.has_new_segment_count()) {
             // Normal or partial compaction: only the
@@ -595,7 +603,7 @@ void append_compaction_output_files(const TxnLogPB_OpCompaction& op_compaction, 
             if (new_segment_offset >= 0 && new_segment_count > 0) {
                 for (int32_t idx = new_segment_offset, taken = 0; idx < segments.size() && taken < new_segment_count;
                      ++idx, ++taken) {
-                    output_paths->emplace_back(tablet_manager->segment_location(tablet_id, segments[idx].filename()));
+                    append_segment_files(segments[idx]);
                 }
             }
         } else {
@@ -604,7 +612,7 @@ void append_compaction_output_files(const TxnLogPB_OpCompaction& op_compaction, 
             // tablet_parallel_compaction_manager, whose output_rowset only
             // contains segments the subtasks newly produced. Treat all as new.
             for (const auto& segment : segments) {
-                output_paths->emplace_back(tablet_manager->segment_location(tablet_id, segment.filename()));
+                append_segment_files(segment);
             }
         }
     }
