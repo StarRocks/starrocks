@@ -49,6 +49,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -404,6 +405,44 @@ public class LeaderOpExecutorTest {
                     Awaitility.await().during(1, TimeUnit.SECONDS).atMost(2, TimeUnit.SECONDS)
                             .until(() -> !forward.done()));
         });
+    }
+
+    /**
+     * A checkpoint replays every leader change since its image into its own GlobalStateMgr, on the checkpoint
+     * thread. Replaying an earlier leader there must not fail this FE's forwards to the current leader.
+     */
+    @Test
+    public void testCheckpointReplayOfAnEarlierLeaderLeavesForwardsAlone() throws Exception {
+        forwardToSilentLeader(forward -> {
+            asCheckpointThread(() -> {
+                GlobalStateMgr checkpointState = GlobalStateMgr.getCurrentState();
+                Assertions.assertNotSame(checkpointState.getNodeMgr(), connectContext.getGlobalStateMgr().getNodeMgr());
+                checkpointState.setLeader(new LeaderInfo("127.0.0.2", 8030, 9020));
+            });
+            Awaitility.await().during(1, TimeUnit.SECONDS).atMost(2, TimeUnit.SECONDS).until(() -> !forward.done());
+        });
+    }
+
+    /**
+     * Runs the replay on this thread as the checkpoint thread, the way GlobalStateMgr#startCheckpoint makes it,
+     * so that getCurrentState() is the separate checkpoint state. Everything it changed is put back afterwards.
+     */
+    private static void asCheckpointThread(Runnable replay) {
+        try {
+            Field checkpointThreadId = GlobalStateMgr.class.getDeclaredField("checkpointThreadId");
+            checkpointThreadId.setAccessible(true);
+            long previous = checkpointThreadId.getLong(null);
+            checkpointThreadId.setLong(null, Thread.currentThread().getId());
+            try {
+                Assertions.assertTrue(GlobalStateMgr.isCheckpointThread());
+                replay.run();
+            } finally {
+                checkpointThreadId.setLong(null, previous);
+                GlobalStateMgr.destroyCheckpoint();
+            }
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
     }
 
     /**

@@ -904,7 +904,11 @@ public class GlobalStateMgr {
         this.variableMgr = new VariableMgr();
 
         nodeMgr.registerLeaderChangeListener(globalSlotProvider::leaderChangeListener);
-        nodeMgr.registerLeaderChangeListener(LeaderOpExecutor::onLeaderChange);
+        if (!isCkptGlobalState) {
+            // The forwards it fails are this FE's own, not the state's. The checkpoint state replays every leader
+            // change since its image, and an earlier leader would fail the forwards to the current one.
+            nodeMgr.registerLeaderChangeListener(LeaderOpExecutor::onLeaderChange);
+        }
 
         this.memoryUsageTracker = new MemoryUsageTracker();
         this.procProfileCollector = new ProcProfileCollector();
