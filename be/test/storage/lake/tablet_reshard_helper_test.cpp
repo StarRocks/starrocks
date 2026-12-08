@@ -1136,9 +1136,10 @@ TEST_F(TabletReshardHelperTest, test_collect_compaction_output_files_parallel_wi
     auto* op_parallel_compaction = log.mutable_op_parallel_compaction();
     auto* subtask = op_parallel_compaction->add_subtask_compactions();
     auto* output_rowset = subtask->mutable_output_rowset();
-    auto* legacy_segment = output_rowset->add_segment_metas();
-    legacy_segment->set_filename("parallel_new_0.dat");
-    legacy_segment->add_vector_index_ids(7);
+    auto* indexed_segment = output_rowset->add_segment_metas();
+    indexed_segment->set_filename("parallel_new_0.dat");
+    indexed_segment->add_vector_index_ids(7);
+    indexed_segment->set_segment_vector_index_uid(8001);
     output_rowset->add_segment_metas()->set_filename("parallel_new_1.dat");
     // Intentionally NOT setting new_segment_offset/new_segment_count to
     // reproduce the shape produced by the parallel-compaction manager.
@@ -1146,7 +1147,7 @@ TEST_F(TabletReshardHelperTest, test_collect_compaction_output_files_parallel_wi
     auto paths = collect_compaction_output_files(log, &tablet_manager);
     EXPECT_THAT(paths,
                 ::testing::UnorderedElementsAre(tablet_manager.segment_location(tablet_id, "parallel_new_0.dat"),
-                                                tablet_manager.segment_location(tablet_id, "parallel_new_0_7.vi"),
+                                                tablet_manager.segment_location(tablet_id, "parallel_new_0_8001_7.vi"),
                                                 tablet_manager.segment_location(tablet_id, "parallel_new_1.dat")));
 }
 
