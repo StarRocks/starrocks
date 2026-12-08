@@ -246,6 +246,7 @@ public class RelationTransformer implements AstVisitorExtendInterface<LogicalPla
         OptExprBuilder root = null;
         OptExprBuilder anchorOptBuilder = null;
         for (CTERelation cteRelation : node.getCteRelations()) {
+            // When a CTE has only one reference, then it is automatically inlined in buildCTEAnchorAndProducer.
             boolean shouldInline = switch (cteRelation.getMaterializationHint()) {
                 case NOT_MATERIALIZED -> true;
                 case MATERIALIZED -> false;
