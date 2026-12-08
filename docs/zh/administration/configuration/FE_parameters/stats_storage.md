@@ -128,6 +128,14 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 描述: 允许采集 min/max 统计的表的最大 tablet 数。采集 min/max 统计的 `[_META_]` MetaScan 总是扫描整张表，其规划（获取 tablet 位置、构造扫描范围）和执行开销随 tablet 数增长。tablet 数超过该值的表不采集 min/max 统计，依赖它的优化（将 `min()`/`max()` 折叠为常量、压缩 group-by key）对该表跳过；已为该表当前数据版本缓存的值仍会使用。跳过不会被缓存，因此调大或取消该限制后，在 `min_max_stats_collect_interval_sec` 允许的下一次采集时即生效。只影响优化、不影响正确性。设置为 `0` 或负数可取消该限制。
 - 引入版本: v4.0.17, v4.1.7
 
+### `low_cardinality_dict_cache_max_bytes`
+
+- 默认值: 1073741824
+- 类型: Long
+- 单位: 字节
+- 是否可变: Yes
+- 描述: 低基数全局字典缓存（`CacheDictManager`）的最大总字节数。该缓存以所缓存字典的总字节数为上界（而非条目数），因此可直接限制内存占用（每个字典最大约 1 MB）。达到上限时会淘汰价值最低的字典，受影响的列在重新采集前回退到非字典查询计划。修改会在一个配置刷新周期内应用到运行中的缓存。当前统计的大小通过 `low_cardinality_dict_cache_bytes` 指标导出。
+- 引入版本: v4.1.0
 ### `enable_external_predicate_columns_collection`
 
 - 默认值: true
