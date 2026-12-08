@@ -1061,15 +1061,10 @@ public class ExpressionStatisticCalculator {
         }
 
         private double calcDistinctValForWeek(ColumnStatistic col) {
-<<<<<<< HEAD
             Optional<LocalDateTime> minOpt = Utils.getDatetimeFromStatistic(col.getMinValue());
             Optional<LocalDateTime> maxOpt = Utils.getDatetimeFromStatistic(col.getMaxValue());
             if (col.hasNaNValue() || minOpt.isEmpty() || maxOpt.isEmpty()) {
-                return 54;
-=======
-            if (col.hasNaNValue() || col.isInfiniteRange()) {
                 return 53;
->>>>>>> aa84bbd ([Enhancement] Fix missing statistics propagation for unary functions (#71087))
             }
             LocalDateTime min = minOpt.get();
             LocalDateTime max = maxOpt.get();
