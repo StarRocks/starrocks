@@ -1835,4 +1835,82 @@ TEST_F(DDSketchTest, TestMergeMappingCanonicalization) {
     }
 }
 
+TEST_F(DDSketchTest, TestSumBitExactAcrossSparseAndDenseStores) {
+    auto double_bits = [](double v) -> uint64_t {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(double));
+        return bits;
+    };
+
+    const DDSketch ref(0.01);
+    const double v10000 = ref.bin_value(10000);
+    const double v10001 = ref.bin_value(10001);
+    const double v10002 = ref.bin_value(10002);
+    const double v10100 = ref.bin_value(10100);
+    ASSERT_EQ(10000, ref.key(v10000));
+    ASSERT_EQ(10001, ref.key(v10001));
+    ASSERT_EQ(10002, ref.key(v10002));
+    ASSERT_EQ(10100, ref.key(v10100));
+
+    // 1. Positive store: sparse vs dense (via merge) vs wire round-trip
+    {
+        DDSketch sparse_sk(0.01);
+        ASSERT_TRUE(sparse_sk.add(v10000).ok());
+        ASSERT_TRUE(sparse_sk.add(v10100).ok());
+        ASSERT_TRUE(sparse_sk.add(v10001).ok());
+        ASSERT_TRUE(sparse_sk.add(v10002).ok());
+
+        DDSketch dense_sk(0.01);
+        ASSERT_TRUE(dense_sk.add(v10000).ok());
+        ASSERT_TRUE(dense_sk.add(v10001).ok());
+        ASSERT_TRUE(dense_sk.add(v10002).ok());
+        DDSketch high_part(0.01);
+        ASSERT_TRUE(high_part.add(v10100).ok());
+        ASSERT_TRUE(dense_sk.merge(high_part).ok());
+
+        // Byte-identical wire representation
+        const std::string wire_sparse = serialize_sketch(sparse_sk);
+        const std::string wire_dense = serialize_sketch(dense_sk);
+        ASSERT_EQ(wire_sparse, wire_dense);
+
+        DDSketch roundtrip;
+        ASSERT_TRUE(roundtrip.deserialize(Slice(wire_dense)).ok());
+
+        // Bit-exact sum() and avg() across sparse, dense, and wire round-trip
+        EXPECT_EQ(double_bits(sparse_sk.sum()), double_bits(dense_sk.sum()));
+        EXPECT_EQ(double_bits(sparse_sk.avg()), double_bits(dense_sk.avg()));
+        EXPECT_EQ(double_bits(roundtrip.sum()), double_bits(dense_sk.sum()));
+        EXPECT_EQ(double_bits(roundtrip.avg()), double_bits(dense_sk.avg()));
+    }
+
+    // 2. Negative store: sparse vs dense (via merge) vs wire round-trip
+    {
+        DDSketch sparse_neg(0.01);
+        ASSERT_TRUE(sparse_neg.add(-v10000).ok());
+        ASSERT_TRUE(sparse_neg.add(-v10100).ok());
+        ASSERT_TRUE(sparse_neg.add(-v10001).ok());
+        ASSERT_TRUE(sparse_neg.add(-v10002).ok());
+
+        DDSketch dense_neg(0.01);
+        ASSERT_TRUE(dense_neg.add(-v10000).ok());
+        ASSERT_TRUE(dense_neg.add(-v10001).ok());
+        ASSERT_TRUE(dense_neg.add(-v10002).ok());
+        DDSketch high_neg(0.01);
+        ASSERT_TRUE(high_neg.add(-v10100).ok());
+        ASSERT_TRUE(dense_neg.merge(high_neg).ok());
+
+        const std::string wire_sparse = serialize_sketch(sparse_neg);
+        const std::string wire_dense = serialize_sketch(dense_neg);
+        ASSERT_EQ(wire_sparse, wire_dense);
+
+        DDSketch roundtrip;
+        ASSERT_TRUE(roundtrip.deserialize(Slice(wire_dense)).ok());
+
+        EXPECT_EQ(double_bits(sparse_neg.sum()), double_bits(dense_neg.sum()));
+        EXPECT_EQ(double_bits(sparse_neg.avg()), double_bits(dense_neg.avg()));
+        EXPECT_EQ(double_bits(roundtrip.sum()), double_bits(dense_neg.sum()));
+        EXPECT_EQ(double_bits(roundtrip.avg()), double_bits(dense_neg.avg()));
+    }
+}
+
 } // namespace starrocks

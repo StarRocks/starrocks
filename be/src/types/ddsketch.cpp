@@ -1916,8 +1916,6 @@ double DDSketch::sum() const {
         return std::numeric_limits<double>::quiet_NaN();
     }
     double total = 0.0;
-    const bool use_geometric_step = (_interpolation == kInterpolationNone);
-    const double inv_gamma = 1.0 / _gamma;
     if (!_negative_store.is_empty()) {
         if (_negative_store.is_sparse()) {
             const auto& neg_sparse = _negative_store.sparse_bins();
@@ -1928,30 +1926,15 @@ double DDSketch::sum() const {
         } else {
             const auto& neg_bins = _negative_store.bins();
             const int32_t neg_offset = _negative_store.offset();
-            double cur_val = 0.0;
-            uint32_t steps_left = 0;
             for (size_t idx = neg_bins.size(); idx > 0; --idx) {
                 const size_t i = idx - 1;
                 const uint64_t c = neg_bins[i];
                 if (c == 0) {
-                    steps_left = 0;
                     continue;
                 }
-                if (!use_geometric_step || steps_left == 0) {
-                    const int32_t bin_idx =
-                            static_cast<int32_t>(static_cast<int64_t>(neg_offset) + static_cast<int64_t>(i));
-                    cur_val = bin_value(bin_idx);
-                    steps_left = 16;
-                } else {
-                    cur_val *= inv_gamma;
-                    if (!std::isfinite(cur_val) || cur_val == 0.0) {
-                        const int32_t bin_idx =
-                                static_cast<int32_t>(static_cast<int64_t>(neg_offset) + static_cast<int64_t>(i));
-                        cur_val = bin_value(bin_idx);
-                    }
-                    --steps_left;
-                }
-                total -= cur_val * static_cast<double>(c);
+                const int32_t bin_idx =
+                        static_cast<int32_t>(static_cast<int64_t>(neg_offset) + static_cast<int64_t>(i));
+                total -= bin_value(bin_idx) * static_cast<double>(c);
             }
         }
     }
@@ -1964,29 +1947,14 @@ double DDSketch::sum() const {
         } else {
             const auto& pos_bins = _positive_store.bins();
             const int32_t pos_offset = _positive_store.offset();
-            double cur_val = 0.0;
-            uint32_t steps_left = 0;
             for (size_t i = 0; i < pos_bins.size(); ++i) {
                 const uint64_t c = pos_bins[i];
                 if (c == 0) {
-                    steps_left = 0;
                     continue;
                 }
-                if (!use_geometric_step || steps_left == 0) {
-                    const int32_t bin_idx =
-                            static_cast<int32_t>(static_cast<int64_t>(pos_offset) + static_cast<int64_t>(i));
-                    cur_val = bin_value(bin_idx);
-                    steps_left = 16;
-                } else {
-                    cur_val *= _gamma;
-                    if (!std::isfinite(cur_val)) {
-                        const int32_t bin_idx =
-                                static_cast<int32_t>(static_cast<int64_t>(pos_offset) + static_cast<int64_t>(i));
-                        cur_val = bin_value(bin_idx);
-                    }
-                    --steps_left;
-                }
-                total += cur_val * static_cast<double>(c);
+                const int32_t bin_idx =
+                        static_cast<int32_t>(static_cast<int64_t>(pos_offset) + static_cast<int64_t>(i));
+                total += bin_value(bin_idx) * static_cast<double>(c);
             }
         }
     }
