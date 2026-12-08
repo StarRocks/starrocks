@@ -1,5 +1,16 @@
 #!/bin/bash
 
+# Notes:
+# This script replaces itself with the CN process.
+
+# Kubernetes and `docker stop` send SIGTERM to the container's PID 1 only, and a PID 1 that has no handler for it
+# drops it. When an init launched this script (the tini ENTRYPOINT of the image, `docker run --init`), the init is
+# PID 1 and passes SIGTERM on, so nothing is done here. The StarRocks operator, however, runs this script as the
+# container command, which bypasses the ENTRYPOINT and leaves this script as PID 1: restart it under tini then.
+if [[ $$ -eq 1 && -x /usr/bin/tini-static ]] ; then
+    exec /usr/bin/tini-static -- /bin/bash "$0" "$@"
+fi
+
 HOST_TYPE=${HOST_TYPE:-"IP"}
 FE_QUERY_PORT=${FE_QUERY_PORT:-9030}
 PROBE_TIMEOUT=60
@@ -162,14 +173,7 @@ if [[ "x$LOG_CONSOLE" == "x1" ]] ; then
     # env var `LOG_CONSOLE=1` can be added to enable logging to console
     addition_args="--logconsole"
 fi
-$STARROCKS_HOME/bin/start_cn.sh $addition_args
-ret=$?
 
-if [[ $ret -eq 0 || $ret -eq 137 ]] ; then
-    # The reason why we need to sleep here is to avoid the pod being killed by k8s before the preStop hook is exited.
-    # If the CN subprocess fails to start, we also want the entrypoint script to exit as soon as possible.
-    sleep 5
-fi
-
-# keep the same return code from start_cn.sh
-exit $ret
+# Replace this script with the CN process (start_cn.sh execs starrocks_be), so that the SIGTERM sent to the
+# container reaches starrocks_be and stops it gracefully.
+exec $STARROCKS_HOME/bin/start_cn.sh $addition_args
