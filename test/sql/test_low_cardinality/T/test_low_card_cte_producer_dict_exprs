@@ -1,7 +1,7 @@
 -- name: test_low_card_cte_producer_dict_exprs
 -- Both UNION ALL branches compare with the same scalar subquery, which becomes a shared CTE producer. Once the
 -- global dict of the selected column w exists, the producer's fragment carried w's dict expression without the
--- dict and the query failed with "Global dict expression error!" (RB-1203).
+-- dict and the query failed with "Global dict expression error!".
 create table t_d (k int, v varchar(50), w varchar(50)) duplicate key(k) distributed by hash(k) buckets 3 properties ("replication_num" = "1");
 insert into t_d values (1, 'n0', 'a'), (2, 'n1', 'b'), (3, 'n2', 'a'), (4, 'n0', 'c'), (5, NULL, 'b'), (6, 'n1', 'a');
 analyze full table t_d with sync mode;
