@@ -34,6 +34,10 @@
 
 #include "types/hll.h"
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -48,10 +52,6 @@
 #include "base/simd/simd.h"
 #include "common/logging.h"
 #include "gutil/strings/substitute.h"
-
-#if defined(__ARM_NEON) && defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 
 using std::map;
 using std::string;

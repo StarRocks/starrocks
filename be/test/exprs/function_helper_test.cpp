@@ -731,11 +731,11 @@ TEST_F(FunctionHelperTest, ArrayV2ColumnCopyControls) {
             auto source = ColumnHelper::create_column(arg, mode != 0 && mode != 2);
             if (mode < 3) {
                 for (int i = 11; i <= (mode == 2 ? 11 : 33); i += 11) {
-                    Datum value = arg.type == TYPE_INT       ? Datum(i)
-                                  : arg.type == TYPE_VARCHAR ? Datum(Slice(i == 11   ? "one"
-                                                                           : i == 22 ? "two"
-                                                                                     : "three"))
-                                                             : Datum(DatumArray{Datum(i)});
+                    Datum value = arg.type == TYPE_INT
+                                          ? Datum(i)
+                                          : arg.type == TYPE_VARCHAR
+                                                    ? Datum(Slice(i == 11 ? "one" : i == 22 ? "two" : "three"))
+                                                    : Datum(DatumArray{Datum(i)});
                     if (mode == 1 && i == 22)
                         source->append_nulls(1);
                     else
@@ -776,11 +776,11 @@ TEST_F(FunctionHelperTest, MapColumnCopyControls) {
             auto source = ColumnHelper::create_column(arg, mode != 0 && mode != 2);
             if (mode < 3) {
                 for (int i = 11; i <= (mode == 2 ? 11 : 33); i += 11) {
-                    Datum value = arg.type == TYPE_INT       ? Datum(i)
-                                  : arg.type == TYPE_VARCHAR ? Datum(Slice(i == 11   ? "one"
-                                                                           : i == 22 ? "two"
-                                                                                     : "three"))
-                                                             : Datum(DatumArray{Datum(i)});
+                    Datum value = arg.type == TYPE_INT
+                                          ? Datum(i)
+                                          : arg.type == TYPE_VARCHAR
+                                                    ? Datum(Slice(i == 11 ? "one" : i == 22 ? "two" : "three"))
+                                                    : Datum(DatumArray{Datum(i)});
                     if (mode == 1 && i == 22)
                         source->append_nulls(1);
                     else

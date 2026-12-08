@@ -14,6 +14,9 @@
 
 #include "function_helper.h"
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <base/container/raw_container.h>
 #include <fmt/format.h>
 
@@ -25,10 +28,6 @@
 #include "column/map_column.h"
 #include "column/runtime_type_traits.h"
 #include "column/struct_column.h"
-
-#if defined(__ARM_NEON) && defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 
 namespace starrocks {
 
@@ -201,29 +200,26 @@ MFV_DEFAULT(void union_null_column_impl(uint8_t* dest, const uint8_t* v1, const 
 
 void FunctionHelper::union_produce_nullable_column(const ColumnPtr& v1, const ColumnPtr& v2,
                                                    NullColumn::MutablePtr* produce_null_column) {
-    uint8_t* __restrict result = (*produce_null_column)->get_data().data();
+    uint8_t* result = (*produce_null_column)->get_data().data();
 
     if (v1->has_null()) {
-        const uint8_t* __restrict null1 =
-                down_cast<const NullableColumn*>(v1.get())->null_column()->immutable_data().data();
+        const uint8_t* null1 = down_cast<const NullableColumn*>(v1.get())->null_column()->immutable_data().data();
         const size_t bytes_size = sizeof(NullColumn::ValueType) * v1->size();
         union_null_column_impl(result, result, null1, bytes_size);
     }
 
     if (v2->has_null()) {
-        const uint8_t* __restrict null2 =
-                down_cast<const NullableColumn*>(v2.get())->null_column()->immutable_data().data();
+        const uint8_t* null2 = down_cast<const NullableColumn*>(v2.get())->null_column()->immutable_data().data();
         const size_t bytes_size = sizeof(NullColumn::ValueType) * v2->size();
         union_null_column_impl(result, result, null2, bytes_size);
     }
 }
 
 void FunctionHelper::union_produce_nullable_column(const ColumnPtr& v1, NullColumn::MutablePtr* produce_null_column) {
-    uint8_t* __restrict result = (*produce_null_column)->get_data().data();
+    uint8_t* result = (*produce_null_column)->get_data().data();
 
     if (v1->has_null()) {
-        const uint8_t* __restrict null1 =
-                down_cast<const NullableColumn*>(v1.get())->null_column()->immutable_data().data();
+        const uint8_t* null1 = down_cast<const NullableColumn*>(v1.get())->null_column()->immutable_data().data();
         const size_t bytes_size = sizeof(NullColumn::ValueType) * v1->size();
         union_null_column_impl(result, result, null1, bytes_size);
     }

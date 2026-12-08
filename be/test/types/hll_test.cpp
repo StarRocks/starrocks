@@ -398,4 +398,40 @@ TEST_F(TestHll, MergeAndSerializeRegisterPopulations) {
     }
 }
 
+TEST_F(TestHll, SparseThresholdBoundaryAndSelfMerge) {
+    std::vector<uint8_t> payload(HLL_REGISTERS_COUNT + 1, 0);
+    std::vector<uint8_t> serialized(HLL_REGISTERS_COUNT + 1, 0);
+    payload[0] = HLL_DATA_FULL;
+
+    // Exactly HLL_SPARSE_THRESHOLD (4096) non-zero registers spread across the entire register array
+    for (int i = 0; i < HLL_SPARSE_THRESHOLD; ++i) {
+        payload[1 + i * 4] = static_cast<uint8_t>((i % 31) + 1);
+    }
+    {
+        HyperLogLog hll(Slice(reinterpret_cast<const char*>(payload.data()), payload.size()));
+        size_t len = hll.serialize(serialized.data());
+        ASSERT_EQ(serialized[0], HLL_DATA_SPARSE);
+        ASSERT_EQ(len, static_cast<size_t>(1 + 4 + HLL_SPARSE_THRESHOLD * 3));
+
+        HyperLogLog roundtrip(Slice(reinterpret_cast<const char*>(serialized.data()), len));
+        ASSERT_EQ(hll.estimate_cardinality(), roundtrip.estimate_cardinality());
+    }
+
+    // Exactly HLL_SPARSE_THRESHOLD + 1 (4097) non-zero registers switches to HLL_DATA_FULL
+    payload[1 + HLL_REGISTERS_COUNT - 1] = 17;
+    {
+        HyperLogLog hll(Slice(reinterpret_cast<const char*>(payload.data()), payload.size()));
+        size_t len = hll.serialize(serialized.data());
+        ASSERT_EQ(serialized[0], HLL_DATA_FULL);
+        ASSERT_EQ(len, static_cast<size_t>(HLL_REGISTERS_COUNT + 1));
+
+        // Self-merge must be idempotent and preserve every register
+        hll.merge(hll);
+        std::vector<uint8_t> after_self_merge(HLL_REGISTERS_COUNT + 1, 0);
+        size_t len_after = hll.serialize(after_self_merge.data());
+        ASSERT_EQ(len_after, len);
+        ASSERT_EQ(after_self_merge, serialized);
+    }
+}
+
 } // namespace starrocks
