@@ -1516,15 +1516,12 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
         }
 
         private ScalarOperator merge(List<ScalarOperator> collectors, ScalarOperator scalarOperator) {
-<<<<<<< HEAD
             // the result becomes a new dictionary, so it must be a scalar string; the collectors are
             // BOOLEAN sentinels for constant operands and cannot report the operator's own type
-            if (scalarOperator.getType().isArrayType()
-                    || collectors.stream().anyMatch(s -> s.getType().isArrayType())) {
-=======
-            if (collectors.stream().anyMatch(s -> s.getType().isArrayType()
-                    || s.getType().isStructType())) {
->>>>>>> ee99b81 ([Enhancement] Supporting dictification for structs (#66713))
+            Type selfType = scalarOperator.getType();
+            if (selfType.isArrayType() || selfType.isStructType()
+                    || collectors.stream().anyMatch(s -> s.getType().isArrayType()
+                        || s.getType().isStructType())) {
                 return forbidden(collectors, scalarOperator);
             }
             return mergeWithArray(collectors, scalarOperator);
@@ -1572,10 +1569,9 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                     LOW_CARD_AGGREGATE_FUNCTIONS.contains(call.getFnName())) {
                 return mergeWithArray(visitChildren(call, context), call);
             }
-<<<<<<< HEAD
             if (LOW_CARD_STRING_FUNCTIONS.contains(call.getFnName())) {
                 return merge(visitChildren(call, context), call);
-=======
+            }
             if (isEnableStructLowCardinalityOptimize && LOW_CARD_STRUCT_FUNCTIONS.contains(call.getFnName())
                     && call.getChildren().stream().allMatch(
                             c -> (c.isColumnRef() || c.isConstantRef()) && !c.getType().isStructType())) {
@@ -1599,7 +1595,6 @@ public class DecodeCollector extends OptExpressionVisitor<DecodeInfo, DecodeInfo
                     return call;
                 }
                 return VARIABLES;
->>>>>>> ee99b81 ([Enhancement] Supporting dictification for structs (#66713))
             }
             return forbidden(visitChildren(call, context), call);
         }

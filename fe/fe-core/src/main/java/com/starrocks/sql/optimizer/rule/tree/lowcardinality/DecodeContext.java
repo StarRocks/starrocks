@@ -15,6 +15,7 @@
 package com.starrocks.sql.optimizer.rule.tree.lowcardinality;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.catalog.Function;
@@ -127,18 +128,6 @@ class DecodeContext {
         rewriteStringAggregations();
     }
 
-<<<<<<< HEAD
-    private ColumnRefOperator getUseStringRef(ScalarOperator operator) {
-        if (operator.isColumnRef()) {
-            return (ColumnRefOperator) operator;
-        }
-        List<ColumnRefOperator> useStringRefs = operator.getColumnRefs();
-        if (useStringRefs.isEmpty()) {
-            return null;
-        }
-        Preconditions.checkState(useStringRefs.stream().distinct().count() == 1);
-        return useStringRefs.get(0);
-=======
     Map<String, ColumnRefOperator> getFieldUseStringRefMap(ScalarOperator operator) {
         if (operator.isColumnRef()) {
             ColumnRefOperator c = operator.cast();
@@ -172,7 +161,6 @@ class DecodeContext {
         }
         Preconditions.checkState(columnRefs.stream().distinct().count() == 1);
         return columnRefs.get(0);
->>>>>>> ee99b81 ([Enhancement] Supporting dictification for structs (#66713))
     }
 
     private void rewriteStringRefToDictRef() {

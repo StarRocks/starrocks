@@ -500,20 +500,9 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
             ColumnRefOperator dictRef = context.stringRefToDictRefMap.get(stringRef);
             if (context.stringRefToDicts.containsKey(sid)) {
                 dictMap.put(dictRef.getId(), context.stringRefToDicts.get(sid));
-<<<<<<< HEAD
             } else {
                 // follow the dict-expr chain down to the base dictionaries it ultimately needs
                 collectBaseDictChain(dictRef.getId(), dictMap, new HashSet<>());
-=======
-            } else if (context.globalDictsExpr.containsKey(dictRef.getId())) {
-                // compute expressions depend-on dict
-                for (ColumnRefOperator useRefs : context.globalDictsExpr.get(dictRef.getId()).getColumnRefs()) {
-                    if (context.stringRefToDicts.containsKey(useRefs.getId())) {
-                        dictMap.put(context.stringRefToDictRefMap.get(useRefs).getId(),
-                                context.stringRefToDicts.get(useRefs.getId()));
-                    }
-                }
->>>>>>> ee99b81 ([Enhancement] Supporting dictification for structs (#66713))
             }
         }
         List<Pair<Integer, ColumnDict>> dicts = Lists.newArrayList();
@@ -923,13 +912,8 @@ public class DecodeRewriter extends OptExpressionVisitor<OptExpression, ColumnRe
                 return Optional.empty();
             }
 
-<<<<<<< HEAD
-            if (stringRefToDictRefMap.containsKey(columnRef) && supportColumns.containsAll(columnRef.getUsedColumns())) {
-=======
-            ColumnRefOperator columnRef = (ColumnRefOperator) scalarOperator;
             if (stringRefToDictRefMap.containsKey(columnRef) && supportColumns.containsAll(
                     getUsedColumns(columnRef, context))) {
->>>>>>> ee99b81 ([Enhancement] Supporting dictification for structs (#66713))
                 return Optional.of(stringRefToDictRefMap.get(columnRef));
             }
 
