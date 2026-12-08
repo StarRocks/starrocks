@@ -58,6 +58,18 @@ MFV_AUTOVEC_STATIC(void simd_minmax_int32_default(const int32_t* __restrict data
     out_max = local_max;
 })
 
+MFV_AUTOVEC_STATIC(void simd_minmax_uint32_default(const uint32_t* __restrict data, int32_t count, uint32_t& out_min,
+                                                   uint32_t& out_max) {
+    uint32_t local_min = std::numeric_limits<uint32_t>::max();
+    uint32_t local_max = std::numeric_limits<uint32_t>::min();
+    for (int32_t i = 0; i < count; ++i) {
+        local_min = std::min(local_min, data[i]);
+        local_max = std::max(local_max, data[i]);
+    }
+    out_min = local_min;
+    out_max = local_max;
+})
+
 MFV_AUTOVEC_STATIC(void simd_dict_gather_int32_default(int32_t* __restrict dest, const int32_t* __restrict dict,
                                                        const uint32_t* __restrict indices, int32_t count) {
     int32_t i = 0;
@@ -156,6 +168,8 @@ MFV_AUTOVEC_STATIC(void simd_widen_int16_to_int32_default(int32_t* __restrict de
 #if defined(__x86_64__)
 void simd_minmax_int32_avx2(const int32_t* __restrict data, int32_t count, int32_t& out_min, int32_t& out_max);
 void simd_minmax_int32_avx512(const int32_t* __restrict data, int32_t count, int32_t& out_min, int32_t& out_max);
+void simd_minmax_uint32_avx2(const uint32_t* __restrict data, int32_t count, uint32_t& out_min, uint32_t& out_max);
+void simd_minmax_uint32_avx512(const uint32_t* __restrict data, int32_t count, uint32_t& out_min, uint32_t& out_max);
 void simd_widen_int8_to_int32_avx2(int32_t* __restrict dest, const int8_t* __restrict src, int32_t count);
 void simd_widen_int8_to_int32_avx512(int32_t* __restrict dest, const int8_t* __restrict src, int32_t count);
 void simd_widen_int16_to_int32_avx2(int32_t* __restrict dest, const int16_t* __restrict src, int32_t count);
@@ -163,6 +177,7 @@ void simd_widen_int16_to_int32_avx512(int32_t* __restrict dest, const int16_t* _
 #endif
 
 void simd_minmax_int32(const int32_t* __restrict data, int32_t count, int32_t& out_min, int32_t& out_max);
+void simd_minmax_uint32(const uint32_t* __restrict data, int32_t count, uint32_t& out_min, uint32_t& out_max);
 
 void simd_dict_gather_int32(int32_t* __restrict dest, const int32_t* __restrict dict,
                             const uint32_t* __restrict indices, int32_t count);
@@ -190,6 +205,8 @@ inline void simd_minmax(const T* __restrict data, int32_t count, T& out_min, T& 
         simd_minmax_int32(reinterpret_cast<const int32_t*>(data), count, mn, mx);
         out_min = static_cast<T>(mn);
         out_max = static_cast<T>(mx);
+    } else if constexpr (std::is_same_v<std::remove_cv_t<T>, uint32_t>) {
+        simd_minmax_uint32(data, count, out_min, out_max);
     } else {
         T mn = std::numeric_limits<T>::max();
         T mx = std::numeric_limits<T>::lowest();

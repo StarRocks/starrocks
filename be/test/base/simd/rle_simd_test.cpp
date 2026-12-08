@@ -189,6 +189,114 @@ PARALLEL_TEST(RleSimdTest, simd_minmax_int32) {
     }
 }
 
+PARALLEL_TEST(RleSimdTest, simd_minmax_uint32) {
+    std::mt19937 rng(0xFACEB00C);
+    std::uniform_int_distribution<uint32_t> dist(0, std::numeric_limits<uint32_t>::max());
+
+    const std::vector<int32_t> sizes = {0, 1, 7, 8, 15, 16, 31, 32, 100};
+    for (int32_t n : sizes) {
+        std::vector<uint32_t> data(n);
+        for (int32_t i = 0; i < n; ++i) {
+            if (i == 0) {
+                data[i] = 0x80000000u;
+            } else if (i == n - 1) {
+                data[i] = std::numeric_limits<uint32_t>::max();
+            } else {
+                data[i] = dist(rng);
+            }
+        }
+
+        uint32_t got_min = 0, got_max = 0;
+        simd_minmax_uint32(data.data(), n, got_min, got_max);
+
+        uint32_t expected_min, expected_max;
+        if (n == 0) {
+            expected_min = std::numeric_limits<uint32_t>::max();
+            expected_max = std::numeric_limits<uint32_t>::min();
+        } else {
+            expected_min = *std::min_element(data.begin(), data.end());
+            expected_max = *std::max_element(data.begin(), data.end());
+        }
+        ASSERT_EQ(got_min, expected_min) << "n=" << n;
+        ASSERT_EQ(got_max, expected_max) << "n=" << n;
+
+        // Cross-check against the template dispatcher simd_minmax<uint32_t>.
+        uint32_t tmpl_min = 0, tmpl_max = 0;
+        simd_minmax<uint32_t>(data.data(), n, tmpl_min, tmpl_max);
+        ASSERT_EQ(tmpl_min, expected_min) << "n=" << n;
+        ASSERT_EQ(tmpl_max, expected_max) << "n=" << n;
+
+        // Cross-check against the default scalar variant.
+        uint32_t def_min = 0, def_max = 0;
+        simd_minmax_uint32_default(data.data(), n, def_min, def_max);
+        ASSERT_EQ(def_min, expected_min) << "n=" << n;
+        ASSERT_EQ(def_max, expected_max) << "n=" << n;
+
+#if defined(__x86_64__)
+        if (__builtin_cpu_supports("avx2")) {
+            uint32_t avx2_min = 0, avx2_max = 0;
+            simd_minmax_uint32_avx2(data.data(), n, avx2_min, avx2_max);
+            ASSERT_EQ(avx2_min, expected_min) << "n=" << n;
+            ASSERT_EQ(avx2_max, expected_max) << "n=" << n;
+        }
+#if !defined(ADDRESS_SANITIZER)
+        if (__builtin_cpu_supports("avx512f")) {
+            uint32_t avx512_min = 0, avx512_max = 0;
+            simd_minmax_uint32_avx512(data.data(), n, avx512_min, avx512_max);
+            ASSERT_EQ(avx512_min, expected_min) << "n=" << n;
+            ASSERT_EQ(avx512_max, expected_max) << "n=" << n;
+        }
+#endif
+#endif
+    }
+
+    // Edge: negative count <= 0 returns [UINT32_MAX, 0].
+    {
+        uint32_t dummy = 42u;
+        uint32_t mn = 0, mx = 123u;
+        simd_minmax_uint32(&dummy, -1, mn, mx);
+        ASSERT_EQ(mn, std::numeric_limits<uint32_t>::max());
+        ASSERT_EQ(mx, std::numeric_limits<uint32_t>::min());
+#if defined(__x86_64__)
+        if (__builtin_cpu_supports("avx2")) {
+            mn = 0;
+            mx = 123u;
+            simd_minmax_uint32_avx2(&dummy, -1, mn, mx);
+            ASSERT_EQ(mn, std::numeric_limits<uint32_t>::max());
+            ASSERT_EQ(mx, std::numeric_limits<uint32_t>::min());
+        }
+#if !defined(ADDRESS_SANITIZER)
+        if (__builtin_cpu_supports("avx512f")) {
+            mn = 0;
+            mx = 123u;
+            simd_minmax_uint32_avx512(&dummy, -1, mn, mx);
+            ASSERT_EQ(mn, std::numeric_limits<uint32_t>::max());
+            ASSERT_EQ(mx, std::numeric_limits<uint32_t>::min());
+        }
+#endif
+#endif
+    }
+
+    // Edge: values spanning 0, INT32_MAX, 0x80000000U, UINT32_MAX.
+    {
+        std::vector<uint32_t> data = {0u, 1u, 0x7fffffffu, 0x80000000u, std::numeric_limits<uint32_t>::max()};
+        uint32_t mn = 0, mx = 0;
+        simd_minmax_uint32(data.data(), static_cast<int32_t>(data.size()), mn, mx);
+        ASSERT_EQ(mn, 0u);
+        ASSERT_EQ(mx, std::numeric_limits<uint32_t>::max());
+    }
+    // Edge: all values > INT32_MAX (would invert under signed comparison).
+    {
+        std::vector<uint32_t> data(35, 0x80000000u);
+        data[17] = std::numeric_limits<uint32_t>::max();
+        data[34] = 0x80000001u;
+        uint32_t mn = 0, mx = 0;
+        simd_minmax_uint32(data.data(), static_cast<int32_t>(data.size()), mn, mx);
+        ASSERT_EQ(mn, 0x80000000u);
+        ASSERT_EQ(mx, std::numeric_limits<uint32_t>::max());
+    }
+}
+
 PARALLEL_TEST(RleSimdTest, simd_minmax_template_type_safety) {
     // float with negative and positive values must not be reinterpreted as signed int32_t.
     for (int32_t n : kRleTestSizes) {

@@ -100,6 +100,65 @@ RLE_SIMD_TARGET_AVX512F void simd_minmax_int32_avx512(const int32_t* __restrict 
         out_max = std::max(out_max, data[i]);
     }
 }
+
+RLE_SIMD_TARGET_AVX2 void simd_minmax_uint32_avx2(const uint32_t* __restrict data, int32_t count, uint32_t& out_min,
+                                                  uint32_t& out_max) {
+    if (count <= 0) {
+        out_min = std::numeric_limits<uint32_t>::max();
+        out_max = std::numeric_limits<uint32_t>::min();
+        return;
+    }
+
+    __m256i v_min = _mm256_set1_epi32(static_cast<int32_t>(std::numeric_limits<uint32_t>::max()));
+    __m256i v_max = _mm256_set1_epi32(static_cast<int32_t>(std::numeric_limits<uint32_t>::min()));
+
+    int32_t i = 0;
+    for (; i + 8 <= count; i += 8) {
+        __m256i v_data = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+        v_min = _mm256_min_epu32(v_min, v_data);
+        v_max = _mm256_max_epu32(v_max, v_data);
+    }
+
+    __m128i min128 = _mm_min_epu32(_mm256_castsi256_si128(v_min), _mm256_extracti128_si256(v_min, 1));
+    min128 = _mm_min_epu32(min128, _mm_shuffle_epi32(min128, _MM_SHUFFLE(1, 0, 3, 2)));
+    min128 = _mm_min_epu32(min128, _mm_shuffle_epi32(min128, _MM_SHUFFLE(2, 3, 0, 1)));
+    out_min = static_cast<uint32_t>(_mm_cvtsi128_si32(min128));
+
+    __m128i max128 = _mm_max_epu32(_mm256_castsi256_si128(v_max), _mm256_extracti128_si256(v_max, 1));
+    max128 = _mm_max_epu32(max128, _mm_shuffle_epi32(max128, _MM_SHUFFLE(1, 0, 3, 2)));
+    max128 = _mm_max_epu32(max128, _mm_shuffle_epi32(max128, _MM_SHUFFLE(2, 3, 0, 1)));
+    out_max = static_cast<uint32_t>(_mm_cvtsi128_si32(max128));
+
+    for (; i < count; ++i) {
+        out_min = std::min(out_min, data[i]);
+        out_max = std::max(out_max, data[i]);
+    }
+}
+
+RLE_SIMD_TARGET_AVX512F void simd_minmax_uint32_avx512(const uint32_t* __restrict data, int32_t count,
+                                                       uint32_t& out_min, uint32_t& out_max) {
+    if (count <= 0) {
+        out_min = std::numeric_limits<uint32_t>::max();
+        out_max = std::numeric_limits<uint32_t>::min();
+        return;
+    }
+
+    __m512i v_min = _mm512_set1_epi32(static_cast<int32_t>(std::numeric_limits<uint32_t>::max()));
+    __m512i v_max = _mm512_set1_epi32(static_cast<int32_t>(std::numeric_limits<uint32_t>::min()));
+
+    int32_t i = 0;
+    for (; i + 16 <= count; i += 16) {
+        __m512i v_data = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(data + i));
+        v_min = _mm512_min_epu32(v_min, v_data);
+        v_max = _mm512_max_epu32(v_max, v_data);
+    }
+    out_min = _mm512_reduce_min_epu32(v_min);
+    out_max = _mm512_reduce_max_epu32(v_max);
+    for (; i < count; ++i) {
+        out_min = std::min(out_min, data[i]);
+        out_max = std::max(out_max, data[i]);
+    }
+}
 #endif // defined(__x86_64__)
 
 void simd_minmax_int32(const int32_t* __restrict data, int32_t count, int32_t& out_min, int32_t& out_max) {
@@ -116,6 +175,22 @@ void simd_minmax_int32(const int32_t* __restrict data, int32_t count, int32_t& o
     }
 #endif // defined(__x86_64__)
     simd_minmax_int32_default(data, count, out_min, out_max);
+}
+
+void simd_minmax_uint32(const uint32_t* __restrict data, int32_t count, uint32_t& out_min, uint32_t& out_max) {
+#if defined(__x86_64__)
+#if !defined(ADDRESS_SANITIZER)
+    if (cpu_supports_fast_avx512()) {
+        simd_minmax_uint32_avx512(data, count, out_min, out_max);
+        return;
+    }
+#endif // !defined(ADDRESS_SANITIZER)
+    if (__builtin_cpu_supports("avx2")) {
+        simd_minmax_uint32_avx2(data, count, out_min, out_max);
+        return;
+    }
+#endif // defined(__x86_64__)
+    simd_minmax_uint32_default(data, count, out_min, out_max);
 }
 
 // Prefer the AVX2 gather path on x86_64: vpgatherdd ymm beats both AVX-512
