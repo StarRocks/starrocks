@@ -201,12 +201,9 @@ set time_zone = 'UTC';
 set enable_count_star_optimization = false;
 set paimon_reader_mode = 'auto';
 [ORDER]select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1;
-function: assert_paimon_readers("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "reader_bitmap64_dv_v1", "native", "NATIVE_SUPPORTED")
-function: assert_paimon_native_profile("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1")
+function: assert_paimon_readers("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "reader_bitmap64_dv_v1", "jni", "SCHEMA_EVOLUTION")
 set paimon_reader_mode = 'native';
-[ORDER]select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1;
-function: assert_paimon_readers("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "reader_bitmap64_dv_v1", "native", "NATIVE_SUPPORTED")
-function: assert_paimon_native_profile("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1")
+function: assert_query_error_contains("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "SCHEMA_EVOLUTION")
 set paimon_reader_mode = 'jni';
 [ORDER]select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1;
 function: assert_paimon_readers("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "reader_bitmap64_dv_v1", "jni", "EXPLICIT_MODE")

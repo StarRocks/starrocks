@@ -330,34 +330,36 @@ TEST(PaimonCppTest, ReadsBitmap64DeletionVectors) {
     ASSERT_NO_FATAL_FAILURE(create_table(dir.warehouse(), "test_db", "dv_tbl", schema, {"id"}, options));
     const std::string table_path = dir.table_path("test_db", "dv_tbl");
 
-    auto batch1 = arrow::ArrayFromJSON(arrow::struct_(schema->fields()), R"([[1, 10], [2, 20]])");
-    ASSERT_NE(nullptr, batch1);
+    // Make batch1 substantially larger than batch2 so lookup compaction keeps batch1 at max level
+    // and emits a bitmap64 deletion vector instead of swallowing both files into a full compaction.
+    arrow::Int32Builder id_builder;
+    arrow::Int32Builder v_builder;
+    for (int32_t i = 0; i < 2000; ++i) {
+        ASSERT_TRUE(id_builder.Append(i).ok());
+        ASSERT_TRUE(v_builder.Append(i * 10).ok());
+    }
+    std::shared_ptr<arrow::Array> id_arr;
+    std::shared_ptr<arrow::Array> v_arr;
+    ASSERT_TRUE(id_builder.Finish(&id_arr).ok());
+    ASSERT_TRUE(v_builder.Finish(&v_arr).ok());
+    auto batch1 = arrow::StructArray::Make({id_arr, v_arr}, schema->fields()).ValueOrDie();
     ASSERT_NO_FATAL_FAILURE(write_and_commit_batch(table_path, batch1, options, 0, /*bucket=*/0));
 
-    auto batch2 = arrow::ArrayFromJSON(arrow::struct_(schema->fields()), R"([[1, 100], [3, 30]])");
+    auto batch2 = arrow::ArrayFromJSON(arrow::struct_(schema->fields()), R"([[1, 100], [2000, 30]])");
     ASSERT_NE(nullptr, batch2);
     ASSERT_NO_FATAL_FAILURE(write_and_commit_batch(table_path, batch2, options, 1, /*bucket=*/0));
 
-    // Compact to produce bitmap64 deletion vectors.
-    const std::string temp_dir = table_path + "/.tmp";
-    std::filesystem::create_directories(temp_dir);
-    auto write_ctx_res = paimon::WriteContextBuilder(table_path, "starrocks-ut")
-                                 .SetOptions(options)
-                                 .WithStreamingMode(true)
-                                 .WithTempDirectory(temp_dir)
-                                 .Finish();
-    ASSERT_TRUE(write_ctx_res.ok()) << write_ctx_res.status().ToString();
-    auto writer_res = paimon::FileStoreWrite::Create(std::move(write_ctx_res).value());
-    ASSERT_TRUE(writer_res.ok()) << writer_res.status().ToString();
-    ASSERT_TRUE(writer_res.value()->Compact(/*partition=*/{}, /*bucket=*/0, /*full_compaction=*/true).ok());
-    auto compact_msgs = writer_res.value()->PrepareCommit(/*wait_compaction=*/true, 2);
-    ASSERT_TRUE(compact_msgs.ok()) << compact_msgs.status().ToString();
-    ASSERT_TRUE(writer_res.value()->Close().ok());
-    auto commit_ctx_res = paimon::CommitContextBuilder(table_path, "starrocks-ut").SetOptions(options).Finish();
-    ASSERT_TRUE(commit_ctx_res.ok());
-    auto committer_res = paimon::FileStoreCommit::Create(std::move(commit_ctx_res).value());
-    ASSERT_TRUE(committer_res.ok());
-    ASSERT_TRUE(committer_res.value()->Commit(compact_msgs.value()).ok());
+    // Verify a bitmap64 deletion-vector index file was actually emitted before scanning.
+    size_t dv_index_files = 0;
+    const std::filesystem::path index_dir = std::filesystem::path(table_path) / "index";
+    if (std::filesystem::exists(index_dir)) {
+        for (const auto& entry : std::filesystem::directory_iterator(index_dir)) {
+            if (entry.path().filename().string().rfind("index-", 0) == 0) {
+                ++dv_index_files;
+            }
+        }
+    }
+    ASSERT_GT(dv_index_files, 0u);
 
     auto batches = scan_and_read(table_path, {"id", "v"}, options);
     std::map<int32_t, int32_t> rows;
@@ -368,7 +370,12 @@ TEST(PaimonCppTest, ReadsBitmap64DeletionVectors) {
             rows[ids->Value(i)] = vals->Value(i);
         }
     }
-    EXPECT_EQ((std::map<int32_t, int32_t>{{1, 100}, {2, 20}, {3, 30}}), rows);
+    EXPECT_EQ(2001u, rows.size());
+    EXPECT_EQ(0, rows[0]);
+    EXPECT_EQ(100, rows[1]);
+    EXPECT_EQ(20, rows[2]);
+    EXPECT_EQ(19990, rows[1999]);
+    EXPECT_EQ(30, rows[2000]);
 }
 
 TEST(PaimonCppTest, ReadsNewAggregationMergeFunctions) {

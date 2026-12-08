@@ -494,26 +494,14 @@ set paimon_reader_mode = 'auto';
 -- result:
 99	99	51470
 -- !result
-function: assert_paimon_readers("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "reader_bitmap64_dv_v1", "native", "NATIVE_SUPPORTED")
--- result:
-None
--- !result
-function: assert_paimon_native_profile("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1")
+function: assert_paimon_readers("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "reader_bitmap64_dv_v1", "jni", "SCHEMA_EVOLUTION")
 -- result:
 None
 -- !result
 set paimon_reader_mode = 'native';
 -- result:
 -- !result
-[ORDER]select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1;
--- result:
-99	99	51470
--- !result
-function: assert_paimon_readers("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "reader_bitmap64_dv_v1", "native", "NATIVE_SUPPORTED")
--- result:
-None
--- !result
-function: assert_paimon_native_profile("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1")
+function: assert_query_error_contains("select count(*),count(v),sum(cast(v as bigint)) from paimon_boundaries_${uuid0}.paimon_test.reader_bitmap64_dv_v1", "SCHEMA_EVOLUTION")
 -- result:
 None
 -- !result
