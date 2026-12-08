@@ -37,11 +37,8 @@ import com.starrocks.common.Pair;
 import com.starrocks.common.Version;
 import com.starrocks.persist.gson.GsonUtils;
 import com.starrocks.qe.ConnectContext;
-<<<<<<< HEAD
-import com.starrocks.server.RunMode;
-=======
 import com.starrocks.server.CatalogMgr;
->>>>>>> a1f7a43 ([Enhancement] Capture and replay external-catalog iceberg/hive tables in query dump (#76936))
+import com.starrocks.server.RunMode;
 import com.starrocks.sql.analyzer.AstToStringBuilder;
 import com.starrocks.sql.ast.expression.LiteralExpr;
 import com.starrocks.sql.optimizer.statistics.ColumnStatistic;
