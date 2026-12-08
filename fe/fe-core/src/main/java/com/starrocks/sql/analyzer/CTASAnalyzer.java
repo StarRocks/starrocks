@@ -101,7 +101,7 @@ public class CTASAnalyzer {
             for (int i = 0; i < allFields.size(); i++) {
                 Field field = allFields.get(i);
                 Type fieldType = field.getType();
-                if (createTableStmt.isOlapEngine() && (fieldType.isGeoType() || fieldType.hasNestedGeoType())) {
+                if (fieldType.isGeoType() || fieldType.hasNestedGeoType()) {
                     throw new SemanticException("Unsupported data type: " + fieldType.toSql());
                 }
                 Type type = AnalyzerUtils.transformTableColumnType(fieldType,
