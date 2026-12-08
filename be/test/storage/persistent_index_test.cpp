@@ -3852,6 +3852,19 @@ INSTANTIATE_TEST_SUITE_P(PersistentIndexTest, PersistentIndexTest,
 
 namespace {
 
+#ifndef NDEBUG
+class ScopedDeathTestStyle {
+public:
+    ScopedDeathTestStyle() : _previous(::testing::FLAGS_gtest_death_test_style) {
+        ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+    }
+    ~ScopedDeathTestStyle() { ::testing::FLAGS_gtest_death_test_style = _previous; }
+
+private:
+    std::string _previous;
+};
+#endif
+
 class MergeShardKVArena {
 public:
     KVRef add(std::string_view key, uint64_t val, uint64_t hash) {
@@ -3966,6 +3979,7 @@ TEST(PersistentIndexMergeShardKvsTest, FixedLenDuplicateInL1ZeroReturnsError) {
     ASSERT_FALSE(st.ok());
     ASSERT_TRUE(st.is_internal_error()) << st.to_string();
 #else
+    ScopedDeathTestStyle death_test_style;
     ASSERT_DEATH({ (void)merge_shard_kvs(kKeySize, l0_kvs, l1_kvs, 8, ret); }, "duplicate key found");
 #endif
 }
@@ -4336,6 +4350,7 @@ TEST(PersistentIndexMergeShardKvsTest, VarLenDuplicateInL1ZeroReturnsError) {
     ASSERT_FALSE(st.ok());
     ASSERT_TRUE(st.is_internal_error()) << st.to_string();
 #else
+    ScopedDeathTestStyle death_test_style;
     ASSERT_DEATH({ (void)merge_shard_kvs(kKeySize, l0_kvs, l1_kvs, 8, ret); }, "duplicate key found");
 #endif
 }
