@@ -127,8 +127,8 @@ private:
 
 class NativeLookUpTask final : public LookUpTask {
 public:
-    NativeLookUpTask(LookUpTaskContextPtr ctx, LookUpTabletAdaptorPtr adaptor)
-            : LookUpTask(std::move(ctx)), _tablet_adaptor(std::move(adaptor)) {}
+    NativeLookUpTask(LookUpTaskContextPtr ctx, LookUpTabletAdaptorPtr adaptor, RowPositionDescriptor::Type row_pos_type)
+            : LookUpTask(std::move(ctx)), _tablet_adaptor(std::move(adaptor)), _row_pos_type(row_pos_type) {}
     ~NativeLookUpTask() override = default;
 
     Status process(RuntimeState* state, const ChunkPtr& request_chunk) override;
@@ -147,8 +147,21 @@ private:
     StatusOr<ChunkPtr> _late_materialize_by_row_locators(RuntimeState* state, const std::vector<SlotDescriptor*>& slots,
                                                          const RowLocators& row_locators, const ChunkPtr& chunk);
 
+    // Reads the rows of one locator through `adaptor`, appending the chunks to `chunks`. `pool` keeps what the
+    // adaptor allocates for the read.
+    Status _read_row_locator(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
+                             LookUpTabletAdaptor* adaptor, ObjectPool* pool, const std::vector<SlotDescriptor*>& slots,
+                             const RowLocatorTuple& row_locator, std::vector<ChunkPtr>* chunks);
+
+    // Reads every locator on the load segment pool, each with its own adaptor, into the slot of `locator_chunks`
+    // at its index; returns the first error in locator order.
+    Status _read_row_locators_in_parallel(RuntimeState* state, GlobalLateMaterilizationContext* glm_ctx,
+                                          const std::vector<SlotDescriptor*>& slots, const RowLocators& row_locators,
+                                          std::vector<std::vector<ChunkPtr>>* locator_chunks);
+
 private:
     LookUpTabletAdaptorPtr _tablet_adaptor;
+    RowPositionDescriptor::Type _row_pos_type;
 };
 
 } // namespace starrocks::pipeline
