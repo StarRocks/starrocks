@@ -69,6 +69,7 @@ import org.apache.iceberg.ManageSnapshots;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.ManifestReader;
+import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
@@ -79,6 +80,7 @@ import org.apache.iceberg.UpdateProperties;
 import org.apache.iceberg.UpdateSchema;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.Term;
+import org.apache.iceberg.hadoop.HiddenPathFilter;
 import org.apache.iceberg.relocated.com.google.common.base.Preconditions;
 import org.apache.velocity.VelocityContext;
 import org.apache.velocity.app.VelocityEngine;
@@ -766,7 +768,7 @@ public class IcebergAlterTableExecutor extends ConnectorAlterTableExecutor {
 
         validFileNames.add("version-hint.text");
 
-        actions.add(() -> scanAndDeleteInvalidFiles(table.location(), olderThanMillis, validFileNames));
+        actions.add(() -> scanAndDeleteInvalidFiles(table.location(), olderThanMillis, validFileNames, table.specs()));
     }
 
     private static ManifestReader<? extends ContentFile<?>> readerForManifest(Table table, ManifestFile manifest) {
@@ -776,14 +778,26 @@ public class IcebergAlterTableExecutor extends ConnectorAlterTableExecutor {
         };
     }
 
-    private void scanAndDeleteInvalidFiles(String tableLocation, long expiration, Set<String> validFiles) {
+    private void scanAndDeleteInvalidFiles(String tableLocation, long expiration, Set<String> validFiles,
+                                           Map<Integer, PartitionSpec> specs) {
         try {
             URI uri = new Path(tableLocation).toUri();
             FileSystem fileSystem = FileSystem.get(uri, hdfsEnvironment.getConfiguration());
+            Path tableRoot = fileSystem.makeQualified(new Path(tableLocation));
             RemoteIterator<LocatedFileStatus> allFiles = fileSystem.listFiles(new Path(tableLocation), true);
+            Set<String> hiddenPartitionPrefixes = specs.values().stream()
+                    .flatMap(spec -> spec.fields().stream())
+                    .map(field -> field.name())
+                    .filter(name -> name.startsWith("_") || name.startsWith("."))
+                    .map(name -> name + "=")
+                    .collect(Collectors.toSet());
             List<Path> filesToDelete = new ArrayList<>();
             while (allFiles.hasNext()) {
                 LocatedFileStatus entry = allFiles.next();
+                Path filePath = fileSystem.makeQualified(entry.getPath());
+                if (isHiddenPath(tableRoot, filePath, hiddenPartitionPrefixes)) {
+                    continue;
+                }
                 FileStatus status = fileSystem.getFileStatus(entry.getPath());
                 if (status.getModificationTime() < expiration && !validFiles.contains(entry.getPath().getName())) {
                     filesToDelete.add(entry.getPath());
@@ -800,6 +814,20 @@ public class IcebergAlterTableExecutor extends ConnectorAlterTableExecutor {
         } catch (IOException e) {
             throw new StarRocksConnectorException("Failed accessing data: ", e);
         }
+    }
+
+    private static boolean isHiddenPath(Path scanRoot, Path filePath, Set<String> hiddenPartitionPrefixes) {
+        Path currentPath = filePath;
+        while (currentPath != null && !currentPath.equals(scanRoot)) {
+            String name = currentPath.getName();
+            boolean isHiddenPartitionPath = !currentPath.equals(filePath) &&
+                    hiddenPartitionPrefixes.stream().anyMatch(name::startsWith);
+            if (!isHiddenPartitionPath && !HiddenPathFilter.get().accept(currentPath)) {
+                return true;
+            }
+            currentPath = currentPath.getParent();
+        }
+        return currentPath == null;
     }
 
     // TODO:implement deleteFiles in FsUtils
