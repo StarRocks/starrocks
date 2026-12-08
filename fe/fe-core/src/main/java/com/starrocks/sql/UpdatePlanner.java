@@ -20,17 +20,22 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.catalog.OlapTable;
+import com.starrocks.catalog.PaimonTable;
 import com.starrocks.catalog.Partition;
 import com.starrocks.catalog.Table;
 import com.starrocks.catalog.TableName;
 import com.starrocks.catalog.system.SystemTable;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
+import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergMetadata;
+import com.starrocks.connector.paimon.PaimonSinkExtra;
+import com.starrocks.connector.paimon.PaimonUtils;
 import com.starrocks.planner.DataSink;
 import com.starrocks.planner.DescriptorTable;
 import com.starrocks.planner.IcebergRowDeltaSink;
 import com.starrocks.planner.OlapTableSink;
+import com.starrocks.planner.PaimonTableSink;
 import com.starrocks.planner.PlanFragment;
 import com.starrocks.planner.SchemaTableSink;
 import com.starrocks.planner.SlotDescriptor;
@@ -51,6 +56,7 @@ import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.OptimizerFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefFactory;
 import com.starrocks.sql.optimizer.base.ColumnRefSet;
+import com.starrocks.sql.optimizer.base.ConnectorSinkShuffleSpec;
 import com.starrocks.sql.optimizer.base.PhysicalPropertySet;
 import com.starrocks.sql.optimizer.operator.logical.LogicalProjectOperator;
 import com.starrocks.sql.optimizer.operator.scalar.CastOperator;
@@ -67,10 +73,13 @@ import com.starrocks.sql.optimizer.transformer.RelationTransformer;
 import com.starrocks.sql.plan.ExecPlan;
 import com.starrocks.sql.plan.PlanFragmentBuilder;
 import com.starrocks.thrift.TIcebergWriteMode;
+import com.starrocks.thrift.TPaimonDmlType;
+import com.starrocks.thrift.TPaimonOverwriteMode;
 import com.starrocks.thrift.TPartialUpdateMode;
 import com.starrocks.thrift.TResultSinkType;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -93,6 +102,9 @@ public class UpdatePlanner {
 
         if (targetTable instanceof IcebergTable icebergTable) {
             requiredProperty = IcebergPlannerUtils.createShuffleProperty(icebergTable, outputColumns);
+        } else if (targetTable instanceof PaimonTable paimonTable) {
+            PaimonUtils.validateWriteTarget(paimonTable);
+            requiredProperty = new PhysicalPropertySet();
         } else {
             // OLAP/System: cast output column types to target schema types
             optExprBuilder = castOutputColumnsTypeToTargetColumns(columnRefFactory, targetTable,
@@ -113,6 +125,9 @@ public class UpdatePlanner {
                                       Table targetTable, PhysicalPropertySet requiredProperty) {
         boolean isEnablePipeline = session.getSessionVariable().isEnablePipelineEngine();
         boolean canUsePipeline = isEnablePipeline && DataSink.canTableSinkUsePipeline(targetTable);
+        if (targetTable instanceof PaimonTable && !canUsePipeline) {
+            throw new SemanticException("Paimon writes require the pipeline engine");
+        }
         boolean forceDisablePipeline = isEnablePipeline && !canUsePipeline;
         if (targetTable instanceof IcebergTable && canUsePipeline) {
             // Before planning, so the optimizer and the fragments see spill on.
@@ -142,6 +157,8 @@ public class UpdatePlanner {
             if (targetTable instanceof IcebergTable icebergTable) {
                 setupIcebergRowDeltaSink(execPlan, colNames, icebergTable, updateStmt.getTargetBranch(), session);
                 IcebergPlannerUtils.configureIcebergSinkPipeline(execPlan, session, canUsePipeline);
+            } else if (targetTable instanceof PaimonTable paimonTable) {
+                setupPaimonUpdateSink(execPlan, paimonTable, session, canUsePipeline);
             } else if (targetTable instanceof OlapTable) {
                 setupOlapTableSink(execPlan, updateStmt, session, targetTable, canUsePipeline);
             } else if (targetTable instanceof SystemTable) {
@@ -276,6 +293,47 @@ public class UpdatePlanner {
         dataSink.setSinkExtraInfo(icebergSinkExtra);
 
         execPlan.getFragments().get(0).setSink(dataSink);
+    }
+
+    private void setupPaimonUpdateSink(ExecPlan execPlan, PaimonTable paimonTable,
+                                       ConnectContext session, boolean canUsePipeline) {
+        DescriptorTable descriptorTable = execPlan.getDescTbl();
+        TupleDescriptor tupleDesc = descriptorTable.createTupleDescriptor();
+        for (Column column : paimonTable.getFullSchema()) {
+            SlotDescriptor slotDescriptor = descriptorTable.addSlotDescriptor(tupleDesc);
+            slotDescriptor.setIsMaterialized(true);
+            slotDescriptor.setType(column.getType());
+            slotDescriptor.setColumn(column);
+            slotDescriptor.setIsNullable(PaimonUtils.isWriteColumnNullable(paimonTable, column.getName()));
+        }
+        tupleDesc.computeMemLayout();
+
+        DataSink dataSink;
+        try {
+            PaimonSinkExtra extra = PaimonSinkExtra.from(paimonTable, TPaimonOverwriteMode.APPEND,
+                    TPaimonDmlType.UPDATE, Collections.emptyMap(), PaimonUtils.getWriteOperationId(session),
+                    session.getSessionVariable().getTimeZone());
+            dataSink = new PaimonTableSink(paimonTable, tupleDesc, extra);
+        } catch (StarRocksConnectorException e) {
+            throw new SemanticException(e.getMessage());
+        }
+        ConnectorSinkShuffleSpec.forTable(paimonTable).ifPresent(spec -> spec.applyToExecPlan(execPlan, dataSink));
+        PlanFragment sinkFragment = execPlan.getFragments().get(0);
+        if (!canUsePipeline) {
+            sinkFragment.setPipelineDop(1);
+        } else {
+            SessionVariable sv = session.getSessionVariable();
+            if (sv.getEnableAdaptiveSinkDop()) {
+                long warehouseId = session.getCurrentComputeResource().getWarehouseId();
+                sinkFragment.setPipelineDop(sv.getSinkDegreeOfParallelism(warehouseId));
+            } else {
+                sinkFragment.setPipelineDop(sv.getParallelExecInstanceNum());
+            }
+            sinkFragment.setHasPaimonTableSink();
+            sinkFragment.disableRuntimeAdaptiveDop();
+            sinkFragment.setForceSetTableSinkDop();
+        }
+        sinkFragment.setSink(dataSink);
     }
 
     /**

@@ -540,6 +540,128 @@ TEST_F(PaimonChunkSinkTest, RejectsWriteSideFileIndexOptionsBeforePreparingAnyFi
     ASSERT_OK(sink.status());
 }
 
+TEST_F(PaimonChunkSinkTest, PrimaryKeyDeleteAndUpdateWriteExpectedValueKindsAndAdvanceSequence) {
+    auto ctx = context(true, false, true);
+    ctx->sink.__isset.overwrite_mode = false;
+    ctx->sink.__set_write_mode(TPaimonOverwriteMode::APPEND);
+
+    auto run_dml = [&](TPaimonDmlType::type dml_type, int32_t key, int8_t& out_value_kind, int64_t& out_sequence) {
+        ctx->sink.__set_dml_type(dml_type);
+        auto rows = chunk({key});
+        auto route = Int32Column::create();
+        route->append(0);
+        rows->append_column(std::move(route), 99);
+        const auto previous_reports = state.sink_commit_infos().size();
+        connector::PaimonChunkSink sink(ctx, 0);
+        ASSERT_OK(sink.init(nullptr, &profile, &manager));
+        ASSERT_OK(sink.add(rows));
+        ASSERT_OK(sink.finish());
+        ASSERT_TRUE(await(sink));
+        ASSERT_OK(sink.status());
+        ASSERT_EQ(previous_reports + 1, state.sink_commit_infos().size());
+        const auto& info = state.sink_commit_infos().back().paimon_commit_info;
+        ASSERT_EQ(1, info.owned_files.size());
+        auto file = parquet::ParquetFileReader::OpenFile(info.owned_files.front(), false);
+        const int seq_idx = file->metadata()->schema()->ColumnIndex("_SEQUENCE_NUMBER");
+        const int kind_idx = file->metadata()->schema()->ColumnIndex("_VALUE_KIND");
+        ASSERT_GE(seq_idx, 0);
+        ASSERT_GE(kind_idx, 0);
+        int64_t values_read = 0;
+        int16_t def_level = 0;
+        auto seq_col = file->RowGroup(0)->Column(seq_idx);
+        ASSERT_EQ(parquet::Type::INT64, seq_col->type());
+        ASSERT_EQ(1, static_cast<parquet::Int64Reader*>(seq_col.get())
+                             ->ReadBatch(1, &def_level, nullptr, &out_sequence, &values_read));
+        ASSERT_EQ(1, values_read);
+
+        auto kind_col = file->RowGroup(0)->Column(kind_idx);
+        ASSERT_EQ(parquet::Type::INT32, kind_col->type());
+        int32_t raw_kind = -1;
+        values_read = 0;
+        def_level = 0;
+        ASSERT_EQ(1, static_cast<parquet::Int32Reader*>(kind_col.get())
+                             ->ReadBatch(1, &def_level, nullptr, &raw_kind, &values_read));
+        ASSERT_EQ(1, values_read);
+        out_value_kind = static_cast<int8_t>(raw_kind);
+
+        auto messages = paimon::CommitMessage::DeserializeList(info.serializer_version, info.commit_messages.data(),
+                                                               info.commit_messages.size(), paimon::GetDefaultPool());
+        ASSERT_TRUE(messages.ok()) << messages.status().ToString();
+        auto commit_context = paimon::CommitContextBuilder(root, ctx->sink.commit_user).Finish();
+        ASSERT_TRUE(commit_context.ok()) << commit_context.status().ToString();
+        auto committer = paimon::FileStoreCommit::Create(std::move(commit_context).value());
+        ASSERT_TRUE(committer.ok()) << committer.status().ToString();
+        auto status = committer.value()->Commit(messages.value());
+        ASSERT_TRUE(status.ok()) << status.ToString();
+    };
+
+    int8_t insert_kind = -1;
+    int8_t update_kind = -1;
+    int8_t delete_kind = -1;
+    int64_t insert_seq = 0;
+    int64_t update_seq = 0;
+    int64_t delete_seq = 0;
+    ASSERT_NO_FATAL_FAILURE(run_dml(TPaimonDmlType::INSERT, 1, insert_kind, insert_seq));
+    ASSERT_NO_FATAL_FAILURE(run_dml(TPaimonDmlType::UPDATE, 1, update_kind, update_seq));
+    ASSERT_NO_FATAL_FAILURE(run_dml(TPaimonDmlType::DELETE, 1, delete_kind, delete_seq));
+    EXPECT_EQ(0, insert_kind);
+    EXPECT_EQ(2, update_kind);
+    EXPECT_EQ(3, delete_kind);
+    EXPECT_EQ(insert_seq + 1, update_seq);
+    EXPECT_EQ(update_seq + 1, delete_seq);
+}
+
+TEST_F(PaimonChunkSinkTest, RejectsInvalidDmlTypeContractsBeforePreparingFiles) {
+    for (const auto dml_type : {TPaimonDmlType::DELETE, TPaimonDmlType::UPDATE}) {
+        auto append_ctx = context(false, false, false);
+        append_ctx->sink.__set_dml_type(dml_type);
+        connector::PaimonChunkSink append_sink(append_ctx, 0);
+        EXPECT_TRUE(append_sink.init(nullptr, &profile, &manager).is_not_supported());
+
+        for (const auto bad_mode :
+             {TPaimonOverwriteMode::FULL, TPaimonOverwriteMode::STATIC, TPaimonOverwriteMode::DYNAMIC}) {
+            auto overwrite_ctx = context(true, false, true);
+            overwrite_ctx->sink.__isset.overwrite_mode = false;
+            overwrite_ctx->sink.__set_write_mode(bad_mode);
+            overwrite_ctx->sink.__set_dml_type(dml_type);
+            connector::PaimonChunkSink overwrite_sink(overwrite_ctx, 0);
+            EXPECT_TRUE(overwrite_sink.init(nullptr, &profile, &manager).is_invalid_argument());
+        }
+
+        auto static_ctx = context(true, true, true);
+        static_ctx->sink.__isset.overwrite_mode = false;
+        static_ctx->sink.__set_write_mode(TPaimonOverwriteMode::APPEND);
+        static_ctx->sink.__set_dml_type(dml_type);
+        static_ctx->sink.__set_static_partition({{"p", "a"}});
+        connector::PaimonChunkSink static_sink(static_ctx, 0);
+        EXPECT_TRUE(static_sink.init(nullptr, &profile, &manager).is_invalid_argument());
+    }
+
+    auto ignore_ctx = context(true, false, true);
+    auto schema = ignore_ctx->sink.schema_json;
+    const auto options_pos = schema.find("\"options\":{");
+    ASSERT_NE(std::string::npos, options_pos);
+    schema.insert(options_pos + std::string("\"options\":{").size(), R"("ignore-delete":"true",)");
+    ignore_ctx->sink.__set_schema_json(schema);
+    ignore_ctx->sink.options["ignore-delete"] = "true";
+    WritableFileOptions writable_options;
+    writable_options.mode = FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE;
+    ASSIGN_OR_ABORT(auto file, fs->new_writable_file(writable_options, root + "/schema/schema-0"));
+    ASSERT_OK(file->append(schema));
+    ASSERT_OK(file->close());
+
+    ignore_ctx->sink.__set_dml_type(TPaimonDmlType::DELETE);
+    connector::PaimonChunkSink delete_sink(ignore_ctx, 0);
+    EXPECT_TRUE(delete_sink.init(nullptr, &profile, &manager).is_not_supported());
+
+    ignore_ctx->sink.__set_dml_type(TPaimonDmlType::UPDATE);
+    connector::PaimonChunkSink update_sink(ignore_ctx, 0);
+    ASSERT_OK(update_sink.init(nullptr, &profile, &manager));
+    ASSERT_OK(update_sink.finish());
+    ASSERT_TRUE(await(update_sink));
+    ASSERT_OK(update_sink.status());
+}
+
 TEST_F(PaimonChunkSinkTest, LoaderReturnsDeferredSinkRatherThanFailingProviderValueAccess) {
     auto deferred = create_paimon_cpp_chunk_sink(nullptr, 0);
     ASSERT_NE(nullptr, deferred);

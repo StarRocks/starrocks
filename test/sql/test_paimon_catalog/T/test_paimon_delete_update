@@ -1,0 +1,48 @@
+-- name: test_paimon_delete_update_primary_key
+function: create_paimon_ddl_catalog("paimon_dml_${uuid0}", "${uuid0}")
+set paimon_reader_mode = 'native';
+set pipeline_dop = 4;
+create database paimon_dml_${uuid0}.writer_db;
+create table paimon_dml_${uuid0}.writer_db.pk_rows (id bigint not null, p varchar(32) not null, value varchar(64), score int not null) primary key(id, p) partition by(p) properties ('bucket'='4', 'bucket-key'='id', 'file.format'='parquet');
+insert into paimon_dml_${uuid0}.writer_db.pk_rows values (1, 'a', 'one', 10), (2, 'a', 'two', 20), (3, 'b', 'three', 30), (4, 'c', 'four', 40);
+update paimon_dml_${uuid0}.writer_db.pk_rows set value = concat(value, '_updated'), score = score + 5 where id in (1, 3);
+update paimon_dml_${uuid0}.writer_db.pk_rows set value = NULL where id = 2;
+update paimon_dml_${uuid0}.writer_db.pk_rows set score = 999 where id = 999;
+delete from paimon_dml_${uuid0}.writer_db.pk_rows where p = 'a' and id = 2;
+delete from paimon_dml_${uuid0}.writer_db.pk_rows where id = 999;
+[ORDER]select id, p, value, score from paimon_dml_${uuid0}.writer_db.pk_rows order by id;
+function: create_paimon_ddl_catalog("paimon_dml_reader_${uuid0}", "${uuid0}")
+set paimon_reader_mode = 'jni';
+[ORDER]select id, p, value, score from paimon_dml_reader_${uuid0}.writer_db.pk_rows order by id;
+set paimon_reader_mode = 'native';
+delete from paimon_dml_${uuid0}.writer_db.pk_rows where p = 'b';
+[ORDER]select id, p, value, score from paimon_dml_${uuid0}.writer_db.pk_rows order by id;
+delete from paimon_dml_${uuid0}.writer_db.pk_rows;
+select count(*) from paimon_dml_${uuid0}.writer_db.pk_rows;
+set paimon_reader_mode = 'jni';
+select count(*) from paimon_dml_reader_${uuid0}.writer_db.pk_rows;
+CLEANUP {
+  set catalog default_catalog;
+  drop table if exists paimon_dml_${paimon_ddl_warehouse_id}.writer_db.pk_rows;
+  drop database if exists paimon_dml_${paimon_ddl_warehouse_id}.writer_db;
+  drop catalog if exists paimon_dml_reader_${paimon_ddl_warehouse_id};
+  drop catalog if exists paimon_dml_${paimon_ddl_warehouse_id};
+} END CLEANUP
+
+-- name: test_paimon_delete_update_rejections
+function: create_paimon_ddl_catalog("paimon_dml_${uuid0}", "${uuid0}")
+create database paimon_dml_${uuid0}.writer_db;
+create table paimon_dml_${uuid0}.writer_db.append_rows (id int not null, value varchar(32)) properties ('bucket'='-1', 'file.format'='parquet');
+create table paimon_dml_${uuid0}.writer_db.pk_rows (id int not null, p varchar(16) not null, value varchar(32)) primary key(id, p) partition by(p) properties ('bucket'='2', 'file.format'='parquet');
+function: assert_query_error_contains("delete from paimon_dml_${uuid0}.writer_db.append_rows where id = 1", "primary-key tables")
+function: assert_query_error_contains("update paimon_dml_${uuid0}.writer_db.append_rows set value = 'x' where id = 1", "primary-key tables")
+function: assert_query_error_contains("update paimon_dml_${uuid0}.writer_db.pk_rows set value = 'x'", "must specify where clause")
+function: assert_query_error_contains("update paimon_dml_${uuid0}.writer_db.pk_rows set id = 2 where id = 1", "primary key column cannot be updated")
+function: assert_query_error_contains("update paimon_dml_${uuid0}.writer_db.pk_rows set p = 'b' where id = 1", "primary key column cannot be updated")
+CLEANUP {
+  set catalog default_catalog;
+  drop table if exists paimon_dml_${paimon_ddl_warehouse_id}.writer_db.pk_rows;
+  drop table if exists paimon_dml_${paimon_ddl_warehouse_id}.writer_db.append_rows;
+  drop database if exists paimon_dml_${paimon_ddl_warehouse_id}.writer_db;
+  drop catalog if exists paimon_dml_${paimon_ddl_warehouse_id};
+} END CLEANUP

@@ -358,9 +358,13 @@ public class StatementPlanner {
                 // This avoids holding meta lock while fetching external metadata.
                 // Check config first (cheapest), then locker state. A policy on an external table may read
                 // internal tables, which only resolving it tells; those have to be locked too.
-                if (insertStmt == null && Config.enable_experimental_external_table_preparse
-                        && locker != null && (!locker.isEmpty() || locker.mayReachExternalTablePolicy())) {
-                    new QueryAnalyzer(session).analyzeExternalTablesOnly(statement);
+                if (insertStmt == null) {
+                    if (Config.enable_experimental_external_table_preparse
+                            && locker != null && (!locker.isEmpty() || locker.mayReachExternalTablePolicy())) {
+                        new QueryAnalyzer(session).analyzeExternalTablesOnly(statement);
+                    } else if (statement instanceof UpdateStmt || statement instanceof DeleteStmt) {
+                        new QueryAnalyzer(session).preResolvePaimonWriteTarget(statement);
+                    }
                 }
                 // An INSERT analyzed before planning (the one a CTAS carries, a replanned statement) has every
                 // relation bound already, so the pre-pass skipped its sources: refresh and reload them here, not

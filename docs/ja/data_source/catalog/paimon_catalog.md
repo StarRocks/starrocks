@@ -794,7 +794,7 @@ PROPERTIES (
 
 - `DISTRIBUTED BY`、`ORDER BY`、`ROLLUP`、生成列、集約列、`AUTO_INCREMENT` はサポートされていません。
 - NULL 以外の列デフォルト値はサポートされていません。
-- `CREATE TABLE LIKE` および `UPDATE`、`DELETE` によるデータの書き込みはサポートされていません。
+- `CREATE TABLE LIKE` はサポートされていません。
 
 ### CREATE TABLE AS SELECT
 
@@ -869,6 +869,20 @@ SELECT 2, 'two';
 明示的な列リストと `BY NAME` をサポートします。静的パーティションを指定する場合は入力からパーティション列を除外します。ネイティブ schema 内での列の位置は問いません。省略した NULL 許容列には NULL が入り、必須列には値の指定が必要です。Paimon ネイティブのデフォルト値を持つ列は、値を明示的に指定してください。列の省略と `DEFAULT` はサポートされていません。
 
 `INSERT OVERWRITE` はデフォルトでテーブル全体を上書きします。`PARTITION` を指定すると対象パーティションのみを上書きします。`dynamic_overwrite = true` でパーティションを指定しない場合は、入力に含まれるパーティションのみを上書きします。入力が空の場合、全体または静的パーティションの上書きでは対象を消去し、動的上書きではデータを変更しません。
+
+主キーテーブルでは `UPDATE` と `DELETE` もサポートされています。
+
+- `UPDATE <table_name> SET <col> = <expr> [, ...] WHERE <condition>` は、主キーテーブルで条件に一致する行を更新します。`WHERE` 句が必須であり、主キー列およびパーティション列は更新できません。`FROM` 句と `WITH` 句はサポートされていません。
+- `DELETE FROM <table_name> [WHERE <condition>]` は、主キーテーブルから条件に一致する行を削除します。`WHERE` 句を省略した場合、または `WHERE` 句が `AND` で結合された `partition_col = literal` の等価述語のみで構成されている場合（かつ `delete.force-produce-changelog` が有効でない場合）、StarRocks はメタデータレベルでテーブル全体または対象パーティションを切り詰めます。それ以外の場合は行レベルの削除レコードを書き込みます。`PARTITION (...)`、`USING`、`WITH` 句、および `ignore-delete = true` が設定されたテーブルはサポートされていません。
+
+```sql
+UPDATE paimon_catalog_fs.ddl_demo.pk_demo
+SET payload = 'updated'
+WHERE dt = DATE '2026-10-29' AND id = 1;
+
+DELETE FROM paimon_catalog_fs.ddl_demo.pk_demo
+WHERE dt = DATE '2026-10-29' AND id = 2;
+```
 
 :::warning
 

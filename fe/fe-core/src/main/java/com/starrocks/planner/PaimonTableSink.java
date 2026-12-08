@@ -26,6 +26,7 @@ import com.starrocks.thrift.TCloudConfiguration;
 import com.starrocks.thrift.TDataSink;
 import com.starrocks.thrift.TDataSinkType;
 import com.starrocks.thrift.TExplainLevel;
+import com.starrocks.thrift.TPaimonDmlType;
 import com.starrocks.thrift.TPaimonTableSink;
 import org.apache.paimon.table.FileStoreTable;
 
@@ -85,6 +86,8 @@ public class PaimonTableSink extends DataSink {
         return prefix + "Paimon TABLE SINK\n"
                 + prefix + "  TABLE: " + tableName + "\n"
                 + prefix + "  TUPLE ID: " + desc.getId() + "\n"
+                + (sinkExtra.getDmlType() != TPaimonDmlType.INSERT
+                        ? prefix + "  DML TYPE: " + sinkExtra.getDmlType() + "\n" : "")
                 + prefix + "  OVERWRITE MODE: " + sinkExtra.getOverwriteMode() + "\n"
                 + prefix + "  SCHEMA ID: " + sinkExtra.getSchemaId() + "\n"
                 + prefix + "  BUCKET ROUTING: " + (routingBucketSlotId >= 0 ? "NATIVE" : "UNAWARE") + "\n";
@@ -107,6 +110,7 @@ public class PaimonTableSink extends DataSink {
         sink.setCommit_user(sinkExtra.getCommitUser());
         sink.setOperation_id(sinkExtra.getOperationId());
         sink.setWrite_mode(sinkExtra.getOverwriteMode());
+        sink.setDml_type(sinkExtra.getDmlType());
         sink.setOverwrite_mode(sinkExtra.getOverwriteMode().name());
         sink.setStatic_partition(new LinkedHashMap<>(sinkExtra.getStaticPartition()));
         sink.setCloud_configuration(cloudConfiguration.deepCopy());

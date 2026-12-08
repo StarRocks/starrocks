@@ -207,6 +207,16 @@ public class QueryAnalyzer {
         new ExternalTablesOnlyVisitor(false).preResolveInsertTarget(statement, true);
     }
 
+    public void preResolvePaimonWriteTarget(StatementBase statement) {
+        if (statement instanceof InsertStmt insertStmt) {
+            preResolvePaimonInsertTarget(insertStmt);
+        } else if (statement instanceof UpdateStmt updateStmt) {
+            new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(updateStmt.getTableRef(), true, true);
+        } else if (statement instanceof DeleteStmt deleteStmt) {
+            new ExternalTablesOnlyVisitor(false).preResolveExternalWriteTarget(deleteStmt.getTableRef(), true, true);
+        }
+    }
+
     public void analyze(StatementBase node, Scope parent) {
         new Visitor().process(node, parent);
     }
@@ -2371,7 +2381,7 @@ public class QueryAnalyzer {
          */
         @Override
         public Void visitUpdateStatement(UpdateStmt node, Void context) {
-            preResolveExternalWriteTarget(node.getTableRef());
+            preResolveExternalWriteTarget(node.getTableRef(), true, false);
             if (node.getQueryStatement() != null) {
                 return super.visitUpdateStatement(node, context);
             }
@@ -2387,7 +2397,7 @@ public class QueryAnalyzer {
 
         @Override
         public Void visitDeleteStatement(DeleteStmt node, Void context) {
-            preResolveExternalWriteTarget(node.getTableRef());
+            preResolveExternalWriteTarget(node.getTableRef(), true, false);
             if (node.getQueryStatement() != null) {
                 return super.visitDeleteStatement(node, context);
             }
@@ -2485,7 +2495,7 @@ public class QueryAnalyzer {
             }
         }
 
-        private void preResolveExternalWriteTarget(TableRef tableRef, boolean insertTarget, boolean paimonOnly) {
+        private void preResolveExternalWriteTarget(TableRef tableRef, boolean paimonWriteTarget, boolean paimonOnly) {
             if (tableRef == null) {
                 return;
             }
@@ -2515,7 +2525,7 @@ public class QueryAnalyzer {
                     // Leave lookup errors to the analyzer so it can report them in the usual way.
                     return;
                 }
-                if (insertTarget && table instanceof PaimonTable paimonTable && paimonTable.supportInsert()) {
+                if (paimonWriteTarget && table instanceof PaimonTable paimonTable && paimonTable.supportInsert()) {
                     // Capture the schema and identity from one native table before entering the metadata lock.
                     table = paimonTable.copyForWrite();
                 }
