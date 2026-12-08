@@ -218,25 +218,21 @@ static bool can_delegate_across_integer_widening(const std::vector<const ColumnP
 // characters can only match strings from `prefix` up to, but not including, the prefix with its last byte incremented, so
 // it is restated as that range on the statistics of the leaf. Strings are compared bytewise, as the statistics are.
 
-// The bytes before the first wildcard of `pattern` (`\` escapes the next byte); `exact` tells that there is no wildcard.
+// The bytes before the first wildcard of `pattern` (`\` escapes the next byte).
 // A pattern with an escape that has no byte after it, or with a NUL byte, gets no prefix: the LIKE evaluation does not
 // treat them as plain bytes (a dangling escape is dropped, a NUL ends the compiled pattern), so no range is derived.
-std::string like_literal_prefix(std::string_view pattern, bool* exact) {
+std::string like_literal_prefix(std::string_view pattern) {
     std::string prefix;
-    *exact = true;
     if (pattern.find('\0') != std::string_view::npos) {
-        *exact = false;
         return prefix;
     }
     for (size_t i = 0; i < pattern.size(); ++i) {
         const char c = pattern[i];
         if (c == '%' || c == '_') {
-            *exact = false;
             break;
         }
         if (c == '\\') {
             if (i + 1 >= pattern.size()) {
-                *exact = false;
                 return std::string();
             }
             ++i;
@@ -290,19 +286,17 @@ const ColumnPredicate* restate_like_prefix(const ColumnPredicate* predicate, con
     const auto* data = ColumnHelper::get_data_column(pattern_column.value().get());
     const Slice pattern_slice = down_cast<const BinaryColumn*>(data)->get_slice(0);
 
-    bool exact = false;
-    const std::string prefix = like_literal_prefix(std::string_view(pattern_slice.data, pattern_slice.size), &exact);
+    const std::string prefix = like_literal_prefix(std::string_view(pattern_slice.data, pattern_slice.size));
     if (prefix.empty()) {
         return nullptr;
     }
     const ColumnId id = predicate->column_id();
     std::vector<const ColumnPredicate*> bounds;
     bounds.push_back(pool->add(new_column_ge_predicate(leaf_info, id, Slice(prefix))));
+    // A pattern without a wildcard is restated as the same prefix range, not as an equality: the LIKE is compiled to
+    // `^...$` and `$` also matches before a trailing newline, so 'a\n' LIKE 'a' is true.
     std::string upper;
-    if (exact) {
-        // No wildcard: the pattern matches only the prefix itself.
-        bounds.push_back(pool->add(new_column_le_predicate(leaf_info, id, Slice(prefix))));
-    } else if (like_prefix_upper_bound(prefix, &upper)) {
+    if (like_prefix_upper_bound(prefix, &upper)) {
         bounds.push_back(pool->add(new_column_lt_predicate(leaf_info, id, Slice(upper))));
     }
     return bounds.size() == 1 ? bounds[0] : pool->add(new ColumnAndPredicate(leaf_info, id, bounds));

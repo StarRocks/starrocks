@@ -638,8 +638,9 @@ static StatusOr<std::unique_ptr<ColumnReader>> make_shredded_variant_reader_with
         tparquet::ColumnChunk chunk;
         chunk.__set_file_path("col" + std::to_string(i));
         chunk.file_offset = 0;
-        chunk.meta_data.__set_type((i == 3) ? tparquet::Type::INT64
-                                            : (i == 6 || i == 8) ? tparquet::Type::INT32 : tparquet::Type::BYTE_ARRAY);
+        chunk.meta_data.__set_type((i == 3)             ? tparquet::Type::INT64
+                                   : (i == 6 || i == 8) ? tparquet::Type::INT32
+                                                        : tparquet::Type::BYTE_ARRAY);
         chunk.meta_data.data_page_offset = i * 10;
         chunk.meta_data.total_compressed_size = 1;
         if (i == 0 && metadata_null_count.has_value()) {
@@ -1050,6 +1051,8 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsByLikePrefix) {
     struct Case {
         std::string pattern;
         bool expect_skip;
+        std::string min_value = "banana";
+        std::string max_value = "cherry";
     };
     const std::vector<Case> cases = {
             {"almond%", true},  // before the minimum
@@ -1067,6 +1070,11 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsByLikePrefix) {
             {"cherry\\", false},
             // a NUL ends the compiled pattern, so "ban\0_%" matches "banana": no range is derived
             {std::string("ban\0_%", 6), false},
+            // `$` of the compiled pattern also matches before a trailing newline, so "a" matches "a\n": a pattern without a
+            // wildcard is restated as the prefix range, not as an equality
+            {"a", false, "a\n", "a\n"},
+            {"a", false, "a\n", "b"},
+            {"a", true, "b", "c"},
     };
     for (const auto& c : cases) {
         SCOPED_TRACE(c.pattern);
@@ -1107,7 +1115,7 @@ TEST(VariantZoneMapTest, ZoneMapReaderSkipsByLikePrefix) {
         ColumnReaderOptions opts;
         opts.file_meta_data = file_meta.get();
         ParquetField root_field;
-        ASSIGN_OR_ABORT(auto reader, make_shredded_string_reader(rg, opts, root_field, "banana", "cherry"));
+        ASSIGN_OR_ABORT(auto reader, make_shredded_string_reader(rg, opts, root_field, c.min_value, c.max_value));
         auto* vr = down_cast<VariantColumnReader*>(reader.get());
         VariantVirtualZoneMapReader zm_reader(vr, *VariantPathParser::parse_shredded_path(std::string_view("name")),
                                               TYPE_VARCHAR_DESC);

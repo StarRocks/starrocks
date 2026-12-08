@@ -14,7 +14,11 @@
 
 #include "formats/parquet/file_reader.h"
 
+#include <arrow/api.h>
+#include <arrow/io/file.h>
 #include <gtest/gtest.h>
+#include <parquet/arrow/writer.h>
+#include <parquet/properties.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -5998,45 +6002,107 @@ TEST_F(FileReaderTest, test_read_variant_shredding_in_array_reads_objects_with_t
     EXPECT_EQ(R"([{"x":3}])", chunk->get_column_by_index(0)->debug_item(1));
 }
 
-// `LIKE 'prefix%'` on a shredded string path of a file written by Spark (variant_spark/prune_rowgroups.parquet): the
-// column v has a shredded string field s with the values s000000 .. s002999 in id order, in six row groups with the
-// statistics [s000000, s000644], [s000645, s001212], [s001213, s001696], [s001697, s002255], [s002256, s002834] and
-// [s002835, s002999]. A pattern with a literal prefix is restated as a range on the statistics and skips the row groups
-// outside it; a pattern without one, or one that the LIKE evaluation reads differently from a plain prefix (a dangling
-// escape), reads them all. Every case checks the rows returned as well as the number of row groups skipped.
-TEST_F(FileReaderTest, test_read_variant_virtual_column_like_prefix_skips_row_groups) {
-    const std::string file_path = "./be/test/formats/parquet/test_data/variant_spark/prune_rowgroups.parquet";
-    struct Case {
-        std::string pattern;
-        size_t expected_rows;
-        std::string first_value; // the smallest value returned, empty when there is none
-        std::string last_value;  // the largest value returned
-        int64_t skipped_row_groups;
-    };
-    const std::vector<Case> cases = {
-            {"s0029%", 100, "s002900", "s002999", 5},  // inside the last row group
-            {"s000%", 1000, "s000000", "s000999", 4},  // two row groups overlap the range
-            {"s001%", 1000, "s001000", "s001999", 3},  // three row groups overlap the range
-            {"s0%", 3000, "s000000", "s002999", 0},    // every row group overlaps the range
-            {"s002999", 1, "s002999", "s002999", 5},   // no wildcard: the value itself
-            {"s0029\\%", 0, "", "", 5},                // an escaped percent sign: the prefix is "s0029%"
-            {"x%", 0, "", "", 6},                      // after every value
-            {"%99", 30, "s000099", "s002999", 0},      // a leading wildcard: no prefix
-            {"s002999\\", 1, "s002999", "s002999", 0}, // a dangling escape is dropped by the LIKE: no range
-    };
-    for (const auto& c : cases) {
-        SCOPED_TRACE(c.pattern);
-        auto file_reader = _create_file_reader(file_path);
-        Utils::SlotDesc slot_descs[] = {{"v.s", TYPE_VARCHAR_DESC}, {""}};
-        auto ctx = _create_scan_context(slot_descs, file_path);
+namespace {
 
-        // The virtual column reads the physical column `v`.
+// Writes a file with one column `data`, a shredded variant whose object has one shredded string field s, one row group
+// and pages of rows_per_page rows, with statistics and a page index. A value is kept as it is, including a trailing
+// newline.
+void write_string_variant_file(const std::string& path, const std::vector<std::string>& values, int64_t rows_per_page) {
+    const auto check = [](const ::arrow::Status& status) { CHECK(status.ok()) << status.ToString(); };
+    const auto leaf_type = ::arrow::struct_(
+            {::arrow::field("value", ::arrow::binary(), true), ::arrow::field("typed_value", ::arrow::utf8(), true)});
+    const auto typed_type = ::arrow::struct_({::arrow::field("s", leaf_type, true)});
+    const auto variant_type = ::arrow::struct_({::arrow::field("metadata", ::arrow::binary(), false),
+                                                ::arrow::field("value", ::arrow::binary(), true),
+                                                ::arrow::field("typed_value", typed_type, true)});
+    auto* pool = ::arrow::default_memory_pool();
+    auto s_value = std::make_shared<::arrow::BinaryBuilder>();
+    auto s_typed = std::make_shared<::arrow::StringBuilder>();
+    auto s = std::make_shared<::arrow::StructBuilder>(
+            leaf_type, pool, std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{s_value, s_typed});
+    auto typed = std::make_shared<::arrow::StructBuilder>(typed_type, pool,
+                                                          std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{s});
+    auto metadata = std::make_shared<::arrow::BinaryBuilder>();
+    auto value = std::make_shared<::arrow::BinaryBuilder>();
+    ::arrow::StructBuilder data(variant_type, pool,
+                                std::vector<std::shared_ptr<::arrow::ArrayBuilder>>{metadata, value, typed});
+
+    constexpr std::string_view kEmptyMetadata("\x01\x00\x00", 3); // version 1, empty dictionary
+    for (const std::string& v : values) {
+        check(data.Append());
+        check(metadata->Append(kEmptyMetadata));
+        check(value->AppendNull());
+        check(typed->Append());
+        check(s->Append());
+        check(s_value->AppendNull());
+        check(s_typed->Append(v));
+    }
+    std::shared_ptr<::arrow::Array> array;
+    check(data.Finish(&array));
+    const auto table = ::arrow::Table::Make(::arrow::schema({::arrow::field("data", variant_type, true)}), {array});
+    auto sink = ::arrow::io::FileOutputStream::Open(path).ValueOrDie();
+    ::parquet::WriterProperties::Builder props;
+    props.compression(::parquet::Compression::UNCOMPRESSED)
+            ->disable_dictionary()
+            ->enable_statistics()
+            ->enable_write_page_index()
+            ->max_rows_per_page(rows_per_page);
+    check(::parquet::arrow::WriteTable(*table, pool, sink, static_cast<int64_t>(values.size()), props.build()));
+    check(sink->Close());
+}
+
+// A file in the temp directory that is removed with the object.
+class ScopedLikeTestFile {
+public:
+    explicit ScopedLikeTestFile(const std::string& name)
+            : _path((std::filesystem::temp_directory_path() / name).string()) {}
+    ~ScopedLikeTestFile() {
+        std::error_code error;
+        std::filesystem::remove(_path, error);
+    }
+    const std::string& path() const { return _path; }
+
+private:
+    std::string _path;
+};
+
+} // namespace
+
+// `LIKE pattern` on a shredded string path, as the planner sends it: a virtual column `v.s` over the column `v`, read
+// through the file reader. The row group statistics are checked alone (the page index and the bloom filter are off), so
+// the number of row groups they skip is `statistics_success_counter`.
+//
+// 1. variant_spark/prune_rowgroups.parquet, written by Spark: the shredded string field s has the values s000000 ..
+//    s002999 in id order, in six row groups with the statistics [s000000, s000644], [s000645, s001212],
+//    [s001213, s001696], [s001697, s002255], [s002256, s002834] and [s002835, s002999]. A pattern with a literal
+//    prefix skips the row groups outside the range of the prefix; a pattern without one, or one that the LIKE
+//    evaluation reads differently from a plain prefix (a dangling escape), reads them all.
+// 2. A file with values that end in a newline. A pattern of plain characters and escaped wildcards is compared for
+//    equality, but one with a backslash before an ordinary character ('a\b') is compiled to `^ab$`, and `$` also
+//    matches before a trailing newline, so 'ab\n' LIKE 'a\b' is true. A pattern without a wildcard must therefore not
+//    be restated as an equality range, with the statistics alone and with the page index on, whose pages hold the
+//    values in pairs.
+TEST_F(FileReaderTest, test_read_variant_virtual_column_like_prefix_skips_row_groups) {
+    // Reads the file with `slot LIKE pattern` and returns the values, sorted, and the row groups that the statistics
+    // skipped.
+    auto read_like = [&](const std::string& file_path, const std::string& pattern, bool page_index,
+                         std::vector<std::string>* actual, int64_t* skipped_row_groups) {
+        // The variant column of the Spark file is `v`, the one of the written file is `data`.
+        const std::string physical_name = file_path.find("variant_spark") != std::string::npos ? "v" : "data";
+        const std::string slot_name = physical_name + ".s";
+        auto file_reader = _create_file_reader(file_path);
+        Utils::SlotDesc slot_descs[] = {{slot_name.c_str(), TYPE_VARCHAR_DESC}, {""}};
+        auto ctx = _create_scan_context(slot_descs, file_path);
+        ctx->format_scan_context.options.parquet_page_index_enable = page_index;
+        ctx->format_scan_context.options.parquet_bloom_filter_enable = false;
+
+        // The virtual column reads the physical column.
         SlotDescriptor* planned = ctx->format_scan_context.materialized_columns[0].slot_desc;
         TSlotDescriptor thrift_slot;
         thrift_slot.__set_id(planned->id());
-        thrift_slot.__set_colName("v.s");
+        thrift_slot.__set_colName(slot_name);
         thrift_slot.__set_isNullable(true);
-        thrift_slot.__set_col_physical_name("v");
+        thrift_slot.__set_col_physical_name(physical_name);
         thrift_slot.__set_col_unique_id(-1);
         thrift_slot.__set_slotType(TYPE_VARCHAR_DESC.to_thrift());
         auto* slot = _pool.add(new SlotDescriptor(thrift_slot));
@@ -6049,7 +6115,7 @@ TEST_F(FileReaderTest, test_read_variant_virtual_column_like_prefix_skips_row_gr
         troot.__set_type(TAccessPathType::ROOT);
         troot.__set_extended(true);
         troot.__set_children({tleaf});
-        std::vector<std::string> resolved = {"v", "s"};
+        std::vector<std::string> resolved = {physical_name, "s"};
         size_t resolve_index = 0;
         auto resolver = [&](const TColumnAccessPath&) -> StatusOr<std::string> { return resolved[resolve_index++]; };
         ASSIGN_OR_ABORT(auto root, ColumnAccessPath::create(troot, resolver));
@@ -6072,7 +6138,7 @@ TEST_F(FileReaderTest, test_read_variant_virtual_column_like_prefix_skips_row_gr
         like_node.__set_fn(function);
         TExpr expr;
         expr.nodes = {like_node, ExprsTestHelper::create_slot_expr_node_t<TYPE_VARCHAR>(0, slot->id(), true),
-                      ExprsTestHelper::create_literal<TYPE_VARCHAR, std::string>(c.pattern, false)};
+                      ExprsTestHelper::create_literal<TYPE_VARCHAR, std::string>(pattern, false)};
         auto& conjunct_ctxs = ctx->format_scan_context.conjunct_ctxs_by_slot[slot->id()];
         ASSERT_OK(ExprFactory::create_expr_trees(&_pool, {expr}, &conjunct_ctxs, nullptr));
         ASSERT_OK(ExprExecutor::prepare(conjunct_ctxs, _runtime_state));
@@ -6080,9 +6146,8 @@ TEST_F(FileReaderTest, test_read_variant_virtual_column_like_prefix_skips_row_gr
         TupleDescriptor* tuple_desc = Utils::create_tuple_descriptor(_runtime_state, &_pool, slot_descs);
         ParquetUTBase::setup_conjuncts_manager(conjunct_ctxs, nullptr, tuple_desc, _runtime_state, ctx);
 
-        const int64_t skipped_before = g_hdfs_stats.filtered_row_groups;
+        const int64_t skipped_before = g_hdfs_stats.statistics_success_counter;
         ASSERT_OK(file_reader->init(&ctx->format_scan_context));
-        std::vector<std::string> actual;
         while (true) {
             auto chunk = std::make_shared<Chunk>();
             chunk->append_column(ColumnHelper::create_column(TYPE_VARCHAR_DESC, true), slot->id());
@@ -6093,16 +6158,72 @@ TEST_F(FileReaderTest, test_read_variant_virtual_column_like_prefix_skips_row_gr
             for (size_t row = 0; row < chunk->num_rows(); ++row) {
                 // the conjunct is evaluated by the reader; a NULL cannot satisfy a LIKE
                 ASSERT_FALSE(column->is_null(row));
-                actual.push_back(column->get(row).get_slice().to_string());
+                actual->push_back(column->get(row).get_slice().to_string());
             }
         }
-        std::sort(actual.begin(), actual.end());
-        ASSERT_EQ(c.expected_rows, actual.size());
-        if (!actual.empty()) {
-            EXPECT_EQ(c.first_value, actual.front());
-            EXPECT_EQ(c.last_value, actual.back());
+        std::sort(actual->begin(), actual->end());
+        *skipped_row_groups = g_hdfs_stats.statistics_success_counter - skipped_before;
+    };
+
+    {
+        const std::string file_path = "./be/test/formats/parquet/test_data/variant_spark/prune_rowgroups.parquet";
+        struct Case {
+            std::string pattern;
+            size_t expected_rows;
+            std::string first_value; // the smallest value returned, empty when there is none
+            std::string last_value;  // the largest value returned
+            int64_t skipped_row_groups;
+        };
+        const std::vector<Case> cases = {
+                {"s0029%", 100, "s002900", "s002999", 5},  // inside the last row group
+                {"s000%", 1000, "s000000", "s000999", 4},  // two row groups overlap the range
+                {"s001%", 1000, "s001000", "s001999", 3},  // three row groups overlap the range
+                {"s0%", 3000, "s000000", "s002999", 0},    // every row group overlaps the range
+                {"s002999", 1, "s002999", "s002999", 5},   // no wildcard: the range of the value as a prefix
+                {"s0029\\%", 0, "", "", 5},                // an escaped percent sign: the prefix is "s0029%"
+                {"x%", 0, "", "", 6},                      // after every value
+                {"%99", 30, "s000099", "s002999", 0},      // a leading wildcard: no prefix
+                {"s002999\\", 1, "s002999", "s002999", 0}, // a dangling escape is dropped by the LIKE: no range
+        };
+        for (const auto& c : cases) {
+            SCOPED_TRACE(c.pattern);
+            std::vector<std::string> actual;
+            int64_t skipped = 0;
+            read_like(file_path, c.pattern, /*page_index=*/false, &actual, &skipped);
+            ASSERT_EQ(c.expected_rows, actual.size());
+            if (!actual.empty()) {
+                EXPECT_EQ(c.first_value, actual.front());
+                EXPECT_EQ(c.last_value, actual.back());
+            }
+            EXPECT_EQ(c.skipped_row_groups, skipped);
         }
-        EXPECT_EQ(c.skipped_row_groups, g_hdfs_stats.filtered_row_groups - skipped_before);
+    }
+
+    {
+        ScopedLikeTestFile file("variant_like_trailing_newline_ut.parquet");
+        // one row group of six rows in three pages of two: the values ab\n, ab\n | b, b | c, c
+        write_string_variant_file(file.path(), {"ab\n", "ab\n", "b", "b", "c", "c"}, /*rows_per_page=*/2);
+        struct Case {
+            std::string pattern;
+            size_t expected_rows;
+        };
+        const std::vector<Case> cases = {
+                {"a\\b", 2}, // `^ab$`: matches ab\n through `$` before the trailing newline, no wildcard
+                {"ab", 0},   // a plain pattern is an equality: ab\n is not ab
+                {"a%", 2},   // a prefix
+                {"b", 2},    // a plain value
+                {"ac", 0},   // between the values
+                {"d%", 0},   // after every value
+        };
+        for (bool page_index : {false, true}) {
+            for (const auto& c : cases) {
+                SCOPED_TRACE(c.pattern + (page_index ? " with the page index" : " with the statistics only"));
+                std::vector<std::string> actual;
+                int64_t skipped = 0;
+                read_like(file.path(), c.pattern, page_index, &actual, &skipped);
+                EXPECT_EQ(c.expected_rows, actual.size());
+            }
+        }
     }
 }
 
