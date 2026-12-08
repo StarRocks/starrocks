@@ -3756,6 +3756,17 @@ public class Config extends ConfigBase {
     public static long external_scan_stats_planning_budget_ms = 500L;
 
     /**
+     * The planning time, in milliseconds, one Delta Lake scan may spend reading the add-files of its snapshot for its
+     * statistics when the table has no ANALYZE statistics. The files are read as a stream and only their aggregate is
+     * kept; a collection running past the budget by half again gives up and the scan is planned with the default
+     * statistics. The budget is checked between the files and batches read, not inside one read: a checkpoint or log
+     * file not yet in the metadata cache is read whole first. A negative value sets no limit; 0 turns these statistics
+     * off.
+     */
+    @ConfField(mutable = true)
+    public static long delta_lake_scan_stats_planning_budget_ms = -1L;
+
+    /**
      * iceberg metadata cache dir
      */
     @ConfField

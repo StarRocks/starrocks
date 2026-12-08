@@ -1196,7 +1196,8 @@ public class PaimonMetadata implements ConnectorMetadata {
                 return defaultStatistics(columns, table, predicate, limit, versionRange);
             }
             long rowCount = statistics.get().mergedRecordCount().getAsLong();
-            builder.setOutputRowCount(rowCount);
+            // the whole table's record count: no conjunct of the scan predicate is in it
+            builder.setOutputRowCount(rowCount).setAppliedConjuncts(List.of());
             Map<String, ColStats<?>> colStatsMap = statistics.get().colStats();
             for (ColumnRefOperator column : columns.keySet()) {
                 builder.addColumnStatistic(column, buildColumnStatistic(columns.get(column), colStatsMap, rowCount));
