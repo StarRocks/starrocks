@@ -1,8 +1,8 @@
 ---
 displayed_sidebar: docs
 sidebar_position: 35
-description: "Table design for shared-data clusters of v4.1+: hash bucket count by cluster scale, range bucketing for skew, and the Primary Key hybrid index."
-keywords: ['bucketing', 'bucket count', 'tablet size', 'range bucketing', 'Primary Key table', 'hybrid index', 'v4.1']
+description: "Table design for shared-data clusters of v4.1+: hash bucket count by cluster scale, range bucketing for skew, and eager Primary Key index build."
+keywords: ['bucketing', 'bucket count', 'tablet size', 'range bucketing', 'Primary Key table', 'eager index build', 'v4.1']
 products: [oss, enterprise, cloud, anywhere]
 ---
 
@@ -12,7 +12,7 @@ This topic describes how to design tables in shared-data clusters of v4.1 and la
 
 - [Hash bucket count](#hash-bucket-count): the bucket count is now chosen by cluster scale instead of by data size.
 - [Range bucketing](#range-bucketing): an alternative when multi-tenant data is badly skewed, and its limits in v4.1.
-- [Primary Key tables](#primary-key-tables): how the hybrid index keeps loading real-time, and which tables in an upgraded cluster should be rebuilt.
+- [Primary Key tables](#primary-key-tables): how building the primary key index early keeps loading real-time, and which tables in an upgraded cluster should be rebuilt.
 
 :::note
 This topic applies only to **shared-data clusters** of v4.1 and later. For shared-nothing clusters and for v4.0 and earlier, see [Bucketing](./bucketing.md).
@@ -160,17 +160,17 @@ PRIMARY KEY (tenant_id, created_time, id);
 
 ## Primary Key tables
 
-### Hybrid index: build the index during loading and compaction
+### Eager index build: build the primary key index during loading and compaction
 
-From v4.1, Primary Key tables in shared-data clusters support the hybrid index. Large loads and large compactions build the SST files of the primary key index in parallel while they run. At publish time, these files are attached directly, instead of every primary key being written into the index one by one. This avoids latency spikes during publish and keeps data loading real-time.
+From v4.1, Primary Key tables in shared-data clusters support eager index build. This is not a new index type. It changes when the existing primary key index is built. Large loads and large compactions build the SST files of the primary key index in parallel while they run. At publish time, these files are attached directly, instead of every primary key being written into the index one by one. This avoids latency spikes during publish and keeps data loading real-time.
 
-![How the hybrid index affects publish](../_assets/best_practices/table_design_v41/pk_hybrid_index.svg)
+![How eager index build affects publish](../_assets/best_practices/table_design_v41/pk_index_eager_build.svg)
 
 Only loads and compactions that produce a large amount of data build the index files in advance. The threshold is controlled by the BE configuration item [`pk_index_eager_build_threshold_bytes`](../administration/configuration/BE_parameters/stats_storage.md#pk_index_eager_build_threshold_bytes), which defaults to 100 MB.
 
 ### Clusters upgraded from versions earlier than v4.1: rebuild some Primary Key tables
 
-All Primary Key tables created in v4.1 or later can use the hybrid index. However, in a cluster upgraded from a version earlier than v4.1, an existing Primary Key table cannot use the hybrid index if it meets **both** of the following conditions:
+All Primary Key tables created in v4.1 or later can use eager index build. However, in a cluster upgraded from a version earlier than v4.1, an existing Primary Key table cannot use eager index build if it meets **both** of the following conditions:
 
 - The primary key has only one column.
 - The primary key column is not of the VARCHAR or CHAR type, but of a fixed-length type such as BIGINT or INT.
@@ -200,4 +200,4 @@ For more information, see [CREATE TABLE LIKE](../sql-reference/sql-statements/ta
 | Recommended tablet size | About 1 GB | 10 GB to 50 GB (not strict), no more than 100 GB |
 | Minimum bucket count | None | At least twice the number of CN nodes |
 | Badly skewed tenant data | Hash bucketing only | Range bucketing with automatic split (must be enabled manually in v4.1) |
-| Index build for large loads into Primary Key tables | Key by key at publish | SST files built during loading and compaction (hybrid index) |
+| Index build for large loads into Primary Key tables | Key by key at publish | SST files built during loading and compaction (eager index build) |

@@ -1,8 +1,8 @@
 ---
 displayed_sidebar: docs
 sidebar_position: 35
-description: "v4.1 及以后版本存算分离集群的建表最佳实践：按集群规模设置 Hash 分桶数，数据倾斜时使用 Range 分桶，以及主键表的混合索引与升级后重建。"
-keywords: ['分桶', '分桶数', 'Tablet 大小', 'Range 分桶', '主键表', '混合索引', 'v4.1']
+description: "v4.1 及以后版本存算分离集群的建表最佳实践：按集群规模设置 Hash 分桶数，数据倾斜时使用 Range 分桶，以及主键表提前构建索引与升级后重建。"
+keywords: ['分桶', '分桶数', 'Tablet 大小', 'Range 分桶', '主键表', '提前构建主键索引', 'v4.1']
 products: [oss, enterprise, cloud, anywhere]
 ---
 
@@ -12,7 +12,7 @@ products: [oss, enterprise, cloud, anywhere]
 
 - [Hash 分桶数怎么设](#hash-bucket-count)：分桶数的选择依据从“数据量”变为“集群规模”。
 - [Range 分桶](#range-bucketing)：多租户数据倾斜明显时的替代方案，以及 v4.1 上的使用限制。
-- [主键表](#primary-key-tables)：混合索引带来的导入实时性提升，以及升级集群中哪些表需要重建。
+- [主键表](#primary-key-tables)：提前构建主键索引带来的导入实时性提升，以及升级集群中哪些表需要重建。
 
 :::note
 本文内容仅适用于 v4.1 及以后版本的**存算分离集群**。存算一体集群和 v4.0 及以前版本，请参考 [分桶](./bucketing.md)。
@@ -160,17 +160,17 @@ PRIMARY KEY (tenant_id, created_time, id);
 
 ## 主键表 \{#primary-key-tables}
 
-### 混合索引：导入和 Compaction 阶段提前生成索引
+### 提前构建主键索引：在导入和 Compaction 阶段生成索引
 
-v4.1 起，存算分离集群的主键表支持混合索引。大批量导入和大规模 Compaction 在执行阶段就并行生成好主键索引的 SST 文件，Publish 时只需直接挂载这些文件，不必再逐条把主键写入索引。这样可以避免 Publish 阶段出现延迟抖动，保证数据导入的实时性。
+v4.1 起，存算分离集群的主键表支持提前构建主键索引。这不是一种新的索引类型，改变的只是主键索引的构建时机：大批量导入和大规模 Compaction 在执行阶段就并行生成好主键索引的 SST 文件，Publish 时只需直接挂载这些文件，不必再逐条把主键写入索引。这样可以避免 Publish 阶段出现延迟抖动，保证数据导入的实时性。
 
-![混合索引对 Publish 的影响](../_assets/best_practices/table_design_v41/pk_hybrid_index.svg)
+![提前构建主键索引对 Publish 的影响](../_assets/best_practices/table_design_v41/pk_index_eager_build.svg)
 
 只有数据量较大的导入和 Compaction 才会提前生成索引文件，阈值由 BE 配置项 [`pk_index_eager_build_threshold_bytes`](../administration/configuration/BE_parameters/stats_storage.md#pk_index_eager_build_threshold_bytes) 控制，默认为 100 MB。
 
 ### 从 v4.1 之前版本升级的集群：部分主键表建议重建
 
-v4.1 及以后新建的主键表都可以使用混合索引。但从 v4.1 之前版本升级上来的集群，如果已有主键表**同时**满足以下两个条件，就无法使用混合索引：
+v4.1 及以后新建的主键表都可以提前构建主键索引。但从 v4.1 之前版本升级上来的集群，如果已有主键表**同时**满足以下两个条件，就无法提前构建主键索引：
 
 - 主键只有一列；
 - 主键列不是 VARCHAR 或 CHAR 类型，而是 BIGINT、INT 等定长类型。
@@ -200,4 +200,4 @@ DROP TABLE orders_new;
 | 推荐的单个 Tablet 大小 | 1 GB 左右 | 10 GB ~ 50 GB（非硬性），不超过 100 GB |
 | 分桶数下限 | 无 | 至少为 CN 节点数的 2 倍 |
 | 租户数据严重倾斜 | 只能使用 Hash 分桶 | 可使用 Range 分桶自动拆分（v4.1 需手动开启） |
-| 主键表大批量导入的索引构建 | Publish 时逐条写入 | 导入、Compaction 阶段提前生成 SST 文件（混合索引） |
+| 主键表大批量导入的索引构建 | Publish 时逐条写入 | 导入、Compaction 阶段提前生成 SST 文件 |
