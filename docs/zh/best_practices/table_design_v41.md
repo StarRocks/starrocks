@@ -18,7 +18,7 @@ products: [oss, enterprise, cloud, anywhere]
 本文内容仅适用于 v4.1 及以后版本的**存算分离集群**。存算一体集群和 v4.0 及以前版本，请参考 [分桶](./bucketing.md)。
 :::
 
-## Hash 分桶数怎么设 {#hash-bucket-count}
+## Hash 分桶数怎么设 \{#hash-bucket-count}
 
 ### 核心变化：从按数据量定分桶，到按集群规模定分桶
 
@@ -84,7 +84,7 @@ Tablet 内部的并行只发生在 Tablet 所在的那台机器上，无法跨�
 | 400 GB           | 16                  | 25 GB            | 16 |
 | 3 TB             | 16                  | 约 190 GB，过大  | 64（3 TB / 50 GB = 60，向上取整为 8 的倍数），每个 Tablet 约 47 GB |
 
-### 其他注意事项 {#other-considerations}
+### 其他注意事项 \{#other-considerations}
 
 - **分桶数针对的是单个分区**。分桶数是每个分区各自的 Tablet 数，而导入和查询往往只涉及少数分区（例如最新一天），所以上述规则要按单个分区来满足。同时，表的 Tablet 总数等于分区数乘以分桶数。如果分区数据量普遍很小，导致 Tablet 总数过多，可以考虑调大分区粒度，参见 [分区](./partitioning.md)。
 - **分桶键**：仍需选择基数高、分布均匀的列，避免数据倾斜，参见 [分桶](./bucketing.md)。
@@ -115,7 +115,7 @@ PARTITION BY date_trunc('day', sale_date)
 DISTRIBUTED BY HASH(customer_id) BUCKETS 32;
 ```
 
-## 多租户数据倾斜明显时，考虑 Range 分桶 {#range-bucketing}
+## 多租户数据倾斜明显时，考虑 Range 分桶 \{#range-bucketing}
 
 ### Hash 分桶无法消除租户间的数据倾斜
 
@@ -158,7 +158,7 @@ CREATE TABLE orders (
 PRIMARY KEY (tenant_id, created_time, id);
 ```
 
-## 主键表 {#primary-key-tables}
+## 主键表 \{#primary-key-tables}
 
 ### 混合索引：导入和 Compaction 阶段提前生成索引
 

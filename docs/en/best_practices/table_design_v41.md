@@ -84,7 +84,7 @@ The following examples assume a cluster with 8 CN nodes:
 | 400 GB                     | 16                       | 25 GB       | 16 |
 | 3 TB                       | 16                       | About 190 GB, too large | 64 (3 TB / 50 GB = 60, rounded up to a multiple of 8), about 47 GB per tablet |
 
-### Other considerations {#other-considerations}
+### Other considerations \{#other-considerations}
 
 - **The bucket count applies to each partition.** The bucket count is the number of tablets in each partition, and loads and queries often touch only a few partitions (for example, the latest day), so apply the rules above to a single partition. Meanwhile, the total number of tablets of a table is the number of partitions multiplied by the bucket count. If most partitions hold little data and the total number of tablets grows too large, consider a coarser partition granularity. See [Partitioning](./partitioning.md).
 - **Bucketing key**: Still choose a column with high cardinality and even distribution to avoid data skew. See [Bucketing](./bucketing.md).
@@ -115,7 +115,7 @@ PARTITION BY date_trunc('day', sale_date)
 DISTRIBUTED BY HASH(customer_id) BUCKETS 32;
 ```
 
-## Consider range bucketing for skewed multi-tenant data {#range-bucketing}
+## Consider range bucketing for skewed multi-tenant data \{#range-bucketing}
 
 ### Hash bucketing cannot remove skew between tenants
 
