@@ -828,6 +828,50 @@ public class IcebergApiConverterTest {
         assertFalse(metrics.upperBounds().containsKey(2));
     }
 
+    // BE reports bounds for every Parquet leaf column, including fields nested in a struct. Those decimal bounds
+    // must be converted the same way as top-level ones: left little-endian, a reader decodes decimal(9,2) bound
+    // -123.45 as a different value and may skip a file that matches. Non-decimal bounds stay as they are.
+    @Test
+    public void testBuildDataFileMetricsNestedDecimalBounds() {
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "s", Types.StructType.of(
+                        Types.NestedField.optional(3, "d32", Types.DecimalType.of(9, 2)),
+                        Types.NestedField.optional(4, "d64", Types.DecimalType.of(18, 5)),
+                        Types.NestedField.optional(5, "d128", Types.DecimalType.of(38, 5)))));
+        Table nativeTable = mock(Table.class);
+        when(nativeTable.schema()).thenReturn(schema);
+
+        Map<Integer, ByteBuffer> lowerBounds = new HashMap<>();
+        Map<Integer, ByteBuffer> upperBounds = new HashMap<>();
+        lowerBounds.put(1, rawLittleEndianStat(7, 4));
+        upperBounds.put(1, rawLittleEndianStat(70000, 4));
+        lowerBounds.put(3, rawLittleEndianStat(-12345L, 4));
+        upperBounds.put(3, rawLittleEndianStat(123456L, 4));
+        lowerBounds.put(4, rawLittleEndianStat(150000L, 8));
+        upperBounds.put(4, rawLittleEndianStat(999999999999L, 8));
+        lowerBounds.put(5, rawPaddedBigEndianStat(-150000L, 16));
+        upperBounds.put(5, rawPaddedBigEndianStat(250000L, 16));
+
+        TIcebergColumnStats columnStats = new TIcebergColumnStats();
+        columnStats.setLower_bounds(lowerBounds);
+        columnStats.setUpper_bounds(upperBounds);
+        TIcebergDataFile dataFile = new TIcebergDataFile();
+        dataFile.setFormat("parquet");
+        dataFile.setColumn_stats(columnStats);
+
+        Metrics metrics = IcebergApiConverter.buildDataFileMetrics(dataFile, nativeTable);
+
+        assertMinimalDecimalBound(metrics.lowerBounds().get(3), 9, 2, -12345L);
+        assertMinimalDecimalBound(metrics.upperBounds().get(3), 9, 2, 123456L);
+        assertMinimalDecimalBound(metrics.lowerBounds().get(4), 18, 5, 150000L);
+        assertMinimalDecimalBound(metrics.upperBounds().get(4), 18, 5, 999999999999L);
+        assertMinimalDecimalBound(metrics.lowerBounds().get(5), 38, 5, -150000L);
+        assertMinimalDecimalBound(metrics.upperBounds().get(5), 38, 5, 250000L);
+        assertEquals(7, (int) Conversions.fromByteBuffer(Types.IntegerType.get(), metrics.lowerBounds().get(1)));
+        assertEquals(70000, (int) Conversions.fromByteBuffer(Types.IntegerType.get(), metrics.upperBounds().get(1)));
+    }
+
     // Mimics ParquetFileWriter::_statistics' EncodeMin/EncodeMax for decimal32/decimal64: the raw
     // native-endian (little-endian) fixed-width Parquet INT32/INT64 physical statistic.
     private static ByteBuffer rawLittleEndianStat(long unscaledValue, int width) {
