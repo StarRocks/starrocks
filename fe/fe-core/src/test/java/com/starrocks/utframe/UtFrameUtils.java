@@ -106,11 +106,8 @@ import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
 import com.starrocks.sql.analyzer.AnalyzerUtils;
 import com.starrocks.sql.analyzer.SemanticException;
 import com.starrocks.sql.analyzer.SetStmtAnalyzer;
-<<<<<<< HEAD
-import com.starrocks.sql.ast.CreateMaterializedViewStatement;
-=======
 import com.starrocks.sql.ast.AddPartitionClause;
->>>>>>> 34fb045 ([Enhancement] Replay automatic/expression partitions in query dump (#76435))
+import com.starrocks.sql.ast.CreateMaterializedViewStatement;
 import com.starrocks.sql.ast.CreateViewStmt;
 import com.starrocks.sql.ast.DeleteStmt;
 import com.starrocks.sql.ast.DmlStmt;
