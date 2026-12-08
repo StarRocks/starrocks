@@ -1004,6 +1004,70 @@ TEST_F(ThreadPoolTest, ThreadPoolShutdownWithTaskAbandoned) {
     EXPECT_EQ(cancel_count + run_count, task_num * 2);
 }
 
+// ThreadPool::shutdown() discards the tasks still queued on a token and then lets the token's wait() return as
+// usual, which callers took to mean every task ran (#84549). wait_and_check_dropped() must report the dropped ones.
+TEST_F(ThreadPoolTest, TokenWaitAndCheckDroppedAfterPoolShutdown) {
+    ASSERT_TRUE(rebuild_pool_with_min_max(1, 1).ok());
+    auto token = _pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
+    CountDownLatch started(1), release(1);
+    std::atomic<int> ran{0};
+    // Holds the only worker, so the tasks below stay queued.
+    ASSERT_TRUE(token->submit_func([&] {
+                         started.count_down();
+                         release.wait();
+                         ++ran;
+                     }).ok());
+    started.wait();
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(token->submit_func([&] { ++ran; }).ok());
+    }
+
+    // shutdown() waits for the running task, so it has to run on another thread.
+    std::thread stop_async([&] { _pool->shutdown(); });
+    // The pool status changes in the same critical section that discards the queued tasks.
+    Awaitility().timeout(10 * 1000 * 1000).until([&] { return !_pool->is_pool_status_ok(); });
+    release.count_down();
+    stop_async.join();
+
+    auto st = token->wait_and_check_dropped();
+    ASSERT_TRUE(st.is_aborted()) << st;
+    ASSERT_NE(std::string::npos, st.to_string().find("4 queued tasks were dropped")) << st;
+    ASSERT_EQ(1, ran.load());
+}
+
+TEST_F(ThreadPoolTest, TokenWaitAndCheckDroppedAfterTokenShutdown) {
+    ASSERT_TRUE(rebuild_pool_with_min_max(1, 1).ok());
+    auto token = _pool->new_token(ThreadPool::ExecutionMode::CONCURRENT);
+    std::atomic<int> ran{0};
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(token->submit_func([&] { ++ran; }).ok());
+    }
+    // Nothing dropped: same as wait().
+    ASSERT_TRUE(token->wait_and_check_dropped().ok());
+    ASSERT_EQ(3, ran.load());
+
+    CountDownLatch started(1), release(1);
+    ASSERT_TRUE(token->submit_func([&] {
+                         started.count_down();
+                         release.wait();
+                         ++ran;
+                     }).ok());
+    started.wait();
+    ASSERT_TRUE(token->submit_func([&] { ++ran; }).ok());
+    ASSERT_EQ(1, _pool->num_queued_tasks());
+    // ThreadPoolToken::shutdown() also waits for the running task. It takes the queued task off the pool's count
+    // in the same critical section that discards it.
+    std::thread stop_async([&] { token->shutdown(); });
+    Awaitility().timeout(10 * 1000 * 1000).until([&] { return _pool->num_queued_tasks() == 0; });
+    release.count_down();
+    stop_async.join();
+
+    auto st = token->wait_and_check_dropped();
+    ASSERT_TRUE(st.is_aborted()) << st;
+    ASSERT_NE(std::string::npos, st.to_string().find("1 queued tasks were dropped")) << st;
+    ASSERT_EQ(4, ran.load());
+}
+
 /*
 TEST_F(ThreadPoolTest, TestLIFOThreadWakeUps) {
     const int kNumThreads = 10;
