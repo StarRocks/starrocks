@@ -811,6 +811,10 @@ public class ColocateTableBalancer extends LeaderDaemon {
         long totalHeldTimeNs = 0L;
         TABLE:
         for (Long tableId : tableIds) {
+            if (Thread.currentThread().isInterrupted()) {
+                isAborted = true;
+                break TABLE;
+            }
             if (isUrgent && !globalStateMgr.getTabletChecker().isUrgentTable(ctx.db.getId(), tableId)) {
                 continue;
             }
@@ -834,6 +838,10 @@ public class ColocateTableBalancer extends LeaderDaemon {
                         .stream().map(Partition::getId).collect(Collectors.toList());
                 PARTITION:
                 for (Long partitionId : partitionIds) {
+                    if (Thread.currentThread().isInterrupted()) {
+                        isAborted = true;
+                        break TABLE;
+                    }
                     ctx.partition = globalStateMgr.getLocalMetastore()
                             .getPartitionIncludeRecycleBin(ctx.olapTable, partitionId);
                     if (ctx.partition == null) {
@@ -1064,14 +1072,23 @@ public class ColocateTableBalancer extends LeaderDaemon {
         // check each group
         Set<GroupId> groupIds = colocateIndex.getAllGroupIds();
         for (GroupId groupId : groupIds) {
+            if (Thread.currentThread().isInterrupted()) {
+                break;
+            }
             try {
                 ColocateMatchResult urgentResult =
                         matchOneGroupUrgent(groupId, globalStateMgr, colocateIndex, tabletScheduler);
                 lockTotalTime += urgentResult.lockTotalTime;
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
+                }
 
                 ColocateMatchResult nonUrgentResult =
                         matchOneGroupNonUrgent(groupId, globalStateMgr, colocateIndex, tabletScheduler);
                 lockTotalTime += nonUrgentResult.lockTotalTime;
+                if (Thread.currentThread().isInterrupted()) {
+                    break;
+                }
 
                 if (urgentResult.status == Status.UNSTABLE || nonUrgentResult.status == Status.UNSTABLE) {
                     colocateIndex.markGroupUnstable(groupId, true);

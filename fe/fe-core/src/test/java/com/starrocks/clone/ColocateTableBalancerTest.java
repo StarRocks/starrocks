@@ -47,6 +47,7 @@ import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Database;
 import com.starrocks.catalog.DistributionInfo;
 import com.starrocks.catalog.LocalTablet;
+import com.starrocks.catalog.LocalTablet.TabletHealthStatus;
 import com.starrocks.catalog.MaterializedIndex;
 import com.starrocks.catalog.OlapTable;
 import com.starrocks.catalog.Partition;
@@ -55,7 +56,9 @@ import com.starrocks.catalog.TabletInvertedIndex;
 import com.starrocks.clone.BalanceStat.BalanceType;
 import com.starrocks.common.Config;
 import com.starrocks.common.FeConstants;
+import com.starrocks.common.Pair;
 import com.starrocks.common.jmockit.Deencapsulation;
+import com.starrocks.common.util.concurrent.lock.YieldableLock;
 import com.starrocks.leader.TabletCollector;
 import com.starrocks.load.routineload.RoutineLoadTaskScheduler;
 import com.starrocks.qe.ConnectContext;
@@ -83,9 +86,11 @@ import org.junit.jupiter.api.TestMethodOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 @TestMethodOrder(MethodName.class)
@@ -1221,6 +1226,103 @@ public class ColocateTableBalancerTest {
             Assertions.assertTrue(colocateIndex.isGroupUnstable(gid2), "Cross-DB colocated group must be marked unstable");
         } finally {
             clusterInfo.dropBackend(extraBe);
+            colocateIndex.removeTable(t1.getId(), t1, false);
+            colocateIndex.removeTable(t2.getId(), t2, false);
+        }
+    }
+
+    @Test
+    public void testMatchGroupsStopsImmediatelyWhenInterruptedDuringBlockingAdd() throws Exception {
+        starRocksAssert.withDatabase("db_match_groups_intr").useDatabase("db_match_groups_intr")
+                .withTable("CREATE TABLE db_match_groups_intr.t_intr_1(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_intr_1');")
+                .withTable("CREATE TABLE db_match_groups_intr.t_intr_2(id INT NOT NULL) " +
+                        "distributed by hash(`id`) buckets 1 " +
+                        "properties('replication_num' = '1', 'colocate_with' = 'grp_intr_2');");
+
+        GlobalStateMgr globalStateMgr = GlobalStateMgr.getCurrentState();
+        Database db = globalStateMgr.getLocalMetastore().getDb("db_match_groups_intr");
+        OlapTable t1 = (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_intr_1");
+        OlapTable t2 = (OlapTable) globalStateMgr.getLocalMetastore().getTable(db.getFullName(), "t_intr_2");
+        ColocateTableIndex colocateIndex = globalStateMgr.getColocateTableIndex();
+        GroupId group1 = colocateIndex.getGroup(t1.getId());
+        GroupId group2 = colocateIndex.getGroup(t2.getId());
+
+        try {
+            // Make group1 mismatched so it enters blockingAddTabletCtxToScheduler
+            colocateIndex.addBackendsPerBucketSeq(group1,
+                    Lists.<List<Long>>newArrayList(Lists.newArrayList(99999999L)));
+            // Keep group2 healthy but currently marked unstable so scanning it would emit markGroupStable EditLog
+            colocateIndex.markGroupUnstable(group2, false);
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(group2));
+
+            Set<GroupId> scannedGroupIds = new HashSet<>();
+            AtomicInteger editLogMarkCalls = new AtomicInteger(0);
+            new MockUp<ColocateTableIndex>() {
+                @Mock
+                public Set<GroupId> getAllGroupIds() {
+                    LinkedHashSet<GroupId> ordered = new LinkedHashSet<>();
+                    ordered.add(group1);
+                    ordered.add(group2);
+                    return ordered;
+                }
+
+                @Mock
+                public List<Long> getAllTableIds(mockit.Invocation inv, GroupId groupId) {
+                    scannedGroupIds.add(groupId);
+                    return inv.proceed(groupId);
+                }
+
+                @Mock
+                public void markGroupStable(mockit.Invocation inv, GroupId groupId, boolean needEditLog) {
+                    if (needEditLog) {
+                        editLogMarkCalls.incrementAndGet();
+                    }
+                    inv.proceed(groupId, needEditLog);
+                }
+
+                @Mock
+                public void markGroupUnstable(mockit.Invocation inv, GroupId groupId, boolean needEditLog) {
+                    if (needEditLog) {
+                        editLogMarkCalls.incrementAndGet();
+                    }
+                    inv.proceed(groupId, needEditLog);
+                }
+            };
+
+            new MockUp<LocalTablet>() {
+                @Mock
+                public boolean readyToBeRepaired(TabletHealthStatus status, TabletSchedCtx.Priority priority) {
+                    return true;
+                }
+            };
+
+            AtomicInteger blockingAddCalls = new AtomicInteger(0);
+            new MockUp<TabletScheduler>() {
+                @Mock
+                public Pair<Boolean, Long> blockingAddTabletCtxToScheduler(TabletSchedCtx ctx, boolean force,
+                                                                           YieldableLock heldLock) {
+                    blockingAddCalls.incrementAndGet();
+                    Thread.currentThread().interrupt();
+                    return Pair.create(false, 10L);
+                }
+            };
+
+            Deencapsulation.invoke(balancer, "matchGroups");
+
+            Assertions.assertTrue(Thread.currentThread().isInterrupted(),
+                    "Interrupt status must remain set for caller");
+            Assertions.assertEquals(1, blockingAddCalls.get(),
+                    "Should only attempt blockingAdd once before aborting on interrupt");
+            Assertions.assertFalse(scannedGroupIds.contains(group2),
+                    "matchGroups must stop immediately without scanning remaining groups");
+            Assertions.assertEquals(0, editLogMarkCalls.get(),
+                    "matchGroups must not emit EditLog writes on an interrupted thread");
+            Assertions.assertTrue(colocateIndex.isGroupUnstable(group2),
+                    "Remaining group must not be marked stable after interrupt");
+        } finally {
+            Thread.interrupted();
             colocateIndex.removeTable(t1.getId(), t1, false);
             colocateIndex.removeTable(t2.getId(), t2, false);
         }
