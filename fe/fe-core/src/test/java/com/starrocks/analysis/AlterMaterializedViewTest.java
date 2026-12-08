@@ -230,6 +230,67 @@ public class AlterMaterializedViewTest extends MVTestBase  {
     }
 
     @Test
+    public void testAlterRejectsSessionPropertyValuesARefreshCannotApply() throws Exception {
+        starRocksAssert.withMaterializedView("CREATE MATERIALIZED VIEW mv_session_value DISTRIBUTED BY HASH(v1) "
+                + "BUCKETS 1 REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1', 'session.enable_spill' = 'false') "
+                + "AS SELECT v1, v2 FROM t0");
+        try {
+            Map<String, String> properties = starRocksAssert.getMv("test", "mv_session_value")
+                    .getTableProperty().getProperties();
+            for (String property : List.of("'session.enable_spill' = 'abc'", "'session.enable_spill' = ''",
+                    "'session.enable_spill' = 'yes'", "'session.pipeline_dop' = 'abc'", "'session.pipeline_dop' = ''",
+                    "'session.pipeline_dop' = '1.5'")) {
+                Exception e = assertThrows(SemanticException.class, () -> starRocksAssert.alterMvProperties(
+                        "ALTER MATERIALIZED VIEW mv_session_value SET (" + property + ")"));
+                Assertions.assertTrue(e.getMessage().contains("Invalid value"), e.getMessage());
+                Assertions.assertEquals("false", properties.get("session.enable_spill"));
+                Assertions.assertNull(properties.get("session.pipeline_dop"));
+            }
+
+            for (String value : List.of("true", "FALSE", "On", "off", "1", "0")) {
+                starRocksAssert.alterMvProperties(
+                        "ALTER MATERIALIZED VIEW mv_session_value SET ('session.enable_spill' = '" + value + "')");
+                Assertions.assertEquals(value, properties.get("session.enable_spill"));
+            }
+            starRocksAssert.alterMvProperties("ALTER MATERIALIZED VIEW mv_session_value SET ('session.pipeline_dop' = '4')");
+            Assertions.assertEquals("4", properties.get("session.pipeline_dop"));
+            for (String value : List.of("not_a_strategy", "")) {
+                starRocksAssert.alterMvProperties(
+                        "ALTER MATERIALIZED VIEW mv_session_value SET ('session.ivm_aggregate_strategy' = '" + value + "')");
+                Assertions.assertEquals(value, properties.get("session.ivm_aggregate_strategy"));
+            }
+        } finally {
+            starRocksAssert.dropMaterializedView("mv_session_value");
+        }
+    }
+
+    @Test
+    public void testCreateRejectsSessionPropertyValuesARefreshCannotApply() throws Exception {
+        String create = "CREATE MATERIALIZED VIEW mv_session_value DISTRIBUTED BY HASH(v1) BUCKETS 1 "
+                + "REFRESH DEFERRED MANUAL PROPERTIES ('replication_num' = '1', %s) AS SELECT v1, v2 FROM t0";
+        for (String property : List.of("'session.enable_spill' = 'abc'", "'session.enable_spill' = ''",
+                "'session.pipeline_dop' = 'abc'")) {
+            Exception e = assertThrows(Exception.class,
+                    () -> starRocksAssert.withMaterializedView(String.format(create, property)));
+            Assertions.assertTrue(e.getMessage().contains("Invalid value"), e.getMessage());
+            Assertions.assertNull(GlobalStateMgr.getCurrentState().getLocalMetastore()
+                    .getTable("test", "mv_session_value"));
+        }
+
+        starRocksAssert.withMaterializedView(String.format(create,
+                "'session.enable_spill' = 'ON', 'session.pipeline_dop' = '2', 'session.ivm_aggregate_strategy' = ''"));
+        try {
+            Map<String, String> properties = starRocksAssert.getMv("test", "mv_session_value")
+                    .getTableProperty().getProperties();
+            Assertions.assertEquals("ON", properties.get("session.enable_spill"));
+            Assertions.assertEquals("2", properties.get("session.pipeline_dop"));
+            Assertions.assertEquals("", properties.get("session.ivm_aggregate_strategy"));
+        } finally {
+            starRocksAssert.dropMaterializedView("mv_session_value");
+        }
+    }
+
+    @Test
     public void testAlterMVProperties() throws Exception {
         {
             String alterMvSql = "alter materialized view mv1 set (\"session.query_timeout\" = \"10000\")";
