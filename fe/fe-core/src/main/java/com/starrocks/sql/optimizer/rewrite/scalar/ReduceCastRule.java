@@ -165,14 +165,8 @@ public class ReduceCastRule extends TopDownScalarOperatorRewriteRule {
             return false;
         }
 
-<<<<<<< HEAD
-        // x -> boolean maps every non-zero value to 1.
-        // e.g. cast(cast(2 as boolean) as int) must stay 1, not 2
-        if (child.isBoolean() && !grandChild.isBoolean()) {
-=======
         // the size check below misses this: getTypeSize() reports 8 bytes for FLOAT, DOUBLE and BIGINT
         if (isValueChangingCast(grandChild, child)) {
->>>>>>> f9d4d76 ([BugFix] Keep the inner cast when reducing a lossy float to integral cast (#78238))
             return false;
         }
 
