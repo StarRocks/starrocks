@@ -113,6 +113,8 @@ import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.rewrite.ExternalScanPredicates;
 import com.starrocks.sql.optimizer.rule.transformation.ListPartitionPruner;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.PartitionStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.statistic.AnalyzeMgr;
 import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.system.ComputeNode;
@@ -2926,6 +2928,40 @@ public class IcebergMetadata implements ConnectorMetadata {
         return withAppliedConjuncts((IcebergTable) table, predicate, statistics);
     }
 
+    @Override
+    public PartitionStatsPlan planPartitionStatistics(ScanStatsRequest request) {
+        if (!properties.enableGetTableStatsFromExternalMetadata() || request.versionRange() == null
+                || request.versionRange().isEmpty() || !request.versionRange().end().isPresent()
+                || request.isIncrementalRead() || request.predicate() == null || request.limit() >= 0
+                || request.session().getSessionVariable().enableIcebergColumnStatistics()
+                || planMode(ConnectContext.get()) == PlanMode.DISTRIBUTED
+                || isSmallSnapshotForFileLevelStats((IcebergTable) request.table(), request.versionRange())) {
+            return null;
+        }
+        try (IcebergPlanningIoStats.Scope ignored = enterTableIo(request.table())) {
+            PartitionStatsPlan plan = IcebergPartitionStatsSource.plan(request, icebergCatalog);
+            if (plan == null) {
+                return null;
+            }
+            Tracers.record(EXTERNAL, "ICEBERG.partitionStats.manifestEntries", String.valueOf(plan.manifestEntries()));
+            Tracers.record(EXTERNAL, "ICEBERG.partitionStats.manifests", String.valueOf(plan.manifests()));
+            return new PartitionStatsPlan(plan.manifests(), plan.manifestEntries(), plan.appliedConjuncts(), () -> {
+                try (IcebergPlanningIoStats.Scope scope = enterTableIo(request.table());
+                        Timer timer = Tracers.watchScope(EXTERNAL, "ICEBERG.partitionStats")) {
+                    Statistics result = plan.collect().get();
+                    Tracers.record(EXTERNAL, "ICEBERG.partitionStats.result", result == null ? "declined" : "collected");
+                    return result;
+                } catch (RuntimeException e) {
+                    LOG.warn("Failed to collect Iceberg partition statistics; using the existing statistics source", e);
+                    return null;
+                }
+            });
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to plan Iceberg partition statistics; using the existing statistics source", e);
+            return null;
+        }
+    }
+
     // Report, with the statistics, the conjuncts their row count already includes. They are decided here, from the
     // statistics this connector computed, so a caller that merges in statistics from elsewhere (ANALYZE column
     // statistics) cannot change the answer.
@@ -3042,7 +3078,8 @@ public class IcebergMetadata implements ConnectorMetadata {
                 // Manifest row-count metadata incomplete → fall back to planFiles.
                 return fileGranular(getCardinalityFromPlanFiles(icebergTable, columns, predicate, limit, version));
             }
-            return statisticProvider.buildRowCountStatistics(columns, rowCount);
+            return Statistics.buildFrom(statisticProvider.buildRowCountStatistics(columns, rowCount))
+                    .setRowCountGranularity(Statistics.RowCountGranularity.MANIFEST).build();
         }
     }
 

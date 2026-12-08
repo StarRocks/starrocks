@@ -3827,6 +3827,13 @@ public class Config extends ConfigBase {
     public static long iceberg_column_statistics_auto_max_data_files = 50000L;
 
     /**
+     * Maximum physical manifest entries enumerated for partition row counts; 0 disables this source. The source also
+     * opens at most one data manifest per 500 budgeted entries.
+     */
+    @ConfField(mutable = true)
+    public static long iceberg_partition_stats_max_manifest_entries = 50_000L;
+
+    /**
      * Share of the FE heap for one cache of the data files of cached Iceberg manifests, shared by all Iceberg
      * catalogs, so it bounds their total however many catalogs there are. 0 (the default) keeps a cache per
      * catalog, sized by the catalog property iceberg_data_file_cache_memory_usage_ratio; above 0 that property is
