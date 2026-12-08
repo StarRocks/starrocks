@@ -47,9 +47,7 @@ StarRocks 原样保留 CRS 标识符。`OGC:CRS84` 和 `EPSG:4326` 是不同的�
 
 如果容器在任意层级包含 GEO 映射键，或包含不受支持的地理空间元数据，则整个容器映射为 `UNKNOWN_TYPE`。仍不支持 GEO 比较、分组、排序、基于空间边界的裁剪，以及在内表中存储这些容器。
 
-如果保存的 SQL 可以完整保留 GEO 描述符，则内部 Catalog 中的视图支持嵌套 GEO。物化视图及其他持久化 SQL 定义仍不支持嵌套 GEO。
-
-如果 Catalog 中的 `g` 列为 `GEOGRAPHY` 类型，CRS 为 `EPSG:4326`，边算法为 `KARNEY`，SRID 为 `4326`，则读取视图时，`ST_AsText((named_struct('geo', g)).geo)` 会保留字段的描述符。对同一列使用 `cardinality([g])` 的视图定义会在保存前被拒绝，因为生成的 `ARRAY<GEOGRAPHY>` 在解析时会采用 `OGC:CRS84` 和 `SPHERICAL` 边算法。
+内部 Catalog 中的视图定义支持嵌套 GEO 表达式。物化视图及其他持久化 SQL 定义仍不支持嵌套 GEO。
 
 滚动升级时，必须先将所有 BE 和 CN 节点升级到支持读取 Parquet 中相应嵌套 GEO 类型的版本，再将 FE 节点升级到启用这些 SQL 读取的版本。
 

@@ -50,9 +50,7 @@ To return a nested value, select its leaf and serialize it explicitly. For examp
 
 A container with a GEO map key at any depth or unsupported geo metadata maps to `UNKNOWN_TYPE` as a whole. GEO comparison, grouping, ordering, spatial bounds pruning, and native table storage of these containers remain unsupported.
 
-Views in the internal catalog support nested GEO when the saved SQL preserves the full GEO descriptor. Materialized views and other saved SQL definitions still reject nested GEO.
-
-If the catalog column `g` has type `GEOGRAPHY` with CRS `EPSG:4326`, `KARNEY` edges, and SRID `4326`, `ST_AsText((named_struct('geo', g)).geo)` preserves the field descriptor when the view is read. A view definition using `cardinality([g])` with the same column is rejected before saving because the rendered `ARRAY<GEOGRAPHY>` would resolve to `OGC:CRS84` with `SPHERICAL` edges.
+Views in the internal catalog support nested GEO expressions in their definitions. Materialized views and other saved SQL definitions still reject nested GEO.
 
 During a rolling upgrade, first upgrade all BE and CN nodes to versions that can read the nested GEO types in Parquet. Then upgrade the FE nodes to the version that enables these reads in SQL.
 

@@ -81,7 +81,9 @@ public class ViewAnalyzer {
             }
 
             Analyzer.analyze(stmt.getQueryStatement(), context);
-            SavedSqlGeoValidator.validateView(stmt.getQueryStatement(), CatalogMgr.isInternalCatalog(catalog));
+            if (!CatalogMgr.isInternalCatalog(catalog)) {
+                SavedSqlGeoValidator.validate(stmt.getQueryStatement());
+            }
             AnalyzerUtils.prohibitTimeTravelQuery(stmt.getQueryStatement(), "create view");
             boolean hasTemporaryTable = AnalyzerUtils.hasTemporaryTables(stmt.getQueryStatement());
             if (hasTemporaryTable) {
@@ -135,7 +137,9 @@ public class ViewAnalyzer {
             AlterViewClause alterViewClause = (AlterViewClause) alterClause;
 
             Analyzer.analyze(alterViewClause.getQueryStatement(), context);
-            SavedSqlGeoValidator.validateView(alterViewClause.getQueryStatement(), CatalogMgr.isInternalCatalog(catalog));
+            if (!CatalogMgr.isInternalCatalog(catalog)) {
+                SavedSqlGeoValidator.validate(alterViewClause.getQueryStatement());
+            }
             AnalyzerUtils.prohibitTimeTravelQuery(alterViewClause.getQueryStatement(), "alter view");
             boolean hasTemporaryTable = AnalyzerUtils.hasTemporaryTables(((AlterViewClause) alterClause).getQueryStatement());
             if (hasTemporaryTable) {

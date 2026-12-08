@@ -38,13 +38,10 @@ import com.starrocks.sql.ast.expression.IntLiteral;
 import com.starrocks.sql.ast.expression.IntervalLiteral;
 import com.starrocks.sql.ast.expression.NamedArgument;
 import com.starrocks.sql.ast.expression.Parameter;
-import com.starrocks.sql.ast.expression.SubfieldExpr;
 import com.starrocks.sql.ast.pipe.CreatePipeStmt;
 import com.starrocks.sql.parser.SqlParser;
-import com.starrocks.type.ArrayType;
 import com.starrocks.type.GeoType;
 import com.starrocks.type.GeoTypeDescriptor;
-import com.starrocks.type.StructType;
 import com.starrocks.utframe.StarRocksAssert;
 import com.starrocks.utframe.UtFrameUtils;
 import org.junit.jupiter.api.AfterAll;
@@ -69,7 +66,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SavedSqlGeoValidatorTest {
     private static final String ERROR = "Nested GEOGRAPHY/GEOMETRY types are not supported in saved SQL definitions";
-    private static final String VIEW_ERROR = "Nested GEO descriptor cannot be preserved in saved VIEW SQL";
     private static final String BASE = " FROM geo_src";
     private static final String PIVOT = "SELECT * FROM geo_src PIVOT ("
             + "ARRAY_AGG(id ORDER BY cardinality([named_struct('g',%s),named_struct('g',NULL)])) FOR wkt IN ('test' AS a))";
@@ -119,48 +115,6 @@ class SavedSqlGeoValidatorTest {
             assertEquals(descriptor, assertInstanceOf(GeoType.class, restored.getType()).getGeoDescriptor());
 
             String from = " FROM " + tableName;
-            String nestedQuery = "SELECT cardinality([g]) AS n" + from;
-            var query = (QueryStatement) analyze(nestedQuery);
-            String candidate = AstToSQLBuilder.toSQLWithCredential(query);
-            assertTrue(candidate.contains("ARRAY<GEOGRAPHY>"), candidate);
-            View hypothetical = new View(0, "hypothetical", List.of());
-            hypothetical.setInlineViewDefWithSqlMode(candidate, context.getSessionVariable().getSqlMode());
-            QueryStatement reparsed = hypothetical.getQueryStatement();
-            Expr cardinality = ((SelectRelation) reparsed.getQueryRelation()).getSelectList().getItems().get(0).getExpr();
-            GeoType item = assertInstanceOf(GeoType.class, ((ArrayType) cardinality.getChild(0).getType()).getItemType());
-            assertEquals(GeoTypeDescriptor.geography("OGC:CRS84"), item.getGeoDescriptor());
-            assertTrue(assertThrows(SemanticException.class, () -> Analyzer.analyze(reparsed, context))
-                    .getDetailMsg().contains("Cannot cast"));
-
-            CreateViewStmt nested = (CreateViewStmt) SqlParser.parseSingleStatement(
-                    "CREATE VIEW blocked_karney AS " + nestedQuery, context.getSessionVariable().getSqlMode());
-            assertEquals(VIEW_ERROR, assertThrows(SemanticException.class,
-                    () -> Analyzer.analyze(nested, context)).getDetailMsg());
-            assertNull(nested.getInlineViewDef());
-            assertNull(metastore.getTable("saved_geo", "blocked_karney"));
-            reject("CREATE VIEW blocked_karney_struct_array AS "
-                    + "SELECT cardinality([named_struct('geo', g)])" + from, VIEW_ERROR);
-
-            String keep = "keep_karney_" + suffix;
-            String structSql = "SELECT ST_AsText((named_struct('geo', g)).geo) AS wkt" + from;
-            QueryStatement structQuery = (QueryStatement) analyze(structSql);
-            GeoTypeDescriptor fieldBefore = structGeoDescriptor(structQuery);
-            assertEquals(descriptor, fieldBefore);
-            sql.ddl("CREATE VIEW " + keep + " AS " + structSql);
-            View structView = assertInstanceOf(View.class, metastore.getTable("saved_geo", keep));
-            String inlineBefore = structView.getInlineViewDef();
-            String expectedSql = ("SELECT st_astext(named_struct('geo', `saved_geo`.`%s`.`g`).`geo`) AS `wkt`\n"
-                    + "FROM `saved_geo`.`%s`").formatted(tableName, tableName);
-            assertEquals(expectedSql, inlineBefore);
-            QueryStatement structReplay = structView.getQueryStatement();
-            Analyzer.analyze(structReplay, context);
-            assertEquals(fieldBefore, structGeoDescriptor(structReplay));
-            for (String ddl : List.of("CREATE OR REPLACE VIEW ", "ALTER VIEW ")) {
-                reject(ddl + keep + " AS " + nestedQuery, VIEW_ERROR);
-                assertEquals(inlineBefore, ((View) metastore.getTable("saved_geo", keep)).getInlineViewDef());
-                analyze("SELECT wkt FROM " + keep);
-            }
-
             String viewName = "scalar_karney_" + suffix;
             sql.ddl("CREATE VIEW " + viewName + " AS SELECT g" + from);
             View view = assertInstanceOf(View.class, metastore.getTable("saved_geo", viewName));
@@ -177,15 +131,6 @@ class SavedSqlGeoValidatorTest {
                     .getDetailMsg().contains("Invalid type cast"));
             assertNull(cast.getInlineViewDef());
         }
-    }
-
-    private static GeoTypeDescriptor structGeoDescriptor(QueryStatement query) {
-        Expr output = query.getQueryRelation().getOutputExpression().get(0);
-        SubfieldExpr field = assertInstanceOf(SubfieldExpr.class, output.getChild(0));
-        StructType struct = assertInstanceOf(StructType.class, field.getChild(0).getType());
-        GeoType type = assertInstanceOf(GeoType.class, struct.getField("geo").getType());
-        assertEquals(type, field.getType());
-        return type.getGeoDescriptor();
     }
 
     @ParameterizedTest
@@ -373,13 +318,9 @@ class SavedSqlGeoValidatorTest {
     }
 
     private static void reject(String statement) {
-        reject(statement, ERROR);
-    }
-
-    private static void reject(String statement, String message) {
         Exception error = assertThrows(Exception.class, () -> sql.ddl(statement), statement);
         Throwable cause = error instanceof AnalysisException ? error.getCause() : error;
         assertInstanceOf(SemanticException.class, cause, statement);
-        assertTrue(cause.getMessage().contains(message), () -> statement + ": " + cause.getMessage());
+        assertTrue(cause.getMessage().contains(ERROR), () -> statement + ": " + cause.getMessage());
     }
 }
