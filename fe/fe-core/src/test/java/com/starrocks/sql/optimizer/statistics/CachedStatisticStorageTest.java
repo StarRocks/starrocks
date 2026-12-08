@@ -53,11 +53,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-<<<<<<< HEAD
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
-=======
->>>>>>> 3f34b33 ([Enhancement] Add timeout configuration for sync statistics load (#73902))
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -73,12 +70,9 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-<<<<<<< HEAD
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
-=======
 import java.util.function.Supplier;
->>>>>>> 3f34b33 ([Enhancement] Add timeout configuration for sync statistics load (#73902))
 
 public class CachedStatisticStorageTest {
     public static ConnectContext connectContext;
@@ -1054,7 +1048,6 @@ public class CachedStatisticStorageTest {
     }
 
     @Test
-<<<<<<< HEAD
     public void testRefreshConnectorTableColumnStatisticsBeforeReady() {
         Table table = connectContext.getGlobalStateMgr().getMetadataMgr()
                 .getTable(connectContext, "hive0", "tpch", "region");
@@ -1135,7 +1128,10 @@ public class CachedStatisticStorageTest {
             Assertions.assertNotNull(cache.synchronous().getIfPresent(key));
         } finally {
             FeConstants.enableUnitStatistics = enableUnitStatistics;
-=======
+        }
+    }
+
+    @Test
     @Timeout(5)
     public void testWaitForStatsFutureTimeout() {
         // GIVEN
@@ -1161,12 +1157,10 @@ public class CachedStatisticStorageTest {
         } finally {
             Config.enable_sync_statistics_load = originalEnabled;
             Config.sync_statistics_load_timeout_ms = originalTimeout;
->>>>>>> 3f34b33 ([Enhancement] Add timeout configuration for sync statistics load (#73902))
         }
     }
 
     @Test
-<<<<<<< HEAD
     public void testRefreshConnectorTableColumnStatisticsDropsOldValueWhenNotLoaded() {
         Table table = connectContext.getGlobalStateMgr().getMetadataMgr()
                 .getTable(connectContext, "hive0", "tpch", "region");
@@ -1225,7 +1219,10 @@ public class CachedStatisticStorageTest {
             Assertions.assertNull(cachedStatisticStorage.columnStatistics.synchronous().getIfPresent(key));
         } finally {
             FeConstants.enableUnitStatistics = enableUnitStatistics;
-=======
+        }
+    }
+
+    @Test
     @Timeout(5)
     public void testWaitForStatsFutureDisabled() {
         // GIVEN
@@ -1316,7 +1313,6 @@ public class CachedStatisticStorageTest {
         } finally {
             Config.enable_sync_statistics_load = originalEnabled;
             Config.sync_statistics_load_timeout_ms = originalTimeout;
->>>>>>> 3f34b33 ([Enhancement] Add timeout configuration for sync statistics load (#73902))
         }
     }
 }
