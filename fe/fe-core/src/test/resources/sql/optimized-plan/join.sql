@@ -144,12 +144,12 @@ CROSS JOIN (join-predicate [null] post-join-predicate [null])
 SELECT t2.v7 FROM  t0 right SEMI JOIN t1 on t0.v1=t1.v4, t2
 [result]
 CROSS JOIN (join-predicate [null] post-join-predicate [null])
-    RIGHT SEMI JOIN (join-predicate [1: v1 = 4: v4] post-join-predicate [null])
-        SCAN (columns[1: v1] predicate[1: v1 IS NOT NULL])
-        EXCHANGE SHUFFLE[4]
-            SCAN (columns[4: v4] predicate[null])
+    SCAN (columns[7: v7] predicate[null])
     EXCHANGE BROADCAST
-        SCAN (columns[7: v7] predicate[null])
+        RIGHT SEMI JOIN (join-predicate [1: v1 = 4: v4] post-join-predicate [null])
+            SCAN (columns[1: v1] predicate[1: v1 IS NOT NULL])
+            EXCHANGE SHUFFLE[4]
+                SCAN (columns[4: v4] predicate[null])
 [end]
 
 [sql]
