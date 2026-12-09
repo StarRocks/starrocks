@@ -219,11 +219,8 @@ public class LogicalWindowOperator extends LogicalOperator {
             builder.enforceSortColumns = windowOperator.enforceSortColumns;
             builder.useHashBasedPartition = windowOperator.useHashBasedPartition;
             builder.isSkewed = windowOperator.isSkewed;
-<<<<<<< HEAD
             builder.inputIsBinary = windowOperator.inputIsBinary;
-=======
             builder.forceMergeSort = windowOperator.forceMergeSort;
->>>>>>> 30772bd ([Enhancement] Add [merge_sort] window hint (#76903))
             builder.skewColumn = windowOperator.skewColumn;
             builder.skewValues = windowOperator.skewValues;
             return this;
