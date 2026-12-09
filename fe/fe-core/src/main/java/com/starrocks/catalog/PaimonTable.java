@@ -34,6 +34,7 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.stream.Collectors;
@@ -169,6 +170,16 @@ public class PaimonTable extends Table {
     @Override
     public List<String> getPartitionColumnNames() {
         return partColumnNames;
+    }
+
+    // Paimon partitions are identity partitions: a partition holds one value of every partition column.
+    @Override
+    public Map<String, Double> getPartitionColumnGranules() {
+        Map<String, Double> granules = new HashMap<>();
+        for (String name : getPartitionColumnNames()) {
+            granules.put(name.toLowerCase(Locale.ROOT), 0.0);
+        }
+        return granules;
     }
 
     @Override

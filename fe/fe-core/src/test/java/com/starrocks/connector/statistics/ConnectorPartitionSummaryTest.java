@@ -14,6 +14,7 @@
 
 package com.starrocks.connector.statistics;
 
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.Table;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.SimpleExecutor;
@@ -35,6 +36,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -182,5 +184,18 @@ public class ConnectorPartitionSummaryTest {
         assertEquals("a", summary.stringMax(1));
         assertEquals("b", summary.stringMin(2));
         assertNull(summary.stringMin(3));
+    }
+
+    // A summary keeps a hash of each partition's name, in the order of its other arrays
+    @Test
+    public void testPartitionNameHashes() {
+        Table table = new Table(1, "t", Table.TableType.HIVE, List.of(new Column("c", IntegerType.BIGINT)));
+        List<ConnectorPartitionSummaryLoader.Row> rows = List.of(
+                new ConnectorPartitionSummaryLoader.Row("c=1", "c", 10, 0, 1, "1", "1"),
+                new ConnectorPartitionSummaryLoader.Row("c=2", "c", 20, 0, 1, "2", "2"));
+        ConnectorPartitionSummary summary = ConnectorPartitionSummaryLoader.build(table, rows, 10).get("c");
+        assertArrayEquals(new long[] {ConnectorPartitionSummary.hashPartitionName("c=1"),
+                ConnectorPartitionSummary.hashPartitionName("c=2")}, summary.getPartitionNameHashes());
+        assertEquals(20, summary.rowCount(1));
     }
 }

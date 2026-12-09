@@ -182,8 +182,12 @@ public final class ConnectorPartitionSummaryLoader {
                 maxs[i] = toDouble(type, row.max());
             }
         }
+        long[] nameHashes = new long[n];
+        for (int i = 0; i < n; i++) {
+            nameHashes[i] = ConnectorPartitionSummary.hashPartitionName(rows.get(i).partitionName());
+        }
         return new ConnectorPartitionSummary(rowCounts, nullCounts, distinctCounts, mins, maxs, stringMins,
-                stringMaxs, hasher.hash().asLong());
+                stringMaxs, hasher.hash().asLong(), nameHashes);
     }
 
     // The same domain ColumnBasicStatsCacheLoader gives a column's min / max; NaN when absent or unreadable.
