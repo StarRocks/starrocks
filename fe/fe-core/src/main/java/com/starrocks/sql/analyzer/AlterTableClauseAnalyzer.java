@@ -1668,9 +1668,8 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
                         rangePartitionInfo.getPartitionColumnsSize(), cloneProperties);
                 if (!existPartitionNameSet.contains(singleRangePartitionDesc.getPartitionName())) {
                     if (singleRangePartitionDesc.isSystem()) {
-                        long enclosingId = rangePartitionInfo.getEnclosingPartitionId(
-                                table.getIdToColumn(), singleRangePartitionDesc,
-                                addPartitionClause.isTempPartition());
+                        long enclosingId = getEnclosingPartitionId(olapTable, rangePartitionInfo,
+                                singleRangePartitionDesc, addPartitionClause.isTempPartition());
                         if (enclosingId >= 0) {
                             Partition enclosingPartition = olapTable.getPartition(enclosingId);
                             if (enclosingPartition != null && rangePartitionNames != null) {
@@ -1718,6 +1717,34 @@ public class AlterTableClauseAnalyzer implements AstVisitorExtendInterface<Void,
             rangePartitionNames.clear();
             rangePartitionNames.addAll(deduped);
         }
+    }
+
+    /**
+     * The partition that takes a system desc's place because its range encloses the desc's, or -1: a formal
+     * partition, or a temporary partition of the same INSERT OVERWRITE (txn&lt;txn_id&gt;_&lt;name&gt;).
+     *
+     * <p>Another job's temporary partition is private to it, which loads it and swaps it in when it commits: handing
+     * it to this request would let a concurrent INSERT OVERWRITE of the same partition write into it and swap it in
+     * while its owner is still loading. Such an overwrite gets a temporary partition of its own instead, which
+     * checkAndCreateRange lets share the range. One overwrite keeps one temporary partition per range, though. A desc
+     * takes the name of the formal partition that holds its range, so once a REPLACE PARTITION with
+     * use_temp_partition_name renames that partition, the overwrite's next request for the range brings another name,
+     * and both temporary partitions would be swapped in at commit. A request that runs at the same time as the rename
+     * can still add a second one, which OlapTable.checkReplaceMatchPartitions then refuses to swap in.
+     */
+    private static long getEnclosingPartitionId(OlapTable olapTable, RangePartitionInfo rangePartitionInfo,
+                                                SingleRangePartitionDesc desc, boolean isTemp) throws DdlException {
+        if (!isTemp) {
+            return rangePartitionInfo.getEnclosingPartitionId(olapTable.getIdToColumn(), desc, false);
+        }
+        String txnPrefix = CatalogUtils.extractTxnPrefix(desc.getPartitionName());
+        if (txnPrefix == null) {
+            return -1;
+        }
+        return rangePartitionInfo.getEnclosingPartitionId(olapTable.getIdToColumn(), desc, true, partitionId -> {
+            Partition partition = olapTable.getPartition(partitionId);
+            return partition != null && partition.getName().startsWith(txnPrefix);
+        });
     }
 
     private List<SingleRangePartitionDesc> convertMultiRangePartitionDescToSingleRangePartitionDescs(

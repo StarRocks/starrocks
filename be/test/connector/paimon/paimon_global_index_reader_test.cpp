@@ -236,8 +236,8 @@ TEST(PaimonGlobalIndexReaderTest, ReadsAllSupportedNativeKeyTypesAndNullBounds) 
             ASSERT_NE(nullptr, meta.metadata);
             EXPECT_TRUE(valid_btree_metadata(std::string_view(meta.metadata->data(), meta.metadata->size())));
         }
-        auto reader =
-                create_segment_reader(*indexer.value(), "k", c.type, files, metas.value(), paimon::GetDefaultPool());
+        auto reader = create_segment_reader(*indexer.value(), "k", c.type, files, metas.value(), c.values->length(),
+                                            paimon::GetDefaultPool());
         ASSERT_TRUE(reader.ok()) << reader.status().ToString();
         auto match = reader.value()->VisitEqual(c.match);
         ASSERT_TRUE(match.ok()) << match.status().ToString();
@@ -245,8 +245,26 @@ TEST(PaimonGlobalIndexReaderTest, ReadsAllSupportedNativeKeyTypesAndNullBounds) 
         auto nulls = reader.value()->VisitIsNull();
         ASSERT_TRUE(nulls.ok()) << nulls.status().ToString();
         expect_ranges(nulls.value(), {{2, 2}});
-        auto unsupported =
-                create_segment_reader(*indexer.value(), "k", "decimal", files, metas.value(), paimon::GetDefaultPool());
+        auto not_nulls = reader.value()->VisitIsNotNull();
+        ASSERT_TRUE(not_nulls.ok()) << not_nulls.status().ToString();
+        expect_ranges(not_nulls.value(), {{0, 1}});
+        auto not_match = reader.value()->VisitNotEqual(c.match);
+        ASSERT_TRUE(not_match.ok()) << not_match.status().ToString();
+        expect_ranges(not_match.value(), {{0, 0}});
+        // Mirrors FE->BE shard metadata where per-file GlobalIndexIOMeta.row_count is omitted (-1).
+        std::vector<paimon::GlobalIndexIOMeta> metas_without_row_count;
+        for (const auto& m : metas.value()) {
+            metas_without_row_count.emplace_back(m.file_path, m.file_size, -1, m.metadata);
+        }
+        auto reader_without_meta_count =
+                create_segment_reader(*indexer.value(), "k", c.type, files, metas_without_row_count, c.values->length(),
+                                      paimon::GetDefaultPool());
+        ASSERT_TRUE(reader_without_meta_count.ok()) << reader_without_meta_count.status().ToString();
+        auto not_match_without_meta = reader_without_meta_count.value()->VisitNotEqual(c.match);
+        ASSERT_TRUE(not_match_without_meta.ok()) << not_match_without_meta.status().ToString();
+        expect_ranges(not_match_without_meta.value(), {{0, 0}});
+        auto unsupported = create_segment_reader(*indexer.value(), "k", "decimal", files, metas.value(),
+                                                 c.values->length(), paimon::GetDefaultPool());
         EXPECT_TRUE(unsupported.status().IsInvalid());
     }
 }

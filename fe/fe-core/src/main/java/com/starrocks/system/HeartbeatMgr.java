@@ -374,6 +374,9 @@ public class HeartbeatMgr extends LeaderDaemon {
                     if (tBackendInfo.isSetReboot_time()) {
                         backendHbResponse.setRebootTime(tBackendInfo.getReboot_time());
                     }
+                    if (tBackendInfo.isSetKafka_scan_range_supported()) {
+                        backendHbResponse.setKafkaScanRangeSupported(tBackendInfo.isKafka_scan_range_supported());
+                    }
                     backendHbResponse.setSupportLakeIndexFastPath(tBackendInfo.isSetSupport_lake_index_fast_path()
                             && tBackendInfo.isSupport_lake_index_fast_path());
                     return backendHbResponse;

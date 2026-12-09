@@ -232,16 +232,16 @@ PULSAR_SOURCE=pulsar-client-cpp-3.3.0
 PULSAR_MD5SUM="348b7e5ec39e50547668520d13a417a1"
 
 # zstd
-ZSTD_DOWNLOAD="https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"
-ZSTD_NAME=zstd-1.5.7.tar.gz
-ZSTD_SOURCE=zstd-1.5.7
-ZSTD_MD5SUM="780fc1896922b1bc52a4e90980cdda48"
+ZSTD_DOWNLOAD="https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz"
+ZSTD_NAME=zstd-1.6.0.tar.gz
+ZSTD_SOURCE=zstd-1.6.0
+ZSTD_MD5SUM="b9ed8b476cd65a9c0122d630684237fc"
 
 # brotli
-BROTLI_DOWNLOAD="https://github.com/google/brotli/archive/v1.0.9.tar.gz"
-BROTLI_NAME="brotli-1.0.9.tar.gz"
-BROTLI_SOURCE="brotli-1.0.9"
-BROTLI_MD5SUM="c2274f0c7af8470ad514637c35bcee7d"
+BROTLI_DOWNLOAD="https://github.com/google/brotli/archive/v1.2.1.tar.gz"
+BROTLI_NAME="brotli-1.2.1.tar.gz"
+BROTLI_SOURCE="brotli-1.2.1"
+BROTLI_MD5SUM="960bffba8ce7a63451cd700b8f0aaa10"
 
 # flatbuffers
 FLATBUFFERS_DOWNLOAD="https://github.com/google/flatbuffers/archive/v1.10.0.tar.gz"
@@ -315,6 +315,12 @@ RAGEL_DOWNLOAD="https://www.colm.net/files/ragel/ragel-6.10.tar.gz"
 RAGEL_NAME="ragel-6.10.tar.gz"
 RAGEL_SOURCE="ragel-6.10"
 RAGEL_MD5SUM="748cae8b50cffe9efcaa5acebc6abf0d"
+
+# HYPERSCAN provided by vectorscan
+HYPERSCAN_DOWNLOAD="https://github.com/VectorCamp/vectorscan/archive/refs/tags/vectorscan/5.4.14.tar.gz"
+HYPERSCAN_NAME="vectorscan-5.4.14.tar.gz"
+HYPERSCAN_SOURCE="vectorscan-vectorscan-5.4.14"
+HYPERSCAN_MD5SUM="f924ffb3c18697f8fba44cdf5e42e455"
 
 # mariadb-connector-c
 MARIADB_DOWNLOAD="https://github.com/mariadb-corporation/mariadb-connector-c/archive/refs/tags/v3.1.14.tar.gz"
@@ -510,10 +516,10 @@ BENCHGEN_MD5SUM="fd97eb82eb4c629d7916b6d012c7e81d"
 # paimon-cpp
 # NOTE: all its third-party deps are BUNDLED and downloaded by its own cmake
 # at build time (network required when building this package)
-PAIMON_CPP_DOWNLOAD="https://github.com/apache/paimon-cpp/releases/download/v0.3.0/apache-paimon-cpp-0.3.0-src.tgz"
-PAIMON_CPP_NAME="apache-paimon-cpp-0.3.0-src.tgz"
-PAIMON_CPP_SOURCE="paimon-cpp-0.3.0"
-PAIMON_CPP_MD5SUM="e82940588fa423926cb47b2617cf21dc"
+PAIMON_CPP_DOWNLOAD="https://archive.apache.org/dist/paimon/paimon-cpp-0.4.0/apache-paimon-cpp-0.4.0-src.tgz"
+PAIMON_CPP_NAME="apache-paimon-cpp-0.4.0-src.tgz"
+PAIMON_CPP_SOURCE="paimon-cpp-0.4.0"
+PAIMON_CPP_MD5SUM="f62b384ccb9ad325acf5f248c2fe7877"
 
 # nsjail, the sandbox a deployment can launch Python UDF workers under (see the
 # PyWorkerManager launch hook in be/src/exprs/udf/python/env.h)

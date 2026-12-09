@@ -1004,6 +1004,37 @@ public class TabletPreSplitCoordinatorTest {
     }
 
     @Test
+    public void testUnsupportedSourceIsRecordedInTheEligibilityFamily() {
+        withCoordinatorMetricsWired(ignoredHardCapCounter -> {
+            String label = SkipReason.UNSUPPORTED_LOAD_SOURCE.name().toLowerCase();
+            long eligibilityBaseline = MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED
+                    .getMetric(label).getValue();
+            String failedLabel = SkipReason.SAMPLE_FAILED.name().toLowerCase();
+            long sampleFailedBaseline = MetricRepo.COUNTER_TABLET_PRE_SPLIT_SAMPLER_FAILED
+                    .getMetric(failedLabel).getValue();
+
+            FakePipeline pipeline = new FakePipeline();
+            pipeline.preSubmitThrow =
+                    new PreSplitSourceUnsupportedException(SkipReason.UNSUPPORTED_LOAD_SOURCE, "broker-backed");
+            PreSplitOutcome outcome;
+            try {
+                outcome = invokeRunPreSplit(pipeline);
+            } catch (PreSplitPostSubmitTimeoutException impossible) {
+                throw new AssertionError("post-submit timeout cannot fire before submit", impossible);
+            }
+
+            assertSkipped(outcome, SkipReason.UNSUPPORTED_LOAD_SOURCE);
+            Assertions.assertEquals(eligibilityBaseline + 1L,
+                    MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED.getMetric(label).getValue().longValue(),
+                    "an unsupported source belongs to the eligibility family");
+            Assertions.assertEquals(sampleFailedBaseline,
+                    MetricRepo.COUNTER_TABLET_PRE_SPLIT_SAMPLER_FAILED.getMetric(failedLabel).getValue().longValue(),
+                    "an unsupported source is not a sampler failure");
+            Assertions.assertEquals(0, pipeline.submitCalls);
+        });
+    }
+
+    @Test
     public void testDerivedRouteSurvivesNonPositiveSampleByteLimit() throws Exception {
         // tablet_pre_split_sample_byte_limit is mutable and SampleRequest rejects a non-positive
         // value, so a derived route that read it would throw IllegalArgumentException before the

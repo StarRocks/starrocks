@@ -24,8 +24,10 @@
 #include "fs/credential/refreshable_cloud_configuration.h"
 
 namespace starrocks {
+class FragmentDictState;
 class HiveTableDescriptor;
-}
+class TupleDescriptor;
+} // namespace starrocks
 
 namespace starrocks::connector {
 
@@ -95,6 +97,10 @@ public:
     void get_split_tasks(std::vector<pipeline::ScanSplitContextPtr>* split_tasks) override;
     Status _init_chunk_if_needed(ChunkPtr* chunk, size_t n) override;
 
+    // Returns GLOBAL_DICT_NOT_MATCH when the fragment carries a query global dict for a slot of this scan.
+    static Status reject_query_global_dicts(const FragmentDictState* fragment_dict_state,
+                                            const TupleDescriptor* tuple_desc);
+
 private:
     const HiveDataSourceProvider* _provider;
     THdfsScanRange _scan_range;
@@ -110,7 +116,6 @@ private:
 
     Status _init_partition_values();
     Status _init_extended_values();
-    Status _init_global_dicts(HdfsScannerContext* ctx);
     Status _init_scanner(RuntimeState* state);
     Status _check_all_slots_nullable();
 

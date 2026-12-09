@@ -142,6 +142,14 @@ CONF_Int64(max_segment_file_size, "1073741824");
 
 CONF_Int64(meta_threshold_to_manual_compact, "10737418240"); // 10G
 
+#ifdef USE_STAROS
+CONF_Int32(starlet_star_cache_block_size_bytes, "1048576");
+
+// Target cache blocks a lake compaction task requests ahead across its input segments; zero disables it.
+// Every input segment keeps at least one block ahead, so an input with more segments than this exceeds it.
+CONF_mInt32(lake_compaction_prefetch_window_blocks, "32");
+
+#endif
 CONF_mInt64(lake_compaction_stream_buffer_size_bytes, "1048576"); // 1MB
 
 // The interval to check whether lake compaction is valid. Set to <= 0 to disable the check.
@@ -280,5 +288,23 @@ CONF_mInt32(lake_compaction_chunk_size, "4096");
 // CPU-bound and proportional to the column count. Memory cost is one set of segment metadata per
 // running task, bounded by the task's input size.
 CONF_mBool(lake_compaction_hold_input_segments, "true");
+
+// Merge iterator prefills every child once before the merge can start. That prefill is
+// serial, so a task with S inputs pays S round trips before producing a single row. When
+// enabled, a compaction merge reads the first chunk of its children in parallel and then commits
+// them in the original order, which keeps the merge order and the error semantics identical to
+// the serial path. Only the reads are parallel; heap/state updates stay serial. Every read is a
+// demand read of the merge; nothing is read ahead.
+CONF_mBool(enable_compaction_parallel_merge_init, "false");
+
+// Per-merge-iterator in-flight prefill read limit, capped by
+// compaction_parallel_merge_init_pool_threads. Each prefill read also decodes the child's first
+// chunk on the shared pool. Only takes effect when enable_compaction_parallel_merge_init is enabled.
+CONF_Int32(compaction_parallel_merge_init_threads, "16");
+
+// Maximum threads shared by concurrent compaction prefill reads on the node. It also caps
+// compaction_parallel_merge_init_threads. Idle threads are reclaimed after 10s. The reads decode on
+// this pool, so increasing the count can increase CPU and memory contention as well as IO concurrency.
+CONF_Int32(compaction_parallel_merge_init_pool_threads, "64");
 
 } // namespace starrocks::config

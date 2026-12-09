@@ -239,6 +239,7 @@ import com.starrocks.system.ComputeNode;
 import com.starrocks.system.Frontend;
 import com.starrocks.system.HeartbeatMgr;
 import com.starrocks.system.HistoricalNodeMgr;
+import com.starrocks.system.NodeAddressRefresher;
 import com.starrocks.system.PortConnectivityChecker;
 import com.starrocks.system.SystemInfoService;
 import com.starrocks.task.LeaderTaskExecutor;
@@ -430,6 +431,7 @@ public class GlobalStateMgr {
     private AuthorizationMgr authorizationMgr;
 
     private DomainResolver domainResolver;
+    private final NodeAddressRefresher nodeAddressRefresher = new NodeAddressRefresher();
 
     private final TabletSchedulerStat stat;
 
@@ -1986,6 +1988,8 @@ public class GlobalStateMgr {
 
         // domain resolver
         domainResolver.start();
+        // keeps the IPs of all nodes resolved, so request paths never wait on DNS
+        nodeAddressRefresher.start();
         if (RunMode.isSharedDataMode()) {
             compactionMgr.start();
             StarMgrServer.getCurrentState().startCheckpointWorker();
@@ -3528,6 +3532,25 @@ public class GlobalStateMgr {
                     tableName.getCatalog(), tableName.getDb(), tableName.getTbl(), partitionsSnapshot, e);
             return CompletableFuture.failedFuture(e);
         }
+    }
+
+    /**
+     * Tell every other FE that a table of an external catalog changed: dispatch the asynchronous refresh, which
+     * also reaches an FE of an earlier version, then wait up to {@code timeoutMs} for the other FEs to drop their
+     * cached copy ({@link #invalidateOthersFeTable}). A connector calls this after a write or DDL instead of the
+     * two calls, so that no path does only one of them. Never throws.
+     */
+    public void notifyOthersFeTableChanged(TableName tableName, int timeoutMs) {
+        notifyOthersFeTableChanged(tableName, new ArrayList<>(), timeoutMs);
+    }
+
+    /**
+     * Same as {@link #notifyOthersFeTableChanged(TableName, int)}, but the asynchronous refresh only reloads the
+     * given partitions; an empty list refreshes the whole table. The invalidation always drops the whole table.
+     */
+    public void notifyOthersFeTableChanged(TableName tableName, List<String> partitions, int timeoutMs) {
+        refreshOthersFeTableAsync(tableName, partitions);
+        invalidateOthersFeTable(tableName, timeoutMs);
     }
 
     /**

@@ -27,6 +27,8 @@ import java.util.List;
  * we need to know the function name, return type, argument types and result nullable.
  */
 public class AggStateDesc {
+    private static final boolean DEFAULT_RESULT_NULLABLE = true;
+
     // aggregate function's name
     @SerializedName(value = "functionName")
     private final String functionName;
@@ -53,11 +55,18 @@ public class AggStateDesc {
         this.resultNullable = resultNullable;
     }
 
+    AggStateDesc(String functionName, Type returnType, List<Type> argTypes) {
+        this(functionName, returnType, argTypes, isAggFuncResultNullable(functionName));
+    }
+
     public static boolean isAggFuncResultNullable(String functionName) {
         // To be more compatible, always set result nullable to true here. This may decrease the performance of runtime
         // but can be more compatible with different aggregate functions and inputs.
         // this.resultNullable = !FunctionSet.alwaysReturnNonNullableFunctions.contains(functionName);
-        return !"count".equalsIgnoreCase(functionName);
+        if ("count".equalsIgnoreCase(functionName)) {
+            return false;
+        }
+        return DEFAULT_RESULT_NULLABLE;
     }
 
     public List<Type> getArgTypes() {

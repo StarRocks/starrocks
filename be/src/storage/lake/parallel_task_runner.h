@@ -49,6 +49,11 @@ namespace starrocks::lake {
 // degrades when the work is too small to be worth a pool round-trip, so it is a first-class mode
 // rather than an error.
 //
+// A task the token accepted but never ran fails join(). ThreadPool::shutdown() and
+// ThreadPoolToken::shutdown() discard queued tasks without running them and still let the token's
+// wait() return; the token counts those tasks, and join() waits with wait_and_check_dropped(), the
+// same check the hand-written waits on branch-4.1 use.
+//
 // A task that fails does not cancel the tasks after it: several callers depend on side effects --
 // releasing per-segment state, accumulating IO stats -- that must still happen on a publish that is
 // going to fail. The first error is kept and returned from join().
@@ -57,13 +62,14 @@ namespace starrocks::lake {
 // join() or destroying the runner; otherwise a new task could be submitted after the wait returns.
 // When producers and their tasks share a pool, join from outside that pool after the producers
 // finish, so no worker waits for queued work in its own pool. The runner must outlive its tasks;
-// the destructor joins them to keep them from writing into a destroyed mutex.
+// the destructor waits for them to keep them from writing into a destroyed mutex.
 class ParallelTaskRunner {
 public:
     // `token` may be null (inline mode). When non-null it must outlive this runner.
     explicit ParallelTaskRunner(ThreadPoolToken* token);
 
-    // Joins any still-running task. Prefer calling join() explicitly so the error is observed.
+    // Waits for any still-running task (wait(), not join()). Prefer calling join() explicitly so the
+    // error is observed.
     ~ParallelTaskRunner();
 
     ParallelTaskRunner(const ParallelTaskRunner&) = delete;
@@ -73,8 +79,14 @@ public:
     // until join() returns.
     void run(std::function<Status()> task);
 
-    // Wait for every task submitted so far and return the first error, or OK. Idempotent.
+    // Wait for every task submitted so far and return the first error, or OK. Idempotent. Returns
+    // Aborted when a shutdown of the pool or the token dropped a queued task without running it.
     Status join();
+
+    // Wait for every task submitted so far, and nothing else: it builds no status, so it does not
+    // allocate. For cleanup that only needs the tasks gone before their captured state is destroyed
+    // (the destructor, scope guards that run while unwinding); callers that use the results call join().
+    void wait();
 
 private:
     void record(const Status& st);

@@ -509,6 +509,8 @@ public class DatabaseTransactionMgr {
             throw new TransactionNotFoundException(transactionId);
         }
         lockedState.writeLock();
+        // The callbacks that beforeStateTransform prepared, kept until afterStateTransform is about to run.
+        List<TxnStateChangeCallback> pendingCallbacks = null;
         try {
             // A rollback sent together with this commit may have aborted the transaction after the lookup above.
             // Commit the current state: committing the looked-up PREPARED copy would write COMMITTED over the abort,
@@ -538,7 +540,7 @@ public class DatabaseTransactionMgr {
             }
 
             // before state transform
-            transactionState.beforeStateTransform(TransactionStatus.COMMITTED);
+            pendingCallbacks = transactionState.beforeStateTransform(TransactionStatus.COMMITTED);
             // COW
             TransactionState copiedState = new TransactionState(transactionState);
             Span unprotectedCommitSpan = TraceManager.startSpan("unprotectedCommitPreparedTransaction", txnSpan);
@@ -572,8 +574,10 @@ public class DatabaseTransactionMgr {
             txnSpan.setAttribute("num_partition", calculateNumPartitions(copiedState));
             unprotectedCommitSpan.end();
             // after state transform
+            List<TxnStateChangeCallback> preparedCallbacks = pendingCallbacks;
+            pendingCallbacks = null;
             try {
-                copiedState.afterStateTransform(TransactionStatus.COMMITTED, true, null);
+                copiedState.afterStateTransform(preparedCallbacks, TransactionStatus.COMMITTED, null);
             } catch (Throwable t) {
                 LOG.warn("transaction after state transform failed: {}", transactionState, t);
             }
@@ -590,6 +594,9 @@ public class DatabaseTransactionMgr {
             LOG.info("transaction:[{}] successfully committed", copiedState);
             return waiter;
         } finally {
+            if (pendingCallbacks != null) {
+                lockedState.abandonStateTransform(pendingCallbacks, TransactionStatus.COMMITTED);
+            }
             lockedState.writeUnlock();
         }
     }
@@ -707,6 +714,8 @@ public class DatabaseTransactionMgr {
         final TransactionState lockedState = transactionState;
         lockedState.writeLock();
         TransactionState copiedState = null;
+        // The callbacks that beforeStateTransform prepared, kept until afterStateTransform is about to run.
+        List<TxnStateChangeCallback> pendingCallbacks = null;
         try {
             // Re-fetch the latest TransactionState under writeLock. Between releasing
             // readLock above and acquiring writeLock here, a concurrent commit path may
@@ -729,8 +738,14 @@ public class DatabaseTransactionMgr {
             }
             // COW
             copiedState = new TransactionState(transactionState);
+            // Decide on the copy before calling the callbacks. beforeAborted may keep a resource for afterAborted, as
+            // RoutineLoadJob keeps its write lock, and a transaction that cannot be aborted never gets to afterAborted.
+            if (!checkAbortable(copiedState, abortPrepared)) {
+                return;
+            }
             // before state transform
-            copiedState.beforeStateTransform(TransactionStatus.ABORTED);
+            pendingCallbacks = copiedState.beforeStateTransform(TransactionStatus.ABORTED);
+            // Marking the copy ABORTED counts a failed transaction and ends its span, so it waits for the callbacks.
             boolean txnOperated = unprotectAbortTransaction(copiedState, abortPrepared, reason);
             if (!txnOperated) {
                 return;
@@ -746,12 +761,17 @@ public class DatabaseTransactionMgr {
                 }
             });
 
+            List<TxnStateChangeCallback> preparedCallbacks = pendingCallbacks;
+            pendingCallbacks = null;
             try {
-                copiedState.afterStateTransform(TransactionStatus.ABORTED, true, reason);
+                copiedState.afterStateTransform(preparedCallbacks, TransactionStatus.ABORTED, reason);
             } catch (Throwable t) {
                 LOG.warn("transaction after state transform failed: {}", transactionState, t);
             }
         } finally {
+            if (pendingCallbacks != null) {
+                copiedState.abandonStateTransform(pendingCallbacks, TransactionStatus.ABORTED);
+            }
             lockedState.writeUnlock();
         }
 
@@ -2271,8 +2291,10 @@ public class DatabaseTransactionMgr {
         }
     }
 
-    private boolean unprotectAbortTransaction(TransactionState transactionState, boolean abortPrepared, String reason)
-            throws StarRocksException {
+    // Whether the transaction can be aborted, without changing it: false when there is nothing to abort, and
+    // TransactionAlreadyCommitException when it is already committed.
+    private static boolean checkAbortable(TransactionState transactionState, boolean abortPrepared)
+            throws TransactionAlreadyCommitException {
         if (transactionState.getTransactionStatus() == TransactionStatus.ABORTED) {
             return false;
         }
@@ -2285,6 +2307,14 @@ public class DatabaseTransactionMgr {
                     transactionState.getTransactionId(), transactionState.getTransactionStatus().toString());
             LOG.warn(msg);
             throw new TransactionAlreadyCommitException(msg);
+        }
+        return true;
+    }
+
+    private boolean unprotectAbortTransaction(TransactionState transactionState, boolean abortPrepared, String reason)
+            throws StarRocksException {
+        if (!checkAbortable(transactionState, abortPrepared)) {
+            return false;
         }
         transactionState.setFinishTime(System.currentTimeMillis());
         transactionState.setReason(reason);

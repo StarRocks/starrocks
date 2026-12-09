@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -57,7 +58,8 @@ inline bool valid_btree_metadata(std::string_view bytes) {
 inline paimon::Result<std::shared_ptr<paimon::GlobalIndexReader>> create_segment_reader(
         const paimon::GlobalIndexer& indexer, const std::string& field_name, const std::string& field_type,
         const std::shared_ptr<paimon::GlobalIndexFileReader>& file_reader,
-        const std::vector<paimon::GlobalIndexIOMeta>& files, const std::shared_ptr<paimon::MemoryPool>& pool) {
+        const std::vector<paimon::GlobalIndexIOMeta>& files, int64_t row_count,
+        const std::shared_ptr<paimon::MemoryPool>& pool) {
     // Only Arrow's C data interface crosses into the lazily loaded SDK.
     ArrowSchema field{};
     field.format = arrow_key_format(field_type);
@@ -74,7 +76,7 @@ inline paimon::Result<std::shared_ptr<paimon::GlobalIndexReader>> create_segment
         if (value->children[0]->release != nullptr) value->children[0]->release(value->children[0]);
         value->release = nullptr;
     };
-    auto result = indexer.CreateReader(&schema, file_reader, files, pool);
+    auto result = indexer.CreateReader(&schema, file_reader, files, row_count, std::nullopt, pool);
     if (schema.release != nullptr) schema.release(&schema);
     return result;
 }
@@ -133,7 +135,8 @@ public:
             const std::shared_ptr<paimon::VectorSearch>&) override {
         return paimon::Status::Invalid("Scalar BTree reader does not support vector search");
     }
-    Result VisitFullTextSearch(const std::shared_ptr<paimon::FullTextSearch>&) override {
+    paimon::Result<std::shared_ptr<paimon::ScoredGlobalIndexResult>> VisitFullTextSearch(
+            const std::shared_ptr<paimon::FullTextSearch>&) override {
         return paimon::Status::Invalid("Scalar BTree reader does not support full-text search");
     }
     bool IsThreadSafe() const override { return false; }

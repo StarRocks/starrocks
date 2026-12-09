@@ -557,7 +557,9 @@ StatusOr<WriterAndStream> ParquetFileWriterFactory::create(const std::string& pa
     // Reject an unsupported schema before the file exists: a writer that fails init() is never committed, so
     // its rollback action would not run and the empty file would be left behind.
     RETURN_IF_ERROR(check_data_page_version(_parsed_options->data_page_version, types));
+    auto mode = overwrite_existing() ? FileSystem::CREATE_OR_OPEN_WITH_TRUNCATE : FileSystem::MUST_CREATE;
     ASSIGN_OR_RETURN(auto file, _fs->new_writable_file(WritableFileOptions{.direct_write = true,
+                                                                           .mode = mode,
                                                                            .content_type = http::ContentType::PARQUET},
                                                        path));
     VLOG(3) << "create parquet file, path=" << path;

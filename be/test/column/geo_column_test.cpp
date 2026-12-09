@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 
 #include <stdexcept>
+#include <vector>
 
 #include "column/array_column.h"
 #include "column/column_helper.h"
@@ -369,7 +370,78 @@ TEST(GeoColumnTest, UnsupportedPathsDoNotFallBackToBinary) {
     EXPECT_THROW(geometry->put_mysql_row_buffer(nullptr, 0), std::runtime_error);
     auto untyped = GeoColumn::create();
     EXPECT_THROW(untyped->put_mysql_row_buffer(nullptr, 0), std::runtime_error);
-    EXPECT_FALSE(column->append_strings(nullptr, 0));
+}
+
+TEST(GeoColumnTest, AppendStringsTakesRawWkb) {
+    const auto p = point();
+    const auto e = empty_collection();
+    const std::vector<Slice> values = {Slice(p), Slice(e), Slice()};
+
+    auto geo = GeoColumn::create(descriptor(GEO_LOGICAL_TYPE_GEOMETRY));
+    ASSERT_TRUE(geo->append_strings(values.data(), values.size()));
+    // Two adjacent slices over one buffer, as a plain page hands them over.
+    const std::string both = p + e;
+    const Slice continuous[] = {Slice(both.data(), p.size()), Slice(both.data() + p.size(), e.size())};
+    ASSERT_TRUE(geo->append_continuous_strings(continuous, 2));
+    ASSERT_EQ(5, geo->size());
+    EXPECT_EQ(p, geo->get_wkb(0).to_string());
+    EXPECT_EQ(e, geo->get_wkb(1).to_string());
+    EXPECT_EQ(0, geo->get_wkb(2).size);
+    EXPECT_EQ(p, geo->get_wkb(3).to_string());
+    EXPECT_EQ(e, geo->get_wkb(4).to_string());
+    EXPECT_EQ(descriptor(GEO_LOGICAL_TYPE_GEOMETRY), geo->descriptor());
+    EXPECT_TRUE(geo->append_strings(nullptr, 0));
+    EXPECT_TRUE(geo->append_continuous_strings(nullptr, 0));
+    EXPECT_EQ(5, geo->size());
+
+    // Through the generic Column interface, a NullableColumn over a GeoColumn appends non-NULL rows.
+    auto nullable = NullableColumn::create(GeoColumn::create(descriptor()), NullColumn::create());
+    Column& column = *nullable;
+    ASSERT_TRUE(column.append_strings(values));
+    ASSERT_EQ(3, column.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_FALSE(column.is_null(i));
+    }
+    const auto& data = static_cast<const GeoColumn&>(*nullable->data_column());
+    EXPECT_EQ(p, data.get_wkb(0).to_string());
+    EXPECT_EQ(e, data.get_wkb(1).to_string());
+    EXPECT_EQ(descriptor(), data.descriptor());
+}
+
+TEST(GeoColumnTest, IsGeoAndBuildSlices) {
+    const auto p = point();
+    const auto e = empty_collection();
+    auto geo = GeoColumn::create(descriptor(GEO_LOGICAL_TYPE_GEOMETRY));
+    EXPECT_TRUE(geo->is_geo());
+    EXPECT_FALSE(geo->is_binary());
+    EXPECT_FALSE(BinaryColumn::create()->is_geo());
+
+    Buffer<Slice> slices;
+    geo->build_slices(slices);
+    EXPECT_TRUE(slices.empty());
+
+    geo->append_wkb(Slice(p));
+    geo->append_wkb(Slice(e));
+    geo->append_default();
+    geo->build_slices(slices);
+    ASSERT_EQ(3, slices.size());
+    EXPECT_EQ(p, slices[0].to_string());
+    EXPECT_EQ(e, slices[1].to_string());
+    EXPECT_EQ(0, slices[2].size);
+    for (size_t i = 0; i < geo->size(); ++i) {
+        EXPECT_EQ(geo->get_wkb(i).data, slices[i].data);
+    }
+
+    // The data column of a NullableColumn over a GeoColumn is the GeoColumn. A NULL row keeps its stored bytes.
+    auto nullable = NullableColumn::create(GeoColumn::create(descriptor()), NullColumn::create());
+    nullable->append_datum(Datum(Slice(p)));
+    ASSERT_TRUE(nullable->set_null(0));
+    EXPECT_FALSE(nullable->is_geo());
+    const Column* data = ColumnHelper::get_data_column(nullable.get());
+    ASSERT_TRUE(data->is_geo());
+    down_cast<const GeoColumn*>(data)->build_slices(slices);
+    ASSERT_EQ(1, slices.size());
+    EXPECT_EQ(p, slices[0].to_string());
 }
 
 TEST(GeoColumnTest, MysqlWkbUsesExistingBinaryEncoding) {

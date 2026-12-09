@@ -12,6 +12,8 @@ products: [oss, enterprise, cloud, anywhere]
 - `embedding` — [ai_embed](../../../sql-functions/ai-functions/ai_embed.md) に埋め込みエンドポイントを提供します。セマンティックコンテキストモジュールでは `CONTEXT UPSERT` による書き込みと `query_text` による検索に OpenAI 互換の `/v1/embeddings` エンドポイントを使用します。
 - `chat` — [ai_complete](../../../sql-functions/ai-functions/ai_complete.md) などの関数にチャット生成エンドポイントを提供します。
 
+v4.2.0 では、[ai_complete](../../../sql-functions/ai-functions/ai_complete.md) と [ai_embed](../../../sql-functions/ai-functions/ai_embed.md) は `openai` プロトコルを必要とします。これらの関数に他の登録済みプロトコルを指定すると、クエリの計画時にエラーになります。
+
 プロバイダーオブジェクトは `api_key` プロパティを含めて FE のメタデータジャーナルとイメージに永続化されるため、
 クラスターの再起動やアップグレード後も認証情報は保持されます。これらの設定に対応する `fe.conf` の項目はありません。
 
@@ -59,7 +61,7 @@ PROPERTIES (
 | --------------- | -------------- | -------- | ---------------------------------------------------------------------------------------------------- |
 | `endpoint`      | すべて         | はい     | HTTP(S) エンドポイントの URL。`http://` または `https://` で始まる必要があります。                    |
 | `model`         | すべて         | はい     | リクエストの `model` フィールドに渡されるモデル名 (例: `text-embedding-3-small`)。 |
-| `protocol`      | すべて         | いいえ   | SQL の AI 関数は、OpenAI 互換プロトコル (`openai`) と Alibaba Cloud Model Studio のネイティブプロトコル (`dashscope`) に対応しています。`chat` と `embedding` のデフォルトは `openai` です。 |
+| `protocol`      | すべて         | いいえ   | SQL の AI 関数は、OpenAI 互換プロトコル (`openai`) と Alibaba Cloud Model Studio のネイティブプロトコル (`dashscope`) に対応しています。`chat` と `embedding` のデフォルトは `openai` です。`dashscope` は v4.2.1 以降でサポートされています。 |
 | `dimensions`    | embedding      | いいえ   | 埋め込みベクトルの次元数 (正の整数)。プロバイダーの出力およびベクトルインデックスの次元と一致する必要があります。 |
 | `timeout_ms`    | すべて         | いいえ   | HTTP リクエストごとのタイムアウト（ミリ秒単位の正の整数）。 |
 | `api_key`       | すべて         | いいえ   | `Authorization` ヘッダーに使用する Bearer トークン。認証が不要なローカルプロバイダーの場合は省略します。 |

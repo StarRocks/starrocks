@@ -26,11 +26,15 @@
 #include "fs/fs.h"
 #include "fs/fs_util.h"
 #include "gen_cpp/olap_file.pb.h"
+#include "storage/data_dir.h"
 #include "storage/index/inverted/inverted_index_common.h"
 #include "storage/options.h"
 #include "storage/rowset/rowset.h"
 #include "storage/snapshot_meta.h"
 #include "storage/storage_engine.h"
+#include "storage/tablet_manager.h"
+#include "storage/tablet_meta.h"
+#include "storage/tablet_meta_manager.h"
 #include "storage/tablet_schema.h"
 
 namespace starrocks {
@@ -110,6 +114,7 @@ protected:
 
         snapshot_meta->rowset_metas().resize(1);
         RowsetMetaPB& rowset_meta_pb = snapshot_meta->rowset_metas()[0];
+        rowset_meta_pb.set_deprecated_rowset_id(0);
         rowset_meta_pb.set_rowset_id(rowset_id->to_string());
         rowset_meta_pb.set_tablet_id(12345);
         rowset_meta_pb.set_partition_id(1);
@@ -158,6 +163,78 @@ TEST_F(SnapshotManagerTest, assign_new_rowset_id_reports_missing_clucene_gin_ind
     auto st = SnapshotManager::instance()->assign_new_rowset_id(&snapshot_meta, _clone_dir, schema);
     ASSERT_FALSE(st.ok());
     ASSERT_TRUE(st.is_not_found()) << st.to_string();
+}
+
+TEST_F(SnapshotManagerTest, restore_preserves_rowset_geo_descriptor) {
+    constexpr int64_t tablet_id = 12345;
+    constexpr int32_t schema_hash = 45678;
+    auto* store = _engine->get_stores().front();
+    auto* manager = _engine->tablet_manager();
+    uint64_t shard;
+    ASSERT_OK(store->get_shard(&shard));
+    _clone_dir = fmt::format("{}/data/{}/{}/{}", store->path(), shard, tablet_id, schema_hash);
+    ASSERT_OK(fs::create_directories(_clone_dir));
+
+    SnapshotMeta snapshot;
+    snapshot.set_snapshot_type(SNAPSHOT_TYPE_FULL);
+    snapshot.set_snapshot_format(4);
+    snapshot.set_snapshot_version(2);
+    auto& meta = snapshot.tablet_meta();
+    meta.set_tablet_id(tablet_id);
+    meta.set_schema_hash(schema_hash);
+    meta.set_tablet_state(PB_RUNNING);
+    auto* schema = meta.mutable_schema();
+    schema->set_keys_type(PRIMARY_KEYS);
+    schema->set_num_short_key_columns(1);
+    schema->set_id(87001);
+    auto* key = schema->add_column();
+    key->set_unique_id(1);
+    key->set_name("k");
+    key->set_type("INT");
+    key->set_is_key(true);
+    auto* value = schema->add_column();
+    value->set_unique_id(2);
+    value->set_name("v");
+    value->set_type("INT");
+
+    auto* updates = meta.mutable_updates();
+    auto* version = updates->add_versions();
+    version->mutable_version()->set_major_number(2);
+    version->add_rowsets(0);
+    *updates->mutable_apply_version() = version->version();
+    updates->set_next_rowset_id(1);
+    RowsetId rowset_id;
+    build_single_segment_snapshot(&snapshot, &rowset_id);
+    snapshot.delete_vectors()[0].init(2, nullptr, 0);
+    auto* rowset_schema = snapshot.rowset_metas()[0].mutable_tablet_schema();
+    *rowset_schema = *schema;
+    rowset_schema->set_id(87002);
+
+    const GeoTypeDescriptor descriptor{GEO_LOGICAL_TYPE_GEOMETRY, GEO_EDGE_ALGORITHM_PLANAR, "EPSG:03857",
+                                       std::nullopt};
+    auto* rowset_geo_column = rowset_schema->mutable_column(1);
+    rowset_geo_column->set_type("GEOMETRY");
+    *rowset_geo_column->mutable_geo() = descriptor.to_protobuf();
+
+    ASSERT_OK(snapshot.serialize_to_file(_clone_dir + "/meta"));
+    ASSERT_OK(manager->create_tablet_from_meta_snapshot(store, tablet_id, schema_hash, _clone_dir));
+    TabletMeta reloaded;
+    ASSERT_OK(TabletMetaManager::get_tablet_meta(store, tablet_id, schema_hash, &reloaded));
+    EXPECT_EQ(TYPE_INT, reloaded.tablet_schema().column(1).type());
+    int rowsets = 0;
+    ASSERT_OK(TabletMetaManager::rowset_iterate(store, tablet_id, [&](const RowsetMetaSharedPtr& rowset) {
+        ++rowsets;
+        EXPECT_EQ(rowset_schema->id(), rowset->tablet_schema()->id());
+        const auto& column = rowset->tablet_schema()->column(1);
+        EXPECT_EQ(TYPE_GEOMETRY, column.type());
+        const auto* geo = column.geo_descriptor();
+        EXPECT_NE(nullptr, geo);
+        if (geo != nullptr) {
+            EXPECT_EQ(descriptor, *geo);
+        }
+        return true;
+    }));
+    EXPECT_EQ(1, rowsets);
 }
 
 } // namespace starrocks

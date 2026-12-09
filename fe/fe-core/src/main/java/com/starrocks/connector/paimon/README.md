@@ -9,7 +9,7 @@ Selector refactoring and local regression were rechecked on **2026-10-21**.
 
 | Component | Version / source |
 | --- | --- |
-| paimon-cpp | `0.3.0`; source archive MD5 `e82940588fa423926cb47b2617cf21dc`, pinned in [vars.sh](../../../../../../../../../thirdparty/vars.sh) |
+| paimon-cpp | `0.4.0`; source archive MD5 `f62b384ccb9ad325acf5f248c2fe7877`, pinned in [vars.sh](../../../../../../../../../thirdparty/vars.sh) |
 | Java Paimon / fixture writer | `2.0.0`, pinned in [fe/pom.xml](../../../../../../../../pom.xml) |
 
 These findings apply to this dependency combination and the tested fixtures.
@@ -30,7 +30,7 @@ Selection order:
 
 Unsupported split protocols are rejected before mode selection. In particular,
 IndexedSplit wrapping FallbackDataSplit cannot preserve row ranges through either
-Java 2.0.0 or CPP 0.3.0 serialization, even when `isFallback()` is false.
+Java 2.0.0 or CPP 0.4.0 serialization, even when `isFallback()` is false.
 
 1. Explicit JNI is final for supported split protocols. The legacy
    `paimon_force_jni_reader` setting is equivalent to JNI and overrides NATIVE/AUTO.

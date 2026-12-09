@@ -23,10 +23,12 @@
 #include <memory>
 #include <queue>
 #include <unordered_set>
+#include <vector>
 
 #include "base/brpc/disposable_closure.h"
 #include "base/phmap/phmap.h"
 #include "base/utility/defer_op.h"
+#include "common/brpc/brpc_stub_cache.h"
 #include "common/brpc/internal_service_recoverable_stub.h"
 #include "exec/pipeline/fragment_context.h"
 #include "runtime/current_thread.h"
@@ -125,6 +127,28 @@ private:
     // send by rpc or http
     Status _send_rpc(DisposableClosure<PTransmitChunkResult, ClosureContext>* closure, const TransmitChunkInfo& req);
 
+    // How a request picks the bRPC stub that sends it; see config::brpc_stub_selection_policy.
+    enum class StubSelectionPolicy {
+        // Send on the stub the channel got at Channel::init, which BrpcStubCache hands out in round-robin order.
+        ROUND_ROBIN,
+        // Send on the least-loaded stub of the destination's pool, creating stubs up to
+        // brpc_max_connections_per_server while all of them are busy.
+        LEAST_LOADED,
+    };
+    static StubSelectionPolicy _stub_selection_policy_from_config();
+
+    // Pick the stub that sends the request, by the policy read when this sink buffer was created. It never fails:
+    // _send_rpc calls it after counting the RPC as in flight, so an error here would leave that count behind.
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub(const TransmitChunkInfo& request);
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub_round_robin(const TransmitChunkInfo& request) const;
+    // Falls back to the request's stub, which the channel has held since Channel::init, if no stub can be selected.
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub_least_loaded(const TransmitChunkInfo& request);
+    struct SinkContext;
+    // Least-loaded selection limited to the destination's own stubs, see config::brpc_max_stubs_per_exchange_channel.
+    // Returns nullptr if no stub can be selected.
+    std::shared_ptr<PInternalService_RecoverableStub> _select_stub_within_channel_limit(
+            SinkContext& context, const butil::EndPoint& endpoint);
+
     // Roughly estimate network time which is defined as the time between sending a and receiving a packet,
     // and the processing time of both sides are excluded
     // For each destination, we may send multiply packages at the same time, and the time is
@@ -179,6 +203,17 @@ private:
         Mutex in_flight_rpc_cids_mutex;
 
         TNetworkAddress dest_addrs;
+
+        // The stub pool of this destination, used by the least-loaded policy. Taken from the cache on the first send
+        // and held until the query ends, so that each RPC only takes the pool's own mutex, not the cache lock. The
+        // cache does not evict a pool that is held, so all queries sending to the destination share it. Only
+        // touched under `mutex`, which _try_to_send_rpc and _send_rpc hold.
+        std::shared_ptr<BrpcStubCache::StubPool> stub_pool;
+        // The stubs this destination has sent on under the least-loaded policy, at most _max_stubs_per_channel when
+        // that is positive. `next_stub` rotates the scan start so that idle stubs take turns. Only touched under
+        // `mutex`.
+        std::vector<std::shared_ptr<PInternalService_RecoverableStub>> stubs;
+        size_t next_stub = 0;
     };
     phmap::flat_hash_map<int64_t, std::unique_ptr<SinkContext>, StdHash<int64_t>> _sink_ctxs;
     SinkContext& sink_ctx(int64_t instance_id) { return *_sink_ctxs[instance_id]; }
@@ -210,6 +245,9 @@ private:
 
     std::atomic<int64_t> _rpc_count = 0;
     std::atomic<int64_t> _rpc_cumulative_time = 0;
+    // The most RPCs and payload bytes already in flight on the stub when this sink sent an RPC.
+    std::atomic<int64_t> _peak_connection_in_flight_rpc = 0;
+    std::atomic<int64_t> _peak_connection_in_flight_bytes = 0;
 
     std::unique_ptr<MemTracker> _buffered_mem_usage;
     // RuntimeProfile counters
@@ -229,6 +267,11 @@ private:
     int64_t _first_send_time = -1;
     int64_t _last_receive_time = -1;
     int64_t _rpc_http_min_size = 0;
+
+    // Read once, so that a runtime change of the config does not switch policies in the middle of a query.
+    const StubSelectionPolicy _stub_selection_policy;
+    // config::brpc_max_stubs_per_exchange_channel, read once for the same reason; 0 or less means no limit.
+    const int32_t _max_stubs_per_channel;
 
     std::atomic<int64_t> _request_sequence = 0;
     int64_t _sent_audit_stats_frequency = 1;

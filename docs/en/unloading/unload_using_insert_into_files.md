@@ -64,7 +64,7 @@ When unloading data using INSERT INTO FILES, you must manually set the compressi
 
 By default,  INSERT INTO FILES unloads data into multiple data files, each with a size of 1 GB. You can configure the file size using the property `target_max_file_size` (Unit: Bytes).
 
-The following example unloads all data rows in `sales_records` as multiple Parquet files prefixed by `data1`. The size of each file is 1 KB.
+The following example unloads all data rows in `sales_records` as multiple Parquet files under the path **/unload/data1/**. The size of each file is 1 KB. `path` always specifies a directory: StarRocks appends `/` to it if missing and names the files in that directory. To choose the file names, see [Name the unloaded files](#name-the-unloaded-files).
 
 :::note
 
@@ -146,7 +146,7 @@ SELECT * FROM sales_records;
 
 To unload data into a single data file, you must specify the property `single` as `true`.
 
-The following example unloads all data rows in `sales_records` as a single Parquet file prefixed by `data2`.
+The following example unloads all data rows in `sales_records` as a single Parquet file under the path **/unload/data2/**.
 
 - **To S3**:
 
@@ -179,6 +179,54 @@ FILES(
 )
 SELECT * FROM sales_records;
 ```
+
+### Name the unloaded files
+
+By default, the names of the unloaded files start with the query ID, so every unload writes new files. To name the files yourself, set the property `file_name_prefix`. The files are then named as follows in the directory specified by `path`, or in each partition directory if `partition_by` is specified:
+
+- If `single` is `true`: `<file_name_prefix><n>.<extension>`, for example, `orders_20261013_0.csv`.
+- Otherwise: `<file_name_prefix><instance>_<driver>_<n>.<extension>`, for example, `orders_20261013_0_1_0.csv`. `<instance>` and `<driver>` are numbers that identify the writer of the file.
+
+`file_name_prefix` can contain only letters, digits, underscores (`_`), hyphens (`-`), and periods (`.`). With `file_name_prefix`, the directories in `path` cannot contain `*`, `?`, `[`, `]`, `{`, `}`, `\`, or consecutive slashes (`//`), and the names of the `partition_by` columns cannot contain `/`.
+
+Because these names do not contain the query ID, an unload fails before it writes any data in either of the following cases:
+
+- Files whose names start with `file_name_prefix` already exist in the directory, or in any partition directory. Directories whose names start with the prefix do not count. The FE node lists the directories to find such files, so it needs permission to list `path`. With `partition_by`, it lists each partition directory under `path` with a separate request, so the check takes longer as partition directories accumulate. A `file://` path has to be mounted only on the BE and CN nodes, so the FE does not list it: the unload then fails only when a file that a BE or CN node writes already exists, possibly after other files are written, and files with other names are not found.
+- Another unload with the same `path` and an overlapping `file_name_prefix` (one prefix starts with the other) is still running in the cluster. The Leader FE runs this check. It does not see an unload that writes to the same location through a different `path` (for example, `s3a://` instead of `s3://`, or a partition directory of this unload), an unload from another cluster, or an unload that the previous Leader FE started before a Leader FE switch.
+
+When such an unload fails or is cancelled, it waits for its writers to stop before it returns, so that a rerun does not write files that those writers still delete. The wait lasts at most 30 seconds. A writer that has not stopped by then, for example because its BE or CN node cannot be reached, can still replace or delete the files of a rerun that have the same names. If an unload fails because a BE or CN node cannot be reached, rerun it with another `file_name_prefix`.
+
+These checks catch a reused prefix in the cases above, but they do not rule out every collision. To make sure that unloads never touch each other's files, give each unload its own `file_name_prefix`, for example one that contains the date or a job ID.
+
+To replace existing files instead, set `"allow_overwrite" = "true"`, which also skips the listing. The unload then replaces only the files that have the names it writes. Files of an earlier unload with other names are kept, for example when the earlier unload wrote more files, or, with `single` set to `false`, when it ran on other instances or drivers. Readers that read every file whose name starts with the prefix then read the files of both unloads. Use a new prefix, or delete the earlier files first.
+
+:::warning
+
+An unload that fails tries to delete the files it has written. A file that cannot be deleted is kept. With `"allow_overwrite" = "true"`, a failed unload can delete files of an earlier unload that have the same names, even if it did not replace them.
+
+:::
+
+The following example unloads all data rows in `sales_records` as a single CSV file with a header row, **s3://mybucket/unload/orders_20261013_0.csv**:
+
+```SQL
+INSERT INTO 
+FILES(
+    "path" = "s3://mybucket/unload/",
+    "file_name_prefix" = "orders_20261013_",
+    "format" = "csv",
+    "compression" = "uncompressed",
+    "single" = "true",
+    "csv.include_header" = "true",
+    "aws.s3.access_key" = "xxxxxxxxxx",
+    "aws.s3.secret_key" = "yyyyyyyyyy",
+    "aws.s3.region" = "us-west-2"
+)
+SELECT * FROM sales_records;
+```
+
+Running the same statement again fails because **orders_20261013_0.csv** already exists. To replace the file, add `"allow_overwrite" = "true"` to the properties.
+
+`file_name_prefix` and `allow_overwrite` take effect only on BE and CN nodes that support them. A node of an earlier version ignores them and names its files with the query ID, so upgrade the BE and CN nodes before the FE nodes.
 
 ### Unload to MinIO
 

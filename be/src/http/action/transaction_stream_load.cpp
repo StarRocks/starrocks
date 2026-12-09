@@ -388,6 +388,34 @@ Status TransactionStreamLoadAction::_on_header(HttpRequest* http_req, StreamLoad
     return _exec_plan_fragment(http_req, ctx);
 }
 
+// Parses and checks the CSV format headers as StreamLoadAction does. The FE plans the CSV scan with them.
+static Status parse_csv_format_headers(HttpRequest* http_req, TStreamLoadPutRequest* request) {
+    if (!http_req->header(HTTP_SKIP_HEADER).empty()) {
+        int64_t skip_header = 0;
+        RETURN_IF_ERROR(parse_int64_param(HTTP_SKIP_HEADER, http_req->header(HTTP_SKIP_HEADER), &skip_header));
+        if (skip_header < 0) {
+            return Status::InvalidArgument("skip_header must be equal or greater than 0");
+        }
+        request->__set_skipHeader(skip_header);
+    }
+    if (!http_req->header(HTTP_TRIM_SPACE).empty()) {
+        if (boost::iequals(http_req->header(HTTP_TRIM_SPACE), "false")) {
+            request->__set_trimSpace(false);
+        } else if (boost::iequals(http_req->header(HTTP_TRIM_SPACE), "true")) {
+            request->__set_trimSpace(true);
+        } else {
+            return Status::InvalidArgument("Invalid trim space format. Must be bool type");
+        }
+    }
+    if (!http_req->header(HTTP_ENCLOSE).empty()) {
+        request->__set_enclose(http_req->header(HTTP_ENCLOSE)[0]);
+    }
+    if (!http_req->header(HTTP_ESCAPE).empty()) {
+        request->__set_escape(http_req->header(HTTP_ESCAPE)[0]);
+    }
+    return Status::OK();
+}
+
 Status TransactionStreamLoadAction::_parse_request(HttpRequest* http_req, StreamLoadContext* ctx,
                                                    TStreamLoadPutRequest& request) {
     set_request_auth(&request, ctx->auth);
@@ -414,6 +442,13 @@ Status TransactionStreamLoadAction::_parse_request(HttpRequest* http_req, Stream
     }
     if (!http_req->header(HTTP_ROW_DELIMITER).empty()) {
         request.__set_rowDelimiter(http_req->header(HTTP_ROW_DELIMITER));
+    }
+    // A load with a channel (a parallel or multi-table transaction) was planned by the FE from these same headers,
+    // with the FE's own parsing (trim_space: 1 is true there), so they are left to that plan. For any other
+    // transaction stream load this request is the plan request. All its load calls feed one data stream, so
+    // skip_header skips the first rows of the transaction's data, counted across the calls, not of each call.
+    if (!ctx->is_channel_stream_load_context()) {
+        RETURN_IF_ERROR(parse_csv_format_headers(http_req, &request));
     }
     if (!http_req->header(HTTP_PARTITIONS).empty()) {
         request.__set_partitions(http_req->header(HTTP_PARTITIONS));
@@ -503,6 +538,34 @@ Status TransactionStreamLoadAction::_parse_request(HttpRequest* http_req, Stream
             request.__set_partial_update_mode(TPartialUpdateMode::type::AUTO_MODE);
         } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "column") {
             request.__set_partial_update_mode(TPartialUpdateMode::type::COLUMN_UPSERT_MODE);
+        } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible" ||
+                   http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible_row") {
+            // A channel context belongs to a load the FE plans itself: a transaction with channels, or one table
+            // of a multi-table transaction. All of them share a txn_id while their scanners can run on different
+            // nodes, and a flexible load needs a single scanner-side column-set dictionary per txn_id (see
+            // FlexiblePartialUpdateRegistry). Refuse the token rather than ignore it: run as a plain partial
+            // update of the union of the columns, the load would overwrite the columns a row omits with NULL.
+            if (ctx->is_channel_stream_load_context()) {
+                return Status::NotSupported(fmt::format(
+                        "partial_update_mode={} is not supported by a transaction stream load with channels or a "
+                        "multi-table transaction; use a transaction stream load without channels instead",
+                        http_req->header(HTTP_PARTIAL_UPDATE_MODE)));
+            }
+            if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible") {
+                return Status::NotSupported(
+                        "partial_update_mode=flexible (flexible partial update in column mode) is not supported yet; "
+                        "use partial_update_mode=flexible_row");
+            }
+            if (!config::enable_flexible_partial_update) {
+                return Status::NotSupported(
+                        "partial_update_mode=flexible_row requires enable_flexible_partial_update to be enabled on "
+                        "the BE and the FE");
+            }
+            // Row mode plus the flexible bit, as on the stream load endpoint. Every load call of this transaction
+            // feeds the plan and the scanner of the first call, so the column sets of all the calls land in one
+            // dictionary.
+            request.__set_partial_update_mode(TPartialUpdateMode::type::ROW_MODE);
+            request.__set_flexible_partial_update(true);
         }
     }
     if (!http_req->header(HTTP_TRANSMISSION_COMPRESSION_TYPE).empty()) {
@@ -600,6 +663,7 @@ Status TransactionStreamLoadAction::_exec_plan_fragment(HttpRequest* http_req, S
         LOG(WARNING) << "plan streaming load failed. errmsg=" << plan_status.message() << " " << ctx->brief();
         return plan_status;
     }
+    RETURN_IF_ERROR(check_planned_as_flexible_partial_update(request, ctx->put_result.params));
     VLOG(3) << "params is " << thrift_plan_debug_string(ctx->put_result.params);
 
     if (!http_req->header(HTTP_EXEC_MEM_LIMIT).empty()) {

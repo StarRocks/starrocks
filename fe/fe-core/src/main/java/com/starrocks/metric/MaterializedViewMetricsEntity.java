@@ -233,7 +233,7 @@ public final class MaterializedViewMetricsEntity implements IMaterializedViewMet
                 MaterializedView mv = (MaterializedView) table;
                 Locker locker = new Locker();
                 if (!locker.tryLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()),
-                        LockType.READ, 1, TimeUnit.SECONDS)) {
+                        LockType.READ, 1, TimeUnit.MILLISECONDS)) {
                     return 0L;
                 }
                 try {
@@ -261,7 +261,7 @@ public final class MaterializedViewMetricsEntity implements IMaterializedViewMet
                 MaterializedView mv = (MaterializedView) table;
                 Locker locker = new Locker();
                 if (!locker.tryLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()),
-                        LockType.READ, 1, TimeUnit.SECONDS)) {
+                        LockType.READ, 1, TimeUnit.MILLISECONDS)) {
                     return 0L;
                 }
                 try {
@@ -314,7 +314,7 @@ public final class MaterializedViewMetricsEntity implements IMaterializedViewMet
 
                 Locker locker = new Locker();
                 if (!locker.tryLockTablesWithIntensiveDbLock(db.getId(), Lists.newArrayList(table.getId()),
-                        LockType.READ, 1, TimeUnit.SECONDS)) {
+                        LockType.READ, 1, TimeUnit.MILLISECONDS)) {
                     return 0;
                 }
                 try {

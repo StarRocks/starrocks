@@ -199,9 +199,10 @@ Status PersistentIndexMemtable::get(const Slice* keys, IndexValue* values, const
 
 size_t PersistentIndexMemtable::memory_usage() const {
     // _keys_heap_size is the memory usage of std::string which are heap allocated.
-    // _map.bytes_used() is the memory usage of the btree.
+    // sizeof(_map) + _node_bytes is the memory usage of the btree, the same as _map.bytes_used(), which would walk
+    // every node on each call.
     // The total memory usage is the sum of these two.
-    return _keys_heap_size + _map.bytes_used();
+    return _keys_heap_size + sizeof(_map) + _node_bytes;
 }
 
 Status PersistentIndexMemtable::flush(WritableFile* wf, uint64_t* filesize, PersistentIndexSstableRangePB* range_pb) {

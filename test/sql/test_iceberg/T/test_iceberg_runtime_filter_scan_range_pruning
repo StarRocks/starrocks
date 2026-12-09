@@ -1,0 +1,114 @@
+-- name: test_iceberg_runtime_filter_scan_range_pruning
+-- The FE skips the data files that a broadcast join runtime filter, reported by the BE with the reply to an
+-- incremental scan range deployment, rules out (enable_runtime_filter_scan_range_pruning). It must never skip a file
+-- with a row that passes the filter: every query below has the same result with the pruning on and off. Each insert
+-- writes one data file, and one scan range per deployment round gives the filter time to arrive before the last
+-- files are listed.
+
+create external catalog iceberg_rf_prune_${uuid0} PROPERTIES ("type"="iceberg",
+    "iceberg.catalog.type"="hive",
+    "iceberg.catalog.hive.metastore.uris"="${iceberg_catalog_hive_metastore_uris}",
+    "aws.s3.access_key" = "${oss_ak}",
+    "aws.s3.secret_key" = "${oss_sk}",
+    "aws.s3.endpoint" = "${oss_endpoint}"
+);
+
+create database iceberg_rf_prune_${uuid0}.db_${uuid0} properties (
+    "location" = "oss://${oss_bucket}/test_iceberg_runtime_filter_scan_range_pruning/${uuid0}/db_${uuid0}"
+);
+set catalog iceberg_rf_prune_${uuid0};
+use db_${uuid0};
+
+create table f_${uuid0} (k int, d date, ts datetime, v int);
+insert into f_${uuid0} values (1, '2024-01-01', '2024-01-01 01:00:00', 10), (2, '2024-01-01', '2024-01-01 12:00:00', 20);
+insert into f_${uuid0} values (3, '2024-01-02', '2024-01-02 03:00:00', 30), (4, '2024-01-02', '2024-01-02 14:00:00', 40);
+insert into f_${uuid0} values (5, '2024-01-03', '2024-01-03 05:00:00', 50), (6, '2024-01-03', '2024-01-03 16:00:00', 60);
+insert into f_${uuid0} values (7, '2024-01-04', '2024-01-04 07:00:00', 70), (8, '2024-01-04', '2024-01-04 18:00:00', 80);
+insert into f_${uuid0} values (9, '2024-01-05', '2024-01-05 09:00:00', 90), (10, '2024-01-05', '2024-01-05 10:00:00', 100);
+insert into f_${uuid0} values (11, '2024-01-06', '2024-01-06 01:00:00', 110), (12, '2024-01-06', '2024-01-06 12:00:00', 120);
+insert into f_${uuid0} values (13, '2024-01-07', '2024-01-07 03:00:00', 130), (14, '2024-01-07', '2024-01-07 14:00:00', 140);
+insert into f_${uuid0} values (15, '2024-01-08', '2024-01-08 05:00:00', 150), (16, '2024-01-08', '2024-01-08 16:00:00', 160);
+insert into f_${uuid0} values (17, '2024-01-09', '2024-01-09 07:00:00', 170), (18, '2024-01-09', '2024-01-09 18:00:00', 180);
+insert into f_${uuid0} values (19, '2024-01-10', '2024-01-10 09:00:00', 190), (20, '2024-01-10', '2024-01-10 10:00:00', 200);
+insert into f_${uuid0} values (21, '2024-01-11', '2024-01-11 01:00:00', 210), (22, '2024-01-11', '2024-01-11 12:00:00', 220);
+insert into f_${uuid0} values (23, '2024-01-12', '2024-01-12 03:00:00', 230), (24, '2024-01-12', '2024-01-12 14:00:00', 240);
+insert into f_${uuid0} values (null, null, null, 1000), (25, '2024-02-01', '2024-02-01 00:00:00', 250);
+
+create table b_${uuid0} (k int, d date, ts datetime);
+insert into b_${uuid0} values (5, '2024-01-03', '2024-01-03 05:00:00'), (6, '2024-01-03', '2024-01-03 16:00:00'), (null, null, null);
+
+-- string keys: by the column bounds of the files, and by the identity partition values
+create table s_${uuid0} (name string, v int);
+insert into s_${uuid0} values ('apple', 1), ('avocado', 2);
+insert into s_${uuid0} values ('banana', 3), ('blueberry', 4);
+insert into s_${uuid0} values ('cherry', 5), ('coconut', 6);
+insert into s_${uuid0} values ('date', 7), ('durian', 8);
+insert into s_${uuid0} values ('elderberry', 9), ('fig', 10);
+insert into s_${uuid0} values ('grape', 11), ('guava', 12);
+insert into s_${uuid0} values (null, 100), ('kiwi', 13);
+insert into s_${uuid0} values ('lemon', 14), ('lime', 15);
+
+create table p_${uuid0} (v int, tenant string) partition by (tenant);
+insert into p_${uuid0} values (1, 't_a'), (2, 't_a');
+insert into p_${uuid0} values (3, 't_b'), (4, 't_b');
+insert into p_${uuid0} values (5, 't_c'), (6, 't_c');
+insert into p_${uuid0} values (7, 't_d'), (8, 't_d');
+insert into p_${uuid0} values (9, 't_e'), (10, 't_e');
+insert into p_${uuid0} values (11, 't_f'), (12, 't_f');
+insert into p_${uuid0} values (100, null), (13, 't_g');
+
+create table bs_${uuid0} (name string);
+insert into bs_${uuid0} values ('cherry'), ('t_c'), (null);
+
+set connector_incremental_scan_ranges_size = 1;
+set enable_runtime_filter_scan_range_pruning = true;
+
+-- int key: rows 5, 6
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.k = b.k;
+-- null-safe key: rows 5, 6 and the null row
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.k <=> b.k;
+-- empty build side: no row
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] (select * from b_${uuid0} where k > 1000) e on f.k = e.k;
+-- null-safe key and a build side of nulls only: the null row
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] (select * from b_${uuid0} where k is null) e on f.k <=> e.k;
+-- date key: rows 5, 6 twice each
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.d = b.d;
+-- datetime key: rows 5, 6
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.ts = b.ts;
+-- scalar subquery: row 6
+select count(*), sum(v) from f_${uuid0} where k = (select max(k) from b_${uuid0});
+-- semi join: rows 5, 6
+select count(*), sum(v) from f_${uuid0} where k in (select k from b_${uuid0});
+-- keys at both ends of the data (the filter range covers every file): rows 1 and 25
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] (select 1 as lo union all select 25) e on f.k = e.lo;
+-- a shuffle join filter is never reported, the result is the same
+select count(*), sum(f.v) from f_${uuid0} f join [shuffle] b_${uuid0} b on f.k = b.k;
+
+-- string key on file column bounds: cherry
+select count(*), sum(s.v) from s_${uuid0} s join [broadcast] bs_${uuid0} b on s.name = b.name;
+-- a build side of one string (not derivable onto the scan): cherry
+select count(*), sum(s.v) from s_${uuid0} s join [broadcast] (select name from bs_${uuid0} where concat(name, '') = 'cherry') b on s.name = b.name;
+-- null-safe string key: cherry and the null row
+select count(*), sum(s.v) from s_${uuid0} s join [broadcast] bs_${uuid0} b on s.name <=> b.name;
+-- string key on identity partition values: tenant t_c
+select count(*), sum(p.v) from p_${uuid0} p join [broadcast] bs_${uuid0} b on p.tenant = b.name;
+-- null-safe string partition key: tenant t_c and the null partition
+select count(*), sum(p.v) from p_${uuid0} p join [broadcast] bs_${uuid0} b on p.tenant <=> b.name;
+-- scalar subquery on a string partition key: tenant t_f
+select count(*), sum(v) from p_${uuid0} where tenant = (select max(tenant) from p_${uuid0} where v < 13);
+
+set enable_runtime_filter_scan_range_pruning = false;
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.k = b.k;
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.k <=> b.k;
+select count(*), sum(f.v) from f_${uuid0} f join [broadcast] b_${uuid0} b on f.ts = b.ts;
+
+select count(*), sum(s.v) from s_${uuid0} s join [broadcast] bs_${uuid0} b on s.name <=> b.name;
+select count(*), sum(p.v) from p_${uuid0} p join [broadcast] bs_${uuid0} b on p.tenant <=> b.name;
+
+drop table f_${uuid0} force;
+drop table s_${uuid0} force;
+drop table p_${uuid0} force;
+drop table bs_${uuid0} force;
+drop table b_${uuid0} force;
+drop database db_${uuid0};
+drop catalog iceberg_rf_prune_${uuid0};

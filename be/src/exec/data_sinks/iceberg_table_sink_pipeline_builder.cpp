@@ -433,11 +433,43 @@ Status IcebergTableSinkPipelineBuilder::create_data_sink_context(
     if (iceberg_table_desc->is_unpartitioned_table()) {
         //do nothing
     } else if (t_iceberg_sink.is_static_partition_sink) {
-        for (const auto& index : iceberg_table_desc->partition_source_index_in_schema()) {
-            if (index < 0 || index >= _sink.get_output_expr().size()) {
+        const auto& source_column_index = iceberg_table_desc->partition_source_index_in_schema();
+        const auto& fe_partition_exprs = iceberg_table_desc->get_partition_exprs();
+        const auto& output_exprs = _sink.get_output_expr();
+        if (!fe_partition_exprs.empty() && fe_partition_exprs.size() != source_column_index.size()) {
+            return Status::InternalError(
+                    fmt::format("Mismatched partition expression and source index counts: {} vs {}",
+                                fe_partition_exprs.size(), source_column_index.size()));
+        }
+        for (size_t idx = 0; idx < source_column_index.size(); ++idx) {
+            int index = source_column_index[idx];
+            if (index < 0 || index >= output_exprs.size()) {
                 return Status::InternalError(fmt::format("Invalid partition index: {}", index));
             }
-            partition_expr.push_back(_sink.get_output_expr()[index]);
+            const auto& output_expr = output_exprs[index];
+            // Plain identity partitions arrive as empty (older FE) or a bare SLOT_REF, so use output_expr
+            // directly (preserving casts on constants). Only splice when FE provides a partition transform.
+            bool has_transform = idx < fe_partition_exprs.size() &&
+                                 (fe_partition_exprs[idx].nodes.size() > 1 ||
+                                  (!fe_partition_exprs[idx].nodes.empty() &&
+                                   fe_partition_exprs[idx].nodes[0].node_type != TExprNodeType::SLOT_REF));
+            if (has_transform) {
+                if (output_expr.nodes.empty()) {
+                    return Status::InternalError(fmt::format("Empty output expression at partition index: {}", index));
+                }
+                TExpr part_expr = fe_partition_exprs[idx];
+                auto& nodes = part_expr.nodes;
+                for (auto it = nodes.begin(); it != nodes.end(); ++it) {
+                    if (it->node_type == TExprNodeType::SLOT_REF) {
+                        it = nodes.erase(it);
+                        nodes.insert(it, output_expr.nodes.begin(), output_expr.nodes.end());
+                        break;
+                    }
+                }
+                partition_expr.push_back(std::move(part_expr));
+            } else {
+                partition_expr.push_back(output_expr);
+            }
         }
         data_sink_ctx->partition_evaluators = ColumnExprEvaluator::from_exprs(partition_expr, runtime_state);
     } else {
@@ -534,6 +566,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     RETURN_IF_ERROR(refuse_iceberg_encryption_signal_for_position_deletes(t_iceberg_sink));
     auto delete_sink_ctx = std::make_shared<connector::IcebergDeleteSinkContext>();
     delete_sink_ctx->writer_tag = "delete";
+    delete_sink_ctx->count_loaded_rows = false;
     delete_sink_ctx->path = t_iceberg_sink.data_location;
     delete_sink_ctx->cloud_configuration = t_iceberg_sink.cloud_configuration;
     // Row-delta sinks carry distinct codecs for data vs delete files; fall back to
@@ -584,6 +617,7 @@ Status IcebergTableSinkPipelineBuilder::create_row_delta_sink_context(
     // --- Create data sub-context ---
     auto data_sink_ctx = std::make_shared<connector::IcebergChunkSinkContext>();
     data_sink_ctx->writer_tag = "data";
+    data_sink_ctx->count_loaded_rows = false;
     data_sink_ctx->path = t_iceberg_sink.__isset.data_location && !t_iceberg_sink.data_location.empty()
                                   ? t_iceberg_sink.data_location
                                   : t_iceberg_sink.location + connector::IcebergUtils::DATA_DIRECTORY;

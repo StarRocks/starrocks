@@ -373,6 +373,7 @@ Status StreamLoadAction::_on_header(HttpRequest* http_req, StreamLoadContext* ct
 
     if (ctx->enable_batch_write) {
         // Refused here already, before the body is received.
+        RETURN_IF_ERROR(check_merge_commit_format(http_req->header(HTTP_FORMAT_KEY)));
         return check_merge_commit_skip_header(http_req->header(HTTP_FORMAT_KEY), http_req->header(HTTP_SKIP_HEADER));
     }
 
@@ -628,6 +629,25 @@ Status StreamLoadAction::_process_put(HttpRequest* http_req, StreamLoadContext* 
             request.__set_partial_update_mode(TPartialUpdateMode::type::AUTO_MODE);
         } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "column") {
             request.__set_partial_update_mode(TPartialUpdateMode::type::COLUMN_UPSERT_MODE);
+        } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible_row") {
+            // Flexible partial update: each JSON row updates only the columns present in it, applied in row
+            // mode. The separate flexible bit makes FE plan the per-row column sets. Without it the load
+            // would run as a plain partial update of the union of the columns and overwrite the columns a
+            // row omits with NULL, so the token is refused, not ignored, while the feature is off.
+            if (!config::enable_flexible_partial_update) {
+                return Status::NotSupported(
+                        "partial_update_mode=flexible_row requires enable_flexible_partial_update to be enabled on "
+                        "the BE and the FE");
+            }
+            request.__set_partial_update_mode(TPartialUpdateMode::type::ROW_MODE);
+            request.__set_flexible_partial_update(true);
+        } else if (http_req->header(HTTP_PARTIAL_UPDATE_MODE) == "flexible") {
+            // The column-mode apply of a flexible partial update is not supported yet. Refuse the token rather
+            // than ignore it: run as a plain partial update, the load would overwrite the columns a row omits
+            // with NULL.
+            return Status::NotSupported(
+                    "partial_update_mode=flexible (flexible partial update in column mode) is not supported yet; "
+                    "use partial_update_mode=flexible_row");
         }
     }
     if (!http_req->header(HTTP_TRANSMISSION_COMPRESSION_TYPE).empty()) {
@@ -683,6 +703,7 @@ Status StreamLoadAction::_process_put(HttpRequest* http_req, StreamLoadContext* 
         LOG(WARNING) << "plan streaming load failed. errmsg=" << plan_status.message() << ctx->brief();
         return plan_status;
     }
+    RETURN_IF_ERROR(check_planned_as_flexible_partial_update(request, ctx->put_result.params));
     VLOG(3) << "params is " << thrift_plan_debug_string(ctx->put_result.params);
     // if we not use streaming, we must download total content before we begin
     // to process this load

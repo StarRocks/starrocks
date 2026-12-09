@@ -670,7 +670,7 @@ products: [oss, enterprise, cloud, anywhere]
 - 単位: カウント
 - タイプ: 累積
 - ラベル: `reason`。スキップの理由で、値は下の表のとおりです。表中のサンプリング対象列とは、ターゲットテーブルのパーティション列とソートキー列を指します。
-- 説明: FE 側の eligibility ゲートがサンプラーを起動する前にサンプリングベースのタブレット事前分割を拒否した回数を、理由別に集計した累計値。運用者はこのカウンタを参照することで「事前分割が実行されていない」原因を、どの eligibility 分岐に起因するか一目で判別できます。マルチパーティション経路では、grouper とパーティション単位の再解決から出るパーティション単位のスキップ理由も同じカウンタで記録します。導出ティアのスキップも `tablet_pre_split_sampler_failed` ではなく本カウンタに記録されます：導出ティアはデータを一切読まないためサンプラーが起動することはなく、`derivation_failed` も同様です。
+- 説明: FE 側の eligibility ゲートがサンプラーを起動する前にサンプリングベースのタブレット事前分割を拒否した回数を、理由別に集計した累計値。運用者はこのカウンタを参照することで「事前分割が実行されていない」原因を、どの eligibility 分岐に起因するか一目で判別できます。マルチパーティション経路では、grouper とパーティション単位の再解決から出るパーティション単位のスキップ理由も同じカウンタで記録します。導出ティアのスキップも `tablet_pre_split_sampler_failed` ではなく本カウンタに記録されます：導出ティアはデータを一切読まないためサンプラーが起動することはなく、`derivation_failed` も同様です。サンプラーが起動した後で読み取れないと判明した Broker Load のソースも、`unsupported_load_source` として本カウンタに記録されます。
 
 どの取り込みでも記録されうる値：
 
@@ -685,9 +685,12 @@ products: [oss, enterprise, cloud, anywhere]
 | `metadata_not_resolved` | パーティションまたはそのベースインデックスが見つからない。通常は取り込み中に ALTER が実行されたため。 |
 | `multiple_base_index_tablets` | パーティションのベースインデックスに既に複数のタブレットがある。同じパーティションへの再取り込みでよく起きる。 |
 | `partition_not_empty` | パーティションに既にデータがある。 |
-| `source_missing_sampled_column` | サンプリング対象列に対応するソース列またはリテラルが取り込みにない（`FILES()` のファイルにその列がない、INSERT のターゲット列リストが省略しているなど）。 |
-| `unsupported_sampled_projection` | サンプリング対象列が、サンプラーで再現できない式（`from_unixtime(ts)` や NULL など）、または型のプッシュダウンで別の列の型として読み取られる `FILES()` の列から供給される。 |
+| `source_missing_sampled_column` | サンプリング対象列に対応するソース列またはリテラルが取り込みにない（`FILES()` のファイルにその列がない、INSERT のターゲット列リストが省略している、Broker Load がデフォルト値のない NOT NULL 列を取り込まないなど）。 |
+| `unsupported_sampled_projection` | サンプリング対象列が、サンプラーで再現できない式（`from_unixtime(ts)` や NULL など）、型のプッシュダウンで別の列の型として読み取られる `FILES()` の列、または名前にバッククォートを含むソース列から供給される。Broker Load では次の場合にも記録される：サンプリング対象列を `SET` 式が計算する、または読み取る、あるサンプリング対象列をある `data_desc` は取り込み、別の `data_desc` はデフォルト値で埋める、サンプリング対象列を取り込まず、かつ取り込みが部分更新である、またはその列が自動インクリメント列である、`now()` などの式をデフォルト値に持つ、デフォルト値のない NULL 許容のパーティション列である。 |
 | `unsupported_generated_column` | サンプリング対象列が、サンプラーで値を計算できない生成列。列名と具体的な理由は FE ログに記録される。 |
+| `unsupported_source_shape` | INSERT の事前分割が有効（セッション変数 `enable_tablet_pre_split` が有効で、FE パラメータ `enable_tablet_pre_split_for_insert_from_files` と `enable_tablet_pre_split_for_insert_from_table` の少なくとも一方が有効）でターゲットテーブルも条件を満たすが、サンプラーが INSERT のクエリを読み取れない。非パーティションテーブルまたは手動 Range パーティションのテーブルへの通常の INSERT では、書き込み先となり得るパーティションのうち少なくとも 1 つにデータがなく、タブレットが 1 つであることも条件となる。非パーティションテーブルへの INSERT OVERWRITE では、その一時パーティションがこの条件を満たす必要がある。満たさない場合は、ここではなく該当するパーティションの理由（`partition_not_empty` など）として記録される。事前分割がもともと対象としない文は記録されない：手動 List パーティションのテーブルや、式に対して手動で Range パーティションを作成したテーブルへの INSERT、非パーティションテーブルでパーティションを指定した通常の INSERT、ターゲット列リストが生成列ではないソートキー列を省略している INSERT。サンプラーが読み取れるのは `FILES()` または 1 つのテーブルを直接読む単純な単一の SELECT だけで、UNION、JOIN、CTE、FROM 句のサブクエリ、DISTINCT、GROUP BY、HAVING、ORDER BY、LIMIT などを含むクエリや、全体を括弧で囲んだクエリはここに記録される。マテリアライズドビューのリフレッシュで実行される INSERT OVERWRITE も同じ規則で記録される（増分マテリアライズドビューを除く）。`INSERT ... VALUES`、FROM のない SELECT、およびこれらだけで構成されたサブクエリや集合演算（UNION ALL など）は記録されない。FROM 句で CTE を読むクエリは、CTE の行がすべてこうした行であっても記録される。 |
+| `unsupported_load_filter` | Broker Load の `WHERE` 句を、サンプリング時に取り込みと同じように評価できない（`SET` で計算される列やデフォルト値で埋められる列を参照している、`SET` 式も読み取る列を参照している、DATE・DATETIME・バイナリのリテラル（`DATE '2026-01-01'` など）を含む、サンプリング時に別の型として読み戻される型（DECIMALV2 など）への `CAST` を含む、`enable_large_in_predicate` が有効なとき `IN` リストの値の数が、取り込みを投入したセッションまたは内部のサンプリングクエリの `large_in_predicate_threshold` に達する（サンプリングクエリはグローバル値を使い、warehouse または `root` ユーザーに別の設定があればそれに従う）、いずれかの `data_desc` の `WHERE` 句が BOOLEAN 式ではない、結果が現在時刻やセッション設定に依存する（`current_date()` や `upper()` の呼び出し、TIME 値の日付への変換、`=`、`!=`、`IN` による文字列と数値の比較、文字列と DECIMAL または浮動小数点値の比較、DECIMAL 値の算術演算、STRUCT 値の読み取り）など）。 |
+| `unsupported_load_source` | サンプラーが Broker Load のソースを取り込みと同じように読み取れない。サンプリング開始前に記録されるケース：同じテーブルにパーティションを指定しない `data_desc` と指定する `data_desc` が混在する。`data_tier` がサンプリングクエリを準備するときに記録されるケース：Broker 経由でファイルを読み取る、`data_desc` に `FORMAT AS` がない、形式が Parquet・ORC・CSV 以外である、ファイルの拡張子により宣言と異なる形式で読み取られる、各 `data_desc` の形式・`COLUMNS FROM PATH`・CSV オプションが一致しない、またはサンプリングで読み取る Parquet・ORC 列の大文字・小文字の表記が `data_desc` ごとに異なる、`COLUMNS FROM PATH` の列名にカンマが含まれる、または先頭か末尾に空白がある、ファイルパスを `FILES()` にそのまま渡せない（カンマ、`*`、`?` を含むなど）、`WITH BROKER` のプロパティに、`FILES()` が読み取るファイル・行・列を決めるために使うオプションと同じ名前（大文字・小文字を問わない。`path`、`format`、`list_files_only` など）のものがある、または大文字・小文字だけが異なる名前のプロパティが二つある、ソートキー列または生成列のソートキーが参照する列をファイルパスから取り、かつ一部のファイルだけをサンプリングする（各パーティションが値を 1 つだけ列挙するリストパーティション化されたテーブルのパーティション列は除く）、あるサンプリングクエリが読み取るソートキー列とパーティション列がすべてファイルパスから取る値かデフォルト値で、ファイルから読み取る列が一つもない（`WHERE` 句だけが読み取る列は数えない）、取り込みがファイルから読み取る列の名前にバッククォートが含まれる、サンプリングで使う列の型（DECIMALV2 など）が SQL の表記から読み戻すと別の型になる。`data_tier` は、`meta_tier` が Parquet・ORC の row-group 統計からサンプリングできない取り込み（`WHERE` 句がある、Broker 経由で読み取る、ソートキー列をファイルパスまたはデフォルト値から取るなど）にのみ使われ、`meta_tier` でサンプリングされる取り込みではこれらの理由は記録されない。 |
 
 1 回の取り込みで複数のパーティションに書き込む場合に、パーティション単位で記録される値：
 
@@ -723,7 +726,7 @@ products: [oss, enterprise, cloud, anywhere]
 - 単位: カウント
 - タイプ: 累積
 - ラベル: `reason` — eligibility 通過後の失敗カテゴリ（小文字化された `SkipReason`）。`sample_failed`（サンプラー実行が例外）、`timeout_pre_submit`（サンプリング + プランニング + 構築フェーズが `tablet_pre_split_pre_submit_timeout_seconds` を超過）、`submit_failed`（`TabletReshardJobMgr` が受理を拒否 — サンプリングティアのみ。導出ティアでの同じ拒否は、サンプラーが起動していないため `tablet_pre_split_eligibility_skipped` に記録されます）、`pre_create_failed`（マルチパーティション経路：ターゲットパーティションの事前作成中に `LocalMetastore.addPartitions` が例外を送出 — その 1 パーティションは結合提出から外され、BE ランタイムの自動パーティション作成にフォールバックします。同じ取り込みの他のパーティションは継続し、`tablet_pre_split_sampler_failed{reason=pre_create_failed}` にも同時に記録されます）のいずれか。
-- 説明: サンプラーが起動したものの、受理された reshard ジョブを生成できなかった回数を、理由別に集計した累計値。`tablet_pre_split_eligibility_skipped`（サンプラーが起動しなかった）や `tablet_pre_split_tier_used`（成功したティアを記録）とは別物です。meta-tier → data-tier のフォールバック自体は失敗ではなく、`tablet_pre_split_tier_used{tier=data_tier}` で追跡されます。
+- 説明: サンプラーが起動したものの、受理された reshard ジョブを生成できなかった回数を、理由別に集計した累計値。`tablet_pre_split_eligibility_skipped`（事前分割を拒否された取り込み。多くはサンプラーの起動前に拒否される）や `tablet_pre_split_tier_used`（成功したティアを記録）とは別物です。meta-tier → data-tier のフォールバック自体は失敗ではなく、`tablet_pre_split_tier_used{tier=data_tier}` で追跡されます。
 
 ## `starrocks_fe_tablet_pre_split_tier_used`
 

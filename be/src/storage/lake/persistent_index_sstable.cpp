@@ -28,6 +28,7 @@
 #include "io/input_stream.h"
 #include "platform/key_cache.h"
 #include "storage/lake/lake_delvec_loader.h"
+#include "storage/lake/persistent_index_memtable.h"
 #include "storage/lake/utils.h"
 #include "storage/sstable/comparator.h"
 #include "storage/sstable/iterator.h"
@@ -136,8 +137,8 @@ Status PersistentIndexSstable::init(std::unique_ptr<RandomAccessFile> rf, const 
     return Status::OK();
 }
 
-Status PersistentIndexSstable::build_sstable(const phmap::btree_map<std::string, IndexValueWithVer, std::less<>>& map,
-                                             WritableFile* wf, uint64_t* filesz,
+template <typename Map>
+Status PersistentIndexSstable::build_sstable(const Map& map, WritableFile* wf, uint64_t* filesz,
                                              PersistentIndexSstableRangePB* range_pb) {
     std::unique_ptr<sstable::FilterPolicy> filter_policy;
     filter_policy.reset(const_cast<sstable::FilterPolicy*>(sstable::NewBloomFilterPolicy(10)));
@@ -165,6 +166,12 @@ Status PersistentIndexSstable::build_sstable(const phmap::btree_map<std::string,
     }
     return Status::OK();
 }
+
+template Status PersistentIndexSstable::build_sstable(
+        const phmap::btree_map<std::string, IndexValueWithVer, std::less<>>& map, WritableFile* wf, uint64_t* filesz,
+        PersistentIndexSstableRangePB* range_pb);
+template Status PersistentIndexSstable::build_sstable(const PersistentIndexMemtableMap& map, WritableFile* wf,
+                                                      uint64_t* filesz, PersistentIndexSstableRangePB* range_pb);
 
 Status PersistentIndexSstable::build_tombstone_sstable(const Slice* sorted_keys, size_t n, int64_t version,
                                                        WritableFile* wf, uint64_t* filesz,

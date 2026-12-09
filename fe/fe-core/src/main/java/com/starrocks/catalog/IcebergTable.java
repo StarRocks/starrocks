@@ -29,6 +29,7 @@ import com.starrocks.connector.ConnectorSinkSortScope;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.iceberg.IcebergApiConverter;
 import com.starrocks.connector.iceberg.IcebergCatalogType;
+import com.starrocks.connector.iceberg.IcebergPartitionSourceRanges;
 import com.starrocks.connector.iceberg.IcebergTableOperation;
 import com.starrocks.connector.iceberg.cost.IcebergMetricsReporter;
 import com.starrocks.connector.iceberg.procedure.AddEqualityDeleteFilesProcedure;
@@ -91,8 +92,10 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -232,6 +235,31 @@ public class IcebergTable extends Table {
         return true;
     }
 
+    // True when every data file holds a single value of the column: every partition spec the read can meet
+    // partitions on it by identity. Checking only the read spec is not enough, since files written under an
+    // older spec (for example month(c) before identity(c)) still hold many values of c.
+    public boolean isIdentityPartitionColumnInAllSpecs(String columnName) {
+        Types.NestedField field = getReadSchema().caseInsensitiveFindField(columnName);
+        if (field == null) {
+            return false;
+        }
+        Map<Integer, PartitionSpec> specsById = readView != null ? readView.specsById : null;
+        if (specsById == null) {
+            specsById = getNativeTable().specs();
+        }
+        if (specsById.isEmpty()) {
+            return false;
+        }
+        for (PartitionSpec spec : specsById.values()) {
+            boolean identity = spec.fields().stream()
+                    .anyMatch(f -> f.sourceId() == field.fieldId() && f.transform().isIdentity());
+            if (!identity) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     public PartitionField getPartitionField(String partitionColumnName) {
         List<PartitionField> allPartitionFields = getReadSpec().fields();
         Schema schema = getReadSchema();
@@ -339,6 +367,47 @@ public class IcebergTable extends Table {
 
     public boolean isPartitioned() {
         return !isUnPartitioned();
+    }
+
+    @Override
+    public Map<String, Double> getPartitionColumnGranules() {
+        return IcebergPartitionSourceRanges.granules(this);
+    }
+
+    @Override
+    public Set<String> getIdentityPartitionColumnNames() {
+        Set<String> identity = null;
+        Schema schema = getReadSchema();
+        for (PartitionSpec spec : getNativeTable().specs().values()) {
+            Set<String> names = new HashSet<>();
+            for (PartitionField field : spec.fields()) {
+                String name = schema.findColumnName(field.sourceId());
+                if (name != null && field.transform().isIdentity()) {
+                    names.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+            if (identity == null) {
+                identity = names;
+            } else {
+                identity.retainAll(names);
+            }
+        }
+        return identity == null ? Set.of() : identity;
+    }
+
+    @Override
+    public Set<String> getPartitionSourceColumnNames() {
+        Set<String> names = new HashSet<>();
+        Schema schema = getReadSchema();
+        for (PartitionSpec spec : getNativeTable().specs().values()) {
+            for (PartitionField field : spec.fields()) {
+                String name = schema.findColumnName(field.sourceId());
+                if (name != null && !field.transform().isVoid()) {
+                    names.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        return names;
     }
 
     public List<String> getPartitionColumnNames() {
@@ -762,11 +831,6 @@ public class IcebergTable extends Table {
     public boolean isParquetFormat() {
         return getNativeTable().properties().getOrDefault(DEFAULT_FILE_FORMAT, DEFAULT_FILE_FORMAT_DEFAULT)
                 .equalsIgnoreCase(PARQUET_FORMAT);
-    }
-
-    @Override
-    public boolean supportPreCollectMetadata() {
-        return true;
     }
 
     @Override

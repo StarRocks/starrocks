@@ -56,8 +56,10 @@ public:
                 bool need_filter = true, DelVectorPtr delvec = nullptr, const TabletMetadataPtr& metadata = nullptr,
                 TabletManager* tablet_mgr = nullptr);
 
-    static Status build_sstable(const phmap::btree_map<std::string, IndexValueWithVer, std::less<>>& map,
-                                WritableFile* wf, uint64_t* filesz, PersistentIndexSstableRangePB* range_pb);
+    // |Map|: phmap::btree_map<std::string, IndexValueWithVer, std::less<>> or PersistentIndexMemtableMap.
+    template <typename Map>
+    static Status build_sstable(const Map& map, WritableFile* wf, uint64_t* filesz,
+                                PersistentIndexSstableRangePB* range_pb);
 
     // Build an sstable that contains only tombstone entries (NullIndexValue) for the given keys, all at
     // |version|. Used to apply a large pure-delete without accumulating tombstones in the memtable and

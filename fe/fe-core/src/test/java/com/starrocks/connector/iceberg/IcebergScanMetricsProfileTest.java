@@ -48,16 +48,19 @@ public class IcebergScanMetricsProfileTest {
                         .build())
                 .build();
 
-        Map<String, String> fields = IcebergMetadata.scanMetricsFields(report);
+        Map<String, String> fields = IcebergMetadata.scanMetricsFields(report, 2, 14);
         // in reading order, unreported counters left out
         Assertions.assertEquals(List.of("Table", "SnapshotId", "Filter", "ProjectedFieldNames", "TotalPlanningDuration",
-                "ResultDataFiles", "TotalDataManifests", "ScannedDataManifests", "TotalFileSize"),
+                "ResultDataFiles", "TotalDataManifests", "ScannedDataManifests", "CachedDataManifests",
+                "CachedDataFileEntries", "TotalFileSize"),
                 List.copyOf(fields.keySet()));
         Assertions.assertEquals("iceberg.db1.t1", fields.get("Table"));
         Assertions.assertEquals("42", fields.get("SnapshotId"));
         Assertions.assertEquals("[c1, c3]", fields.get("ProjectedFieldNames"));
         Assertions.assertEquals("16s254ms", fields.get("TotalPlanningDuration"));
         Assertions.assertEquals("3", fields.get("ScannedDataManifests"));
+        Assertions.assertEquals("2", fields.get("CachedDataManifests"));
+        Assertions.assertEquals("14", fields.get("CachedDataFileEntries"));
         Assertions.assertEquals("2.000KB", fields.get("TotalFileSize"));
     }
 

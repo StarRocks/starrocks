@@ -379,7 +379,7 @@ TEST(PaimonPredicateConverterTest, PushesDecimalPrecisionsOutsideTheAmbiguousWid
 }
 
 TEST(PaimonPredicateConverterTest, SkipsDatetimePredicate) {
-    // paimon-cpp 0.3.0 cannot push TIMESTAMP predicates into parquet, so they stay with StarRocks
+    // paimon-cpp 0.4.0 cannot push TIMESTAMP predicates into parquet, so they stay with StarRocks
     SlotDescriptor ts(5, "ts", TYPE_DATETIME_DESC);
     PaimonPredicateConverter converter({&ts});
     TExprNode predicate_node = create_binary_predicate_node(TPrimitiveType::DATETIME);

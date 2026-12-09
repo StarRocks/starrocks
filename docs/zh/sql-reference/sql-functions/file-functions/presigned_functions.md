@@ -12,6 +12,8 @@ import Experimental from '../../../_assets/commonMarkdown/_experimental.mdx'
 
 为对象存储中的对象生成预签名 HTTP GET URL，使模型服务等客户端无需提供 AK、SK，即可在 URL 有效期内下载对象。
 
+这些函数自 v4.2.1 起支持。
+
 目前暂时只支持兼容 S3 的对象存储，比如 `OSS` 等。
 
 | 函数 | 输入 | 返回类型 |

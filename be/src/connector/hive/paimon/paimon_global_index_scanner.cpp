@@ -166,7 +166,7 @@ Status PaimonGlobalIndexScanner::do_open(RuntimeState* runtime_state) {
         auto metadata = std::allocate_shared<paimon::Bytes>(PaimonQueryAllocator<paimon::Bytes>(tracker), file.metadata,
                                                             _memory_pool.get());
         groups[{file.field_id, file.row_range_from, file.row_range_to}].emplace_back(file.path, file.file_size,
-                                                                                     metadata);
+                                                                                     /*row_count=*/-1, metadata);
     }
     for (const auto& member : _request["indexes"].GetObject()) {
         const int32_t field_id = member.value["fieldId"].GetInt();
@@ -176,14 +176,15 @@ Status PaimonGlobalIndexScanner::do_open(RuntimeState* runtime_state) {
         if (!indexer.ok()) return paimon_error("indexer creation", indexer.status());
         if (indexer.value() == nullptr) return Status::NotSupported("Paimon BTree indexer is unavailable");
         for (const auto& [group, metas] : groups) {
-            if (std::get<0>(group) != field_id) continue;
+            const auto [group_field_id, first_row, last_row] = group;
+            if (group_field_id != field_id) continue;
             RETURN_IF_ERROR(check_query_state(runtime_state));
             auto reader = paimon_global_index::create_segment_reader(*indexer.value(), member.name.GetString(),
                                                                      _field_types.at(field_id), file_reader, metas,
-                                                                     _memory_pool);
+                                                                     last_row - first_row + 1, _memory_pool);
             if (!reader.ok()) return paimon_error("file reader creation", reader.status());
             if (reader.value() == nullptr) return Status::InternalError("Paimon BTree file reader is unavailable");
-            composite->add(std::move(reader).value(), std::get<1>(group));
+            composite->add(std::move(reader).value(), first_row);
         }
         _readers.emplace(field_id, std::move(composite));
     }

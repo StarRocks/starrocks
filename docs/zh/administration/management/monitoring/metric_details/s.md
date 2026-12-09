@@ -696,7 +696,7 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 类型：累计
 - 标签：`reason`，跳过原因，取值见下方各表。表中的采样列指目标表的分区列和排序键列。
-- 描述：基于采样的 Tablet 预分裂（Sample-Based Tablet Pre-Split）在 FE 端被资格门拒绝、采样器尚未启动的总次数，按拒绝原因细分。运维可据此一眼定位"预分裂没跑"是哪条具体分支造成的。多分区路径下，本计数器同时记录 grouper 与逐分区复解析阶段抛出的逐分区跳过原因。推导层的跳过同样记在本计数器上，而不是 `tablet_pre_split_sampler_failed`：推导层完全不读取数据，因此采样器从未运行 —— `derivation_failed` 也是如此。
+- 描述：基于采样的 Tablet 预分裂（Sample-Based Tablet Pre-Split）在 FE 端被资格门拒绝、采样器尚未启动的总次数，按拒绝原因细分。运维可据此一眼定位"预分裂没跑"是哪条具体分支造成的。多分区路径下，本计数器同时记录 grouper 与逐分区复解析阶段抛出的逐分区跳过原因。推导层的跳过同样记在本计数器上，而不是 `tablet_pre_split_sampler_failed`：推导层完全不读取数据，因此采样器从未运行 —— `derivation_failed` 也是如此。采样器启动后才发现无法读取的 Broker Load 源文件，也记在本计数器上，原因为 `unsupported_load_source`。
 
 所有导入都可能记录的取值：
 
@@ -711,9 +711,12 @@ products: [oss, enterprise, cloud, anywhere]
 | `metadata_not_resolved` | 找不到目标分区或它的基础索引，通常是导入期间有 ALTER 在执行。 |
 | `multiple_base_index_tablets` | 分区的基础索引已有多个 tablet，重复导入同一分区时很常见。 |
 | `partition_not_empty` | 分区中已有数据。 |
-| `source_missing_sampled_column` | 导入中没有某个采样列对应的源列或字面量，例如 `FILES()` 的文件里没有该列，或 INSERT 的目标列清单省略了它。 |
-| `unsupported_sampled_projection` | 某个采样列来自采样器无法重现的表达式（如 `from_unixtime(ts)` 或 NULL），或来自类型下推时按其他列类型读取的 `FILES()` 列。 |
+| `source_missing_sampled_column` | 导入中没有某个采样列对应的源列或字面量，例如 `FILES()` 的文件里没有该列，INSERT 的目标列清单省略了它，或 Broker Load 没有导入某个无默认值的 NOT NULL 列。 |
+| `unsupported_sampled_projection` | 某个采样列来自采样器无法重现的表达式（如 `from_unixtime(ts)` 或 NULL），来自类型下推时按其他列类型读取的 `FILES()` 列，或来自列名中含有反引号的源列。Broker Load 在以下情况也会记录该原因：采样列由 `SET` 表达式计算，或被 `SET` 表达式读取；同一采样列在一个 `data_desc` 中导入，在另一个中取默认值；某个采样列未导入，而本次导入是部分更新，或该列是自增列、默认值是 `now()` 这类表达式，或是没有默认值的可空分区列。 |
 | `unsupported_generated_column` | 某个采样列是采样器无法计算的生成列。FE 日志会记录列名和具体原因。 |
+| `unsupported_source_shape` | INSERT 已开启预分裂（会话变量 `enable_tablet_pre_split` 已开启，且 FE 参数 `enable_tablet_pre_split_for_insert_from_files` 和 `enable_tablet_pre_split_for_insert_from_table` 至少开启一个）且目标表符合条件，但采样器无法读取该 INSERT 的查询。向非分区表或手动 Range 分区表执行普通 INSERT 时，还要求本次可写入的分区中至少有一个没有数据且只有一个 tablet；对非分区表执行 INSERT OVERWRITE 时，要求其临时分区满足这一条件。不满足时改为计入对应的分区原因（如 `partition_not_empty`）。预分裂本就不会处理的语句不计入此项：写入手动 List 分区表或按表达式手动创建 Range 分区的表的 INSERT、对非分区表指定分区的普通 INSERT，以及目标列清单省略了排序键中某个非生成列的 INSERT。采样器只支持直接从 `FILES()` 或单张表读数据的单个简单 SELECT，带 UNION、JOIN、CTE、FROM 子查询、DISTINCT、GROUP BY、HAVING、ORDER BY、LIMIT 等的查询，以及整体加了括号的查询，都计入此项。物化视图刷新时执行的 INSERT OVERWRITE 按同样的规则计入，增量物化视图除外。不计入的情况：`INSERT ... VALUES`、不带 FROM 的 SELECT，以及只由这些构成的子查询或集合运算（如 UNION ALL）。在 FROM 中读取 CTE 的查询，即使 CTE 里只有这类数据，也会计入。 |
+| `unsupported_load_filter` | Broker Load 的 `WHERE` 条件在采样时无法得到与导入相同的结果，例如条件中引用了由 `SET` 计算的列或取默认值的列，引用了同时被 `SET` 表达式读取的列，含有 DATE、DATETIME 或二进制字面量（例如 `DATE '2026-01-01'`），含有转换为 DECIMALV2 等类型的 `CAST`（采样时会被读成另一种类型），在开启 `enable_large_in_predicate` 时 `IN` 列表的值个数达到提交导入的会话或内部采样查询的 `large_in_predicate_threshold`（采样查询使用全局值，除非 warehouse 或 `root` 用户另有设置），某个 `data_desc` 的 `WHERE` 条件不是 BOOLEAN 表达式，或结果取决于当前时间或会话设置（例如调用 `current_date()`、`upper()`，把 TIME 值转换为日期，用 `=`、`!=` 或 `IN` 比较字符串和数值，比较字符串和 DECIMAL 或浮点数值，对 DECIMAL 值做算术运算，或读取 STRUCT 值）。 |
+| `unsupported_load_source` | 采样器无法像导入那样读取 Broker Load 的源文件。在采样开始前记录的情况：同一张表既有不指定分区的 `data_desc`，又有指定分区的 `data_desc`。在 `data_tier` 准备采样查询时记录的情况：导入通过 Broker 读取文件；`data_desc` 未指定 `FORMAT AS`；文件格式不是 Parquet、ORC 或 CSV；文件扩展名使导入按声明以外的格式读取该文件；各 `data_desc` 的格式、`COLUMNS FROM PATH` 或 CSV 解析参数不一致，或采样读取的某个 Parquet、ORC 列在各 `data_desc` 中大小写写法不同；`COLUMNS FROM PATH` 的列名含有逗号，或以空格开头或结尾；文件路径无法原样交给 `FILES()` 读取，例如含有逗号、`*` 或 `?`；`WITH BROKER` 中某个属性与 `FILES()` 用来决定读取哪些文件、行或列的参数同名（不区分大小写），例如 `path`、`format` 或 `list_files_only`，或其中有两个属性的名称只有大小写不同；排序键列，或作为排序键的生成列所引用的列，取自文件路径，而采样只读取部分文件（List 分区表中每个分区只列一个值时，其分区列除外）；某个采样查询读取的排序键列和分区列都取自文件路径或默认值，没有一列从文件中读取（只被 `WHERE` 条件读取的列不计在内）；导入从文件读取的列中，有的列名含有反引号；采样用到的列是 DECIMALV2 等类型，按其 SQL 写法读回时会变成另一种类型。只有 `meta_tier` 无法根据 Parquet、ORC row-group 统计完成采样时（例如带有 `WHERE` 条件、通过 Broker 读取文件，或排序键列取自文件路径或默认值），才会使用 `data_tier`；由 `meta_tier` 完成采样的导入不会记录这些原因。 |
 
 一次导入写多个分区时，逐分区记录的取值：
 
@@ -749,7 +752,7 @@ products: [oss, enterprise, cloud, anywhere]
 - 单位：计数
 - 类型：累计
 - 标签：`reason` — 资格门通过后的失败类别（SkipReason 的小写形式），取值之一：`sample_failed`（采样执行器抛错）、`timeout_pre_submit`（采样 + 规划 + 构建阶段超出 `tablet_pre_split_pre_submit_timeout_seconds`）、`submit_failed`（`TabletReshardJobMgr` 拒绝接纳 —— 仅限采样层；推导层的同一次拒绝记在 `tablet_pre_split_eligibility_skipped` 下，因为采样器从未运行）、`pre_create_failed`（多分区路径：`LocalMetastore.addPartitions` 在预建目标分区时抛错 —— 该单个分区会被踢出合并提交并回退到 BE 运行时自动建分区，同载入中的其他分区继续推进，同时计入 `tablet_pre_split_sampler_failed{reason=pre_create_failed}`）。
-- 描述：采样器尝试但未能产出已接纳的 reshard 作业的总次数，按原因细分。与 `tablet_pre_split_eligibility_skipped`（采样器从未运行）以及 `tablet_pre_split_tier_used`（记录成功生成边界的层级）相区分。meta-tier → data-tier 回退本身不算失败，由 `tablet_pre_split_tier_used{tier=data_tier}` 跟踪。
+- 描述：采样器尝试但未能产出已接纳的 reshard 作业的总次数，按原因细分。与 `tablet_pre_split_eligibility_skipped`（被拒绝预分裂的导入，大多在采样器启动前就已拒绝）以及 `tablet_pre_split_tier_used`（记录成功生成边界的层级）相区分。meta-tier → data-tier 回退本身不算失败，由 `tablet_pre_split_tier_used{tier=data_tier}` 跟踪。
 
 ## `starrocks_fe_tablet_pre_split_tier_used`
 

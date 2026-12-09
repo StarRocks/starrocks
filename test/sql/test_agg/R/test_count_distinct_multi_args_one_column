@@ -1,0 +1,120 @@
+-- name: test_count_distinct_multi_args_one_column
+create table t (k int not null, v int null) duplicate key(k) distributed by hash(k) buckets 2 properties ("replication_num" = "1");
+-- result:
+-- !result
+insert into t values (1, 10), (2, 20), (3, 30), (4, NULL), (5, 10);
+-- result:
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result
+select count(distinct v, NULL), count(distinct v, cast(NULL as int)) from t;
+-- result:
+0	0
+-- !result
+select k % 2 g, count(distinct v, NULL), count(distinct k) from t group by k % 2 order by g;
+-- result:
+0	0	2
+1	0	3
+-- !result
+select count(distinct v, NULL), count(distinct k) from t;
+-- result:
+0	5
+-- !result
+set new_planner_agg_stage = 2;
+-- result:
+-- !result
+select count(distinct v, NULL) from t;
+-- result:
+0
+-- !result
+select k % 2 g, count(distinct v, NULL) from t group by k % 2 order by g;
+-- result:
+0	0
+1	0
+-- !result
+select count(distinct v, NULL), count(distinct v) from t;
+-- result:
+0	3
+-- !result
+select count(distinct v, NULL), count(distinct k) from t;
+-- result:
+0	5
+-- !result
+set new_planner_agg_stage = 4;
+-- result:
+-- !result
+select count(distinct v, NULL), count(distinct k) from t;
+-- result:
+0	5
+-- !result
+select k % 2 g, count(distinct v, NULL), count(distinct k) from t group by k % 2 order by g;
+-- result:
+0	0	2
+1	0	3
+-- !result
+select count(distinct v), count(distinct v, k), count(distinct k) from t;
+-- result:
+3	4	5
+-- !result
+create table e (k int not null, v int null) duplicate key(k) distributed by hash(k) buckets 2 properties ("replication_num" = "1");
+-- result:
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result
+select count(distinct 1, NULL), count(distinct 1, 2), count(distinct NULL, 1) from t;
+-- result:
+0	1	0
+-- !result
+select count(distinct 1, NULL), count(distinct 1, 2) from e;
+-- result:
+0	0
+-- !result
+set new_planner_agg_stage = 2;
+-- result:
+-- !result
+select count(distinct 1, NULL) from t;
+-- result:
+0
+-- !result
+select count(distinct 1, 2) from t;
+-- result:
+1
+-- !result
+select k % 2 g, count(distinct 1, NULL), count(distinct 1, 2) from t group by k % 2 order by g;
+-- result:
+0	0	1
+1	0	1
+-- !result
+select count(distinct 1, NULL), sum(v) from t;
+-- result:
+0	70
+-- !result
+select count(distinct 1, NULL), count(distinct 1, 2) from e;
+-- result:
+0	0
+-- !result
+set new_planner_agg_stage = 4;
+-- result:
+-- !result
+select count(distinct 1, NULL), count(distinct 1, 2) from t;
+-- result:
+0	1
+-- !result
+select k, count(distinct 1, NULL) from t group by rollup(k) order by k;
+-- result:
+None	0
+1	0
+2	0
+3	0
+4	0
+5	0
+-- !result
+select count(distinct 1), count(distinct 1, NULL), group_concat(distinct 'a') from t;
+-- result:
+1	0	a
+-- !result
+set new_planner_agg_stage = 0;
+-- result:
+-- !result

@@ -58,5 +58,38 @@ public class TableFunctionTableSinkTest {
                 "  RANDOM\n", tableFunctionTableSink.getExplainString("", TExplainLevel.NORMAL));
         TDataSink tDataSink = tableFunctionTableSink.toThrift();
         assertEquals(tDataSink.getType(), TDataSinkType.TABLE_FUNCTION_TABLE_SINK);
+        assertFalse(tDataSink.getTable_function_table_sink().getTarget_table().isSetFile_name_prefix());
+    }
+
+    @Test
+    public void testTableFunctionTableSinkWithFileNamePrefix() {
+        List<Column> columns = ImmutableList.of(new Column("k1", IntegerType.INT));
+        Map<String, String> properties = new HashMap<>();
+        properties.put("path", "s3://path/to/directory/");
+        properties.put("format", "csv");
+        properties.put("compression", "uncompressed");
+        properties.put("single", "true");
+        properties.put("file_name_prefix", "orders_20261013_");
+        TableFunctionTable tableFunctionTable = new TableFunctionTable(columns, properties, new SessionVariable());
+
+        TableFunctionTableSink tableFunctionTableSink = new TableFunctionTableSink(tableFunctionTable);
+
+        assertEquals("TABLE FUNCTION TABLE SINK\n" +
+                "  PATH: s3://path/to/directory/\n" +
+                "  FILE NAME PREFIX: orders_20261013_\n" +
+                "  FORMAT: csv\n" +
+                "  PARTITION BY: []\n" +
+                "  SINGLE: true\n" +
+                "  RANDOM\n", tableFunctionTableSink.getExplainString("", TExplainLevel.NORMAL));
+        TDataSink tDataSink = tableFunctionTableSink.toThrift();
+        assertEquals("orders_20261013_", tDataSink.getTable_function_table_sink().getTarget_table().getFile_name_prefix());
+        assertTrue(tDataSink.getTable_function_table_sink().getTarget_table().isWrite_single_file());
+        assertFalse(tDataSink.getTable_function_table_sink().getTarget_table().isSetAllow_overwrite());
+
+        // with allow_overwrite the BE writers may replace a file that already has the name
+        properties.put("allow_overwrite", "true");
+        TableFunctionTableSink overwritingSink = new TableFunctionTableSink(
+                new TableFunctionTable(columns, properties, new SessionVariable()));
+        assertTrue(overwritingSink.toThrift().getTable_function_table_sink().getTarget_table().isAllow_overwrite());
     }
 }

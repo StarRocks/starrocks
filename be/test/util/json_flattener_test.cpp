@@ -1148,6 +1148,93 @@ TEST_F(JsonFlattenerTest, testCompactionMovingRepeatedKeyOutOfRemainKeepsEveryCo
     }
 }
 
+// The deriver can stop before it reads a single document, on a rule of its own with a config knob
+// behind it. What it hands back then is an empty path list -- the very same thing it hands back for
+// a column of unstructured documents, which the writer is deliberately silent about. So the reason
+// has to survive the call, or a column the user asked to flatten stays plain with nothing to see.
+TEST_F(JsonFlattenerTest, testDeclinedReasonNullFactor) {
+    ASSIGN_OR_ABORT(auto json_value, JsonValue::parse(R"({"a": 1, "b": "x"})"));
+    config::json_flat_null_factor = 0.3;
+
+    // 4 NULL rows out of 10 is above the factor: nothing is extracted, and the reason must say so.
+    {
+        MutableColumnPtr input_mut = JsonColumn::create();
+        JsonColumn* json_input = down_cast<JsonColumn*>(input_mut.get());
+        ColumnPtr input = ColumnPtr(std::move(input_mut));
+        auto nulls_mut = NullColumn::create();
+        auto* nulls = down_cast<NullColumn*>(nulls_mut.get());
+        for (int i = 0; i < 10; i++) {
+            if (i < 4) {
+                json_input->append_default();
+                nulls->append(1);
+            } else {
+                json_input->append(&json_value);
+                nulls->append(0);
+            }
+        }
+        auto column = NullableColumn::create(input, std::move(nulls_mut));
+
+        JsonPathDeriver jf;
+        std::vector<const Column*> columns{column.get()};
+        jf.derived(columns);
+
+        EXPECT_TRUE(jf.flat_paths().empty());
+        ASSERT_FALSE(jf.declined_reason().ok());
+        std::string reason(jf.declined_reason().message());
+        EXPECT_NE(std::string::npos, reason.find("json_flat_null_factor")) << reason;
+        EXPECT_NE(std::string::npos, reason.find("4 of 10")) << reason;
+    }
+
+    // 2 NULL rows out of 10 is below the factor. Same documents, same shape: this is the control
+    // that shows the NULL rows are what the assertion above is about.
+    {
+        MutableColumnPtr input_mut = JsonColumn::create();
+        JsonColumn* json_input = down_cast<JsonColumn*>(input_mut.get());
+        ColumnPtr input = ColumnPtr(std::move(input_mut));
+        auto nulls_mut = NullColumn::create();
+        auto* nulls = down_cast<NullColumn*>(nulls_mut.get());
+        for (int i = 0; i < 10; i++) {
+            if (i < 2) {
+                json_input->append_default();
+                nulls->append(1);
+            } else {
+                json_input->append(&json_value);
+                nulls->append(0);
+            }
+        }
+        auto column = NullableColumn::create(input, std::move(nulls_mut));
+
+        JsonPathDeriver jf;
+        std::vector<const Column*> columns{column.get()};
+        jf.derived(columns);
+
+        EXPECT_EQ((std::vector<std::string>{"a", "b"}), jf.flat_paths());
+        EXPECT_TRUE(jf.declined_reason().ok()) << jf.declined_reason();
+    }
+
+    // Every row NULL is also above the factor, but there is genuinely nothing to flatten, so it
+    // stays silent: an unpopulated JSON column must not report a reason on every flush.
+    {
+        MutableColumnPtr input_mut = JsonColumn::create();
+        JsonColumn* json_input = down_cast<JsonColumn*>(input_mut.get());
+        ColumnPtr input = ColumnPtr(std::move(input_mut));
+        auto nulls_mut = NullColumn::create();
+        auto* nulls = down_cast<NullColumn*>(nulls_mut.get());
+        for (int i = 0; i < 10; i++) {
+            json_input->append_default();
+            nulls->append(1);
+        }
+        auto column = NullableColumn::create(input, std::move(nulls_mut));
+
+        JsonPathDeriver jf;
+        std::vector<const Column*> columns{column.get()};
+        jf.derived(columns);
+
+        EXPECT_TRUE(jf.flat_paths().empty());
+        EXPECT_TRUE(jf.declined_reason().ok()) << jf.declined_reason();
+    }
+}
+
 TEST_F(JsonFlattenerTest, testComplexJsonExtract) {
     std::unique_ptr<FunctionContext> ctx(FunctionContext::create_test_context());
     auto json_column = JsonColumn::create();
@@ -1287,6 +1374,66 @@ INSTANTIATE_TEST_SUITE_P(JsonBoolExtractionCases, JsonBoolExtractionTest,
                                            std::make_tuple(R"({"bool_field": "false"})", false),
                                            std::make_tuple(R"({"bool_field": "1"})", true),
                                            std::make_tuple(R"({"bool_field": "0"})", false)));
+
+// A key can hold objects in some rows and other values in others while the paths below it are sub-columns: a
+// compaction flattens the paths of one input's objects and keeps another input's values of the key in the remain.
+// A read of the key itself must give each row's value, from the remain when it is not an object.
+TEST_F(JsonFlattenerTest, testReadKeyHoldingObjectsAndOtherValues) {
+    const std::vector<std::string> inputs = {
+            R"({"id": 1, "q": 0})",         R"({"id": 2, "q": {"6": 15893, "7": 22485}})",
+            R"({"id": 3, "q": {"6": 50}})", R"({"id": 4, "q": 0})",
+            R"({"id": 5, "q": [1, 2]})",    R"({"id": 6})",
+            R"({"id": 7, "q": null})",      R"({"id": 8, "q": {}})"};
+    auto json_column = JsonColumn::create();
+    for (const auto& json : inputs) {
+        ASSIGN_OR_ABORT(auto jv, JsonValue::parse(json));
+        json_column->append(&jv);
+    }
+    JsonFlattener flattener({"id", "q.6"}, {TYPE_BIGINT, TYPE_BIGINT}, true);
+    flattener.flatten(json_column.get());
+    Columns flat_columns;
+    for (auto& c : flattener.mutable_result()) {
+        flat_columns.emplace_back(std::move(c));
+    }
+
+    // q as JSON, the way a JSON-typed access path or json_query reads it ("NULL": no value)
+    const std::vector<std::string> want_json = {
+            "0", R"({"6": 15893, "7": 22485})", R"({"6": 50})", "0", "[1, 2]", "NULL", "null", "{}"};
+    {
+        HyperJsonTransformer transformer({"q"}, {TYPE_JSON}, false);
+        transformer.init_read_task({"id", "q.6"}, {TYPE_BIGINT, TYPE_BIGINT}, true);
+        ASSERT_OK(transformer.trans(flat_columns));
+        auto result = transformer.mutable_result();
+        ASSERT_EQ(1, result.size());
+        ASSERT_EQ(inputs.size(), result[0]->size());
+        const auto* json =
+                down_cast<const JsonColumn*>(down_cast<const NullableColumn*>(result[0].get())->data_column().get());
+        for (size_t row = 0; row < inputs.size(); row++) {
+            if (want_json[row] == "NULL") {
+                EXPECT_TRUE(result[0]->is_null(row)) << "row " << row << ": " << result[0]->debug_item(row);
+                continue;
+            }
+            ASSERT_FALSE(result[0]->is_null(row)) << "row " << row;
+            // JsonValue::parse() reads a text that does not start with {, [ or " as a JSON string, so the
+            // number 0 and the JSON null are built directly.
+            JsonValue want = want_json[row] == "0"
+                                     ? JsonValue::from_int(0)
+                                     : want_json[row] == "null" ? JsonValue::from_null()
+                                                                : JsonValue::parse(want_json[row]).value();
+            EXPECT_EQ(0, want.compare(*json->get_object(row)))
+                    << "row " << row << ": " << json->get_object(row)->to_string_uncheck();
+        }
+    }
+    // q as a number, the way get_json_int(c, '$.q') reads it: the objects read as NULL, the numbers from the remain
+    {
+        HyperJsonTransformer transformer({"q"}, {TYPE_BIGINT}, false);
+        transformer.init_read_task({"id", "q.6"}, {TYPE_BIGINT, TYPE_BIGINT}, true);
+        ASSERT_OK(transformer.trans(flat_columns));
+        auto result = transformer.mutable_result();
+        ASSERT_EQ(1, result.size());
+        EXPECT_EQ("[0, NULL, NULL, 0, NULL, NULL, NULL, NULL]", result[0]->debug_string());
+    }
+}
 
 // flat_column_to_json rebuilds a VARCHAR sub-column as JSON strings -- a JSON-looking value stays a string --
 // keeps NULL rows NULL, unfolds a constant input, and leaves its source (owned by the caller) unchanged.

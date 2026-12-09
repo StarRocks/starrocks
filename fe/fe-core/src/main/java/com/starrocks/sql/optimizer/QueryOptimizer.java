@@ -147,7 +147,6 @@ import com.starrocks.sql.optimizer.rule.tree.prunesubfield.PruneSubfieldRule;
 import com.starrocks.sql.optimizer.rule.tree.prunesubfield.PushDownSubfieldRule;
 import com.starrocks.sql.optimizer.statistics.JoinKeyContainmentBound;
 import com.starrocks.sql.optimizer.task.OptimizeGroupTask;
-import com.starrocks.sql.optimizer.task.PrepareCollectMetaTask;
 import com.starrocks.sql.optimizer.task.TaskContext;
 import com.starrocks.sql.optimizer.task.TaskScheduler;
 import com.starrocks.sql.optimizer.validate.AIFunctionPlacementValidator;
@@ -391,7 +390,12 @@ public class QueryOptimizer extends Optimizer {
             scheduler.rewriteIterative(tree, rootTaskContext, new MergeProjectWithChildRule(false));
             CTEUtils.collectForceCteStatisticsOutsideMemo(tree, context);
             deriveLogicalProperty(tree);
-            scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule());
+            // Same condition under which the memo optimization registers the join commutativity rules.
+            SessionVariable sessionVariable = rootTaskContext.getOptimizerContext().getSessionVariable();
+            boolean canCommuteInnerJoin = !sessionVariable.isDisableJoinReorder() &&
+                    Utils.countJoinNodeSize(tree, JoinOperator.innerCrossJoinSet()) <
+                            sessionVariable.getCboMaxReorderNode();
+            scheduler.rewriteOnce(tree, rootTaskContext, new InnerToSemiRule(canCommuteInnerJoin));
             tree = new SeparateProjectRule().rewrite(tree, rootTaskContext);
             tree.clearStatsAndInitOutputInfo();
             deriveLogicalProperty(tree);
@@ -661,9 +665,6 @@ public class QueryOptimizer extends Optimizer {
             deriveLogicalProperty(tree);
             scheduler.rewriteOnce(tree, rootTaskContext, new OuterJoinSemiJoinReductionRule());
         }
-
-        // No heavy metadata operation before external table partition prune
-        prepareMetaOnlyOnce(tree, rootTaskContext);
 
         // Apply merge-sort execution to window operators with skewed composite partition keys.
         // This rule only annotates windows, so it can run after predicate pushdown.
@@ -1174,12 +1175,5 @@ public class QueryOptimizer extends Optimizer {
         List<PhysicalOlapScanOperator> list = Lists.newArrayList();
         Utils.extractOperator(tree, list, op -> op instanceof PhysicalOlapScanOperator);
         return list;
-    }
-
-    private void prepareMetaOnlyOnce(OptExpression tree, TaskContext rootTaskContext) {
-        if (rootTaskContext.getOptimizerContext().getSessionVariable().enableParallelPrepareMetadata()) {
-            scheduler.pushTask(new PrepareCollectMetaTask(rootTaskContext, tree));
-            scheduler.executeTasks(rootTaskContext);
-        }
     }
 }

@@ -14,10 +14,13 @@
 
 package com.starrocks.common.profile;
 
+import com.starrocks.common.util.RuntimeProfile;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.stream.Collectors;
 
 public class VarTracerTest {
@@ -36,5 +39,52 @@ public class VarTracerTest {
         }
         Assertions.assertEquals(names,
                 tracer.getAllVarsWithOrder().stream().map(v -> v.name).collect(Collectors.toList()));
+    }
+
+    // The forks of a Tracers share one VarTracer; forked tracers recording on several threads at once must keep
+    // every var and leave the owner able to build its profile.
+    @Test
+    public void testForkedTracersRecordInParallel() throws Exception {
+        Tracers.register();
+        Tracers.init(Tracers.Mode.NONE, Tracers.Module.NONE, true, false);
+        try {
+            Tracers owner = Tracers.get();
+            int threads = 8;
+            int varsPerThread = 2000;
+            CountDownLatch start = new CountDownLatch(1);
+            List<Thread> workers = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                Tracers fork = owner.fork(false);
+                int id = t;
+                Thread worker = new Thread(() -> {
+                    Tracers.set(fork);
+                    try {
+                        start.await();
+                        for (int i = 0; i < varsPerThread; i++) {
+                            Tracers.record(Tracers.Module.EXTERNAL, "t" + id + ".v" + i, "x");
+                            Tracers.count(Tracers.Module.EXTERNAL, "shared.counter", 1);
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } finally {
+                        Tracers.close();
+                    }
+                });
+                worker.start();
+                workers.add(worker);
+            }
+            start.countDown();
+            for (Thread worker : workers) {
+                worker.join();
+            }
+
+            List<Var<?>> vars = Tracers.getAllVars();
+            Assertions.assertEquals(threads * varsPerThread + 1, vars.size());
+            Var<?> counter = vars.stream().filter(v -> v.name.equals("shared.counter")).findFirst().orElseThrow();
+            Assertions.assertEquals((long) threads * varsPerThread, counter.value);
+            Tracers.toRuntimeProfile(new RuntimeProfile("planner"));
+        } finally {
+            Tracers.close();
+        }
     }
 }

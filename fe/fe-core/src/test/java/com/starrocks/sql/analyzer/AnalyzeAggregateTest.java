@@ -94,6 +94,28 @@ public class AnalyzeAggregateTest {
     }
 
     @Test
+    public void testUserVariableInAggregateQuery() {
+        // A user variable is a constant, like a system variable, so a grouped query may use it anywhere.
+        analyzeSuccess("select count(*), @v from t0");
+        analyzeSuccess("select v1, @v from t0 group by v1");
+        analyzeSuccess("select v1 from t0 group by v1 having v1 > @v");
+        analyzeSuccess("select v1 from t0 group by v1 order by v1 + @v");
+        analyzeSuccess("select count(*), @@sql_mode, @v from t0");
+        analyzeFail("select count(*), v2 + @v from t0", "GROUP BY clause");
+    }
+
+    @Test
+    public void testMultiColumnInSubqueryInAggregateQuery() {
+        // (a, b) IN (subquery) follows the same grouping rules as a single-column IN.
+        analyzeSuccess("select v1 from t0 group by v1 having (v1, v1) in (select v4, v5 from t1)");
+        analyzeSuccess("select v1 from t0 group by v1 having (v1, sum(v2)) in (select v4, v5 from t1)");
+        analyzeSuccess("select v1 from t0 group by v1 having (v1, v1) not in (select v4, v5 from t1)");
+        analyzeSuccess("select v1, v2 from t0 group by v1, v2 having (v1, v2) in (select v4, v5 from t1)");
+        analyzeFail("select v1 from t0 group by v1 having (v1, v2) in (select v4, v5 from t1)",
+                "GROUP BY clause");
+    }
+
+    @Test
     public void testStructFieldIsSubjectToGroupBy() {
         // A field of a struct-valued expression is constant within a group exactly when the struct is. The check
         // used to reject every such field access, even when the struct was built from aggregates.
@@ -309,6 +331,26 @@ public class AnalyzeAggregateTest {
         analyzeSuccess("select v1 + 1 as v from t0 group by grouping sets((v))");
         analyzeSuccess("select v1 + 1 as v from t0 group by cube(v)");
         analyzeSuccess("select v1 + 1 as v from t0 group by rollup(v)");
+    }
+
+    @Test
+    public void testNoAggregateInGroupingSets() {
+        // A plain GROUP BY rejects aggregates; ROLLUP/CUBE/GROUPING SETS used to let them through to the planner.
+        String merge = "ds_theta_count_distinct_merge(ds_theta_count_distinct_state(cast(1 as smallint)))";
+        analyzeFail("select distinct " + merge + " from t0 group by rollup(" + merge + ")",
+                "GROUP BY clause cannot contain aggregations");
+        analyzeFail("select sum(v1) from t0 group by rollup(sum(v1))",
+                "GROUP BY clause cannot contain aggregations");
+        analyzeFail("select v1 from t0 group by cube(v1, max(v2))",
+                "GROUP BY clause cannot contain aggregations");
+        analyzeFail("select v1 from t0 group by grouping sets((v1), (count(v2)))",
+                "GROUP BY clause cannot contain aggregations");
+        analyzeFail("select v1 from t0 group by rollup(v1, sum(v2) over ())",
+                "GROUP BY clause cannot contain window function");
+        // An output alias that names an aggregate is still an aggregate.
+        analyzeFail("select v1, sum(v2) as s from t0 group by rollup(v1, s)",
+                "GROUP BY clause cannot contain aggregations");
+        analyzeSuccess("select v1, v2 + 1 as x, sum(v3) from t0 group by rollup(v1, x)");
     }
 
     @Test
@@ -648,8 +690,8 @@ public class AnalyzeAggregateTest {
     @Test
     public void testDistinctOverGeo() {
         for (String constructor : List.of("ST_GeogFromText(%s)", "ST_GeomFromText(%s, 'EPSG:3857')")) {
-            String geoName = constructor.startsWith("ST_Geog") ? "GEOGRAPHY" : "GEOMETRY";
-            String error = "DISTINCT aggregation is not supported for " + geoName + " type";
+            String geoTypeSql = constructor.startsWith("ST_Geog") ? "GEOGRAPHY" : "GEOMETRY('EPSG:3857')";
+            String error = "DISTINCT aggregation is not supported for " + geoTypeSql + " type";
             String source = " from (select v1, v2, "
                     + String.format(constructor, "if(v1 IS NULL, NULL, 'POINT (1 2)')") + " g from t0) t";
             analyzeFail("select count(distinct v1, g)" + source, error);
@@ -678,7 +720,7 @@ public class AnalyzeAggregateTest {
                 "ST_GeomFromText('POINT (1 2)', 'EPSG:3857')")) {
             Type geo = ((QueryStatement) analyzeSuccess("select " + geoSql)).getQueryRelation()
                     .getRelationFields().getFieldByIndex(0).getType();
-            String geoName = geo.getPrimitiveType().name();
+            String geoTypeSql = geoSql.startsWith("ST_Geog") ? "GEOGRAPHY" : "GEOMETRY('EPSG:3857')";
             for (Type type : List.of(geo, new ArrayType(geo), new MapType(VarcharType.VARCHAR, geo),
                     new StructType(List.of(geo)), new ArrayType(new StructType(List.of(geo))))) {
                 SlotRef argument = new SlotRef(null, "g");
@@ -693,12 +735,12 @@ public class AnalyzeAggregateTest {
                         () -> FunctionAnalyzer.analyze(call));
                 String expectedPrefix = "DISTINCT aggregation is not supported for ";
                 if (type.isGeoType()) {
-                    expectedPrefix += geoName + " type";
+                    expectedPrefix += geoTypeSql + " type";
                 } else if (type.isArrayType() && ((ArrayType) type).getItemType().isGeoType()) {
-                    expectedPrefix += "ARRAY<" + geoName + "> type";
+                    expectedPrefix += "ARRAY<" + geoTypeSql + "> type";
                 }
                 Assertions.assertTrue(error.getMessage().contains(expectedPrefix), error.getMessage());
-                Assertions.assertTrue(error.getMessage().contains(geoName), error.getMessage());
+                Assertions.assertTrue(error.getMessage().contains(geoTypeSql), error.getMessage());
             }
         }
     }

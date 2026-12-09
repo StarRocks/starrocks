@@ -28,12 +28,12 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
-import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.connector.metadata.MetadataTableType;
+import com.starrocks.connector.statistics.TableChangesSince;
 import com.starrocks.credential.CloudConfiguration;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.qe.ShowResultSet;
@@ -59,6 +59,8 @@ import com.starrocks.sql.optimizer.OptimizerContext;
 import com.starrocks.sql.optimizer.operator.scalar.ColumnRefOperator;
 import com.starrocks.sql.optimizer.operator.scalar.ScalarOperator;
 import com.starrocks.sql.optimizer.statistics.Statistics;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsPlan;
+import com.starrocks.sql.optimizer.statistics.scan.ScanStatsRequest;
 import com.starrocks.thrift.TSinkCommitInfo;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -257,6 +259,15 @@ public interface ConnectorMetadata {
     }
 
     /**
+     * Prepare the file-level metadata statistics of a scan (manifest entries read as a stream, no file list kept)
+     * without reading them yet; the policy compares the predicted work with the planning budget. Null when the
+     * format has no such source or it cannot answer this scan.
+     */
+    default ScanStatsPlan planFileStatistics(ScanStatsRequest request) {
+        return null;
+    }
+
+    /**
      * Get statistics for the table.
      *
      * @param session           optimizer context
@@ -290,8 +301,15 @@ public interface ConnectorMetadata {
         return Map.of();
     }
 
-    default boolean prepareMetadata(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {
-        return true;
+    /**
+     * What the table version holds beyond the table as it was when ANALYZE wrote its statistics
+     * ({@code analyzedAtMillis}, epoch milliseconds), from the format's own history and without reading data files.
+     * ANALYZE is not bound to one version (a long one may read across commits), so this only tells the writes after
+     * that time apart; {@link TableChangesSince#UNKNOWN} when the history cannot tell them.
+     */
+    default TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange tableVersionRange,
+                                                     long analyzedAtMillis) {
+        return TableChangesSince.UNKNOWN;
     }
 
     // return true if the connector has self info schema

@@ -152,6 +152,9 @@ public class AstTraverser<R, C> implements AstVisitorExtendInterface<R, C> {
 
         if (node.getGroupBy() != null) {
             node.getGroupBy().forEach(x -> visit(x, context));
+        } else if (node.getGroupByClause() != null) {
+            // Before analysis the grouping expressions are only in the parsed clause, as the select list is above.
+            node.getGroupByClause().getParsedGroupingExprs().forEach(x -> visit(x, context));
         }
 
         if (node.getAggregate() != null) {
@@ -179,6 +182,17 @@ public class AstTraverser<R, C> implements AstVisitorExtendInterface<R, C> {
     @Override
     public R visitSubqueryRelation(SubqueryRelation node, C context) {
         return visit(node.getQueryStatement(), context);
+    }
+
+    @Override
+    public R visitPivotRelation(PivotRelation node, C context) {
+        // The parser moves the whole FROM clause under PIVOT: every table the statement reads there is in its query.
+        if (node.getQuery() != null) {
+            visit(node.getQuery(), context);
+        }
+        node.getAggregateFunctions().forEach(x -> visit(x.getFunctionCallExpr(), context));
+        node.getPivotValues().forEach(x -> x.getExprs().forEach(e -> visit(e, context)));
+        return null;
     }
 
     @Override

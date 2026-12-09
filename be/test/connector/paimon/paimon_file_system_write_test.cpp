@@ -531,8 +531,8 @@ TEST_F(PaimonFileSystemWriteTest, SharedTrackerRejectsDuplicateAndCannotResurrec
 TEST_F(PaimonFileSystemWriteTest, DirectoryStatusDoesNotRequestFileSize) {
     auto result = _adapter->GetFileStatus(_root);
     ASSERT_TRUE(result.ok()) << result.status().ToString();
-    EXPECT_TRUE(result.value()->IsDir());
-    EXPECT_EQ(0, result.value()->GetLen());
+    EXPECT_TRUE(result.value().IsDir());
+    EXPECT_EQ(0, result.value().GetLen());
     EXPECT_EQ(0, _fs->directory_size_calls);
     EXPECT_EQ(nullptr, PaimonFileSystem::create_for_write(nullptr));
     EXPECT_EQ(nullptr, PaimonFileSystem::create_for_write(std::make_shared<PaimonWriteFileTracker>(nullptr)));

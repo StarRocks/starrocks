@@ -785,7 +785,7 @@ public final class SqlToScalarOperatorTranslator {
                     .toArray(ScalarOperator[]::new);
 
             if (LikePredicate.Operator.LIKE.equals(node.getOp())) {
-                return new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE, children);
+                return new LikePredicateOperator(LikePredicateOperator.LikeType.LIKE, node.hasExplicitEscape(), children);
             } else {
                 return new LikePredicateOperator(LikePredicateOperator.LikeType.REGEXP, children);
             }
