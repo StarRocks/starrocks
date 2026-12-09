@@ -508,15 +508,21 @@ void SegmentBitmapIndexIterator::_prefetch_pages_of_ordinals(const IndexedColumn
     if (_prefetch_disabled) {
         return;
     }
+    // Distinct pages, in order: ranges in ascending order that share a page list it one after another, and only the
+    // first page of a range can be the last page of the range before it. The cap counts distinct pages, so that many
+    // ranges on one page do not use it up.
     std::vector<PagePointer> pages;
+    std::vector<PagePointer> range_pages;
     for (size_t i = 0; i < ordinals.size() && pages.size() < _max_prefetch_bitmap_pages; i++) { // NOLINT
-        column.data_pages_of_ordinals(ordinals[i].begin(), ordinals[i].end(), _max_prefetch_bitmap_pages - pages.size(),
-                                      &pages);
+        range_pages.clear();
+        column.data_pages_of_ordinals(ordinals[i].begin(), ordinals[i].end(),
+                                      _max_prefetch_bitmap_pages - pages.size() + 1, &range_pages);
+        for (const auto& page : range_pages) {
+            if (pages.size() < _max_prefetch_bitmap_pages && (pages.empty() || pages.back().offset != page.offset)) {
+                pages.push_back(page);
+            }
+        }
     }
-    // Ranges in ascending order that share a page list it one after another.
-    pages.erase(std::unique(pages.begin(), pages.end(),
-                            [](const PagePointer& a, const PagePointer& b) { return a.offset == b.offset; }),
-                pages.end());
     if (pages.size() < min_pages) {
         return;
     }

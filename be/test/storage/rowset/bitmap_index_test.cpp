@@ -1039,6 +1039,41 @@ TEST_F(BitmapIndexTest, prefetch_caps_the_bitmap_pages_of_a_long_range) {
     }
 }
 
+// Many ranges on one page count once against the cap: the pages of the ranges after them are still asked for.
+TEST_F(BitmapIndexTest, prefetch_caps_distinct_bitmap_pages) {
+    ColumnIndexMetaPB meta;
+    std::unique_ptr<RecordingBitmapInputStream> stream;
+    BitmapIndexReader reader;
+    open_prefetch_index("prefetch_distinct_pages", &meta, &stream, &reader);
+    SegmentBitmapIndexIterator* raw = nullptr;
+    ASSERT_OK(reader.new_iterator(_opts, &raw));
+    std::unique_ptr<SegmentBitmapIndexIterator> iter(raw);
+
+    std::vector<PagePointer> first_page;
+    ASSERT_TRUE(reader_bitmap_pages(reader, 0, 1, &first_page));
+    const rowid_t last = kPrefetchRows - 1;
+    std::vector<PagePointer> last_page;
+    ASSERT_TRUE(reader_bitmap_pages(reader, last, last + 1, &last_page));
+    ASSERT_EQ(size_t{1}, first_page.size());
+    ASSERT_EQ(size_t{1}, last_page.size());
+    ASSERT_NE(first_page[0].offset, last_page[0].offset);
+    std::vector<PagePointer> five_ranges;
+    ASSERT_TRUE(reader_bitmap_pages(reader, 0, 9, &five_ranges));
+    ASSERT_EQ(size_t{1}, five_ranges.size());
+
+    // Five ranges on the first page, then one on the last page, with room for two pages.
+    iter->_max_prefetch_bitmap_pages = 2;
+    SparseRange<> ordinals;
+    for (rowid_t ordinal = 0; ordinal < 10; ordinal += 2) {
+        ordinals.add(Range<>(ordinal, ordinal + 1));
+    }
+    ordinals.add(Range<>(last, last + 1));
+    iter->prefetch_bitmap_pages(ordinals);
+    ASSERT_EQ(size_t{2}, stream->count('w'));
+    EXPECT_EQ(static_cast<int64_t>(first_page[0].offset), stream->events[0].second);
+    EXPECT_EQ(static_cast<int64_t>(last_page[0].offset), stream->events[1].second);
+}
+
 // A file that cannot fill its cache in the background is asked once; the lookups and their results are unchanged.
 TEST_F(BitmapIndexTest, prefetch_stops_when_the_file_cannot_fill_in_the_background) {
     ColumnIndexMetaPB meta;
