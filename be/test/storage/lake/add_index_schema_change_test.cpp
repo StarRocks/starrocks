@@ -3213,4 +3213,70 @@ TEST_F(AddIndexSchemaChangeTest, dcg_index_without_columns_is_rejected) {
     EXPECT_EQ(0, op.dcg_entries_size());
 }
 
+// The alter rewrote an overlaid column into a new `.cols` and wrote its txn log, then FE cancelled it: the abort
+// deletes the log and the rewritten `.cols` with it, and keeps the overlay the rewrite copied from, which the tablet
+// metadata still references.
+TEST_F(AddIndexSchemaChangeTest, abort_txn_deletes_rewritten_cols_of_unpublished_add_index) {
+    auto base_metadata = create_base_tablet_metadata();
+    auto tablet_id = base_metadata->id();
+    CHECK_OK(_tablet_manager->put_tablet_metadata(*base_metadata));
+    auto base_schema = TabletSchema::create(base_metadata->schema());
+    int64_t version = write_one_rowset(tablet_id, /*version=*/1, base_schema, /*nrows=*/5);
+
+    ASSIGN_OR_ABORT(auto ro_md, _tablet_manager->get_tablet_metadata(tablet_id, version, /*fill_cache=*/false));
+    auto md = std::make_shared<TabletMetadata>(*ro_md);
+    const std::string overlay = write_dcg_overlay(md, rssid_of(*md, 0, 0), {_c1_uid}, /*nrows=*/5, /*value_base=*/7000);
+    version = put_metadata_at_next_version(md);
+
+    const int64_t txn_id = next_id();
+    SchemaChangeHandler handler(_tablet_manager.get());
+    ASSERT_OK(handler.process_alter_tablet(add_index_request(tablet_id, version, txn_id, "c1")));
+    const auto log_path = _tablet_manager->txn_log_location(tablet_id, txn_id);
+    ASSIGN_OR_ABORT(auto log, _tablet_manager->load_txn_log(log_path, /*fill_cache=*/false));
+    ASSERT_EQ(0, log->op_add_index().segment_entries_size());
+    ASSERT_EQ(1, log->op_add_index().dcg_entries_size());
+    const auto rewritten =
+            _tablet_manager->segment_location(tablet_id, log->op_add_index().dcg_entries(0).column_file());
+    ASSERT_TRUE(fs::path_exist(rewritten));
+
+    abort_alter_txn(_tablet_manager.get(), tablet_id, txn_id);
+
+    EXPECT_FALSE(fs::path_exist(log_path));
+    EXPECT_FALSE(fs::path_exist(rewritten));
+    EXPECT_TRUE(fs::path_exist(_tablet_manager->segment_location(tablet_id, overlay)));
+}
+
+// A rewritten `.cols` marked shared is referenced by the other child tablets of a split as well, so the abort on one
+// tablet deletes only its own.
+TEST_F(AddIndexSchemaChangeTest, abort_txn_keeps_shared_rewritten_cols) {
+    const int64_t tablet_id = next_id();
+    const int64_t txn_id = next_id();
+    const std::string own_file = gen_cols_filename(txn_id);
+    const std::string shared_file = gen_cols_filename(txn_id);
+    for (const auto& name : {own_file, shared_file}) {
+        ASSIGN_OR_ABORT(auto wf, fs::new_writable_file(_tablet_manager->segment_location(tablet_id, name)));
+        ASSERT_OK(wf->append("cols"));
+        ASSERT_OK(wf->close());
+    }
+    TxnLog log;
+    log.set_tablet_id(tablet_id);
+    log.set_txn_id(txn_id);
+    auto* op = log.mutable_op_add_index();
+    op->set_alter_version(1);
+    auto* own_entry = op->add_dcg_entries();
+    own_entry->set_segment_id(0);
+    own_entry->set_column_file(own_file);
+    auto* shared_entry = op->add_dcg_entries();
+    shared_entry->set_segment_id(1);
+    shared_entry->set_column_file(shared_file);
+    shared_entry->set_shared(true);
+    ASSERT_OK(_tablet_manager->put_txn_log(log));
+
+    abort_alter_txn(_tablet_manager.get(), tablet_id, txn_id);
+
+    EXPECT_FALSE(fs::path_exist(_tablet_manager->segment_location(tablet_id, own_file)));
+    EXPECT_TRUE(fs::path_exist(_tablet_manager->segment_location(tablet_id, shared_file)));
+    EXPECT_FALSE(fs::path_exist(_tablet_manager->txn_log_location(tablet_id, txn_id)));
+}
+
 } // namespace starrocks::lake
