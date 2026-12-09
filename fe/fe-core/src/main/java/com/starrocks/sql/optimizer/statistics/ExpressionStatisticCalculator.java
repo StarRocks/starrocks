@@ -1647,19 +1647,12 @@ public class ExpressionStatisticCalculator {
                     final double bucketShift = FunctionSet.SUBTRACT.equalsIgnoreCase(callOperator.getFnName())
                             ? -deltaOpt.getAsDouble()
                             : deltaOpt.getAsDouble();
-<<<<<<< HEAD
-                    newBuckets = baseHist.getBuckets().stream()
-                        .map(b -> new Bucket(b.getLower() + bucketShift, b.getUpper() + bucketShift,
-                                b.getCount(), b.getUpperRepeats()))
-                        .collect(Collectors.toList());
-=======
                     if (baseHist.getBuckets() != null) {
                         newBuckets = baseHist.getBuckets().stream()
                                 .map(b -> new Bucket(b.getLower() + bucketShift, b.getUpper() + bucketShift,
                                         b.getCount(), b.getUpperRepeats()))
                                 .collect(Collectors.toList());
                     }
->>>>>>> 32feb82 ([Enhancement] Add coalesce stat propagation (#76120))
                 }
             } else {
                 OptionalDouble cOpt = ConstantOperatorUtils.doubleValueFromConstant(constOp);
