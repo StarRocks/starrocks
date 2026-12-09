@@ -25,6 +25,7 @@ import com.starrocks.common.Config;
 import com.starrocks.common.StarRocksException;
 import com.starrocks.common.util.concurrent.lock.Locker;
 import com.starrocks.load.BrokerFileGroup;
+import com.starrocks.metric.MetricRepo;
 import com.starrocks.qe.ConnectContext;
 import com.starrocks.server.LeaderLease;
 import com.starrocks.sql.analyzer.AlterTableClauseAnalyzer;
@@ -801,6 +802,66 @@ public class PreSplitFlowTest {
         Assertions.assertEquals(DefaultPreSplitPipeline.TIER_LABEL_DATA_TIER,
                 profile.toRuntimeProfile().getInfoString("SourceTiers"),
                 "a failed sampler must still expose the tier that ran");
+        Assertions.assertEquals("SKIPPED: SAMPLE_FAILED", profile.toRuntimeProfile().getInfoString("Outcomes"));
+    }
+
+    @Test
+    public void runDataTierSamplerRecordsAnUnsupportedSourceAsAnEligibilitySkip() {
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        PreSplitFlow.Prepared prepared = preparedFor(mock(ScanContext.class));
+        PreSplitProfile profile = new PreSplitProfile();
+
+        boolean savedHasInit = MetricRepo.hasInit;
+        MetricRepo.hasInit = true;
+        try (MockedConstruction<ReservoirSampler> ignored = Mockito.mockConstruction(ReservoirSampler.class,
+                (sampler, ctx) -> when(sampler.sample(any(SampleRequest.class))).thenThrow(
+                        new PreSplitSourceUnsupportedException(SkipReason.UNSUPPORTED_LOAD_SOURCE, "synthetic")))) {
+            long eligibilityBefore = eligibilitySkipped("unsupported_load_source");
+            long sampleFailedBefore = samplerFailed("sample_failed");
+            try (PreSplitProfile.Scope attempt = PreSplitProfile.startAttempt(profile, LoadKind.BROKER_LOAD)) {
+                Assertions.assertNull(PreSplitFlow.runDataTierSampler(table, prepared, LoadKind.BROKER_LOAD));
+            }
+            Assertions.assertEquals(eligibilityBefore + 1L, eligibilitySkipped("unsupported_load_source"));
+            Assertions.assertEquals(sampleFailedBefore, samplerFailed("sample_failed"));
+        } finally {
+            MetricRepo.hasInit = savedHasInit;
+        }
+        Assertions.assertEquals("SKIPPED: UNSUPPORTED_LOAD_SOURCE",
+                profile.toRuntimeProfile().getInfoString("Outcomes"));
+    }
+
+    @Test
+    public void brokerBackedBrokerLoadIsAnUnsupportedSourceNotASamplerFailure() {
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        BrokerFileGroup fileGroup = mock(BrokerFileGroup.class);
+        when(fileGroup.getFileFormat()).thenReturn("parquet");
+        PreSplitFlow.Prepared prepared = preparedFor(new BrokerLoadScanContext(
+                new BrokerDesc("the_broker", Map.of()), List.of(fileGroup),
+                List.of(List.of(brokerFileStatus("s3://bucket/a.parquet", 1024L))),
+                mock(ComputeResource.class), "UTC"));
+        PreSplitProfile profile = new PreSplitProfile();
+
+        boolean savedHasInit = MetricRepo.hasInit;
+        MetricRepo.hasInit = true;
+        try {
+            long eligibilityBefore = eligibilitySkipped("unsupported_load_source");
+            long sampleFailedBefore = samplerFailed("sample_failed");
+            try (PreSplitProfile.Scope attempt = PreSplitProfile.startAttempt(profile, LoadKind.BROKER_LOAD)) {
+                Assertions.assertNull(PreSplitFlow.runDataTierSampler(table, prepared, LoadKind.BROKER_LOAD));
+            }
+            Assertions.assertEquals(eligibilityBefore + 1L, eligibilitySkipped("unsupported_load_source"));
+            Assertions.assertEquals(sampleFailedBefore, samplerFailed("sample_failed"));
+        } finally {
+            MetricRepo.hasInit = savedHasInit;
+        }
+    }
+
+    private static long eligibilitySkipped(String label) {
+        return MetricRepo.COUNTER_TABLET_PRE_SPLIT_ELIGIBILITY_SKIPPED.getMetric(label).getValue();
+    }
+
+    private static long samplerFailed(String label) {
+        return MetricRepo.COUNTER_TABLET_PRE_SPLIT_SAMPLER_FAILED.getMetric(label).getValue();
     }
 
     @Test
@@ -1001,7 +1062,7 @@ public class PreSplitFlowTest {
     @Test
     public void metaTierMultiPartitionBrokerLoadFallsBackWhenSourceUnsupported() {
         // The Broker Load provider raises MetaTierUnavailableException for a source FE-local footer
-        // reads cannot serve (broker-backed, non-identity file group, non-Parquet/ORC format). That
+        // reads cannot serve (broker-backed, a mapped key column or a WHERE clause, non-Parquet/ORC format). That
         // must degrade to the data tier, never abort the flow.
         OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
         PreSplitFlow.Prepared prepared = preparedWithPartitionInSortKey(mock(ScanContext.class));

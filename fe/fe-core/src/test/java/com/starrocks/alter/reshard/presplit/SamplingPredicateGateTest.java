@@ -35,6 +35,7 @@ import com.starrocks.sql.ast.PrepareStmt;
 import com.starrocks.sql.ast.QueryStatement;
 import com.starrocks.sql.ast.SelectRelation;
 import com.starrocks.sql.ast.StatementBase;
+import com.starrocks.sql.ast.expression.BinaryPredicate;
 import com.starrocks.sql.ast.expression.CastExpr;
 import com.starrocks.sql.ast.expression.DecimalLiteral;
 import com.starrocks.sql.ast.expression.Expr;
@@ -266,6 +267,22 @@ public class SamplingPredicateGateTest {
         // round-trip: re-parse should not throw
         Expr reparsed = whereOf(sql);
         Assertions.assertNotNull(reparsed);
+    }
+
+    @Test
+    public void readsBackAsAnotherNameOnlyForABacktick() {
+        Assertions.assertTrue(SamplingPredicateGate.readsBackAsAnotherName("a`b"));
+        Assertions.assertFalse(SamplingPredicateGate.readsBackAsAnotherName("ab"));
+        Assertions.assertFalse(SamplingPredicateGate.readsBackAsAnotherName("a.b"));
+        Assertions.assertFalse(SamplingPredicateGate.readsBackAsAnotherName("a b"));
+        Assertions.assertFalse(SamplingPredicateGate.readsBackAsAnotherName("É"));
+
+        // Why: the parser drops the backticks of a quoted identifier, doubled or not. When it keeps them,
+        // this assertion fails and the declines on such names can go.
+        Expr parsed = SqlParser.parseSqlToExpr("`a``b` > 1", SqlModeHelper.MODE_DEFAULT);
+        Assertions.assertInstanceOf(BinaryPredicate.class, parsed);
+        SlotRef slot = Assertions.assertInstanceOf(SlotRef.class, parsed.getChild(0));
+        Assertions.assertEquals("ab", slot.getColumnName());
     }
 
     // --- plan-time constant folding in the caller's context ---

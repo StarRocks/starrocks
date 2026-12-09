@@ -288,6 +288,10 @@ public final class TabletPreSplitCoordinator {
             LOG.info("Pre-split skipped for table {}: pre-submit phase exceeded {}s — {}",
                     table.getName(), preSubmitTimeout.toSeconds(), timeout.getMessage());
             return skipPostEligibility(SkipReason.TIMEOUT_PRE_SUBMIT);
+        } catch (PreSplitSourceUnsupportedException unsupported) {
+            LOG.info("Pre-split skipped for table {}: source unsupported — {}",
+                    table.getName(), unsupported.getMessage());
+            return skipEligibility(unsupported.reason());
         } catch (StarRocksException sampleFailure) {
             LOG.warn("Pre-split skipped for table {}: sampling/planning failed — {}",
                     table.getName(), sampleFailure.getMessage());

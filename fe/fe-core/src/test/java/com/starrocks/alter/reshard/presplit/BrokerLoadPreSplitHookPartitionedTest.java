@@ -323,6 +323,42 @@ public class BrokerLoadPreSplitHookPartitionedTest {
     }
 
     @Test
+    public void unsupportedSourceIsNotAlsoRecordedAsASampleFailure() {
+        OlapTable table = mockPartitionedRangeTable();
+        List<Column> sortKey = List.of(bigintColumn("sort_col"));
+        when(table.getPartitionInfo().getPartitionColumns(any())).thenReturn(List.of(bigintColumn("p_col")));
+        PreSplitProfile profile = new PreSplitProfile();
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<TabletPreSplitCoordinator> coordinator =
+                        Mockito.mockStatic(TabletPreSplitCoordinator.class);
+                MockedStatic<MetaUtils> metaUtils = Mockito.mockStatic(MetaUtils.class);
+                MockedStatic<PartitionSampleGrouper> grouper = Mockito.mockStatic(PartitionSampleGrouper.class);
+                MockedConstruction<ReservoirSampler> ignored = Mockito.mockConstruction(ReservoirSampler.class,
+                        (sampler, ctx) -> when(sampler.sample(any(SampleRequest.class))).thenThrow(
+                                new PreSplitSourceUnsupportedException(
+                                        SkipReason.UNSUPPORTED_LOAD_SOURCE, "synthetic")))) {
+            metaUtils.when(() -> MetaUtils.getRangeDistributionColumns(table)).thenReturn(sortKey);
+            metaUtils.when(() -> MetaUtils.getRangeDistributionColumns(table, BASE_INDEX_META_ID)).thenReturn(sortKey);
+
+            BrokerLoadPreSplitHook.maybeRunPreSplit(
+                    mockConnectContextWithSessionPreSplit(true),
+                    mock(Database.class), table, mock(BrokerDesc.class),
+                    List.of(mock(BrokerFileGroup.class)),
+                    List.of(List.<TBrokerFileStatus>of()),
+                    mock(ComputeResource.class), () -> false, profile, /*sessionPreSplitEnabled*/ null,
+                    /*partialUpdate*/ false, /*overlappingWriteScopes*/ false);
+
+            grouper.verify(() -> PartitionSampleGrouper.group(
+                    any(), any(), any(), anyLong(), anyLong(), any()), never());
+            coordinator.verify(() -> TabletPreSplitCoordinator.submitForPartitionsCombined(
+                    any(), any(), anyList(), anyInt(), any(), any(), any()), never());
+        }
+        Assertions.assertEquals("SKIPPED: UNSUPPORTED_LOAD_SOURCE",
+                profile.toRuntimeProfile().getInfoString("Outcomes"));
+    }
+
+    @Test
     public void samplerRuntimeFailureSkipsBeforeGrouper() {
         // runDataTierSampler's RuntimeException catch (distinct from StarRocksException)
         // also returns null -> no grouping, no submit. Both catch arms bucket as

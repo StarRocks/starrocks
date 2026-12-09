@@ -98,8 +98,10 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -341,7 +343,7 @@ public class BrokerLoadJob extends BulkLoadJob {
         // (processTimeout, user cancel), the hook releases the pending-task scheduler
         // slot promptly instead of holding it until the post-submit deadline expires.
         firePreSplitHooks(context, db, brokerDesc, computeResource, perTableInputs, sessionVariables,
-                this::isTxnDone, currentPreSplitProfile);
+                this::isTxnDone, currentPreSplitProfile, partialUpdate);
 
         long attemptTxnId = beginTransaction(attachment.getTaskId());
         if (attemptTxnId == 0L) {
@@ -651,6 +653,11 @@ public class BrokerLoadJob extends BulkLoadJob {
      * fires (the current table's hook already obeys {@code shouldAbort}
      * inside its await).
      *
+     * <p>A table that one input loads whole while another names some of its partitions is handed to
+     * the hook once, flagged as overlapping so that the hook records the skip, and its other inputs are
+     * not: the unrestricted loading task writes every partition, so sampling each input apart would cut
+     * the same partitions twice. Every input still gets its loading task.
+     *
      * <p>Package-private so {@code BrokerLoadJobPreSplitFiringTest} can drive
      * it directly without standing up the full {@code createLoadingTask}
      * fixture.
@@ -658,10 +665,12 @@ public class BrokerLoadJob extends BulkLoadJob {
     static void firePreSplitHooks(
             ConnectContext context, Database db, BrokerDesc brokerDesc, ComputeResource computeResource,
             List<PreSplitHookInput> preSplitInputs, Map<String, String> sessionVariables,
-            BooleanSupplier shouldAbort, PreSplitProfile preSplitProfile) {
+            BooleanSupplier shouldAbort, PreSplitProfile preSplitProfile, boolean partialUpdate) {
         if (preSplitInputs.isEmpty()) {
             return;
         }
+        Set<Long> overlappingTableIds = tablesWithOverlappingWriteScopes(preSplitInputs);
+        Set<Long> handedOverlappingTableIds = new HashSet<>();
         // Null when the map has no entry for the key -- a job persisted before it existed, or one
         // created outside a session -- which leaves the hook reading the session it runs under,
         // the behaviour such a job has always had.
@@ -672,12 +681,36 @@ public class BrokerLoadJob extends BulkLoadJob {
                 if (shouldAbort.getAsBoolean()) {
                     return;
                 }
+                long tableId = input.targetTable().getId();
+                boolean overlappingWriteScopes = overlappingTableIds.contains(tableId);
+                if (overlappingWriteScopes && !handedOverlappingTableIds.add(tableId)) {
+                    continue;
+                }
                 BrokerLoadPreSplitHook.maybeRunPreSplit(
                         context, db, input.targetTable(), brokerDesc,
                         input.fileGroups(), input.fileStatuses(), computeResource, shouldAbort, preSplitProfile,
-                        sessionPreSplitEnabled);
+                        sessionPreSplitEnabled, partialUpdate, overlappingWriteScopes);
             }
         }
+    }
+
+    /**
+     * The tables that have both an input naming no partition and one naming some. The file groups of
+     * one input share its partition list, so the first group stands for all of them.
+     */
+    private static Set<Long> tablesWithOverlappingWriteScopes(List<PreSplitHookInput> preSplitInputs) {
+        Set<Long> unrestricted = new HashSet<>();
+        Set<Long> partitionNamed = new HashSet<>();
+        for (PreSplitHookInput input : preSplitInputs) {
+            List<Long> partitionIds = input.fileGroups().isEmpty() ? null : input.fileGroups().get(0).getPartitionIds();
+            if (partitionIds == null || partitionIds.isEmpty()) {
+                unrestricted.add(input.targetTable().getId());
+            } else {
+                partitionNamed.add(input.targetTable().getId());
+            }
+        }
+        unrestricted.retainAll(partitionNamed);
+        return unrestricted;
     }
 
     /** Per-table inputs captured under the DB read lock so the pre-split hook can fire outside it. */
