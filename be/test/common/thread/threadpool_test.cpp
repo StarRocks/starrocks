@@ -1040,7 +1040,8 @@ TEST_F(ThreadPoolTest, TokenWaitReportsTasksDroppedByPoolShutdown) {
 
     ASSERT_TRUE(st.is_aborted()) << st;
     ASSERT_NE(std::string::npos, st.to_string().find("4 queued tasks were dropped")) << st;
-    ASSERT_TRUE(timed.status().is_aborted()) << timed.status();
+    ASSERT_TRUE(timed.idle);
+    ASSERT_TRUE(timed.status.is_aborted()) << timed.status;
     ASSERT_EQ(0, ran.load());
     ASSERT_EQ(4, cancelled.load());
     // The token stays drained, and every later wait says so.
@@ -1091,8 +1092,8 @@ TEST_F(ThreadPoolTest, TokenWaitReportsTasksDroppedByTokenShutdown) {
     ASSERT_EQ(3, ran.load());
 }
 
-// wait_for() returns false while a task still runs, true once all of them ran, and nothing about dropped tasks
-// before the token is idle: a running task may still use what the caller would release on an error.
+// wait_for() reports the token idle once every task finished, and reports dropped tasks only once it is idle: a
+// running task may still use what the caller would release on an error.
 TEST_F(ThreadPoolTest, TokenWaitForReportsDroppedTasksOnlyOnceIdle) {
     ASSERT_TRUE(rebuild_pool_with_min_max(1, 1).ok());
     auto token = _pool->new_token(ThreadPool::ExecutionMode::SERIAL);
@@ -1103,12 +1104,12 @@ TEST_F(ThreadPoolTest, TokenWaitForReportsDroppedTasksOnlyOnceIdle) {
     }));
     started.wait();
     auto timed = token->wait_for(MonoDelta::FromMilliseconds(10));
-    ASSERT_TRUE(timed.ok()) << timed.status();
-    ASSERT_FALSE(timed.value());
+    ASSERT_FALSE(timed.idle);
+    ASSERT_OK(timed.status);
     release.count_down();
     timed = token->wait_for(MonoDelta::FromSeconds(10));
-    ASSERT_TRUE(timed.ok()) << timed.status();
-    ASSERT_TRUE(timed.value());
+    ASSERT_TRUE(timed.idle);
+    ASSERT_OK(timed.status);
 
     // A task queued behind a running one on a SERIAL token is dropped by the token's shutdown while the running one
     // keeps the token QUIESCING; wait_for() must time out rather than report the drop until it finishes.
@@ -1124,12 +1125,14 @@ TEST_F(ThreadPoolTest, TokenWaitForReportsDroppedTasksOnlyOnceIdle) {
     Awaitility().timeout(10 * 1000 * 1000).until([&] { return _pool->num_queued_tasks() == 0; });
     timed = token->wait_for(MonoDelta::FromMilliseconds(10));
     // EXPECT, not ASSERT: the running task still has to be released and the shutdown thread joined.
-    EXPECT_TRUE(timed.ok() && !timed.value()) << timed.status();
+    EXPECT_FALSE(timed.idle);
+    EXPECT_TRUE(timed.status.ok()) << timed.status;
     release2.count_down();
     stop_async.join();
     timed = token->wait_for(MonoDelta::FromSeconds(10));
-    ASSERT_TRUE(timed.status().is_aborted()) << timed.status();
-    ASSERT_NE(std::string::npos, timed.status().to_string().find("1 queued tasks were dropped")) << timed.status();
+    ASSERT_TRUE(timed.idle);
+    ASSERT_TRUE(timed.status.is_aborted()) << timed.status;
+    ASSERT_NE(std::string::npos, timed.status.to_string().find("1 queued tasks were dropped")) << timed.status;
 }
 
 /*

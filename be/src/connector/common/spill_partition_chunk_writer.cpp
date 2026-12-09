@@ -210,18 +210,18 @@ Status SpillPartitionChunkWriter::finish() {
 const int64_t SpillPartitionChunkWriter::kWaitMilliseconds = 10;
 
 bool SpillPartitionChunkWriter::is_finished() {
-    for (auto* token : {_chunk_spill_token.get(), _block_merge_token.get()}) {
-        auto finished = token->wait_for(MonoDelta::FromMilliseconds(kWaitMilliseconds));
-        if (!finished.ok()) {
-            // A shutdown dropped spill or merge tasks, so the written data is incomplete. Nothing is left to
-            // wait for; report the error and finish.
-            _handle_err(finished.status());
-            return true;
-        }
-        if (!finished.value()) {
-            return false;
-        }
+    auto spilled = _chunk_spill_token->wait_for(MonoDelta::FromMilliseconds(kWaitMilliseconds));
+    if (!spilled.idle) {
+        return false;
     }
+    auto merged = _block_merge_token->wait_for(MonoDelta::FromMilliseconds(kWaitMilliseconds));
+    if (!merged.idle) {
+        return false;
+    }
+    // Both tokens are idle. Spill or merge tasks that a shutdown dropped lost their data; report it like the other
+    // asynchronous failures.
+    _handle_err(spilled.status);
+    _handle_err(merged.status);
     return true;
 }
 

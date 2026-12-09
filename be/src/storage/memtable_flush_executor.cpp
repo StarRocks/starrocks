@@ -158,10 +158,11 @@ Status FlushToken::wait() {
 //   - Returns false if timeout occurred but tasks are still running
 //   - Returns error Status if any flush task failed, or if a shutdown dropped one before it ran
 StatusOr<bool> FlushToken::wait_for(int64_t timeout_ms) {
-    StatusOr<bool> completed = _flush_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
+    auto waited = _flush_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
     std::lock_guard l(_status_lock);
     RETURN_IF_ERROR(_status);
-    return completed;
+    RETURN_IF_ERROR(waited.status);
+    return waited.idle;
 }
 
 // Flush a memtable to persistent storage.

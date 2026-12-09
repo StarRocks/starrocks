@@ -334,12 +334,9 @@ StatusOr<bool> AsyncCompactCB::wait_for(int timeout_ms) {
     if (timeout_ms < 0) {
         dropped = _thread_pool_token->wait();
     } else {
-        auto finished = _thread_pool_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
-        if (finished.ok()) {
-            succ = finished.value();
-        } else {
-            dropped = finished.status();
-        }
+        auto waited = _thread_pool_token->wait_for(MonoDelta::FromMilliseconds(timeout_ms));
+        succ = waited.idle;
+        dropped = std::move(waited.status);
     }
     if (succ) {
         ADOPT_TRACE(_trace_guard.get());

@@ -50,7 +50,6 @@
 
 #include "base/bthreads/semaphore.h"
 #include "common/status.h"
-#include "common/statusor.h"
 #include "gutil/ref_counted.h"
 // resolve `barrier` macro conflicts with boost/thread.hpp header file
 #undef barrier
@@ -483,19 +482,26 @@ public:
     // on their completion before returning.
     void shutdown();
 
-    // Waits until all the tasks submitted via this token are completed.
+    // Blocks until the token is idle: no task submitted through it is queued or running. That always happens, so
+    // the wait itself cannot fail.
     //
-    // A shutdown of the pool or of this token discards the queued tasks without running them and also ends the
-    // wait. wait() then returns Aborted, so a caller never mistakes tasks that never ran for completed ones; it
-    // keeps returning Aborted afterwards. A caller that only needs the tasks to be gone, such as a destructor,
-    // may ignore the status. A non-OK status allocates, which only happens after such a shutdown.
+    // The status says whether every task submitted through the token ran: Aborted if a shutdown of the pool or of
+    // this token discarded queued tasks without running them, OK otherwise. That is a fact about the token's past,
+    // so every later call returns it too. A caller that only needs the tasks to be gone, such as a destructor, may
+    // ignore it. A non-OK status allocates, which only happens after such a shutdown.
     Status wait();
 
+    // What wait_for() found.
+    struct [[nodiscard]] WaitResult {
+        // Whether the token became idle before the time ran out.
+        bool idle = false;
+        // What wait() would return. Always OK while the token is not idle: until then a task may still be running,
+        // and it may use what a caller would release on an error.
+        Status status;
+    };
+
     // Like wait(), but gives up once 'delta' time elapses.
-    //
-    // Returns true if all submissions are complete, false if the time ran out, and the error wait() would
-    // return if they are complete but a shutdown discarded some of them.
-    [[nodiscard]] StatusOr<bool> wait_for(const MonoDelta& delta);
+    WaitResult wait_for(const MonoDelta& delta);
 
 private:
     // All possible token states. Legal state transitions:
@@ -539,9 +545,6 @@ private:
 
     // Changes this token's state to 'new_state' taking actions as needed.
     void transition(State new_state);
-
-    // What a finished wait reports when a shutdown discarded 'num_dropped_tasks' queued tasks.
-    static Status dropped_tasks_status(int64_t num_dropped_tasks);
 
     // Returns true if this token has a task queued and ready to run, or if a
     // task belonging to this token is already running.
