@@ -285,7 +285,31 @@ public final class PaimonReaderSelector {
         if (!nativeSchemaSupported(schema) || (fallback != null && !nativeSchemaSupported(fallback.schema))) {
             return nativeInitializationReason = Reason.TABLE_SCHEMA;
         }
+        if (!supportsPrimaryKeyComparators() || (fallback != null && !fallback.supportsPrimaryKeyComparators())) {
+            return nativeInitializationReason = Reason.TABLE_SCHEMA;
+        }
         return nativeInitializationReason = Reason.NATIVE_SUPPORTED;
+    }
+
+    private boolean supportsPrimaryKeyComparators() {
+        // KeyValueTableRead initializes key/sequence comparators even when a split is raw-convertible.
+        if (schema.primaryKeys().isEmpty()) {
+            return true;
+        }
+        Set<String> comparatorFields = new HashSet<>(schema.primaryKeys());
+        addNames(comparatorFields, schema.options().get("sequence.field"));
+        if ("partial-update".equals(schema.options().get("merge-engine"))) {
+            Set<String> closure = new HashSet<>(fields);
+            addNames(closure, schema.options().get("sequence.field"));
+            expandSequenceGroups(closure, comparatorFields);
+        }
+        for (String name : comparatorFields) {
+            DataField field = fieldMaps(schema).names().get(name);
+            if (field != null && !isNativeComparableType(field.type())) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean supportsFileFormatOptions(TableSchema schema) {
@@ -400,20 +424,6 @@ public final class PaimonReaderSelector {
                 return false;
             }
         }
-        // KeyValueTableRead initializes key/sequence comparators even when a split is raw-convertible.
-        if (!schema.primaryKeys().isEmpty()) {
-            Set<String> comparatorFields = new HashSet<>(schema.primaryKeys());
-            addNames(comparatorFields, schema.options().get("sequence.field"));
-            if ("partial-update".equals(schema.options().get("merge-engine"))) {
-                expandSequenceGroups(new HashSet<>(required), comparatorFields);
-            }
-            for (String name : comparatorFields) {
-                DataField field = fieldMaps(schema).names().get(name);
-                if (field != null && !isNativeComparableType(field.type())) {
-                    return false;
-                }
-            }
-        }
         return true;
     }
 
@@ -491,9 +501,10 @@ public final class PaimonReaderSelector {
             case "sum", "product" -> numeric;
             case "bool_or", "bool_and" -> type.is(DataTypeRoot.BOOLEAN);
             case "listagg" -> type.isAnyOf(DataTypeRoot.CHAR, DataTypeRoot.VARCHAR);
-            case "min", "max" -> numeric || isNativeComparableType(type);
-            case "collect" -> type.is(DataTypeRoot.ARRAY);
-            case "merge_map" -> type.is(DataTypeRoot.MAP);
+            case "min", "max" -> isNativeComparableType(type) && !type.is(DataTypeRoot.BOOLEAN);
+            // Java Paimon compares byte[] by reference in collect/merge_map, whereas paimon-cpp compares bytes by value.
+            case "collect" -> type instanceof ArrayType arrayType && !containsBinary(arrayType.getElementType());
+            case "merge_map" -> type instanceof MapType mapType && !containsBinary(mapType.getKeyType());
             case "nested_update" -> supportsNestedUpdate(fieldName, type);
             // paimon-cpp 0.4.0 FieldThetaSketchAgg only decodes CompactSketch, rejecting Java UpdateSketch bytes.
             case "hll_sketch" -> type.isAnyOf(DataTypeRoot.BINARY, DataTypeRoot.VARBINARY);
@@ -527,6 +538,10 @@ public final class PaimonReaderSelector {
             }
         }
         return true;
+    }
+
+    private static boolean containsBinary(DataType type) {
+        return contains(type, nested -> nested.isAnyOf(DataTypeRoot.BINARY, DataTypeRoot.VARBINARY));
     }
 
     private static boolean isNativeComparableType(DataType type) {

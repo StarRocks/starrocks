@@ -17,6 +17,8 @@ package com.starrocks.connector.paimon;
 import com.starrocks.connector.exception.StarRocksConnectorException;
 import com.starrocks.qe.SessionVariable.PaimonReaderMode;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -309,9 +311,11 @@ class PaimonReaderSelectorTest {
     @Test
     void aggregationDependsOnProjectionAndLayout() {
         var supportedByType = Map.of(
+                "min", DataTypes.INT(),
+                "max", DataTypes.INT(),
                 "product", DataTypes.INT(),
                 "collect", DataTypes.ARRAY(DataTypes.INT()),
-                "merge_map", DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.INT()),
+                "merge_map", DataTypes.MAP(DataTypes.STRING().notNull(), DataTypes.VARBINARY(16)),
                 "nested_update", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))),
                 "hll_sketch", DataTypes.VARBINARY(16));
         for (var entry : supportedByType.entrySet()) {
@@ -320,16 +324,22 @@ class PaimonReaderSelectorTest {
             assertAuto(selector(schema, "v"), split("parquet", false, 1, false), NATIVE, NATIVE_SUPPORTED);
             assertAuto(selector(schema, "v"), split("avro", true, 1, false), NATIVE, NATIVE_SUPPORTED);
         }
-        // Mismatched types, UpdateSketch-capable theta_sketch, and unknown aggregate functions use JNI when merged.
-        var mismatched = Map.of(
-                "product", DataTypes.STRING(),
-                "collect", DataTypes.INT(),
-                "merge_map", DataTypes.INT(),
-                "nested_update", DataTypes.ARRAY(DataTypes.INT()),
-                "hll_sketch", DataTypes.INT(),
-                "theta_sketch", DataTypes.VARBINARY(16),
-                "rbm32", DataTypes.INT());
-        for (var entry : mismatched.entrySet()) {
+        // Mismatched types, boolean min/max, binary collect/merge_map, theta_sketch, and unknown aggregates use JNI.
+        var mismatched = List.of(
+                Map.entry("min", DataTypes.BOOLEAN()),
+                Map.entry("max", DataTypes.BOOLEAN()),
+                Map.entry("product", DataTypes.STRING()),
+                Map.entry("collect", DataTypes.INT()),
+                Map.entry("collect", DataTypes.ARRAY(DataTypes.VARBINARY(16))),
+                Map.entry("collect", DataTypes.ARRAY(DataTypes.BINARY(4))),
+                Map.entry("merge_map", DataTypes.INT()),
+                Map.entry("merge_map", DataTypes.MAP(DataTypes.VARBINARY(16).notNull(), DataTypes.INT())),
+                Map.entry("merge_map", DataTypes.MAP(DataTypes.BINARY(4).notNull(), DataTypes.INT())),
+                Map.entry("nested_update", DataTypes.ARRAY(DataTypes.INT())),
+                Map.entry("hll_sketch", DataTypes.INT()),
+                Map.entry("theta_sketch", DataTypes.VARBINARY(16)),
+                Map.entry("rbm32", DataTypes.INT()));
+        for (var entry : mismatched) {
             var schema = schema(1, entry.getValue(), true,
                     Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", entry.getKey()));
             assertAuto(selector(schema, "v"), split("parquet", false, 1, false), JNI, MERGE_FUNCTION);
@@ -631,6 +641,89 @@ class PaimonReaderSelectorTest {
             org.mockito.Mockito.verify(main, org.mockito.Mockito.times(1)).switchToBranch("archive");
             org.mockito.Mockito.verify(branch, org.mockito.Mockito.times(1)).schema();
             assertAuto(selector, split("parquet", true, 1, false), STARROCKS, RAW_FILES);
+        }
+    }
+
+    @Test
+    void fallbackInitializationChecksPrimaryKeyComparators() {
+        var main = org.mockito.Mockito.mock(FileStoreTable.class);
+        var branch = org.mockito.Mockito.mock(FileStoreTable.class);
+        var mainSchema = new TableSchema(1, List.of(
+                DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "event_time", DataTypes.TIME(3))),
+                1, List.of(), List.of("id"), Map.of("scan.fallback-branch", "archive"), "");
+        var branchSchema = new TableSchema(0, List.of(
+                DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "event_time", DataTypes.TIME(3))),
+                1, List.of(), List.of("id"), Map.of("sequence.field", "event_time"), "");
+        org.mockito.Mockito.when(main.schema()).thenReturn(mainSchema);
+        org.mockito.Mockito.when(branch.schema()).thenReturn(branchSchema);
+        org.mockito.Mockito.when(main.switchToBranch("archive")).thenReturn(branch);
+        var selector = new PaimonReaderSelector(main, List.of("id"));
+        var mainSplit = FallbackReadFileStoreTable.toFallbackSplit(split("parquet", false, 1, false), false);
+        assertAuto(selector, mainSplit, JNI, TABLE_SCHEMA);
+        assertThrows(StarRocksConnectorException.class, () -> selector.select(mainSplit, PaimonReaderMode.NATIVE));
+    }
+
+    @Test
+    void binaryCollectAndMergeMapStayOnJni(@TempDir java.nio.file.Path dir) throws Exception {
+        var io = LocalFileIO.create();
+        // Verify Java Paimon keeps both 0x2a byte[] entries while AUTO routes merged splits to JNI.
+        var collectPath = new Path(dir.resolve("collect_bin").toUri());
+        new SchemaManager(io, collectPath).createTable(new Schema(
+                List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                        DataTypes.FIELD(1, "v", DataTypes.ARRAY(DataTypes.VARBINARY(16)))),
+                List.of(), List.of("id"),
+                Map.of("file.format", "parquet", "bucket", "1", "merge-engine", "aggregation",
+                        "fields.v.aggregate-function", "collect", "fields.v.distinct", "true",
+                        "write-only", "true"), ""));
+        var collectTable = FileStoreTableFactory.create(io, collectPath);
+        for (int i = 0; i < 2; i++) {
+            var builder = collectTable.newBatchWriteBuilder();
+            try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
+                writer.write(GenericRow.of(1, new GenericArray(new Object[] {new byte[] {0x2a}})));
+                commit.commit(writer.prepareCommit());
+            }
+        }
+        var collectRead = collectTable.newReadBuilder();
+        var collectSplits = collectRead.newScan().plan().splits();
+        assertEquals(1, collectSplits.size());
+        var collectSelector = new PaimonReaderSelector(collectTable, List.of("id", "v"));
+        assertAuto(collectSelector, collectSplits.get(0), JNI, MERGE_FUNCTION);
+        assertThrows(StarRocksConnectorException.class,
+                () -> collectSelector.select(collectSplits.get(0), PaimonReaderMode.NATIVE));
+        try (var rows = new RecordReaderIterator<>(collectRead.newRead().createReader(collectSplits.get(0)))) {
+            assertTrue(rows.hasNext());
+            assertEquals(2, rows.next().getArray(1).size());
+            assertFalse(rows.hasNext());
+        }
+
+        var mapPath = new Path(dir.resolve("merge_map_bin").toUri());
+        new SchemaManager(io, mapPath).createTable(new Schema(
+                List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                        DataTypes.FIELD(1, "v", DataTypes.MAP(DataTypes.VARBINARY(16).notNull(), DataTypes.INT()))),
+                List.of(), List.of("id"),
+                Map.of("file.format", "parquet", "bucket", "1", "merge-engine", "aggregation",
+                        "fields.v.aggregate-function", "merge_map", "write-only", "true"), ""));
+        var mapTable = FileStoreTableFactory.create(io, mapPath);
+        for (int i = 1; i <= 2; i++) {
+            var builder = mapTable.newBatchWriteBuilder();
+            try (var writer = builder.newWrite(); var commit = builder.newCommit()) {
+                writer.write(GenericRow.of(1, new GenericMap(Map.of(new byte[] {0x2a}, i))));
+                commit.commit(writer.prepareCommit());
+            }
+        }
+        var mapRead = mapTable.newReadBuilder();
+        var mapSplits = mapRead.newScan().plan().splits();
+        assertEquals(1, mapSplits.size());
+        var mapSelector = new PaimonReaderSelector(mapTable, List.of("id", "v"));
+        assertAuto(mapSelector, mapSplits.get(0), JNI, MERGE_FUNCTION);
+        assertThrows(StarRocksConnectorException.class,
+                () -> mapSelector.select(mapSplits.get(0), PaimonReaderMode.NATIVE));
+        try (var rows = new RecordReaderIterator<>(mapRead.newRead().createReader(mapSplits.get(0)))) {
+            assertTrue(rows.hasNext());
+            assertEquals(2, rows.next().getMap(1).size());
+            assertFalse(rows.hasNext());
         }
     }
 
