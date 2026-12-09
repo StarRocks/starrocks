@@ -74,6 +74,9 @@ public:
     METRIC_DEFINE_INT_GAUGE(lake_scan_read_ahead_blocks, MetricUnit::BLOCKS);
     METRIC_DEFINE_INT_GAUGE(lake_scan_read_ahead_windows, MetricUnit::NOUNIT);
     METRIC_DEFINE_INT_COUNTER(lake_scan_read_ahead_capped_total, MetricUnit::OPERATIONS);
+    // Cache blocks the index warming of the query scans asked for as read-ahead instead of as blocks their reads wait
+    // for, because the node had lake_scan_warm_index_max_urgent_blocks of those in flight.
+    METRIC_DEFINE_INT_COUNTER(lake_scan_warm_index_downgraded_blocks_total, MetricUnit::BLOCKS);
 
     METRIC_DEFINE_UINT_GAUGE(update_primary_index_num, MetricUnit::OPERATIONS);
     METRIC_DEFINE_UINT_GAUGE(update_primary_index_bytes_total, MetricUnit::BYTES);

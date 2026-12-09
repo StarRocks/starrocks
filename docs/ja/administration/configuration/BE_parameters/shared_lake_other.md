@@ -390,6 +390,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 説明: 共有データクラスタのクエリスキャン（分割の有無を問わない）が Tablet の Segment を開いた後、次に読むインデックスページを非同期でウォームアップするかどうか。対象は各 Segment の短キーインデックス、述語列の zone map、bloom filter、bitmap インデックスのルートページ、`MATCH` 述語（またはパーサーを指定しないインデックス上の任意の述語）が使用する列の全文転置インデックス（`"imp_lib" = "builtin"`）のルートページ、読み取り列の ordinal index のルートページです。メタデータのみの高速パスで ADD INDEX により追加された bitmap インデックスと bloom filter インデックスは、インデックスデルタグループ（Index Delta Group、IDG）の独立した `.idx` ファイルに格納されます。述語列にこのようなインデックスがあり、述語がそれを利用できる場合、スキャンは各 Segment の `.idx` ファイルのフッターをまとめてウォームアップし、それらのフッターを読み取った後、フッターが指すインデックスのルートページをウォームアップします。同様に、等値述語と `IN` 述語の bitmap インデックス検索では、すべての値の辞書ページをまとめて要求し、続いて選択したすべての bitmap のページをまとめて要求してから読み取ります。`MATCH` 述語の全文転置インデックス検索も、すべての語について同様に要求します。これらの `.idx` ファイルのフッターを除き、スキャンはウォームアップの完了を待たず、失敗した場合は通常どおり読み取ります。Segment メタデータフィルター（`enable_lake_segment_metadata_filter`）によってスキャン対象から除外された Segment はウォームアップしません。この項目はクエリにのみ適用され、リモート I/O スケジューラー（`remote_io_scheduler_enable`）が有効な場合にのみ効果があります。`lake_scan_parallel_segment_open` とは独立しています。ウォームアップの状況はクエリプロファイルの `TabletPrepareIndexWarmSegments`、`TabletPrepareIndexWarmRanges`、`TabletPrepareIndexWarmBlocks`、`TabletPrepareIndexWarmSkipped`、`TabletPrepareIndexWarmPrunedSegments` に、bitmap インデックスと全文転置インデックスのページ要求状況は `BitmapIndexPrefetchPages` と `BitmapIndexPrefetchBlocks` に記録されます。
 - 導入バージョン: v4.2.1
 
+### lake_scan_warm_index_max_urgent_blocks
+
+- デフォルト: 512
+- タイプ: Long
+- 単位: -
+- 変更可能: はい
+- 説明: BE/CN 上のすべてのクエリスキャンが合計で、`lake_scan_warm_index` のインデックスウォームアップにより緊急リクエストとして処理中にできるキャッシュブロック数。インデックスウォームアップはインデックスページを、読み取りが直後に待つブロックとして要求するため、これらのブロックは先読みより先に取得され、`lake_scan_read_ahead_max_blocks` の制限も受けません。この上限は、スキャンが Tablet の Segment を開いたときにウォームアップするインデックスページと、bitmap インデックスおよび全文転置インデックスの検索で要求するページの両方に適用されます。上限を超えるリクエストは破棄されず、先読みとして取得され、スキャン自身のデータ読み取りの後に回されます。スキャンがすぐに読む IDG `.idx` ファイルのフッターはこの上限の対象外です。リクエストのブロックは、要求した時点から、取得が完了するかスキャンが待たなくなるまで数えられます。ブロックはアトミックに予約されるため、スキャンが並行しても合計がこの値を超えることはありません。`0` は無制限を意味します。この上限により先読みとして取得したブロック数は、クエリプロファイルの `TabletPrepareIndexWarmDowngradedBlocks` と `BitmapIndexPrefetchDowngradedBlocks` に、ノード全体の累計はメトリクス `lake_scan_warm_index_downgraded_blocks_total` に記録されます。
+- 導入バージョン: v4.2.1
+
 ### lake_scan_read_ahead_max_blocks
 
 - デフォルト: 2048

@@ -67,6 +67,7 @@ void StorageMetrics::install(MetricRegistry* registry) {
     REGISTER_STORAGE_METRIC(lake_scan_read_ahead_blocks);
     REGISTER_STORAGE_METRIC(lake_scan_read_ahead_windows);
     REGISTER_STORAGE_METRIC(lake_scan_read_ahead_capped_total);
+    REGISTER_STORAGE_METRIC(lake_scan_warm_index_downgraded_blocks_total);
 
     REGISTER_STORAGE_METRIC(update_primary_index_num);
     REGISTER_STORAGE_METRIC(update_primary_index_bytes_total);

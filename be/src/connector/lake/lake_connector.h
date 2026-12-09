@@ -248,6 +248,7 @@ private:
     RuntimeProfile::Counter* _bi_filter_timer = nullptr;
     RuntimeProfile::Counter* _bi_prefetch_pages_counter = nullptr;
     RuntimeProfile::Counter* _bi_prefetch_blocks_counter = nullptr;
+    RuntimeProfile::Counter* _bi_prefetch_downgraded_blocks_counter = nullptr;
     RuntimeProfile::Counter* _vector_index_timer = nullptr;
     RuntimeProfile::Counter* _vector_index_load_timer = nullptr;
     RuntimeProfile::Counter* _get_row_ranges_by_vector_index_timer = nullptr;
@@ -305,6 +306,7 @@ private:
     RuntimeProfile::Counter* _lake_tablet_prepare_warm_index_segments_counter = nullptr;
     RuntimeProfile::Counter* _lake_tablet_prepare_warm_index_ranges_counter = nullptr;
     RuntimeProfile::Counter* _lake_tablet_prepare_warm_index_blocks_counter = nullptr;
+    RuntimeProfile::Counter* _lake_tablet_prepare_warm_index_downgraded_blocks_counter = nullptr;
     RuntimeProfile::Counter* _lake_tablet_prepare_warm_index_skipped_counter = nullptr;
     RuntimeProfile::Counter* _lake_tablet_prepare_warm_index_pruned_segments_counter = nullptr;
     RuntimeProfile::Counter* _lake_tablet_prepare_inline_rowsets_counter = nullptr;

@@ -495,6 +495,13 @@ products: [oss, enterprise, cloud, anywhere]
 - 描述：仅存算分离模式。本 BE/CN 上查询扫描中正在预读的 Segment 个数。设置了 `lake_scan_read_ahead_max_blocks` 时，每个 Segment 最多持有该上限除以此数的预读块。
 - 引入版本：v4.2.1
 
+## `lake_scan_warm_index_downgraded_blocks_total`
+
+- 单位：个
+- 类型：累积
+- 描述：仅存算分离模式。本 BE/CN 已有 `lake_scan_warm_index_max_urgent_blocks` 个索引预热块作为紧急请求在途，查询扫描的索引预热因此改为按预读请求的缓存块数。该值持续增长说明上限正在把索引预热压到扫描的数据读取之后。
+- 引入版本：v4.2.1
+
 ## `lake_segment_cache_hit_minute`
 
 - 单位：次数

@@ -387,6 +387,15 @@ SELECT * FROM information_schema.be_configs [WHERE NAME LIKE "%<name_pattern>%"]
 - 描述：存算分离集群中，查询扫描（无论是否切分）打开 Tablet 的 Segment 后，是否异步预热随后要读取的索引页，包括每个 Segment 的短键索引、谓词列的 zone map、bloom filter 和 bitmap 索引根页，`MATCH` 谓词（或未设置分词器的索引上的任意谓词）所用列的全文倒排索引（`"imp_lib" = "builtin"`）根页，以及读取列的 ordinal index 根页。通过仅修改元数据的快速路径用 ADD INDEX 添加的 bitmap 索引和 bloom filter 索引单独存放在索引增量组（Index Delta Group，IDG）的 `.idx` 文件中；谓词列上有这类索引且谓词能用上时，扫描会同时预热各 Segment 对应 `.idx` 文件的 Footer，读取这些 Footer 后，再预热其中记录的索引根页。等值和 `IN` 谓词在用 bitmap 索引查找时也会提前一次性请求所有值所在的字典页，随后再一次性请求选中的全部 bitmap 所在的页，然后才读取。`MATCH` 谓词用全文倒排索引查找时，对其中所有词也这样请求。除这些 `.idx` 文件的 Footer 外，扫描不等待预热完成；预热失败时照常读取。被 Segment 元数据过滤（`enable_lake_segment_metadata_filter`）排除的 Segment 不预热。该项只对查询生效，且仅在启用远程 I/O 调度器（`remote_io_scheduler_enable`）时有效，与 `lake_scan_parallel_segment_open` 相互独立。预热情况记录在 Query Profile 的 `TabletPrepareIndexWarmSegments`、`TabletPrepareIndexWarmRanges`、`TabletPrepareIndexWarmBlocks`、`TabletPrepareIndexWarmSkipped` 和 `TabletPrepareIndexWarmPrunedSegments` 中，bitmap 索引和全文倒排索引页的请求情况记录在 `BitmapIndexPrefetchPages` 和 `BitmapIndexPrefetchBlocks` 中。
 - 引入版本：v4.2.1
 
+### lake_scan_warm_index_max_urgent_blocks
+
+- 默认值：512
+- 类型：Long
+- 单位：-
+- 是否动态：是
+- 描述：一个 BE/CN 上所有查询扫描合计，`lake_scan_warm_index` 的索引预热最多可以有多少个缓存块作为紧急请求在途。索引预热把索引页当作读取马上要等待的块来请求，这些块排在预读前面获取，也不受 `lake_scan_read_ahead_max_blocks` 限制。该上限同时约束扫描打开 Tablet 的 Segment 时预热的索引页，以及 bitmap 索引和全文倒排索引查找时请求的页。超出上限的请求不会被丢弃，而是改为按预读获取，排在扫描自身的数据读取之后。扫描随即就要读取的 IDG `.idx` 文件 Footer 不受该上限限制。一个请求的块从发出时开始计入，直到填充完成或扫描不再等待为止。块以原子方式预留，多个扫描并发时合计也不会超过该值。设为 `0` 表示不限制。因该上限改为按预读获取的块数记录在 Query Profile 的 `TabletPrepareIndexWarmDowngradedBlocks` 和 `BitmapIndexPrefetchDowngradedBlocks` 中，本节点的累计值记录在指标 `lake_scan_warm_index_downgraded_blocks_total` 中。
+- 引入版本：v4.2.1
+
 ### lake_scan_read_ahead_max_blocks
 
 - 默认值：2048

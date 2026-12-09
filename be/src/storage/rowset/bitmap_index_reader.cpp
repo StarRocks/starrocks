@@ -49,6 +49,7 @@
 #include "runtime/mem_tracker.h"
 #include "runtime/runtime_env.h"
 #include "storage/chunk_helper.h"
+#include "storage/rowset/index_warm_budget.h"
 #include "storage/types.h"
 #include "storage_primitive/bitmap_range_iterator.h"
 #include "storage_primitive/range.h"
@@ -477,7 +478,11 @@ void SegmentBitmapIndexIterator::_prefetch_page(const PagePointer& page) {
             return;
         }
     }
-    auto handle_or = _prefetch_file->warm_cache_async(page.offset, page.size, true /* urgent */);
+    // Urgent while lake_scan_warm_index_max_urgent_blocks leaves room for the page, read-ahead otherwise.
+    auto* budget = IndexWarmBudget::instance();
+    const auto reservation = budget->reserve(IndexWarmBudget::blocks_of(*_prefetch_file, page.offset, page.size));
+    auto handle_or = _prefetch_file->warm_cache_async(page.offset, page.size, reservation.urgent);
+    budget->track(reservation, handle_or);
     if (!handle_or.ok()) {
         // Nothing here is required for correctness: the reads fetch whatever was not prefetched.
         VLOG(2) << "stop prefetching the bitmap index pages of " << _prefetch_file->filename() << ": "
@@ -488,6 +493,10 @@ void SegmentBitmapIndexIterator::_prefetch_page(const PagePointer& page) {
     if (_prefetch_stats != nullptr) {
         _prefetch_stats->bitmap_index_prefetch_pages++;
         _prefetch_stats->bitmap_index_prefetch_blocks += static_cast<int64_t>((*handle_or)->submitted_blocks());
+        if (!reservation.urgent) {
+            _prefetch_stats->bitmap_index_prefetch_downgraded_blocks +=
+                    static_cast<int64_t>((*handle_or)->submitted_blocks());
+        }
     }
     _prefetch_handles.emplace_back(std::move(handle_or).value());
 }

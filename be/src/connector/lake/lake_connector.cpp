@@ -1415,6 +1415,8 @@ void LakeDataSource::init_counter(RuntimeState* state) {
             ADD_CHILD_COUNTER(_runtime_profile, "BitmapIndexPrefetchPages", TUnit::UNIT, "BitmapIndexFilter");
     _bi_prefetch_blocks_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "BitmapIndexPrefetchBlocks", TUnit::UNIT, "BitmapIndexFilter");
+    _bi_prefetch_downgraded_blocks_counter = ADD_CHILD_COUNTER(_runtime_profile, "BitmapIndexPrefetchDowngradedBlocks",
+                                                               TUnit::UNIT, "BitmapIndexFilter");
     _bf_filtered_counter = ADD_CHILD_COUNTER(_runtime_profile, "BloomFilterFilterRows", TUnit::UNIT, segment_init_name);
     _seg_zm_filtered_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "SegmentZoneMapFilterRows", TUnit::UNIT, segment_init_name);
@@ -1564,6 +1566,8 @@ void LakeDataSource::init_counter(RuntimeState* state) {
             ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmRanges", TUnit::UNIT, tablet_prepare_name);
     _lake_tablet_prepare_warm_index_blocks_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmBlocks", TUnit::UNIT, tablet_prepare_name);
+    _lake_tablet_prepare_warm_index_downgraded_blocks_counter = ADD_CHILD_COUNTER(
+            _runtime_profile, "TabletPrepareIndexWarmDowngradedBlocks", TUnit::UNIT, tablet_prepare_name);
     _lake_tablet_prepare_warm_index_skipped_counter =
             ADD_CHILD_COUNTER(_runtime_profile, "TabletPrepareIndexWarmSkipped", TUnit::UNIT, tablet_prepare_name);
     _lake_tablet_prepare_warm_index_pruned_segments_counter = ADD_CHILD_COUNTER(
@@ -1756,6 +1760,7 @@ void LakeDataSource::update_counter(RuntimeState* state) {
     COUNTER_UPDATE(_bi_filter_timer, reader_stats.bitmap_index_filter_timer);
     COUNTER_UPDATE(_bi_prefetch_pages_counter, reader_stats.bitmap_index_prefetch_pages);
     COUNTER_UPDATE(_bi_prefetch_blocks_counter, reader_stats.bitmap_index_prefetch_blocks);
+    COUNTER_UPDATE(_bi_prefetch_downgraded_blocks_counter, reader_stats.bitmap_index_prefetch_downgraded_blocks);
     COUNTER_UPDATE(_vector_index_timer,
                    reader_stats.vector_index_load_ns + reader_stats.get_row_ranges_by_vector_index_timer);
     COUNTER_UPDATE(_vector_index_load_timer, reader_stats.vector_index_load_ns);
@@ -1795,6 +1800,8 @@ void LakeDataSource::update_counter(RuntimeState* state) {
                    reader_stats.lake_prepared_tablet_warm_index_segments);
     COUNTER_UPDATE(_lake_tablet_prepare_warm_index_ranges_counter, reader_stats.lake_prepared_tablet_warm_index_ranges);
     COUNTER_UPDATE(_lake_tablet_prepare_warm_index_blocks_counter, reader_stats.lake_prepared_tablet_warm_index_blocks);
+    COUNTER_UPDATE(_lake_tablet_prepare_warm_index_downgraded_blocks_counter,
+                   reader_stats.lake_prepared_tablet_warm_index_downgraded_blocks);
     COUNTER_UPDATE(_lake_tablet_prepare_warm_index_skipped_counter,
                    reader_stats.lake_prepared_tablet_warm_index_skipped);
     COUNTER_UPDATE(_lake_tablet_prepare_warm_index_pruned_segments_counter,

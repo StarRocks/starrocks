@@ -83,6 +83,16 @@ CONF_mInt32(lake_scan_read_ahead_segments, "16");
 // so concurrent scans never take the total past the limit. 0 means no limit.
 CONF_mInt64(lake_scan_read_ahead_max_blocks, "2048");
 
+// lake_scan_warm_index asks for the index pages of a query scan as blocks its reads are about to wait for: ahead of
+// read-ahead and outside lake_scan_read_ahead_max_blocks. This limits such blocks in flight on the node, all scans
+// together: those of the index warming of the tablets a scan opens, and those of the bitmap and full-text inverted
+// index lookups. A warm request that would take the node past the limit is not dropped: its blocks are asked for as
+// read-ahead instead, behind the scans' own reads. The footers of the .idx files of IDG indexes, which the scan reads
+// right away, are not limited. A request's blocks count from when it is made until they are filled or the scan no
+// longer waits for them. Blocks are reserved atomically, so concurrent scans never take the total past the limit.
+// 0 means no limit.
+CONF_mInt64(lake_scan_warm_index_max_urgent_blocks, "512");
+
 // Whether to use accurate row count for lake primary key tablets by reading delete vectors from object storage.
 // When enabled, each rowset's delete vector is fetched from remote storage to deduct deleted rows, which may
 // significantly increase the overhead of get_tablet_stats RPC.

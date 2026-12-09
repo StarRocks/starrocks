@@ -61,6 +61,7 @@
 #include "storage/query/split_morsel_queue.h"
 #include "storage/query/split_scan_morsel.h"
 #include "storage/rowset/column_reader.h"
+#include "storage/rowset/index_warm_budget.h"
 #include "storage/rowset/read_ahead_budget.h"
 #include "storage/rowset/rowid_range_option.h"
 #include "storage/rowset/rowset_options.h"
@@ -493,9 +494,15 @@ static std::vector<std::pair<int64_t, int64_t>> merge_ranges(std::vector<std::pa
 
 // Starts filling [offset, offset + length) of |file| -- the segment file, relative to the segment, or an IDG .idx file
 // (|is_idx|) -- and keeps the handle in |state|. Returns false if the file cannot warm.
+// The fill is urgent while lake_scan_warm_index_max_urgent_blocks leaves room for it, and read-ahead otherwise; a
+// |footer|, which the scan reads right away, is always urgent.
 static bool start_index_warm(PreparedTabletReadState* state, RandomAccessFile* file, [[maybe_unused]] bool is_idx,
-                             int64_t offset, size_t length, OlapReaderStatistics* stats) {
-    auto handle_or = file->warm_cache_async(offset, length, true /* urgent */);
+                             bool footer, int64_t offset, size_t length, OlapReaderStatistics* stats) {
+    auto* budget = IndexWarmBudget::instance();
+    const IndexWarmBudget::Reservation reservation =
+            footer ? IndexWarmBudget::Reservation{}
+                   : budget->reserve(IndexWarmBudget::blocks_of(*file, offset, length));
+    auto handle_or = file->warm_cache_async(offset, length, reservation.urgent);
 #ifdef BE_TEST
     // Tests see the range and may replace the result.
     std::tuple<int64_t, size_t, StatusOr<std::shared_ptr<io::CacheWarmHandle>>*> warm_call{offset, length, &handle_or};
@@ -505,12 +512,17 @@ static bool start_index_warm(PreparedTabletReadState* state, RandomAccessFile* f
         TEST_SYNC_POINT_CALLBACK("TabletReader::warm_prepared_indexes::warm", &warm_call);
     }
 #endif
+    budget->track(reservation, handle_or);
     if (!handle_or.ok()) {
         VLOG(2) << "stop warming the indexes of " << file->filename() << ": " << handle_or.status();
         return false;
     }
     stats->lake_prepared_tablet_warm_index_ranges++;
     stats->lake_prepared_tablet_warm_index_blocks += static_cast<int64_t>((*handle_or)->submitted_blocks());
+    if (!reservation.urgent) {
+        stats->lake_prepared_tablet_warm_index_downgraded_blocks +=
+                static_cast<int64_t>((*handle_or)->submitted_blocks());
+    }
     state->index_warm_handles.emplace_back(std::move(handle_or).value());
     return true;
 }
@@ -610,8 +622,8 @@ static void warm_idg_indexes(PreparedTabletReadState* state, const TabletSchema&
             // The footer is small: the last block. A footer that starts in the block before is rare, and its read
             // fetches that block as before.
             const int64_t tail = (entry->file_size - 1) / block_size * block_size;
-            if (start_index_warm(state, file_or.value().get(), true, tail, static_cast<size_t>(entry->file_size - tail),
-                                 stats)) {
+            if (start_index_warm(state, file_or.value().get(), true, true /* footer */, tail,
+                                 static_cast<size_t>(entry->file_size - tail), stats)) {
                 files.push_back(IdgFile{std::move(file_or).value(), entry->file_size, std::move(entry_indexes)});
             }
         }
@@ -672,7 +684,7 @@ static void warm_idg_indexes(PreparedTabletReadState* state, const TabletSchema&
             if (end <= begin) {
                 continue;
             }
-            if (!start_index_warm(state, idx.file.get(), true, begin, static_cast<size_t>(end - begin), stats)) {
+            if (!start_index_warm(state, idx.file.get(), true, false, begin, static_cast<size_t>(end - begin), stats)) {
                 break;
             }
         }
@@ -683,9 +695,9 @@ static void warm_idg_indexes(PreparedTabletReadState* state, const TabletSchema&
 // returns without waiting for them (but see warm_idg_indexes()). Per segment: the short key index, the zone map, bloom filter and bitmap index roots of
 // |predicate_cids| and the ordinal index roots of |read_cids|. An index root that is not the sole data page of its
 // index sits right after that index's other pages, so the block before it is warmed as well (a bitmap index has a
-// single index level, so its roots are warmed alone). The fills are scheduled as a demand; the reads that follow
-// join them. Nothing here is required for correctness: a segment whose file cannot warm is read as
-// before.
+// single index level, so its roots are warmed alone). The fills are scheduled as a demand, within
+// lake_scan_warm_index_max_urgent_blocks (see start_index_warm()); the reads that follow join them. Nothing here is
+// required for correctness: a segment whose file cannot warm is read as before.
 // The indexes of |idg_indexes| that ADD INDEX added through the IDG fast path are warmed by warm_idg_indexes().
 // With a non-null |prune_tree|, a segment that SegmentMetadataFilter excludes is not warmed: Rowset::read skips it by
 // the same test before loading any segment. A rowset whose opened segments are not indexed by metadata position, or a
@@ -833,8 +845,8 @@ static void warm_prepared_indexes(PreparedTabletReadState* state, const TabletSc
                     continue;
                 }
                 // A stream that cannot warm at all will not start to: stop asking for this segment.
-                if (!start_index_warm(state, file.get(), false, from - object_offset, static_cast<size_t>(to - from),
-                                      stats)) {
+                if (!start_index_warm(state, file.get(), false, false, from - object_offset,
+                                      static_cast<size_t>(to - from), stats)) {
                     break;
                 }
                 warmed = true;

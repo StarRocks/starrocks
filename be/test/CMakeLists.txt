@@ -418,6 +418,7 @@ SET(DW_TEST_FILES
     ./storage/rowset/rowset_test.cpp
     ./storage/rowset/segment_iterator_test.cpp
     ./storage/rowset/segment_prefetch_window_test.cpp
+    ./storage/rowset/index_warm_budget_test.cpp
     ./storage/rowset/segment_rewriter_test.cpp
     ./storage/rowset/segment_tail_index_region_test.cpp
     ./storage/rowset/segment_test.cpp

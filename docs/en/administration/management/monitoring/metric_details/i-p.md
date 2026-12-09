@@ -495,6 +495,13 @@ For more information on how to build a monitoring service for your StarRocks clu
 - Description: Shared-data only. Segments of the query scans on this BE/CN that are reading ahead. While `lake_scan_read_ahead_max_blocks` is set, each of them keeps at most that limit divided by this number of blocks ahead.
 - Introduced in: v4.2.1
 
+## `lake_scan_warm_index_downgraded_blocks_total`
+
+- Unit: Count
+- Type: Cumulative
+- Description: Shared-data only. Cache blocks that the index warming of the query scans on this BE/CN requested as read-ahead instead of as urgent requests, because the node already had `lake_scan_warm_index_max_urgent_blocks` urgent index warming blocks in flight. A steadily growing value means the limit is holding index warming back behind the data reads of the scans.
+- Introduced in: v4.2.1
+
 ## `lake_segment_cache_hit_minute`
 
 - Unit: Count

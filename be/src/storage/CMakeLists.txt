@@ -136,6 +136,7 @@ set(STORAGE_FILES
     rowset/zone_map_index.cpp
     rowset/segment_iterator.cpp
     rowset/read_ahead_budget.cpp
+    rowset/index_warm_budget.cpp
     rowset/segment_prefetch_window.cpp
     rowset/options.cpp
     rowset/segment_options.cpp

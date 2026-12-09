@@ -44,9 +44,11 @@
 
 #include "base/string/utf8.h"
 #include "base/testutil/assert.h"
+#include "base/utility/defer_op.h"
 #include "column/chunk_factory.h"
 #include "column/column_viewer.h"
 #include "column/schema.h"
+#include "common/config_lake_fwd.h"
 #include "exec/exec_env.h"
 #include "fs/fs_memory.h"
 #include "runtime/mem_pool.h"
@@ -56,6 +58,7 @@
 #include "storage/rowset/bitmap_index_evaluator.h"
 #include "storage/rowset/bitmap_index_reader.h"
 #include "storage/rowset/bitmap_index_writer.h"
+#include "storage/rowset/index_warm_budget.h"
 #include "storage/storage_metrics.h"
 #include "storage/types.h"
 #include "storage_primitive/column_predicate_factory.h"
@@ -107,7 +110,7 @@ public:
     StatusOr<std::shared_ptr<io::CacheWarmHandle>> warm_cache_async(int64_t offset, size_t length,
                                                                     bool urgent) override {
         events.emplace_back('w', offset);
-        EXPECT_TRUE(urgent);
+        EXPECT_EQ(expect_urgent, urgent);
         EXPECT_GT(length, 0);
         if (!warm_supported) {
             return Status::NotSupported("test: no background cache fill");
@@ -129,6 +132,7 @@ public:
 
     std::vector<std::pair<char, int64_t>> events;
     bool warm_supported = true;
+    bool expect_urgent = true;
 
 private:
     std::shared_ptr<io::SeekableInputStream> _stream;
@@ -1037,6 +1041,64 @@ TEST_F(BitmapIndexTest, prefetch_caps_the_bitmap_pages_of_a_long_range) {
     for (size_t i = 0; i < expected; i++) {
         EXPECT_EQ(static_cast<int64_t>(all_pages[i].offset), stream->events[i].second);
     }
+}
+
+// While the node has lake_scan_warm_index_max_urgent_blocks urgent index warm blocks in flight, the lookups still ask
+// for their pages, as read-ahead, and count them; the lookups and their results are unchanged.
+TEST_F(BitmapIndexTest, prefetch_asks_for_read_ahead_while_the_urgent_blocks_are_at_the_limit) {
+    ColumnIndexMetaPB meta;
+    std::unique_ptr<RecordingBitmapInputStream> stream;
+    BitmapIndexReader reader;
+    open_prefetch_index("prefetch_downgraded", &meta, &stream, &reader);
+    SegmentBitmapIndexIterator* raw = nullptr;
+    ASSERT_OK(reader.new_iterator(_opts, &raw));
+    std::unique_ptr<SegmentBitmapIndexIterator> iter(raw);
+
+    // Another scan holds the whole limit with a warm that is still filling.
+    const int64_t old_limit = config::lake_scan_warm_index_max_urgent_blocks;
+    DeferOp restore([&] { config::lake_scan_warm_index_max_urgent_blocks = old_limit; });
+    // A page spans at most two blocks.
+    config::lake_scan_warm_index_max_urgent_blocks = 2;
+    auto* budget = IndexWarmBudget::instance();
+    budget->reclaim();
+    ASSERT_EQ(0, budget->held_blocks());
+    class PendingHandle final : public io::CacheWarmHandle {
+    public:
+        size_t submitted_blocks() const override { return 2; }
+        size_t pending_blocks() const override { return 2; }
+    };
+    auto other = std::make_shared<PendingHandle>();
+    const auto held = budget->reserve(2);
+    ASSERT_TRUE(held.urgent);
+    budget->track(held, other);
+    stream->expect_urgent = false;
+
+    for (int64_t row : {3, 99999}) {
+        int64_t value = prefetch_value(row);
+        iter->prefetch_dictionary_page(&value);
+    }
+    iter->prefetch_bitmap_pages(SparseRange<>(3, 4));
+    EXPECT_GE(stream->count('w'), 2);
+    EXPECT_EQ(static_cast<int64_t>(stream->count('w')), _stats.bitmap_index_prefetch_pages);
+    EXPECT_EQ(_stats.bitmap_index_prefetch_blocks, _stats.bitmap_index_prefetch_downgraded_blocks);
+    EXPECT_EQ(2, budget->held_blocks());
+
+    int64_t value = prefetch_value(99999);
+    bool exact_match = false;
+    ASSERT_OK(iter->seek_dictionary(&value, &exact_match));
+    ASSERT_TRUE(exact_match);
+    Roaring rows;
+    ASSERT_OK(iter->read_bitmap(iter->current_ordinal(), &rows));
+    EXPECT_EQ(1, rows.cardinality());
+    EXPECT_TRUE(rows.contains(99999));
+
+    // Once the other warm is done, the next page is urgent again.
+    other.reset();
+    stream->expect_urgent = true;
+    iter->prefetch_bitmap_pages(SparseRange<>(kPrefetchRows / 2, kPrefetchRows / 2 + 1));
+    EXPECT_EQ(_stats.bitmap_index_prefetch_blocks - 1, _stats.bitmap_index_prefetch_downgraded_blocks);
+    budget->reclaim();
+    EXPECT_EQ(0, budget->held_blocks());
 }
 
 // A file that cannot fill its cache in the background is asked once; the lookups and their results are unchanged.
