@@ -132,11 +132,8 @@ final class FilesPreSplitSource implements InsertPreSplitSource {
                         context.getSessionVariable().getTimeZone(), targetToSource, wherePredicateSql,
                         resolved.targetToConstantSql(), resolved.targetToExpressionSql(),
                         SampleSessionSemantics.capture(context.getSessionVariable()));
-        // Deliberately the WHOLE file byte total even when a predicate narrows the load: FILES()
-        // exposes no row count, so the data tier has no denominator to turn its observed hit ratio
-        // into a filtered size the way the table path does. Sizing from the full input can only
-        // over-split, and pre-split is a sizing optimization -- under-sizing would be the harmful
-        // direction.
+        // Prepared keeps the WHOLE file byte total: nothing has measured the predicate before sampling.
+        // The data tier measures the predicate's hit ratio and sizes from the filtered estimate.
         return new PreSplitFlow.Prepared(scanContext, sortKeyColumns, partitionColumns,
                 sumFileBytes(sourceTable), context.getCurrentComputeResource(), secondaryIndexSpecs);
     }

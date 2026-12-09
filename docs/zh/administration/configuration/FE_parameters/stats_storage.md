@@ -866,7 +866,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: Bytes
 - 是否可变: Yes
-- 描述: 基于采样的 Tablet 预分裂计算分裂数量时使用的目标 Tablet 大小。默认值 `0` 表示沿用 `tablet_reshard_target_size`。在 FE 配置项 `tablet_reshard_target_size` 为正数时，设置了同名表属性的 Range 分布表按该属性值预分裂。优先级从高到低依次为：表属性 `tablet_reshard_target_size`、本参数（大于 `0` 时）、FE 配置项 `tablet_reshard_target_size`。调小该值可以让单次导入获得更高的写并行度，同时不会缩小集群中其他 Tablet：后台 Tablet 分裂/合并守护线程仍然按 `tablet_reshard_target_size` 判定，会在导入结束后把这些较小的 Tablet 重新合并回去。该配置对写入全新 Range 分布分区的导入最为关键（例如 `INSERT OVERWRITE` 的替换分区），这类分区初始只有一个覆盖全域的 Tablet，否则只能由单个 BE 节点写入。
+- 描述: 基于采样的 Tablet 预分裂计算分裂数量时使用的目标 Tablet 大小。默认值 `0` 表示沿用 `tablet_reshard_target_size`。在 FE 配置项 `tablet_reshard_target_size` 为正数时，设置了同名表属性的 Range 分布表按该属性值预分裂。优先级从高到低依次为：表属性 `tablet_reshard_target_size`、本参数（大于 `0` 时）、FE 配置项 `tablet_reshard_target_size`。调小该值可以让单次导入获得更高的写并行度，同时不会缩小集群中其他 Tablet：后台 Tablet 分裂/合并守护线程仍然按 `tablet_reshard_target_size` 判定，会在导入结束后把这些较小的 Tablet 重新合并回去。该配置对写入全新 Range 分布分区的导入最为关键（例如 `INSERT OVERWRITE` 的替换分区），这类分区初始只有一个覆盖全域的 Tablet，否则只能由单个 BE 节点写入。预估输入量低于生效的目标 Tablet 大小与 `tablet_reshard_min_split_size` 中较小值的两倍时，跳过采样预分裂，导入照常进行。先按整次导入判断；之后，非分区表在数据层采样后按基础索引的采样估算再判断一次，分区表按每个目标分区的预估量逐个判断。预估值为 0 表示数据量未知，不会因此跳过。`INSERT INTO ... SELECT` 读取内表时，如果该表的数据量统计尚未包含最近一次导入的数据，也不按阈值跳过。
 
 #### 回滚基于采样的 Tablet 预分裂
 

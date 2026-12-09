@@ -91,12 +91,14 @@ final class PreSplitFlow {
      * (rollup) whose sort key the multi-partition data-tier sampler should project alongside
      * the base sort key -- empty for single-index targets; sessionPreSplitEnabled is the
      * enable_tablet_pre_split opt-out the calling load resolved for itself, or null to leave every
-     * gate below reading the session the flow runs under.
+     * gate below reading the session the flow runs under; estimateMayBeStale marks an
+     * estimatedBytes that may predate the source's latest load: it still sizes and seeds the sample,
+     * but no pre-split floor check holds the load, or any estimate derived from it, to the floor.
      */
     record Prepared(ScanContext scanContext, List<Column> sortKeyColumns,
                     List<Column> partitionColumns, long estimatedBytes,
                     ComputeResource computeResource, List<SecondaryIndexSpec> secondaryIndexSpecs,
-                    Boolean sessionPreSplitEnabled) {
+                    Boolean sessionPreSplitEnabled, boolean estimateMayBeStale) {
 
         /**
          * For a caller planning on the very session that decided the opt-out -- every INSERT shape.
@@ -106,7 +108,7 @@ final class PreSplitFlow {
                  List<Column> partitionColumns, long estimatedBytes,
                  ComputeResource computeResource, List<SecondaryIndexSpec> secondaryIndexSpecs) {
             this(scanContext, sortKeyColumns, partitionColumns, estimatedBytes, computeResource,
-                    secondaryIndexSpecs, null);
+                    secondaryIndexSpecs, null, false);
         }
     }
 
@@ -168,11 +170,15 @@ final class PreSplitFlow {
      */
     static void runSinglePartitionFlow(PreSplitTargets.EligibleTarget target, Prepared prepared,
                                        LoadKind loadKind, BooleanSupplier shouldAbort) {
+        if (!prepared.estimateMayBeStale() && TabletPreSplitCoordinator.skipBelowPreSplitFloor(
+                target.olapTable(), prepared.estimatedBytes(), "before sampling")) {
+            return;
+        }
         PreSplitProfile.recordTargetPartitions(1L);
         int activeComputeNodeCount = TabletReshardUtils.computeNodeCount(prepared.computeResource());
         DefaultPreSplitPipeline pipeline = DefaultPreSplitPipeline.forLoadKind(
                 target.database(), target.olapTable(), target.indexTargets(), prepared.estimatedBytes(), loadKind,
-                prepared.computeResource());
+                prepared.computeResource(), prepared.estimateMayBeStale());
         submitAndAwait(target, pipeline, prepared.scanContext(), loadKind,
                 activeComputeNodeCount, shouldAbort, prepared.sessionPreSplitEnabled());
     }
@@ -381,6 +387,10 @@ final class PreSplitFlow {
             Database database, OlapTable table, Prepared prepared, LoadKind loadKind,
             BooleanSupplier shouldAbort, ConnectContext context, long overwriteTransactionId,
             PreSplitPartitionScope partitionScope) {
+        if (!prepared.estimateMayBeStale()
+                && TabletPreSplitCoordinator.skipBelowPreSplitFloor(table, prepared.estimatedBytes(), "before sampling")) {
+            return;
+        }
         int activeComputeNodeCount = TabletReshardUtils.computeNodeCount(prepared.computeResource());
         // Try the meta tier first (row-group footer statistics, no data scan), mirroring the
         // single-partition flow's meta-tier-first routing; fall back to the exact data tier for
@@ -420,6 +430,9 @@ final class PreSplitFlow {
         if (groups.isEmpty()) {
             PreSplitProfile.recordOutcome("SKIPPED: GROUPER_EMPTY");
             return;
+        }
+        if (prepared.estimateMayBeStale()) {
+            groups = groups.stream().map(PartitionSamples::withEstimateMayBeStale).toList();
         }
         PreSplitOutcome outcome = overwriteTransactionId > 0
                 ? TabletPreSplitCoordinator.submitForTemporaryPartitionsCombined(
