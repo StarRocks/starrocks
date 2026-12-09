@@ -62,12 +62,11 @@ import static org.mockito.Mockito.when;
  * this file focuses on the multi-partition code paths:
  *
  * <ol>
- *   <li>Sync-await invariant: the Broker Load hook sync-awaits the reshard
- *       daemon's {@code FINISHED} transition on both single- and
- *       multi-partition paths so the triggering Broker Load itself sees the
- *       post-pre-split tablet layout — symmetric with the INSERT-from-FILES
- *       hook. Deadlock-safe because {@code BrokerLoadJob.unprotectedExecute}
- *       defers {@code beginTxn} until after the hook returns.</li>
+ *   <li>Sync-await invariant: the Broker Load hook waits on both single- and
+ *       multi-partition paths until the reshard job's new layout is installed,
+ *       so the triggering Broker Load itself sees the post-pre-split tablet
+ *       layout. {@code BrokerLoadJob.unprotectedExecute} defers {@code beginTxn}
+ *       until after the hook returns.</li>
  *   <li>Source-level ordering invariant: {@code BrokerLoadJob.createLoadingTask}
  *       calls {@code firePreSplitHooks} BEFORE {@code beginTxn()} and BEFORE
  *       {@code task.prepare()}. This is what lets the triggering Broker Load
@@ -112,14 +111,8 @@ public class BrokerLoadPreSplitHookPartitionedTest {
 
     @Test
     public void brokerLoadHookSyncAwaitsOnBothPaths() {
-        // The Broker Load hook now sync-awaits the reshard daemon's FINISHED
-        // transition on both the single-partition and multi-partition paths.
-        // Symmetric with the INSERT-from-FILES hook so the triggering Broker
-        // Load itself benefits from pre-split. Deadlock-safe because
-        // BrokerLoadJob.unprotectedExecute defers beginTxn until after the
-        // hook returns, so the reshard daemon's cleanup-phase prev-txn drain
-        // cannot include T_load. Regression guard: source-level structural
-        // assertion that the two await helpers exist and are called.
+        // Source-level guard that the await helpers are called; PreSplitFlowTest
+        // pins which load waits for what.
         String source = readSource(
                 "fe-core/src/main/java/com/starrocks/alter/reshard/presplit/PreSplitFlow.java");
         String codeOnly = stripLineComments(source);
@@ -127,6 +120,8 @@ public class BrokerLoadPreSplitHookPartitionedTest {
                 "PreSplitFlow MUST call awaitFinishedAllowingFallback on the single-partition path");
         Assertions.assertTrue(containsCall(codeOnly, "awaitCombinedJobAllowingFallback"),
                 "PreSplitFlow MUST call awaitCombinedJobAllowingFallback on the multi-partition path");
+        Assertions.assertTrue(containsCall(codeOnly, "awaitCombinedJobLayoutReadyAllowingFallback"),
+                "PreSplitFlow MUST call awaitCombinedJobLayoutReadyAllowingFallback for Broker Load");
         Assertions.assertTrue(source.contains("submitForPartitionsCombined"),
                 "PreSplitFlow multi-partition flow MUST call submitForPartitionsCombined");
     }
@@ -548,15 +543,15 @@ public class BrokerLoadPreSplitHookPartitionedTest {
             + "the TSP regression suite. The unit-level tests above already cover the multi-"
             + "partition code paths individually. Documents the sync-await invariant: the "
             + "triggering Broker Load itself plans against the post-reshard tablet layout because "
-            + "buildLoadingTasksUnderReadLock runs only after awaitCombinedJobAllowingFallback "
+            + "buildLoadingTasksUnderReadLock runs only after awaitCombinedJobLayoutReadyAllowingFallback "
             + "returns — task.prepare() builds the sink plan against the already-split layout, "
             + "not against the pre-split single tablet.")
     public void triggeringBrokerLoadSeesPostSplitLayout() {
         // Documented intent:
         //   1. LOAD LABEL ... INSERT INTO partitioned_t SELECT * FROM .../parquet (3 partitions worth)
         //   2. Hook samples, groups into 3 PartitionSamples, pre-creates 2 missing partitions,
-        //      submits combined reshard, then sync-awaits awaitCombinedJobAllowingFallback until
-        //      the reshard daemon drives the combined job to FINISHED (bounded by
+        //      submits combined reshard, then sync-awaits awaitCombinedJobLayoutReadyAllowingFallback
+        //      until the combined job's new layout is installed (bounded by
         //      tablet_pre_split_post_submit_wait_seconds).
         //   3. Only after the await returns does BrokerLoadJob call beginTransaction and
         //      buildLoadingTasksUnderReadLock — task.prepare() sees the post-reshard tablet

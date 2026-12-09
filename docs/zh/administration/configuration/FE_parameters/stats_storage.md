@@ -797,7 +797,7 @@ ADMIN SET FRONTEND CONFIG ("key" = "value");
 - 类型: Long
 - 单位: Seconds
 - 是否可变: Yes
-- 描述: 基于采样的 Tablet 预分裂协调器等待已提交 reshard 作业到达 `FINISHED` 的最长时间。INSERT-from-FILES 与 Broker Load 均同步等待，超时后 **不中止地继续执行** —— 导入随后按当时可见的 Tablet 布局做计划（守护线程还未推进则仍为原单 tablet 布局；若守护线程在我们放弃等待之后才完成则可能已部分／完全分裂）；`tablet_pre_split_post_submit_hard_cap` 计数器记录超时事件。测试使用的严格 `runPreSplit` 包装路径在超时后抛出 `PreSplitPostSubmitTimeoutException` 中止调用方的导入。Broker Load 路径上，等待发生在 broker pending task 解析完文件列表之后、`beginTxn` 打开 `T_load` 之前 —— 每个表最多占用一个 `pending_load_task_scheduler` 线程达此秒数，当大量并发 Broker Load 命中可预分裂的目标表时，请相应调整 `max_broker_load_job_concurrency`。**运维提示：** 等待期间该 Broker Load 在 `SHOW LOAD` 中仍显示为 `PENDING`，且仍受 Load 自身 `timeoutSecond` 约束 —— 应将该值设置为远小于常规 Broker Load 超时时间的最小值。
+- 描述: 基于采样的 Tablet 预分裂协调器等待已提交 reshard 作业的最长时间。Broker Load 和按动态覆盖执行的 `INSERT OVERWRITE` 只等作业装好新的 Tablet 布局，其他导入等作业到达 `FINISHED`。各类导入均同步等待，超时后 **不中止地继续执行** —— 导入随后按当时可见的 Tablet 布局做计划（守护线程还未推进则仍为原单 tablet 布局；若守护线程在我们放弃等待之后才完成则可能已部分／完全分裂）；`tablet_pre_split_post_submit_hard_cap` 计数器记录超时事件。测试使用的严格 `runPreSplit` 包装路径在超时后抛出 `PreSplitPostSubmitTimeoutException` 中止调用方的导入。Broker Load 路径上，等待发生在 broker pending task 解析完文件列表之后、`beginTxn` 打开 `T_load` 之前 —— 每个表最多占用一个 `pending_load_task_scheduler` 线程达此秒数，当大量并发 Broker Load 命中可预分裂的目标表时，请相应调整 `max_broker_load_job_concurrency`。**运维提示：** 等待期间该 Broker Load 在 `SHOW LOAD` 中仍显示为 `PENDING`，且仍受 Load 自身 `timeoutSecond` 约束 —— 应将该值设置为远小于常规 Broker Load 超时时间的最小值。
 - 引入版本: v4.1.0
 
 ### `tablet_pre_split_sample_byte_limit`

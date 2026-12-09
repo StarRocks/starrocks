@@ -660,6 +660,77 @@ public class PreSplitFlowTest {
     }
 
     @Test
+    public void brokerLoadSingleFlowWaitsOnlyForTheLayout() {
+        // Broker Load begins its transaction after the hook, so it waits for the new layout, not for CLEANING to end.
+        Database database = mock(Database.class);
+        OlapTable table = mockTable(/*partitioned*/ false, /*automatic*/ false);
+        PreSplitFlow.Prepared prepared = preparedFor(mock(ScanContext.class));
+        TabletReshardJob reshardJob = mock(TabletReshardJob.class);
+        LeaderLease admissionLease = new LeaderLease(7L, 11L);
+        when(reshardJob.getAdmissionLease()).thenReturn(admissionLease);
+        PreSplitPipeline.PreparedReshardJob preparedJob = new PreSplitPipeline.PreparedReshardJob(reshardJob);
+        BooleanSupplierMarker shouldAbort = new BooleanSupplierMarker();
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PreSplitTargets> targets = Mockito.mockStatic(PreSplitTargets.class);
+                MockedStatic<DefaultPreSplitPipeline> pipelineStatic =
+                        Mockito.mockStatic(DefaultPreSplitPipeline.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator =
+                        Mockito.mockStatic(TabletPreSplitCoordinator.class)) {
+            stubEligibleTarget(targets, database, table);
+            stubPipelineFactory(pipelineStatic);
+            coordinator.when(() -> TabletPreSplitCoordinator.submitAsynchronously(
+                            any(), any(), anyLong(), any(), any(), any(), anyInt(), any()))
+                    .thenReturn(new PreSplitOutcome.Submitted(preparedJob));
+
+            PreSplitFlow.runSinglePartitionFlow(database, table, prepared, LoadKind.BROKER_LOAD, shouldAbort);
+
+            coordinator.verify(() -> TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
+                    eq(LoadKind.BROKER_LOAD), eq(table), eq(reshardJob), eq(shouldAbort), eq(admissionLease)),
+                    times(1));
+            coordinator.verify(() -> TabletPreSplitCoordinator.awaitFinishedAllowingFallback(
+                    any(), any(), any(), any(), any()), never());
+        }
+    }
+
+    @Test
+    public void brokerLoadMultiFlowWaitsOnlyForTheLayout() {
+        Database database = mock(Database.class);
+        when(database.getId()).thenReturn(7L);
+        OlapTable table = mockTable(/*partitioned*/ true, /*automatic*/ true);
+        PreSplitFlow.Prepared prepared = preparedFor(mock(ScanContext.class));
+        SampleSet samples = new SampleSet(List.of(), List.of(), Estimates.ZERO);
+        TabletReshardJob combinedJob = mock(TabletReshardJob.class);
+        LeaderLease admissionLease = new LeaderLease(7L, 11L);
+        when(combinedJob.getAdmissionLease()).thenReturn(admissionLease);
+        BooleanSupplierMarker shouldAbort = new BooleanSupplierMarker();
+
+        try (MockedStatic<TabletReshardUtils> reshardUtils = PresplitTestSupport.stubComputeNodeCount(1);
+                MockedStatic<PartitionSampleGrouper> grouper = Mockito.mockStatic(PartitionSampleGrouper.class);
+                MockedStatic<TabletPreSplitCoordinator> coordinator =
+                        Mockito.mockStatic(TabletPreSplitCoordinator.class);
+                MockedConstruction<ReservoirSampler> ignored = Mockito.mockConstruction(ReservoirSampler.class,
+                        (sampler, ctx) -> when(sampler.sample(any(SampleRequest.class))).thenReturn(samples))) {
+            grouper.when(() -> PartitionSampleGrouper.group(
+                            any(SampleSet.class), any(OlapTable.class), any(ConnectContext.class),
+                            anyLong(), anyLong(), any()))
+                    .thenReturn(List.of(mock(PartitionSamples.class)));
+            coordinator.when(() -> TabletPreSplitCoordinator.submitForPartitionsCombined(
+                            any(), any(), anyList(), anyInt(), any(), any(), any()))
+                    .thenReturn(new PreSplitOutcome.SubmittedCombined(combinedJob, List.of()));
+
+            PreSplitFlow.runMultiPartitionFlow(database, table, prepared,
+                    LoadKind.BROKER_LOAD, shouldAbort, mock(ConnectContext.class));
+
+            coordinator.verify(() -> TabletPreSplitCoordinator.awaitCombinedJobLayoutReadyAllowingFallback(
+                    eq(LoadKind.BROKER_LOAD), eq(table), eq(combinedJob), eq(shouldAbort), eq(admissionLease)),
+                    times(1));
+            coordinator.verify(() -> TabletPreSplitCoordinator.awaitCombinedJobAllowingFallback(
+                    any(), any(), any(), any()), never());
+        }
+    }
+
+    @Test
     @SuppressWarnings("unchecked")
     public void multiPartitionDataTierSizesEachPartitionFromAllOfItsFiles() throws Exception {
         long savedLimit = Config.tablet_pre_split_data_tier_scan_byte_limit;
