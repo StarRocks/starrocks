@@ -5917,13 +5917,31 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
     }
 
     @Override
+<<<<<<< HEAD
     public ParseNode visitRollup(StarRocksParser.RollupContext context) {
+=======
+    public ParseNode visitRollup(com.starrocks.sql.parser.StarRocksParser.RollupContext context) {
+        if (context.expressionList() == null) {
+            // the grammar accepts an empty list, but ROLLUP needs at least one grouping column
+            throw new ParsingException("ROLLUP () needs at least one expression",
+                    createPos(context));
+        }
+>>>>>>> f552cd6 ([BugFix] Reject GROUP BY CUBE () / ROLLUP () and an empty lambda body with a parse error (#86401))
         List<Expr> groupingExprs = visit(context.expressionList().expression(), Expr.class);
         return new GroupByClause(new ArrayList<>(groupingExprs), GroupByClause.GroupingType.ROLLUP, createPos(context));
     }
 
     @Override
+<<<<<<< HEAD
     public ParseNode visitCube(StarRocksParser.CubeContext context) {
+=======
+    public ParseNode visitCube(com.starrocks.sql.parser.StarRocksParser.CubeContext context) {
+        if (context.expressionList() == null) {
+            // the grammar accepts an empty list, but CUBE needs at least one grouping column
+            throw new ParsingException("CUBE () needs at least one expression",
+                    createPos(context));
+        }
+>>>>>>> f552cd6 ([BugFix] Reject GROUP BY CUBE () / ROLLUP () and an empty lambda body with a parse error (#86401))
         List<Expr> groupingExprs = visit(context.expressionList().expression(), Expr.class);
         return new GroupByClause(new ArrayList<>(groupingExprs), GroupByClause.GroupingType.CUBE, createPos(context));
     }
@@ -8493,6 +8511,10 @@ public class AstBuilder extends StarRocksBaseVisitor<ParseNode> {
                         "expressions, but there are " + exprs.size());
             }
             expr = new MapExpr(Type.ANY_MAP, exprs); // key expr, value expr.
+        }
+        if (expr == null) {
+            // the grammar accepts an empty lambda body, as in (x) -> ()
+            throw new ParsingException("The body of a lambda function cannot be empty", createPos(context));
         }
         arguments.add(expr); // put lambda body to the first argument
         for (int i = 0; i < names.size(); ++i) {
