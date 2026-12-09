@@ -24,6 +24,7 @@ import com.starrocks.statistic.StatsConstants;
 import com.starrocks.thrift.TResultBatch;
 import com.starrocks.type.DateType;
 import com.starrocks.type.IntegerType;
+import com.starrocks.type.VarcharType;
 import mockit.Mock;
 import mockit.MockUp;
 import org.junit.jupiter.api.Test;
@@ -161,5 +162,25 @@ public class ConnectorPartitionSummaryTest {
         } finally {
             ConnectorPartitionSummaryLoader.maxPartitions = saved;
         }
+    }
+
+    @Test
+    public void testEmptyStringBoundKeepsTheColumn() {
+        List<ConnectorPartitionSummaryLoader.Row> rows = List.of(
+                // the empty string partition: both bounds empty, its bounds are unknown
+                new ConnectorPartitionSummaryLoader.Row("p=", "p", 10, 0, 1, "", ""),
+                // an empty min under a non-empty max is the empty string value itself
+                new ConnectorPartitionSummaryLoader.Row("p=a", "p", 10, 0, 2, "", "a"),
+                new ConnectorPartitionSummaryLoader.Row("p=b", "p", 10, 0, 1, "b", "b"),
+                // all rows null: no bounds
+                new ConnectorPartitionSummaryLoader.Row("p=null", "p", 5, 5, 0, "", ""));
+        ConnectorPartitionSummary summary = ConnectorPartitionSummaryLoader.buildColumn(VarcharType.VARCHAR, rows);
+        assertTrue(summary != null && summary.isString());
+        assertNull(summary.stringMin(0));
+        assertNull(summary.stringMax(0));
+        assertEquals("", summary.stringMin(1));
+        assertEquals("a", summary.stringMax(1));
+        assertEquals("b", summary.stringMin(2));
+        assertNull(summary.stringMin(3));
     }
 }
