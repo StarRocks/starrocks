@@ -2397,23 +2397,6 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return builder.build();
     }
 
-<<<<<<< HEAD
-    // Iceberg prunes by partition transform: a conjunct on the source column of a bucket / truncate / time transform
-    // only narrows the row count to whole transformed partitions (a range on a bucket column does not prune at all),
-    // so only conjuncts on columns that are identity-partitioned in every partition spec are removed. Conjuncts the
-    // Iceberg expression converter rejects are kept. A string-to-temporal cast on an identity string partition column
-    // is not converted, but the connector prunes with it outside the converted predicate (the partition residual of
-    // PartitionCastPredicatePruner.split). It is removed only when that residual prunes on both the
-    // manifest and the file path: the CAST(c AS DATETIME) <op> <temporal const> shape the manifest range check
-    // handles, on a table without partition transform evolution (whose file partition values are not read).
-    private static Predicate<ScalarOperator> icebergPushedConjunct(LogicalIcebergScanOperator scan) {
-        IcebergTable table = (IcebergTable) scan.getTable();
-        org.apache.iceberg.Table nativeTable;
-        try {
-            nativeTable = table.getNativeTable();
-        } catch (Exception e) {
-            return null;
-=======
     // Whether every removed conjunct on `column` is a range comparison of it (`<`, `<=`, `>`, `>=`).
     private static boolean onlyRangesRemoved(ScalarOperator predicate, List<ScalarOperator> keptConjuncts,
                                              ColumnRefOperator column) {
@@ -2430,17 +2413,21 @@ public class StatisticsCalculator extends OperatorVisitor<Void, ExpressionContex
         return any;
     }
 
-    // The scan statistics with the columns of the conjuncts the per-partition ANALYZE rows handled narrowed to what
-    // those conjuncts select, without filtering the rows again: their range, no NULL (a comparison or IN drops it),
-    // NDV capped at the rows and at the values an equality or IN allows, and no whole-table histogram, which would
-    // apply table-wide fractions to the already filtered rows when the kept conjuncts are estimated.
-    private Statistics narrowRemovedPredicateColumns(ScalarOperator predicate, ScalarOperator kept,
-                                                     Statistics scanStatistics) {
-        List<ScalarOperator> keptConjuncts = Utils.extractConjuncts(kept);
-        ColumnRefSet removedColumns = removedColumns(predicate, keptConjuncts);
-        if (removedColumns.isEmpty()) {
-            return scanStatistics;
->>>>>>> e48b338 ([BugFix] Keep the NDV of a partition column whose range the scan row count already applied (#86323))
+    // Iceberg prunes by partition transform: a conjunct on the source column of a bucket / truncate / time transform
+    // only narrows the row count to whole transformed partitions (a range on a bucket column does not prune at all),
+    // so only conjuncts on columns that are identity-partitioned in every partition spec are removed. Conjuncts the
+    // Iceberg expression converter rejects are kept. A string-to-temporal cast on an identity string partition column
+    // is not converted, but the connector prunes with it outside the converted predicate (the partition residual of
+    // PartitionCastPredicatePruner.split). It is removed only when that residual prunes on both the
+    // manifest and the file path: the CAST(c AS DATETIME) <op> <temporal const> shape the manifest range check
+    // handles, on a table without partition transform evolution (whose file partition values are not read).
+    private static Predicate<ScalarOperator> icebergPushedConjunct(LogicalIcebergScanOperator scan) {
+        IcebergTable table = (IcebergTable) scan.getTable();
+        org.apache.iceberg.Table nativeTable;
+        try {
+            nativeTable = table.getNativeTable();
+        } catch (Exception e) {
+            return null;
         }
         if (nativeTable == null) {
             return null;
