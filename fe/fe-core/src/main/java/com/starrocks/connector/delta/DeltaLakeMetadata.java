@@ -143,8 +143,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         List<RemoteFileInfo> files = new ArrayList<>();
         try (Timer ignored = Tracers.watchScope(Tracers.get(), EXTERNAL, "DELTA_LAKE.processSplit." + table.getName());
                 CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
-                        buildFileScanTaskIterator(table, scanContext(table, params), params.getPredicate(),
-                                params.isEnableColumnStats())) {
+                        buildFileScanTaskIterator(table, params.getPredicate(), params.isEnableColumnStats())) {
             while (iterator.hasNext()) {
                 files.add(new DeltaRemoteFileInfo(iterator.next().first));
             }
@@ -277,8 +276,7 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         DeltaLakeFileStats stats = null;
         // the iterator stops at the deadline itself: it may read many files before it returns one that matches
         try (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
-                buildFileScanTaskIterator(table, DeltaScanContext.of(table), predicate, enableCollectColumnStats,
-                        deadline)) {
+                buildFileScanTaskIterator(table, predicate, enableCollectColumnStats, deadline)) {
             while (iterator.hasNext()) {
                 Pair<FileScanTask, DeltaLakeAddFileStatsSerDe> pair = iterator.next();
                 stats = statisticProvider.accumulate(stats, table, pair.first, pair.second,
@@ -292,10 +290,6 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         return deadline.passed() ? null : (stats == null ? new DeltaLakeFileStats(0) : stats);
     }
 
-<<<<<<< HEAD
-    CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
-            Table table, ScalarOperator operator, boolean enableCollectColumnStats) {
-=======
     // Thrown by a file iterator whose deadline passed; the iterator is closed on the way out.
     private static final class DeadlinePassed extends RuntimeException {
         DeadlinePassed() {
@@ -303,17 +297,14 @@ public class DeltaLakeMetadata implements ConnectorMetadata {
         }
     }
 
-    // With the snapshot and engine passed explicitly, for a connector whose engine is not reachable through the Table.
-    protected CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
-            Table table, DeltaScanContext context, ScalarOperator operator, boolean enableCollectColumnStats) {
-        return buildFileScanTaskIterator(table, context, operator, enableCollectColumnStats, ScanStatsDeadline.NONE);
+    CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
+            Table table, ScalarOperator operator, boolean enableCollectColumnStats) {
+        return buildFileScanTaskIterator(table, operator, enableCollectColumnStats, ScanStatsDeadline.NONE);
     }
 
     // `deadline`: checked before each batch and each file read, past it the iterator throws DeadlinePassed.
     private CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> buildFileScanTaskIterator(
-            Table table, DeltaScanContext context, ScalarOperator operator, boolean enableCollectColumnStats,
-            ScanStatsDeadline deadline) {
->>>>>>> c78e3d37277... [Enhancement][RB-1306] Keep no Delta Lake file list for scan statistics and stop double-counting Paimon partition conjuncts (#72932)
+            Table table, ScalarOperator operator, boolean enableCollectColumnStats, ScanStatsDeadline deadline) {
         DeltaLakeTable deltaLakeTable = (DeltaLakeTable) table;
         Metadata metadata = deltaLakeTable.getDeltaMetadata();
         DeltaLakeEngine engine = (DeltaLakeEngine) deltaLakeTable.getDeltaEngine();

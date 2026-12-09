@@ -116,6 +116,9 @@ public class DeltaLakeStatisticsDeadlineTest {
         Mockito.when(meta.getSchema()).thenReturn(Mockito.mock(StructType.class));
         Mockito.when(meta.getPartitionColNames()).thenReturn(Set.of());
         Mockito.when(table.getColumns()).thenReturn(List.of(new Column("c1", IntegerType.INT)));
+        Mockito.when(table.getDeltaMetadata()).thenReturn(meta);
+        Mockito.when(table.getDeltaEngine()).thenReturn(engine);
+        Mockito.when(table.getDeltaSnapshot()).thenReturn(snapshot);
         ScanBuilderImpl scanBuilder = Mockito.mock(ScanBuilderImpl.class);
         ScanImpl scan = Mockito.mock(ScanImpl.class);
         Mockito.when(snapshot.getScanBuilder()).thenReturn(scanBuilder);
@@ -127,13 +130,12 @@ public class DeltaLakeStatisticsDeadlineTest {
         Mockito.when(scan.getScanFiles(engine, true)).thenReturn(batches);
 
         Method build = DeltaLakeMetadata.class.getDeclaredMethod("buildFileScanTaskIterator", Table.class,
-                DeltaScanContext.class, ScalarOperator.class, boolean.class, ScanStatsDeadline.class);
+                ScalarOperator.class, boolean.class, ScanStatsDeadline.class);
         build.setAccessible(true);
         @SuppressWarnings("unchecked")
         CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
                 (CloseableIterator<Pair<FileScanTask, DeltaLakeAddFileStatsSerDe>>) build.invoke(metadata, table,
-                        new DeltaScanContext(meta, engine, snapshot), ConstantOperator.TRUE, false,
-                        ScanStatsDeadline.afterMillis(50));
+                        ConstantOperator.TRUE, false, ScanStatsDeadline.afterMillis(50));
 
         // reading every batch takes about 2 s; the iterator gives up at the deadline instead, inside one hasNext()
         RuntimeException e = Assertions.assertThrows(RuntimeException.class, iterator::hasNext);

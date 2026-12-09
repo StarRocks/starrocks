@@ -29,7 +29,6 @@ import com.starrocks.connector.delta.DeltaLakeEngine;
 import com.starrocks.connector.delta.DeltaLakeMetadata;
 import com.starrocks.connector.delta.DeltaMetastoreOperations;
 import com.starrocks.connector.delta.DeltaRemoteFileInfo;
-import com.starrocks.connector.delta.DeltaScanContext;
 import com.starrocks.connector.delta.DeltaStatisticProvider;
 import com.starrocks.connector.delta.ScanFileUtils;
 import com.starrocks.connector.exception.StarRocksConnectorException;
@@ -437,14 +436,13 @@ public class ExternalResourceCleanupTest {
 
             // invoke iterator
             Method iteratorMethod = DeltaLakeMetadata.class.getDeclaredMethod(
-                    "buildFileScanTaskIterator", com.starrocks.catalog.Table.class, DeltaScanContext.class,
+                    "buildFileScanTaskIterator", com.starrocks.catalog.Table.class,
                     com.starrocks.sql.optimizer.operator.scalar.ScalarOperator.class, boolean.class);
             iteratorMethod.setAccessible(true);
             @SuppressWarnings("unchecked")
             CloseableIterator<Pair<com.starrocks.connector.delta.FileScanTask, DeltaLakeAddFileStatsSerDe>> iterator =
                     (CloseableIterator<Pair<com.starrocks.connector.delta.FileScanTask, DeltaLakeAddFileStatsSerDe>>)
-                            iteratorMethod.invoke(metadata, table, DeltaScanContext.of(table), ConstantOperator.TRUE,
-                                    false);
+                            iteratorMethod.invoke(metadata, table, ConstantOperator.TRUE, false);
 
             Assertions.assertTrue(iterator.hasNext());
             Pair<com.starrocks.connector.delta.FileScanTask, DeltaLakeAddFileStatsSerDe> pair = iterator.next();
