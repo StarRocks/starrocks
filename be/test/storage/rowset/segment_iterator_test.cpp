@@ -43,6 +43,7 @@
 #include "storage/chunk_helper.h"
 #include "storage/column_predicate_rewriter.h"
 #include "storage/delta_column_group.h"
+#include "storage/index/inverted/inverted_index_common.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
 #include "storage/rowset/column_iterator.h"
@@ -2250,6 +2251,108 @@ TEST_F(SegmentIteratorTest, ReuseSegmentIteratorAcrossScans) {
     ASSERT_EQ(underlying, reusable_slot.get());
     ASSERT_EQ(precomputed_rows, drain(iter3));
     iter3->close();
+}
+
+// A reused iterator must not prune a column for the previous scan's inverted-index result. The first scan lets
+// the index answer `c1 = 'b'`, erases the predicate and prunes c1, which is not an output column. The second scan
+// reuses the iterator with a precomputed range: it skips the inverted-index stage and keeps the predicate, so it
+// must read c1 again to evaluate it.
+TEST_F(SegmentIteratorTest, ReusedIteratorDoesNotKeepInvertedIndexPrunedColumns) {
+    using namespace starrocks::test;
+
+    TabletSchemaPB pb;
+    pb.set_keys_type(DUP_KEYS);
+    pb.set_num_short_key_columns(1);
+    pb.set_next_column_unique_id(2);
+    auto* key = pb.add_column();
+    key->set_unique_id(0);
+    key->set_name("c0");
+    key->set_type("INT");
+    key->set_is_key(true);
+    key->set_is_nullable(false);
+    key->set_length(4);
+    key->set_index_length(4);
+    auto* value = pb.add_column();
+    value->set_unique_id(1);
+    value->set_name("c1");
+    value->set_type("VARCHAR");
+    value->set_is_key(false);
+    value->set_is_nullable(false);
+    value->set_length(32);
+    auto* index = pb.add_table_indices();
+    index->set_index_id(100);
+    index->set_index_name("gin_c1");
+    index->set_index_type(GIN);
+    index->add_col_unique_id(1);
+    index->set_index_properties(R"({"common_properties":{")" + INVERTED_IMP_KEY + R"(":")" + TYPE_BUILTIN + R"("}})");
+    auto tablet_schema = std::make_shared<TabletSchema>(pb);
+
+    const int32_t num_rows = 100;
+    auto chunk = ChunkFactory::new_chunk(ChunkHelper::convert_schema(tablet_schema), num_rows);
+    for (int32_t i = 0; i < num_rows; ++i) {
+        chunk->get_column_by_index(0)->as_mutable_ptr()->append_datum(Datum(i));
+        chunk->get_column_by_index(1)->as_mutable_ptr()->append_datum(Datum(Slice(i % 4 == 0 ? "b" : "a")));
+    }
+    auto segment = write_and_open_segment(_fs, kSegmentDir + "/reused_gin_pruned_column", tablet_schema, *chunk, 32);
+
+    VecSchemaBuilder read_builder;
+    read_builder.add(0, "c0", TYPE_INT).add(1, "c1", TYPE_VARCHAR);
+    auto read_schema = read_builder.build();
+    VecSchemaBuilder output_builder;
+    output_builder.add(0, "c0", TYPE_INT);
+    auto output_schema = output_builder.build();
+
+    std::unique_ptr<ColumnPredicate> predicate(new_column_eq_predicate(get_type_info(TYPE_VARCHAR), 1, "b"));
+    OlapReaderStatistics stats;
+    auto make_opts = [&]() {
+        PredicateAndNode pred_root;
+        pred_root.add_child(PredicateColumnNode{predicate.get()});
+        SegmentReadOptions o;
+        o.fs = _fs;
+        o.stats = &stats;
+        o.tablet_schema = tablet_schema;
+        o.pred_tree = PredicateTree::create(std::move(pred_root));
+        o.enable_gin_filter = true;
+        o.prune_column_after_index_filter = true;
+        return o;
+    };
+    auto drain = [&](const ChunkIteratorPtr& it) {
+        std::vector<int32_t> keys;
+        auto res = ChunkFactory::new_chunk(it->output_schema(), config::vector_chunk_size);
+        while (true) {
+            res->reset();
+            auto st = it->get_next(res.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            CHECK_OK(st);
+            for (size_t i = 0; i < res->num_rows(); ++i) {
+                keys.push_back(res->get_column_by_id(0)->get(i).get_int32());
+            }
+        }
+        return keys;
+    };
+    std::vector<int32_t> expected;
+    for (int32_t i = 0; i < num_rows; i += 4) {
+        expected.push_back(i);
+    }
+
+    ChunkIteratorPtr reusable_slot;
+    ASSIGN_OR_ABORT(auto iter1,
+                    segment->new_reusable_iterator(read_schema, output_schema, make_opts(), &reusable_slot));
+    ASSERT_EQ(expected, drain(iter1));
+    ASSERT_GT(stats.rows_gin_filtered, 0) << "the first scan must be answered by the inverted index";
+    iter1->close();
+    void* underlying = reusable_slot.get();
+
+    auto precomputed = std::make_shared<SparseRange<>>();
+    precomputed->add(Range<rowid_t>(0, num_rows));
+    auto opts2 = make_opts();
+    opts2.read_state_cache.scan_range = precomputed; // borrowed during the scan; must outlive iter2
+    ASSIGN_OR_ABORT(auto iter2, segment->new_reusable_iterator(read_schema, output_schema, opts2, &reusable_slot));
+    ASSERT_EQ(underlying, reusable_slot.get());
+    ASSERT_EQ(expected, drain(iter2));
+    iter2->close();
 }
 
 // A reused iterator keeps its column files open across the scans it serves, and their statistics are cumulative. Each
