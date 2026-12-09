@@ -44,7 +44,6 @@ import com.starrocks.common.ErrorReport;
 import com.starrocks.common.MaterializedViewExceptions;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.StarRocksException;
-import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
@@ -56,7 +55,6 @@ import com.starrocks.connector.ConnectorTableVersion;
 import com.starrocks.connector.ConnectorTblMetaInfoMgr;
 import com.starrocks.connector.DatabaseTableName;
 import com.starrocks.connector.GetRemoteFilesParams;
-import com.starrocks.connector.MetaPreparationItem;
 import com.starrocks.connector.PartitionInfo;
 import com.starrocks.connector.Procedure;
 import com.starrocks.connector.RemoteFileInfo;
@@ -955,20 +953,6 @@ public class MetadataMgr {
             }
         }
         return null;
-    }
-
-    public boolean prepareMetadata(String queryId, String catalogName, MetaPreparationItem item,
-                                   Tracers tracers, ConnectContext connectContext) {
-        Optional<ConnectorMetadata> connectorMetadata = getOptionalMetadata(Optional.of(queryId), catalogName);
-        if (connectorMetadata.isPresent()) {
-            try {
-                return connectorMetadata.get().prepareMetadata(item, tracers, connectContext);
-            } catch (Exception e) {
-                LOG.error("prepare metadata failed on [{}]", item, e);
-                return true;
-            }
-        }
-        return true;
     }
 
     public void refreshTable(String catalogName, String srDbName, Table table,

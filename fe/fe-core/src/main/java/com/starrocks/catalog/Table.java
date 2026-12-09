@@ -1015,10 +1015,6 @@ public class Table extends MetaObject implements Writable, GsonPostProcessable, 
         return false;
     }
 
-    public boolean supportPreCollectMetadata() {
-        return false;
-    }
-
     public boolean isTemporal() {
         return false;
     }

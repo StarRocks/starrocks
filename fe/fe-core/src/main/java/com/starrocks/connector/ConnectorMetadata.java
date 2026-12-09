@@ -28,7 +28,6 @@ import com.starrocks.common.DdlException;
 import com.starrocks.common.MetaNotFoundException;
 import com.starrocks.common.Pair;
 import com.starrocks.common.StarRocksException;
-import com.starrocks.common.profile.Tracers;
 import com.starrocks.common.tvr.TvrTableDeltaTrait;
 import com.starrocks.common.tvr.TvrTableSnapshot;
 import com.starrocks.common.tvr.TvrVersionRange;
@@ -311,10 +310,6 @@ public interface ConnectorMetadata {
     default TableChangesSince getChangesSinceAnalyze(Table table, TvrVersionRange tableVersionRange,
                                                      long analyzedAtMillis) {
         return TableChangesSince.UNKNOWN;
-    }
-
-    default boolean prepareMetadata(MetaPreparationItem item, Tracers tracers, ConnectContext connectContext) {
-        return true;
     }
 
     // return true if the connector has self info schema
