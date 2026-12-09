@@ -29,13 +29,17 @@ import com.starrocks.statistic.StatisticUtils;
 import com.starrocks.thrift.TResultBatch;
 import com.starrocks.thrift.TResultSinkType;
 import com.starrocks.warehouse.cngroup.ComputeResource;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /**
@@ -53,6 +57,8 @@ import java.util.stream.Collectors;
  * and JSON row decode — is shared here.
  */
 abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecutor {
+
+    private static final Logger LOG = LogManager.getLogger(AbstractSqlSampleSubqueryExecutor.class);
 
     /** Soft target row count the sampling rate is sized to deliver. */
     static final int TARGET_SAMPLE_ROW_COUNT = 50_000;
@@ -123,7 +129,8 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
      * <p>{@code scannedInputBytes} is what the sample actually reads and sizes its rate for;
      * {@code totalInputBytes} is the whole input, which the estimates report. {@code sessionSemantics} are the load
      * session's variables the sub-query runs under; the constructor that does not take them carries
-     * {@link SampleSessionSemantics#NONE}.
+     * {@link SampleSessionSemantics#NONE}. With {@code predicateAsHitFlag} the predicate is projected last as a
+     * 0/1 hit flag instead of filtering in the WHERE clause, and only the rows it flags are decoded.
      */
     protected record SampleSpec(
             String fromClauseSql,
@@ -138,7 +145,20 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
             boolean estimateFilteredInput,
             long scannedInputBytes,
             List<Estimates.PartitionSourceBytes> partitionSourceBytes,
-            SampleSessionSemantics sessionSemantics) {
+            SampleSessionSemantics sessionSemantics,
+            boolean predicateAsHitFlag) {
+        public SampleSpec(
+                String fromClauseSql, String whereClauseSqlOrNull, long totalInputBytes,
+                ComputeResource computeResource, List<String> sortKeyProjectionIdents,
+                List<String> partitionProjectionIdents, List<Column> sortKeyColumns,
+                List<Column> partitionSourceColumns, long totalInputRows, boolean estimateFilteredInput,
+                long scannedInputBytes, List<Estimates.PartitionSourceBytes> partitionSourceBytes,
+                SampleSessionSemantics sessionSemantics) {
+            this(fromClauseSql, whereClauseSqlOrNull, totalInputBytes, computeResource, sortKeyProjectionIdents,
+                    partitionProjectionIdents, sortKeyColumns, partitionSourceColumns, totalInputRows,
+                    estimateFilteredInput, scannedInputBytes, partitionSourceBytes, sessionSemantics, false);
+        }
+
         public SampleSpec(
                 String fromClauseSql, String whereClauseSqlOrNull, long totalInputBytes,
                 ComputeResource computeResource, List<String> sortKeyProjectionIdents,
@@ -172,6 +192,12 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
             // is only sound when the scanned input IS the whole input.
             if (estimateFilteredInput && scannedInputBytes != totalInputBytes) {
                 throw new IllegalArgumentException("the filtered-input estimate cannot be combined with a file subset");
+            }
+            if (predicateAsHitFlag && estimateFilteredInput) {
+                throw new IllegalArgumentException("the hit flag cannot be combined with the filtered-input estimate");
+            }
+            if (predicateAsHitFlag && whereClauseSqlOrNull == null) {
+                throw new IllegalArgumentException("the hit flag needs a predicate");
             }
         }
     }
@@ -231,21 +257,76 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
         List<Column> secondaryColumns = secondaryIndexSortKeys.stream()
                 .flatMap(secondaryIndexSpec -> secondaryIndexSpec.sortKey().stream())
                 .collect(Collectors.toList());
+        boolean hitFlag = spec.predicateAsHitFlag();
         ProjectionLayout projectionLayout = buildProjectionLayout(
                 hexStringKeyProjections(spec.sortKeyProjectionIdents(), spec.sortKeyColumns()),
                 hexStringKeyProjections(secondaryProjectionIdents(request), secondaryColumns),
-                spec.partitionProjectionIdents());
+                spec.partitionProjectionIdents(),
+                hitFlag ? hitFlagProjection(spec.whereClauseSqlOrNull()) : null);
         String sampleSql = buildSampleSqlFromProjection(
-                spec.fromClauseSql(), spec.whereClauseSqlOrNull(), projectionLayout.projectedIdents(),
+                spec.fromClauseSql(), hitFlag ? null : spec.whereClauseSqlOrNull(),
+                projectionLayout.projectedIdents(),
                 samplingRate, rowLimit, request.getSeed(), request.getScanContext().loadTimeZone());
         List<TResultBatch> resultBatches = runSampleQuery(
                 sampleSql, spec.computeResource(), request.getQueryTimeoutSeconds(),
                 request.getScanContext().loadTimeZone(), spec.sessionSemantics());
-        List<SampleRow> rows = decodeRows(
+        DecodedSample decoded = decodeRows(
                 resultBatches, spec.sortKeyColumns(), secondaryIndexSortKeys, spec.partitionSourceColumns(),
-                projectionLayout);
-        Estimates estimates = estimateInput(spec, samplingRate, rowLimit, rows.size());
-        return new SampleExecution(rows.iterator(), estimates);
+                projectionLayout, hitFlag && !spec.partitionSourceBytes().isEmpty());
+        Estimates estimates = hitFlag
+                ? estimateHitFilteredInput(spec, decoded)
+                : estimateInput(spec, samplingRate, rowLimit, decoded.rows().size());
+        return new SampleExecution(decoded.rows().iterator(), estimates);
+    }
+
+    /** Rows kept for the sample, plus the hit counts the filtered estimate needs. */
+    private record DecodedSample(
+            List<SampleRow> rows, long returnedRows, long hitRows,
+            Map<List<Variant>, HitCounts> countsByPartitionTuple) {
+    }
+
+    private static final class HitCounts {
+        long returned;
+        long hits;
+    }
+
+    /**
+     * Sizes the load's filtered input from the sampled hit flags: each partition-source stratum is
+     * scaled by its own hit ratio, a stratum with no returned row and the bytes the breakdown leaves
+     * out by the pooled ratio. Assumes every scanned row had the same Bernoulli inclusion chance and
+     * that a stratum's bytes are proportional to its rows.
+     */
+    private Estimates estimateHitFilteredInput(SampleSpec spec, DecodedSample sample) {
+        long returned = sample.returnedRows();
+        long hits = sample.hitRows();
+        long totalBytes = spec.totalInputBytes();
+        if (returned == 0L) {
+            LOG.info("Pre-split {}sample returned no rows: hit ratio unavailable, whole-input estimate used",
+                    errorPrefix);
+            return new Estimates(totalBytes, spec.totalInputRows(), spec.partitionSourceBytes());
+        }
+        double pooledRatio = (double) hits / returned;
+        long estimatedBytes = 0L;
+        long coveredBytes = 0L;
+        List<Estimates.PartitionSourceBytes> scaledBreakdown = new ArrayList<>();
+        for (Estimates.PartitionSourceBytes stratum : spec.partitionSourceBytes()) {
+            HitCounts counts = sample.countsByPartitionTuple().get(stratum.values());
+            double ratio = counts == null || counts.returned == 0L
+                    ? pooledRatio : (double) counts.hits / counts.returned;
+            long bytes = scale(stratum.bytes(), ratio);
+            scaledBreakdown.add(new Estimates.PartitionSourceBytes(stratum.values(), bytes));
+            estimatedBytes += bytes;
+            coveredBytes += stratum.bytes();
+        }
+        estimatedBytes += scale(Math.max(0L, totalBytes - coveredBytes), pooledRatio);
+        LOG.info("Pre-split {}sample: {} of {} returned rows pass the load's filter (ratio {}); "
+                + "estimated input {} of {} bytes", errorPrefix, hits, returned, pooledRatio, estimatedBytes, totalBytes);
+        return new Estimates(estimatedBytes, scale(spec.totalInputRows(), pooledRatio), scaledBreakdown);
+    }
+
+    /** A rounded share never exceeds the count it scales, so the sum cannot pass the listed total or overflow. */
+    private static long scale(long count, double ratio) {
+        return Math.min(count, Math.round(count * ratio));
     }
 
     /**
@@ -335,7 +416,7 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
             List<String> partitionProjectionIdents,
             double samplingRate, int rowLimit, long seed) {
         ProjectionLayout projectionLayout = buildProjectionLayout(
-                sortKeyProjectionIdents, secondaryProjectionIdents, partitionProjectionIdents);
+                sortKeyProjectionIdents, secondaryProjectionIdents, partitionProjectionIdents, null);
         return buildSampleSqlFromProjection(
                 fromClauseSql, whereClauseSqlOrNull, projectionLayout.projectedIdents(),
                 samplingRate, rowLimit, seed, null);
@@ -346,11 +427,12 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
      * appends only partition-source expressions that have not already been selected. A partition
      * column may therefore point at an earlier base-key or secondary-key result ordinal. This is
      * intentionally narrower than globally de-duplicating the projection: the existing
-     * base/secondary positional contract remains byte-for-byte unchanged.
+     * base/secondary positional contract remains byte-for-byte unchanged. A non-null
+     * {@code hitFlagProjectionOrNull} is appended last, never de-duplicated, and its ordinal recorded.
      */
     private static ProjectionLayout buildProjectionLayout(
             List<String> sortKeyProjectionIdents, List<String> secondaryProjectionIdents,
-            List<String> partitionProjectionIdents) {
+            List<String> partitionProjectionIdents, String hitFlagProjectionOrNull) {
         List<String> projected = new ArrayList<>(
                 sortKeyProjectionIdents.size() + secondaryProjectionIdents.size() + partitionProjectionIdents.size());
         projected.addAll(sortKeyProjectionIdents);
@@ -365,7 +447,16 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
             }
             partitionSourceOrdinals.add(ordinal);
         }
-        return new ProjectionLayout(List.copyOf(projected), List.copyOf(partitionSourceOrdinals));
+        int hitFlagOrdinal = -1;
+        if (hitFlagProjectionOrNull != null) {
+            hitFlagOrdinal = projected.size();
+            projected.add(hitFlagProjectionOrNull);
+        }
+        return new ProjectionLayout(List.copyOf(projected), List.copyOf(partitionSourceOrdinals), hitFlagOrdinal);
+    }
+
+    private static String hitFlagProjection(String predicateSql) {
+        return "CASE WHEN (" + predicateSql + ") THEN 1 ELSE 0 END";
     }
 
     private static int findProjectionOrdinal(List<String> projectedIdents, String candidate) {
@@ -578,27 +669,53 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
         return context;
     }
 
-    private List<SampleRow> decodeRows(
+    private DecodedSample decodeRows(
             List<TResultBatch> resultBatches,
             List<Column> sortKeyColumns,
             List<SecondaryIndexSpec> secondaryIndexSortKeys,
             List<Column> partitionSourceColumns,
-            ProjectionLayout projectionLayout) throws StarRocksException {
+            ProjectionLayout projectionLayout,
+            boolean countPerPartitionTuple) throws StarRocksException {
         List<SampleRow> rows = new ArrayList<>();
-        if (resultBatches == null) {
-            return rows;
-        }
-        for (TResultBatch resultBatch : resultBatches) {
-            List<ByteBuffer> batchRows = resultBatch.getRows();
-            if (batchRows == null) {
-                continue;
+        Map<List<Variant>, HitCounts> countsByTuple = new TreeMap<>(Variant::compatibleCompare);
+        long returnedRows = 0L;
+        long hitRows = 0L;
+        boolean hitFlag = projectionLayout.hitFlagOrdinal() >= 0;
+        if (resultBatches != null) {
+            for (TResultBatch resultBatch : resultBatches) {
+                List<ByteBuffer> batchRows = resultBatch.getRows();
+                if (batchRows == null) {
+                    continue;
+                }
+                for (ByteBuffer rowBuffer : batchRows) {
+                    JsonArray cells = extractDataArray(rowBuffer, projectionLayout.projectedIdents().size());
+                    returnedRows++;
+                    boolean hit = !hitFlag || isHit(cells.get(projectionLayout.hitFlagOrdinal()));
+                    List<Variant> tuple = null;
+                    if (hit) {
+                        hitRows++;
+                        SampleRow row = decodeRow(cells, sortKeyColumns, secondaryIndexSortKeys,
+                                partitionSourceColumns, projectionLayout);
+                        rows.add(row);
+                        tuple = row.partitionSourceTuple();
+                    } else if (countPerPartitionTuple) {
+                        try {
+                            tuple = decodePartitionTuple(cells, partitionSourceColumns, projectionLayout);
+                        } catch (StarRocksException e) {
+                            // The row belongs to no stratum; it still counts in the pooled ratio.
+                        }
+                    }
+                    if (countPerPartitionTuple && tuple != null) {
+                        HitCounts counts = countsByTuple.computeIfAbsent(tuple, t -> new HitCounts());
+                        counts.returned++;
+                        if (hit) {
+                            counts.hits++;
+                        }
+                    }
+                }
             }
-            for (ByteBuffer rowBuffer : batchRows) {
-                rows.add(decodeRow(
-                        rowBuffer, sortKeyColumns, secondaryIndexSortKeys, partitionSourceColumns, projectionLayout));
-            }
         }
-        return rows;
+        return new DecodedSample(rows, returnedRows, hitRows, countsByTuple);
     }
 
     /**
@@ -622,12 +739,11 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
      * instead of letting an unchecked exception unwind the load thread.
      */
     private SampleRow decodeRow(
-            ByteBuffer rowBuffer,
+            JsonArray dataArray,
             List<Column> sortKeyColumns,
             List<SecondaryIndexSpec> secondaryIndexSortKeys,
             List<Column> partitionSourceColumns,
             ProjectionLayout projectionLayout) throws StarRocksException {
-        JsonArray dataArray = extractDataArray(rowBuffer, projectionLayout.projectedIdents().size());
         List<Variant> sortKeyValues = new ArrayList<>(sortKeyColumns.size());
         for (int columnIndex = 0; columnIndex < sortKeyColumns.size(); columnIndex++) {
             Column column = sortKeyColumns.get(columnIndex);
@@ -646,14 +762,35 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
             }
             secondaryIndexTuples.add(new IndexTuple(secondaryIndexSpec.indexMetaId(), indexValues));
         }
+        return new SampleRow(sortKeyValues, decodePartitionTuple(dataArray, partitionSourceColumns, projectionLayout),
+                secondaryIndexTuples);
+    }
+
+    private List<Variant> decodePartitionTuple(
+            JsonArray dataArray, List<Column> partitionSourceColumns, ProjectionLayout layout)
+            throws StarRocksException {
         List<Variant> partitionSourceValues = new ArrayList<>(partitionSourceColumns.size());
         for (int columnIndex = 0; columnIndex < partitionSourceColumns.size(); columnIndex++) {
             partitionSourceValues.add(decodeCell(
-                    dataArray.get(projectionLayout.partitionSourceOrdinals().get(columnIndex)),
+                    dataArray.get(layout.partitionSourceOrdinals().get(columnIndex)),
                     partitionSourceColumns.get(columnIndex),
                     COLUMN_ROLE_PARTITION_SOURCE, /*hexEncoded=*/ false));
         }
-        return new SampleRow(sortKeyValues, partitionSourceValues, secondaryIndexTuples);
+        return partitionSourceValues;
+    }
+
+    /** The hit flag must be a scalar 0 or 1; anything else fails the sample rather than counting as a hit. */
+    private boolean isHit(JsonElement cell) throws StarRocksException {
+        if (cell.isJsonPrimitive()) {
+            String value = cell.getAsString();
+            if ("1".equals(value)) {
+                return true;
+            }
+            if ("0".equals(value)) {
+                return false;
+            }
+        }
+        throw new StarRocksException(errorPrefix + "the hit flag cell is not 0 or 1: " + cell);
     }
 
     /**
@@ -727,8 +864,12 @@ abstract class AbstractSqlSampleSubqueryExecutor implements SampleSubqueryExecut
     private static final String ALIAS_PREFIX = " AS `";
     private static final HexFormat HEX_FORMAT = HexFormat.of();
 
-    /** Physical SELECT list plus the result ordinal backing each logical partition-source slot. */
-    private record ProjectionLayout(List<String> projectedIdents, List<Integer> partitionSourceOrdinals) {
+    /**
+     * Physical SELECT list, the result ordinal backing each logical partition-source slot, and the
+     * ordinal of the trailing hit flag ({@code -1} when the predicate is not sampled as a flag).
+     */
+    private record ProjectionLayout(
+            List<String> projectedIdents, List<Integer> partitionSourceOrdinals, int hitFlagOrdinal) {
     }
 
     /**

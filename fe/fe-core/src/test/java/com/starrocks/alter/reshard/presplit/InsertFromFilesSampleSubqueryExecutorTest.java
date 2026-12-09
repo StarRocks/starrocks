@@ -36,6 +36,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InOrder;
 import org.mockito.Mockito;
 
@@ -55,6 +57,7 @@ class InsertFromFilesSampleSubqueryExecutorTest {
     private static final long GIB = 1L << 30;
     private long savedByteLimit;
     private int savedMinFiles;
+    private int savedMaxFiles;
 
     @Test
     void sampleSqlCarriesTheLoadTimeZoneForComputedKeys() throws Exception {
@@ -78,6 +81,7 @@ class InsertFromFilesSampleSubqueryExecutorTest {
     void setScanLimits() {
         savedByteLimit = Config.tablet_pre_split_data_tier_scan_byte_limit;
         savedMinFiles = Config.tablet_pre_split_data_tier_min_scan_files;
+        savedMaxFiles = Config.tablet_pre_split_data_tier_max_scan_files;
         Config.tablet_pre_split_data_tier_scan_byte_limit = 3 * GIB;
         Config.tablet_pre_split_data_tier_min_scan_files = 1;
     }
@@ -86,6 +90,7 @@ class InsertFromFilesSampleSubqueryExecutorTest {
     void restoreScanLimits() {
         Config.tablet_pre_split_data_tier_scan_byte_limit = savedByteLimit;
         Config.tablet_pre_split_data_tier_min_scan_files = savedMinFiles;
+        Config.tablet_pre_split_data_tier_max_scan_files = savedMaxFiles;
     }
 
     @Test
@@ -169,7 +174,10 @@ class InsertFromFilesSampleSubqueryExecutorTest {
                 List.of(bigintColumn("k")), Long.MAX_VALUE, 0L));
 
         Assertions.assertTrue(capturedSql.toString().contains("s3://b/d/f2.parquet,"), capturedSql.toString());
-        Assertions.assertTrue(capturedSql.toString().contains("WHERE (`k` > 5) AND rand(0) <"), capturedSql.toString());
+        Assertions.assertTrue(capturedSql.toString().contains("CASE WHEN (`k` > 5) THEN 1 ELSE 0 END FROM FILES("),
+                capturedSql.toString());
+        Assertions.assertTrue(capturedSql.toString().contains("WHERE rand(0) <"), capturedSql.toString());
+        Assertions.assertFalse(capturedSql.toString().contains("(`k` > 5) AND rand"), capturedSql.toString());
     }
 
     @Test
@@ -246,12 +254,164 @@ class InsertFromFilesSampleSubqueryExecutorTest {
         Assertions.assertTrue(capturedSql.toString().contains("\"path\" = \"s3://b/*/*\""), capturedSql.toString());
     }
 
+    @Test
+    void theHitRatioScalesTheInputEstimate() throws Exception {
+        SampleSubqueryExecutor.SampleExecution execution = executeOneFileWithWhere(new StringBuilder(), Long.MAX_VALUE,
+                "{\"data\":[1,0]}", "{\"data\":[2,0]}", "{\"data\":[3,0]}", "{\"data\":[7,1]}");
+
+        Assertions.assertEquals(250L, execution.estimates().totalBytes());
+        Assertions.assertEquals(0L, execution.estimates().totalRows());
+        Assertions.assertEquals(1, Lists.newArrayList(execution.rows()).size());
+    }
+
+    @Test
+    void noHitAmongReturnedRowsEstimatesZeroBytes() throws Exception {
+        SampleSubqueryExecutor.SampleExecution execution = executeOneFileWithWhere(new StringBuilder(), Long.MAX_VALUE,
+                "{\"data\":[1,0]}", "{\"data\":[2,0]}");
+
+        Assertions.assertEquals(0L, execution.estimates().totalBytes());
+        Assertions.assertTrue(Lists.newArrayList(execution.rows()).isEmpty());
+    }
+
+    @Test
+    void noReturnedRowsKeepsTheWholeInput() throws Exception {
+        SampleSubqueryExecutor.SampleExecution execution =
+                executeOneFileWithWhere(new StringBuilder(), Long.MAX_VALUE);
+
+        Assertions.assertEquals(1000L, execution.estimates().totalBytes());
+    }
+
+    @Test
+    void theHitRatioIsKeptWhenTheRowLimitIsReached() throws Exception {
+        StringBuilder capturedSql = new StringBuilder();
+
+        SampleSubqueryExecutor.SampleExecution execution = executeOneFileWithWhere(capturedSql, 1024L,
+                "{\"data\":[6,1]}", "{\"data\":[7,1]}", "{\"data\":[1,0]}", "{\"data\":[2,0]}");
+
+        Assertions.assertTrue(capturedSql.toString().endsWith("LIMIT 4"), capturedSql.toString());
+        Assertions.assertEquals(500L, execution.estimates().totalBytes());
+    }
+
+    private static final String PATH_11 = "s3://b/file_dt=2026-09-11/f";
+    private static final String PATH_10 = "s3://b/file_dt=2026-09-10/f";
+    private static final String PATH_09 = "s3://b/file_dt=2026-09-09/f";
+
+    private static List<TBrokerFileStatus> gibFiles(String prefix, int count) {
+        List<TBrokerFileStatus> files = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            files.add(brokerFileStatus(prefix + i + ".parquet", GIB));
+        }
+        return files;
+    }
+
+    private static SampleSubqueryExecutor.SampleExecution executePathPartitionsWithWhere(
+            List<TBrokerFileStatus> files, Column dt, StringBuilder capturedSql, String... rowJsons) throws Exception {
+        TableFunctionTable sourceTable = mockSourceTable(Map.of("path", "s3://b/*/*", "format", "parquet"), files);
+        Mockito.when(sourceTable.getColumnsFromPath()).thenReturn(List.of("file_dt"));
+        return new InsertFromFilesSampleSubqueryExecutor((sql, computeResource, ignoredQueryTimeoutSeconds) -> {
+            capturedSql.append(sql);
+            return List.of(jsonResultBatch(rowJsons));
+        }).execute(new SampleRequest(new InsertFromFilesScanContext(sourceTable, Mockito.mock(ComputeResource.class),
+                "UTC", Map.of("sort_key", "sort_key", "dt", "file_dt"), "`sort_key` > 5"),
+                List.of(bigintColumn("sort_key")), List.of(dt), Long.MAX_VALUE, 0L));
+    }
+
+    private static List<Long> breakdownBytes(SampleSubqueryExecutor.SampleExecution execution) {
+        return execution.estimates().partitionSourceBytes().stream()
+                .map(Estimates.PartitionSourceBytes::bytes).toList();
+    }
+
+    @Test
+    void eachPathPartitionIsScaledByItsOwnHitRatio() throws Exception {
+        Config.tablet_pre_split_data_tier_scan_byte_limit = 5 * GIB;
+        List<TBrokerFileStatus> files = new ArrayList<>(gibFiles(PATH_11, 8));
+        files.addAll(gibFiles(PATH_10, 2));
+        files.add(brokerFileStatus("s3://b/file_dt=2026-09-09/f0.parquet", GIB));
+
+        SampleSubqueryExecutor.SampleExecution execution = executePathPartitionsWithWhere(files,
+                new Column("dt", DateType.DATE, true), new StringBuilder(),
+                "{\"data\":[7,\"2026-09-11\",1]}", "{\"data\":[1,\"2026-09-11\",0]}",
+                "{\"data\":[2,\"2026-09-11\",0]}", "{\"data\":[3,\"2026-09-11\",0]}",
+                "{\"data\":[8,\"2026-09-10\",1]}", "{\"data\":[4,\"2026-09-10\",0]}",
+                "{\"data\":[0,null,0]}");
+
+        // The pooled ratio over the whole input would give 3374617161.
+        Assertions.assertEquals(List.of(2147483648L, 1073741824L, 306783378L), breakdownBytes(execution));
+        Assertions.assertEquals(3528008850L, execution.estimates().totalBytes());
+        Assertions.assertEquals(2, Lists.newArrayList(execution.rows()).size());
+    }
+
+    @Test
+    void aStratumTheSelectorLeftOutIsImputedAtTheGlobalRatio() throws Exception {
+        Config.tablet_pre_split_data_tier_max_scan_files = 2;
+        List<TBrokerFileStatus> files = new ArrayList<>(gibFiles(PATH_11, 2));
+        files.addAll(gibFiles(PATH_10, 2));
+        files.add(brokerFileStatus("s3://b/file_dt=2026-09-09/f0.parquet", GIB));
+        StringBuilder capturedSql = new StringBuilder();
+
+        SampleSubqueryExecutor.SampleExecution execution = executePathPartitionsWithWhere(files,
+                new Column("dt", DateType.DATE, true), capturedSql,
+                "{\"data\":[7,\"2026-09-11\",1]}", "{\"data\":[1,\"2026-09-11\",0]}",
+                "{\"data\":[8,\"2026-09-10\",1]}", "{\"data\":[2,\"2026-09-10\",0]}",
+                "{\"data\":[3,\"2026-09-10\",0]}", "{\"data\":[4,\"2026-09-10\",0]}");
+
+        Assertions.assertFalse(capturedSql.toString().contains("file_dt=2026-09-09"), capturedSql.toString());
+        Assertions.assertEquals(List.of(1073741824L, 536870912L, 357913941L), breakdownBytes(execution));
+        Assertions.assertEquals(1968526677L, execution.estimates().totalBytes());
+    }
+
+    @Test
+    void unconvertiblePathValueBytesAreImputedAtThePooledRatio() throws Exception {
+        Config.tablet_pre_split_data_tier_scan_byte_limit = GIB;
+        List<TBrokerFileStatus> files = new ArrayList<>(gibFiles(PATH_11, 2));
+        files.add(brokerFileStatus("s3://b/file_dt=not-a-date/f0.parquet", GIB));
+
+        SampleSubqueryExecutor.SampleExecution execution = executePathPartitionsWithWhere(files,
+                new Column("dt", DateType.DATE, true), new StringBuilder(),
+                "{\"data\":[7,\"2026-09-11\",1]}", "{\"data\":[1,\"2026-09-11\",0]}",
+                "{\"data\":[2,\"2026-09-11\",0]}", "{\"data\":[3,\"2026-09-11\",0]}",
+                "{\"data\":[4,\"not-a-date\",0]}");
+
+        Assertions.assertEquals(List.of(536870912L), breakdownBytes(execution));
+        Assertions.assertEquals(751619277L, execution.estimates().totalBytes());
+        Assertions.assertEquals(1, Lists.newArrayList(execution.rows()).size());
+    }
+
+    @Test
+    void aFilteredOutRowWhosePartitionValueDoesNotDecodeIsUnattributed() throws Exception {
+        Config.tablet_pre_split_data_tier_scan_byte_limit = 5 * GIB;
+        List<TBrokerFileStatus> files = new ArrayList<>(gibFiles(PATH_11, 8));
+        files.addAll(gibFiles(PATH_10, 2));
+        files.add(brokerFileStatus("s3://b/file_dt=2026-09-09/f0.parquet", GIB));
+
+        SampleSubqueryExecutor.SampleExecution execution = executePathPartitionsWithWhere(files,
+                new Column("dt", DateType.DATE), new StringBuilder(),
+                "{\"data\":[7,\"2026-09-11\",1]}", "{\"data\":[1,\"2026-09-10\",0]}",
+                "{\"data\":[2,\"not-a-date\",0]}");
+
+        Assertions.assertEquals(List.of(8589934592L, 0L, 357913941L), breakdownBytes(execution));
+        Assertions.assertEquals(8947848533L, execution.estimates().totalBytes());
+    }
+
     private static List<TBrokerFileStatus> tenFiles(String prefix) {
         List<TBrokerFileStatus> files = new ArrayList<>();
         for (int i = 0; i < 10; i++) {
             files.add(brokerFileStatus(prefix + i + ".parquet", GIB));
         }
         return files;
+    }
+
+    private static SampleSubqueryExecutor.SampleExecution executeOneFileWithWhere(
+            StringBuilder capturedSql, long sampleByteLimit, String... rowJsons) throws Exception {
+        TableFunctionTable sourceTable = mockSourceTable(Map.of("path", "s3://b/c/a.parquet", "format", "parquet"),
+                List.of(brokerFileStatus("s3://b/c/a.parquet", 1000L)));
+        return new InsertFromFilesSampleSubqueryExecutor((sql, computeResource, ignoredQueryTimeoutSeconds) -> {
+            capturedSql.append(sql);
+            return List.of(jsonResultBatch(rowJsons));
+        }).execute(new SampleRequest(
+                new InsertFromFilesScanContext(sourceTable, Mockito.mock(ComputeResource.class), "UTC",
+                        Map.of("sort_key", "sort_key"), "`sort_key` > 5"),
+                List.of(bigintColumn("sort_key")), sampleByteLimit, 0L));
     }
 
     private static InsertFromFilesSampleSubqueryExecutor capturingExecutor(StringBuilder capturedSql) {
@@ -285,6 +445,44 @@ class InsertFromFilesSampleSubqueryExecutorTest {
         Assertions.assertTrue(rows.get(0).partitionSourceTuple().isEmpty(),
                 "unpartitioned request must leave the partition-source tuple empty");
         Assertions.assertEquals(4L * 1024L * 1024L, execution.estimates().totalBytes());
+    }
+
+    @Test
+    void onlyRowsThatPassTheFilterAreSampled() throws Exception {
+        List<SampleRow> rows = Lists.newArrayList(executeOneFileWithWhere(new StringBuilder(), Long.MAX_VALUE,
+                "{\"data\":[7,1]}", "{\"data\":[2,0]}", "{\"data\":[9,1]}").rows());
+
+        Assertions.assertEquals(List.of("7", "9"),
+                rows.stream().map(row -> row.sortKeyTuple().get(0).getStringValue()).toList());
+    }
+
+    @Test
+    void aFilteredOutRowIsNeverDecoded() throws Exception {
+        SampleSubqueryExecutor.SampleExecution execution = executeOneFileWithWhere(new StringBuilder(), Long.MAX_VALUE,
+                "{\"data\":[null,0]}", "{\"data\":[\"abc\",0]}", "{\"data\":[9,1]}");
+        List<SampleRow> rows = Lists.newArrayList(execution.rows());
+
+        Assertions.assertEquals(1, rows.size());
+        Assertions.assertEquals("9", rows.get(0).sortKeyTuple().get(0).getStringValue());
+        Assertions.assertEquals(333L, execution.estimates().totalBytes());
+    }
+
+    @Test
+    void aRowWithoutTheHitFlagCellFailsTheSample() {
+        StarRocksException failure = Assertions.assertThrows(StarRocksException.class,
+                () -> executeOneFileWithWhere(new StringBuilder(), Long.MAX_VALUE, "{\"data\":[7]}"));
+
+        Assertions.assertTrue(failure.getMessage().contains("expected 2 projected column(s)"), failure.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{\"data\":[7,[1]]}", "{\"data\":[7,{\"a\":1}]}", "{\"data\":[7,2]}",
+            "{\"data\":[7,null]}", "{\"data\":[7,\"true\"]}"})
+    void aMalformedHitFlagFailsTheSample(String rowJson) {
+        StarRocksException failure = Assertions.assertThrows(StarRocksException.class,
+                () -> executeOneFileWithWhere(new StringBuilder(), Long.MAX_VALUE, rowJson));
+
+        Assertions.assertTrue(failure.getMessage().contains("hit flag"), failure.getMessage());
     }
 
     @Test
@@ -738,7 +936,7 @@ class InsertFromFilesSampleSubqueryExecutorTest {
     void wherePredicateIsCopiedIntoTheSampleSubquery() throws Exception {
         // INSERT INTO t SELECT * FROM FILES(...) WHERE dt >= '2026-01-01': the sampler builds its
         // own FROM clause, so the statement's predicate only reaches the BE if the scan context
-        // carries it -- otherwise the sample would span rows the load never writes.
+        // carries it. The predicate now marks which sampled rows the load keeps.
         TableFunctionTable sourceTable = mockSourceTable(
                 Map.of("path", "s3://b/c/*.parquet", "format", "parquet"),
                 List.of(brokerFileStatus("s3://b/c/a.parquet", 1024L)));
@@ -754,8 +952,11 @@ class InsertFromFilesSampleSubqueryExecutorTest {
                         Map.of("sort_key", "sort_key"), "`dt` >= '2026-01-01'"),
                 List.of(bigintColumn("sort_key")), /*sampleByteLimit=*/ Long.MAX_VALUE, /*seed=*/ 0L));
 
-        Assertions.assertTrue(capturedSql.toString().contains("WHERE (`dt` >= '2026-01-01') AND rand(0)"),
-                "the statement's predicate must gate the sample: " + capturedSql);
+        Assertions.assertTrue(capturedSql.toString().contains(
+                "`sort_key`, CASE WHEN (`dt` >= '2026-01-01') THEN 1 ELSE 0 END FROM FILES("),
+                "the statement's predicate must be sampled as a hit flag: " + capturedSql);
+        Assertions.assertTrue(capturedSql.toString().contains(" WHERE rand(0) < "),
+                "the sample's WHERE carries only the Bernoulli filter: " + capturedSql);
     }
 
     @Test
