@@ -76,7 +76,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
@@ -97,8 +96,6 @@ public class HeartbeatMgr extends LeaderDaemon {
     // Aborts the transactions that a restarted node's old process left behind, off the heartbeat thread.
     // Package-private so same-package tests can run it in place.
     final AtomicReference<ExecutorService> restartAbortExecutor = new AtomicReference<>();
-    // Node id -> the process uid that the node last answered a heartbeat with in this leader term.
-    private final Map<Long, TUniqueId> nodeProcessUids = new ConcurrentHashMap<>();
 
     public HeartbeatMgr(boolean needRegisterMetric) {
         super("heartbeat-mgr", Config.heartbeat_timeout_second * 1000L);
@@ -120,7 +117,6 @@ public class HeartbeatMgr extends LeaderDaemon {
             restartAbortExecutor.set(ThreadPoolManager.newDaemonFixedThreadPoolWithUnboundedQueue(1,
                     "coordinator-restart-abort", false));
         }
-        nodeProcessUids.clear();
         super.start();
     }
 
@@ -324,12 +320,13 @@ public class HeartbeatMgr extends LeaderDaemon {
     // A node that restarts within the heartbeat retry window is never found dead, so the transactions that its old
     // process coordinated would stay until their timeout. When the node answers with another process uid than before,
     // abort the transactions of the old process. A transaction of the new process carries the new uid and never
-    // matches. A node that has not answered in this leader term, or does not send a process uid, is left alone.
+    // matches. A node not seen since this FE started, or that does not send a process uid, is left alone.
     private void abortTxnsOfGoneProcess(ComputeNode node, TUniqueId processUid) {
         if (processUid == null) {
             return;
         }
-        TUniqueId oldProcessUid = nodeProcessUids.put(node.getId(), processUid);
+        TUniqueId oldProcessUid = node.getProcessUid();
+        node.setProcessUid(processUid);
         ExecutorService pool = restartAbortExecutor.get();
         if (oldProcessUid == null || oldProcessUid.equals(processUid) || pool == null) {
             return;

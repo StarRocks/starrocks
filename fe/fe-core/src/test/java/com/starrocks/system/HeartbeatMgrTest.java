@@ -315,11 +315,10 @@ public class HeartbeatMgrTest {
         TUniqueId processB = new TUniqueId(2L, 2L);
         TUniqueId processC = new TUniqueId(3L, 3L);
         TUniqueId processD = new TUniqueId(4L, 4L);
-        TUniqueId processE = new TUniqueId(5L, 5L);
 
         HeartbeatMgr mgr = newParkedHeartbeatMgr();
         mgr.restartAbortExecutor.set(MoreExecutors.newDirectExecutorService());
-        // the first answer in this leader term
+        // the first answer seen from the node
         handleBackendHeartbeat(mgr, processA);
         handleBackendHeartbeat(mgr, processA);
         Deencapsulation.invoke(mgr, "handleHbResponse",
@@ -335,12 +334,12 @@ public class HeartbeatMgrTest {
         mgr.replayHearbeat(hbPackage);
         handleBackendHeartbeat(mgr, processC);
 
-        // A new leader term starts without the processes seen in the last one.
+        // The process uid is kept on the node, so a restart across a new leader term is still noticed.
         mgr.start();
         stopAndAwaitQuiesced(mgr);
         mgr.restartAbortExecutor.set(MoreExecutors.newDirectExecutorService());
         handleBackendHeartbeat(mgr, processD);
-        handleBackendHeartbeat(mgr, processE);
+        Assertions.assertEquals(processD, cn.getProcessUid());
 
         new Verifications() {
             {
@@ -348,7 +347,7 @@ public class HeartbeatMgrTest {
                 times = 1;
                 txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processB);
                 times = 1;
-                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processD);
+                txnMgr.abortTxnWhenCoordinateBeRestart(10001L, "192.168.1.1", processC);
                 times = 1;
                 txnMgr.abortTxnWhenCoordinateBeRestart(anyLong, anyString, (TUniqueId) any);
                 times = 3;
