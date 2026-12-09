@@ -1001,7 +1001,7 @@ public class ScalarOperatorToIcebergExpr {
                     .map(childOperator -> {
                         Type.TypeID typeID = icebergType.typeId();
                         Object literalValue = ScalarOperatorToIcebergExpr.getLiteralValue(childOperator, icebergType);
-                        if (typeID == Type.TypeID.BOOLEAN) {
+                        if (literalValue != null && typeID == Type.TypeID.BOOLEAN) {
                             literalValue = convertBoolLiteralValue(literalValue);
                         }
                         return literalValue;
@@ -1388,7 +1388,8 @@ public class ScalarOperatorToIcebergExpr {
             if (context != null && needCast(operator.getType().getPrimitiveType(), context.typeId())) {
                 operator = tryCastToResultType(operator, context.typeId());
             }
-            if (operator == null) {
+            // the typed getters below turn a NULL into a stand-in value such as 0 or LocalDateTime.MIN
+            if (operator == null || operator.isNull()) {
                 return null;
             }
             switch (operator.getType().getPrimitiveType()) {
