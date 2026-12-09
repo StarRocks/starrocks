@@ -1856,14 +1856,7 @@ public class IcebergMetadata implements ConnectorMetadata {
         return new RemoteFileInfoSource() {
             @Override
             public RemoteFileInfo getOutput() {
-<<<<<<< HEAD
-                FileScanTask fileScanTask = iterator.next();
-                // the scan range source repeats the check knowing whether the scan reads row lineage
-                checkFileFormatSupportedDelete(fileScanTask, params.usedForDelete(), false);
-                return new IcebergRemoteFileInfo(fileScanTask);
-=======
                 return new IcebergRemoteFileInfo(iterator.next());
->>>>>>> b7ec7117f45... [BugFix][RB-1306] Close small precision gaps of Iceberg metadata statistics (#72971)
             }
 
             @Override
