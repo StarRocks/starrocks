@@ -353,7 +353,7 @@ void read_through(VectorIndexFileReader* reader, std::string_view payload, int64
 }
 
 // The initial load reads the file front to back in small reads. With read-ahead on, Read() keeps fills started a
-// window ahead of its position, half a window at a time, and the fills together cover the file once.
+// window past its reads, half a window at a time, and the fills cover the rest of the file once.
 TEST(VectorIndexFileReaderTest, LoadReadAheadKeepsFillsAhead) {
     constexpr int64_t kWindow = VectorIndexFileReader::kLoadReadAheadBytes;
     constexpr int kBlockSize = 1024 * 1024;
@@ -368,15 +368,18 @@ TEST(VectorIndexFileReaderTest, LoadReadAheadKeepsFillsAhead) {
     std::string head(8, '\0');
     ASSERT_EQ(8, reader->Read(head.data(), 8));
     ASSERT_EQ(1u, fs->warm_calls.size());
-    EXPECT_EQ(0, fs->warm_calls[0].first);
-    EXPECT_EQ(static_cast<size_t>(8 + kWindow), fs->warm_calls[0].second);
+    EXPECT_EQ(8, fs->warm_calls[0].first);
+    EXPECT_EQ(static_cast<size_t>(kWindow), fs->warm_calls[0].second);
 
     reader->Seek(0);
     read_through(reader.get(), fs->payload(), 64 * 1024);
     // One more fill, started once the reads came within half a window of the end of the first, reaches the end.
     ASSERT_EQ(2u, fs->warm_calls.size());
-    EXPECT_EQ(static_cast<int64_t>(fs->warm_calls[0].second), fs->warm_calls[1].first);
+    EXPECT_EQ(fs->warm_calls[0].first + static_cast<int64_t>(fs->warm_calls[0].second), fs->warm_calls[1].first);
     EXPECT_EQ(size, fs->warm_calls[1].first + static_cast<int64_t>(fs->warm_calls[1].second));
+    for (const auto& [offset, length] : fs->warm_calls) {
+        EXPECT_LE(static_cast<int64_t>(length), kWindow);
+    }
     EXPECT_EQ(2, fs->live_warm_handles.load());
 
     // The load is done: the fills are no longer wanted.
@@ -384,8 +387,9 @@ TEST(VectorIndexFileReaderTest, LoadReadAheadKeepsFillsAhead) {
     EXPECT_EQ(0, fs->live_warm_handles.load());
 }
 
-// A read larger than the window starts a fill for all of it and a window beyond.
-TEST(VectorIndexFileReaderTest, LoadReadAheadCoversALargeRead) {
+// A read larger than the window fetches its own bytes: the fill it starts is the window after it, so a load never
+// queues more than a window of fills.
+TEST(VectorIndexFileReaderTest, LoadReadAheadStaysWithinAWindowAfterALargeRead) {
     constexpr int64_t kWindow = VectorIndexFileReader::kLoadReadAheadBytes;
     constexpr int kBlockSize = 1024 * 1024;
     const int blocks = static_cast<int>(kWindow * 3 / kBlockSize);
@@ -400,9 +404,8 @@ TEST(VectorIndexFileReaderTest, LoadReadAheadCoversALargeRead) {
     ASSERT_EQ(static_cast<int64_t>(buf.size()), reader->Read(buf.data(), buf.size()));
     ASSERT_TRUE(buf == fs->payload().substr(16, buf.size()));
     ASSERT_EQ(2u, fs->warm_calls.size());
-    EXPECT_EQ(16 + kWindow, fs->warm_calls[1].first);
-    EXPECT_EQ(16 + static_cast<int64_t>(buf.size()) + kWindow,
-              fs->warm_calls[1].first + static_cast<int64_t>(fs->warm_calls[1].second));
+    EXPECT_EQ(16 + static_cast<int64_t>(buf.size()), fs->warm_calls[1].first);
+    EXPECT_EQ(static_cast<size_t>(kWindow), fs->warm_calls[1].second);
 }
 
 // Read-ahead is off unless the loader asks for it, and a file that cannot warm is read as before, without asking

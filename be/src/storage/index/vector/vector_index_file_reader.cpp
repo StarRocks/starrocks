@@ -49,12 +49,15 @@ StatusOr<std::unique_ptr<VectorIndexFileReader>> VectorIndexFileReader::open(con
 }
 
 void VectorIndexFileReader::_read_ahead(int64_t count) {
-    // Started half a window at least at a time, so a run of small reads does not start a fill each.
-    if (_position + count + kLoadReadAheadBytes / 2 <= _warmed_end || _warmed_end >= _file_size) {
+    // Only the bytes after this read are warmed: the read fetches its own, and the fills of a load never reach more
+    // than kLoadReadAheadBytes past its reads, however large one read is. They are started half a window at least at a
+    // time, so a run of small reads does not start a fill each.
+    const int64_t read_end = _position + count;
+    if (read_end + kLoadReadAheadBytes / 2 <= _warmed_end || std::max(read_end, _warmed_end) >= _file_size) {
         return;
     }
-    const int64_t begin = std::max(_warmed_end, _position);
-    const int64_t end = std::min(_file_size, _position + count + kLoadReadAheadBytes);
+    const int64_t begin = std::max(_warmed_end, read_end);
+    const int64_t end = std::min(_file_size, read_end + kLoadReadAheadBytes);
     auto handle_or = _load_file->warm_cache_async(begin, static_cast<size_t>(end - begin), true /* urgent */);
     if (!handle_or.ok()) {
         VLOG(2) << "stop reading ahead the vector index file " << _file_info.path << ": " << handle_or.status();

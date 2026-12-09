@@ -55,8 +55,9 @@ public:
 
     // The initial load reads the whole file front to back, often in thousands of small reads (an IVFPQ index reads
     // every inverted list on its own), so on a remote file each new cache block costs a round trip after the last.
-    // Once this is called, Read() keeps cache fills started up to kLoadReadAheadBytes ahead of what it reads,
-    // through the remote I/O scheduler, and the reads join them. The fills are only a hint: if the file cannot warm,
+    // Once this is called, Read() keeps cache fills started for up to kLoadReadAheadBytes past what it reads,
+    // through the remote I/O scheduler, and the next reads join them. A load so never has more than
+    // kLoadReadAheadBytes of urgent fills queued. The fills are only a hint: if the file cannot warm,
     // Read() stops starting them and reads as before.
     void enable_load_read_ahead() { _load_read_ahead = true; }
 
