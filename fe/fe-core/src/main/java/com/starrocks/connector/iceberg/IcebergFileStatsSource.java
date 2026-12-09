@@ -15,6 +15,7 @@
 package com.starrocks.connector.iceberg;
 
 import com.google.common.collect.Sets;
+import com.starrocks.catalog.Column;
 import com.starrocks.catalog.IcebergTable;
 import com.starrocks.common.Config;
 import com.starrocks.common.profile.Tracers;
@@ -66,7 +67,8 @@ import java.util.stream.Collectors;
 /**
  * File-level statistics of an Iceberg scan read from the manifest entries of its snapshot: the exact live row count of
  * the data files the partition predicate keeps, after their deletion vectors, and with
- * {@code enable_iceberg_column_statistics} the column bounds aggregated over those files.
+ * {@code enable_iceberg_column_statistics} the column bounds aggregated over those files (without it, those of the
+ * columns of the conjuncts the count does not apply, when the request asks for them).
  * <p>
  * Only the entries the scan planner keeps in memory are read: a manifest not kept declines the source before anything
  * is read, so planning never waits on remote storage here (except with a budget without a limit, for tests). Only
@@ -287,10 +289,12 @@ final class IcebergFileStatsSource {
             }
         }
 
-        boolean bounds = request.session() != null
-                && request.session().getSessionVariable().enableIcebergColumnStatistics()
-                && !request.columns().isEmpty();
-        Set<Integer> requestedFieldIds = bounds ? requestedFieldIds(request, readSchema) : Set.of();
+        boolean allColumns = request.session() != null
+                && request.session().getSessionVariable().enableIcebergColumnStatistics();
+        Set<Integer> requestedFieldIds = request.columns().isEmpty() ? Set.of()
+                : allColumns ? requestedFieldIds(request, readSchema)
+                : request.predicateColumnBounds() && !applied.isEmpty()
+                ? residualFieldIds(request, readSchema, applied, partitionColumns) : Set.of();
         // Only the columns whose statistics the cached entries keep are aggregated, from every manifest alike: the
         // other requested columns stay unknown rather than turning the bounds of all of them off.
         Set<Integer> boundsFieldIds = requestedFieldIds.isEmpty() ? Set.of()
@@ -298,9 +302,17 @@ final class IcebergFileStatsSource {
         if (boundsFieldIds.size() < requestedFieldIds.size()) {
             Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".bounds",
                     boundsFieldIds.size() + " of " + requestedFieldIds.size() + " columns kept by the manifest cache");
-            bounds = !boundsFieldIds.isEmpty();
         }
+        boolean bounds = !boundsFieldIds.isEmpty() || (allColumns && !request.columns().isEmpty()
+                && requestedFieldIds.isEmpty());
         ScanStatsWork work = new ScanStatsWork(coldManifests, coldEntries, memoryEntries, bounds);
+        if (!allColumns && bounds && budget > 0 && work.estimateMillis() > budget) {
+            // the bounds of the predicate's columns are asked for on top of the row count: not at its expense
+            Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".bounds", "over the planning budget: rows only");
+            bounds = false;
+            boundsFieldIds = Set.of();
+            work = new ScanStatsWork(coldManifests, coldEntries, memoryEntries, false);
+        }
         Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".plan", work.toString());
         // Known from the manifest list alone, so a scan over the budget reads nothing.
         if (budget > 0 && work.estimateMillis() > budget) {
@@ -319,7 +331,9 @@ final class IcebergFileStatsSource {
         Expression partitionFilter = filter;
         List<ScalarOperator> appliedConjuncts = List.copyOf(applied);
         Set<Integer> collectedFieldIds = bounds ? boundsFieldIds : null;
-        Set<Integer> unknownFieldIds = bounds ? Set.copyOf(Sets.difference(requestedFieldIds, boundsFieldIds)) : Set.of();
+        // with only the predicate's columns asked for, the scan's other columns stay unknown, as without bounds
+        Set<Integer> unknownFieldIds = !bounds ? Set.of() : Set.copyOf(Sets.difference(
+                allColumns ? requestedFieldIds : columnFieldIds(request, readSchema), boundsFieldIds));
         ManifestEntries cachedEntries = cached;
         boolean readsStorage = coldManifests > 0;
         return new ScanStatsPlan(cacheKey, work, appliedConjuncts,
@@ -387,7 +401,7 @@ final class IcebergFileStatsSource {
         boolean partitionNdv = request.session() != null
                 && request.session().getSessionVariable().enableReadIcebergPuffinNdv();
         BoundsAccumulator accumulator = boundsFieldIds == null ? null
-                : new BoundsAccumulator(nativeTable, provider, deletedRows, partitionNdv);
+                : new BoundsAccumulator(nativeTable, provider, deletedRows, partitionNdv, boundsFieldIds);
         long rows = 0;
         for (ManifestFile manifest : dataManifests) {
             Set<DataFile> files = cached.dataFiles(manifest);
@@ -479,6 +493,38 @@ final class IcebergFileStatsSource {
                 .collect(Collectors.toSet());
     }
 
+    // The field ids of the request's columns, of any type.
+    private static Set<Integer> columnFieldIds(ScanStatsRequest request, Schema readSchema) {
+        return request.columns().values().stream()
+                .map(column -> readSchema.findField(column.getName()))
+                .filter(field -> field != null)
+                .map(Types.NestedField::fieldId)
+                .collect(Collectors.toSet());
+    }
+
+    // The primitive columns, other than partition source columns, of the conjuncts the row count does not apply.
+    private static Set<Integer> residualFieldIds(ScanStatsRequest request, Schema readSchema,
+                                                 List<ScalarOperator> applied, Set<String> partitionColumns) {
+        Set<Integer> fieldIds = new HashSet<>();
+        for (ScalarOperator conjunct : Utils.extractConjuncts(request.predicate())) {
+            if (conjunct.isNotEvalEstimate() || applied.contains(conjunct)) {
+                continue;
+            }
+            for (ColumnRefOperator ref : Utils.extractColumnRef(conjunct)) {
+                Column column = request.columns().get(ref);
+                String name = column != null ? column.getName() : ref.getName();
+                if (partitionColumns.contains(name.toLowerCase(Locale.ROOT))) {
+                    continue;
+                }
+                Types.NestedField field = readSchema.findField(name);
+                if (field != null && field.type().isPrimitiveType()) {
+                    fieldIds.add(field.fieldId());
+                }
+            }
+        }
+        return fieldIds;
+    }
+
     private static ScanStatsPlan decline(String reason) {
         Tracers.record(Tracers.Module.EXTERNAL, TRACE + ".declined", reason);
         return null;
@@ -523,11 +569,20 @@ final class IcebergFileStatsSource {
 
         BoundsAccumulator(org.apache.iceberg.Table nativeTable, IcebergStatisticProvider provider, long deletedRows,
                           boolean partitionNdv) {
+            this(nativeTable, provider, deletedRows, partitionNdv, null);
+        }
+
+        // `fieldIds`: the columns whose bounds are aggregated, null for all. The bounds of the other columns an entry
+        // keeps are not decoded: those columns are reported unknown.
+        BoundsAccumulator(org.apache.iceberg.Table nativeTable, IcebergStatisticProvider provider, long deletedRows,
+                          boolean partitionNdv, Set<Integer> fieldIds) {
             this.provider = provider;
             this.specs = nativeTable.specs();
             this.identityValues = partitionNdv ? new HashMap<>() : null;
             this.partitionFields = nativeTable.spec().fields();
-            List<Types.NestedField> columns = nativeTable.schema().columns();
+            List<Types.NestedField> columns = nativeTable.schema().columns().stream()
+                    .filter(column -> fieldIds == null || fieldIds.contains(column.fieldId()))
+                    .collect(Collectors.toList());
             this.idToTypeMapping = columns.stream()
                     .filter(column -> column.type().isPrimitiveType())
                     .collect(Collectors.toMap(Types.NestedField::fieldId, column -> column.type().asPrimitiveType()));
@@ -553,6 +608,11 @@ final class IcebergFileStatsSource {
                 specIds.add(file.specId());
                 addIdentityValues(file);
             }
+        }
+
+        // The aggregate of the counted files so far; null before the first one.
+        IcebergFileStats stats() {
+            return stats;
         }
 
         // Only an identity partition value is a value of its source column (bucket(16, id) has 16 values for a column

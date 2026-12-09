@@ -67,8 +67,9 @@ public class HybridScanStatsPolicy implements ScanStatsPolicy {
         if (analyzed == null || analyzed.getColumnStatistics().values().stream().allMatch(ColumnStatistic::isUnknown)) {
             return fallback.estimate(request, sources);
         }
-        // A partition count the check below would reject is not worth reading the manifests for.
-        Statistics metadata = ScanStatsPolicy.fileMetadata(request, sources,
+        // A partition count the check below would reject is not worth reading the manifests for. The bounds of the
+        // other conjuncts' columns over the counted files narrow the ANALYZE distribution to the counted rows.
+        Statistics metadata = ScanStatsPolicy.fileMetadata(request.withPredicateColumnBounds(), sources,
                 applied -> !hasPartitionConjunctNotAbsorbed(request, applied, true));
         if (metadata == null) {
             metadata = sources.connectorMetadata(request);

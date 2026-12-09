@@ -46,6 +46,8 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class HybridScanStatsPolicyTest {
     private static final ColumnRefOperator C1 = new ColumnRefOperator(1, IntegerType.INT, "c1", true);
@@ -85,9 +87,12 @@ public class HybridScanStatsPolicyTest {
         int partitionCollectCalls;
         // how long planning the file-level source takes
         long planningMillis;
+        // the request the file-level source was last asked with
+        ScanStatsRequest fileRequest;
 
         @Override
         public ScanStatsPlan fileMetadata(ScanStatsRequest request) {
+            fileRequest = request;
             if (planningMillis > 0) {
                 try {
                     Thread.sleep(planningMillis);
@@ -302,6 +307,8 @@ public class HybridScanStatsPolicyTest {
         assertEquals(List.of(eq), result.scanStatistics().getAppliedConjuncts());
         assertEquals(0, sources.metadataCalls);
         assertEquals(1, sources.partitionCollectCalls);
+        // paired with the ANALYZE distribution: the bounds of the other conjuncts' columns are asked for
+        assertTrue(sources.fileRequest.predicateColumnBounds());
 
         // 1,000,000 entries at 20 us are 20 s: over the 1 s scan budget
         sources.partitionPlan = plan(1_000_000, () -> {
@@ -367,6 +374,8 @@ public class HybridScanStatsPolicyTest {
         assertEquals(5000, result.scanStatistics().getOutputRowCount());
         assertEquals(List.of(eq), result.scanStatistics().getAppliedConjuncts());
         assertEquals(0, sources.metadataCalls);
+        // the metadata statistics stand alone: nothing more than the switch asks for
+        assertFalse(sources.fileRequest.predicateColumnBounds());
     }
 
     @Test
