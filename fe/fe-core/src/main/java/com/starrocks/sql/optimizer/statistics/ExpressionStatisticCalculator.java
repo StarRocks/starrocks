@@ -698,19 +698,14 @@ public class ExpressionStatisticCalculator {
                     maxValue = 59;
                     distinctValue = 60;
                     break;
-<<<<<<< HEAD
-                case FunctionSet.TO_DATE: {
-                    Optional<LocalDateTime> dateMin = Utils.getDatetimeFromStatistic(minValue);
-                    Optional<LocalDateTime> dateMax = Utils.getDatetimeFromStatistic(maxValue);
-                    if (dateMin.isEmpty() || dateMax.isEmpty()) {
-=======
                 case FunctionSet.FROM_UNIXTIME:
                     minValue = Double.NEGATIVE_INFINITY;
                     maxValue = Double.POSITIVE_INFINITY;
                     break;
-                case FunctionSet.TO_DATE, FunctionSet.DATE:
-                    if (minMaxValueInfinite) {
->>>>>>> 977bcb4 ([Enhancement] Adding ColumnStatisitics to date and time related functions (#75547))
+                case FunctionSet.TO_DATE, FunctionSet.DATE: {
+                    Optional<LocalDateTime> dateMin = Utils.getDatetimeFromStatistic(minValue);
+                    Optional<LocalDateTime> dateMax = Utils.getDatetimeFromStatistic(maxValue);
+                    if (dateMin.isEmpty() || dateMax.isEmpty()) {
                         break;
                     }
                     minValue = dateMin.get().toLocalDate()
