@@ -626,6 +626,10 @@ private:
     BitmapIndexEvaluator _bitmap_index_evaluator;
     // delete predicates
     std::map<ColumnId, ColumnOrPredicate> _del_predicates;
+    // True once the inverted index has answered some predicates and erased them from the tree: _scan_range
+    // then carries their filtering, so the vector stage must treat it as pre-narrowed even when no residual
+    // predicate is left.
+    bool _gin_resolved_predicates = false;
     // True for a vector (ANN) query on a table carrying non-PK delete predicates: the delete survivors are
     // folded into _scan_range up front by _apply_del_predicate, so the ANN search, the PRE gates and the
     // exact rescan see live rows only. It also tells the read loop to skip its (now redundant) per-chunk
@@ -1704,10 +1708,11 @@ Status SegmentIterator::_get_row_ranges_by_vector_index() {
         matched_cardinality = matched.cardinality();
         RETURN_IF(_scan_range.empty(), Status::OK());
         pre_narrowed = true;
-    } else if (_del_predicate_preapplied) {
-        // Deletes already folded into _scan_range by _apply_del_predicate. Treat the live set as
-        // pre-narrowed so the short-circuit / count gates still guard a filtered-HNSW under-return on a
-        // small or sparse live set. (With a residual, the branch above already ran over the live range.)
+    } else if (_del_predicate_preapplied || _gin_resolved_predicates) {
+        // Deletes already folded into _scan_range by _apply_del_predicate, or the inverted index already
+        // narrowed _scan_range to the rows its erased predicates select. Treat the range as pre-narrowed so
+        // the short-circuit / count gates still guard a filtered-HNSW under-return on a small or sparse
+        // candidate set. (With a residual, the branch above already ran over the narrowed range.)
         matched = range2roaring(_scan_range);
         matched_cardinality = matched.cardinality();
         pre_narrowed = true;
@@ -5181,6 +5186,7 @@ Status SegmentIterator::_apply_inverted_index_to_or_predicates(roaring::Roaring*
             // The index answered the whole subtree; no row needs to evaluate it again.
             it->visit(PredicateColumnIdCollector{&erased_col_ids});
             it = or_children.erase(it);
+            _gin_resolved_predicates = true;
             continue;
         }
         // Some leaf needs the column data: evaluate the subtree per row, the MATCH leaves
@@ -5250,6 +5256,7 @@ Status SegmentIterator::_apply_inverted_index() {
     // ---------------------------------------------------------
     if (!erased_preds.empty()) {
         erase_column_pred_from_pred_tree(_opts.pred_tree, erased_preds);
+        _gin_resolved_predicates = true;
 
         for (const auto& cid : erased_pred_col_ids) {
             if (!remaining_predicates_require_column(_opts.pred_tree, cid)) {
