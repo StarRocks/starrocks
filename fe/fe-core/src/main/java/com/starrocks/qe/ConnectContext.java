@@ -1371,17 +1371,16 @@ public class ConnectContext {
         this.queryMVContext = queryMVContext;
     }
 
-<<<<<<< HEAD
     public PreResolvedState getPreResolvedState() {
         return preResolvedState;
-=======
+    }
+
     public StatisticsLoadBudget getStatisticsLoadBudget() {
         return statisticsLoadBudget;
     }
 
     public void setStatisticsLoadBudget(StatisticsLoadBudget statisticsLoadBudget) {
         this.statisticsLoadBudget = statisticsLoadBudget;
->>>>>>> e480be6 ([Enhancement] Add per query timeout budget for sync statistics (#76611))
     }
 
     public QuerySource getQuerySource() {
