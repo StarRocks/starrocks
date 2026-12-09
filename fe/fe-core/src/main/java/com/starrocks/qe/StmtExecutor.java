@@ -684,11 +684,22 @@ public class StmtExecutor {
                     trace = trace.substring(0, maxLen) + "\n... truncated ...";
                 }
                 LOG.warn("Generate exec plan failed, dump optimizer trace (trace times optimizer)." +
-                                " query_id={}, sql={}, err={}\n{}", qid, sql, err, trace);
+                        " query_id={}, err={}\n{}\nsql={}", qid, err, trace, sql);
                 return;
             }
         }
 
+<<<<<<< HEAD
+=======
+        // Keep the error and profile before potentially huge SQL so log collection truncation preserves them.
+        LOG.warn("Generate exec plan failed. Planner profile: query_id={}, err={}, profile={}, sql={}",
+                qid, err, buildPlannerProfile(), sql);
+    }
+
+    // Under enable_sql_desensitize_in_log, only the timings of the fixed stages: other timer names (e.g. the Iceberg
+    // split timers), vars and reasons (e.g. MV rewrite failures) can quote the query.
+    private static RuntimeProfile buildPlannerProfile() {
+>>>>>>> 93d52b3 ([Enhancement] Move error logs on `StmtExecutor` to before the SQL to avoid their truncation (#85792))
         RuntimeProfile plannerProfile = new RuntimeProfile("Planner");
         Tracers.toRuntimeProfile(plannerProfile);
         LOG.warn("Generate exec plan failed. Planner profile: query_id={}, sql={}, err={}, profile={}",
@@ -960,8 +971,14 @@ public class StmtExecutor {
         } catch (StarRocksException e) {
             String sql = originStmt != null ? originStmt.originStmt : "";
             // analysis exception only print message, not print the stack
+<<<<<<< HEAD
             LOG.info("execute Exception, sql: {}, error: {}", SqlCredentialRedactor.redact(sql), e.getMessage());
             context.getState().setError(e.getMessage());
+=======
+            LOG.info("execute Exception, error: {}, sql: {}", LogUtil.desensitizeMessage(e),
+                    LogUtil.redactSqlForLog(sql, parsedStmt));
+            context.getState().setError(LogUtil.getUnwoundExceptionMessage(e));
+>>>>>>> 93d52b3 ([Enhancement] Move error logs on `StmtExecutor` to before the SQL to avoid their truncation (#85792))
             if (parsedStmt instanceof KillStmt) {
                 // ignore kill stmt execute err(not monitor it)
                 context.getState().setErrType(QueryState.ErrType.IGNORE_ERR);
