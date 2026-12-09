@@ -608,6 +608,33 @@ public class IcebergExprVisitorTest {
     }
 
     @Test
+    public void testNullConstantNotPushedDown() {
+        ScalarOperatorToIcebergExpr.IcebergContext context = new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct());
+        ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
+        ConstantOperator nullDatetime = ConstantOperator.createNull(DateType.DATETIME);
+        ConstantOperator datetime = ConstantOperator.createDatetime(LocalDateTime.of(2023, 1, 1, 0, 0, 0));
+
+        List<ScalarOperator> predicates = Lists.newArrayList();
+        // k4 is timestamp, k10.k13 is timestamptz
+        for (ScalarOperator column : List.of(K4, K13)) {
+            predicates.add(new BinaryPredicateOperator(BinaryType.EQ_FOR_NULL, column, nullDatetime));
+            predicates.add(new BinaryPredicateOperator(BinaryType.EQ, column, nullDatetime));
+            predicates.add(new InPredicateOperator(false, column, datetime, nullDatetime));
+            predicates.add(new InPredicateOperator(true, column, datetime, nullDatetime));
+        }
+        predicates.add(new InPredicateOperator(false, K5, ConstantOperator.createBoolean(true),
+                ConstantOperator.createNull(BooleanType.BOOLEAN)));
+        predicates.add(new InPredicateOperator(true, K1, ConstantOperator.createInt(1),
+                ConstantOperator.createNull(IntegerType.INT)));
+
+        for (ScalarOperator predicate : predicates) {
+            Assertions.assertNull(converter.convertStrict(Lists.newArrayList(predicate), context), predicate.toString());
+            Assertions.assertEquals(Expression.Operation.TRUE,
+                    converter.convert(Lists.newArrayList(predicate), context).op(), predicate.toString());
+        }
+    }
+
+    @Test
     public void testLikePrefixPushdownRejectsWildcardsAndEscapes() {
         ScalarOperatorToIcebergExpr.IcebergContext context = new ScalarOperatorToIcebergExpr.IcebergContext(SCHEMA.asStruct());
         ScalarOperatorToIcebergExpr converter = new ScalarOperatorToIcebergExpr();
