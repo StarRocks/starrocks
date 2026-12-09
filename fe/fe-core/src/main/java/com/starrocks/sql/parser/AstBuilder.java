@@ -8657,6 +8657,16 @@ public class AstBuilder extends com.starrocks.sql.parser.StarRocksBaseVisitor<Pa
                     isStar ? FunctionParams.createStarParam() : new FunctionParams(isDistinct, exprs, orderByElements),
                     pos);
 
+        } else if (isGroupConcat) {
+            // There is no group_concat_if. group_concat drops a row when any of its value arguments is NULL, so
+            // group_concat(x, y) FILTER (WHERE c) is group_concat(if(c, x, NULL), y). Only the first value is
+            // wrapped, so the predicate is evaluated once per row even when it is non-deterministic; the other
+            // values, the separator and the ORDER BY items are kept as they are (RB-1116)
+            Expr booleanExpr = (Expr) visit(context.filter().expression());
+            exprs.set(0, new FunctionCallExpr(FunctionSet.IF,
+                    Lists.newArrayList(booleanExpr, exprs.get(0), new NullLiteral()), pos));
+            functionCallExpr = new FunctionCallExpr(functionName,
+                    new FunctionParams(isDistinct, exprs, orderByElements), pos);
         } else {
             // convert agg filter to agg_if
             boolean isCountFunc = functionName.equalsIgnoreCase(FunctionSet.COUNT);
