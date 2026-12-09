@@ -748,8 +748,7 @@ public:
 
     void insert(const CppType& value) {
         _with_comparison([&](auto comparison) {
-            if constexpr (std::is_floating_point_v<CppType> &&
-                          std::is_same_v<decltype(comparison), IEEEComparison>) {
+            if constexpr (std::is_floating_point_v<CppType> && std::is_same_v<decltype(comparison), IEEEComparison>) {
                 // Bound first: unordered NaN comparisons leave the existing IEEE bounds intact.
                 _min = std::min(_min, value, comparison.less);
                 _max = std::max(_max, value, comparison.less);
