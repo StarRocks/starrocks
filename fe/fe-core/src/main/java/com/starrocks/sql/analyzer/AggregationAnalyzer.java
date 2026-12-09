@@ -44,6 +44,7 @@ import com.starrocks.analysis.SlotRef;
 import com.starrocks.analysis.SubfieldExpr;
 import com.starrocks.analysis.Subquery;
 import com.starrocks.analysis.TimestampArithmeticExpr;
+import com.starrocks.analysis.UserVariableExpr;
 import com.starrocks.analysis.VariableExpr;
 import com.starrocks.catalog.AggregateFunction;
 import com.starrocks.qe.ConnectContext;
@@ -364,6 +365,12 @@ public class AggregationAnalyzer {
 
         @Override
         public Boolean visitVariableExpr(VariableExpr node, Void context) {
+            return true;
+        }
+
+        // A user variable is evaluated once per statement during analysis, so it is a constant for every group.
+        @Override
+        public Boolean visitUserVariableExpr(UserVariableExpr node, Void context) {
             return true;
         }
 
